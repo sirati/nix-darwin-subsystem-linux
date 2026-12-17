@@ -1,0 +1,1135 @@
+--- a/Makefile
++++ b/Makefile
+@@ -87,7 +87,7 @@
+            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
+            thread.c futex.c vdso.c crash_report.c rosetta.c \
+            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
+-           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c)
++           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c)
+ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
+            syscall_internal.h syscall_fs.h syscall_io.h \
+            syscall_poll.h syscall_fd.h syscall_inotify.h \
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -16,6 +16,7 @@
+ #include "syscall_internal.h"
+ #include "hl_seals.h"
+ #include "hl_socket.h"
++#include "hl_seqpacket.h"
+ #include "syscall_signal.h"  /* signal_queue for SIGPIPE */
+ #include "syscall_io.h"      /* rosettad_is_socket */
+ #include "syscall_fs.h"      /* hl_fs_open_parent_beneath (rooted confinement) */
+@@ -501,43 +502,9 @@
+     int nonblock = extract_sock_nonblock(type);
+     int cloexec = extract_sock_cloexec(type);
+ 
+-    /* Rosetta uses AF_UNIX SOCK_SEQPACKET to connect to rosettad for AOT
+-     * (ahead-of-time) translation. macOS doesn't support SOCK_SEQPACKET
+-     * for AF_UNIX. Instead, create a socketpair(SOCK_STREAM) and spawn
+-     * our rosettad handler thread on one end. Rosetta gets the other end.
+-     * When rosetta later calls connect(), we return success immediately
+-     * (the socketpair is already connected). */
+-    if (real_type == 5 /* SOCK_SEQPACKET */ && mac_domain == AF_UNIX) {
+-        int pair[2];
+-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0)
+-            return linux_errno();
+-
+-        /* pair[0] = rosetta's end, pair[1] = our handler thread's end */
+-        if (nonblock) {
+-            int fl = fcntl(pair[0], F_GETFL);
+-            if (fl >= 0) fcntl(pair[0], F_SETFL, fl | O_NONBLOCK);
+-        }
+-        if (cloexec) fcntl(pair[0], F_SETFD, FD_CLOEXEC);
+-
+-        int one = 1;
+-        setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+-
+-        int gfd = hl_wc_socket_alloc(pair[0]);
+-        if (gfd < 0) { close(pair[1]); return -LINUX_EMFILE; }
+-
+-        int linux_flags_val = cloexec ? LINUX_O_CLOEXEC : 0;
+-        fd_table[gfd].linux_flags = linux_flags_val;
+-
+-        /* Start the rosettad handler thread on pair[1] and track pair[0]
+-         * so connect() can be intercepted. */
+-        rosettad_start_handler(pair[1], pair[0]);
+-
+-        if (g->verbose)
+-            fprintf(stderr, "hl: rosettad: SEQPACKET → socketpair "
+-                    "(client_fd=%d guest=%d, handler_fd=%d)\n",
+-                    pair[0], gfd, pair[1]);
+-        return gfd;
+-    }
++    /* Named seqpacket endpoints need endpoint negotiation. Do not silently
++     * connect an unrelated native stream to the private record protocol. */
++    if (real_type == 5 && mac_domain == AF_UNIX) return -LINUX_EOPNOTSUPP;
+ 
+     int fd = socket(mac_domain, real_type, protocol);
+     if (fd < 0) return linux_errno();
+@@ -558,10 +525,6 @@
+     int gfd = hl_wc_socket_alloc(fd);
+     if (gfd < 0) return -LINUX_EMFILE;
+ 
+-    int linux_flags = 0;
+-    if (cloexec) linux_flags |= LINUX_O_CLOEXEC;
+-    fd_table[gfd].linux_flags = linux_flags;
+-
+     return gfd;
+ }
+ 
+@@ -572,8 +535,10 @@
+     int nonblock = extract_sock_nonblock(type);
+     int cloexec = extract_sock_cloexec(type);
+ 
++    int seqpacket = mac_domain == AF_UNIX && real_type == 5;
++    if (seqpacket && protocol != 0) return -LINUX_EPROTONOSUPPORT;
+     int fds[2];
+-    if (socketpair(mac_domain, real_type, protocol, fds) < 0)
++    if ((seqpacket ? hl_wc_seqpacket_pair(fds) : socketpair(mac_domain, real_type, protocol, fds)) < 0)
+         return linux_errno();
+ 
+     /* Apply flags */
+@@ -587,34 +552,39 @@
+         setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+     }
+ 
+-    int gfd0 = hl_wc_socket_alloc(fds[0]);
+-    if (gfd0 < 0) {
+-        close(fds[1]);
+-        return -LINUX_EMFILE;
++    hl_wc_socket_transfers metadata __attribute__((cleanup(hl_wc_socket_transfer_end))) = {0};
++    int backing = -1;
++    if (seqpacket) {
++        backing = hl_wc_socket_pair_metadata(fds);
++        if (backing < 0) { int saved = errno; close(fds[0]); close(fds[1]); errno = saved; return linux_errno(); }
++        metadata.fds[metadata.count++] = backing;
+     }
+-    int gfd1 = hl_wc_socket_alloc(fds[1]);
+-    if (gfd1 < 0) {
+-        sys_close(gfd0);
+-        return -LINUX_EMFILE;
++    hl_wc_socket_transfers pair __attribute__((cleanup(hl_wc_socket_received_end))) = {0};
++    int gfd0 = hl_wc_socket_alloc_retained(fds[0], seqpacket, backing, &pair.descriptors[0]);
++    if (gfd0 < 0) {
++        int saved = errno; close(fds[1]); errno = saved;
++        return seqpacket ? linux_errno() : -LINUX_EMFILE;
+     }
+-
+-    int linux_flags = cloexec ? LINUX_O_CLOEXEC : 0;
+-    fd_table[gfd0].linux_flags = linux_flags;
+-    fd_table[gfd1].linux_flags = linux_flags;
++    pair.fds[pair.count++] = gfd0;
++    int gfd1 = hl_wc_socket_alloc_retained(fds[1], seqpacket, backing, &pair.descriptors[1]);
++    if (gfd1 < 0) return seqpacket ? linux_errno() : -LINUX_EMFILE;
++    pair.fds[pair.count++] = gfd1;
+ 
+     int32_t guest_fds[2] = { gfd0, gfd1 };
+     if (guest_write(g, sv_gva, guest_fds, 8) < 0) {
+-        sys_close(gfd0);
+-        sys_close(gfd1);
+         return -LINUX_EFAULT;
+     }
+ 
++    hl_wc_socket_received_commit(&pair);
+     return 0;
+ }
+ 
+ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++    if (hl_wc_socket_seqpacket_of(description)) return -LINUX_EOPNOTSUPP;
+ 
+     uint8_t linux_sa[128];
+     if (addrlen > sizeof(linux_sa)) return -LINUX_EINVAL;
+@@ -675,8 +645,11 @@
+ }
+ 
+ int64_t sys_listen(int fd, int backlog) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++    if (hl_wc_socket_seqpacket_of(description)) return -LINUX_EOPNOTSUPP;
+ 
+     if (listen(host_fd, backlog) < 0)
+         return linux_errno();
+@@ -686,8 +659,10 @@
+ /* Shared implementation for accept and accept4. */
+ static int64_t do_accept(guest_t *g, int fd, uint64_t addr_gva,
+                           uint64_t addrlen_gva, int nonblock, int cloexec) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
+ 
+     struct sockaddr_storage mac_sa;
+     socklen_t mac_len = sizeof(mac_sa);
+@@ -706,7 +681,6 @@
+ 
+     int gfd = hl_wc_socket_alloc(new_fd);
+     if (gfd < 0) return -LINUX_EMFILE;
+-    fd_table[gfd].linux_flags = cloexec ? LINUX_O_CLOEXEC : 0;
+ 
+     /* Write back peer address if requested. The accept has already
+      * succeeded and gfd is valid; EFAULT here mirrors Linux kernel
+@@ -749,8 +723,11 @@
+ }
+ 
+ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++    if (hl_wc_socket_seqpacket_of(description)) return -LINUX_EOPNOTSUPP;
+ 
+     uint8_t linux_sa[128];
+     if (addrlen > sizeof(linux_sa)) return -LINUX_EINVAL;
+@@ -834,8 +811,10 @@
+ int64_t sys_getsockname(guest_t *g, int fd, uint64_t addr_gva,
+                         uint64_t addrlen_gva) {
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
+ 
+     struct sockaddr_storage mac_sa;
+     socklen_t mac_len = sizeof(mac_sa);
+@@ -868,8 +847,10 @@
+ int64_t sys_getpeername(guest_t *g, int fd, uint64_t addr_gva,
+                         uint64_t addrlen_gva) {
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
+ 
+     struct sockaddr_storage mac_sa;
+     socklen_t mac_len = sizeof(mac_sa);
+@@ -903,14 +884,25 @@
+                    int linux_flags, uint64_t dest_gva, uint32_t addrlen) {
+     HL_WC_ACCESS_SCOPE;
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++    if (hl_wc_socket_seqpacket_of(description) && (linux_flags & ~(0x40 | 0x80 | 0x4000))) return -LINUX_EOPNOTSUPP;
+ 
+     uint64_t avail = 0;
+     void *buf = len > 0 ? guest_ptr_avail(g, buf_gva, &avail) : NULL;
+     if (!buf && len > 0) return -LINUX_EFAULT;
+     if (len > avail) len = avail;
+ 
++    if (hl_wc_socket_seqpacket_of(description)) {
++        if (dest_gva || addrlen) return -LINUX_EOPNOTSUPP;
++        struct iovec iov = { buf, len };
++        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++        ssize_t n = hl_wc_seqpacket_send(description, host_fd, &msg, translate_msg_flags(linux_flags));
++        if (n < 0) { if (errno == EPIPE && !(linux_flags & 0x4000)) signal_queue(LINUX_SIGPIPE); return linux_errno(); }
++        return n;
++    }
+     int mac_flags = translate_msg_flags(linux_flags);
+     /* MSG_NOSIGNAL (0x4000): suppress SIGPIPE on EPIPE.
+      * macOS has no MSG_NOSIGNAL; we handle it by not queuing SIGPIPE. */
+@@ -976,14 +968,25 @@
+                      int flags, uint64_t src_gva, uint64_t addrlen_gva) {
+     HL_WC_ACCESS_SCOPE;
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++    if (hl_wc_socket_seqpacket_of(description) && (flags & ~(0x20 | 0x40 | 0x100 | 0x40000000))) return -LINUX_EOPNOTSUPP;
+ 
+     uint64_t avail = 0;
+     void *buf = len > 0 ? guest_ptr_access(g, buf_gva, &avail, 1) : NULL;
+     if (!buf && len > 0) return -LINUX_EFAULT;
+     if (len > avail) len = avail;
+ 
++    if (hl_wc_socket_seqpacket_of(description)) {
++        struct iovec iov = { buf, len };
++        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++        ssize_t n = hl_wc_seqpacket_recv(description, host_fd, &msg, translate_msg_flags(flags), !!(flags & 0x20));
++        if (n < 0) return linux_errno();
++        if (src_gva && addrlen_gva) { uint32_t zero = 0; if (guest_write(g, addrlen_gva, &zero, 4) < 0) return -LINUX_EFAULT; }
++        return n;
++    }
+     int mac_flags = translate_msg_flags(flags);
+ 
+     struct sockaddr_storage mac_sa;
+@@ -1027,9 +1030,16 @@
+                        uint64_t optval_gva, uint32_t optlen) {
+     /* Synthetic X PV channel: accept common Xlib socket opts as no-ops. */
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
+-
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++
++    /* Native buffer/low-water controls are the shared kernel record quota.
++     * Changing them would invalidate the fixed bound or token readiness. */
++    if (hl_wc_socket_seqpacket_of(description) && level == LINUX_SOL_SOCKET &&
++        (optname == 16 || optname == 7 || optname == 8 || optname == 18 || optname == 19 || optname == 32 || optname == 33))
++        return -LINUX_EOPNOTSUPP;
+     if (level == LINUX_SOL_SOCKET && optname == 16 /* SO_PASSCRED */) {
+         int32_t enabled;
+         if (optlen < sizeof(enabled)) return -LINUX_EINVAL;
+@@ -1086,9 +1096,12 @@
+ int64_t sys_getsockopt(guest_t *g, int fd, int level, int optname,
+                        uint64_t optval_gva, uint64_t optlen_gva) {
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
+ 
++    if (hl_wc_socket_seqpacket_of(description) && level == LINUX_SOL_SOCKET && optname == 17) return -LINUX_EOPNOTSUPP;
+     if (level == LINUX_SOL_SOCKET && optname == 16 /* SO_PASSCRED */) {
+         int32_t enabled; uint32_t len;
+         if (guest_read(g, optlen_gva, &len, sizeof(len)) < 0) return -LINUX_EFAULT;
+@@ -1176,7 +1189,7 @@
+     if (level == LINUX_SOL_SOCKET && optname == LINUX_SO_TYPE
+         && mac_optlen >= (socklen_t)sizeof(int)) {
+         int *type_val = (int *)optval;
+-        *type_val &= 0xF;  /* Keep only the base socket type */
++        *type_val = hl_wc_socket_seqpacket_of(description) ? 5 : (*type_val & 0xF);  /* Keep only the base socket type */
+     }
+ 
+     /* SO_ERROR: macOS returns a macOS errno value; translate to Linux. */
+@@ -1205,8 +1218,13 @@
+ }
+ 
+ int64_t sys_shutdown(int fd, int how) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
++    int host_fd = native_ref.host_fd;
++    hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++
++    if (hl_wc_socket_seqpacket_of(description))
++        return hl_wc_socket_shutdown_pair(description, host_fd, how) < 0 ? linux_errno() : 0;
+ 
+     /* Shutdown constants are identical on Linux and macOS */
+     if (shutdown(host_fd, how) < 0)
+@@ -1219,8 +1237,10 @@
+ 
+     hl_wc_socket_transfers transfers __attribute__((cleanup(hl_wc_socket_transfer_end))) = {0};
+     hl_fd_ref_t socket_ref __attribute__((cleanup(hl_fd_put))) = {0};
+-    if (hl_fd_get(fd, &socket_ref) < 0) return -LINUX_EBADF;
++    if (hl_fd_get_pinned(fd, &socket_ref) < 0) return -LINUX_EBADF;
+     int host_fd = socket_ref.host_fd;
++    hl_open_file_t *description = socket_ref.of;
++    if (hl_wc_socket_seqpacket_of(description) && (linux_flags & ~(0x40 | 0x80 | 0x4000))) return -LINUX_EOPNOTSUPP;
+ 
+     linux_msghdr_t lmsg;
+     if (guest_read(g, msg_gva, &lmsg, sizeof(lmsg)) < 0)
+@@ -1234,7 +1254,7 @@
+      * X11 display write path and ordinary AF_UNIX SOCK_STREAM traffic.
+      * Does not handle SCM_RIGHTS (falls through to full path).
+      */
+-    if (msghdr_simple_stream(&lmsg) &&
++    if (!hl_wc_socket_seqpacket_of(description) && msghdr_simple_stream(&lmsg) &&
+         (linux_flags & ~MSG_FP_LINUX_OK) == 0) {
+         struct iovec host_iov[64];
+         int iovlen = 0;
+@@ -1306,7 +1326,7 @@
+      *   macOS:  cmsg_len=16, msg_controllen=16
+      */
+     uint8_t linux_ctrl[512];   /* Linux-format control from guest */
+-    uint8_t mac_ctrl[256];     /* macOS-format control for host sendmsg */
++    uint8_t mac_ctrl[1024] = {0};     /* macOS-format control for host sendmsg */
+     uint8_t *ctrl_ptr = NULL;
+     socklen_t ctrl_len = 0;
+ 
+@@ -1330,10 +1350,16 @@
+             memcpy(&lcmsg_level, linux_ctrl + lpos + 8, 4);
+             memcpy(&lcmsg_type, linux_ctrl + lpos + 12, 4);
+ 
+-            if (lcmsg_len < 16) break;  /* invalid */
++            if (lcmsg_len < 16) {
++                if (hl_wc_socket_seqpacket_of(description)) return -LINUX_EINVAL;
++                break;
++            }
+             /* Validate ldata_len fits within remaining input buffer to
+              * prevent memcpy overflow from malformed guest cmsghdr. */
+-            if (lcmsg_len > lctl_len - lpos) break;
++            if (lcmsg_len > lctl_len - lpos) {
++                if (hl_wc_socket_seqpacket_of(description)) return -LINUX_EINVAL;
++                break;
++            }
+             size_t ldata_len = (size_t)(lcmsg_len - 16);
+ 
+             /* Linux SCM_CREDENTIALS is not Darwin SCM_TIMESTAMP (both 2).
+@@ -1358,7 +1384,7 @@
+             if (mac_level == SOL_SOCKET && mac_type == SCM_RIGHTS) {
+                 if (ldata_len % sizeof(int)) return -LINUX_EINVAL;
+                 if (hl_wc_socket_transfer(host_fd, data_src, (unsigned)(ldata_len / sizeof(int)),
+-                    native_fds, &native_count, &transfers) < 0) return linux_errno();
++                    native_fds, &native_count, &transfers, hl_wc_socket_seqpacket_of(description)) < 0) return linux_errno();
+                 native_data_len = native_count * sizeof(int);
+                 data_src = native_fds;
+             }
+@@ -1410,7 +1436,7 @@
+         .msg_flags = 0,
+     };
+ 
+-    ssize_t ret = sendmsg(host_fd, &msg, mac_flags);
++    ssize_t ret = hl_wc_socket_seqpacket_of(description) ? hl_wc_seqpacket_send(description, host_fd, &msg, mac_flags) : sendmsg(host_fd, &msg, mac_flags);
+     int send_errno = errno;
+     unix_confine_end(&cf);
+     if (ret < 0) {
+@@ -1427,12 +1453,15 @@
+ 
+     hl_wc_socket_transfers received __attribute__((cleanup(hl_wc_socket_received_end))) = {0};
+     hl_fd_ref_t socket_ref __attribute__((cleanup(hl_fd_put))) = {0};
+-    if (hl_fd_get(fd, &socket_ref) < 0) return -LINUX_EBADF;
++    if (hl_fd_get_pinned(fd, &socket_ref) < 0) return -LINUX_EBADF;
+     int host_fd = socket_ref.host_fd;
++    hl_open_file_t *description = socket_ref.of;
++    if (hl_wc_socket_seqpacket_of(description) && (flags & ~(0x20 | 0x40 | 0x100 | 0x40000000))) return -LINUX_EOPNOTSUPP;
+ 
++    int seqpacket = hl_wc_socket_seqpacket_of(description);
+     int passcred = hl_wc_socket_enabled(socket_ref.of);
+-    hl_wc_ucred peer;
+-    if (passcred && hl_wc_socket_peer(host_fd, &peer) < 0) return linux_errno();
++    hl_wc_ucred peer = {0};
++    if (passcred && !seqpacket && hl_wc_socket_peer(host_fd, &peer) < 0) return linux_errno();
+     linux_msghdr_t lmsg;
+     if (guest_read(g, msg_gva, &lmsg, sizeof(lmsg)) < 0)
+         return -LINUX_EFAULT;
+@@ -1443,6 +1472,7 @@
+     if ((flags & 2) && lmsg.msg_control && lmsg.msg_controllen)
+         return -LINUX_EOPNOTSUPP;
+ 
++    if (seqpacket && (flags & 2)) return -LINUX_EOPNOTSUPP;
+     int mac_flags = translate_msg_flags(flags);
+ 
+     /*
+@@ -1450,7 +1480,7 @@
+      * Dominant path for X11 display sockets under GTK (idle EAGAIN storm
+      * and event reads). SCM_RIGHTS / PEEK / OOB take the full path below.
+      */
+-    if (!passcred && msghdr_simple_stream(&lmsg) &&
++    if (!seqpacket && !passcred && msghdr_simple_stream(&lmsg) &&
+         (flags & ~MSG_FP_LINUX_OK) == 0) {
+         struct iovec host_iov[64];
+         int iovlen = 0;
+@@ -1499,7 +1529,7 @@
+      * macOS cmsghdr is 12 bytes, Linux is 16 bytes — we must
+      * translate from macOS format back to Linux format before
+      * writing to guest memory. */
+-    uint8_t mac_ctrl[256];
++    uint8_t mac_ctrl[1024] = {0};
+     socklen_t ctrl_alloc = 0;
+ 
+     if (lmsg.msg_control && lmsg.msg_controllen > 0) {
+@@ -1516,9 +1546,11 @@
+         .msg_flags = 0,
+     };
+ 
+-    ssize_t ret = recvmsg(host_fd, &msg, mac_flags);
++    ssize_t ret = seqpacket ? hl_wc_seqpacket_recv(description, host_fd, &msg, mac_flags, !!(flags & 0x20)) : recvmsg(host_fd, &msg, mac_flags);
+     if (ret < 0) return linux_errno();
+ 
++    hl_wc_socket_native_guard native_received __attribute__((cleanup(hl_wc_socket_native_end))) = { &msg };
++
+     /* Write back source address to guest */
+     if (lmsg.msg_name) {
+         if (msg.msg_namelen > 0) {
+@@ -1560,25 +1592,30 @@
+             const void *data_src = CMSG_DATA(cmsg);
+             if (rights) {
+                 if (data_len % sizeof(int) || data_len / sizeof(int) > 64) return -LINUX_EIO;
+-                if (hl_wc_socket_receive(host_fd, CMSG_DATA(cmsg), (unsigned)(data_len / sizeof(int)),
+-                    received_fds, &received_count) < 0) return linux_errno();
+-                for (unsigned i = 0; i < received_count; i++) {
+-                    if (received.count == 64) {
+-                        for (unsigned j = i; j < received_count; j++) sys_close(received_fds[j]);
+-                        return -LINUX_EMSGSIZE;
+-                    }
+-                    received.fds[received.count++] = received_fds[i];
+-                }
++                if (hl_wc_socket_receive(host_fd, (int *)CMSG_DATA(cmsg), (unsigned)(data_len / sizeof(int)),
++                    received_fds, &received_count, !!(flags & 0x40000000), seqpacket, &received) < 0) return linux_errno();
+                 data_len = received_count * sizeof(int);
+                 data_src = received_fds;
+-                for (unsigned i = 0; i < received_count; i++)
+-                    if (flags & 0x40000000) fd_table[received_fds[i]].linux_flags |= LINUX_O_CLOEXEC;
+             }
+             if (data_len > sizeof(linux_ctrl) - 16) return -LINUX_EIO;
++            if (rights) {
++                size_t room = lpos <= lmsg.msg_controllen ? lmsg.msg_controllen - lpos : 0;
++                if (room > sizeof(linux_ctrl) - lpos) room = sizeof(linux_ctrl) - lpos;
++                unsigned fit = room >= 16 ? (unsigned)((room - 16) / sizeof(int)) : 0;
++                if (fit < received_count) {
++                    for (unsigned i = fit; i < received_count; i++) hl_wc_socket_received_close(&received, received_fds[i]);
++                    received.count -= received_count - fit;
++                    received_count = fit; data_len = fit * sizeof(int);
++                    lmsg.msg_flags |= LINUX_MSG_CTRUNC;
++                }
++                if (!received_count) continue;
++            }
+             /* Linux CMSG_LEN = 16 + data_len */
+             uint64_t lcmsg_len = 16 + data_len;
+             /* Linux CMSG_SPACE = ALIGN8(lcmsg_len) */
+             size_t lcmsg_space = (size_t)((lcmsg_len + 7) & ~7ULL);
++            if (rights && lpos + lcmsg_len <= lmsg.msg_controllen && lpos + lcmsg_space > lmsg.msg_controllen)
++                lcmsg_space = (size_t)lcmsg_len;
+ 
+             /* No room in the guest's control buffer. Linux reports
+              * MSG_CTRUNC; and any SCM_RIGHTS fds in the part we drop must
+@@ -1586,7 +1623,7 @@
+             if (lpos + lcmsg_space > sizeof(linux_ctrl) ||
+                 lpos + lcmsg_space > lmsg.msg_controllen) {
+                 if (rights) {
+-                    for (unsigned i = 0; i < received_count; i++) sys_close(received_fds[i]);
++                    for (unsigned i = 0; i < received_count; i++) hl_wc_socket_received_close(&received, received_fds[i]);
+                     received.count -= received_count;
+                 }
+                 lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+@@ -1655,7 +1692,7 @@
+     if (guest_write(g, msg_gva + 48, &mflags, 4) < 0)
+         return -LINUX_EFAULT;
+ 
+-    received.count = 0; /* guest now owns the published descriptors */
++    hl_wc_socket_received_commit(&received); /* guest now owns the published descriptors */
+     return ret;
+ }
+ 
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -1,3 +1,4 @@
++#include "hl_seqpacket.h"
+ #include "hl_shared.h"
+ /* syscall_io.c — Core I/O syscall handlers for hl
+  *
+@@ -273,10 +274,14 @@
+ 
+ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     HL_WC_ACCESS_SCOPE;
+-    if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_EVENTFD)
++    hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
++    int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
++
++    if (!record_socket && fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_EVENTFD)
+         return eventfd_write(fd, g, buf_gva, count);
+ 
+-    {
++    if (!record_socket) {
+         hl_fd_ref_t ref;
+         if (hl_fd_get(fd, &ref) == 0) {
+             if (ref.of && ref.of->ops && ref.of->ops->write) {
+@@ -290,11 +295,20 @@
+     }
+ 
+     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
+-    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    guard.fd = fcntl(io_ref.host_fd, F_DUPFD_CLOEXEC, 0);
++    if (guard.fd < 0) return linux_errno();
++    guard.ownfd = 1;
+     int host_fd = guard.fd;
+ 
+     /* Linux: write(fd, NULL, 0) returns 0, not EFAULT */
+-    if (count == 0) return 0;
++    if (count == 0) {
++        if (record_socket) {
++            struct iovec empty = { NULL, 0 };
++            ssize_t result = hl_wc_seqpacket_io(io_ref.of, host_fd, &empty, 1, 1);
++            if (result < 0) { if (errno == EPIPE) signal_queue(LINUX_SIGPIPE); return linux_errno(); }
++        }
++        return 0;
++    }
+ 
+     /* Resolve buffer and cap count to available contiguous guest bytes.
+      * guest_ptr_avail returns the host pointer and remaining bytes in
+@@ -305,7 +319,8 @@
+     if (!buf) return -LINUX_EFAULT;
+     if (count > avail) count = avail;
+ 
+-    ssize_t ret = hl_wc_write(host_fd, buf, count);
++    struct iovec record_iov = { buf, count };
++    ssize_t ret = record_socket ? hl_wc_seqpacket_io(io_ref.of, host_fd, &record_iov, 1, 1) : hl_wc_write(host_fd, buf, count);
+     if (ret < 0) {
+         int saved_errno = errno;
+         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -317,7 +332,11 @@
+ 
+ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     HL_WC_ACCESS_SCOPE;
+-    if (fd >= 0 && fd < FD_TABLE_SIZE) {
++    hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
++    int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
++
++    if (!record_socket && fd >= 0 && fd < FD_TABLE_SIZE) {
+         if (fd_table[fd].type == FD_EVENTFD)
+             return eventfd_read(fd, g, buf_gva, count);
+         if (fd_table[fd].type == FD_SIGNALFD)
+@@ -328,7 +347,7 @@
+             return inotify_read(fd, g, buf_gva, count);
+     }
+ 
+-    {
++    if (!record_socket) {
+         hl_fd_ref_t ref;
+         if (hl_fd_get(fd, &ref) == 0) {
+             if (ref.of && ref.of->ops && ref.of->ops->read) {
+@@ -341,7 +360,7 @@
+         }
+     }
+ 
+-    int host_fd = fd_to_host(fd);
++    int host_fd = io_ref.host_fd;
+     if (host_fd < 0) return -LINUX_EBADF;
+ 
+     /* Linux: read(fd, NULL, 0) returns 0, not EFAULT */
+@@ -354,7 +373,8 @@
+     if (!buf) return -LINUX_EFAULT;
+     if (count > avail) count = avail;
+ 
+-    ssize_t ret = read(host_fd, buf, count);
++    struct iovec record_iov = { buf, count };
++    ssize_t ret = record_socket ? hl_wc_seqpacket_io(io_ref.of, host_fd, &record_iov, 1, 0) : read(host_fd, buf, count);
+     return ret < 0 ? linux_errno() : ret;
+ }
+ 
+@@ -432,8 +452,12 @@
+ 
+ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+     HL_WC_ACCESS_SCOPE;
++    hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
++    int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
++
+     if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
+-    {
++    if (!record_socket) {
+         hl_fd_ref_t ref;
+         if (hl_fd_get(fd, &ref) == 0) {
+             if (ref.of && ref.of->ops && ref.of->ops->read) {
+@@ -463,7 +487,7 @@
+      * to the first iov entry's buffer.  Use the first iov's length (not
+      * the sum of all iovs) because the data goes into giov[0].iov_base
+      * which is only giov[0].iov_len bytes long. */
+-    if (fd >= 0 && fd < FD_TABLE_SIZE) {
++    if (!record_socket && fd >= 0 && fd < FD_TABLE_SIZE) {
+         int type = fd_table[fd].type;
+         if (type == FD_EVENTFD || type == FD_SIGNALFD ||
+             type == FD_TIMERFD || type == FD_INOTIFY) {
+@@ -477,7 +501,7 @@
+         }
+     }
+ 
+-    int host_fd = fd_to_host(fd);
++    int host_fd = io_ref.host_fd;
+     if (host_fd < 0) return -LINUX_EBADF;
+     if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
+ 
+@@ -485,17 +509,21 @@
+     int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, 1);
+     if (err < 0) return err;
+ 
+-    ssize_t ret = readv(host_fd, host_iov, iovcnt);
++    ssize_t ret = record_socket ? hl_wc_seqpacket_io(io_ref.of, host_fd, host_iov, iovcnt, 0) : readv(host_fd, host_iov, iovcnt);
+     return ret < 0 ? linux_errno() : ret;
+ }
+ 
+ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+     HL_WC_ACCESS_SCOPE;
++    hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
++    int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
++
+     /* Special FD types: glibc may use writev() for eventfd wakeup writes.
+      * Delegate using the first iov entry.  Use giov.iov_len (not the
+      * sum of all iovs) — the data is at giov.iov_base which is only
+      * giov.iov_len bytes.  eventfd expects exactly 8 bytes. */
+-    if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_EVENTFD) {
++    if (!record_socket && fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_EVENTFD) {
+         if (iovcnt <= 0) return -LINUX_EINVAL;
+         linux_iovec_t giov;
+         if (guest_read(g, iov_gva, &giov, sizeof(giov)) < 0)
+@@ -511,7 +539,7 @@
+      * a vectored write injected raw PCM past the software gain and past
+      * the `accepted` accounting, permanently desyncing GETOSPACE and
+      * GETODELAY for the rest of the stream's life. */
+-    {
++    if (!record_socket) {
+         hl_fd_ref_t ref;
+         if (hl_fd_get(fd, &ref) == 0) {
+             if (ref.of && ref.of->ops && ref.of->ops->write) {
+@@ -542,14 +570,16 @@
+     }
+ 
+     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
+-    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    guard.fd = fcntl(io_ref.host_fd, F_DUPFD_CLOEXEC, 0);
++    if (guard.fd < 0) return linux_errno();
++    guard.ownfd = 1;
+     int host_fd = guard.fd;
+ 
+     struct iovec *host_iov = alloca(iovcnt * sizeof(struct iovec));
+     int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, 0);
+     if (err < 0) return err;
+ 
+-    ssize_t ret = hl_wc_writev(host_fd, host_iov, iovcnt);
++    ssize_t ret = record_socket ? hl_wc_seqpacket_io(io_ref.of, host_fd, host_iov, iovcnt, 1) : hl_wc_writev(host_fd, host_iov, iovcnt);
+     if (ret < 0) {
+         int saved_errno = errno;
+         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -1204,9 +1234,16 @@
+ /* VZ ioctl constants: centralized in rosetta.h */
+ 
+ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
++    hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
++    int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
++
++    /* FIONBIO is safe on the actual token socket. Raw FIONREAD and other
++     * byte-oriented socket ioctls must not expose private token lengths. */
++    if (record_socket && request != 0x5421) return -LINUX_EOPNOTSUPP;
+     /* Typed open-file ops before generic Darwin ioctl translation.
+      * Synthetic devices (OSS) must not see Linux request codes on host. */
+-    {
++    if (!record_socket) {
+         hl_fd_ref_t ref;
+         if (hl_fd_get(fd, &ref) == 0) {
+             if (ref.of && ref.of->ops && ref.of->ops->ioctl) {
+@@ -1219,7 +1256,7 @@
+         }
+     }
+ 
+-    int host_fd = fd_to_host(fd);
++    int host_fd = io_ref.host_fd;
+     if (host_fd < 0) return -LINUX_EBADF;
+ 
+     switch (request) {
+@@ -1483,10 +1520,17 @@
+ 
+ int64_t sys_sendfile(guest_t *g, int out_fd, int in_fd,
+                      uint64_t offset_gva, uint64_t count) {
++    hl_fd_ref_t input_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    hl_fd_ref_t output_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(in_fd, &input_ref) < 0 || hl_fd_get_pinned(out_fd, &output_ref) < 0) return -LINUX_EBADF;
++    if (hl_wc_socket_seqpacket_of(input_ref.of) || hl_wc_socket_seqpacket_of(output_ref.of)) return -LINUX_EOPNOTSUPP;
++
+     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
+-    if (hl_wc_seal_guest(out_fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    guard.fd = fcntl(output_ref.host_fd, F_DUPFD_CLOEXEC, 0);
++    if (guard.fd < 0) return linux_errno();
++    guard.ownfd = 1;
+     int host_out = guard.fd;
+-    int host_in = fd_to_host(in_fd);
++    int host_in = input_ref.host_fd;
+     if (host_out < 0 || host_in < 0) return -LINUX_EBADF;
+ 
+     /* macOS sendfile() requires a socket destination, so we emulate
+@@ -1542,10 +1586,17 @@
+ int64_t sys_copy_file_range(guest_t *g, int fd_in, uint64_t off_in_gva,
+                             int fd_out, uint64_t off_out_gva,
+                             uint64_t len, unsigned int flags) {
++    hl_fd_ref_t input_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    hl_fd_ref_t output_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd_in, &input_ref) < 0 || hl_fd_get_pinned(fd_out, &output_ref) < 0) return -LINUX_EBADF;
++    if (hl_wc_socket_seqpacket_of(input_ref.of) || hl_wc_socket_seqpacket_of(output_ref.of)) return -LINUX_EOPNOTSUPP;
++
+     (void)flags;
+-    int host_in = fd_to_host(fd_in);
++    int host_in = input_ref.host_fd;
+     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
+-    if (hl_wc_seal_guest(fd_out, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    guard.fd = fcntl(output_ref.host_fd, F_DUPFD_CLOEXEC, 0);
++    if (guard.fd < 0) return linux_errno();
++    guard.ownfd = 1;
+     int host_out = guard.fd;
+     if (host_in < 0 || host_out < 0) return -LINUX_EBADF;
+ 
+@@ -1617,10 +1668,17 @@
+ int64_t sys_splice(guest_t *g, int fd_in, uint64_t off_in_gva,
+                    int fd_out, uint64_t off_out_gva,
+                    size_t len, unsigned int flags) {
++    hl_fd_ref_t input_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    hl_fd_ref_t output_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd_in, &input_ref) < 0 || hl_fd_get_pinned(fd_out, &output_ref) < 0) return -LINUX_EBADF;
++    if (hl_wc_socket_seqpacket_of(input_ref.of) || hl_wc_socket_seqpacket_of(output_ref.of)) return -LINUX_EOPNOTSUPP;
++
+     (void)flags;
+-    int host_in = fd_to_host(fd_in);
++    int host_in = input_ref.host_fd;
+     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
+-    if (hl_wc_seal_guest(fd_out, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    guard.fd = fcntl(output_ref.host_fd, F_DUPFD_CLOEXEC, 0);
++    if (guard.fd < 0) return linux_errno();
++    guard.ownfd = 1;
+     int host_out = guard.fd;
+     if (host_in < 0 || host_out < 0) return -LINUX_EBADF;
+ 
+@@ -1690,9 +1748,15 @@
+ int64_t sys_vmsplice(guest_t *g, int fd, uint64_t iov_gva,
+                      unsigned long nr_segs, unsigned int flags) {
+     HL_WC_ACCESS_SCOPE;
++    hl_fd_ref_t pipe_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get_pinned(fd, &pipe_ref) < 0) return -LINUX_EBADF;
++    if (hl_wc_socket_seqpacket_of(pipe_ref.of)) return -LINUX_EOPNOTSUPP;
++
+     (void)flags;
+     hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
+-    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    guard.fd = fcntl(pipe_ref.host_fd, F_DUPFD_CLOEXEC, 0);
++    if (guard.fd < 0) return linux_errno();
++    guard.ownfd = 1;
+     int host_fd = guard.fd;
+     if (nr_segs > 1024) return -LINUX_EINVAL;  /* UIO_MAXIOV */
+     if (nr_segs > 64) nr_segs = 64;  /* local processing limit */
+--- a/src/fd_object.c
++++ b/src/fd_object.c
+@@ -150,7 +150,7 @@
+ 
+ /* ---------- Table ops ---------- */
+ 
+-int hl_fd_get(int guest_fd, hl_fd_ref_t *out) {
++static int get_descriptor(int guest_fd, hl_fd_ref_t *out, int pin_legacy) {
+     if (!out) return -1;
+     memset(out, 0, sizeof(*out));
+     if (guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return -1;
+@@ -183,14 +183,28 @@
+     out->of = fd_table[guest_fd].of;
+     if (out->of) hl_open_file_retain(out->of);
+     out->host_fd = fd_table[guest_fd].host_fd;
++    if (pin_legacy && out->host_fd >= 0) {
++        out->host_fd = fcntl(out->host_fd, F_DUPFD_CLOEXEC, 0);
++        if (out->host_fd < 0) {
++            int saved = errno; hl_open_file_t *held = out->of;
++            memset(out, 0, sizeof(*out)); pthread_mutex_unlock(&fd_lock);
++            if (held) { hl_open_file_release(held); } errno = saved; return -1;
++        }
++        out->owns_host_fd = 1;
++    }
+     out->guest_fd = guest_fd;
+     out->fd_flags = (uint32_t)(fd_table[guest_fd].linux_flags & LINUX_O_CLOEXEC);
+     pthread_mutex_unlock(&fd_lock);
+     return 0;
+ }
++int hl_fd_get(int guest_fd, hl_fd_ref_t *out) { return get_descriptor(guest_fd, out, 0); }
++int hl_fd_get_pinned(int guest_fd, hl_fd_ref_t *out) { return get_descriptor(guest_fd, out, 1); }
++
+ 
+ void hl_fd_put(hl_fd_ref_t *ref) {
+     if (!ref) return;
++    if (ref->owns_host_fd && ref->host_fd >= 0) close(ref->host_fd);
++    ref->owns_host_fd = 0;
+     if (ref->of) {
+         hl_open_file_release(ref->of);
+         ref->of = NULL;
+@@ -203,28 +217,25 @@
+     ref->guest_fd = -1;
+ }
+ 
+-int hl_fd_install(hl_open_file_t *of, int host_fd, uint32_t fd_flags) {
++int hl_fd_install_retained(hl_open_file_t *of, int host_fd, uint32_t fd_flags, hl_descriptor_t **identity) {
+     if (!of) return -1;
+     int type = of->kind;
+-    int gfd = fd_alloc(type, host_fd);
+-    if (gfd < 0) {
+-        hl_open_file_release(of);
+-        if (host_fd >= 0 && type != FD_STDIO) close(host_fd);
+-        return -1;
+-    }
+     hl_descriptor_t *d = hl_descriptor_create(of, host_fd, fd_flags, type, NULL);
+     if (!d) {
+-        /* of already owned by failed path — release via close path */
+-        fd_mark_closed(gfd);
+         hl_open_file_release(of);
+         if (host_fd >= 0 && type != FD_STDIO) close(host_fd);
+         return -1;
+     }
+-    pthread_mutex_lock(&fd_lock);
+-    fd_table[gfd].desc = d;
+-    fd_table[gfd].of = of;
+-    hl_fd_sync_legacy(gfd);
+-    pthread_mutex_unlock(&fd_lock);
++    /* Publish descriptor, protocol state and CLOEXEC together. A legacy
++     * fd_alloc() publication before descriptor construction exposes a raw
++     * transport socket to another guest thread guessing the new fd. */
++    if (identity) { hl_descriptor_retain(d); *identity = d; }
++    int gfd = fd_alloc_descriptor(d);
++    if (gfd < 0) {
++        if (identity) { hl_descriptor_release(*identity); *identity = NULL; }
++        hl_descriptor_release(d); errno = EMFILE; return -1;
++    }
++
+ 
+     if (hl_trace_on(HL_TRACE_FD))
+         hl_trace(HL_TRACE_FD, "install gfd=%d kind=%d host_fd=%d of=%llu",
+@@ -232,6 +243,10 @@
+     return gfd;
+ }
+ 
++int hl_fd_install(hl_open_file_t *of, int host_fd, uint32_t fd_flags) {
++    return hl_fd_install_retained(of, host_fd, fd_flags, NULL);
++}
++
+ int hl_fd_install_at(int guest_fd, hl_open_file_t *of,
+                      int host_fd, uint32_t fd_flags, bool replace) {
+     if (!of || guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) {
+@@ -245,35 +260,19 @@
+         return -1;
+     }
+ 
+-    /* Close any existing occupant first (outside install lock pattern). */
+-    if (replace) {
+-        hl_fd_detached_t old = {0};
+-        if (hl_fd_remove(guest_fd, &old) == 0)
+-            hl_fd_detached_finish(&old);
+-    } else if (fd_table[guest_fd].type != FD_CLOSED) {
+-        hl_descriptor_release(d);
+-        return -1;
++    if (fd_alloc_descriptor_at(guest_fd, d, replace) < 0) {
++        hl_descriptor_release(d); return -1;
+     }
+-
+-    if (fd_alloc_at(guest_fd, type, host_fd) < 0) {
+-        hl_descriptor_release(d);
+-        return -1;
+-    }
+-    pthread_mutex_lock(&fd_lock);
+-    fd_table[guest_fd].desc = d;
+-    fd_table[guest_fd].of = of;
+-    hl_fd_sync_legacy(guest_fd);
+-    pthread_mutex_unlock(&fd_lock);
+     return guest_fd;
+ }
+ 
+-int hl_fd_remove(int guest_fd, hl_fd_detached_t *out) {
++static int remove_descriptor(int guest_fd, hl_descriptor_t *expected, hl_fd_detached_t *out) {
+     if (!out) return -1;
+     memset(out, 0, sizeof(*out));
+     if (guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return -1;
+ 
+     pthread_mutex_lock(&fd_lock);
+-    if (fd_table[guest_fd].type == FD_CLOSED) {
++    if (fd_table[guest_fd].type == FD_CLOSED || (expected && fd_table[guest_fd].desc != expected)) {
+         pthread_mutex_unlock(&fd_lock);
+         return -1;
+     }
+@@ -295,6 +294,13 @@
+     pthread_mutex_unlock(&fd_lock);
+     return 0;
+ }
++int hl_fd_remove(int guest_fd, hl_fd_detached_t *out) {
++    return remove_descriptor(guest_fd, NULL, out);
++}
++int hl_fd_remove_exact(int guest_fd, hl_descriptor_t *expected, hl_fd_detached_t *out) {
++    return remove_descriptor(guest_fd, expected, out);
++}
++
+ 
+ /* Single source of truth for releasing an fd's `.dir` handle by kind.
+  *
+@@ -348,7 +354,7 @@
+ int hl_fd_dup_from(int oldfd, int minfd, int cloexec) {
+     hl_fd_ref_t ref;
+     if (minfd < 0 || minfd >= FD_TABLE_SIZE) return -LINUX_EINVAL;
+-    if (hl_fd_get(oldfd, &ref) < 0) return -LINUX_EBADF;
++    if (hl_fd_get_pinned(oldfd, &ref) < 0) return -LINUX_EBADF;
+ 
+     int new_host = -1;
+     if (ref.host_fd >= 0) {
+@@ -405,22 +411,12 @@
+         return -LINUX_ENOMEM;
+     }
+ 
+-    int gfd = fd_alloc_from(minfd, kind, new_host);
++    int gfd = fd_alloc_descriptor_from(nd, minfd);
+     if (gfd < 0) {
+         hl_descriptor_release(nd);
+         hl_fd_put(&ref);
+         return -LINUX_EMFILE;
+     }
+-    pthread_mutex_lock(&fd_lock);
+-    fd_table[gfd].desc = nd;
+-    fd_table[gfd].of = of;
+-    hl_fd_sync_legacy(gfd);
+-    /* dup(2) clears CLOEXEC; F_DUPFD_CLOEXEC sets it. */
+-    fd_table[gfd].linux_flags =
+-        (fd_table[gfd].linux_flags & ~LINUX_O_CLOEXEC) | new_fd_flags;
+-    atomic_store(&nd->fd_flags, new_fd_flags);
+-    pthread_mutex_unlock(&fd_lock);
+-
+     hl_fd_put(&ref);
+     if (hl_trace_on(HL_TRACE_FD))
+         hl_trace(HL_TRACE_FD, "dup old=%d new=%d host=%d", oldfd, gfd, new_host);
+@@ -435,7 +431,7 @@
+     if (newfd < 0 || newfd >= FD_TABLE_SIZE) return -LINUX_EBADF;
+ 
+     hl_fd_ref_t ref;
+-    if (hl_fd_get(oldfd, &ref) < 0) return -LINUX_EBADF;
++    if (hl_fd_get_pinned(oldfd, &ref) < 0) return -LINUX_EBADF;
+ 
+     int new_host = -1;
+     if (ref.host_fd >= 0) {
+@@ -465,6 +461,13 @@
+         }
+     }
+ 
++    if (nd) {
++        if (fd_alloc_descriptor_at(newfd, nd, true) < 0) {
++            hl_descriptor_release(nd); hl_fd_put(&ref); return linux_errno();
++        }
++        hl_fd_put(&ref); return newfd;
++    }
++
+     /* Close target and install. The special-FD subsystems key their state
+      * on the guest fd number, so they must be told too — otherwise the old
+      * eventfd/signalfd/timerfd/inotify state stayed alive under a number
+--- a/src/fd_object.h
++++ b/src/fd_object.h
+@@ -125,6 +125,7 @@
+     hl_open_file_t *of;
+     int host_fd;
+     int guest_fd;
++    int owns_host_fd; /* transient pinned legacy alias only */
+     uint32_t fd_flags;
+ } hl_fd_ref_t;
+ 
+@@ -156,10 +157,16 @@
+ 
+ /* Lookup and pin descriptor + open-file for syscall duration. */
+ int hl_fd_get(int guest_fd, hl_fd_ref_t *out);
++int hl_fd_get_pinned(int guest_fd, hl_fd_ref_t *out);
+ void hl_fd_put(hl_fd_ref_t *ref);
+ 
+ /* Install: takes ownership of one open-file ref and host_fd. */
+ int hl_fd_install(hl_open_file_t *of, int host_fd, uint32_t fd_flags);
++int hl_fd_install_retained(hl_open_file_t *of, int host_fd, uint32_t fd_flags, hl_descriptor_t **identity);
++int hl_fd_remove_exact(int guest_fd, hl_descriptor_t *expected, hl_fd_detached_t *out);
++int fd_alloc_descriptor(hl_descriptor_t *descriptor);
++int fd_alloc_descriptor_from(hl_descriptor_t *descriptor, int minimum);
++int fd_alloc_descriptor_at(int fd, hl_descriptor_t *descriptor, int replace);
+ int hl_fd_install_at(int guest_fd, hl_open_file_t *of,
+                      int host_fd, uint32_t fd_flags, bool replace);
+ 
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -183,6 +183,25 @@
+     return fd;
+ }
+ 
++/* Publish a complete refcounted descriptor, protocol state and flags in
++ * one guest-table transaction while retaining the normal bitmap allocator. */
++int fd_alloc_descriptor_from(hl_descriptor_t *descriptor, int minimum) {
++    pthread_mutex_lock(&fd_lock);
++    int fd = fd_bitmap_find_free(minimum);
++    if (fd >= 0) {
++        fd_bitmap_set_used(fd);
++        fd_table[fd].desc = descriptor;
++        fd_table[fd].of = descriptor->of;
++        hl_fd_sync_legacy(fd);
++    }
++    pthread_mutex_unlock(&fd_lock);
++    return fd;
++}
++
++int fd_alloc_descriptor(hl_descriptor_t *descriptor) {
++    return fd_alloc_descriptor_from(descriptor, 0);
++}
++
+ /* Allocate the lowest available FD >= minfd. Returns -1 if none available. */
+ int fd_alloc_from(int minfd, int type, int host_fd) {
+     pthread_mutex_lock(&fd_lock);
+@@ -203,7 +222,7 @@
+ /* Allocate a specific FD slot. Properly cleans up any existing entry
+  * (including DIR* for directory FDs) before overwriting.
+  * Returns -1 if out of range. */
+-int fd_alloc_at(int fd, int type, int host_fd) {
++static int fd_replace_at(int fd, int type, int host_fd, hl_descriptor_t *descriptor, int replace) {
+     if (fd < 0 || fd >= FD_TABLE_SIZE) return -1;
+ 
+     /* Snapshot old slot state under fd_lock, then replace atomically.
+@@ -215,6 +234,11 @@
+     void *old_epoll = NULL;
+ 
+     pthread_mutex_lock(&fd_lock);
++    if (!replace && fd_table[fd].type != FD_CLOSED) { pthread_mutex_unlock(&fd_lock); errno = EEXIST; return -1; }
++    if (descriptor && (fd_table[fd].type == FD_EVENTFD || fd_table[fd].type == FD_SIGNALFD ||
++        fd_table[fd].type == FD_TIMERFD || fd_table[fd].type == FD_INOTIFY)) {
++        pthread_mutex_unlock(&fd_lock); errno = EOPNOTSUPP; return -1;
++    }
+     if (fd_table[fd].type != FD_CLOSED) {
+         old_type = fd_table[fd].type;
+         old_host_fd = fd_table[fd].host_fd;
+@@ -235,10 +259,19 @@
+     fd_table[fd].linux_flags = 0;
+     fd_table[fd].dir = NULL;
+     fd_table[fd].of = NULL;
+-    fd_table[fd].desc = NULL;
++    fd_table[fd].desc = descriptor;
++    fd_table[fd].of = descriptor ? descriptor->of : NULL;
++    if (descriptor) hl_fd_sync_legacy(fd);
+     fd_bitmap_set_used(fd);
+     pthread_mutex_unlock(&fd_lock);
+ 
++    switch (old_type) {
++    case FD_EVENTFD: eventfd_close(fd); break;
++    case FD_SIGNALFD: signalfd_close(fd); break;
++    case FD_TIMERFD: timerfd_close(fd); break;
++    case FD_INOTIFY: inotify_close(fd); break;
++    default: break;
++    }
+     /* Clean up old resources outside fd_lock */
+     if (old_desc) {
+         hl_descriptor_release(old_desc);
+@@ -246,13 +279,6 @@
+         if (old_dir)   closedir(old_dir);
+         if (old_epoll) free(old_epoll);
+         if (old_of) hl_open_file_release(old_of);
+-        switch (old_type) {
+-        case FD_EVENTFD:  eventfd_close(fd);  break;
+-        case FD_SIGNALFD: signalfd_close(fd); break;
+-        case FD_TIMERFD:  timerfd_close(fd);  break;
+-        case FD_INOTIFY:  inotify_close(fd);  break;
+-        default: break;
+-        }
+         /* Don't close host stdin/stdout/stderr — hl uses them for
+          * diagnostics. The guest may dup2() over fd 0/1/2 but the
+          * host process still needs the original stdio fds. */
+@@ -262,6 +288,13 @@
+ 
+     return fd;
+ }
++int fd_alloc_at(int fd, int type, int host_fd) {
++    return fd_replace_at(fd, type, host_fd, NULL, 1);
++}
++int fd_alloc_descriptor_at(int fd, hl_descriptor_t *descriptor, int replace) {
++    return fd_replace_at(fd, descriptor->type, descriptor->host_fd, descriptor, replace);
++}
++
+ 
+ /* Internal: mark fd closed with fd_lock already held.
+  * Clear host_fd and dir BEFORE marking the slot free in the bitmap.

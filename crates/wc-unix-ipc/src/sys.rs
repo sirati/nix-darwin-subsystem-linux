@@ -1,0 +1,102 @@
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+
+pub fn current_euid() -> u32 {
+    // SAFETY: geteuid has no arguments or preconditions.
+    unsafe { libc::geteuid() }
+}
+
+pub fn monotonic_nanos() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: CLOCK_MONOTONIC is supported and ts is writable.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    assert_eq!(rc, 0, "CLOCK_MONOTONIC unavailable");
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Anonymous, close-on-exec storage. The name is diagnostic only on Linux.
+pub fn create_private_shm(name: &str, len: usize) -> io::Result<OwnedFd> {
+    let name = CString::new(name)?;
+    let len = i64::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+    #[cfg(target_os = "linux")]
+    let file = {
+        // SAFETY: name is a live NUL-terminated string.
+        let raw = crate::retry(|| unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) })?;
+        // SAFETY: successful memfd_create transfers a new descriptor.
+        unsafe { File::from_raw_fd(raw) }
+    };
+    #[cfg(target_os = "macos")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        drop(name);
+        let mut random = 0u128;
+        // SAFETY: random provides exactly the requested writable bytes.
+        unsafe { libc::arc4random_buf((&raw mut random).cast(), size_of::<u128>()) };
+        let path = format!("/tmp/wc-shm-{random:032x}");
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        fs::remove_file(path)?;
+        file
+    };
+    file.set_len(len as u64)?;
+    Ok(file.into())
+}
+
+/// Bind in a caller-controlled directory. Set permissions before listening
+/// so even a permissive process umask cannot admit early connections.
+pub fn bind_unix_socket_0600(path: &Path) -> io::Result<UnixListener> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un consists of integer fields and a byte array.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    #[cfg(target_os = "macos")]
+    {
+        addr.sun_len = size_of_val(&addr) as u8;
+    }
+    for (out, &b) in addr.sun_path.iter_mut().zip(bytes) {
+        *out = b as _;
+    }
+    #[cfg(target_os = "linux")]
+    let flags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags = libc::SOCK_STREAM;
+    // SAFETY: socket takes only integer arguments.
+    let raw = crate::retry(|| unsafe { libc::socket(libc::AF_UNIX, flags, 0) })?;
+    // SAFETY: successful socket creation transfers one fresh descriptor.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    #[cfg(target_os = "macos")]
+    crate::poll::set_cloexec(raw)?;
+    // SAFETY: addr is initialized with a terminated path and the correct size.
+    crate::retry(|| unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            (&raw const addr).cast(),
+            size_of_val(&addr) as _,
+        )
+    })?;
+    let result = fs::set_permissions(path, fs::Permissions::from_mode(0o600)).and_then(|_| {
+        // SAFETY: the live descriptor is a bound stream socket.
+        crate::retry(|| unsafe { libc::listen(raw, libc::SOMAXCONN) })
+    });
+    if let Err(e) = result {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(socket.into())
+}

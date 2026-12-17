@@ -1,0 +1,77 @@
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+index fec3eee..91344c2 100644
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -1019,7 +1019,7 @@ int64_t sys_setsockopt(guest_t *g, int fd, int level, int optname,
+     /* Native buffer/low-water controls are the shared kernel record quota.
+      * Changing them would invalidate the fixed bound or token readiness. */
+     if (hl_wc_socket_seqpacket_of(description) && level == LINUX_SOL_SOCKET &&
+-        (optname == 16 || optname == 7 || optname == 8 || optname == 18 || optname == 19 || optname == 32 || optname == 33))
++        (optname == 7 || optname == 8 || optname == 18 || optname == 19 || optname == 32 || optname == 33))
+         return -LINUX_EOPNOTSUPP;
+     if (level == LINUX_SOL_SOCKET && optname == 16 /* SO_PASSCRED */) {
+         int32_t enabled;
+@@ -1527,8 +1527,10 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+         .msg_flags = 0,
+     };
+ 
+-    ssize_t ret = seqpacket ? hl_wc_seqpacket_recv(description, host_fd, &msg, mac_flags, !!(flags & 0x20)) : recvmsg(host_fd, &msg, mac_flags);
++    /* A record carries its sender's identity, including zero-length ones. */
++    ssize_t ret = seqpacket ? hl_wc_seqpacket_recv_cred(description, host_fd, &msg, mac_flags, !!(flags & 0x20), &peer) : recvmsg(host_fd, &msg, mac_flags);
+     if (ret < 0) return linux_errno();
++    int record = seqpacket ? peer.pid != 0 : ret > 0;
+ 
+     hl_wc_socket_native_guard native_received __attribute__((cleanup(hl_wc_socket_native_end))) = { &msg };
+ 
+@@ -1563,6 +1565,21 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+         uint8_t linux_ctrl[512];
+         size_t lpos = 0;
+ 
++        /* Linux scm_recv emits SCM_CREDENTIALS before SCM_RIGHTS. */
++        if (passcred && record) {
++            uint64_t size = 16 + sizeof(peer);
++            size_t space = (size + 7) & ~(size_t)7;
++            if (space <= sizeof(linux_ctrl) - lpos && space <= lmsg.msg_controllen - lpos) {
++                int32_t level = 1, type = 2;
++                memset(linux_ctrl + lpos, 0, space);
++                memcpy(linux_ctrl + lpos, &size, 8);
++                memcpy(linux_ctrl + lpos + 8, &level, 4);
++                memcpy(linux_ctrl + lpos + 12, &type, 4);
++                memcpy(linux_ctrl + lpos + 16, &peer, sizeof(peer));
++                lpos += space;
++            } else lmsg.msg_flags |= LINUX_MSG_CTRUNC;
++        }
++
+         struct cmsghdr *cmsg;
+         for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL;
+              cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+@@ -1629,20 +1646,6 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+             lpos += lcmsg_space;
+         }
+ 
+-        if (passcred && ret > 0) {
+-            uint64_t size = 16 + sizeof(peer);
+-            size_t space = (size + 7) & ~(size_t)7;
+-            if (space <= sizeof(linux_ctrl) - lpos && space <= lmsg.msg_controllen - lpos) {
+-                int32_t level = 1, type = 2;
+-                memset(linux_ctrl + lpos, 0, space);
+-                memcpy(linux_ctrl + lpos, &size, 8);
+-                memcpy(linux_ctrl + lpos + 8, &level, 4);
+-                memcpy(linux_ctrl + lpos + 12, &type, 4);
+-                memcpy(linux_ctrl + lpos + 16, &peer, sizeof(peer));
+-                lpos += space;
+-            } else lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+-        }
+-
+         if (lpos > 0) {
+             if (guest_write(g, lmsg.msg_control, linux_ctrl, lpos) < 0)
+                 return -LINUX_EFAULT;
+@@ -1662,7 +1665,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+             return -LINUX_EFAULT;
+     }
+ 
+-    if (passcred && ret > 0 && !ctrl_alloc) lmsg.msg_flags |= LINUX_MSG_CTRUNC;
++    if (passcred && record && !ctrl_alloc) lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+ 
+     /* Update msg_flags in guest (offset 48 in linux_msghdr_t).
+      * macOS msg_flags use macOS values — translate to Linux. */

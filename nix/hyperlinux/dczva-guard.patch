@@ -1,0 +1,114 @@
+--- a/src/shim.S
++++ b/src/shim.S
+@@ -341,13 +341,10 @@
+     cmp x10, #31
+     b.eq 6f                        /* XZR → address is 0, skip (nop) */
+     lsl x10, x10, #3              /* Byte offset in frame */
+-    ldr x11, [sp, x10]            /* x11 = VA from Xt */
+-    and x11, x11, #~63            /* Align down to 64-byte cache line */
+-    /* Zero 64 bytes using four STP pairs */
+-    stp xzr, xzr, [x11, #0]
+-    stp xzr, xzr, [x11, #16]
+-    stp xzr, xzr, [x11, #32]
+-    stp xzr, xzr, [x11, #48]
++    ldr x11, [sp, x10]            /* x11 = original tagged VA from Xt */
++    mov x0, x11                   /* HVC14 checked zero request */
++    hvc #14
++    cbnz x0, handle_el0_fault     /* host supplied ESR/FAR and refuses */
+ 6:  /* Forward to host for counting, then I-cache maintenance */
+ 
+ 5:  hvc #12
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -13,3 +13,4 @@
+  */
+ #include "hl_user_regs.h"
++#include "hl_copy.h"
+ #include "syscall_proc.h"
+@@ -833,7 +834,9 @@
+                   guest_t *g, int verbose, int timeout_sec, int is_main) {
+     int exit_code = 0;
+     int running = 1;
++    int dc_fault_kind = 0;
++    uint64_t dc_fault_addr = 0;
+     int deferred_signal_irq = 0;
+     int iter = 0;
+     /* The watchdog is now OPT-IN and covers the main vCPU only: it fires when
+      * the guest runs `timeout_sec` seconds without a VM exit (a coarse hang
+@@ -1365,6 +1367,16 @@
+                 }
+ 
+                 case 11: {
++                    if (dc_fault_kind) {
++                        uint64_t fault_addr = dc_fault_addr;
++                        dc_fault_kind = 0;
++                        if (signal_force_fault(vcpu, g, &exit_code,
++                                                LINUX_SIGBUS, LINUX_BUS_ADRERR,
++                                                fault_addr,
++                                                (UINT64_C(0x24) << 26) | 0x4f) < 0)
++                            running = 0;
++                        break;
++                    }
+                     /* HVC #11: EL0 fault → deliver signal.
+                      *
+                      * The shim forwards EL0 faults here for signal delivery.
+@@ -1484,6 +1496,59 @@
+                     break;
+                 }
+ 
++                case 14: {
++                    /* HVC #14: checked DC ZVA emulation. x0 carries the
++                     * original EL0 operand. Never issue EL1 stores directly. */
++                    uint64_t original, addr;
++                    if (hv_vcpu_get_reg(vcpu, HV_REG_X0, &original) != HV_SUCCESS) {
++                        exit_code = 128; running = 0; break;
++                    }
++                    addr = original & UINT64_C(0x00ffffffffffffff);
++                    addr &= ~UINT64_C(63);
++                    uint8_t *slots[4];
++                    HL_WC_ACCESS_SCOPE;
++                    /* mmap_lock excludes VMA/PTE writers while resolver
++                     * snapshots all four pages and performs the stores.
++                     * Do not hold the PT reader lock across shared metadata. */
++                    pthread_mutex_lock(&mmap_lock);
++                    int ok = addr <= UINT64_MAX - 64;
++                    for (unsigned i = 0; ok && i < 4; ++i) {
++                        uint64_t avail = 0;
++                        slots[i] = guest_ptr_access(g, addr + i * 16, &avail, 1);
++                        if (!slots[i] || avail < 16) ok = 0;
++                    }
++                    if (!ok) {
++                        pthread_mutex_unlock(&mmap_lock);
++                        uint64_t far = original & UINT64_C(0x00ffffffffffffff);
++                        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, far);
++                        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ESR_EL1,
++                                            (UINT64_C(0x24) << 26) | 0x4f);
++                        hv_vcpu_set_reg(vcpu, HV_REG_X0, 1);
++                        break;
++                    }
++                    static const uint8_t zero[16] = {0};
++                    int copy_ok = 1;
++                    for (unsigned i = 0; i < 4; ++i) {
++                        if (hl_wc_copy(slots[i], zero, 16) < 0) {
++                            copy_ok = 0;
++                            break;
++                        }
++                    }
++                    pthread_mutex_unlock(&mmap_lock);
++                    if (!copy_ok) {
++                        dc_fault_kind = 1;
++                        dc_fault_addr = original & UINT64_C(0x00ffffffffffffff);
++                        uint64_t far = original & UINT64_C(0x00ffffffffffffff);
++                        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_FAR_EL1, far);
++                        hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ESR_EL1,
++                                            (UINT64_C(0x24) << 26) | 0x4f);
++                        hv_vcpu_set_reg(vcpu, HV_REG_X0, 1);
++                    } else {
++                        hv_vcpu_set_reg(vcpu, HV_REG_X0, 0);
++                    }
++                    break;
++                }
++
+                 case 12: {
+                     /* HVC #12: System instruction trap (EC=0x18 Direction=0).
+                      * The shim forwards trapped cache maintenance instructions

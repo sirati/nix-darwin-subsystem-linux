@@ -1,0 +1,257 @@
+#![cfg(unix)]
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::net::{UnixDatagram, UnixStream},
+    },
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use wc_net_broker::{host_darwin::*, ipc::*};
+use wc_net_core::protocol::*;
+#[test]
+fn scope_and_scoped_route() {
+    let mut a = [0u8; 16];
+    a[..4].copy_from_slice(&[0xfe, 0x80, 0, 9]);
+    assert_eq!(strip_scope(a).to_string(), "fe80::");
+    a[..2].copy_from_slice(&[255, 2]);
+    assert_eq!(strip_scope(a).to_string(), "ff02::");
+    let mut b = vec![0; 92];
+    b[2] = 5;
+    b[4] = 9;
+    b[8] = 3;
+    b[11] = 1;
+    b[12] = 7;
+    b.extend([16, 2, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b.extend([16, 2, 0, 0, 10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b.extend([7, 0, 0, 0, 255, 255, 255, 0]);
+    b[0] = b.len() as u8;
+    let r = parse_routes(&b).unwrap()[0];
+    assert_eq!(r.metric, 209);
+    assert_eq!(r.prefix, 24);
+    assert_eq!(r.gateway.unwrap().to_string(), "10.0.0.1");
+    assert!(parse_routes(&b[..100]).is_err());
+}
+#[test]
+fn rights_survive_sender_close() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (x, mut y) = UnixStream::pair().unwrap();
+    send(&a, &Frame::default(), Some(x.as_raw_fd())).unwrap();
+    drop(x);
+    let (_, file) = recv(&b).unwrap();
+    UnixStream::from(file.unwrap()).write_all(b"ok").unwrap();
+    let mut buf = [0; 2];
+    y.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ok")
+}
+struct Harness(UnixStream, Child);
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+        let _ = self.1.wait();
+    }
+}
+impl Harness {
+    fn new() -> Self {
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let c = Command::new(env!("CARGO_BIN_EXE_wc-net-broker"))
+            .env_clear()
+            .stdin(Stdio::from(OwnedFd::from(b)))
+            .spawn()
+            .unwrap();
+        let h = Self(a, c);
+        h.call(OP_NET_NS_CREATE, &[]);
+        h
+    }
+    fn request(&self, op: u16, data: &[u8]) -> (Frame, Option<OwnedFd>) {
+        let f = Frame {
+            op,
+            ns: 123,
+            id: 1,
+            data: data.into(),
+            ..Default::default()
+        };
+        send(&self.0, &f, None).unwrap();
+        recv(&self.0).unwrap()
+    }
+    fn call(&self, op: u16, data: &[u8]) -> (Frame, Option<OwnedFd>) {
+        let r = self.request(op, data);
+        assert_eq!(r.0.status, 0, "op {op}");
+        r
+    }
+}
+#[test]
+fn isolated_tcp() {
+    let h = Harness::new();
+    let a = address("127.0.0.1:8080".parse().unwrap());
+    h.call(OP_NET_TCP_LISTEN, &a);
+    let mut x = UnixStream::from(h.call(OP_NET_TCP_CONNECT, &a).1.unwrap());
+    let mut y = UnixStream::from(h.call(OP_NET_TCP_ACCEPT, &a).1.unwrap());
+    x.write_all(b"hello").unwrap();
+    let mut buf = [0; 5];
+    y.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+    assert_eq!(
+        h.request(
+            OP_NET_TCP_CONNECT,
+            &address("192.0.2.1:80".parse().unwrap())
+        )
+        .0
+        .status,
+        -101
+    );
+    h.call(OP_NET_NS_DESTROY, &[]);
+}
+#[test]
+fn virtual_datagrams() {
+    let h = Harness::new();
+    let a = address("127.0.0.1:53".parse().unwrap());
+    let b = address("127.0.0.1:1234".parse().unwrap());
+    let d = UnixDatagram::from(h.call(OP_NET_UDP_OPEN, &a).1.unwrap());
+    h.call(OP_NET_UDP_OPEN, &b);
+    let data = [&b[..], &a, b"dns"].concat();
+    h.call(OP_NET_UDP_SEND, &data);
+    let mut buf = [0; 64];
+    let n = d.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], &[&b[..], b"dns"].concat());
+    h.call(OP_NET_UDP_SEND, &data);
+    assert_eq!(h.call(OP_NET_UDP_RECV, &a).0.data, &buf[..n])
+}
+#[test]
+fn published_accept() {
+    let h = Harness::new();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = l.local_addr().unwrap();
+    drop(l);
+    let dst = address("127.0.0.1:80".parse().unwrap());
+    let rule = [address(host), dst].concat();
+    h.call(OP_NET_TCP_LISTEN, &dst);
+    h.call(OP_NET_PORT_FWD_ADD, &rule);
+    let mut client = TcpStream::connect(host).unwrap();
+    client.write_all(b"port").unwrap();
+    let mut accepted = TcpStream::from(h.call(OP_NET_TCP_ACCEPT, &dst).1.unwrap());
+    let mut buf = [0; 4];
+    accepted.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"port");
+    h.call(OP_NET_PORT_FWD_DEL, &rule);
+}
+
+#[test]
+fn bridge_rpc() {
+    use wc_net_core::{IfaceKind, RouteEntry, netlink::*};
+    let h = Harness::new();
+    let rpc = |ns, op, data: Vec<u8>| {
+        send(
+            &h.0,
+            &Frame {
+                op,
+                ns,
+                data,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let reply = recv(&h.0).unwrap();
+        assert_eq!(reply.0.status, 0, "op {op}");
+        reply
+    };
+    rpc(124, OP_NET_NS_CREATE, vec![]);
+    let change = |ns, op, data: Vec<u8>, peer: u64| {
+        let mut b = 1u32.to_le_bytes().to_vec();
+        b.extend(7u32.to_le_bytes());
+        b.extend(peer.to_le_bytes());
+        b.extend(frame(op, 5, 1, &data));
+        let reply = rpc(ns, OP_NET_MUTATE, b).0;
+        assert!(matches!(
+            decode(&reply.data).unwrap()[0].body,
+            Body::Error(0, _)
+        ));
+    };
+    change(
+        0,
+        RTM_NEWLINK,
+        encode_link(&Link {
+            name: Some("podman1".into()),
+            kind: Some(IfaceKind::Bridge),
+            ..Default::default()
+        }),
+        0,
+    );
+    change(
+        0,
+        RTM_NEWADDR,
+        encode_address(1024, "10.89.0.1".parse().unwrap(), 24, 128),
+        0,
+    );
+    for (ns, idx, ip) in [(123, 1026, "10.89.0.2"), (124, 1028, "10.89.0.3")] {
+        change(
+            0,
+            RTM_NEWLINK,
+            encode_link(&Link {
+                name: Some(format!("ve{ns}")),
+                kind: Some(IfaceKind::Veth),
+                master: Some(1024),
+                peer: Some(Box::new(Link {
+                    name: Some("eth0".into()),
+                    ns_fd: Some(7),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            ns,
+        );
+        change(
+            ns,
+            RTM_NEWADDR,
+            encode_address(idx, ip.parse().unwrap(), 24, 128),
+            0,
+        );
+        change(
+            ns,
+            RTM_NEWROUTE,
+            encode_route(&RouteEntry {
+                dst: "0.0.0.0".parse().unwrap(),
+                index: idx,
+                gateway: Some("10.89.0.1".parse().unwrap()),
+                metric: 1,
+                prefix: 0,
+            }),
+            0,
+        );
+    }
+    rpc(0, OP_NET_INTERNAL, vec![0, 4, 0, 0, 1]);
+    let addr = address("10.89.0.3:80".parse().unwrap()).to_vec();
+    rpc(124, OP_NET_TCP_LISTEN, addr.clone());
+    let mut x = UnixStream::from(rpc(123, OP_NET_TCP_CONNECT, addr.clone()).1.unwrap());
+    let mut y = UnixStream::from(rpc(124, OP_NET_TCP_ACCEPT, addr).1.unwrap());
+    x.write_all(b"hello").unwrap();
+    let mut buf = [0; 5];
+    y.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+    assert_eq!(
+        h.request(
+            OP_NET_TCP_CONNECT,
+            &address("192.0.2.1:80".parse().unwrap())
+        )
+        .0
+        .status,
+        -101
+    );
+    let dns = address("10.89.0.1:53".parse().unwrap()).to_vec();
+    let src = address("10.89.0.2:7000".parse().unwrap()).to_vec();
+    rpc(0, OP_NET_UDP_OPEN, dns.clone());
+    rpc(123, OP_NET_UDP_OPEN, src.clone());
+    rpc(
+        123,
+        OP_NET_UDP_SEND,
+        [src.clone(), dns.clone(), b"dns".to_vec()].concat(),
+    );
+    assert_eq!(
+        rpc(0, OP_NET_UDP_RECV, dns).0.data,
+        [src, b"dns".to_vec()].concat()
+    );
+}

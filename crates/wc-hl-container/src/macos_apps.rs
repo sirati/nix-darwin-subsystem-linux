@@ -1,0 +1,2701 @@
+//! Automatic macOS `.app` bundle discovery, `Info.plist` parsing (XML and
+//! Apple binary `bplist00`), `.icns` PNG icon extraction, and Linux XDG
+//! `.desktop` entry synchronization.
+//!
+//! Pure Rust (`std` + `libc` only, zero external crates) so all parsers and
+//! generators behave identically on macOS hosts and Linux CI/tests.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_PLIST_DEPTH: usize = 64;
+const MAX_BPLIST_OBJECTS: u64 = 1_000_000;
+
+/// Metadata extracted from a macOS `.app` bundle's `Contents/Info.plist`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacAppInfo {
+    pub bundle_id: String,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub app_path: PathBuf,
+    pub executable: Option<String>,
+    pub icon_file: Option<String>,
+    pub categories: Vec<String>,
+    pub mime_types: Vec<String>,
+    pub no_display: bool,
+}
+
+/// Record of a macOS `.app` launched via `wc-hl-manager` (`OP_MACOS_LAUNCH_APP`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchedMacApp {
+    pub host_pid: i32,
+    pub vpid: i32,
+    pub bundle_id: String,
+    pub app_path: String,
+    pub wayland_display: String,
+}
+
+/// Summary returned by [`sync_desktop_entries`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncStats {
+    pub total_apps: usize,
+    pub written_desktop: usize,
+    pub removed_desktop: usize,
+    pub written_icons: usize,
+    pub removed_icons: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PlistValue {
+    Dict(Vec<(String, PlistValue)>),
+    Array(Vec<PlistValue>),
+    String(String),
+    Bool(bool),
+    Int(i64),
+    Other,
+}
+
+impl PlistValue {
+    fn as_dict(&self) -> Option<&[(String, PlistValue)]> {
+        match self {
+            PlistValue::Dict(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[PlistValue]> {
+        match self {
+            PlistValue::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            PlistValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn is_truthy(&self) -> bool {
+        match self {
+            PlistValue::Bool(b) => *b,
+            PlistValue::Int(n) => *n != 0,
+            PlistValue::String(s) => {
+                let t = s.trim();
+                t == "1"
+                    || t.eq_ignore_ascii_case("true")
+                    || t.eq_ignore_ascii_case("yes")
+            }
+            _ => false,
+        }
+    }
+}
+
+fn dict_get<'a>(dict: &'a [(String, PlistValue)], key: &str) -> Option<&'a PlistValue> {
+    dict.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn dict_get_nonempty_str(dict: &[(String, PlistValue)], key: &str) -> Option<String> {
+    dict_get(dict, key)
+        .and_then(PlistValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Parse an `Info.plist` payload in either XML (`<?xml...<plist>`) or Apple
+/// binary (`bplist00`) format into a [`MacAppInfo`].
+///
+/// The returned [`MacAppInfo::app_path`] is empty until populated by the caller
+/// (e.g. [`scan_app_dirs`]).
+pub fn parse_info_plist(bytes: &[u8]) -> Result<MacAppInfo, String> {
+    let root = if bytes.len() >= 6 && &bytes[..6] == b"bplist" {
+        parse_bplist(bytes)?
+    } else {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| format!("XML plist is not valid UTF-8: {e}"))?;
+        parse_xml_plist(text)?
+    };
+    plist_value_to_app_info(root)
+}
+
+fn plist_value_to_app_info(root: PlistValue) -> Result<MacAppInfo, String> {
+    let dict = root
+        .as_dict()
+        .ok_or_else(|| "Info.plist root value is not a dictionary".to_string())?;
+
+    let bundle_id = dict_get_nonempty_str(dict, "CFBundleIdentifier")
+        .ok_or_else(|| "Info.plist missing CFBundleIdentifier".to_string())?;
+
+    let display_name = dict_get_nonempty_str(dict, "CFBundleDisplayName");
+    let executable = dict_get_nonempty_str(dict, "CFBundleExecutable");
+    let name = dict_get_nonempty_str(dict, "CFBundleName")
+        .or_else(|| display_name.clone())
+        .or_else(|| executable.clone())
+        .unwrap_or_else(|| {
+            bundle_id
+                .rsplit('.')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&bundle_id)
+                .to_string()
+        });
+
+    let icon_file = dict_get_nonempty_str(dict, "CFBundleIconFile")
+        .or_else(|| dict_get_nonempty_str(dict, "CFBundleIconName"));
+
+    let categories = dict_get_nonempty_str(dict, "LSApplicationCategoryType")
+        .map(|cat| map_macos_category_to_xdg(&cat))
+        .unwrap_or_default();
+
+    let mime_types = extract_mime_types(dict);
+
+    let ui_element = dict_get(dict, "LSUIElement").is_some_and(PlistValue::is_truthy);
+    let bg_only = dict_get(dict, "LSBackgroundOnly").is_some_and(PlistValue::is_truthy);
+    let no_display = ui_element || bg_only;
+
+    Ok(MacAppInfo {
+        bundle_id,
+        name,
+        display_name,
+        app_path: PathBuf::new(),
+        executable,
+        icon_file,
+        categories,
+        mime_types,
+        no_display,
+    })
+}
+
+/// Map Apple's `LSApplicationCategoryType` (`public.app-category.*`) to
+/// standard freedesktop XDG menu categories.
+pub fn map_macos_category_to_xdg(cat: &str) -> Vec<String> {
+    let suffix = cat
+        .trim()
+        .strip_prefix("public.app-category.")
+        .unwrap_or(cat.trim());
+    let mapped: &[&str] = match suffix {
+        "developer-tools" => &["Development"],
+        "utilities" | "weather" => &["Utility"],
+        "productivity" | "business" | "finance" => &["Office"],
+        "graphics-design" | "photography" => &["Graphics"],
+        "music" => &["AudioVideo", "Audio"],
+        "video" => &["AudioVideo", "Video"],
+        "entertainment" => &["AudioVideo"],
+        "social-networking" | "news" => &["Network"],
+        "education" | "reference" | "books" => &["Education"],
+        "medical" | "healthcare-fitness" => &["Science"],
+        "lifestyle" | "travel" | "food-and-drink" | "shopping" | "sports" => &["Utility"],
+        "settings" | "preferences" => &["Settings"],
+        "system" => &["System"],
+        s if s == "games" || s.ends_with("-games") => &["Game"],
+        _ => &[],
+    };
+    mapped.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn uti_to_mime(uti: &str) -> Option<&'static str> {
+    match uti.trim() {
+        "public.plain-text" | "public.utf8-plain-text" | "public.text" | "public.source-code" => {
+            Some("text/plain")
+        }
+        "public.html" => Some("text/html"),
+        "public.xml" => Some("application/xml"),
+        "public.json" => Some("application/json"),
+        "public.comma-separated-values-text" => Some("text/csv"),
+        "net.daringfireball.markdown" => Some("text/markdown"),
+        "public.shell-script" => Some("application/x-sh"),
+        "com.adobe.pdf" => Some("application/pdf"),
+        "public.png" => Some("image/png"),
+        "public.jpeg" => Some("image/jpeg"),
+        "com.compuserve.gif" => Some("image/gif"),
+        "public.svg-image" => Some("image/svg+xml"),
+        "public.tiff" => Some("image/tiff"),
+        "org.webmproject.webp" => Some("image/webp"),
+        "public.image" => Some("image/*"),
+        "public.mp3" => Some("audio/mpeg"),
+        "public.mpeg-4-audio" => Some("audio/mp4"),
+        "com.microsoft.waveform-audio" => Some("audio/wav"),
+        "org.xiph.flac" => Some("audio/flac"),
+        "public.audio" => Some("audio/*"),
+        "public.mpeg-4" => Some("video/mp4"),
+        "com.apple.quicktime-movie" => Some("video/quicktime"),
+        "public.movie" | "public.video" => Some("video/*"),
+        "public.zip-archive" => Some("application/zip"),
+        "org.gnu.gnu-zip-archive" => Some("application/gzip"),
+        "public.tar-archive" => Some("application/x-tar"),
+        _ => None,
+    }
+}
+
+fn extension_to_mime(ext: &str) -> Option<&'static str> {
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "txt" | "text" | "log" => Some("text/plain"),
+        "md" | "markdown" => Some("text/markdown"),
+        "html" | "htm" => Some("text/html"),
+        "xml" => Some("application/xml"),
+        "json" => Some("application/json"),
+        "csv" => Some("text/csv"),
+        "pdf" => Some("application/pdf"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "webp" => Some("image/webp"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "zip" => Some("application/zip"),
+        _ => None,
+    }
+}
+
+fn extract_mime_types(dict: &[(String, PlistValue)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_mime = |m: &str| {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() && trimmed.contains('/') && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    let Some(doc_types) = dict_get(dict, "CFBundleDocumentTypes").and_then(PlistValue::as_array)
+    else {
+        return out;
+    };
+
+    for entry in doc_types {
+        let Some(doc) = entry.as_dict() else {
+            continue;
+        };
+        if let Some(mimes) = dict_get(doc, "CFBundleTypeMIMETypes").and_then(PlistValue::as_array) {
+            for m in mimes {
+                if let Some(s) = m.as_str() {
+                    push_mime(s);
+                }
+            }
+        }
+        if let Some(utis) = dict_get(doc, "LSItemContentTypes").and_then(PlistValue::as_array) {
+            for u in utis {
+                if let Some(s) = u.as_str().and_then(uti_to_mime) {
+                    push_mime(s);
+                }
+            }
+        }
+        if let Some(exts) = dict_get(doc, "CFBundleTypeExtensions").and_then(PlistValue::as_array) {
+            for e in exts {
+                if let Some(s) = e.as_str().and_then(extension_to_mime) {
+                    push_mime(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Apple binary plist (`bplist00`) pure-Rust parser
+// ---------------------------------------------------------------------------
+
+fn read_be_u64(slice: &[u8]) -> Result<u64, String> {
+    if slice.is_empty() || slice.len() > 8 {
+        return Err(format!("invalid big-endian integer width: {}", slice.len()));
+    }
+    let mut val = 0u64;
+    for &b in slice {
+        val = (val << 8) | u64::from(b);
+    }
+    Ok(val)
+}
+
+struct BplistParser<'a> {
+    bytes: &'a [u8],
+    offset_int_size: usize,
+    object_ref_size: usize,
+    num_objects: u64,
+    offset_table_offset: usize,
+}
+
+impl<'a> BplistParser<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<PlistValue, String> {
+        if bytes.len() < 40 {
+            return Err("bplist truncated: smaller than header + trailer".into());
+        }
+        if &bytes[..6] != b"bplist" {
+            return Err("invalid bplist magic".into());
+        }
+        let trailer = &bytes[bytes.len() - 32..];
+        let offset_int_size = trailer[6] as usize;
+        let object_ref_size = trailer[7] as usize;
+        if !matches!(offset_int_size, 1 | 2 | 4 | 8) {
+            return Err(format!("invalid bplist offset_int_size: {offset_int_size}"));
+        }
+        if !matches!(object_ref_size, 1 | 2 | 4 | 8) {
+            return Err(format!("invalid bplist object_ref_size: {object_ref_size}"));
+        }
+        let num_objects = u64::from_be_bytes(trailer[8..16].try_into().unwrap());
+        let top_object = u64::from_be_bytes(trailer[16..24].try_into().unwrap());
+        let offset_table_offset_u64 = u64::from_be_bytes(trailer[24..32].try_into().unwrap());
+
+        if num_objects == 0 || num_objects > MAX_BPLIST_OBJECTS {
+            return Err(format!("invalid bplist num_objects: {num_objects}"));
+        }
+        if top_object >= num_objects {
+            return Err("bplist top_object out of range".into());
+        }
+        let offset_table_offset = usize::try_from(offset_table_offset_u64)
+            .map_err(|_| "bplist offset_table_offset overflow".to_string())?;
+        let table_bytes = usize::try_from(num_objects)
+            .ok()
+            .and_then(|n| n.checked_mul(offset_int_size))
+            .ok_or_else(|| "bplist offset table size overflow".to_string())?;
+        let table_end = offset_table_offset
+            .checked_add(table_bytes)
+            .ok_or_else(|| "bplist offset table end overflow".to_string())?;
+        if offset_table_offset < 8 || table_end > bytes.len() - 32 {
+            return Err("bplist offset table out of bounds".into());
+        }
+
+        let parser = Self {
+            bytes,
+            offset_int_size,
+            object_ref_size,
+            num_objects,
+            offset_table_offset,
+        };
+        parser.parse_object(top_object, 0)
+    }
+
+    fn object_offset(&self, obj_idx: u64) -> Result<usize, String> {
+        if obj_idx >= self.num_objects {
+            return Err(format!("bplist object ref {obj_idx} out of range"));
+        }
+        let entry_pos = self
+            .offset_table_offset
+            .checked_add((obj_idx as usize) * self.offset_int_size)
+            .ok_or_else(|| "bplist offset entry overflow".to_string())?;
+        let slice = self
+            .bytes
+            .get(entry_pos..entry_pos + self.offset_int_size)
+            .ok_or_else(|| "bplist offset entry out of bounds".to_string())?;
+        let off = read_be_u64(slice)? as usize;
+        if off < 8 || off >= self.offset_table_offset {
+            return Err(format!("bplist object offset {off} out of bounds"));
+        }
+        Ok(off)
+    }
+
+    fn read_length(&self, pos: &mut usize, info: u8) -> Result<usize, String> {
+        if info < 0x0f {
+            return Ok(info as usize);
+        }
+        let marker = *self
+            .bytes
+            .get(*pos)
+            .ok_or_else(|| "bplist truncated length marker".to_string())?;
+        *pos += 1;
+        if (marker >> 4) != 0x01 {
+            return Err(format!(
+                "bplist expected int marker for length, got 0x{marker:02x}"
+            ));
+        }
+        let exp = (marker & 0x0f) as u32;
+        if exp > 4 {
+            return Err(format!("bplist length int too wide: 2^{exp} bytes"));
+        }
+        let width = 1usize << exp;
+        let slice = self
+            .bytes
+            .get(*pos..*pos + width)
+            .ok_or_else(|| "bplist truncated length integer".to_string())?;
+        *pos += width;
+        let val = if width == 16 {
+            if slice[..8].iter().any(|&b| b != 0) {
+                return Err("bplist 128-bit length overflow".into());
+            }
+            read_be_u64(&slice[8..16])?
+        } else {
+            read_be_u64(slice)?
+        };
+        usize::try_from(val).map_err(|_| "bplist length exceeds usize".to_string())
+    }
+
+    fn read_ref(&self, pos: &mut usize) -> Result<u64, String> {
+        let end = pos
+            .checked_add(self.object_ref_size)
+            .ok_or_else(|| "bplist ref position overflow".to_string())?;
+        if end > self.offset_table_offset {
+            return Err("bplist object ref out of bounds".into());
+        }
+        let slice = self
+            .bytes
+            .get(*pos..end)
+            .ok_or_else(|| "bplist truncated object ref".to_string())?;
+        *pos = end;
+        read_be_u64(slice)
+    }
+
+    fn parse_object(&self, obj_idx: u64, depth: usize) -> Result<PlistValue, String> {
+        if depth > MAX_PLIST_DEPTH {
+            return Err("bplist exceeded maximum nesting depth".into());
+        }
+        let mut pos = self.object_offset(obj_idx)?;
+        let marker = *self
+            .bytes
+            .get(pos)
+            .ok_or_else(|| "bplist truncated object marker".to_string())?;
+        pos += 1;
+        let kind = marker >> 4;
+        let info = marker & 0x0f;
+
+        match kind {
+            0x0 => match info {
+                0x08 => Ok(PlistValue::Bool(false)),
+                0x09 => Ok(PlistValue::Bool(true)),
+                0x00 | 0x0f => Ok(PlistValue::Other),
+                _ => Err(format!("unknown bplist primitive 0x{marker:02x}")),
+            },
+            0x1 => {
+                if info > 4 {
+                    return Err(format!("bplist int too wide: 2^{info}"));
+                }
+                let width = 1usize << info;
+                let end = pos
+                    .checked_add(width)
+                    .ok_or_else(|| "bplist int end overflow".to_string())?;
+                if end > self.offset_table_offset {
+                    return Err("bplist int out of bounds".into());
+                }
+                let slice = &self.bytes[pos..end];
+                let v = match width {
+                    1 | 2 | 4 => read_be_u64(slice)? as i64,
+                    8 => i64::from_be_bytes(slice.try_into().unwrap()),
+                    16 => i128::from_be_bytes(slice.try_into().unwrap()) as i64,
+                    _ => unreachable!(),
+                };
+                Ok(PlistValue::Int(v))
+            }
+            0x2 | 0x3 | 0x4 | 0x8 => Ok(PlistValue::Other),
+            0x5 => {
+                let len = self.read_length(&mut pos, info)?;
+                let end = pos
+                    .checked_add(len)
+                    .ok_or_else(|| "bplist ascii string overflow".to_string())?;
+                if end > self.offset_table_offset {
+                    return Err("bplist ascii string out of bounds".into());
+                }
+                Ok(PlistValue::String(
+                    String::from_utf8_lossy(&self.bytes[pos..end]).into_owned(),
+                ))
+            }
+            0x6 => {
+                let count = self.read_length(&mut pos, info)?;
+                let byte_len = count
+                    .checked_mul(2)
+                    .ok_or_else(|| "bplist utf16 string byte length overflow".to_string())?;
+                let end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| "bplist utf16 string end overflow".to_string())?;
+                if end > self.offset_table_offset {
+                    return Err("bplist utf16 string out of bounds".into());
+                }
+                let mut units = Vec::with_capacity(count);
+                for chunk in self.bytes[pos..end].chunks_exact(2) {
+                    units.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                }
+                Ok(PlistValue::String(String::from_utf16_lossy(&units)))
+            }
+            0xA | 0xC => {
+                let count = self.read_length(&mut pos, info)?;
+                let refs_bytes = count
+                    .checked_mul(self.object_ref_size)
+                    .ok_or_else(|| "bplist array size overflow".to_string())?;
+                if pos.checked_add(refs_bytes).is_none_or(|e| e > self.offset_table_offset) {
+                    return Err("bplist array refs out of bounds".into());
+                }
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let r = self.read_ref(&mut pos)?;
+                    items.push(self.parse_object(r, depth + 1)?);
+                }
+                Ok(PlistValue::Array(items))
+            }
+            0xD => {
+                let count = self.read_length(&mut pos, info)?;
+                let refs_bytes = count
+                    .checked_mul(2)
+                    .and_then(|c| c.checked_mul(self.object_ref_size))
+                    .ok_or_else(|| "bplist dict size overflow".to_string())?;
+                if pos.checked_add(refs_bytes).is_none_or(|e| e > self.offset_table_offset) {
+                    return Err("bplist dict refs out of bounds".into());
+                }
+                let mut key_refs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    key_refs.push(self.read_ref(&mut pos)?);
+                }
+                let mut val_refs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    val_refs.push(self.read_ref(&mut pos)?);
+                }
+                let mut entries = Vec::with_capacity(count);
+                for (kr, vr) in key_refs.into_iter().zip(val_refs) {
+                    let k = self.parse_object(kr, depth + 1)?;
+                    let v = self.parse_object(vr, depth + 1)?;
+                    if let PlistValue::String(ks) = k {
+                        entries.push((ks, v));
+                    }
+                }
+                Ok(PlistValue::Dict(entries))
+            }
+            _ => Err(format!("unsupported bplist object marker 0x{marker:02x}")),
+        }
+    }
+}
+
+fn parse_bplist(bytes: &[u8]) -> Result<PlistValue, String> {
+    BplistParser::parse(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// XML plist pure-Rust parser
+// ---------------------------------------------------------------------------
+
+struct XmlParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> XmlParser<'a> {
+    fn new(src: &'a str) -> Self {
+        let trimmed = src.strip_prefix('\u{feff}').unwrap_or(src);
+        Self {
+            src: trimmed,
+            pos: 0,
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws_and_prolog(&mut self) {
+        loop {
+            let trimmed = self.rest().trim_start();
+            self.pos = self.src.len() - trimmed.len();
+            let r = self.rest();
+            if r.starts_with("<!--") {
+                if let Some(end) = r.find("-->") {
+                    self.pos += end + 3;
+                    continue;
+                }
+                self.pos = self.src.len();
+                return;
+            }
+            if r.starts_with("<?") {
+                if let Some(end) = r.find("?>") {
+                    self.pos += end + 2;
+                    continue;
+                }
+                self.pos = self.src.len();
+                return;
+            }
+            if r.starts_with("<!") {
+                if let Some(end) = r.find('>') {
+                    self.pos += end + 1;
+                    continue;
+                }
+                self.pos = self.src.len();
+                return;
+            }
+            break;
+        }
+    }
+
+    /// Parse an opening or self-closing tag at current position.
+    /// Returns `(tag_name, is_self_closing)`.
+    fn read_open_tag(&mut self) -> Result<(String, bool), String> {
+        self.skip_ws_and_prolog();
+        if !self.rest().starts_with('<') || self.rest().starts_with("</") {
+            return Err("XML plist: expected opening tag".into());
+        }
+        let close = self
+            .rest()
+            .find('>')
+            .ok_or_else(|| "XML plist: unterminated tag".to_string())?;
+        let inner = &self.rest()[1..close];
+        self.pos += close + 1;
+
+        let trimmed = inner.trim();
+        let (body, self_closing) = match trimmed.strip_suffix('/') {
+            Some(b) => (b.trim(), true),
+            None => (trimmed, false),
+        };
+        let name = body
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if name.is_empty() {
+            return Err("XML plist: empty tag name".into());
+        }
+        Ok((name.to_string(), self_closing))
+    }
+
+    fn peek_close_tag(&mut self, expected: &str) -> bool {
+        self.skip_ws_and_prolog();
+        let r = self.rest();
+        if let Some(after) = r.strip_prefix("</")
+            && let Some(gt) = after.find('>')
+        {
+            return after[..gt].trim() == expected;
+        }
+        false
+    }
+
+    fn consume_close_tag(&mut self, expected: &str) -> Result<(), String> {
+        self.skip_ws_and_prolog();
+        let r = self.rest();
+        let Some(after) = r.strip_prefix("</") else {
+            return Err(format!("XML plist: expected </{expected}>"));
+        };
+        let Some(gt) = after.find('>') else {
+            return Err(format!("XML plist: unterminated </{expected}>"));
+        };
+        let name = after[..gt].trim();
+        if name != expected {
+            return Err(format!(
+                "XML plist: mismatched closing tag </{name}>, expected </{expected}>"
+            ));
+        }
+        self.pos += 2 + gt + 1;
+        Ok(())
+    }
+
+    fn read_text_until_close(&mut self, tag: &str) -> Result<String, String> {
+        let mut raw = String::new();
+        loop {
+            let r = self.rest();
+            let Some(lt) = r.find('<') else {
+                return Err(format!("XML plist: missing </{tag}>"));
+            };
+            raw.push_str(&r[..lt]);
+            self.pos += lt;
+            if self.rest().starts_with("<!--") {
+                let end = self
+                    .rest()
+                    .find("-->")
+                    .ok_or_else(|| "XML plist: unterminated comment".to_string())?;
+                self.pos += end + 3;
+                continue;
+            }
+            if self.rest().starts_with("<![CDATA[") {
+                let after = &self.rest()[9..];
+                let end = after
+                    .find("]]>")
+                    .ok_or_else(|| "XML plist: unterminated CDATA".to_string())?;
+                raw.push_str(&after[..end]);
+                self.pos += 9 + end + 3;
+                continue;
+            }
+            self.consume_close_tag(tag)?;
+            break;
+        }
+        Ok(decode_xml_entities(&raw))
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<PlistValue, String> {
+        if depth > MAX_PLIST_DEPTH {
+            return Err("XML plist: exceeded maximum nesting depth".into());
+        }
+        let (tag, self_closing) = self.read_open_tag()?;
+        match tag.as_str() {
+            "true" => {
+                if !self_closing {
+                    let _ = self.read_text_until_close("true")?;
+                }
+                Ok(PlistValue::Bool(true))
+            }
+            "false" => {
+                if !self_closing {
+                    let _ = self.read_text_until_close("false")?;
+                }
+                Ok(PlistValue::Bool(false))
+            }
+            "string" => {
+                if self_closing {
+                    Ok(PlistValue::String(String::new()))
+                } else {
+                    Ok(PlistValue::String(self.read_text_until_close("string")?))
+                }
+            }
+            "integer" => {
+                if self_closing {
+                    Ok(PlistValue::Int(0))
+                } else {
+                    let txt = self.read_text_until_close("integer")?;
+                    let v = txt
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| format!("XML plist: invalid integer '{txt}'"))?;
+                    Ok(PlistValue::Int(v))
+                }
+            }
+            "real" | "date" | "data" => {
+                if !self_closing {
+                    let _ = self.read_text_until_close(&tag)?;
+                }
+                Ok(PlistValue::Other)
+            }
+            "array" => {
+                if self_closing {
+                    return Ok(PlistValue::Array(Vec::new()));
+                }
+                let mut items = Vec::new();
+                while !self.peek_close_tag("array") {
+                    items.push(self.parse_value(depth + 1)?);
+                }
+                self.consume_close_tag("array")?;
+                Ok(PlistValue::Array(items))
+            }
+            "dict" => {
+                if self_closing {
+                    return Ok(PlistValue::Dict(Vec::new()));
+                }
+                let mut entries = Vec::new();
+                while !self.peek_close_tag("dict") {
+                    let (ktag, kself) = self.read_open_tag()?;
+                    if ktag != "key" {
+                        return Err(format!("XML plist: expected <key>, found <{ktag}>"));
+                    }
+                    let key = if kself {
+                        String::new()
+                    } else {
+                        self.read_text_until_close("key")?
+                    };
+                    let val = self.parse_value(depth + 1)?;
+                    entries.push((key, val));
+                }
+                self.consume_close_tag("dict")?;
+                Ok(PlistValue::Dict(entries))
+            }
+            other => {
+                if !self_closing {
+                    let _ = self.read_text_until_close(other)?;
+                }
+                Ok(PlistValue::Other)
+            }
+        }
+    }
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                s if s.starts_with("#x") || s.starts_with("#X") => {
+                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                }
+                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_xml_plist(src: &str) -> Result<PlistValue, String> {
+    let mut p = XmlParser::new(src);
+    p.skip_ws_and_prolog();
+    let (tag, self_closing) = p.read_open_tag()?;
+    if tag == "plist" {
+        if self_closing {
+            return Err("XML plist: empty <plist/> element".into());
+        }
+        let val = p.parse_value(0)?;
+        p.consume_close_tag("plist")?;
+        Ok(val)
+    } else if tag == "dict" {
+        // Re-parse directly from start if caller supplied a bare <dict>...</dict>.
+        let mut p2 = XmlParser::new(src);
+        p2.parse_value(0)
+    } else {
+        Err(format!("XML plist: unexpected root tag <{tag}>"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ICNS PNG extraction
+// ---------------------------------------------------------------------------
+
+fn icns_chunk_priority(tag: &[u8]) -> u32 {
+    match tag {
+        b"ic10" => 10240, // 1024x1024 (512@2x)
+        b"ic09" => 5120,  // 512x512
+        b"ic14" => 5110,  // 512x512 (256@2x)
+        b"ic08" => 2560,  // 256x256
+        b"ic13" => 2550,  // 256x256 (128@2x)
+        b"ic07" => 1280,  // 128x128
+        b"ic12" => 640,   // 64x64 (32@2x)
+        b"ic11" => 320,   // 32x32 (16@2x)
+        b"icp6" => 64,
+        b"icp5" => 32,
+        b"icp4" => 16,
+        _ => 1,
+    }
+}
+
+/// Extract the largest embedded PNG image from an Apple `.icns` container.
+///
+/// Verifies both the `icns` container header and the `\x89PNG\r\n\x1a\n` magic
+/// on each candidate chunk so JPEG2000 or legacy RLE icon chunks are skipped.
+pub fn extract_icns_png(icns_bytes: &[u8]) -> Option<Vec<u8>> {
+    if icns_bytes.len() < 8 || &icns_bytes[..4] != b"icns" {
+        return None;
+    }
+    let declared_len = u32::from_be_bytes(icns_bytes[4..8].try_into().ok()?) as usize;
+    let end = icns_bytes.len().min(declared_len);
+
+    let mut pos = 8usize;
+    let mut best: Option<(u32, &[u8])> = None;
+
+    while pos + 8 <= end {
+        let tag = &icns_bytes[pos..pos + 4];
+        let chunk_len = u32::from_be_bytes(icns_bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        if chunk_len < 8 {
+            break;
+        }
+        let Some(chunk_end) = pos.checked_add(chunk_len) else {
+            break;
+        };
+        if chunk_end > end {
+            break;
+        }
+        let data = &icns_bytes[pos + 8..chunk_end];
+        pos = chunk_end;
+
+        if data.len() < PNG_MAGIC.len() || &data[..PNG_MAGIC.len()] != PNG_MAGIC {
+            continue;
+        }
+        let prio = icns_chunk_priority(tag);
+        let replace = match best {
+            None => true,
+            Some((best_prio, best_data)) => {
+                prio > best_prio || (prio == best_prio && data.len() > best_data.len())
+            }
+        };
+        if replace {
+            best = Some((prio, data));
+        }
+    }
+
+    best.map(|(_, data)| data.to_vec())
+}
+
+fn find_app_icon_path(app: &MacAppInfo) -> Option<PathBuf> {
+    if app.app_path.as_os_str().is_empty() {
+        return None;
+    }
+    let resources = app.app_path.join("Contents").join("Resources");
+    if !resources.is_dir() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Some(ref icon_name) = app.icon_file {
+        let p = resources.join(icon_name);
+        candidates.push(p);
+        if !icon_name.ends_with(".icns") {
+            candidates.push(resources.join(format!("{icon_name}.icns")));
+        }
+        if !icon_name.ends_with(".png") {
+            candidates.push(resources.join(format!("{icon_name}.png")));
+        }
+    }
+    candidates.push(resources.join("AppIcon.icns"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Extract a PNG icon for `app` from its bundle `Contents/Resources`.
+///
+/// Uses [`extract_icns_png`] directly on `.icns` files (or reads `.png` files
+/// directly). On macOS, falls back to `/usr/bin/sips -s format png` when an
+/// `.icns` contains only non-PNG chunks (e.g. JPEG2000/RLE).
+pub fn extract_app_icon_png(app: &MacAppInfo) -> Option<Vec<u8>> {
+    let icon_path = find_app_icon_path(app)?;
+    let bytes = fs::read(&icon_path).ok()?;
+    if bytes.starts_with(PNG_MAGIC) {
+        return Some(bytes);
+    }
+    if let Some(png) = extract_icns_png(&bytes) {
+        return Some(png);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(png) = sips_convert_to_png(&icon_path) {
+            return Some(png);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn sips_convert_to_png(src_path: &Path) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let sips = Path::new("/usr/bin/sips");
+    if !sips.is_file() {
+        return None;
+    }
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "wc-hl-icns-{}-{n}.png",
+        std::process::id()
+    ));
+    let status = Command::new(sips)
+        .args(["-s", "format", "png", "-Z", "256"])
+        .arg(src_path)
+        .arg("--out")
+        .arg(&tmp)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    let result = if status.success() {
+        fs::read(&tmp)
+            .ok()
+            .filter(|b| b.starts_with(PNG_MAGIC))
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// App bundle directory scanning
+// ---------------------------------------------------------------------------
+
+/// Default macOS application search directories in deduplication precedence
+/// order (`~/Applications` > `/Applications` > `/System/Applications`).
+pub fn default_macos_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(3);
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        dirs.push(PathBuf::from(home).join("Applications"));
+    }
+    dirs.push(PathBuf::from("/Applications"));
+    dirs.push(PathBuf::from("/System/Applications"));
+    dirs
+}
+
+fn is_app_bundle_dir(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("app") && path.is_dir()
+}
+
+fn load_app_bundle(bundle_path: &Path) -> Option<MacAppInfo> {
+    let plist_path = bundle_path.join("Contents").join("Info.plist");
+    let bytes = fs::read(&plist_path).ok()?;
+    let mut info = parse_info_plist(&bytes).ok()?;
+    info.app_path = bundle_path.to_path_buf();
+    Some(info)
+}
+
+fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    paths
+}
+
+/// Scan `dirs` for `.app` bundles up to depth 2 (e.g.
+/// `/System/Applications/Utilities/*.app` and `/Applications/Nix Apps/*.app`),
+/// never recursing inside `.app/` bundles.
+///
+/// Deduplicates by `bundle_id`, keeping the first occurrence in `dirs` order
+/// (so `~/Applications` takes precedence over `/Applications`, which takes
+/// precedence over `/System/Applications`).
+pub fn scan_app_dirs(dirs: &[PathBuf]) -> Vec<MacAppInfo> {
+    let mut apps = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for root in dirs {
+        if !root.is_dir() {
+            continue;
+        }
+        // Depth 1
+        for entry in sorted_dir_entries(root) {
+            if is_app_bundle_dir(&entry) {
+                if let Some(info) = load_app_bundle(&entry)
+                    && seen_ids.insert(info.bundle_id.clone())
+                {
+                    apps.push(info);
+                }
+                continue;
+            }
+            // Depth 2 (only into non-.app subdirectories)
+            if entry.is_dir() {
+                for sub in sorted_dir_entries(&entry) {
+                    if is_app_bundle_dir(&sub)
+                        && let Some(info) = load_app_bundle(&sub)
+                        && seen_ids.insert(info.bundle_id.clone())
+                    {
+                        apps.push(info);
+                    }
+                }
+            }
+        }
+    }
+
+    apps
+}
+
+// ---------------------------------------------------------------------------
+// Freedesktop XDG `.desktop` generation & synchronization
+// ---------------------------------------------------------------------------
+
+/// Sanitize a macOS bundle identifier into a safe filename component for
+/// `macos-<id>.desktop` and `macos-<id>.png`.
+pub fn sanitize_bundle_id(bundle_id: &str) -> String {
+    let mut out = String::with_capacity(bundle_id.len());
+    for ch in bundle_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_start_matches('.');
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Escape a freedesktop `.desktop` `string` value per the Desktop Entry
+/// Specification.
+pub fn escape_desktop_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, ch) in input.chars().enumerate() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if idx == 0 => out.push_str("\\s"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Quote and escape a single argument for a `.desktop` `Exec=` line per the
+/// freedesktop Desktop Entry Specification (handles both string-level escaping
+/// and Exec double-quote escaping, plus `%%` for literal `%`).
+pub fn quote_desktop_exec_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\\\""),
+            '$' => out.push_str("\\\\$"),
+            '`' => out.push_str("\\\\`"),
+            '%' => out.push_str("%%"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_exec_bin(launcher_bin: &str) -> String {
+    let needs_quoting = launcher_bin.is_empty()
+        || launcher_bin.chars().any(|c| {
+            c.is_ascii_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '\\'
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '$'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '='
+                        | '%'
+                )
+        });
+    if needs_quoting {
+        quote_desktop_exec_arg(launcher_bin)
+    } else {
+        launcher_bin.to_string()
+    }
+}
+
+/// Format a `.desktop` file for `app`.
+pub fn format_desktop_entry(app: &MacAppInfo, launcher_bin: &str, icon_name: &str) -> String {
+    let display = app.display_name.as_deref().unwrap_or(&app.name);
+    let app_path_str = app.app_path.to_string_lossy();
+
+    let mut out = String::with_capacity(512);
+    out.push_str("[Desktop Entry]\n");
+    out.push_str("Type=Application\n");
+    out.push_str("Version=1.5\n");
+    let _ = writeln!(out, "Name={}", escape_desktop_string(display));
+    let _ = writeln!(
+        out,
+        "Comment=macOS application ({})",
+        escape_desktop_string(&app.bundle_id)
+    );
+    let _ = writeln!(
+        out,
+        "Exec={} --bundle-id {} --app-path {} -- %U",
+        format_exec_bin(launcher_bin),
+        quote_desktop_exec_arg(&app.bundle_id),
+        quote_desktop_exec_arg(&app_path_str),
+    );
+    let _ = writeln!(out, "Icon={}", escape_desktop_string(icon_name));
+    let wm_class = format!("macos-{}", sanitize_bundle_id(&app.bundle_id));
+    let _ = writeln!(
+        out,
+        "StartupWMClass={}",
+        escape_desktop_string(&wm_class)
+    );
+    out.push_str("Terminal=false\n");
+
+    let mut cats = String::new();
+    for c in &app.categories {
+        let escaped = escape_desktop_string(c);
+        if !escaped.is_empty() {
+            cats.push_str(&escaped);
+            cats.push(';');
+        }
+    }
+    cats.push_str("X-MacOS;");
+    let _ = writeln!(out, "Categories={cats}");
+
+    if !app.mime_types.is_empty() {
+        let mut mimes = String::new();
+        for m in &app.mime_types {
+            let escaped = escape_desktop_string(m);
+            if !escaped.is_empty() {
+                mimes.push_str(&escaped);
+                mimes.push(';');
+            }
+        }
+        if !mimes.is_empty() {
+            let _ = writeln!(out, "MimeType={mimes}");
+        }
+    }
+
+    if app.no_display {
+        out.push_str("NoDisplay=true\n");
+    }
+
+    out.push_str("X-Waycompose-MacOS-App=true\n");
+    let _ = writeln!(
+        out,
+        "X-Waycompose-Bundle-Id={}",
+        escape_desktop_string(&app.bundle_id)
+    );
+    out
+}
+
+fn atomic_write_if_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
+    if let Ok(existing) = fs::read(path)
+        && existing == content
+    {
+        return Ok(false);
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("desktop");
+    let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content)?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// Synchronize XDG `.desktop` entries and extracted PNG icons for `apps` into
+/// `xdg_data_dir`:
+/// - `<xdg_data_dir>/applications/macos-<sanitized_bundle_id>.desktop`
+/// - `<xdg_data_dir>/icons/hicolor/256x256/apps/macos-<sanitized_bundle_id>.png`
+///
+/// Removes stale `macos-*.desktop` and `macos-*.png` files that are no longer
+/// present in `apps`, leaving non-`macos-*` files untouched.
+pub fn sync_desktop_entries(
+    apps: &[MacAppInfo],
+    xdg_data_dir: &Path,
+    launcher_bin: &str,
+) -> io::Result<SyncStats> {
+    let apps_dir = xdg_data_dir.join("applications");
+    let icons_dir = xdg_data_dir
+        .join("icons")
+        .join("hicolor")
+        .join("256x256")
+        .join("apps");
+    fs::create_dir_all(&apps_dir)?;
+    fs::create_dir_all(&icons_dir)?;
+
+    let mut stats = SyncStats {
+        total_apps: apps.len(),
+        ..SyncStats::default()
+    };
+    let mut keep_desktops = BTreeSet::new();
+    let mut keep_icons = BTreeSet::new();
+
+    for app in apps {
+        let stem = format!("macos-{}", sanitize_bundle_id(&app.bundle_id));
+        let desktop_file = format!("{stem}.desktop");
+        let icon_file = format!("{stem}.png");
+
+        let icon_name = if let Some(png) = extract_app_icon_png(app) {
+            let icon_path = icons_dir.join(&icon_file);
+            if atomic_write_if_changed(&icon_path, &png)? {
+                stats.written_icons += 1;
+            }
+            keep_icons.insert(icon_file);
+            stem.as_str()
+        } else {
+            "application-x-executable"
+        };
+
+        let desktop_text = format_desktop_entry(app, launcher_bin, icon_name);
+        let desktop_path = apps_dir.join(&desktop_file);
+        if atomic_write_if_changed(&desktop_path, desktop_text.as_bytes())? {
+            stats.written_desktop += 1;
+        }
+        keep_desktops.insert(desktop_file);
+    }
+
+    // Remove stale macos-*.desktop files.
+    for entry in fs::read_dir(&apps_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name.starts_with("macos-")
+            && name.ends_with(".desktop")
+            && !keep_desktops.contains(name)
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            stats.removed_desktop += 1;
+        }
+    }
+
+    // Remove stale macos-*.png files.
+    for entry in fs::read_dir(&icons_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name.starts_with("macos-")
+            && name.ends_with(".png")
+            && !keep_icons.contains(name)
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            stats.removed_icons += 1;
+        }
+    }
+
+    Ok(stats)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental cached sync & event-driven directory watcher (0% idle CPU)
+// ---------------------------------------------------------------------------
+
+/// Summary returned by [`MacAppSyncer::sync_if_changed`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CachedSyncStats {
+    /// True when watched directory metadata was unchanged and sync was skipped
+    /// completely (zero bundle reads, zero plist parses, zero icon extractions).
+    pub skipped: bool,
+    /// Number of `Contents/Info.plist` files read and parsed during this sync.
+    pub parsed_bundles: usize,
+    /// Number of app icons read/extracted during this sync.
+    pub extracted_icons: usize,
+    /// Underlying `.desktop`/icon write & removal counts.
+    pub sync: SyncStats,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        dev: md.dev(),
+        ino: md.ino(),
+        size: md.size(),
+        mtime_sec: md.mtime(),
+        mtime_nsec: md.mtime_nsec(),
+        ctime_sec: md.ctime(),
+        ctime_nsec: md.ctime_nsec(),
+    })
+}
+
+fn collect_watched_dirs(roots: &[PathBuf], watch_depth2: bool) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if seen.insert(root.clone()) {
+            dirs.push(root.clone());
+        }
+        if watch_depth2 {
+            for entry in sorted_dir_entries(root) {
+                if !is_app_bundle_dir(&entry) && entry.is_dir() && seen.insert(entry.clone()) {
+                    dirs.push(entry);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn snapshot_dirs(roots: &[PathBuf], watch_depth2: bool) -> Vec<(PathBuf, Option<FileStamp>)> {
+    let mut snap = Vec::new();
+    for root in roots {
+        let root_stamp = file_stamp(root);
+        let root_is_dir = root.is_dir();
+        snap.push((root.clone(), if root_is_dir { root_stamp } else { None }));
+        if watch_depth2 && root_is_dir {
+            for entry in sorted_dir_entries(root) {
+                if !is_app_bundle_dir(&entry) && entry.is_dir() {
+                    let st = file_stamp(&entry);
+                    snap.push((entry, st));
+                }
+            }
+        }
+    }
+    snap
+}
+
+#[derive(Clone, Debug)]
+struct CachedBundle {
+    plist_stamp: FileStamp,
+    info: Option<MacAppInfo>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedIcon {
+    icon_path: Option<PathBuf>,
+    icon_stamp: Option<FileStamp>,
+    has_png: bool,
+}
+
+/// Stateful, incremental macOS `.app` -> XDG `.desktop` synchronizer.
+///
+/// Tracks directory metadata snapshots and per-bundle `(plist_stamp, icon_stamp)`
+/// caches so idle checks perform zero plist parses, zero `.icns` reads, zero
+/// `sips` invocations, and zero file rewrites; and adding/removing a single app
+/// only parses/extracts the changed bundle.
+pub struct MacAppSyncer {
+    app_dirs: Vec<PathBuf>,
+    xdg_data_dir: PathBuf,
+    launcher_bin: String,
+    last_dir_snapshot: Option<Vec<(PathBuf, Option<FileStamp>)>>,
+    bundle_cache: BTreeMap<PathBuf, CachedBundle>,
+    icon_cache: BTreeMap<String, CachedIcon>,
+}
+
+impl MacAppSyncer {
+    pub fn new(app_dirs: Vec<PathBuf>, xdg_data_dir: PathBuf, launcher_bin: String) -> Self {
+        Self {
+            app_dirs,
+            xdg_data_dir,
+            launcher_bin,
+            last_dir_snapshot: None,
+            bundle_cache: BTreeMap::new(),
+            icon_cache: BTreeMap::new(),
+        }
+    }
+
+    pub fn app_dirs(&self) -> &[PathBuf] {
+        &self.app_dirs
+    }
+
+    pub fn xdg_data_dir(&self) -> &Path {
+        &self.xdg_data_dir
+    }
+
+    /// Synchronize macOS `.app` bundles into `xdg_data_dir` if any watched
+    /// directory changed since the last sync (or on the initial sync).
+    pub fn sync_if_changed(&mut self) -> io::Result<CachedSyncStats> {
+        let dir_snap = snapshot_dirs(&self.app_dirs, true);
+        let apps_dir = self.xdg_data_dir.join("applications");
+        let icons_dir = self
+            .xdg_data_dir
+            .join("icons")
+            .join("hicolor")
+            .join("256x256")
+            .join("apps");
+
+        if self.last_dir_snapshot.as_ref() == Some(&dir_snap) && apps_dir.is_dir() {
+            return Ok(CachedSyncStats {
+                skipped: true,
+                ..CachedSyncStats::default()
+            });
+        }
+
+        // Discover .app bundles up to depth 2 in precedence order.
+        let mut bundle_paths = Vec::new();
+        for root in &self.app_dirs {
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in sorted_dir_entries(root) {
+                if is_app_bundle_dir(&entry) {
+                    bundle_paths.push(entry);
+                    continue;
+                }
+                if entry.is_dir() {
+                    for sub in sorted_dir_entries(&entry) {
+                        if is_app_bundle_dir(&sub) {
+                            bundle_paths.push(sub);
+                        }
+                    }
+                }
+            }
+        }
+
+        let live_paths: BTreeSet<PathBuf> = bundle_paths.iter().cloned().collect();
+        self.bundle_cache.retain(|k, _| live_paths.contains(k));
+
+        let mut parsed_bundles = 0usize;
+        let mut apps = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+
+        for bundle_path in bundle_paths {
+            let plist_path = bundle_path.join("Contents").join("Info.plist");
+            let Some(plist_stamp) = file_stamp(&plist_path) else {
+                self.bundle_cache.remove(&bundle_path);
+                continue;
+            };
+            let info = if let Some(cached) = self.bundle_cache.get(&bundle_path)
+                && cached.plist_stamp == plist_stamp
+            {
+                cached.info.clone()
+            } else {
+                parsed_bundles += 1;
+                let parsed = load_app_bundle(&bundle_path);
+                self.bundle_cache.insert(
+                    bundle_path.clone(),
+                    CachedBundle {
+                        plist_stamp,
+                        info: parsed.clone(),
+                    },
+                );
+                parsed
+            };
+
+            if let Some(info) = info
+                && seen_ids.insert(info.bundle_id.clone())
+            {
+                apps.push(info);
+            }
+        }
+
+        fs::create_dir_all(&apps_dir)?;
+        fs::create_dir_all(&icons_dir)?;
+
+        let mut sync_stats = SyncStats {
+            total_apps: apps.len(),
+            ..SyncStats::default()
+        };
+        let mut extracted_icons = 0usize;
+        let mut keep_desktops = BTreeSet::new();
+        let mut keep_icons = BTreeSet::new();
+        let mut live_stems = BTreeSet::new();
+
+        for app in &apps {
+            let stem = format!("macos-{}", sanitize_bundle_id(&app.bundle_id));
+            live_stems.insert(stem.clone());
+            let desktop_file = format!("{stem}.desktop");
+            let icon_file = format!("{stem}.png");
+            let icon_dst = icons_dir.join(&icon_file);
+
+            let src_icon_path = find_app_icon_path(app);
+            let src_icon_stamp = src_icon_path.as_deref().and_then(file_stamp);
+
+            let has_png = if let Some(cached) = self.icon_cache.get(&stem)
+                && cached.icon_path == src_icon_path
+                && cached.icon_stamp == src_icon_stamp
+                && (!cached.has_png || icon_dst.is_file())
+            {
+                cached.has_png
+            } else {
+                let extracted = if src_icon_path.is_some() {
+                    extracted_icons += 1;
+                    extract_app_icon_png(app)
+                } else {
+                    None
+                };
+                let has_png = if let Some(png) = extracted {
+                    if atomic_write_if_changed(&icon_dst, &png)? {
+                        sync_stats.written_icons += 1;
+                    }
+                    true
+                } else {
+                    false
+                };
+                self.icon_cache.insert(
+                    stem.clone(),
+                    CachedIcon {
+                        icon_path: src_icon_path,
+                        icon_stamp: src_icon_stamp,
+                        has_png,
+                    },
+                );
+                has_png
+            };
+
+            let icon_name = if has_png {
+                keep_icons.insert(icon_file);
+                stem.as_str()
+            } else {
+                "application-x-executable"
+            };
+
+            let desktop_text = format_desktop_entry(app, &self.launcher_bin, icon_name);
+            let desktop_path = apps_dir.join(&desktop_file);
+            if atomic_write_if_changed(&desktop_path, desktop_text.as_bytes())? {
+                sync_stats.written_desktop += 1;
+            }
+            keep_desktops.insert(desktop_file);
+        }
+
+        self.icon_cache.retain(|k, _| live_stems.contains(k));
+
+        for entry in fs::read_dir(&apps_dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if name.starts_with("macos-")
+                && name.ends_with(".desktop")
+                && !keep_desktops.contains(name)
+                && fs::remove_file(entry.path()).is_ok()
+            {
+                sync_stats.removed_desktop += 1;
+            }
+        }
+
+        for entry in fs::read_dir(&icons_dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if name.starts_with("macos-")
+                && name.ends_with(".png")
+                && !keep_icons.contains(name)
+                && fs::remove_file(entry.path()).is_ok()
+            {
+                sync_stats.removed_icons += 1;
+            }
+        }
+
+        self.last_dir_snapshot = Some(dir_snap);
+
+        Ok(CachedSyncStats {
+            skipped: false,
+            parsed_bundles,
+            extracted_icons,
+            sync: sync_stats,
+        })
+    }
+}
+
+/// Handle to an event-driven directory watcher background thread.
+///
+/// Uses `kqueue(EVFILT_VNODE)` on macOS and `inotify` + `poll` on Linux with
+/// an infinite wait timeout so idle CPU usage is 0.0% (zero wakeups/sec).
+pub struct DirWatcherHandle {
+    stop_flag: Arc<AtomicBool>,
+    stop_wr: libc::c_int,
+    join: Option<JoinHandle<()>>,
+}
+
+impl DirWatcherHandle {
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if self.stop_wr >= 0 {
+            let b: u8 = 1;
+            unsafe {
+                let _ = libc::write(self.stop_wr, (&b as *const u8).cast(), 1);
+                libc::close(self.stop_wr);
+            }
+            self.stop_wr = -1;
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DirWatcherHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn make_nonblock_pipe() -> io::Result<(libc::c_int, libc::c_int)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for &fd in &fds {
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    Ok((fds[0], fds[1]))
+}
+
+const WATCH_COALESCE_MS: i32 = 150;
+
+/// Spawn an event-driven watcher thread for `roots` (plus depth-2 non-`.app`
+/// subdirectories when `watch_depth2` is true).
+///
+/// Calls `on_change` after filesystem modifications in any watched directory,
+/// coalescing bursts over [`WATCH_COALESCE_MS`]. When idle, blocks inside the
+/// OS event loop (`kevent` on macOS, `poll(inotify)` on Linux) with zero
+/// periodic wakeups.
+pub fn spawn_dir_watcher<F>(
+    thread_name: &str,
+    roots: Vec<PathBuf>,
+    watch_depth2: bool,
+    on_change: F,
+) -> io::Result<DirWatcherHandle>
+where
+    F: FnMut() + Send + 'static,
+{
+    let (stop_rd, stop_wr) = make_nonblock_pipe()?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop_flag);
+
+    let join = thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            run_dir_watcher_loop(&roots, watch_depth2, stop_rd, &thread_stop, on_change);
+            unsafe {
+                libc::close(stop_rd);
+            }
+        });
+
+    match join {
+        Ok(handle) => Ok(DirWatcherHandle {
+            stop_flag,
+            stop_wr,
+            join: Some(handle),
+        }),
+        Err(e) => {
+            unsafe {
+                libc::close(stop_rd);
+                libc::close(stop_wr);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_dir_watcher_loop<F>(
+    roots: &[PathBuf],
+    watch_depth2: bool,
+    stop_rd: libc::c_int,
+    stop_flag: &AtomicBool,
+    mut on_change: F,
+) where
+    F: FnMut(),
+{
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        park_until_stop(stop_rd, stop_flag);
+        return;
+    }
+    unsafe {
+        libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    // Register stop_rd once so shutdown wakes kevent() immediately.
+    let stop_ev = libc::kevent {
+        ident: stop_rd as libc::uintptr_t,
+        filter: libc::EVFILT_READ,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let _ = unsafe {
+        libc::kevent(
+            kq,
+            &stop_ev,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    };
+
+    let open_and_register = |kq: libc::c_int| -> Vec<libc::c_int> {
+        let mut fds = Vec::new();
+        for dir in collect_watched_dirs(roots, watch_depth2) {
+            let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                continue;
+            }
+            let ev = libc::kevent {
+                ident: fd as libc::uintptr_t,
+                filter: libc::EVFILT_VNODE,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: libc::NOTE_WRITE
+                    | libc::NOTE_DELETE
+                    | libc::NOTE_RENAME
+                    | libc::NOTE_EXTEND
+                    | libc::NOTE_ATTRIB
+                    | libc::NOTE_REVOKE,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            if unsafe {
+                libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null())
+            } == 0
+            {
+                fds.push(fd);
+            } else {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+        fds
+    };
+
+    let close_all = |fds: Vec<libc::c_int>| {
+        for fd in fds {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    };
+
+    let mut watched_fds = open_and_register(kq);
+    let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 32];
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let n = unsafe {
+            libc::kevent(
+                kq,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                std::ptr::null(),
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut got_stop = false;
+        let mut got_vnode = false;
+        for ev in &events[..n as usize] {
+            if ev.filter == libc::EVFILT_READ && ev.ident == stop_rd as libc::uintptr_t {
+                got_stop = true;
+            } else if ev.filter == libc::EVFILT_VNODE {
+                got_vnode = true;
+            }
+        }
+        if got_stop {
+            break;
+        }
+        if !got_vnode {
+            continue;
+        }
+
+        // Coalesce rapid install/uninstall bursts before syncing.
+        let coalesce = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: i64::from(WATCH_COALESCE_MS) * 1_000_000,
+        };
+        let n2 = unsafe {
+            libc::kevent(
+                kq,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                &coalesce,
+            )
+        };
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        if n2 > 0
+            && events[..n2 as usize]
+                .iter()
+                .any(|e| e.filter == libc::EVFILT_READ && e.ident == stop_rd as libc::uintptr_t)
+        {
+            break;
+        }
+
+        on_change();
+
+        // Refresh watched descriptors in case subdirectories were created/replaced.
+        close_all(watched_fds);
+        watched_fds = open_and_register(kq);
+    }
+
+    close_all(watched_fds);
+    unsafe {
+        libc::close(kq);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_dir_watcher_loop<F>(
+    roots: &[PathBuf],
+    watch_depth2: bool,
+    stop_rd: libc::c_int,
+    stop_flag: &AtomicBool,
+    mut on_change: F,
+) where
+    F: FnMut(),
+{
+    let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if inotify_fd < 0 {
+        park_until_stop(stop_rd, stop_flag);
+        return;
+    }
+
+    let watch_mask = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_TO
+        | libc::IN_MOVED_FROM
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF
+        | libc::IN_ATTRIB;
+
+    let mut watched_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let sync_watches = |inotify_fd: libc::c_int, watched: &mut BTreeSet<PathBuf>| {
+        for dir in collect_watched_dirs(roots, watch_depth2) {
+            if watched.contains(&dir) {
+                continue;
+            }
+            let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let wd = unsafe { libc::inotify_add_watch(inotify_fd, cpath.as_ptr(), watch_mask) };
+            if wd >= 0 {
+                watched.insert(dir);
+            }
+        }
+    };
+
+    sync_watches(inotify_fd, &mut watched_paths);
+    let mut drain_buf = [0u8; 4096];
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut pfds = [
+            libc::pollfd {
+                fd: stop_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: inotify_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if pr < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if stop_flag.load(Ordering::Acquire) || (pfds[0].revents & libc::POLLIN) != 0 {
+            break;
+        }
+        if (pfds[1].revents & libc::POLLIN) == 0 {
+            continue;
+        }
+
+        // Drain pending inotify events and coalesce short bursts.
+        loop {
+            let r = unsafe {
+                libc::read(
+                    inotify_fd,
+                    drain_buf.as_mut_ptr().cast(),
+                    drain_buf.len(),
+                )
+            };
+            if r <= 0 {
+                break;
+            }
+        }
+
+        let mut cpfd = libc::pollfd {
+            fd: stop_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut cpfd, 1, WATCH_COALESCE_MS) };
+        if stop_flag.load(Ordering::Acquire) || (cpfd.revents & libc::POLLIN) != 0 {
+            break;
+        }
+        loop {
+            let r = unsafe {
+                libc::read(
+                    inotify_fd,
+                    drain_buf.as_mut_ptr().cast(),
+                    drain_buf.len(),
+                )
+            };
+            if r <= 0 {
+                break;
+            }
+        }
+
+        on_change();
+        watched_paths.retain(|p| p.is_dir());
+        sync_watches(inotify_fd, &mut watched_paths);
+    }
+
+    unsafe {
+        libc::close(inotify_fd);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn run_dir_watcher_loop<F>(
+    _roots: &[PathBuf],
+    _watch_depth2: bool,
+    stop_rd: libc::c_int,
+    stop_flag: &AtomicBool,
+    _on_change: F,
+) where
+    F: FnMut(),
+{
+    park_until_stop(stop_rd, stop_flag);
+}
+
+fn park_until_stop(stop_rd: libc::c_int, stop_flag: &AtomicBool) {
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut pfd = libc::pollfd {
+            fd: stop_rd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if pr < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wc-hl-macos-apps-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_fake_png(tag: &[u8]) -> Vec<u8> {
+        let mut v = PNG_MAGIC.to_vec();
+        v.extend_from_slice(tag);
+        v
+    }
+
+    fn make_icns(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let total: usize = 8 + chunks.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"icns");
+        out.extend_from_slice(&(total as u32).to_be_bytes());
+        for (tag, data) in chunks {
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&((8 + data.len()) as u32).to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    /// Minimal `bplist00` writer for constructing binary plist test fixtures.
+    struct BplistBuilder {
+        objects: Vec<Vec<u8>>,
+    }
+
+    impl BplistBuilder {
+        fn new() -> Self {
+            Self {
+                objects: Vec::new(),
+            }
+        }
+
+        fn push_len(buf: &mut Vec<u8>, high_nibble: u8, len: usize) {
+            if len < 0x0f {
+                buf.push((high_nibble << 4) | (len as u8));
+            } else if len <= 0xff {
+                buf.push((high_nibble << 4) | 0x0f);
+                buf.push(0x10);
+                buf.push(len as u8);
+            } else {
+                buf.push((high_nibble << 4) | 0x0f);
+                buf.push(0x11);
+                buf.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+        }
+
+        fn add_ascii(&mut self, s: &str) -> u8 {
+            let mut buf = Vec::new();
+            Self::push_len(&mut buf, 0x5, s.len());
+            buf.extend_from_slice(s.as_bytes());
+            let idx = self.objects.len() as u8;
+            self.objects.push(buf);
+            idx
+        }
+
+        fn add_utf16(&mut self, s: &str) -> u8 {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let mut buf = Vec::new();
+            Self::push_len(&mut buf, 0x6, units.len());
+            for u in units {
+                buf.extend_from_slice(&u.to_be_bytes());
+            }
+            let idx = self.objects.len() as u8;
+            self.objects.push(buf);
+            idx
+        }
+
+        fn add_bool(&mut self, b: bool) -> u8 {
+            let idx = self.objects.len() as u8;
+            self.objects.push(vec![if b { 0x09 } else { 0x08 }]);
+            idx
+        }
+
+        fn add_array(&mut self, items: &[u8]) -> u8 {
+            let mut buf = Vec::new();
+            Self::push_len(&mut buf, 0xA, items.len());
+            buf.extend_from_slice(items);
+            let idx = self.objects.len() as u8;
+            self.objects.push(buf);
+            idx
+        }
+
+        fn add_dict(&mut self, pairs: &[(u8, u8)]) -> u8 {
+            let mut buf = Vec::new();
+            Self::push_len(&mut buf, 0xD, pairs.len());
+            for (k, _) in pairs {
+                buf.push(*k);
+            }
+            for (_, v) in pairs {
+                buf.push(*v);
+            }
+            let idx = self.objects.len() as u8;
+            self.objects.push(buf);
+            idx
+        }
+
+        fn finish(self, top_object: u8) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"bplist00");
+            let mut offsets = Vec::with_capacity(self.objects.len());
+            for obj in &self.objects {
+                offsets.push(out.len() as u16);
+                out.extend_from_slice(obj);
+            }
+            let offset_table_offset = out.len() as u64;
+            for off in &offsets {
+                out.extend_from_slice(&off.to_be_bytes());
+            }
+            // 32-byte trailer: 6 unused, offset_int_size=2, object_ref_size=1,
+            // num_objects, top_object, offset_table_offset.
+            out.extend_from_slice(&[0u8; 6]);
+            out.push(2);
+            out.push(1);
+            out.extend_from_slice(&(self.objects.len() as u64).to_be_bytes());
+            out.extend_from_slice(&u64::from(top_object).to_be_bytes());
+            out.extend_from_slice(&offset_table_offset.to_be_bytes());
+            out
+        }
+    }
+
+    #[test]
+    fn parse_xml_plist_full_metadata() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- sample Info.plist -->
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.example.CodeEdit</string>
+    <key>CFBundleName</key>
+    <string>CodeEdit</string>
+    <key>CFBundleDisplayName</key>
+    <string>Code &amp; Edit &#x27;Pro&#x27;</string>
+    <key>CFBundleExecutable</key>
+    <string>CodeEdit</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>LSUIElement</key>
+    <false/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeMIMETypes</key>
+            <array>
+                <string>text/x-rust</string>
+            </array>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.plain-text</string>
+                <string>public.json</string>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>"#;
+
+        let info = parse_info_plist(xml.as_bytes()).unwrap();
+        assert_eq!(info.bundle_id, "com.example.CodeEdit");
+        assert_eq!(info.name, "CodeEdit");
+        assert_eq!(info.display_name.as_deref(), Some("Code & Edit 'Pro'"));
+        assert_eq!(info.executable.as_deref(), Some("CodeEdit"));
+        assert_eq!(info.icon_file.as_deref(), Some("AppIcon"));
+        assert_eq!(info.categories, vec!["Development"]);
+        assert_eq!(
+            info.mime_types,
+            vec!["text/x-rust", "text/plain", "application/json"]
+        );
+        assert!(!info.no_display);
+    }
+
+    #[test]
+    fn parse_xml_plist_no_display_flags() {
+        let xml_ui = br#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.Agent</string>
+  <key>LSUIElement</key><string>1</string>
+</dict></plist>"#;
+        let info = parse_info_plist(xml_ui).unwrap();
+        assert!(info.no_display);
+        assert_eq!(info.name, "Agent");
+
+        let xml_bg = br#"<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.Daemon</string>
+  <key>LSBackgroundOnly</key><true/>
+</dict></plist>"#;
+        let info2 = parse_info_plist(xml_bg).unwrap();
+        assert!(info2.no_display);
+    }
+
+    #[test]
+    fn parse_bplist00_binary_plist() {
+        let mut b = BplistBuilder::new();
+        let k_id = b.add_ascii("CFBundleIdentifier");
+        let v_id = b.add_ascii("com.apple.Safari");
+        let k_name = b.add_ascii("CFBundleName");
+        let v_name = b.add_ascii("Safari");
+        let k_disp = b.add_ascii("CFBundleDisplayName");
+        let v_disp = b.add_utf16("Safari — Web");
+        let k_exec = b.add_ascii("CFBundleExecutable");
+        let v_exec = b.add_ascii("Safari");
+        let k_icon = b.add_ascii("CFBundleIconFile");
+        let v_icon = b.add_ascii("compass.icns");
+        let k_cat = b.add_ascii("LSApplicationCategoryType");
+        let v_cat = b.add_ascii("public.app-category.social-networking");
+        let k_bg = b.add_ascii("LSBackgroundOnly");
+        let v_bg = b.add_bool(false);
+
+        let k_utis = b.add_ascii("LSItemContentTypes");
+        let u_html = b.add_ascii("public.html");
+        let u_pdf = b.add_ascii("com.adobe.pdf");
+        let uti_arr = b.add_array(&[u_html, u_pdf]);
+        let doc_dict = b.add_dict(&[(k_utis, uti_arr)]);
+        let docs_arr = b.add_array(&[doc_dict]);
+        let k_docs = b.add_ascii("CFBundleDocumentTypes");
+
+        let root = b.add_dict(&[
+            (k_id, v_id),
+            (k_name, v_name),
+            (k_disp, v_disp),
+            (k_exec, v_exec),
+            (k_icon, v_icon),
+            (k_cat, v_cat),
+            (k_bg, v_bg),
+            (k_docs, docs_arr),
+        ]);
+        let bytes = b.finish(root);
+
+        let info = parse_info_plist(&bytes).unwrap();
+        assert_eq!(info.bundle_id, "com.apple.Safari");
+        assert_eq!(info.name, "Safari");
+        assert_eq!(info.display_name.as_deref(), Some("Safari — Web"));
+        assert_eq!(info.executable.as_deref(), Some("Safari"));
+        assert_eq!(info.icon_file.as_deref(), Some("compass.icns"));
+        assert_eq!(info.categories, vec!["Network"]);
+        assert_eq!(info.mime_types, vec!["text/html", "application/pdf"]);
+        assert!(!info.no_display);
+    }
+
+    #[test]
+    fn parse_bplist00_rejects_malformed() {
+        assert!(parse_info_plist(b"bplist00short").is_err());
+        let mut garbage = b"bplist00".to_vec();
+        garbage.resize(64, 0xff);
+        assert!(parse_info_plist(&garbage).is_err());
+    }
+
+    #[test]
+    fn extract_icns_png_picks_largest_valid_png_and_skips_non_png() {
+        let png_128 = make_fake_png(b"128px-payload");
+        let png_256 = make_fake_png(b"256px-payload");
+        let png_512 = make_fake_png(b"512px-payload");
+        let png_1024 = make_fake_png(b"1024px-payload");
+        let jp2_not_png = b"\x00\x00\x00\x0cjP  not-a-png-chunk";
+        let toc_chunk = b"ic07\x00\x00\x00\x20";
+
+        // ic10 is JPEG2000 (invalid PNG magic) -> must be skipped in favor of ic09 (512px).
+        let icns1 = make_icns(&[
+            (b"TOC ", toc_chunk),
+            (b"ic10", jp2_not_png),
+            (b"ic07", &png_128),
+            (b"ic09", &png_512),
+            (b"ic08", &png_256),
+        ]);
+        assert_eq!(extract_icns_png(&icns1), Some(png_512.clone()));
+
+        // Valid PNG ic10 beats ic09.
+        let icns2 = make_icns(&[(b"ic09", &png_512), (b"ic10", &png_1024)]);
+        assert_eq!(extract_icns_png(&icns2), Some(png_1024));
+
+        // Non-icns data returns None.
+        assert_eq!(extract_icns_png(b"not an icns file"), None);
+    }
+
+    #[test]
+    fn scan_app_dirs_handles_depth_2_no_bundle_recursion_and_precedence() {
+        let root = tmp_dir("scan");
+        let user_apps = root.join("user_apps");
+        let sys_apps = root.join("sys_apps");
+
+        let write_bundle = |path: &Path, bundle_id: &str, name: &str| {
+            let contents = path.join("Contents");
+            fs::create_dir_all(&contents).unwrap();
+            let plist = format!(
+                "<plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
+                 <key>CFBundleName</key><string>{name}</string>\
+                 </dict></plist>"
+            );
+            fs::write(contents.join("Info.plist"), plist).unwrap();
+        };
+
+        // User override of com.example.Dup
+        write_bundle(
+            &user_apps.join("Dup.app"),
+            "com.example.Dup",
+            "User Dup",
+        );
+        // System copy of com.example.Dup (should be shadowed by user_apps)
+        write_bundle(
+            &sys_apps.join("Dup.app"),
+            "com.example.Dup",
+            "System Dup",
+        );
+        // Depth-2 app under Utilities/
+        write_bundle(
+            &sys_apps.join("Utilities").join("Terminal.app"),
+            "com.apple.Terminal",
+            "Terminal",
+        );
+        // Nested helper app inside another .app bundle (must NOT be discovered)
+        write_bundle(
+            &sys_apps
+                .join("Dup.app")
+                .join("Contents")
+                .join("Helpers")
+                .join("Helper.app"),
+            "com.example.Helper",
+            "Helper",
+        );
+
+        let found = scan_app_dirs(&[user_apps.clone(), sys_apps.clone()]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].bundle_id, "com.example.Dup");
+        assert_eq!(found[0].name, "User Dup");
+        assert_eq!(found[0].app_path, user_apps.join("Dup.app"));
+        assert_eq!(found[1].bundle_id, "com.apple.Terminal");
+        assert_eq!(
+            found[1].app_path,
+            sys_apps.join("Utilities").join("Terminal.app")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_desktop_entries_escaping_icons_nodisplay_and_stale_cleanup() {
+        let root = tmp_dir("sync");
+        let app_dir = root.join("Nix Apps").join("My $App \"100%\".app");
+        let res_dir = app_dir.join("Contents").join("Resources");
+        fs::create_dir_all(&res_dir).unwrap();
+        let png = make_fake_png(b"icon-256");
+        let icns = make_icns(&[(b"ic08", &png)]);
+        fs::write(res_dir.join("AppIcon.icns"), &icns).unwrap();
+
+        let xdg = root.join("xdg");
+        let apps_dir = xdg.join("applications");
+        let icons_dir = xdg.join("icons/hicolor/256x256/apps");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(&icons_dir).unwrap();
+
+        // Pre-seed a stale macos-* entry and an unrelated Linux .desktop entry.
+        fs::write(apps_dir.join("macos-com.old.Stale.desktop"), "stale").unwrap();
+        fs::write(icons_dir.join("macos-com.old.Stale.png"), "stale").unwrap();
+        fs::write(apps_dir.join("firefox.desktop"), "[Desktop Entry]\n").unwrap();
+
+        let apps = vec![
+            MacAppInfo {
+                bundle_id: "com.example.MyApp".into(),
+                name: "MyApp".into(),
+                display_name: Some("My App\\Name".into()),
+                app_path: app_dir.clone(),
+                executable: Some("MyApp".into()),
+                icon_file: Some("AppIcon".into()),
+                categories: vec!["Utility".into()],
+                mime_types: vec!["text/plain".into()],
+                no_display: false,
+            },
+            MacAppInfo {
+                bundle_id: "com.example.BgHelper".into(),
+                name: "BgHelper".into(),
+                display_name: None,
+                app_path: PathBuf::from("/Applications/BgHelper.app"),
+                executable: None,
+                icon_file: None,
+                categories: vec![],
+                mime_types: vec![],
+                no_display: true,
+            },
+        ];
+
+        let stats = sync_desktop_entries(&apps, &xdg, "wc-macos-app-launch").unwrap();
+        assert_eq!(stats.total_apps, 2);
+        assert_eq!(stats.written_desktop, 2);
+        assert_eq!(stats.removed_desktop, 1);
+        assert_eq!(stats.written_icons, 1);
+        assert_eq!(stats.removed_icons, 1);
+
+        // Stale removed, non-macos preserved.
+        assert!(!apps_dir.join("macos-com.old.Stale.desktop").exists());
+        assert!(!icons_dir.join("macos-com.old.Stale.png").exists());
+        assert!(apps_dir.join("firefox.desktop").exists());
+
+        // Icon written.
+        let written_png = fs::read(icons_dir.join("macos-com.example.MyApp.png")).unwrap();
+        assert_eq!(written_png, png);
+
+        // Primary .desktop entry checks.
+        let desktop1 = fs::read_to_string(apps_dir.join("macos-com.example.MyApp.desktop")).unwrap();
+        assert!(desktop1.contains("Name=My App\\\\Name\n"));
+        assert!(desktop1.contains("Icon=macos-com.example.MyApp\n"));
+        assert!(desktop1.contains("StartupWMClass=macos-com.example.MyApp\n"));
+        assert!(desktop1.contains("Categories=Utility;X-MacOS;\n"));
+        assert!(desktop1.contains("MimeType=text/plain;\n"));
+        assert!(!desktop1.contains("NoDisplay=true"));
+        assert!(desktop1.contains("X-Waycompose-MacOS-App=true\n"));
+        assert!(desktop1.contains("X-Waycompose-Bundle-Id=com.example.MyApp\n"));
+        // Verify Exec quoting/escaping for $, ", %
+        assert!(desktop1.contains("Exec=wc-macos-app-launch --bundle-id \"com.example.MyApp\" --app-path \""));
+        assert!(desktop1.contains("My \\\\$App \\\\\"100%%\\\\\".app\" -- %U\n"));
+
+        // Hidden background helper checks.
+        let desktop2 =
+            fs::read_to_string(apps_dir.join("macos-com.example.BgHelper.desktop")).unwrap();
+        assert!(desktop2.contains("Icon=application-x-executable\n"));
+        assert!(desktop2.contains("Categories=X-MacOS;\n"));
+        assert!(desktop2.contains("NoDisplay=true\n"));
+
+        // Second sync with identical apps is a no-op (no unnecessary disk churn).
+        let stats2 = sync_desktop_entries(&apps, &xdg, "wc-macos-app-launch").unwrap();
+        assert_eq!(stats2.written_desktop, 0);
+        assert_eq!(stats2.written_icons, 0);
+        assert_eq!(stats2.removed_desktop, 0);
+        assert_eq!(stats2.removed_icons, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_syncer_skips_unchanged_dirs_and_reuses_unchanged_bundles_on_add_remove() {
+        let root = tmp_dir("cached-sync");
+        let apps_root = root.join("Applications");
+        let xdg = root.join("xdg");
+        fs::create_dir_all(&apps_root).unwrap();
+
+        let make_app = |bundle_dir: &Path, bundle_id: &str, name: &str, icon_tag: &[u8]| {
+            let contents = bundle_dir.join("Contents");
+            let resources = contents.join("Resources");
+            fs::create_dir_all(&resources).unwrap();
+            let plist = format!(
+                "<plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
+                 <key>CFBundleName</key><string>{name}</string>\
+                 <key>CFBundleIconFile</key><string>AppIcon</string>\
+                 </dict></plist>"
+            );
+            fs::write(contents.join("Info.plist"), plist).unwrap();
+            let png = make_fake_png(icon_tag);
+            let icns = make_icns(&[(b"ic08", &png)]);
+            fs::write(resources.join("AppIcon.icns"), icns).unwrap();
+        };
+
+        let app1 = apps_root.join("App1.app");
+        make_app(&app1, "com.example.App1", "App One", b"app1-icon");
+
+        let mut syncer = MacAppSyncer::new(
+            vec![apps_root.clone()],
+            xdg.clone(),
+            "wc-macos-app-launch".into(),
+        );
+
+        // Initial sync parses App1 and extracts its icon.
+        let s1 = syncer.sync_if_changed().unwrap();
+        assert!(!s1.skipped);
+        assert_eq!(s1.parsed_bundles, 1);
+        assert_eq!(s1.extracted_icons, 1);
+        assert_eq!(s1.sync.total_apps, 1);
+        assert_eq!(s1.sync.written_desktop, 1);
+        assert_eq!(s1.sync.written_icons, 1);
+
+        // Unchanged directories skip completely: zero parses, zero icon extractions, zero writes.
+        let s2 = syncer.sync_if_changed().unwrap();
+        assert!(s2.skipped);
+        assert_eq!(s2.parsed_bundles, 0);
+        assert_eq!(s2.extracted_icons, 0);
+        assert_eq!(s2.sync.written_desktop, 0);
+        assert_eq!(s2.sync.written_icons, 0);
+
+        // Adding a depth-2 app only parses/extracts the new app; App1 comes from cache.
+        let app2 = apps_root.join("Utilities").join("App2.app");
+        make_app(&app2, "com.example.App2", "App Two", b"app2-icon");
+        let s3 = syncer.sync_if_changed().unwrap();
+        assert!(!s3.skipped);
+        assert_eq!(s3.parsed_bundles, 1);
+        assert_eq!(s3.extracted_icons, 1);
+        assert_eq!(s3.sync.total_apps, 2);
+        assert_eq!(s3.sync.written_desktop, 1);
+        assert_eq!(s3.sync.written_icons, 1);
+
+        // Removing App1 removes only its .desktop/.png with zero bundle re-parses.
+        fs::remove_dir_all(&app1).unwrap();
+        let s4 = syncer.sync_if_changed().unwrap();
+        assert!(!s4.skipped);
+        assert_eq!(s4.parsed_bundles, 0);
+        assert_eq!(s4.extracted_icons, 0);
+        assert_eq!(s4.sync.total_apps, 1);
+        assert_eq!(s4.sync.removed_desktop, 1);
+        assert_eq!(s4.sync.removed_icons, 1);
+        assert!(
+            !xdg.join("applications/macos-com.example.App1.desktop")
+                .exists()
+        );
+        assert!(
+            xdg.join("applications/macos-com.example.App2.desktop")
+                .exists()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn event_driven_dir_watcher_is_idle_without_changes_and_syncs_on_add_remove() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        let root = tmp_dir("watcher");
+        let apps_root = root.join("Applications");
+        let xdg = root.join("xdg");
+        fs::create_dir_all(&apps_root).unwrap();
+
+        let make_app = |bundle_dir: &Path, bundle_id: &str, name: &str| {
+            let contents = bundle_dir.join("Contents");
+            fs::create_dir_all(&contents).unwrap();
+            let plist = format!(
+                "<plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
+                 <key>CFBundleName</key><string>{name}</string>\
+                 </dict></plist>"
+            );
+            fs::write(contents.join("Info.plist"), plist).unwrap();
+        };
+
+        let app1 = apps_root.join("App1.app");
+        make_app(&app1, "com.example.WatchOne", "Watch One");
+
+        let mut syncer = MacAppSyncer::new(
+            vec![apps_root.clone()],
+            xdg.clone(),
+            "wc-macos-app-launch".into(),
+        );
+        let init = syncer.sync_if_changed().unwrap();
+        assert_eq!(init.sync.written_desktop, 1);
+
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_cb = Arc::clone(&wakeups);
+        let watcher = spawn_dir_watcher(
+            "test-macos-app-watch",
+            vec![apps_root.clone()],
+            true,
+            move || {
+                wakeups_cb.fetch_add(1, Ordering::AcqRel);
+                let _ = syncer.sync_if_changed();
+            },
+        )
+        .unwrap();
+
+        // While idle, zero wakeups occur.
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            wakeups.load(Ordering::Acquire),
+            0,
+            "idle watcher must not wake without filesystem changes"
+        );
+
+        // Adding App2 triggers event-driven sync promptly.
+        let app2 = apps_root.join("App2.app");
+        make_app(&app2, "com.example.WatchTwo", "Watch Two");
+        let desktop2 = xdg.join("applications/macos-com.example.WatchTwo.desktop");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !desktop2.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(desktop2.exists(), "watcher did not sync newly added app");
+
+        // Removing App1 removes its .desktop file promptly.
+        fs::remove_dir_all(&app1).unwrap();
+        let desktop1 = xdg.join("applications/macos-com.example.WatchOne.desktop");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while desktop1.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!desktop1.exists(), "watcher did not prune removed app");
+
+        watcher.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

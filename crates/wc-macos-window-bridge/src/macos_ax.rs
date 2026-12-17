@@ -1,0 +1,2154 @@
+//! Native macOS window discovery (CoreGraphics), event-driven Accessibility
+//! observation (`AXObserver` on `CFRunLoop` + `NSWorkspace` notifications with
+//! 0.0% idle CPU), and hole-punch-safe window control (Accessibility API +
+//! direct in-process `NSWindow` support for `--test-cocoa-window`), behind a
+//! cross-platform [`MacWindowBackend`] trait so full tests run on Linux.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::os::fd::RawFd;
+use std::sync::{Arc, Mutex};
+
+use crate::geometry::MacRect;
+
+/// Accessibility notifications registered on every watched PID's `AXObserver`.
+pub const AX_OBSERVED_NOTIFICATIONS: &[&str] = &[
+    "AXMoved",
+    "AXResized",
+    "AXWindowMiniaturized",
+    "AXWindowDeminiaturized",
+    "AXTitleChanged",
+    "AXFocusedWindowChanged",
+    "AXWindowCreated",
+    "AXUIElementDestroyed",
+];
+
+/// `NSWorkspace` notifications registered on macOS for zero-polling app lifecycle tracking.
+pub const NS_WORKSPACE_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidLaunchApplicationNotification",
+    "NSWorkspaceDidActivateApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+];
+
+/// Snapshot of a native macOS window discovered via CoreGraphics / AppKit / AX.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeWindowInfo {
+    pub cg_window_id: u32,
+    pub host_pid: i32,
+    pub bundle_id: String,
+    pub title: String,
+    /// Quartz top-left display points.
+    pub quartz_rect: MacRect,
+    /// Height in Quartz points of the native macOS titlebar/toolbar to crop for
+    /// Mode A hole-punching (`0.0` when borderless or unknown).
+    pub crop_top: f64,
+    pub on_screen: bool,
+    pub minimized: bool,
+    pub active: bool,
+}
+
+/// Event-driven native macOS window / application notification delivered via
+/// `AXObserver` (`CFRunLoop`) and `NSWorkspace` without polling.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MacOsEvent {
+    WindowMoved {
+        cg_window_id: u32,
+        host_pid: i32,
+        quartz_rect: MacRect,
+    },
+    WindowResized {
+        cg_window_id: u32,
+        host_pid: i32,
+        quartz_rect: MacRect,
+        crop_top: f64,
+    },
+    WindowMiniaturized {
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    },
+    WindowTitleChanged {
+        cg_window_id: u32,
+        host_pid: i32,
+        title: String,
+    },
+    FocusedWindowChanged {
+        cg_window_id: Option<u32>,
+        host_pid: i32,
+    },
+    WindowCreated {
+        info: NativeWindowInfo,
+    },
+    WindowDestroyed {
+        cg_window_id: u32,
+        host_pid: i32,
+    },
+    AppLaunched {
+        host_pid: i32,
+        bundle_id: String,
+    },
+    AppActivated {
+        host_pid: i32,
+        bundle_id: String,
+    },
+    AppTerminated {
+        host_pid: i32,
+        bundle_id: String,
+    },
+}
+
+struct WakePipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for &fd in &fds {
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn wake(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(self.write_fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+
+    fn drain_pipe(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            if self.read_fd >= 0 {
+                libc::close(self.read_fd);
+            }
+            if self.write_fd >= 0 {
+                libc::close(self.write_fd);
+            }
+        }
+    }
+}
+
+/// Cloneable, thread-safe sender half of [`MacEventChannel`] that pushes
+/// [`MacOsEvent`] items and wakes the bridge's `poll()` loop via self-pipe.
+#[derive(Clone)]
+pub struct MacEventSender {
+    pipe: Arc<WakePipe>,
+    queue: Arc<Mutex<VecDeque<MacOsEvent>>>,
+}
+
+impl MacEventSender {
+    pub fn push(&self, event: MacOsEvent) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(event);
+        }
+        self.pipe.wake();
+    }
+}
+
+/// Self-pipe-backed event queue bridging macOS `CFRunLoop`/`AXObserver` and
+/// `NSWorkspace` callbacks into the main `libc::poll()` loop with 0 Hz idle polling.
+pub struct MacEventChannel {
+    pipe: Arc<WakePipe>,
+    queue: Arc<Mutex<VecDeque<MacOsEvent>>>,
+}
+
+impl MacEventChannel {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            pipe: Arc::new(WakePipe::new()?),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+        })
+    }
+
+    pub fn sender(&self) -> MacEventSender {
+        MacEventSender {
+            pipe: Arc::clone(&self.pipe),
+            queue: Arc::clone(&self.queue),
+        }
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.pipe.read_fd
+    }
+
+    pub fn drain(&self) -> Vec<MacOsEvent> {
+        self.pipe.drain_pipe();
+        match self.queue.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Reports whether macOS Accessibility (AX) permission is granted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessibilityStatus {
+    pub trusted: bool,
+    pub detail: String,
+}
+
+/// Platform-independent interface for listing, observing, and driving native macOS windows.
+pub trait MacWindowBackend: Send {
+    fn accessibility_status(&self) -> AccessibilityStatus;
+
+    fn list_windows(
+        &self,
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<NativeWindowInfo>>;
+
+    fn set_geometry(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        quartz_rect: MacRect,
+    ) -> io::Result<()>;
+
+    fn set_minimized(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    ) -> io::Result<()>;
+
+    /// Focus the native macOS app/window cleanly within level 0 WITHOUT raising
+    /// it above Waycompose's level-3 floating desktop overlay.
+    fn raise_and_focus(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()>;
+
+    fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()>;
+
+    /// Compute or return the native macOS titlebar crop offset (`crop_top` in
+    /// Quartz points) for Mode A hole-punching.
+    fn window_crop_top(&self, _cg_window_id: u32, _host_pid: i32) -> f64 {
+        0.0
+    }
+
+    /// Attach an event-driven `AXObserver` for `host_pid` on the backend's
+    /// `CFRunLoop` (idempotent).
+    fn watch_pid(&mut self, _host_pid: i32) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Detach the `AXObserver` for `host_pid` once no windows remain for it.
+    fn unwatch_pid(&mut self, _host_pid: i32) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Pollable readiness file descriptor woken whenever a [`MacOsEvent`] arrives
+    /// from `AXObserver` or `NSWorkspace`.
+    fn event_fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Drain all pending event-driven [`MacOsEvent`] notifications.
+    fn drain_events(&mut self) -> Vec<MacOsEvent> {
+        Vec::new()
+    }
+
+    /// True when `cg_window_id` is an in-process window whose state is owned
+    /// directly by this backend (so external observation is unnecessary).
+    fn is_in_process_window(&self, _cg_window_id: u32) -> bool {
+        false
+    }
+
+    /// Query only the specified already-tracked `cg_window_id`s without
+    /// scanning unrelated windows on the desktop or doing LaunchServices XPC
+    /// lookups. Defaults to [`Self::list_windows`].
+    fn query_tracked_windows(
+        &self,
+        tracked_ids: &[u32],
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<NativeWindowInfo>> {
+        let _ = tracked_ids;
+        self.list_windows(filter_pids, filter_bundles)
+    }
+}
+
+// ------------------------------------------------------------ Mock backend ---
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MockMacCommand {
+    SetGeometry {
+        cg_window_id: u32,
+        host_pid: i32,
+        quartz_rect: MacRect,
+    },
+    SetMinimized {
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    },
+    RaiseAndFocus {
+        cg_window_id: u32,
+        host_pid: i32,
+    },
+    CloseWindow {
+        cg_window_id: u32,
+        host_pid: i32,
+    },
+}
+
+/// In-memory mock backend for Linux unit and integration tests.
+pub struct MockMacWindowBackend {
+    pub windows: HashMap<u32, NativeWindowInfo>,
+    pub in_process_ids: HashSet<u32>,
+    pub watched_pids: HashSet<i32>,
+    pub commands: Vec<MockMacCommand>,
+    pub trusted: bool,
+    events: Option<MacEventChannel>,
+}
+
+impl Default for MockMacWindowBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockMacWindowBackend {
+    pub fn new() -> Self {
+        Self {
+            windows: HashMap::new(),
+            in_process_ids: HashSet::new(),
+            watched_pids: HashSet::new(),
+            commands: Vec::new(),
+            trusted: true,
+            events: MacEventChannel::new().ok(),
+        }
+    }
+
+    pub fn insert_window(&mut self, info: NativeWindowInfo) {
+        self.windows.insert(info.cg_window_id, info);
+    }
+
+    pub fn mark_in_process(&mut self, cg_window_id: u32) {
+        self.in_process_ids.insert(cg_window_id);
+    }
+
+    pub fn window(&self, cg_window_id: u32) -> Option<&NativeWindowInfo> {
+        self.windows.get(&cg_window_id)
+    }
+
+    /// Obtain a thread-safe sender to inject synthetic `AXObserver` / `NSWorkspace`
+    /// events into the mock backend (waking `event_fd()` immediately).
+    pub fn event_sender(&self) -> Option<MacEventSender> {
+        self.events.as_ref().map(MacEventChannel::sender)
+    }
+
+    pub fn push_event(&self, event: MacOsEvent) {
+        if let Some(ch) = &self.events {
+            ch.sender().push(event);
+        }
+    }
+}
+
+impl MacWindowBackend for MockMacWindowBackend {
+    fn accessibility_status(&self) -> AccessibilityStatus {
+        AccessibilityStatus {
+            trusted: self.trusted,
+            detail: if self.trusted {
+                "mock accessibility trusted".into()
+            } else {
+                "mock accessibility denied".into()
+            },
+        }
+    }
+
+    fn list_windows(
+        &self,
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<NativeWindowInfo>> {
+        let mut out: Vec<NativeWindowInfo> = self
+            .windows
+            .values()
+            .filter(|w| {
+                let pid_ok = filter_pids.is_empty() || filter_pids.contains(&w.host_pid);
+                let bundle_ok =
+                    filter_bundles.is_empty() || filter_bundles.iter().any(|b| b == &w.bundle_id);
+                if filter_pids.is_empty() && filter_bundles.is_empty() {
+                    true
+                } else if !filter_pids.is_empty() && !filter_bundles.is_empty() {
+                    pid_ok || bundle_ok
+                } else {
+                    pid_ok && bundle_ok
+                }
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|w| w.cg_window_id);
+        Ok(out)
+    }
+
+    fn set_geometry(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        quartz_rect: MacRect,
+    ) -> io::Result<()> {
+        self.commands.push(MockMacCommand::SetGeometry {
+            cg_window_id,
+            host_pid,
+            quartz_rect,
+        });
+        if let Some(w) = self.windows.get_mut(&cg_window_id) {
+            w.quartz_rect = quartz_rect;
+        }
+        Ok(())
+    }
+
+    fn set_minimized(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    ) -> io::Result<()> {
+        self.commands.push(MockMacCommand::SetMinimized {
+            cg_window_id,
+            host_pid,
+            minimized,
+        });
+        if let Some(w) = self.windows.get_mut(&cg_window_id) {
+            w.minimized = minimized;
+            w.on_screen = !minimized;
+        }
+        Ok(())
+    }
+
+    fn raise_and_focus(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        self.commands.push(MockMacCommand::RaiseAndFocus {
+            cg_window_id,
+            host_pid,
+        });
+        for (id, w) in &mut self.windows {
+            w.active = *id == cg_window_id;
+        }
+        Ok(())
+    }
+
+    fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        self.commands.push(MockMacCommand::CloseWindow {
+            cg_window_id,
+            host_pid,
+        });
+        self.windows.remove(&cg_window_id);
+        Ok(())
+    }
+
+    fn window_crop_top(&self, cg_window_id: u32, _host_pid: i32) -> f64 {
+        self.windows
+            .get(&cg_window_id)
+            .map_or(0.0, |w| w.crop_top)
+    }
+
+    fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+        if host_pid > 0 {
+            self.watched_pids.insert(host_pid);
+        }
+        Ok(())
+    }
+
+    fn unwatch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+        self.watched_pids.remove(&host_pid);
+        Ok(())
+    }
+
+    fn event_fd(&self) -> Option<RawFd> {
+        self.events.as_ref().map(MacEventChannel::raw_fd)
+    }
+
+    fn drain_events(&mut self) -> Vec<MacOsEvent> {
+        self.events
+            .as_ref()
+            .map(MacEventChannel::drain)
+            .unwrap_or_default()
+    }
+
+    fn is_in_process_window(&self, cg_window_id: u32) -> bool {
+        self.in_process_ids.contains(&cg_window_id)
+    }
+}
+
+// --------------------------------------------------------- macOS backend ---
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use super::*;
+    use crate::geometry::{DisplayGeometry, compute_crop_top_from_rects};
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ptr::NonNull;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSRunningApplication,
+        NSScreen, NSWindow, NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+    type CFTypeRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFRunLoopRef = *mut c_void;
+    type CFRunLoopSourceRef = *mut c_void;
+    type AXUIElementRef = *mut c_void;
+    type AXValueRef = *mut c_void;
+    type AXObserverRef = *mut c_void;
+    type AXError = i32;
+
+    type AXObserverCallback = unsafe extern "C" fn(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    );
+
+    const K_AX_ERROR_SUCCESS: AXError = 0;
+    const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
+    const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[repr(C)]
+    struct CFRunLoopSourceContext {
+        version: isize,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> CFStringRef>,
+        equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
+        hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+        schedule: Option<unsafe extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+        cancel: Option<unsafe extern "C" fn(*mut c_void, CFRunLoopRef, CFStringRef)>,
+        perform: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFArrayGetCount(array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> CFTypeRef;
+        fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFStringCreateWithCString(
+            alloc: CFTypeRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFNumberGetValue(
+            number: CFTypeRef,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> bool;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        fn CFRunLoopRun();
+        fn CFRunLoopStop(rl: CFRunLoopRef);
+        fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+        fn CFRunLoopAddSource(
+            rl: CFRunLoopRef,
+            source: CFRunLoopSourceRef,
+            mode: CFStringRef,
+        );
+        fn CFRunLoopRemoveSource(
+            rl: CFRunLoopRef,
+            source: CFRunLoopSourceRef,
+            mode: CFStringRef,
+        );
+        fn CFRunLoopSourceCreate(
+            allocator: CFTypeRef,
+            order: isize,
+            context: *mut CFRunLoopSourceContext,
+        ) -> CFRunLoopSourceRef;
+        fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
+        fn CFRunLoopSourceInvalidate(source: CFRunLoopSourceRef);
+        static kCFRunLoopDefaultMode: CFStringRef;
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFBooleanFalse: CFTypeRef;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGRectMakeWithDictionaryRepresentation(
+            dict: CFDictionaryRef,
+            rect: *mut CGRect,
+        ) -> bool;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        static kCGWindowNumber: CFStringRef;
+        static kCGWindowOwnerPID: CFStringRef;
+        static kCGWindowName: CFStringRef;
+        static kCGWindowOwnerName: CFStringRef;
+        static kCGWindowBounds: CFStringRef;
+        static kCGWindowLayer: CFStringRef;
+        static kCGWindowIsOnscreen: CFStringRef;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+        fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
+        fn AXUIElementCopyAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: *mut CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementSetAttributeValue(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            value: CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+        fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
+        fn AXValueGetValue(
+            value: AXValueRef,
+            the_type: u32,
+            value_ptr: *mut c_void,
+        ) -> bool;
+        fn AXObserverCreate(
+            application: i32,
+            callback: AXObserverCallback,
+            out_observer: *mut AXObserverRef,
+        ) -> AXError;
+        fn AXObserverAddNotification(
+            observer: AXObserverRef,
+            element: AXUIElementRef,
+            notification: CFStringRef,
+            refcon: *mut c_void,
+        ) -> AXError;
+        fn AXObserverRemoveNotification(
+            observer: AXObserverRef,
+            element: AXUIElementRef,
+            notification: CFStringRef,
+        ) -> AXError;
+        fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
+    }
+
+    #[repr(C)]
+    struct DispatchQueue {
+        _private: [u8; 0],
+    }
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        static _dispatch_main_q: DispatchQueue;
+        fn dispatch_sync_f(
+            queue: *const DispatchQueue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+        fn dispatch_async_f(
+            queue: *const DispatchQueue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    fn cf_str(s: &str) -> CFStringRef {
+        let c = CString::new(s).expect("CFString interior NUL");
+        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
+    }
+
+    fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 1024];
+        let ok = unsafe {
+            CFStringGetCString(
+                s,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) };
+        Some(cstr.to_string_lossy().into_owned())
+    }
+
+    fn dict_i32(dict: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
+        if val.is_null() {
+            return None;
+        }
+        let mut out: i32 = 0;
+        let ok = unsafe {
+            CFNumberGetValue(
+                val,
+                K_CF_NUMBER_SINT32_TYPE,
+                (&mut out as *mut i32).cast::<c_void>(),
+            )
+        };
+        ok.then_some(out)
+    }
+
+    fn dict_bool(dict: CFDictionaryRef, key: CFStringRef) -> bool {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
+        if val.is_null() {
+            return false;
+        }
+        unsafe { CFBooleanGetValue(val) }
+    }
+
+    fn bundle_id_for_pid(pid: i32) -> Option<String> {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        app.bundleIdentifier().map(|s| s.to_string())
+    }
+
+    /// Resolve an `AXUIElementRef`'s `CGWindowID` via `_AXUIElementGetWindow` when available.
+    fn ax_window_id(elem: AXUIElementRef) -> Option<u32> {
+        type GetWindowFn = unsafe extern "C" fn(AXUIElementRef, *mut u32) -> AXError;
+        let sym = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"_AXUIElementGetWindow".as_ptr(),
+            )
+        };
+        if sym.is_null() {
+            return None;
+        }
+        let func: GetWindowFn = unsafe { std::mem::transmute(sym) };
+        let mut wid: u32 = 0;
+        let err = unsafe { func(elem, &mut wid) };
+        (err == K_AX_ERROR_SUCCESS && wid != 0).then_some(wid)
+    }
+
+    fn ax_copy_attr(elem: AXUIElementRef, name: &str) -> Option<CFTypeRef> {
+        let key = cf_str(name);
+        let mut val: CFTypeRef = std::ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(elem, key, &mut val) };
+        unsafe { CFRelease(key) };
+        if err == K_AX_ERROR_SUCCESS && !val.is_null() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn ax_copy_point(elem: AXUIElementRef, attr: &str) -> Option<CGPoint> {
+        let val = ax_copy_attr(elem, attr)?;
+        let mut pt = CGPoint::default();
+        let ok = unsafe {
+            AXValueGetValue(
+                val as AXValueRef,
+                K_AX_VALUE_TYPE_CGPOINT,
+                (&mut pt as *mut CGPoint).cast(),
+            )
+        };
+        unsafe { CFRelease(val) };
+        ok.then_some(pt)
+    }
+
+    fn ax_copy_size(elem: AXUIElementRef, attr: &str) -> Option<CGSize> {
+        let val = ax_copy_attr(elem, attr)?;
+        let mut sz = CGSize::default();
+        let ok = unsafe {
+            AXValueGetValue(
+                val as AXValueRef,
+                K_AX_VALUE_TYPE_CGSIZE,
+                (&mut sz as *mut CGSize).cast(),
+            )
+        };
+        unsafe { CFRelease(val) };
+        ok.then_some(sz)
+    }
+
+    fn ax_copy_string(elem: AXUIElementRef, attr: &str) -> Option<String> {
+        let val = ax_copy_attr(elem, attr)?;
+        let out = cf_string_to_rust(val);
+        unsafe { CFRelease(val) };
+        out
+    }
+
+    fn ax_copy_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
+        let val = ax_copy_attr(elem, attr)?;
+        let b = unsafe { CFBooleanGetValue(val) };
+        unsafe { CFRelease(val) };
+        Some(b)
+    }
+
+    fn ax_copy_rect(elem: AXUIElementRef) -> Option<MacRect> {
+        let pos = ax_copy_point(elem, "AXPosition")?;
+        let sz = ax_copy_size(elem, "AXSize")?;
+        Some(MacRect::new(pos.x, pos.y, sz.width, sz.height))
+    }
+
+    /// Compute the native macOS titlebar/toolbar crop offset (`crop_top` in
+    /// Quartz points) from an `AXWindow` element for Mode A hole-punching.
+    fn compute_ax_crop_top(win: AXUIElementRef) -> f64 {
+        let Some(win_rect) = ax_copy_rect(win) else {
+            return 0.0;
+        };
+
+        let close_rect = ax_copy_attr(win, "AXCloseButton").and_then(|btn| {
+            let r = ax_copy_rect(btn as AXUIElementRef);
+            unsafe { CFRelease(btn) };
+            r.map(|r| (r.y, r.height))
+        });
+
+        let toolbar_bottom_y = ax_copy_attr(win, "AXToolbar").and_then(|tb| {
+            let r = ax_copy_rect(tb as AXUIElementRef);
+            unsafe { CFRelease(tb) };
+            r.map(|r| r.y + r.height)
+        });
+
+        let mut content_y: Option<f64> = None;
+        if let Some(children) = ax_copy_attr(win, "AXChildren") {
+            let count = unsafe { CFArrayGetCount(children) };
+            for i in 0..count {
+                let child = unsafe { CFArrayGetValueAtIndex(children, i) as AXUIElementRef };
+                if child.is_null() {
+                    continue;
+                }
+                let role = ax_copy_string(child, "AXRole").unwrap_or_default();
+                let is_content_role = matches!(
+                    role.as_str(),
+                    "AXScrollArea"
+                        | "AXWebArea"
+                        | "AXSplitGroup"
+                        | "AXTabGroup"
+                        | "AXGroup"
+                        | "AXTextArea"
+                );
+                if !is_content_role {
+                    continue;
+                }
+                if let Some(cr) = ax_copy_rect(child)
+                    && cr.y > win_rect.y + 1.0
+                    && cr.height >= win_rect.height * 0.35
+                {
+                    content_y = Some(match content_y {
+                        Some(prev) => prev.min(cr.y),
+                        None => cr.y,
+                    });
+                }
+            }
+            unsafe { CFRelease(children) };
+        }
+
+        compute_crop_top_from_rects(
+            win_rect.y,
+            win_rect.height,
+            content_y,
+            toolbar_bottom_y,
+            close_rect,
+            close_rect.is_some(),
+        )
+    }
+
+    // ----------------------------- Zero-polling AXObserver + NSWorkspace ---
+
+    enum ObserverCmd {
+        WatchPid(i32),
+        UnwatchPid(i32),
+        Stop,
+    }
+
+    struct ObservedApp {
+        observer: AXObserverRef,
+        app_elem: AXUIElementRef,
+        refcon: *mut AxCallbackContext,
+    }
+
+    struct AxCallbackContext {
+        pid: i32,
+        sender: MacEventSender,
+    }
+
+    struct RunLoopControl {
+        commands: Mutex<VecDeque<ObserverCmd>>,
+        sender: MacEventSender,
+        run_loop: Mutex<Option<(usize, usize)>>, // (CFRunLoopRef, CFRunLoopSourceRef)
+        ready_cv: Condvar,
+        observed_apps: Mutex<HashMap<i32, ObservedApp>>,
+    }
+
+    // SAFETY: `CFRunLoopRef` / `CFRunLoopSourceRef` are thread-safe to signal/wake
+    // across threads per Apple CoreFoundation documentation; `observed_apps` is
+    // mutated exclusively on the dedicated observer CFRunLoop thread.
+    unsafe impl Send for ObservedApp {}
+    unsafe impl Send for RunLoopControl {}
+    unsafe impl Sync for RunLoopControl {}
+
+    unsafe extern "C" fn ax_observer_callback(
+        _observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) {
+        if refcon.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(refcon as *const AxCallbackContext) };
+        let Some(notif) = cf_string_to_rust(notification) else {
+            return;
+        };
+
+        let mut pid = ctx.pid;
+        if !element.is_null() {
+            let mut elem_pid: i32 = 0;
+            if unsafe { AXUIElementGetPid(element, &mut elem_pid) } == K_AX_ERROR_SUCCESS
+                && elem_pid > 0
+            {
+                pid = elem_pid;
+            }
+        }
+        let wid = if !element.is_null() {
+            ax_window_id(element)
+        } else {
+            None
+        };
+
+        match notif.as_str() {
+            "AXMoved" => {
+                if let (Some(cg_window_id), Some(quartz_rect)) = (wid, ax_copy_rect(element)) {
+                    ctx.sender.push(MacOsEvent::WindowMoved {
+                        cg_window_id,
+                        host_pid: pid,
+                        quartz_rect,
+                    });
+                }
+            }
+            "AXResized" => {
+                if let (Some(cg_window_id), Some(quartz_rect)) = (wid, ax_copy_rect(element)) {
+                    let crop_top = compute_ax_crop_top(element);
+                    ctx.sender.push(MacOsEvent::WindowResized {
+                        cg_window_id,
+                        host_pid: pid,
+                        quartz_rect,
+                        crop_top,
+                    });
+                }
+            }
+            "AXWindowMiniaturized" => {
+                if let Some(cg_window_id) = wid {
+                    ctx.sender.push(MacOsEvent::WindowMiniaturized {
+                        cg_window_id,
+                        host_pid: pid,
+                        minimized: true,
+                    });
+                }
+            }
+            "AXWindowDeminiaturized" => {
+                if let Some(cg_window_id) = wid {
+                    ctx.sender.push(MacOsEvent::WindowMiniaturized {
+                        cg_window_id,
+                        host_pid: pid,
+                        minimized: false,
+                    });
+                }
+            }
+            "AXTitleChanged" => {
+                if let (Some(cg_window_id), Some(title)) =
+                    (wid, ax_copy_string(element, "AXTitle"))
+                {
+                    ctx.sender.push(MacOsEvent::WindowTitleChanged {
+                        cg_window_id,
+                        host_pid: pid,
+                        title,
+                    });
+                }
+            }
+            "AXFocusedWindowChanged" => {
+                ctx.sender.push(MacOsEvent::FocusedWindowChanged {
+                    cg_window_id: wid,
+                    host_pid: pid,
+                });
+            }
+            "AXWindowCreated" => {
+                if let (Some(cg_window_id), Some(quartz_rect)) = (wid, ax_copy_rect(element)) {
+                    let bundle_id = bundle_id_for_pid(pid).unwrap_or_default();
+                    let title = ax_copy_string(element, "AXTitle")
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| bundle_id.clone());
+                    let minimized = ax_copy_bool(element, "AXMinimized").unwrap_or(false);
+                    let crop_top = compute_ax_crop_top(element);
+                    ctx.sender.push(MacOsEvent::WindowCreated {
+                        info: NativeWindowInfo {
+                            cg_window_id,
+                            host_pid: pid,
+                            bundle_id,
+                            title,
+                            quartz_rect,
+                            crop_top,
+                            on_screen: !minimized,
+                            minimized,
+                            active: false,
+                        },
+                    });
+                }
+            }
+            "AXUIElementDestroyed" => {
+                if let Some(cg_window_id) = wid {
+                    ctx.sender.push(MacOsEvent::WindowDestroyed {
+                        cg_window_id,
+                        host_pid: pid,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "C" fn runloop_source_perform(info: *mut c_void) {
+        if info.is_null() {
+            return;
+        }
+        let ctrl = unsafe { &*(info as *const RunLoopControl) };
+        let cmds: Vec<ObserverCmd> = match ctrl.commands.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return,
+        };
+        let current_rl = unsafe { CFRunLoopGetCurrent() };
+
+        for cmd in cmds {
+            match cmd {
+                ObserverCmd::WatchPid(pid) => {
+                    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+                        continue;
+                    }
+                    let Ok(mut map) = ctrl.observed_apps.lock() else {
+                        continue;
+                    };
+                    if map.contains_key(&pid) {
+                        continue;
+                    }
+                    let mut observer: AXObserverRef = std::ptr::null_mut();
+                    let err = unsafe { AXObserverCreate(pid, ax_observer_callback, &mut observer) };
+                    if err != K_AX_ERROR_SUCCESS || observer.is_null() {
+                        continue;
+                    }
+                    let app_elem = unsafe { AXUIElementCreateApplication(pid) };
+                    if app_elem.is_null() {
+                        unsafe { CFRelease(observer.cast()) };
+                        continue;
+                    }
+                    let refcon = Box::into_raw(Box::new(AxCallbackContext {
+                        pid,
+                        sender: ctrl.sender.clone(),
+                    }));
+                    for notif in AX_OBSERVED_NOTIFICATIONS {
+                        let cf_notif = cf_str(notif);
+                        let _ = unsafe {
+                            AXObserverAddNotification(
+                                observer,
+                                app_elem,
+                                cf_notif,
+                                refcon.cast::<c_void>(),
+                            )
+                        };
+                        unsafe { CFRelease(cf_notif) };
+                    }
+                    let src = unsafe { AXObserverGetRunLoopSource(observer) };
+                    if !src.is_null() {
+                        unsafe { CFRunLoopAddSource(current_rl, src, kCFRunLoopDefaultMode) };
+                    }
+                    map.insert(
+                        pid,
+                        ObservedApp {
+                            observer,
+                            app_elem,
+                            refcon,
+                        },
+                    );
+                }
+                ObserverCmd::UnwatchPid(pid) => {
+                    let removed = ctrl.observed_apps.lock().ok().and_then(|mut m| m.remove(&pid));
+                    if let Some(app) = removed {
+                        detach_observed_app(current_rl, app);
+                    }
+                }
+                ObserverCmd::Stop => {
+                    if let Ok(mut map) = ctrl.observed_apps.lock() {
+                        let drained: Vec<ObservedApp> = map.drain().map(|(_, v)| v).collect();
+                        for app in drained {
+                            detach_observed_app(current_rl, app);
+                        }
+                    }
+                    unsafe { CFRunLoopStop(current_rl) };
+                }
+            }
+        }
+    }
+
+    fn detach_observed_app(rl: CFRunLoopRef, app: ObservedApp) {
+        unsafe {
+            for notif in AX_OBSERVED_NOTIFICATIONS {
+                let cf_notif = cf_str(notif);
+                let _ = AXObserverRemoveNotification(app.observer, app.app_elem, cf_notif);
+                CFRelease(cf_notif);
+            }
+            let src = AXObserverGetRunLoopSource(app.observer);
+            if !src.is_null() {
+                CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
+            }
+            CFRelease(app.app_elem.cast());
+            CFRelease(app.observer.cast());
+            drop(Box::from_raw(app.refcon));
+        }
+    }
+
+    fn extract_workspace_app(note: *mut AnyObject) -> Option<(i32, String)> {
+        if note.is_null() {
+            return None;
+        }
+        unsafe {
+            let user_info: *mut AnyObject = msg_send![note, userInfo];
+            if user_info.is_null() {
+                return None;
+            }
+            let key = NSString::from_str("NSWorkspaceApplicationKey");
+            let app: *mut AnyObject = msg_send![user_info, objectForKey: &*key];
+            if app.is_null() {
+                return None;
+            }
+            let pid: i32 = msg_send![app, processIdentifier];
+            let bundle_obj: *mut NSString = msg_send![app, bundleIdentifier];
+            let bundle_id = if bundle_obj.is_null() {
+                String::new()
+            } else {
+                (*bundle_obj).to_string()
+            };
+            Some((pid, bundle_id))
+        }
+    }
+
+    /// Event-driven `AXObserver` + `NSWorkspace` observer running on a dedicated
+    /// `CFRunLoop` thread (0.0% idle CPU, wakes the bridge `poll()` fd via self-pipe).
+    pub struct MacOsAxObserver {
+        channel: MacEventChannel,
+        ctrl: Arc<RunLoopControl>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl MacOsAxObserver {
+        pub fn spawn() -> io::Result<Self> {
+            let channel = MacEventChannel::new()?;
+            let ctrl = Arc::new(RunLoopControl {
+                commands: Mutex::new(VecDeque::new()),
+                sender: channel.sender(),
+                run_loop: Mutex::new(None),
+                ready_cv: Condvar::new(),
+                observed_apps: Mutex::new(HashMap::new()),
+            });
+            let thread_ctrl = Arc::clone(&ctrl);
+
+            let thread = std::thread::Builder::new()
+                .name("wc-ax-observer".to_string())
+                .spawn(move || {
+                    run_ax_observer_thread(thread_ctrl);
+                })?;
+
+            // Wait until the CFRunLoop & wakeup source are registered.
+            if let Ok(mut guard) = ctrl.run_loop.lock() {
+                while guard.is_none() {
+                    guard = match ctrl.ready_cv.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                }
+            }
+
+            Ok(Self {
+                channel,
+                ctrl,
+                thread: Some(thread),
+            })
+        }
+
+        fn send_cmd(&self, cmd: ObserverCmd) {
+            if let Ok(mut q) = self.ctrl.commands.lock() {
+                q.push_back(cmd);
+            }
+            if let Ok(guard) = self.ctrl.run_loop.lock()
+                && let Some((rl_ptr, src_ptr)) = *guard
+                && rl_ptr != 0
+                && src_ptr != 0
+            {
+                unsafe {
+                    CFRunLoopSourceSignal(src_ptr as CFRunLoopSourceRef);
+                    CFRunLoopWakeUp(rl_ptr as CFRunLoopRef);
+                }
+            }
+        }
+
+        pub fn watch_pid(&self, pid: i32) {
+            self.send_cmd(ObserverCmd::WatchPid(pid));
+        }
+
+        pub fn unwatch_pid(&self, pid: i32) {
+            self.send_cmd(ObserverCmd::UnwatchPid(pid));
+        }
+
+        pub fn raw_fd(&self) -> RawFd {
+            self.channel.raw_fd()
+        }
+
+        pub fn drain(&self) -> Vec<MacOsEvent> {
+            self.channel.drain()
+        }
+    }
+
+    impl Drop for MacOsAxObserver {
+        fn drop(&mut self) {
+            self.send_cmd(ObserverCmd::Stop);
+            if let Some(jh) = self.thread.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    fn run_ax_observer_thread(ctrl: Arc<RunLoopControl>) {
+        let rl = unsafe { CFRunLoopGetCurrent() };
+        unsafe { CFRetain(rl.cast()) };
+
+        let mut ctx = CFRunLoopSourceContext {
+            version: 0,
+            info: Arc::as_ptr(&ctrl) as *mut c_void,
+            retain: None,
+            release: None,
+            copy_description: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(runloop_source_perform),
+        };
+        let source = unsafe { CFRunLoopSourceCreate(std::ptr::null(), 0, &mut ctx) };
+        if !source.is_null() {
+            unsafe { CFRunLoopAddSource(rl, source, kCFRunLoopDefaultMode) };
+        }
+
+        // Register NSWorkspace launch / activate / terminate notifications (0 Hz idle polling).
+        let mut ws_tokens: Vec<*mut AnyObject> = Vec::new();
+        let mut ws_blocks: Vec<RcBlock<dyn Fn(NonNull<AnyObject>)>> = Vec::new();
+        let ws_center: *mut AnyObject = unsafe {
+            let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if ws.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![ws, notificationCenter]
+            }
+        };
+        if !ws_center.is_null() {
+            for &notif_name in NS_WORKSPACE_NOTIFICATIONS {
+                let sender = ctrl.sender.clone();
+                let kind = notif_name;
+                let block = RcBlock::new(move |note: NonNull<AnyObject>| {
+                    if let Some((host_pid, bundle_id)) = extract_workspace_app(note.as_ptr()) {
+                        let ev = match kind {
+                            "NSWorkspaceDidLaunchApplicationNotification" => {
+                                MacOsEvent::AppLaunched {
+                                    host_pid,
+                                    bundle_id,
+                                }
+                            }
+                            "NSWorkspaceDidActivateApplicationNotification" => {
+                                MacOsEvent::AppActivated {
+                                    host_pid,
+                                    bundle_id,
+                                }
+                            }
+                            _ => MacOsEvent::AppTerminated {
+                                host_pid,
+                                bundle_id,
+                            },
+                        };
+                        sender.push(ev);
+                    }
+                });
+                let ns_name = NSString::from_str(notif_name);
+                let token: *mut AnyObject = unsafe {
+                    msg_send![
+                        ws_center,
+                        addObserverForName: &*ns_name,
+                        object: std::ptr::null::<AnyObject>(),
+                        queue: std::ptr::null::<AnyObject>(),
+                        usingBlock: &*block
+                    ]
+                };
+                if !token.is_null() {
+                    ws_tokens.push(token);
+                }
+                ws_blocks.push(block);
+            }
+        }
+
+        if let Ok(mut guard) = ctrl.run_loop.lock() {
+            *guard = Some((rl as usize, source as usize));
+            ctrl.ready_cv.notify_all();
+        }
+
+        // Process any commands queued before the runloop became ready.
+        if !source.is_null() {
+            unsafe {
+                CFRunLoopSourceSignal(source);
+                CFRunLoopWakeUp(rl);
+            }
+        }
+
+        // Block indefinitely inside CoreFoundation RunLoop (0.0% idle CPU).
+        unsafe { CFRunLoopRun() };
+
+        // Clean up NSWorkspace observers, CFRunLoopSource, and retained CFRunLoop.
+        if !ws_center.is_null() {
+            for token in ws_tokens {
+                unsafe {
+                    let _: () = msg_send![ws_center, removeObserver: token];
+                }
+            }
+        }
+        drop(ws_blocks);
+        if let Ok(mut guard) = ctrl.run_loop.lock() {
+            *guard = Some((0, 0));
+        }
+        if !source.is_null() {
+            unsafe {
+                CFRunLoopSourceInvalidate(source);
+                CFRelease(source.cast());
+            }
+        }
+        unsafe { CFRelease(rl.cast()) };
+    }
+
+    /// Query primary macOS display height and scale factor.
+    pub fn primary_display_geometry(kwin_origin_x: f64, kwin_origin_y: f64) -> DisplayGeometry {
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let height = if bounds.size.height > 0.0 {
+            bounds.size.height
+        } else {
+            900.0
+        };
+        DisplayGeometry::new(kwin_origin_x, kwin_origin_y, 1.0, height)
+    }
+
+    /// Real macOS CoreGraphics + Accessibility API backend with zero-polling
+    /// `AXObserver` + `NSWorkspace` event delivery.
+    pub struct MacOsAxBackend {
+        primary_screen_height: f64,
+        observer: Option<MacOsAxObserver>,
+    }
+
+    impl MacOsAxBackend {
+        pub fn new(primary_screen_height: f64) -> Self {
+            Self {
+                primary_screen_height: if primary_screen_height > 0.0 {
+                    primary_screen_height
+                } else {
+                    primary_display_geometry(0.0, 0.0).primary_screen_height
+                },
+                observer: MacOsAxObserver::spawn().ok(),
+            }
+        }
+
+        fn with_ax_window<F>(&self, host_pid: i32, cg_window_id: u32, f: F) -> io::Result<()>
+        where
+            F: FnOnce(AXUIElementRef) -> io::Result<()>,
+        {
+            if !unsafe { AXIsProcessTrusted() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "macOS Accessibility permission (AXIsProcessTrusted) is not granted",
+                ));
+            }
+            let app = unsafe { AXUIElementCreateApplication(host_pid) };
+            if app.is_null() {
+                return Err(io::Error::other(format!(
+                    "AXUIElementCreateApplication failed for pid {host_pid}"
+                )));
+            }
+            let k_windows = cf_str("AXWindows");
+            let mut value: CFTypeRef = std::ptr::null();
+            let err = unsafe { AXUIElementCopyAttributeValue(app, k_windows, &mut value) };
+            unsafe {
+                CFRelease(k_windows);
+                CFRelease(app.cast());
+            }
+            if err != K_AX_ERROR_SUCCESS || value.is_null() {
+                return Err(io::Error::other(format!(
+                    "AXUIElementCopyAttributeValue(AXWindows) failed for pid {host_pid} (AXError={err})"
+                )));
+            }
+
+            let count = unsafe { CFArrayGetCount(value) };
+            let mut matched: Option<AXUIElementRef> = None;
+            let mut first: Option<AXUIElementRef> = None;
+            for i in 0..count {
+                let elem = unsafe { CFArrayGetValueAtIndex(value, i) as AXUIElementRef };
+                if elem.is_null() {
+                    continue;
+                }
+                if first.is_none() {
+                    first = Some(elem);
+                }
+                if ax_window_id(elem) == Some(cg_window_id) {
+                    matched = Some(elem);
+                    break;
+                }
+            }
+
+            let res = match matched.or(first) {
+                Some(win_elem) => f(win_elem),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no AXWindow found for pid {host_pid} cg_window_id {cg_window_id}"),
+                )),
+            };
+            unsafe { CFRelease(value) };
+            res
+        }
+    }
+
+    impl MacWindowBackend for MacOsAxBackend {
+        fn accessibility_status(&self) -> AccessibilityStatus {
+            let trusted = unsafe { AXIsProcessTrusted() };
+            AccessibilityStatus {
+                trusted,
+                detail: if trusted {
+                    "AXIsProcessTrusted() == true".into()
+                } else {
+                    "AXIsProcessTrusted() == false (grant Accessibility or use --test-cocoa-window)"
+                        .into()
+                },
+            }
+        }
+
+        fn list_windows(
+            &self,
+            filter_pids: &[i32],
+            filter_bundles: &[String],
+        ) -> io::Result<Vec<NativeWindowInfo>> {
+            let _ = self.primary_screen_height;
+            let arr = unsafe {
+                CGWindowListCopyWindowInfo(
+                    K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                    0,
+                )
+            };
+            if arr.is_null() {
+                return Ok(Vec::new());
+            }
+
+            let mut out = Vec::new();
+            let mut bundle_cache: HashMap<i32, Option<String>> = HashMap::new();
+            let count = unsafe { CFArrayGetCount(arr) };
+            for i in 0..count {
+                let dict = unsafe { CFArrayGetValueAtIndex(arr, i) };
+                if dict.is_null() {
+                    continue;
+                }
+                // Only standard application windows (layer == 0).
+                let layer = dict_i32(dict, unsafe { kCGWindowLayer }).unwrap_or(-1);
+                if layer != 0 {
+                    continue;
+                }
+                let Some(wid) = dict_i32(dict, unsafe { kCGWindowNumber }) else {
+                    continue;
+                };
+                let Some(pid) = dict_i32(dict, unsafe { kCGWindowOwnerPID }) else {
+                    continue;
+                };
+
+                let pid_match = !filter_pids.is_empty() && filter_pids.contains(&pid);
+                // When filtering strictly by PID (no bundle filter), reject non-matching
+                // PIDs before touching NSRunningApplication / LaunchServices.
+                if !filter_pids.is_empty() && filter_bundles.is_empty() && !pid_match {
+                    continue;
+                }
+
+                let bundle_id = if filter_bundles.is_empty() {
+                    cf_string_to_rust(unsafe { CFDictionaryGetValue(dict, kCGWindowOwnerName) })
+                        .unwrap_or_default()
+                } else {
+                    bundle_cache
+                        .entry(pid)
+                        .or_insert_with(|| bundle_id_for_pid(pid))
+                        .clone()
+                        .unwrap_or_else(|| {
+                            cf_string_to_rust(unsafe {
+                                CFDictionaryGetValue(dict, kCGWindowOwnerName)
+                            })
+                            .unwrap_or_default()
+                        })
+                };
+
+                let bundle_match =
+                    !filter_bundles.is_empty() && filter_bundles.iter().any(|b| b == &bundle_id);
+                if (!filter_pids.is_empty() || !filter_bundles.is_empty())
+                    && !pid_match
+                    && !bundle_match
+                {
+                    continue;
+                }
+
+                let bounds_dict = unsafe { CFDictionaryGetValue(dict, kCGWindowBounds) };
+                let mut cg_rect = CGRect::default();
+                if bounds_dict.is_null()
+                    || !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
+                {
+                    continue;
+                }
+
+                let title =
+                    cf_string_to_rust(unsafe { CFDictionaryGetValue(dict, kCGWindowName) })
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| {
+                            cf_string_to_rust(unsafe {
+                                CFDictionaryGetValue(dict, kCGWindowOwnerName)
+                            })
+                        })
+                        .unwrap_or_default();
+                let on_screen = dict_bool(dict, unsafe { kCGWindowIsOnscreen });
+
+                out.push(NativeWindowInfo {
+                    cg_window_id: wid as u32,
+                    host_pid: pid,
+                    bundle_id,
+                    title,
+                    quartz_rect: MacRect::new(
+                        cg_rect.origin.x,
+                        cg_rect.origin.y,
+                        cg_rect.size.width,
+                        cg_rect.size.height,
+                    ),
+                    crop_top: 0.0,
+                    on_screen,
+                    minimized: !on_screen,
+                    active: false,
+                });
+            }
+            unsafe { CFRelease(arr) };
+            Ok(out)
+        }
+
+        fn query_tracked_windows(
+            &self,
+            tracked_ids: &[u32],
+            _filter_pids: &[i32],
+            _filter_bundles: &[String],
+        ) -> io::Result<Vec<NativeWindowInfo>> {
+            let mut out = Vec::with_capacity(tracked_ids.len());
+            for &wid in tracked_ids {
+                // O(1) per tracked CGWindowID: avoids serializing every window on
+                // macOS and avoids per-window NSRunningApplication LaunchServices XPC.
+                let arr = unsafe {
+                    CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid)
+                };
+                if arr.is_null() {
+                    continue;
+                }
+                let count = unsafe { CFArrayGetCount(arr) };
+                if count > 0 {
+                    let dict = unsafe { CFArrayGetValueAtIndex(arr, 0) };
+                    if !dict.is_null() {
+                        let pid = dict_i32(dict, unsafe { kCGWindowOwnerPID }).unwrap_or(0);
+                        let bounds_dict = unsafe { CFDictionaryGetValue(dict, kCGWindowBounds) };
+                        let mut cg_rect = CGRect::default();
+                        if !bounds_dict.is_null()
+                            && unsafe {
+                                CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect)
+                            }
+                        {
+                            let owner_name = cf_string_to_rust(unsafe {
+                                CFDictionaryGetValue(dict, kCGWindowOwnerName)
+                            })
+                            .unwrap_or_default();
+                            let title = cf_string_to_rust(unsafe {
+                                CFDictionaryGetValue(dict, kCGWindowName)
+                            })
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| owner_name.clone());
+                            let on_screen = dict_bool(dict, unsafe { kCGWindowIsOnscreen });
+                            out.push(NativeWindowInfo {
+                                cg_window_id: wid,
+                                host_pid: pid,
+                                bundle_id: owner_name,
+                                title,
+                                quartz_rect: MacRect::new(
+                                    cg_rect.origin.x,
+                                    cg_rect.origin.y,
+                                    cg_rect.size.width,
+                                    cg_rect.size.height,
+                                ),
+                                crop_top: 0.0,
+                                on_screen,
+                                minimized: !on_screen,
+                                active: false,
+                            });
+                        }
+                    }
+                }
+                unsafe { CFRelease(arr) };
+            }
+            Ok(out)
+        }
+
+        fn set_geometry(
+            &mut self,
+            cg_window_id: u32,
+            host_pid: i32,
+            quartz_rect: MacRect,
+        ) -> io::Result<()> {
+            self.with_ax_window(host_pid, cg_window_id, |win| {
+                let pt = CGPoint {
+                    x: quartz_rect.x,
+                    y: quartz_rect.y,
+                };
+                let sz = CGSize {
+                    width: quartz_rect.width.max(1.0),
+                    height: quartz_rect.height.max(1.0),
+                };
+                let k_pos = cf_str("AXPosition");
+                let k_size = cf_str("AXSize");
+                let v_pos = unsafe { AXValueCreate(K_AX_VALUE_TYPE_CGPOINT, (&pt as *const CGPoint).cast()) };
+                let v_size = unsafe { AXValueCreate(K_AX_VALUE_TYPE_CGSIZE, (&sz as *const CGSize).cast()) };
+
+                let e1 = unsafe { AXUIElementSetAttributeValue(win, k_pos, v_pos.cast()) };
+                let e2 = unsafe { AXUIElementSetAttributeValue(win, k_size, v_size.cast()) };
+                unsafe {
+                    CFRelease(v_pos.cast());
+                    CFRelease(v_size.cast());
+                    CFRelease(k_pos);
+                    CFRelease(k_size);
+                }
+                if e1 != K_AX_ERROR_SUCCESS || e2 != K_AX_ERROR_SUCCESS {
+                    return Err(io::Error::other(format!(
+                        "AX set_geometry failed (pos_err={e1}, size_err={e2})"
+                    )));
+                }
+                Ok(())
+            })
+        }
+
+        fn set_minimized(
+            &mut self,
+            cg_window_id: u32,
+            host_pid: i32,
+            minimized: bool,
+        ) -> io::Result<()> {
+            self.with_ax_window(host_pid, cg_window_id, |win| {
+                let k_min = cf_str("AXMinimized");
+                let v = unsafe {
+                    if minimized {
+                        kCFBooleanTrue
+                    } else {
+                        kCFBooleanFalse
+                    }
+                };
+                let err = unsafe { AXUIElementSetAttributeValue(win, k_min, v) };
+                unsafe { CFRelease(k_min) };
+                if err != K_AX_ERROR_SUCCESS {
+                    return Err(io::Error::other(format!(
+                        "AX set_minimized({minimized}) failed (err={err})"
+                    )));
+                }
+                Ok(())
+            })
+        }
+
+        fn raise_and_focus(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+            // Hole-punch-safe focus: activate the macOS app with empty options
+            // (0usize, NOT NSApplicationActivateAllWindows or IgnoringOtherApps)
+            // and do NOT invoke `AXRaise`, so level-0 native windows stay strictly
+            // beneath Waycompose's level-3 floating desktop overlay.
+            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(host_pid)
+            {
+                let _: bool = unsafe { msg_send![&*app, activateWithOptions: 0usize] };
+            }
+            // Keep relative window ordering within level 0 by marking the target
+            // window as AXMain (best-effort; never raises above level-3 overlay).
+            let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
+                let k_main = cf_str("AXMain");
+                let _ = unsafe { AXUIElementSetAttributeValue(win, k_main, kCFBooleanTrue) };
+                unsafe { CFRelease(k_main) };
+                Ok(())
+            });
+            Ok(())
+        }
+
+        fn window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> f64 {
+            let mut crop = 0.0;
+            let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
+                crop = compute_ax_crop_top(win);
+                Ok(())
+            });
+            crop
+        }
+
+        fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+            if let Some(obs) = &self.observer {
+                obs.watch_pid(host_pid);
+            }
+            Ok(())
+        }
+
+        fn unwatch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+            if let Some(obs) = &self.observer {
+                obs.unwatch_pid(host_pid);
+            }
+            Ok(())
+        }
+
+        fn event_fd(&self) -> Option<RawFd> {
+            self.observer.as_ref().map(MacOsAxObserver::raw_fd)
+        }
+
+        fn drain_events(&mut self) -> Vec<MacOsEvent> {
+            self.observer
+                .as_ref()
+                .map(MacOsAxObserver::drain)
+                .unwrap_or_default()
+        }
+
+        fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+            self.with_ax_window(host_pid, cg_window_id, |win| {
+                let k_close = cf_str("AXCloseButton");
+                let mut btn: CFTypeRef = std::ptr::null();
+                let err = unsafe { AXUIElementCopyAttributeValue(win, k_close, &mut btn) };
+                unsafe { CFRelease(k_close) };
+                if err != K_AX_ERROR_SUCCESS || btn.is_null() {
+                    return Err(io::Error::other(format!(
+                        "AXCloseButton lookup failed (err={err})"
+                    )));
+                }
+                let k_press = cf_str("AXPress");
+                let perr = unsafe { AXUIElementPerformAction(btn as AXUIElementRef, k_press) };
+                unsafe {
+                    CFRelease(k_press);
+                    CFRelease(btn);
+                }
+                if perr != K_AX_ERROR_SUCCESS {
+                    return Err(io::Error::other(format!(
+                        "AXCloseButton AXPress failed (err={perr})"
+                    )));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    // ----------------------------------------- In-process NSWindow control ---
+
+    /// Shared state for a real self-owned Cocoa `NSWindow` (`--test-cocoa-window`).
+    /// Controlled directly via AppKit on the main thread without needing TCC
+    /// Accessibility consent.
+    pub struct OwnedTestCocoaWindow {
+        cg_window_id: u32,
+        host_pid: i32,
+        bundle_id: String,
+        title: String,
+        display: DisplayGeometry,
+        window_ptr: usize,
+        state: Arc<Mutex<OwnedWindowState>>,
+    }
+
+    struct OwnedWindowState {
+        quartz_rect: MacRect,
+        minimized: bool,
+        active: bool,
+        closed: bool,
+    }
+
+    // SAFETY: All AppKit calls on `window_ptr` are dispatched synchronously to `_dispatch_main_q`.
+    unsafe impl Send for OwnedTestCocoaWindow {}
+
+    impl OwnedTestCocoaWindow {
+        /// Must be called on macOS main thread after `NSApplication::sharedApplication`.
+        pub fn create_on_main_thread(
+            mtm: MainThreadMarker,
+            title: &str,
+            bundle_id: &str,
+            initial_quartz: MacRect,
+            display: DisplayGeometry,
+        ) -> Self {
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+            let cocoa = display.quartz_to_cocoa(initial_quartz);
+            let frame = NSRect::new(
+                NSPoint::new(cocoa.x, cocoa.y),
+                NSSize::new(cocoa.width.max(100.0), cocoa.height.max(80.0)),
+            );
+            let style = NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable;
+            let window = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(
+                    NSWindow::alloc(mtm),
+                    frame,
+                    style,
+                    NSBackingStoreType::Buffered,
+                    false,
+                )
+            };
+            unsafe { window.setReleasedWhenClosed(false) };
+            window.setTitle(&NSString::from_str(title));
+            window.makeKeyAndOrderFront(None);
+
+            let wn = window.windowNumber();
+            let cg_window_id = if wn > 0 { wn as u32 } else { 0x7fff_0001 };
+            let raw_ptr = Retained::into_raw(window) as usize;
+            let _ = NSScreen::mainScreen(mtm);
+
+            Self {
+                cg_window_id,
+                host_pid: std::process::id() as i32,
+                bundle_id: bundle_id.to_string(),
+                title: title.to_string(),
+                display,
+                window_ptr: raw_ptr,
+                state: Arc::new(Mutex::new(OwnedWindowState {
+                    quartz_rect: initial_quartz,
+                    minimized: false,
+                    active: true,
+                    closed: false,
+                })),
+            }
+        }
+
+        pub fn cg_window_id(&self) -> u32 {
+            self.cg_window_id
+        }
+
+        pub fn host_pid(&self) -> i32 {
+            self.host_pid
+        }
+
+        pub fn info(&self) -> Option<NativeWindowInfo> {
+            let st = self.state.lock().ok()?;
+            if st.closed {
+                return None;
+            }
+            Some(NativeWindowInfo {
+                cg_window_id: self.cg_window_id,
+                host_pid: self.host_pid,
+                bundle_id: self.bundle_id.clone(),
+                title: self.title.clone(),
+                quartz_rect: st.quartz_rect,
+                crop_top: crate::geometry::DEFAULT_MACOS_TITLEBAR_PT,
+                on_screen: !st.minimized,
+                minimized: st.minimized,
+                active: st.active,
+            })
+        }
+
+        fn run_on_main<F: FnOnce(&NSWindow) + Send>(&self, f: F) {
+            if MainThreadMarker::new().is_some() {
+                let win = unsafe { &*(self.window_ptr as *const NSWindow) };
+                f(win);
+                return;
+            }
+            struct Ctx<F> {
+                ptr: usize,
+                f: Option<F>,
+            }
+            extern "C" fn trampoline<F: FnOnce(&NSWindow)>(ctx: *mut c_void) {
+                let ctx = unsafe { &mut *(ctx as *mut Ctx<F>) };
+                if let Some(f) = ctx.f.take() {
+                    let win = unsafe { &*(ctx.ptr as *const NSWindow) };
+                    f(win);
+                }
+            }
+            let mut ctx = Ctx {
+                ptr: self.window_ptr,
+                f: Some(f),
+            };
+            unsafe {
+                dispatch_sync_f(
+                    &_dispatch_main_q,
+                    (&mut ctx as *mut Ctx<F>).cast::<c_void>(),
+                    trampoline::<F>,
+                );
+            }
+        }
+
+        pub fn apply_quartz_geometry(&self, quartz: MacRect) {
+            let cocoa = self.display.quartz_to_cocoa(quartz);
+            self.run_on_main(|win| {
+                let frame = NSRect::new(
+                    NSPoint::new(cocoa.x, cocoa.y),
+                    NSSize::new(cocoa.width.max(1.0), cocoa.height.max(1.0)),
+                );
+                win.setFrame_display(frame, true);
+            });
+            if let Ok(mut st) = self.state.lock() {
+                st.quartz_rect = quartz;
+            }
+        }
+
+        pub fn apply_minimized(&self, minimized: bool) {
+            self.run_on_main(|win| {
+                if minimized {
+                    win.miniaturize(None);
+                } else {
+                    win.deminiaturize(None);
+                }
+            });
+            if let Ok(mut st) = self.state.lock() {
+                st.minimized = minimized;
+            }
+        }
+
+        pub fn apply_raise(&self) {
+            self.run_on_main(|win| {
+                // Keep test Cocoa window strictly at NSNormalWindowLevel (0) so
+                // it never rises above Waycompose's level-3 desktop overlay.
+                win.setLevel(0);
+                win.makeKeyWindow();
+                win.orderFront(None);
+            });
+            if let Ok(mut st) = self.state.lock() {
+                st.active = true;
+            }
+        }
+
+        pub fn apply_close(&self) {
+            self.run_on_main(|win| {
+                win.close();
+            });
+            if let Ok(mut st) = self.state.lock() {
+                st.closed = true;
+            }
+        }
+    }
+
+    impl Drop for OwnedTestCocoaWindow {
+        fn drop(&mut self) {
+            let raw = std::mem::take(&mut self.window_ptr);
+            if raw == 0 {
+                return;
+            }
+            extern "C" fn close_and_release_window(ptr: *mut c_void) {
+                if let Some(window) = unsafe { Retained::<NSWindow>::from_raw(ptr.cast()) } {
+                    window.close();
+                    drop(window);
+                }
+            }
+            if MainThreadMarker::new().is_some() {
+                close_and_release_window(raw as *mut c_void);
+            } else {
+                // Dispatch asynchronously onto `_dispatch_main_q` so dropping from
+                // a worker thread while the main thread is joining cannot deadlock,
+                // while still closing and releasing the `NSWindow` on the main thread.
+                unsafe {
+                    dispatch_async_f(
+                        &_dispatch_main_q,
+                        raw as *mut c_void,
+                        close_and_release_window,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Hybrid macOS backend: drives in-process [`OwnedTestCocoaWindow`] directly
+    /// via AppKit and delegates external macOS app windows to [`MacOsAxBackend`].
+    pub struct HybridMacBackend {
+        ax: MacOsAxBackend,
+        owned_test_window: Option<OwnedTestCocoaWindow>,
+    }
+
+    impl HybridMacBackend {
+        pub fn new(primary_screen_height: f64, owned_test_window: Option<OwnedTestCocoaWindow>) -> Self {
+            Self {
+                ax: MacOsAxBackend::new(primary_screen_height),
+                owned_test_window,
+            }
+        }
+
+        fn matches_owned(&self, cg_window_id: u32) -> Option<&OwnedTestCocoaWindow> {
+            self.owned_test_window
+                .as_ref()
+                .filter(|w| w.cg_window_id() == cg_window_id)
+        }
+    }
+
+    impl MacWindowBackend for HybridMacBackend {
+        fn accessibility_status(&self) -> AccessibilityStatus {
+            self.ax.accessibility_status()
+        }
+
+        fn list_windows(
+            &self,
+            filter_pids: &[i32],
+            filter_bundles: &[String],
+        ) -> io::Result<Vec<NativeWindowInfo>> {
+            let mut list = self.ax.list_windows(filter_pids, filter_bundles)?;
+            if let Some(owned) = &self.owned_test_window
+                && let Some(info) = owned.info()
+                && !list.iter().any(|w| w.cg_window_id == info.cg_window_id)
+            {
+                list.push(info);
+            }
+            Ok(list)
+        }
+
+        fn is_in_process_window(&self, cg_window_id: u32) -> bool {
+            self.matches_owned(cg_window_id).is_some()
+        }
+
+        fn query_tracked_windows(
+            &self,
+            tracked_ids: &[u32],
+            filter_pids: &[i32],
+            filter_bundles: &[String],
+        ) -> io::Result<Vec<NativeWindowInfo>> {
+            let mut external_ids = Vec::new();
+            let mut out = Vec::new();
+            for &wid in tracked_ids {
+                if let Some(owned) = self.matches_owned(wid) {
+                    if let Some(info) = owned.info() {
+                        out.push(info);
+                    }
+                } else {
+                    external_ids.push(wid);
+                }
+            }
+            if !external_ids.is_empty() {
+                out.extend(self.ax.query_tracked_windows(
+                    &external_ids,
+                    filter_pids,
+                    filter_bundles,
+                )?);
+            }
+            Ok(out)
+        }
+
+        fn set_geometry(
+            &mut self,
+            cg_window_id: u32,
+            host_pid: i32,
+            quartz_rect: MacRect,
+        ) -> io::Result<()> {
+            if let Some(owned) = self.matches_owned(cg_window_id) {
+                owned.apply_quartz_geometry(quartz_rect);
+                return Ok(());
+            }
+            self.ax.set_geometry(cg_window_id, host_pid, quartz_rect)
+        }
+
+        fn set_minimized(
+            &mut self,
+            cg_window_id: u32,
+            host_pid: i32,
+            minimized: bool,
+        ) -> io::Result<()> {
+            if let Some(owned) = self.matches_owned(cg_window_id) {
+                owned.apply_minimized(minimized);
+                return Ok(());
+            }
+            self.ax.set_minimized(cg_window_id, host_pid, minimized)
+        }
+
+        fn raise_and_focus(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+            if let Some(owned) = self.matches_owned(cg_window_id) {
+                owned.apply_raise();
+                return Ok(());
+            }
+            self.ax.raise_and_focus(cg_window_id, host_pid)
+        }
+
+        fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+            if let Some(owned) = self.matches_owned(cg_window_id) {
+                owned.apply_close();
+                return Ok(());
+            }
+            self.ax.close_window(cg_window_id, host_pid)
+        }
+
+        fn window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> f64 {
+            if self.matches_owned(cg_window_id).is_some() {
+                return crate::geometry::DEFAULT_MACOS_TITLEBAR_PT;
+            }
+            self.ax.window_crop_top(cg_window_id, host_pid)
+        }
+
+        fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+            self.ax.watch_pid(host_pid)
+        }
+
+        fn unwatch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+            self.ax.unwatch_pid(host_pid)
+        }
+
+        fn event_fd(&self) -> Option<RawFd> {
+            self.ax.event_fd()
+        }
+
+        fn drain_events(&mut self) -> Vec<MacOsEvent> {
+            self.ax.drain_events()
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_impl::{
+    HybridMacBackend, MacOsAxBackend, OwnedTestCocoaWindow, primary_display_geometry,
+};

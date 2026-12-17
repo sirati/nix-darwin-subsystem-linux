@@ -1,0 +1,46 @@
+diff --git a/src/stack.c b/src/stack.c
+index 3382f3e..09b19e1 100644
+--- a/src/stack.c
++++ b/src/stack.c
+@@ -224,7 +224,7 @@ uint64_t build_linux_stack(guest_t *g, uint64_t stack_top,
+      * Plus envp_null(1) + envp(envc) + argv_null(1) + argv(argc) + argc(1) = 3.
+      * Total = 32 + extra + 3 + envc + argc = 35 + extra + envc + argc.
+      * For 16-byte alignment: total must be even. */
+-    int extra = 2 + 2;  /* AT_EXECFN + AT_BASE (both always present) */
++    int extra = 2 + 2 + 4;  /* AT_EXECFN, AT_BASE, AT_SECURE, AT_FLAGS (always present) */
+     if (vdso_base != 0) extra += 2;    /* AT_SYSINFO_EHDR */
+     if (execfd >= 0) extra += 2;       /* AT_EXECFD (binfmt_misc binary fd) */
+     int total_entries = 35 + extra + argc + envc;
+@@ -245,10 +245,15 @@ uint64_t build_linux_stack(guest_t *g, uint64_t stack_top,
+     push_u64(g, &sp, query_hwcap()); push_u64(g, &sp, AT_HWCAP);
+     push_u64(g, &sp, query_hwcap2()); push_u64(g, &sp, AT_HWCAP2);
+ 
+-    push_u64(g, &sp, 1000); push_u64(g, &sp, AT_EGID);
+-    push_u64(g, &sp, 1000); push_u64(g, &sp, AT_GID);
+-    push_u64(g, &sp, 1000); push_u64(g, &sp, AT_EUID);
+-    push_u64(g, &sp, 1000); push_u64(g, &sp, AT_UID);
++    /* The same native identity getuid() and friends report. hl never
++     * changes credentials on exec, so the image is never set-id. glibc and
++     * GLib read AT_SECURE; an absent entry makes getauxval fail ENOENT. */
++    push_u64(g, &sp, 0); push_u64(g, &sp, AT_SECURE);
++    push_u64(g, &sp, getegid()); push_u64(g, &sp, AT_EGID);
++    push_u64(g, &sp, getgid()); push_u64(g, &sp, AT_GID);
++    push_u64(g, &sp, geteuid()); push_u64(g, &sp, AT_EUID);
++    push_u64(g, &sp, getuid()); push_u64(g, &sp, AT_UID);
++    push_u64(g, &sp, 0); push_u64(g, &sp, AT_FLAGS);
+ 
+     push_u64(g, &sp, elf_info->entry + elf_load_base); push_u64(g, &sp, AT_ENTRY);
+     push_u64(g, &sp, elf_info->phnum); push_u64(g, &sp, AT_PHNUM);
+diff --git a/src/stack.h b/src/stack.h
+index 7b5c4b7..0a3c56f 100644
+--- a/src/stack.h
++++ b/src/stack.h
+@@ -33,6 +33,8 @@
+ #define AT_SYSINFO_EHDR 33
+ #define AT_EXECFN  31
+ #define AT_PLATFORM 15
++#define AT_FLAGS   8
++#define AT_SECURE  23
+ 
+ /* Build a Linux-compatible initial stack at the given stack_top.
+  * Passes argc/argv and envp (NULL-terminated array of "KEY=val" strings).

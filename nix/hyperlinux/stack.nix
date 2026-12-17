@@ -1,0 +1,829 @@
+# A complete ARM64 Darwin launcher closure, assembled and cross-built on Linux.
+{ inputs, graphics ? { } }:
+let
+  runtimeInputs = import ./runtime-inputs.nix;
+  t = import ./cross-toolchain.nix { inherit inputs; };
+  pkgs = t.pkgs;
+  nativeSource = inputs.nativeNixpkgs or inputs.nixpkgs;
+  native = import nativeSource { system = "aarch64-darwin"; config.allowUnfree = true; };
+  guest = import inputs.nixpkgs {
+    localSystem = "x86_64-linux";
+    crossSystem = "aarch64-linux";
+    crossOverlays = [ (_final: prev: {
+      # GCC16's target libgomp trips format-truncation under its own -Werror.
+      # Keep the target compiler source unchanged and make warnings nonfatal.
+      gcc16 = prev.gcc16.override {
+        cc = prev.gcc16.cc.overrideAttrs (old: {
+          configureFlags = (old.configureFlags or []) ++ [ "--disable-werror" ];
+        });
+      };
+    }) ];
+    config.allowUnfree = true;
+  };
+  # Use the same target libc source/version for stock apps and custom libraries.
+  # Both stock ARM64 Firefox and glibc are available from the binary cache.
+  guestApps = import inputs.nixpkgs { system = "aarch64-linux"; config.allowUnfree = true; };
+  lib = pkgs.lib;
+  project = lib.fileset.toSource {
+    root = ../..;
+    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../include ];
+  };
+  rustEnv = {
+    SDKROOT = "${t.sdk}";
+    MACOSX_DEPLOYMENT_TARGET = "14.0";
+    CC_aarch64_apple_darwin = "${t.compiler}/bin/aarch64-apple-darwin-cc";
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "${t.compiler}/bin/aarch64-apple-darwin-cc";
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.stdenv.cc}/bin/cc";
+  };
+  backend = t.rustPlatform.buildRustPackage {
+    pname = "wc-hyperlinux-backend"; version = "0.1.0";
+    src = project; cargoLock.lockFile = ../../Cargo.lock;
+    cargoBuildFlags = [ "-p" "wc-hyperlinux" "--lib" "--bin" "wc-hl-shared-peer" ];
+    env = rustEnv; doCheck = false; dontStrip = true;
+    installPhase = ''
+      mkdir -p "$out/lib" "$out/bin"
+      cp target/aarch64-apple-darwin/release/libwc_hyperlinux.a "$out/lib/"
+      cp target/aarch64-apple-darwin/release/wc-hl-shared-peer "$out/bin/"
+      ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$out/bin/wc-hl-shared-peer"
+      ${pkgs.rcodesign}/bin/rcodesign sign "$out/bin/wc-hl-shared-peer"
+    '';
+  };
+  inherit (graphics) hostTools gpuFixtureTools kosmickrisp guestIcd session;
+  hl = t.stdenv.mkDerivation {
+    pname = "hl-waycompose"; version = "0.3.0-rc2";
+    src = import ./source.nix;
+    patches = runtimeInputs.patches;
+    nativeBuildInputs = [ pkgs.gnumake pkgs.python3 pkgs.rcodesign ];
+    dontConfigure = true; dontStrip = true; dontPatchELF = true; dontPatchShebangs = true;
+    postPatch = lib.concatMapStringsSep "\n"
+      (source: "cp ${source} src/${builtins.baseNameOf source}") runtimeInputs.sources;
+    buildPhase = ''
+      runHook preBuild
+      mkdir -p _build
+      for unit in shim vdso_guest; do
+        ${t.compiler}/bin/aarch64-apple-darwin-cc -c src/$unit.S -o _build/$unit.o
+        symbol=shim_bin header=shim_blob.h
+        if [ "$unit" = vdso_guest ]; then symbol=vdso_guest_bin; header=vdso_guest_bin.h; fi
+        ${pkgs.python3}/bin/python3 ${../../scripts/macho-text-blob.py} \
+          _build/$unit.o _build/$unit.bin _build/$header "$symbol"
+      done
+      mkdir -p "$NIX_BUILD_TOP/sign-tools"
+      cp ${../../scripts/codesign-hyperlinux.sh} "$NIX_BUILD_TOP/sign-tools/codesign"
+      substituteInPlace "$NIX_BUILD_TOP/sign-tools/codesign" \
+        --replace-fail '#!/usr/bin/env bash' '#!${pkgs.runtimeShell}'
+      chmod +x "$NIX_BUILD_TOP/sign-tools/codesign"
+      ln -s ${t.compiler}/bin/aarch64-apple-darwin-cc "$NIX_BUILD_TOP/sign-tools/clang"
+      export HL_RCODESIGN=${pkgs.rcodesign}/bin/rcodesign
+      export PATH="$NIX_BUILD_TOP/sign-tools:$PATH"
+      make hl WC_HYPERLINUX_LIB=${backend}/lib/libwc_hyperlinux.a
+      runHook postBuild
+    '';
+    installPhase = ''
+      mkdir -p "$out/bin"
+      cp _build/hl "$out/bin/hl"
+      ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$out/bin/hl"
+      ${pkgs.rcodesign}/bin/rcodesign sign --entitlements-xml-file entitlements.plist "$out/bin/hl"
+    '';
+  };
+  compositor = import ./compositor.nix {
+    inherit pkgs;
+    nativeBash = native.bashNonInteractive;
+    nativeHostTools = hostTools;
+    nativeBrokerTools = gpuFixtureTools;
+    nativeDriverManifest = "${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json";
+    nativeVulkanLoader = "${native.vulkan-loader}/lib/libvulkan.1.dylib";
+  };
+  # Font files and fontconfig XML are architecture independent.
+  # Explicit generic aliases and default sans-serif fallback are required
+  # because the rooted Hyper Linux sysroot has no /etc/fonts/conf.d rules;
+  # without them fontconfig falls back alphabetically to DejaVu Serif / Math.
+  guestFontsConf = pkgs.writeText "fonts.conf" ''
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <description>Hyper Linux guest fontconfig</description>
+
+      <dir>${pkgs.dejavu_fonts}/share/fonts</dir>
+      <dir prefix="xdg">fonts</dir>
+
+      <cachedir prefix="xdg">fontconfig</cachedir>
+      <cachedir>/tmp/fontconfig-cache</cachedir>
+
+      <match target="pattern">
+        <test qual="any" name="family"><string>mono</string></test>
+        <edit name="family" mode="assign" binding="same"><string>monospace</string></edit>
+      </match>
+      <match target="pattern">
+        <test qual="any" name="family"><string>sans serif</string></test>
+        <edit name="family" mode="assign" binding="same"><string>sans-serif</string></edit>
+      </match>
+      <match target="pattern">
+        <test qual="any" name="family"><string>sans</string></test>
+        <edit name="family" mode="assign" binding="same"><string>sans-serif</string></edit>
+      </match>
+      <match target="pattern">
+        <test qual="any" name="family"><string>system ui</string></test>
+        <edit name="family" mode="assign" binding="same"><string>system-ui</string></edit>
+      </match>
+
+      <!-- Common web and desktop UI font aliases (before generic expansion) -->
+      <alias>
+        <family>Helvetica</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Arial</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Inter</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Cantarell</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Ubuntu</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Noto Sans</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Liberation Sans</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Segoe UI</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>-apple-system</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>BlinkMacSystemFont</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>SF Pro</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>SF Pro Text</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>SF Pro Display</family>
+        <default><family>sans-serif</family></default>
+      </alias>
+      <alias>
+        <family>Times</family>
+        <default><family>serif</family></default>
+      </alias>
+      <alias>
+        <family>Times New Roman</family>
+        <default><family>serif</family></default>
+      </alias>
+      <alias>
+        <family>Georgia</family>
+        <default><family>serif</family></default>
+      </alias>
+      <alias>
+        <family>Noto Serif</family>
+        <default><family>serif</family></default>
+      </alias>
+      <alias>
+        <family>Liberation Serif</family>
+        <default><family>serif</family></default>
+      </alias>
+      <alias>
+        <family>Courier</family>
+        <default><family>monospace</family></default>
+      </alias>
+      <alias>
+        <family>Courier New</family>
+        <default><family>monospace</family></default>
+      </alias>
+      <alias>
+        <family>Consolas</family>
+        <default><family>monospace</family></default>
+      </alias>
+      <alias>
+        <family>Menlo</family>
+        <default><family>monospace</family></default>
+      </alias>
+      <alias>
+        <family>Monaco</family>
+        <default><family>monospace</family></default>
+      </alias>
+      <alias>
+        <family>SF Mono</family>
+        <default><family>monospace</family></default>
+      </alias>
+      <alias>
+        <family>Liberation Mono</family>
+        <default><family>monospace</family></default>
+      </alias>
+
+      <!-- Default generic fallback: prefer sans-serif before serif -->
+      <match target="pattern">
+        <test qual="all" name="family" compare="not_eq"><string>sans-serif</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>serif</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>monospace</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>system-ui</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>ui-sans-serif</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>ui-serif</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>ui-monospace</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>DejaVu Sans</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>DejaVu Serif</string></test>
+        <test qual="all" name="family" compare="not_eq"><string>DejaVu Sans Mono</string></test>
+        <edit name="family" mode="append_last"><string>sans-serif</string></edit>
+      </match>
+
+      <!-- Generic family preferences (expanded after alias/fallback assignment) -->
+      <alias>
+        <family>sans-serif</family>
+        <prefer><family>DejaVu Sans</family></prefer>
+      </alias>
+      <alias>
+        <family>system-ui</family>
+        <prefer><family>DejaVu Sans</family></prefer>
+      </alias>
+      <alias>
+        <family>ui-sans-serif</family>
+        <prefer><family>DejaVu Sans</family></prefer>
+      </alias>
+      <alias>
+        <family>serif</family>
+        <prefer><family>DejaVu Serif</family></prefer>
+      </alias>
+      <alias>
+        <family>ui-serif</family>
+        <prefer><family>DejaVu Serif</family></prefer>
+      </alias>
+      <alias>
+        <family>monospace</family>
+        <prefer><family>DejaVu Sans Mono</family></prefer>
+      </alias>
+      <alias>
+        <family>ui-monospace</family>
+        <prefer><family>DejaVu Sans Mono</family></prefer>
+      </alias>
+
+      <match target="font">
+        <edit name="antialias" mode="assign"><bool>true</bool></edit>
+        <edit name="hinting" mode="assign"><bool>true</bool></edit>
+        <edit name="hintstyle" mode="assign"><const>hintslight</const></edit>
+      </match>
+
+      <include ignore_missing="yes">/etc/fonts/conf.d</include>
+
+      <config>
+        <rescan><int>30</int></rescan>
+      </config>
+    </fontconfig>
+  '';
+  guestMesa = guest.callPackage ./mesa-zink-va.nix { };
+  mkApp = import ./mk-app.nix {
+    inherit pkgs hl hlContainerTools hostTools compositor;
+    fontsConf = guestFontsConf;
+    guestPkgs = guestApps;
+    inherit guestIcd guestMesa;
+    nativeBash = native.bashNonInteractive;
+    sessionServices = session.package;
+  };
+  firefox = mkApp { name = "hyperlinux-firefox"; program = guestApps.firefox; };
+  # The fixture uses only this sysroot; it starts its own compositor and hl.
+  # Stock, unmodified third-party Wayland GPU clients from the same app set.
+  stockVkmark = guestApps.vkmark;
+  stockGlmark2 = guestApps.glmark2;
+  stockLibvaUtils = guestApps.libva-utils;
+  waylandGpuFixture = mkApp {
+    name = "hl-wayland-gpu-fixture"; program = waylandGpuClients;
+    guestPackages = [ stockVkmark stockGlmark2 stockLibvaUtils ];
+    waylandSocket = "wayland-fx"; gpuSocket = "gpu"; timeout = 30;
+  };
+  waylandGpuFixtureRoot = waylandGpuFixture.root;
+  waylandGpuFixtureRunner = waylandGpuFixture.runner;
+  waylandGpuController = pkgs.writeTextFile {
+    name = "hl-wayland-gpu-fixture"; executable = true;
+    destination = "/bin/hl-wayland-gpu-fixture";
+    text = lib.replaceStrings
+      [ "#!/bin/bash" "@HL@" "@TOOLS@" "@RUNNER@" "@CLIENTS@" "@KK@" "@LOADER@" "@GLMARK2@" "@VKMARK@" "@CHECK@" ]
+      [ "#!${native.bashNonInteractive}/bin/bash" "${hl}" "${gpuFixtureTools}" "${waylandGpuFixtureRunner}"
+        "${waylandGpuClients}" "${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+        "${native.vulkan-loader}/lib/libvulkan.1.dylib" "${stockGlmark2}" "${stockVkmark}"
+        "${../../scripts/hl-wayland-gpu-check.sh}" ]
+      (builtins.readFile ./wayland-gpu-fixture.sh);
+  };
+  probeClient = guest.callPackage ./client-probe.nix { };
+  renderClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-render-client"; source = ./render-client.c;
+  };
+  nativeFaultClients = t.stdenv.mkDerivation {
+    pname = "hl-native-fault-clients"; version = "0.1.0";
+    dontUnpack = true; dontStrip = true;
+    nativeBuildInputs = [ pkgs.rcodesign ];
+    buildPhase = ''
+      ${t.compiler}/bin/aarch64-apple-darwin-cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I${./.} \
+        ${./copy-fault-check.c} ${./hl_copy.c} -o hl-copy-fault-check
+      ${t.compiler}/bin/aarch64-apple-darwin-cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I${./.} \
+        ${./atomic-fault-check.c} ${./hl_atomic.c} -o hl-atomic-fault-check
+    '';
+    installPhase = ''
+      mkdir -p "$out/bin"
+      for program in hl-copy-fault-check hl-atomic-fault-check; do
+        cp "$program" "$out/bin/$program"
+        ${pkgs.rcodesign}/bin/rcodesign sign "$out/bin/$program"
+      done
+    '';
+  };
+  # Stage-2 admission guard (hl_hvmap.c). The classifier table runs here on
+  # Linux; the Darwin dry run links no Hypervisor.framework and needs no
+  # entitlement, so it cannot reach HVF.
+  hvmapClassifyCheck = pkgs.runCommandCC "hl-hvmap-classify-check" { } ''
+    cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -I${./.} \
+      ${./hvmap-classify-check.c} ${./hl_hvmap.c} -o check
+    ./check > "$out"
+    cat "$out"
+  '';
+  forkSafetyCheck = pkgs.stdenv.mkDerivation {
+    pname = "hl-safe-fork-portable-check"; version = "0.1.0";
+    src = import ./source.nix;
+    patches = runtimeInputs.patches;
+    nativeBuildInputs = [ pkgs.python3 ];
+    dontConfigure = true;
+    buildPhase = ''
+      python3 - <<'PYCODE'
+      from pathlib import Path
+      s = Path('src/thread.c').read_text()
+      start = s.index('static _Atomic int quiesce_requested;')
+      end = s.index('void thread_free_sp_el1', start)
+      register_start = s.index('void thread_register_main(')
+      register_end = s.index('thread_entry_t *thread_alloc(', register_start)
+      alloc_start = s.index('uint64_t thread_alloc_sp_el1(')
+      alloc_end = s.index('void thread_for_each_locked(', alloc_start)
+      Path('fork-quiesce.inc').write_text(s[start:end] + s[register_start:register_end] + s[alloc_start:alloc_end])
+      s = Path('src/guest.c').read_text()
+      enum_start = s.index('int guest_get_used_regions(')
+      enum_end = s.index('/* ---------- Semantic region tracking', enum_start)
+      snap_start = s.index('int guest_fork_snapshot(')
+      snap_end = s.index('int guest_init_from_shm(', snap_start)
+      Path('fork-state.inc').write_text(s[enum_start:enum_end] + s[snap_start:snap_end])
+      s = Path('src/syscall_shm.c').read_text()
+      a = s.index('typedef struct {\n    int used;')
+      b = s.index('} hl_shm_seg_t;', a) + len('} hl_shm_seg_t;')
+      h = Path('src/syscall_shm.h').read_text()
+      c = h.index('typedef struct {')
+      d = h.index('} hl_shm_fork_rec_t;', c) + len('} hl_shm_fork_rec_t;')
+      Path('sysv-types.inc').write_text(s[a:b] + '\n' + h[c:d])
+      a = s.index('int\nhl_shm_fork_import(')
+      Path('sysv-import.inc').write_text(s[a:])
+      h = Path('src/syscall_proc.h').read_text()
+      a = h.index('typedef struct {')
+      b = h.index('} proc_entry_t;', a) + len('} proc_entry_t;')
+      sh = Path('src/syscall_signal.h').read_text()
+      c = sh.index('typedef struct {\n    int32_t si_signo;')
+      d = sh.index('} linux_siginfo_t;', c) + len('} linux_siginfo_t;')
+      Path('notify-types.inc').write_text(h[a:b] + '\n' + sh[c:d])
+      s = Path('src/syscall_signal.c').read_text()
+      a = s.index('void signal_queue(int signum)')
+      b = s.index('void signal_set_fault_info', a)
+      c = s.index('void signal_consume(int signum)')
+      d = s.index('/* Signals this thread', c)
+      Path('notify-signals.inc').write_text(s[a:b] + s[c:d])
+      s = Path('src/syscall_proc.c').read_text()
+      a = s.index('static int proc_collect_status_unlocked')
+      b = s.index('/* VFORK waits', a)
+      Path('notify-observer.inc').write_text(s[a:b])
+      a = s.index('int proc_register_child_status(')
+      b = s.index('int proc_signal_child(', a)
+      Path('notify-register.inc').write_text(s[a:b])
+      PYCODE
+      cc -std=c11 -O2 -Wall -Wextra -Werror -I${./.} \
+        ${./fork-copy-check.c} ${./hl_fork_copy.c} -o fork-copy-check
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. \
+        ${./fork-quiesce-check.c} -o fork-quiesce-check
+      cc -std=c11 -O2 -Wall -Wextra -Werror -I. -I${./.} \
+        ${./fork-state-check.c} ${./hl_fork_copy.c} -o fork-state-check
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. \
+        ${./fork-quiesce-io-check.c} -o fork-quiesce-io-check
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. \
+        ${./fork-sysv-import-check.c} -o fork-sysv-import-check
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread \
+        ${./fork-snapshot-client.c} -o fork-snapshot-client
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I. \
+        ${./child-notify-check.c} -o child-notify-check
+      checkDir="$PWD"
+      mkdir -p "$TMPDIR/isolated"
+      cd "$TMPDIR/isolated"
+      export HOME="$PWD" XDG_CONFIG_HOME="$PWD/config" XDG_DATA_HOME="$PWD/data" XDG_STATE_HOME="$PWD/state"
+      "$checkDir/fork-copy-check" > "$TMPDIR/copy-result"
+      "$checkDir/fork-quiesce-check" > "$TMPDIR/quiesce-result"
+      "$checkDir/fork-state-check" > "$TMPDIR/state-result"
+      "$checkDir/fork-snapshot-client" > "$TMPDIR/client-result"
+      "$checkDir/fork-quiesce-io-check" > "$TMPDIR/io-result"
+      "$checkDir/fork-sysv-import-check" > "$TMPDIR/sysv-result"
+      "$checkDir/child-notify-check" > "$TMPDIR/notify-result"
+    '';
+    installPhase = ''
+      cat "$TMPDIR/copy-result" "$TMPDIR/quiesce-result" "$TMPDIR/state-result" "$TMPDIR/client-result" "$TMPDIR/io-result" "$TMPDIR/sysv-result" "$TMPDIR/notify-result" > "$out"
+      cat "$out"
+    '';
+  };
+  hvmapGuardCheck = t.stdenv.mkDerivation {
+    pname = "hl-hvmap-guard-check"; version = "0.1.0";
+    dontUnpack = true; dontStrip = true;
+    nativeBuildInputs = [ pkgs.rcodesign ];
+    buildPhase = ''
+      ${t.compiler}/bin/aarch64-apple-darwin-cc -std=c11 -O2 -Wall -Wextra -Werror -I${./.} \
+        ${./hvmap-guard-check.c} ${./hl_hvmap.c} -o hl-hvmap-guard-check
+      if grep -aq /Frameworks/Hypervisor.framework/ hl-hvmap-guard-check; then
+        echo "hl-hvmap-guard-check must not link Hypervisor.framework" >&2; exit 1
+      fi
+    '';
+    installPhase = ''
+      mkdir -p "$out/bin"
+      cp hl-hvmap-guard-check "$out/bin/"
+      ${pkgs.rcodesign}/bin/rcodesign sign "$out/bin/hl-hvmap-guard-check"
+    '';
+  };
+  zinkClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-zink-client"; source = ./zink-client.c;
+    buildInputs = [ guestApps.libglvnd ];
+    linkFlags = [ "-lEGL" "-lGLESv2" ];
+  };
+  waylandGpuClients = guest.callPackage ./wayland-clients.nix { appPackages = guestApps; };
+  accessClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-shared-access-client"; source = ./shared-access-client.c;
+  };
+  fatalBusWaitClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-fatal-bus-wait-client"; source = ./fatal-bus-wait-client.c;
+  };
+  asyncFaultClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-async-fault-client"; source = ./async-fault-client.c;
+    linkFlags = [ "-pthread" ];
+  };
+  seqpacketAliasClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-seqpacket-alias-client"; source = ./seqpacket-alias-client.c;
+  };
+  dcZvaClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-dc-zva-client"; source = ./dc-zva-client.c;
+  };
+  primaryOutputClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-primary-output-authority-client"; source = ./primary-output-authority-client.c;
+  };
+  ptracePstateClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-ptrace-pstate-client"; source = ./ptrace-pstate-client.c;
+    linkFlags = [ "-pthread" ];
+  };
+  seqpacketCleanupClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-seqpacket-cleanup-client"; source = ./seqpacket-cleanup-client.c;
+  };
+  seqpacketClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-seqpacket-client"; source = ./seqpacket-client.c;
+    linkFlags = [ "-pthread" ];
+  };
+  externalFaultClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-external-fault-client"; source = ./external-fault-client.c;
+  };
+  controlLifecycleClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-control-lifecycle-client"; source = ./control-lifecycle-client.c;
+    linkFlags = [ "-pthread" ];
+  };
+  controlClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-control-access-client"; source = ./control-access-client.c;
+  };
+  seccompClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-seccomp-client"; source = ./seccomp-client.c;
+    linkFlags = [ "-pthread" ];
+  };
+  scmManyClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-scm-many-client"; source = ./scm-many-client.c;
+  };
+  memfdRoClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-memfd-ro-client"; source = ./memfd-ro-client.c;
+  };
+  shmSmallClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-shm-small-client"; source = ./shm-small-client.c;
+  };
+  auxvClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-auxv-client"; source = ./auxv-client.c;
+  };
+  forkSnapshotClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-fork-snapshot-client"; source = ./fork-snapshot-client.c;
+    linkFlags = [ "-pthread" ];
+  };
+  namespaceClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-namespace-client"; source = ./namespace-client.c;
+    linkFlags = [ "-pthread" ];
+  };
+  socketClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-socket-client"; source = ./socket-client.c;
+  };
+  probeRoot = pkgs.runCommand "hyperlinux-probe-sysroot" {} ''
+    mkdir -p "$out/lib"
+    ln -s ${guest.glibc}/lib/ld-linux-aarch64.so.1 "$out/lib/ld-linux-aarch64.so.1"
+  '';
+  probeRunner = pkgs.writeTextFile {
+    name = "hyperlinux-probe-runner"; executable = true;
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      fixture="''${HL_NATIVE_FIXTURE:-$(dirname "$2")}"
+      mkdir -p "$fixture/tmp"
+      export TMPDIR=/tmp
+      exec ${hl}/bin/hl --timeout 30 --audio-backend null --fs-mode=rooted --isolated --sysroot ${probeRoot} \
+        --guest-home /home/user --guest-cwd /home/user \
+        --bind "$HOME:/home/user" --bind "$fixture:$fixture" --bind "$fixture/tmp:/tmp" \
+        --bind "/nix/store:/nix/store:ro" "$@"
+    '';
+  };
+  probe = pkgs.writeTextFile {
+    name = "hyperlinux-shared-probe"; executable = true;
+    destination = "/bin/hyperlinux-shared-probe";
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      export HL_SHARED_PEER=${backend}/bin/wc-hl-shared-peer
+      export HL_SHARED_CLIENT=${probeClient}/bin/hl-shared-client
+      export HL_RUNNER=${probeRunner}
+      export HL_PROBE_ROOT="''${HL_PROBE_ROOT:-/tmp}"
+      ${native.bashNonInteractive}/bin/bash ${../../scripts/hl-shared-probe.sh}
+      fixture=$(mktemp -d "$HL_PROBE_ROOT/hl-render.XXXXXXXX")
+      trap 'rm -rf -- "$fixture"' EXIT
+      mkdir -p "$fixture"/{home,config,data,state,runtime}
+      chmod 700 "$fixture/runtime"
+      export HOME="$fixture/home" XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data"
+      export XDG_STATE_HOME="$fixture/state" XDG_RUNTIME_DIR="$fixture/runtime" HL_NATIVE_FIXTURE="$fixture"
+      "$HL_RUNNER" ${renderClient}/bin/hl-render-client
+      "$HL_RUNNER" ${socketClient}/bin/hl-socket-client
+      "$HL_RUNNER" ${seqpacketClient}/bin/hl-seqpacket-client
+      ${nativeFaultClients}/bin/hl-copy-fault-check
+      ${nativeFaultClients}/bin/hl-atomic-fault-check
+      "$HL_RUNNER" ${accessClient}/bin/hl-shared-access-client
+      "$HL_RUNNER" ${accessClient}/bin/hl-shared-access-client --guest-map-fault
+      "$HL_RUNNER" ${externalFaultClient}/bin/hl-external-fault-client handled
+      "$HL_RUNNER" ${externalFaultClient}/bin/hl-external-fault-client pending
+      "$HL_RUNNER" ${asyncFaultClient}/bin/hl-async-fault-client
+      "$HL_RUNNER" ${accessClient}/bin/hl-shared-access-client --guest-readonly-write
+      "$HL_RUNNER" ${accessClient}/bin/hl-shared-access-client --guest-readonly-exec
+      for mode in --readonly-shared --readonly-shared-write --readonly-shared-truncate; do
+        "$HL_RUNNER" ${accessClient}/bin/hl-shared-access-client "$mode"
+      done
+      for address in 0x100000 0x3c0000 0x3ff000; do
+        for mode in --syscalls --cpu-read --cpu-write --cpu-exec; do
+          "$HL_RUNNER" ${controlClient}/bin/hl-control-access-client "$mode" "$address"
+        done
+      done
+      for address in 0xe000 0xf000; do
+        "$HL_RUNNER" ${controlClient}/bin/hl-control-access-client --syscalls "$address"
+        "$HL_RUNNER" ${controlClient}/bin/hl-control-access-client --cpu-write "$address"
+      done
+      for mode in --basic --backend-denial --trap --tsync --stacked --tsync-divergent --kill-thread --arguments --wait-status --proc-status; do
+        "$HL_RUNNER" ${seccompClient}/bin/hl-seccomp-client "$mode"
+      done
+    '';
+  };
+  hlContainerTools = t.rustPlatform.buildRustPackage {
+    pname = "wc-hl-container-tools"; version = "0.1.0";
+    src = project; cargoLock.lockFile = ../../Cargo.lock;
+    cargoBuildFlags = [
+      "-p" "wc-hl-container" "--bin" "wc-hl-manager"
+      "-p" "wc-macos-window-bridge" "--bin" "wc-macos-window-bridge"
+      "-p" "wc-net-broker" "--bin" "wc-net-broker" "--bin" "wc-net-iface"
+      "-p" "wc-neo-testrunner" "--bin" "wc-neo-testrunner"
+    ];
+    env = rustEnv; doCheck = false; dontStrip = true;
+    installPhase = ''
+      mkdir -p "$out/bin"
+      release=target/aarch64-apple-darwin/release
+      cp "$release/wc-hl-manager" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
+        "$release/wc-net-broker" "$release/wc-net-iface" "$out/bin/"
+      for program in "$out"/bin/*; do
+        ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$program"
+        ${pkgs.rcodesign}/bin/rcodesign sign "$program"
+      done
+    '';
+  };
+  neoTestRunnerUi = t.stdenv.mkDerivation {
+    pname = "wc-neo-testrunner-ui"; version = "0.1.0";
+    dontUnpack = true; dontConfigure = true; dontStrip = true;
+    dontPatchELF = true; dontPatchShebangs = true;
+    nativeBuildInputs = [ pkgs.rcodesign ];
+    buildPhase = ''
+      ${t.compiler}/bin/aarch64-apple-darwin-clang -O2 -Wall -Wextra -fobjc-arc \
+        -ObjC ${./neo-testrunner-ui.m} -framework Cocoa -o neo-testrunner-ui
+    '';
+    installPhase = ''
+      mkdir -p "$out/bin" "$out/Applications/NeoTestRunner.app/Contents/MacOS"
+      cp neo-testrunner-ui "$out/bin/neo-testrunner-ui"
+      cp neo-testrunner-ui "$out/Applications/NeoTestRunner.app/Contents/MacOS/neo-testrunner-ui"
+      cat > "$out/Applications/NeoTestRunner.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>neo-testrunner-ui</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.waycompose.neo-testrunner</string>
+  <key>CFBundleName</key>
+  <string>Waycompose Neo Test Runner</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+      ${pkgs.rcodesign}/bin/rcodesign sign "$out/bin/neo-testrunner-ui"
+      ${pkgs.rcodesign}/bin/rcodesign sign "$out/Applications/NeoTestRunner.app"
+    '';
+  };
+  hvEntitlements = pkgs.writeText "hl-hv-entitlements.plist" ''
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>com.apple.security.hypervisor</key>
+        <true/>
+    </dict>
+    </plist>
+  '';
+  vmLimitProbe = t.stdenv.mkDerivation {
+    pname = "hl-vm-limit-probe"; version = "0.1.0";
+    dontUnpack = true; dontConfigure = true; dontStrip = true;
+    dontPatchELF = true; dontPatchShebangs = true;
+    nativeBuildInputs = [ pkgs.rcodesign ];
+    buildPhase = ''
+      ${t.compiler}/bin/aarch64-apple-darwin-cc -O2 -Wall -Wextra \
+        ${./hl-vm-limit-probe.c} -framework Hypervisor -o hl-vm-limit-probe
+    '';
+    installPhase = ''
+      mkdir -p "$out/bin"
+      cp hl-vm-limit-probe "$out/bin/hl-vm-limit-probe"
+      ${pkgs.rcodesign}/bin/rcodesign sign --entitlements-xml-file ${hvEntitlements} "$out/bin/hl-vm-limit-probe"
+    '';
+  };
+  cgroupSystemdClient = guest.callPackage ./client-probe.nix {
+    programName = "hl-cgroup-systemd-client"; source = ./cgroup-systemd-client.c;
+  };
+  liveIdleCpuHelper = ''
+    wc_check_live_idle_cpu() {
+      local label="''${1:?idle-cpu label}"
+      if [[ -n "''${WC_IDLE_CPU_REQUEST_FILE:-}" && -n "''${WC_IDLE_CPU_RESULT_FILE:-}" ]]; then
+        local req_tmp="''${WC_IDLE_CPU_REQUEST_FILE}.tmp.$$"
+        rm -f "$WC_IDLE_CPU_RESULT_FILE" "$req_tmp"
+        printf '%s\n' "$label" > "$req_tmp"
+        mv -f "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
+        local wait_secs="''${WC_IDLE_CPU_WAIT_SECS:-60}"
+        local deadline=$((SECONDS + wait_secs))
+        while [[ ! -f "$WC_IDLE_CPU_RESULT_FILE" ]]; do
+          if (( SECONDS >= deadline )); then
+            echo "[live-idle-cpu] ERROR: timed out waiting ''${wait_secs}s for $WC_IDLE_CPU_RESULT_FILE ($label)" >&2
+            return 1
+          fi
+          sleep 0.1
+        done
+        local res
+        res=$(cat "$WC_IDLE_CPU_RESULT_FILE")
+        echo "[live-idle-cpu] $label: $res"
+        return 0
+      fi
+      local runner_bin="''${WC_NEO_TESTRUNNER_BIN:-}"
+      if [[ -z "$runner_bin" || ! -x "$runner_bin" ]]; then
+        if [[ -x "${hlContainerTools}/bin/wc-neo-testrunner" ]]; then
+          runner_bin="${hlContainerTools}/bin/wc-neo-testrunner"
+        elif command -v wc-neo-testrunner >/dev/null 2>&1; then
+          runner_bin=$(command -v wc-neo-testrunner)
+        fi
+      fi
+      if [[ -z "$runner_bin" || ! -x "$runner_bin" ]]; then
+        echo "[live-idle-cpu] ERROR: wc-neo-testrunner binary not found for standalone idle-cpu check ($label)" >&2
+        return 1
+      fi
+      "$runner_bin" idle-cpu \
+        --label "$label" \
+        --settle-secs "''${WC_IDLE_CPU_SETTLE_SECS:-3}" \
+        --window-secs "''${WC_IDLE_CPU_WINDOW_SECS:-5}" \
+        --max-proc-pct "''${WC_IDLE_CPU_MAX_PROC_PCT:-1.0}" \
+        --max-total-pct "''${WC_IDLE_CPU_MAX_TOTAL_PCT:-1.0}"
+    }
+  '';
+  neoSuiteCgroupWrapper = pkgs.writeTextFile {
+    name = "hl-run-cgroup-systemd-test"; executable = true;
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      fixture=$(mktemp -d /tmp/hl-cg-suite.XXXXXXXX)
+      sock="$fixture/mgr.sock"
+      mkdir -p "$fixture"/{home,config,data,state,runtime,tmp}
+      chmod 700 "$fixture/runtime"
+      ${hlContainerTools}/bin/wc-hl-manager --socket "$sock" --name neo-suite >"$fixture/mgr.log" 2>&1 &
+      mgr_pid=$!
+      trap 'kill "$mgr_pid" 2>/dev/null || true; wait "$mgr_pid" 2>/dev/null || true; rm -rf -- "$fixture"' EXIT
+      for _ in $(seq 1 50); do
+        [ -S "$sock" ] && break
+        sleep 0.05
+      done
+      [ -S "$sock" ]
+      export HOME="$fixture/home" XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data"
+      export XDG_STATE_HOME="$fixture/state" XDG_RUNTIME_DIR="$fixture/runtime" HL_NATIVE_FIXTURE="$fixture"
+      export HL_CONTAINER_SOCKET="$sock"
+      ${probeRunner} ${cgroupSystemdClient}/bin/hl-cgroup-systemd-client
+      ${liveIdleCpuHelper}
+      wc_check_live_idle_cpu "hl-cgroup-systemd-test"
+    '';
+  };
+  neoSuiteHlWrap = pkgs.writeTextFile {
+    name = "hl-run-isolated-guest"; executable = true;
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      fixture=$(mktemp -d /tmp/hl-neo-test.XXXXXXXX)
+      trap 'rm -rf -- "$fixture"' EXIT
+      mkdir -p "$fixture"/{home,config,data,state,runtime,tmp}
+      chmod 700 "$fixture/runtime"
+      export HOME="$fixture/home" XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data"
+      export XDG_STATE_HOME="$fixture/state" XDG_RUNTIME_DIR="$fixture/runtime" HL_NATIVE_FIXTURE="$fixture"
+      exec ${probeRunner} "$@"
+    '';
+  };
+  guestMacosAppLaunch = guest.rustPlatform.buildRustPackage {
+    pname = "wc-macos-app-launch"; version = "0.1.0";
+    src = project; cargoLock.lockFile = ../../Cargo.lock;
+    cargoBuildFlags = [ "-p" "wc-hl-container" "--bin" "wc-macos-app-launch" ];
+    doCheck = false;
+    installPhase = ''
+      mkdir -p "$out/bin"
+      cp target/${guest.stdenv.hostPlatform.rust.rustcTarget}/release/wc-macos-app-launch "$out/bin/"
+    '';
+  };
+  arm32Qemu = import ./arm32-exec.nix { inherit pkgs; };
+  desktopContainer = import ./desktop-container.nix {
+    inherit pkgs guest guestApps native hl hlContainerTools gpuFixtureTools
+      kosmickrisp compositor guestIcd guestMesa guestFontsConf
+      waylandGpuClients waylandGpuController guestMacosAppLaunch arm32Qemu;
+    sessionServices = session.package;
+  };
+  wineContainer = import ./wine-container.nix {
+    inherit pkgs guestApps native hl hlContainerTools compositor guestIcd guestMesa guestFontsConf;
+    sessionServices = session.package;
+  };
+  gnomeContainer = import ./gnome-container.nix {
+    inherit pkgs guestApps native hl hlContainerTools gpuFixtureTools
+      kosmickrisp compositor guestIcd guestMesa;
+    sessionServices = session.package;
+  };
+  podmanContainer = import ./podman-container.nix {
+    inherit pkgs guestApps native hl hlContainerTools;
+  };
+  neoTestManifest = pkgs.writeText "hyperlinux-neo-suite.manifest" ''
+    # name	timeout_secs	risk	command
+    hl-cross-box-eventfd-inotify	35	medium	${desktopContainer.testCrossBoxEventfdInotify}
+    hl-lepton-binder-ashmem-arm64	35	medium	${desktopContainer.testLeptonBinderAshmem}
+    hl-dbus-unmodified-cross-box	35	medium	${desktopContainer.testDbusUnmodified}
+    hl-pipewire-unmodified-cross-box	35	medium	${desktopContainer.testPipewireUnmodified}
+    hl-systemd-unmodified	45	medium	${desktopContainer.testSystemdUnmodified}
+    hl-zero-copy-gpu-vulkan	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture vulkan
+    hl-zero-copy-gpu-egl	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture egl
+    hl-zero-copy-gpu-glmark2	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture glmark2
+    hl-zero-copy-gpu-vkmark	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture vkmark
+    hl-xwayland-satellite-x11	45	medium	${desktopContainer.testXwaylandSatellite}
+    hl-kwin-wayland-compositor	55	medium	${desktopContainer.testKwinWayland}
+    hl-macos-apps-desktop-bridge	35	medium	${desktopContainer.testMacosAppsDesktopBridge}
+    hl-macos-window-proxy-kwin	55	medium	${desktopContainer.testMacosWindowProxyKwin}
+    hl-linux-to-mac-apps-separation	35	medium	${desktopContainer.testLinuxToMacAppsSeparation}
+    hl-lepton-android13-gapps-apps	300	medium	${desktopContainer.testLeptonAndroid13GappsApps}
+  '';
+  neoTestSuite = pkgs.writeTextFile {
+    name = "hyperlinux-neo-suite"; executable = true;
+    destination = "/bin/hyperlinux-neo-suite";
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      LOG_PATH="''${HL_NEO_LOG:-/tmp/hyperlinux-neo-suite.jsonl}"
+      EXTRA_ARGS=("$@")
+      exec ${hlContainerTools}/bin/wc-neo-testrunner \
+        --manifest ${neoTestManifest} \
+        --log "$LOG_PATH" \
+        --title "Waycompose Hyper Linux ARM64 Suite" \
+        --ui-app ${neoTestRunnerUi}/Applications/NeoTestRunner.app \
+        --shell ${native.bashNonInteractive}/bin/bash \
+        "''${EXTRA_ARGS[@]}"
+    '';
+  };
+in {
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer podmanContainer arm32Qemu;
+  inherit hl backend hostTools kosmickrisp session compositor firefox probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
+  hyperlinux-podman = podmanContainer.podmanLauncher;
+  hyperlinux-podman-test = podmanContainer.testPodmanNixosDaemon;
+}

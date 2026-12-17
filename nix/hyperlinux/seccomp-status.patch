@@ -1,0 +1,38 @@
+diff --git a/src/proc_emulation.c b/src/proc_emulation.c
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -25,6 +25,7 @@
+ #include "fd_object.h"
+ #include "thread.h"          /* thread_active_count */
+ #include "hl_ns.h"
++#include "hl_seccomp.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -197,6 +198,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+         int threads = thread_active_count();
+         char cap_lines[512];
+         hl_ns_status_lines(cap_lines, sizeof(cap_lines));
++        char seccomp_lines[128];
++        if (hl_seccomp_status_lines(seccomp_lines, sizeof(seccomp_lines)) < 0) return -1;
+         char buf[2048];
+         int len = snprintf(buf, sizeof(buf),
+             "Name:\t%.15s\n"
+@@ -212,7 +215,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+             "VmSize:\t%llu kB\n"
+             "VmRSS:\t%llu kB\n"
+             "Threads:\t%d\n"
+-            "%s",
++            "%s%s",
+             name,
+             (long long)proc_get_pid(),
+             (long long)proc_get_pid(),
+@@ -223,7 +226,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+             (unsigned long long)vm_size_kb,
+             (unsigned long long)vm_size_kb,
+             (unsigned long long)vm_rss_kb,
+-            threads, cap_lines);
++            threads, cap_lines, seccomp_lines);
+         if (len < 0) len = 0;
+         if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
+         return proc_synthetic_fd(buf, len);

@@ -1,0 +1,31 @@
+//! Native Rust container engine for Hyper Linux (`hl`).
+//!
+//! Moves Linux kernel simulation (seccomp-BPF, cgroupfs v2, namespaces,
+//! container process table / subreaper / `/proc`, cross-box `eventfd` for
+//! PipeWire and D-Bus, and Android Binder for Lepton) out of C into Rust.
+//!
+//! Security model: OS user identity (`getpeereid` / `SO_PEERCRED`) and `0600`
+//! Unix domain sockets only; no cryptography.
+#![cfg(unix)]
+
+pub mod android_lmkd;
+pub mod android_logdw;
+pub mod binder;
+pub mod cgroup;
+pub mod client;
+pub mod daemon;
+pub mod drm;
+pub mod evdev;
+pub mod eventfd;
+pub mod host_exec;
+pub mod hw_bluetooth;
+pub mod hw_bridge;
+pub mod hw_wifi;
+pub mod kms_presenter;
+pub mod linux_to_mac_apps;
+pub mod macos_apps;
+pub mod ns;
+pub mod protocol;
+pub mod route;
+pub mod seccomp;
+pub mod uevent;

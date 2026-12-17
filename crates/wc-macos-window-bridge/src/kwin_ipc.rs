@@ -1,0 +1,747 @@
+//! Unix domain socket JSON-lines IPC server and client for KWin geometry/state
+//! events and bridge control RPCs (`$session/kwin-window-bridge.sock`).
+//!
+//! Uses a self-contained RFC 8259 JSON parser and encoder so the crate needs
+//! zero external dependencies beyond `libc` (and `objc2` on macOS).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+use crate::geometry::{Rect, TrackedMacWindow};
+
+// -------------------------------------------------- Minimal RFC 8259 JSON ---
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(&self) -> Option<i32> {
+        self.as_f64().map(|n| n.round() as i32)
+    }
+
+    pub fn as_u32(&self) -> Option<u32> {
+        self.as_f64().and_then(|n| {
+            if n >= 0.0 && n <= u32::MAX as f64 {
+                Some(n.round() as u32)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+pub fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let val = p.parse_value()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err(format!("trailing characters at byte {}", p.pos));
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, String> {
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err("unexpected end of JSON".into());
+        };
+        match b {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
+            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
+            b'n' => self.parse_literal(b"null", JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => Err(format!("unexpected byte 0x{other:02x} at {}", self.pos)),
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid literal at {}", self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err("unterminated escape".into());
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\u escape".into());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "invalid utf8 in \\u escape")?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| "invalid hex in \\u escape")?;
+                            self.pos += 4;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        other => return Err(format!("unknown escape \\{}", other as char)),
+                    }
+                }
+                _ => {
+                    // Decode UTF-8 sequence starting at self.pos - 1.
+                    let start = self.pos - 1;
+                    let s = std::str::from_utf8(&self.bytes[start..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let ch = s.chars().next().ok_or("empty UTF-8 slice")?;
+                    out.push(ch);
+                    self.pos = start + ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in number")?;
+        let n: f64 = s.parse().map_err(|_| format!("invalid JSON number {s:?}"))?;
+        Ok(JsonValue::Number(n))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
+            }
+        }
+    }
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// ------------------------------------------------------------ IPC Schema ---
+
+/// Parsed incoming JSON-line message from KWin/GNOME bridge or a control client.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IpcMessage {
+    GeometryEvent {
+        app_id: Option<String>,
+        cg_window_id: Option<u32>,
+        rect: Rect,
+        client_rect: Option<Rect>,
+        occluders: Vec<Rect>,
+        workspace_visible: Option<bool>,
+        overview_active: Option<bool>,
+        active: bool,
+        minimized: bool,
+    },
+    ClosedEvent {
+        app_id: Option<String>,
+        cg_window_id: Option<u32>,
+    },
+    ActivateWindow {
+        app_id: Option<String>,
+        cg_window_id: Option<u32>,
+    },
+    RecordingEvent {
+        active: bool,
+    },
+    RegisterWindow {
+        cg_window_id: u32,
+        host_pid: i32,
+        bundle_id: String,
+        title: String,
+        app_id: Option<String>,
+        rect: Rect,
+    },
+    UnregisterWindow {
+        cg_window_id: u32,
+    },
+    SetKwinOrigin {
+        x: f64,
+        y: f64,
+        scale: Option<f64>,
+        screen_height: Option<f64>,
+    },
+    SetRecording {
+        active: bool,
+    },
+    ListWindows,
+    GetWindowState {
+        cg_window_id: Option<u32>,
+        app_id: Option<String>,
+    },
+    Ping,
+}
+
+impl IpcMessage {
+    pub fn parse_line(line: &str) -> Result<Self, String> {
+        let val = parse_json(line.trim())?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "IPC line must be a JSON object".to_string())?;
+
+        if let Some(ev) = obj.get("event").and_then(JsonValue::as_str) {
+            return match ev {
+                "geometry" => {
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32);
+                    let x = obj.get("x").and_then(JsonValue::as_i32).unwrap_or(0);
+                    let y = obj.get("y").and_then(JsonValue::as_i32).unwrap_or(0);
+                    let w = obj.get("w").and_then(JsonValue::as_i32).unwrap_or(1);
+                    let h = obj.get("h").and_then(JsonValue::as_i32).unwrap_or(1);
+                    let active = obj
+                        .get("active")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let minimized = obj
+                        .get("minimized")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let client_rect = obj
+                        .get("client_rect")
+                        .and_then(parse_rect_value)
+                        .or_else(|| {
+                            let cx = obj.get("cx").and_then(JsonValue::as_i32)?;
+                            let cy = obj.get("cy").and_then(JsonValue::as_i32)?;
+                            let cw = obj.get("cw").and_then(JsonValue::as_i32)?;
+                            let ch = obj.get("ch").and_then(JsonValue::as_i32)?;
+                            Some(Rect::new(cx, cy, cw, ch))
+                        });
+                    let occluders = obj
+                        .get("occluders")
+                        .and_then(JsonValue::as_array)
+                        .map(|arr| arr.iter().filter_map(parse_rect_value).collect())
+                        .unwrap_or_default();
+                    let workspace_visible = obj
+                        .get("workspace_visible")
+                        .and_then(JsonValue::as_bool);
+                    let overview_active = obj
+                        .get("overview_active")
+                        .and_then(JsonValue::as_bool);
+                    Ok(Self::GeometryEvent {
+                        app_id,
+                        cg_window_id,
+                        rect: Rect::new(x, y, w, h),
+                        client_rect,
+                        occluders,
+                        workspace_visible,
+                        overview_active,
+                        active,
+                        minimized,
+                    })
+                }
+                "closed" => {
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32);
+                    Ok(Self::ClosedEvent {
+                        app_id,
+                        cg_window_id,
+                    })
+                }
+                "activate" => {
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32);
+                    Ok(Self::ActivateWindow {
+                        app_id,
+                        cg_window_id,
+                    })
+                }
+                "recording" => {
+                    let active = obj
+                        .get("active")
+                        .and_then(JsonValue::as_bool)
+                        .ok_or("recording event missing boolean 'active'")?;
+                    Ok(Self::RecordingEvent { active })
+                }
+                other => Err(format!("unknown IPC event {other:?}")),
+            };
+        }
+
+        if let Some(cmd) = obj.get("cmd").and_then(JsonValue::as_str) {
+            return match cmd {
+                "register_window" => {
+                    let cg_window_id = obj
+                        .get("cg_window_id")
+                        .and_then(JsonValue::as_u32)
+                        .ok_or("register_window missing 'cg_window_id'")?;
+                    let host_pid = obj.get("host_pid").and_then(JsonValue::as_i32).unwrap_or(0);
+                    let bundle_id = obj
+                        .get("bundle_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("org.waycompose.macos")
+                        .to_string();
+                    let title = obj
+                        .get("title")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or(&bundle_id)
+                        .to_string();
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let x = obj.get("x").and_then(JsonValue::as_i32).unwrap_or(0);
+                    let y = obj.get("y").and_then(JsonValue::as_i32).unwrap_or(0);
+                    let w = obj.get("w").and_then(JsonValue::as_i32).unwrap_or(640);
+                    let h = obj.get("h").and_then(JsonValue::as_i32).unwrap_or(480);
+                    Ok(Self::RegisterWindow {
+                        cg_window_id,
+                        host_pid,
+                        bundle_id,
+                        title,
+                        app_id,
+                        rect: Rect::new(x, y, w, h),
+                    })
+                }
+                "unregister_window" => {
+                    let cg_window_id = obj
+                        .get("cg_window_id")
+                        .and_then(JsonValue::as_u32)
+                        .ok_or("unregister_window missing 'cg_window_id'")?;
+                    Ok(Self::UnregisterWindow { cg_window_id })
+                }
+                "set_kwin_origin" => {
+                    let x = obj.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
+                    let y = obj.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
+                    let scale = obj.get("scale").and_then(JsonValue::as_f64);
+                    let screen_height = obj.get("screen_height").and_then(JsonValue::as_f64);
+                    Ok(Self::SetKwinOrigin {
+                        x,
+                        y,
+                        scale,
+                        screen_height,
+                    })
+                }
+                "set_recording" => {
+                    let active = obj
+                        .get("active")
+                        .and_then(JsonValue::as_bool)
+                        .ok_or("set_recording missing boolean 'active'")?;
+                    Ok(Self::SetRecording { active })
+                }
+                "list_windows" => Ok(Self::ListWindows),
+                "get_window_state" => {
+                    let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32);
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    Ok(Self::GetWindowState {
+                        cg_window_id,
+                        app_id,
+                    })
+                }
+                "activate_window" => {
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32);
+                    Ok(Self::ActivateWindow {
+                        app_id,
+                        cg_window_id,
+                    })
+                }
+                "ping" => Ok(Self::Ping),
+                other => Err(format!("unknown IPC cmd {other:?}")),
+            };
+        }
+
+        Err("IPC JSON object must contain 'event' or 'cmd'".into())
+    }
+}
+
+/// Parse a JSON rect represented either as `[x, y, w, h]` or `{"x":..,"y":..,"w":..,"h":..}`.
+pub fn parse_rect_value(val: &JsonValue) -> Option<Rect> {
+    if let Some(arr) = val.as_array()
+        && arr.len() >= 4
+    {
+        let x = arr[0].as_i32()?;
+        let y = arr[1].as_i32()?;
+        let w = arr[2].as_i32()?;
+        let h = arr[3].as_i32()?;
+        return Some(Rect::new(x, y, w, h));
+    }
+    if let Some(obj) = val.as_object() {
+        let x = obj.get("x").and_then(JsonValue::as_i32)?;
+        let y = obj.get("y").and_then(JsonValue::as_i32)?;
+        let w = obj
+            .get("w")
+            .or_else(|| obj.get("width"))
+            .and_then(JsonValue::as_i32)?;
+        let h = obj
+            .get("h")
+            .or_else(|| obj.get("height"))
+            .and_then(JsonValue::as_i32)?;
+        return Some(Rect::new(x, y, w, h));
+    }
+    None
+}
+
+/// Parse a JSON array of occluder rectangles (`[[x,y,w,h], ...]`).
+pub fn parse_occluders_json(input: &str) -> Result<Vec<Rect>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    let val = parse_json(trimmed)?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "occluders JSON must be an array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(r) = parse_rect_value(item)
+            && r.has_positive_size()
+        {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// Format a [`TrackedMacWindow`] as a JSON object string.
+pub fn format_window_json(win: &TrackedMacWindow, capture_status: &str) -> String {
+    format!(
+        concat!(
+            "{{\"cg_window_id\":{},\"host_pid\":{},\"bundle_id\":{},\"title\":{},\"app_id\":{},",
+            "\"kwin_rect\":{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}},",
+            "\"macos_rect\":{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2}}},",
+            "\"active\":{},\"minimized\":{},\"render_mode\":{},\"capture_status\":{}}}"
+        ),
+        win.cg_window_id,
+        win.host_pid,
+        json_escape(&win.bundle_id),
+        json_escape(&win.title),
+        json_escape(&win.app_id),
+        win.kwin_rect.x,
+        win.kwin_rect.y,
+        win.kwin_rect.width,
+        win.kwin_rect.height,
+        win.macos_rect.x,
+        win.macos_rect.y,
+        win.macos_rect.width,
+        win.macos_rect.height,
+        win.active,
+        win.minimized,
+        json_escape(win.render_mode.as_str()),
+        json_escape(capture_status),
+    )
+}
+
+pub fn format_ok_reply(extra_fields: &str) -> String {
+    if extra_fields.is_empty() {
+        "{\"ok\":true}\n".to_string()
+    } else {
+        format!("{{\"ok\":true,{extra_fields}}}\n")
+    }
+}
+
+pub fn format_err_reply(msg: &str) -> String {
+    format!("{{\"ok\":false,\"error\":{}}}\n", json_escape(msg))
+}
+
+// --------------------------------------------------- Unix socket server ---
+
+struct ConnectedClient {
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+}
+
+/// Non-blocking multi-client Unix domain socket server for JSON-lines IPC.
+pub struct KwinIpcServer {
+    path: PathBuf,
+    listener: UnixListener,
+    clients: Vec<ConnectedClient>,
+}
+
+impl KwinIpcServer {
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        let listener = UnixListener::bind(path)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            listener,
+            clients: Vec::new(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn collect_poll_fds(&self, out: &mut Vec<std::os::fd::RawFd>) {
+        use std::os::fd::AsRawFd;
+        out.push(self.listener.as_raw_fd());
+        for c in &self.clients {
+            out.push(c.stream.as_raw_fd());
+        }
+    }
+
+    /// Accept new connections and process all complete JSON lines using `handler`.
+    /// Each line receives the JSON reply returned by `handler`.
+    pub fn poll<F>(&mut self, mut handler: F) -> io::Result<usize>
+    where
+        F: FnMut(Result<IpcMessage, String>) -> String,
+    {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(true)?;
+                    self.clients.push(ConnectedClient {
+                        stream,
+                        read_buf: Vec::with_capacity(512),
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err),
+            }
+        }
+
+        let mut handled = 0usize;
+        let mut idx = 0;
+        while idx < self.clients.len() {
+            let mut drop_client = false;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match self.clients[idx].stream.read(&mut chunk) {
+                    Ok(0) => {
+                        drop_client = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        self.clients[idx].read_buf.extend_from_slice(&chunk[..n]);
+                        if n < chunk.len() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        drop_client = true;
+                        break;
+                    }
+                }
+            }
+
+            while let Some(nl) = self.clients[idx].read_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = self.clients[idx].read_buf.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&raw_line);
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let parsed = IpcMessage::parse_line(&line);
+                let mut reply = handler(parsed);
+                if !reply.ends_with('\n') {
+                    reply.push('\n');
+                }
+                if self.clients[idx].stream.write_all(reply.as_bytes()).is_err() {
+                    drop_client = true;
+                    break;
+                }
+                handled += 1;
+            }
+
+            if drop_client {
+                self.clients.swap_remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+
+        Ok(handled)
+    }
+}
+
+impl Drop for KwinIpcServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Simple synchronous client helper for sending one JSON-line RPC and reading its reply.
+pub struct KwinIpcClient;
+
+impl KwinIpcClient {
+    pub fn send_line(socket_path: &Path, json_line: &str) -> io::Result<String> {
+        let mut stream = UnixStream::connect(socket_path)?;
+        stream.write_all(json_line.trim_end().as_bytes())?;
+        stream.write_all(b"\n")?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let mut reply = String::new();
+        reader.read_line(&mut reply)?;
+        Ok(reply)
+    }
+}

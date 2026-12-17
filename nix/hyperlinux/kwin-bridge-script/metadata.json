@@ -1,0 +1,17 @@
+{
+  "KPackageStructure": "KWin/Script",
+  "KPlugin": {
+    "Authors": [
+      {
+        "Name": "Waycompose"
+      }
+    ],
+    "Description": "Forwards KWin window geometry, activation, minimize, and close events for proxied native macOS windows to wc-macos-window-bridge.",
+    "Id": "waycompose-window-bridge",
+    "License": "MIT",
+    "Name": "Waycompose macOS Window Bridge",
+    "Version": "0.1.0"
+  },
+  "X-Plasma-API": "javascript",
+  "X-Plasma-MainScript": "code/main.js"
+}

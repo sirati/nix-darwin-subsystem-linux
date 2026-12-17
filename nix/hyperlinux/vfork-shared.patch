@@ -1,0 +1,362 @@
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 94b90d6..c3dbab8 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -53,7 +53,7 @@
+ /* Magic values for IPC frame delimiters */
+ #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
+ #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
+-#define IPC_VERSION       11           /* v11: child acknowledges its COW mapping */
++#define IPC_VERSION       12           /* v12: vfork release pipe and shared vfork memory */
+ #define IPC_MAGIC_RUN     0x484C5255U   /* "HLRU" */
+ #define IPC_MAGIC_MAPPED  0x484C4D50U   /* "HLMP": child holds its COW snapshot */
+ #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
+@@ -88,6 +88,8 @@ typedef struct {
+     uint64_t rosetta_guest_base; /* GPA in primary buffer where rosetta is loaded */
+     uint64_t rosetta_va_base;    /* High VA start (e.g. 0x800000000000) */
+     uint64_t rosetta_size;       /* 2MB-aligned total rosetta span */
++    uint32_t share_vm;           /* CLONE_VM|CLONE_VFORK: map parent memory shared */
++    uint32_t vfork_release;      /* A release pipe follows the shm fd */
+ } ipc_header_t;
+ 
+ /* IPC register state */
+@@ -312,6 +314,13 @@ static int recv_fds(int sock, int *fds, int max_count, int *out_count) {
+ 
+ /* ---------- fork_child_main ---------- */
+ 
++/* Write end of the parent's vfork release pipe. Closing it (exec moved this
++ * process off the parent's memory, or the process died) resumes the parent. */
++static int vfork_release_fd = -1;
++void fork_vfork_release(void) {
++    if (vfork_release_fd >= 0) { close(vfork_release_fd); vfork_release_fd = -1; }
++}
++
+ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+     /* Step 1: Read IPC header */
+     ipc_header_t hdr;
+@@ -350,7 +359,17 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+             close(ipc_fd);
+             return 1;
+         }
+-        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits) < 0) {
++        if (hdr.vfork_release) {
++            int release = -1, count = 0;
++            if (recv_fds(ipc_fd, &release, 1, &count) < 0 || count != 1) {
++                fprintf(stderr, "hl: fork-child: failed to receive vfork release\n");
++                close(shm_fd); close(ipc_fd);
++                return 1;
++            }
++            fcntl(release, F_SETFD, FD_CLOEXEC);
++            vfork_release_fd = release;
++        }
++        if (guest_init_from_shm_mode(&g, shm_fd, hdr.guest_size, hdr.ipa_bits, (int)hdr.share_vm) < 0) {
+             fprintf(stderr, "hl: fork-child: guest_init_from_shm failed\n");
+             close(ipc_fd);
+             return 1;
+@@ -1043,8 +1062,13 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+      * Re-establish the page and restart the publisher here. vdso_build()
+      * also covers the legacy IPC copy path, which never transferred the
+      * [vdso]/[vvar] pages at all. */
+-    vdso_build(&g);
+-    vdso_publisher_start(&g);
++    /* A vfork child sees the parent's live [vvar] page through shared
++     * memory; a second publisher would race the parent's seqlock. Exec
++     * builds and publishes this process's own page. */
++    if (!g.vm_shared) {
++        vdso_build(&g);
++        vdso_publisher_start(&g);
++    }
+ 
+     if (verbose)
+         fprintf(stderr, "hl: fork-child: entering vCPU loop\n");
+@@ -1625,8 +1649,11 @@ static void fork_quiesce_release(int *held) { if (*held) thread_quiesce_end(); }
+ static void fork_mmap_release(int *held) { if (*held) pthread_mutex_unlock(&mmap_lock); }
+ 
+ __attribute__((noinline))
++static void fork_sp_el1_release(uint64_t *sp) { if (*sp) thread_free_sp_el1(*sp); }
++static void fork_fd_release(int *fd) { if (*fd >= 0) close(*fd); }
++
+ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+-                              int verbose) {
++                              uint64_t child_stack, int share_vm, int verbose) {
+     /* Live DRM descriptions and shared-VM clones have no fork semantics. */
+     if (thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
+         return -LINUX_EAGAIN;
+@@ -1752,6 +1779,21 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+      * copies only semantic memory regions, allowing rosetta to reinitialize
+      * its JIT cleanly in the child. */
+     int use_shm = (g->shm_fd >= 0) && !g->is_rosetta;
++    /* Shared vfork needs this process to own its primary file. A fork child
++     * owns one only after exec; before that only a private copy exists. */
++    if (share_vm && !use_shm) { close(ipc_sock); return -LINUX_EOPNOTSUPP; }
++    /* The vfork child runs hl syscall entry on its own EL1 stack, so the
++     * suspended caller's frame in shared memory survives it. */
++    uint64_t spare_sp_el1 __attribute__((cleanup(fork_sp_el1_release))) = 0;
++    if (share_vm && !(spare_sp_el1 = thread_alloc_sp_el1())) { close(ipc_sock); return -LINUX_EAGAIN; }
++    int release_pipe[2] = { -1, -1 };
++    int release_read __attribute__((cleanup(fork_fd_release))) = -1;
++    int release_write __attribute__((cleanup(fork_fd_release))) = -1;
++    if (is_vfork && use_shm) {
++        if (pipe(release_pipe) < 0) { close(ipc_sock); return -LINUX_ENOMEM; }
++        release_read = release_pipe[0]; release_write = release_pipe[1];
++        fcntl(release_read, F_SETFD, FD_CLOEXEC); fcntl(release_write, F_SETFD, FD_CLOEXEC);
++    }
+ 
+     /* Note: we do NOT remap the parent to MAP_PRIVATE here. The parent
+      * stays on MAP_SHARED — its vCPU continues writing to the shared file.
+@@ -1796,6 +1838,8 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         .rosetta_guest_base = g->rosetta_guest_base,
+         .rosetta_va_base    = g->rosetta_va_base,
+         .rosetta_size       = g->rosetta_size,
++        .share_vm = (uint32_t)share_vm,
++        .vfork_release = (uint32_t)(is_vfork && use_shm),
+     };
+     if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
+         fprintf(stderr, "hl: clone: failed to send header\n");
+@@ -1805,11 +1849,13 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+ 
+     /* COW path: send shm fd to child via SCM_RIGHTS */
+     if (use_shm) {
+-        if (send_fds(ipc_sock, &g->shm_fd, 1) < 0) {
++        if (send_fds(ipc_sock, &g->shm_fd, 1) < 0 ||
++            (release_write >= 0 && send_fds(ipc_sock, &release_write, 1) < 0)) {
+             fprintf(stderr, "hl: clone: failed to send shm fd\n");
+             close(ipc_sock);
+             return -LINUX_ENOMEM;
+         }
++        if (release_write >= 0) { close(release_write); release_write = -1; }
+         uint32_t mapped = 0;
+         if (ipc_read_all(ipc_sock, &mapped, sizeof(mapped)) < 0 || mapped != IPC_MAGIC_MAPPED) {
+             fprintf(stderr, "hl: clone: child did not map its COW snapshot\n");
+@@ -1835,6 +1881,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     regs.ttbr1_el1 = vcpu_get_sysreg(vcpu, HV_SYS_REG_TTBR1_EL1);
+     for (int i = 0; i < 31; i++)
+         regs.x[i] = vcpu_get_gpr(vcpu, (unsigned)i);
++    /* Linux starts a clone child on the stack it was given. */
++    if (child_stack) regs.sp_el0 = child_stack;
++    if (share_vm) regs.sp_el1 = spare_sp_el1;
+ 
+     if (ipc_write_all(ipc_sock, &regs, sizeof(regs)) < 0) {
+         fprintf(stderr, "hl: clone: failed to send registers\n");
+@@ -2366,10 +2415,12 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     /* Linux suspends only the vfork caller, not its siblings. */
+     thread_quiesce_end(); quiesced = 0;
+ 
+-    /* Step 7: For CLONE_VFORK, wait until child exits or execs.
+-     * Since we can't detect exec, just wait for child to exit for now.
+-     * This is correct for posix_spawn: child execs immediately. */
+-    if (is_vfork) (void)proc_wait_child_cached(child_host_pid,child_guest_pid);
++    /* Step 7: For CLONE_VFORK, wait until the child execs or dies. Both
++     * close the release pipe; a COW-less legacy child still waits for exit. */
++    if (is_vfork && release_read >= 0) {
++        char byte;
++        while (read(release_read, &byte, 1) < 0 && errno == EINTR) {}
++    } else if (is_vfork) (void)proc_wait_child_cached(child_host_pid,child_guest_pid);
+ 
+     if (verbose)
+         fprintf(stderr, "hl: clone: child pid=%lld (host=%d)\n",
+@@ -2394,10 +2445,14 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     if ((flags & LINUX_CLONE_VM) && !(flags & LINUX_CLONE_THREAD)) {
+         /* Separate sighand tables do not exist in one host VM. Refuse the
+          * unsupported process model instead of sharing security dispositions. */
++        /* posix_spawn and vfork: a separate process sharing memory until
++         * exec, with its own descriptor and signal tables. */
++        if ((flags & LINUX_CLONE_VFORK) && !(flags & 0x800U))
++            return sys_clone_fork(vcpu, g, flags, child_stack, 1, verbose);
+         if (!(flags & 0x800U)) return -95; /* CLONE_SIGHAND / EOPNOTSUPP */
+         return sys_clone_vm(vcpu, g, flags, child_stack,
+                             ptid_gva, tls, ctid_gva, verbose);
+     }
+ 
+-    return sys_clone_fork(vcpu, g, flags, verbose);
++    return sys_clone_fork(vcpu, g, flags, child_stack, 0, verbose);
+ }
+diff --git a/src/fork_ipc.h b/src/fork_ipc.h
+index 78bb7dd..f28ef92 100644
+--- a/src/fork_ipc.h
++++ b/src/fork_ipc.h
+@@ -25,4 +25,6 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                   uint64_t child_stack, uint64_t ptid_gva,
+                   uint64_t tls, uint64_t ctid_gva, int verbose);
+ 
++/* vfork child: tell the parent it no longer uses the parent's memory. */
++void fork_vfork_release(void);
+ #endif /* FORK_IPC_H */
+diff --git a/src/guest.c b/src/guest.c
+index 9fc90ef..c1a79ed 100644
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -32,6 +32,7 @@
+  *                           mixed permissions within a 2MB block (W^X)
+  */
+ #include "guest.h"
++#include "fork_ipc.h"   /* fork_vfork_release */
+ #include "hl_pt_access.h"
+ #include "hl_pt_domain.h"
+ #include "hl_shared.h"
+@@ -384,7 +385,13 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
+ 
+ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
+                          uint32_t ipa_bits) {
++    return guest_init_from_shm_mode(g, shm_fd, size, ipa_bits, 0);
++}
++
++int guest_init_from_shm_mode(guest_t *g, int shm_fd, uint64_t size,
++                             uint32_t ipa_bits, int shared) {
+     memset(g, 0, sizeof(*g));
++    g->vm_shared = shared;
+     g->shm_fd = -1;  /* Child doesn't own the shm */
+     g->ipa_base = GUEST_IPA_BASE;
+     g->brk_base = BRK_BASE_DEFAULT;
+@@ -403,7 +410,7 @@ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
+      * the parent's frozen snapshot; writes are private to this process.
+      * macOS COW is page-granular — only modified pages are duplicated. */
+     g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
+-                        MAP_PRIVATE, shm_fd, 0);
++                        shared ? MAP_SHARED : MAP_PRIVATE, shm_fd, 0);
+     if (g->host_base == MAP_FAILED) {
+         perror("guest: mmap shm");
+         g->host_base = NULL;
+@@ -885,8 +892,43 @@ int guest_read_str(const guest_t *g, uint64_t gva, char *dst, size_t max) {
+ 
+ /* ---------- guest_reset ---------- */
+ 
++/* A process that does not own its primary file (a fork child's private
++ * view, or a vfork child's view of its parent) gets fresh file-backed memory
++ * at exec. Its next fork can then use the COW path, nothing writes through
++ * to a vfork parent, and fresh pages need no zeroing. Returns 1 if replaced.
++ * Called single-threaded after external views were removed. */
++static int guest_fresh_backing(guest_t *g) {
++    if (g->is_rosetta || (g->shm_fd >= 0 && !g->vm_shared)) return 0;
++    char path[] = "/tmp/hl-XXXXXX";
++    int fd = mkstemp(path);
++    if (fd < 0) goto fail;
++    unlink(path);
++    if (ftruncate(fd, (off_t)g->guest_size) < 0) goto fail;
++    if (hv_vm_unmap(GUEST_IPA_BASE, g->guest_size) != HV_SUCCESS) goto fail;
++    if (mmap(g->host_base, g->guest_size, PROT_READ | PROT_WRITE,
++             MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
++        hv_vm_map(g->host_base, GUEST_IPA_BASE, g->guest_size,
++                  HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) {
++        /* The old image is already unmapped: past the point of no return. */
++        fprintf(stderr, "hl: exec: cannot install fresh guest memory\n");
++        _exit(128 + 9);
++    }
++    if (g->shm_fd >= 0) close(g->shm_fd);
++    g->shm_fd = fd;
++    g->vm_shared = 0;
++    return 1;
++fail:
++    /* Nothing changed yet. A shared view must never be zeroed in place. */
++    if (fd >= 0) close(fd);
++    if (g->vm_shared) { fprintf(stderr, "hl: exec: cannot leave vfork parent memory\n"); _exit(128 + 9); }
++    return 0;
++}
++
+ void guest_reset(guest_t *g) {
+     hl_wc_reset(g);
++    int fresh = guest_fresh_backing(g);
++    /* This process no longer uses a vfork parent's memory or image. */
++    fork_vfork_release();
+     /* Zero only actually-used memory regions. With a potentially 1TB
+      * address space, memset of the entire range would fault in all
+      * demand-paged memory for no benefit. PROT_NONE regions (e.g., GHC's
+@@ -899,7 +941,7 @@ void guest_reset(guest_t *g) {
+      * high-VA regions (e.g., rosetta at 128TB, kbuf user VA) whose
+      * backing data either lives at a different GPA resolved through
+      * VA aliases, or in extra mappings outside host_base. */
+-    for (int i = 0; i < g->nregions; i++) {
++    for (int i = 0; !fresh && i < g->nregions; i++) {
+         guest_region_t *r = &g->regions[i];
+         if (r->prot != 0 /* PROT_NONE */ && r->end > r->start &&
+             r->end <= g->guest_size) {
+@@ -914,7 +956,7 @@ void guest_reset(guest_t *g) {
+         /* hl_wc_reset has completed before taking the PT-domain writer.
+          * No external mapping lock is acquired inside this reset scope. */
+         HL_PT_WRITE_SCOPE;
+-        if (g->pt_pool_next > pt_pool_base)
++        if (!fresh && g->pt_pool_next > pt_pool_base)
+             memset((uint8_t *)g->host_base + pt_pool_base, 0,
+                    g->pt_pool_next - pt_pool_base);
+         pt_pool_warned = 0;
+@@ -926,8 +968,9 @@ void guest_reset(guest_t *g) {
+ 
+     /* Zero shim code + data (not tracked in region array by guest_reset
+      * callers — shim regions are added AFTER reset by the exec path) */
+-    memset((uint8_t *)g->host_base + SHIM_BASE, 0,
+-           SHIM_DATA_BASE + BLOCK_2MB - SHIM_BASE);
++    if (!fresh)
++        memset((uint8_t *)g->host_base + SHIM_BASE, 0,
++               SHIM_DATA_BASE + BLOCK_2MB - SHIM_BASE);
+ 
+     /* Reset allocation state */
+     g->brk_base = BRK_BASE_DEFAULT;
+diff --git a/src/guest.h b/src/guest.h
+index d683688..cb5720f 100644
+--- a/src/guest.h
++++ b/src/guest.h
+@@ -237,6 +237,7 @@ typedef struct guest {
+     int              naliases;
+     uint32_t            ipa_bits;  /* IPA bits requested from HVF */
+     int                 is_rosetta; /* Non-zero when running x86_64 via rosetta */
++    int                 vm_shared;  /* vfork child: maps the parent's memory until exec */
+     /* Rosetta placement — survives guest_reset() for execve re-setup.
+      * Set by rosetta_prepare() on first load; reused on subsequent loads
+      * (e.g. execve of another x86_64 binary) so segments land at the
+@@ -287,6 +288,10 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
+  * hypervisor. The child gets an instant COW snapshot of parent's guest
+  * memory without copying. shm_fd is closed after mapping.
+  * Returns 0 on success, -1 on failure. */
++/* As guest_init_from_shm; shared maps the parent's file MAP_SHARED for a
++ * CLONE_VM|CLONE_VFORK child, which must not edit the address space. */
++int guest_init_from_shm_mode(guest_t *g, int shm_fd, uint64_t size,
++                             uint32_t ipa_bits, int shared);
+ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
+                          uint32_t ipa_bits);
+ 
+diff --git a/src/syscall.c b/src/syscall.c
+index 4324f8f..4b2cbc3 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -1272,6 +1272,15 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         return 1;
+     }
+ 
++    /* hl's mapping bookkeeping is process-local, so a vfork child that
++     * shares its parent's memory cannot change the shared address space. */
++    if (g->vm_shared && (x8 == SYS_mmap || x8 == SYS_munmap || x8 == SYS_mprotect ||
++        x8 == SYS_brk || x8 == 216 /* mremap */ || x8 == SYS_madvise ||
++        x8 == SYS_shmat || x8 == SYS_shmdt)) {
++        result = -LINUX_ENOMEM;
++        goto seccomp_denied;
++    }
++
+     switch ((int)x8) {
+     case 277: /* AArch64 seccomp */
+         result=hl_seccomp_syscall(g,x0,x1,x2);
+diff --git a/src/thread.c b/src/thread.c
+index 7f2630d..06c92f8 100644
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -704,3 +704,9 @@ void thread_quiesce_end(void) {
+     pthread_mutex_unlock(&park_lock);
+     pthread_mutex_unlock(&quiesce_lock);
+ }
++
++void thread_free_sp_el1(uint64_t sp) {
++    pthread_mutex_lock(&thread_lock);
++    thread_free_sp_el1_locked(sp);
++    pthread_mutex_unlock(&thread_lock);
++}
+diff --git a/src/thread.h b/src/thread.h
+index c220ed0..84964a3 100644
+--- a/src/thread.h
++++ b/src/thread.h
+@@ -110,6 +110,7 @@ void thread_guest_enter(void);
+ void thread_guest_leave(void);
+ void thread_quiesce_begin(void);
+ void thread_quiesce_end(void);
++void thread_free_sp_el1(uint64_t sp);
+ 
+ /* Initialize the thread table. Call once before any thread operations. */
+ void thread_init(void);

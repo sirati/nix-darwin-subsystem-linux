@@ -1,0 +1,86 @@
+--- a/Makefile
++++ b/Makefile
+@@ -87,7 +87,7 @@
+            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
+            thread.c futex.c vdso.c crash_report.c rosetta.c \
+            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
+-           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c hl_ns.c)
++           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c hl_ns.c hl_hvmap.c)
+ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
+            syscall_internal.h syscall_fs.h syscall_io.h \
+            syscall_poll.h syscall_fd.h syscall_inotify.h \
+@@ -161,7 +161,7 @@
+ 		$(BUILD_DIR)/vdso_guest_bin.h | $(BUILD_DIR)
+ 	@printf "$(GREEN)▸ Compiling$(RESET) hl\n"
+ 	clang $(CFLAGS) -DHL_HAVE_COREAUDIO=1 \
+-		-I$(BUILD_DIR) -I$(SRC_DIR) \
++		-I$(BUILD_DIR) -I$(SRC_DIR) -include $(SRC_DIR)/hl_hvmap.h \
+ 		-o $@ $(HL_SRCS) $(WC_HYPERLINUX_LIB) \
+ 		-framework Hypervisor -framework AudioToolbox -framework CoreAudio \
+ 		-arch arm64
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -36,6 +36,7 @@
+ #include "hl_pt_domain.h"
+ #include "hl_shared.h"
+ #include "hl_copy.h"
++#include "hl_hvmap.h"        /* Stage-2 admission guard */
+ #include "syscall_internal.h"  /* hl_verbose */
+ #include "thread.h"            /* synchronized vCPU ownership */
+ 
+@@ -333,7 +334,7 @@
+         return -1;
+     }
+ 
+-    ret = hv_vm_map(g->host_base, GUEST_IPA_BASE, size,
++    ret = hl_hv_map_guest_ram(g->host_base, GUEST_IPA_BASE, size,
+                     HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+     /* Defensive: a full 1TB primary map should succeed in a real 40-bit VM
+      * (native aarch64 does exactly this), but if the host rejects the full
+@@ -360,7 +361,7 @@
+             hv_vm_destroy();
+             return -1;
+         }
+-        ret = hv_vm_map(g->host_base, GUEST_IPA_BASE, size,
++        ret = hl_hv_map_guest_ram(g->host_base, GUEST_IPA_BASE, size,
+                         HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+     }
+     if (ret != HV_SUCCESS) {
+@@ -422,7 +423,8 @@
+         return -1;
+     }
+ 
+-    ret = hv_vm_map(g->host_base, GUEST_IPA_BASE, size,
++    /* The Stage-2 guard refuses this copy-on-write view (hl_hvmap.h). */
++    ret = hl_hv_map_guest_ram(g->host_base, GUEST_IPA_BASE, size,
+                     HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+     if (ret != HV_SUCCESS) {
+         fprintf(stderr, "guest: hv_vm_map (shm) failed: %d\n", (int)ret);
+@@ -590,7 +592,7 @@
+     }
+ 
+     /* Map into the HVF VM at the overflow IPA */
+-    hv_return_t ret = hv_vm_map(host, seg_ipa, seg_size,
++    hv_return_t ret = hl_hv_map_guest_ram(host, seg_ipa, seg_size,
+                                 HV_MEMORY_READ | HV_MEMORY_WRITE |
+                                 HV_MEMORY_EXEC);
+     if (ret != HV_SUCCESS) {
+--- a/src/syscall_shm.c
++++ b/src/syscall_shm.c
+@@ -36,6 +36,7 @@
+ #include <unistd.h>
+ #include <mach/vm_page_size.h>
+ #include <Hypervisor/Hypervisor.h>
++#include "hl_hvmap.h"
+ 
+ /* Linux aarch64 shm flags / cmds (subset). */
+ #ifndef LINUX_IPC_CREAT
+@@ -179,7 +180,7 @@
+         guest_control_gpa_overlap(g, ipa, ipa_span)) return;
+     (void)hv_vm_unmap(ipa, ipa_span);
+     host = (uint8_t *)g->host_base + ipa;
+-    hv = hv_vm_map(host, ipa, ipa_span,
++    hv = hl_hv_map_guest_ram(host, ipa, ipa_span,
+                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+     if (hv != HV_SUCCESS) {
+         fprintf(stderr,

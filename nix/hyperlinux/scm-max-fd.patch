@@ -1,0 +1,71 @@
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+index 16f7f43..9dfc3a3 100644
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -1357,13 +1357,21 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+      *   Linux:  cmsg_len=20, msg_controllen=24
+      *   macOS:  cmsg_len=16, msg_controllen=16
+      */
+-    uint8_t linux_ctrl[512];   /* Linux-format control from guest */
+-    uint8_t mac_ctrl[1024] = {0};     /* macOS-format control for host sendmsg */
++    /* Room for SCM_MAX_FD guest rights and their native socket state fds. */
++    uint8_t linux_ctrl[2048];  /* Linux-format control from guest */
++    uint8_t mac_ctrl[2560] = {0};     /* macOS-format control for host sendmsg */
+     uint8_t *ctrl_ptr = NULL;
+     socklen_t ctrl_len = 0;
+ 
+-    if (lmsg.msg_control && lmsg.msg_controllen > 0 &&
+-        lmsg.msg_controllen <= sizeof(linux_ctrl)) {
++    /* A larger guest buffer is legal; Linux bounds the cmsgs, not the
++     * buffer. Rights past hl's bound fail below instead of vanishing. */
++    if (lmsg.msg_control && lmsg.msg_controllen > 0) {
++        if (lmsg.msg_controllen > sizeof(linux_ctrl)) {
++            uint64_t first = 0;
++            if (guest_read(g, lmsg.msg_control, &first, sizeof(first)) < 0) return -LINUX_EFAULT;
++            if (first > sizeof(linux_ctrl)) return -LINUX_ENOBUFS;
++            lmsg.msg_controllen = sizeof(linux_ctrl);
++        }
+         if (guest_read(g, lmsg.msg_control, linux_ctrl,
+                        lmsg.msg_controllen) < 0)
+             return -LINUX_EFAULT;
+@@ -1410,7 +1418,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+             int mac_level = (lcmsg_level == 1) ? SOL_SOCKET : lcmsg_level;
+             int mac_type = lcmsg_type;
+ 
+-            int native_fds[64]; unsigned native_count = 0;
++            int native_fds[HL_WC_SCM_NATIVE_MAX]; unsigned native_count = 0;
+             const void *data_src = linux_ctrl + lpos + 16;
+             size_t native_data_len = ldata_len;
+             if (mac_level == SOL_SOCKET && mac_type == SCM_RIGHTS) {
+@@ -1561,7 +1569,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+      * macOS cmsghdr is 12 bytes, Linux is 16 bytes — we must
+      * translate from macOS format back to Linux format before
+      * writing to guest memory. */
+-    uint8_t mac_ctrl[1024] = {0};
++    uint8_t mac_ctrl[2560] = {0};
+     socklen_t ctrl_alloc = 0;
+ 
+     if (lmsg.msg_control && lmsg.msg_controllen > 0) {
+@@ -1613,7 +1621,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+      * SOL_SOCKET: macOS=0xFFFF → Linux=1
+      * CMSG_ALIGN: macOS=4, Linux=8 */
+     if (ctrl_alloc > 0 && lmsg.msg_control) {
+-        uint8_t linux_ctrl[512];
++        uint8_t linux_ctrl[2048];
+         size_t lpos = 0;
+ 
+         /* Linux scm_recv emits SCM_CREDENTIALS before SCM_RIGHTS. */
+@@ -1640,11 +1648,11 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+              cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+             if (cmsg->cmsg_len < CMSG_LEN(0)) continue; /* malformed */
+             size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+-            int received_fds[64]; unsigned received_count = 0;
++            int received_fds[HL_WC_SCM_NATIVE_MAX]; unsigned received_count = 0;
+             int rights = cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS;
+             const void *data_src = CMSG_DATA(cmsg);
+             if (rights) {
+-                if (data_len % sizeof(int) || data_len / sizeof(int) > 64) return -LINUX_EIO;
++                if (data_len % sizeof(int) || data_len / sizeof(int) > HL_WC_SCM_NATIVE_MAX) return -LINUX_EIO;
+                 if (hl_wc_socket_receive(host_fd, (int *)CMSG_DATA(cmsg), (unsigned)(data_len / sizeof(int)),
+                     received_fds, &received_count, !!(flags & 0x40000000), seqpacket, &received) < 0) return linux_errno();
+                 data_len = received_count * sizeof(int);

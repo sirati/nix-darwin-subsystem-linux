@@ -1,0 +1,80 @@
+diff --git a/src/hl.c b/src/hl.c
+index abd254b..ea98cde 100644
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -14,6 +14,7 @@
+  *
+  * Usage: hl [--verbose] [--timeout N] [--sysroot PATH] <elf-path> [args...]
+  */
++#include <sys/resource.h>
+ #include <Hypervisor/Hypervisor.h>
+ #include <Hypervisor/hv_vcpu.h>
+ #include <stdio.h>
+@@ -65,6 +66,21 @@ int main(int argc, char **argv) {
+      * rosettad paths alike, and is inherited across posix_spawn. */
+     signal(SIGPIPE, SIG_IGN);
+ 
++    /* hl multiplexes the guest's descriptor table onto native descriptors
++     * and adds its own (aliases while passing rights, socket state, seal
++     * locks). A login shell's soft limit of 256 is too small for that. */
++    {
++        struct rlimit nofile;
++        int perproc = 0; size_t len = sizeof(perproc);
++        if (getrlimit(RLIMIT_NOFILE, &nofile) == 0) {
++            rlim_t want = 8192;
++            if (sysctlbyname("kern.maxfilesperproc", &perproc, &len, NULL, 0) == 0 &&
++                perproc > 0 && (rlim_t)perproc < want) want = (rlim_t)perproc;
++            if (nofile.rlim_max != RLIM_INFINITY && nofile.rlim_max < want) want = nofile.rlim_max;
++            if (nofile.rlim_cur < want) { nofile.rlim_cur = want; (void)setrlimit(RLIMIT_NOFILE, &nofile); }
++        }
++    }
++
+     int verbose = 0;
+     /* Watchdog OFF by default (0). It armed alarm() per hv_vcpu_run()
+      * iteration, so a 10s default killed every compute-bound or
+diff --git a/src/syscall_sys.c b/src/syscall_sys.c
+index e17a1b1..0775405 100644
+--- a/src/syscall_sys.c
++++ b/src/syscall_sys.c
+@@ -7,6 +7,7 @@
+  * sysinfo, and prlimit64. All functions are called from syscall_dispatch()
+  * in syscall.c.
+  */
++#include <pthread.h>
+ #include "syscall_sys.h"
+ #include "syscall.h"
+ #include "syscall_internal.h"
+@@ -243,9 +244,33 @@ static int translate_rlimit_resource(int linux_res) {
+     }
+ }
+ 
++/* The guest's RLIMIT_NOFILE is its own: hl's descriptor table bounds it,
++ * and hl's native limit (raised at startup) must also cover internal
++ * descriptors. A guest lowering its limit must not starve hl. */
++static uint64_t guest_nofile_cur = FD_TABLE_SIZE, guest_nofile_max = FD_TABLE_SIZE;
++static pthread_mutex_t guest_nofile_lock = PTHREAD_MUTEX_INITIALIZER;
++
+ int64_t sys_prlimit64(guest_t *g, int pid, int resource,
+                       uint64_t new_gva, uint64_t old_gva) {
+     (void)pid;  /* Ignore PID; single-process model */
++    if (resource == 7 /* RLIMIT_NOFILE */) {
++        linux_rlimit64_t new_lim = {0};
++        if (new_gva && guest_read(g, new_gva, &new_lim, sizeof(new_lim)) < 0)
++            return -LINUX_EFAULT;
++        pthread_mutex_lock(&guest_nofile_lock);
++        linux_rlimit64_t old_lim = { guest_nofile_cur, guest_nofile_max };
++        int64_t rc = 0;
++        if (new_gva) {
++            if (new_lim.rlim_cur > new_lim.rlim_max) rc = -LINUX_EINVAL;
++            else if (new_lim.rlim_max > guest_nofile_max) rc = -LINUX_EPERM;
++            else { guest_nofile_cur = new_lim.rlim_cur; guest_nofile_max = new_lim.rlim_max; }
++        }
++        pthread_mutex_unlock(&guest_nofile_lock);
++        if (rc) return rc;
++        if (old_gva && guest_write(g, old_gva, &old_lim, sizeof(old_lim)) < 0)
++            return -LINUX_EFAULT;
++        return 0;
++    }
+ 
+     int mac_res = translate_rlimit_resource(resource);
+     if (mac_res < 0) return -LINUX_EINVAL;

@@ -1,0 +1,7 @@
+{
+  "uuid": "waycompose-macos-bridge@waycompose.org",
+  "name": "Waycompose macOS Window Bridge",
+  "description": "Synchronizes native macOS proxy window geometry, occluders, workspace visibility, overview state, and activation with wc-macos-window-bridge over D-Bus.",
+  "shell-version": ["48", "49", "50"],
+  "version": 1
+}

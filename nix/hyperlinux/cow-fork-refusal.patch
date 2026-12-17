@@ -1,0 +1,16 @@
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -1690,6 +1690,13 @@
+     /* Live DRM descriptions and shared-VM clones have no fork semantics. */
+     if (thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
+         return -LINUX_EAGAIN;
++    /* A private file snapshot must never be admitted to Stage-2. */
++    if (!share_vm && g->shm_fd >= 0 && !g->is_rosetta) {
++        fprintf(stderr, "hl: fork refused: a copy-on-write guest snapshot cannot "
++                        "be admitted to Stage-2\n");
++        return -LINUX_ENOSYS;
++    }
++
+     /* Sibling vCPUs park before their next guest entry. With page tables
+      * locked until the child acknowledges its MAP_PRIVATE view, the child
+      * gets one point-in-time image, as a Linux fork does. */

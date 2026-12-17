@@ -1,0 +1,2368 @@
+diff --git a/Makefile b/Makefile
+index 20b0299..6079262 100644
+--- a/Makefile
++++ b/Makefile
+@@ -87,7 +87,7 @@ HL_SRCS := $(addprefix $(SRC_DIR)/,hl.c guest.c elf.c syscall.c \
+            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
+            thread.c futex.c vdso.c crash_report.c rosetta.c \
+            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
+-           audio.c audio_oss.c audio_coreaudio.c app_open.c)
++           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_copy.c hl_atomic.c)
+ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
+            syscall_internal.h syscall_fs.h syscall_io.h \
+            syscall_poll.h syscall_fd.h syscall_inotify.h \
+@@ -162,7 +162,7 @@ $(BUILD_DIR)/hl: $(HL_SRCS) $(HL_HDRS) $(BUILD_DIR)/shim_blob.h $(BUILD_DIR)/ver
+ 	@printf "$(GREEN)▸ Compiling$(RESET) hl\n"
+ 	clang $(CFLAGS) -DHL_HAVE_COREAUDIO=1 \
+ 		-I$(BUILD_DIR) -I$(SRC_DIR) \
+-		-o $@ $(HL_SRCS) \
++		-o $@ $(HL_SRCS) $(WC_HYPERLINUX_LIB) \
+ 		-framework Hypervisor -framework AudioToolbox -framework CoreAudio \
+ 		-arch arm64
+ 	@printf "$(GREEN)▸ Signing$(RESET) hl\n"
+diff --git a/src/device.c b/src/device.c
+index dab2512..709d9d7 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ #include "device.h"
++#include "hl_drm.h"
+ #include "syscall.h"
+ #include "syscall_internal.h"
+ #include "trace.h"
+@@ -135,6 +136,8 @@ void hl_device_init(void) {
+     for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++)
+         hl_device_register(&builtins[i]);
+ 
++    hl_wc_drm_register();
++
+     /* OSS nodes registered from audio_oss_init */
+     hl_audio_oss_register_devices();
+ }
+@@ -168,8 +171,7 @@ static const char *basename_dev(const char *path) {
+ const hl_device_node_t *hl_device_lookup(const char *path) {
+     const char *base = basename_dev(path);
+     if (!base || !*base) return NULL;
+-    /* strip nested */
+-    if (strchr(base, '/')) return NULL;
++    /* Nested registered render nodes are matched by their entire exact path. */
+     pthread_mutex_lock(&dev_lock);
+     for (int i = 0; i < g_nnodes; i++) {
+         if (strcmp(g_nodes[i].name, base) == 0) {
+diff --git a/src/fd_object.c b/src/fd_object.c
+index e8cfaa2..60b4576 100644
+--- a/src/fd_object.c
++++ b/src/fd_object.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ #include "fd_object.h"
++#include "hl_socket.h"
+ #include "syscall.h"
+ #include "syscall_internal.h"
+ #include "trace.h"
+@@ -70,6 +71,7 @@ void hl_open_file_release(hl_open_file_t *of) {
+     if (prev == 1) {
+         if (of->ops && of->ops->destroy)
+             of->ops->destroy(of);
++        hl_wc_socket_drop(of);
+         free(of->guest_path_hint);
+         free(of);
+     }
+@@ -392,8 +394,10 @@ int hl_fd_dup_from(int oldfd, int minfd, int cloexec) {
+     uint32_t new_fd_flags = cloexec ? LINUX_O_CLOEXEC : 0;
+     if (cloexec && new_host >= 0)
+         fcntl(new_host, F_SETFD, FD_CLOEXEC);
++    /* Device registry pointers are static and non-owning, including aliases. */
++    void *device_node = kind == FD_DEVICE && ref.desc ? ref.desc->dir : NULL;
+     hl_descriptor_t *nd = hl_descriptor_create(of, new_host, new_fd_flags,
+-                                               kind, NULL);
++                                               kind, device_node);
+     if (!nd) {
+         if (new_host >= 0) close(new_host);
+         hl_open_file_release(of);
+@@ -451,7 +455,8 @@ int hl_fd_dup3(int oldfd, int newfd, int flags) {
+     int kind = of ? of->kind : fd_table[oldfd].type;
+     hl_descriptor_t *nd = NULL;
+     if (of) {
+-        nd = hl_descriptor_create(of, new_host, fd_flags, kind, NULL);
++        void *device_node = kind == FD_DEVICE && ref.desc ? ref.desc->dir : NULL;
++        nd = hl_descriptor_create(of, new_host, fd_flags, kind, device_node);
+         if (!nd) {
+             if (new_host >= 0) close(new_host);
+             if (of) hl_open_file_release(of);
+diff --git a/src/fd_object.h b/src/fd_object.h
+index 88c81fa..959f23d 100644
+--- a/src/fd_object.h
++++ b/src/fd_object.h
+@@ -102,6 +102,7 @@ struct hl_open_file {
+     const hl_fd_ops_t *ops;
+     atomic_uint status_flags; /* O_NONBLOCK, O_APPEND, access mode bits */
+     void *state;
++    void *socket_state; /* shared option storage, owned by hl_socket */
+     uint64_t mount_id;
+     char *guest_path_hint;
+ };
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 1041c94..2ca2809 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -18,6 +18,10 @@
+ #include "guest.h"           /* guest_t, guest_init, guest_destroy, guest_get_used_regions, etc. */
+ #include "thread.h"          /* thread_alloc, thread_alloc_sp_el1, current_thread */
+ #include "vdso.h"            /* vdso_build, vdso_publisher_start/stop */
++#include "hl_shared.h"
++#include "hl_seals.h"
++#include "hl_drm.h"
++#include "hl_socket.h"
+ #include "syscall_shm.h"     /* hl_shm_fork_export/import */
+ #include "futex.h"           /* futex_wake_one */
+ #include "fd_object.h"
+@@ -47,7 +51,7 @@
+ /* Magic values for IPC frame delimiters */
+ #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
+ #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
+-#define IPC_VERSION       7            /* v7: recreate kqueue-backed epoll fds */
++#define IPC_VERSION       9            /* v8: transferable external shared views */
+ #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
+ #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
+ 
+@@ -538,6 +542,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+                      * free and overwrite them on the first allocation. */
+                     fd_alloc_at(gfd, fd_entries[i].type, host_fds[i]);
+                     fd_table[gfd].linux_flags = fd_entries[i].linux_flags;
++                    if (fd_entries[i].type == FD_REGULAR && hl_wc_memfd_restore(gfd) < 0) {
++                        fprintf(stderr, "hl: fork-child: failed to adopt shared memfd\n");
++                        guest_destroy(&g); return 1;
++                    }
+ 
+                     /* Re-derive FD_DEVICE's registry pointer from the index
+                      * carried in pad, so fstat keeps the Linux numbers (V6). */
+@@ -690,6 +698,44 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         }
+     }
+ 
++    /* Reconstruct each external view from a transferable fd. No Rust pointer
++     * or copied primary-buffer bytes identify the inherited allocation. */
++    {
++        int32_t count;
++        if (ipc_read_all(ipc_fd, &count, sizeof(count)) < 0 || count < 0 || count > 1048576) {
++            guest_destroy(&g); return 1;
++        }
++        for (int32_t i = 0; i < count; i++) {
++            hl_wc_fork_record rec;
++            int fd = -1, n = 0;
++            if (ipc_read_all(ipc_fd, &rec, sizeof(rec)) < 0 ||
++                recv_fds(ipc_fd, &fd, 1, &n) < 0 || n != 1) {
++                if (fd >= 0) close(fd);
++                guest_destroy(&g); return 1;
++            }
++            int rc = hl_wc_fork_import(&g, &rec, fd);
++            close(fd);
++            if (rc < 0) { guest_destroy(&g); return 1; }
++        }
++    }
++    /* Shared socket options follow the original native socket aliases. */
++    {
++        int32_t count;
++        if (ipc_read_all(ipc_fd, &count, sizeof(count)) < 0 || count < 0 || count > FD_TABLE_SIZE) {
++            guest_destroy(&g); return 1;
++        }
++        for (int32_t i = 0; i < count; i++) {
++            int32_t gfd; int state = -1, n = 0;
++            if (ipc_read_all(ipc_fd, &gfd, sizeof(gfd)) < 0 ||
++                recv_fds(ipc_fd, &state, 1, &n) < 0 || n != 1) {
++                if (state >= 0) close(state);
++                guest_destroy(&g); return 1;
++            }
++            int rc = hl_wc_socket_import(gfd, state);
++            close(state);
++            if (rc < 0) { guest_destroy(&g); return 1; }
++        }
++    }
+     if (hl_vfs_mode() == HL_FS_ROOTED) {
+         if (cwd[0] != '\0')
+             hl_vfs_set_cwd(cwd);
+@@ -1534,6 +1580,13 @@ static void *vm_clone_thread_run(void *arg) {
+ __attribute__((noinline))
+ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                               int verbose) {
++    /* The upstream snapshot is not an atomic stop-the-world operation.
++     * A lone caller cannot race a new thread creation: only existing guest
++     * threads can issue clone. Reject multi-vCPU fork instead of transferring
++     * mixed private-memory, descriptor and external-view generations. */
++    if (thread_active_count() != 1 || thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
++        return -LINUX_EAGAIN;
++
+     /* We only support fork-like clone (SIGCHLD) and posix_spawn-like
+      * clone (CLONE_VM|CLONE_VFORK|SIGCHLD) */
+     int is_vfork = (flags & LINUX_CLONE_VFORK) != 0;
+@@ -2059,6 +2112,49 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         free(shm_recs);
+     }
+ 
++    {
++        /* Snapshot/retain under mmap_lock, then release it before any IPC.
++         * A concurrent close or munmap cannot free an export halfway through. */
++        pthread_mutex_lock(&mmap_lock);
++        int32_t count = hl_wc_fork_count();
++        hl_wc_fork_record *records = count > 0 ? calloc((size_t)count, sizeof(*records)) : NULL;
++        int *fds = count > 0 ? calloc((size_t)count, sizeof(*fds)) : NULL;
++        int retained = 0;
++        int failed = count < 0 || (count > 0 && (!records || !fds));
++        while (!failed && retained < count) {
++            if (hl_wc_fork_export(retained, &records[retained], &fds[retained]) < 0) failed = 1;
++            else retained++;
++        }
++        pthread_mutex_unlock(&mmap_lock);
++        if (!failed) failed = ipc_write_all(ipc_sock, &count, sizeof(count)) < 0;
++        for (int32_t i = 0; !failed && i < count; i++) {
++            if (ipc_write_all(ipc_sock, &records[i], sizeof(records[i])) < 0 ||
++                send_fds(ipc_sock, &fds[i], 1) < 0) failed = 1;
++        }
++        for (int i = 0; i < retained; i++) close(fds[i]);
++        free(fds);
++        free(records);
++        if (failed) { close(ipc_sock); return -LINUX_EIO; }
++    }
++    {
++        int states[FD_TABLE_SIZE], guest_fds[FD_TABLE_SIZE];
++        int32_t count = 0; int failed = 0;
++        for (int fd = 0; fd < FD_TABLE_SIZE; fd++) {
++            if (fd_table[fd].type == FD_CLOSED) continue;
++            int state = hl_wc_socket_export(fd);
++            if (state == -2) { failed = 1; break; }
++            if (state < 0) continue;
++            guest_fds[count] = fd; states[count++] = state;
++        }
++        if (!failed) failed = ipc_write_all(ipc_sock, &count, sizeof(count)) < 0;
++        for (int32_t i = 0; !failed && i < count; i++) {
++            int32_t fd = guest_fds[i];
++            if (ipc_write_all(ipc_sock, &fd, sizeof(fd)) < 0 || send_fds(ipc_sock, &states[i], 1) < 0)
++                failed = 1;
++        }
++        for (int32_t i = 0; i < count; i++) close(states[i]);
++        if (failed) { close(ipc_sock); return -LINUX_EIO; }
++    }
+     /* Sysroot path (for dynamic linker library resolution) */
+     char sysroot_ipc[LINUX_PATH_MAX] = {0};
+     const char *sr = proc_get_sysroot();
+diff --git a/src/futex.c b/src/futex.c
+index bbf5a81..e77e2bb 100644
+--- a/src/futex.c
++++ b/src/futex.c
+@@ -1,3 +1,5 @@
++#include "hl_shared.h"
++#include "hl_atomic.h"
+ /* futex.c — Linux futex emulation for hl
+  *
+  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
+@@ -191,7 +193,8 @@ static int64_t futex_wait(guest_t *g, uint64_t uaddr, uint32_t expected,
+         return -LINUX_EFAULT;
+     }
+ 
+-    uint32_t current = __atomic_load_n(word, __ATOMIC_SEQ_CST);
++    uint32_t current;
++    if (hl_wc_atomic_load(word, &current) < 0) { pthread_mutex_unlock(&b->lock); return -LINUX_EFAULT; }
+     if (current != expected) {
+         pthread_mutex_unlock(&b->lock);
+         return -LINUX_EAGAIN;
+@@ -380,7 +383,9 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
+             pthread_mutex_unlock(&b_src->lock);
+             return -LINUX_EFAULT;
+         }
+-        uint32_t current = __atomic_load_n(word, __ATOMIC_SEQ_CST);
++        uint32_t current;
++    if (hl_wc_atomic_load(word, &current) < 0) { if (idx_src != idx_dst) pthread_mutex_unlock(&b_dst->lock);
++            pthread_mutex_unlock(&b_src->lock); return -LINUX_EFAULT; }
+         if (current != expected) {
+             if (idx_src != idx_dst) pthread_mutex_unlock(&b_dst->lock);
+             pthread_mutex_unlock(&b_src->lock);
+@@ -483,7 +488,7 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+     if (op_shift) op_arg = (int)(1U << (op_arg & 0x1F));
+ 
+     /* Atomically modify *uaddr2 */
+-    uint32_t *word2 = (uint32_t *)guest_ptr(g, uaddr2);
++    uint32_t *word2 = (uint32_t *)guest_ptr_access(g, uaddr2, NULL, 1);
+     if (!word2) {
+         if (idx1 != idx2) pthread_mutex_unlock(&b2->lock);
+         pthread_mutex_unlock(&b1->lock);
+@@ -493,10 +498,11 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+     /* Atomic read-modify-write on *uaddr2 using CAS loop.
+      * Matches Linux kernel's futex_atomic_op_inuser() semantics:
+      * the modification must be atomic w.r.t. concurrent guest stores. */
++    int exchanged;
+     uint32_t old_val;
+     uint32_t new_val;
+     do {
+-        old_val = __atomic_load_n(word2, __ATOMIC_SEQ_CST);
++        if (hl_wc_atomic_load(word2, &old_val) < 0) { if (idx1 != idx2) pthread_mutex_unlock(&b2->lock); pthread_mutex_unlock(&b1->lock); return -LINUX_EFAULT; }
+         switch (wake_op) {
+         case 0: new_val = op_arg;             break;  /* SET */
+         case 1: new_val = old_val + op_arg;   break;  /* ADD */
+@@ -505,10 +511,9 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+         case 4: new_val = old_val ^ op_arg;   break;  /* XOR */
+         default: new_val = old_val;           break;
+         }
+-    } while (!__atomic_compare_exchange_n(word2, &old_val, new_val,
+-                                           /*weak=*/0,
+-                                           __ATOMIC_SEQ_CST,
+-                                           __ATOMIC_SEQ_CST));
++    exchanged = hl_wc_atomic_cas(word2, &old_val, new_val);
++        if (exchanged < 0) { if (idx1 != idx2) pthread_mutex_unlock(&b2->lock); pthread_mutex_unlock(&b1->lock); return -LINUX_EFAULT; }
++    } while (!exchanged);
+ 
+     /* Wake up to val waiters at uaddr (unlink woken entries) */
+     int woken = 0;
+@@ -595,7 +600,7 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+  * one queued waiter so another waiter cannot be stranded by a fast unlock. */
+ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+                               uint64_t timeout_gva) {
+-    uint32_t *word = (uint32_t *)guest_ptr(g, uaddr);
++    uint32_t *word = (uint32_t *)guest_ptr_access(g, uaddr, NULL, 1);
+     if (!word) return -LINUX_EFAULT;
+ 
+     uint32_t tid = current_thread ? (uint32_t)current_thread->guest_tid
+@@ -612,13 +617,12 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+     unsigned idx = futex_hash(uaddr);
+     futex_bucket_t *b = &buckets[idx];
+ 
++    int exchanged;
+     for (;;) {
+         /* Fast path: try to CAS 0 → our TID (uncontended acquisition) */
+         uint32_t expected = 0;
+-        if (__atomic_compare_exchange_n(word, &expected, tid,
+-                                         /*weak=*/0,
+-                                         __ATOMIC_SEQ_CST,
+-                                         __ATOMIC_SEQ_CST)) {
++        if ((exchanged = hl_wc_atomic_cas(word, &expected, tid)) < 0) { return -LINUX_EFAULT; }
++        if (exchanged) {
+             return 0;  /* Acquired */
+         }
+ 
+@@ -633,7 +637,8 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+ 
+         /* Double-check under bucket lock: owner may have released
+          * before we entered the queue. */
+-        uint32_t cur = __atomic_load_n(word, __ATOMIC_SEQ_CST);
++        uint32_t cur;
++        if (hl_wc_atomic_load(word, &cur) < 0) { pthread_mutex_unlock(&b->lock); return -LINUX_EFAULT; }
+         if ((cur & FUTEX_TID_MASK) == 0) {
+             pthread_mutex_unlock(&b->lock);
+             continue;
+@@ -647,17 +652,15 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+             uint32_t recovered = tid;
+             if (futex_has_pi_waiter_locked(b, uaddr, NULL))
+                 recovered |= FUTEX_WAITERS;
+-            __atomic_store_n(word, recovered, __ATOMIC_SEQ_CST);
++            if (hl_wc_atomic_store(word, recovered) < 0) { pthread_mutex_unlock(&b->lock); return -LINUX_EFAULT; }
+             pthread_mutex_unlock(&b->lock);
+             return 0;
+         }
+ 
+         while (!(cur & FUTEX_WAITERS)) {
+             uint32_t desired = cur | FUTEX_WAITERS;
+-            if (__atomic_compare_exchange_n(word, &cur, desired,
+-                                             /*weak=*/0,
+-                                             __ATOMIC_SEQ_CST,
+-                                             __ATOMIC_SEQ_CST))
++            if ((exchanged = hl_wc_atomic_cas(word, &cur, desired)) < 0) { pthread_mutex_unlock(&b->lock); return -LINUX_EFAULT; }
++        if (exchanged)
+                 break;
+             if ((cur & FUTEX_TID_MASK) == 0)
+                 break;
+@@ -694,13 +697,12 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+                      * be erased by this timed removal. */
+                     if (!futex_has_pi_waiter_locked(b, uaddr, NULL)) {
+                         for (;;) {
+-                            uint32_t v = __atomic_load_n(word, __ATOMIC_SEQ_CST);
++                            uint32_t v;
++        if (hl_wc_atomic_load(word, &v) < 0) { goto pi_fault; }
+                             if (!(v & FUTEX_WAITERS)) break;
+                             uint32_t nv = v & ~FUTEX_WAITERS;
+-                            if (__atomic_compare_exchange_n(word, &v, nv,
+-                                                             /*weak=*/0,
+-                                                             __ATOMIC_SEQ_CST,
+-                                                             __ATOMIC_SEQ_CST))
++                            if ((exchanged = hl_wc_atomic_cas(word, &v, nv)) < 0) { goto pi_fault; }
++        if (exchanged)
+                                 break;
+                         }
+                     }
+@@ -740,13 +742,14 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+                  * Use thread_tid_alive (lock-free) instead of thread_find
+                  * to avoid lock order inversion: bucket lock(7) is held
+                  * here, and thread_find acquires thread_lock(5). */
+-                uint32_t check = __atomic_load_n(word, __ATOMIC_SEQ_CST);
++                uint32_t check;
++        if (hl_wc_atomic_load(word, &check) < 0) { goto pi_fault; }
+                 uint32_t check_tid = check & FUTEX_TID_MASK;
+                 if (check_tid != 0 && !thread_tid_alive((int64_t)check_tid)) {
+                     uint32_t recovered = tid;
+                     if (futex_has_pi_waiter_locked(b, uaddr, &waiter))
+                         recovered |= FUTEX_WAITERS;
+-                    __atomic_store_n(word, recovered, __ATOMIC_SEQ_CST);
++                    if (hl_wc_atomic_store(word, recovered) < 0) goto pi_fault;
+                     waiter.pi_acquired = 1;
+                     waiter.woken = 1;
+                     break;
+@@ -767,23 +770,35 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+             return 0;
+ 
+         /* A non-PI wake is not an ownership handoff. Retry acquisition. */
++        continue;
++pi_fault:
++        /* Faults can arrive after the timeout path already unlinked us. */
++        {
++            futex_waiter_t **at = &b->head;
++            while (*at) {
++                if (*at == &waiter) { *at = waiter.next; break; }
++                at = &(*at)->next;
++            }
++        }
++        pthread_mutex_unlock(&b->lock);
++        pthread_cond_destroy(&waiter.cond);
++        return -LINUX_EFAULT;
+     }
+ }
+ 
+ /* FUTEX_TRYLOCK_PI: Non-blocking version of LOCK_PI.
+  * CAS 0 → TID; if the lock is held, return -EAGAIN immediately. */
+ static int64_t futex_trylock_pi(guest_t *g, uint64_t uaddr) {
+-    uint32_t *word = (uint32_t *)guest_ptr(g, uaddr);
++    uint32_t *word = (uint32_t *)guest_ptr_access(g, uaddr, NULL, 1);
+     if (!word) return -LINUX_EFAULT;
+ 
+     uint32_t tid = current_thread ? (uint32_t)current_thread->guest_tid
+                                   : (uint32_t)proc_get_pid();
+ 
+     uint32_t expected = 0;
+-    if (__atomic_compare_exchange_n(word, &expected, tid,
+-                                     /*weak=*/0,
+-                                     __ATOMIC_SEQ_CST,
+-                                     __ATOMIC_SEQ_CST)) {
++    int exchanged = hl_wc_atomic_cas(word, &expected, tid);
++    if (exchanged < 0) return -LINUX_EFAULT;
++    if (exchanged) {
+         return 0;  /* Acquired */
+     }
+ 
+@@ -797,7 +812,7 @@ static int64_t futex_trylock_pi(guest_t *g, uint64_t uaddr) {
+  * owner must observe FUTEX_WAITERS while another waiter remains, otherwise
+  * its legal userspace fast unlock can strand that waiter indefinitely. */
+ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+-    uint32_t *word = (uint32_t *)guest_ptr(g, uaddr);
++    uint32_t *word = (uint32_t *)guest_ptr_access(g, uaddr, NULL, 1);
+     if (!word) return -LINUX_EFAULT;
+ 
+     uint32_t tid = current_thread ? (uint32_t)current_thread->guest_tid
+@@ -810,7 +825,8 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+ 
+     /* Verify ownership while holding the queue lock. Contended acquisitions
+      * publish FUTEX_WAITERS and enqueue under this lock as well. */
+-    uint32_t cur = __atomic_load_n(word, __ATOMIC_SEQ_CST);
++    uint32_t cur;
++    if (hl_wc_atomic_load(word, &cur) < 0) { pthread_mutex_unlock(&b->lock); return -LINUX_EFAULT; }
+     if ((cur & FUTEX_TID_MASK) != tid) {
+         pthread_mutex_unlock(&b->lock);
+         return -LINUX_EPERM;
+@@ -821,7 +837,6 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+     while (*pp) {
+         futex_waiter_t *w = *pp;
+         if (w->uaddr == uaddr && w->pi_tid != 0) {
+-            *pp = w->next;
+             selected = w;
+             break;
+         }
+@@ -829,15 +844,16 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+     }
+ 
+     if (!selected) {
+-        __atomic_store_n(word, 0, __ATOMIC_SEQ_CST);
++        if (hl_wc_atomic_store(word, 0) < 0) { pthread_mutex_unlock(&b->lock); return -LINUX_EFAULT; }
+         pthread_mutex_unlock(&b->lock);
+         return 0;
+     }
+ 
+     uint32_t next_owner = selected->pi_tid;
+-    if (futex_has_pi_waiter_locked(b, uaddr, NULL))
++    if (futex_has_pi_waiter_locked(b, uaddr, selected))
+         next_owner |= FUTEX_WAITERS;
+-    __atomic_store_n(word, next_owner, __ATOMIC_SEQ_CST);
++    if (hl_wc_atomic_store(word, next_owner) < 0) { pthread_mutex_unlock(&b->lock); return -LINUX_EFAULT; }
++    *pp = selected->next;
+ 
+     selected->pi_acquired = 1;
+     selected->woken = 1;
+@@ -851,6 +867,9 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+ 
+ int64_t sys_futex(guest_t *g, uint64_t uaddr, int op, uint32_t val,
+                   uint64_t timeout_gva, uint64_t uaddr2, uint32_t val3) {
++    HL_WC_ACCESS_SCOPE;
++    hl_wc_atomic_scope fault_scope __attribute__((cleanup(hl_wc_atomic_end))) = {0};
++    if (hl_wc_atomic_begin(&fault_scope) < 0) return -LINUX_EOPNOTSUPP;
+     int cmd = op & FUTEX_CMD_MASK;
+ 
+     switch (cmd) {
+diff --git a/src/guest.c b/src/guest.c
+index 1fa8b35..84d2e69 100644
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -32,6 +32,8 @@
+  *                           mixed permissions within a 2MB block (W^X)
+  */
+ #include "guest.h"
++#include "hl_shared.h"
++#include "hl_copy.h"
+ #include "syscall_internal.h"  /* hl_verbose */
+ #include "thread.h"            /* synchronized vCPU ownership */
+ 
+@@ -612,6 +614,7 @@ void guest_destroy(guest_t *g) {
+         if (main_thread)
+             thread_deactivate(main_thread);
+     }
++    hl_wc_reset(g);
+     /* Unmap overflow segments before VM teardown (hv_vm_unmap requires
+      * the VM to still exist). Host munmap is safe regardless. */
+     for (int i = 0; i < g->noverflow; i++) {
+@@ -619,7 +622,7 @@ void guest_destroy(guest_t *g) {
+         munmap(g->overflow[i].host_base, g->overflow[i].size);
+     }
+     g->noverflow = 0;
+-    hv_vm_destroy();
++    if (hv_vm_destroy() == HV_SUCCESS) hl_wc_vm_destroyed();
+     if (g->host_base) {
+         munmap(g->host_base, g->guest_size);
+         g->host_base = NULL;
+@@ -694,8 +697,11 @@ guest_set_extra_resolve(guest_extra_resolve_fn fn)
+     g_extra_resolve = fn;
+ }
+ 
+-static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail) {
++static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail, int write) {
+     /* SysV SHM / other external host mappings (before identity fast path). */
++    int found;
++    void *shared = hl_wc_resolve(gva, avail, write, &found);
++    if (found) return shared;
+     if (g_extra_resolve) {
+         void *ep = g_extra_resolve(gva, avail);
+         if (ep)
+@@ -752,14 +758,19 @@ static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail) {
+ }
+ 
+ void *guest_ptr(const guest_t *g, uint64_t gva) {
+-    return gva_resolve(g, gva, NULL);
++    return gva_resolve(g, gva, NULL, 0);
+ }
+ 
+ void *guest_ptr_avail(const guest_t *g, uint64_t gva, uint64_t *avail) {
+-    return gva_resolve(g, gva, avail);
++    return gva_resolve(g, gva, avail, 0);
++}
++
++void *guest_ptr_access(const guest_t *g, uint64_t gva, uint64_t *avail, int write) {
++    return gva_resolve(g, gva, avail, write);
+ }
+ 
+ int guest_read(const guest_t *g, uint64_t gva, void *dst, size_t len) {
++    HL_WC_ACCESS_SCOPE;
+     /* Loop across 2MB block boundaries. Each gva_resolve() call returns
+      * the host pointer and available bytes to the end of the current
+      * 2MB block. Multi-block reads (e.g., large structs spanning a
+@@ -767,32 +778,34 @@ int guest_read(const guest_t *g, uint64_t gva, void *dst, size_t len) {
+     size_t copied = 0;
+     while (copied < len) {
+         uint64_t avail;
+-        void *ptr = gva_resolve(g, gva + copied, &avail);
++        void *ptr = gva_resolve(g, gva + copied, &avail, 0);
+         if (!ptr) return -1;
+         size_t chunk = len - copied;
+         if (chunk > avail) chunk = avail;
+-        memcpy((uint8_t *)dst + copied, ptr, chunk);
++        if (hl_wc_copy((uint8_t *)dst + copied, ptr, chunk) < 0) return -1;
+         copied += chunk;
+     }
+     return 0;
+ }
+ 
+ int guest_write(guest_t *g, uint64_t gva, const void *src, size_t len) {
++    HL_WC_ACCESS_SCOPE;
+     /* Loop across 2MB block boundaries (see guest_read comment). */
+     size_t copied = 0;
+     while (copied < len) {
+         uint64_t avail;
+-        void *ptr = gva_resolve(g, gva + copied, &avail);
++        void *ptr = gva_resolve(g, gva + copied, &avail, 1);
+         if (!ptr) return -1;
+         size_t chunk = len - copied;
+         if (chunk > avail) chunk = avail;
+-        memcpy(ptr, (const uint8_t *)src + copied, chunk);
++        if (hl_wc_copy(ptr, (const uint8_t *)src + copied, chunk) < 0) return -1;
+         copied += chunk;
+     }
+     return 0;
+ }
+ 
+ int guest_read_str(const guest_t *g, uint64_t gva, char *dst, size_t max) {
++    HL_WC_ACCESS_SCOPE;
+     if (max == 0) return -1; /* Prevent underflow in max - 1 */
+     size_t copied = 0;
+     size_t limit = max - 1;
+@@ -802,20 +815,19 @@ int guest_read_str(const guest_t *g, uint64_t gva, char *dst, size_t max) {
+      * region and scans for NUL within the available bytes. */
+     while (copied < limit) {
+         uint64_t avail;
+-        void *ptr = gva_resolve(g, gva + copied, &avail);
++        void *ptr = gva_resolve(g, gva + copied, &avail, 0);
+         if (!ptr) break;
+ 
+         size_t remain = limit - copied;
+         size_t chunk = avail < remain ? avail : remain;
+-        const char *src = (const char *)ptr;
+-
+-        const void *nul = memchr(src, '\0', chunk);
+-        if (nul) {
+-            size_t len = (const char *)nul - src;
+-            memcpy(dst + copied, src, len + 1); /* Include NUL */
+-            return (int)(copied + len);
+-        }
+-        memcpy(dst + copied, src, chunk);
++        /* Do not scan a host pointer backed by a truncatable file. Copy
++         * directly into the existing result buffer, one guest page at a time.
++         * A NUL before an inaccessible following page must still succeed. */
++        size_t page_remain = 4096 - ((gva + copied) & 4095);
++        if (chunk > page_remain) chunk = page_remain;
++        if (hl_wc_copy(dst + copied, ptr, chunk) < 0) break;
++        const char *nul = memchr(dst + copied, '\0', chunk);
++        if (nul) return (int)(nul - dst);
+         copied += chunk;
+     }
+ 
+@@ -827,6 +839,7 @@ int guest_read_str(const guest_t *g, uint64_t gva, char *dst, size_t max) {
+ /* ---------- guest_reset ---------- */
+ 
+ void guest_reset(guest_t *g) {
++    hl_wc_reset(g);
+     /* Zero only actually-used memory regions. With a potentially 1TB
+      * address space, memset of the entire range would fault in all
+      * demand-paged memory for no benefit. PROT_NONE regions (e.g., GHC's
+@@ -2016,3 +2029,32 @@ int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms) {
+ 
+     return 0;
+ }
++
++/* Exact 4KiB page mapping for externally owned host storage. Caller holds
++ * mmap_lock. Host-page alignment is handled by Rust, not guest VA placement. */
++int guest_map_shared_pages(guest_t *g, uint64_t va, uint64_t len,
++                          uint64_t ipa, int perms) {
++    if ((va | len | ipa) & 4095) return -1;
++    for (uint64_t off = 0; off < len; off += PAGE_SIZE) {
++        uint64_t at = va + off;
++        uint64_t block = at & ~(BLOCK_2MB - 1);
++        uint64_t *l2 = find_l2_entry(g, at);
++        if (!l2 || !(*l2 & 1)) {
++            if (guest_map_va_range(g, block, block + BLOCK_2MB,
++                block, MEM_PERM_R) < 0) return -1;
++            if (guest_split_block(g, block) < 0) return -1;
++            l2 = find_l2_entry(g, at);
++            uint64_t *fresh = pt_at(g, (*l2 & 0xFFFFFFFFF000ULL) - g->ipa_base);
++            memset(fresh, 0, PAGE_SIZE);
++        }
++        if (guest_split_block(g, block) < 0) return -1;
++        l2 = find_l2_entry(g, at);
++        if (!l2 || ((*l2 & 3) != 3)) return -1;
++        uint64_t *l3 = pt_at(g, (*l2 & 0xFFFFFFFFF000ULL) - g->ipa_base);
++        uint64_t desc = make_page_desc(ipa + off, perms ? perms : MEM_PERM_R);
++        if (!perms) desc &= ~1ULL;
++        l3[(at >> 12) & 511] = desc;
++    }
++    g->need_tlbi = 1;
++    return 0;
++}
+diff --git a/src/guest.h b/src/guest.h
+index a7da8fb..b5b6c33 100644
+--- a/src/guest.h
++++ b/src/guest.h
+@@ -17,6 +17,13 @@
+ #define GUEST_H
+ 
+ #include <Hypervisor/Hypervisor.h>
++/* ACTLR_EL1's architectural encoding is stable; older SDKs omit its enum.
++ * This permits cross compilation with the explicit SDK input. Runtime HVF
++ * support is still checked by the upstream hv_vcpu_get_sys_reg call. */
++#if __MAC_OS_X_VERSION_MAX_ALLOWED < 260000
++#define HV_SYS_REG_ACTLR_EL1 ((hv_sys_reg_t)0xc081)
++#endif
++
+ #include <stdint.h>
+ #include <stddef.h>
+ 
+@@ -296,12 +303,16 @@ void *guest_ptr(const guest_t *g, uint64_t gva);
+  * the current memory region. Use this when passing guest buffers directly
+  * to host syscalls (read/write) to prevent accessing past the region. */
+ void *guest_ptr_avail(const guest_t *g, uint64_t gva, uint64_t *avail);
++/* External raw pointers require a live hl_wc_access_scope through final use.
++ * write is nonzero when native code may modify guest memory. */
++void *guest_ptr_access(const guest_t *, uint64_t, uint64_t *, int write);
+ 
+ /* Optional VA→host resolver consulted before the primary/overflow paths.
+  * Used by SysV SHM so shared host pages are reachable even when IPA sits
+  * inside the primary IPA span (40-bit full-size primary). */
+ typedef void *(*guest_extra_resolve_fn)(uint64_t gva, uint64_t *avail);
+ void guest_set_extra_resolve(guest_extra_resolve_fn fn);
++int guest_map_shared_pages(guest_t *, uint64_t, uint64_t, uint64_t, int);
+ 
+ /* Bounds-checked copy from guest memory to host buffer.
+  * Returns 0 on success, -1 if out of bounds. */
+diff --git a/src/hl.c b/src/hl.c
+index a2b42bf..a7f68c7 100644
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -375,20 +375,9 @@ int main(int argc, char **argv) {
+         }
+     }
+ 
+-    /* X11 / XQuartz: Linux clients use DISPLAY=:0 -> /tmp/.X11-unix/X0.
+-     * macOS sets DISPLAY to a launchd socket path (org.xquartz:0 under
+-     * /var/run/com.apple.launchd....) which works for native XQuartz
+-     * clients but not for Linux libX11. Bind the Unix socket dir and
+-     * normalize DISPLAY in the guest env below. */
+-    int x11_socket_bound = 0;
+-    if (!isolated && hl_vfs_mode() == HL_FS_ROOTED &&
+-        access("/tmp/.X11-unix", F_OK) == 0) {
+-        if (hl_vfs_add_bind("/tmp/.X11-unix", "/tmp/.X11-unix", 0) == 0) {
+-            x11_socket_bound = 1;
+-            if (verbose)
+-                fprintf(stderr, "hl: bound /tmp/.X11-unix -> /tmp/.X11-unix\n");
+-        }
+-    }
++    /* This runtime exposes Wayland only. */
++    unsetenv("DISPLAY");
++    unsetenv("XAUTHORITY");
+     (void)nix_store_bound;
+ 
+     if (arg_start >= argc) {
+@@ -978,7 +967,7 @@ too_many_regions:
+         char *s = malloc(n);
+         if (s) {
+             if (old_ld && old_ld[0])
+-                snprintf(s, n, "LD_LIBRARY_PATH=%s:%s", libdir, old_ld);
++                snprintf(s, n, "LD_LIBRARY_PATH=%s:%s", old_ld, libdir);
+             else
+                 snprintf(s, n, "LD_LIBRARY_PATH=%s", libdir);
+             owned_env_vars[n_owned_env++] = s;
+@@ -1030,24 +1019,6 @@ too_many_regions:
+         }
+     }
+ 
+-    /* DISPLAY: Linux Xlib wants :N (→ /tmp/.X11-unix/XN), not the
+-     * XQuartz launchd absolute path. Prefer host :N if already set. */
+-    if (x11_socket_bound && n_owned_env < 16) {
+-        const char *host_dpy = getenv("DISPLAY");
+-        const char *guest_dpy = ":0";
+-        if (host_dpy && host_dpy[0] == ':' && host_dpy[1] >= '0' &&
+-            host_dpy[1] <= '9')
+-            guest_dpy = host_dpy;
+-        size_t n = strlen(guest_dpy) + 9;
+-        char *s = malloc(n);
+-        if (s) {
+-            snprintf(s, n, "DISPLAY=%s", guest_dpy);
+-            owned_env_vars[n_owned_env++] = s;
+-            if (verbose)
+-                fprintf(stderr, "hl: guest %s (X11 socket bridged)\n", s);
+-        }
+-    }
+-
+     /* TMPDIR: force /tmp when bound — host macOS TMPDIR is under
+      * /var/folders and is not visible in the guest. XMMS puts its
+      * control socket at $TMPDIR/xmms_user.0. */
+diff --git a/src/proc_emulation.c b/src/proc_emulation.c
+index 9d1b246..9e15c29 100644
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -168,8 +168,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+             "Tgid:\t%lld\n"
+             "Pid:\t%lld\n"
+             "PPid:\t%lld\n"
+-            "Uid:\t1000\t1000\t1000\t1000\n"
+-            "Gid:\t1000\t1000\t1000\t1000\n"
++            "Uid:\t%u\t%u\t%u\t%u\n"
++            "Gid:\t%u\t%u\t%u\t%u\n"
+             "VmPeak:\t%llu kB\n"
+             "VmSize:\t%llu kB\n"
+             "VmRSS:\t%llu kB\n"
+@@ -178,6 +178,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+             (long long)proc_get_pid(),
+             (long long)proc_get_pid(),
+             (long long)proc_get_ppid(),
++            getuid(), geteuid(), geteuid(), geteuid(),
++            getgid(), getegid(), getegid(), getegid(),
+             (unsigned long long)vm_size_kb,
+             (unsigned long long)vm_size_kb,
+             (unsigned long long)vm_rss_kb,
+@@ -695,7 +697,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+         char buf[512];
+         int len = snprintf(buf, sizeof(buf),
+             "root:x:0:0:root:/root:/bin/sh\n"
+-            "user:x:1000:1000:user:/home/user:/bin/sh\n");
++            "user:x:%u:%u:user:/home/user:/bin/sh\n", getuid(), getgid());
+         if (len < 0) len = 0;
+         if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
+         return proc_synthetic_fd(buf, len);
+@@ -707,7 +709,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+         int len = snprintf(buf, sizeof(buf),
+             "root:x:0:\n"
+             "staff:x:20:\n"
+-            "user:x:1000:\n");
++            "user:x:%u:\n", getgid());
+         if (len < 0) len = 0;
+         if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
+         return proc_synthetic_fd(buf, len);
+diff --git a/src/syscall.c b/src/syscall.c
+index a0f5f67..166936d 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -19,6 +19,8 @@
+ #include "syscall.h"
+ #include "syscall_internal.h"
+ #include "syscall_shm.h"
++#include "hl_shared.h"
++#include "hl_seals.h"
+ #include "syscall_fs.h"
+ #include "syscall_io.h"
+ #include "syscall_poll.h"
+@@ -842,16 +844,20 @@ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
+     return (int64_t)va;
+ }
+ 
++uint64_t hl_wc_find_va(guest_t *g, uint64_t len) {
++    return find_free_gap(g, len, MMAP_BASE, g->mmap_limit);
++}
++
+ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+                         int prot, int flags, int fd, int64_t offset) {
+     int is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
++    if (!is_anon && (flags & LINUX_MAP_SHARED))
++        return hl_wc_mmap(g, addr, length, prot, flags, fd, offset);
+     int needs_exec = (prot & LINUX_PROT_EXEC) != 0;
+     int is_prot_none = (prot == LINUX_PROT_NONE);
+ 
+-    /* We handle all mmap variants. For file-backed MAP_SHARED, we fall
+-     * back to MAP_PRIVATE semantics (copy-on-write). All threads share
+-     * the same guest_t address space (CLONE_VM semantics), so MAP_SHARED
+-     * and MAP_PRIVATE are equivalent within the guest. */
++    /* File-backed MAP_SHARED returned above with native shared storage.
++     * The remaining file path uses private guest backing. */
+ 
+     /* Linux rejects zero-length mmap */
+     if (length == 0) return -LINUX_EINVAL;
+@@ -941,6 +947,9 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+             /* sys_mmap_high_va modifies page tables, regions, and
+              * overflow segments — thread-safe because the caller
+              * (syscall_dispatch) holds mmap_lock around sys_mmap. */
++            if (is_noreplace && guest_region_overlaps(g, addr, addr + length))
++                return -LINUX_EEXIST;
++            if (hl_wc_unmap(g, addr, length) < 0) return -LINUX_ENOMEM;
+             return sys_mmap_high_va(g, addr, length, prot, flags, fd, offset);
+         }
+         result_off = off;
+@@ -960,6 +969,8 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+             }
+         }
+ 
++        if (hl_wc_unmap(g, addr, length) < 0) return -LINUX_ENOMEM;
++
+         /* Remove any existing region coverage in the fixed range */
+         guest_region_remove(g, result_off, result_off + length);
+ 
+@@ -1155,6 +1166,7 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+ /* ---------- Main dispatch ---------- */
+ 
+ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
++    HL_WC_ACCESS_SCOPE;
+     uint64_t x0, x1, x2, x3, x4, x5, x8;
+ 
+     hv_vcpu_get_reg(vcpu, HV_REG_X8, &x8);
+@@ -1289,6 +1301,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         /* Linux returns EINVAL for non-page-aligned address or zero length */
+         if ((unmap_addr & 4095) || x1 == 0) { result = -LINUX_EINVAL; break; }
+         uint64_t unmap_len = (x1 + 4095) & ~4095ULL;
++        if (unmap_len > UINT64_MAX - unmap_addr) { result = -LINUX_EINVAL; break; }
+         if (unmap_len == 0) { result = -LINUX_EINVAL; break; }  /* overflow */
+         if (unmap_addr > UINT64_MAX - unmap_len) {
+             result = -LINUX_EINVAL;
+@@ -1296,6 +1309,8 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         }
+         pthread_mutex_lock(&mmap_lock);
+ 
++        result = hl_wc_unmap(g, unmap_addr, unmap_len);
++        if (result < 0) { pthread_mutex_unlock(&mmap_lock); break; }
+         if (unmap_addr > GUEST_USER_VA_MAX && g->kbuf_base) {
+             /* Kernel VA (TTBR1 kbuf): zero the backing memory and
+              * remove region tracking. PTEs remain valid — kbuf L2
+@@ -1421,6 +1436,8 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         }
+         pthread_mutex_lock(&mmap_lock);
+ 
++        result = hl_wc_protect(g, mprot_addr, mprot_len, mprot_prot);
++        if (result < 0) { pthread_mutex_unlock(&mmap_lock); break; }
+         if (mprot_addr > GUEST_USER_VA_MAX && g->kbuf_base) {
+             /* Kbuf (TTBR1 kernel VA): update page permissions via
+              * kbuf page table helpers. */
+@@ -1526,12 +1543,10 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         break;
+ 
+     /* ---- Identity and info syscalls ---- */
+-    case SYS_getuid:
+-    case SYS_geteuid:
+-    case SYS_getgid:
+-    case SYS_getegid:
+-        result = 1000;
+-        break;
++    case SYS_getuid: result = getuid(); break;
++    case SYS_geteuid: result = geteuid(); break;
++    case SYS_getgid: result = getgid(); break;
++    case SYS_getegid: result = getegid(); break;
+     case SYS_gettimeofday:
+         result = sys_gettimeofday(g, x0, x1);
+         break;
+@@ -2000,8 +2015,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = 0;  /* Stub: pretend success */
+         break;
+     case SYS_getresuid: {
+-        /* Write {ruid,euid,suid} = {1000,1000,1000} to guest pointers */
+-        uint32_t uid = 1000;
++        uint32_t uid = (uint32_t)geteuid();
+         if ((x0 && guest_write(g, x0, &uid, 4) < 0) ||
+             (x1 && guest_write(g, x1, &uid, 4) < 0) ||
+             (x2 && guest_write(g, x2, &uid, 4) < 0)) {
+@@ -2012,7 +2026,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         break;
+     }
+     case SYS_getresgid: {
+-        uint32_t gid = 1000;
++        uint32_t gid = (uint32_t)getegid();
+         if ((x0 && guest_write(g, x0, &gid, 4) < 0) ||
+             (x1 && guest_write(g, x1, &gid, 4) < 0) ||
+             (x2 && guest_write(g, x2, &gid, 4) < 0)) {
+@@ -2274,13 +2288,19 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         char template[] = "/tmp/hl-memfd-XXXXXX";
+         int fd = mkstemp(template);
+         if (fd < 0) { result = linux_errno(); break; }
++        if ((x1 & ~3ULL) || hl_wc_seal_init(fd, !!(x1 & 2)) < 0) {
++            int e = errno; close(fd); unlink(template); errno = e; result = x1 & ~3ULL ? -LINUX_EINVAL : linux_errno(); break;
++        }
+         unlink(template);  /* Unlink immediately — fd keeps it alive */
+-        int gfd = fd_alloc(FD_REGULAR, fd);
+-        if (gfd < 0) { close(fd); result = -LINUX_ENOMEM; break; }
+-        /* MFD_CLOEXEC = 1 on Linux */
+-        if ((int)x1 & 1)
+-            fd_table[gfd].linux_flags |= LINUX_O_CLOEXEC;
+-        result = gfd;
++        /* Host descriptors never leak through hl's posix_spawn. Guest exec
++         * eligibility is independently recorded on the existing descriptor. */
++        fcntl(fd, F_SETFD, FD_CLOEXEC);
++        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
++            LINUX_O_RDWR, NULL);
++        if (!of) { close(fd); result = -LINUX_ENOMEM; break; }
++        if (hl_wc_memfd_adopt(of, fd) < 0) { int e = errno; hl_open_file_release(of); close(fd); errno = e; result = linux_errno(); break; }
++        int gfd = hl_fd_install(of, fd, ((int)x1 & 1) ? LINUX_O_CLOEXEC : 0);
++        result = gfd < 0 ? -LINUX_EMFILE : gfd;
+         break;
+     }
+     case SYS_mlock:
+@@ -2288,9 +2308,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = 0;  /* Stub: pretend success */
+         break;
+     case SYS_msync: {
+-        /* Passthrough to host msync — but we don't have real mmap,
+-         * so just return success */
+-        result = 0;
++        /* External views are genuine shared maps. Flush their native backing;
++         * ordinary copied private mappings retain upstream behavior. */
++        pthread_mutex_lock(&mmap_lock);
++        result = hl_wc_msync(x0, x1, (int)x2);
++        pthread_mutex_unlock(&mmap_lock);
+         break;
+     }
+     case SYS_mincore:
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index b7b3337..2535218 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -7,6 +7,8 @@
+  * operations. All functions are called from syscall_dispatch() in syscall.c.
+  */
+ #include "syscall_fs.h"
++#include "hl_shared.h"
++#include "hl_seals.h"
+ #include "syscall_net.h"   /* hl_abstract_bind_release */
+ 
+ /* Darwin beneath-resolution flags. O_RESOLVE_BENEATH is exposed under our
+@@ -446,6 +448,9 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
+         return -LINUX_EFAULT;
+ 
++    int64_t shared_fd = hl_wc_shm_open(path, linux_flags, mode);
++    if (shared_fd != INT64_MIN) return shared_fd;
++
+     /* Virtual device registry (OSS /dev/dsp, migrated pseudo devices). */
+     {
+         int64_t dfd = hl_device_open(path, linux_flags, mode);
+@@ -456,6 +461,9 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+     /* Intercept /proc and remaining /dev paths before host filesystem */
+     int intercepted = proc_intercept_open(g, path, linux_flags, mode);
+     if (intercepted >= 0) {
++        if ((linux_flags & LINUX_O_TRUNC) && hl_wc_ftruncate(intercepted, 0) < 0) {
++            int saved = errno; close(intercepted); errno = saved; return linux_errno();
++        }
+         /* Got a host fd from the intercept — allocate a guest fd for it.
+          * Use fd range >= 128 to avoid collisions with GHC GC finalizers
+          * that close stale low-numbered fds from previously-closed files. */
+@@ -465,6 +473,7 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+             return -LINUX_ENOMEM;
+         }
+         fd_table[guest_fd].linux_flags = linux_flags;
++        if (hl_wc_memfd_restore(guest_fd) < 0) { int saved = errno; sys_close(guest_fd); errno = saved; return linux_errno(); }
+         return guest_fd;
+     }
+     if (intercepted == -1) {
+@@ -958,9 +967,9 @@ statx_have_stat:
+     sx.stx_btime_sec = mac_st.st_birthtimespec.tv_sec;
+     sx.stx_btime_nsec = (uint32_t)mac_st.st_birthtimespec.tv_nsec;
+     sx.stx_mask |= STATX_BTIME;
+-    sx.stx_rdev_major = (uint32_t)(mac_st.st_rdev >> 24);
++    sx.stx_rdev_major = ((uint32_t)mac_st.st_rdev >> 24);
+     sx.stx_rdev_minor = (uint32_t)(mac_st.st_rdev & 0xFFFFFF);
+-    sx.stx_dev_major = (uint32_t)(mac_st.st_dev >> 24);
++    sx.stx_dev_major = ((uint32_t)mac_st.st_dev >> 24);
+     sx.stx_dev_minor = (uint32_t)(mac_st.st_dev & 0xFFFFFF);
+ 
+     if (guest_write(g, statxbuf_gva, &sx, sizeof(sx)) < 0)
+@@ -1078,6 +1087,15 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
+ }
+ 
+ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
++    if (cmd == 1033 || cmd == 1034) {
++        hl_fd_ref_t ref;
++        if (hl_fd_get(fd, &ref) != 0) return -LINUX_EBADF;
++        int64_t result = hl_wc_seal_fcntl(ref.host_fd, cmd, arg);
++        if (result >= 0 && cmd == 1033 && ref.of && hl_wc_memfd_adopt(ref.of, ref.host_fd) < 0)
++            result = linux_errno();
++        hl_fd_put(&ref);
++        return result;
++    }
+     if (fd < 0 || fd >= FD_TABLE_SIZE) return -LINUX_EBADF;
+     if (fd_table[fd].type == FD_CLOSED) return -LINUX_EBADF;
+ 
+@@ -1315,7 +1333,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     if (fd_table[fd].type == FD_VIRTUAL_DIR) {
+         hl_vdir_t *vd = (hl_vdir_t *)fd_table[fd].dir;
+         if (!vd) return -LINUX_ENOTDIR;
+-        if (!guest_ptr(g, buf_gva)) return -LINUX_EFAULT;
++        if (!guest_ptr_access(g, buf_gva, NULL, 1)) return -LINUX_EFAULT;
+         size_t pos = 0;
+         uint8_t ent[280];
+         /* "." and ".." first, then one entry per child mount component. */
+@@ -1346,7 +1364,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     DIR *dir = (DIR *)fd_table[fd].dir;
+     if (!dir) return -LINUX_ENOTDIR;
+ 
+-    if (!guest_ptr(g, buf_gva)) return -LINUX_EFAULT;
++    if (!guest_ptr_access(g, buf_gva, NULL, 1)) return -LINUX_EFAULT;
+ 
+     size_t guest_pos = 0;
+     struct dirent *de;
+@@ -1587,6 +1605,9 @@ int64_t sys_unlinkat(guest_t *g, int dirfd, uint64_t path_gva, int flags) {
+     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
+         return -LINUX_EFAULT;
+ 
++    int64_t shared_rc = hl_wc_shm_unlink(path, flags);
++    if (shared_rc != INT64_MIN) return shared_rc;
++
+     char hostbuf[LINUX_PATH_MAX];
+     const char *host_path = NULL;
+     const hl_mount_t *mnt = NULL;
+@@ -1904,9 +1925,10 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
+ /* ---------- truncate ---------- */
+ 
+ int64_t sys_ftruncate(int fd, int64_t length) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
+-    if (ftruncate(host_fd, length) < 0)
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_fd = guard.fd;
++    if (hl_wc_ftruncate(host_fd, length) < 0)
+         return linux_errno();
+     return 0;
+ }
+@@ -2163,6 +2185,7 @@ int64_t sys_setxattr(guest_t *g, uint64_t path_gva, uint64_t name_gva,
+         return -LINUX_EFAULT;
+     if (guest_read_str(g, name_gva, name, sizeof(name)) < 0)
+         return -LINUX_EFAULT;
++    if (strncmp(name, HL_WC_XATTR_PREFIX, sizeof(HL_WC_XATTR_PREFIX)-1) == 0) return -LINUX_EPERM;
+ 
+     char hostbuf[LINUX_PATH_MAX];
+     const char *hpath = path;
+@@ -2245,6 +2268,7 @@ int64_t sys_removexattr(guest_t *g, uint64_t path_gva,
+         return -LINUX_EFAULT;
+     if (guest_read_str(g, name_gva, name, sizeof(name)) < 0)
+         return -LINUX_EFAULT;
++    if (strncmp(name, HL_WC_XATTR_PREFIX, sizeof(HL_WC_XATTR_PREFIX)-1) == 0) return -LINUX_EPERM;
+ 
+     char hostbuf[LINUX_PATH_MAX];
+     const char *hpath = path;
+@@ -2302,6 +2326,7 @@ int64_t sys_fsetxattr(guest_t *g, int fd, uint64_t name_gva,
+     char name[256];
+     if (guest_read_str(g, name_gva, name, sizeof(name)) < 0)
+         return -LINUX_EFAULT;
++    if (strncmp(name, HL_WC_XATTR_PREFIX, sizeof(HL_WC_XATTR_PREFIX)-1) == 0) return -LINUX_EPERM;
+ 
+     /* Bounce buffer: guest region may span a 2MB block boundary. */
+     char *buf = NULL;
+@@ -2350,6 +2375,7 @@ int64_t sys_fremovexattr(guest_t *g, int fd, uint64_t name_gva) {
+     char name[256];
+     if (guest_read_str(g, name_gva, name, sizeof(name)) < 0)
+         return -LINUX_EFAULT;
++    if (strncmp(name, HL_WC_XATTR_PREFIX, sizeof(HL_WC_XATTR_PREFIX)-1) == 0) return -LINUX_EPERM;
+ 
+     int ret = fremovexattr(host_fd, name, 0);
+     return ret < 0 ? linux_errno() : 0;
+diff --git a/src/syscall_io.c b/src/syscall_io.c
+index 5c6d8f1..72d460e 100644
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -1,3 +1,4 @@
++#include "hl_shared.h"
+ /* syscall_io.c — Core I/O syscall handlers for hl
+  *
+  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
+@@ -14,6 +15,7 @@
+ #include "syscall_inotify.h"
+ #include "syscall.h"
+ #include "syscall_internal.h"
++#include "hl_seals.h"
+ #include "syscall_proc.h"
+ #include "syscall_signal.h"
+ #include "rosetta.h"
+@@ -270,6 +272,7 @@ static uint32_t mac_lflag_to_linux(tcflag_t mf) {
+ /* ---------- basic read/write ---------- */
+ 
+ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
++    HL_WC_ACCESS_SCOPE;
+     if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_EVENTFD)
+         return eventfd_write(fd, g, buf_gva, count);
+ 
+@@ -286,8 +289,9 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+         }
+     }
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_fd = guard.fd;
+ 
+     /* Linux: write(fd, NULL, 0) returns 0, not EFAULT */
+     if (count == 0) return 0;
+@@ -301,7 +305,7 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     if (!buf) return -LINUX_EFAULT;
+     if (count > avail) count = avail;
+ 
+-    ssize_t ret = write(host_fd, buf, count);
++    ssize_t ret = hl_wc_write(host_fd, buf, count);
+     if (ret < 0) {
+         int saved_errno = errno;
+         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -312,6 +316,7 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+ }
+ 
+ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
++    HL_WC_ACCESS_SCOPE;
+     if (fd >= 0 && fd < FD_TABLE_SIZE) {
+         if (fd_table[fd].type == FD_EVENTFD)
+             return eventfd_read(fd, g, buf_gva, count);
+@@ -345,7 +350,7 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     /* Resolve buffer and cap count to available contiguous guest bytes.
+      * Prevents host read() from writing past the guest buffer boundary. */
+     uint64_t avail = 0;
+-    void *buf = guest_ptr_avail(g, buf_gva, &avail);
++    void *buf = guest_ptr_access(g, buf_gva, &avail, 1);
+     if (!buf) return -LINUX_EFAULT;
+     if (count > avail) count = avail;
+ 
+@@ -355,6 +360,7 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+ 
+ int64_t sys_pread64(guest_t *g, int fd, uint64_t buf_gva,
+                     uint64_t count, int64_t offset) {
++    HL_WC_ACCESS_SCOPE;
+     int host_fd = fd_to_host(fd);
+     if (host_fd < 0) return -LINUX_EBADF;
+ 
+@@ -362,7 +368,7 @@ int64_t sys_pread64(guest_t *g, int fd, uint64_t buf_gva,
+     if (count == 0) return 0;
+ 
+     uint64_t avail = 0;
+-    void *buf = guest_ptr_avail(g, buf_gva, &avail);
++    void *buf = guest_ptr_access(g, buf_gva, &avail, 1);
+     if (!buf) return -LINUX_EFAULT;
+     if (count > avail) count = avail;
+ 
+@@ -372,8 +378,10 @@ int64_t sys_pread64(guest_t *g, int fd, uint64_t buf_gva,
+ 
+ int64_t sys_pwrite64(guest_t *g, int fd, uint64_t buf_gva,
+                      uint64_t count, int64_t offset) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    HL_WC_ACCESS_SCOPE;
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_fd = guard.fd;
+ 
+     /* Linux: pwrite(fd, NULL, 0, off) returns 0, not EFAULT */
+     if (count == 0) return 0;
+@@ -383,7 +391,7 @@ int64_t sys_pwrite64(guest_t *g, int fd, uint64_t buf_gva,
+     if (!buf) return -LINUX_EFAULT;
+     if (count > avail) count = avail;
+ 
+-    ssize_t ret = pwrite(host_fd, buf, count, offset);
++    ssize_t ret = hl_wc_pwrite(host_fd, buf, count, offset);
+     if (ret < 0) {
+         int saved_errno = errno;
+         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -398,7 +406,7 @@ int64_t sys_pwrite64(guest_t *g, int fd, uint64_t buf_gva,
+  * and guest_ptr_avail for each buffer (caps to contiguous bytes).
+  * Returns 0 on success, -LINUX_EFAULT on bad guest pointer. */
+ static int64_t build_host_iov(guest_t *g, uint64_t iov_gva, int iovcnt,
+-                               struct iovec *host_iov) {
++                               struct iovec *host_iov, int write) {
+     linux_iovec_t guest_iov[1024]; /* UIO_MAXIOV */
+     if (iovcnt > 1024) iovcnt = 1024;
+     if (guest_read(g, iov_gva, guest_iov,
+@@ -411,7 +419,7 @@ static int64_t build_host_iov(guest_t *g, uint64_t iov_gva, int iovcnt,
+             continue;
+         }
+         uint64_t avail = 0;
+-        void *base = guest_ptr_avail(g, guest_iov[i].iov_base, &avail);
++        void *base = guest_ptr_access(g, guest_iov[i].iov_base, &avail, write);
+         if (!base) return -LINUX_EFAULT;
+         /* Cap to contiguous bytes within the 2MB block */
+         uint64_t len = guest_iov[i].iov_len;
+@@ -423,6 +431,7 @@ static int64_t build_host_iov(guest_t *g, uint64_t iov_gva, int iovcnt,
+ }
+ 
+ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
++    HL_WC_ACCESS_SCOPE;
+     if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
+     {
+         hl_fd_ref_t ref;
+@@ -473,7 +482,7 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+     if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
+ 
+     struct iovec *host_iov = alloca(iovcnt * sizeof(struct iovec));
+-    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov);
++    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, 1);
+     if (err < 0) return err;
+ 
+     ssize_t ret = readv(host_fd, host_iov, iovcnt);
+@@ -481,6 +490,7 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+ }
+ 
+ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
++    HL_WC_ACCESS_SCOPE;
+     /* Special FD types: glibc may use writev() for eventfd wakeup writes.
+      * Delegate using the first iov entry.  Use giov.iov_len (not the
+      * sum of all iovs) — the data is at giov.iov_base which is only
+@@ -531,14 +541,15 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+         }
+     }
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_fd = guard.fd;
+ 
+     struct iovec *host_iov = alloca(iovcnt * sizeof(struct iovec));
+-    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov);
++    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, 0);
+     if (err < 0) return err;
+ 
+-    ssize_t ret = writev(host_fd, host_iov, iovcnt);
++    ssize_t ret = hl_wc_writev(host_fd, host_iov, iovcnt);
+     if (ret < 0) {
+         int saved_errno = errno;
+         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -550,12 +561,13 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+ 
+ int64_t sys_preadv(guest_t *g, int fd, uint64_t iov_gva,
+                    int iovcnt, int64_t offset) {
++    HL_WC_ACCESS_SCOPE;
+     int host_fd = fd_to_host(fd);
+     if (host_fd < 0) return -LINUX_EBADF;
+     if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
+ 
+     struct iovec *host_iov = alloca(iovcnt * sizeof(struct iovec));
+-    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov);
++    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, 1);
+     if (err < 0) return err;
+ 
+     ssize_t ret = preadv(host_fd, host_iov, iovcnt, offset);
+@@ -564,15 +576,17 @@ int64_t sys_preadv(guest_t *g, int fd, uint64_t iov_gva,
+ 
+ int64_t sys_pwritev(guest_t *g, int fd, uint64_t iov_gva,
+                     int iovcnt, int64_t offset) {
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    HL_WC_ACCESS_SCOPE;
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_fd = guard.fd;
+     if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
+ 
+     struct iovec *host_iov = alloca(iovcnt * sizeof(struct iovec));
+-    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov);
++    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, 0);
+     if (err < 0) return err;
+ 
+-    ssize_t ret = pwritev(host_fd, host_iov, iovcnt, offset);
++    ssize_t ret = hl_wc_pwritev(host_fd, host_iov, iovcnt, offset);
+     if (ret < 0) {
+         int saved_errno = errno;
+         if (saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -1458,7 +1472,10 @@ int64_t sys_fallocate(int fd, int mode, int64_t offset, int64_t len) {
+     int64_t new_size = offset + len;
+     if (new_size < offset) return -LINUX_EFBIG;  /* Overflow check */
+     if (new_size > st.st_size) {
+-        if (ftruncate(host_fd, new_size) < 0)
++        hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++        if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++        host_fd = guard.fd;
++        if (hl_wc_ftruncate(host_fd, new_size) < 0)
+             return linux_errno();
+     }
+     return 0;
+@@ -1466,7 +1483,9 @@ int64_t sys_fallocate(int fd, int mode, int64_t offset, int64_t len) {
+ 
+ int64_t sys_sendfile(guest_t *g, int out_fd, int in_fd,
+                      uint64_t offset_gva, uint64_t count) {
+-    int host_out = fd_to_host(out_fd);
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(out_fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_out = guard.fd;
+     int host_in = fd_to_host(in_fd);
+     if (host_out < 0 || host_in < 0) return -LINUX_EBADF;
+ 
+@@ -1496,7 +1515,7 @@ int64_t sys_sendfile(guest_t *g, int out_fd, int in_fd,
+         }
+         if (nr == 0) break;  /* EOF */
+ 
+-        ssize_t nw = write(host_out, buf, nr);
++        ssize_t nw = hl_wc_write(host_out, buf, nr);
+         if (nw < 0) {
+             if (errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+             if (total > 0) break;  /* Report partial success below */
+@@ -1525,7 +1544,9 @@ int64_t sys_copy_file_range(guest_t *g, int fd_in, uint64_t off_in_gva,
+                             uint64_t len, unsigned int flags) {
+     (void)flags;
+     int host_in = fd_to_host(fd_in);
+-    int host_out = fd_to_host(fd_out);
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd_out, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_out = guard.fd;
+     if (host_in < 0 || host_out < 0) return -LINUX_EBADF;
+ 
+     /* Read optional offsets from guest memory */
+@@ -1559,9 +1580,9 @@ int64_t sys_copy_file_range(guest_t *g, int fd_in, uint64_t off_in_gva,
+ 
+         ssize_t nw;
+         if (off_out >= 0) {
+-            nw = pwrite(host_out, buf, nr, off_out);
++            nw = hl_wc_pwrite(host_out, buf, nr, off_out);
+         } else {
+-            nw = write(host_out, buf, nr);
++            nw = hl_wc_write(host_out, buf, nr);
+         }
+         if (nw < 0) {
+             if (errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -1598,7 +1619,9 @@ int64_t sys_splice(guest_t *g, int fd_in, uint64_t off_in_gva,
+                    size_t len, unsigned int flags) {
+     (void)flags;
+     int host_in = fd_to_host(fd_in);
+-    int host_out = fd_to_host(fd_out);
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd_out, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_out = guard.fd;
+     if (host_in < 0 || host_out < 0) return -LINUX_EBADF;
+ 
+     /* Handle offsets */
+@@ -1631,8 +1654,8 @@ int64_t sys_splice(guest_t *g, int fd_in, uint64_t off_in_gva,
+         size_t written = 0;
+         while (written < (size_t)r) {
+             ssize_t w = (off_out >= 0)
+-                ? pwrite(host_out, buf + written, r - written, off_out)
+-                : write(host_out, buf + written, r - written);
++                ? hl_wc_pwrite(host_out, buf + written, r - written, off_out)
++                : hl_wc_write(host_out, buf + written, r - written);
+             if (w <= 0) {
+                 if (w < 0) { rw_error = 1; saved_errno = errno; }
+                 if (w < 0 && saved_errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+@@ -1666,9 +1689,11 @@ done:
+ /* vmsplice: emulate as writev to the pipe fd */
+ int64_t sys_vmsplice(guest_t *g, int fd, uint64_t iov_gva,
+                      unsigned long nr_segs, unsigned int flags) {
++    HL_WC_ACCESS_SCOPE;
+     (void)flags;
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_wc_seal_guard guard __attribute__((cleanup(hl_wc_seal_end))) = { .lockfd = -1 };
++    if (hl_wc_seal_guest(fd, HL_WC_SEAL_PIN, 0, &guard) < 0) return linux_errno();
++    int host_fd = guard.fd;
+     if (nr_segs > 1024) return -LINUX_EINVAL;  /* UIO_MAXIOV */
+     if (nr_segs > 64) nr_segs = 64;  /* local processing limit */
+ 
+@@ -1686,7 +1711,7 @@ int64_t sys_vmsplice(guest_t *g, int fd, uint64_t iov_gva,
+         uint64_t len = liov.iov_len;
+         if (len > avail) len = avail;
+ 
+-        ssize_t w = write(host_fd, src, len);
++        ssize_t w = hl_wc_write(host_fd, src, len);
+         if (w < 0) {
+             if (errno == EPIPE) signal_queue(LINUX_SIGPIPE);
+             return total > 0 ? (int64_t)total : linux_errno();
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+index 161ffc9..375d6b2 100644
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -1,3 +1,4 @@
++#include "hl_shared.h"
+ /* syscall_net.c — Socket/networking syscalls for hl
+  *
+  * Copyright 2025 Moritz Angermann <moritz@zw3rk.com>, zw3rk pte. ltd.
+@@ -11,7 +12,10 @@
+  *   - Socket options: SOL_SOCKET option constants differ
+  */
+ #include "syscall_net.h"
++#include "syscall_proc.h"
+ #include "syscall_internal.h"
++#include "hl_seals.h"
++#include "hl_socket.h"
+ #include "syscall_signal.h"  /* signal_queue for SIGPIPE */
+ #include "syscall_io.h"      /* rosettad_is_socket */
+ #include "syscall_fs.h"      /* hl_fs_open_parent_beneath (rooted confinement) */
+@@ -457,7 +461,7 @@ static int msghdr_simple_stream(const linux_msghdr_t *m) {
+ /* Build host iovec[0..iovlen) from guest msg_iov; iovlen capped at 64. */
+ static int64_t msg_build_host_iov(guest_t *g, const linux_msghdr_t *lmsg,
+                                   struct iovec *host_iov, int max_iov,
+-                                  int *out_iovlen) {
++                                  int *out_iovlen, int write) {
+     if (lmsg->msg_iovlen > (uint64_t)max_iov) return -LINUX_EINVAL;
+     int n = (int)lmsg->msg_iovlen;
+     *out_iovlen = n;
+@@ -477,7 +481,7 @@ static int64_t msg_build_host_iov(guest_t *g, const linux_msghdr_t *lmsg,
+             continue;
+         }
+         uint64_t avail = 0;
+-        void *base = guest_ptr_avail(g, guest_iov[i].iov_base, &avail);
++        void *base = guest_ptr_access(g, guest_iov[i].iov_base, &avail, write);
+         if (!base) return -LINUX_EFAULT;
+         uint64_t len = guest_iov[i].iov_len;
+         if (len > avail) len = avail;
+@@ -518,8 +522,8 @@ int64_t sys_socket(guest_t *g, int domain, int type, int protocol) {
+         int one = 1;
+         setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+ 
+-        int gfd = fd_alloc(FD_SOCKET, pair[0]);
+-        if (gfd < 0) { close(pair[0]); close(pair[1]); return -LINUX_EMFILE; }
++        int gfd = hl_wc_socket_alloc(pair[0]);
++        if (gfd < 0) { close(pair[1]); return -LINUX_EMFILE; }
+ 
+         int linux_flags_val = cloexec ? LINUX_O_CLOEXEC : 0;
+         fd_table[gfd].linux_flags = linux_flags_val;
+@@ -551,8 +555,8 @@ int64_t sys_socket(guest_t *g, int domain, int type, int protocol) {
+     int one = 1;
+     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+ 
+-    int gfd = fd_alloc(FD_SOCKET, fd);
+-    if (gfd < 0) { close(fd); return -LINUX_EMFILE; }
++    int gfd = hl_wc_socket_alloc(fd);
++    if (gfd < 0) return -LINUX_EMFILE;
+ 
+     int linux_flags = 0;
+     if (cloexec) linux_flags |= LINUX_O_CLOEXEC;
+@@ -583,14 +587,14 @@ int64_t sys_socketpair(guest_t *g, int domain, int type, int protocol,
+         setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+     }
+ 
+-    int gfd0 = fd_alloc(FD_SOCKET, fds[0]);
++    int gfd0 = hl_wc_socket_alloc(fds[0]);
+     if (gfd0 < 0) {
+-        close(fds[0]); close(fds[1]);
++        close(fds[1]);
+         return -LINUX_EMFILE;
+     }
+-    int gfd1 = fd_alloc(FD_SOCKET, fds[1]);
++    int gfd1 = hl_wc_socket_alloc(fds[1]);
+     if (gfd1 < 0) {
+-        fd_mark_closed(gfd0); close(fds[0]); close(fds[1]);
++        sys_close(gfd0);
+         return -LINUX_EMFILE;
+     }
+ 
+@@ -600,8 +604,8 @@ int64_t sys_socketpair(guest_t *g, int domain, int type, int protocol,
+ 
+     int32_t guest_fds[2] = { gfd0, gfd1 };
+     if (guest_write(g, sv_gva, guest_fds, 8) < 0) {
+-        fd_mark_closed(gfd0); close(fds[0]);
+-        fd_mark_closed(gfd1); close(fds[1]);
++        sys_close(gfd0);
++        sys_close(gfd1);
+         return -LINUX_EFAULT;
+     }
+ 
+@@ -700,8 +704,8 @@ static int64_t do_accept(guest_t *g, int fd, uint64_t addr_gva,
+     int one = 1;
+     setsockopt(new_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+ 
+-    int gfd = fd_alloc(FD_SOCKET, new_fd);
+-    if (gfd < 0) { close(new_fd); return -LINUX_EMFILE; }
++    int gfd = hl_wc_socket_alloc(new_fd);
++    if (gfd < 0) return -LINUX_EMFILE;
+     fd_table[gfd].linux_flags = cloexec ? LINUX_O_CLOEXEC : 0;
+ 
+     /* Write back peer address if requested. The accept has already
+@@ -897,6 +901,7 @@ int64_t sys_getpeername(guest_t *g, int fd, uint64_t addr_gva,
+ 
+ int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
+                    int linux_flags, uint64_t dest_gva, uint32_t addrlen) {
++    HL_WC_ACCESS_SCOPE;
+ 
+     int host_fd = fd_to_host(fd);
+     if (host_fd < 0) return -LINUX_EBADF;
+@@ -969,12 +974,13 @@ int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
+ 
+ int64_t sys_recvfrom(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
+                      int flags, uint64_t src_gva, uint64_t addrlen_gva) {
++    HL_WC_ACCESS_SCOPE;
+ 
+     int host_fd = fd_to_host(fd);
+     if (host_fd < 0) return -LINUX_EBADF;
+ 
+     uint64_t avail = 0;
+-    void *buf = len > 0 ? guest_ptr_avail(g, buf_gva, &avail) : NULL;
++    void *buf = len > 0 ? guest_ptr_access(g, buf_gva, &avail, 1) : NULL;
+     if (!buf && len > 0) return -LINUX_EFAULT;
+     if (len > avail) len = avail;
+ 
+@@ -1024,6 +1030,13 @@ int64_t sys_setsockopt(guest_t *g, int fd, int level, int optname,
+     int host_fd = fd_to_host(fd);
+     if (host_fd < 0) return -LINUX_EBADF;
+ 
++    if (level == LINUX_SOL_SOCKET && optname == 16 /* SO_PASSCRED */) {
++        int32_t enabled;
++        if (optlen < sizeof(enabled)) return -LINUX_EINVAL;
++        if (guest_read(g, optval_gva, &enabled, sizeof(enabled)) < 0) return -LINUX_EFAULT;
++        return hl_wc_socket_set(fd, enabled) < 0 ? linux_errno() : 0;
++    }
++
+     int mac_level = level;
+     int mac_optname = optname;
+ 
+@@ -1076,6 +1089,35 @@ int64_t sys_getsockopt(guest_t *g, int fd, int level, int optname,
+     int host_fd = fd_to_host(fd);
+     if (host_fd < 0) return -LINUX_EBADF;
+ 
++    if (level == LINUX_SOL_SOCKET && optname == 16 /* SO_PASSCRED */) {
++        int32_t enabled; uint32_t len;
++        if (guest_read(g, optlen_gva, &len, sizeof(len)) < 0) return -LINUX_EFAULT;
++        if (hl_wc_socket_get(fd, &enabled) < 0) return linux_errno();
++        if (len > sizeof(enabled)) len = sizeof(enabled);
++        if (guest_write(g, optval_gva, &enabled, len) < 0 ||
++            guest_write(g, optlen_gva, &len, sizeof(len)) < 0) return -LINUX_EFAULT;
++        return 0;
++    }
++
++    /* Linux ucred is sized explicitly; Darwin identifies the same native
++     * peer without trusting a claimed identity in the guest payload. */
++    if (level == LINUX_SOL_SOCKET && optname == 17 /* SO_PEERCRED */) {
++        struct { int32_t pid; uint32_t uid, gid; } cred;
++        uid_t uid; gid_t gid;
++        pid_t pid = 0;
++        socklen_t plen = sizeof(pid);
++        if (getpeereid(host_fd, &uid, &gid) < 0 ||
++            getsockopt(host_fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) < 0)
++            return linux_errno();
++        cred.pid = (int32_t)pid; cred.uid = uid; cred.gid = gid;
++        uint32_t len;
++        if (guest_read(g, optlen_gva, &len, sizeof(len)) < 0) return -LINUX_EFAULT;
++        if (len > sizeof(cred)) len = sizeof(cred);
++        if (guest_write(g, optval_gva, &cred, len) < 0 ||
++            guest_write(g, optlen_gva, &len, sizeof(len)) < 0) return -LINUX_EFAULT;
++        return 0;
++    }
++
+     int mac_level = level;
+     int mac_optname = optname;
+ 
+@@ -1173,9 +1215,12 @@ int64_t sys_shutdown(int fd, int how) {
+ }
+ 
+ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
++    HL_WC_ACCESS_SCOPE;
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_wc_socket_transfers transfers __attribute__((cleanup(hl_wc_socket_transfer_end))) = {0};
++    hl_fd_ref_t socket_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get(fd, &socket_ref) < 0) return -LINUX_EBADF;
++    int host_fd = socket_ref.host_fd;
+ 
+     linux_msghdr_t lmsg;
+     if (guest_read(g, msg_gva, &lmsg, sizeof(lmsg)) < 0)
+@@ -1193,7 +1238,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+         (linux_flags & ~MSG_FP_LINUX_OK) == 0) {
+         struct iovec host_iov[64];
+         int iovlen = 0;
+-        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen);
++        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen, 0);
+         if (err < 0) return err;
+ 
+         ssize_t ret;
+@@ -1242,7 +1287,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+     struct iovec host_iov[64];
+     int iovlen = 0;
+     {
+-        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen);
++        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen, 0);
+         if (err < 0) return err;
+     }
+ 
+@@ -1291,38 +1336,42 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+             if (lcmsg_len > lctl_len - lpos) break;
+             size_t ldata_len = (size_t)(lcmsg_len - 16);
+ 
++            /* Linux SCM_CREDENTIALS is not Darwin SCM_TIMESTAMP (both 2).
++             * Native D-Bus/libpulse authenticate the socket's kernel peer.
++             * Reject forged identities and omit this redundant Linux cmsg. */
++            if (lcmsg_level == 1 && lcmsg_type == 2) {
++                struct { int32_t pid; uint32_t uid, gid; } cred;
++                if (ldata_len != sizeof(cred)) return -LINUX_EINVAL;
++                memcpy(&cred, linux_ctrl + lpos + 16, sizeof(cred));
++                if (cred.uid != geteuid() || cred.gid != getegid() ||
++                    cred.pid != (int32_t)proc_get_pid()) return -LINUX_EPERM;
++                lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
++                continue;
++            }
+             /* Translate SOL_SOCKET (Linux=1 → macOS=0xFFFF) */
+             int mac_level = (lcmsg_level == 1) ? SOL_SOCKET : lcmsg_level;
+             int mac_type = lcmsg_type;
+ 
+-            /* Build macOS cmsghdr: [4 cmsg_len][4 level][4 type][data at 12] */
+-            if (mpos + CMSG_SPACE(ldata_len) > sizeof(mac_ctrl)) break;
+-
+-            /* Use CMSG macros to build properly aligned macOS cmsghdr */
++            int native_fds[64]; unsigned native_count = 0;
++            const void *data_src = linux_ctrl + lpos + 16;
++            size_t native_data_len = ldata_len;
++            if (mac_level == SOL_SOCKET && mac_type == SCM_RIGHTS) {
++                if (ldata_len % sizeof(int)) return -LINUX_EINVAL;
++                if (hl_wc_socket_transfer(host_fd, data_src, (unsigned)(ldata_len / sizeof(int)),
++                    native_fds, &native_count, &transfers) < 0) return linux_errno();
++                native_data_len = native_count * sizeof(int);
++                data_src = native_fds;
++            }
++            if (mpos + CMSG_SPACE(native_data_len) > sizeof(mac_ctrl)) return -LINUX_EMSGSIZE;
+             struct msghdr tmsg = { .msg_control = mac_ctrl + mpos,
+                                    .msg_controllen = sizeof(mac_ctrl) - mpos };
+             struct cmsghdr *cmsg = CMSG_FIRSTHDR(&tmsg);
+-            if (!cmsg) break;
+-            cmsg->cmsg_len = CMSG_LEN(ldata_len);
++            if (!cmsg) return -LINUX_EMSGSIZE;
++            cmsg->cmsg_len = CMSG_LEN(native_data_len);
+             cmsg->cmsg_level = mac_level;
+             cmsg->cmsg_type = mac_type;
+-            memcpy(CMSG_DATA(cmsg), linux_ctrl + lpos + 16, ldata_len);
+-
+-            /* For SCM_RIGHTS: translate guest fds to host fds.
+-             * Validate ALL fds before overwriting any — a partial translation
+-             * would leave the buffer in an inconsistent state on error. */
+-            if (mac_level == SOL_SOCKET && mac_type == SCM_RIGHTS) {
+-                int *fds = (int *)CMSG_DATA(cmsg);
+-                size_t nfds = ldata_len / sizeof(int);
+-                for (size_t i = 0; i < nfds; i++) {
+-                    if (fd_to_host(fds[i]) < 0) return -LINUX_EBADF;
+-                }
+-                for (size_t i = 0; i < nfds; i++) {
+-                    fds[i] = fd_to_host(fds[i]);
+-                }
+-            }
+-
+-            mpos += CMSG_SPACE(ldata_len);
++            memcpy(CMSG_DATA(cmsg), data_src, native_data_len);
++            mpos += CMSG_SPACE(native_data_len);
+ 
+             /* Advance to next Linux cmsghdr (8-byte aligned) */
+             lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
+@@ -1374,10 +1423,16 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+ }
+ 
+ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
++    HL_WC_ACCESS_SCOPE;
+ 
+-    int host_fd = fd_to_host(fd);
+-    if (host_fd < 0) return -LINUX_EBADF;
++    hl_wc_socket_transfers received __attribute__((cleanup(hl_wc_socket_received_end))) = {0};
++    hl_fd_ref_t socket_ref __attribute__((cleanup(hl_fd_put))) = {0};
++    if (hl_fd_get(fd, &socket_ref) < 0) return -LINUX_EBADF;
++    int host_fd = socket_ref.host_fd;
+ 
++    int passcred = hl_wc_socket_enabled(socket_ref.of);
++    hl_wc_ucred peer;
++    if (passcred && hl_wc_socket_peer(host_fd, &peer) < 0) return linux_errno();
+     linux_msghdr_t lmsg;
+     if (guest_read(g, msg_gva, &lmsg, sizeof(lmsg)) < 0)
+         return -LINUX_EFAULT;
+@@ -1389,11 +1444,11 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+      * Dominant path for X11 display sockets under GTK (idle EAGAIN storm
+      * and event reads). SCM_RIGHTS / PEEK / OOB take the full path below.
+      */
+-    if (msghdr_simple_stream(&lmsg) &&
++    if (!passcred && msghdr_simple_stream(&lmsg) &&
+         (flags & ~MSG_FP_LINUX_OK) == 0) {
+         struct iovec host_iov[64];
+         int iovlen = 0;
+-        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen);
++        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen, 1);
+         if (err < 0) return err;
+ 
+         /* Always go through recvmsg here. recv()/readv() cannot report
+@@ -1423,7 +1478,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+     struct iovec host_iov[64];
+     int iovlen = 0;
+     {
+-        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen);
++        int64_t err = msg_build_host_iov(g, &lmsg, host_iov, 64, &iovlen, 1);
+         if (err < 0) return err;
+     }
+ 
+@@ -1485,7 +1540,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+      *
+      * SOL_SOCKET: macOS=0xFFFF → Linux=1
+      * CMSG_ALIGN: macOS=4, Linux=8 */
+-    if (ctrl_alloc > 0 && msg.msg_controllen > 0 && lmsg.msg_control) {
++    if (ctrl_alloc > 0 && lmsg.msg_control) {
+         uint8_t linux_ctrl[512];
+         size_t lpos = 0;
+ 
+@@ -1493,11 +1548,27 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+         for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL;
+              cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+             if (cmsg->cmsg_len < CMSG_LEN(0)) continue; /* malformed */
+-            /* Cap data_len to prevent integer overflow in lcmsg_space
+-             * calculation. Kernel-returned cmsg_len should be sane but
+-             * defend against edge cases. */
+             size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+-            if (data_len > sizeof(linux_ctrl) - 16) break;
++            int received_fds[64]; unsigned received_count = 0;
++            int rights = cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS;
++            const void *data_src = CMSG_DATA(cmsg);
++            if (rights) {
++                if (data_len % sizeof(int) || data_len / sizeof(int) > 64) return -LINUX_EIO;
++                if (hl_wc_socket_receive(host_fd, CMSG_DATA(cmsg), (unsigned)(data_len / sizeof(int)),
++                    received_fds, &received_count) < 0) return linux_errno();
++                for (unsigned i = 0; i < received_count; i++) {
++                    if (received.count == 64) {
++                        for (unsigned j = i; j < received_count; j++) sys_close(received_fds[j]);
++                        return -LINUX_EMSGSIZE;
++                    }
++                    received.fds[received.count++] = received_fds[i];
++                }
++                data_len = received_count * sizeof(int);
++                data_src = received_fds;
++                for (unsigned i = 0; i < received_count; i++)
++                    if (flags & 0x40000000) fd_table[received_fds[i]].linux_flags |= LINUX_O_CLOEXEC;
++            }
++            if (data_len > sizeof(linux_ctrl) - 16) return -LINUX_EIO;
+             /* Linux CMSG_LEN = 16 + data_len */
+             uint64_t lcmsg_len = 16 + data_len;
+             /* Linux CMSG_SPACE = ALIGN8(lcmsg_len) */
+@@ -1508,68 +1579,21 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+              * be closed or they leak in hl forever. */
+             if (lpos + lcmsg_space > sizeof(linux_ctrl) ||
+                 lpos + lcmsg_space > lmsg.msg_controllen) {
+-                if (cmsg->cmsg_level == SOL_SOCKET &&
+-                    cmsg->cmsg_type == SCM_RIGHTS) {
+-                    int *rawfds = (int *)CMSG_DATA(cmsg);
+-                    size_t rawn = data_len / sizeof(int);
+-                    for (size_t i = 0; i < rawn; i++)
+-                        if (rawfds[i] >= 0) close(rawfds[i]);
++                if (rights) {
++                    for (unsigned i = 0; i < received_count; i++) sys_close(received_fds[i]);
++                    received.count -= received_count;
+                 }
+                 lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+-                break;
++                continue;
+             }
+ 
+             /* Translate SOL_SOCKET (macOS=0xFFFF → Linux=1) */
+             int32_t llevel = (cmsg->cmsg_level == SOL_SOCKET) ? 1
+                              : cmsg->cmsg_level;
+             int32_t ltype = cmsg->cmsg_type;
+-
+-            /* For SCM_RIGHTS: translate host fds → guest fds */
+-            /* Room for every fd macOS can hand us in one cmsg. The old
+-             * 128-byte buffer capped translation at 32 fds; a larger
+-             * SCM_RIGHTS array fell through UNTRANSLATED, so the guest was
+-             * handed raw HOST fd numbers (aliasing unrelated entries in its
+-             * own table) and those host fds leaked permanently. mac_ctrl is
+-             * 256 bytes, so 61 fds is the ceiling — size for that. */
+-            uint8_t data_copy[256];
+-            uint8_t *data_src = CMSG_DATA(cmsg);
+-            if (cmsg->cmsg_level == SOL_SOCKET &&
+-                cmsg->cmsg_type == SCM_RIGHTS && data_len > sizeof(data_copy)) {
+-                /* Cannot translate: close them rather than leaking host fds
+-                 * into the guest. */
+-                int *rawfds = (int *)CMSG_DATA(cmsg);
+-                size_t rawn = data_len / sizeof(int);
+-                for (size_t i = 0; i < rawn; i++)
+-                    if (rawfds[i] >= 0) close(rawfds[i]);
+-                lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+-                continue;
+-            }
+-            if (cmsg->cmsg_level == SOL_SOCKET &&
+-                cmsg->cmsg_type == SCM_RIGHTS && data_len <= sizeof(data_copy)) {
+-                memcpy(data_copy, data_src, data_len);
+-                int *fds = (int *)data_copy;
+-                size_t nfds = data_len / sizeof(int);
+-                for (size_t i = 0; i < nfds; i++) {
+-                    int host_recv_fd = fds[i];
+-                    int gfd = fd_alloc(FD_REGULAR, fds[i]);
+-                    if (gfd < 0) {
+-                        close(fds[i]);
+-                        fds[i] = -1;
+-                    } else {
+-                        fds[i] = gfd;
+-                        /* MSG_CMSG_CLOEXEC (0x40000000): set CLOEXEC on received fds */
+-                        if (flags & 0x40000000)
+-                            fd_table[gfd].linux_flags |= LINUX_O_CLOEXEC;
+-                        /* Log SCM_RIGHTS fd reception for rosettad debugging */
+-                        if (g->verbose && rosettad_is_socket(fd_to_host(fd))) {
+-                            fprintf(stderr, "hl: rosettad: recvmsg SCM_RIGHTS "
+-                                    "host_fd=%d → guest_fd=%d\n",
+-                                    host_recv_fd, gfd);
+-                        }
+-                    }
+-                }
+-                data_src = data_copy;
+-            }
++            /* Darwin timestamp type2 is never Linux credentials type2. */
++            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP)
++                ltype = 29; /* Linux SCM_TIMESTAMP */
+ 
+             /* Build Linux cmsghdr */
+             memset(linux_ctrl + lpos, 0, lcmsg_space);
+@@ -1581,6 +1605,20 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+             lpos += lcmsg_space;
+         }
+ 
++        if (passcred && ret > 0) {
++            uint64_t size = 16 + sizeof(peer);
++            size_t space = (size + 7) & ~(size_t)7;
++            if (space <= sizeof(linux_ctrl) - lpos && space <= lmsg.msg_controllen - lpos) {
++                int32_t level = 1, type = 2;
++                memset(linux_ctrl + lpos, 0, space);
++                memcpy(linux_ctrl + lpos, &size, 8);
++                memcpy(linux_ctrl + lpos + 8, &level, 4);
++                memcpy(linux_ctrl + lpos + 12, &type, 4);
++                memcpy(linux_ctrl + lpos + 16, &peer, sizeof(peer));
++                lpos += space;
++            } else lmsg.msg_flags |= LINUX_MSG_CTRUNC;
++        }
++
+         if (lpos > 0) {
+             if (guest_write(g, lmsg.msg_control, linux_ctrl, lpos) < 0)
+                 return -LINUX_EFAULT;
+@@ -1600,6 +1638,8 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+             return -LINUX_EFAULT;
+     }
+ 
++    if (passcred && ret > 0 && !ctrl_alloc) lmsg.msg_flags |= LINUX_MSG_CTRUNC;
++
+     /* Update msg_flags in guest (offset 48 in linux_msghdr_t).
+      * macOS msg_flags use macOS values — translate to Linux. */
+     /* Preserve any CTRUNC raised while translating the control buffer;
+@@ -1609,6 +1649,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+     if (guest_write(g, msg_gva + 48, &mflags, 4) < 0)
+         return -LINUX_EFAULT;
+ 
++    received.count = 0; /* guest now owns the published descriptors */
+     return ret;
+ }
+ 
+diff --git a/src/syscall_shm.c b/src/syscall_shm.c
+index dfce9fc..e558a11 100644
+--- a/src/syscall_shm.c
++++ b/src/syscall_shm.c
+@@ -20,6 +20,7 @@
+  *     fast path so host-side copies hit the SysV pages.
+  */
+ #include "syscall_shm.h"
++#include "hl_shared.h"
+ #include "syscall.h"
+ #include "syscall_internal.h"
+ #include "guest.h"
+@@ -249,7 +250,18 @@ ipa_range_busy(uint64_t lo, size_t span)
+         uint64_t a = segs[i].ipa, b = a + segs[i].ipa_span;
+         if (lo < b && a < lo + span) return 1;
+     }
+-    return 0;
++    return hl_wc_ipa_busy(lo, span);
++}
++
++int hl_shm_ipa_busy(uint64_t lo, uint64_t span) {
++    int busy = 0;
++    pthread_mutex_lock(&shm_lock);
++    for (int i = 0; i < HL_SHM_MAX; i++) {
++        hl_shm_seg_t *s = &segs[i];
++        if (s->used && s->stage2_stolen && lo < s->ipa + s->ipa_span && s->ipa < lo + span) { busy = 1; break; }
++    }
++    pthread_mutex_unlock(&shm_lock);
++    return busy;
+ }
+ 
+ /* True when [lo, lo+span) overlaps any live segment's guest VA window. */
+@@ -604,7 +616,7 @@ hl_shm_find_guest_va(guest_t *g, size_t ipa_span)
+     /* First fit over the band, so a detached window is reusable. The old
+      * monotonic `next_va` was never rewound on release. */
+     for (va = va_lo; va + span <= va_hi; va += HL_SHM_2MB) {
+-        if (!va_range_busy(va, span))
++        if (!va_range_busy(va, span) && !guest_region_overlaps(g, va, va + span))
+             return va;
+     }
+     return 0;
+diff --git a/src/thread.c b/src/thread.c
+index 10753ca..6854b0e 100644
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -19,6 +19,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <signal.h>
+ 
+ /* ---------- Thread table ---------- */
+ 
+@@ -37,7 +38,23 @@ _Thread_local thread_entry_t *current_thread = NULL;
+ 
+ /* ---------- Public API ---------- */
+ 
++/* Reserved native wakeup for blocked host syscalls during exit_group.
++ * Guest signal dispositions live separately in syscall_signal.c. */
++static void host_wait_interrupt(int signo) { (void)signo; }
++
+ void thread_init(void) {
++    struct sigaction wake = {0};
++    wake.sa_handler = host_wait_interrupt;
++    sigemptyset(&wake.sa_mask);
++    /* No SA_RESTART: recv/read/wait must return to the vCPU exit check. */
++    if (sigaction(SIGUSR2, &wake, NULL) < 0) {
++        perror("hl: install worker interrupt");
++        _exit(1);
++    }
++    sigset_t wake_mask;
++    sigemptyset(&wake_mask);
++    sigaddset(&wake_mask, SIGUSR2);
++    pthread_sigmask(SIG_UNBLOCK, &wake_mask, NULL);
+     pthread_mutex_lock(&thread_lock);
+     memset(thread_table, 0, sizeof(thread_table));
+     sp_el1_allocated = 0;
+@@ -316,6 +333,10 @@ void thread_join_workers(void) {
+             if (!__atomic_load_n(&thread_table[workers[w].idx].active,
+                                   __ATOMIC_ACQUIRE))
+                 break;
++            /* hv_vcpus_exit cannot wake a thread blocked inside a native
++             * syscall. A targeted non-restarting signal does, without
++             * shutdown() changing a socket inherited by another process. */
++            pthread_kill(workers[w].thr, SIGUSR2);
+             usleep(5000);
+         }
+ 
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -21,0 +22 @@
++#include "hl_shared.h"
+@@ -1412,0 +1414,7 @@
++                        /* External views retain their explicit mmap/mprotect
++                         * permissions. Never turn an EL0 fault into access. */
++                        if (hl_wc_contains(far)) {
++                            pthread_mutex_unlock(&mmap_lock);
++                            hv_vcpu_set_reg(vcpu, HV_REG_X0, 1);
++                            break;
++                        }
+@@ -1423,0 +1432,3 @@
++                    /* Zero permits the shim to retry. A refused external
++                     * toggle above enters its ordinary EL0 fault handler. */
++                    hv_vcpu_set_reg(vcpu, HV_REG_X0, 0);
+--- a/src/shim.S
++++ b/src/shim.S
+@@ -398,0 +399 @@
++    cbnz x0, handle_el0_fault  /* Host refused permission promotion */
+@@ -431,0 +433 @@
++    cbnz x0, handle_el0_fault  /* Host refused permission promotion */
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -57,0 +58,2 @@
++#define PT_AP_RW_EL1   (0ULL << 6)
++#define PT_AP_RO_EL1   (2ULL << 6)
+@@ -85,0 +88,32 @@
++}
++
++static int range_overlaps(uint64_t lo, uint64_t len, uint64_t begin, uint64_t end) {
++    return len && lo < end && (len > UINT64_MAX - lo || lo + len > begin);
++}
++int guest_control_layout_overlap(uint64_t guest_size, uint64_t off, uint64_t len) {
++    if (guest_size < PT_POOL_SIZE || len > UINT64_MAX - off) return 1;
++    return range_overlaps(off, len, 0, SHIM_DATA_BASE + BLOCK_2MB) ||
++        range_overlaps(off, len, guest_size - PT_POOL_SIZE, guest_size);
++}
++int guest_control_gpa_overlap(const guest_t *g, uint64_t off, uint64_t len) {
++    return guest_control_layout_overlap(g->guest_size, off, len);
++}
++int guest_control_va_overlap(const guest_t *g, uint64_t va, uint64_t len) {
++    if (!len) return 0;
++    if (len > UINT64_MAX - va) return 1;
++    if (range_overlaps(va, len, g->ipa_base,
++                       g->ipa_base + SHIM_DATA_BASE + BLOCK_2MB) ||
++        range_overlaps(va, len, g->ipa_base + guest_page_table_pool_base(g),
++                       g->ipa_base + g->guest_size)) return 1;
++    /* Registered nonidentity aliases are trusted mappings, but syscall
++     * mutation must still reject any alias of control storage. */
++    for (int i = 0; i < g->naliases; i++) {
++        const guest_va_alias_t *a = &g->va_aliases[i];
++        if (range_overlaps(va, len, a->va_start, a->va_start + a->size) &&
++            guest_control_gpa_overlap(g, a->gpa_start, a->size)) return 1;
++    }
++    return 0;
++}
++void *guest_trusted_ptr(const guest_t *g, uint64_t off, uint64_t len) {
++    if (off > g->guest_size || len > g->guest_size - off) return NULL;
++    return (uint8_t *)g->host_base + off;
+@@ -409,0 +444 @@
++    if (guest_control_gpa_overlap(g, kbuf_gpa, KBUF_SIZE)) return -1;
+@@ -478,0 +514 @@
++    if (guest_control_gpa_overlap(g, gpa_start, size)) return -1;
+@@ -700 +736 @@
+-static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail, int write) {
++static void *gva_resolve_raw(const guest_t *g, uint64_t gva, uint64_t *avail, int write) {
+@@ -757,0 +794,28 @@
++}
++
++static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail, int write) {
++    /* Reserved VAs cannot become a route around control isolation through
++     * an external resolver. Public vvar/vDSO reads are the sole exception. */
++    uint64_t off = gva - g->ipa_base;
++    int public_low = gva >= g->ipa_base && off >= 0xe000 && off < 0x10000;
++    if (guest_control_va_overlap(g, gva, 1) && (!public_low || write)) return NULL;
++    uint64_t span = 0;
++    void *ptr = gva_resolve_raw(g, gva, &span, write);
++    if (!ptr) return NULL;
++    uintptr_t base = (uintptr_t)g->host_base, value = (uintptr_t)ptr;
++    /* Check physical storage after resolution, including optional native
++     * resolvers and nonidentity aliases. Never trust the VA alone. */
++    if (value >= base && value - base < g->guest_size) {
++        uint64_t off = value - base;
++        if (off < SHIM_DATA_BASE + BLOCK_2MB) {
++            /* vvar/vDSO are the only public low pages, both immutable. */
++            if (write || off < 0xe000 || off >= 0x10000) return NULL;
++            if (span > 0x10000 - off) span = 0x10000 - off;
++        } else {
++            uint64_t pool = guest_page_table_pool_base(g);
++            if (off >= pool) return NULL;
++            if (span > pool - off) span = pool - off;
++        }
++    }
++    if (avail) *avail = span;
++    return ptr;
+@@ -1299 +1363,4 @@
+-    if (perms & MEM_PERM_W) {
++    if (perms & MEM_PERM_PRIV) {
++        desc |= (perms & MEM_PERM_W) ? PT_AP_RW_EL1 : PT_AP_RO_EL1;
++        desc |= PT_UXN;
++    } else if (perms & MEM_PERM_W) {
+@@ -1581,0 +1649,2 @@
++    if (va_end < va_start ||
++        guest_control_gpa_overlap(g, gpa_start, va_end - va_start)) return -1;
+@@ -1675 +1744,4 @@
+-    if (perms & MEM_PERM_W)
++    if (perms & MEM_PERM_PRIV) {
++        desc |= (perms & MEM_PERM_W) ? PT_AP_RW_EL1 : PT_AP_RO_EL1;
++        desc |= PT_UXN;
++    } else if (perms & MEM_PERM_W) {
+@@ -1677 +1749 @@
+-    else
++    } else {
+@@ -1678,0 +1751 @@
++    }
+@@ -1686 +1759,3 @@
+-    if (!(desc & PT_UXN))
++    int privileged = !(desc & (1ULL << 6));
++    if (privileged) perms |= MEM_PERM_PRIV;
++    if (!(desc & (privileged ? PT_PXN : PT_UXN)))
+@@ -1688 +1763 @@
+-    if ((desc & (3ULL << 6)) == PT_AP_RW_EL0)
++    if (!(desc & (1ULL << 7)))
+@@ -2036,0 +2112,3 @@
++    if (guest_control_va_overlap(g, va, len)) return -1;
++    if (ipa >= g->ipa_base && ipa - g->ipa_base < g->guest_size &&
++        guest_control_gpa_overlap(g, ipa - g->ipa_base, len)) return -1;
+--- a/src/guest.h
++++ b/src/guest.h
+@@ -106,0 +107 @@
++#define MEM_PERM_PRIV (1 << 3) /* EL1 access only, never guest EL0. */
+@@ -267,0 +269,8 @@
++/* Untrusted mappings may never replace the low control region or table pool.
++ * GPA arguments are offsets into primary host_base, not absolute IPAs. */
++int guest_control_layout_overlap(uint64_t guest_size, uint64_t off, uint64_t len);
++int guest_control_gpa_overlap(const guest_t *, uint64_t, uint64_t);
++int guest_control_va_overlap(const guest_t *, uint64_t, uint64_t);
++/* Trusted initialization only. Never pass a guest-supplied offset here. */
++void *guest_trusted_ptr(const guest_t *, uint64_t, uint64_t);
++
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -810 +810,2 @@
+-        void *ptr = guest_ptr(g, va + written);
++        uint64_t resolved_avail;
++        void *ptr = guest_ptr_access(g, va + written, &resolved_avail, 1);
+@@ -825,0 +827 @@
++        if (chunk > resolved_avail) chunk = resolved_avail;
+@@ -852,0 +855,2 @@
++    if ((flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)) &&
++        guest_control_va_overlap(g, addr, length)) return -LINUX_EPERM;
+@@ -1310,0 +1315,5 @@
++        if (guest_control_va_overlap(g, unmap_addr, unmap_len)) {
++            result = -LINUX_EPERM;
++            pthread_mutex_unlock(&mmap_lock);
++            break;
++        }
+@@ -1386 +1395,2 @@
+-                    void *ptr = guest_ptr(g, va);
++                    uint64_t resolved_avail;
++                    void *ptr = guest_ptr_access(g, va, &resolved_avail, 1);
+@@ -1397 +1407,3 @@
+-                    memset(ptr, 0, zero_end - zero_start);
++                    uint64_t zero_len = zero_end - zero_start;
++                    if (zero_len > resolved_avail) zero_len = resolved_avail;
++                    memset(ptr, 0, zero_len);
+@@ -1437,0 +1450,5 @@
++        if (guest_control_va_overlap(g, mprot_addr, mprot_len)) {
++            result = -LINUX_EPERM;
++            pthread_mutex_unlock(&mmap_lock);
++            break;
++        }
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -1416 +1416,2 @@
+-                        if (hl_wc_contains(far)) {
++                        if (hl_wc_contains(far) ||
++                            guest_control_va_overlap(g, far & ~4095ULL, 4096)) {
+--- a/src/vdso.c
++++ b/src/vdso.c
+@@ -55,0 +56 @@
++#include <stdlib.h>
+@@ -265,0 +267,9 @@
++    /* A failed control-table update must never resume guest execution. */
++
++    /* EL1 executes the shim and saves exception frames on its own stack.
++     * Neither area may be read, written or executed by guest EL0. */
++    if (guest_update_perms(g, SHIM_BASE, SHIM_DATA_BASE,
++                       MEM_PERM_RX | MEM_PERM_PRIV) < 0) abort();
++    if (guest_update_perms(g, SHIM_DATA_BASE, SHIM_DATA_BASE + BLOCK_2MB,
++                       MEM_PERM_RW | MEM_PERM_PRIV) < 0) abort();
++
+@@ -272,2 +282,2 @@
+-    guest_invalidate_ptes(g, guest_page_table_pool_base(g),
+-                          guest_page_table_pool_end(g));
++    if (guest_invalidate_ptes(g, guest_page_table_pool_base(g),
++                          guest_page_table_pool_end(g)) < 0) abort();
+@@ -276 +286 @@
+-    guest_invalidate_ptes(g, 0x1000ULL, VVAR_BASE);
++    if (guest_invalidate_ptes(g, 0x1000ULL, VVAR_BASE) < 0) abort();
+@@ -281 +291 @@
+-    guest_invalidate_ptes(g, 0x10000ULL, SHIM_BASE);
++    if (guest_invalidate_ptes(g, 0x10000ULL, SHIM_BASE) < 0) abort();
+@@ -286 +296 @@
+-    guest_update_perms(g, VVAR_BASE, VVAR_BASE + VVAR_SIZE, MEM_PERM_R);
++    if (guest_update_perms(g, VVAR_BASE, VVAR_BASE + VVAR_SIZE, MEM_PERM_R) < 0) abort();
+@@ -304 +314 @@
+-    uint8_t *page = (uint8_t *)guest_ptr(g, VDSO_BASE);
++    uint8_t *page = (uint8_t *)guest_trusted_ptr(g, VDSO_BASE, VDSO_SIZE);
+@@ -315 +325 @@
+-    if (guest_ptr(g, VVAR_BASE)) {
++    if (guest_trusted_ptr(g, VVAR_BASE, VVAR_SIZE)) {
+--- a/src/elf.c
++++ b/src/elf.c
+@@ -18,0 +19,34 @@
++/* Pure guest backing-layout policy, implemented by guest.c. Keep this ELF
++ * parser independent of Darwin's guest_t/Hypervisor headers. */
++extern int guest_control_layout_overlap(uint64_t guest_size, uint64_t off,
++                                         uint64_t len);
++
++static int elf_write_span(uint64_t guest_size, uint64_t gpa, uint64_t len) {
++    return len <= guest_size && gpa <= guest_size - len &&
++           !guest_control_layout_overlap(guest_size, gpa, len);
++}
++static int elf_zero_span(uint64_t guest_size, uint64_t gpa, uint64_t memsz,
++                         uint64_t *zero_len) {
++    if (memsz > guest_size || gpa > guest_size - memsz ||
++        memsz > UINT64_MAX - 4095) return -1;
++    *zero_len = (memsz + 4095) & ~4095ULL;
++    if (*zero_len > guest_size - gpa) *zero_len = guest_size - gpa;
++    return elf_write_span(guest_size, gpa, *zero_len) ? 0 : -1;
++}
++int elf_validate_layout(const elf_info_t *info, uint64_t guest_size,
++                         uint64_t load_base) {
++    if (!info || info->num_segments <= 0 || info->num_segments > ELF_MAX_SEGMENTS ||
++        !info->phnum || info->phentsize < sizeof(elf64_phdr_t)) return -1;
++    uint64_t ph_size = (uint64_t)info->phnum * info->phentsize;
++    /* Modular relocation is intentional for Rosetta's high-VA image. Only
++     * the final backing offsets and complete write spans are authoritative. */
++    if (!elf_write_span(guest_size, info->phdr_gpa + load_base, ph_size)) return -1;
++    for (int i = 0; i < info->num_segments; ++i) {
++        uint64_t zero_len;
++        if (info->segments[i].filesz > info->segments[i].memsz ||
++            elf_zero_span(guest_size, info->segments[i].gpa + load_base,
++                          info->segments[i].memsz, &zero_len)) return -1;
++    }
++    return 0;
++}
++
+@@ -113 +147,3 @@
+-        elf64_phdr_t *ph = (elf64_phdr_t *)(ph_buf + (size_t)i * ehdr.e_phentsize);
++        elf64_phdr_t ph_value;
++        memcpy(&ph_value, ph_buf + (size_t)i * ehdr.e_phentsize, sizeof(ph_value));
++        elf64_phdr_t *ph = &ph_value;
+@@ -187,0 +224 @@
++    if (elf_validate_layout(info, guest_size, load_base)) return -1;
+@@ -196,0 +234,8 @@
++        fclose(f);
++        return -1;
++    }
++
++    if (memcmp(ehdr.e_ident, "\177ELF", 4) ||
++        ehdr.e_ident[EI_CLASS] != ELFCLASS64 || ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
++        ehdr.e_type != info->e_type || ehdr.e_machine != info->e_machine ||
++        ehdr.e_phnum != info->phnum || ehdr.e_phentsize != info->phentsize) {
+@@ -214,0 +260,19 @@
++
++    int checked_segments = 0;
++    for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
++        elf64_phdr_t ph;
++        memcpy(&ph, ph_buf + (size_t)i * ehdr.e_phentsize, sizeof(ph));
++        if (ph.p_type != PT_LOAD) continue;
++        if (checked_segments >= info->num_segments) goto invalid_snapshot;
++        int j = checked_segments++;
++        uint64_t zero_len;
++        if (ph.p_vaddr != info->segments[j].gpa ||
++            ph.p_offset != info->segments[j].offset ||
++            ph.p_filesz != info->segments[j].filesz ||
++            ph.p_memsz != info->segments[j].memsz ||
++            (int)ph.p_flags != info->segments[j].flags ||
++            ph.p_filesz > ph.p_memsz ||
++            elf_zero_span(guest_size, ph.p_vaddr + load_base, ph.p_memsz,
++                          &zero_len)) goto invalid_snapshot;
++    }
++    if (checked_segments != info->num_segments) goto invalid_snapshot;
+@@ -239 +303,3 @@
+-        elf64_phdr_t *ph = (elf64_phdr_t *)(ph_buf + (size_t)i * ehdr.e_phentsize);
++        elf64_phdr_t ph_value;
++        memcpy(&ph_value, ph_buf + (size_t)i * ehdr.e_phentsize, sizeof(ph_value));
++        elf64_phdr_t *ph = &ph_value;
+@@ -309,0 +376,4 @@
++invalid_snapshot:
++    free(ph_buf);
++    fclose(f);
++    return -1;
+--- a/src/elf.h
++++ b/src/elf.h
+@@ -126,0 +127,4 @@
++/* Validate every loader write, including PHDR and rounded zero tails, against
++ * guest bounds and protected control storage. Safe before exec's PNR. */
++int elf_validate_layout(const elf_info_t *, uint64_t guest_size, uint64_t load_base);
++
+--- a/src/syscall_exec.c
++++ b/src/syscall_exec.c
+@@ -299,0 +300,7 @@
++    if (elf_validate_layout(&elf_info, g->guest_size, elf_load_base) ||
++        (!need_rosetta && elf_info.interp_path[0] &&
++         elf_validate_layout(&interp_info, g->guest_size, g->interp_base))) {
++        free(argv_buf); free(envp_buf);
++        return -LINUX_ENOEXEC;
++    }
++
+--- a/src/syscall_shm.c
++++ b/src/syscall_shm.c
+@@ -178,2 +178,2 @@
+-    if (ipa + ipa_span > g->guest_size)
+-        return;
++    if (ipa > g->guest_size || ipa_span > g->guest_size - ipa ||
++        guest_control_gpa_overlap(g, ipa, ipa_span)) return;
+@@ -399,0 +400,3 @@
++    /* Reject privileged VA replacement before shmat/Stage-2 mutation. */
++    if (shmaddr && guest_control_va_overlap(g, shmaddr, s->ipa_span))
++        SHMAT_FAIL(-LINUX_EINVAL);
+@@ -406 +409 @@
+-        return -LINUX_EINVAL;
++        SHMAT_FAIL(-LINUX_EINVAL);
+@@ -458,0 +462,6 @@
++            if (zone_lo > zone_hi || ipa_span > zone_hi - zone_lo) {
++                shmdt(host);
++                s->host_addr = NULL;
++                SHMAT_FAIL(-LINUX_ENOMEM);
++            }
++
+@@ -465 +474 @@
+-            for (uint64_t cand = zone_lo; cand + ipa_span <= zone_hi;
++            for (uint64_t cand = zone_lo; cand <= zone_hi - ipa_span;
+@@ -467 +476,4 @@
+-                if (!ipa_range_busy(cand, ipa_span)) { ipa = cand; break; }
++                if (!ipa_range_busy(cand, ipa_span) &&
++                    !guest_control_gpa_overlap(g, cand, ipa_span)) {
++                    ipa = cand; break;
++                }
+@@ -479,0 +492,7 @@
++        }
++
++        if (ipa > g->guest_size || ipa_span > g->guest_size - ipa ||
++            map_size > ipa_span || guest_control_gpa_overlap(g, ipa, ipa_span)) {
++            shmdt(host);
++            s->host_addr = NULL;
++            SHMAT_FAIL(-LINUX_EINVAL);
+@@ -851,0 +871,12 @@
++    /* Validate the entire inherited image before changing any Stage-2 entry. */
++    for (int i = 0; i < n; i++) {
++        if (in[i].nattach <= 0 || in[i].nattach_va == 0) continue;
++        if (!in[i].ipa_span || in[i].ipa > g->guest_size ||
++            in[i].ipa_span > g->guest_size - in[i].ipa ||
++            in[i].map_size > in[i].ipa_span ||
++            guest_control_gpa_overlap(g, in[i].ipa, in[i].ipa_span)) return -1;
++        if (in[i].nattach_va < 0 || in[i].nattach_va > HL_SHM_MAX_ATTACH) return -1;
++        for (int k = 0; k < in[i].nattach_va; ++k)
++            if (guest_control_va_overlap(g, in[i].attach_va[k], in[i].ipa_span))
++                return -1;
++    }
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -695 +695 @@
+-            hl_shm_fork_import(&g, recs, nshm);
++            int rc = hl_shm_fork_import(&g, recs, nshm);
+@@ -696,0 +697,5 @@
++            if (rc < 0) {
++                fprintf(stderr, "hl: fork-child: rejected SHM image\n");
++                guest_destroy(&g);
++                return 1;
++            }

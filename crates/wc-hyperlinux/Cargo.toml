@@ -1,0 +1,15 @@
+[package]
+name = "wc-hyperlinux"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native shared backing ownership embedded in Hyper Linux"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+dwsl-drm.workspace = true
+wc-hl-container = { path = "../wc-hl-container" }

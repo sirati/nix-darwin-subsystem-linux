@@ -1,0 +1,7309 @@
+/* hl_container.c — Thin C passthrough into crates/wc-hyperlinux (Rust).
+ *
+ * Bridges Linux syscalls in Hyper Linux (`hl`) to the native Rust container
+ * runtime (`wc-hl-container` / `wc-hl-manager`):
+ *  - Simulated cgroupfs v2 (`/sys/fs/cgroup`), statfs magic, getdents64, dirfd ops, inotify
+ *  - Container `/proc` entries for unmodified `systemd`
+ *  - Cross-box `eventfd` with transparent `SCM_RIGHTS` transfer (PipeWire / D-Bus / systemd)
+ *  - Android Binder (`/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`, `/dev/binderfs/`)
+ *    and `/dev/ashmem` for ARM64 Lepton / Waydroid
+ *  - Container `AF_NETLINK` (`NETLINK_KOBJECT_UEVENT` / `NETLINK_ROUTE`)
+ */
+#include "hl_container.h"
+#include "wc_hyperlinux.h"
+#include "device.h"
+#include "hl_ns.h"
+#include "hl_shared.h"
+#include "hl_seals.h"
+#include "hl_socket.h"
+#include "syscall.h"
+#include "syscall_fs.h"
+#include "syscall_internal.h"
+#include "syscall_poll.h"
+#include "syscall_proc.h"
+#include "syscall_signal.h"
+#include "thread.h"
+#include "fd_object.h"
+#include "guest.h"
+#include "vfs.h"
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#ifdef __APPLE__
+#include <net/route.h>
+#endif
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/proc.h>
+#include <sys/proc_info.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#define LINUX_PR_SET_CHILD_SUBREAPER 36
+#define LINUX_PR_GET_CHILD_SUBREAPER 37
+#define LINUX_PR_SET_VMA             0x53564d41
+#define LINUX_AT_REMOVEDIR 0x200
+#define LINUX_MS_RDONLY      0x000001ULL
+#define LINUX_MS_REMOUNT     0x000020ULL
+#define LINUX_MS_BIND        0x001000ULL
+#define LINUX_MS_MOVE        0x002000ULL
+#define LINUX_MS_UNBINDABLE  (1ULL << 17)
+#define LINUX_MS_PRIVATE     (1ULL << 18)
+#define LINUX_MS_SLAVE       (1ULL << 19)
+#define LINUX_MS_SHARED      (1ULL << 20)
+#define LINUX_MNT_DETACH     2
+#define LINUX_EFD_SEMAPHORE 1
+#define LINUX_EFD_NONBLOCK  0x800
+#define LINUX_EFD_CLOEXEC   0x80000
+
+#define LINUX_CGROUP2_SUPER_MAGIC  0x63677270ULL
+#define LINUX_PROC_SUPER_MAGIC     0x9fa0ULL
+#define LINUX_SYSFS_MAGIC          0x62656572ULL
+#define LINUX_TMPFS_MAGIC          0x01021994ULL
+#define LINUX_BINDERFS_SUPER_MAGIC 0x6c6f6f70ULL
+
+#define LINUX_AF_NETLINK           16
+#define LINUX_NETLINK_ROUTE        0
+#define LINUX_NETLINK_AUDIT        9
+#define LINUX_NETLINK_KOBJECT_UEVENT 15
+
+/* Android 64-bit Binder ioctl and command constants (aarch64-linux UAPI). */
+#define BINDER_WRITE_READ                    0xc0306201U
+#define BINDER_SET_IDLE_TIMEOUT              0x40086203U
+#define BINDER_SET_MAX_THREADS               0x40046205U
+#define BINDER_SET_IDLE_PRIORITY             0x40046206U
+#define BINDER_SET_CONTEXT_MGR               0x40046207U
+#define BINDER_THREAD_EXIT                   0x40046208U
+#define BINDER_VERSION                       0xc0046209U
+#define BINDER_GET_NODE_DEBUG_INFO           0xc018620bU
+#define BINDER_GET_NODE_INFO_FOR_REF         0xc018620cU
+#define BINDER_SET_CONTEXT_MGR_EXT           0x4018620dU
+#define BINDER_FREEZE                        0x400c620eU
+#define BINDER_GET_FROZEN_INFO               0xc00c620fU
+#define BINDER_ENABLE_ONEWAY_SPAM_DETECTION  0x40046210U
+#define BINDER_GET_EXTENDED_ERROR            0xc00c6211U
+
+#define BC_TRANSACTION                       0x40406300U
+#define BC_REPLY                             0x40406301U
+#define BC_ACQUIRE_RESULT                    0x40046302U
+#define BC_FREE_BUFFER                       0x40086303U
+#define BC_INCREFS                           0x40046304U
+#define BC_ACQUIRE                           0x40046305U
+#define BC_RELEASE                           0x40046306U
+#define BC_DECREFS                           0x40046307U
+#define BC_INCREFS_DONE                      0x40106308U
+#define BC_ACQUIRE_DONE                      0x40106309U
+#define BC_ATTEMPT_ACQUIRE                   0x4008630aU
+#define BC_REGISTER_LOOPER                   0x0000630bU
+#define BC_ENTER_LOOPER                      0x0000630cU
+#define BC_EXIT_LOOPER                       0x0000630dU
+#define BC_REQUEST_DEATH_NOTIFICATION        0x400c630eU
+#define BC_CLEAR_DEATH_NOTIFICATION          0x400c630fU
+#define BC_DEAD_BINDER_DONE                  0x40086310U
+#define BC_TRANSACTION_SG                    0x40486311U
+#define BC_REPLY_SG                          0x40486312U
+#define BC_REQUEST_FREEZE_NOTIFICATION       0x400c6313U
+#define BC_CLEAR_FREEZE_NOTIFICATION         0x400c6314U
+#define BC_FREEZE_NOTIFICATION_DONE          0x40086315U
+
+#define BR_ERROR                             0x80047200U
+#define BR_OK                                0x00007201U
+#define BR_TRANSACTION                       0x80407202U
+#define BR_REPLY                             0x80407203U
+#define BR_ACQUIRE_RESULT                    0x80047204U
+#define BR_DEAD_REPLY                        0x00007205U
+#define BR_TRANSACTION_COMPLETE              0x00007206U
+#define BR_INCREFS                           0x80107207U
+#define BR_ACQUIRE                           0x80107208U
+#define BR_RELEASE                           0x80107209U
+#define BR_DECREFS                           0x8010720aU
+#define BR_NOOP                              0x0000720cU
+#define BR_SPAWN_LOOPER                      0x0000720dU
+#define BR_FINISHED                          0x0000720eU
+#define BR_DEAD_BINDER                       0x8008720fU
+#define BR_CLEAR_DEATH_NOTIFICATION_DONE     0x80087210U
+#define BR_FAILED_REPLY                      0x00007211U
+
+#define BINDER_TYPE_BINDER                   0x73622a85U
+#define BINDER_TYPE_WEAK_BINDER              0x77622a85U
+#define BINDER_TYPE_HANDLE                   0x73682a85U
+#define BINDER_TYPE_WEAK_HANDLE              0x77682a85U
+#define BINDER_TYPE_FD                       0x66642a85U
+#define BINDER_TYPE_FDA                      0x66646185U
+#define BINDER_TYPE_PTR                      0x70742a85U
+#define BINDER_BUFFER_FLAG_HAS_PARENT        0x01U
+#define BINDER_TF_ONE_WAY                    0x01U
+#define BINDER_CURRENT_PROTOCOL_VERSION      8
+
+#define BINDER_MAX_PAYLOAD                   (1024U * 1024U)
+#define BINDER_MAX_OFFSETS                   4096U
+#define BINDER_MAX_SG_BUF                    (2U * 1024U * 1024U)
+#define BINDER_MAX_REF_EVENTS                128U
+
+/* Android ashmem ioctl constants (aarch64-linux + 32-bit compat aliases). */
+#define ASHMEM_SET_NAME             0x41007701U
+#define ASHMEM_GET_NAME             0x81007702U
+#define ASHMEM_SET_SIZE             0x40087703U
+#define COMPAT_ASHMEM_SET_SIZE      0x40047703U
+#define ASHMEM_GET_SIZE             0x00007704U
+#define ASHMEM_SET_PROT_MASK        0x40087705U
+#define COMPAT_ASHMEM_SET_PROT_MASK 0x40047705U
+#define ASHMEM_GET_PROT_MASK        0x00007706U
+#define ASHMEM_PIN                  0x40087707U
+#define ASHMEM_UNPIN                0x40087708U
+#define ASHMEM_GET_PIN_STATUS       0x00007709U
+
+static int g_active = 0;
+static int32_t g_vpid = 0;
+static int g_local_subreaper = 0;
+static uint8_t g_fd_mnt_id[FD_TABLE_SIZE];
+static uint8_t g_fd_is_mnt_root[FD_TABLE_SIZE];
+
+/* Virtual UID/GID state (opt-in via HL_VIRTUAL_ROOT=1 or HL_VIRTUAL_UID/GID). */
+static pthread_mutex_t g_vcred_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_vcred_inited = 0;
+static int g_vcred_active = 0;
+static uint32_t g_vruid = 0, g_veuid = 0, g_vsuid = 0;
+static uint32_t g_vrgid = 0, g_vegid = 0, g_vsgid = 0;
+
+static uint32_t parse_env_u32(const char *val, uint32_t fallback) {
+    if (!val || !val[0]) return fallback;
+    char *end = NULL;
+    unsigned long v = strtoul(val, &end, 10);
+    if (!end || end == val) return fallback;
+    return (uint32_t)v;
+}
+
+static void vcred_ensure_init_locked(void) {
+    if (g_vcred_inited) return;
+    g_vcred_inited = 1;
+    const char *vroot = getenv("HL_VIRTUAL_ROOT");
+    const char *vuid = getenv("HL_VIRTUAL_UID");
+    const char *vgid = getenv("HL_VIRTUAL_GID");
+    int root_on = (vroot && vroot[0] != '\0' && strcmp(vroot, "0") != 0);
+    int has_uid = (vuid && vuid[0] != '\0');
+    int has_gid = (vgid && vgid[0] != '\0');
+    if (!root_on && !has_uid && !has_gid) {
+        g_vcred_active = 0;
+        return;
+    }
+    g_vcred_active = 1;
+    uint32_t base_uid = has_uid ? parse_env_u32(vuid, 0) : 0;
+    uint32_t base_gid = has_gid ? parse_env_u32(vgid, 0) : 0;
+    g_veuid = base_uid;
+    g_vruid = parse_env_u32(getenv("HL_VIRTUAL_RUID"), base_uid);
+    g_vsuid = parse_env_u32(getenv("HL_VIRTUAL_SUID"), base_uid);
+    g_vegid = base_gid;
+    g_vrgid = parse_env_u32(getenv("HL_VIRTUAL_RGID"), base_gid);
+    g_vsgid = parse_env_u32(getenv("HL_VIRTUAL_SGID"), base_gid);
+}
+
+static void vcred_publish_to_manager(void) {
+    if (!g_active || g_vpid <= 0) return;
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return;
+    }
+    uint32_t ru = g_vruid, eu = g_veuid, su = g_vsuid;
+    uint32_t rg = g_vrgid, eg = g_vegid, sg = g_vsgid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    (void)wc_hl_container_set_cred(g_vpid, ru, eu, su, rg, eg, sg);
+}
+
+int hl_container_vcred_active(void) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    int active = g_vcred_active;
+    pthread_mutex_unlock(&g_vcred_lock);
+    return active;
+}
+
+uint32_t hl_container_getuid(void) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    int active = g_vcred_active;
+    uint32_t v = g_vruid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    return active ? v : hl_ns_uid();
+}
+
+uint32_t hl_container_geteuid(void) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    int active = g_vcred_active;
+    uint32_t v = g_veuid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    return active ? v : hl_ns_uid();
+}
+
+uint32_t hl_container_getgid(void) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    int active = g_vcred_active;
+    uint32_t v = g_vrgid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    return active ? v : hl_ns_gid();
+}
+
+uint32_t hl_container_getegid(void) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    int active = g_vcred_active;
+    uint32_t v = g_vegid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    return active ? v : hl_ns_gid();
+}
+
+void hl_container_getresuid(uint32_t *ruid, uint32_t *euid, uint32_t *suid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    int active = g_vcred_active;
+    uint32_t r = g_vruid;
+    uint32_t e = g_veuid;
+    uint32_t s = g_vsuid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    if (!active) {
+        r = e = s = hl_ns_uid();
+    }
+    if (ruid) *ruid = r;
+    if (euid) *euid = e;
+    if (suid) *suid = s;
+}
+
+void hl_container_getresgid(uint32_t *rgid, uint32_t *egid, uint32_t *sgid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    int active = g_vcred_active;
+    uint32_t r = g_vrgid;
+    uint32_t e = g_vegid;
+    uint32_t s = g_vsgid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    if (!active) {
+        r = e = s = hl_ns_gid();
+    }
+    if (rgid) *rgid = r;
+    if (egid) *egid = e;
+    if (sgid) *sgid = s;
+}
+
+int64_t hl_container_setuid(uint32_t uid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return 0;
+    }
+    if (uid != (uint32_t)-1) {
+        if (g_veuid == 0) {
+            g_vruid = uid;
+            g_veuid = uid;
+            g_vsuid = uid;
+        } else {
+            g_veuid = uid;
+        }
+    }
+    pthread_mutex_unlock(&g_vcred_lock);
+    vcred_publish_to_manager();
+    return 0;
+}
+
+int64_t hl_container_setgid(uint32_t gid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return 0;
+    }
+    if (gid != (uint32_t)-1) {
+        if (g_veuid == 0 || g_vegid == 0) {
+            g_vrgid = gid;
+            g_vegid = gid;
+            g_vsgid = gid;
+        } else {
+            g_vegid = gid;
+        }
+    }
+    pthread_mutex_unlock(&g_vcred_lock);
+    vcred_publish_to_manager();
+    return 0;
+}
+
+int64_t hl_container_setreuid(uint32_t ruid, uint32_t euid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return 0;
+    }
+    uint32_t old_ruid = g_vruid;
+    if (ruid != (uint32_t)-1) g_vruid = ruid;
+    if (euid != (uint32_t)-1) g_veuid = euid;
+    if (ruid != (uint32_t)-1 || (euid != (uint32_t)-1 && euid != old_ruid)) {
+        g_vsuid = g_veuid;
+    }
+    pthread_mutex_unlock(&g_vcred_lock);
+    vcred_publish_to_manager();
+    return 0;
+}
+
+int64_t hl_container_setregid(uint32_t rgid, uint32_t egid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return 0;
+    }
+    uint32_t old_rgid = g_vrgid;
+    if (rgid != (uint32_t)-1) g_vrgid = rgid;
+    if (egid != (uint32_t)-1) g_vegid = egid;
+    if (rgid != (uint32_t)-1 || (egid != (uint32_t)-1 && egid != old_rgid)) {
+        g_vsgid = g_vegid;
+    }
+    pthread_mutex_unlock(&g_vcred_lock);
+    vcred_publish_to_manager();
+    return 0;
+}
+
+int64_t hl_container_setresuid(uint32_t ruid, uint32_t euid, uint32_t suid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return 0;
+    }
+    if (ruid != (uint32_t)-1) g_vruid = ruid;
+    if (euid != (uint32_t)-1) g_veuid = euid;
+    if (suid != (uint32_t)-1) g_vsuid = suid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    vcred_publish_to_manager();
+    return 0;
+}
+
+int64_t hl_container_setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return 0;
+    }
+    if (rgid != (uint32_t)-1) g_vrgid = rgid;
+    if (egid != (uint32_t)-1) g_vegid = egid;
+    if (sgid != (uint32_t)-1) g_vsgid = sgid;
+    pthread_mutex_unlock(&g_vcred_lock);
+    vcred_publish_to_manager();
+    return 0;
+}
+
+int hl_container_get_peer_cred(int32_t host_pid, int32_t *out_pid,
+                               uint32_t *out_uid, uint32_t *out_gid) {
+    if (!out_pid || !out_uid || !out_gid) return 0;
+    int vcred = hl_container_vcred_active();
+    if (!g_active && !vcred) return 0;
+    if (g_active && host_pid > 0) {
+        int32_t vpid = 0;
+        uint32_t uid = 0, gid = 0;
+        if (wc_hl_container_get_peer_cred(host_pid, &vpid, &uid, &gid) == 0) {
+            *out_pid = vpid;
+            if (vcred) {
+                *out_uid = uid;
+                *out_gid = gid;
+            }
+            return 1;
+        }
+    }
+    if (host_pid == (int32_t)getpid()) {
+        *out_pid = (int32_t)proc_get_pid();
+        if (vcred) {
+            *out_uid = hl_container_geteuid();
+            *out_gid = hl_container_getegid();
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int is_vcred_env_key(const char *entry) {
+    return strncmp(entry, "HL_VIRTUAL_ROOT=", 16) == 0 ||
+           strncmp(entry, "HL_VIRTUAL_UID=", 15) == 0 ||
+           strncmp(entry, "HL_VIRTUAL_RUID=", 16) == 0 ||
+           strncmp(entry, "HL_VIRTUAL_SUID=", 16) == 0 ||
+           strncmp(entry, "HL_VIRTUAL_GID=", 15) == 0 ||
+           strncmp(entry, "HL_VIRTUAL_RGID=", 16) == 0 ||
+           strncmp(entry, "HL_VIRTUAL_SGID=", 16) == 0;
+}
+
+char **hl_container_fork_envp(char *const *base_env) {
+    pthread_mutex_lock(&g_vcred_lock);
+    vcred_ensure_init_locked();
+    if (!g_vcred_active) {
+        pthread_mutex_unlock(&g_vcred_lock);
+        return NULL;
+    }
+    uint32_t ru = g_vruid, eu = g_veuid, su = g_vsuid;
+    uint32_t rg = g_vrgid, eg = g_vegid, sg = g_vsgid;
+    pthread_mutex_unlock(&g_vcred_lock);
+
+    size_t base_count = 0;
+    if (base_env) {
+        while (base_env[base_count] != NULL) base_count++;
+    }
+    char **envp = calloc(base_count + 8, sizeof(char *));
+    if (!envp) return NULL;
+
+    size_t n = 0;
+    if (base_env) {
+        for (size_t i = 0; i < base_count; i++) {
+            if (is_vcred_env_key(base_env[i])) continue;
+            envp[n] = strdup(base_env[i]);
+            if (!envp[n]) {
+                hl_container_fork_envp_free(envp);
+                return NULL;
+            }
+            n++;
+        }
+    }
+
+    char buf[64];
+    const struct { const char *k; uint32_t v; } kvs[7] = {
+        { "HL_VIRTUAL_ROOT", 1 },
+        { "HL_VIRTUAL_UID",  eu },
+        { "HL_VIRTUAL_RUID", ru },
+        { "HL_VIRTUAL_SUID", su },
+        { "HL_VIRTUAL_GID",  eg },
+        { "HL_VIRTUAL_RGID", rg },
+        { "HL_VIRTUAL_SGID", sg },
+    };
+    for (size_t i = 0; i < 7; i++) {
+        snprintf(buf, sizeof(buf), "%s=%u", kvs[i].k, kvs[i].v);
+        envp[n] = strdup(buf);
+        if (!envp[n]) {
+            hl_container_fork_envp_free(envp);
+            return NULL;
+        }
+        n++;
+    }
+    envp[n] = NULL;
+    return envp;
+}
+
+void hl_container_fork_envp_free(char **envp) {
+    if (!envp) return;
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        free(envp[i]);
+    }
+    free(envp);
+}
+
+static int host_err_to_linux(int32_t neg_host_err) {
+    if (neg_host_err >= 0) return neg_host_err;
+    errno = -neg_host_err;
+    return (int)linux_errno();
+}
+
+static const char *cgroup_rel(const char *path) {
+    if (!path) return NULL;
+    if (strcmp(path, "/sys/fs/cgroup") == 0) return "/";
+    if (strncmp(path, "/sys/fs/cgroup/", 15) == 0) return path + 14;
+    return NULL;
+}
+
+/* Stat a virtual cgroup path, handling write-only cgroup.kill (where the
+ * daemon's stat() calls read_control_file() and returns -EACCES after
+ * confirming the parent cgroup directory exists). */
+static int32_t cgroup_stat_compat(const char *rel, wc_hl_vfs_stat *out) {
+    int32_t rc = wc_hl_cgroup_stat(rel, out);
+    if (rc == -EACCES && rel) {
+        size_t rlen = strlen(rel);
+        if (rlen >= 12 && strcmp(rel + rlen - 12, "/cgroup.kill") == 0) {
+            char parent[LINUX_PATH_MAX];
+            size_t plen = rlen - 12;
+            if (plen == 0) {
+                parent[0] = '/';
+                parent[1] = '\0';
+            } else if (plen < sizeof(parent)) {
+                memcpy(parent, rel, plen);
+                parent[plen] = '\0';
+            } else {
+                return rc;
+            }
+            wc_hl_vfs_stat pst;
+            int32_t prc = wc_hl_cgroup_stat(parent, &pst);
+            if (prc == 0 && pst.is_dir) {
+                out->ino = (pst.ino << 8) | 8ULL;
+                out->is_dir = 0;
+                out->mode = 0100200U;
+                out->size = 0;
+                out->nlink = 1;
+                return 0;
+            }
+        }
+    }
+    return rc;
+}
+
+static int is_container_proc_path(const char *path) {
+    if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *rest = path + 6;
+    if (strcmp(rest, "filesystems") == 0 ||
+        strcmp(rest, "cgroups") == 0 ||
+        strcmp(rest, "cmdline") == 0 ||
+        strcmp(rest, "mounts") == 0 ||
+        strcmp(rest, "sys/kernel/random/boot_id") == 0 ||
+        strcmp(rest, "sys/kernel/pid_max") == 0 ||
+        strcmp(rest, "sys/fs/nr_open") == 0 ||
+        strcmp(rest, "sys/kernel/osrelease") == 0 ||
+        strcmp(rest, "sys/kernel/hostname") == 0 ||
+        strcmp(rest, "sys/kernel/domainname") == 0) {
+        return 1;
+    }
+    if (strcmp(rest, "self/cgroup") == 0 ||
+        strcmp(rest, "thread-self/cgroup") == 0 ||
+        strcmp(rest, "self/mountinfo") == 0 ||
+        strcmp(rest, "self/mounts") == 0 ||
+        strcmp(rest, "self/loginuid") == 0 ||
+        strcmp(rest, "self/sessionid") == 0 ||
+        strcmp(rest, "self/oom_score_adj") == 0) {
+        return 1;
+    }
+    if (rest[0] >= '1' && rest[0] <= '9') {
+        const char *slash = strchr(rest, '/');
+        if (slash) {
+            const char *sub = slash + 1;
+            if (strncmp(sub, "task/", 5) == 0) {
+                const char *tslash = strchr(sub + 5, '/');
+                if (tslash) sub = tslash + 1;
+            }
+            if (strcmp(sub, "cgroup") == 0 ||
+                strcmp(sub, "comm") == 0 ||
+                strcmp(sub, "cmdline") == 0 ||
+                strcmp(sub, "stat") == 0 ||
+                strcmp(sub, "statm") == 0 ||
+                strcmp(sub, "io") == 0 ||
+                strcmp(sub, "status") == 0 ||
+                strcmp(sub, "environ") == 0 ||
+                strcmp(sub, "oom_score_adj") == 0 ||
+                strcmp(sub, "sched") == 0 ||
+                strcmp(sub, "mountinfo") == 0 ||
+                strcmp(sub, "mounts") == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int make_temp_backing_fd(size_t initial_size) {
+    char tmpl[] = "/tmp/hl-ct-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return -1;
+    unlink(tmpl);
+    if (initial_size > 0) {
+        if (ftruncate(fd, (off_t)initial_size) < 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    return fd;
+}
+
+static int make_synthetic_fd(const uint8_t *data, size_t len) {
+    int fd = make_temp_backing_fd(0);
+    if (fd < 0) return -1;
+    if (len > 0) {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t n = write(fd, data + off, len - off);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { close(fd); return -1; }
+            off += (size_t)n;
+        }
+        if (lseek(fd, 0, SEEK_SET) < 0) { close(fd); return -1; }
+    }
+    return fd;
+}
+
+void hl_container_sync_binds(void) {
+    if (!g_active || g_vpid <= 0) return;
+    if (hl_vfs_mode() != HL_FS_ROOTED) return;
+    if (hl_ns_in_private_mnt_ns()) return;
+    wc_hl_bind_entry *entries = calloc(HL_VFS_MAX_MOUNTS, sizeof(*entries));
+    if (!entries) return;
+    size_t count = 0;
+    int32_t rc = wc_hl_container_list_binds(g_vpid, entries, HL_VFS_MAX_MOUNTS, &count);
+    if (rc == 0) {
+        size_t n = (count < HL_VFS_MAX_MOUNTS) ? count : HL_VFS_MAX_MOUNTS;
+        for (size_t i = 0; i < n; i++) {
+            if (entries[i].guest_path[0] == '/' && entries[i].host_path[0] == '/') {
+                (void)hl_vfs_upsert_bind(entries[i].guest_path, entries[i].host_path, 0);
+            }
+        }
+    }
+    free(entries);
+}
+
+void hl_container_init(const char *elf_path) {
+    int32_t rc = wc_hl_container_connect(NULL);
+    if (rc != 1) {
+        g_active = 0;
+        g_vpid = 0;
+        return;
+    }
+    const char *exe = (elf_path && elf_path[0]) ? elf_path : "/bin/hl-guest";
+    const char *slash = strrchr(exe, '/');
+    const char *comm = (slash && slash[1]) ? slash + 1 : exe;
+    int32_t parent_vpid = 0;
+    const char *env_ppid = getenv("HL_CONTAINER_PARENT_VPID");
+    if (env_ppid && env_ppid[0]) parent_vpid = atoi(env_ppid);
+    int32_t vpid = wc_hl_container_register((int32_t)getpid(), parent_vpid, 0, comm, exe);
+    if (vpid > 0) {
+        g_active = 1;
+        g_vpid = vpid;
+        proc_set_identity((int64_t)vpid, vpid == 1 ? 0 : 1);
+        while (proc_alloc_pid() <= vpid) {}
+        hl_container_sync_binds();
+        vcred_publish_to_manager();
+    } else {
+        wc_hl_container_disconnect();
+        g_active = 0;
+        g_vpid = 0;
+    }
+}
+
+int32_t hl_container_pre_register_child(pid_t child_host_pid, uint64_t clone_flags) {
+    if (!g_active || g_vpid <= 0 || child_host_pid <= 0) return -1;
+    const char *exe = proc_get_elf_path();
+    if (!exe || !exe[0]) exe = "/bin/hl-child";
+    const char *slash = strrchr(exe, '/');
+    const char *comm = (slash && slash[1]) ? slash + 1 : exe;
+    return wc_hl_container_register((int32_t)child_host_pid, g_vpid, clone_flags, comm, exe);
+}
+
+void hl_container_init_child(void) {
+    if (g_active) return;
+    int32_t rc = wc_hl_container_connect(NULL);
+    if (rc != 1) {
+        g_active = 0;
+        g_vpid = 0;
+        return;
+    }
+    const char *exe = proc_get_elf_path();
+    if (!exe || !exe[0]) exe = "/bin/hl-child";
+    const char *slash = strrchr(exe, '/');
+    const char *comm = (slash && slash[1]) ? slash + 1 : exe;
+    int32_t vpid = wc_hl_container_register((int32_t)getpid(), (int32_t)proc_get_ppid(), 0, comm, exe);
+    if (vpid > 0) {
+        g_active = 1;
+        g_vpid = vpid;
+    } else {
+        wc_hl_container_disconnect();
+        g_active = 0;
+        g_vpid = 0;
+    }
+}
+
+void hl_container_post_fork(void) {
+    hl_container_init_child();
+    hl_container_binder_detach_on_fork();
+    if (!hl_ns_in_private_mnt_ns()) {
+        hl_container_sync_binds();
+    }
+    vcred_publish_to_manager();
+}
+
+void hl_container_update_exec(const char *guest_path, const char *const *argv, int argc) {
+    if (!g_active || g_vpid <= 0 || !guest_path || !guest_path[0]) return;
+    const char *slash = strrchr(guest_path, '/');
+    const char *base = (slash && slash[1]) ? slash + 1 : guest_path;
+    char comm[16];
+    snprintf(comm, sizeof(comm), "%.15s", base);
+    (void)wc_hl_container_update_exec(g_vpid, comm, guest_path, argv,
+                                      (size_t)(argc > 0 ? argc : 0));
+}
+
+int hl_container_host_exec_prepare(const char *host_path, char *sbpl_out, size_t sbpl_cap) {
+    if (!g_active || g_vpid <= 0) return WC_HL_HOST_EXEC_UNRESTRICTED;
+    int32_t rc = wc_hl_container_host_exec_check(g_vpid, host_path);
+    if (rc < 0) return host_err_to_linux(rc);
+    if (rc == (int32_t)WC_HL_HOST_EXEC_UNRESTRICTED) {
+        if (sbpl_out && sbpl_cap > 0) sbpl_out[0] = '\0';
+        return (int)WC_HL_HOST_EXEC_UNRESTRICTED;
+    }
+    if (rc == (int32_t)WC_HL_HOST_EXEC_SANDBOXED) {
+        if (!sbpl_out || sbpl_cap == 0) return -LINUX_EINVAL;
+        size_t out_len = 0;
+        int32_t src = wc_hl_container_host_exec_sbpl(g_vpid, host_path, sbpl_out, sbpl_cap, &out_len);
+        if (src < 0) return host_err_to_linux(src);
+        return (int)WC_HL_HOST_EXEC_SANDBOXED;
+    }
+    return -LINUX_EPERM;
+}
+
+void hl_container_exit(int wait_status) {
+    if (g_active && g_vpid > 0) {
+        (void)wc_hl_container_exit(g_vpid, wait_status);
+        wc_hl_container_disconnect();
+        g_active = 0;
+        g_vpid = 0;
+    }
+}
+
+int hl_container_active(void) { return g_active; }
+int32_t hl_container_vpid(void) { return g_vpid; }
+
+int32_t hl_container_vtid(void) {
+    if (current_thread && current_thread->guest_tid > 0) {
+        return (int32_t)current_thread->guest_tid;
+    }
+    int64_t p = proc_get_pid();
+    if (p > 0) return (int32_t)p;
+    return (g_vpid > 0) ? g_vpid : (int32_t)getpid();
+}
+
+int32_t hl_container_resolve_pid(int32_t vpid) {
+    if (!g_active || vpid <= 0) return -LINUX_ESRCH;
+    int32_t host_pid = wc_hl_container_resolve_pid(vpid);
+    if (host_pid < 0) return (int32_t)host_err_to_linux(host_pid);
+    if (host_pid == 0) return -LINUX_ESRCH;
+    return host_pid;
+}
+
+static uint32_t hl_container_sender_uid(void) {
+    if (hl_container_vcred_active()) {
+        return hl_container_geteuid();
+    }
+    const char *ar = getenv("HL_ANDROID_ROOT");
+    if (ar && ar[0] != '\0' && strcmp(ar, "0") != 0) {
+        return 0;
+    }
+    return hl_ns_uid_from_native((uint32_t)geteuid());
+}
+
+int hl_container_rewrite_proc_root(const char *path, char *out_path, size_t out_cap) {
+    if (!path || !out_path || out_cap < 2) return 0;
+    if (strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *p = path + 6;
+    if (strncmp(p, "self/", 5) == 0) {
+        p += 5;
+    } else {
+        const char *q = p;
+        while (*q >= '0' && *q <= '9') q++;
+        if (q == p || *q != '/') return 0;
+        p = q + 1;
+    }
+    if (strcmp(p, "root") == 0) {
+        out_path[0] = '/';
+        out_path[1] = '\0';
+        return 1;
+    }
+    if (strncmp(p, "root/", 5) == 0) {
+        const char *rest = p + 4; /* includes leading '/' */
+        size_t len = strlen(rest);
+        if (len >= out_cap) return 0;
+        memcpy(out_path, rest, len + 1);
+        return 1;
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * prctl / mount / umount2
+ * ========================================================================= */
+
+int hl_container_prctl(guest_t *g, int option, uint64_t a2, int64_t *result) {
+    if (option == LINUX_PR_SET_CHILD_SUBREAPER) {
+        int en = (a2 != 0) ? 1 : 0;
+        g_local_subreaper = en;
+        if (g_active && g_vpid > 0) {
+            int32_t rc = wc_hl_container_set_subreaper(g_vpid, en);
+            *result = (rc < 0) ? host_err_to_linux(rc) : 0;
+        } else {
+            *result = 0;
+        }
+        return 1;
+    }
+    if (option == LINUX_PR_GET_CHILD_SUBREAPER) {
+        int32_t val = g_local_subreaper;
+        if (g_active && g_vpid > 0) {
+            int32_t rc = wc_hl_container_get_subreaper(g_vpid);
+            if (rc >= 0) val = rc;
+        }
+        if (!a2 || guest_write(g, a2, &val, sizeof(val)) < 0) {
+            *result = -LINUX_EFAULT;
+        } else {
+            *result = 0;
+        }
+        return 1;
+    }
+    if (option == LINUX_PR_SET_VMA || option == 0x59616d61 /* PR_SET_PTRACER */) {
+        *result = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int container_make_backing_dir(const char *tag, char *out, size_t out_sz) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || tmp[0] != '/') tmp = "/tmp";
+    size_t tlen = strlen(tmp);
+    while (tlen > 1 && tmp[tlen - 1] == '/') tlen--;
+    int n = snprintf(out, out_sz, "%.*s/hl-%s-XXXXXX", (int)tlen, tmp, tag);
+    if (n < 0 || (size_t)n >= out_sz) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (!mkdtemp(out)) {
+        if (strcmp(tmp, "/tmp") != 0) {
+            n = snprintf(out, out_sz, "/tmp/hl-%s-XXXXXX", tag);
+            if (n < 0 || (size_t)n >= out_sz) {
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+            if (!mkdtemp(out)) return -1;
+        } else {
+            return -1;
+        }
+    }
+    (void)chmod(out, 01777);
+    return 0;
+}
+
+int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
+                           uint64_t fstype_gva, uint64_t flags, uint64_t data_gva) {
+    char src[LINUX_PATH_MAX] = "";
+    char dst[LINUX_PATH_MAX] = "";
+    char fstype[64] = "";
+    char data[256] = "";
+    if (src_gva && guest_read_str(g, src_gva, src, sizeof(src)) < 0) return -LINUX_EFAULT;
+    if (!dst_gva || guest_read_str(g, dst_gva, dst, sizeof(dst)) < 0) return -LINUX_EFAULT;
+    if (fstype_gva && guest_read_str(g, fstype_gva, fstype, sizeof(fstype)) < 0) return -LINUX_EFAULT;
+    if (data_gva && guest_read_str(g, data_gva, data, sizeof(data)) < 0) return -LINUX_EFAULT;
+
+    /* Ignore remounts (e.g. `mount rootfs rootfs / remount bind ro nodev`) so
+     * `/` and active mounts never become read-only or clobbered. */
+    if ((flags & LINUX_MS_REMOUNT) != 0) {
+        return 0;
+    }
+
+    /* Propagation-only updates (MS_PRIVATE/SLAVE/SHARED/UNBINDABLE without MS_BIND/MS_MOVE)
+     * are no-ops and must not overwrite existing mount entries. */
+    const uint64_t prop_mask = LINUX_MS_UNBINDABLE | LINUX_MS_PRIVATE |
+                               LINUX_MS_SLAVE | LINUX_MS_SHARED;
+    if ((flags & prop_mask) != 0 &&
+        (flags & (LINUX_MS_BIND | LINUX_MS_MOVE)) == 0) {
+        return 0;
+    }
+
+    uint32_t ro_flag = (flags & LINUX_MS_RDONLY) ? HL_MOUNT_RO : 0;
+    int rooted = (hl_vfs_mode() == HL_FS_ROOTED);
+    int private_ns = hl_ns_in_private_mnt_ns();
+
+    const char *dst_key = dst;
+    hl_vfs_resolve_t rdst;
+    if (rooted &&
+        hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, 1, 0, &rdst) == 0 &&
+        rdst.guest_abs[0] == '/') {
+        dst_key = rdst.guest_abs;
+    }
+
+    if ((flags & LINUX_MS_MOVE) != 0) {
+        const char *src_key = src;
+        hl_vfs_resolve_t rsrc;
+        int src_ok = (rooted && src[0] != '\0' &&
+                      hl_vfs_resolve_at(LINUX_AT_FDCWD, src, 1, 0, &rsrc) == 0);
+        if (src_ok && rsrc.guest_abs[0] == '/') {
+            src_key = rsrc.guest_abs;
+        }
+        if (rooted && src_key[0] == '/' && dst_key[0] == '/') {
+            if (hl_vfs_move_bind(src_key, dst_key) < 0 && src_ok &&
+                !rsrc.is_virtual && rsrc.host_path[0] != '\0') {
+                (void)hl_vfs_upsert_bind(dst_key, rsrc.host_path, ro_flag);
+            }
+        }
+        if (!g_active || private_ns) return 0;
+        int32_t rc = wc_hl_container_mount(g_vpid, src_key, dst_key, "move", data);
+        return (rc < 0) ? host_err_to_linux(rc) : 0;
+    }
+
+    if ((flags & LINUX_MS_BIND) != 0) {
+        hl_vfs_resolve_t rsrc;
+        if (src[0] != '\0' &&
+            hl_vfs_resolve_at(LINUX_AT_FDCWD, src, 1, 0, &rsrc) == 0) {
+            if (!rsrc.is_virtual && rsrc.host_path[0] != '\0') {
+                if (rooted && dst_key[0] == '/') {
+                    (void)hl_vfs_upsert_bind(dst_key, rsrc.host_path, ro_flag);
+                }
+                if (!g_active || private_ns) return 0;
+                int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, "bind", rsrc.host_path);
+                return (rc < 0) ? host_err_to_linux(rc) : 0;
+            }
+            if (rsrc.is_virtual && rooted && dst_key[0] == '/') {
+                (void)hl_vfs_upsert_bind(dst_key, "", HL_MOUNT_VIRTUAL | ro_flag);
+            }
+        }
+        if (!g_active || private_ns) return 0;
+        int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key,
+                                           fstype[0] ? fstype : "bind", data);
+        return (rc < 0) ? host_err_to_linux(rc) : 0;
+    }
+
+    if (strcmp(fstype, "tmpfs") == 0) {
+        if (rooted && dst_key[0] == '/') {
+            char backing_dir[HL_VFS_PATH_MAX];
+            if (container_make_backing_dir("tmpfs", backing_dir, sizeof(backing_dir)) < 0)
+                return linux_errno();
+            (void)hl_vfs_upsert_bind(dst_key, backing_dir, ro_flag);
+        }
+        if (!g_active || private_ns) return 0;
+        int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, fstype, data);
+        return (rc < 0) ? host_err_to_linux(rc) : 0;
+    }
+
+    if (strcmp(fstype, "proc") == 0 ||
+        strcmp(fstype, "sysfs") == 0 ||
+        strcmp(fstype, "cgroup2") == 0) {
+        if (rooted && dst_key[0] == '/') {
+            (void)hl_vfs_upsert_bind(dst_key, "", HL_MOUNT_VIRTUAL);
+        }
+        if (!g_active || private_ns) return 0;
+        int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, fstype, data);
+        return (rc < 0) ? host_err_to_linux(rc) : 0;
+    }
+
+    if (strcmp(fstype, "devpts") == 0) {
+        if (rooted && dst_key[0] == '/') {
+            char backing_dir[HL_VFS_PATH_MAX];
+            if (container_make_backing_dir("devpts", backing_dir, sizeof(backing_dir)) < 0)
+                return linux_errno();
+            char ptmx_path[HL_VFS_PATH_MAX];
+            int pn = snprintf(ptmx_path, sizeof(ptmx_path), "%s/ptmx", backing_dir);
+            if (pn > 0 && (size_t)pn < sizeof(ptmx_path)) {
+                int pfd = open(ptmx_path, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
+                if (pfd >= 0) close(pfd);
+            }
+            (void)hl_vfs_upsert_bind(dst_key, backing_dir, 0);
+        }
+        if (!g_active || private_ns) return 0;
+        int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, fstype, data);
+        return (rc < 0) ? host_err_to_linux(rc) : 0;
+    }
+
+    if (!g_active || private_ns) return 0;
+    int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, fstype, data);
+    return (rc < 0) ? host_err_to_linux(rc) : 0;
+}
+
+int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags) {
+    char dst[LINUX_PATH_MAX] = "";
+    if (!dst_gva || guest_read_str(g, dst_gva, dst, sizeof(dst)) < 0) return -LINUX_EFAULT;
+    int private_ns = hl_ns_in_private_mnt_ns();
+
+    if (hl_vfs_mode() == HL_FS_ROOTED) {
+        const char *dst_key = dst;
+        hl_vfs_resolve_t rdst;
+        if (hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, 1, 0, &rdst) == 0 &&
+            rdst.guest_abs[0] == '/') {
+            dst_key = rdst.guest_abs;
+        }
+        if (strcmp(dst_key, HL_VFS_OLDROOT_PREFIX) == 0 ||
+            ((flags & LINUX_MNT_DETACH) != 0 &&
+             (strcmp(dst, ".") == 0 || strcmp(dst_key, "/") == 0) &&
+             hl_vfs_has_oldroot())) {
+            (void)hl_vfs_detach_oldroot();
+            if (!g_active || private_ns) return 0;
+        } else if (dst_key[0] == '/' && dst_key[1] != '\0') {
+            (void)hl_vfs_remove_bind(dst_key, (flags & LINUX_MNT_DETACH) != 0);
+            if (!g_active || private_ns) return 0;
+        } else if (private_ns) {
+            return 0;
+        }
+    }
+
+    if (!g_active || private_ns) return 0;
+    int32_t rc = wc_hl_container_umount(g_vpid, dst);
+    return (rc < 0) ? host_err_to_linux(rc) : 0;
+}
+
+/* =========================================================================
+ * cgroupfs v2 & container /proc VFS (files, dirs, getdents64, statfs, inotify)
+ * ========================================================================= */
+
+typedef struct {
+    int is_cgroup;
+    int is_dir;
+    int is_sysfs;
+    int is_net_sink;
+    size_t file_size;
+    uint64_t ino;
+    uid_t uid;
+    gid_t gid;
+    int has_owner;
+    char path[LINUX_PATH_MAX];
+    /* Directory iteration state (populated when is_dir == 1). */
+    pthread_mutex_t lock;
+    size_t count;
+    size_t pos;
+    wc_hl_dir_entry *entries;
+} container_file_t;
+
+static hl_fd_ops_t container_file_ops;
+static pthread_once_t container_file_ops_once = PTHREAD_ONCE_INIT;
+static int64_t container_file_write(hl_open_file_t *of, int host_fd, guest_t *g,
+                                    uint64_t buf_gva, uint64_t count);
+static void container_file_destroy(hl_open_file_t *of);
+
+static void container_file_ops_init(void) {
+    container_file_ops = hl_fd_ops_host_file;
+    container_file_ops.write = container_file_write;
+    container_file_ops.destroy = container_file_destroy;
+}
+
+static const hl_fd_ops_t *get_container_file_ops(void) {
+    pthread_once(&container_file_ops_once, container_file_ops_init);
+    return &container_file_ops;
+}
+
+static container_file_t *container_file_alloc(void) {
+    container_file_t *cf = calloc(1, sizeof(*cf));
+    if (!cf) return NULL;
+    if (pthread_mutex_init(&cf->lock, NULL) != 0) {
+        free(cf);
+        return NULL;
+    }
+    return cf;
+}
+
+static void container_file_free(container_file_t *cf) {
+    if (!cf) return;
+    pthread_mutex_destroy(&cf->lock);
+    free(cf->entries);
+    free(cf);
+}
+static int net_vfs_stat(const char *norm, struct stat *st);
+static int64_t net_vfs_open(const char *norm, int linux_flags);
+
+/* Normalize /proc paths: collapse duplicate slashes, strip trailing '/' and '/.'. */
+static int normalize_proc_path(const char *path, char *out, size_t cap) {
+    if (!path || path[0] != '/' || cap < 2) return 0;
+    size_t o = 0;
+    for (size_t i = 0; path[i] && o + 1 < cap; i++) {
+        if (path[i] == '/' && o > 0 && out[o - 1] == '/') continue;
+        out[o++] = path[i];
+    }
+    out[o] = '\0';
+    for (;;) {
+        if (o > 1 && out[o - 1] == '/') {
+            out[--o] = '\0';
+            continue;
+        }
+        if (o >= 2 && out[o - 2] == '/' && out[o - 1] == '.') {
+            o -= 2;
+            if (o == 0) out[o++] = '/';
+            out[o] = '\0';
+            continue;
+        }
+        break;
+    }
+    return 1;
+}
+
+/* Parse "/proc/<pid>[/<rest>]" where <pid> is strictly positive digits.
+ * Returns 1 on match with *pid_out > 0 and *rest_out pointing to "" or suffix
+ * after the slash (without leading '/'). */
+static int parse_proc_pid_path(const char *norm, int32_t *pid_out, const char **rest_out) {
+    if (!norm || strncmp(norm, "/proc/", 6) != 0) return 0;
+    const char *p = norm + 6;
+    if (p[0] < '1' || p[0] > '9') return 0;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (!end || end == p || v <= 0 || v > INT32_MAX) return 0;
+    if (*end == '\0') {
+        *pid_out = (int32_t)v;
+        *rest_out = "";
+        return 1;
+    }
+    if (*end == '/') {
+        *pid_out = (int32_t)v;
+        *rest_out = end + 1;
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------- Parallel macOS host /proc synthesis (uncontained mode) ---------- */
+
+typedef struct {
+    int32_t pid;
+    int32_t ppid;
+    int32_t pgid;
+    int32_t sid;
+    uid_t ruid, euid, suid;
+    gid_t rgid, egid, sgid;
+    char comm[32];
+    char state;
+    int32_t nice;
+    int32_t num_threads;
+    uint64_t utime_ticks;
+    uint64_t stime_ticks;
+    uint64_t starttime_ticks;
+    uint64_t vsize_bytes;
+    uint64_t rss_bytes;
+    uint64_t read_bytes;
+    uint64_t write_bytes;
+} host_proc_info_t;
+
+static struct timeval host_boottime_cached(void) {
+    static _Atomic int ready = 0;
+    static struct timeval bt = {0, 0};
+    if (!atomic_load(&ready)) {
+        struct timeval tmp = {0, 0};
+        size_t len = sizeof(tmp);
+        int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+        if (sysctl(mib, 2, &tmp, &len, NULL, 0) == 0) bt = tmp;
+        atomic_store(&ready, 1);
+    }
+    return bt;
+}
+
+static uint64_t mach_ticks_to_jiffies(uint64_t ticks) {
+    static _Atomic int ready = 0;
+    static mach_timebase_info_data_t tb = {1, 1};
+    if (!atomic_load(&ready)) {
+        mach_timebase_info_data_t tmp = {1, 1};
+        if (mach_timebase_info(&tmp) == KERN_SUCCESS && tmp.denom > 0) tb = tmp;
+        atomic_store(&ready, 1);
+    }
+    uint64_t ns = (ticks / tb.denom) * tb.numer + ((ticks % tb.denom) * tb.numer) / tb.denom;
+    return ns / 10000000ULL; /* Linux USER_HZ = 100 */
+}
+
+static void sanitize_comm(char *dst, size_t cap, const char *src) {
+    size_t j = 0;
+    if (src) {
+        for (size_t i = 0; src[i] && j + 1 < cap; i++) {
+            unsigned char c = (unsigned char)src[i];
+            if (c < 0x20 || c == '(' || c == ')') dst[j++] = '_';
+            else dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+    if (j == 0) snprintf(dst, cap, "unknown");
+}
+
+static int host_query_proc(int32_t pid, host_proc_info_t *out) {
+    if (pid <= 0 || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    out->pid = pid;
+    out->num_threads = 1;
+    out->state = 'S';
+
+    struct timeval bt = host_boottime_cached();
+    struct proc_bsdinfo bsd;
+    memset(&bsd, 0, sizeof(bsd));
+    int got_bsd = (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd)) == (int)sizeof(bsd));
+    if (got_bsd) {
+        out->ppid = (int32_t)bsd.pbi_ppid;
+        out->pgid = (int32_t)bsd.pbi_pgid;
+        out->sid = (int32_t)bsd.pbi_pgid;
+        out->ruid = bsd.pbi_ruid;
+        out->euid = bsd.pbi_uid;
+        out->suid = bsd.pbi_svuid;
+        out->rgid = bsd.pbi_rgid;
+        out->egid = bsd.pbi_gid;
+        out->sgid = bsd.pbi_svgid;
+        out->nice = bsd.pbi_nice;
+        const char *nm = bsd.pbi_name[0] ? bsd.pbi_name : bsd.pbi_comm;
+        sanitize_comm(out->comm, sizeof(out->comm), nm);
+        if (bsd.pbi_status == SZOMB) out->state = 'Z';
+        else if (bsd.pbi_status == SSTOP) out->state = 'T';
+        int64_t ssec = (int64_t)bsd.pbi_start_tvsec - (int64_t)bt.tv_sec;
+        int64_t susec = (int64_t)bsd.pbi_start_tvusec - (int64_t)bt.tv_usec;
+        if (ssec < 0) { ssec = 0; susec = 0; }
+        if (susec < 0 && ssec > 0) { ssec--; susec += 1000000; }
+        out->starttime_ticks = (uint64_t)ssec * 100ULL + (uint64_t)(susec > 0 ? susec / 10000 : 0);
+
+        struct proc_taskinfo ti;
+        memset(&ti, 0, sizeof(ti));
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti)) {
+            out->vsize_bytes = ti.pti_virtual_size;
+            out->rss_bytes = ti.pti_resident_size;
+            out->utime_ticks = mach_ticks_to_jiffies(ti.pti_total_user);
+            out->stime_ticks = mach_ticks_to_jiffies(ti.pti_total_system);
+            out->num_threads = ti.pti_threadnum > 0 ? ti.pti_threadnum : 1;
+            if (out->state == 'S' && ti.pti_numrunning > 0) out->state = 'R';
+        }
+        struct rusage_info_v2 ri;
+        memset(&ri, 0, sizeof(ri));
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri) == 0) {
+            out->read_bytes = ri.ri_diskio_bytesread;
+            out->write_bytes = ri.ri_diskio_byteswritten;
+        }
+    } else {
+        /* Fallback for root/other-user processes where proc_pidinfo returns EPERM. */
+        struct kinfo_proc kp;
+        memset(&kp, 0, sizeof(kp));
+        size_t sz = sizeof(kp);
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+        if (sysctl(mib, 4, &kp, &sz, NULL, 0) != 0 || sz < sizeof(kp)) return 0;
+        out->ppid = (int32_t)kp.kp_eproc.e_ppid;
+        out->pgid = (int32_t)kp.kp_eproc.e_pgid;
+        out->sid = (int32_t)kp.kp_eproc.e_pgid;
+        out->ruid = kp.kp_eproc.e_pcred.p_ruid;
+        out->euid = kp.kp_eproc.e_ucred.cr_uid;
+        out->suid = kp.kp_eproc.e_pcred.p_svuid;
+        out->rgid = kp.kp_eproc.e_pcred.p_rgid;
+        out->egid = kp.kp_eproc.e_ucred.cr_ngroups > 0 ? kp.kp_eproc.e_ucred.cr_groups[0] : kp.kp_eproc.e_pcred.p_rgid;
+        out->sgid = kp.kp_eproc.e_pcred.p_svgid;
+        out->nice = (int32_t)kp.kp_proc.p_nice;
+        sanitize_comm(out->comm, sizeof(out->comm), kp.kp_proc.p_comm);
+        if (kp.kp_proc.p_stat == SZOMB) out->state = 'Z';
+        else if (kp.kp_proc.p_stat == SSTOP) out->state = 'T';
+        else if (kp.kp_proc.p_stat == SRUN) out->state = 'R';
+        int64_t ssec = (int64_t)kp.kp_proc.p_starttime.tv_sec - (int64_t)bt.tv_sec;
+        int64_t susec = (int64_t)kp.kp_proc.p_starttime.tv_usec - (int64_t)bt.tv_usec;
+        if (ssec < 0) { ssec = 0; susec = 0; }
+        if (susec < 0 && ssec > 0) { ssec--; susec += 1000000; }
+        out->starttime_ticks = (uint64_t)ssec * 100ULL + (uint64_t)(susec > 0 ? susec / 10000 : 0);
+    }
+
+    if (pid == (int32_t)proc_get_pid()) {
+        const char *exe = proc_get_elf_path();
+        if (exe && exe[0]) {
+            const char *slash = strrchr(exe, '/');
+            sanitize_comm(out->comm, sizeof(out->comm), (slash && slash[1]) ? slash + 1 : exe);
+        }
+        int tc = thread_active_count();
+        if (tc > 0) out->num_threads = tc;
+    }
+    return 1;
+}
+
+static void host_query_cmdline(int32_t pid, uint8_t *out, size_t cap, size_t *out_len) {
+    *out_len = 0;
+    if (!out || cap == 0) return;
+    if (pid == (int32_t)proc_get_pid()) {
+        size_t clen = 0;
+        const char *cdata = proc_get_cmdline(&clen);
+        if (cdata && clen > 0) {
+            size_t n = clen < cap ? clen : cap;
+            memcpy(out, cdata, n);
+            *out_len = n;
+            return;
+        }
+    }
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t sz = 0;
+    if (sysctl(mib, 3, NULL, &sz, NULL, 0) == 0 && sz > sizeof(int32_t)) {
+        if (sz > 65536) sz = 65536;
+        uint8_t *raw = malloc(sz);
+        if (raw) {
+            if (sysctl(mib, 3, raw, &sz, NULL, 0) == 0 && sz > sizeof(int32_t)) {
+                int32_t argc = 0;
+                memcpy(&argc, raw, sizeof(argc));
+                size_t p = sizeof(argc);
+                /* Skip exec_path */
+                while (p < sz && raw[p] != '\0') p++;
+                /* Skip trailing NUL padding between exec_path and argv[0] */
+                while (p < sz && raw[p] == '\0') p++;
+                size_t pos = 0;
+                for (int32_t i = 0; i < argc && p < sz && pos < cap; i++) {
+                    size_t start = p;
+                    while (p < sz && raw[p] != '\0') p++;
+                    size_t alen = p - start;
+                    if (pos + alen + 1 > cap) break;
+                    memcpy(out + pos, raw + start, alen);
+                    pos += alen;
+                    out[pos++] = '\0';
+                    if (p < sz) p++;
+                }
+                *out_len = pos;
+                free(raw);
+                return;
+            }
+            free(raw);
+        }
+    }
+    char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
+    int plen = proc_pidpath(pid, pathbuf, sizeof(pathbuf));
+    if (plen > 0) {
+        size_t n = (size_t)plen + 1;
+        if (n > cap) n = cap;
+        memcpy(out, pathbuf, n);
+        out[n - 1] = '\0';
+        *out_len = n;
+    }
+}
+
+static int cmp_pid_t(const void *a, const void *b) {
+    pid_t pa = *(const pid_t *)a;
+    pid_t pb = *(const pid_t *)b;
+    return (pa > pb) - (pa < pb);
+}
+
+static int host_populate_proc_root_entries(wc_hl_dir_entry **entries_out, size_t *count_out) {
+    static const char *static_names[] = {
+        "self", "stat", "meminfo", "uptime", "loadavg", "cpuinfo",
+        "cmdline", "mounts", "filesystems", "cgroups", "version"
+    };
+    const size_t nstatic = sizeof(static_names) / sizeof(static_names[0]);
+
+    int est = proc_listallpids(NULL, 0);
+    if (est < 16) est = 256;
+    int cap_pids = est + 128;
+    pid_t *pids = malloc((size_t)cap_pids * sizeof(pid_t));
+    int npids = 0;
+    if (pids) {
+        npids = proc_listallpids(pids, cap_pids * (int)sizeof(pid_t));
+        if (npids < 0) npids = 0;
+        if (npids > cap_pids) npids = cap_pids;
+        if (npids > 1) qsort(pids, (size_t)npids, sizeof(pid_t), cmp_pid_t);
+    }
+
+    size_t max_entries = nstatic + (size_t)npids + 1;
+    wc_hl_dir_entry *ents = calloc(max_entries, sizeof(*ents));
+    if (!ents) { free(pids); return -LINUX_ENOMEM; }
+
+    size_t idx = 0;
+    for (size_t i = 0; i < nstatic; i++) {
+        ents[idx].ino = 0x10000001ULL + i;
+        ents[idx].is_dir = 0;
+        snprintf(ents[idx].name, sizeof(ents[idx].name), "%s", static_names[i]);
+        idx++;
+    }
+    pid_t prev = 0;
+    int saw_self = 0;
+    pid_t self_pid = (pid_t)proc_get_pid();
+    for (int i = 0; i < npids; i++) {
+        pid_t p = pids[i];
+        if (p <= 0 || p == prev) continue;
+        prev = p;
+        if (p == self_pid) saw_self = 1;
+        ents[idx].ino = 0x20000000ULL + (uint64_t)p;
+        ents[idx].is_dir = 1;
+        snprintf(ents[idx].name, sizeof(ents[idx].name), "%d", (int)p);
+        idx++;
+    }
+    if (!saw_self && self_pid > 0) {
+        ents[idx].ino = 0x20000000ULL + (uint64_t)self_pid;
+        ents[idx].is_dir = 1;
+        snprintf(ents[idx].name, sizeof(ents[idx].name), "%d", (int)self_pid);
+        idx++;
+    }
+    free(pids);
+    *entries_out = ents;
+    *count_out = idx;
+    return 0;
+}
+
+static int host_populate_pid_dir_entries(int32_t pid, int is_task_dir,
+                                         wc_hl_dir_entry **entries_out, size_t *count_out) {
+    if (is_task_dir) {
+        wc_hl_dir_entry *ents = calloc(1, sizeof(*ents));
+        if (!ents) return -LINUX_ENOMEM;
+        ents[0].ino = 0x28000000ULL + (uint64_t)pid;
+        ents[0].is_dir = 1;
+        snprintf(ents[0].name, sizeof(ents[0].name), "%d", pid);
+        *entries_out = ents;
+        *count_out = 1;
+        return 0;
+    }
+    static const struct { const char *name; uint8_t is_dir; } items[] = {
+        { "stat", 0 }, { "status", 0 }, { "cmdline", 0 }, { "comm", 0 },
+        { "statm", 0 }, { "io", 0 }, { "exe", 0 }, { "maps", 0 },
+        { "mounts", 0 }, { "mountinfo", 0 }, { "fd", 1 }, { "task", 1 },
+    };
+    const size_t n = sizeof(items) / sizeof(items[0]);
+    wc_hl_dir_entry *ents = calloc(n, sizeof(*ents));
+    if (!ents) return -LINUX_ENOMEM;
+    uint64_t base_ino = 0x24000000ULL + (((uint64_t)pid) << 8);
+    for (size_t i = 0; i < n; i++) {
+        ents[i].ino = base_ino + i + 1;
+        ents[i].is_dir = items[i].is_dir;
+        snprintf(ents[i].name, sizeof(ents[i].name), "%s", items[i].name);
+    }
+    *entries_out = ents;
+    *count_out = n;
+    return 0;
+}
+
+static int host_format_pid_file(int32_t pid, const char *leaf,
+                                uint8_t *buf, size_t cap, size_t *out_len) {
+    if (!leaf || !buf || cap == 0 || !out_len) return -LINUX_EINVAL;
+    host_proc_info_t info;
+    if (!host_query_proc(pid, &info)) return -LINUX_ENOENT;
+
+    if (strcmp(leaf, "comm") == 0) {
+        int n = snprintf((char *)buf, cap, "%.15s\n", info.comm);
+        *out_len = (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+        return 0;
+    }
+    if (strcmp(leaf, "cmdline") == 0) {
+        host_query_cmdline(pid, buf, cap, out_len);
+        return 0;
+    }
+    if (strcmp(leaf, "statm") == 0) {
+        uint64_t vsz_pg = info.vsize_bytes / 4096ULL;
+        uint64_t rss_pg = info.rss_bytes / 4096ULL;
+        int n = snprintf((char *)buf, cap, "%llu %llu 0 0 0 0 0\n",
+                         (unsigned long long)vsz_pg, (unsigned long long)rss_pg);
+        *out_len = (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+        return 0;
+    }
+    if (strcmp(leaf, "io") == 0) {
+        int n = snprintf((char *)buf, cap,
+            "rchar: %llu\n"
+            "wchar: %llu\n"
+            "syscr: 0\n"
+            "syscw: 0\n"
+            "read_bytes: %llu\n"
+            "write_bytes: %llu\n"
+            "cancelled_write_bytes: 0\n",
+            (unsigned long long)info.read_bytes,
+            (unsigned long long)info.write_bytes,
+            (unsigned long long)info.read_bytes,
+            (unsigned long long)info.write_bytes);
+        *out_len = (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+        return 0;
+    }
+    if (strcmp(leaf, "stat") == 0) {
+        uint64_t rss_pg = info.rss_bytes / 4096ULL;
+        int32_t prio = 20 + info.nice;
+        int n = snprintf((char *)buf, cap,
+            "%d (%.15s) %c %d %d %d 0 -1 4194304 "
+            "0 0 0 0 %llu %llu 0 0 "
+            "%d %d %d 0 %llu %llu %llu "
+            "18446744073709551615 0 0 0 0 0 0 "
+            "0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+            info.pid, info.comm, info.state, info.ppid, info.pgid, info.sid,
+            (unsigned long long)info.utime_ticks,
+            (unsigned long long)info.stime_ticks,
+            prio, info.nice, info.num_threads,
+            (unsigned long long)info.starttime_ticks,
+            (unsigned long long)info.vsize_bytes,
+            (unsigned long long)rss_pg);
+        *out_len = (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+        return 0;
+    }
+    if (strcmp(leaf, "status") == 0) {
+        const char *st_str = (info.state == 'R') ? "R (running)"
+                           : (info.state == 'Z') ? "Z (zombie)"
+                           : (info.state == 'T') ? "T (stopped)"
+                           : "S (sleeping)";
+        uint64_t vsz_kb = info.vsize_bytes / 1024ULL;
+        uint64_t rss_kb = info.rss_bytes / 1024ULL;
+        int n = snprintf((char *)buf, cap,
+            "Name:\t%.15s\n"
+            "State:\t%s\n"
+            "Tgid:\t%d\n"
+            "Pid:\t%d\n"
+            "PPid:\t%d\n"
+            "Uid:\t%u\t%u\t%u\t%u\n"
+            "Gid:\t%u\t%u\t%u\t%u\n"
+            "VmPeak:\t%llu kB\n"
+            "VmSize:\t%llu kB\n"
+            "VmRSS:\t%llu kB\n"
+            "Threads:\t%d\n",
+            info.comm, st_str, info.pid, info.pid, info.ppid,
+            (unsigned)info.ruid, (unsigned)info.euid, (unsigned)info.suid, (unsigned)info.euid,
+            (unsigned)info.rgid, (unsigned)info.egid, (unsigned)info.sgid, (unsigned)info.egid,
+            (unsigned long long)vsz_kb, (unsigned long long)vsz_kb,
+            (unsigned long long)rss_kb, info.num_threads);
+        *out_len = (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1) : 0;
+        return 0;
+    }
+    return -LINUX_ENOENT;
+}
+
+static int is_host_pid_file_leaf(const char *leaf) {
+    return leaf && (strcmp(leaf, "stat") == 0 ||
+                    strcmp(leaf, "status") == 0 ||
+                    strcmp(leaf, "cmdline") == 0 ||
+                    strcmp(leaf, "comm") == 0 ||
+                    strcmp(leaf, "statm") == 0 ||
+                    strcmp(leaf, "io") == 0);
+}
+
+static int64_t container_file_write(hl_open_file_t *of, int host_fd, guest_t *g,
+                                    uint64_t buf_gva, uint64_t count) {
+    (void)host_fd;
+    container_file_t *cf = of->state;
+    if (!cf) return -LINUX_EBADF;
+    if (cf->is_dir) return -LINUX_EISDIR;
+    uint32_t sflags = atomic_load(&of->status_flags);
+    if ((sflags & LINUX_O_PATH) || (sflags & 3) == 0) return -LINUX_EBADF;
+    if (count > 4096) return -LINUX_EINVAL;
+    uint8_t kbuf[4096];
+    if (count > 0 && guest_read(g, buf_gva, kbuf, count) < 0) return -LINUX_EFAULT;
+    if (cf->is_net_sink) {
+        return (int64_t)count;
+    }
+    if (cf->is_cgroup) {
+        int32_t kill_pids[64];
+        size_t kill_count = 0;
+        int32_t rc = wc_hl_cgroup_write(g_vpid, cf->path, kbuf, (size_t)count,
+                                        kill_pids, 64, &kill_count);
+        if (rc < 0) return host_err_to_linux(rc);
+        for (size_t i = 0; i < kill_count && i < 64; i++) {
+            if (kill_pids[i] > 0) (void)kill((pid_t)kill_pids[i], SIGKILL);
+        }
+        return (int64_t)count;
+    }
+    int32_t rc = wc_hl_proc_write(g_vpid, cf->path, kbuf, (size_t)count);
+    return (rc < 0) ? host_err_to_linux(rc) : (int64_t)count;
+}
+
+static void container_file_destroy(hl_open_file_t *of) {
+    if (of && of->state) {
+        container_file_t *cf = of->state;
+        container_file_free(cf);
+        of->state = NULL;
+    }
+    if (hl_fd_ops_host_file.destroy) hl_fd_ops_host_file.destroy(of);
+}
+
+int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, size_t out_cap) {
+    if (!rel_path || rel_path[0] == '/' || dirfd < 0 || dirfd >= FD_TABLE_SIZE)
+        return 0;
+    hl_fd_ref_t ref;
+    if (hl_fd_get(dirfd, &ref) < 0) return 0;
+    int hit = 0;
+    if (ref.of && ref.of->ops == &container_file_ops && ref.of->state) {
+        container_file_t *cf = ref.of->state;
+        if (cf->is_dir) {
+            if (cf->is_cgroup) {
+                if (strcmp(cf->path, "/") == 0) {
+                    snprintf(out_path, out_cap, "/sys/fs/cgroup/%s", rel_path);
+                } else {
+                    snprintf(out_path, out_cap, "/sys/fs/cgroup%s/%s", cf->path, rel_path);
+                }
+                hit = 1;
+            } else if (cf->path[0] == '/') {
+                if (strcmp(rel_path, ".") == 0 || rel_path[0] == '\0') {
+                    snprintf(out_path, out_cap, "%s", cf->path);
+                } else {
+                    snprintf(out_path, out_cap, "%s/%s", cf->path, rel_path);
+                }
+                hit = 1;
+            }
+        }
+    }
+    hl_fd_put(&ref);
+    return hit;
+}
+
+int64_t hl_container_mkdir(const char *path) {
+    if (!g_active) return INT64_MIN;
+    const char *rel = cgroup_rel(path);
+    if (!rel) return INT64_MIN;
+    int32_t rc = wc_hl_cgroup_mkdir(rel);
+    return (rc < 0) ? host_err_to_linux(rc) : 0;
+}
+
+int64_t hl_container_rmdir(const char *path, int linux_flags) {
+    if (!g_active) return INT64_MIN;
+    const char *rel = cgroup_rel(path);
+    if (!rel) return INT64_MIN;
+    if (!(linux_flags & LINUX_AT_REMOVEDIR)) return -LINUX_EISDIR;
+    int32_t rc = wc_hl_cgroup_rmdir(rel);
+    return (rc < 0) ? host_err_to_linux(rc) : 0;
+}
+
+int hl_container_stat(const char *path, struct stat *st) {
+    if (!path || !st) return -2;
+    char norm[LINUX_PATH_MAX];
+    if (!normalize_proc_path(path, norm, sizeof(norm))) return -2;
+
+    if (strcmp(norm, "/proc/cmdline") == 0) {
+        const char *env_cmd = getenv("HL_PROC_CMDLINE");
+        if (env_cmd && env_cmd[0] != '\0') {
+            size_t elen = strlen(env_cmd);
+            int has_nl = (env_cmd[elen - 1] == '\n');
+            memset(st, 0, sizeof(*st));
+            st->st_mode = S_IFREG | 0444;
+            st->st_size = (off_t)(elen + (has_nl ? 0U : 1U));
+            st->st_nlink = 1;
+            return 0;
+        }
+    }
+    if (strcmp(norm, "/proc") == 0) {
+        memset(st, 0, sizeof(*st));
+        st->st_ino = 1;
+        st->st_dev = (dev_t)2;
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = 2;
+        return 0;
+    }
+    {
+        int nrc = net_vfs_stat(norm, st);
+        if (nrc != -2) return nrc;
+    }
+
+    if (!g_active) {
+        /* Uncontained parallel macOS mode: stat /proc/<pid>, /proc/<pid>/task,
+         * and /proc/<pid>/{stat,status,cmdline,comm,statm,io}. */
+        int32_t pid = 0;
+        const char *rest = NULL;
+        if (parse_proc_pid_path(norm, &pid, &rest)) {
+            host_proc_info_t info;
+            if (!host_query_proc(pid, &info)) {
+                errno = ENOENT;
+                return -1;
+            }
+            if (rest[0] == '\0' || strcmp(rest, "task") == 0) {
+                memset(st, 0, sizeof(*st));
+                st->st_ino = (ino_t)(rest[0] ? (0x28000000ULL + (uint64_t)pid)
+                                             : (0x20000000ULL + (uint64_t)pid));
+                st->st_dev = (dev_t)2;
+                st->st_mode = S_IFDIR | 0555;
+                st->st_nlink = 2;
+                st->st_uid = info.euid;
+                st->st_gid = info.egid;
+                return 0;
+            }
+            const char *leaf = rest;
+            if (strncmp(rest, "task/", 5) == 0) {
+                const char *tslash = strchr(rest + 5, '/');
+                if (!tslash) {
+                    /* /proc/<pid>/task/<tid> directory */
+                    memset(st, 0, sizeof(*st));
+                    st->st_ino = (ino_t)(0x29000000ULL + (uint64_t)pid);
+                    st->st_dev = (dev_t)2;
+                    st->st_mode = S_IFDIR | 0555;
+                    st->st_nlink = 2;
+                    st->st_uid = info.euid;
+                    st->st_gid = info.egid;
+                    return 0;
+                }
+                leaf = tslash + 1;
+            }
+            if (is_host_pid_file_leaf(leaf)) {
+                memset(st, 0, sizeof(*st));
+                st->st_ino = (ino_t)(0x30000000ULL + (uint64_t)pid);
+                st->st_dev = (dev_t)2;
+                st->st_mode = S_IFREG | 0444;
+                st->st_nlink = 1;
+                st->st_size = 256;
+                st->st_uid = info.euid;
+                st->st_gid = info.egid;
+                return 0;
+            }
+        }
+        return -2;
+    }
+
+    const char *rel = cgroup_rel(norm);
+    if (rel) {
+        wc_hl_vfs_stat vst;
+        int32_t rc = cgroup_stat_compat(rel, &vst);
+        if (rc < 0) {
+            errno = -rc;
+            return -1;
+        }
+        memset(st, 0, sizeof(*st));
+        st->st_ino = (ino_t)vst.ino;
+        st->st_mode = (mode_t)vst.mode;
+        st->st_size = (off_t)vst.size;
+        st->st_nlink = (nlink_t)vst.nlink;
+        return 0;
+    }
+    /* Container /proc/<vpid> and /proc/<vpid>/task directories. */
+    {
+        int32_t vpid = 0;
+        const char *rest = NULL;
+        if (parse_proc_pid_path(norm, &vpid, &rest)) {
+            int is_pid_dir = (rest[0] == '\0' || strcmp(rest, "task") == 0);
+            int is_tid_dir = (!is_pid_dir && strncmp(rest, "task/", 5) == 0 && strchr(rest + 5, '/') == NULL);
+            if (is_pid_dir || is_tid_dir) {
+                char probe[64];
+                snprintf(probe, sizeof(probe), "/proc/%d/comm", vpid);
+                uint8_t tmp[64];
+                size_t out_len = 0;
+                int32_t rc = wc_hl_proc_read(g_vpid, probe, tmp, sizeof(tmp), &out_len);
+                if (rc < 0) {
+                    errno = -rc;
+                    return -1;
+                }
+                memset(st, 0, sizeof(*st));
+                st->st_ino = (ino_t)(0x20000000ULL + (uint64_t)vpid);
+                st->st_dev = (dev_t)2;
+                st->st_mode = S_IFDIR | 0555;
+                st->st_nlink = 2;
+                return 0;
+            }
+        }
+    }
+    if (is_container_proc_path(norm)) {
+        uint8_t tmp[4096];
+        size_t out_len = 0;
+        int32_t rc = wc_hl_proc_read(g_vpid, norm, tmp, sizeof(tmp), &out_len);
+        if (rc < 0) {
+            errno = -rc;
+            return -1;
+        }
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFREG | 0444;
+        st->st_size = (off_t)out_len;
+        st->st_nlink = 1;
+        return 0;
+    }
+    return -2;
+}
+
+typedef struct container_pidfd {
+    int64_t target_pid;
+    int write_fd;
+    int slot;
+} container_pidfd_t;
+static const hl_fd_ops_t container_pidfd_ops;
+
+int hl_container_fstat_meta(int guest_fd, struct stat *st) {
+    if (!st || guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return 0;
+    hl_fd_ref_t ref;
+    if (hl_fd_get(guest_fd, &ref) < 0) return 0;
+    int hit = 0;
+    if (ref.of && ref.of->ops == &container_file_ops && ref.of->state) {
+        container_file_t *cf = ref.of->state;
+        memset(st, 0, sizeof(*st));
+        if (cf->is_cgroup) {
+            wc_hl_vfs_stat vst;
+            if (cgroup_stat_compat(cf->path, &vst) == 0) {
+                st->st_ino = (ino_t)vst.ino;
+                st->st_mode = (mode_t)vst.mode;
+                st->st_size = (off_t)vst.size;
+                st->st_nlink = (nlink_t)vst.nlink;
+            } else {
+                st->st_ino = 1;
+                st->st_mode = cf->is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+                st->st_nlink = cf->is_dir ? 2 : 1;
+            }
+            st->st_dev = (dev_t)4;
+        } else {
+            st->st_ino = cf->ino ? (ino_t)cf->ino : (ino_t)1;
+            st->st_mode = cf->is_dir ? (S_IFDIR | 0555)
+                : (S_IFREG | (cf->is_net_sink ? 0644 : 0444));
+            st->st_size = cf->is_dir ? 0 : (off_t)cf->file_size;
+            st->st_nlink = cf->is_dir ? 2 : 1;
+            st->st_dev = (dev_t)(cf->is_sysfs ? 3 : 2);
+            if (cf->has_owner) {
+                st->st_uid = cf->uid;
+                st->st_gid = cf->gid;
+            }
+        }
+        hit = 1;
+    } else if (ref.of && ref.of->ops == &container_pidfd_ops && ref.of->state) {
+        container_pidfd_t *pst = ref.of->state;
+        memset(st, 0, sizeof(*st));
+        st->st_ino = (ino_t)(100000ULL + (uint64_t)(pst->target_pid > 0 ? pst->target_pid : 1));
+        st->st_mode = S_IFREG | 0600;
+        st->st_nlink = 1;
+        st->st_dev = (dev_t)10;
+        hit = 1;
+    }
+    hl_fd_put(&ref);
+    return hit;
+}
+
+static uint8_t mount_id_for_abs_path(const char *path) {
+    if (!path || path[0] != '/') return 0;
+    if (strcmp(path, "/") == 0) return 1;
+    if (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0) return 2;
+    if (cgroup_rel(path) != NULL) return 4;
+    if (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0) return 3;
+    if (strcmp(path, "/run") == 0 || strncmp(path, "/run/", 5) == 0) return 5;
+    if (strcmp(path, "/dev/shm") == 0 || strncmp(path, "/dev/shm/", 9) == 0) return 7;
+    if (strcmp(path, "/dev/binderfs") == 0 || strncmp(path, "/dev/binderfs/", 14) == 0) return 9;
+    if (strcmp(path, "/dev") == 0 || strncmp(path, "/dev/", 5) == 0) return 6;
+    if (strcmp(path, "/tmp") == 0 || strncmp(path, "/tmp/", 5) == 0) return 8;
+    return 1;
+}
+
+static uint8_t parent_mount_id(uint8_t mnt) {
+    switch (mnt) {
+    case 4: return 3; /* /sys/fs/cgroup -> /sys */
+    case 7: return 6; /* /dev/shm -> /dev */
+    case 9: return 6; /* /dev/binderfs -> /dev */
+    default: return 1;
+    }
+}
+
+static int join_normalize_guest_path(const char *base, const char *rel,
+                                     char *out, size_t out_sz) {
+    if (!base || base[0] != '/' || !out || out_sz < 2) return 0;
+    const char *parts[2] = { base, (rel && rel[0]) ? rel : NULL };
+    size_t out_len = 0;
+    for (int pi = 0; pi < 2; pi++) {
+        const char *p = parts[pi];
+        if (!p) continue;
+        while (*p) {
+            while (*p == '/') p++;
+            if (!*p) break;
+            const char *seg = p;
+            while (*p && *p != '/') p++;
+            size_t seg_len = (size_t)(p - seg);
+            if (seg_len == 1 && seg[0] == '.') {
+                continue;
+            }
+            if (seg_len == 2 && seg[0] == '.' && seg[1] == '.') {
+                while (out_len > 0 && out[out_len - 1] != '/') out_len--;
+                if (out_len > 0) out_len--;
+                continue;
+            }
+            if (out_len + 1 + seg_len >= out_sz) return 0;
+            out[out_len++] = '/';
+            memcpy(out + out_len, seg, seg_len);
+            out_len += seg_len;
+        }
+    }
+    if (out_len == 0) {
+        out[0] = '/';
+        out[1] = '\0';
+    } else {
+        out[out_len] = '\0';
+    }
+    return 1;
+}
+
+/* Resolve the live guest absolute path for an open guest_fd without consulting
+ * cached g_fd_mnt_id[] (which can be stale across close/dup/fd reuse).
+ * Returns:
+ *   1: gpath holds an authoritative live guest path (do not fall back to cache)
+ *  -1: known virtual dir without a usable path (do not fall back to cache)
+ *   0: no live path available (caller may fall back to cached metadata) */
+static int resolve_live_fd_guest_path(int guest_fd, char *gpath, size_t gpath_sz) {
+    if (guest_fd < 0 || guest_fd >= FD_TABLE_SIZE || !gpath || gpath_sz < 2) return 0;
+    int is_vdir = 0;
+    gpath[0] = '\0';
+    pthread_mutex_lock(&fd_lock);
+    if (fd_table[guest_fd].type == FD_VIRTUAL_DIR) {
+        is_vdir = 1;
+        const char *vp = hl_vdir_path(fd_table[guest_fd].dir);
+        if (vp && vp[0] == '/') {
+            snprintf(gpath, gpath_sz, "%s", vp);
+        }
+    }
+    pthread_mutex_unlock(&fd_lock);
+    if (is_vdir) {
+        return gpath[0] ? 1 : -1;
+    }
+
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(guest_fd, &ref) < 0) return 0;
+    int rc = 0;
+    if (ref.of && ref.of->ops == &container_file_ops && ref.of->state) {
+        container_file_t *cf = ref.of->state;
+        if (cf->is_cgroup) {
+            if (strcmp(cf->path, "/") == 0) {
+                snprintf(gpath, gpath_sz, "/sys/fs/cgroup");
+            } else {
+                snprintf(gpath, gpath_sz, "/sys/fs/cgroup%s", cf->path);
+            }
+            rc = 1;
+        } else if (strcmp(cf->path, "/proc") == 0 || strncmp(cf->path, "/proc/", 6) == 0) {
+            snprintf(gpath, gpath_sz, "%s", cf->path);
+            rc = 1;
+        } else if (cf->path[0] == '/') {
+            snprintf(gpath, gpath_sz, "/proc%s", cf->path);
+            rc = 1;
+        } else {
+            snprintf(gpath, gpath_sz, "/proc");
+            rc = 1;
+        }
+    } else if (hl_vfs_mode() == HL_FS_ROOTED && ref.host_fd >= 0) {
+        char hpath[LINUX_PATH_MAX];
+        if (fcntl(ref.host_fd, F_GETPATH, hpath) == 0 &&
+            hl_vfs_host_to_guest(hpath, gpath, gpath_sz) == 0) {
+            rc = 1;
+        }
+    }
+    hl_fd_put(&ref);
+    return rc;
+}
+
+uint64_t hl_container_mount_id(int dirfd, const char *path) {
+    if (!g_active) return 0;
+    if (path && path[0] == '/') {
+        char norm[LINUX_PATH_MAX];
+        if (join_normalize_guest_path("/", path, norm, sizeof(norm))) {
+            return (uint64_t)mount_id_for_abs_path(norm);
+        }
+        return (uint64_t)mount_id_for_abs_path(path);
+    }
+    if (dirfd >= 0 && dirfd < FD_TABLE_SIZE) {
+        char base_gpath[LINUX_PATH_MAX];
+        int live = resolve_live_fd_guest_path(dirfd, base_gpath, sizeof(base_gpath));
+        if (live == 1) {
+            char full_gpath[LINUX_PATH_MAX];
+            if (join_normalize_guest_path(base_gpath, path, full_gpath, sizeof(full_gpath))) {
+                return (uint64_t)mount_id_for_abs_path(full_gpath);
+            }
+            return (uint64_t)mount_id_for_abs_path(base_gpath);
+        }
+    } else if (dirfd == LINUX_AT_FDCWD && hl_vfs_mode() == HL_FS_ROOTED) {
+        char cwd[LINUX_PATH_MAX];
+        char full_gpath[LINUX_PATH_MAX];
+        hl_vfs_cwd_copy(cwd, sizeof(cwd));
+        if (cwd[0] == '/' &&
+            join_normalize_guest_path(cwd, path, full_gpath, sizeof(full_gpath))) {
+            return (uint64_t)mount_id_for_abs_path(full_gpath);
+        }
+    }
+    uint8_t base = 1;
+    if (dirfd >= 0 && dirfd < FD_TABLE_SIZE) {
+        if (g_fd_mnt_id[dirfd] != 0) {
+            base = g_fd_mnt_id[dirfd];
+        } else {
+            struct stat dummy;
+            if (hl_container_fstat_meta(dirfd, &dummy)) {
+                base = (uint8_t)dummy.st_dev;
+            }
+        }
+    }
+    if (!path || path[0] == '\0' || strcmp(path, ".") == 0) {
+        return (uint64_t)base;
+    }
+    if (strcmp(path, "..") == 0) {
+        int is_root = (dirfd >= 0 && dirfd < FD_TABLE_SIZE) ? (g_fd_is_mnt_root[dirfd] != 0) : 1;
+        return (uint64_t)(is_root ? parent_mount_id(base) : base);
+    }
+    if (base == 1) {
+        char full[LINUX_PATH_MAX];
+        snprintf(full, sizeof(full), "/%s", path);
+        return (uint64_t)mount_id_for_abs_path(full);
+    }
+    if (base == 3 && (strcmp(path, "fs/cgroup") == 0 || strncmp(path, "fs/cgroup/", 10) == 0)) {
+        return 4;
+    }
+    if (base == 6 && (strcmp(path, "shm") == 0 || strncmp(path, "shm/", 4) == 0)) {
+        return 7;
+    }
+    if (base == 6 && (strcmp(path, "binderfs") == 0 || strncmp(path, "binderfs/", 9) == 0)) {
+        return 9;
+    }
+    return (uint64_t)base;
+}
+
+static int is_mount_root_abs_path(const char *path) {
+    if (!path || path[0] != '/') return 0;
+    char norm[LINUX_PATH_MAX];
+    size_t len = strlen(path);
+    if (len >= sizeof(norm)) return 0;
+    memcpy(norm, path, len + 1);
+    while (len > 1 && norm[len - 1] == '/') {
+        norm[--len] = '\0';
+    }
+    return strcmp(norm, "/") == 0 ||
+           strcmp(norm, "/proc") == 0 ||
+           strcmp(norm, "/sys") == 0 ||
+           strcmp(norm, "/sys/fs/cgroup") == 0 ||
+           strcmp(norm, "/run") == 0 ||
+           strcmp(norm, "/dev") == 0 ||
+           strcmp(norm, "/dev/shm") == 0 ||
+           strcmp(norm, "/dev/binderfs") == 0 ||
+           strcmp(norm, "/tmp") == 0;
+}
+
+int hl_container_is_mount_root(int dirfd, const char *path) {
+    if (!g_active) return 0;
+    if (path && path[0] == '/') {
+        char norm[LINUX_PATH_MAX];
+        if (join_normalize_guest_path("/", path, norm, sizeof(norm))) {
+            return is_mount_root_abs_path(norm);
+        }
+        return is_mount_root_abs_path(path);
+    }
+    if (dirfd >= 0 && dirfd < FD_TABLE_SIZE) {
+        char base_gpath[LINUX_PATH_MAX];
+        int live = resolve_live_fd_guest_path(dirfd, base_gpath, sizeof(base_gpath));
+        if (live == 1) {
+            char full_gpath[LINUX_PATH_MAX];
+            if (join_normalize_guest_path(base_gpath, path, full_gpath, sizeof(full_gpath))) {
+                return is_mount_root_abs_path(full_gpath);
+            }
+            return is_mount_root_abs_path(base_gpath);
+        }
+    } else if (dirfd == LINUX_AT_FDCWD && hl_vfs_mode() == HL_FS_ROOTED) {
+        char cwd[LINUX_PATH_MAX];
+        char full_gpath[LINUX_PATH_MAX];
+        hl_vfs_cwd_copy(cwd, sizeof(cwd));
+        if (cwd[0] == '/' &&
+            join_normalize_guest_path(cwd, path, full_gpath, sizeof(full_gpath))) {
+            return is_mount_root_abs_path(full_gpath);
+        }
+    }
+    uint8_t base = 1;
+    uint8_t base_root = 1;
+    if (dirfd >= 0 && dirfd < FD_TABLE_SIZE) {
+        if (g_fd_mnt_id[dirfd] != 0) {
+            base = g_fd_mnt_id[dirfd];
+            base_root = g_fd_is_mnt_root[dirfd];
+        } else {
+            hl_fd_ref_t ref = {0};
+            if (hl_fd_get_pinned(dirfd, &ref) == 0) {
+                if (ref.of && ref.of->ops == &container_file_ops && ref.of->state) {
+                    container_file_t *cf = ref.of->state;
+                    if (cf->is_cgroup && cf->is_dir) {
+                        base = 4;
+                        base_root = (strcmp(cf->path, "/") == 0) ? 1 : 0;
+                    }
+                }
+                hl_fd_put(&ref);
+            }
+        }
+    }
+    if (!path || path[0] == '\0' || strcmp(path, ".") == 0) {
+        return (int)base_root;
+    }
+    if (strcmp(path, "..") == 0) {
+        return base_root ? 1 : 0;
+    }
+    if (base == 1 && base_root) {
+        char full[LINUX_PATH_MAX];
+        snprintf(full, sizeof(full), "/%s", path);
+        return is_mount_root_abs_path(full);
+    }
+    if (base == 3 && base_root && (strcmp(path, "fs/cgroup") == 0 || strcmp(path, "fs/cgroup/") == 0)) {
+        return 1;
+    }
+    if (base == 3 && !base_root && (strcmp(path, "cgroup") == 0 || strcmp(path, "cgroup/") == 0)) {
+        return 1;
+    }
+    if (base == 6 && base_root &&
+        (strcmp(path, "shm") == 0 || strcmp(path, "shm/") == 0 ||
+         strcmp(path, "binderfs") == 0 || strcmp(path, "binderfs/") == 0)) {
+        return 1;
+    }
+    return 0;
+}
+
+void hl_container_record_fd_mnt(int guest_fd, int dirfd, const char *path) {
+    if (guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return;
+    if (!g_active) {
+        g_fd_mnt_id[guest_fd] = 0;
+        g_fd_is_mnt_root[guest_fd] = 0;
+        return;
+    }
+    char gpath[LINUX_PATH_MAX];
+    if (resolve_live_fd_guest_path(guest_fd, gpath, sizeof(gpath)) == 1) {
+        g_fd_mnt_id[guest_fd] = mount_id_for_abs_path(gpath);
+        g_fd_is_mnt_root[guest_fd] = (uint8_t)is_mount_root_abs_path(gpath);
+        return;
+    }
+    g_fd_mnt_id[guest_fd] = (uint8_t)hl_container_mount_id(dirfd, path);
+    g_fd_is_mnt_root[guest_fd] = (uint8_t)hl_container_is_mount_root(dirfd, path);
+}
+
+int hl_container_statfs(const char *path, uint64_t *fs_type_out) {
+    if (!path || !fs_type_out) return 0;
+    if (cgroup_rel(path) != NULL) {
+        *fs_type_out = LINUX_CGROUP2_SUPER_MAGIC;
+        return 1;
+    }
+    if (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0) {
+        *fs_type_out = LINUX_PROC_SUPER_MAGIC;
+        return 1;
+    }
+    if (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0) {
+        *fs_type_out = LINUX_SYSFS_MAGIC;
+        return 1;
+    }
+    if (strcmp(path, "/run") == 0 || strncmp(path, "/run/", 5) == 0 ||
+        strcmp(path, "/tmp") == 0 || strncmp(path, "/tmp/", 5) == 0 ||
+        strcmp(path, "/dev/shm") == 0 || strncmp(path, "/dev/shm/", 9) == 0) {
+        *fs_type_out = LINUX_TMPFS_MAGIC;
+        return 1;
+    }
+    if (strcmp(path, "/dev/binderfs") == 0 || strncmp(path, "/dev/binderfs/", 14) == 0) {
+        *fs_type_out = LINUX_BINDERFS_SUPER_MAGIC;
+        return 1;
+    }
+    return 0;
+}
+
+int hl_container_fstatfs(int guest_fd, uint64_t *fs_type_out) {
+    if (!fs_type_out || guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return 0;
+
+    /* Prefer the live guest path (FD_VIRTUAL_DIR, container_file_ops, or rooted
+     * F_GETPATH -> hl_vfs_host_to_guest) over g_fd_mnt_id[] so a closed/reused
+     * or dup'd fd slot can never report a stale filesystem magic. */
+    char gpath[LINUX_PATH_MAX];
+    int live = resolve_live_fd_guest_path(guest_fd, gpath, sizeof(gpath));
+    if (live == 1) {
+        return hl_container_statfs(gpath, fs_type_out);
+    }
+    if (live < 0) {
+        return 0;
+    }
+
+    int fd_type = FD_CLOSED;
+    pthread_mutex_lock(&fd_lock);
+    fd_type = fd_table[guest_fd].type;
+    pthread_mutex_unlock(&fd_lock);
+    if (!g_active || (fd_type != FD_REGULAR && fd_type != FD_DIR)) {
+        return 0;
+    }
+
+    switch (g_fd_mnt_id[guest_fd]) {
+    case 2: *fs_type_out = LINUX_PROC_SUPER_MAGIC; return 1;
+    case 3: *fs_type_out = LINUX_SYSFS_MAGIC; return 1;
+    case 4: *fs_type_out = LINUX_CGROUP2_SUPER_MAGIC; return 1;
+    case 5:
+    case 7:
+    case 8: *fs_type_out = LINUX_TMPFS_MAGIC; return 1;
+    case 9: *fs_type_out = LINUX_BINDERFS_SUPER_MAGIC; return 1;
+    default: return 0;
+    }
+}
+
+int64_t hl_container_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+    if (fd < 0 || fd >= FD_TABLE_SIZE) return INT64_MIN;
+    hl_fd_ref_t ref;
+    if (hl_fd_get(fd, &ref) < 0) return INT64_MIN;
+    if (!ref.of || ref.of->ops != &container_file_ops || !ref.of->state) {
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    container_file_t *cf = ref.of->state;
+    if (!cf->is_dir) {
+        hl_fd_put(&ref);
+        return -LINUX_ENOTDIR;
+    }
+    pthread_mutex_lock(&cf->lock);
+    size_t pos = 0;
+    uint8_t ent[304];
+    size_t total = cf->count + 2;
+    while (cf->pos < total) {
+        const char *name;
+        uint64_t ino;
+        uint8_t dtype;
+        if (cf->pos == 0) {
+            name = "."; ino = 1; dtype = DT_DIR;
+        } else if (cf->pos == 1) {
+            name = ".."; ino = 1; dtype = DT_DIR;
+        } else {
+            const wc_hl_dir_entry *de = &cf->entries[cf->pos - 2];
+            name = de->name;
+            ino = de->ino;
+            if (!cf->is_cgroup && (strcmp(name, "self") == 0 || strcmp(name, "exe") == 0))
+                dtype = DT_LNK;
+            else
+                dtype = de->is_dir ? DT_DIR : DT_REG;
+        }
+        size_t nl = strlen(name);
+        size_t reclen = (19 + nl + 1 + 7) & ~7ULL;
+        if (reclen > count - pos) break;
+        struct __attribute__((packed)) {
+            uint64_t d_ino;
+            int64_t d_off;
+            uint16_t d_reclen;
+            uint8_t d_type;
+        } lde;
+        lde.d_ino = ino;
+        lde.d_off = (int64_t)(cf->pos + 1);
+        lde.d_reclen = (uint16_t)reclen;
+        lde.d_type = dtype;
+        memcpy(ent, &lde, sizeof(lde));
+        memcpy(ent + 19, name, nl + 1);
+        if (19 + nl + 1 < reclen) memset(ent + 19 + nl + 1, 0, reclen - (19 + nl + 1));
+        if (guest_write(g, buf_gva + pos, ent, reclen) < 0) {
+            pthread_mutex_unlock(&cf->lock);
+            hl_fd_put(&ref);
+            return pos > 0 ? (int64_t)pos : -LINUX_EFAULT;
+        }
+        pos += reclen;
+        cf->pos++;
+    }
+    pthread_mutex_unlock(&cf->lock);
+    hl_fd_put(&ref);
+    return (int64_t)pos;
+}
+
+int64_t hl_container_lseek_dir(int fd, int64_t offset, int whence) {
+    if (fd < 0 || fd >= FD_TABLE_SIZE) return INT64_MIN;
+    hl_fd_ref_t ref;
+    if (hl_fd_get(fd, &ref) < 0) return INT64_MIN;
+    if (!ref.of || ref.of->ops != &container_file_ops || !ref.of->state) {
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    container_file_t *cf = ref.of->state;
+    if (!cf->is_dir) {
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    pthread_mutex_lock(&cf->lock);
+    int64_t ret = -LINUX_EINVAL;
+    if (whence == SEEK_SET && offset == 0) {
+        cf->pos = 0;
+        if (!cf->is_cgroup && strcmp(cf->path, "/proc") == 0) {
+            wc_hl_dir_entry *new_ents = NULL;
+            size_t new_cnt = 0;
+            if (g_active) {
+                new_ents = calloc(2048, sizeof(*new_ents));
+                if (new_ents && wc_hl_proc_readdir("/proc", new_ents, 2048, &new_cnt) == 0) {
+                    if (new_cnt > 2048) new_cnt = 2048;
+                    free(cf->entries);
+                    cf->entries = new_ents;
+                    cf->count = new_cnt;
+                } else {
+                    free(new_ents);
+                }
+            } else if (host_populate_proc_root_entries(&new_ents, &new_cnt) == 0) {
+                free(cf->entries);
+                cf->entries = new_ents;
+                cf->count = new_cnt;
+            }
+        }
+        ret = 0;
+    } else if (whence == SEEK_CUR && offset == 0) {
+        ret = (int64_t)cf->pos;
+    } else if (whence == SEEK_SET && offset >= 0) {
+        cf->pos = (size_t)offset;
+        ret = offset;
+    }
+    pthread_mutex_unlock(&cf->lock);
+    hl_fd_put(&ref);
+    return ret;
+}
+
+int hl_container_readlink(const char *path, char *buf, size_t bufsiz) {
+    if (!g_active || !path || !buf || bufsiz == 0) return -2;
+    char norm[LINUX_PATH_MAX];
+    if (!normalize_proc_path(path, norm, sizeof(norm))) return -2;
+    if (strcmp(norm, "/proc/self") == 0 || strcmp(norm, "/proc/thread-self") == 0) {
+        size_t out_len = 0;
+        int32_t rc = wc_hl_proc_readlink(g_vpid, norm, (uint8_t *)buf, bufsiz, &out_len);
+        if (rc < 0) { errno = -rc; return -1; }
+        return (int)(out_len < bufsiz ? out_len : bufsiz);
+    }
+    int32_t vpid = 0;
+    const char *rest = NULL;
+    if (parse_proc_pid_path(norm, &vpid, &rest)) {
+        if (strcmp(rest, "exe") == 0 || strncmp(rest, "ns/", 3) == 0) {
+            size_t out_len = 0;
+            int32_t rc = wc_hl_proc_readlink(g_vpid, norm, (uint8_t *)buf, bufsiz, &out_len);
+            if (rc < 0) { errno = -rc; return -1; }
+            return (int)(out_len < bufsiz ? out_len : bufsiz);
+        }
+    }
+    return -2;
+}
+
+int hl_container_inotify_watch(const char *path, int *pipe_fd_out) {
+    if (!g_active || !path || !pipe_fd_out) return 0;
+    const char *rel = cgroup_rel(path);
+    if (!rel) return 0;
+    char dir_rel[LINUX_PATH_MAX];
+    snprintf(dir_rel, sizeof(dir_rel), "%s", rel);
+    /* Strip trailing "/cgroup.events" so we watch the owning cgroup node. */
+    size_t len = strlen(dir_rel);
+    const char *suffix = "/cgroup.events";
+    size_t slen = strlen(suffix);
+    if (len >= slen && strcmp(dir_rel + len - slen, suffix) == 0) {
+        dir_rel[len - slen] = '\0';
+        if (dir_rel[0] == '\0') strcpy(dir_rel, "/");
+    }
+    int32_t fd = -1;
+    int32_t rc = wc_hl_cgroup_watch(dir_rel, &fd);
+    if (rc < 0) {
+        errno = -rc;
+        return -1;
+    }
+    *pipe_fd_out = fd;
+    return 1;
+}
+
+/* Forward declaration for /dev/binderfs/ open alias and pidfd fdinfo. */
+static int64_t binder_open_domain(uint8_t domain, int flags);
+static int64_t pidfd_try_open_fdinfo(const char *path, int linux_flags);
+
+int64_t hl_container_open(const char *path, int linux_flags) {
+    if (!path) return INT64_MIN;
+    {
+        int64_t pfd_info = pidfd_try_open_fdinfo(path, linux_flags);
+        if (pfd_info != INT64_MIN) return pfd_info;
+    }
+    /* /dev/binderfs/{binder,hwbinder,vndbinder} aliases for Lepton / Waydroid. */
+    if (strcmp(path, "/dev/binderfs/binder") == 0) return binder_open_domain(0, linux_flags);
+    if (strcmp(path, "/dev/binderfs/hwbinder") == 0) return binder_open_domain(1, linux_flags);
+    if (strcmp(path, "/dev/binderfs/vndbinder") == 0) return binder_open_domain(2, linux_flags);
+
+    /* /dev/ptmx, /dev/pts/ptmx, and /dev/pts/N mapped onto native Darwin PTYs. */
+    if (strcmp(path, "/dev/ptmx") == 0 || strcmp(path, "/dev/pts/ptmx") == 0) {
+        int oflags = O_RDWR | O_NOCTTY;
+        if (linux_flags & 04000 /* O_NONBLOCK */) oflags |= O_NONBLOCK;
+        int mfd = posix_openpt(oflags);
+        if (mfd < 0) return linux_errno();
+        (void)grantpt(mfd);
+        (void)unlockpt(mfd);
+        fcntl(mfd, F_SETFD, FD_CLOEXEC);
+        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
+            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
+        if (!of) { close(mfd); return -LINUX_ENOMEM; }
+        int gfd = hl_fd_install(of, mfd, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+        if (gfd < 0) return -LINUX_EMFILE;
+        fd_table[gfd].linux_flags = linux_flags;
+        return gfd;
+    }
+    if (strncmp(path, "/dev/pts/", 9) == 0 && path[9] >= '0' && path[9] <= '9') {
+        unsigned int n = (unsigned int)strtoul(path + 9, NULL, 10);
+        char slave[64];
+        snprintf(slave, sizeof(slave), "/dev/ttys%03u", n);
+        int oflags = O_RDWR | O_NOCTTY;
+        if ((linux_flags & 3) == 0) oflags = O_RDONLY | O_NOCTTY;
+        else if ((linux_flags & 3) == 1) oflags = O_WRONLY | O_NOCTTY;
+        if (linux_flags & 04000 /* O_NONBLOCK */) oflags |= O_NONBLOCK;
+        int sfd = open(slave, oflags);
+        if (sfd < 0) return linux_errno();
+        fcntl(sfd, F_SETFD, FD_CLOEXEC);
+        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
+            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
+        if (!of) { close(sfd); return -LINUX_ENOMEM; }
+        int gfd = hl_fd_install(of, sfd, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+        if (gfd < 0) return -LINUX_EMFILE;
+        fd_table[gfd].linux_flags = linux_flags;
+        return gfd;
+    }
+
+    char norm[LINUX_PATH_MAX];
+    if (!normalize_proc_path(path, norm, sizeof(norm))) return INT64_MIN;
+
+    /* /proc/cmdline override via HL_PROC_CMDLINE (e.g. androidboot.hardware=waydroid). */
+    if (strcmp(norm, "/proc/cmdline") == 0) {
+        const char *env_cmd = getenv("HL_PROC_CMDLINE");
+        if (env_cmd && env_cmd[0] != '\0') {
+            size_t elen = strlen(env_cmd);
+            int has_nl = (env_cmd[elen - 1] == '\n');
+            size_t total = elen + (has_nl ? 0U : 1U);
+            uint8_t *cbuf = malloc(total);
+            if (!cbuf) return -LINUX_ENOMEM;
+            memcpy(cbuf, env_cmd, elen);
+            if (!has_nl) cbuf[elen] = '\n';
+            int host = make_synthetic_fd(cbuf, total);
+            free(cbuf);
+            if (host < 0) return linux_errno();
+            hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
+                (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
+            if (!of) { close(host); return -LINUX_ENOMEM; }
+            int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+            if (gfd < 0) return -LINUX_EMFILE;
+            fd_table[gfd].linux_flags = linux_flags;
+            return gfd;
+        }
+    }
+
+    const hl_fd_ops_t *cf_ops = get_container_file_ops();
+
+    {
+        int64_t net_fd = net_vfs_open(norm, linux_flags);
+        if (net_fd != INT64_MIN) return net_fd;
+    }
+
+    /* /proc directory listing (both container mode and uncontained parallel macOS mode). */
+    if (strcmp(norm, "/proc") == 0) {
+        wc_hl_dir_entry *ents = NULL;
+        size_t cnt = 0;
+        if (g_active) {
+            ents = calloc(2048, sizeof(*ents));
+            if (!ents) return -LINUX_ENOMEM;
+            int32_t rrc = wc_hl_proc_readdir("/proc", ents, 2048, &cnt);
+            if (rrc < 0) { free(ents); return host_err_to_linux(rrc); }
+            if (cnt > 2048) cnt = 2048;
+        } else {
+            int rrc = host_populate_proc_root_entries(&ents, &cnt);
+            if (rrc < 0) return rrc;
+        }
+        int host = make_synthetic_fd(NULL, 0);
+        if (host < 0) { free(ents); return linux_errno(); }
+        container_file_t *cf = container_file_alloc();
+        if (!cf) { free(ents); close(host); return -LINUX_ENOMEM; }
+        cf->is_cgroup = 0;
+        cf->is_dir = 1;
+        cf->ino = 1;
+        cf->count = cnt;
+        cf->pos = 0;
+        cf->entries = ents;
+        snprintf(cf->path, sizeof(cf->path), "/proc");
+        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+        if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+        int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+        if (gfd < 0) return -LINUX_EMFILE;
+        fd_table[gfd].linux_flags = linux_flags;
+        return gfd;
+    }
+
+    if (!g_active) {
+        /* Uncontained parallel macOS mode: /proc/<pid>, /proc/<pid>/task,
+         * and /proc/<pid>[/task/<tid>]/{stat,status,cmdline,comm,statm,io}. */
+        int32_t pid = 0;
+        const char *rest = NULL;
+        if (!parse_proc_pid_path(norm, &pid, &rest)) return INT64_MIN;
+
+        int is_pid_root = (rest[0] == '\0');
+        int is_task_dir = (strcmp(rest, "task") == 0);
+        int is_tid_dir = (strncmp(rest, "task/", 5) == 0 && strchr(rest + 5, '/') == NULL);
+        if (is_task_dir && pid == (int32_t)proc_get_pid()) {
+            /* Let proc_listing_open enumerate all live guest threads for self. */
+            return INT64_MIN;
+        }
+        if (is_pid_root || is_task_dir || is_tid_dir) {
+            host_proc_info_t info;
+            if (!host_query_proc(pid, &info)) return -LINUX_ENOENT;
+            wc_hl_dir_entry *ents = NULL;
+            size_t cnt = 0;
+            int rrc = host_populate_pid_dir_entries(pid, is_task_dir, &ents, &cnt);
+            if (rrc < 0) return rrc;
+            int host = make_synthetic_fd(NULL, 0);
+            if (host < 0) { free(ents); return linux_errno(); }
+            container_file_t *cf = container_file_alloc();
+            if (!cf) { free(ents); close(host); return -LINUX_ENOMEM; }
+            cf->is_cgroup = 0;
+            cf->is_dir = 1;
+            cf->ino = is_task_dir ? (0x28000000ULL + (uint64_t)pid)
+                                  : (0x20000000ULL + (uint64_t)pid);
+            cf->uid = info.euid;
+            cf->gid = info.egid;
+            cf->has_owner = 1;
+            cf->count = cnt;
+            cf->pos = 0;
+            cf->entries = ents;
+            snprintf(cf->path, sizeof(cf->path), "%s", norm);
+            hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+                (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+            if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+            int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+            if (gfd < 0) return -LINUX_EMFILE;
+            fd_table[gfd].linux_flags = linux_flags;
+            return gfd;
+        }
+
+        const char *leaf = rest;
+        if (strncmp(rest, "task/", 5) == 0) {
+            const char *tslash = strchr(rest + 5, '/');
+            if (tslash) leaf = tslash + 1;
+        }
+        if (!is_host_pid_file_leaf(leaf)) return INT64_MIN;
+
+        uint8_t buf[8192];
+        size_t len = 0;
+        int frc = host_format_pid_file(pid, leaf, buf, sizeof(buf), &len);
+        if (frc < 0) return frc;
+        int host = make_synthetic_fd(buf, len);
+        if (host < 0) return linux_errno();
+        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
+            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
+        if (!of) { close(host); return -LINUX_ENOMEM; }
+        int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+        if (gfd < 0) return -LINUX_EMFILE;
+        fd_table[gfd].linux_flags = linux_flags;
+        return gfd;
+    }
+
+    /* Container mode: /proc/<vpid>, /proc/<vpid>/task, /proc/<vpid>/task/<tid> dirs. */
+    {
+        int32_t vpid = 0;
+        const char *rest = NULL;
+        if (parse_proc_pid_path(norm, &vpid, &rest)) {
+            int is_pid_root = (rest[0] == '\0');
+            int is_task_dir = (strcmp(rest, "task") == 0);
+            int is_tid_dir = (strncmp(rest, "task/", 5) == 0 && strchr(rest + 5, '/') == NULL);
+            if (is_task_dir && vpid == (int32_t)proc_get_pid()) {
+                return INT64_MIN;
+            }
+            if (is_pid_root || is_task_dir || is_tid_dir) {
+                char query_path[128];
+                if (is_tid_dir) snprintf(query_path, sizeof(query_path), "/proc/%d", vpid);
+                else snprintf(query_path, sizeof(query_path), "%s", norm);
+                wc_hl_dir_entry *ents = calloc(64, sizeof(*ents));
+                if (!ents) return -LINUX_ENOMEM;
+                size_t cnt = 0;
+                int32_t rrc = wc_hl_proc_readdir(query_path, ents, 64, &cnt);
+                if (rrc < 0) { free(ents); return host_err_to_linux(rrc); }
+                if (cnt > 64) cnt = 64;
+                int host = make_synthetic_fd(NULL, 0);
+                if (host < 0) { free(ents); return linux_errno(); }
+                container_file_t *cf = container_file_alloc();
+                if (!cf) { free(ents); close(host); return -LINUX_ENOMEM; }
+                cf->is_cgroup = 0;
+                cf->is_dir = 1;
+                cf->ino = 0x20000000ULL + (uint64_t)vpid;
+                cf->count = cnt;
+                cf->pos = 0;
+                cf->entries = ents;
+                snprintf(cf->path, sizeof(cf->path), "%s", norm);
+                hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+                    (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+                if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+                int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+                if (gfd < 0) return -LINUX_EMFILE;
+                fd_table[gfd].linux_flags = linux_flags;
+                return gfd;
+            }
+        }
+    }
+
+    const char *rel = cgroup_rel(norm);
+    int is_cg = (rel != NULL);
+    if (!is_cg && !is_container_proc_path(norm)) return INT64_MIN;
+
+    if (is_cg) {
+        wc_hl_vfs_stat vst;
+        int32_t src = cgroup_stat_compat(rel, &vst);
+        if (src < 0) return host_err_to_linux(src);
+        if (vst.is_dir) {
+            wc_hl_dir_entry *ents = calloc(256, sizeof(*ents));
+            if (!ents) return -LINUX_ENOMEM;
+            size_t cnt = 0;
+            int32_t rrc = wc_hl_cgroup_readdir(rel, ents, 256, &cnt);
+            if (rrc < 0) { free(ents); return host_err_to_linux(rrc); }
+            if (cnt > 256) cnt = 256;
+            int host = make_synthetic_fd(NULL, 0);
+            if (host < 0) { free(ents); return linux_errno(); }
+            container_file_t *cf = container_file_alloc();
+            if (!cf) { free(ents); close(host); return -LINUX_ENOMEM; }
+            cf->is_cgroup = 1;
+            cf->is_dir = 1;
+            cf->count = cnt;
+            cf->pos = 0;
+            cf->entries = ents;
+            snprintf(cf->path, sizeof(cf->path), "%s", rel);
+            hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+                (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+            if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+            int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+            if (gfd < 0) return -LINUX_EMFILE;
+            fd_table[gfd].linux_flags = linux_flags;
+            return gfd;
+        }
+    }
+
+    uint8_t buf[8192];
+    size_t len = 0;
+    int is_opath = (linux_flags & LINUX_O_PATH) != 0;
+    int wr_only = ((linux_flags & 3) == 1);
+    if (!wr_only && !is_opath) {
+        int32_t rc = is_cg
+            ? wc_hl_cgroup_read(rel, buf, sizeof(buf), &len)
+            : wc_hl_proc_read(g_vpid, norm, buf, sizeof(buf), &len);
+        if (rc < 0) return host_err_to_linux(rc);
+        if (len > sizeof(buf)) len = sizeof(buf);
+    } else if (!is_cg && is_opath) {
+        /* Validate existence of container /proc path (cgroup already statted above). */
+        int32_t rc = wc_hl_proc_read(g_vpid, norm, buf, sizeof(buf), &len);
+        if (rc < 0 && rc != -EACCES) return host_err_to_linux(rc);
+        len = 0;
+    }
+
+    int host = make_synthetic_fd(buf, len);
+    if (host < 0) return linux_errno();
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { close(host); return -LINUX_ENOMEM; }
+    cf->is_cgroup = is_cg;
+    cf->is_dir = 0;
+    snprintf(cf->path, sizeof(cf->path), "%s", is_cg ? rel : norm);
+
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = linux_flags;
+    return gfd;
+}
+
+/* =========================================================================
+ * Cross-box eventfd (PipeWire / D-Bus / systemd) with transparent SCM_RIGHTS
+ * ========================================================================= */
+
+typedef struct {
+    wc_hl_eventfd *handle;
+    int nonblock;
+} container_efd_t;
+
+static int64_t container_efd_read(hl_open_file_t *of, int host_fd, guest_t *g,
+                                  uint64_t buf_gva, uint64_t count) {
+    (void)host_fd;
+    if (count < 8) return -LINUX_EINVAL;
+    container_efd_t *st = of->state;
+    if (!st || !st->handle) return -LINUX_EBADF;
+    int nb = st->nonblock || ((atomic_load(&of->status_flags) & LINUX_O_NONBLOCK) != 0);
+    uint64_t val = 0;
+    int32_t rc;
+    if (!nb) {
+        thread_guest_leave();
+        rc = wc_hl_eventfd_read(st->handle, nb, &val);
+        thread_guest_enter();
+    } else {
+        rc = wc_hl_eventfd_read(st->handle, nb, &val);
+    }
+    if (rc < 0) return host_err_to_linux(rc);
+    if (guest_write(g, buf_gva, &val, sizeof(val)) < 0) return -LINUX_EFAULT;
+    return 8;
+}
+
+static int64_t container_efd_write(hl_open_file_t *of, int host_fd, guest_t *g,
+                                   uint64_t buf_gva, uint64_t count) {
+    (void)host_fd;
+    if (count < 8) return -LINUX_EINVAL;
+    container_efd_t *st = of->state;
+    if (!st || !st->handle) return -LINUX_EBADF;
+    uint64_t val = 0;
+    if (guest_read(g, buf_gva, &val, sizeof(val)) < 0) return -LINUX_EFAULT;
+    int32_t rc = wc_hl_eventfd_write(st->handle, val);
+    if (rc < 0) return host_err_to_linux(rc);
+    return 8;
+}
+
+static void container_efd_destroy(hl_open_file_t *of) {
+    if (of && of->state) {
+        container_efd_t *st = of->state;
+        wc_hl_eventfd_release(st->handle);
+        free(st);
+        of->state = NULL;
+    }
+    /* Note: host_fd is the duplicated poll_fd closed by hl_fd_detached_finish. */
+}
+
+static const hl_fd_ops_t container_efd_ops = {
+    .read = container_efd_read,
+    .write = container_efd_write,
+    .destroy = container_efd_destroy,
+};
+
+static int install_efd(wc_hl_eventfd *handle, int poll_fd, int nonblock, int cloexec,
+                       hl_descriptor_t **identity) {
+    /* Duplicate poll_fd so hl owns its fd slot independently of CrossEventFd's OwnedFd. */
+    int host_dup = fcntl(poll_fd, F_DUPFD_CLOEXEC, 0);
+    if (host_dup < 0) {
+        wc_hl_eventfd_release(handle);
+        return -1;
+    }
+    container_efd_t *st = calloc(1, sizeof(*st));
+    if (!st) {
+        close(host_dup);
+        wc_hl_eventfd_release(handle);
+        errno = ENOMEM;
+        return -1;
+    }
+    st->handle = handle;
+    st->nonblock = nonblock ? 1 : 0;
+    uint32_t sflags = nonblock ? LINUX_O_NONBLOCK : 0;
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &container_efd_ops, sflags, st);
+    if (!of) {
+        free(st);
+        close(host_dup);
+        wc_hl_eventfd_release(handle);
+        errno = ENOMEM;
+        return -1;
+    }
+    int gfd = hl_fd_install_retained(of, host_dup, cloexec ? LINUX_O_CLOEXEC : 0, identity);
+    if (gfd < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    fd_table[gfd].linux_flags = (cloexec ? LINUX_O_CLOEXEC : 0) | (nonblock ? LINUX_O_NONBLOCK : 0);
+    return gfd;
+}
+
+int64_t hl_container_eventfd2(unsigned int initval, int flags) {
+    uint32_t efd_flags = (flags & LINUX_EFD_SEMAPHORE) ? 1U : 0U;
+    wc_hl_eventfd *handle = NULL;
+    int32_t poll_fd = -1;
+    uint64_t id = 0;
+    int32_t rc = wc_hl_eventfd_create((uint64_t)initval, efd_flags, &handle, &poll_fd, &id);
+    if (rc < 0) return host_err_to_linux(rc);
+    int gfd = install_efd(handle, poll_fd, (flags & LINUX_EFD_NONBLOCK) != 0,
+                          (flags & LINUX_EFD_CLOEXEC) != 0, NULL);
+    return gfd < 0 ? linux_errno() : gfd;
+}
+
+static int pidfd_send_fd(hl_open_file_t *of);
+static int pidfd_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity);
+
+int hl_container_eventfd_send_fd(hl_open_file_t *of) {
+    int pfd = pidfd_send_fd(of);
+    if (pfd != -2) return pfd;
+    if (!of || of->ops != &container_efd_ops || !of->state) return -2;
+    container_efd_t *st = of->state;
+    int32_t fd = wc_hl_eventfd_export_fd(st->handle);
+    if (fd < 0) {
+        errno = -fd;
+        return -1;
+    }
+    return fd;
+}
+
+int hl_container_eventfd_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity) {
+    int pfd = pidfd_adopt_fd(host_fd, cloexec, identity);
+    if (pfd != -2) return pfd;
+    if (!g_active) return -2;
+    wc_hl_eventfd *handle = NULL;
+    int32_t poll_fd = -1;
+    int32_t rc = wc_hl_eventfd_adopt_fd(host_fd, &handle, &poll_fd);
+    if (rc == 0) return -2;
+    if (rc < 0) {
+        errno = -rc;
+        return -1;
+    }
+    int gfd = install_efd(handle, poll_fd, 0, cloexec, identity);
+    if (gfd >= 0) close(host_fd);
+    return gfd;
+}
+
+/* =========================================================================
+ * Android Binder (/dev/binder, /dev/hwbinder, /dev/vndbinder, /dev/binderfs/)
+ * ========================================================================= */
+
+typedef struct {
+    uint64_t write_size;
+    uint64_t write_consumed;
+    uint64_t write_buffer;
+    uint64_t read_size;
+    uint64_t read_consumed;
+    uint64_t read_buffer;
+} linux_binder_write_read_t;
+
+typedef struct {
+    uint64_t target;
+    uint64_t cookie;
+    uint32_t code;
+    uint32_t flags;
+    int32_t sender_pid;
+    uint32_t sender_euid;
+    uint64_t data_size;
+    uint64_t offsets_size;
+    uint64_t data_ptr;
+    uint64_t offsets_ptr;
+} linux_binder_txn_data_t;
+
+typedef struct {
+    linux_binder_txn_data_t txn;
+    uint64_t buffers_size;
+} linux_binder_txn_data_sg_t;
+
+typedef struct {
+    uint64_t ptr;
+    uint64_t cookie;
+} linux_binder_ptr_cookie_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t handle;
+    uint64_t cookie;
+} linux_binder_handle_cookie_t;
+
+_Static_assert(sizeof(linux_binder_write_read_t) == 48, "binder_write_read ABI");
+_Static_assert(sizeof(linux_binder_txn_data_t) == 64, "binder_transaction_data ABI");
+_Static_assert(sizeof(linux_binder_txn_data_sg_t) == 72, "binder_transaction_data_sg ABI");
+_Static_assert(sizeof(linux_binder_ptr_cookie_t) == 16, "binder_ptr_cookie ABI");
+_Static_assert(sizeof(linux_binder_handle_cookie_t) == 12, "binder_handle_cookie ABI");
+
+typedef struct binder_ring_block {
+    size_t offset;
+    size_t size;
+    int used;
+    struct binder_ring_block *prev;
+    struct binder_ring_block *next;
+} binder_ring_block_t;
+
+#define BINDER_MAX_PENDING_THREADS 256
+#define BINDER_PENDING_QUEUE_CAP   256
+
+typedef struct {
+    uint32_t cmd;
+    uint64_t arg0;
+    uint64_t arg1;
+} binder_pending_item_t;
+
+typedef struct {
+    int32_t vtid;
+    int active;
+    uint16_t head;
+    uint16_t count;
+    uint8_t more_refs;
+    uint32_t pending_sync_replies;
+    binder_pending_item_t items[BINDER_PENDING_QUEUE_CAP];
+} binder_thread_pending_t;
+
+typedef struct {
+    size_t sg_off;
+    size_t len;
+    uint8_t valid;
+} binder_ptr_span_t;
+
+typedef struct binder_waiter {
+    int32_t vtid;
+    int kq;
+    int expecting_direct;
+    int woken;
+    uint64_t tried_gen;
+    struct binder_waiter *prev;
+    struct binder_waiter *next;
+} binder_waiter_t;
+
+typedef struct {
+    uint8_t domain;
+    int32_t vpid;
+    uint64_t client_id;
+    int wake_fd;
+    int wake_kq;
+    int poller_active;
+    uint64_t wake_gen;
+    uint64_t drained_gen;
+    binder_waiter_t *waiters_head;
+    binder_waiter_t *waiters_tail;
+    int ring_fd;
+    uint64_t ring_gva;
+    uint8_t *ring_host;
+    size_t ring_len;
+    binder_ring_block_t *ring_blocks;
+    binder_thread_pending_t pending_threads[BINDER_MAX_PENDING_THREADS];
+    uint8_t *recv_pl;
+    uint64_t *recv_offs;
+    uint8_t *recv_sg;
+    pthread_mutex_t lock;
+} binder_dev_t;
+
+static void binder_ring_destroy_locked(binder_dev_t *b) {
+    binder_ring_block_t *blk = b->ring_blocks;
+    while (blk) {
+        binder_ring_block_t *next = blk->next;
+        free(blk);
+        blk = next;
+    }
+    b->ring_blocks = NULL;
+}
+
+static void binder_ring_reset_locked(binder_dev_t *b) {
+    binder_ring_destroy_locked(b);
+    if (b->ring_len == 0) return;
+    binder_ring_block_t *blk = calloc(1, sizeof(*blk));
+    if (!blk) return;
+    blk->offset = 0;
+    blk->size = b->ring_len;
+    blk->used = 0;
+    b->ring_blocks = blk;
+}
+
+static size_t binder_ring_alloc_locked(binder_dev_t *b, size_t need) {
+    if (!b->ring_host || b->ring_len == 0 || need > b->ring_len) return (size_t)-1;
+    size_t aligned = (need + 7U) & ~7ULL;
+    if (aligned == 0) aligned = 8;
+    if (aligned > b->ring_len) return (size_t)-1;
+
+    for (binder_ring_block_t *blk = b->ring_blocks; blk; blk = blk->next) {
+        if (!blk->used && blk->size >= aligned) {
+            if (blk->size > aligned) {
+                binder_ring_block_t *rem = calloc(1, sizeof(*rem));
+                if (rem) {
+                    rem->offset = blk->offset + aligned;
+                    rem->size = blk->size - aligned;
+                    rem->used = 0;
+                    rem->prev = blk;
+                    rem->next = blk->next;
+                    if (blk->next) blk->next->prev = rem;
+                    blk->next = rem;
+                    blk->size = aligned;
+                }
+            }
+            blk->used = 1;
+            return blk->offset;
+        }
+    }
+    return (size_t)-1;
+}
+
+static void binder_ring_free_locked(binder_dev_t *b, uint64_t gva) {
+    if (!b->ring_host || b->ring_len == 0) return;
+    if (gva < b->ring_gva || gva >= b->ring_gva + b->ring_len) return;
+    size_t off = (size_t)(gva - b->ring_gva);
+    for (binder_ring_block_t *blk = b->ring_blocks; blk; blk = blk->next) {
+        if (blk->offset == off) {
+            if (!blk->used) return;
+            blk->used = 0;
+            if (blk->next && !blk->next->used) {
+                binder_ring_block_t *next = blk->next;
+                blk->size += next->size;
+                blk->next = next->next;
+                if (blk->next) blk->next->prev = blk;
+                free(next);
+            }
+            if (blk->prev && !blk->prev->used) {
+                binder_ring_block_t *prev = blk->prev;
+                prev->size += blk->size;
+                prev->next = blk->next;
+                if (prev->next) prev->next->prev = prev;
+                free(blk);
+            }
+            return;
+        }
+    }
+}
+
+static binder_thread_pending_t *binder_pending_slot_locked(binder_dev_t *b, int32_t vtid, int create) {
+    binder_thread_pending_t *free_slot = NULL;
+    for (int i = 0; i < BINDER_MAX_PENDING_THREADS; i++) {
+        binder_thread_pending_t *slot = &b->pending_threads[i];
+        if (slot->active && slot->vtid == vtid) return slot;
+        if (!slot->active && !free_slot) free_slot = slot;
+    }
+    if (create && free_slot) {
+        memset(free_slot, 0, sizeof(*free_slot));
+        free_slot->vtid = vtid;
+        free_slot->active = 1;
+        return free_slot;
+    }
+    return NULL;
+}
+
+static int binder_cmd_is_ref_event(uint32_t cmd) {
+    return cmd == BR_INCREFS || cmd == BR_ACQUIRE || cmd == BR_RELEASE || cmd == BR_DECREFS;
+}
+
+static void binder_pending_push_locked(binder_dev_t *b, int32_t vtid,
+                                       uint32_t cmd, uint64_t arg0, uint64_t arg1) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 1);
+    if (!slot || slot->count >= BINDER_PENDING_QUEUE_CAP) return;
+    uint16_t idx = (uint16_t)((slot->head + slot->count) % BINDER_PENDING_QUEUE_CAP);
+    slot->items[idx].cmd = cmd;
+    slot->items[idx].arg0 = arg0;
+    slot->items[idx].arg1 = arg1;
+    slot->count++;
+}
+
+static void binder_pending_push_front_locked(binder_dev_t *b, int32_t vtid,
+                                             uint32_t cmd, uint64_t arg0, uint64_t arg1) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 1);
+    if (!slot || slot->count >= BINDER_PENDING_QUEUE_CAP) return;
+    slot->head = (uint16_t)((slot->head + BINDER_PENDING_QUEUE_CAP - 1U) % BINDER_PENDING_QUEUE_CAP);
+    slot->items[slot->head].cmd = cmd;
+    slot->items[slot->head].arg0 = arg0;
+    slot->items[slot->head].arg1 = arg1;
+    slot->count++;
+}
+
+static void binder_pending_set_more_refs_locked(binder_dev_t *b, int32_t vtid, int more_refs) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, more_refs ? 1 : 0);
+    if (!slot) return;
+    slot->more_refs = more_refs ? 1U : 0U;
+    if (slot->count == 0 && !slot->more_refs && slot->pending_sync_replies == 0) {
+        slot->active = 0;
+    }
+}
+
+static void binder_thread_note_sync_send_locked(binder_dev_t *b, int32_t vtid) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 1);
+    if (slot) slot->pending_sync_replies++;
+}
+
+static void binder_thread_note_sync_reply_locked(binder_dev_t *b, int32_t vtid) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 0);
+    if (!slot) return;
+    if (slot->pending_sync_replies > 0) slot->pending_sync_replies--;
+    if (slot->count == 0 && !slot->more_refs && slot->pending_sync_replies == 0) {
+        slot->active = 0;
+    }
+}
+
+static int binder_thread_expecting_direct_locked(binder_dev_t *b, int32_t vtid) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 0);
+    return (slot && slot->pending_sync_replies > 0) ? 1 : 0;
+}
+
+static int binder_pending_has_refs_locked(binder_dev_t *b, int32_t vtid) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 0);
+    if (!slot || slot->count == 0) return 0;
+    for (uint16_t i = 0; i < slot->count; i++) {
+        uint16_t idx = (uint16_t)((slot->head + i) % BINDER_PENDING_QUEUE_CAP);
+        if (binder_cmd_is_ref_event(slot->items[idx].cmd)) return 1;
+    }
+    return 0;
+}
+
+static void binder_pending_clear_locked(binder_dev_t *b, int32_t vtid) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 0);
+    if (slot) {
+        memset(slot, 0, sizeof(*slot));
+    }
+}
+
+static size_t binder_pending_item_size(uint32_t cmd) {
+    if (cmd == BR_INCREFS || cmd == BR_ACQUIRE || cmd == BR_RELEASE || cmd == BR_DECREFS) {
+        return 4U + sizeof(linux_binder_ptr_cookie_t);
+    }
+    if (cmd == BR_DEAD_BINDER || cmd == BR_CLEAR_DEATH_NOTIFICATION_DONE) {
+        return 4U + 8U;
+    }
+    if (cmd == BR_ACQUIRE_RESULT) {
+        return 4U + 4U;
+    }
+    return 4U;
+}
+
+static size_t binder_pending_bytes_locked(binder_dev_t *b, int32_t vtid) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 0);
+    if (!slot) return 0;
+    size_t total = 0;
+    for (uint16_t i = 0; i < slot->count; i++) {
+        uint16_t idx = (uint16_t)((slot->head + i) % BINDER_PENDING_QUEUE_CAP);
+        total += binder_pending_item_size(slot->items[idx].cmd);
+    }
+    return total;
+}
+
+static int binder_pending_drain_locked(binder_dev_t *b, int32_t vtid, guest_t *g,
+                                       uint64_t read_buffer, uint64_t read_size,
+                                       uint64_t *rpos) {
+    binder_thread_pending_t *slot = binder_pending_slot_locked(b, vtid, 0);
+    if (!slot) return 0;
+    while (slot->count > 0) {
+        binder_pending_item_t it = slot->items[slot->head];
+        if (slot->more_refs && !binder_cmd_is_ref_event(it.cmd)) break;
+        size_t need = binder_pending_item_size(it.cmd);
+        if (*rpos > read_size || read_size - *rpos < need) break;
+        if (guest_write(g, read_buffer + *rpos, &it.cmd, 4) < 0) return -LINUX_EFAULT;
+        if (need == 4U + sizeof(linux_binder_ptr_cookie_t)) {
+            linux_binder_ptr_cookie_t pc = { .ptr = it.arg0, .cookie = it.arg1 };
+            if (guest_write(g, read_buffer + *rpos + 4, &pc, sizeof(pc)) < 0) return -LINUX_EFAULT;
+        } else if (need == 4U + 8U) {
+            if (guest_write(g, read_buffer + *rpos + 4, &it.arg0, 8) < 0) return -LINUX_EFAULT;
+        } else if (need == 4U + 4U) {
+            int32_t val = (int32_t)it.arg0;
+            if (guest_write(g, read_buffer + *rpos + 4, &val, 4) < 0) return -LINUX_EFAULT;
+        }
+        *rpos += need;
+        slot->head = (uint16_t)((slot->head + 1U) % BINDER_PENDING_QUEUE_CAP);
+        slot->count--;
+    }
+    if (slot->count == 0 && !slot->more_refs && slot->pending_sync_replies == 0) {
+        slot->active = 0;
+    }
+    return 0;
+}
+
+static int binder_ensure_recv_bufs_locked(binder_dev_t *b) {
+    if (!b->recv_pl) {
+        b->recv_pl = calloc(1, BINDER_MAX_PAYLOAD);
+        if (!b->recv_pl) return -LINUX_ENOMEM;
+    }
+    if (!b->recv_offs) {
+        b->recv_offs = calloc(BINDER_MAX_OFFSETS, sizeof(uint64_t));
+        if (!b->recv_offs) return -LINUX_ENOMEM;
+    }
+    if (!b->recv_sg) {
+        b->recv_sg = calloc(1, BINDER_MAX_SG_BUF);
+        if (!b->recv_sg) return -LINUX_ENOMEM;
+    }
+    return 0;
+}
+
+static void binder_close_temp_fds(const int32_t *fds, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (fds[i] >= 0) hl_wc_socket_native_close(fds[i]);
+    }
+}
+
+static int binder_pack_one_fd(int gfd,
+                              int32_t *out_fds, size_t fd_cap, size_t *nfds,
+                              int32_t *temp_fds, size_t *ntemp,
+                              uint32_t *out_idx) {
+    hl_fd_ref_t ref;
+    if (hl_fd_get_pinned(gfd, &ref) < 0) return -LINUX_EBADF;
+
+    int efd_alias = hl_container_eventfd_send_fd(ref.of);
+    int hfd = -1;
+    if (efd_alias >= 0) {
+        hfd = efd_alias;
+    } else if (efd_alias == -1) {
+        hl_fd_put(&ref);
+        return -LINUX_EBADF;
+    } else {
+        if (ref.host_fd < 0) {
+            hl_fd_put(&ref);
+            return -LINUX_EBADF;
+        }
+        hfd = fcntl(ref.host_fd, F_DUPFD_CLOEXEC, 0);
+        if (hfd < 0) {
+            hl_fd_put(&ref);
+            return linux_errno();
+        }
+    }
+
+    int state_fd = -1;
+    if (ref.of && ref.of->kind == FD_SOCKET) {
+        errno = 0;
+        int watch_fd = hl_wc_socket_state_watch(ref.of);
+        if (watch_fd >= 0) {
+            state_fd = watch_fd;
+        } else if (errno != EINVAL) {
+            hl_fd_put(&ref);
+            hl_wc_socket_native_close(hfd);
+            return -LINUX_EMFILE;
+        }
+    }
+    hl_fd_put(&ref);
+
+    size_t need = (state_fd >= 0) ? 2U : 1U;
+    if (*nfds + need > fd_cap) {
+        hl_wc_socket_native_close(hfd);
+        if (state_fd >= 0) hl_wc_socket_native_close(state_fd);
+        return -LINUX_EMFILE;
+    }
+
+    *out_idx = (uint32_t)*nfds;
+    out_fds[(*nfds)++] = hfd;
+    temp_fds[(*ntemp)++] = hfd;
+    if (state_fd >= 0) {
+        out_fds[(*nfds)++] = state_fd;
+        temp_fds[(*ntemp)++] = state_fd;
+    }
+    return 0;
+}
+
+static int binder_pack_send_objects(guest_t *g, uint8_t *payload, size_t plen,
+                                    const uint64_t *offs, size_t noff,
+                                    uint8_t **out_sg_buf, size_t *out_sg_len,
+                                    int32_t *out_fds, size_t fd_cap, size_t *out_nfds,
+                                    int32_t *out_temp_fds, size_t *out_ntemp) {
+    *out_sg_buf = NULL;
+    *out_sg_len = 0;
+    *out_nfds = 0;
+    *out_ntemp = 0;
+    if (noff == 0) return 0;
+
+    /* Pass 1: validate strictly monotonic non-overlapping offsets and compute 8-byte aligned sg_buf size. */
+    size_t sg_total = 0;
+    size_t prev_end = 0;
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t off = offs[i];
+        if ((off & 3ULL) != 0 || off > plen || (size_t)off < prev_end || plen - (size_t)off < 4U) {
+            return -LINUX_EINVAL;
+        }
+        uint32_t type = 0;
+        memcpy(&type, payload + off, 4);
+        size_t obj_size = 0;
+        switch (type) {
+        case BINDER_TYPE_BINDER:
+        case BINDER_TYPE_WEAK_BINDER:
+        case BINDER_TYPE_HANDLE:
+        case BINDER_TYPE_WEAK_HANDLE:
+        case BINDER_TYPE_FD:
+            obj_size = 24U;
+            break;
+        case BINDER_TYPE_FDA:
+            obj_size = 32U;
+            break;
+        case BINDER_TYPE_PTR:
+            obj_size = 40U;
+            break;
+        default:
+            return -LINUX_EINVAL;
+        }
+        if (plen - (size_t)off < obj_size) {
+            return -LINUX_EINVAL;
+        }
+        prev_end = (size_t)off + obj_size;
+        if (type == BINDER_TYPE_PTR) {
+            uint64_t blen = 0;
+            memcpy(&blen, payload + off + 16, 8);
+            size_t sg_off = (sg_total + 7U) & ~7ULL;
+            if (blen > BINDER_MAX_SG_BUF || sg_off > BINDER_MAX_SG_BUF - (size_t)blen) {
+                return -LINUX_EINVAL;
+            }
+            sg_total = sg_off + (size_t)blen;
+        }
+    }
+
+    uint8_t *sg_buf = sg_total ? malloc(sg_total) : NULL;
+    binder_ptr_span_t *spans = calloc(noff, sizeof(*spans));
+    if ((sg_total && !sg_buf) || !spans) {
+        free(sg_buf);
+        free(spans);
+        return -LINUX_ENOMEM;
+    }
+
+    /* Pass 2: resolve BINDER_TYPE_FD, pack BINDER_TYPE_PTR, and resolve BINDER_TYPE_FDA. */
+    size_t nfds = 0;
+    size_t ntemp = 0;
+    size_t sg_cursor = 0;
+    int err = 0;
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t off = offs[i];
+        uint32_t type = 0;
+        memcpy(&type, payload + off, 4);
+        if (type == BINDER_TYPE_FD) {
+            if (plen - (size_t)off < 24U) {
+                err = -LINUX_EINVAL;
+                goto fail;
+            }
+            uint32_t gfd = 0;
+            memcpy(&gfd, payload + off + 8, 4);
+            uint32_t idx = 0;
+            err = binder_pack_one_fd((int)gfd, out_fds, fd_cap, &nfds,
+                                     out_temp_fds, &ntemp, &idx);
+            if (err < 0) goto fail;
+            memcpy(payload + off + 8, &idx, 4);
+        } else if (type == BINDER_TYPE_PTR) {
+            uint32_t bflags = 0;
+            uint64_t buf_gva = 0, blen = 0, parent = 0, parent_off = 0;
+            memcpy(&bflags, payload + off + 4, 4);
+            memcpy(&buf_gva, payload + off + 8, 8);
+            memcpy(&blen, payload + off + 16, 8);
+            memcpy(&parent, payload + off + 24, 8);
+            memcpy(&parent_off, payload + off + 32, 8);
+
+            size_t sg_off = (sg_cursor + 7U) & ~7ULL;
+            if (blen > sg_total || sg_off > sg_total - (size_t)blen || (blen > 0 && !sg_buf)) {
+                err = -LINUX_EINVAL;
+                goto fail;
+            }
+            if (sg_off > sg_cursor && sg_buf) {
+                memset(sg_buf + sg_cursor, 0, sg_off - sg_cursor);
+            }
+            if (blen > 0) {
+                if (guest_read(g, buf_gva, sg_buf + sg_off, blen) < 0) {
+                    err = -LINUX_EFAULT;
+                    goto fail;
+                }
+            }
+            if ((bflags & BINDER_BUFFER_FLAG_HAS_PARENT) != 0) {
+                if (parent >= i || !spans[parent].valid ||
+                    parent_off > spans[parent].len ||
+                    spans[parent].len - (size_t)parent_off < 8U) {
+                    err = -LINUX_EINVAL;
+                    goto fail;
+                }
+            }
+            spans[i].sg_off = sg_off;
+            spans[i].len = (size_t)blen;
+            spans[i].valid = 1;
+            sg_cursor = sg_off + (size_t)blen;
+        } else if (type == BINDER_TYPE_FDA) {
+            if (plen - (size_t)off < 32U) {
+                err = -LINUX_EINVAL;
+                goto fail;
+            }
+            uint64_t num_fds = 0, parent = 0, parent_off = 0;
+            memcpy(&num_fds, payload + off + 8, 8);
+            memcpy(&parent, payload + off + 16, 8);
+            memcpy(&parent_off, payload + off + 24, 8);
+            if (parent >= i || !spans[parent].valid) {
+                err = -LINUX_EINVAL;
+                goto fail;
+            }
+            if (num_fds > fd_cap - nfds) {
+                err = -LINUX_EMFILE;
+                goto fail;
+            }
+            size_t fd_bytes = (size_t)num_fds * 4U;
+            if (parent_off > spans[parent].len || spans[parent].len - (size_t)parent_off < fd_bytes ||
+                (num_fds > 0 && !sg_buf)) {
+                err = -LINUX_EINVAL;
+                goto fail;
+            }
+            for (size_t k = 0; k < (size_t)num_fds; k++) {
+                size_t slot = spans[parent].sg_off + (size_t)parent_off + k * 4U;
+                int32_t gfd = -1;
+                memcpy(&gfd, sg_buf + slot, 4);
+                uint32_t idx = 0;
+                err = binder_pack_one_fd((int)gfd, out_fds, fd_cap, &nfds,
+                                         out_temp_fds, &ntemp, &idx);
+                if (err < 0) goto fail;
+                memcpy(sg_buf + slot, &idx, 4);
+            }
+        }
+    }
+
+    free(spans);
+    *out_sg_buf = sg_buf;
+    *out_sg_len = sg_total;
+    *out_nfds = nfds;
+    *out_ntemp = ntemp;
+    return 0;
+
+fail:
+    binder_close_temp_fds(out_temp_fds, ntemp);
+    free(sg_buf);
+    free(spans);
+    return err;
+}
+
+typedef struct {
+    pid_t host_pid;
+    int kq;
+    int wakeup_fd;
+} binder_tls_kq_t;
+
+static pthread_once_t binder_tls_kq_once = PTHREAD_ONCE_INIT;
+static pthread_key_t binder_tls_kq_key;
+
+static void binder_tls_kq_destroy(void *arg) {
+    binder_tls_kq_t *slot = arg;
+    if (!slot) return;
+    if (slot->host_pid == getpid() && slot->kq >= 0) {
+        close(slot->kq);
+    }
+    free(slot);
+}
+
+static void binder_tls_kq_key_init(void) {
+    (void)pthread_key_create(&binder_tls_kq_key, binder_tls_kq_destroy);
+}
+
+static int binder_get_thread_wait_kq(void) {
+    (void)pthread_once(&binder_tls_kq_once, binder_tls_kq_key_init);
+    pid_t pid = getpid();
+    int wpipe = wakeup_pipe_rd;
+    binder_tls_kq_t *slot = pthread_getspecific(binder_tls_kq_key);
+    if (slot && slot->host_pid == pid && slot->wakeup_fd == wpipe && slot->kq >= 0) {
+        return slot->kq;
+    }
+    int kq = kqueue();
+    if (kq < 0) return -1;
+    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
+    struct kevent evs[2];
+    int nev = 0;
+    EV_SET(&evs[nev++], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (wpipe >= 0) {
+        EV_SET(&evs[nev++], (uintptr_t)wpipe, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    }
+    if (kevent(kq, evs, nev, NULL, 0, NULL) < 0) {
+        close(kq);
+        return -1;
+    }
+    if (!slot) {
+        slot = calloc(1, sizeof(*slot));
+        if (!slot) {
+            close(kq);
+            return -1;
+        }
+        slot->kq = -1;
+        (void)pthread_setspecific(binder_tls_kq_key, slot);
+    } else if (slot->host_pid == pid && slot->kq >= 0) {
+        close(slot->kq);
+    }
+    slot->host_pid = pid;
+    slot->kq = kq;
+    slot->wakeup_fd = wpipe;
+    return kq;
+}
+
+static void binder_waiter_link_locked(binder_dev_t *b, binder_waiter_t *w) {
+    w->prev = NULL;
+    w->next = NULL;
+    if (!b->waiters_head) {
+        b->waiters_head = w;
+        b->waiters_tail = w;
+        return;
+    }
+    if (w->expecting_direct) {
+        w->next = b->waiters_head;
+        b->waiters_head->prev = w;
+        b->waiters_head = w;
+    } else {
+        w->prev = b->waiters_tail;
+        b->waiters_tail->next = w;
+        b->waiters_tail = w;
+    }
+}
+
+static void binder_waiter_unlink_locked(binder_dev_t *b, binder_waiter_t *w) {
+    if (w->prev) {
+        w->prev->next = w->next;
+    } else if (b->waiters_head == w) {
+        b->waiters_head = w->next;
+    }
+    if (w->next) {
+        w->next->prev = w->prev;
+    } else if (b->waiters_tail == w) {
+        b->waiters_tail = w->prev;
+    }
+    w->prev = NULL;
+    w->next = NULL;
+}
+
+static void binder_waiter_trigger_locked(binder_waiter_t *w) {
+    if (!w || w->woken) return;
+    w->woken = 1;
+    struct kevent trig;
+    EV_SET(&trig, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    (void)kevent(w->kq, &trig, 1, NULL, 0, NULL);
+}
+
+static int binder_should_interrupt(void) {
+    return atomic_load(&exit_group_requested) ||
+           thread_seccomp_terminated() ||
+           signal_wait_interrupt_pending();
+}
+
+static void binder_wake_next_waiter_locked(binder_dev_t *b, int need_work_check) {
+    if (need_work_check && b->wake_gen > b->drained_gen) {
+        for (binder_waiter_t *w = b->waiters_head; w; w = w->next) {
+            if (w->woken && w->tried_gen < b->wake_gen) {
+                return;
+            }
+        }
+        for (binder_waiter_t *w = b->waiters_head; w; w = w->next) {
+            if (!w->woken && w->tried_gen < b->wake_gen) {
+                binder_waiter_trigger_locked(w);
+                return;
+            }
+        }
+    }
+    if (!b->poller_active) {
+        for (binder_waiter_t *w = b->waiters_head; w; w = w->next) {
+            if (w->woken) return;
+        }
+        if (b->waiters_head) {
+            binder_waiter_trigger_locked(b->waiters_head);
+        }
+    }
+}
+
+static void binder_cleanup_u8(uint8_t **p) {
+    free(*p);
+}
+
+static void binder_cleanup_u64(uint64_t **p) {
+    free(*p);
+}
+
+static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_t cmd, uint64_t arg) {
+    (void)host_fd;
+    binder_dev_t *b = of->state;
+    if (!b || b->client_id == 0 || b->vpid != g_vpid) return -LINUX_EBADF;
+    uint32_t c = (uint32_t)cmd;
+    int32_t vtid = hl_container_vtid();
+
+    if (c == BINDER_VERSION) {
+        int32_t ver = BINDER_CURRENT_PROTOCOL_VERSION;
+        if (guest_write(g, arg, &ver, sizeof(ver)) < 0) return -LINUX_EFAULT;
+        return 0;
+    }
+    if (c == BINDER_SET_MAX_THREADS) {
+        uint32_t max_t = 15;
+        if (guest_read(g, arg, &max_t, sizeof(max_t)) < 0) return -LINUX_EFAULT;
+        int32_t rc = wc_hl_binder_set_max_threads_v2(b->domain, b->client_id, b->vpid, max_t);
+        return (rc < 0) ? host_err_to_linux(rc) : 0;
+    }
+    if (c == BINDER_SET_CONTEXT_MGR || c == BINDER_SET_CONTEXT_MGR_EXT) {
+        int32_t rc = wc_hl_binder_set_context_mgr_v2(b->domain, b->client_id, b->vpid);
+        return (rc < 0) ? host_err_to_linux(rc) : 0;
+    }
+    if (c == BINDER_THREAD_EXIT) {
+        (void)wc_hl_binder_looper(b->domain, b->client_id, b->vpid, vtid, WC_HL_BINDER_LOOPER_THREAD_EXIT);
+        pthread_mutex_lock(&b->lock);
+        binder_pending_clear_locked(b, vtid);
+        pthread_mutex_unlock(&b->lock);
+        return 0;
+    }
+    if (c == BINDER_SET_IDLE_TIMEOUT || c == BINDER_SET_IDLE_PRIORITY ||
+        c == BINDER_ENABLE_ONEWAY_SPAM_DETECTION || c == BINDER_FREEZE) {
+        return 0;
+    }
+    if (c == BINDER_GET_NODE_DEBUG_INFO || c == BINDER_GET_NODE_INFO_FOR_REF) {
+        uint8_t zeros[24];
+        memset(zeros, 0, sizeof(zeros));
+        if (guest_write(g, arg, zeros, sizeof(zeros)) < 0) return -LINUX_EFAULT;
+        return 0;
+    }
+    if (c == BINDER_GET_FROZEN_INFO || c == BINDER_GET_EXTENDED_ERROR) {
+        uint8_t zeros[12];
+        memset(zeros, 0, sizeof(zeros));
+        if (guest_write(g, arg, zeros, sizeof(zeros)) < 0) return -LINUX_EFAULT;
+        return 0;
+    }
+    if (c != BINDER_WRITE_READ) return -LINUX_ENOTTY;
+
+    linux_binder_write_read_t bwr;
+    if (guest_read(g, arg, &bwr, sizeof(bwr)) < 0) return -LINUX_EFAULT;
+    if (bwr.write_consumed > bwr.write_size || bwr.read_consumed > bwr.read_size) {
+        return -LINUX_EINVAL;
+    }
+    uint32_t sender_uid = hl_container_sender_uid();
+    uint64_t orig_wpos = bwr.write_consumed;
+    uint64_t orig_rpos = bwr.read_consumed;
+
+    pthread_mutex_lock(&b->lock);
+
+    /* 1. Process write commands from guest. */
+    uint64_t wpos = bwr.write_consumed;
+    while (bwr.write_size - wpos >= 4U) {
+        uint32_t bcmd = 0;
+        if (guest_read(g, bwr.write_buffer + wpos, &bcmd, 4) < 0) {
+            pthread_mutex_unlock(&b->lock);
+            return -LINUX_EFAULT;
+        }
+        wpos += 4;
+        if (bcmd == BC_TRANSACTION || bcmd == BC_REPLY ||
+            bcmd == BC_TRANSACTION_SG || bcmd == BC_REPLY_SG) {
+            int is_reply = (bcmd == BC_REPLY || bcmd == BC_REPLY_SG);
+            int is_sg = (bcmd == BC_TRANSACTION_SG || bcmd == BC_REPLY_SG);
+            size_t cmd_sz = is_sg ? sizeof(linux_binder_txn_data_sg_t) : sizeof(linux_binder_txn_data_t);
+            if (bwr.write_size - wpos < cmd_sz) {
+                wpos -= 4;
+                break;
+            }
+            linux_binder_txn_data_sg_t tdsg;
+            memset(&tdsg, 0, sizeof(tdsg));
+            if (guest_read(g, bwr.write_buffer + wpos, &tdsg, cmd_sz) < 0) {
+                pthread_mutex_unlock(&b->lock);
+                return -LINUX_EFAULT;
+            }
+            wpos += cmd_sz;
+            const linux_binder_txn_data_t *td = &tdsg.txn;
+            if (td->data_size > BINDER_MAX_PAYLOAD ||
+                td->offsets_size > (uint64_t)BINDER_MAX_OFFSETS * 8ULL ||
+                (td->offsets_size % 8ULL) != 0 ||
+                (is_sg && tdsg.buffers_size > BINDER_MAX_SG_BUF)) {
+                /* Keep wpos advanced so bwr.write_consumed consumes this command
+                 * from libbinder's mOut, and deliver BR_FAILED_REPLY so
+                 * IPCThreadState converts it cleanly (e.g. TransactionTooLargeException). */
+                binder_pending_push_locked(b, vtid, BR_FAILED_REPLY, 0, 0);
+                continue;
+            }
+            uint8_t *pl = td->data_size ? malloc((size_t)td->data_size) : NULL;
+            size_t noff = (size_t)(td->offsets_size / 8ULL);
+            uint64_t *offs = noff ? malloc(noff * sizeof(uint64_t)) : NULL;
+            if ((td->data_size && !pl) || (noff && !offs)) {
+                free(pl); free(offs);
+                pthread_mutex_unlock(&b->lock);
+                return -LINUX_ENOMEM;
+            }
+            if (td->data_size && guest_read(g, td->data_ptr, pl, td->data_size) < 0) {
+                free(pl); free(offs);
+                pthread_mutex_unlock(&b->lock);
+                return -LINUX_EFAULT;
+            }
+            if (noff && guest_read(g, td->offsets_ptr, offs, td->offsets_size) < 0) {
+                free(pl); free(offs);
+                pthread_mutex_unlock(&b->lock);
+                return -LINUX_EFAULT;
+            }
+            uint8_t *sg_buf = NULL;
+            size_t sg_len = 0;
+            int32_t send_fds[WC_HL_BINDER_MAX_FDS];
+            int32_t temp_fds[WC_HL_BINDER_MAX_FDS];
+            size_t nfds = 0;
+            size_t ntemp = 0;
+            int pack_err = binder_pack_send_objects(g, pl, (size_t)td->data_size, offs, noff,
+                &sg_buf, &sg_len, send_fds, WC_HL_BINDER_MAX_FDS, &nfds, temp_fds, &ntemp);
+            if (pack_err < 0) {
+                free(pl); free(offs);
+                /* Keep wpos advanced so mOut is consumed and reply with BR_FAILED_REPLY. */
+                binder_pending_push_locked(b, vtid, BR_FAILED_REPLY, 0, 0);
+                continue;
+            }
+            int32_t rc;
+            if (!is_reply) {
+                rc = wc_hl_binder_transact_v2(b->domain, b->client_id, b->vpid, vtid, sender_uid,
+                    (uint32_t)td->target, td->code, td->flags,
+                    pl, (size_t)td->data_size, offs, noff, sg_buf, sg_len, send_fds, nfds);
+            } else {
+                rc = wc_hl_binder_reply_v2(b->domain, b->client_id, b->vpid, vtid, sender_uid,
+                    td->code, td->flags,
+                    pl, (size_t)td->data_size, offs, noff, sg_buf, sg_len, send_fds, nfds);
+            }
+            binder_close_temp_fds(temp_fds, ntemp);
+            free(pl); free(offs); free(sg_buf);
+            if (rc >= 0) {
+                if (!is_reply && (td->flags & BINDER_TF_ONE_WAY) == 0) {
+                    binder_thread_note_sync_send_locked(b, vtid);
+                }
+                binder_pending_push_locked(b, vtid, BR_TRANSACTION_COMPLETE, 0, 0);
+            } else if (rc == -ENOENT || rc == -EBADF || rc == -ESRCH || rc == -EPIPE) {
+                binder_pending_push_locked(b, vtid, BR_DEAD_REPLY, 0, 0);
+            } else {
+                binder_pending_push_locked(b, vtid, BR_FAILED_REPLY, 0, 0);
+            }
+        } else if (bcmd == BC_FREE_BUFFER) {
+            if (bwr.write_size - wpos < 8U) { wpos -= 4; break; }
+            uint64_t buf_ptr = 0;
+            if (guest_read(g, bwr.write_buffer + wpos, &buf_ptr, 8) < 0) {
+                pthread_mutex_unlock(&b->lock);
+                return -LINUX_EFAULT;
+            }
+            wpos += 8;
+            binder_ring_free_locked(b, buf_ptr);
+        } else if (bcmd == BC_INCREFS || bcmd == BC_ACQUIRE ||
+                   bcmd == BC_RELEASE || bcmd == BC_DECREFS ||
+                   bcmd == BC_ACQUIRE_RESULT) {
+            if (bwr.write_size - wpos < 4U) { wpos -= 4; break; }
+            wpos += 4;
+        } else if (bcmd == BC_ATTEMPT_ACQUIRE) {
+            if (bwr.write_size - wpos < 8U) { wpos -= 4; break; }
+            wpos += 8;
+            binder_pending_push_locked(b, vtid, BR_ACQUIRE_RESULT, 1, 0);
+        } else if (bcmd == BC_DEAD_BINDER_DONE ||
+                   bcmd == BC_FREEZE_NOTIFICATION_DONE) {
+            if (bwr.write_size - wpos < 8U) { wpos -= 4; break; }
+            wpos += 8;
+        } else if (bcmd == BC_INCREFS_DONE || bcmd == BC_ACQUIRE_DONE) {
+            if (bwr.write_size - wpos < 16U) { wpos -= 4; break; }
+            wpos += 16;
+        } else if (bcmd == BC_REGISTER_LOOPER) {
+            (void)wc_hl_binder_looper(b->domain, b->client_id, b->vpid, vtid, WC_HL_BINDER_LOOPER_REGISTER);
+        } else if (bcmd == BC_ENTER_LOOPER) {
+            (void)wc_hl_binder_looper(b->domain, b->client_id, b->vpid, vtid, WC_HL_BINDER_LOOPER_ENTER);
+        } else if (bcmd == BC_EXIT_LOOPER) {
+            (void)wc_hl_binder_looper(b->domain, b->client_id, b->vpid, vtid, WC_HL_BINDER_LOOPER_EXIT);
+        } else if (bcmd == BC_REQUEST_DEATH_NOTIFICATION || bcmd == BC_CLEAR_DEATH_NOTIFICATION) {
+            if (bwr.write_size - wpos < sizeof(linux_binder_handle_cookie_t)) { wpos -= 4; break; }
+            linux_binder_handle_cookie_t hc;
+            if (guest_read(g, bwr.write_buffer + wpos, &hc, sizeof(hc)) < 0) {
+                pthread_mutex_unlock(&b->lock);
+                return -LINUX_EFAULT;
+            }
+            wpos += sizeof(hc);
+            if (bcmd == BC_REQUEST_DEATH_NOTIFICATION) {
+                (void)wc_hl_binder_request_death(b->domain, b->client_id, b->vpid, hc.handle, hc.cookie);
+            } else {
+                int32_t drc = wc_hl_binder_clear_death(b->domain, b->client_id, b->vpid, hc.handle, hc.cookie);
+                if (drc >= 0) {
+                    binder_pending_push_locked(b, vtid, BR_CLEAR_DEATH_NOTIFICATION_DONE, hc.cookie, 0);
+                }
+            }
+        } else if (bcmd == BC_REQUEST_FREEZE_NOTIFICATION || bcmd == BC_CLEAR_FREEZE_NOTIFICATION) {
+            if (bwr.write_size - wpos < sizeof(linux_binder_handle_cookie_t)) { wpos -= 4; break; }
+            wpos += sizeof(linux_binder_handle_cookie_t);
+        } else {
+            wpos -= 4;
+            break;
+        }
+    }
+    bwr.write_consumed = wpos;
+
+    /* 2 & 3. Receive incoming message / ref events from Binder v2 broker.
+     * IMPORTANT (Linux binder semantics): BR_INCREFS / BR_ACQUIRE for any
+     * newly exported BINDER_TYPE_BINDER objects MUST be delivered to the
+     * sender BEFORE BR_TRANSACTION_COMPLETE; otherwise libhwbinder/libbinder's
+     * waitForResponse() returns on BR_TRANSACTION_COMPLETE and destroys the
+     * caller's temporary sp<T> before BR_ACQUIRE runs (UAF/SIGSEGV on mRefs). */
+    uint64_t rpos = bwr.read_consumed;
+    size_t pending_bytes = binder_pending_bytes_locked(b, vtid);
+    int has_pending_refs = binder_pending_has_refs_locked(b, vtid);
+    int pending_drained = 0;
+    int interrupted = 0;
+    const size_t min_read_need = 4U + sizeof(linux_binder_txn_data_t);
+    if (!has_pending_refs &&
+        bwr.read_size - rpos >= min_read_need &&
+        bwr.read_size - rpos - min_read_need >= pending_bytes) {
+        int buf_err = binder_ensure_recv_bufs_locked(b);
+        if (buf_err < 0) {
+            pthread_mutex_unlock(&b->lock);
+            return buf_err;
+        }
+        wc_hl_binder_msg_v2 meta;
+        memset(&meta, 0, sizeof(meta));
+        int32_t recv_fds[WC_HL_BINDER_MAX_FDS];
+        wc_hl_binder_ref_event ref_events[BINDER_MAX_REF_EVENTS];
+        uint8_t *use_pl = b->recv_pl;
+        uint64_t *use_offs = b->recv_offs;
+        uint8_t *use_sg = b->recv_sg;
+        uint8_t *owned_pl __attribute__((cleanup(binder_cleanup_u8))) = NULL;
+        uint64_t *owned_offs __attribute__((cleanup(binder_cleanup_u64))) = NULL;
+        uint8_t *owned_sg __attribute__((cleanup(binder_cleanup_u8))) = NULL;
+        uint8_t stack_pl[2048];
+        uint64_t stack_offs[32];
+        uint8_t stack_sg[512];
+        int32_t got = wc_hl_binder_recv_v2(b->domain, b->client_id, b->vpid, vtid, &meta,
+            b->recv_pl, BINDER_MAX_PAYLOAD,
+            b->recv_offs, BINDER_MAX_OFFSETS,
+            b->recv_sg, BINDER_MAX_SG_BUF,
+            recv_fds, WC_HL_BINDER_MAX_FDS,
+            ref_events, BINDER_MAX_REF_EVENTS);
+
+        if (got == 1) {
+            if (meta.payload_len > BINDER_MAX_PAYLOAD) meta.payload_len = BINDER_MAX_PAYLOAD;
+            if (meta.offsets_count > BINDER_MAX_OFFSETS) meta.offsets_count = BINDER_MAX_OFFSETS;
+            if (meta.sg_len > BINDER_MAX_SG_BUF) meta.sg_len = BINDER_MAX_SG_BUF;
+            if (!meta.has_more) {
+                b->drained_gen = b->wake_gen;
+            }
+        }
+
+        if (got == 0 && pending_bytes == 0 && rpos == orig_rpos &&
+            ((atomic_load(&of->status_flags) & LINUX_O_NONBLOCK) == 0)) {
+            int wkq = b->wake_kq;
+            int my_kq = (wkq >= 0) ? binder_get_thread_wait_kq() : -1;
+            uint64_t initial_gen = b->wake_gen;
+            int expecting_direct = binder_thread_expecting_direct_locked(b, vtid);
+
+            /* Leave guest mode ONCE across the entire blocking wait so chained
+             * or spurious wakes never unpark/repark a vCPU mid-wait. */
+            pthread_mutex_unlock(&b->lock);
+            thread_guest_leave();
+            pthread_mutex_lock(&b->lock);
+
+            if (wkq >= 0 && my_kq >= 0) {
+                binder_waiter_t waiter;
+                memset(&waiter, 0, sizeof(waiter));
+                waiter.vtid = vtid;
+                waiter.kq = my_kq;
+                waiter.expecting_direct = expecting_direct;
+                waiter.tried_gen = initial_gen;
+
+                while (got == 0 && !binder_should_interrupt()) {
+                    if (waiter.tried_gen < b->wake_gen && b->wake_gen > b->drained_gen) {
+                        uint64_t check_gen = b->wake_gen;
+                        got = wc_hl_binder_recv_v2(b->domain, b->client_id, b->vpid, vtid, &meta,
+                            b->recv_pl, BINDER_MAX_PAYLOAD,
+                            b->recv_offs, BINDER_MAX_OFFSETS,
+                            b->recv_sg, BINDER_MAX_SG_BUF,
+                            recv_fds, WC_HL_BINDER_MAX_FDS,
+                            ref_events, BINDER_MAX_REF_EVENTS);
+                        waiter.tried_gen = check_gen;
+                        if (got == 1) {
+                            if (!meta.has_more) {
+                                b->drained_gen = b->wake_gen;
+                            }
+                            binder_wake_next_waiter_locked(b, meta.has_more ? 1 : 0);
+                            break;
+                        }
+                        if (got < 0) {
+                            binder_wake_next_waiter_locked(b, 1);
+                            break;
+                        }
+                        binder_wake_next_waiter_locked(b, 1);
+                        continue;
+                    }
+
+                    if (!b->poller_active) {
+                        b->poller_active = 1;
+                        pthread_mutex_unlock(&b->lock);
+                        struct kevent kev;
+                        int kr = kevent(wkq, NULL, 0, &kev, 1, NULL);
+                        int kerr = (kr < 0) ? errno : 0;
+                        pthread_mutex_lock(&b->lock);
+                        b->poller_active = 0;
+
+                        if (kr < 0) {
+                            if (kerr == EINTR && !binder_should_interrupt()) {
+                                pthread_mutex_unlock(&b->lock);
+                                thread_guest_leave();
+                                pthread_mutex_lock(&b->lock);
+                                continue;
+                            }
+                            if (kerr == EINTR) interrupted = 1;
+                            binder_wake_next_waiter_locked(b, 0);
+                            break;
+                        }
+                        if (kr > 0) {
+                            if (wakeup_pipe_rd >= 0 && kev.filter == EVFILT_READ &&
+                                kev.ident == (uintptr_t)wakeup_pipe_rd) {
+                                if (!atomic_load(&exit_group_requested)) {
+                                    uint8_t drain;
+                                    (void)read(wakeup_pipe_rd, &drain, 1);
+                                }
+                                if (binder_should_interrupt()) {
+                                    interrupted = 1;
+                                    binder_wake_next_waiter_locked(b, 0);
+                                    break;
+                                }
+                                /* Internal vcpu_waiters park nudge from thread_vcpu_slot_acquire:
+                                 * retire our idle vCPU if still live and keep waiting without -EINTR. */
+                                pthread_mutex_unlock(&b->lock);
+                                thread_guest_leave();
+                                pthread_mutex_lock(&b->lock);
+                                continue;
+                            }
+                            if (kev.filter == EVFILT_READ && kev.ident == (uintptr_t)b->wake_fd) {
+                                if ((kev.flags & EV_EOF) != 0 && kev.data == 0) {
+                                    binder_wake_next_waiter_locked(b, 0);
+                                    break;
+                                }
+                                b->wake_gen++;
+                                continue;
+                            }
+                        }
+                    } else {
+                        waiter.woken = 0;
+                        binder_waiter_link_locked(b, &waiter);
+                        pthread_mutex_unlock(&b->lock);
+                        struct kevent kev;
+                        int kr = kevent(my_kq, NULL, 0, &kev, 1, NULL);
+                        int kerr = (kr < 0) ? errno : 0;
+                        pthread_mutex_lock(&b->lock);
+                        int was_woken = waiter.woken;
+                        binder_waiter_unlink_locked(b, &waiter);
+
+                        if (kr < 0) {
+                            if (kerr == EINTR && !binder_should_interrupt()) {
+                                pthread_mutex_unlock(&b->lock);
+                                thread_guest_leave();
+                                pthread_mutex_lock(&b->lock);
+                                continue;
+                            }
+                            if (kerr == EINTR) interrupted = 1;
+                            binder_wake_next_waiter_locked(b, was_woken);
+                            break;
+                        }
+                        if (kr > 0 && wakeup_pipe_rd >= 0 && kev.filter == EVFILT_READ &&
+                            kev.ident == (uintptr_t)wakeup_pipe_rd) {
+                            if (!atomic_load(&exit_group_requested)) {
+                                uint8_t drain;
+                                (void)read(wakeup_pipe_rd, &drain, 1);
+                            }
+                            if (binder_should_interrupt()) {
+                                interrupted = 1;
+                                binder_wake_next_waiter_locked(b, was_woken);
+                                break;
+                            }
+                            /* Internal vcpu_waiters park nudge: retire idle vCPU and keep waiting. */
+                            pthread_mutex_unlock(&b->lock);
+                            thread_guest_leave();
+                            pthread_mutex_lock(&b->lock);
+                            continue;
+                        }
+                    }
+                }
+                if (got == 0) {
+                    if (binder_should_interrupt()) interrupted = 1;
+                    binder_wake_next_waiter_locked(b, 0);
+                }
+            } else {
+                int wfd = b->wake_fd;
+                while (got == 0 && !binder_should_interrupt()) {
+                    struct pollfd pfds[2];
+                    nfds_t npfds = 1;
+                    pfds[0].fd = wfd;
+                    pfds[0].events = POLLIN;
+                    pfds[0].revents = 0;
+                    if (wakeup_pipe_rd >= 0) {
+                        pfds[1].fd = wakeup_pipe_rd;
+                        pfds[1].events = POLLIN;
+                        pfds[1].revents = 0;
+                        npfds = 2;
+                    }
+                    pthread_mutex_unlock(&b->lock);
+                    int pr = poll(pfds, npfds, (npfds == 2) ? -1 : 250);
+                    int perr = (pr < 0) ? errno : 0;
+                    pthread_mutex_lock(&b->lock);
+                    if (pr < 0) {
+                        if (perr == EINTR && !binder_should_interrupt()) {
+                            pthread_mutex_unlock(&b->lock);
+                            thread_guest_leave();
+                            pthread_mutex_lock(&b->lock);
+                            continue;
+                        }
+                        if (perr == EINTR) interrupted = 1;
+                        break;
+                    }
+                    if (npfds == 2 && (pfds[1].revents & POLLIN)) {
+                        if (!atomic_load(&exit_group_requested)) {
+                            uint8_t drain;
+                            (void)read(wakeup_pipe_rd, &drain, 1);
+                        }
+                        if (binder_should_interrupt()) {
+                            interrupted = 1;
+                            break;
+                        }
+                        pthread_mutex_unlock(&b->lock);
+                        thread_guest_leave();
+                        pthread_mutex_lock(&b->lock);
+                        continue;
+                    }
+                    if (pr == 0) continue;
+                    got = wc_hl_binder_recv_v2(b->domain, b->client_id, b->vpid, vtid, &meta,
+                        b->recv_pl, BINDER_MAX_PAYLOAD,
+                        b->recv_offs, BINDER_MAX_OFFSETS,
+                        b->recv_sg, BINDER_MAX_SG_BUF,
+                        recv_fds, WC_HL_BINDER_MAX_FDS,
+                        ref_events, BINDER_MAX_REF_EVENTS);
+                    if (got != 0) break;
+                    if ((pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) break;
+                }
+            }
+
+            /* Snapshot received payload/offsets/sg out of the device-wide shared
+             * b->recv_* scratch buffers BEFORE releasing b->lock for
+             * thread_guest_enter(). Otherwise any concurrent thread (including
+             * the waiter just woken by binder_wake_next_waiter_locked) can call
+             * wc_hl_binder_recv_v2() and overwrite b->recv_* in place while we
+             * re-enter guest mode, corrupting this thread's parcel. */
+            int copy_oom = 0;
+            if (got == 1) {
+                size_t pl_len = meta.payload_len <= BINDER_MAX_PAYLOAD
+                    ? meta.payload_len : BINDER_MAX_PAYLOAD;
+                size_t offs_cnt = meta.offsets_count <= BINDER_MAX_OFFSETS
+                    ? meta.offsets_count : BINDER_MAX_OFFSETS;
+                size_t sg_len = meta.sg_len <= BINDER_MAX_SG_BUF
+                    ? meta.sg_len : BINDER_MAX_SG_BUF;
+                meta.payload_len = pl_len;
+                meta.offsets_count = offs_cnt;
+                meta.sg_len = sg_len;
+
+                if (pl_len > 0) {
+                    if (pl_len <= sizeof(stack_pl)) {
+                        use_pl = stack_pl;
+                    } else {
+                        owned_pl = malloc(pl_len);
+                        if (!owned_pl) copy_oom = 1;
+                        else use_pl = owned_pl;
+                    }
+                    if (!copy_oom) memcpy(use_pl, b->recv_pl, pl_len);
+                }
+                if (!copy_oom && offs_cnt > 0) {
+                    if (offs_cnt <= (sizeof(stack_offs) / sizeof(stack_offs[0]))) {
+                        use_offs = stack_offs;
+                    } else {
+                        owned_offs = malloc(offs_cnt * sizeof(uint64_t));
+                        if (!owned_offs) copy_oom = 1;
+                        else use_offs = owned_offs;
+                    }
+                    if (!copy_oom) memcpy(use_offs, b->recv_offs, offs_cnt * sizeof(uint64_t));
+                }
+                if (!copy_oom && sg_len > 0) {
+                    if (sg_len <= sizeof(stack_sg)) {
+                        use_sg = stack_sg;
+                    } else {
+                        owned_sg = malloc(sg_len);
+                        if (!owned_sg) copy_oom = 1;
+                        else use_sg = owned_sg;
+                    }
+                    if (!copy_oom) memcpy(use_sg, b->recv_sg, sg_len);
+                }
+                if (copy_oom) {
+                    size_t close_n = meta.fds_count < WC_HL_BINDER_MAX_FDS
+                        ? meta.fds_count : WC_HL_BINDER_MAX_FDS;
+                    binder_close_temp_fds(recv_fds, close_n);
+                }
+            }
+
+            pthread_mutex_unlock(&b->lock);
+            thread_guest_enter();
+            if (copy_oom) {
+                return -LINUX_ENOMEM;
+            }
+            pthread_mutex_lock(&b->lock);
+        }
+
+        if (got == 1) {
+            if (meta.payload_len > BINDER_MAX_PAYLOAD) meta.payload_len = BINDER_MAX_PAYLOAD;
+            if (meta.offsets_count > BINDER_MAX_OFFSETS) meta.offsets_count = BINDER_MAX_OFFSETS;
+            if (meta.sg_len > BINDER_MAX_SG_BUF) meta.sg_len = BINDER_MAX_SG_BUF;
+            if (meta.kind == WC_HL_BINDER_MSG_REPLY ||
+                meta.kind == WC_HL_BINDER_MSG_DEAD_REPLY) {
+                binder_thread_note_sync_reply_locked(b, vtid);
+            }
+
+            size_t main_need = 0;
+            if (meta.kind == WC_HL_BINDER_MSG_TRANSACTION || meta.kind == WC_HL_BINDER_MSG_REPLY) {
+                main_need = 4U + sizeof(linux_binder_txn_data_t);
+            } else if (meta.kind == WC_HL_BINDER_MSG_DEAD_BINDER) {
+                main_need = 4U + 8U;
+            } else if (meta.kind == WC_HL_BINDER_MSG_DEAD_REPLY) {
+                main_need = 4U;
+            }
+
+            /* Track whether the broker may still hold additional ref events
+             * beyond one recv_v2 batch (BINDER_MAX_REF_EVENTS). While set,
+             * binder_pending_drain_locked refuses to emit non-ref commands
+             * (such as BR_TRANSACTION_COMPLETE) until a subsequent recv_v2
+             * drains the rest. */
+            size_t nrefs = meta.ref_events_count < BINDER_MAX_REF_EVENTS
+                ? meta.ref_events_count : BINDER_MAX_REF_EVENTS;
+            int more_refs_now = (meta.ref_events_count >= BINDER_MAX_REF_EVENTS) ? 1 : 0;
+            binder_pending_set_more_refs_locked(b, vtid, more_refs_now);
+
+            /* 2a. Emit BR_INCREFS / BR_ACQUIRE refcount events FIRST.
+             * Strict Linux binder invariant: ALL BR_INCREFS / BR_ACQUIRE events
+             * generated for a BC_TRANSACTION / BC_REPLY MUST be delivered to
+             * the sending thread BEFORE BR_TRANSACTION_COMPLETE (or any later
+             * reply/transaction). If not all ref events fit in read_buffer,
+             * fill read_buffer with as many refs as fit, prepend deferred_refs
+             * to the FRONT of b->pending (ahead of BR_TRANSACTION_COMPLETE),
+             * and do NOT drain b->pending in this BINDER_WRITE_READ call. */
+            int deferrable_main = (meta.kind == WC_HL_BINDER_MSG_REF_NOTIFY ||
+                                   meta.kind == WC_HL_BINDER_MSG_DEAD_REPLY ||
+                                   meta.kind == WC_HL_BINDER_MSG_DEAD_BINDER);
+            uint64_t ref_cap = deferrable_main
+                ? bwr.read_size
+                : ((bwr.read_size >= main_need) ? (bwr.read_size - main_need) : 0);
+
+            wc_hl_binder_ref_event deferred_refs[BINDER_MAX_REF_EVENTS];
+            size_t ndeferred = 0;
+            for (size_t i = 0; i < nrefs; i++) {
+                uint32_t rcmd = ref_events[i].strong ? BR_ACQUIRE : BR_INCREFS;
+                size_t need = 4U + sizeof(linux_binder_ptr_cookie_t);
+                if (ndeferred == 0 && rpos <= ref_cap && ref_cap - rpos >= need) {
+                    linux_binder_ptr_cookie_t pc = {
+                        .ptr = ref_events[i].binder_ptr,
+                        .cookie = ref_events[i].cookie,
+                    };
+                    if (guest_write(g, bwr.read_buffer + rpos, &rcmd, 4) < 0 ||
+                        guest_write(g, bwr.read_buffer + rpos + 4, &pc, sizeof(pc)) < 0) {
+                        size_t close_n = meta.fds_count < WC_HL_BINDER_MAX_FDS
+                            ? meta.fds_count : WC_HL_BINDER_MAX_FDS;
+                        binder_close_temp_fds(recv_fds, close_n);
+                        pthread_mutex_unlock(&b->lock);
+                        return -LINUX_EFAULT;
+                    }
+                    rpos += need;
+                } else {
+                    deferred_refs[ndeferred++] = ref_events[i];
+                }
+            }
+
+            /* 2b. Only drain per-thread pending return commands (e.g.
+             * BR_TRANSACTION_COMPLETE) once ALL ref events from this batch have
+             * been written and no further ref batch is pending in the broker. */
+            if (ndeferred > 0) {
+                for (size_t i = ndeferred; i > 0; i--) {
+                    uint32_t rcmd = deferred_refs[i - 1].strong ? BR_ACQUIRE : BR_INCREFS;
+                    binder_pending_push_front_locked(b, vtid, rcmd,
+                        deferred_refs[i - 1].binder_ptr, deferred_refs[i - 1].cookie);
+                }
+                pending_drained = 1;
+            } else if (!more_refs_now) {
+                uint64_t drain_cap = (bwr.read_size >= main_need)
+                    ? (bwr.read_size - main_need) : 0;
+                int drain_err = binder_pending_drain_locked(b, vtid, g, bwr.read_buffer, drain_cap, &rpos);
+                if (drain_err < 0) {
+                    size_t close_n = meta.fds_count < WC_HL_BINDER_MAX_FDS
+                        ? meta.fds_count : WC_HL_BINDER_MAX_FDS;
+                    binder_close_temp_fds(recv_fds, close_n);
+                    pthread_mutex_unlock(&b->lock);
+                    return drain_err;
+                }
+                pending_drained = 1;
+            } else {
+                pending_drained = 1;
+            }
+
+            if (meta.kind == WC_HL_BINDER_MSG_DEAD_REPLY) {
+                uint32_t dead = BR_DEAD_REPLY;
+                if (ndeferred == 0 && !more_refs_now &&
+                    binder_pending_bytes_locked(b, vtid) == 0 &&
+                    bwr.read_size - rpos >= 4U &&
+                    guest_write(g, bwr.read_buffer + rpos, &dead, 4) == 0) {
+                    rpos += 4U;
+                } else {
+                    binder_pending_push_locked(b, vtid, BR_DEAD_REPLY, 0, 0);
+                }
+            } else if (meta.kind == WC_HL_BINDER_MSG_DEAD_BINDER) {
+                uint32_t db = BR_DEAD_BINDER;
+                uint64_t cookie = meta.death_cookie;
+                if (ndeferred == 0 && !more_refs_now &&
+                    binder_pending_bytes_locked(b, vtid) == 0 &&
+                    bwr.read_size - rpos >= 4U + 8U &&
+                    guest_write(g, bwr.read_buffer + rpos, &db, 4) == 0 &&
+                    guest_write(g, bwr.read_buffer + rpos + 4, &cookie, 8) == 0) {
+                    rpos += 4U + 8U;
+                } else {
+                    binder_pending_push_locked(b, vtid, BR_DEAD_BINDER, cookie, 0);
+                }
+            } else if (meta.kind == WC_HL_BINDER_MSG_TRANSACTION ||
+                       meta.kind == WC_HL_BINDER_MSG_REPLY) {
+                size_t nfds = meta.fds_count < WC_HL_BINDER_MAX_FDS
+                    ? meta.fds_count : WC_HL_BINDER_MAX_FDS;
+                uint64_t data_gva = 0, offs_gva = 0;
+                size_t off_rel = (meta.payload_len + 7U) & ~7ULL;
+                size_t offs_bytes = meta.offsets_count * 8U;
+                size_t sg_rel = off_rel + offs_bytes;
+                size_t total_need = sg_rel + meta.sg_len;
+                int can_deliver = (bwr.read_size - rpos >= 4U + sizeof(linux_binder_txn_data_t));
+                size_t roff = (size_t)-1;
+                if (can_deliver && b->ring_host && b->ring_len > 0) {
+                    roff = binder_ring_alloc_locked(b, total_need);
+                }
+                int ring_ok = (roff != (size_t)-1);
+
+                int guest_fds[WC_HL_BINDER_MAX_FDS];
+                hl_descriptor_t *guest_descs[WC_HL_BINDER_MAX_FDS];
+                uint8_t fd_used[WC_HL_BINDER_MAX_FDS];
+                int extra_fds[WC_HL_BINDER_MAX_FDS];
+                hl_descriptor_t *extra_descs[WC_HL_BINDER_MAX_FDS];
+                memset(guest_descs, 0, sizeof(guest_descs));
+                memset(fd_used, 0, sizeof(fd_used));
+                memset(extra_descs, 0, sizeof(extra_descs));
+                size_t nguest = 0;
+                size_t nextra = 0;
+
+                if (!can_deliver || !ring_ok) {
+                    /* Close raw host fds without ever publishing them to fd_table. */
+                    binder_close_temp_fds(recv_fds, nfds);
+                } else {
+                    /* Install received host fds into guest fd table with O_CLOEXEC
+                     * (matching Linux binder_translate_fd), preserving socket/seqpacket
+                     * state, cross-box eventfds/pidfds, pipes, and memfds. Compact into
+                     * logical fd indices (0..nguest) matching binder.rs, since each
+                     * seqpacket/stream socket carries a paired state fd. */
+                    for (size_t i = 0; i < nfds; i++) {
+                        int hfd = recv_fds[i];
+                        if (hfd < 0) {
+                            guest_fds[nguest++] = -1;
+                            continue;
+                        }
+                        if (hl_wc_socket_is_state(hfd)) {
+                            hl_wc_socket_native_close(hfd);
+                            continue;
+                        }
+                        int sock_type = 0;
+                        socklen_t sock_len = sizeof(sock_type);
+                        if (getsockopt(hfd, SOL_SOCKET, SO_TYPE, &sock_type, &sock_len) == 0) {
+                            int backing = -1;
+                            if (i + 1 < nfds && recv_fds[i + 1] >= 0 &&
+                                hl_wc_socket_is_state(recv_fds[i + 1])) {
+                                backing = recv_fds[i + 1];
+                            }
+                            (void)fcntl(hfd, F_SETFD, FD_CLOEXEC);
+                            guest_fds[nguest] = hl_wc_socket_alloc_retained(
+                                hfd, 0, backing, &guest_descs[nguest]);
+                            nguest++;
+                            if (backing >= 0) {
+                                hl_wc_socket_native_close(backing);
+                                i++;
+                            }
+                            continue;
+                        }
+                        int egfd = hl_container_eventfd_adopt_fd(hfd, 1, &guest_descs[nguest]);
+                        if (egfd >= 0) {
+                            guest_fds[nguest++] = egfd;
+                            continue;
+                        }
+                        if (egfd != -2) {
+                            close(hfd);
+                            guest_fds[nguest++] = -1;
+                            continue;
+                        }
+                        (void)fcntl(hfd, F_SETFD, FD_CLOEXEC);
+                        int nfl = fcntl(hfd, F_GETFL);
+                        struct stat st;
+                        int ftype = (fstat(hfd, &st) == 0 && S_ISFIFO(st.st_mode))
+                            ? FD_PIPE : FD_REGULAR;
+                        hl_open_file_t *fof = hl_open_file_create(ftype, &hl_fd_ops_host_file,
+                            nfl >= 0 ? mac_to_linux_status_flags(nfl) : 0, NULL);
+                        if (fof) {
+                            if (hl_wc_memfd_adopt(fof, hfd) < 0) {
+                                hl_open_file_release(fof);
+                                close(hfd);
+                                guest_fds[nguest++] = -1;
+                            } else {
+                                guest_fds[nguest] = hl_fd_install_retained(
+                                    fof, hfd, LINUX_O_CLOEXEC, &guest_descs[nguest]);
+                                nguest++;
+                            }
+                        } else {
+                            close(hfd);
+                            guest_fds[nguest++] = -1;
+                        }
+                    }
+
+                    uint8_t *ring_pl = b->ring_host + roff;
+                    uint8_t *ring_offs = b->ring_host + roff + off_rel;
+                    uint8_t *ring_sg = b->ring_host + roff + sg_rel;
+                    uint64_t sg_base_gva = b->ring_gva + roff + sg_rel;
+
+                    data_gva = b->ring_gva + roff;
+                    if (meta.payload_len > 0) {
+                        memcpy(ring_pl, use_pl, meta.payload_len);
+                    }
+                    if (offs_bytes > 0) {
+                        memcpy(ring_offs, use_offs, offs_bytes);
+                        offs_gva = b->ring_gva + roff + off_rel;
+                    }
+                    if (meta.sg_len > 0) {
+                        memcpy(ring_sg, use_sg, meta.sg_len);
+                    }
+
+                    binder_ptr_span_t *spans = meta.offsets_count
+                        ? calloc(meta.offsets_count, sizeof(*spans)) : NULL;
+                    size_t sg_cursor = 0;
+
+                    for (size_t i = 0; i < meta.offsets_count; i++) {
+                        uint64_t off = use_offs[i];
+                        if (off > meta.payload_len || meta.payload_len - (size_t)off < 4U) break;
+                        uint32_t obj_type = 0;
+                        memcpy(&obj_type, ring_pl + off, 4);
+
+                        if (obj_type == BINDER_TYPE_FD) {
+                            if (meta.payload_len - (size_t)off >= 24U) {
+                                uint32_t idx = 0;
+                                memcpy(&idx, ring_pl + off + 8, 4);
+                                int32_t patched = -1;
+                                if (idx < nguest && guest_fds[idx] >= 0) {
+                                    if (!fd_used[idx]) {
+                                        fd_used[idx] = 1;
+                                        patched = (int32_t)guest_fds[idx];
+                                    } else if (nextra < WC_HL_BINDER_MAX_FDS) {
+                                        int dup_gfd = hl_fd_dup_from(guest_fds[idx], 0, 1);
+                                        if (dup_gfd >= 0) {
+                                            extra_fds[nextra] = dup_gfd;
+                                            hl_fd_ref_t dref = {0};
+                                            if (hl_fd_get(dup_gfd, &dref) == 0) {
+                                                if (dref.desc) {
+                                                    hl_descriptor_retain(dref.desc);
+                                                    extra_descs[nextra] = dref.desc;
+                                                }
+                                                hl_fd_put(&dref);
+                                            }
+                                            nextra++;
+                                            patched = (int32_t)dup_gfd;
+                                        }
+                                    }
+                                }
+                                uint64_t zero = 0;
+                                memcpy(ring_pl + off + 8, &zero, 8);
+                                uint32_t gfd = (uint32_t)patched;
+                                memcpy(ring_pl + off + 8, &gfd, 4);
+                            }
+                        } else if (obj_type == BINDER_TYPE_PTR) {
+                            if (meta.payload_len - (size_t)off >= 40U) {
+                                uint32_t bflags = 0;
+                                uint64_t blen = 0, parent = 0, parent_off = 0;
+                                memcpy(&bflags, ring_pl + off + 4, 4);
+                                memcpy(&blen, ring_pl + off + 16, 8);
+                                memcpy(&parent, ring_pl + off + 24, 8);
+                                memcpy(&parent_off, ring_pl + off + 32, 8);
+
+                                size_t sg_off = (sg_cursor + 7U) & ~7ULL;
+                                if (blen <= meta.sg_len && sg_off <= meta.sg_len - (size_t)blen) {
+                                    uint64_t child_gva = sg_base_gva + sg_off;
+                                    memcpy(ring_pl + off + 8, &child_gva, 8);
+                                    if (spans) {
+                                        spans[i].sg_off = sg_off;
+                                        spans[i].len = (size_t)blen;
+                                        spans[i].valid = 1;
+                                    }
+                                    if ((bflags & BINDER_BUFFER_FLAG_HAS_PARENT) != 0 &&
+                                        spans && parent < i && spans[parent].valid &&
+                                        parent_off <= spans[parent].len &&
+                                        spans[parent].len - (size_t)parent_off >= 8U) {
+                                        memcpy(ring_sg + spans[parent].sg_off + (size_t)parent_off,
+                                               &child_gva, 8);
+                                    }
+                                    sg_cursor = sg_off + (size_t)blen;
+                                }
+                            }
+                        } else if (obj_type == BINDER_TYPE_FDA) {
+                            if (meta.payload_len - (size_t)off >= 32U && spans) {
+                                uint64_t num_fds = 0, parent = 0, parent_off = 0;
+                                memcpy(&num_fds, ring_pl + off + 8, 8);
+                                memcpy(&parent, ring_pl + off + 16, 8);
+                                memcpy(&parent_off, ring_pl + off + 24, 8);
+                                if (parent < i && spans[parent].valid &&
+                                    num_fds <= WC_HL_BINDER_MAX_FDS &&
+                                    parent_off <= spans[parent].len &&
+                                    spans[parent].len - (size_t)parent_off >= (size_t)num_fds * 4U) {
+                                    for (size_t k = 0; k < (size_t)num_fds; k++) {
+                                        size_t slot = spans[parent].sg_off + (size_t)parent_off + k * 4U;
+                                        uint32_t idx = 0;
+                                        memcpy(&idx, ring_sg + slot, 4);
+                                        int32_t gfd = -1;
+                                        if (idx < nguest && guest_fds[idx] >= 0) {
+                                            if (!fd_used[idx]) {
+                                                fd_used[idx] = 1;
+                                                gfd = (int32_t)guest_fds[idx];
+                                            } else if (nextra < WC_HL_BINDER_MAX_FDS) {
+                                                int dup_gfd = hl_fd_dup_from(guest_fds[idx], 0, 1);
+                                                if (dup_gfd >= 0) {
+                                                    extra_fds[nextra] = dup_gfd;
+                                                    hl_fd_ref_t dref = {0};
+                                                    if (hl_fd_get(dup_gfd, &dref) == 0) {
+                                                        if (dref.desc) {
+                                                            hl_descriptor_retain(dref.desc);
+                                                            extra_descs[nextra] = dref.desc;
+                                                        }
+                                                        hl_fd_put(&dref);
+                                                    }
+                                                    nextra++;
+                                                    gfd = (int32_t)dup_gfd;
+                                                }
+                                            }
+                                        }
+                                        memcpy(ring_sg + slot, &gfd, 4);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    free(spans);
+                }
+
+                uint32_t rcmd = (meta.kind == WC_HL_BINDER_MSG_REPLY) ? BR_REPLY : BR_TRANSACTION;
+                linux_binder_txn_data_t td = {0};
+                td.target = meta.target_ptr;
+                td.cookie = meta.cookie;
+                td.code = meta.code;
+                td.flags = meta.flags;
+                td.sender_pid = meta.sender_vpid;
+                td.sender_euid = meta.sender_uid;
+                td.data_size = ring_ok ? meta.payload_len : 0;
+                td.offsets_size = ring_ok ? offs_bytes : 0;
+                td.data_ptr = data_gva;
+                td.offsets_ptr = offs_gva;
+                int delivered = 0;
+                if (can_deliver &&
+                    guest_write(g, bwr.read_buffer + rpos, &rcmd, 4) == 0 &&
+                    guest_write(g, bwr.read_buffer + rpos + 4, &td, sizeof(td)) == 0) {
+                    rpos += 4U + sizeof(td);
+                    delivered = 1;
+                }
+                if (!delivered) {
+                    if (ring_ok) binder_ring_free_locked(b, data_gva);
+                    for (size_t i = 0; i < nguest; i++) {
+                        if (guest_fds[i] >= 0 && guest_descs[i]) {
+                            hl_fd_detached_t detached = {0};
+                            if (hl_fd_remove_exact(guest_fds[i], guest_descs[i], &detached) == 0) {
+                                hl_fd_detached_finish(&detached);
+                            }
+                        }
+                    }
+                    for (size_t i = 0; i < nextra; i++) {
+                        if (extra_fds[i] >= 0 && extra_descs[i]) {
+                            hl_fd_detached_t detached = {0};
+                            if (hl_fd_remove_exact(extra_fds[i], extra_descs[i], &detached) == 0) {
+                                hl_fd_detached_finish(&detached);
+                            }
+                        }
+                    }
+                } else {
+                    /* Close any installed fds that were not referenced by any object. */
+                    for (size_t i = 0; i < nguest; i++) {
+                        if (!fd_used[i] && guest_fds[i] >= 0 && guest_descs[i]) {
+                            hl_fd_detached_t detached = {0};
+                            if (hl_fd_remove_exact(guest_fds[i], guest_descs[i], &detached) == 0) {
+                                hl_fd_detached_finish(&detached);
+                            }
+                        }
+                    }
+                }
+                for (size_t i = 0; i < nguest; i++) {
+                    if (guest_descs[i]) hl_descriptor_release(guest_descs[i]);
+                }
+                for (size_t i = 0; i < nextra; i++) {
+                    if (extra_descs[i]) hl_descriptor_release(extra_descs[i]);
+                }
+            }
+
+            /* Emit BR_SPAWN_LOOPER after the main command if requested by broker. */
+            if (meta.spawn_looper != 0) {
+                uint32_t sp = BR_SPAWN_LOOPER;
+                if (ndeferred == 0 && !more_refs_now &&
+                    binder_pending_bytes_locked(b, vtid) == 0 &&
+                    bwr.read_size - rpos >= 4U) {
+                    if (guest_write(g, bwr.read_buffer + rpos, &sp, 4) == 0) {
+                        rpos += 4U;
+                    }
+                } else {
+                    binder_pending_push_locked(b, vtid, BR_SPAWN_LOOPER, 0, 0);
+                }
+            }
+        } else if (got == 0) {
+            binder_pending_set_more_refs_locked(b, vtid, 0);
+        }
+    } else if (!has_pending_refs && bwr.read_size < 4 + sizeof(linux_binder_txn_data_t)) {
+        binder_pending_set_more_refs_locked(b, vtid, 0);
+    }
+    if (!pending_drained) {
+        int drain_err = binder_pending_drain_locked(b, vtid, g, bwr.read_buffer, bwr.read_size, &rpos);
+        if (drain_err < 0) {
+            pthread_mutex_unlock(&b->lock);
+            return drain_err;
+        }
+    }
+    bwr.read_consumed = rpos;
+    pthread_mutex_unlock(&b->lock);
+
+    if (guest_write(g, arg, &bwr, sizeof(bwr)) < 0) return -LINUX_EFAULT;
+    if (interrupted && wpos == orig_wpos && rpos == orig_rpos) return -LINUX_EINTR;
+    return 0;
+}
+
+static void binder_destroy(hl_open_file_t *of) {
+    if (!of || !of->state) return;
+    binder_dev_t *b = of->state;
+    if (b->client_id != 0 && b->vpid == g_vpid) {
+        (void)wc_hl_binder_close_v2(b->domain, b->client_id);
+    }
+    binder_ring_destroy_locked(b);
+    free(b->recv_pl);
+    free(b->recv_offs);
+    free(b->recv_sg);
+    if (b->ring_host && b->ring_len > 0) munmap(b->ring_host, b->ring_len);
+    if (b->ring_fd >= 0) close(b->ring_fd);
+    if (b->wake_kq >= 0) close(b->wake_kq);
+    pthread_mutex_destroy(&b->lock);
+    free(b);
+    of->state = NULL;
+}
+
+static const hl_fd_ops_t binder_fd_ops = {
+    .ioctl = binder_ioctl,
+    .destroy = binder_destroy,
+};
+
+int hl_container_is_binder_of(const hl_open_file_t *of) {
+    return (of && of->ops == &binder_fd_ops && of->state != NULL) ? 1 : 0;
+}
+
+int hl_container_install_detached_binder(int gfd, int linux_flags) {
+    if (gfd < 0 || gfd >= FD_TABLE_SIZE) return -1;
+    int host_alias = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (host_alias < 0) return -1;
+
+    binder_dev_t *b = calloc(1, sizeof(*b));
+    if (!b) {
+        close(host_alias);
+        return -1;
+    }
+    b->domain = 0;
+    b->vpid = 0;
+    b->client_id = 0; /* Detached: never closes parent's client_id in wc-hl-manager. */
+    b->wake_fd = host_alias;
+    b->wake_kq = -1;
+    b->ring_fd = -1;
+    pthread_mutex_init(&b->lock, NULL);
+
+    hl_open_file_t *of = hl_open_file_create(FD_DEVICE, &binder_fd_ops,
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), b);
+    if (!of) {
+        pthread_mutex_destroy(&b->lock);
+        free(b);
+        close(host_alias);
+        return -1;
+    }
+    uint32_t fdflags = (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0;
+    hl_descriptor_t *d = hl_descriptor_create(of, host_alias, fdflags, FD_DEVICE, NULL);
+    if (!d) {
+        hl_open_file_release(of);
+        close(host_alias);
+        return -1;
+    }
+    if (fd_alloc_at(gfd, FD_DEVICE, -1) < 0) {
+        hl_descriptor_release(d);
+        return -1;
+    }
+    pthread_mutex_lock(&fd_lock);
+    fd_table[gfd].desc = d;
+    fd_table[gfd].of = of;
+    fd_table[gfd].type = FD_DEVICE;
+    fd_table[gfd].host_fd = host_alias;
+    fd_table[gfd].linux_flags = linux_flags;
+    pthread_mutex_unlock(&fd_lock);
+    return 0;
+}
+
+void hl_container_binder_detach_on_fork(void) {
+    pthread_mutex_lock(&fd_lock);
+    for (int i = 0; i < FD_TABLE_SIZE; i++) {
+        if (fd_table[i].type == FD_CLOSED) continue;
+        hl_open_file_t *of = fd_table[i].of;
+        if (of && of->ops == &binder_fd_ops && of->state) {
+            binder_dev_t *b = of->state;
+            if (b->vpid != g_vpid) {
+                b->client_id = 0;
+                b->vpid = 0;
+                /* macOS XNU never inherits kqueue fds across fork(). */
+                b->wake_kq = -1;
+                b->poller_active = 0;
+                b->waiters_head = NULL;
+                b->waiters_tail = NULL;
+            }
+        }
+    }
+    pthread_mutex_unlock(&fd_lock);
+}
+
+static int64_t binder_open_domain(uint8_t domain, int flags) {
+    if (!g_active || g_vpid <= 0) return -LINUX_ENODEV;
+    uint64_t client_id = 0;
+    int32_t wake_fd = -1;
+    int32_t rc = wc_hl_binder_open_v2(domain, g_vpid, &client_id, &wake_fd);
+    if (rc < 0) return host_err_to_linux(rc);
+
+    binder_dev_t *b = calloc(1, sizeof(*b));
+    if (!b) {
+        (void)wc_hl_binder_close_v2(domain, client_id);
+        close(wake_fd);
+        return -LINUX_ENOMEM;
+    }
+    b->domain = domain;
+    b->vpid = g_vpid;
+    b->client_id = client_id;
+    b->wake_fd = wake_fd;
+    b->wake_kq = -1;
+    b->ring_fd = -1;
+    {
+        int wkq = kqueue();
+        if (wkq >= 0) {
+            (void)fcntl(wkq, F_SETFD, FD_CLOEXEC);
+            struct kevent evs[2];
+            int nev = 0;
+            EV_SET(&evs[nev++], (uintptr_t)wake_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+            if (wakeup_pipe_rd >= 0) {
+                EV_SET(&evs[nev++], (uintptr_t)wakeup_pipe_rd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+            }
+            if (kevent(wkq, evs, nev, NULL, 0, NULL) == 0) {
+                b->wake_kq = wkq;
+            } else {
+                close(wkq);
+            }
+        }
+    }
+    pthread_mutex_init(&b->lock, NULL);
+
+    hl_open_file_t *of = hl_open_file_create(FD_DEVICE, &binder_fd_ops,
+        (uint32_t)(flags & ~LINUX_O_CLOEXEC), b);
+    if (!of) {
+        (void)wc_hl_binder_close_v2(domain, client_id);
+        pthread_mutex_destroy(&b->lock);
+        if (b->wake_kq >= 0) close(b->wake_kq);
+        free(b);
+        close(wake_fd);
+        return -LINUX_ENOMEM;
+    }
+    int gfd = hl_fd_install(of, wake_fd, (flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = flags;
+    return gfd;
+}
+
+int64_t hl_container_binder_mmap(guest_t *g, int fd, uint64_t addr, uint64_t length, int prot, int flags) {
+    (void)prot;
+    (void)flags;
+    if (fd < 0 || fd >= FD_TABLE_SIZE) return INT64_MIN;
+    hl_fd_ref_t ref;
+    if (hl_fd_get(fd, &ref) < 0) return INT64_MIN;
+    if (!ref.of || ref.of->ops != &binder_fd_ops || !ref.of->state) {
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    binder_dev_t *b = ref.of->state;
+    if (!b || b->client_id == 0 || b->vpid != g_vpid) {
+        hl_fd_put(&ref);
+        return -LINUX_EBADF;
+    }
+    if (length == 0 || length > 16ULL * 1024ULL * 1024ULL) {
+        hl_fd_put(&ref);
+        return -LINUX_EINVAL;
+    }
+    size_t aligned = (size_t)((length + 4095ULL) & ~4095ULL);
+    int rfd = make_temp_backing_fd(aligned);
+    if (rfd < 0) { hl_fd_put(&ref); return linux_errno(); }
+    void *hptr = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
+    if (hptr == MAP_FAILED) {
+        close(rfd);
+        hl_fd_put(&ref);
+        return linux_errno();
+    }
+    /* Map into guest RAM via hl_wc_mmap (safe MAP_SHARED, never MAP_PRIVATE HVF!). */
+    int dup_fd = fcntl(rfd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+        munmap(hptr, aligned); close(rfd); hl_fd_put(&ref); return linux_errno();
+    }
+    hl_open_file_t *tmp_of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file, LINUX_O_RDWR, NULL);
+    hl_descriptor_t *tmp_desc = NULL;
+    int tmp_gfd = tmp_of ? hl_fd_install_retained(tmp_of, dup_fd, LINUX_O_CLOEXEC, &tmp_desc) : -1;
+    if (tmp_gfd < 0) {
+        if (!tmp_of) close(dup_fd);
+        munmap(hptr, aligned); close(rfd); hl_fd_put(&ref);
+        return -LINUX_EMFILE;
+    }
+    int64_t gva = hl_wc_mmap(g, addr, aligned, LINUX_PROT_READ,
+        LINUX_MAP_SHARED | (flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)),
+        tmp_gfd, 0);
+    /* Remove the exact temporary descriptor; hl_wc_mmap retains its own backing handle. */
+    hl_fd_detached_t detached = {0};
+    if (hl_fd_remove_exact(tmp_gfd, tmp_desc, &detached) == 0) {
+        hl_fd_detached_finish(&detached);
+    }
+    if (tmp_desc) hl_descriptor_release(tmp_desc);
+    if (gva < 0) {
+        munmap(hptr, aligned); close(rfd); hl_fd_put(&ref); return gva;
+    }
+    pthread_mutex_lock(&b->lock);
+    if (b->ring_host && b->ring_len > 0) munmap(b->ring_host, b->ring_len);
+    if (b->ring_fd >= 0) close(b->ring_fd);
+    b->ring_fd = rfd;
+    b->ring_host = (uint8_t *)hptr;
+    b->ring_len = aligned;
+    b->ring_gva = (uint64_t)gva;
+    binder_ring_reset_locked(b);
+    pthread_mutex_unlock(&b->lock);
+    hl_fd_put(&ref);
+    return gva;
+}
+
+static int64_t binder_dev_open(const char *name, int flags, int mode) {
+    (void)mode;
+    if (strcmp(name, "binder") == 0) return binder_open_domain(0, flags);
+    if (strcmp(name, "hwbinder") == 0) return binder_open_domain(1, flags);
+    if (strcmp(name, "vndbinder") == 0) return binder_open_domain(2, flags);
+    return -LINUX_ENODEV;
+}
+
+/* =========================================================================
+ * Android /dev/kmsg (char dev 1:11)
+ * ========================================================================= */
+
+static int64_t kmsg_read(hl_open_file_t *of, int host_fd, guest_t *g,
+                         uint64_t buf_gva, uint64_t count) {
+    (void)host_fd; (void)g; (void)buf_gva; (void)count;
+    if (of && (atomic_load(&of->status_flags) & LINUX_O_NONBLOCK) != 0) {
+        return -LINUX_EAGAIN;
+    }
+    return 0;
+}
+
+static int64_t kmsg_write(hl_open_file_t *of, int host_fd, guest_t *g,
+                          uint64_t buf_gva, uint64_t count) {
+    (void)of; (void)host_fd;
+    if (count == 0) return 0;
+    const char *log_env = getenv("HL_ANDROID_KMSG");
+    if (log_env && log_env[0] != '\0' && strcmp(log_env, "0") != 0) {
+        char kbuf[4096];
+        size_t n = (count < sizeof(kbuf)) ? (size_t)count : sizeof(kbuf);
+        if (guest_read(g, buf_gva, kbuf, n) < 0) return -LINUX_EFAULT;
+        int has_nl = (n > 0 && kbuf[n - 1] == '\n');
+        fprintf(stderr, "[kmsg] %.*s%s", (int)n, kbuf, has_nl ? "" : "\n");
+    }
+    return (int64_t)count;
+}
+
+static int64_t kmsg_lseek(hl_open_file_t *of, int host_fd, int64_t offset, int whence) {
+    (void)of; (void)host_fd; (void)offset; (void)whence;
+    return 0;
+}
+
+static const hl_fd_ops_t kmsg_fd_ops = {
+    .read = kmsg_read,
+    .write = kmsg_write,
+    .lseek = kmsg_lseek,
+};
+
+static int64_t kmsg_dev_open(const char *name, int flags, int mode) {
+    (void)name; (void)mode;
+    int hfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (hfd < 0) return linux_errno();
+    hl_open_file_t *of = hl_open_file_create(FD_DEVICE, &kmsg_fd_ops,
+        (uint32_t)(flags & ~LINUX_O_CLOEXEC), NULL);
+    if (!of) { close(hfd); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, hfd, (flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = flags;
+    return gfd;
+}
+
+/* =========================================================================
+ * Android /dev/ashmem (backed by safe MAP_SHARED regular file)
+ * ========================================================================= */
+
+typedef struct {
+    char name[256];
+    uint64_t size;
+    uint64_t prot_mask;
+} ashmem_dev_t;
+
+static hl_fd_ops_t ashmem_fd_ops;
+static pthread_once_t ashmem_fd_ops_once = PTHREAD_ONCE_INIT;
+static int64_t ashmem_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_t cmd, uint64_t arg);
+static void ashmem_destroy(hl_open_file_t *of);
+
+static void ashmem_fd_ops_init(void) {
+    ashmem_fd_ops = hl_fd_ops_host_file;
+    ashmem_fd_ops.ioctl = ashmem_ioctl;
+    ashmem_fd_ops.destroy = ashmem_destroy;
+}
+
+static int64_t ashmem_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_t cmd, uint64_t arg) {
+    ashmem_dev_t *a = of->state;
+    if (!a) return -LINUX_EBADF;
+    uint32_t c = (uint32_t)cmd;
+    if (c == ASHMEM_SET_NAME) {
+        char buf[256] = "";
+        if (guest_read_str(g, arg, buf, sizeof(buf)) < 0) return -LINUX_EFAULT;
+        snprintf(a->name, sizeof(a->name), "%s", buf);
+        return 0;
+    }
+    if (c == ASHMEM_GET_NAME) {
+        if (guest_write(g, arg, a->name, strlen(a->name) + 1) < 0) return -LINUX_EFAULT;
+        return 0;
+    }
+    if (c == ASHMEM_SET_SIZE || c == COMPAT_ASHMEM_SET_SIZE) {
+        uint64_t sz = (c == COMPAT_ASHMEM_SET_SIZE) ? (uint32_t)arg : arg;
+        if (ftruncate(host_fd, (off_t)sz) < 0) return linux_errno();
+        a->size = sz;
+        return 0;
+    }
+    if (c == ASHMEM_GET_SIZE) return (int64_t)a->size;
+    if (c == ASHMEM_SET_PROT_MASK || c == COMPAT_ASHMEM_SET_PROT_MASK) {
+        a->prot_mask = (c == COMPAT_ASHMEM_SET_PROT_MASK) ? (uint32_t)arg : arg;
+        return 0;
+    }
+    if (c == ASHMEM_GET_PROT_MASK) return (int64_t)a->prot_mask;
+    if (c == ASHMEM_PIN || c == ASHMEM_UNPIN || c == ASHMEM_GET_PIN_STATUS) return 0;
+    return -LINUX_ENOTTY;
+}
+
+static void ashmem_destroy(hl_open_file_t *of) {
+    if (of && of->state) {
+        free(of->state);
+        of->state = NULL;
+    }
+    if (hl_fd_ops_host_file.destroy) hl_fd_ops_host_file.destroy(of);
+}
+
+static int64_t ashmem_dev_open(const char *name, int flags, int mode) {
+    (void)name; (void)mode;
+    int hfd = make_temp_backing_fd(0);
+    if (hfd < 0) return linux_errno();
+    ashmem_dev_t *a = calloc(1, sizeof(*a));
+    if (!a) { close(hfd); return -LINUX_ENOMEM; }
+    a->prot_mask = 7; /* PROT_READ|PROT_WRITE|PROT_EXEC */
+    pthread_once(&ashmem_fd_ops_once, ashmem_fd_ops_init);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &ashmem_fd_ops,
+        (uint32_t)(flags & ~LINUX_O_CLOEXEC), a);
+    if (!of) { free(a); close(hfd); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, hfd, (flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = flags;
+    return gfd;
+}
+
+/* =========================================================================
+ * Virtual evdev (/dev/input/event0 keyboard, /dev/input/event1 pointer)
+ * ========================================================================= */
+
+#define EVDEV_READ_BUF_CAP 4096u
+#define EVDEV_IOCTL_BUF_CAP 4096u
+
+typedef struct {
+    uint64_t id;
+    uint8_t kind;
+    int transfer_fd;
+    pthread_mutex_t io_lock;
+} container_evdev_t;
+
+static int64_t evdev_read(hl_open_file_t *of, int host_fd, guest_t *g,
+                          uint64_t buf_gva, uint64_t count) {
+    container_evdev_t *ev = of->state;
+    if (!ev) return -LINUX_EBADF;
+    if (count < 24) return -LINUX_EINVAL;
+    size_t cap = count > EVDEV_READ_BUF_CAP ? EVDEV_READ_BUF_CAP : (size_t)count;
+    int nonblock = (atomic_load(&of->status_flags) & LINUX_O_NONBLOCK) != 0;
+    uint8_t buf[EVDEV_READ_BUF_CAP];
+
+    for (;;) {
+        pthread_mutex_lock(&ev->io_lock);
+        int32_t n = wc_hl_evdev_read(ev->id, buf, cap);
+        pthread_mutex_unlock(&ev->io_lock);
+        if (n >= 0) {
+            if (n == 0) return 0;
+            if (guest_write(g, buf_gva, buf, (size_t)n) < 0) return -LINUX_EFAULT;
+            return (int64_t)n;
+        }
+        if (n != -EAGAIN || nonblock) {
+            errno = -n;
+            return linux_errno();
+        }
+        struct pollfd pfds[2];
+        nfds_t npfds = 1;
+        pfds[0].fd = host_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (wakeup_pipe_rd >= 0) {
+            pfds[1].fd = wakeup_pipe_rd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            npfds = 2;
+        }
+        thread_guest_leave();
+        int pr = poll(pfds, npfds, (npfds == 2) ? -1 : 100);
+        { int wait_errno = errno; thread_guest_enter(); errno = wait_errno; }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (binder_should_interrupt()) return -LINUX_EINTR;
+                continue;
+            }
+            return linux_errno();
+        }
+        if (npfds == 2 && (pfds[1].revents & POLLIN)) {
+            if (!atomic_load(&exit_group_requested)) {
+                uint8_t drain;
+                (void)read(wakeup_pipe_rd, &drain, 1);
+            }
+            if (binder_should_interrupt()) return -LINUX_EINTR;
+            continue;
+        }
+        if (binder_should_interrupt()) return -LINUX_EINTR;
+    }
+}
+
+static int64_t evdev_write(hl_open_file_t *of, int host_fd, guest_t *g,
+                           uint64_t buf_gva, uint64_t count) {
+    (void)of; (void)host_fd; (void)g; (void)buf_gva; (void)count;
+    return -LINUX_EINVAL;
+}
+
+static int64_t evdev_ioctl(hl_open_file_t *of, int host_fd, guest_t *g,
+                           uint64_t cmd, uint64_t arg) {
+    (void)host_fd;
+    container_evdev_t *ev = of->state;
+    if (!ev) return -LINUX_EBADF;
+    uint32_t c = (uint32_t)cmd;
+    uint32_t dir = (c >> 30) & 3u;
+    uint32_t size = (c >> 16) & 0x3fffu;
+    uint32_t type = (c >> 8) & 0xffu;
+    uint32_t nr = c & 0xffu;
+    if (type != (uint32_t)'E') return -LINUX_ENOTTY;
+    if (size > EVDEV_IOCTL_BUF_CAP) return -LINUX_EINVAL;
+
+    uint8_t in_buf[EVDEV_IOCTL_BUF_CAP];
+    uint8_t out_buf[EVDEV_IOCTL_BUF_CAP];
+    size_t in_len = 0;
+    size_t out_cap = 0;
+
+    if ((dir & 1u) != 0) {
+        /* EVIOCGRAB (0x90) and EVIOCREVOKE (0x91) pass integer/NULL directly in arg. */
+        if (nr == 0x90u || nr == 0x91u) {
+            int32_t v = (int32_t)(intptr_t)arg;
+            memcpy(in_buf, &v, sizeof(v));
+            in_len = sizeof(v);
+        } else if (size > 0) {
+            if (guest_read(g, arg, in_buf, size) < 0) return -LINUX_EFAULT;
+            in_len = size;
+        }
+    }
+    if ((dir & 2u) != 0) {
+        out_cap = size;
+    }
+
+    size_t out_len = 0;
+    int32_t rc = wc_hl_evdev_ioctl(ev->id, c, in_buf, in_len, out_buf, out_cap, &out_len);
+    if (rc < 0) {
+        errno = -rc;
+        return linux_errno();
+    }
+    if (out_len > 0) {
+        if (guest_write(g, arg, out_buf, out_len) < 0) return -LINUX_EFAULT;
+    }
+    return (int64_t)rc;
+}
+
+static int evdev_poll_host_fd(hl_open_file_t *of, int descriptor_host_fd) {
+    container_evdev_t *ev = of->state;
+    if (ev) (void)wc_hl_evdev_poll(ev->id);
+    return descriptor_host_fd;
+}
+
+static void evdev_destroy(hl_open_file_t *of) {
+    container_evdev_t *ev = of->state;
+    if (ev) {
+        (void)wc_hl_evdev_close(ev->id);
+        if (ev->transfer_fd >= 0) close(ev->transfer_fd);
+        pthread_mutex_destroy(&ev->io_lock);
+        free(ev);
+    }
+}
+
+static const hl_fd_ops_t container_evdev_ops = {
+    .read = evdev_read,
+    .write = evdev_write,
+    .ioctl = evdev_ioctl,
+    .poll_host_fd = evdev_poll_host_fd,
+    .destroy = evdev_destroy,
+};
+
+static int evdev_install_fd(uint64_t id, uint8_t kind, int wake_fd, int transfer_fd,
+                            int status_flags, int cloexec, hl_descriptor_t **identity) {
+    container_evdev_t *ev = calloc(1, sizeof(*ev));
+    if (!ev) {
+        (void)wc_hl_evdev_close(id);
+        close(wake_fd);
+        close(transfer_fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    ev->id = id;
+    ev->kind = kind;
+    ev->transfer_fd = transfer_fd;
+    pthread_mutex_init(&ev->io_lock, NULL);
+
+    hl_open_file_t *of = hl_open_file_create(FD_DEVICE, &container_evdev_ops,
+        (uint32_t)status_flags, ev);
+    if (!of) {
+        (void)wc_hl_evdev_close(id);
+        close(wake_fd);
+        close(transfer_fd);
+        pthread_mutex_destroy(&ev->io_lock);
+        free(ev);
+        errno = ENOMEM;
+        return -1;
+    }
+    int gfd = identity
+        ? hl_fd_install_retained(of, wake_fd, cloexec ? LINUX_O_CLOEXEC : 0, identity)
+        : hl_fd_install(of, wake_fd, cloexec ? LINUX_O_CLOEXEC : 0);
+    if (gfd >= 0) {
+        const hl_device_node_t *node = hl_device_lookup(
+            kind == 0 ? "/dev/input/event0" : "/dev/input/event1");
+        pthread_mutex_lock(&fd_lock);
+        if (fd_table[gfd].of == of) {
+            fd_table[gfd].dir = (void *)(uintptr_t)node;
+            if (fd_table[gfd].desc) fd_table[gfd].desc->dir = (void *)(uintptr_t)node;
+        }
+        pthread_mutex_unlock(&fd_lock);
+        return gfd;
+    }
+    errno = EMFILE;
+    return -1;
+}
+
+static int64_t evdev_dev_open(const char *name, int flags, int mode) {
+    (void)mode;
+    if (!g_active) return -LINUX_ENODEV;
+    uint8_t kind = 0;
+    if (strcmp(name, "input/event0") == 0) kind = 0;
+    else if (strcmp(name, "input/event1") == 0) kind = 1;
+    else return -LINUX_ENODEV;
+
+    uint64_t id = 0;
+    int32_t wake_fd = -1;
+    int32_t xfer_fd = -1;
+    int32_t rc = wc_hl_evdev_open(kind, &id, &wake_fd, &xfer_fd);
+    if (rc < 0) {
+        errno = -rc;
+        return linux_errno();
+    }
+    int gfd = evdev_install_fd(id, kind, (int)wake_fd, (int)xfer_fd,
+                               flags & ~LINUX_O_CLOEXEC,
+                               (flags & LINUX_O_CLOEXEC) != 0, NULL);
+    return gfd < 0 ? linux_errno() : gfd;
+}
+
+int hl_container_evdev_send_fd(hl_open_file_t *of) {
+    if (!of || of->ops != &container_evdev_ops || !of->state) return -2;
+    container_evdev_t *ev = of->state;
+    if (ev->transfer_fd < 0) return -2;
+    int dup_fd = fcntl(ev->transfer_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return -1;
+    int32_t rc = wc_hl_evdev_transfer_ref(ev->id, +1);
+    if (rc < 0) {
+        close(dup_fd);
+        errno = -rc;
+        return -1;
+    }
+    return dup_fd;
+}
+
+void hl_container_evdev_cancel_send_fd(hl_open_file_t *of) {
+    if (!of || of->ops != &container_evdev_ops || !of->state) return;
+    container_evdev_t *ev = of->state;
+    (void)wc_hl_evdev_transfer_ref(ev->id, -1);
+}
+
+int hl_container_evdev_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity) {
+    if (!g_active) return -2;
+    uint8_t xfer_kind = 0;
+    uint32_t major = 0, minor = 0;
+    uint64_t handle_id = 0;
+    int32_t probe = wc_hl_dev_probe_transfer_fd(host_fd, &xfer_kind, &major, &minor, &handle_id);
+    if (probe <= 0) return -2;
+    if (xfer_kind != WC_HL_DEV_TRANSFER_EVDEV_KEYBOARD &&
+        xfer_kind != WC_HL_DEV_TRANSFER_EVDEV_POINTER) {
+        return -2;
+    }
+    uint8_t kind = 0;
+    int32_t wake_fd = -1;
+    int32_t xfer_fd = -1;
+    int32_t rc = wc_hl_evdev_attach(handle_id, &kind, &wake_fd, &xfer_fd);
+    if (rc < 0) {
+        errno = -rc;
+        return -1;
+    }
+    int gfd = evdev_install_fd(handle_id, kind, (int)wake_fd, (int)xfer_fd,
+                               LINUX_O_RDWR | LINUX_O_NONBLOCK, cloexec, identity);
+    if (gfd >= 0) close(host_fd);
+    return gfd;
+}
+
+void hl_container_devices_register(void) {
+    static const hl_device_ops_t binder_ops = { .open = binder_dev_open };
+    static const hl_device_ops_t ashmem_ops = { .open = ashmem_dev_open };
+    static const hl_device_ops_t kmsg_ops = { .open = kmsg_dev_open };
+    static const hl_device_ops_t evdev_ops = { .open = evdev_dev_open };
+    static const hl_device_node_t nodes[] = {
+        { "binder",       &binder_ops, S_IFCHR | 0666, 10, 200 },
+        { "hwbinder",     &binder_ops, S_IFCHR | 0666, 10, 201 },
+        { "vndbinder",    &binder_ops, S_IFCHR | 0666, 10, 202 },
+        { "ashmem",       &ashmem_ops, S_IFCHR | 0666, 10, 203 },
+        { "kmsg",         &kmsg_ops,   S_IFCHR | 0666,  1,  11 },
+        { "input/event0", &evdev_ops,  S_IFCHR | 0660, 13,  64 },
+        { "input/event1", &evdev_ops,  S_IFCHR | 0660, 13,  65 },
+    };
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        hl_device_register(&nodes[i]);
+    }
+}
+
+/* =========================================================================
+ * Container AF_NETLINK (NETLINK_KOBJECT_UEVENT / NETLINK_ROUTE)
+ * ========================================================================= */
+
+#define LINUX_SOL_SOCKET            1
+#define LINUX_SO_SNDBUF             7
+#define LINUX_SO_RCVBUF             8
+#define LINUX_SOL_NETLINK           270
+#define LINUX_SO_PASSCRED           16
+#define LINUX_SO_ATTACH_FILTER      26
+#define LINUX_SO_DETACH_FILTER      27
+#define LINUX_SO_SNDBUFFORCE        32
+#define LINUX_SO_RCVBUFFORCE        33
+
+typedef struct {
+    uint16_t nl_family;
+    uint16_t nl_pad;
+    uint32_t nl_pid;
+    uint32_t nl_groups;
+} linux_sockaddr_nl_t;
+
+typedef struct container_netlink {
+    hl_open_file_t *of;
+    uint64_t object_id;
+    uint32_t nl_pid;
+    uint32_t nl_groups;
+    int protocol;
+    int reply_fd;
+    int passcred;
+    uint64_t route_sub_id;
+    struct container_netlink *next;
+} container_netlink_t;
+
+typedef struct {
+    uint32_t nlmsg_len;
+    uint16_t nlmsg_type;
+    uint16_t nlmsg_flags;
+    uint32_t nlmsg_seq;
+    uint32_t nlmsg_pid;
+} linux_nlmsghdr_t;
+
+static pthread_mutex_t g_nl_lock = PTHREAD_MUTEX_INITIALIZER;
+static container_netlink_t *g_nl_head = NULL;
+
+static container_netlink_t *nl_find_locked(hl_open_file_t *of) {
+    if (!of) return NULL;
+    uint64_t oid = of->object_id;
+    for (container_netlink_t *cur = g_nl_head; cur; cur = cur->next) {
+        if (cur->of == of && cur->object_id == oid)
+            return cur;
+    }
+    return NULL;
+}
+
+int hl_container_is_netlink(hl_open_file_t *of) {
+    if (!of) return 0;
+    pthread_mutex_lock(&g_nl_lock);
+    int found = nl_find_locked(of) != NULL;
+    pthread_mutex_unlock(&g_nl_lock);
+    return found;
+}
+
+void hl_container_netlink_drop(hl_open_file_t *of) {
+    if (!of) return;
+    int close_rfd = -1;
+    container_netlink_t *victim = NULL;
+    uint64_t oid = of->object_id;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t **pp = &g_nl_head;
+    while (*pp) {
+        container_netlink_t *cur = *pp;
+        if (cur->of == of && cur->object_id == oid) {
+            *pp = cur->next;
+            close_rfd = cur->reply_fd;
+            victim = cur;
+            break;
+        }
+        pp = &cur->next;
+    }
+    pthread_mutex_unlock(&g_nl_lock);
+    if (close_rfd >= 0) close(close_rfd);
+    free(victim);
+}
+
+static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
+    if (!of) {
+        if (reply_fd >= 0) close(reply_fd);
+        return;
+    }
+    int old_rfd = -1;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *slot = nl_find_locked(of);
+    if (slot) {
+        old_rfd = slot->reply_fd;
+    } else {
+        slot = calloc(1, sizeof(*slot));
+        if (!slot) {
+            pthread_mutex_unlock(&g_nl_lock);
+            if (reply_fd >= 0) close(reply_fd);
+            return;
+        }
+        slot->next = g_nl_head;
+        g_nl_head = slot;
+    }
+    slot->of = of;
+    slot->object_id = of->object_id;
+    slot->nl_pid = 0;
+    slot->nl_groups = 0;
+    slot->protocol = protocol;
+    slot->reply_fd = reply_fd;
+    slot->passcred = 0;
+    slot->route_sub_id = 0;
+    pthread_mutex_unlock(&g_nl_lock);
+    if (old_rfd >= 0) close(old_rfd);
+}
+
+/* =========================================================================
+ * Host-backed virtual network interfaces (lo + eth0), NETLINK_ROUTE,
+ * SIOCGIF* / SIOCSIF* ioctls, and /sys/class/net + /proc/net + /proc/sys/net
+ * ========================================================================= */
+
+#define HL_LINUX_AF_INET             2
+#define HL_LINUX_AF_INET6            10
+
+#define HL_LINUX_IFF_UP              0x0001U
+#define HL_LINUX_IFF_BROADCAST       0x0002U
+#define HL_LINUX_IFF_LOOPBACK        0x0008U
+#define HL_LINUX_IFF_RUNNING         0x0040U
+#define HL_LINUX_IFF_MULTICAST       0x1000U
+
+#define HL_LINUX_ARPHRD_ETHER        1U
+#define HL_LINUX_ARPHRD_LOOPBACK     772U
+
+#define HL_LINUX_NLMSG_ERROR         2U
+#define HL_LINUX_NLMSG_DONE          3U
+#define HL_LINUX_NLM_F_MULTI         0x0002U
+#define HL_LINUX_NLM_F_ACK           0x0004U
+#define HL_LINUX_NLM_F_ROOT          0x0100U
+#define HL_LINUX_NLM_F_MATCH         0x0200U
+#define HL_LINUX_NLM_F_DUMP          (HL_LINUX_NLM_F_ROOT | HL_LINUX_NLM_F_MATCH)
+#define HL_LINUX_NLM_F_CREATE        0x0400U
+#define HL_LINUX_NLM_F_APPEND        0x0800U
+
+#define HL_LINUX_NETLINK_ADD_MEMBERSHIP  1
+#define HL_LINUX_NETLINK_DROP_MEMBERSHIP 2
+#define HL_LINUX_RTMGRP_LINK             (1U << 0)
+#define HL_LINUX_RTMGRP_IPV4_IFADDR      (1U << 4)
+#define HL_LINUX_RTMGRP_IPV4_ROUTE       (1U << 6)
+#define HL_LINUX_RTMGRP_IPV6_IFADDR      (1U << 8)
+#define HL_LINUX_RTMGRP_IPV6_ROUTE       (1U << 10)
+
+#define HL_LINUX_RTM_NEWLINK         16U
+#define HL_LINUX_RTM_DELLINK         17U
+#define HL_LINUX_RTM_GETLINK         18U
+#define HL_LINUX_RTM_SETLINK         19U
+#define HL_LINUX_RTM_NEWADDR         20U
+#define HL_LINUX_RTM_DELADDR         21U
+#define HL_LINUX_RTM_GETADDR         22U
+#define HL_LINUX_RTM_NEWROUTE        24U
+#define HL_LINUX_RTM_DELROUTE        25U
+#define HL_LINUX_RTM_GETROUTE        26U
+#define HL_LINUX_RTM_NEWRULE         32U
+#define HL_LINUX_RTM_DELRULE         33U
+#define HL_LINUX_RTM_GETRULE         34U
+
+#define HL_LINUX_IFLA_ADDRESS        1U
+#define HL_LINUX_IFLA_BROADCAST      2U
+#define HL_LINUX_IFLA_IFNAME         3U
+#define HL_LINUX_IFLA_MTU            4U
+#define HL_LINUX_IFLA_TXQLEN         13U
+#define HL_LINUX_IFLA_OPERSTATE      16U
+#define HL_LINUX_IFLA_CARRIER        33U
+#define HL_LINUX_IF_OPER_UP          6U
+
+#define HL_LINUX_IFA_ADDRESS         1U
+#define HL_LINUX_IFA_LOCAL           2U
+#define HL_LINUX_IFA_LABEL           3U
+#define HL_LINUX_IFA_BROADCAST       4U
+#define HL_LINUX_IFA_CACHEINFO       6U
+#define HL_LINUX_IFA_FLAGS           8U
+#define HL_LINUX_IFA_F_PERMANENT     0x80U
+
+#define HL_LINUX_RT_SCOPE_UNIVERSE   0U
+#define HL_LINUX_RT_SCOPE_LINK       253U
+#define HL_LINUX_RT_SCOPE_HOST       254U
+#define HL_LINUX_RT_TABLE_MAIN       254U
+#define HL_LINUX_RT_TABLE_LOCAL      255U
+#define HL_LINUX_RTPROT_KERNEL       2U
+#define HL_LINUX_RTPROT_BOOT         3U
+#define HL_LINUX_RTN_UNICAST         1U
+#define HL_LINUX_RTN_LOCAL           2U
+
+#define HL_LINUX_RTA_DST             1U
+#define HL_LINUX_RTA_OIF             4U
+#define HL_LINUX_RTA_GATEWAY         5U
+#define HL_LINUX_RTA_PREFSRC         7U
+#define HL_LINUX_RTA_TABLE           15U
+
+#define HL_LINUX_SIOCGIFNAME         0x8910ULL
+#define HL_LINUX_SIOCGIFCONF         0x8912ULL
+#define HL_LINUX_SIOCGIFFLAGS        0x8913ULL
+#define HL_LINUX_SIOCSIFFLAGS        0x8914ULL
+#define HL_LINUX_SIOCGIFADDR         0x8915ULL
+#define HL_LINUX_SIOCSIFADDR         0x8916ULL
+#define HL_LINUX_SIOCGIFBRDADDR      0x8919ULL
+#define HL_LINUX_SIOCGIFNETMASK      0x891bULL
+#define HL_LINUX_SIOCSIFNETMASK      0x891cULL
+#define HL_LINUX_SIOCGIFMTU          0x8921ULL
+#define HL_LINUX_SIOCSIFMTU          0x8922ULL
+#define HL_LINUX_SIOCGIFHWADDR       0x8927ULL
+#define HL_LINUX_SIOCGIFINDEX        0x8933ULL
+
+typedef struct {
+    int ifindex;
+    char name[16];
+    uint32_t flags;
+    uint32_t mtu;
+    uint16_t arphrd;
+    uint8_t mac[6];
+    uint8_t has_ipv4;
+    uint32_t ipv4_be;
+    uint32_t mask4_be;
+    uint8_t prefix4;
+    uint32_t bcast4_be;
+    uint32_t gw4_be;
+    uint8_t has_ipv6;
+    uint8_t ipv6[16];
+    uint8_t prefix6;
+    uint8_t scope6;
+} hl_net_iface_t;
+
+typedef struct {
+    uint8_t ifi_family;
+    uint8_t __ifi_pad;
+    uint16_t ifi_type;
+    int32_t ifi_index;
+    uint32_t ifi_flags;
+    uint32_t ifi_change;
+} linux_ifinfomsg_t;
+
+typedef struct {
+    uint8_t ifa_family;
+    uint8_t ifa_prefixlen;
+    uint8_t ifa_flags;
+    uint8_t ifa_scope;
+    uint32_t ifa_index;
+} linux_ifaddrmsg_t;
+
+typedef struct {
+    uint32_t ifa_prefered;
+    uint32_t ifa_valid;
+    uint32_t cstamp;
+    uint32_t tstamp;
+} linux_ifa_cacheinfo_t;
+
+typedef struct {
+    uint8_t rtm_family;
+    uint8_t rtm_dst_len;
+    uint8_t rtm_src_len;
+    uint8_t rtm_tos;
+    uint8_t rtm_table;
+    uint8_t rtm_protocol;
+    uint8_t rtm_scope;
+    uint8_t rtm_type;
+    uint32_t rtm_flags;
+} linux_rtmsg_t;
+
+typedef struct {
+    uint16_t nla_len;
+    uint16_t nla_type;
+} linux_nlattr_t;
+
+typedef struct {
+    char ifr_name[16];
+    union {
+        uint8_t raw[24];
+        struct {
+            uint16_t family;
+            uint16_t port;
+            uint32_t addr;
+            uint8_t zero[8];
+        } sin;
+        struct {
+            uint16_t family;
+            uint8_t data[14];
+        } sa;
+        int16_t flags;
+        int32_t ival;
+    } u;
+} linux_ifreq_t;
+
+typedef struct {
+    int32_t ifc_len;
+    uint32_t _pad;
+    uint64_t buf_gva;
+} linux_ifconf_t;
+
+typedef struct {
+    int32_t error;
+    linux_nlmsghdr_t msg;
+} linux_nlmsgerr_t;
+
+_Static_assert(sizeof(linux_nlmsghdr_t) == 16, "linux_nlmsghdr_t must be 16 bytes");
+_Static_assert(sizeof(linux_nlmsgerr_t) == 20, "linux_nlmsgerr_t must be 20 bytes");
+_Static_assert(sizeof(linux_nlmsghdr_t) + sizeof(linux_nlmsgerr_t) == 36,
+               "NLMSG_ERROR packet must be 36 bytes");
+_Static_assert(sizeof(linux_ifinfomsg_t) == 16, "linux_ifinfomsg_t must be 16 bytes");
+_Static_assert(sizeof(linux_ifaddrmsg_t) == 8, "linux_ifaddrmsg_t must be 8 bytes");
+_Static_assert(sizeof(linux_ifa_cacheinfo_t) == 16, "linux_ifa_cacheinfo_t must be 16 bytes");
+_Static_assert(sizeof(linux_rtmsg_t) == 12, "linux_rtmsg_t must be 12 bytes");
+_Static_assert(sizeof(linux_nlattr_t) == 4, "linux_nlattr_t must be 4 bytes");
+_Static_assert(sizeof(linux_ifreq_t) == 40, "linux_ifreq_t must be 40 bytes");
+_Static_assert(sizeof(linux_ifconf_t) == 16, "linux_ifconf_t must be 16 bytes");
+
+static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
+static hl_net_iface_t g_net_cache[2];
+static int g_net_cache_valid = 0;
+static time_t g_net_cache_sec = 0;
+
+static uint8_t ipv4_mask_prefix(uint32_t mask_be) {
+    uint32_t m = ntohl(mask_be);
+    uint8_t bits = 0;
+    while (m & 0x80000000U) {
+        bits++;
+        m <<= 1;
+    }
+    return bits;
+}
+
+static uint8_t ipv6_mask_prefix(const uint8_t mask[16]) {
+    uint8_t bits = 0;
+    for (int i = 0; i < 16; i++) {
+        uint8_t b = mask[i];
+        if (b == 0xffU) {
+            bits = (uint8_t)(bits + 8U);
+        } else {
+            while (b & 0x80U) {
+                bits++;
+                b = (uint8_t)(b << 1);
+            }
+            break;
+        }
+    }
+    return bits;
+}
+
+static int darwin_iface_priority(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (strcmp(name, "en0") == 0) return 400;
+    if (strncmp(name, "en", 2) == 0) return 300;
+    if (strncmp(name, "bridge", 6) == 0) return 200;
+    if (strncmp(name, "utun", 4) == 0) return 50;
+    if (strncmp(name, "awdl", 4) == 0 || strncmp(name, "llw", 3) == 0 ||
+        strncmp(name, "anpi", 4) == 0 || strncmp(name, "ap", 2) == 0)
+        return 10;
+    return 150;
+}
+
+#ifdef __APPLE__
+static uint32_t darwin_default_gateway4(void) {
+    int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
+    size_t size = 0;
+    if (sysctl(mib, 6, NULL, &size, NULL, 0) < 0 || !size) return 0;
+    uint8_t *buf = malloc(size);
+    if (!buf) return 0;
+    uint32_t gateway = 0;
+    if (sysctl(mib, 6, buf, &size, NULL, 0) < 0) goto out;
+
+    for (size_t off = 0; size - off >= sizeof(struct rt_msghdr);) {
+        struct rt_msghdr rt;
+        memcpy(&rt, buf + off, sizeof(rt));
+        if (rt.rtm_msglen < sizeof(rt) || rt.rtm_msglen > size - off) break;
+        const uint8_t *addr = buf + off + sizeof(rt);
+        size_t len = rt.rtm_msglen - sizeof(rt);
+        off += rt.rtm_msglen;
+        if (rt.rtm_version != RTM_VERSION ||
+            (rt.rtm_flags & (RTF_UP | RTF_GATEWAY | RTF_HOST | RTF_IFSCOPE)) !=
+                (RTF_UP | RTF_GATEWAY) ||
+            (rt.rtm_addrs & (RTA_DST | RTA_GATEWAY)) != (RTA_DST | RTA_GATEWAY))
+            continue;
+
+        /* RTAX_DST and RTAX_GATEWAY come first. Both IPv4 sockaddrs
+         * occupy a full, already aligned slot. Masks may be compact. */
+        struct sockaddr_in dst, gw;
+        if (len < sizeof(dst) + sizeof(gw)) continue;
+        memcpy(&dst, addr, sizeof(dst));
+        memcpy(&gw, addr + sizeof(dst), sizeof(gw));
+        if (dst.sin_len != sizeof(dst) || dst.sin_family != AF_INET ||
+            dst.sin_addr.s_addr != INADDR_ANY || gw.sin_len != sizeof(gw) ||
+            gw.sin_family != AF_INET || gw.sin_addr.s_addr == INADDR_ANY)
+            continue;
+        if (rt.rtm_addrs & RTA_NETMASK) {
+            const uint8_t *mask = addr + sizeof(dst) + sizeof(gw);
+            size_t remaining = len - sizeof(dst) - sizeof(gw);
+            if (!remaining || mask[0] > remaining || mask[0] > sizeof(dst)) continue;
+            uint32_t bits = 0;
+            size_t start = offsetof(struct sockaddr_in, sin_addr);
+            if (mask[0] > start) {
+                size_t n = mask[0] - start;
+                memcpy(&bits, mask + start, n < sizeof(bits) ? n : sizeof(bits));
+            }
+            if (bits) continue;
+        }
+        gateway = gw.sin_addr.s_addr;
+        break;
+    }
+out:
+    free(buf);
+    return gateway;
+}
+#endif
+
+static void hl_net_refresh_locked(void) {
+    hl_net_iface_t *lo = &g_net_cache[0];
+    hl_net_iface_t *eth = &g_net_cache[1];
+    memset(g_net_cache, 0, sizeof(g_net_cache));
+
+    lo->ifindex = 1;
+    snprintf(lo->name, sizeof(lo->name), "lo");
+    lo->flags = HL_LINUX_IFF_UP | HL_LINUX_IFF_LOOPBACK | HL_LINUX_IFF_RUNNING;
+    lo->mtu = 65536U;
+    lo->arphrd = HL_LINUX_ARPHRD_LOOPBACK;
+    lo->has_ipv4 = 1;
+    lo->ipv4_be = htonl(0x7f000001U); /* 127.0.0.1 */
+    lo->mask4_be = htonl(0xff000000U); /* /8 */
+    lo->prefix4 = 8U;
+    lo->has_ipv6 = 1;
+    lo->ipv6[15] = 1U; /* ::1 */
+    lo->prefix6 = 128U;
+    lo->scope6 = HL_LINUX_RT_SCOPE_HOST;
+
+    eth->ifindex = 2;
+    snprintf(eth->name, sizeof(eth->name), "eth0");
+    eth->flags = HL_LINUX_IFF_UP | HL_LINUX_IFF_BROADCAST |
+                 HL_LINUX_IFF_RUNNING | HL_LINUX_IFF_MULTICAST;
+    eth->mtu = 1500U;
+    eth->arphrd = HL_LINUX_ARPHRD_ETHER;
+    eth->mac[0] = 0x02U;
+    eth->mac[5] = 0x01U;
+    eth->has_ipv4 = 1;
+    eth->ipv4_be = htonl(0x0a00020fU); /* 10.0.2.15 fallback */
+    eth->mask4_be = htonl(0xffffff00U); /* /24 */
+    eth->prefix4 = 24U;
+    eth->bcast4_be = htonl(0x0a0002ffU);
+    eth->gw4_be = htonl(0x0a000202U); /* 10.0.2.2 fallback */
+
+    struct ifaddrs *ifa_list = NULL;
+    if (getifaddrs(&ifa_list) == 0 && ifa_list) {
+        char chosen[IFNAMSIZ] = "";
+        int best_prio = -1;
+        for (struct ifaddrs *ifa = ifa_list; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+            if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0)
+                continue;
+            if (ifa->ifa_addr->sa_family != AF_INET) continue;
+            const struct sockaddr_in *sin =
+                (const struct sockaddr_in *)(const void *)ifa->ifa_addr;
+            uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+            if ((ip_h >> 24) == 127U || (ip_h >> 16) == 0xa9feU || ip_h == 0U)
+                continue;
+            int prio = darwin_iface_priority(ifa->ifa_name);
+            if (prio > best_prio) {
+                best_prio = prio;
+                snprintf(chosen, sizeof(chosen), "%s", ifa->ifa_name);
+                eth->ipv4_be = sin->sin_addr.s_addr;
+                uint32_t mask_be = htonl(0xffffff00U);
+                if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+                    const struct sockaddr_in *msin =
+                        (const struct sockaddr_in *)(const void *)ifa->ifa_netmask;
+                    if (msin->sin_addr.s_addr != 0U) mask_be = msin->sin_addr.s_addr;
+                }
+                eth->mask4_be = mask_be;
+                eth->prefix4 = ipv4_mask_prefix(mask_be);
+                if (eth->prefix4 == 0U) {
+                    eth->mask4_be = htonl(0xffffff00U);
+                    eth->prefix4 = 24U;
+                }
+                eth->bcast4_be = (eth->ipv4_be & eth->mask4_be) | ~eth->mask4_be;
+                uint32_t net_h = ntohl(eth->ipv4_be) & ntohl(eth->mask4_be);
+                uint32_t gw_h = (eth->prefix4 < 31U) ? (net_h | 1U) : ntohl(eth->ipv4_be);
+                if (gw_h == ntohl(eth->ipv4_be) && eth->prefix4 < 31U) {
+                    gw_h = net_h | 2U;
+                }
+                eth->gw4_be = htonl(gw_h);
+            }
+        }
+        if (chosen[0] != '\0') {
+#ifdef __APPLE__
+            uint32_t gateway = darwin_default_gateway4();
+            if (gateway) eth->gw4_be = gateway;
+#endif
+            int best_v6_prio = -1;
+            for (struct ifaddrs *ifa = ifa_list; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+                if (strcmp(ifa->ifa_name, chosen) != 0) continue;
+                if (ifa->ifa_addr->sa_family == AF_LINK) {
+                    const struct sockaddr_dl *sdl =
+                        (const struct sockaddr_dl *)(const void *)ifa->ifa_addr;
+                    if (sdl->sdl_alen == 6) {
+                        const uint8_t *ll = (const uint8_t *)LLADDR(sdl);
+                        memcpy(eth->mac, ll, 6);
+                    }
+                } else if (ifa->ifa_addr->sa_family == AF_INET6) {
+                    const struct sockaddr_in6 *sin6 =
+                        (const struct sockaddr_in6 *)(const void *)ifa->ifa_addr;
+                    const uint8_t *b = sin6->sin6_addr.s6_addr;
+                    /* Skip loopback and link-local fe80::/10. */
+                    if (b[0] == 0xfeU && (b[1] & 0xc0U) == 0x80U) continue;
+                    int is_lo6 = 1;
+                    for (int k = 0; k < 15; k++) if (b[k] != 0) { is_lo6 = 0; break; }
+                    if (is_lo6 && (b[15] == 0U || b[15] == 1U)) continue;
+                    int v6_prio = ((b[0] & 0xe0U) == 0x20U) ? 2 : 1; /* Global > ULA */
+                    if (v6_prio > best_v6_prio) {
+                        best_v6_prio = v6_prio;
+                        eth->has_ipv6 = 1;
+                        memcpy(eth->ipv6, b, 16);
+                        eth->prefix6 = 64U;
+                        if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET6) {
+                            const struct sockaddr_in6 *msin6 =
+                                (const struct sockaddr_in6 *)(const void *)ifa->ifa_netmask;
+                            uint8_t p6 = ipv6_mask_prefix(msin6->sin6_addr.s6_addr);
+                            if (p6 > 0U && p6 <= 128U) eth->prefix6 = p6;
+                        }
+                        eth->scope6 = HL_LINUX_RT_SCOPE_UNIVERSE;
+                    }
+                }
+            }
+        }
+        freeifaddrs(ifa_list);
+    }
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        g_net_cache_sec = ts.tv_sec;
+    }
+    g_net_cache_valid = 1;
+}
+
+static void hl_net_snapshot(hl_net_iface_t out[2]) {
+    struct timespec ts;
+    time_t now = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) ? ts.tv_sec : 0;
+    pthread_mutex_lock(&g_net_lock);
+    if (!g_net_cache_valid || now == 0 || now - g_net_cache_sec >= 5) {
+        hl_net_refresh_locked();
+    }
+    out[0] = g_net_cache[0];
+    out[1] = g_net_cache[1];
+    pthread_mutex_unlock(&g_net_lock);
+}
+
+static const hl_net_iface_t *hl_net_find_name(const hl_net_iface_t ifaces[2], const char *name) {
+    if (!name || !name[0]) return NULL;
+    for (int i = 0; i < 2; i++) {
+        if (strcmp(ifaces[i].name, name) == 0) return &ifaces[i];
+    }
+    return NULL;
+}
+
+static const hl_net_iface_t *hl_net_find_index(const hl_net_iface_t ifaces[2], int ifindex) {
+    for (int i = 0; i < 2; i++) {
+        if (ifaces[i].ifindex == ifindex) return &ifaces[i];
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint8_t buf[3584];
+    size_t len;
+    int reply_fd;
+} nl_batch_t;
+
+static void nl_batch_flush(nl_batch_t *b) {
+    if (b->len > 0 && b->reply_fd >= 0) {
+        (void)send(b->reply_fd, b->buf, b->len, MSG_DONTWAIT);
+    }
+    b->len = 0;
+}
+
+static void nl_batch_push(nl_batch_t *b, const uint8_t *msg, size_t msg_len) {
+    size_t aligned = (msg_len + 3U) & ~3U;
+    if (aligned > sizeof(b->buf)) return;
+    if (b->len + aligned > sizeof(b->buf)) {
+        nl_batch_flush(b);
+    }
+    memcpy(b->buf + b->len, msg, msg_len);
+    if (aligned > msg_len) {
+        memset(b->buf + b->len + msg_len, 0, aligned - msg_len);
+    }
+    b->len += aligned;
+}
+
+static size_t nl_attr_append(uint8_t *msg, size_t pos, size_t cap,
+                             uint16_t type, const void *val, size_t vlen) {
+    size_t raw = sizeof(linux_nlattr_t) + vlen;
+    size_t aligned = (raw + 3U) & ~3U;
+    if (pos + aligned > cap) return pos;
+    linux_nlattr_t hdr;
+    hdr.nla_len = (uint16_t)raw;
+    hdr.nla_type = type;
+    memcpy(msg + pos, &hdr, sizeof(hdr));
+    if (vlen > 0 && val) {
+        memcpy(msg + pos + sizeof(hdr), val, vlen);
+    }
+    if (aligned > raw) {
+        memset(msg + pos + raw, 0, aligned - raw);
+    }
+    return pos + aligned;
+}
+
+static void nl_emit_error(nl_batch_t *b, const linux_nlmsghdr_t *req,
+                          uint32_t dst_pid, int32_t err_code) {
+    struct {
+        linux_nlmsghdr_t h;
+        linux_nlmsgerr_t err;
+    } ack;
+    _Static_assert(sizeof(ack) == 36, "NLMSG_ERROR ACK must be 36 bytes");
+    memset(&ack, 0, sizeof(ack));
+    ack.h.nlmsg_len = (uint32_t)sizeof(ack);
+    ack.h.nlmsg_type = (uint16_t)HL_LINUX_NLMSG_ERROR;
+    ack.h.nlmsg_flags = 0;
+    ack.h.nlmsg_seq = req->nlmsg_seq;
+    ack.h.nlmsg_pid = dst_pid;
+    ack.err.error = err_code;
+    ack.err.msg = *req;
+    nl_batch_push(b, (const uint8_t *)&ack, sizeof(ack));
+}
+
+static void nl_emit_done(nl_batch_t *b, const linux_nlmsghdr_t *req, uint32_t dst_pid) {
+    struct {
+        linux_nlmsghdr_t h;
+        int32_t err;
+    } done;
+    memset(&done, 0, sizeof(done));
+    done.h.nlmsg_len = (uint32_t)sizeof(done);
+    done.h.nlmsg_type = (uint16_t)HL_LINUX_NLMSG_DONE;
+    done.h.nlmsg_flags = (uint16_t)HL_LINUX_NLM_F_MULTI;
+    done.h.nlmsg_seq = req->nlmsg_seq;
+    done.h.nlmsg_pid = dst_pid;
+    done.err = 0;
+    nl_batch_push(b, (const uint8_t *)&done, sizeof(done));
+}
+
+static void nl_emit_newlink(nl_batch_t *b, const linux_nlmsghdr_t *req,
+                            uint32_t dst_pid, uint16_t nl_flags,
+                            const hl_net_iface_t *iface) {
+    uint8_t msg[256];
+    memset(msg, 0, sizeof(msg));
+    size_t pos = sizeof(linux_nlmsghdr_t);
+
+    linux_ifinfomsg_t ifi;
+    memset(&ifi, 0, sizeof(ifi));
+    ifi.ifi_family = 0; /* AF_UNSPEC */
+    ifi.ifi_type = iface->arphrd;
+    ifi.ifi_index = iface->ifindex;
+    ifi.ifi_flags = iface->flags;
+    ifi.ifi_change = 0;
+    memcpy(msg + pos, &ifi, sizeof(ifi));
+    pos += sizeof(ifi);
+
+    size_t nlen = strlen(iface->name) + 1U;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_IFNAME, iface->name, nlen);
+    uint32_t mtu = iface->mtu;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_MTU, &mtu, sizeof(mtu));
+    uint32_t txq = 1000U;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_TXQLEN, &txq, sizeof(txq));
+    uint8_t oper = (uint8_t)HL_LINUX_IF_OPER_UP;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_OPERSTATE, &oper, sizeof(oper));
+    uint8_t carrier = 1U;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_CARRIER, &carrier, sizeof(carrier));
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_ADDRESS, iface->mac, 6U);
+    uint8_t bcast_mac[6];
+    memset(bcast_mac, (iface->arphrd == HL_LINUX_ARPHRD_ETHER) ? 0xff : 0x00, sizeof(bcast_mac));
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_BROADCAST, bcast_mac, 6U);
+
+    linux_nlmsghdr_t hdr;
+    hdr.nlmsg_len = (uint32_t)pos;
+    hdr.nlmsg_type = (uint16_t)HL_LINUX_RTM_NEWLINK;
+    hdr.nlmsg_flags = nl_flags;
+    hdr.nlmsg_seq = req->nlmsg_seq;
+    hdr.nlmsg_pid = dst_pid;
+    memcpy(msg, &hdr, sizeof(hdr));
+    nl_batch_push(b, msg, pos);
+}
+
+static void nl_emit_newaddr_v4(nl_batch_t *b, const linux_nlmsghdr_t *req,
+                               uint32_t dst_pid, uint16_t nl_flags,
+                               const hl_net_iface_t *iface) {
+    if (!iface->has_ipv4) return;
+    uint8_t msg[192];
+    memset(msg, 0, sizeof(msg));
+    size_t pos = sizeof(linux_nlmsghdr_t);
+
+    linux_ifaddrmsg_t ifa;
+    memset(&ifa, 0, sizeof(ifa));
+    ifa.ifa_family = HL_LINUX_AF_INET;
+    ifa.ifa_prefixlen = iface->prefix4;
+    ifa.ifa_flags = (uint8_t)HL_LINUX_IFA_F_PERMANENT;
+    ifa.ifa_scope = (iface->ifindex == 1)
+        ? (uint8_t)HL_LINUX_RT_SCOPE_HOST
+        : (uint8_t)HL_LINUX_RT_SCOPE_UNIVERSE;
+    ifa.ifa_index = (uint32_t)iface->ifindex;
+    memcpy(msg + pos, &ifa, sizeof(ifa));
+    pos += sizeof(ifa);
+
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, &iface->ipv4_be, 4U);
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LOCAL, &iface->ipv4_be, 4U);
+    if (iface->bcast4_be != 0U) {
+        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_BROADCAST, &iface->bcast4_be, 4U);
+    }
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LABEL,
+                         iface->name, strlen(iface->name) + 1U);
+    uint32_t ifa_flags = (uint32_t)HL_LINUX_IFA_F_PERMANENT;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_FLAGS,
+                         &ifa_flags, sizeof(ifa_flags));
+    linux_ifa_cacheinfo_t ci = { 0xFFFFFFFFU, 0xFFFFFFFFU, 100U, 100U };
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_CACHEINFO,
+                         &ci, sizeof(ci));
+
+    linux_nlmsghdr_t hdr;
+    hdr.nlmsg_len = (uint32_t)pos;
+    hdr.nlmsg_type = (uint16_t)HL_LINUX_RTM_NEWADDR;
+    hdr.nlmsg_flags = nl_flags;
+    hdr.nlmsg_seq = req->nlmsg_seq;
+    hdr.nlmsg_pid = dst_pid;
+    memcpy(msg, &hdr, sizeof(hdr));
+    nl_batch_push(b, msg, pos);
+}
+
+static void nl_emit_newaddr_v6(nl_batch_t *b, const linux_nlmsghdr_t *req,
+                               uint32_t dst_pid, uint16_t nl_flags,
+                               const hl_net_iface_t *iface) {
+    if (!iface->has_ipv6) return;
+    uint8_t msg[160];
+    memset(msg, 0, sizeof(msg));
+    size_t pos = sizeof(linux_nlmsghdr_t);
+
+    linux_ifaddrmsg_t ifa;
+    memset(&ifa, 0, sizeof(ifa));
+    ifa.ifa_family = HL_LINUX_AF_INET6;
+    ifa.ifa_prefixlen = iface->prefix6;
+    ifa.ifa_flags = (uint8_t)HL_LINUX_IFA_F_PERMANENT;
+    ifa.ifa_scope = iface->scope6;
+    ifa.ifa_index = (uint32_t)iface->ifindex;
+    memcpy(msg + pos, &ifa, sizeof(ifa));
+    pos += sizeof(ifa);
+
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, iface->ipv6, 16U);
+    uint32_t ifa_flags = (uint32_t)HL_LINUX_IFA_F_PERMANENT;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_FLAGS,
+                         &ifa_flags, sizeof(ifa_flags));
+    linux_ifa_cacheinfo_t ci = { 0xFFFFFFFFU, 0xFFFFFFFFU, 100U, 100U };
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_CACHEINFO,
+                         &ci, sizeof(ci));
+
+    linux_nlmsghdr_t hdr;
+    hdr.nlmsg_len = (uint32_t)pos;
+    hdr.nlmsg_type = (uint16_t)HL_LINUX_RTM_NEWADDR;
+    hdr.nlmsg_flags = nl_flags;
+    hdr.nlmsg_seq = req->nlmsg_seq;
+    hdr.nlmsg_pid = dst_pid;
+    memcpy(msg, &hdr, sizeof(hdr));
+    nl_batch_push(b, msg, pos);
+}
+
+static void nl_emit_newroute_v4(nl_batch_t *b, const linux_nlmsghdr_t *req,
+                                uint32_t dst_pid, uint16_t nl_flags,
+                                uint8_t dst_len, uint8_t table, uint8_t proto,
+                                uint8_t scope, uint8_t rtype,
+                                uint32_t oif, int has_dst, uint32_t dst_be,
+                                int has_gw, uint32_t gw_be,
+                                int has_prefsrc, uint32_t prefsrc_be) {
+    uint8_t msg[160];
+    memset(msg, 0, sizeof(msg));
+    size_t pos = sizeof(linux_nlmsghdr_t);
+
+    linux_rtmsg_t rtm;
+    memset(&rtm, 0, sizeof(rtm));
+    rtm.rtm_family = HL_LINUX_AF_INET;
+    rtm.rtm_dst_len = dst_len;
+    rtm.rtm_table = table;
+    rtm.rtm_protocol = proto;
+    rtm.rtm_scope = scope;
+    rtm.rtm_type = rtype;
+    memcpy(msg + pos, &rtm, sizeof(rtm));
+    pos += sizeof(rtm);
+
+    uint32_t tbl32 = (uint32_t)table;
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_TABLE, &tbl32, 4U);
+    if (has_dst) {
+        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_DST, &dst_be, 4U);
+    }
+    if (has_gw) {
+        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_GATEWAY, &gw_be, 4U);
+    }
+    if (has_prefsrc) {
+        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_PREFSRC, &prefsrc_be, 4U);
+    }
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_OIF, &oif, 4U);
+
+    linux_nlmsghdr_t hdr;
+    hdr.nlmsg_len = (uint32_t)pos;
+    hdr.nlmsg_type = (uint16_t)HL_LINUX_RTM_NEWROUTE;
+    hdr.nlmsg_flags = nl_flags;
+    hdr.nlmsg_seq = req->nlmsg_seq;
+    hdr.nlmsg_pid = dst_pid;
+    memcpy(msg, &hdr, sizeof(hdr));
+    nl_batch_push(b, msg, pos);
+}
+
+typedef struct {
+    uint32_t group_bit;
+    size_t len;
+    uint8_t buf[2048];
+} nl_route_mcast_t;
+
+static uint32_t nl_route_mutation_group(const linux_nlmsghdr_t *req,
+                                        const uint8_t *req_bytes, size_t have) {
+    uint8_t fam = (have >= sizeof(linux_nlmsghdr_t) + 1U)
+                      ? req_bytes[sizeof(linux_nlmsghdr_t)] : 0U;
+    switch (req->nlmsg_type) {
+    case HL_LINUX_RTM_NEWLINK:
+    case HL_LINUX_RTM_DELLINK:
+        return HL_LINUX_RTMGRP_LINK;
+    case HL_LINUX_RTM_NEWADDR:
+    case HL_LINUX_RTM_DELADDR:
+        if (fam == HL_LINUX_AF_INET) return HL_LINUX_RTMGRP_IPV4_IFADDR;
+        if (fam == HL_LINUX_AF_INET6) return HL_LINUX_RTMGRP_IPV6_IFADDR;
+        return 0U;
+    case HL_LINUX_RTM_NEWROUTE:
+    case HL_LINUX_RTM_DELROUTE:
+        if (fam == HL_LINUX_AF_INET) return HL_LINUX_RTMGRP_IPV4_ROUTE;
+        if (fam == HL_LINUX_AF_INET6) return HL_LINUX_RTMGRP_IPV6_ROUTE;
+        return 0U;
+    default:
+        return 0U;
+    }
+}
+
+static void nl_route_build_mcast(const hl_net_iface_t ifaces[2],
+                                 const linux_nlmsghdr_t *req,
+                                 const uint8_t *req_bytes, size_t have,
+                                 nl_route_mcast_t *mcast) {
+    if (!mcast) return;
+    mcast->group_bit = 0;
+    mcast->len = 0;
+    uint32_t group_bit = nl_route_mutation_group(req, req_bytes, have);
+    if (group_bit == 0U || have < sizeof(linux_nlmsghdr_t)) return;
+
+    size_t msg_len = have;
+    if (req->nlmsg_len >= sizeof(linux_nlmsghdr_t) && req->nlmsg_len <= have) {
+        msg_len = (size_t)req->nlmsg_len;
+    }
+    if (msg_len > sizeof(mcast->buf)) msg_len = sizeof(mcast->buf);
+
+    memcpy(mcast->buf, req_bytes, msg_len);
+    size_t pos = (msg_len + 3U) & ~3U;
+    if (pos > sizeof(mcast->buf)) pos = msg_len;
+    if (pos > msg_len) memset(mcast->buf + msg_len, 0, pos - msg_len);
+
+    /* Ensure RTM_NEWADDR / RTM_DELADDR notifications carry IFA_ADDRESS,
+     * IFA_LABEL, IFA_FLAGS, and IFA_CACHEINFO when absent so both
+     * NetlinkHandler and Android 13 RtNetlinkAddressMessage.parse()
+     * accept the message immediately. */
+    if ((req->nlmsg_type == HL_LINUX_RTM_NEWADDR || req->nlmsg_type == HL_LINUX_RTM_DELADDR) &&
+        msg_len >= sizeof(linux_nlmsghdr_t) + sizeof(linux_ifaddrmsg_t)) {
+        linux_ifaddrmsg_t ifa;
+        memcpy(&ifa, mcast->buf + sizeof(linux_nlmsghdr_t), sizeof(ifa));
+        int has_addr = 0;
+        int has_label = 0;
+        int has_flags = 0;
+        int has_cacheinfo = 0;
+        size_t local_off = 0;
+        size_t local_len = 0;
+        size_t off = sizeof(linux_nlmsghdr_t) + sizeof(linux_ifaddrmsg_t);
+        while (off + sizeof(linux_nlattr_t) <= msg_len) {
+            linux_nlattr_t a;
+            memcpy(&a, mcast->buf + off, sizeof(a));
+            if (a.nla_len < sizeof(linux_nlattr_t) || off + a.nla_len > msg_len) break;
+            uint16_t atype = (uint16_t)(a.nla_type & 0x3fffU);
+            if (atype == HL_LINUX_IFA_ADDRESS) has_addr = 1;
+            else if (atype == HL_LINUX_IFA_LABEL) has_label = 1;
+            else if (atype == HL_LINUX_IFA_FLAGS) has_flags = 1;
+            else if (atype == HL_LINUX_IFA_CACHEINFO) has_cacheinfo = 1;
+            else if (atype == HL_LINUX_IFA_LOCAL && a.nla_len > sizeof(linux_nlattr_t)) {
+                local_off = off + sizeof(linux_nlattr_t);
+                local_len = a.nla_len - sizeof(linux_nlattr_t);
+            }
+            size_t step = ((size_t)a.nla_len + 3U) & ~3U;
+            if (step == 0U) break;
+            off += step;
+        }
+        if (!has_addr && local_len > 0U && local_len <= 16U) {
+            uint8_t addr_copy[16];
+            memcpy(addr_copy, mcast->buf + local_off, local_len);
+            pos = nl_attr_append(mcast->buf, pos, sizeof(mcast->buf),
+                                 (uint16_t)HL_LINUX_IFA_ADDRESS, addr_copy, local_len);
+        }
+        if (!has_label) {
+            const hl_net_iface_t *iface = hl_net_find_index(ifaces, (int)ifa.ifa_index);
+            if (iface) {
+                pos = nl_attr_append(mcast->buf, pos, sizeof(mcast->buf),
+                                     (uint16_t)HL_LINUX_IFA_LABEL,
+                                     iface->name, strlen(iface->name) + 1U);
+            }
+        }
+        if (!has_flags) {
+            ifa.ifa_flags = (uint8_t)(ifa.ifa_flags | HL_LINUX_IFA_F_PERMANENT);
+            memcpy(mcast->buf + sizeof(linux_nlmsghdr_t), &ifa, sizeof(ifa));
+            uint32_t ifa_flags = (uint32_t)ifa.ifa_flags | HL_LINUX_IFA_F_PERMANENT;
+            pos = nl_attr_append(mcast->buf, pos, sizeof(mcast->buf),
+                                 (uint16_t)HL_LINUX_IFA_FLAGS,
+                                 &ifa_flags, sizeof(ifa_flags));
+        }
+        if (!has_cacheinfo) {
+            linux_ifa_cacheinfo_t ci = { 0xFFFFFFFFU, 0xFFFFFFFFU, 100U, 100U };
+            pos = nl_attr_append(mcast->buf, pos, sizeof(mcast->buf),
+                                 (uint16_t)HL_LINUX_IFA_CACHEINFO,
+                                 &ci, sizeof(ci));
+        }
+    }
+
+    linux_nlmsghdr_t nh;
+    nh.nlmsg_len = (uint32_t)pos;
+    nh.nlmsg_type = req->nlmsg_type;
+    nh.nlmsg_flags = 0;
+    nh.nlmsg_seq = 0;
+    nh.nlmsg_pid = 0;
+    memcpy(mcast->buf, &nh, sizeof(nh));
+    mcast->group_bit = group_bit;
+    mcast->len = pos;
+}
+
+static void nl_route_deliver_mcast(const nl_route_mcast_t *mcast) {
+    if (!mcast || mcast->group_bit == 0U || mcast->len < sizeof(linux_nlmsghdr_t)) return;
+    int cross_ok = 0;
+    if (g_active) {
+        if (wc_hl_route_broadcast(mcast->group_bit, mcast->buf, mcast->len) >= 0) {
+            cross_ok = 1;
+        }
+    }
+    pthread_mutex_lock(&g_nl_lock);
+    for (container_netlink_t *cur = g_nl_head; cur; cur = cur->next) {
+        if (cur->protocol != LINUX_NETLINK_ROUTE || cur->reply_fd < 0) continue;
+        if ((cur->nl_groups & mcast->group_bit) == 0U) continue;
+        if (cross_ok && cur->route_sub_id != 0ULL) continue;
+        (void)send(cur->reply_fd, mcast->buf, mcast->len, MSG_DONTWAIT);
+    }
+    pthread_mutex_unlock(&g_nl_lock);
+}
+
+static void nl_route_sync_subscription(hl_open_file_t *of) {
+    if (!of || !g_active) return;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(of);
+    if (!nl || nl->protocol != LINUX_NETLINK_ROUTE) {
+        pthread_mutex_unlock(&g_nl_lock);
+        return;
+    }
+    uint64_t sub_id = nl->route_sub_id;
+    uint32_t groups = nl->nl_groups;
+    int dup_fd = -1;
+    if (sub_id == 0ULL && groups != 0U && nl->reply_fd >= 0) {
+        dup_fd = fcntl(nl->reply_fd, F_DUPFD_CLOEXEC, 0);
+    }
+    pthread_mutex_unlock(&g_nl_lock);
+
+    if (sub_id == 0ULL && groups == 0U) return;
+    if (sub_id == 0ULL && dup_fd < 0) return;
+
+    uint64_t new_sub_id = sub_id;
+    int32_t rc = wc_hl_route_subscribe(sub_id, groups, (sub_id == 0ULL) ? dup_fd : -1, &new_sub_id);
+    if (dup_fd >= 0) close(dup_fd);
+    if (rc == 0) {
+        pthread_mutex_lock(&g_nl_lock);
+        container_netlink_t *nl2 = nl_find_locked(of);
+        if (nl2) nl2->route_sub_id = new_sub_id;
+        pthread_mutex_unlock(&g_nl_lock);
+    }
+}
+
+static void nl_respond_route(int reply_fd, uint32_t dst_pid,
+                             const linux_nlmsghdr_t *req,
+                             const uint8_t *req_bytes, size_t have,
+                             nl_route_mcast_t *mcast_out) {
+    hl_net_iface_t ifaces[2];
+    hl_net_snapshot(ifaces);
+
+    nl_batch_t batch;
+    batch.len = 0;
+    batch.reply_fd = reply_fd;
+
+    /* In Linux rtnetlink, 0x100/0x200 mean NLM_F_ROOT/NLM_F_MATCH (dump) ONLY on
+     * RTM_GET* requests ((type & 3) == 2). On RTM_NEW* ((type & 3) == 0), the
+     * exact same bits are NLM_F_REPLACE/NLM_F_EXCL — never classify them as dumps,
+     * or Android Netd's RTM_NEWADDR/NEWROUTE/NEWRULE receives 20B NLMSG_DONE
+     * instead of a 36B NLMSG_ERROR ACK. */
+    int is_get = (req->nlmsg_type >= 16U) && ((req->nlmsg_type & 3U) == 2U);
+    int is_dump = is_get &&
+                  ((req->nlmsg_flags & HL_LINUX_NLM_F_ROOT) != 0 ||
+                   (req->nlmsg_flags & HL_LINUX_NLM_F_MATCH) != 0);
+
+    if (req->nlmsg_type == HL_LINUX_RTM_GETLINK) {
+        if (is_dump) {
+            nl_emit_newlink(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[0]);
+            nl_emit_newlink(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[1]);
+            nl_emit_done(&batch, req, dst_pid);
+        } else {
+            const hl_net_iface_t *found = NULL;
+            int req_idx = 0;
+            if (have >= sizeof(linux_nlmsghdr_t) + sizeof(linux_ifinfomsg_t)) {
+                linux_ifinfomsg_t q;
+                memcpy(&q, req_bytes + sizeof(linux_nlmsghdr_t), sizeof(q));
+                req_idx = q.ifi_index;
+                if (req_idx > 0) found = hl_net_find_index(ifaces, req_idx);
+                if (!found) {
+                    size_t off = sizeof(linux_nlmsghdr_t) + sizeof(linux_ifinfomsg_t);
+                    while (off + sizeof(linux_nlattr_t) <= have) {
+                        linux_nlattr_t a;
+                        memcpy(&a, req_bytes + off, sizeof(a));
+                        if (a.nla_len < sizeof(linux_nlattr_t) || off + a.nla_len > have) break;
+                        if ((a.nla_type & 0x3fffU) == HL_LINUX_IFLA_IFNAME && a.nla_len > sizeof(a)) {
+                            char name_buf[32];
+                            size_t sl = a.nla_len - sizeof(a);
+                            if (sl >= sizeof(name_buf)) sl = sizeof(name_buf) - 1U;
+                            memcpy(name_buf, req_bytes + off + sizeof(a), sl);
+                            name_buf[sl] = '\0';
+                            found = hl_net_find_name(ifaces, name_buf);
+                            break;
+                        }
+                        size_t step = ((size_t)a.nla_len + 3U) & ~3U;
+                        if (step == 0U) break;
+                        off += step;
+                    }
+                }
+            }
+            if (found) {
+                nl_emit_newlink(&batch, req, dst_pid, 0, found);
+            } else {
+                nl_emit_error(&batch, req, dst_pid, -LINUX_ENODEV);
+            }
+        }
+        nl_batch_flush(&batch);
+        return;
+    }
+
+    if (req->nlmsg_type == HL_LINUX_RTM_GETADDR) {
+        uint8_t fam = 0;
+        if (have >= sizeof(linux_nlmsghdr_t) + 1U) {
+            fam = req_bytes[sizeof(linux_nlmsghdr_t)];
+        }
+        if (fam == 0 || fam == HL_LINUX_AF_INET) {
+            nl_emit_newaddr_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[0]);
+            nl_emit_newaddr_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[1]);
+        }
+        if (fam == 0 || fam == HL_LINUX_AF_INET6) {
+            nl_emit_newaddr_v6(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[0]);
+            nl_emit_newaddr_v6(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[1]);
+        }
+        nl_emit_done(&batch, req, dst_pid);
+        nl_batch_flush(&batch);
+        return;
+    }
+
+    if (req->nlmsg_type == HL_LINUX_RTM_GETROUTE) {
+        uint8_t fam = 0;
+        if (have >= sizeof(linux_nlmsghdr_t) + 1U) {
+            fam = req_bytes[sizeof(linux_nlmsghdr_t)];
+        }
+        if (fam == 0 || fam == HL_LINUX_AF_INET) {
+            /* Default route: 0.0.0.0/0 via gw dev eth0 */
+            nl_emit_newroute_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI,
+                0U, (uint8_t)HL_LINUX_RT_TABLE_MAIN, (uint8_t)HL_LINUX_RTPROT_BOOT,
+                (uint8_t)HL_LINUX_RT_SCOPE_UNIVERSE, (uint8_t)HL_LINUX_RTN_UNICAST,
+                (uint32_t)ifaces[1].ifindex, 0, 0U, 1, ifaces[1].gw4_be, 0, 0U);
+            /* Connected eth0 subnet route */
+            uint32_t net_be = ifaces[1].ipv4_be & ifaces[1].mask4_be;
+            nl_emit_newroute_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI,
+                ifaces[1].prefix4, (uint8_t)HL_LINUX_RT_TABLE_MAIN, (uint8_t)HL_LINUX_RTPROT_KERNEL,
+                (uint8_t)HL_LINUX_RT_SCOPE_LINK, (uint8_t)HL_LINUX_RTN_UNICAST,
+                (uint32_t)ifaces[1].ifindex, 1, net_be, 0, 0U, 1, ifaces[1].ipv4_be);
+            /* Loopback route: 127.0.0.0/8 dev lo */
+            uint32_t lo_net_be = ifaces[0].ipv4_be & ifaces[0].mask4_be;
+            nl_emit_newroute_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI,
+                ifaces[0].prefix4, (uint8_t)HL_LINUX_RT_TABLE_LOCAL, (uint8_t)HL_LINUX_RTPROT_KERNEL,
+                (uint8_t)HL_LINUX_RT_SCOPE_HOST, (uint8_t)HL_LINUX_RTN_LOCAL,
+                (uint32_t)ifaces[0].ifindex, 1, lo_net_be, 0, 0U, 1, ifaces[0].ipv4_be);
+        }
+        nl_emit_done(&batch, req, dst_pid);
+        nl_batch_flush(&batch);
+        return;
+    }
+
+    if (req->nlmsg_type == HL_LINUX_RTM_GETRULE || is_dump) {
+        nl_emit_done(&batch, req, dst_pid);
+        nl_batch_flush(&batch);
+        return;
+    }
+
+    if ((req->nlmsg_flags & HL_LINUX_NLM_F_ACK) != 0 ||
+        req->nlmsg_type == HL_LINUX_RTM_NEWLINK || req->nlmsg_type == HL_LINUX_RTM_DELLINK ||
+        req->nlmsg_type == HL_LINUX_RTM_SETLINK ||
+        req->nlmsg_type == HL_LINUX_RTM_NEWADDR || req->nlmsg_type == HL_LINUX_RTM_DELADDR ||
+        req->nlmsg_type == HL_LINUX_RTM_NEWROUTE || req->nlmsg_type == HL_LINUX_RTM_DELROUTE ||
+        req->nlmsg_type == HL_LINUX_RTM_NEWRULE || req->nlmsg_type == HL_LINUX_RTM_DELRULE) {
+        nl_route_build_mcast(ifaces, req, req_bytes, have, mcast_out);
+        if ((req->nlmsg_flags & HL_LINUX_NLM_F_ACK) != 0) {
+            nl_emit_error(&batch, req, dst_pid, 0);
+            nl_batch_flush(&batch);
+        }
+    }
+}
+
+static void nl_respond_locked(container_netlink_t *nl, const uint8_t *hdr_bytes, size_t have,
+                              size_t total_len, nl_route_mcast_t *mcast_out) {
+    if (mcast_out) {
+        mcast_out->group_bit = 0;
+        mcast_out->len = 0;
+    }
+    if (!nl || nl->reply_fd < 0 || have < sizeof(linux_nlmsghdr_t) || total_len < sizeof(linux_nlmsghdr_t))
+        return;
+    linux_nlmsghdr_t req;
+    memcpy(&req, hdr_bytes, sizeof(req));
+    uint32_t dst_pid = nl->nl_pid ? nl->nl_pid : (uint32_t)(g_vpid > 0 ? g_vpid : (int32_t)getpid());
+    if (nl->protocol == LINUX_NETLINK_ROUTE) {
+        nl_respond_route(nl->reply_fd, dst_pid, &req, hdr_bytes, have, mcast_out);
+        return;
+    }
+    /* Non-ROUTE netlink fallback: distinguish mutating NEW requests (NLM_F_CREATE/APPEND
+     * or NLM_F_REPLACE+ACK) from NLM_F_DUMP so ACKs always get 36B NLMSG_ERROR(0). */
+    nl_batch_t batch;
+    batch.len = 0;
+    batch.reply_fd = nl->reply_fd;
+    int is_create = (req.nlmsg_flags & (HL_LINUX_NLM_F_CREATE | HL_LINUX_NLM_F_APPEND)) != 0;
+    int is_dump = !is_create &&
+                  ((req.nlmsg_flags & HL_LINUX_NLM_F_DUMP) == HL_LINUX_NLM_F_DUMP ||
+                   ((req.nlmsg_flags & HL_LINUX_NLM_F_ROOT) != 0 &&
+                    (req.nlmsg_flags & HL_LINUX_NLM_F_ACK) == 0));
+    if (is_dump) {
+        nl_emit_done(&batch, &req, dst_pid);
+        nl_batch_flush(&batch);
+    } else if ((req.nlmsg_flags & HL_LINUX_NLM_F_ACK) != 0) {
+        nl_emit_error(&batch, &req, dst_pid, 0);
+        nl_batch_flush(&batch);
+    }
+}
+
+int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
+    if (!g) return -LINUX_EFAULT;
+    if (cmd == HL_LINUX_SIOCGIFCONF) {
+        linux_ifconf_t ifc;
+        if (guest_read(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
+        hl_net_iface_t ifaces[2];
+        hl_net_snapshot(ifaces);
+        int32_t needed = (int32_t)(2U * sizeof(linux_ifreq_t));
+        if (ifc.buf_gva == 0ULL) {
+            ifc.ifc_len = needed;
+            if (guest_write(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
+            return 0;
+        }
+        if (ifc.ifc_len < 0) return -LINUX_EINVAL;
+        size_t max_entries = (size_t)ifc.ifc_len / sizeof(linux_ifreq_t);
+        size_t n = max_entries < 2U ? max_entries : 2U;
+        for (size_t i = 0; i < n; i++) {
+            linux_ifreq_t ifr;
+            memset(&ifr, 0, sizeof(ifr));
+            snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifaces[i].name);
+            ifr.u.sin.family = HL_LINUX_AF_INET;
+            ifr.u.sin.addr = ifaces[i].ipv4_be;
+            if (guest_write(g, ifc.buf_gva + i * sizeof(linux_ifreq_t), &ifr, sizeof(ifr)) < 0)
+                return -LINUX_EFAULT;
+        }
+        ifc.ifc_len = (int32_t)(n * sizeof(linux_ifreq_t));
+        if (guest_write(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
+        return 0;
+    }
+
+    switch (cmd) {
+    case HL_LINUX_SIOCGIFNAME:
+    case HL_LINUX_SIOCGIFFLAGS:
+    case HL_LINUX_SIOCSIFFLAGS:
+    case HL_LINUX_SIOCGIFADDR:
+    case HL_LINUX_SIOCSIFADDR:
+    case HL_LINUX_SIOCGIFBRDADDR:
+    case HL_LINUX_SIOCGIFNETMASK:
+    case HL_LINUX_SIOCSIFNETMASK:
+    case HL_LINUX_SIOCGIFMTU:
+    case HL_LINUX_SIOCSIFMTU:
+    case HL_LINUX_SIOCGIFHWADDR:
+    case HL_LINUX_SIOCGIFINDEX:
+        break;
+    default:
+        return -LINUX_ENOTTY;
+    }
+
+    linux_ifreq_t ifr;
+    if (guest_read(g, arg, &ifr, sizeof(ifr)) < 0) return -LINUX_EFAULT;
+    hl_net_iface_t ifaces[2];
+    hl_net_snapshot(ifaces);
+
+    if (cmd == HL_LINUX_SIOCGIFNAME) {
+        const hl_net_iface_t *iface = hl_net_find_index(ifaces, ifr.u.ival);
+        if (!iface) return -LINUX_ENODEV;
+        memset(ifr.ifr_name, 0, sizeof(ifr.ifr_name));
+        snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface->name);
+        if (guest_write(g, arg, &ifr, sizeof(ifr)) < 0) return -LINUX_EFAULT;
+        return 0;
+    }
+
+    char name[17];
+    memcpy(name, ifr.ifr_name, 16);
+    name[16] = '\0';
+    const hl_net_iface_t *iface = hl_net_find_name(ifaces, name);
+    if (!iface) return -LINUX_ENODEV;
+
+    switch (cmd) {
+    case HL_LINUX_SIOCSIFFLAGS:
+    case HL_LINUX_SIOCSIFADDR:
+    case HL_LINUX_SIOCSIFNETMASK:
+    case HL_LINUX_SIOCSIFMTU:
+        return 0;
+    case HL_LINUX_SIOCGIFFLAGS:
+        memset(&ifr.u, 0, sizeof(ifr.u));
+        ifr.u.flags = (int16_t)iface->flags;
+        break;
+    case HL_LINUX_SIOCGIFADDR:
+        memset(&ifr.u, 0, sizeof(ifr.u));
+        ifr.u.sin.family = HL_LINUX_AF_INET;
+        ifr.u.sin.addr = iface->ipv4_be;
+        break;
+    case HL_LINUX_SIOCGIFBRDADDR:
+        memset(&ifr.u, 0, sizeof(ifr.u));
+        ifr.u.sin.family = HL_LINUX_AF_INET;
+        ifr.u.sin.addr = iface->bcast4_be;
+        break;
+    case HL_LINUX_SIOCGIFNETMASK:
+        memset(&ifr.u, 0, sizeof(ifr.u));
+        ifr.u.sin.family = HL_LINUX_AF_INET;
+        ifr.u.sin.addr = iface->mask4_be;
+        break;
+    case HL_LINUX_SIOCGIFMTU:
+        memset(&ifr.u, 0, sizeof(ifr.u));
+        ifr.u.ival = (int32_t)iface->mtu;
+        break;
+    case HL_LINUX_SIOCGIFHWADDR:
+        memset(&ifr.u, 0, sizeof(ifr.u));
+        ifr.u.sa.family = iface->arphrd;
+        memcpy(ifr.u.sa.data, iface->mac, 6U);
+        break;
+    case HL_LINUX_SIOCGIFINDEX:
+        memset(&ifr.u, 0, sizeof(ifr.u));
+        ifr.u.ival = iface->ifindex;
+        break;
+    default:
+        return -LINUX_ENOTTY;
+    }
+
+    if (guest_write(g, arg, &ifr, sizeof(ifr)) < 0) return -LINUX_EFAULT;
+    return 0;
+}
+
+/* ---------- Virtual /sys/class/net, /proc/net, /proc/sys/net ---------- */
+
+static int net_format_sysfs_attr(const hl_net_iface_t *iface, const char *attr,
+                                 char *buf, size_t cap) {
+    if (strcmp(attr, "ifindex") == 0)
+        return snprintf(buf, cap, "%d\n", iface->ifindex);
+    if (strcmp(attr, "flags") == 0)
+        return snprintf(buf, cap, "0x%x\n", iface->flags);
+    if (strcmp(attr, "operstate") == 0)
+        return snprintf(buf, cap, "%s\n", iface->ifindex == 1 ? "unknown" : "up");
+    if (strcmp(attr, "carrier") == 0)
+        return snprintf(buf, cap, "1\n");
+    if (strcmp(attr, "type") == 0)
+        return snprintf(buf, cap, "%u\n", (unsigned)iface->arphrd);
+    if (strcmp(attr, "address") == 0)
+        return snprintf(buf, cap, "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                        iface->mac[0], iface->mac[1], iface->mac[2],
+                        iface->mac[3], iface->mac[4], iface->mac[5]);
+    if (strcmp(attr, "mtu") == 0)
+        return snprintf(buf, cap, "%u\n", iface->mtu);
+    if (strcmp(attr, "tx_queue_len") == 0)
+        return snprintf(buf, cap, "1000\n");
+    if (strcmp(attr, "addr_assign_type") == 0)
+        return snprintf(buf, cap, "0\n");
+    if (strcmp(attr, "dormant") == 0)
+        return snprintf(buf, cap, "0\n");
+    if (strcmp(attr, "link_mode") == 0)
+        return snprintf(buf, cap, "0\n");
+    return -1;
+}
+
+static int net_format_proc_file(const char *leaf, char *buf, size_t cap) {
+    hl_net_iface_t ifaces[2];
+    hl_net_snapshot(ifaces);
+
+    if (strcmp(leaf, "dev") == 0) {
+        return snprintf(buf, cap,
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"
+            "  eth0:    4096      16    0    0    0     0          0         0     4096      16    0    0    0     0       0          0\n");
+    }
+    if (strcmp(leaf, "route") == 0) {
+        uint32_t net_be = ifaces[1].ipv4_be & ifaces[1].mask4_be;
+        return snprintf(buf, cap,
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+            "eth0\t00000000\t%08X\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+            "eth0\t%08X\t00000000\t0001\t0\t0\t0\t%08X\t0\t0\t0\n",
+            (unsigned)ifaces[1].gw4_be,
+            (unsigned)net_be,
+            (unsigned)ifaces[1].mask4_be);
+    }
+    if (strcmp(leaf, "if_inet6") == 0) {
+        int pos = 0;
+        for (int i = 0; i < 2; i++) {
+            if (!ifaces[i].has_ipv6) continue;
+            char hex[33];
+            for (int k = 0; k < 16; k++) {
+                snprintf(hex + k * 2, 3, "%02x", ifaces[i].ipv6[k]);
+            }
+            hex[32] = '\0';
+            uint8_t proc_scope = (ifaces[i].scope6 == HL_LINUX_RT_SCOPE_HOST) ? 0x10U : 0x00U;
+            int n = snprintf(buf + pos, cap - (size_t)pos,
+                "%s %02x %02x %02x 80 %8s\n",
+                hex, (unsigned)ifaces[i].ifindex, (unsigned)ifaces[i].prefix6,
+                (unsigned)proc_scope, ifaces[i].name);
+            if (n > 0 && (size_t)(pos + n) < cap) pos += n;
+        }
+        return pos;
+    }
+    if (strcmp(leaf, "ipv6_route") == 0) {
+        return snprintf(buf, cap,
+            "00000000000000000000000000000001 80 00000000000000000000000000000000 00 "
+            "00000000000000000000000000000000 00000000 00000001 00000000 00000001       lo\n");
+    }
+    return -1;
+}
+
+static int is_valid_sysctl_iface(const char *seg, size_t len) {
+    return (len == 3 && memcmp(seg, "all", 3) == 0) ||
+           (len == 7 && memcmp(seg, "default", 7) == 0) ||
+           (len == 2 && memcmp(seg, "lo", 2) == 0) ||
+           (len == 4 && memcmp(seg, "eth0", 4) == 0);
+}
+
+/* Classify /proc/sys/net[/...] paths:
+ * Returns 2 for known dir, 1 for valid sysctl leaf file, -1 for ENOENT, 0 if not /proc/sys/net. */
+static int classify_proc_sys_net(const char *norm) {
+    if (strcmp(norm, "/proc/sys/net") == 0) return 2;
+    if (strncmp(norm, "/proc/sys/net/", 14) != 0) return 0;
+    const char *sub = norm + 14;
+    if (strcmp(sub, "ipv4") == 0 || strcmp(sub, "ipv6") == 0 ||
+        strcmp(sub, "core") == 0 ||
+        strcmp(sub, "ipv4/conf") == 0 || strcmp(sub, "ipv6/conf") == 0 ||
+        strcmp(sub, "ipv4/neigh") == 0 || strcmp(sub, "ipv6/neigh") == 0) {
+        return 2;
+    }
+    const char *conf_rest = NULL;
+    if (strncmp(sub, "ipv4/conf/", 10) == 0) conf_rest = sub + 10;
+    else if (strncmp(sub, "ipv6/conf/", 10) == 0) conf_rest = sub + 10;
+    else if (strncmp(sub, "ipv4/neigh/", 11) == 0) conf_rest = sub + 11;
+    else if (strncmp(sub, "ipv6/neigh/", 11) == 0) conf_rest = sub + 11;
+    if (conf_rest) {
+        const char *slash = strchr(conf_rest, '/');
+        if (!slash) {
+            return is_valid_sysctl_iface(conf_rest, strlen(conf_rest)) ? 2 : -1;
+        }
+        if (!is_valid_sysctl_iface(conf_rest, (size_t)(slash - conf_rest))) return -1;
+        return (slash[1] != '\0' && strchr(slash + 1, '/') == NULL) ? 1 : -1;
+    }
+    return 1;
+}
+
+static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents, size_t *out_cnt) {
+    static const char *const k_net_ifaces[] = { "lo", "eth0" };
+    static const char *const k_sys_attrs[] = {
+        "ifindex", "flags", "operstate", "carrier", "type", "address",
+        "mtu", "tx_queue_len", "addr_assign_type", "dormant", "link_mode"
+    };
+    static const char *const k_proc_net[] = { "dev", "route", "if_inet6", "ipv6_route" };
+    static const char *const k_sys_net_root[] = { "core", "ipv4", "ipv6" };
+    static const char *const k_sys_ip[] = { "conf", "neigh" };
+    static const char *const k_sys_conf[] = { "all", "default", "lo", "eth0" };
+
+    const char *const *names = NULL;
+    size_t n = 0;
+    int entries_are_dir = 0;
+
+    if (strcmp(norm, "/sys/class/net") == 0) {
+        names = k_net_ifaces; n = 2; entries_are_dir = 1;
+    } else if (strcmp(norm, "/sys/class/net/lo") == 0 || strcmp(norm, "/sys/class/net/eth0") == 0) {
+        names = k_sys_attrs; n = sizeof(k_sys_attrs) / sizeof(k_sys_attrs[0]); entries_are_dir = 0;
+    } else if (strcmp(norm, "/proc/net") == 0 || strcmp(norm, "/proc/self/net") == 0) {
+        names = k_proc_net; n = sizeof(k_proc_net) / sizeof(k_proc_net[0]); entries_are_dir = 0;
+    } else if (strcmp(norm, "/proc/sys/net") == 0) {
+        names = k_sys_net_root; n = 3; entries_are_dir = 1;
+    } else if (strcmp(norm, "/proc/sys/net/ipv4") == 0 || strcmp(norm, "/proc/sys/net/ipv6") == 0) {
+        names = k_sys_ip; n = 2; entries_are_dir = 1;
+    } else if (strcmp(norm, "/proc/sys/net/ipv4/conf") == 0 ||
+               strcmp(norm, "/proc/sys/net/ipv6/conf") == 0 ||
+               strcmp(norm, "/proc/sys/net/ipv4/neigh") == 0 ||
+               strcmp(norm, "/proc/sys/net/ipv6/neigh") == 0) {
+        names = k_sys_conf; n = 4; entries_are_dir = 1;
+    } else {
+        /* Empty synthetic sysctl leaf dir (/proc/sys/net/core or /conf/eth0) */
+        *out_ents = NULL;
+        *out_cnt = 0;
+        return 0;
+    }
+
+    wc_hl_dir_entry *ents = calloc(n, sizeof(*ents));
+    if (!ents) return -LINUX_ENOMEM;
+    for (size_t i = 0; i < n; i++) {
+        snprintf(ents[i].name, sizeof(ents[i].name), "%s", names[i]);
+        ents[i].ino = 0x50000000ULL + (uint64_t)i + 1ULL;
+        ents[i].is_dir = (uint8_t)entries_are_dir;
+    }
+    *out_ents = ents;
+    *out_cnt = n;
+    return 0;
+}
+
+static int net_vfs_stat(const char *norm, struct stat *st) {
+    /* Strictly match /sys/class/net[/...] (never /sys/class/drm or /sys/class/input). */
+    if (strcmp(norm, "/sys/class/net") == 0) {
+        memset(st, 0, sizeof(*st));
+        st->st_ino = 0x50000001ULL;
+        st->st_dev = (dev_t)3;
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = 4;
+        return 0;
+    }
+    if (strncmp(norm, "/sys/class/net/", 15) == 0) {
+        const char *sub = norm + 15;
+        const char *slash = strchr(sub, '/');
+        hl_net_iface_t ifaces[2];
+        hl_net_snapshot(ifaces);
+        if (!slash) {
+            const hl_net_iface_t *iface = hl_net_find_name(ifaces, sub);
+            if (!iface) { errno = ENOENT; return -1; }
+            memset(st, 0, sizeof(*st));
+            st->st_ino = 0x50000010ULL + (uint64_t)iface->ifindex;
+            st->st_dev = (dev_t)3;
+            st->st_mode = S_IFDIR | 0555;
+            st->st_nlink = 2;
+            return 0;
+        }
+        char iname[32];
+        size_t il = (size_t)(slash - sub);
+        if (il >= sizeof(iname)) { errno = ENOENT; return -1; }
+        memcpy(iname, sub, il);
+        iname[il] = '\0';
+        const hl_net_iface_t *iface = hl_net_find_name(ifaces, iname);
+        if (!iface || strchr(slash + 1, '/') != NULL) { errno = ENOENT; return -1; }
+        char tmp[128];
+        int n = net_format_sysfs_attr(iface, slash + 1, tmp, sizeof(tmp));
+        if (n < 0) { errno = ENOENT; return -1; }
+        memset(st, 0, sizeof(*st));
+        st->st_ino = 0x50000100ULL + (uint64_t)iface->ifindex * 32ULL;
+        st->st_dev = (dev_t)3;
+        st->st_mode = S_IFREG | 0444;
+        st->st_size = (off_t)n;
+        st->st_nlink = 1;
+        return 0;
+    }
+
+    const char *pnet = NULL;
+    if (strcmp(norm, "/proc/net") == 0 || strcmp(norm, "/proc/self/net") == 0) {
+        memset(st, 0, sizeof(*st));
+        st->st_ino = 0x51000001ULL;
+        st->st_dev = (dev_t)2;
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = 2;
+        return 0;
+    }
+    if (strncmp(norm, "/proc/net/", 10) == 0) pnet = norm + 10;
+    else if (strncmp(norm, "/proc/self/net/", 15) == 0) pnet = norm + 15;
+    if (pnet) {
+        char tmp[1024];
+        int n = net_format_proc_file(pnet, tmp, sizeof(tmp));
+        if (n < 0) return -2;
+        memset(st, 0, sizeof(*st));
+        st->st_ino = 0x51000010ULL;
+        st->st_dev = (dev_t)2;
+        st->st_mode = S_IFREG | 0444;
+        st->st_size = (off_t)n;
+        st->st_nlink = 1;
+        return 0;
+    }
+
+    int ps = classify_proc_sys_net(norm);
+    if (ps != 0) {
+        if (ps < 0) { errno = ENOENT; return -1; }
+        memset(st, 0, sizeof(*st));
+        st->st_ino = 0x52000001ULL;
+        st->st_dev = (dev_t)2;
+        st->st_mode = (ps == 2) ? (S_IFDIR | 0555) : (S_IFREG | 0644);
+        st->st_size = (ps == 2) ? 0 : 2;
+        st->st_nlink = (ps == 2) ? 2 : 1;
+        return 0;
+    }
+    return -2;
+}
+
+static int64_t net_vfs_install_dir(const char *norm, int is_sysfs, uint64_t ino, int linux_flags) {
+    wc_hl_dir_entry *ents = NULL;
+    size_t cnt = 0;
+    int rc = net_vfs_fill_dir_entries(norm, &ents, &cnt);
+    if (rc < 0) return rc;
+    int host = make_synthetic_fd(NULL, 0);
+    if (host < 0) { free(ents); return linux_errno(); }
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { free(ents); close(host); return -LINUX_ENOMEM; }
+    cf->is_dir = 1;
+    cf->is_sysfs = is_sysfs;
+    cf->ino = ino;
+    cf->count = cnt;
+    cf->pos = 0;
+    cf->entries = ents;
+    snprintf(cf->path, sizeof(cf->path), "%s", norm);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, get_container_file_ops(),
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = linux_flags;
+    return gfd;
+}
+
+static int64_t net_vfs_install_file(const char *norm, const char *data, size_t len,
+                                    int is_sysfs, int is_net_sink, uint64_t ino, int linux_flags) {
+    int host = make_synthetic_fd((const uint8_t *)data, len);
+    if (host < 0) return linux_errno();
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { close(host); return -LINUX_ENOMEM; }
+    cf->is_dir = 0;
+    cf->is_sysfs = is_sysfs;
+    cf->is_net_sink = is_net_sink;
+    cf->file_size = len;
+    cf->ino = ino;
+    snprintf(cf->path, sizeof(cf->path), "%s", norm);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, get_container_file_ops(),
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = linux_flags;
+    return gfd;
+}
+
+static int64_t net_vfs_open(const char *norm, int linux_flags) {
+    if (strcmp(norm, "/sys/class/net") == 0) {
+        return net_vfs_install_dir(norm, 1, 0x50000001ULL, linux_flags);
+    }
+    if (strncmp(norm, "/sys/class/net/", 15) == 0) {
+        const char *sub = norm + 15;
+        const char *slash = strchr(sub, '/');
+        hl_net_iface_t ifaces[2];
+        hl_net_snapshot(ifaces);
+        if (!slash) {
+            const hl_net_iface_t *iface = hl_net_find_name(ifaces, sub);
+            if (!iface) return -LINUX_ENOENT;
+            return net_vfs_install_dir(norm, 1, 0x50000010ULL + (uint64_t)iface->ifindex, linux_flags);
+        }
+        char iname[32];
+        size_t il = (size_t)(slash - sub);
+        if (il >= sizeof(iname)) return -LINUX_ENOENT;
+        memcpy(iname, sub, il);
+        iname[il] = '\0';
+        const hl_net_iface_t *iface = hl_net_find_name(ifaces, iname);
+        if (!iface || strchr(slash + 1, '/') != NULL) return -LINUX_ENOENT;
+        char buf[128];
+        int n = net_format_sysfs_attr(iface, slash + 1, buf, sizeof(buf));
+        if (n < 0) return -LINUX_ENOENT;
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1U;
+        return net_vfs_install_file(norm, buf, len, 1, 0,
+            0x50000100ULL + (uint64_t)iface->ifindex * 32ULL, linux_flags);
+    }
+
+    if (strcmp(norm, "/proc/net") == 0 || strcmp(norm, "/proc/self/net") == 0) {
+        return net_vfs_install_dir(norm, 0, 0x51000001ULL, linux_flags);
+    }
+    const char *pnet = NULL;
+    if (strncmp(norm, "/proc/net/", 10) == 0) pnet = norm + 10;
+    else if (strncmp(norm, "/proc/self/net/", 15) == 0) pnet = norm + 15;
+    if (pnet) {
+        char buf[1024];
+        int n = net_format_proc_file(pnet, buf, sizeof(buf));
+        if (n < 0) return INT64_MIN;
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1U;
+        return net_vfs_install_file(norm, buf, len, 0, 0, 0x51000010ULL, linux_flags);
+    }
+
+    int ps = classify_proc_sys_net(norm);
+    if (ps != 0) {
+        if (ps < 0) return -LINUX_ENOENT;
+        if (ps == 2) {
+            return net_vfs_install_dir(norm, 0, 0x52000001ULL, linux_flags);
+        }
+        const char *val = "0\n";
+        return net_vfs_install_file(norm, val, 2U, 0, 1, 0x52000010ULL, linux_flags);
+    }
+    return INT64_MIN;
+}
+
+int64_t hl_container_netlink_socket(int domain, int real_type, int protocol, int nonblock, int cloexec) {
+    (void)real_type;
+    if (domain != LINUX_AF_NETLINK) return INT64_MIN;
+    if (protocol == LINUX_NETLINK_AUDIT || protocol < 0 || protocol >= 32) {
+        return -LINUX_EPROTONOSUPPORT;
+    }
+    int fd = -1;
+    int reply_fd = -1;
+    if (protocol == LINUX_NETLINK_KOBJECT_UEVENT) {
+        /* Uevent sockets only receive broker datagrams after bind(); keep them
+         * unconnected so there is no peer fd that could close and trigger EOF. */
+        fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (fd < 0) return linux_errno();
+    } else {
+        int pair[2] = { -1, -1 };
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) < 0) return linux_errno();
+        fd = pair[0];
+        reply_fd = pair[1];
+        int buf_sz = 65536;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+        (void)setsockopt(reply_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        fcntl(reply_fd, F_SETFD, FD_CLOEXEC);
+        int rfl = fcntl(reply_fd, F_GETFL);
+        if (rfl >= 0) fcntl(reply_fd, F_SETFL, rfl | O_NONBLOCK);
+    }
+    if (nonblock) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    if (cloexec) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int gfd = hl_wc_socket_alloc(fd);
+    if (gfd < 0) {
+        if (reply_fd >= 0) close(reply_fd);
+        return -LINUX_EMFILE;
+    }
+    fd_table[gfd].linux_flags = (cloexec ? LINUX_O_CLOEXEC : 0) | (nonblock ? LINUX_O_NONBLOCK : 0);
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(gfd, &ref) == 0) {
+        nl_register(ref.of, protocol, reply_fd);
+        hl_fd_put(&ref);
+    } else {
+        if (reply_fd >= 0) close(reply_fd);
+    }
+    return gfd;
+}
+
+int64_t hl_container_netlink_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    if (!nl) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    if (addrlen < sizeof(linux_sockaddr_nl_t)) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return -LINUX_EINVAL;
+    }
+    linux_sockaddr_nl_t sa;
+    if (guest_read(g, addr_gva, &sa, sizeof(sa)) < 0) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return -LINUX_EFAULT;
+    }
+    if (sa.nl_family != LINUX_AF_NETLINK) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return -LINUX_EAFNOSUPPORT;
+    }
+    nl->nl_pid = sa.nl_pid ? sa.nl_pid : (uint32_t)(g_vpid > 0 ? g_vpid : (int32_t)getpid());
+    if (sa.nl_groups != 0U) {
+        nl->nl_groups |= sa.nl_groups;
+    }
+    int is_uevent = (nl->protocol == LINUX_NETLINK_KOBJECT_UEVENT);
+    int is_route = (nl->protocol == LINUX_NETLINK_ROUTE);
+    uint32_t eff_groups = nl->nl_groups;
+    pthread_mutex_unlock(&g_nl_lock);
+    if (is_route && g_active && eff_groups != 0U) {
+        nl_route_sync_subscription(ref.of);
+    }
+    if (is_uevent && g_active && eff_groups != 0 && ref.host_fd >= 0) {
+        int32_t sub_fd = -1;
+        if (wc_hl_uevent_subscribe(eff_groups, &sub_fd) == 0 && sub_fd >= 0) {
+            int old_fl = fcntl(ref.host_fd, F_GETFL);
+            int old_fdfl = fcntl(ref.host_fd, F_GETFD);
+            if (old_fl >= 0) {
+                int sub_fl = fcntl(sub_fd, F_GETFL);
+                if (sub_fl >= 0) {
+                    if (old_fl & O_NONBLOCK) fcntl(sub_fd, F_SETFL, sub_fl | O_NONBLOCK);
+                    else fcntl(sub_fd, F_SETFL, sub_fl & ~O_NONBLOCK);
+                }
+            }
+            if (dup2(sub_fd, ref.host_fd) >= 0) {
+                if (old_fdfl >= 0 && (old_fdfl & FD_CLOEXEC)) {
+                    fcntl(ref.host_fd, F_SETFD, FD_CLOEXEC);
+                }
+                int stale_rfd = -1;
+                pthread_mutex_lock(&g_nl_lock);
+                container_netlink_t *nl2 = nl_find_locked(ref.of);
+                if (nl2 && nl2->reply_fd >= 0) {
+                    stale_rfd = nl2->reply_fd;
+                    nl2->reply_fd = -1;
+                }
+                pthread_mutex_unlock(&g_nl_lock);
+                if (stale_rfd >= 0) close(stale_rfd);
+            }
+            close(sub_fd);
+        }
+    }
+    hl_fd_put(&ref);
+    return 0;
+}
+
+int64_t hl_container_netlink_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    pthread_mutex_unlock(&g_nl_lock);
+    hl_fd_put(&ref);
+    if (!nl) return INT64_MIN;
+    if (addrlen < sizeof(linux_sockaddr_nl_t)) return -LINUX_EINVAL;
+    linux_sockaddr_nl_t sa;
+    if (guest_read(g, addr_gva, &sa, sizeof(sa)) < 0) return -LINUX_EFAULT;
+    if (sa.nl_family != LINUX_AF_NETLINK) return -LINUX_EAFNOSUPPORT;
+    return 0;
+}
+
+int64_t hl_container_netlink_getsockname(guest_t *g, int fd, uint64_t addr_gva, uint64_t addrlen_gva) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    if (!nl) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    linux_sockaddr_nl_t sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nl_family = LINUX_AF_NETLINK;
+    sa.nl_pid = nl->nl_pid ? nl->nl_pid : (uint32_t)(g_vpid > 0 ? g_vpid : (int32_t)getpid());
+    sa.nl_groups = nl->nl_groups;
+    pthread_mutex_unlock(&g_nl_lock);
+    hl_fd_put(&ref);
+
+    uint32_t guest_len = 0;
+    if (guest_read(g, addrlen_gva, &guest_len, sizeof(guest_len)) < 0) return -LINUX_EFAULT;
+    uint32_t actual = (uint32_t)sizeof(sa);
+    uint32_t write_len = guest_len < actual ? guest_len : actual;
+    if (write_len > 0 && guest_write(g, addr_gva, &sa, write_len) < 0) return -LINUX_EFAULT;
+    if (guest_write(g, addrlen_gva, &actual, sizeof(actual)) < 0) return -LINUX_EFAULT;
+    return 0;
+}
+
+int64_t hl_container_netlink_setsockopt(int fd, int level, int optname) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    pthread_mutex_unlock(&g_nl_lock);
+    hl_fd_put(&ref);
+    if (!nl) return INT64_MIN;
+    if (level == LINUX_SOL_NETLINK || level == LINUX_SOL_SOCKET) {
+        (void)optname;
+        return 0;
+    }
+    return INT64_MIN;
+}
+
+int64_t hl_container_netlink_setsockopt_val(guest_t *g, int fd, int level, int optname,
+                                            uint64_t optval_gva, uint32_t optlen) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    int is_nl = nl_find_locked(ref.of) != NULL;
+    pthread_mutex_unlock(&g_nl_lock);
+    if (!is_nl) {
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    if (level == LINUX_SOL_SOCKET && optname == LINUX_SO_PASSCRED) {
+        if (!g) {
+            hl_fd_put(&ref);
+            return -LINUX_EFAULT;
+        }
+        if (optlen < (uint32_t)sizeof(int32_t)) {
+            hl_fd_put(&ref);
+            return -LINUX_EINVAL;
+        }
+        int32_t val = 0;
+        if (guest_read(g, optval_gva, &val, sizeof(val)) < 0) {
+            hl_fd_put(&ref);
+            return -LINUX_EFAULT;
+        }
+        pthread_mutex_lock(&g_nl_lock);
+        container_netlink_t *nl = nl_find_locked(ref.of);
+        if (nl) nl->passcred = (val != 0);
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return 0;
+    }
+    if (level == LINUX_SOL_NETLINK &&
+        (optname == HL_LINUX_NETLINK_ADD_MEMBERSHIP || optname == HL_LINUX_NETLINK_DROP_MEMBERSHIP)) {
+        if (!g) {
+            hl_fd_put(&ref);
+            return -LINUX_EFAULT;
+        }
+        if (optlen < (uint32_t)sizeof(uint32_t)) {
+            hl_fd_put(&ref);
+            return -LINUX_EINVAL;
+        }
+        uint32_t group = 0;
+        if (guest_read(g, optval_gva, &group, sizeof(group)) < 0) {
+            hl_fd_put(&ref);
+            return -LINUX_EFAULT;
+        }
+        int need_route_sync = 0;
+        pthread_mutex_lock(&g_nl_lock);
+        container_netlink_t *nl = nl_find_locked(ref.of);
+        if (nl && group >= 1U && group <= 32U) {
+            uint32_t bit = 1U << (group - 1U);
+            if (optname == HL_LINUX_NETLINK_ADD_MEMBERSHIP) {
+                nl->nl_groups |= bit;
+            } else {
+                nl->nl_groups &= ~bit;
+            }
+            if (nl->protocol == LINUX_NETLINK_ROUTE) {
+                need_route_sync = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_nl_lock);
+        if (need_route_sync) {
+            nl_route_sync_subscription(ref.of);
+        }
+        hl_fd_put(&ref);
+        return 0;
+    }
+    hl_fd_put(&ref);
+    if (level == LINUX_SOL_NETLINK || level == LINUX_SOL_SOCKET) {
+        return 0;
+    }
+    return INT64_MIN;
+}
+
+int64_t hl_container_netlink_getsockopt(guest_t *g, int fd, int level, int optname,
+                                        uint64_t optval_gva, uint64_t optlen_gva) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    if (!nl) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    if (level == LINUX_SOL_SOCKET && optname == LINUX_SO_PASSCRED) {
+        int32_t enabled = nl->passcred ? 1 : 0;
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        if (!g) return -LINUX_EFAULT;
+        uint32_t len = 0;
+        if (guest_read(g, optlen_gva, &len, sizeof(len)) < 0) return -LINUX_EFAULT;
+        if (len > (uint32_t)sizeof(enabled)) len = (uint32_t)sizeof(enabled);
+        if ((len > 0 && guest_write(g, optval_gva, &enabled, len) < 0) ||
+            guest_write(g, optlen_gva, &len, sizeof(len)) < 0) {
+            return -LINUX_EFAULT;
+        }
+        return 0;
+    }
+    pthread_mutex_unlock(&g_nl_lock);
+    hl_fd_put(&ref);
+    return INT64_MIN;
+}
+
+int hl_container_netlink_recv_meta(hl_open_file_t *of, int *protocol_out,
+                                   uint32_t *nl_groups_out, int *passcred_out) {
+    if (!of) return 0;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(of);
+    if (!nl) {
+        pthread_mutex_unlock(&g_nl_lock);
+        return 0;
+    }
+    if (protocol_out) *protocol_out = nl->protocol;
+    if (nl_groups_out) *nl_groups_out = nl->nl_groups;
+    if (passcred_out) *passcred_out = nl->passcred;
+    pthread_mutex_unlock(&g_nl_lock);
+    return 1;
+}
+
+int64_t hl_container_netlink_sendto(int fd, uint64_t len) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    pthread_mutex_unlock(&g_nl_lock);
+    hl_fd_put(&ref);
+    if (!nl) return INT64_MIN;
+    return (int64_t)len;
+}
+
+int64_t hl_container_netlink_sendto_buf(guest_t *g, int fd, uint64_t buf_gva, uint64_t len) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    if (!nl) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    uint8_t hdr[2048];
+    size_t want = len < sizeof(hdr) ? (size_t)len : sizeof(hdr);
+    size_t have = 0;
+    if (want > 0 && guest_read(g, buf_gva, hdr, want) == 0) have = want;
+    nl_route_mcast_t mcast;
+    nl_respond_locked(nl, hdr, have, (size_t)len, &mcast);
+    pthread_mutex_unlock(&g_nl_lock);
+    nl_route_deliver_mcast(&mcast);
+    hl_fd_put(&ref);
+    return (int64_t)len;
+}
+
+int64_t hl_container_netlink_send_iov(int fd, const struct iovec *iov, int iovcnt) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(ref.of);
+    if (!nl) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return INT64_MIN;
+    }
+    uint8_t hdr[2048];
+    size_t have = 0;
+    size_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_base && iov[i].iov_len > 0) {
+            if (have < sizeof(hdr)) {
+                size_t take = sizeof(hdr) - have;
+                if (take > iov[i].iov_len) take = iov[i].iov_len;
+                memcpy(hdr + have, iov[i].iov_base, take);
+                have += take;
+            }
+            total += iov[i].iov_len;
+        }
+    }
+    nl_route_mcast_t mcast;
+    nl_respond_locked(nl, hdr, have, total, &mcast);
+    pthread_mutex_unlock(&g_nl_lock);
+    nl_route_deliver_mcast(&mcast);
+    hl_fd_put(&ref);
+    return (int64_t)total;
+}
+
+/* =========================================================================
+ * Linux pidfd_open / pidfd_send_signal / /proc/self/fdinfo/<pidfd>
+ * ========================================================================= */
+
+#define HL_PIDFD_MAX 512
+#define HL_PIDFD_XFER_MAGIC 0x31444650484c5748ULL /* distinct from WHLD / eventfd */
+#define HL_PIDFD_XFER_SIZE  4096
+
+typedef struct {
+    uint64_t magic;
+    int64_t  target_pid;
+    uint32_t flags;
+    uint32_t reserved;
+} hl_pidfd_xfer_t;
+
+#define LINUX_PIDFD_INFO_PID    (1ULL << 0)
+#define LINUX_PIDFD_INFO_CREDS  (1ULL << 1)
+
+typedef struct {
+    uint64_t mask;
+    uint64_t cgroupid;
+    uint32_t pid;
+    uint32_t tgid;
+    uint32_t ppid;
+    uint32_t ruid;
+    uint32_t rgid;
+    uint32_t euid;
+    uint32_t egid;
+    uint32_t suid;
+    uint32_t sgid;
+    uint32_t fsuid;
+    uint32_t fsgid;
+    int32_t  exit_code;
+} linux_pidfd_info_t;
+
+_Static_assert(sizeof(linux_pidfd_info_t) == 64, "linux_pidfd_info_t ABI size");
+
+static pthread_mutex_t g_pidfd_lock = PTHREAD_MUTEX_INITIALIZER;
+static container_pidfd_t *g_pidfd_slots[HL_PIDFD_MAX];
+
+static void pidfd_destroy(hl_open_file_t *of) {
+    if (!of || !of->state) return;
+    container_pidfd_t *st = of->state;
+    pthread_mutex_lock(&g_pidfd_lock);
+    if (st->slot >= 0 && st->slot < HL_PIDFD_MAX && g_pidfd_slots[st->slot] == st) {
+        g_pidfd_slots[st->slot] = NULL;
+    }
+    if (st->write_fd >= 0) {
+        close(st->write_fd);
+        st->write_fd = -1;
+    }
+    pthread_mutex_unlock(&g_pidfd_lock);
+    free(st);
+    of->state = NULL;
+}
+
+static int64_t pidfd_ioctl(hl_open_file_t *of, int host_fd, guest_t *g,
+                           uint64_t cmd, uint64_t arg) {
+    (void)host_fd;
+    if (!of || !of->state) return -LINUX_EBADF;
+    container_pidfd_t *st = of->state;
+    uint32_t c = (uint32_t)cmd;
+    uint32_t type = (c >> 8) & 0xffu;
+    uint32_t nr = c & 0xffu;
+    uint32_t size = (c >> 16) & 0x3fffu;
+    /* PIDFD_GET_INFO = _IOWR(0xff, 11, struct pidfd_info) */
+    if (type == 0xffu && nr == 11u) {
+        if (size < sizeof(linux_pidfd_info_t) || arg == 0) return -LINUX_EINVAL;
+        linux_pidfd_info_t info;
+        if (guest_read(g, arg, &info, sizeof(info)) < 0) return -LINUX_EFAULT;
+        memset(&info, 0, sizeof(info));
+        info.mask = LINUX_PIDFD_INFO_PID | LINUX_PIDFD_INFO_CREDS;
+        info.pid = (uint32_t)st->target_pid;
+        info.tgid = (uint32_t)st->target_pid;
+        if (st->target_pid == proc_get_pid()) {
+            info.ppid = (uint32_t)proc_get_ppid();
+            if (hl_container_vcred_active()) {
+                hl_container_getresuid(&info.ruid, &info.euid, &info.suid);
+                hl_container_getresgid(&info.rgid, &info.egid, &info.sgid);
+            } else {
+                info.ruid = info.euid = info.suid = hl_ns_uid();
+                info.rgid = info.egid = info.sgid = hl_ns_gid();
+            }
+            info.fsuid = info.euid;
+            info.fsgid = info.egid;
+        } else {
+            uint32_t vuid = hl_ns_uid();
+            uint32_t vgid = hl_ns_gid();
+            if (g_active && st->target_pid > 0 && st->target_pid <= INT32_MAX) {
+                int32_t hpid = hl_container_resolve_pid((int32_t)st->target_pid);
+                if (hpid > 0) {
+                    int32_t vpid = (int32_t)st->target_pid;
+                    (void)hl_container_get_peer_cred(hpid, &vpid, &vuid, &vgid);
+                }
+            }
+            info.ruid = info.euid = info.suid = info.fsuid = vuid;
+            info.rgid = info.egid = info.sgid = info.fsgid = vgid;
+        }
+        if (guest_write(g, arg, &info, sizeof(info)) < 0) return -LINUX_EFAULT;
+        return 0;
+    }
+    return -LINUX_ENOTTY;
+}
+
+static const hl_fd_ops_t container_pidfd_ops = {
+    .ioctl = pidfd_ioctl,
+    .destroy = pidfd_destroy,
+};
+
+static int pidfd_install_for_pid(int64_t pid, uint32_t flags, int cloexec,
+                                 hl_descriptor_t **identity) {
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) < 0) return -1;
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    int nb = (flags & 0x800U) != 0;
+    if (nb) {
+        fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+        fcntl(pfd[1], F_SETFL, O_NONBLOCK);
+    }
+
+    container_pidfd_t *st = calloc(1, sizeof(*st));
+    if (!st) {
+        close(pfd[0]);
+        close(pfd[1]);
+        errno = ENOMEM;
+        return -1;
+    }
+    st->target_pid = pid;
+    st->write_fd = pfd[1];
+    st->slot = -1;
+
+    pthread_mutex_lock(&g_pidfd_lock);
+    for (int i = 0; i < HL_PIDFD_MAX; i++) {
+        if (!g_pidfd_slots[i]) {
+            g_pidfd_slots[i] = st;
+            st->slot = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_pidfd_lock);
+    if (st->slot < 0) {
+        free(st);
+        close(pfd[0]);
+        close(pfd[1]);
+        errno = EMFILE;
+        return -1;
+    }
+
+    uint32_t status_flags = nb ? LINUX_O_NONBLOCK : 0;
+    hl_open_file_t *of = hl_open_file_create(FD_PIPE, &container_pidfd_ops, status_flags, st);
+    if (!of) {
+        pthread_mutex_lock(&g_pidfd_lock);
+        g_pidfd_slots[st->slot] = NULL;
+        pthread_mutex_unlock(&g_pidfd_lock);
+        free(st);
+        close(pfd[0]);
+        close(pfd[1]);
+        errno = ENOMEM;
+        return -1;
+    }
+    int gfd = hl_fd_install_retained(of, pfd[0], cloexec ? LINUX_O_CLOEXEC : 0, identity);
+    if (gfd < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    return gfd;
+}
+
+static int pidfd_send_fd(hl_open_file_t *of) {
+    if (!of || of->ops != &container_pidfd_ops || !of->state) return -2;
+    container_pidfd_t *st = of->state;
+    char tmpl[] = "/tmp/hl-pidfd-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return -1;
+    unlink(tmpl);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    hl_pidfd_xfer_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = HL_PIDFD_XFER_MAGIC;
+    hdr.target_pid = st->target_pid;
+    if (pwrite(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr) ||
+        ftruncate(fd, HL_PIDFD_XFER_SIZE) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
+static int pidfd_adopt_fd(int host_fd, int cloexec, hl_descriptor_t **identity) {
+    struct stat st;
+    if (fstat(host_fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size != HL_PIDFD_XFER_SIZE)
+        return -2;
+    hl_pidfd_xfer_t hdr;
+    if (pread(host_fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr))
+        return -2;
+    if (hdr.magic != HL_PIDFD_XFER_MAGIC || hdr.target_pid <= 0)
+        return -2;
+    int gfd = pidfd_install_for_pid(hdr.target_pid, hdr.flags, cloexec, identity);
+    if (gfd >= 0) close(host_fd);
+    return gfd;
+}
+
+int64_t hl_container_pidfd_open(int64_t pid, uint32_t flags) {
+    if (pid <= 0) return -LINUX_EINVAL;
+    /* Accept PIDFD_NONBLOCK (0x800) and PIDFD_THREAD (0x80). */
+    if (flags & ~(uint32_t)(0x800U | 0x80U)) return -LINUX_EINVAL;
+    int gfd = pidfd_install_for_pid(pid, flags, 1, NULL);
+    return gfd < 0 ? linux_errno() : gfd;
+}
+
+int64_t hl_container_pidfd_get_pid(int pidfd) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get(pidfd, &ref) < 0) return -LINUX_EBADF;
+    int64_t res = -LINUX_EINVAL;
+    if (ref.of && ref.of->ops == &container_pidfd_ops && ref.of->state) {
+        container_pidfd_t *st = ref.of->state;
+        res = st->target_pid;
+    }
+    hl_fd_put(&ref);
+    return res;
+}
+
+int64_t hl_container_pidfd_send_signal(int pidfd, int sig, uint32_t flags) {
+    if (flags != 0) return -LINUX_EINVAL;
+    if (sig < 0 || sig > 64) return -LINUX_EINVAL;
+    int64_t target = hl_container_pidfd_get_pid(pidfd);
+    if (target < 0) return target;
+    int64_t our_pid = proc_get_pid();
+    if (sig == 0) {
+        if (target == our_pid) return 0;
+        return proc_signal_child(target, 0);
+    }
+    if (target == our_pid) {
+        if (sig == 9) _exit(128 + 9);
+        signal_queue(sig);
+        return 0;
+    }
+    return proc_signal_child(target, sig);
+}
+
+void hl_container_pidfd_notify_exit(int64_t exited_pid) {
+    if (exited_pid <= 0) return;
+    pthread_mutex_lock(&g_pidfd_lock);
+    for (int i = 0; i < HL_PIDFD_MAX; i++) {
+        container_pidfd_t *st = g_pidfd_slots[i];
+        if (st && st->target_pid == exited_pid && st->write_fd >= 0) {
+            close(st->write_fd);
+            st->write_fd = -1;
+        }
+    }
+    pthread_mutex_unlock(&g_pidfd_lock);
+}
+
+static int64_t pidfd_try_open_fdinfo(const char *path, int linux_flags) {
+    const char *rest = NULL;
+    if (strncmp(path, "/proc/self/fdinfo/", 18) == 0) {
+        rest = path + 18;
+    } else if (strncmp(path, "/proc/thread-self/fdinfo/", 25) == 0) {
+        rest = path + 25;
+    } else if (strncmp(path, "/proc/", 6) == 0) {
+        const char *slash = strchr(path + 6, '/');
+        if (slash && strncmp(slash, "/fdinfo/", 8) == 0) rest = slash + 8;
+    }
+    if (!rest || rest[0] < '0' || rest[0] > '9') return INT64_MIN;
+    char *end = NULL;
+    long fd_num = strtol(rest, &end, 10);
+    if (!end || *end != '\0' || fd_num < 0 || fd_num >= FD_TABLE_SIZE) return INT64_MIN;
+    int64_t target_pid = hl_container_pidfd_get_pid((int)fd_num);
+    if (target_pid < 0) return INT64_MIN;
+    char body[256];
+    int n = snprintf(body, sizeof(body),
+        "pos:\t0\nflags:\t02000000\nmnt_id:\t0\nino:\t1\nPid:\t%lld\nNSpid:\t%lld\n",
+        (long long)target_pid, (long long)target_pid);
+    if (n <= 0) return -LINUX_EIO;
+    int host = make_synthetic_fd((const uint8_t *)body, (size_t)n);
+    if (host < 0) return linux_errno();
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
+    if (!of) { close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    return gfd;
+}

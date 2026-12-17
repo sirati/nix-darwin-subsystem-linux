@@ -1,0 +1,952 @@
+--- a/Makefile
++++ b/Makefile
+@@ -87,7 +87,7 @@
+            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
+            thread.c futex.c vdso.c crash_report.c rosetta.c \
+            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
+-           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c hl_ns.c hl_hvmap.c)
++           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c hl_ns.c hl_hvmap.c hl_fork_copy.c)
+ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
+            syscall_internal.h syscall_fs.h syscall_io.h \
+            syscall_poll.h syscall_fd.h syscall_inotify.h \
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -32,6 +32,7 @@
+  *                           mixed permissions within a 2MB block (W^X)
+  */
+ #include "guest.h"
++#include "hl_fork_copy.h"
+ #include "fork_ipc.h"   /* fork_vfork_release */
+ #include "hl_pt_access.h"
+ #include "hl_pt_domain.h"
+@@ -285,30 +286,15 @@
+         return -1;
+     }
+ 
+-    /* Upgrade to file-backed shared memory for COW fork support.
+-     * mkstemp + unlink + ftruncate + MAP_SHARED|MAP_FIXED replaces the
+-     * anonymous mapping with file-backed memory at the same host address.
+-     * At fork time, the parent stays on MAP_SHARED (HVF caches VA→PA, so
+-     * remapping would cause stale reads) and sends the file fd to the child.
+-     * The child maps it MAP_PRIVATE, giving it an instant copy-on-write
+-     * clone of all guest memory.
+-     *
+-     * macOS rejects MAP_PRIVATE on shm_open objects (EINVAL), but regular
+-     * file fds support MAP_SHARED, MAP_PRIVATE, and MAP_PRIVATE|MAP_FIXED
+-     * correctly. The file is unlinked immediately — the fd keeps it alive.
+-     * macOS demand-pages file mappings, so untouched pages cost nothing.
+-     * If any step fails, we silently keep the MAP_ANON mapping and fall
+-     * back to the IPC region-copy path on fork.
+-     *
+-     * Skip for rosetta mode: rosetta always uses the legacy IPC copy path
+-     * (fork_ipc.c checks g->is_rosetta), so the file-backed upgrade is
+-     * pointless and avoids a 1TB ftruncate. (Gate on the explicit flag, not
+-     * vm_ipa vs max_ipa — since capping made vm_ipa==max_ipa for rosetta.) */
++    /* File-backed MAP_SHARED primary. Fork eagerly snapshots semantic
++     * bytes into a different file while siblings are parked; the parent
++     * never changes its mapping or the pages already cached by HVF. */
+     if (!is_rosetta) {
+         char tmppath[] = "/tmp/hl-XXXXXX";
+         int sfd = mkstemp(tmppath);
+         if (sfd >= 0) {
+             unlink(tmppath);  /* Unlink immediately; fd keeps file alive */
++            sfd = hl_fork_private_fd(sfd);
+             if (ftruncate(sfd, (off_t)size) == 0) {
+                 void *p = mmap(g->host_base, size, PROT_READ | PROT_WRITE,
+                                MAP_SHARED | MAP_FIXED, sfd, 0);
+@@ -322,7 +308,7 @@
+                 close(sfd);
+             }
+         }
+-        /* If shm_fd is still -1, we're on MAP_ANON — fork uses IPC copy */
++        /* An anonymous fallback is copied into a shared file at fork. */
+     }
+ 
+     /* Create the Hypervisor VM at the negotiated IPA width (checked), then map
+@@ -384,6 +370,47 @@
+     return 0;
+ }
+ 
++/* Caller has parked all sibling guest/syscall cycles and holds mmap_lock.
++ * Copy the complete control block, pool, semantic regions, and allocator
++ * spans. Include PROT_NONE regions: mprotect must not discard old contents. */
++int guest_fork_snapshot(const guest_t *g) {
++    char path[] = "/tmp/hl-XXXXXX";
++    int fd = mkstemp(path);
++    if (fd < 0) return -1;
++    unlink(path);
++    fd = hl_fork_private_fd(fd);
++    if (fd < 0) return -1;
++    void *dst = MAP_FAILED;
++    if (ftruncate(fd, (off_t)g->guest_size) < 0) goto fail;
++    dst = mmap(NULL, g->guest_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (dst == MAP_FAILED) goto fail;
++    used_region_t *used = calloc(16 + GUEST_MAX_REGIONS, sizeof(*used));
++    if (!used) goto fail;
++    int count = guest_get_used_regions(g, 0, used, 16 + GUEST_MAX_REGIONS);
++    int rc = hl_fork_copy_range(dst, g->host_base, g->shm_fd,
++                                0, ELF_DEFAULT_BASE, g->guest_size);
++    for (int i = 0; !rc && i < count; i++)
++        rc = hl_fork_copy_range(dst, g->host_base, g->shm_fd,
++                                used[i].offset, used[i].size, g->guest_size);
++    /* Retain bytes hidden by mprotect(PROT_NONE), but keep this sparse
++     * scan off the historical Rosetta raw-IPC enumeration path. */
++    for (int i=0; !rc && i<g->nregions; i++) {
++        const guest_region_t *region=&g->regions[i];
++        if (region->prot==LINUX_PROT_NONE && region->end>region->start &&
++            region->end<=g->guest_size)
++            rc=hl_fork_copy_range(dst,g->host_base,g->shm_fd,
++                region->start,region->end-region->start,g->guest_size);
++    }
++    free(used);
++    if (rc < 0) goto fail;
++    munmap(dst, g->guest_size);
++    return fd;
++fail:
++    if (dst != MAP_FAILED) munmap(dst, g->guest_size);
++    close(fd);
++    return -1;
++}
++
+ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
+                          uint32_t ipa_bits) {
+     return guest_init_from_shm_mode(g, shm_fd, size, ipa_bits, 0);
+@@ -391,6 +418,8 @@
+ 
+ int guest_init_from_shm_mode(guest_t *g, int shm_fd, uint64_t size,
+                              uint32_t ipa_bits, int shared) {
++    shm_fd = hl_fork_private_fd(shm_fd);
++    if (shm_fd < 0) return -1;
+     memset(g, 0, sizeof(*g));
+     g->vm_shared = shared;
+     g->shm_fd = -1;  /* Child doesn't own the shm */
+@@ -407,30 +436,29 @@
+     g->interp_base = size - 0x100000000ULL;
+     g->mmap_limit  = size - 0x200000000ULL;
+ 
+-    /* Map the shm fd MAP_PRIVATE: copy-on-write semantics. Reads see
+-     * the parent's frozen snapshot; writes are private to this process.
+-     * macOS COW is page-granular — only modified pages are duplicated. */
++    /* The sender supplies an independent file for fork, the live parent's
++     * file for vfork. Every Stage-2 primary is MAP_SHARED. Ordinary children
++     * retain the fd, so a second fork snapshots their own private memory. */
+     g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
+-                        shared ? MAP_SHARED : MAP_PRIVATE, shm_fd, 0);
++                        MAP_SHARED, shm_fd, 0);
+     if (g->host_base == MAP_FAILED) {
+-        perror("guest: mmap shm");
+         g->host_base = NULL;
+         close(shm_fd);
+         return -1;
+     }
+-
+-    /* Close the shm fd — the mapping keeps the pages alive */
+-    close(shm_fd);
++    if (shared) close(shm_fd);
++    else g->shm_fd = shm_fd;
+ 
+     /* Create HVF VM with the same IPA width as the parent (checked). */
+     hv_return_t ret = guest_create_vm_ipa(ipa_bits);
+     if (ret != HV_SUCCESS) {
+         munmap(g->host_base, size);
+         g->host_base = NULL;
++        if (g->shm_fd >= 0) { close(g->shm_fd); g->shm_fd = -1; }
+         return -1;
+     }
+ 
+-    /* The Stage-2 guard refuses this copy-on-write view (hl_hvmap.h). */
++    /* Only the shared destination, never a private file view, reaches HVF. */
+     ret = hl_hv_map_guest_ram(g->host_base, GUEST_IPA_BASE, size,
+                     HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+     if (ret != HV_SUCCESS) {
+@@ -438,11 +466,12 @@
+         hv_vm_destroy();
+         munmap(g->host_base, size);
+         g->host_base = NULL;
++        if (g->shm_fd >= 0) { close(g->shm_fd); g->shm_fd = -1; }
+         return -1;
+     }
+ 
+     if (hl_verbose)
+-        fprintf(stderr, "guest: COW fork: mapped %lluGB from shm "
++        fprintf(stderr, "guest: shared primary: mapped %lluGB from shm "
+                 "(ipa=%u bits)\n",
+                 (unsigned long long)(size / (1024ULL * 1024 * 1024)),
+                 ipa_bits);
+@@ -905,6 +934,8 @@
+     int fd = mkstemp(path);
+     if (fd < 0) goto fail;
+     unlink(path);
++    fd = hl_fork_private_fd(fd);
++    if (fd < 0) goto fail;
+     if (ftruncate(fd, (off_t)g->guest_size) < 0) goto fail;
+     if (hv_vm_unmap(GUEST_IPA_BASE, g->guest_size) != HV_SUCCESS) goto fail;
+     if (mmap(g->host_base, g->guest_size, PROT_READ | PROT_WRITE,
+--- a/src/guest.h
++++ b/src/guest.h
+@@ -202,7 +202,7 @@
+ /* ---------- Guest state ---------- */
+ typedef struct guest {
+     void       *host_base;    /* Host pointer to allocated guest memory */
+-    int         shm_fd;       /* File fd backing host_base for COW fork (-1 if MAP_ANON) */
++    int         shm_fd;       /* Owned MAP_SHARED primary file, -1 if anonymous */
+     uint64_t    guest_size;   /* Total size (determined by IPA capacity) */
+     uint64_t    ipa_base;     /* IPA base for hv_vm_map (GUEST_IPA_BASE) */
+     uint64_t    mmap_limit;   /* Max mmap address (computed from guest_size) */
+@@ -283,15 +283,12 @@
+  * Returns 0 on success, -1 on failure. */
+ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
+ 
+-/* Initialize guest from a POSIX shared memory fd (COW fork path).
+- * Maps shm_fd MAP_PRIVATE (copy-on-write), creates HVF VM, maps to
+- * hypervisor. The child gets an instant COW snapshot of parent's guest
+- * memory without copying. shm_fd is closed after mapping.
+- * Returns 0 on success, -1 on failure. */
+-/* As guest_init_from_shm; shared maps the parent's file MAP_SHARED for a
+- * CLONE_VM|CLONE_VFORK child, which must not edit the address space. */
++/* Consume a file fd and map it MAP_SHARED through the admission guard.
++ * Ordinary fork consumes an independent snapshot and owns its fd; shared
++ * vfork maps the parent's file until exec and closes the received fd. */
+ int guest_init_from_shm_mode(guest_t *g, int shm_fd, uint64_t size,
+                              uint32_t ipa_bits, int shared);
++int guest_fork_snapshot(const guest_t *g);
+ int guest_init_from_shm(guest_t *g, int shm_fd, uint64_t size,
+                          uint32_t ipa_bits);
+ 
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -81,14 +81,21 @@
+     t->host_thread     = pthread_self();
+     t->clear_child_tid = 0;
+     t->sp_el1          = sp_el1;
++    atomic_store(&t->in_guest, 1);
+     t->active          = 1;
+     t->seccomp_tgid = tid;
+     t->altstack_flags  = LINUX_SS_DISABLE;
+     t->on_altstack     = 0;
+     thread_ptrace_init(t);
+ 
+-    /* Slot 0 is consumed by main thread */
+-    sp_el1_allocated = 1ULL;
++    /* A fork from a worker retains that worker's live exception frame.
++     * Reserve its actual slot, not slot zero, before creating new threads. */
++    uint64_t top=GUEST_IPA_BASE+SHIM_DATA_BASE+BLOCK_2MB;
++    if (sp_el1>top || (top-sp_el1)/4096>=MAX_THREADS) {
++        fprintf(stderr,"hl: invalid surviving EL1 stack at fork startup\n");
++        _exit(1);
++    }
++    sp_el1_allocated=1ULL<<((top-sp_el1)/4096);
+ 
+     pthread_mutex_unlock(&thread_lock);
+ 
+@@ -114,6 +121,7 @@
+                 t->seccomp_filter = current_thread->seccomp_filter;
+                 hl_seccomp_retain(t->seccomp_filter);
+             }
++            atomic_store(&t->in_guest, 1); /* includes worker startup */
+             t->active    = 1;
+             t->altstack_flags = 2; /* LINUX_SS_DISABLE */
+             thread_ptrace_init(t);
+@@ -464,7 +472,7 @@
+ 
+     /* Block until tracer calls PTRACE_CONT */
+     while (t->ptrace_stopped)
+-        pthread_cond_wait(&t->resume_cond, &thread_lock);
++        thread_cond_wait(&t->resume_cond, &thread_lock, NULL);
+ 
+     /* Apply register changes if tracer wrote via SETREGSET */
+     if (t->ptrace_regs_dirty &&
+@@ -576,7 +584,7 @@
+             if (!is_child) continue;
+             if (pid > 0 && t->guest_tid != pid) continue;
+ 
+-            pthread_cond_wait(&t->ptrace_cond, &thread_lock);
++            thread_cond_wait(&t->ptrace_cond, &thread_lock, NULL);
+             break;  /* Re-scan after wakeup */
+         }
+     }
+@@ -615,7 +623,7 @@
+             if (thread_table[i].active && !thread_table[i].vm_exited &&
+                 &thread_table[i]!=current_thread) ++others;
+         if (!others) break;
+-        pthread_cond_wait(&thread_exit_cond,&thread_lock);
++        thread_cond_wait(&thread_exit_cond,&thread_lock,NULL);
+     }
+     pthread_mutex_unlock(&thread_lock);
+ }
+@@ -649,6 +657,7 @@
+ void thread_guest_enter(void) {
+     thread_entry_t *t = current_thread;
+     if (!t) return;
++    thread_guest_leave();
+     for (;;) {
+         atomic_store(&t->in_guest, 1);
+         if (!atomic_load(&quiesce_requested)) return;
+@@ -672,8 +681,12 @@
+     }
+ }
+ 
+-void thread_quiesce_begin(void) {
+-    pthread_mutex_lock(&quiesce_lock);
++int thread_quiesce_begin(void) {
++    /* A second forker must not wait in an active syscall cycle and prevent
++     * the first from reaching quiescence. Let its guest retry instead. */
++    if (pthread_mutex_trylock(&quiesce_lock)) return -1;
++    struct timespec start;
++    clock_gettime(CLOCK_MONOTONIC, &start);
+     atomic_store(&quiesce_requested, 1);
+     for (;;) {
+         int busy = 0;
+@@ -683,10 +696,21 @@
+             if (!t->active || t == current_thread || !atomic_load(&t->in_guest)) continue;
+             busy = 1;
+             /* A kick before entry may be lost; the next scan repeats it. */
+-            if (t->vcpu_valid) hv_vcpus_exit(&t->vcpu, 1);
++            if (t->vcpu_valid) {
++                /* A native signal would leak an unrelated EINTR into guest
++                 * I/O. If a host operation cannot complete, fork times out. */
++                hv_vcpus_exit(&t->vcpu, 1);
++            }
+         }
+         pthread_mutex_unlock(&thread_lock);
+-        if (!busy) return;
++        if (!busy) return 0;
++        struct timespec now;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        if (now.tv_sec - start.tv_sec > 1 ||
++            (now.tv_sec - start.tv_sec == 1 && now.tv_nsec >= start.tv_nsec)) {
++            thread_quiesce_end();
++            return -1;
++        }
+         struct timespec deadline;
+         clock_gettime(CLOCK_REALTIME, &deadline);
+         deadline.tv_nsec += 1000000;
+@@ -705,6 +729,20 @@
+     pthread_mutex_unlock(&quiesce_lock);
+ }
+ 
++/* A sleeping futex/ptrace/wait handler has no kernel write into guest RAM.
++ * Publish it as idle, but gate its continuation before any guest access.
++ * The lock is released across the gate so a fork exporter can acquire it. */
++int thread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *lock,
++                       const struct timespec *deadline) {
++    thread_guest_leave();
++    int rc = deadline ? pthread_cond_timedwait(cond, lock, deadline)
++                      : pthread_cond_wait(cond, lock);
++    pthread_mutex_unlock(lock);
++    thread_guest_enter();
++    pthread_mutex_lock(lock);
++    return rc;
++}
++
+ void thread_free_sp_el1(uint64_t sp) {
+     pthread_mutex_lock(&thread_lock);
+     thread_free_sp_el1_locked(sp);
+--- a/src/thread.h
++++ b/src/thread.h
+@@ -40,7 +40,7 @@
+     _Atomic int seccomp_killed; /* Written under thread_lock, wait paths read atomically */
+     int64_t seccomp_tgid; /* Explicit group identity, including CLONE_VM groups */
+     int           active;          /* Non-zero while thread is running */
+-    _Atomic int   in_guest;        /* Inside hv_vcpu_run; see thread_quiesce_begin */
++    _Atomic int   in_guest;        /* In guest or its host handler; quiesce waits for both */
+     /* Per-thread signal mask (POSIX requires each thread to have its own).
+      * Initialized to the parent's mask on clone, modified via rt_sigprocmask. */
+     uint64_t      blocked;         /* Signal mask for this thread */
+@@ -102,13 +102,16 @@
+  * All syscall handlers can access per-thread state through this. */
+ extern _Thread_local thread_entry_t *current_thread;
+ 
+-/* Fork snapshot quiesce. A vCPU thread publishes in_guest before it reads
+- * the request; a forker publishes the request before it scans in_guest.
+- * Siblings then park before their next guest entry until quiesce ends.
+- * Siblings blocked in host syscalls keep running host code, as in Linux. */
++/* Fork snapshot quiesce covers guest entry AND the following syscall/fault
++ * handler. Park only at a completed cycle, with no guest-memory writer left.
++ * A blocked host syscall is left untouched; if it cannot reach the boundary
++ * within one second, return failure and release every parked sibling. */
+ void thread_guest_enter(void);
+ void thread_guest_leave(void);
+-void thread_quiesce_begin(void);
++/* Only for host condition waits with no guest-memory access while asleep.
++ * Drops the condition lock before parking on wake, then reacquires it. */
++int thread_cond_wait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
++int thread_quiesce_begin(void);
+ void thread_quiesce_end(void);
+ void thread_free_sp_el1(uint64_t sp);
+ 
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -648,7 +648,7 @@
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME,&ts); ts.tv_nsec+=100000000;
+         if (ts.tv_nsec>=1000000000) { ++ts.tv_sec; ts.tv_nsec-=1000000000; }
+-        pthread_cond_timedwait(&pid_cond,&pid_lock,&ts);
++        thread_cond_wait(&pid_cond,&pid_lock,&ts);
+     }
+ }
+ 
+@@ -713,7 +713,7 @@
+         clock_gettime(CLOCK_REALTIME,&ts);
+         ts.tv_nsec+=100000000;
+         if (ts.tv_nsec>=1000000000) { ++ts.tv_sec; ts.tv_nsec-=1000000000; }
+-        pthread_cond_timedwait(&pid_cond,&pid_lock,&ts);
++        thread_cond_wait(&pid_cond,&pid_lock,&ts);
+     }
+ }
+ 
+@@ -851,7 +851,7 @@
+             ts.tv_sec++;
+             ts.tv_nsec -= 1000000000;
+         }
+-        pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
++        thread_cond_wait(&pid_cond, &pid_lock, &ts);
+     }
+ }
+ 
+@@ -944,6 +944,7 @@
+     }
+ 
+     while (running) {
++        thread_guest_enter();
+         if (thread_seccomp_terminated()) { exit_code=128+LINUX_SIGSYS; break; }
+         /* Check if another thread called exit_group */
+         if ((atomic_load(&exit_group_requested) || thread_seccomp_terminated())) {
+@@ -975,9 +976,7 @@
+                 break;
+             }
+         }
+-        thread_guest_enter();
+         hv_return_t run_result = hv_vcpu_run(vcpu);
+-        thread_guest_leave();
+         HV_CHECK_CTX(run_result, vcpu, g);
+ 
+         /* Main: disarm timeout */
+@@ -1987,6 +1986,9 @@
+         }
+     }
+ 
++    /* Keep this thread busy through clear_child_tid and teardown. Its slot
++     * becomes inactive only after the last possible guest-memory write. */
++
+     /* Clean up timeout if we set it up */
+     if (watchdog) {
+         signal(SIGALRM, SIG_DFL);
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -8,6 +8,7 @@
+  * the full VM state (registers, memory, FDs) over a socketpair.
+  */
+ #include "fork_ipc.h"
++#include "hl_fork_copy.h"
+ #include "device.h"   /* hl_device_node_index/by_index */
+ #include "syscall_proc.h"    /* proc_get_pid, proc_set_identity, proc_alloc_pid, proc_register_child, proc_wait_child_cached, proc_set_shim, proc_get_shim_blob, proc_get_shim_size, proc_init */
+ #include "syscall_internal.h" /* fd_table, FD_TABLE_SIZE */
+@@ -54,9 +55,9 @@
+ /* Magic values for IPC frame delimiters */
+ #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
+ #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
+-#define IPC_VERSION       13           /* v13: namespaces, fs struct, clone tls/tid */
++#define IPC_VERSION       14           /* v14: independent shared primary and overflow */
+ #define IPC_MAGIC_RUN     0x484C5255U   /* "HLRU" */
+-#define IPC_MAGIC_MAPPED  0x484C4D50U   /* "HLMP": child holds its COW snapshot */
++#define IPC_MAGIC_MAPPED  0x484C4D50U   /* "HLMP": child has mapped safe shared backing */
+ #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
+ #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
+ 
+@@ -65,7 +66,7 @@
+     uint32_t magic;
+     uint32_t version;        /* Protocol version for forward compatibility */
+     uint32_t ipa_bits;       /* IPA width for HVF VM (e.g., 36, 40, 48) */
+-    uint32_t has_shm;        /* Non-zero: shm fd follows (COW fork path) */
++    uint32_t has_shm;        /* Non-zero: safe shared primary fd follows */
+     int64_t  child_pid;
+     int64_t  parent_pid;
+     /* Guest state */
+@@ -91,6 +92,10 @@
+     uint64_t rosetta_size;       /* 2MB-aligned total rosetta span */
+     uint32_t share_vm;           /* CLONE_VM|CLONE_VFORK: map parent memory shared */
+     uint32_t vfork_release;      /* A release pipe follows the shm fd */
++    uint32_t pt_free_count;
++    uint32_t noverflow;
++    uint64_t pt_free_list[PT_POOL_SIZE / 4096];
++    uint64_t overflow_ipa_next;
+ } ipc_header_t;
+ 
+ /* IPC register state */
+@@ -343,13 +348,12 @@
+         fprintf(stderr, "hl: fork-child: pid=%lld ppid=%lld\n",
+                 (long long)hdr.child_pid, (long long)hdr.parent_pid);
+ 
+-    /* Step 2: Create guest VM — COW path (shm) or legacy path (region copy) */
++    /* Step 2: Create guest VM from safe shared backing or semantic copy. */
+     guest_t g;
+ 
+     if (hdr.has_shm) {
+-        /* COW fork: receive shm fd via SCM_RIGHTS, then map MAP_PRIVATE.
+-         * This gives us an instant copy-on-write snapshot of the parent's
+-         * entire guest memory — no region enumeration or byte copying. */
++        /* Receive an independent snapshot file, or the parent's live
++         * shared primary for vfork. Both are mapped MAP_SHARED. */
+         int shm_fd = -1;
+         int shm_count = 0;
+         if (recv_fds(ipc_fd, &shm_fd, 1, &shm_count) < 0 || shm_count != 1) {
+@@ -364,7 +368,8 @@
+                 close(shm_fd); close(ipc_fd);
+                 return 1;
+             }
+-            fcntl(release, F_SETFD, FD_CLOEXEC);
++            release = hl_fork_private_fd(release);
++            if (release < 0) { close(shm_fd); close(ipc_fd); return 1; }
+             vfork_release_fd = release;
+         }
+         if (guest_init_from_shm_mode(&g, shm_fd, hdr.guest_size, hdr.ipa_bits, (int)hdr.share_vm) < 0) {
+@@ -372,17 +377,16 @@
+             close(ipc_fd);
+             return 1;
+         }
+-        /* The parent keeps siblings parked and page tables locked until
+-         * this private mapping exists; only then is the snapshot fixed. */
++        /* Parent keeps siblings parked through the complete transfer. */
+         uint32_t mapped = IPC_MAGIC_MAPPED;
+         if (ipc_write_all(ipc_fd, &mapped, sizeof(mapped)) < 0) {
+-            fprintf(stderr, "hl: fork-child: failed to acknowledge COW mapping\n");
++            fprintf(stderr, "hl: fork-child: failed to acknowledge shared mapping\n");
+             guest_destroy(&g);
+             close(ipc_fd);
+             return 1;
+         }
+         if (verbose)
+-            fprintf(stderr, "hl: fork-child: COW fork via shm fd\n");
++            fprintf(stderr, "hl: fork-child: safe shared-file fork\n");
+     } else {
+         /* Legacy path: allocate fresh guest memory and receive regions */
+         if (guest_init(&g, hdr.guest_size, hdr.ipa_bits, (int)hdr.is_rosetta) < 0) {
+@@ -390,6 +394,39 @@
+             close(ipc_fd);
+             return 1;
+         }
++    }
++
++    if (hdr.pt_pool_next > guest_page_table_pool_end(&g) ||
++        hl_fork_free_list_copy(g.pt_free_list,
++            sizeof(g.pt_free_list) / sizeof(g.pt_free_list[0]),
++            hdr.pt_free_list, sizeof(hdr.pt_free_list) / sizeof(hdr.pt_free_list[0]),
++            hdr.pt_free_count, guest_page_table_pool_base(&g), hdr.pt_pool_next) < 0 ||
++        hdr.noverflow > GUEST_MAX_OVERFLOW ||
++        (hdr.share_vm && hdr.noverflow)) {
++        guest_destroy(&g); close(ipc_fd); return 1;
++    }
++    g.pt_free_count = (int)hdr.pt_free_count;
++    g.overflow_ipa_next = hdr.overflow_ipa_next;
++    for (uint32_t i = 0; i < hdr.noverflow; i++) {
++        struct { uint64_t ipa, size, next; } seg;
++        if (ipc_read_all(ipc_fd, &seg, sizeof(seg)) < 0 ||
++            seg.ipa != (i ? g.overflow[i-1].ipa_start + g.overflow[i-1].size : g.guest_size) ||
++            seg.size != GUEST_OVERFLOW_SIZE || seg.next > seg.size ||
++            seg.ipa >= (1ULL << g.ipa_bits) ||
++            seg.size > (1ULL << g.ipa_bits) - seg.ipa ||
++            (seg.next & (BLOCK_2MB - 1))) {
++            guest_destroy(&g); close(ipc_fd); return 1;
++        }
++        void *host = mmap(NULL, seg.size, PROT_READ | PROT_WRITE,
++                          MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (host == MAP_FAILED) { guest_destroy(&g); close(ipc_fd); return 1; }
++        if (ipc_read_all(ipc_fd, host, (size_t)seg.next) < 0 ||
++            hl_hv_map_guest_ram(host, seg.ipa, seg.size,
++                HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) {
++            munmap(host, seg.size); guest_destroy(&g); close(ipc_fd); return 1;
++        }
++        g.overflow[i] = (guest_overflow_t){host, seg.ipa, seg.size, seg.next};
++        g.noverflow++;
+     }
+ 
+     /* Namespaces, capabilities and the fs struct, then clone's tid/tls
+@@ -437,7 +474,7 @@
+         return 1;
+     }
+ 
+-    /* Step 4: Read memory regions (0 regions in COW path) */
++    /* Step 4: Legacy memory regions, zero for an independent file snapshot. */
+     uint32_t num_regions;
+     if (ipc_read_all(ipc_fd, &num_regions, sizeof(num_regions)) < 0) {
+         fprintf(stderr, "hl: fork-child: failed to read region count\n");
+@@ -1665,6 +1702,12 @@
+  * pre-fix combined frame for this path was ~900KB (FD table + VFS mount
+  * arrays on stack) and host-SIGBUS'd (___chkstk_darwin) when mpg123 cloned
+  * a decode thread from a worker. Large arrays are heap-allocated below. */
++/* A live vfork child is a writer in another host process and cannot be
++ * parked through this process's thread table. Refuse overlapping snapshots. */
++static _Atomic int shared_vfork_children;
++static void fork_shared_vfork_release(int *held) {
++    if (*held) atomic_fetch_sub(&shared_vfork_children, 1);
++}
+ static void fork_quiesce_release(int *held) { if (*held) thread_quiesce_end(); }
+ static void fork_mmap_release(int *held) { if (*held) pthread_mutex_unlock(&mmap_lock); }
+ static void fork_used_release(used_region_t **used) { free(*used); }
+@@ -1680,14 +1723,16 @@
+     /* A separate hl process, vfork-shared or not, can own namespaces. */
+     int64_t ns_check = hl_ns_clone_check(flags, 0);
+     if (ns_check < 0) return ns_check;
++    /* A vfork child cannot stop writers in its parent process. */
++    if (g->vm_shared || atomic_load(&shared_vfork_children)) return -LINUX_EAGAIN;
+     /* Live DRM descriptions and shared-VM clones have no fork semantics. */
+     if (thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
+         return -LINUX_EAGAIN;
+-    /* Sibling vCPUs park before their next guest entry. With page tables
+-     * locked until the child acknowledges its MAP_PRIVATE view, the child
+-     * gets one point-in-time image, as a Linux fork does. */
+-    thread_quiesce_begin();
++    /* Park complete guest/syscall cycles, not just hv_vcpu_run. */
++    if (thread_quiesce_begin() < 0) return -LINUX_EAGAIN;
+     int quiesced __attribute__((cleanup(fork_quiesce_release))) = 1;
++    if (atomic_load(&shared_vfork_children)) return -LINUX_EAGAIN;
++    int shared_vfork_held __attribute__((cleanup(fork_shared_vfork_release))) = 0;
+     int mapping_locked __attribute__((cleanup(fork_mmap_release))) = 0;
+ 
+     /* We only support fork-like clone (SIGCHLD) and posix_spawn-like
+@@ -1794,20 +1839,12 @@
+ 
+     /* Step 5: Serialize state to child */
+ 
+-    /* Determine if we can use the COW (shm) fast path.
+-     * If shm_fd >= 0, we freeze a snapshot via MAP_PRIVATE and send the
+-     * shm fd to the child. Otherwise fall back to region-by-region copy. */
+-    /* Use COW fork when the guest has file-backed shared memory.
+-     * Disabled for rosetta (x86_64) mode: rosetta's JIT runtime maintains
+-     * process-local state (TLS, code caches, slab allocators) that can't
+-     * survive a snapshot — the child's rosetta would resume with the parent's
+-     * stale JIT state, causing corrupted translations. The legacy IPC path
+-     * copies only semantic memory regions, allowing rosetta to reinitialize
+-     * its JIT cleanly in the child. */
+-    int use_shm = (g->shm_fd >= 0) && !g->is_rosetta;
+-    /* Shared vfork needs this process to own its primary file. A fork child
+-     * owns one only after exec; before that only a private copy exists. */
+-    if (share_vm && !use_shm) { close(ipc_sock); return -LINUX_EOPNOTSUPP; }
++    /* Every ordinary fork gets its own file, even from an anonymous
++     * fallback primary. Rosetta retains its semantic reinitialization path. */
++    int use_shm = !g->is_rosetta;
++    if (share_vm && (!use_shm || g->shm_fd < 0 || g->noverflow)) {
++        close(ipc_sock); return -LINUX_EOPNOTSUPP;
++    }
+     /* The vfork child runs hl syscall entry on its own EL1 stack, so the
+      * suspended caller's frame in shared memory survives it. */
+     uint64_t spare_sp_el1 __attribute__((cleanup(fork_sp_el1_release))) = 0;
+@@ -1821,22 +1858,17 @@
+         fcntl(release_read, F_SETFD, FD_CLOEXEC); fcntl(release_write, F_SETFD, FD_CLOEXEC);
+     }
+ 
+-    /* Note: we do NOT remap the parent to MAP_PRIVATE here. The parent
+-     * stays on MAP_SHARED — its vCPU continues writing to the shared file.
+-     * The child maps MAP_PRIVATE, getting a COW snapshot.
+-     *
+-     * This is safe because: the IPC is synchronous — the child maps
+-     * MAP_PRIVATE before the parent's vCPU resumes. After that, the
+-     * child's COW pages are frozen (child writes are private, parent
+-     * writes to MAP_SHARED don't affect COW'd child pages).
+-     *
+-     * We previously tried remapping the parent to MAP_PRIVATE here, but
+-     * that breaks HVF: hv_vm_map caches the host VA→PA mapping, and
+-     * MAP_FIXED remap invalidates it. The parent's vCPU then reads stale
+-     * memory, causing corrupted syscall data (EFAULT on writev). */
+-
+-    /* Lock order: mmap_lock(1) is the first lock this path takes. */
+-    if (use_shm) { pthread_mutex_lock(&mmap_lock); mapping_locked = 1; }
++    /* Never remap the parent's already admitted host range. Freeze the
++     * publisher too, so control pages have a complete seqlock sample. */
++    pthread_mutex_lock(&mmap_lock); mapping_locked = 1;
++    vdso_publisher_stop();
++    int primary_fd __attribute__((cleanup(fork_fd_release))) = -1;
++    if (use_shm && !share_vm) primary_fd = guest_fork_snapshot(g);
++    if (use_shm && !share_vm && primary_fd < 0) {
++        if (!g->vm_shared) vdso_publisher_start(g);
++        close(ipc_sock); return -LINUX_ENOMEM;
++    }
++    if (!g->vm_shared) vdso_publisher_start(g);
+ 
+     /* Header */
+     ipc_header_t hdr = {
+@@ -1866,16 +1898,27 @@
+         .rosetta_size       = g->rosetta_size,
+         .share_vm = (uint32_t)share_vm,
+         .vfork_release = (uint32_t)(is_vfork && use_shm),
++        .pt_free_count = (uint32_t)g->pt_free_count,
++        .noverflow = (uint32_t)g->noverflow,
++        .overflow_ipa_next = g->overflow_ipa_next,
+     };
++    if (g->pt_pool_next > guest_page_table_pool_end(g) ||
++        hl_fork_free_list_copy(hdr.pt_free_list,
++            sizeof(hdr.pt_free_list) / sizeof(hdr.pt_free_list[0]),
++            g->pt_free_list, sizeof(g->pt_free_list) / sizeof(g->pt_free_list[0]),
++            (size_t)g->pt_free_count, guest_page_table_pool_base(g), g->pt_pool_next) < 0) {
++        close(ipc_sock); return -LINUX_EAGAIN;
++    }
+     if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
+         fprintf(stderr, "hl: clone: failed to send header\n");
+         close(ipc_sock);
+         return -LINUX_ENOMEM;
+     }
+ 
+-    /* COW path: send shm fd to child via SCM_RIGHTS */
++    /* Send the independent snapshot, or live shared vfork file. */
+     if (use_shm) {
+-        if (send_fds(ipc_sock, &g->shm_fd, 1) < 0 ||
++        int backing_fd = share_vm ? g->shm_fd : primary_fd;
++        if (send_fds(ipc_sock, &backing_fd, 1) < 0 ||
+             (release_write >= 0 && send_fds(ipc_sock, &release_write, 1) < 0)) {
+             fprintf(stderr, "hl: clone: failed to send shm fd\n");
+             close(ipc_sock);
+@@ -1884,11 +1927,22 @@
+         if (release_write >= 0) { close(release_write); release_write = -1; }
+         uint32_t mapped = 0;
+         if (ipc_read_all(ipc_sock, &mapped, sizeof(mapped)) < 0 || mapped != IPC_MAGIC_MAPPED) {
+-            fprintf(stderr, "hl: clone: child did not map its COW snapshot\n");
++            fprintf(stderr, "hl: clone: child did not map its shared backing\n");
+             close(ipc_sock);
+             return -LINUX_ENOMEM;
+         }
+-        pthread_mutex_unlock(&mmap_lock); mapping_locked = 0;
++
++    }
++
++    /* Overflow IPAs are independent anonymous guest RAM in the child.
++     * Transfer the whole allocated prefix, including pages not resident. */
++    for (int i = 0; i < g->noverflow; i++) {
++        const guest_overflow_t *o = &g->overflow[i];
++        struct { uint64_t ipa, size, next; } seg = {o->ipa_start, o->size, o->next};
++        if (ipc_write_all(ipc_sock, &seg, sizeof(seg)) < 0 ||
++            ipc_write_all(ipc_sock, o->host_base, (size_t)o->next) < 0) {
++            close(ipc_sock); return -LINUX_ENOMEM;
++        }
+     }
+ 
+     /* New namespaces are created here and owned by the child alone. */
+@@ -1928,28 +1982,22 @@
+         return -LINUX_ENOMEM;
+     }
+ 
+-    /* Memory regions — skipped entirely in COW path (child has full snapshot) */
++    /* The independent file already contains every primary semantic byte. */
+     if (use_shm) {
+-        /* Send 0 regions — child already has all memory via COW */
++        /* The child has the complete primary snapshot. */
+         uint32_t zero_regions = 0;
+         if (ipc_write_all(ipc_sock, &zero_regions, sizeof(zero_regions)) < 0) {
+             close(ipc_sock);
+             return -LINUX_ENOMEM;
+         }
+     } else {
+-        /* Legacy path: enumerate and send used memory regions.
+-         * Hold mmap_lock during enumeration to get a consistent snapshot
+-         * of the allocator state (brk_current, mmap_next, etc.). Release
+-         * before data send to avoid blocking other threads for too long.
+-         * Lock order: mmap_lock(1) — acquired before fd_lock(3) below. */
++        /* Rosetta semantic transfer, under the same fork lock and park. */
+         #define MAX_USED_REGIONS (16 + GUEST_MAX_REGIONS)
+         used_region_t *used __attribute__((cleanup(fork_used_release))) =
+             calloc(MAX_USED_REGIONS, sizeof(*used));
+         if (!used) { close(ipc_sock); return -LINUX_ENOMEM; }
+         unsigned int shim_sz = proc_get_shim_size();
+-        pthread_mutex_lock(&mmap_lock);
+         int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
+-        pthread_mutex_unlock(&mmap_lock);
+         uint32_t num_regions = (uint32_t)nregions;
+         if (ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0) {
+             close(ipc_sock);
+@@ -2271,9 +2319,7 @@
+     }
+ 
+     {
+-        /* Snapshot/retain under mmap_lock, then release it before any IPC.
+-         * A concurrent close or munmap cannot free an export halfway through. */
+-        pthread_mutex_lock(&mmap_lock);
++        /* The outer mmap_lock and parked siblings protect this export. */
+         int32_t count = hl_wc_fork_count();
+         hl_wc_fork_record *records = count > 0 ? calloc((size_t)count, sizeof(*records)) : NULL;
+         int *fds = count > 0 ? calloc((size_t)count, sizeof(*fds)) : NULL;
+@@ -2283,7 +2329,6 @@
+             if (hl_wc_fork_export(retained, &records[retained], &fds[retained]) < 0) failed = 1;
+             else retained++;
+         }
+-        pthread_mutex_unlock(&mmap_lock);
+         if (!failed) failed = ipc_write_all(ipc_sock, &count, sizeof(count)) < 0;
+         for (int32_t i = 0; !failed && i < count; i++) {
+             if (ipc_write_all(ipc_sock, &records[i], sizeof(records[i])) < 0 ||
+@@ -2428,9 +2473,8 @@
+     }
+     /* ipc_sock is now the child's private terminal-status channel. */
+ 
+-    /* After COW fork: parent stays on MAP_SHARED (no remap was done).
+-     * The shm fd is kept open so subsequent forks can also use COW.
+-     * The child has its own MAP_PRIVATE view of the same file. */
++    /* Parent keeps its original file; ordinary child owns a different
++     * file. No private file view or remapping of admitted RAM occurs. */
+ 
+     /* Retain a separate writer before committing the reader to the table.
+      * Another guest waiter may collect a crashed child and close/reuse its fd. */
+@@ -2456,6 +2500,12 @@
+         (void)guest_write(g, ptid_gva, &tid32, sizeof(tid32));
+     }
+ 
++    if (share_vm) {
++        atomic_fetch_add(&shared_vfork_children, 1);
++        shared_vfork_held = 1;
++    }
++    pthread_mutex_unlock(&mmap_lock); mapping_locked = 0;
++
+     /* Linux suspends only the vfork caller, not its siblings. */
+     thread_quiesce_end(); quiesced = 0;
+ 
+@@ -2476,6 +2526,9 @@
+ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                   uint64_t child_stack, uint64_t ptid_gva,
+                   uint64_t tls, uint64_t ctid_gva, int verbose) {
++    /* A vfork child has a separate host stack allocator but still shares
++     * its parent's EL1 memory. It cannot allocate more slots until exec. */
++    if (g->vm_shared) return -LINUX_EAGAIN;
+     /* CLONE_THREAD: create a new thread in the same VM (not a new process).
+      * Must stay a thin dispatcher — see sys_clone_fork comment about stack. */
+     if (flags & LINUX_CLONE_THREAD) {
+--- a/src/futex.c
++++ b/src/futex.c
+@@ -232,7 +232,7 @@
+ 
+     while (!waiter.woken) {
+         if (has_timeout) {
+-            int rc = pthread_cond_timedwait(&waiter.cond, &b->lock, &deadline);
++            int rc = thread_cond_wait(&waiter.cond, &b->lock, &deadline);
+             if (rc != 0) {
+                 /* Timeout (ETIMEDOUT) or error — stop waiting */
+                 ret = -LINUX_ETIMEDOUT;
+@@ -252,7 +252,7 @@
+                 poll_ts.tv_sec  += 1;
+                 poll_ts.tv_nsec -= 1000000000L;
+             }
+-            pthread_cond_timedwait(&waiter.cond, &b->lock, &poll_ts);
++            thread_cond_wait(&waiter.cond, &b->lock, &poll_ts);
+ 
+             if ((atomic_load(&exit_group_requested) || thread_seccomp_terminated()) ||
+                 futex_interrupt_epoch() != irq_epoch) {
+@@ -683,7 +683,7 @@
+ 
+         while (!waiter.woken) {
+             if (has_timeout) {
+-                int rc = pthread_cond_timedwait(&waiter.cond, &b->lock,
++                int rc = thread_cond_wait(&waiter.cond, &b->lock,
+                                                  &deadline);
+                 if (rc != 0 && !waiter.woken) {
+                     /* Timeout — dequeue and return */
+@@ -723,7 +723,7 @@
+                     poll_ts.tv_sec  += 1;
+                     poll_ts.tv_nsec -= 1000000000L;
+                 }
+-                pthread_cond_timedwait(&waiter.cond, &b->lock, &poll_ts);
++                thread_cond_wait(&waiter.cond, &b->lock, &poll_ts);
+ 
+                 if ((atomic_load(&exit_group_requested) || thread_seccomp_terminated())) {
+                     /* Dequeue and return */
+--- a/src/gdb_stub.c
++++ b/src/gdb_stub.c
+@@ -23,6 +23,7 @@
+ #include "hl_user_regs.h"
+ #include "gdb_stub.h"
+ #include "thread.h"
++#include "syscall_internal.h" /* mmap_lock: serialize debugger writes with fork */
+ #include "hv_util.h"
+ #include "syscall.h"  /* linux_user_pt_regs_t, LINUX_* errno */
+ 
+@@ -952,7 +953,10 @@
+         return;
+     }
+ 
+-    if (guest_write(gdb.guest, addr, tmp, len) < 0) {
++    pthread_mutex_lock(&mmap_lock);
++    int write_result = guest_write(gdb.guest, addr, tmp, len);
++    pthread_mutex_unlock(&mmap_lock);
++    if (write_result < 0) {
+         free(tmp);
+         rsp_reply_error(14);
+         return;
+--- a/src/syscall_shm.c
++++ b/src/syscall_shm.c
+@@ -883,13 +883,17 @@
+ int
+ hl_shm_fork_import(guest_t *g, const hl_shm_fork_rec_t *in, int n)
+ {
+-    if (!in || n <= 0) return 0;
+-    if (n > HL_SHM_MAX) n = HL_SHM_MAX;
++    if (n < 0 || n > HL_SHM_MAX || (n && !in)) return -1;
++    if (!n) return 0;
++    hl_shm_seg_t *added[HL_SHM_MAX];
++    int nadded = 0;
+ 
+     /* Validate the entire inherited image before changing any Stage-2 entry. */
+     for (int i = 0; i < n; i++) {
+-        if (in[i].nattach <= 0 || in[i].nattach_va == 0) continue;
+-        if (!in[i].ipa_span || in[i].ipa > g->guest_size ||
++        if (in[i].nattach < 0 || in[i].nattach_va < 0 ||
++            in[i].nattach_va > HL_SHM_MAX_ATTACH) return -1;
++        if (in[i].nattach == 0 || in[i].nattach_va == 0) continue;
++        if (!in[i].map_size || !in[i].ipa_span || in[i].ipa > g->guest_size ||
+             in[i].ipa_span > g->guest_size - in[i].ipa ||
+             in[i].map_size > in[i].ipa_span ||
+             guest_control_gpa_overlap(g, in[i].ipa, in[i].ipa_span)) return -1;
+@@ -901,7 +905,8 @@
+     pthread_mutex_lock(&shm_lock);
+     for (int i = 0; i < n; i++) {
+         hl_shm_seg_t *s = alloc_slot();
+-        if (!s) break;
++        if (!s) goto rollback;
++        added[nadded++] = s;
+ 
+         s->host_shmid   = in[i].host_shmid;
+         s->nattach      = in[i].nattach;
+@@ -931,8 +936,7 @@
+          * genuinely shared rather than copied. */
+         void *host = shmat(in[i].host_shmid, NULL, 0);
+         if (host == (void *)(intptr_t)-1) {
+-            memset(s, 0, sizeof(*s));
+-            continue;
++            goto rollback;
+         }
+ 
+         s->ipa          = in[i].ipa;
+@@ -940,17 +944,15 @@
+ 
+         /* Re-establish the Stage-2 override at the same IPA. The guest page
+          * tables came across with the memory image and already point here. */
+-        hv_vm_unmap(s->ipa, s->ipa_span);
++        if (hv_vm_unmap(s->ipa, s->ipa_span) != HV_SUCCESS) goto rollback;
++        s->stage2_stolen = 1;
+         hv_return_t hv = hv_vm_map(host, s->ipa, s->map_size,
+                                    HV_MEMORY_READ | HV_MEMORY_WRITE);
+         if (hv != HV_SUCCESS) {
+             fprintf(stderr,
+                     "hl: shm fork import: hv_vm_map ipa=0x%llx sz=0x%zx → %d\n",
+                     (unsigned long long)s->ipa, s->map_size, (int)hv);
+-            hl_shm_restore_stage2(g, s->ipa, s->ipa_span);
+-            shmdt(host);
+-            memset(s, 0, sizeof(*s));
+-            continue;
++            goto rollback;
+         }
+         s->stage2_stolen = 1;
+     }
+@@ -958,4 +960,16 @@
+     hl_shm_ensure_hook();   /* gva_resolve must consult the segment table */
+     g->need_tlbi = 1;
+     return 0;
+-}
++rollback:
++    /* Keep pre-existing slots intact, but discard every slot added by this
++     * import. The child must never execute with primary bytes substituted
++     * for an inherited shared object after a partial failure. */
++    while (nadded) {
++        hl_shm_seg_t *s = added[--nadded];
++        if (s->stage2_stolen) hl_shm_restore_stage2(g, s->ipa, s->ipa_span);
++        if (s->host_addr) (void)shmdt(s->host_addr);
++        memset(s, 0, sizeof(*s));
++    }
++    pthread_mutex_unlock(&shm_lock);
++    return -1;
++}

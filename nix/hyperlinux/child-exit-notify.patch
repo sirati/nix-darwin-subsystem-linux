@@ -1,0 +1,323 @@
+--- a/src/syscall_proc.h
++++ b/src/syscall_proc.h
+@@ -16,6 +16,7 @@
+ #include <Hypervisor/Hypervisor.h>
+ #include <stdint.h>
+ #include <sys/types.h>
++#include <sys/resource.h>
+ #include "guest.h"
+ #include "elf.h"
+ 
+@@ -92,6 +93,7 @@
+     int     exited;     /* 1 if child has exited */
+     int     exit_status;/* Linux wait status; host kind is converted explicitly */
+     int     status_fd;  /* Private fork terminal channel, -1 when absent/consumed */
++    struct rusage usage; /* Cached by the single serialized native reaper */
+ } proc_entry_t;
+ 
+ /* Register a child process in the process table.
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -72,6 +72,11 @@
+ /* Process table for tracking fork children */
+ static proc_entry_t proc_table[PROC_TABLE_SIZE];
+ static int64_t next_guest_pid = 2;
++static int child_watcher_started;
++static void *proc_child_watch(void *unused);
++typedef struct { int64_t pid; int status; } child_notice;
++static child_notice child_notices[PROC_TABLE_SIZE];
++static unsigned child_notice_count;
+ static pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER; /* Lock order: 6 */
+ static pthread_cond_t  pid_cond = PTHREAD_COND_INITIALIZER;  /* Signaled on child exit */
+ 
+@@ -401,12 +406,22 @@
+     }
+     for (int i = 0; i < PROC_TABLE_SIZE; i++) {
+         if (!proc_table[i].active) {
++            if (!child_watcher_started) {
++                pthread_t watcher;
++                if (pthread_create(&watcher, NULL, proc_child_watch, NULL)) {
++                    pthread_mutex_unlock(&pid_lock); return -1;
++                }
++                (void)pthread_detach(watcher);
++                child_watcher_started = 1;
++            }
++            memset(&proc_table[i], 0, sizeof(proc_table[i]));
+             proc_table[i].active = 1;
+             proc_table[i].host_pid = host_pid;
+             proc_table[i].guest_pid = guest_pid_val;
+             proc_table[i].exited = 0;
+             proc_table[i].exit_status = 0;
+             proc_table[i].status_fd = status_fd;
++            pthread_cond_broadcast(&pid_cond);
+             pthread_mutex_unlock(&pid_lock);
+             return 0;
+         }
+@@ -612,14 +627,54 @@
+ /* Terminal private-fd reads are bounded and nonblocking. Caller owns pid_lock.
+  * Consuming waiters remove the identity before copying results to guest memory,
+  * so a second waiter cannot observe the same terminal event. */
+-static int proc_collect_status_unlocked(proc_entry_t *p,int host_status) {
++static int proc_collect_status_unlocked(proc_entry_t *p,int host_status, const struct rusage *usage) {
+     if (!WIFEXITED(host_status) && !WIFSIGNALED(host_status))
+         return hl_status_collect(-1,host_status);
+     if (!p->exited) {
+         p->exit_status=hl_status_collect(p->status_fd,host_status);
+         p->status_fd=-1; p->exited=1;
++        if (usage) p->usage=*usage;
++        /* Standard SIGCHLD may coalesce. Preserve the first queued child's
++         * siginfo if more than one batch completes before publication. */
++        if (child_notice_count < PROC_TABLE_SIZE)
++            child_notices[child_notice_count++]=(child_notice){p->guest_pid,p->exit_status};
++        pthread_cond_broadcast(&pid_cond);
+     }
+     return p->exit_status;
++}
++
++/* Reap only registered exact native PIDs, under the same lock as wait4,
++ * waitid and vfork. Cache status/rusage without consuming guest identities.
++ * Signal delivery takes sig_lock before thread_lock: never do it while
++ * holding pid_lock. The observer owns no guest-memory pointer or vCPU. */
++static void *proc_child_watch(void *unused) {
++    (void)unused;
++    for (;;) {
++        child_notice notices[PROC_TABLE_SIZE];
++        pthread_mutex_lock(&pid_lock);
++        for (int i=0; i<PROC_TABLE_SIZE; i++) {
++            proc_entry_t *p=&proc_table[i];
++            if (!p->active || p->exited) continue;
++            int status;
++            struct rusage usage={0};
++            pid_t got=wait4(p->host_pid,&status,WNOHANG,&usage);
++            if (got==p->host_pid) (void)proc_collect_status_unlocked(p,status,&usage);
++        }
++        unsigned count=child_notice_count;
++        memcpy(notices,child_notices,count*sizeof(*notices));
++        child_notice_count=0;
++        pthread_mutex_unlock(&pid_lock);
++        for (unsigned i=0; i<count; i++)
++            signal_queue_child_exit(notices[i].pid,notices[i].status);
++        pthread_mutex_lock(&pid_lock);
++        struct timespec deadline;
++        clock_gettime(CLOCK_REALTIME,&deadline);
++        deadline.tv_nsec+=10000000;
++        if (deadline.tv_nsec>=1000000000) {deadline.tv_sec++;deadline.tv_nsec-=1000000000;}
++        (void)pthread_cond_timedwait(&pid_cond,&pid_lock,&deadline);
++        pthread_mutex_unlock(&pid_lock);
++    }
++    return NULL;
+ }
+ /* VFORK waits for termination without consuming the guest's waitable identity.
+  * The host reap and cache publication use the same lock as wait4/waitid, so a
+@@ -633,9 +688,10 @@
+                 proc_table[i].guest_pid==guest_pid_val) { p=&proc_table[i]; break; }
+         if (!p || p->exited) { pthread_mutex_unlock(&pid_lock); return 0; }
+         int status;
+-        pid_t ret=waitpid(host_pid,&status,WNOHANG);
++        struct rusage usage={0};
++        pid_t ret=wait4(host_pid,&status,WNOHANG,&usage);
+         if (ret>0) {
+-            (void)proc_collect_status_unlocked(p,status);
++            (void)proc_collect_status_unlocked(p,status,&usage);
+             pthread_cond_broadcast(&pid_cond);
+             pthread_mutex_unlock(&pid_lock); return 0;
+         }
+@@ -658,7 +714,9 @@
+     int32_t ls=status;
+     if (status_gva && guest_write(g,status_gva,&ls,sizeof(ls))<0) return -LINUX_EFAULT;
+     if (rusage_gva && write_rusage_to_guest(g,rusage_gva,ru)<0) return -LINUX_EFAULT;
+-    signal_queue(LINUX_SIGCHLD);
++    /* Terminal child notification is published by the exit observer, even
++     * when the guest has not called a wait syscall. Keep legacy stop events. */
++    if (!WIFEXITED(status) && !WIFSIGNALED(status)) signal_queue(LINUX_SIGCHLD);
+     return gpid;
+ }
+ 
+@@ -682,11 +740,11 @@
+             int64_t gpid=p->guest_pid;
+             int status;
+             struct rusage ru={0};
+-            if (p->exited) status=p->exit_status;
++            if (p->exited) {status=p->exit_status;ru=p->usage;}
+             else {
+                 /* WNOHANG prevents blocking while serializing native reaping.
+                  * A child PID cannot be reused/registered between reap and claim. */
+-                pid_t ret=wait4(p->host_pid,&status,mac_options,rusage_gva ? &ru : NULL);
++                pid_t ret=wait4(p->host_pid,&status,mac_options,&ru);
+                 if (ret==0) continue;
+                 if (ret<0) {
+                     int error=errno;
+@@ -695,7 +753,7 @@
+                     pthread_mutex_unlock(&pid_lock);
+                     errno=error; return linux_errno();
+                 }
+-                status=proc_collect_status_unlocked(p,status);
++                status=proc_collect_status_unlocked(p,status,&ru);
+             }
+             if (p->exited) p->active=0;
+             pthread_mutex_unlock(&pid_lock);
+@@ -783,9 +841,10 @@
+                 status = proc_table[i].exit_status;
+                 ret = proc_table[i].host_pid;
+             } else {
+-                ret=waitpid(proc_table[i].host_pid,&status,WNOHANG);
++                struct rusage usage={0};
++                ret=wait4(proc_table[i].host_pid,&status,WNOHANG,&usage);
+                 if (ret<=0) continue;
+-                status=proc_collect_status_unlocked(&proc_table[i],status);
++                status=proc_collect_status_unlocked(&proc_table[i],status,&usage);
+             }
+ 
+             if (!(options & LINUX_WNOWAIT)) proc_table[i].active=0;
+--- a/src/syscall_signal.h
++++ b/src/syscall_signal.h
+@@ -230,6 +230,8 @@
+ 
+ /* Consume (clear) a pending signal. Used by signalfd reads. */
+ void signal_consume(int signum);
++void signal_queue_child_exit(int64_t child_pid, int linux_wait_status);
++void signal_pending_info(int signum, linux_siginfo_t *out);
+ 
+ /* Check if any unblocked signal is pending. */
+ int signal_pending(void);
+--- a/src/syscall_signal.c
++++ b/src/syscall_signal.c
+@@ -14,6 +14,8 @@
+  */
+ #include "hl_user_regs.h"
+ #include "syscall_signal.h"
++#include "hl_ns.h"
++/* Linux wait statuses are decoded explicitly: macOS <sys/wait.h> defines sa_handler. */
+ #include "hl_status.h"
+ #include "syscall.h"        /* LINUX_E* errno constants */
+ #include "syscall_fd.h"     /* signalfd_notify */
+@@ -43,6 +45,8 @@
+  * Both are guarded by sig_lock. */
+ static int64_t sig_target_tid[LINUX_NSIG + 1];
+ static int32_t sig_si_code[LINUX_NSIG + 1];
++static linux_siginfo_t sig_child_info;
++static int sig_child_info_valid;
+ 
+ /* ---------- Per-thread pending fault info ----------
+  * When a synchronous fault (BRK, segfault, etc.) needs to deliver a signal,
+@@ -193,7 +197,8 @@
+     signal_queue_directed(signum, 0, LINUX_SI_USER);
+ }
+ 
+-void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
++static void signal_queue_internal(int signum, int64_t target_tid, int si_code,
++                                   const linux_siginfo_t *child_info) {
+     if (signum < 1 || signum > LINUX_NSIG) return;
+     pthread_mutex_lock(&sig_lock);
+     int was_pending = (sig_state.pending & sig_bit(signum)) != 0;
+@@ -211,6 +216,10 @@
+     if (!was_pending) {
+         sig_target_tid[signum] = target_tid;
+         sig_si_code[signum] = si_code;
++        if (signum==LINUX_SIGCHLD) {
++            sig_child_info_valid=child_info!=NULL;
++            if (child_info) sig_child_info=*child_info;
++        }
+     } else if (sig_target_tid[signum] != target_tid) {
+         sig_target_tid[signum] = 0;
+         /* Deliberately keep the already-pending instance's si_code. There is
+@@ -226,7 +235,7 @@
+ 
+     /* Notify any signalfd instances whose mask includes this signal.
+      * This makes the signalfd pipe readable so poll/epoll sees it. */
+-    signalfd_notify(signum);
++    if (!was_pending || signum>=LINUX_SIGRTMIN) signalfd_notify(signum);
+ 
+     /* Force all vCPUs out of hv_vcpu_run() so the signal can be
+      * delivered promptly — even if the guest is in a tight loop
+@@ -239,6 +248,34 @@
+      * waiting indefinitely returns and reaches its delivery point. Without
+      * this a directed signal to such a thread is never observed. */
+     wakeup_pipe_signal();
++}
++
++void signal_queue_directed(int signum, int64_t target_tid, int si_code) {
++    signal_queue_internal(signum,target_tid,si_code,NULL);
++}
++
++void signal_queue_child_exit(int64_t child_pid, int status) {
++    linux_siginfo_t info={0};
++    info.si_signo=LINUX_SIGCHLD;
++    info.si_pid=(int32_t)child_pid;
++    info.si_uid=(int32_t)hl_ns_uid();
++    int32_t value;
++    if (!(status & 0x7f)) {info.si_code=1;value=(status >> 8) & 0xff;}
++    else {info.si_code=(status & 0x80)?3:2;value=status & 0x7f;}
++    memcpy(info._pad,&value,sizeof(value)); /* Linux si_status at offset 24 */
++    signal_queue_internal(LINUX_SIGCHLD,0,info.si_code,&info);
++}
++
++void signal_pending_info(int signum, linux_siginfo_t *out) {
++    memset(out,0,sizeof(*out));
++    if (signum<1 || signum>LINUX_NSIG) return;
++    /* Namespace lookup takes its own mutex; keep it outside sig_lock. */
++    int32_t uid=(int32_t)hl_ns_uid();
++    pthread_mutex_lock(&sig_lock);
++    out->si_signo=signum;out->si_code=sig_si_code[signum];
++    out->si_pid=(int32_t)proc_get_pid();out->si_uid=uid;
++    if (signum==LINUX_SIGCHLD && sig_child_info_valid) *out=sig_child_info;
++    pthread_mutex_unlock(&sig_lock);
+ }
+ 
+ void signal_set_fault_info(int si_code, uint64_t addr, uint64_t esr) {
+@@ -261,6 +298,8 @@
+     } else {
+         sig_state.pending &= ~sig_bit(signum);
+     }
++    if (signum==LINUX_SIGCHLD && !(sig_state.pending & sig_bit(signum)))
++        sig_child_info_valid=0;
+     pthread_mutex_unlock(&sig_lock);
+ }
+ 
+@@ -800,6 +839,7 @@
+     uint64_t *saved_ptr = thread_saved_blocked_ptr();
+     int *valid_ptr = thread_saved_valid_ptr();
+     int signum, delivered_si_code;
++    linux_siginfo_t child_info={0};
+     if (forced) {
+         /* A synchronous fault belongs to this exact vCPU. Do not
+          * enqueue/coalesce it or select an unrelated lower pending signal.
+@@ -838,9 +878,11 @@
+         /* si_code travels with the pending instance; clear the routing state
+          * once the last instance is dequeued. */
+         delivered_si_code = sig_si_code[signum];
++        if (signum==LINUX_SIGCHLD && sig_child_info_valid) child_info=sig_child_info;
+         if ((sig_state.pending & sig_bit(signum)) == 0) {
+             sig_target_tid[signum] = 0;
+             sig_si_code[signum] = LINUX_SI_USER;
++            if (signum==LINUX_SIGCHLD) sig_child_info_valid=0;
+         }
+     }
+ 
+@@ -898,6 +940,8 @@
+     frame.info.si_signo = signum;
+     if (forced) {
+         frame.info = *forced;
++    } else if (child_info.si_signo==LINUX_SIGCHLD) {
++        frame.info=child_info;
+     } else if (pending_fault.valid) {
+         frame.info.si_code = pending_fault.si_code;
+         /* si_addr overlaps si_pid/si_uid at offset 16 in the siginfo union.
+--- a/src/syscall_fd.c
++++ b/src/syscall_fd.c
+@@ -803,9 +803,12 @@
+         linux_signalfd_siginfo_t info;
+         memset(&info, 0, sizeof(info));
+         info.ssi_signo = (uint32_t)signum;
+-        info.ssi_code = LINUX_SI_USER;
+-        info.ssi_pid = (uint32_t)proc_get_pid();
+-        info.ssi_uid = 1000;
++        linux_siginfo_t pending;
++        signal_pending_info(signum,&pending);
++        info.ssi_code=pending.si_code;
++        info.ssi_pid=(uint32_t)pending.si_pid;
++        info.ssi_uid=(uint32_t)pending.si_uid;
++        if (signum==LINUX_SIGCHLD) memcpy(&info.ssi_status,pending._pad,sizeof(info.ssi_status));
+ 
+         uint64_t off = total * sizeof(linux_signalfd_siginfo_t);
+         if (guest_write(g, buf_gva + off, &info, sizeof(info)) < 0)

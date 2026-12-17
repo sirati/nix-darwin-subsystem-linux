@@ -1,0 +1,80 @@
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+index 55f8324..62ab438 100644
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -462,6 +462,7 @@ int64_t sys_ptrace(guest_t *g, uint64_t request, int64_t pid,
+         if (target->ptrace_stopped)
+             return 0;  /* Already stopped */
+ 
++        atomic_store(&target->ptrace_interrupt, 1);
+         return thread_interrupt_tid(pid) ? 0 : -LINUX_ESRCH;
+     }
+ 
+@@ -1905,7 +1906,10 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+             /* PTRACE_INTERRUPT: if this thread is ptraced and not already
+              * stopped, enter ptrace-stop so the tracer can inspect state.
+              * This handles hv_vcpus_exit from sys_ptrace PTRACE_INTERRUPT. */
+-            if (current_thread->ptraced && !current_thread->ptrace_stopped) {
++            /* Signals, wait-status SIGCHLD and fork quiesce also cancel the
++             * vCPU. Only an explicit PTRACE_INTERRUPT is an interrupt stop. */
++            if (current_thread->ptraced && !current_thread->ptrace_stopped &&
++                atomic_exchange(&current_thread->ptrace_interrupt, 0)) {
+                 if (verbose)
+                     fprintf(stderr, "%s: ptrace interrupt → ptrace-stop\n",
+                             prefix);
+diff --git a/src/thread.c b/src/thread.c
+index 1e386eb..7f2630d 100644
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -438,8 +438,20 @@ int thread_ptrace_stop(thread_entry_t *t, int sig) {
+     for (int i = 0; i < 31; i++)
+         t->ptrace_regs.regs[i] = vcpu_get_gpr(t->vcpu, (unsigned)i);
+     t->ptrace_regs.sp     = vcpu_get_sysreg(t->vcpu, HV_SYS_REG_SP_EL0);
+-    t->ptrace_regs.pc     = vcpu_get_sysreg(t->vcpu, HV_SYS_REG_ELR_EL1);
+-    t->ptrace_regs.pstate = vcpu_get_sysreg(t->vcpu, HV_SYS_REG_SPSR_EL1);
++    /* A vCPU canceled while running user code is still at EL0: its user
++     * context is the live PC/PSTATE and the banked EL1 copies are stale. */
++    uint64_t live_pstate = 0;
++    hv_vcpu_get_reg(t->vcpu, HV_REG_CPSR, &live_pstate);
++    t->ptrace_live = (live_pstate & 0xf) == 0;
++    if (t->ptrace_live) {
++        uint64_t live_pc = 0;
++        hv_vcpu_get_reg(t->vcpu, HV_REG_PC, &live_pc);
++        t->ptrace_regs.pc     = live_pc;
++        t->ptrace_regs.pstate = live_pstate;
++    } else {
++        t->ptrace_regs.pc     = vcpu_get_sysreg(t->vcpu, HV_SYS_REG_ELR_EL1);
++        t->ptrace_regs.pstate = vcpu_get_sysreg(t->vcpu, HV_SYS_REG_SPSR_EL1);
++    }
+ 
+     /* Enter ptrace-stop state */
+     t->ptrace_stopped   = 1;
+@@ -460,8 +472,13 @@ int thread_ptrace_stop(thread_entry_t *t, int sig) {
+         for (int i = 0; i < 31; i++)
+             vcpu_set_gpr(t->vcpu, (unsigned)i, t->ptrace_regs.regs[i]);
+         vcpu_set_sysreg(t->vcpu, HV_SYS_REG_SP_EL0,   t->ptrace_regs.sp);
+-        vcpu_set_sysreg(t->vcpu, HV_SYS_REG_ELR_EL1,  t->ptrace_regs.pc);
+-        vcpu_set_sysreg(t->vcpu, HV_SYS_REG_SPSR_EL1, t->ptrace_regs.pstate);
++        if (t->ptrace_live) {
++            hv_vcpu_set_reg(t->vcpu, HV_REG_PC, t->ptrace_regs.pc);
++            hv_vcpu_set_reg(t->vcpu, HV_REG_CPSR, t->ptrace_regs.pstate);
++        } else {
++            vcpu_set_sysreg(t->vcpu, HV_SYS_REG_ELR_EL1,  t->ptrace_regs.pc);
++            vcpu_set_sysreg(t->vcpu, HV_SYS_REG_SPSR_EL1, t->ptrace_regs.pstate);
++        }
+         t->ptrace_regs_dirty = 0;
+     }
+ 
+diff --git a/src/thread.h b/src/thread.h
+index c815c6e..c220ed0 100644
+--- a/src/thread.h
++++ b/src/thread.h
+@@ -64,6 +64,8 @@ typedef struct {
+     int             ptraced;          /* Non-zero if being traced */
+     int64_t         tracer_tid;       /* TID of tracing thread */
+     int             ptrace_stopped;   /* Non-zero when in ptrace-stop */
++    _Atomic int     ptrace_interrupt; /* PTRACE_INTERRUPT pending; other cancels are not stops */
++    int             ptrace_live;      /* Stop context is live EL0 PC/PSTATE, not ELR/SPSR_EL1 */
+     int             ptrace_stop_sig;  /* Signal that caused the stop */
+     pthread_cond_t  ptrace_cond;      /* Tracee stopped → tracer wakes */
+     pthread_cond_t  resume_cond;      /* Tracer CONT → tracee wakes */

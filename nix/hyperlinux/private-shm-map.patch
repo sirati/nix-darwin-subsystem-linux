@@ -1,0 +1,86 @@
+diff --git a/src/syscall.c b/src/syscall.c
+index 4324f8f..584c21e 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -51,6 +51,7 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <sys/stat.h>
++#include <sys/mman.h>
+ #include <sys/file.h>           /* flock() */
+ #include <dirent.h>
+ #include <time.h>
+@@ -657,6 +658,37 @@ static int64_t sys_brk(guest_t *g, uint64_t addr) {
+     return (int64_t)guest_ipa(g, g->brk_current);
+ }
+ 
++/* Contents of a private file mapping, which is a snapshot of the file.
++ * pread() suffices for ordinary files. Darwin POSIX shared-memory objects
++ * (shm_open), which native peers such as the compositor use for sealed
++ * protocol tables and keymaps, refuse pread() with ESPIPE (read() with ENXIO)
++ * and can only be mapped. For those, map the requested range natively, copy
++ * it and unmap. Pages past the object's end stay as the caller zeroed them. */
++static ssize_t private_file_read(int host_fd, void *dst, size_t len, off_t off) {
++    ssize_t nr = pread(host_fd, dst, len, off);
++    if (nr >= 0 || (errno != ESPIPE && errno != ENXIO)) return nr;
++    int saved = errno;
++    struct stat st;
++    if (fstat(host_fd, &st) != 0 || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) ||
++        S_ISCHR(st.st_mode) || off < 0) {
++        errno = saved;
++        return -1;
++    }
++    if (off >= st.st_size || len == 0) return 0;
++    if ((uint64_t)len > (uint64_t)(st.st_size - off)) len = (size_t)(st.st_size - off);
++    off_t page = (off_t)getpagesize();
++    off_t base = off - off % page;
++    size_t span = (size_t)(off - base) + len;
++    void *view = mmap(NULL, span, PROT_READ, MAP_SHARED, host_fd, base);
++    if (view == MAP_FAILED) {
++        errno = saved;
++        return -1;
++    }
++    memcpy(dst, (const uint8_t *)view + (off - base), len);
++    munmap(view, span);
++    return (ssize_t)len;
++}
++
+ /* Handle MAP_FIXED at high virtual addresses (above primary guest buffer).
+  * Rosetta's JIT translator mmaps its internal data structures (slab allocator,
+  * translation cache) at high VAs like 0xf00000000000 (240TB). We allocate
+@@ -872,7 +904,7 @@ static int64_t sys_mmap_high_va(guest_t *g, uint64_t va, uint64_t length,
+ 
+         if (!is_anon) {
+             if (host_fd < 0) return -LINUX_EBADF;
+-            ssize_t nr = pread(host_fd, ptr, chunk,
++            ssize_t nr = private_file_read(host_fd, ptr, chunk,
+                                offset + (int64_t)written);
+             if (nr < 0) return linux_errno();
+         }
+@@ -957,7 +989,7 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+             /* File-backed: pread data into kbuf */
+             if (!is_anon) {
+                 if (host_fd < 0) return -LINUX_EBADF;
+-                ssize_t nr = pread(host_fd, (uint8_t *)g->kbuf_base + koff,
++                ssize_t nr = private_file_read(host_fd, (uint8_t *)g->kbuf_base + koff,
+                                    length, offset);
+                 if (nr < 0) return linux_errno();
+             } else {
+@@ -1060,7 +1092,7 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+                  * Linux MAP_FIXED semantics: pages beyond EOF are zeroed. */
+                 memset((uint8_t *)g->host_base + result_off, 0, length);
+                 if (host_fd < 0) return -LINUX_EBADF;
+-                ssize_t nr = pread(host_fd, (uint8_t *)g->host_base + result_off,
++                ssize_t nr = private_file_read(host_fd, (uint8_t *)g->host_base + result_off,
+                                    length, offset);
+                 if (nr < 0) return linux_errno();
+             }
+@@ -1195,7 +1227,7 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+      * data is faulted in when mprotect makes the pages accessible. */
+     if (!is_anon && fd >= 0 && !is_prot_none) {
+         if (host_fd < 0) return -LINUX_EBADF;
+-        ssize_t nr = pread(host_fd, (uint8_t *)g->host_base + result_off,
++        ssize_t nr = private_file_read(host_fd, (uint8_t *)g->host_base + result_off,
+                            length, offset);
+         if (nr < 0) return linux_errno();
+     }

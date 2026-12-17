@@ -1,0 +1,27 @@
+[package]
+name = "wc-hl-container"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Rust container manager, cgroupfs v2, namespaces, seccomp, cross-box eventfd, and Binder for Hyper Linux"
+
+[lib]
+name = "wc_hl_container"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wc-hl-manager"
+path = "src/bin/wc-hl-manager.rs"
+
+[[bin]]
+name = "wc-macos-app-launch"
+path = "src/bin/wc-macos-app-launch.rs"
+
+[[bin]]
+name = "wc-linux-hw-bridge"
+path = "src/bin/wc-linux-hw-bridge.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+dwsl-drm.workspace = true

@@ -1,0 +1,217 @@
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 111f0cd..94b90d6 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -53,8 +53,9 @@
+ /* Magic values for IPC frame delimiters */
+ #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
+ #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
+-#define IPC_VERSION       10           /* v10: explicit guest status and run commit */
++#define IPC_VERSION       11           /* v11: child acknowledges its COW mapping */
+ #define IPC_MAGIC_RUN     0x484C5255U   /* "HLRU" */
++#define IPC_MAGIC_MAPPED  0x484C4D50U   /* "HLMP": child holds its COW snapshot */
+ #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
+ #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
+ 
+@@ -354,6 +355,15 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+             close(ipc_fd);
+             return 1;
+         }
++        /* The parent keeps siblings parked and page tables locked until
++         * this private mapping exists; only then is the snapshot fixed. */
++        uint32_t mapped = IPC_MAGIC_MAPPED;
++        if (ipc_write_all(ipc_fd, &mapped, sizeof(mapped)) < 0) {
++            fprintf(stderr, "hl: fork-child: failed to acknowledge COW mapping\n");
++            guest_destroy(&g);
++            close(ipc_fd);
++            return 1;
++        }
+         if (verbose)
+             fprintf(stderr, "hl: fork-child: COW fork via shm fd\n");
+     } else {
+@@ -1611,15 +1621,21 @@ static void *vm_clone_thread_run(void *arg) {
+  * pre-fix combined frame for this path was ~900KB (FD table + VFS mount
+  * arrays on stack) and host-SIGBUS'd (___chkstk_darwin) when mpg123 cloned
+  * a decode thread from a worker. Large arrays are heap-allocated below. */
++static void fork_quiesce_release(int *held) { if (*held) thread_quiesce_end(); }
++static void fork_mmap_release(int *held) { if (*held) pthread_mutex_unlock(&mmap_lock); }
++
+ __attribute__((noinline))
+ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+                               int verbose) {
+-    /* The upstream snapshot is not an atomic stop-the-world operation.
+-     * A lone caller cannot race a new thread creation: only existing guest
+-     * threads can issue clone. Reject multi-vCPU fork instead of transferring
+-     * mixed private-memory, descriptor and external-view generations. */
+-    if (thread_active_count() != 1 || thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
++    /* Live DRM descriptions and shared-VM clones have no fork semantics. */
++    if (thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
+         return -LINUX_EAGAIN;
++    /* Sibling vCPUs park before their next guest entry. With page tables
++     * locked until the child acknowledges its MAP_PRIVATE view, the child
++     * gets one point-in-time image, as a Linux fork does. */
++    thread_quiesce_begin();
++    int quiesced __attribute__((cleanup(fork_quiesce_release))) = 1;
++    int mapping_locked __attribute__((cleanup(fork_mmap_release))) = 0;
+ 
+     /* We only support fork-like clone (SIGCHLD) and posix_spawn-like
+      * clone (CLONE_VM|CLONE_VFORK|SIGCHLD) */
+@@ -1751,6 +1767,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+      * MAP_FIXED remap invalidates it. The parent's vCPU then reads stale
+      * memory, causing corrupted syscall data (EFAULT on writev). */
+ 
++    /* Lock order: mmap_lock(1) is the first lock this path takes. */
++    if (use_shm) { pthread_mutex_lock(&mmap_lock); mapping_locked = 1; }
++
+     /* Header */
+     ipc_header_t hdr = {
+         .magic = IPC_MAGIC_HEADER,
+@@ -1791,6 +1810,13 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+             close(ipc_sock);
+             return -LINUX_ENOMEM;
+         }
++        uint32_t mapped = 0;
++        if (ipc_read_all(ipc_sock, &mapped, sizeof(mapped)) < 0 || mapped != IPC_MAGIC_MAPPED) {
++            fprintf(stderr, "hl: clone: child did not map its COW snapshot\n");
++            close(ipc_sock);
++            return -LINUX_ENOMEM;
++        }
++        pthread_mutex_unlock(&mmap_lock); mapping_locked = 0;
+     }
+ 
+     /* Registers -- capture current vCPU state */
+@@ -2337,6 +2363,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     }
+     close(run_fd);
+ 
++    /* Linux suspends only the vfork caller, not its siblings. */
++    thread_quiesce_end(); quiesced = 0;
++
+     /* Step 7: For CLONE_VFORK, wait until child exits or execs.
+      * Since we can't detect exec, just wait for child to exit for now.
+      * This is correct for posix_spawn: child execs immediately. */
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+index da26c3d..55f8324 100644
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -945,7 +945,10 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+                 break;
+             }
+         }
+-        HV_CHECK_CTX(hv_vcpu_run(vcpu), vcpu, g);
++        thread_guest_enter();
++        hv_return_t run_result = hv_vcpu_run(vcpu);
++        thread_guest_leave();
++        HV_CHECK_CTX(run_result, vcpu, g);
+ 
+         /* Main: disarm timeout */
+         if (watchdog)
+diff --git a/src/thread.c b/src/thread.c
+index 41aaf59..1e386eb 100644
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -23,6 +23,8 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <signal.h>
++#include <stdatomic.h>
++#include <time.h>
+ 
+ /* ---------- Thread table ---------- */
+ 
+@@ -621,3 +623,67 @@ void thread_exec_end(int *scope) {
+ }
+ 
+ void thread_notify_exit_locked(void) { pthread_cond_broadcast(&thread_exit_cond); }
++
++static _Atomic int quiesce_requested;
++static pthread_mutex_t quiesce_lock = PTHREAD_MUTEX_INITIALIZER; /* one forker */
++static pthread_mutex_t park_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t park_cond = PTHREAD_COND_INITIALIZER;
++
++void thread_guest_enter(void) {
++    thread_entry_t *t = current_thread;
++    if (!t) return;
++    for (;;) {
++        atomic_store(&t->in_guest, 1);
++        if (!atomic_load(&quiesce_requested)) return;
++        atomic_store(&t->in_guest, 0);
++        pthread_mutex_lock(&park_lock);
++        pthread_cond_broadcast(&park_cond);
++        while (atomic_load(&quiesce_requested))
++            pthread_cond_wait(&park_cond, &park_lock);
++        pthread_mutex_unlock(&park_lock);
++    }
++}
++
++void thread_guest_leave(void) {
++    thread_entry_t *t = current_thread;
++    if (!t) return;
++    atomic_store(&t->in_guest, 0);
++    if (atomic_load(&quiesce_requested)) {
++        pthread_mutex_lock(&park_lock);
++        pthread_cond_broadcast(&park_cond);
++        pthread_mutex_unlock(&park_lock);
++    }
++}
++
++void thread_quiesce_begin(void) {
++    pthread_mutex_lock(&quiesce_lock);
++    atomic_store(&quiesce_requested, 1);
++    for (;;) {
++        int busy = 0;
++        pthread_mutex_lock(&thread_lock);
++        for (int i = 0; i < MAX_THREADS; i++) {
++            thread_entry_t *t = &thread_table[i];
++            if (!t->active || t == current_thread || !atomic_load(&t->in_guest)) continue;
++            busy = 1;
++            /* A kick before entry may be lost; the next scan repeats it. */
++            if (t->vcpu_valid) hv_vcpus_exit(&t->vcpu, 1);
++        }
++        pthread_mutex_unlock(&thread_lock);
++        if (!busy) return;
++        struct timespec deadline;
++        clock_gettime(CLOCK_REALTIME, &deadline);
++        deadline.tv_nsec += 1000000;
++        if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
++        pthread_mutex_lock(&park_lock);
++        pthread_cond_timedwait(&park_cond, &park_lock, &deadline);
++        pthread_mutex_unlock(&park_lock);
++    }
++}
++
++void thread_quiesce_end(void) {
++    pthread_mutex_lock(&park_lock);
++    atomic_store(&quiesce_requested, 0);
++    pthread_cond_broadcast(&park_cond);
++    pthread_mutex_unlock(&park_lock);
++    pthread_mutex_unlock(&quiesce_lock);
++}
+diff --git a/src/thread.h b/src/thread.h
+index a1f090c..c815c6e 100644
+--- a/src/thread.h
++++ b/src/thread.h
+@@ -40,6 +40,7 @@ typedef struct {
+     _Atomic int seccomp_killed; /* Written under thread_lock, wait paths read atomically */
+     int64_t seccomp_tgid; /* Explicit group identity, including CLONE_VM groups */
+     int           active;          /* Non-zero while thread is running */
++    _Atomic int   in_guest;        /* Inside hv_vcpu_run; see thread_quiesce_begin */
+     /* Per-thread signal mask (POSIX requires each thread to have its own).
+      * Initialized to the parent's mask on clone, modified via rt_sigprocmask. */
+     uint64_t      blocked;         /* Signal mask for this thread */
+@@ -99,6 +100,15 @@ typedef struct {
+  * All syscall handlers can access per-thread state through this. */
+ extern _Thread_local thread_entry_t *current_thread;
+ 
++/* Fork snapshot quiesce. A vCPU thread publishes in_guest before it reads
++ * the request; a forker publishes the request before it scans in_guest.
++ * Siblings then park before their next guest entry until quiesce ends.
++ * Siblings blocked in host syscalls keep running host code, as in Linux. */
++void thread_guest_enter(void);
++void thread_guest_leave(void);
++void thread_quiesce_begin(void);
++void thread_quiesce_end(void);
++
+ /* Initialize the thread table. Call once before any thread operations. */
+ void thread_init(void);
+ 

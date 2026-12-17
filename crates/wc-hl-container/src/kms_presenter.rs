@@ -1,0 +1,3443 @@
+//! Pure-Rust Virtual KMS scanout presenter (`KmsPresenter`) for `wc-hl-manager`.
+//!
+//! Connects directly to `wc-compositor` over `AF_UNIX` speaking the raw Wayland
+//! wire protocol (`wl_compositor`, `wl_shm`, `xdg_wm_base`,
+//! `zwp_linux_dmabuf_v1`, `wl_seat`/`wl_keyboard`/`wl_pointer`) with zero
+//! external Cargo crates:
+//! - Presents `GemBacking::Prime` commits zero-copy via `zwp_linux_dmabuf_v1`
+//!   (registering retained native host token fds on `<wayland_socket>.prime`).
+//! - Presents `GemBacking::Dumb` commits via `wl_shm` pools backed by the
+//!   unlinked host dumb-buffer fds in [`DrmBroker`].
+//! - Updates the hardware cursor surface (`wl_pointer.set_cursor`) when the
+//!   virtual KMS cursor plane changes.
+//! - Translates `xdg_toplevel.configure(w, h)` into updated [`DrmModeInfo`]
+//!   modes on [`DrmBroker`] plus `HOTPLUG=1` broadcasts on [`UeventBroker`].
+//! - Forwards `wl_keyboard` and `wl_pointer` input events into [`EvdevBroker`].
+//!
+//! Blocks on a single `libc::poll` over `[wayland_fd, commit_wake_rfd,
+//! stop_wake_rfd]` with timeout `-1` for 0.0% idle CPU usage.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use dwsl_drm::kms::{
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DrmModeInfo, GemBacking, KmsCommitSink,
+    KmsScanoutCommit,
+};
+
+use crate::drm::{
+    DrmBroker, create_nonblock_pipe, drain_wake_pipe, set_nonblock_cloexec, signal_wake_pipe,
+};
+use crate::evdev::EvdevBroker;
+use crate::uevent::UeventBroker;
+
+// ---- Wayland core bootstrap ID ----
+
+pub const WL_DISPLAY: u32 = 1;
+const FIRST_CLIENT_ID: u32 = 2;
+const MAX_CLIENT_ID: u32 = 0xff00_0000;
+
+// ---- Wayland core + xdg-shell + linux-dmabuf-v1 wire opcodes ----
+
+pub const REQ_DISPLAY_SYNC: u16 = 0;
+pub const REQ_DISPLAY_GET_REGISTRY: u16 = 1;
+pub const EVT_DISPLAY_ERROR: u16 = 0;
+pub const EVT_DISPLAY_DELETE_ID: u16 = 1;
+
+pub const REQ_REGISTRY_BIND: u16 = 0;
+pub const EVT_REGISTRY_GLOBAL: u16 = 0;
+pub const EVT_REGISTRY_GLOBAL_REMOVE: u16 = 1;
+
+pub const EVT_CALLBACK_DONE: u16 = 0;
+
+pub const REQ_COMPOSITOR_CREATE_SURFACE: u16 = 0;
+
+pub const REQ_SHM_CREATE_POOL: u16 = 0;
+pub const REQ_SHM_POOL_CREATE_BUFFER: u16 = 0;
+pub const REQ_SHM_POOL_DESTROY: u16 = 1;
+
+pub const REQ_BUFFER_DESTROY: u16 = 0;
+pub const EVT_BUFFER_RELEASE: u16 = 0;
+
+pub const REQ_SURFACE_ATTACH: u16 = 1;
+pub const REQ_SURFACE_DAMAGE: u16 = 2;
+pub const REQ_SURFACE_FRAME: u16 = 3;
+pub const REQ_SURFACE_COMMIT: u16 = 6;
+pub const REQ_SURFACE_DAMAGE_BUFFER: u16 = 9;
+
+pub const REQ_WM_BASE_GET_XDG_SURFACE: u16 = 2;
+pub const REQ_WM_BASE_PONG: u16 = 3;
+pub const EVT_WM_BASE_PING: u16 = 0;
+
+pub const REQ_XDG_SURFACE_GET_TOPLEVEL: u16 = 1;
+pub const REQ_XDG_SURFACE_ACK_CONFIGURE: u16 = 4;
+pub const EVT_XDG_SURFACE_CONFIGURE: u16 = 0;
+
+pub const REQ_TOPLEVEL_SET_TITLE: u16 = 2;
+pub const REQ_TOPLEVEL_SET_APP_ID: u16 = 3;
+pub const EVT_TOPLEVEL_CONFIGURE: u16 = 0;
+pub const EVT_TOPLEVEL_CLOSE: u16 = 1;
+
+pub const REQ_DMABUF_CREATE_PARAMS: u16 = 1;
+pub const REQ_DMABUF_PARAMS_DESTROY: u16 = 0;
+pub const REQ_DMABUF_PARAMS_ADD: u16 = 1;
+pub const REQ_DMABUF_PARAMS_CREATE_IMMED: u16 = 3;
+
+pub const REQ_SEAT_GET_POINTER: u16 = 0;
+pub const REQ_SEAT_GET_KEYBOARD: u16 = 1;
+pub const EVT_SEAT_CAPABILITIES: u16 = 0;
+pub const SEAT_CAP_POINTER: u32 = 1;
+pub const SEAT_CAP_KEYBOARD: u32 = 2;
+
+pub const REQ_POINTER_SET_CURSOR: u16 = 0;
+pub const EVT_POINTER_ENTER: u16 = 0;
+pub const EVT_POINTER_LEAVE: u16 = 1;
+pub const EVT_POINTER_MOTION: u16 = 2;
+pub const EVT_POINTER_BUTTON: u16 = 3;
+pub const EVT_POINTER_AXIS: u16 = 4;
+pub const EVT_POINTER_FRAME: u16 = 5;
+pub const EVT_POINTER_AXIS_VALUE120: u16 = 9;
+
+pub const EVT_KEYBOARD_KEYMAP: u16 = 0;
+pub const EVT_KEYBOARD_ENTER: u16 = 1;
+pub const EVT_KEYBOARD_LEAVE: u16 = 2;
+pub const EVT_KEYBOARD_KEY: u16 = 3;
+pub const EVT_KEYBOARD_MODIFIERS: u16 = 4;
+pub const EVT_KEYBOARD_REPEAT_INFO: u16 = 5;
+
+pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+pub const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+
+pub const DEFAULT_KMS_WIDTH: u32 = 1280;
+pub const DEFAULT_KMS_HEIGHT: u32 = 800;
+pub const DEFAULT_KMS_TITLE: &str = "Waycompose Hyper Linux";
+pub const DEFAULT_KMS_APP_ID: &str = "org.waycompose.kms";
+
+/// Configuration for [`KmsPresenter`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KmsPresenterConfig {
+    pub prime_socket: Option<PathBuf>,
+    pub initial_width: u32,
+    pub initial_height: u32,
+    pub title: String,
+    pub app_id: String,
+}
+
+impl Default for KmsPresenterConfig {
+    fn default() -> Self {
+        Self {
+            prime_socket: None,
+            initial_width: DEFAULT_KMS_WIDTH,
+            initial_height: DEFAULT_KMS_HEIGHT,
+            title: DEFAULT_KMS_TITLE.to_string(),
+            app_id: DEFAULT_KMS_APP_ID.to_string(),
+        }
+    }
+}
+
+/// Derive the default `<wayland_socket>.prime` registration socket path.
+pub fn default_prime_socket_for(wayland_socket: &Path) -> PathBuf {
+    let mut os = wayland_socket.as_os_str().to_os_string();
+    os.push(".prime");
+    PathBuf::from(os)
+}
+
+/// Parse a `<WxH>` size flag (e.g. `"1280x800"`).
+pub fn parse_kms_size(raw: &str) -> Result<(u32, u32), String> {
+    let trimmed = raw.trim();
+    let Some((w_s, h_s)) = trimmed.split_once(['x', 'X']) else {
+        return Err(format!("--kms-size expects <WxH>, got {raw:?}"));
+    };
+    let w: u32 = w_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --kms-size width in {raw:?}"))?;
+    let h: u32 = h_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --kms-size height in {raw:?}"))?;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!(
+            "--kms-size dimensions must be within 1..=8192, got {w}x{h}"
+        ));
+    }
+    Ok((w, h))
+}
+
+/// Build the virtual connector mode list containing only the current
+/// host-window mode `(width, height)` as preferred (matching `virtio-gpu` /
+/// `qxl` virtual KMS connectors so compositors like Mutter drop the stale
+/// mode on hotplug and switch immediately to the resized dimensions).
+pub fn build_mode_list(width: u32, height: u32) -> Vec<DrmModeInfo> {
+    let w = width.clamp(1, u16::MAX as u32) as u16;
+    let h = height.clamp(1, u16::MAX as u32) as u16;
+    vec![DrmModeInfo::new(w, h, 60, true)]
+}
+
+// ---- Wayland wire encoding / decoding helpers ----
+
+fn wl_header(object: u32, opcode: u16, size: usize) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&object.to_ne_bytes());
+    out[4..8].copy_from_slice(&(((size as u32) << 16) | u32::from(opcode)).to_ne_bytes());
+    out
+}
+
+fn wl_msg(object: u32, opcode: u16, args: &[u32]) -> Vec<u8> {
+    let size = 8 + args.len() * 4;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&wl_header(object, opcode, size));
+    for &a in args {
+        out.extend_from_slice(&a.to_ne_bytes());
+    }
+    out
+}
+
+fn wl_push_string(body: &mut Vec<u8>, s: &str) {
+    let len = s.len() + 1;
+    body.extend_from_slice(&(len as u32).to_ne_bytes());
+    body.extend_from_slice(s.as_bytes());
+    body.push(0);
+    let pad = (4 - (len % 4)) % 4;
+    body.extend(std::iter::repeat_n(0u8, pad));
+}
+
+fn wl_finish(object: u32, opcode: u16, body: &[u8]) -> Vec<u8> {
+    let size = 8 + body.len();
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&wl_header(object, opcode, size));
+    out.extend_from_slice(body);
+    out
+}
+
+fn wl_bind(registry_id: u32, name: u32, interface: &str, version: u32, new_id: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&name.to_ne_bytes());
+    wl_push_string(&mut body, interface);
+    body.extend_from_slice(&version.to_ne_bytes());
+    body.extend_from_slice(&new_id.to_ne_bytes());
+    wl_finish(registry_id, REQ_REGISTRY_BIND, &body)
+}
+
+struct WlReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WlReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let s = self.buf.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_ne_bytes(s.try_into().unwrap()))
+    }
+
+    fn i32(&mut self) -> Option<i32> {
+        self.u32().map(|v| v as i32)
+    }
+
+    fn string(&mut self) -> Option<&'a str> {
+        let len = self.u32()? as usize;
+        if len == 0 {
+            return Some("");
+        }
+        let padded = (len + 3) & !3;
+        let bytes = self.buf.get(self.pos..self.pos + padded)?;
+        self.pos += padded;
+        let raw = &bytes[..len];
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+        std::str::from_utf8(trimmed).ok()
+    }
+}
+
+/// Low-level Wayland Unix socket transport supporting non-blocking buffered
+/// reads with `SCM_RIGHTS` fd capture and blocking writes with `SCM_RIGHTS`.
+struct WaylandConn {
+    stream: UnixStream,
+    rx_buf: Vec<u8>,
+    rx_fds: VecDeque<OwnedFd>,
+}
+
+impl WaylandConn {
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        set_nonblock_cloexec(stream.as_raw_fd())?;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let one: libc::c_int = 1;
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        Ok(Self {
+            stream,
+            rx_buf: Vec::with_capacity(4096),
+            rx_fds: VecDeque::new(),
+        })
+    }
+
+    fn raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    fn send(&mut self, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+
+        let mut off = 0usize;
+        let mut pending_fds = fds;
+        while off < bytes.len() {
+            let mut iov = libc::iovec {
+                iov_base: bytes[off..].as_ptr() as *mut libc::c_void,
+                iov_len: bytes.len() - off,
+            };
+            let mut cbuf = [0u64; 16];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            if !pending_fds.is_empty() {
+                let fd_bytes = std::mem::size_of_val(pending_fds);
+                let space = unsafe { libc::CMSG_SPACE(fd_bytes as _) } as usize;
+                assert!(space <= std::mem::size_of_val(&cbuf));
+                msg.msg_control = cbuf.as_mut_ptr().cast();
+                msg.msg_controllen = space as _;
+                unsafe {
+                    let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                    (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                    (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as _) as _;
+                    std::ptr::copy_nonoverlapping(
+                        pending_fds.as_ptr().cast::<u8>(),
+                        libc::CMSG_DATA(cmsg),
+                        fd_bytes,
+                    );
+                }
+            }
+
+            let n = unsafe { libc::sendmsg(self.raw_fd(), &msg, flags) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    let mut pfd = libc::pollfd {
+                        fd: self.raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 100);
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "wayland peer closed",
+                ));
+            }
+            off += n as usize;
+            pending_fds = &[];
+        }
+        Ok(())
+    }
+
+    /// Drain all currently readable bytes + ancillary fds from the non-blocking
+    /// socket. Returns `Ok(false)` on clean EOF.
+    fn read_available(&mut self) -> io::Result<bool> {
+        let mut tmp = [0u8; 4096];
+        let mut read_any = false;
+        loop {
+            let mut iov = libc::iovec {
+                iov_base: tmp.as_mut_ptr().cast(),
+                iov_len: tmp.len(),
+            };
+            let mut cbuf = [0u64; 64];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = std::mem::size_of_val(&cbuf) as _;
+
+            let n = unsafe { libc::recvmsg(self.raw_fd(), &mut msg, 0) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(true);
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Ok(read_any);
+            }
+            read_any = true;
+            self.rx_buf.extend_from_slice(&tmp[..n as usize]);
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let base_len = libc::CMSG_LEN(0) as usize;
+                        let total_len = (*cmsg).cmsg_len as usize;
+                        if total_len > base_len {
+                            let count = (total_len - base_len) / std::mem::size_of::<i32>();
+                            let ptr = libc::CMSG_DATA(cmsg).cast::<i32>();
+                            for i in 0..count {
+                                let fd = std::ptr::read_unaligned(ptr.add(i));
+                                let fl = libc::fcntl(fd, libc::F_GETFD);
+                                if fl >= 0 {
+                                    libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+                                }
+                                self.rx_fds.push_back(OwnedFd::from_raw_fd(fd));
+                            }
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                }
+            }
+        }
+    }
+
+    fn next_message(&mut self) -> Option<(u32, u16, Vec<u8>)> {
+        if self.rx_buf.len() < 8 {
+            return None;
+        }
+        let obj = u32::from_ne_bytes(self.rx_buf[0..4].try_into().unwrap());
+        let word = u32::from_ne_bytes(self.rx_buf[4..8].try_into().unwrap());
+        let opcode = (word & 0xffff) as u16;
+        let size = (word >> 16) as usize;
+        if size < 8 || self.rx_buf.len() < size {
+            return None;
+        }
+        let body = self.rx_buf[8..size].to_vec();
+        self.rx_buf.drain(..size);
+        Some((obj, opcode, body))
+    }
+}
+
+struct WakeCommitSink {
+    latest: Arc<Mutex<Option<KmsScanoutCommit>>>,
+    wake_wfd: Arc<Mutex<Option<OwnedFd>>>,
+}
+
+impl KmsCommitSink for WakeCommitSink {
+    fn on_commit(&self, commit: &KmsScanoutCommit) {
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Some(commit.clone());
+        }
+        if let Ok(guard) = self.wake_wfd.lock()
+            && let Some(ref wfd) = *guard
+        {
+            signal_wake_pipe(wfd.as_raw_fd());
+        }
+    }
+}
+
+struct BufferDesc<'a> {
+    gem_id: u64,
+    backing: &'a GemBacking,
+    width: u32,
+    height: u32,
+    stride: u32,
+    fourcc: u32,
+    modifier: u64,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct DmabufKey {
+    gem_id: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    fourcc: u32,
+    modifier: u64,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct ShmKey {
+    gem_id: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    shm_fmt: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShmBufEntry {
+    pool_id: u32,
+    buf_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorApplied {
+    enabled: bool,
+    gem_id: u64,
+    buf_id: u32,
+    hot_x: i32,
+    hot_y: i32,
+}
+
+#[derive(Default)]
+struct RegistryGlobals {
+    compositor: Option<(u32, u32)>,
+    shm: Option<(u32, u32)>,
+    wm_base: Option<(u32, u32)>,
+    dmabuf: Option<(u32, u32)>,
+    seat: Option<(u32, u32)>,
+}
+
+struct PresenterState {
+    conn: WaylandConn,
+    config: KmsPresenterConfig,
+    drm: Arc<Mutex<DrmBroker>>,
+    evdev: Arc<Mutex<EvdevBroker>>,
+    uevent: Arc<Mutex<UeventBroker>>,
+
+    next_id: u32,
+    free_ids: VecDeque<u32>,
+    live_ids: HashSet<u32>,
+
+    registry_id: Option<u32>,
+    init_sync_id: Option<u32>,
+    compositor_id: Option<u32>,
+    shm_id: Option<u32>,
+    wm_base_id: Option<u32>,
+    dmabuf_id: Option<u32>,
+    seat_id: Option<u32>,
+    surface_id: Option<u32>,
+    cursor_surface_id: Option<u32>,
+    xdg_surface_id: Option<u32>,
+    toplevel_id: Option<u32>,
+    keyboard_id: Option<u32>,
+    pointer_id: Option<u32>,
+
+    globals: RegistryGlobals,
+    bound: bool,
+    compositor_version: u32,
+    seat_version: u32,
+    configured: bool,
+
+    current_mode: (u32, u32),
+    frame_cb_id: Option<u32>,
+    pending_commit: Option<KmsScanoutCommit>,
+    last_presented_commit: Option<KmsScanoutCommit>,
+
+    prime_reg_stream: Option<UnixStream>,
+    registered_nonces: HashSet<[u8; 16]>,
+    dmabuf_cache: HashMap<DmabufKey, u32>,
+    shm_cache: HashMap<ShmKey, ShmBufEntry>,
+    attached_primary_buf: Option<u32>,
+    attached_cursor_buf: Option<u32>,
+
+    last_pointer_enter_serial: Option<u32>,
+    applied_cursor: Option<CursorApplied>,
+    pending_abs: Option<(i32, i32)>,
+    pending_v120: i32,
+    pending_h120: i32,
+    pending_v120_set: bool,
+    pending_h120_set: bool,
+    pending_v_legacy: i32,
+    pending_h_legacy: i32,
+    wheel_v_accum: i32,
+    wheel_h_accum: i32,
+
+    closed: bool,
+    logged_first_frame: bool,
+    logged_no_dmabuf: bool,
+    logged_missing_prime_fd: bool,
+    logged_missing_dumb_fd: bool,
+    logged_prime_reg_err: bool,
+    logged_inactive_commit: bool,
+}
+
+impl PresenterState {
+    fn new(
+        conn: WaylandConn,
+        config: KmsPresenterConfig,
+        drm: Arc<Mutex<DrmBroker>>,
+        evdev: Arc<Mutex<EvdevBroker>>,
+        uevent: Arc<Mutex<UeventBroker>>,
+    ) -> Self {
+        let current_mode = (config.initial_width, config.initial_height);
+        Self {
+            conn,
+            config,
+            drm,
+            evdev,
+            uevent,
+            next_id: FIRST_CLIENT_ID,
+            free_ids: VecDeque::new(),
+            live_ids: HashSet::new(),
+            registry_id: None,
+            init_sync_id: None,
+            compositor_id: None,
+            shm_id: None,
+            wm_base_id: None,
+            dmabuf_id: None,
+            seat_id: None,
+            surface_id: None,
+            cursor_surface_id: None,
+            xdg_surface_id: None,
+            toplevel_id: None,
+            keyboard_id: None,
+            pointer_id: None,
+            globals: RegistryGlobals::default(),
+            bound: false,
+            compositor_version: 0,
+            seat_version: 0,
+            configured: false,
+            current_mode,
+            frame_cb_id: None,
+            pending_commit: None,
+            last_presented_commit: None,
+            prime_reg_stream: None,
+            registered_nonces: HashSet::new(),
+            dmabuf_cache: HashMap::new(),
+            shm_cache: HashMap::new(),
+            attached_primary_buf: None,
+            attached_cursor_buf: None,
+            last_pointer_enter_serial: None,
+            applied_cursor: None,
+            pending_abs: None,
+            pending_v120: 0,
+            pending_h120: 0,
+            pending_v120_set: false,
+            pending_h120_set: false,
+            pending_v_legacy: 0,
+            pending_h_legacy: 0,
+            wheel_v_accum: 0,
+            wheel_h_accum: 0,
+            closed: false,
+            logged_first_frame: false,
+            logged_no_dmabuf: false,
+            logged_missing_prime_fd: false,
+            logged_missing_dumb_fd: false,
+            logged_prime_reg_err: false,
+            logged_inactive_commit: false,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        if let Some(id) = self.free_ids.pop_front() {
+            self.live_ids.insert(id);
+            return id;
+        }
+        let id = self.next_id;
+        assert!(
+            (FIRST_CLIENT_ID..MAX_CLIENT_ID).contains(&id),
+            "Wayland client object ID space exhausted"
+        );
+        self.next_id += 1;
+        self.live_ids.insert(id);
+        id
+    }
+
+    fn send_hello(&mut self) -> io::Result<()> {
+        let registry_id = self.alloc_id();
+        let sync_id = self.alloc_id();
+        self.registry_id = Some(registry_id);
+        self.init_sync_id = Some(sync_id);
+        let mut out = wl_msg(WL_DISPLAY, REQ_DISPLAY_GET_REGISTRY, &[registry_id]);
+        out.extend_from_slice(&wl_msg(WL_DISPLAY, REQ_DISPLAY_SYNC, &[sync_id]));
+        self.conn.send(&out, &[])
+    }
+
+    fn bind_globals_and_create_window(&mut self) -> io::Result<()> {
+        if self.bound {
+            return Ok(());
+        }
+        let Some(registry_id) = self.registry_id else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Wayland registry not initialized",
+            ));
+        };
+        let (Some(comp), Some(shm), Some(wm_base)) = (
+            self.globals.compositor,
+            self.globals.shm,
+            self.globals.wm_base,
+        ) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "missing required Wayland globals (wl_compositor/wl_shm/xdg_wm_base)",
+            ));
+        };
+        self.bound = true;
+        self.compositor_version = comp.1.min(4);
+
+        let compositor_id = self.alloc_id();
+        let shm_id = self.alloc_id();
+        let wm_base_id = self.alloc_id();
+        self.compositor_id = Some(compositor_id);
+        self.shm_id = Some(shm_id);
+        self.wm_base_id = Some(wm_base_id);
+
+        let mut out = wl_bind(
+            registry_id,
+            comp.0,
+            "wl_compositor",
+            self.compositor_version,
+            compositor_id,
+        );
+        out.extend_from_slice(&wl_bind(registry_id, shm.0, "wl_shm", shm.1.min(1), shm_id));
+        out.extend_from_slice(&wl_bind(
+            registry_id,
+            wm_base.0,
+            "xdg_wm_base",
+            wm_base.1.min(2),
+            wm_base_id,
+        ));
+
+        if let Some((name, ver)) = self.globals.dmabuf {
+            let dmabuf_id = self.alloc_id();
+            self.dmabuf_id = Some(dmabuf_id);
+            out.extend_from_slice(&wl_bind(
+                registry_id,
+                name,
+                "zwp_linux_dmabuf_v1",
+                ver.min(4),
+                dmabuf_id,
+            ));
+        }
+        if let Some((name, ver)) = self.globals.seat {
+            let bind_ver = ver.min(8);
+            let seat_id = self.alloc_id();
+            self.seat_id = Some(seat_id);
+            out.extend_from_slice(&wl_bind(registry_id, name, "wl_seat", bind_ver, seat_id));
+            self.seat_version = bind_ver;
+        }
+
+        // Create main scanout surface + hardware cursor surface + xdg toplevel.
+        let surface_id = self.alloc_id();
+        let cursor_surface_id = self.alloc_id();
+        let xdg_surface_id = self.alloc_id();
+        let toplevel_id = self.alloc_id();
+        self.surface_id = Some(surface_id);
+        self.cursor_surface_id = Some(cursor_surface_id);
+        self.xdg_surface_id = Some(xdg_surface_id);
+        self.toplevel_id = Some(toplevel_id);
+
+        out.extend_from_slice(&wl_msg(
+            compositor_id,
+            REQ_COMPOSITOR_CREATE_SURFACE,
+            &[surface_id],
+        ));
+        out.extend_from_slice(&wl_msg(
+            compositor_id,
+            REQ_COMPOSITOR_CREATE_SURFACE,
+            &[cursor_surface_id],
+        ));
+        out.extend_from_slice(&wl_msg(
+            wm_base_id,
+            REQ_WM_BASE_GET_XDG_SURFACE,
+            &[xdg_surface_id, surface_id],
+        ));
+        out.extend_from_slice(&wl_msg(
+            xdg_surface_id,
+            REQ_XDG_SURFACE_GET_TOPLEVEL,
+            &[toplevel_id],
+        ));
+
+        let mut title_body = Vec::new();
+        wl_push_string(&mut title_body, &self.config.title);
+        out.extend_from_slice(&wl_finish(toplevel_id, REQ_TOPLEVEL_SET_TITLE, &title_body));
+
+        let mut app_id_body = Vec::new();
+        wl_push_string(&mut app_id_body, &self.config.app_id);
+        out.extend_from_slice(&wl_finish(
+            toplevel_id,
+            REQ_TOPLEVEL_SET_APP_ID,
+            &app_id_body,
+        ));
+
+        // Initial bufferless commit to request the initial xdg_surface.configure.
+        out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]));
+        eprintln!(
+            "wc-kms-presenter: globals bound (compositor v{}, has_dmabuf={}, seat v{}, mode={}x{})",
+            self.compositor_version,
+            self.dmabuf_id.is_some(),
+            self.seat_version,
+            self.current_mode.0,
+            self.current_mode.1,
+        );
+        self.conn.send(&out, &[])
+    }
+
+    fn process_wayland_events(&mut self) -> io::Result<()> {
+        while let Some((obj, opcode, body)) = self.conn.next_message() {
+            self.dispatch_event(obj, opcode, &body)?;
+            if self.closed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_event(&mut self, obj: u32, opcode: u16, body: &[u8]) -> io::Result<()> {
+        let mut r = WlReader::new(body);
+        if obj == WL_DISPLAY {
+            match opcode {
+                EVT_DISPLAY_ERROR => {
+                    let err_obj = r.u32().unwrap_or(0);
+                    let code = r.u32().unwrap_or(0);
+                    let msg = r.string().unwrap_or("");
+                    eprintln!(
+                        "wc-kms-presenter: wl_display error on obj {err_obj} code {code}: {msg}"
+                    );
+                    self.closed = true;
+                }
+                EVT_DISPLAY_DELETE_ID => {
+                    if let Some(id) = r.u32() {
+                        if self.init_sync_id == Some(id) {
+                            self.init_sync_id = None;
+                        }
+                        let cleared_frame_cb = self.frame_cb_id == Some(id);
+                        if cleared_frame_cb {
+                            self.frame_cb_id = None;
+                        }
+                        if self.live_ids.remove(&id) {
+                            self.free_ids.push_back(id);
+                        }
+                        if cleared_frame_cb {
+                            self.try_present_pending()?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if Some(obj) == self.registry_id {
+            if opcode == EVT_REGISTRY_GLOBAL
+                && let (Some(name), Some(iface), Some(version)) = (r.u32(), r.string(), r.u32())
+            {
+                match iface {
+                    "wl_compositor" => self.globals.compositor = Some((name, version)),
+                    "wl_shm" => self.globals.shm = Some((name, version)),
+                    "xdg_wm_base" => self.globals.wm_base = Some((name, version)),
+                    "zwp_linux_dmabuf_v1" => self.globals.dmabuf = Some((name, version)),
+                    "wl_seat" => self.globals.seat = Some((name, version)),
+                    _ => {}
+                }
+            }
+        } else if Some(obj) == self.init_sync_id && opcode == EVT_CALLBACK_DONE {
+            self.init_sync_id = None;
+            self.bind_globals_and_create_window()?;
+        } else if Some(obj) == self.wm_base_id && opcode == EVT_WM_BASE_PING {
+            if let Some(serial) = r.u32() {
+                let msg = wl_msg(obj, REQ_WM_BASE_PONG, &[serial]);
+                self.conn.send(&msg, &[])?;
+            }
+        } else if Some(obj) == self.toplevel_id {
+            match opcode {
+                EVT_TOPLEVEL_CONFIGURE => {
+                    if let (Some(w), Some(h)) = (r.i32(), r.i32())
+                        && w > 0
+                        && h > 0
+                    {
+                        let new_mode = (w as u32, h as u32);
+                        if new_mode != self.current_mode {
+                            let old_mode = self.current_mode;
+                            self.current_mode = new_mode;
+                            let modes = build_mode_list(new_mode.0, new_mode.1);
+                            {
+                                self.drm
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .set_modes(modes);
+                            }
+                            let delivered = {
+                                self.uevent
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .broadcast_drm_hotplug()
+                            };
+                            eprintln!(
+                                "wc-kms-presenter: resize {}x{} -> {}x{} (hotplug_delivered={delivered})",
+                                old_mode.0, old_mode.1, new_mode.0, new_mode.1,
+                            );
+                        }
+                    }
+                }
+                EVT_TOPLEVEL_CLOSE => {
+                    self.closed = true;
+                }
+                _ => {}
+            }
+        } else if Some(obj) == self.xdg_surface_id && opcode == EVT_XDG_SURFACE_CONFIGURE {
+            if let Some(serial) = r.u32() {
+                let ack = wl_msg(obj, REQ_XDG_SURFACE_ACK_CONFIGURE, &[serial]);
+                self.conn.send(&ack, &[])?;
+                let was_configured = self.configured;
+                self.configured = true;
+                if !was_configured {
+                    eprintln!(
+                        "wc-kms-presenter: xdg_surface configured (serial={serial}, mode={}x{})",
+                        self.current_mode.0, self.current_mode.1,
+                    );
+                    self.try_present_pending()?;
+                } else if !self.try_present_pending()?
+                    && let Some(surface_id) = self.surface_id
+                {
+                    // xdg-shell requires a wl_surface.commit after ack_configure
+                    // for post-initial configures so the acknowledged serial
+                    // takes effect even when no new KMS frame is presented now.
+                    let commit = wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]);
+                    self.conn.send(&commit, &[])?;
+                }
+            }
+        } else if Some(obj) == self.seat_id && opcode == EVT_SEAT_CAPABILITIES {
+            if let Some(caps) = r.u32() {
+                let mut out = Vec::new();
+                if (caps & SEAT_CAP_KEYBOARD) != 0 && self.keyboard_id.is_none() {
+                    let kbd_id = self.alloc_id();
+                    self.keyboard_id = Some(kbd_id);
+                    out.extend_from_slice(&wl_msg(obj, REQ_SEAT_GET_KEYBOARD, &[kbd_id]));
+                }
+                if (caps & SEAT_CAP_POINTER) != 0 && self.pointer_id.is_none() {
+                    let ptr_id = self.alloc_id();
+                    self.pointer_id = Some(ptr_id);
+                    out.extend_from_slice(&wl_msg(obj, REQ_SEAT_GET_POINTER, &[ptr_id]));
+                }
+                if !out.is_empty() {
+                    self.conn.send(&out, &[])?;
+                }
+            }
+        } else if Some(obj) == self.keyboard_id {
+            match opcode {
+                EVT_KEYBOARD_KEYMAP => {
+                    // Consume and close the keymap fd attached to this event so
+                    // rx_fds stays aligned with subsequent fd-bearing events.
+                    let _ = self.conn.rx_fds.pop_front();
+                }
+                EVT_KEYBOARD_KEY => {
+                    let _serial = r.u32();
+                    let _time = r.u32();
+                    if let (Some(key), Some(state)) = (r.u32(), r.u32()) {
+                        self.evdev
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .inject_key(key as u16, state == 1);
+                    }
+                }
+                EVT_KEYBOARD_LEAVE => {
+                    self.evdev
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release_all_keys();
+                }
+                EVT_KEYBOARD_ENTER | EVT_KEYBOARD_MODIFIERS | EVT_KEYBOARD_REPEAT_INFO => {}
+                _ => {}
+            }
+        } else if Some(obj) == self.pointer_id {
+            match opcode {
+                EVT_POINTER_ENTER => {
+                    if let (Some(serial), Some(_surface), Some(sx), Some(sy)) =
+                        (r.u32(), r.u32(), r.i32(), r.i32())
+                    {
+                        self.last_pointer_enter_serial = Some(serial);
+                        let (abs_x, abs_y) = self.scale_pointer_fixed(sx, sy);
+                        self.evdev
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .inject_abs_motion(abs_x, abs_y);
+                        self.reapply_cursor_on_enter(serial)?;
+                    }
+                }
+                EVT_POINTER_LEAVE => {
+                    self.flush_pointer_frame();
+                }
+                EVT_POINTER_MOTION => {
+                    let _time = r.u32();
+                    if let (Some(sx), Some(sy)) = (r.i32(), r.i32()) {
+                        let (abs_x, abs_y) = self.scale_pointer_fixed(sx, sy);
+                        self.pending_abs = Some((abs_x, abs_y));
+                        if self.seat_version < 5 {
+                            self.flush_pointer_frame();
+                        }
+                    }
+                }
+                EVT_POINTER_BUTTON => {
+                    let _serial = r.u32();
+                    let _time = r.u32();
+                    if let (Some(button), Some(state)) = (r.u32(), r.u32()) {
+                        if let Some((x, y)) = self.pending_abs.take() {
+                            self.evdev
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .inject_abs_motion(x, y);
+                        }
+                        self.evdev
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .inject_button(button as u16, state == 1);
+                    }
+                }
+                EVT_POINTER_AXIS => {
+                    let _time = r.u32();
+                    if let (Some(axis), Some(val_fixed)) = (r.u32(), r.i32()) {
+                        // Convert Wayland wl_fixed_t (10.0 units per wheel detent)
+                        // into Linux 120-step hi-res units.
+                        let hi_res = ((f64::from(val_fixed) / 256.0) * 12.0).round() as i32;
+                        match axis {
+                            0 => self.pending_v_legacy += -hi_res,
+                            1 => self.pending_h_legacy += hi_res,
+                            _ => {}
+                        }
+                        if self.seat_version < 5 {
+                            self.flush_pointer_frame();
+                        }
+                    }
+                }
+                EVT_POINTER_AXIS_VALUE120 => {
+                    if let (Some(axis), Some(val120)) = (r.u32(), r.i32()) {
+                        match axis {
+                            0 => {
+                                // Negate vertical: Linux REL_WHEEL positive is up,
+                                // Wayland vertical positive is down.
+                                self.pending_v120 += -val120;
+                                self.pending_v120_set = true;
+                            }
+                            1 => {
+                                self.pending_h120 += val120;
+                                self.pending_h120_set = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                EVT_POINTER_FRAME => {
+                    self.flush_pointer_frame();
+                }
+                _ => {}
+            }
+        } else if Some(obj) == self.frame_cb_id && opcode == EVT_CALLBACK_DONE {
+            self.frame_cb_id = None;
+            self.try_present_pending()?;
+        } else if opcode == EVT_BUFFER_RELEASE {
+            // Buffer release is handled lazily via GEM refcount + attached tracking.
+        }
+        Ok(())
+    }
+
+    fn scale_pointer_fixed(&self, sx_fixed: i32, sy_fixed: i32) -> (i32, i32) {
+        let win_w = self.current_mode.0.max(1) as f64;
+        let win_h = self.current_mode.1.max(1) as f64;
+        let sx = (f64::from(sx_fixed) / 256.0).clamp(0.0, win_w);
+        let sy = (f64::from(sy_fixed) / 256.0).clamp(0.0, win_h);
+        let abs_x = ((sx / win_w) * 65535.0).round() as i32;
+        let abs_y = ((sy / win_h) * 65535.0).round() as i32;
+        (abs_x.clamp(0, 65535), abs_y.clamp(0, 65535))
+    }
+
+    fn flush_pointer_frame(&mut self) {
+        let abs = self.pending_abs.take();
+        let v120 = if self.pending_v120_set {
+            self.pending_v120
+        } else {
+            self.pending_v_legacy
+        };
+        let h120 = if self.pending_h120_set {
+            self.pending_h120
+        } else {
+            self.pending_h_legacy
+        };
+        self.pending_v120 = 0;
+        self.pending_h120 = 0;
+        self.pending_v120_set = false;
+        self.pending_h120_set = false;
+        self.pending_v_legacy = 0;
+        self.pending_h_legacy = 0;
+
+        if abs.is_none() && v120 == 0 && h120 == 0 {
+            return;
+        }
+        let mut evdev = self.evdev.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((x, y)) = abs {
+            evdev.inject_abs_motion(x, y);
+        }
+        if v120 != 0 || h120 != 0 {
+            self.wheel_v_accum += v120;
+            self.wheel_h_accum += h120;
+            let rel_v = self.wheel_v_accum / 120;
+            self.wheel_v_accum %= 120;
+            let rel_h = self.wheel_h_accum / 120;
+            self.wheel_h_accum %= 120;
+            evdev.inject_wheel(v120, h120, rel_v, rel_h);
+        }
+    }
+
+    fn on_new_commit(&mut self, commit: KmsScanoutCommit) -> io::Result<()> {
+        self.pending_commit = Some(commit);
+        self.try_present_pending()?;
+        Ok(())
+    }
+
+    fn try_present_pending(&mut self) -> io::Result<bool> {
+        if !self.configured || self.frame_cb_id.is_some() {
+            return Ok(false);
+        }
+        let Some(commit) = self.pending_commit.take() else {
+            return Ok(false);
+        };
+        let committed = self.present_commit(&commit)?;
+        self.last_presented_commit = Some(commit);
+        Ok(committed)
+    }
+
+    fn ensure_buffer_for_backing(&mut self, desc: BufferDesc<'_>) -> io::Result<Option<u32>> {
+        let BufferDesc {
+            gem_id,
+            backing,
+            width,
+            height,
+            stride,
+            fourcc,
+            modifier,
+        } = desc;
+        if width == 0 || height == 0 || stride == 0 {
+            return Ok(None);
+        }
+        match backing {
+            GemBacking::Prime(token) => {
+                let Some(dmabuf_id) = self.dmabuf_id else {
+                    if !self.logged_no_dmabuf {
+                        self.logged_no_dmabuf = true;
+                        eprintln!(
+                            "wc-kms-presenter: dropping PRIME commit (zwp_linux_dmabuf_v1 global unavailable)"
+                        );
+                    }
+                    return Ok(None);
+                };
+                let key = DmabufKey {
+                    gem_id,
+                    width,
+                    height,
+                    stride,
+                    fourcc,
+                    modifier,
+                };
+                if let Some(&buf_id) = self.dmabuf_cache.get(&key) {
+                    return Ok(Some(buf_id));
+                }
+                let native_fd = {
+                    self.drm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .prime_fd_by_nonce(&token.nonce)
+                };
+                let Some(native_fd) = native_fd else {
+                    if !self.logged_missing_prime_fd {
+                        self.logged_missing_prime_fd = true;
+                        eprintln!(
+                            "wc-kms-presenter: missing native PRIME backing fd for gem_id={gem_id} ({width}x{height} fourcc={fourcc:#010x})"
+                        );
+                    }
+                    return Ok(None);
+                };
+
+                // Register token identity on `<wayland_socket>.prime` once per
+                // nonce so `wc-compositor`'s native PRIME registry retains the
+                // inode even if the guest closes its local dma-buf fd.
+                if let Some(ref prime_path) = self.config.prime_socket
+                    && !self.registered_nonces.contains(&token.nonce)
+                {
+                    if self.prime_reg_stream.is_none() {
+                        match UnixStream::connect(prime_path) {
+                            Ok(stream) => self.prime_reg_stream = Some(stream),
+                            Err(e) => {
+                                if !self.logged_prime_reg_err {
+                                    self.logged_prime_reg_err = true;
+                                    eprintln!(
+                                        "wc-kms-presenter: failed to connect to PRIME registry {}: {e}",
+                                        prime_path.display()
+                                    );
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    if let Some(ref mut stream) = self.prime_reg_stream {
+                        let encoded = token.encode();
+                        match dwsl_drm::native_prime::register(stream, native_fd.as_fd(), &encoded) {
+                            Ok(()) => {
+                                self.registered_nonces.insert(token.nonce);
+                                self.logged_prime_reg_err = false;
+                            }
+                            Err(e) => {
+                                // Drop broken registration connection so next
+                                // commit can reconnect cleanly; never send an
+                                // unregistered fd to zwp_linux_dmabuf_v1.
+                                self.prime_reg_stream = None;
+                                if !self.logged_prime_reg_err {
+                                    self.logged_prime_reg_err = true;
+                                    eprintln!(
+                                        "wc-kms-presenter: native PRIME registration failed on {}: {e}",
+                                        prime_path.display()
+                                    );
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+
+                let params_id = self.alloc_id();
+                let buf_id = self.alloc_id();
+
+                let create_params = wl_msg(dmabuf_id, REQ_DMABUF_CREATE_PARAMS, &[params_id]);
+                self.conn.send(&create_params, &[])?;
+
+                let mod_hi = (modifier >> 32) as u32;
+                let mod_lo = (modifier & 0xffff_ffff) as u32;
+                let add_plane = wl_msg(
+                    params_id,
+                    REQ_DMABUF_PARAMS_ADD,
+                    &[0, 0, stride, mod_hi, mod_lo],
+                );
+                self.conn.send(&add_plane, &[native_fd.as_raw_fd()])?;
+
+                let mut tail = wl_msg(
+                    params_id,
+                    REQ_DMABUF_PARAMS_CREATE_IMMED,
+                    &[buf_id, width, height, fourcc, 0],
+                );
+                tail.extend_from_slice(&wl_msg(params_id, REQ_DMABUF_PARAMS_DESTROY, &[]));
+                self.conn.send(&tail, &[])?;
+
+                self.dmabuf_cache.insert(key, buf_id);
+                Ok(Some(buf_id))
+            }
+            GemBacking::Dumb(info) => {
+                let shm_fmt = match fourcc {
+                    DRM_FORMAT_ARGB8888 => WL_SHM_FORMAT_ARGB8888,
+                    DRM_FORMAT_XRGB8888 => WL_SHM_FORMAT_XRGB8888,
+                    other => other,
+                };
+                let key = ShmKey {
+                    gem_id: info.gem_id,
+                    width,
+                    height,
+                    stride,
+                    shm_fmt,
+                };
+                if let Some(entry) = self.shm_cache.get(&key) {
+                    return Ok(Some(entry.buf_id));
+                }
+                let backing_fd = {
+                    self.drm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .dumb_backing_fd(info.gem_id)
+                };
+                let Some(backing_fd) = backing_fd else {
+                    if !self.logged_missing_dumb_fd {
+                        self.logged_missing_dumb_fd = true;
+                        eprintln!(
+                            "wc-kms-presenter: missing dumb backing fd for gem_id={} ({width}x{height} fourcc={fourcc:#010x})",
+                            info.gem_id
+                        );
+                    }
+                    return Ok(None);
+                };
+
+                let Some(shm_id) = self.shm_id else {
+                    return Ok(None);
+                };
+                let pool_id = self.alloc_id();
+                let buf_id = self.alloc_id();
+                let pool_size = i32::try_from(info.size).unwrap_or(i32::MAX);
+
+                let create_pool = wl_msg(
+                    shm_id,
+                    REQ_SHM_CREATE_POOL,
+                    &[pool_id, pool_size as u32],
+                );
+                self.conn.send(&create_pool, &[backing_fd.as_raw_fd()])?;
+
+                let create_buf = wl_msg(
+                    pool_id,
+                    REQ_SHM_POOL_CREATE_BUFFER,
+                    &[buf_id, 0, width, height, stride, shm_fmt],
+                );
+                self.conn.send(&create_buf, &[])?;
+
+                self.shm_cache
+                    .insert(key, ShmBufEntry { pool_id, buf_id });
+                Ok(Some(buf_id))
+            }
+        }
+    }
+
+    fn damage_request(&self, surface_id: u32, width: u32, height: u32) -> Vec<u8> {
+        let opcode = if self.compositor_version >= 4 {
+            REQ_SURFACE_DAMAGE_BUFFER
+        } else {
+            REQ_SURFACE_DAMAGE
+        };
+        wl_msg(surface_id, opcode, &[0, 0, width, height])
+    }
+
+    fn present_commit(&mut self, commit: &KmsScanoutCommit) -> io::Result<bool> {
+        // Update hardware cursor surface first if cursor plane state changed.
+        self.apply_cursor_state(commit)?;
+
+        // Present primary scanout plane.
+        let primary_buf = if commit.active
+            && let Some(ref backing) = commit.backing
+        {
+            self.ensure_buffer_for_backing(BufferDesc {
+                gem_id: commit.gem_id,
+                backing,
+                width: commit.width,
+                height: commit.height,
+                stride: commit.stride,
+                fourcc: commit.fourcc,
+                modifier: commit.modifier,
+            })?
+        } else {
+            if !self.logged_first_frame && !self.logged_inactive_commit {
+                self.logged_inactive_commit = true;
+                eprintln!(
+                    "wc-kms-presenter: commit seq={} skipped (active={}, has_backing={}, fb={})",
+                    commit.commit_seq,
+                    commit.active,
+                    commit.backing.is_some(),
+                    commit.fb_id,
+                );
+            }
+            None
+        };
+
+        let mut committed = false;
+        if let (Some(buf_id), Some(surface_id)) = (primary_buf, self.surface_id) {
+            let cb_id = self.alloc_id();
+            let mut out = wl_msg(surface_id, REQ_SURFACE_ATTACH, &[buf_id, 0, 0]);
+            out.extend_from_slice(&self.damage_request(surface_id, commit.width, commit.height));
+            out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_FRAME, &[cb_id]));
+            out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]));
+            self.conn.send(&out, &[])?;
+            self.attached_primary_buf = Some(buf_id);
+            self.frame_cb_id = Some(cb_id);
+            committed = true;
+            if !self.logged_first_frame {
+                self.logged_first_frame = true;
+                let kind = match commit.backing.as_ref() {
+                    Some(GemBacking::Prime(_)) => "prime",
+                    Some(GemBacking::Dumb(_)) => "dumb",
+                    None => "none",
+                };
+                eprintln!(
+                    "wc-kms-presenter: first frame presented (kind={kind}, fb={}, {}x{}, stride={}, fourcc={:#010x}, mod={:#x})",
+                    commit.fb_id,
+                    commit.width,
+                    commit.height,
+                    commit.stride,
+                    commit.fourcc,
+                    commit.modifier,
+                );
+            }
+        }
+
+        self.prune_dead_buffers()?;
+        Ok(committed)
+    }
+
+    fn apply_cursor_state(&mut self, commit: &KmsScanoutCommit) -> io::Result<()> {
+        let cur = &commit.cursor;
+        let next_applied = if cur.enabled
+            && let Some(ref fb) = cur.fb
+        {
+            if let Some(buf_id) = self.ensure_buffer_for_backing(BufferDesc {
+                gem_id: fb.gem_id,
+                backing: &fb.backing,
+                width: fb.width,
+                height: fb.height,
+                stride: fb.stride,
+                fourcc: fb.fourcc,
+                modifier: fb.modifier,
+            })? {
+                CursorApplied {
+                    enabled: true,
+                    gem_id: fb.gem_id,
+                    buf_id,
+                    hot_x: cur.hot_x,
+                    hot_y: cur.hot_y,
+                }
+            } else {
+                CursorApplied {
+                    enabled: false,
+                    gem_id: 0,
+                    buf_id: 0,
+                    hot_x: 0,
+                    hot_y: 0,
+                }
+            }
+        } else {
+            CursorApplied {
+                enabled: false,
+                gem_id: 0,
+                buf_id: 0,
+                hot_x: 0,
+                hot_y: 0,
+            }
+        };
+
+        if self.applied_cursor == Some(next_applied) {
+            return Ok(());
+        }
+        self.applied_cursor = Some(next_applied);
+
+        if next_applied.enabled {
+            let Some(cursor_surface_id) = self.cursor_surface_id else {
+                return Ok(());
+            };
+            let (cw, ch) = cur
+                .fb
+                .as_ref()
+                .map_or((cur.width, cur.height), |fb| (fb.width, fb.height));
+            let mut out = wl_msg(
+                cursor_surface_id,
+                REQ_SURFACE_ATTACH,
+                &[next_applied.buf_id, 0, 0],
+            );
+            out.extend_from_slice(&self.damage_request(cursor_surface_id, cw, ch));
+            out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_COMMIT, &[]));
+            if let (Some(serial), Some(pointer_id)) =
+                (self.last_pointer_enter_serial, self.pointer_id)
+            {
+                out.extend_from_slice(&wl_msg(
+                    pointer_id,
+                    REQ_POINTER_SET_CURSOR,
+                    &[
+                        serial,
+                        cursor_surface_id,
+                        next_applied.hot_x as u32,
+                        next_applied.hot_y as u32,
+                    ],
+                ));
+            }
+            self.conn.send(&out, &[])?;
+            self.attached_cursor_buf = Some(next_applied.buf_id);
+        } else {
+            self.attached_cursor_buf = None;
+            if let (Some(serial), Some(pointer_id)) =
+                (self.last_pointer_enter_serial, self.pointer_id)
+            {
+                let msg = wl_msg(pointer_id, REQ_POINTER_SET_CURSOR, &[serial, 0, 0, 0]);
+                self.conn.send(&msg, &[])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reapply_cursor_on_enter(&mut self, serial: u32) -> io::Result<()> {
+        let Some(pointer_id) = self.pointer_id else {
+            return Ok(());
+        };
+        match self.applied_cursor {
+            Some(c) if c.enabled => {
+                let Some(cursor_surface_id) = self.cursor_surface_id else {
+                    return Ok(());
+                };
+                let msg = wl_msg(
+                    pointer_id,
+                    REQ_POINTER_SET_CURSOR,
+                    &[serial, cursor_surface_id, c.hot_x as u32, c.hot_y as u32],
+                );
+                self.conn.send(&msg, &[])
+            }
+            Some(_) => {
+                let msg = wl_msg(pointer_id, REQ_POINTER_SET_CURSOR, &[serial, 0, 0, 0]);
+                self.conn.send(&msg, &[])
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn prune_dead_buffers(&mut self) -> io::Result<()> {
+        if self.dmabuf_cache.is_empty() && self.shm_cache.is_empty() {
+            return Ok(());
+        }
+        let shared = {
+            self.drm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shared()
+        };
+        let attached_primary = self.attached_primary_buf;
+        let attached_cursor = self.attached_cursor_buf;
+        let mut destroy_msgs = Vec::new();
+
+        self.dmabuf_cache.retain(|k, &mut buf_id| {
+            let keep = attached_primary == Some(buf_id)
+                || attached_cursor == Some(buf_id)
+                || shared.gem_object(k.gem_id).is_some();
+            if !keep {
+                destroy_msgs.extend_from_slice(&wl_msg(buf_id, REQ_BUFFER_DESTROY, &[]));
+            }
+            keep
+        });
+
+        self.shm_cache.retain(|k, entry| {
+            let keep = attached_primary == Some(entry.buf_id)
+                || attached_cursor == Some(entry.buf_id)
+                || shared.gem_object(k.gem_id).is_some();
+            if !keep {
+                destroy_msgs.extend_from_slice(&wl_msg(entry.buf_id, REQ_BUFFER_DESTROY, &[]));
+                destroy_msgs.extend_from_slice(&wl_msg(
+                    entry.pool_id,
+                    REQ_SHM_POOL_DESTROY,
+                    &[],
+                ));
+            }
+            keep
+        });
+
+        if !self.registered_nonces.is_empty() {
+            let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+            self.registered_nonces
+                .retain(|nonce| drm.prime_fd_by_nonce(nonce).is_some());
+        }
+
+        if !destroy_msgs.is_empty() {
+            self.conn.send(&destroy_msgs, &[])?;
+        }
+        Ok(())
+    }
+}
+
+/// Handle to the running `wc-kms-presenter` background thread inside
+/// `wc-hl-manager`.
+pub struct KmsPresenter {
+    drm: Arc<Mutex<DrmBroker>>,
+    stop: Arc<AtomicBool>,
+    stop_wake_wfd: Option<OwnedFd>,
+    commit_wake_wfd: Arc<Mutex<Option<OwnedFd>>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl KmsPresenter {
+    /// Connect to `wayland_socket` and start the `wc-kms-presenter` thread.
+    pub fn spawn(
+        wayland_socket: &Path,
+        mut config: KmsPresenterConfig,
+        drm: Arc<Mutex<DrmBroker>>,
+        evdev: Arc<Mutex<EvdevBroker>>,
+        uevent: Arc<Mutex<UeventBroker>>,
+    ) -> io::Result<Self> {
+        if config.prime_socket.is_none() {
+            config.prime_socket = Some(default_prime_socket_for(wayland_socket));
+        }
+        let stream = UnixStream::connect(wayland_socket)?;
+        Self::spawn_on_stream(stream, config, drm, evdev, uevent)
+    }
+
+    /// Start the `wc-kms-presenter` thread on an already-connected
+    /// `UnixStream` (used by both [`Self::spawn`] and mock-server unit tests).
+    pub fn spawn_on_stream(
+        stream: UnixStream,
+        config: KmsPresenterConfig,
+        drm: Arc<Mutex<DrmBroker>>,
+        evdev: Arc<Mutex<EvdevBroker>>,
+        uevent: Arc<Mutex<UeventBroker>>,
+    ) -> io::Result<Self> {
+        let conn = WaylandConn::new(stream)?;
+        let (commit_rfd, commit_wfd) = create_nonblock_pipe()?;
+        let (stop_rfd, stop_wfd) = create_nonblock_pipe()?;
+
+        let latest_commit: Arc<Mutex<Option<KmsScanoutCommit>>> = Arc::new(Mutex::new(None));
+        let commit_wake_wfd = Arc::new(Mutex::new(Some(commit_wfd)));
+        let sink = Arc::new(WakeCommitSink {
+            latest: Arc::clone(&latest_commit),
+            wake_wfd: Arc::clone(&commit_wake_wfd),
+        });
+
+        // Apply initial preferred mode and install the commit sink on SharedDrm.
+        {
+            let initial_modes = build_mode_list(config.initial_width, config.initial_height);
+            let guard = drm.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_modes(initial_modes);
+            guard.set_commit_sink(Some(sink));
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let drm_bg = Arc::clone(&drm);
+
+        let mut state = PresenterState::new(conn, config, drm_bg, evdev, uevent);
+        state.send_hello()?;
+
+        let join = thread::Builder::new()
+            .name("wc-kms-presenter".into())
+            .spawn(move || {
+                run_presenter_loop(state, commit_rfd, stop_rfd, latest_commit, stop_bg);
+            })?;
+
+        Ok(Self {
+            drm,
+            stop,
+            stop_wake_wfd: Some(stop_wfd),
+            commit_wake_wfd,
+            join: Some(join),
+        })
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            self.drm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_commit_sink(None);
+        }
+        if let Some(ref wfd) = self.stop_wake_wfd {
+            signal_wake_pipe(wfd.as_raw_fd());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        self.stop_wake_wfd = None;
+        if let Ok(mut guard) = self.commit_wake_wfd.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn stop(mut self) {
+        self.shutdown_inner();
+    }
+}
+
+impl Drop for KmsPresenter {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn run_presenter_loop(
+    mut state: PresenterState,
+    commit_rfd: OwnedFd,
+    stop_rfd: OwnedFd,
+    latest_commit: Arc<Mutex<Option<KmsScanoutCommit>>>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Acquire) && !state.closed {
+        let mut pfds = [
+            libc::pollfd {
+                fd: state.conn.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: commit_rfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_rfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        // Block indefinitely with 0 wakeups/sec when idle.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if (pfds[2].revents & (libc::POLLIN | libc::POLLHUP)) != 0
+            || stop.load(Ordering::Acquire)
+        {
+            drain_wake_pipe(stop_rfd.as_raw_fd());
+            break;
+        }
+
+        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match state.conn.read_available() {
+                Ok(true) => {
+                    if let Err(e) = state.process_wayland_events() {
+                        eprintln!("wc-kms-presenter: Wayland dispatch error: {e}");
+                        break;
+                    }
+                }
+                Ok(false) => {
+                    // Clean EOF from Wayland compositor; flush any buffered events first.
+                    let _ = state.process_wayland_events();
+                    if !stop.load(Ordering::Acquire) {
+                        eprintln!("wc-kms-presenter: Wayland peer closed (EOF)");
+                    }
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("wc-kms-presenter: Wayland read error: {e}");
+                    break;
+                }
+            }
+            if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 && state.closed {
+                break;
+            }
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            drain_wake_pipe(commit_rfd.as_raw_fd());
+            let maybe_commit = latest_commit
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(commit) = maybe_commit
+                && let Err(e) = state.on_new_commit(commit)
+            {
+                eprintln!("wc-kms-presenter: commit presentation error: {e}");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    use dwsl_drm::drm::{
+        DRM_PRIME_FD_TO_HANDLE, DRM_SET_CLIENT_CAP, DrmNodeKind, drm_ioc,
+    };
+    use dwsl_drm::kms::{
+        ATOMIC_SIZE, CONNECTOR_ID, CREATE_BLOB_SIZE, CREATE_DUMB_SIZE, CRTC_ID, CURSOR_PLANE_ID,
+        DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_ADDFB2, DRM_MODE_ATOMIC,
+        DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_CREATE_DUMB, DRM_MODE_CREATEPROPBLOB,
+        DRM_MODE_GETCONNECTOR, DRM_MODE_MAP_DUMB, FB_CMD2_SIZE, GET_CONNECTOR_SIZE,
+        MAP_DUMB_SIZE, MODEINFO_SIZE, PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID,
+        PROP_CRTC_W, PROP_CRTC_X, PROP_CRTC_Y, PROP_FB_ID, PROP_HOTSPOT_X, PROP_HOTSPOT_Y,
+        PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y,
+    };
+    use dwsl_drm::token_wire::Token;
+
+    use crate::drm::{create_unlinked_file, pwrite_all};
+    use crate::evdev::{
+        ABS_X, ABS_Y, BTN_LEFT, EV_ABS, EV_KEY, EV_REL, EV_SYN, EvdevKind, LinuxInputEvent,
+        REL_WHEEL, REL_WHEEL_HI_RES, SYN_REPORT,
+    };
+    use crate::uevent::{UDEV_MONITOR_HEADER_SIZE, UEVENT_GROUP_UDEV};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WlObjKind {
+        Display,
+        Registry,
+        Callback,
+        Compositor,
+        Shm,
+        WmBase,
+        Dmabuf,
+        Seat,
+        Surface,
+        XdgSurface,
+        Toplevel,
+        Keyboard,
+        Pointer,
+        DmabufParams,
+        ShmPool,
+        Buffer,
+    }
+
+    struct MockWlServer {
+        conn: WaylandConn,
+        next_expected_id: u32,
+        live_objs: HashMap<u32, WlObjKind>,
+        freed_ids: HashSet<u32>,
+        allocated_new_ids: Vec<(u32, WlObjKind)>,
+        registry_id: Option<u32>,
+        compositor_id: Option<u32>,
+        shm_id: Option<u32>,
+        wm_base_id: Option<u32>,
+        dmabuf_id: Option<u32>,
+        seat_id: Option<u32>,
+        surface_id: Option<u32>,
+        cursor_surface_id: Option<u32>,
+        xdg_surface_id: Option<u32>,
+        toplevel_id: Option<u32>,
+        keyboard_id: Option<u32>,
+        pointer_id: Option<u32>,
+    }
+
+    impl MockWlServer {
+        fn new(stream: UnixStream) -> Self {
+            let mut live_objs = HashMap::new();
+            live_objs.insert(WL_DISPLAY, WlObjKind::Display);
+            Self {
+                conn: WaylandConn::new(stream).unwrap(),
+                next_expected_id: FIRST_CLIENT_ID,
+                live_objs,
+                freed_ids: HashSet::new(),
+                allocated_new_ids: Vec::new(),
+                registry_id: None,
+                compositor_id: None,
+                shm_id: None,
+                wm_base_id: None,
+                dmabuf_id: None,
+                seat_id: None,
+                surface_id: None,
+                cursor_surface_id: None,
+                xdg_surface_id: None,
+                toplevel_id: None,
+                keyboard_id: None,
+                pointer_id: None,
+            }
+        }
+
+        fn send(&mut self, bytes: &[u8]) {
+            self.conn.send(bytes, &[]).unwrap();
+        }
+
+        fn send_delete_id(&mut self, id: u32) {
+            assert!(
+                self.live_objs.remove(&id).is_some(),
+                "server delete_id for non-live object {id}"
+            );
+            assert!(
+                self.freed_ids.insert(id),
+                "server sent duplicate delete_id for {id}"
+            );
+            self.send(&wl_msg(WL_DISPLAY, EVT_DISPLAY_DELETE_ID, &[id]));
+        }
+
+        fn register_new_id(&mut self, new_id: u32, kind: WlObjKind) {
+            assert!(
+                !self.live_objs.contains_key(&new_id),
+                "wayland-server protocol violation: duplicate live new_id {new_id} ({kind:?})"
+            );
+            if new_id == self.next_expected_id {
+                self.next_expected_id += 1;
+            } else if self.freed_ids.remove(&new_id) {
+                // Valid reuse of a previously delete_id-freed client object ID.
+            } else {
+                panic!(
+                    "wayland-server protocol violation: Invalid new_id: {new_id} \
+                     (expected {} or one of freed {:?}) for {kind:?}",
+                    self.next_expected_id, self.freed_ids
+                );
+            }
+            self.live_objs.insert(new_id, kind);
+            self.allocated_new_ids.push((new_id, kind));
+        }
+
+        fn track_client_msg(&mut self, obj: u32, op: u16, body: &[u8]) {
+            let kind = *self
+                .live_objs
+                .get(&obj)
+                .unwrap_or_else(|| panic!("client sent request op={op} to unknown object {obj}"));
+            let mut r = WlReader::new(body);
+            match (kind, op) {
+                (WlObjKind::Display, REQ_DISPLAY_GET_REGISTRY) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Registry);
+                    self.registry_id = Some(id);
+                }
+                (WlObjKind::Display, REQ_DISPLAY_SYNC) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Callback);
+                }
+                (WlObjKind::Registry, REQ_REGISTRY_BIND) => {
+                    let _name = r.u32().unwrap();
+                    let iface = r.string().unwrap();
+                    let _ver = r.u32().unwrap();
+                    let new_id = r.u32().unwrap();
+                    let bound_kind = match iface {
+                        "wl_compositor" => {
+                            self.compositor_id = Some(new_id);
+                            WlObjKind::Compositor
+                        }
+                        "wl_shm" => {
+                            self.shm_id = Some(new_id);
+                            WlObjKind::Shm
+                        }
+                        "xdg_wm_base" => {
+                            self.wm_base_id = Some(new_id);
+                            WlObjKind::WmBase
+                        }
+                        "zwp_linux_dmabuf_v1" => {
+                            self.dmabuf_id = Some(new_id);
+                            WlObjKind::Dmabuf
+                        }
+                        "wl_seat" => {
+                            self.seat_id = Some(new_id);
+                            WlObjKind::Seat
+                        }
+                        other => panic!("unexpected global bind: {other}"),
+                    };
+                    self.register_new_id(new_id, bound_kind);
+                }
+                (WlObjKind::Compositor, REQ_COMPOSITOR_CREATE_SURFACE) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Surface);
+                    if self.surface_id.is_none() {
+                        self.surface_id = Some(id);
+                    } else if self.cursor_surface_id.is_none() {
+                        self.cursor_surface_id = Some(id);
+                    }
+                }
+                (WlObjKind::WmBase, REQ_WM_BASE_GET_XDG_SURFACE) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::XdgSurface);
+                    self.xdg_surface_id = Some(id);
+                }
+                (WlObjKind::XdgSurface, REQ_XDG_SURFACE_GET_TOPLEVEL) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Toplevel);
+                    self.toplevel_id = Some(id);
+                }
+                (WlObjKind::Seat, REQ_SEAT_GET_KEYBOARD) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Keyboard);
+                    self.keyboard_id = Some(id);
+                }
+                (WlObjKind::Seat, REQ_SEAT_GET_POINTER) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Pointer);
+                    self.pointer_id = Some(id);
+                }
+                (WlObjKind::Dmabuf, REQ_DMABUF_CREATE_PARAMS) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::DmabufParams);
+                }
+                (WlObjKind::DmabufParams, REQ_DMABUF_PARAMS_CREATE_IMMED) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Buffer);
+                }
+                (WlObjKind::Shm, REQ_SHM_CREATE_POOL) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::ShmPool);
+                }
+                (WlObjKind::ShmPool, REQ_SHM_POOL_CREATE_BUFFER) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Buffer);
+                }
+                (WlObjKind::Surface, REQ_SURFACE_FRAME) => {
+                    let id = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::Callback);
+                }
+                _ => {}
+            }
+        }
+
+        fn recv_msg(&mut self, timeout: Duration) -> (u32, u16, Vec<u8>, Vec<OwnedFd>) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some((obj, op, body)) = self.conn.next_message() {
+                    let kind = self.live_objs.get(&obj).copied();
+                    let expects_fd = matches!(
+                        (kind, op),
+                        (Some(WlObjKind::Shm), REQ_SHM_CREATE_POOL)
+                            | (Some(WlObjKind::DmabufParams), REQ_DMABUF_PARAMS_ADD)
+                    );
+                    let fds = if expects_fd {
+                        self.conn.rx_fds.pop_front().into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.track_client_msg(obj, op, &body);
+                    return (obj, op, body, fds);
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for Wayland client message");
+                let mut pfd = libc::pollfd {
+                    fd: self.conn.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+                assert!(rc >= 0);
+                if rc > 0 {
+                    assert!(self.conn.read_available().unwrap(), "client disconnected early");
+                }
+            }
+        }
+
+        fn recv_until(
+            &mut self,
+            timeout: Duration,
+            mut pred: impl FnMut(u32, u16, &[u8], &[OwnedFd]) -> bool,
+        ) -> Vec<(u32, u16, Vec<u8>, Vec<OwnedFd>)> {
+            let deadline = Instant::now() + timeout;
+            let mut msgs = Vec::new();
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for expected Wayland message");
+                let (obj, op, body, fds) = self.recv_msg(rem);
+                let matched = pred(obj, op, &body, &fds);
+                msgs.push((obj, op, body, fds));
+                if matched {
+                    return msgs;
+                }
+            }
+        }
+
+        fn advertise_globals_and_handshake_with(
+            &mut self,
+            advertise_dmabuf: bool,
+            seat_caps: Option<u32>,
+        ) -> Vec<(u32, u16, Vec<u8>, Vec<OwnedFd>)> {
+            // Expect get_registry + sync.
+            let (obj1, op1, body1, _) = self.recv_msg(Duration::from_secs(2));
+            assert_eq!((obj1, op1), (WL_DISPLAY, REQ_DISPLAY_GET_REGISTRY));
+            let registry_id = u32::from_ne_bytes(body1[0..4].try_into().unwrap());
+            let (obj2, op2, body2, _) = self.recv_msg(Duration::from_secs(2));
+            assert_eq!((obj2, op2), (WL_DISPLAY, REQ_DISPLAY_SYNC));
+            let sync_id = u32::from_ne_bytes(body2[0..4].try_into().unwrap());
+            assert_eq!(registry_id, 2);
+            assert_eq!(sync_id, 3);
+
+            // Advertise requested globals + finish sync.
+            let mut globals: Vec<(u32, &str, u32)> = vec![
+                (1, "wl_compositor", 4),
+                (2, "wl_shm", 1),
+                (3, "xdg_wm_base", 2),
+            ];
+            if advertise_dmabuf {
+                globals.push((4, "zwp_linux_dmabuf_v1", 4));
+            }
+            if seat_caps.is_some() {
+                globals.push((5, "wl_seat", 8));
+            }
+            let mut burst = Vec::new();
+            for (name, iface, ver) in globals {
+                let mut body = Vec::new();
+                body.extend_from_slice(&name.to_ne_bytes());
+                wl_push_string(&mut body, iface);
+                body.extend_from_slice(&ver.to_ne_bytes());
+                burst.extend_from_slice(&wl_finish(registry_id, EVT_REGISTRY_GLOBAL, &body));
+            }
+            burst.extend_from_slice(&wl_msg(sync_id, EVT_CALLBACK_DONE, &[0]));
+            self.send(&burst);
+            self.send_delete_id(sync_id);
+
+            // Receive binds + surface/toplevel setup up to the initial bufferless commit.
+            let mut setup = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let (obj, op, body, fds) = self.recv_msg(rem);
+                let is_done = Some(obj) == self.surface_id && op == REQ_SURFACE_COMMIT;
+                setup.push((obj, op, body, fds));
+                if is_done {
+                    break;
+                }
+            }
+
+            let toplevel_id = self.toplevel_id.expect("xdg_toplevel created");
+            let xdg_surface_id = self.xdg_surface_id.expect("xdg_surface created");
+
+            // Send initial xdg_toplevel.configure(0, 0, []) + xdg_surface.configure(42)
+            // + optional wl_seat.capabilities(...).
+            let mut cfg = Vec::new();
+            cfg.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[0, 0, 0]));
+            cfg.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[42]));
+            if let (Some(seat_id), Some(caps)) = (self.seat_id, seat_caps) {
+                cfg.extend_from_slice(&wl_msg(seat_id, EVT_SEAT_CAPABILITIES, &[caps]));
+            }
+            self.send(&cfg);
+
+            let want_kbd = seat_caps.is_some_and(|c| (c & SEAT_CAP_KEYBOARD) != 0);
+            let want_ptr = seat_caps.is_some_and(|c| (c & SEAT_CAP_POINTER) != 0);
+            let seat_id = self.seat_id;
+
+            // Wait for ack_configure(42) and expected seat input objects.
+            let mut saw_ack = false;
+            let mut saw_kbd = !want_kbd;
+            let mut saw_ptr = !want_ptr;
+            let post = self.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+                if obj == xdg_surface_id && op == REQ_XDG_SURFACE_ACK_CONFIGURE {
+                    assert_eq!(u32::from_ne_bytes(body[0..4].try_into().unwrap()), 42);
+                    saw_ack = true;
+                }
+                if Some(obj) == seat_id && op == REQ_SEAT_GET_KEYBOARD {
+                    saw_kbd = true;
+                }
+                if Some(obj) == seat_id && op == REQ_SEAT_GET_POINTER {
+                    saw_ptr = true;
+                }
+                saw_ack && saw_kbd && saw_ptr
+            });
+            let mut all = setup;
+            all.extend(post);
+            all
+        }
+
+        fn advertise_globals_and_handshake(&mut self) -> Vec<(u32, u16, Vec<u8>, Vec<OwnedFd>)> {
+            self.advertise_globals_and_handshake_with(true, Some(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD))
+        }
+    }
+
+    struct LocalMem {
+        regions: std::collections::BTreeMap<u64, Vec<u8>>,
+        next: u64,
+    }
+
+    impl LocalMem {
+        fn new() -> Self {
+            Self {
+                regions: std::collections::BTreeMap::new(),
+                next: 0x2000_0000,
+            }
+        }
+
+        fn alloc(&mut self, data: Vec<u8>) -> u64 {
+            let addr = self.next;
+            self.next += ((data.len() as u64).max(1) + 0xfff) & !0xfff;
+            self.regions.insert(addr, data);
+            addr
+        }
+
+        fn read(&self, addr: u64, len: usize) -> Vec<u8> {
+            for (&base, buf) in &self.regions {
+                if addr >= base && (addr - base) as usize + len <= buf.len() {
+                    let off = (addr - base) as usize;
+                    return buf[off..off + len].to_vec();
+                }
+            }
+            panic!("unmapped read {addr:#x}");
+        }
+
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            for (&base, buf) in &mut self.regions {
+                if addr >= base && (addr - base) as usize + data.len() <= buf.len() {
+                    let off = (addr - base) as usize;
+                    buf[off..off + data.len()].copy_from_slice(data);
+                    return;
+                }
+            }
+            panic!("unmapped write {addr:#x}");
+        }
+    }
+
+    fn broker_ioctl(
+        drm: &Arc<Mutex<DrmBroker>>,
+        mem: &mut LocalMem,
+        fh: u64,
+        cmd: u32,
+        arg: u64,
+        prime_token: &[u8],
+        prime_host_fd: Option<OwnedFd>,
+    ) {
+        let mut inputs: Vec<dwsl_drm::cuse::IoVec> = Vec::new();
+        let mut outputs: Vec<dwsl_drm::cuse::IoVec> = Vec::new();
+        let mut pending_fd = prime_host_fd;
+        for _ in 0..8 {
+            let mut in_data = Vec::new();
+            for v in &inputs {
+                in_data.extend_from_slice(&mem.read(v.base, v.len as usize));
+            }
+            let out_size: u32 = outputs.iter().map(|v| v.len as u32).sum();
+            let tok = if in_data.is_empty() { &[][..] } else { prime_token };
+            let fd = if in_data.is_empty() {
+                None
+            } else {
+                pending_fd.take()
+            };
+            let reply = drm
+                .lock()
+                .unwrap()
+                .ioctl(fh, 0, 10, cmd, arg, out_size, &in_data, tok, fd)
+                .unwrap();
+            match reply {
+                crate::drm::DrmIoctlReply::Retry { input, output } => {
+                    inputs = input;
+                    outputs = output;
+                }
+                crate::drm::DrmIoctlReply::Done { out_data, .. }
+                | crate::drm::DrmIoctlReply::PrimeExportDone { out_data, .. } => {
+                    let mut off = 0usize;
+                    for v in outputs {
+                        let n = (v.len as usize).min(out_data.len() - off);
+                        mem.write(v.base, &out_data[off..off + n]);
+                        off += n;
+                    }
+                    return;
+                }
+            }
+        }
+        panic!("ioctl exceeded retry bound");
+    }
+
+    fn commit_atomic_fb(
+        drm: &Arc<Mutex<DrmBroker>>,
+        mem: &mut LocalMem,
+        fh: u64,
+        fb_id: u32,
+        w: u32,
+        h: u32,
+        mode_blob_id: u32,
+    ) {
+        let objs: [u32; 3] = [CONNECTOR_ID, CRTC_ID, PRIMARY_PLANE_ID];
+        let count_props: [u32; 3] = [1, 2, 10];
+        let props: [u32; 13] = [
+            PROP_CRTC_ID,
+            PROP_ACTIVE,
+            PROP_MODE_ID,
+            PROP_FB_ID,
+            PROP_CRTC_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+        ];
+        let values: [u64; 13] = [
+            CRTC_ID as u64,
+            1,
+            mode_blob_id as u64,
+            fb_id as u64,
+            CRTC_ID as u64,
+            0,
+            0,
+            (w as u64) << 16,
+            (h as u64) << 16,
+            0,
+            0,
+            w as u64,
+            h as u64,
+        ];
+        let objs_ptr = mem.alloc(objs.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let cnt_ptr = mem.alloc(count_props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let props_ptr = mem.alloc(props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let vals_ptr = mem.alloc(values.iter().flat_map(|v| v.to_ne_bytes()).collect());
+
+        let mut req = [0u8; ATOMIC_SIZE];
+        req[0..4].copy_from_slice(&DRM_MODE_ATOMIC_ALLOW_MODESET.to_ne_bytes());
+        req[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
+        req[8..16].copy_from_slice(&objs_ptr.to_ne_bytes());
+        req[16..24].copy_from_slice(&cnt_ptr.to_ne_bytes());
+        req[24..32].copy_from_slice(&props_ptr.to_ne_bytes());
+        req[32..40].copy_from_slice(&vals_ptr.to_ne_bytes());
+        let addr = mem.alloc(req.to_vec());
+        broker_ioctl(
+            drm,
+            mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+            addr,
+            &[],
+            None,
+        );
+    }
+
+    #[test]
+    fn kms_presenter_presents_prime_dmabuf_and_dumb_shm_commits() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let setup_msgs = server.advertise_globals_and_handshake();
+        let registry_id = server.registry_id.unwrap();
+        let dmabuf_id = server.dmabuf_id.unwrap();
+        let shm_id = server.shm_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+        // Verify all 5 globals were bound.
+        let bind_count = setup_msgs
+            .iter()
+            .filter(|(obj, op, _, _)| *obj == registry_id && *op == REQ_REGISTRY_BIND)
+            .count();
+        assert_eq!(bind_count, 5);
+
+        // Prepare primary DRM open with UNIVERSAL_PLANES + ATOMIC.
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 10).unwrap();
+        let mut mem = LocalMem::new();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cap.to_ne_bytes());
+            b[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(b.to_vec());
+            broker_ioctl(&drm, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None);
+        }
+
+        // Mode blob for 640x480.
+        let mode_bytes = DrmModeInfo::new(640, 480, 60, true).to_bytes();
+        let mode_ptr = mem.alloc(mode_bytes.to_vec());
+        let mut blob_req = [0u8; CREATE_BLOB_SIZE];
+        blob_req[0..8].copy_from_slice(&mode_ptr.to_ne_bytes());
+        blob_req[8..12].copy_from_slice(&(mode_bytes.len() as u32).to_ne_bytes());
+        let blob_addr = mem.alloc(blob_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+            blob_addr,
+            &[],
+            None,
+        );
+        let mode_blob_id =
+            u32::from_ne_bytes(mem.read(blob_addr, CREATE_BLOB_SIZE)[12..16].try_into().unwrap());
+
+        // --- Commit 1: PRIME dmabuf ---
+        let token = Token {
+            size: 640 * 480 * 4,
+            nonce: [0x99u8; 16],
+            name: "/tmp/sv-kms-presenter-prime".into(),
+            record: String::new(),
+        };
+        let encoded = token.encode();
+        let native_fd =
+            create_unlinked_file(b"/tmp/wc-kms-prime-XXXXXX\0", token.size).unwrap();
+        pwrite_all(native_fd.as_raw_fd(), &encoded, 0).unwrap();
+        let mut orig_st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(native_fd.as_raw_fd(), &mut orig_st) }, 0);
+
+        let mut prime_in = [0u8; 12];
+        prime_in[8..12].copy_from_slice(&5i32.to_ne_bytes());
+        let p_addr = mem.alloc(prime_in.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_PRIME_FD_TO_HANDLE, 12),
+            p_addr,
+            &encoded,
+            Some(native_fd),
+        );
+        let prime_handle = u32::from_ne_bytes(mem.read(p_addr, 4).try_into().unwrap());
+
+        let mut fb1 = [0u8; FB_CMD2_SIZE];
+        fb1[4..8].copy_from_slice(&640u32.to_ne_bytes());
+        fb1[8..12].copy_from_slice(&480u32.to_ne_bytes());
+        fb1[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        fb1[20..24].copy_from_slice(&prime_handle.to_ne_bytes());
+        fb1[36..40].copy_from_slice(&(640u32 * 4).to_ne_bytes());
+        let fb1_addr = mem.alloc(fb1.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+            fb1_addr,
+            &[],
+            None,
+        );
+        let fb1_id = u32::from_ne_bytes(mem.read(fb1_addr, 4).try_into().unwrap());
+        commit_atomic_fb(&drm, &mut mem, fh, fb1_id, 640, 480, mode_blob_id);
+
+        // Expect create_params -> add(fd) -> create_immed -> destroy -> attach -> damage_buffer -> frame -> commit.
+        let prime_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let create_params = prime_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == dmabuf_id && *op == REQ_DMABUF_CREATE_PARAMS)
+            .expect("zwp_linux_dmabuf_v1.create_params");
+        let params_id = u32::from_ne_bytes(create_params.2[0..4].try_into().unwrap());
+
+        let add_msg = prime_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == params_id && *op == REQ_DMABUF_PARAMS_ADD)
+            .expect("zwp_linux_buffer_params_v1.add");
+        assert_eq!(add_msg.3.len(), 1, "dmabuf add must pass native fd via SCM_RIGHTS");
+        let mut rx_st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(add_msg.3[0].as_raw_fd(), &mut rx_st) }, 0);
+        assert_eq!((rx_st.st_dev, rx_st.st_ino), (orig_st.st_dev, orig_st.st_ino));
+
+        let create_immed = prime_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == params_id && *op == REQ_DMABUF_PARAMS_CREATE_IMMED)
+            .expect("zwp_linux_buffer_params_v1.create_immed");
+        let dmabuf_buf_id = u32::from_ne_bytes(create_immed.2[0..4].try_into().unwrap());
+        assert_eq!(u32::from_ne_bytes(create_immed.2[4..8].try_into().unwrap()), 640);
+        assert_eq!(u32::from_ne_bytes(create_immed.2[8..12].try_into().unwrap()), 480);
+        assert_eq!(
+            u32::from_ne_bytes(create_immed.2[12..16].try_into().unwrap()),
+            DRM_FORMAT_ARGB8888
+        );
+        assert!(
+            prime_msgs
+                .iter()
+                .any(|(obj, op, _, _)| *obj == params_id && *op == REQ_DMABUF_PARAMS_DESTROY),
+            "zwp_linux_buffer_params_v1.destroy must be sent"
+        );
+        server.send_delete_id(params_id);
+
+        let attach1 = prime_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_ATTACH)
+            .expect("wl_surface.attach");
+        assert_eq!(u32::from_ne_bytes(attach1.2[0..4].try_into().unwrap()), dmabuf_buf_id);
+
+        let frame1 = prime_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_FRAME)
+            .expect("wl_surface.frame");
+        let frame1_cb = u32::from_ne_bytes(frame1.2[0..4].try_into().unwrap());
+
+        // Complete frame callback so the next commit can present immediately.
+        server.send(&wl_msg(frame1_cb, EVT_CALLBACK_DONE, &[1]));
+        server.send_delete_id(frame1_cb);
+
+        // --- Commit 2: Dumb buffer (wl_shm) ---
+        let mut dumb_req = [0u8; CREATE_DUMB_SIZE];
+        dumb_req[0..4].copy_from_slice(&480u32.to_ne_bytes());
+        dumb_req[4..8].copy_from_slice(&640u32.to_ne_bytes());
+        dumb_req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        let d_addr = mem.alloc(dumb_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+            d_addr,
+            &[],
+            None,
+        );
+        let d_out = mem.read(d_addr, CREATE_DUMB_SIZE);
+        let d_handle = u32::from_ne_bytes(d_out[16..20].try_into().unwrap());
+        let d_pitch = u32::from_ne_bytes(d_out[20..24].try_into().unwrap());
+
+        let mut map_req = [0u8; MAP_DUMB_SIZE];
+        map_req[0..4].copy_from_slice(&d_handle.to_ne_bytes());
+        let m_addr = mem.alloc(map_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+            m_addr,
+            &[],
+            None,
+        );
+        let mmap_offset =
+            u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
+        let dumb_info = drm.lock().unwrap().dumb_mmap(fh, mmap_offset).unwrap();
+        assert_eq!(
+            unsafe { libc::pwrite(dumb_info.backing_fd.as_raw_fd(), b"RGBA".as_ptr().cast(), 4, 0) },
+            4
+        );
+
+        let mut fb2 = [0u8; FB_CMD2_SIZE];
+        fb2[4..8].copy_from_slice(&640u32.to_ne_bytes());
+        fb2[8..12].copy_from_slice(&480u32.to_ne_bytes());
+        fb2[12..16].copy_from_slice(&DRM_FORMAT_XRGB8888.to_ne_bytes());
+        fb2[20..24].copy_from_slice(&d_handle.to_ne_bytes());
+        fb2[36..40].copy_from_slice(&d_pitch.to_ne_bytes());
+        let fb2_addr = mem.alloc(fb2.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+            fb2_addr,
+            &[],
+            None,
+        );
+        let fb2_id = u32::from_ne_bytes(mem.read(fb2_addr, 4).try_into().unwrap());
+        commit_atomic_fb(&drm, &mut mem, fh, fb2_id, 640, 480, mode_blob_id);
+
+        let shm_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let create_pool = shm_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == shm_id && *op == REQ_SHM_CREATE_POOL)
+            .expect("wl_shm.create_pool");
+        let pool_id = u32::from_ne_bytes(create_pool.2[0..4].try_into().unwrap());
+        assert_eq!(create_pool.3.len(), 1, "wl_shm.create_pool must pass backing fd");
+        let mut magic = [0u8; 4];
+        assert_eq!(
+            unsafe { libc::pread(create_pool.3[0].as_raw_fd(), magic.as_mut_ptr().cast(), 4, 0) },
+            4
+        );
+        assert_eq!(&magic, b"RGBA");
+
+        let create_buf = shm_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == pool_id && *op == REQ_SHM_POOL_CREATE_BUFFER)
+            .expect("wl_shm_pool.create_buffer");
+        let shm_buf_id = u32::from_ne_bytes(create_buf.2[0..4].try_into().unwrap());
+        assert_eq!(
+            u32::from_ne_bytes(create_buf.2[20..24].try_into().unwrap()),
+            WL_SHM_FORMAT_XRGB8888
+        );
+
+        let attach2 = shm_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_ATTACH)
+            .expect("wl_surface.attach for shm");
+        assert_eq!(u32::from_ne_bytes(attach2.2[0..4].try_into().unwrap()), shm_buf_id);
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_resize_updates_shared_drm_modes_and_broadcasts_hotplug() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let toplevel_id = server.toplevel_id.unwrap();
+        let xdg_surface_id = server.xdg_surface_id.unwrap();
+
+        // Inject xdg_toplevel.configure(1600, 900, []) + xdg_surface.configure(43).
+        let mut resize = wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1600, 900, 0]);
+        resize.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[43]));
+        server.send(&resize);
+
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 43
+        });
+
+        // Verify hotplug uevent arrived on udev_fd.
+        let mut pfd = libc::pollfd {
+            fd: udev_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 500) }, 1);
+        let mut buf = [0u8; 2048];
+        let n = unsafe { libc::recv(udev_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert!(n as usize > UDEV_MONITOR_HEADER_SIZE);
+        let props = String::from_utf8_lossy(&buf[UDEV_MONITOR_HEADER_SIZE..n as usize]);
+        assert!(props.contains("HOTPLUG=1\0"));
+        assert!(props.contains("SUBSYSTEM=drm\0"));
+
+        // Verify SharedDrm preferred mode is now 1600x900 via GETCONNECTOR.
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 20).unwrap();
+        let mut mem = LocalMem::new();
+        let modes_ptr = mem.alloc(vec![0u8; MODEINFO_SIZE * 4]);
+        let mut req = [0u8; GET_CONNECTOR_SIZE];
+        req[8..16].copy_from_slice(&modes_ptr.to_ne_bytes());
+        req[32..36].copy_from_slice(&4u32.to_ne_bytes());
+        req[48..52].copy_from_slice(&CONNECTOR_ID.to_ne_bytes());
+        let req_addr = mem.alloc(req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_GETCONNECTOR, GET_CONNECTOR_SIZE as u32),
+            req_addr,
+            &[],
+            None,
+        );
+        let count_modes = u32::from_ne_bytes(mem.read(req_addr + 32, 4).try_into().unwrap());
+        assert_eq!(count_modes, 1, "resized connector must advertise only the active host mode");
+        let first_mode = DrmModeInfo::from_bytes(&mem.read(modes_ptr, MODEINFO_SIZE)).unwrap();
+        assert_eq!((first_mode.hdisplay, first_mode.vdisplay), (1600, 900));
+        assert_ne!(first_mode.type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn build_mode_list_advertises_only_current_preferred_mode() {
+        let modes = build_mode_list(818, 962);
+        assert_eq!(modes.len(), 1);
+        assert_eq!((modes[0].hdisplay, modes[0].vdisplay), (818, 962));
+        assert_ne!(modes[0].type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+    }
+
+    #[test]
+    fn kms_presenter_forwards_keyboard_and_pointer_events_to_evdev() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let (kbd_id, kwake, _) = evdev.lock().unwrap().open(EvdevKind::Keyboard).unwrap();
+        let (ptr_id, pwake, _) = evdev.lock().unwrap().open(EvdevKind::Pointer).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                initial_width: 1000,
+                initial_height: 500,
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let keyboard_id = server.keyboard_id.unwrap();
+        let pointer_id = server.pointer_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+        let wm_base_id = server.wm_base_id.unwrap();
+
+        // Send wl_keyboard.key(30, pressed), wl_pointer.motion(500.0, 250.0) + frame,
+        // wl_pointer.button(BTN_LEFT, pressed), wl_pointer.axis_value120(vertical, 120) + frame,
+        // wl_keyboard.leave, and a ping to synchronize receipt.
+        let mut evs = Vec::new();
+        evs.extend_from_slice(&wl_msg(keyboard_id, EVT_KEYBOARD_KEY, &[1, 100, 30, 1]));
+        let sx_fixed = (500i32 << 8) as u32;
+        let sy_fixed = (250i32 << 8) as u32;
+        evs.extend_from_slice(&wl_msg(
+            pointer_id,
+            EVT_POINTER_MOTION,
+            &[101, sx_fixed, sy_fixed],
+        ));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_FRAME, &[]));
+        evs.extend_from_slice(&wl_msg(
+            pointer_id,
+            EVT_POINTER_BUTTON,
+            &[2, 102, BTN_LEFT as u32, 1],
+        ));
+        evs.extend_from_slice(&wl_msg(
+            pointer_id,
+            EVT_POINTER_AXIS_VALUE120,
+            &[0, 120],
+        ));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_FRAME, &[]));
+        evs.extend_from_slice(&wl_msg(keyboard_id, EVT_KEYBOARD_LEAVE, &[3, surface_id]));
+        evs.extend_from_slice(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[777]));
+        server.send(&evs);
+
+        // Wait for pong(777) guaranteeing all preceding input events were processed.
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 777
+        });
+
+        // Verify keyboard received key press (30, 1) + SYN_REPORT, then leave -> release (30, 0) + SYN_REPORT.
+        let mut kpfd = libc::pollfd {
+            fd: kwake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut kpfd, 1, 200) }, 1);
+        let kraw = evdev.lock().unwrap().read(kbd_id, 240).unwrap();
+        let kevs: Vec<LinuxInputEvent> = kraw
+            .chunks_exact(24)
+            .map(|c| LinuxInputEvent::from_bytes(c).unwrap())
+            .collect();
+        assert_eq!(kevs.len(), 4);
+        assert_eq!((kevs[0].type_, kevs[0].code, kevs[0].value), (EV_KEY, 30, 1));
+        assert_eq!((kevs[1].type_, kevs[1].code, kevs[1].value), (EV_SYN, SYN_REPORT, 0));
+        assert_eq!((kevs[2].type_, kevs[2].code, kevs[2].value), (EV_KEY, 30, 0));
+        assert_eq!((kevs[3].type_, kevs[3].code, kevs[3].value), (EV_SYN, SYN_REPORT, 0));
+
+        // Verify pointer received midpoint abs motion (32768, 32768), BTN_LEFT press,
+        // and negated vertical scroll (-120 hi-res, -1 legacy detent).
+        let mut ppfd = libc::pollfd {
+            fd: pwake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut ppfd, 1, 200) }, 1);
+        let praw = evdev.lock().unwrap().read(ptr_id, 480).unwrap();
+        let pevs: Vec<LinuxInputEvent> = praw
+            .chunks_exact(24)
+            .map(|c| LinuxInputEvent::from_bytes(c).unwrap())
+            .collect();
+        assert_eq!(pevs.len(), 8);
+        assert_eq!((pevs[0].type_, pevs[0].code, pevs[0].value), (EV_ABS, ABS_X, 32768));
+        assert_eq!((pevs[1].type_, pevs[1].code, pevs[1].value), (EV_ABS, ABS_Y, 32768));
+        assert_eq!((pevs[2].type_, pevs[2].code, pevs[2].value), (EV_SYN, SYN_REPORT, 0));
+        assert_eq!(
+            (pevs[3].type_, pevs[3].code, pevs[3].value),
+            (EV_KEY, BTN_LEFT, 1)
+        );
+        assert_eq!((pevs[4].type_, pevs[4].code, pevs[4].value), (EV_SYN, SYN_REPORT, 0));
+        assert_eq!(
+            (pevs[5].type_, pevs[5].code, pevs[5].value),
+            (EV_REL, REL_WHEEL_HI_RES, -120)
+        );
+        assert_eq!((pevs[6].type_, pevs[6].code, pevs[6].value), (EV_REL, REL_WHEEL, -1));
+        assert_eq!((pevs[7].type_, pevs[7].code, pevs[7].value), (EV_SYN, SYN_REPORT, 0));
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_skips_unregistered_prime_and_forwards_atomic_cursor_hotspot() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                prime_socket: Some(PathBuf::from("/tmp/wc-nonexistent-prime-reg.sock")),
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let pointer_id = server.pointer_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+        let cursor_surface_id = server.cursor_surface_id.unwrap();
+        let wm_base_id = server.wm_base_id.unwrap();
+        let dmabuf_id = server.dmabuf_id.unwrap();
+
+        // Enter pointer so wl_pointer.set_cursor has a valid enter serial.
+        server.send(&wl_msg(pointer_id, EVT_POINTER_ENTER, &[99, surface_id, 0, 0]));
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 30).unwrap();
+        let mut mem = LocalMem::new();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cap.to_ne_bytes());
+            b[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(b.to_vec());
+            broker_ioctl(&drm, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None);
+        }
+
+        let mode_bytes = DrmModeInfo::new(640, 480, 60, true).to_bytes();
+        let mode_ptr = mem.alloc(mode_bytes.to_vec());
+        let mut blob_req = [0u8; CREATE_BLOB_SIZE];
+        blob_req[0..8].copy_from_slice(&mode_ptr.to_ne_bytes());
+        blob_req[8..12].copy_from_slice(&(mode_bytes.len() as u32).to_ne_bytes());
+        let blob_addr = mem.alloc(blob_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+            blob_addr,
+            &[],
+            None,
+        );
+        let mode_blob_id =
+            u32::from_ne_bytes(mem.read(blob_addr, CREATE_BLOB_SIZE)[12..16].try_into().unwrap());
+
+        // 1) PRIME commit when prime_socket connect fails must NOT send create_params/attach.
+        let token = Token {
+            size: 640 * 480 * 4,
+            nonce: [0x55u8; 16],
+            name: "/tmp/sv-kms-unreg-prime".into(),
+            record: String::new(),
+        };
+        let encoded = token.encode();
+        let native_fd =
+            create_unlinked_file(b"/tmp/wc-kms-unreg-XXXXXX\0", token.size).unwrap();
+        pwrite_all(native_fd.as_raw_fd(), &encoded, 0).unwrap();
+
+        let mut prime_in = [0u8; 12];
+        prime_in[8..12].copy_from_slice(&5i32.to_ne_bytes());
+        let p_addr = mem.alloc(prime_in.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_PRIME_FD_TO_HANDLE, 12),
+            p_addr,
+            &encoded,
+            Some(native_fd),
+        );
+        let prime_handle = u32::from_ne_bytes(mem.read(p_addr, 4).try_into().unwrap());
+
+        let mut fb1 = [0u8; FB_CMD2_SIZE];
+        fb1[4..8].copy_from_slice(&640u32.to_ne_bytes());
+        fb1[8..12].copy_from_slice(&480u32.to_ne_bytes());
+        fb1[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        fb1[20..24].copy_from_slice(&prime_handle.to_ne_bytes());
+        fb1[36..40].copy_from_slice(&(640u32 * 4).to_ne_bytes());
+        let fb1_addr = mem.alloc(fb1.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+            fb1_addr,
+            &[],
+            None,
+        );
+        let fb1_id = u32::from_ne_bytes(mem.read(fb1_addr, 4).try_into().unwrap());
+        commit_atomic_fb(&drm, &mut mem, fh, fb1_id, 640, 480, mode_blob_id);
+
+        // Give the presenter loop a moment to process the commit, then ping to barrier.
+        std::thread::sleep(Duration::from_millis(20));
+        server.send(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[888]));
+        let msgs = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 888
+        });
+        assert!(
+            !msgs
+                .iter()
+                .any(|(obj, op, _, _)| (*obj == dmabuf_id && *op == REQ_DMABUF_CREATE_PARAMS)
+                    || (*obj == surface_id && *op == REQ_SURFACE_ATTACH)),
+            "unregistered PRIME commit must not send create_params or attach"
+        );
+
+        // 2) Atomic cursor plane commit with HOTSPOT_X/HOTSPOT_Y forwards hotspot to wl_pointer.set_cursor.
+        let mut dumb_req = [0u8; CREATE_DUMB_SIZE];
+        dumb_req[0..4].copy_from_slice(&64u32.to_ne_bytes());
+        dumb_req[4..8].copy_from_slice(&64u32.to_ne_bytes());
+        dumb_req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        let d_addr = mem.alloc(dumb_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+            d_addr,
+            &[],
+            None,
+        );
+        let d_out = mem.read(d_addr, CREATE_DUMB_SIZE);
+        let cur_h = u32::from_ne_bytes(d_out[16..20].try_into().unwrap());
+        let cur_pitch = u32::from_ne_bytes(d_out[20..24].try_into().unwrap());
+
+        let mut map_req = [0u8; MAP_DUMB_SIZE];
+        map_req[0..4].copy_from_slice(&cur_h.to_ne_bytes());
+        let m_addr = mem.alloc(map_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+            m_addr,
+            &[],
+            None,
+        );
+        let cur_off =
+            u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
+        let _ = drm.lock().unwrap().dumb_mmap(fh, cur_off).unwrap();
+
+        let mut cur_fb = [0u8; FB_CMD2_SIZE];
+        cur_fb[4..8].copy_from_slice(&64u32.to_ne_bytes());
+        cur_fb[8..12].copy_from_slice(&64u32.to_ne_bytes());
+        cur_fb[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        cur_fb[20..24].copy_from_slice(&cur_h.to_ne_bytes());
+        cur_fb[36..40].copy_from_slice(&cur_pitch.to_ne_bytes());
+        let cur_fb_addr = mem.alloc(cur_fb.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+            cur_fb_addr,
+            &[],
+            None,
+        );
+        let cur_fb_id = u32::from_ne_bytes(mem.read(cur_fb_addr, 4).try_into().unwrap());
+
+        let objs: [u32; 1] = [CURSOR_PLANE_ID];
+        let counts: [u32; 1] = [12];
+        let props: [u32; 12] = [
+            PROP_CRTC_ID,
+            PROP_FB_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+            PROP_HOTSPOT_X,
+            PROP_HOTSPOT_Y,
+        ];
+        let vals: [u64; 12] = [
+            CRTC_ID as u64,
+            cur_fb_id as u64,
+            0,
+            0,
+            64 << 16,
+            64 << 16,
+            10,
+            20,
+            64,
+            64,
+            5,
+            9,
+        ];
+        let objs_ptr = mem.alloc(objs.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let cnt_ptr = mem.alloc(counts.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let props_ptr = mem.alloc(props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let vals_ptr = mem.alloc(vals.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let mut areq = [0u8; ATOMIC_SIZE];
+        areq[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        areq[8..16].copy_from_slice(&objs_ptr.to_ne_bytes());
+        areq[16..24].copy_from_slice(&cnt_ptr.to_ne_bytes());
+        areq[24..32].copy_from_slice(&props_ptr.to_ne_bytes());
+        areq[32..40].copy_from_slice(&vals_ptr.to_ne_bytes());
+        let a_addr = mem.alloc(areq.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+            a_addr,
+            &[],
+            None,
+        );
+
+        let cur_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == pointer_id && op == REQ_POINTER_SET_CURSOR
+        });
+        let set_cur = cur_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == pointer_id && *op == REQ_POINTER_SET_CURSOR)
+            .expect("wl_pointer.set_cursor");
+        assert_eq!(u32::from_ne_bytes(set_cur.2[0..4].try_into().unwrap()), 99);
+        assert_eq!(
+            u32::from_ne_bytes(set_cur.2[4..8].try_into().unwrap()),
+            cursor_surface_id
+        );
+        assert_eq!(u32::from_ne_bytes(set_cur.2[8..12].try_into().unwrap()), 5);
+        assert_eq!(u32::from_ne_bytes(set_cur.2[12..16].try_into().unwrap()), 9);
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_strict_wayland_server_new_id_compliance() {
+        // Part 1: Optional globals absent (no zwp_linux_dmabuf_v1, pointer-only seat)
+        // must still allocate strictly sequential new_ids starting at 2 with zero gaps.
+        {
+            let drm = Arc::new(Mutex::new(DrmBroker::new()));
+            let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+            let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+            let mut server = MockWlServer::new(server_stream);
+
+            let presenter = KmsPresenter::spawn_on_stream(
+                client_stream,
+                KmsPresenterConfig::default(),
+                Arc::clone(&drm),
+                Arc::clone(&evdev),
+                Arc::clone(&uevent),
+            )
+            .unwrap();
+            let _ = server.advertise_globals_and_handshake_with(false, Some(SEAT_CAP_POINTER));
+
+            // 2=registry, 3=init_sync (deleted after bind burst), 4=compositor, 5=shm,
+            // 6=wm_base, 7=seat, 8=surface, 9=cursor_surface, 10=xdg_surface, 11=toplevel,
+            // then 3 recycled for wl_pointer (after delete_id(3)).
+            assert_eq!(
+                server.allocated_new_ids,
+                vec![
+                    (2, WlObjKind::Registry),
+                    (3, WlObjKind::Callback),
+                    (4, WlObjKind::Compositor),
+                    (5, WlObjKind::Shm),
+                    (6, WlObjKind::WmBase),
+                    (7, WlObjKind::Seat),
+                    (8, WlObjKind::Surface),
+                    (9, WlObjKind::Surface),
+                    (10, WlObjKind::XdgSurface),
+                    (11, WlObjKind::Toplevel),
+                    (3, WlObjKind::Pointer),
+                ]
+            );
+            presenter.stop();
+        }
+
+        // Part 2: Full lifecycle (startup + PRIME + frame callback + SHM + cursor + delete_id reuse).
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+
+        let dmabuf_id = server.dmabuf_id.unwrap();
+        let shm_id = server.shm_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+        let pointer_id = server.pointer_id.unwrap();
+        server.send(&wl_msg(pointer_id, EVT_POINTER_ENTER, &[7, surface_id, 0, 0]));
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 40).unwrap();
+        let mut mem = LocalMem::new();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cap.to_ne_bytes());
+            b[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(b.to_vec());
+            broker_ioctl(&drm, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None);
+        }
+
+        let mode_bytes = DrmModeInfo::new(640, 480, 60, true).to_bytes();
+        let mode_ptr = mem.alloc(mode_bytes.to_vec());
+        let mut blob_req = [0u8; CREATE_BLOB_SIZE];
+        blob_req[0..8].copy_from_slice(&mode_ptr.to_ne_bytes());
+        blob_req[8..12].copy_from_slice(&(mode_bytes.len() as u32).to_ne_bytes());
+        let blob_addr = mem.alloc(blob_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+            blob_addr,
+            &[],
+            None,
+        );
+        let mode_blob_id =
+            u32::from_ne_bytes(mem.read(blob_addr, CREATE_BLOB_SIZE)[12..16].try_into().unwrap());
+
+        // 1) PRIME commit -> create_params, create_immed, params.destroy, frame callback.
+        let token = Token {
+            size: 640 * 480 * 4,
+            nonce: [0x77u8; 16],
+            name: "/tmp/sv-kms-strict-id-prime".into(),
+            record: String::new(),
+        };
+        let encoded = token.encode();
+        let native_fd =
+            create_unlinked_file(b"/tmp/wc-kms-strict-XXXXXX\0", token.size).unwrap();
+        pwrite_all(native_fd.as_raw_fd(), &encoded, 0).unwrap();
+        let mut prime_in = [0u8; 12];
+        prime_in[8..12].copy_from_slice(&5i32.to_ne_bytes());
+        let p_addr = mem.alloc(prime_in.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_PRIME_FD_TO_HANDLE, 12),
+            p_addr,
+            &encoded,
+            Some(native_fd),
+        );
+        let prime_handle = u32::from_ne_bytes(mem.read(p_addr, 4).try_into().unwrap());
+        let mut fb1 = [0u8; FB_CMD2_SIZE];
+        fb1[4..8].copy_from_slice(&640u32.to_ne_bytes());
+        fb1[8..12].copy_from_slice(&480u32.to_ne_bytes());
+        fb1[12..16].copy_from_slice(&DRM_FORMAT_XRGB8888.to_ne_bytes());
+        fb1[20..24].copy_from_slice(&prime_handle.to_ne_bytes());
+        fb1[36..40].copy_from_slice(&(640u32 * 4).to_ne_bytes());
+        let fb1_addr = mem.alloc(fb1.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+            fb1_addr,
+            &[],
+            None,
+        );
+        let fb1_id = u32::from_ne_bytes(mem.read(fb1_addr, 4).try_into().unwrap());
+        commit_atomic_fb(&drm, &mut mem, fh, fb1_id, 640, 480, mode_blob_id);
+
+        let prime_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let params_id = prime_msgs
+            .iter()
+            .find_map(|(obj, op, body, _)| {
+                (*obj == dmabuf_id && *op == REQ_DMABUF_CREATE_PARAMS)
+                    .then(|| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            })
+            .expect("create_params");
+        let frame1_cb = prime_msgs
+            .iter()
+            .find_map(|(obj, op, body, _)| {
+                (*obj == surface_id && *op == REQ_SURFACE_FRAME)
+                    .then(|| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            })
+            .expect("frame callback 1");
+        server.send_delete_id(params_id);
+        server.send(&wl_msg(frame1_cb, EVT_CALLBACK_DONE, &[10]));
+        server.send_delete_id(frame1_cb);
+
+        // 2) Dumb SHM primary + Dumb SHM cursor commit in one atomic commit.
+        let create_dumb_fb = |mem: &mut LocalMem, w: u32, h: u32, fourcc: u32| -> u32 {
+            let mut dumb_req = [0u8; CREATE_DUMB_SIZE];
+            dumb_req[0..4].copy_from_slice(&h.to_ne_bytes());
+            dumb_req[4..8].copy_from_slice(&w.to_ne_bytes());
+            dumb_req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+            let d_addr = mem.alloc(dumb_req.to_vec());
+            broker_ioctl(
+                &drm,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                d_addr,
+                &[],
+                None,
+            );
+            let d_out = mem.read(d_addr, CREATE_DUMB_SIZE);
+            let handle = u32::from_ne_bytes(d_out[16..20].try_into().unwrap());
+            let pitch = u32::from_ne_bytes(d_out[20..24].try_into().unwrap());
+
+            let mut map_req = [0u8; MAP_DUMB_SIZE];
+            map_req[0..4].copy_from_slice(&handle.to_ne_bytes());
+            let m_addr = mem.alloc(map_req.to_vec());
+            broker_ioctl(
+                &drm,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+                m_addr,
+                &[],
+                None,
+            );
+            let off =
+                u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
+            let _ = drm.lock().unwrap().dumb_mmap(fh, off).unwrap();
+
+            let mut fb = [0u8; FB_CMD2_SIZE];
+            fb[4..8].copy_from_slice(&w.to_ne_bytes());
+            fb[8..12].copy_from_slice(&h.to_ne_bytes());
+            fb[12..16].copy_from_slice(&fourcc.to_ne_bytes());
+            fb[20..24].copy_from_slice(&handle.to_ne_bytes());
+            fb[36..40].copy_from_slice(&pitch.to_ne_bytes());
+            let fb_addr = mem.alloc(fb.to_vec());
+            broker_ioctl(
+                &drm,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                fb_addr,
+                &[],
+                None,
+            );
+            u32::from_ne_bytes(mem.read(fb_addr, 4).try_into().unwrap())
+        };
+
+        let shm_fb_id = create_dumb_fb(&mut mem, 640, 480, DRM_FORMAT_XRGB8888);
+        let cur_fb_id = create_dumb_fb(&mut mem, 64, 64, DRM_FORMAT_ARGB8888);
+
+        let objs: [u32; 2] = [PRIMARY_PLANE_ID, CURSOR_PLANE_ID];
+        let counts: [u32; 2] = [10, 12];
+        let props: [u32; 22] = [
+            PROP_FB_ID,
+            PROP_CRTC_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+            PROP_CRTC_ID,
+            PROP_FB_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+            PROP_HOTSPOT_X,
+            PROP_HOTSPOT_Y,
+        ];
+        let vals: [u64; 22] = [
+            shm_fb_id as u64,
+            CRTC_ID as u64,
+            0,
+            0,
+            640 << 16,
+            480 << 16,
+            0,
+            0,
+            640,
+            480,
+            CRTC_ID as u64,
+            cur_fb_id as u64,
+            0,
+            0,
+            64 << 16,
+            64 << 16,
+            0,
+            0,
+            64,
+            64,
+            2,
+            3,
+        ];
+        let objs_ptr = mem.alloc(objs.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let cnt_ptr = mem.alloc(counts.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let props_ptr = mem.alloc(props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let vals_ptr = mem.alloc(vals.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let mut areq = [0u8; ATOMIC_SIZE];
+        areq[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
+        areq[8..16].copy_from_slice(&objs_ptr.to_ne_bytes());
+        areq[16..24].copy_from_slice(&cnt_ptr.to_ne_bytes());
+        areq[24..32].copy_from_slice(&props_ptr.to_ne_bytes());
+        areq[32..40].copy_from_slice(&vals_ptr.to_ne_bytes());
+        let a_addr = mem.alloc(areq.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+            a_addr,
+            &[],
+            None,
+        );
+
+        let shm_cur_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let pool_creates: Vec<u32> = shm_cur_msgs
+            .iter()
+            .filter(|(obj, op, _, _)| *obj == shm_id && *op == REQ_SHM_CREATE_POOL)
+            .map(|(_, _, body, _)| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(pool_creates.len(), 2, "cursor + primary SHM pools created");
+        // Verify freed IDs from params_id / frame1_cb were reused only after delete_id
+        // and no gap ever occurred (MockWlServer::register_new_id asserts every single one).
+        assert!(
+            server
+                .allocated_new_ids
+                .iter()
+                .all(|(id, _)| (FIRST_CLIENT_ID..32).contains(id)),
+            "all client IDs must stay tightly packed from 2 with zero gaps: {:?}",
+            server.allocated_new_ids
+        );
+        assert!(
+            pool_creates.contains(&params_id),
+            "freed params_id ({params_id}) should be recycled after delete_id: {pool_creates:?}"
+        );
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn frame_callback_delete_id_without_done_drains_pending_commit() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let surface_id = server.surface_id.unwrap();
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 50).unwrap();
+        let mut mem = LocalMem::new();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cap.to_ne_bytes());
+            b[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(b.to_vec());
+            broker_ioctl(&drm, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None);
+        }
+        let mode_bytes = DrmModeInfo::new(640, 480, 60, true).to_bytes();
+        let mode_ptr = mem.alloc(mode_bytes.to_vec());
+        let mut blob_req = [0u8; CREATE_BLOB_SIZE];
+        blob_req[0..8].copy_from_slice(&mode_ptr.to_ne_bytes());
+        blob_req[8..12].copy_from_slice(&(mode_bytes.len() as u32).to_ne_bytes());
+        let blob_addr = mem.alloc(blob_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+            blob_addr,
+            &[],
+            None,
+        );
+        let mode_blob_id =
+            u32::from_ne_bytes(mem.read(blob_addr, CREATE_BLOB_SIZE)[12..16].try_into().unwrap());
+
+        let create_dumb_fb = |mem: &mut LocalMem| -> u32 {
+            let mut dumb_req = [0u8; CREATE_DUMB_SIZE];
+            dumb_req[0..4].copy_from_slice(&480u32.to_ne_bytes());
+            dumb_req[4..8].copy_from_slice(&640u32.to_ne_bytes());
+            dumb_req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+            let d_addr = mem.alloc(dumb_req.to_vec());
+            broker_ioctl(
+                &drm,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                d_addr,
+                &[],
+                None,
+            );
+            let d_out = mem.read(d_addr, CREATE_DUMB_SIZE);
+            let handle = u32::from_ne_bytes(d_out[16..20].try_into().unwrap());
+            let pitch = u32::from_ne_bytes(d_out[20..24].try_into().unwrap());
+
+            let mut map_req = [0u8; MAP_DUMB_SIZE];
+            map_req[0..4].copy_from_slice(&handle.to_ne_bytes());
+            let m_addr = mem.alloc(map_req.to_vec());
+            broker_ioctl(
+                &drm,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+                m_addr,
+                &[],
+                None,
+            );
+            let off =
+                u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
+            let _ = drm.lock().unwrap().dumb_mmap(fh, off).unwrap();
+
+            let mut fb = [0u8; FB_CMD2_SIZE];
+            fb[4..8].copy_from_slice(&640u32.to_ne_bytes());
+            fb[8..12].copy_from_slice(&480u32.to_ne_bytes());
+            fb[12..16].copy_from_slice(&DRM_FORMAT_XRGB8888.to_ne_bytes());
+            fb[20..24].copy_from_slice(&handle.to_ne_bytes());
+            fb[36..40].copy_from_slice(&pitch.to_ne_bytes());
+            let fb_addr = mem.alloc(fb.to_vec());
+            broker_ioctl(
+                &drm,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                fb_addr,
+                &[],
+                None,
+            );
+            u32::from_ne_bytes(mem.read(fb_addr, 4).try_into().unwrap())
+        };
+
+        let fb1 = create_dumb_fb(&mut mem);
+        let fb2 = create_dumb_fb(&mut mem);
+        commit_atomic_fb(&drm, &mut mem, fh, fb1, 640, 480, mode_blob_id);
+
+        let msgs1 = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let frame1_cb = msgs1
+            .iter()
+            .find_map(|(obj, op, body, _)| {
+                (*obj == surface_id && *op == REQ_SURFACE_FRAME)
+                    .then(|| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            })
+            .expect("first commit should request a frame callback");
+
+        // Queue second frame while frame1_cb is still pending, then release it
+        // via wl_display.delete_id ONLY (no wl_callback.done).
+        commit_atomic_fb(&drm, &mut mem, fh, fb2, 640, 480, mode_blob_id);
+        server.send_delete_id(frame1_cb);
+
+        let msgs2 = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        assert!(
+            msgs2
+                .iter()
+                .any(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_ATTACH),
+            "pending commit must be presented once delete_id clears frame_cb_id: {msgs2:?}"
+        );
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn post_initial_xdg_configure_commits_surface_after_ack() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let surface_id = server.surface_id.unwrap();
+        let xdg_surface_id = server.xdg_surface_id.unwrap();
+
+        server.send(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[99]));
+        let msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let ack_idx = msgs
+            .iter()
+            .position(|(obj, op, body, _)| {
+                *obj == xdg_surface_id
+                    && *op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 99
+            })
+            .expect("expected ack_configure(99)");
+        let commit_idx = msgs
+            .iter()
+            .position(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_COMMIT)
+            .expect("expected wl_surface.commit after post-initial ack_configure");
+        assert!(
+            ack_idx < commit_idx,
+            "ack_configure must precede wl_surface.commit: {msgs:?}"
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_ATTACH),
+            "post-initial ack commit without pending KMS frame must not attach a null/new buffer: {msgs:?}"
+        );
+
+        presenter.stop();
+    }
+}

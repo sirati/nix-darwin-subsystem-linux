@@ -1,0 +1,126 @@
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index 4e1cb24..c808ce6 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -8,6 +8,7 @@
+  * operations. All functions are called from syscall_dispatch() in syscall.c.
+  */
+ #include "syscall_fs.h"
++#include "thread.h"
+ #include "hl_shared.h"
+ #include "hl_seals.h"
+ #include "syscall_net.h"   /* hl_abstract_bind_release */
+@@ -413,13 +414,16 @@ typedef struct {
+     int  refcount;   /* shared across dup; freed when it hits 0 */
+     char guest_path[HL_VFS_PATH_MAX];  /* so it works as a dirfd (V17) */
+     char names[HL_VFS_SYNTH_MAX][HL_VFS_NAME_MAX];
++    int *nums;       /* numeric /proc listings: fd numbers or thread ids */
++    int  nnum;
++    unsigned char num_type;
+ } hl_vdir_t;
+ 
+ /* Release a reference to a synthetic-dir object (dup-shared). */
+ void hl_vdir_release(void *p) {
+     hl_vdir_t *vd = p;
+     if (!vd) return;
+-    if (--vd->refcount <= 0) free(vd);
++    if (--vd->refcount <= 0) { free(vd->nums); free(vd); }
+ }
+ void hl_vdir_retain(void *p) {
+     hl_vdir_t *vd = p;
+@@ -458,6 +462,59 @@ static hl_vdir_t *vdir_create(const char *guest_abs) {
+     return vd;
+ }
+ 
++/* /proc/{self,thread-self,PID}/{fd,fdinfo,task}: listings Linux fills from
++ * the process's own descriptor table and threads (closefrom fallbacks,
++ * GLib's spawn, Firefox's CloseSuperfluousFds). A snapshot at open, like a
++ * real DIR* buffer. Returns kind 1 fd, 2 fdinfo, 3 task, else 0. */
++static int proc_listing_kind(const char *path) {
++    const char *rest = NULL;
++    char own[48]; int ol = snprintf(own, sizeof(own), "/proc/%lld/", (long long)proc_get_pid());
++    if (!strncmp(path, "/proc/self/", 11)) rest = path + 11;
++    else if (!strncmp(path, "/proc/thread-self/", 18)) rest = path + 18;
++    else if (!strncmp(path, own, (size_t)ol)) rest = path + ol;
++    if (!rest) return 0;
++    size_t n = strlen(rest);
++    while (n && rest[n - 1] == '/') n--;
++    if (n == 2 && !strncmp(rest, "fd", 2)) return 1;
++    if (n == 6 && !strncmp(rest, "fdinfo", 6)) return 2;
++    if (n == 4 && !strncmp(rest, "task", 4)) return 3;
++    return 0;
++}
++static void collect_tid(thread_entry_t *t, void *ctx) {
++    hl_vdir_t *vd = ctx;
++    if (vd->nnum < MAX_THREADS) vd->nums[vd->nnum++] = (int)t->guest_tid;
++}
++static int64_t proc_listing_open(const char *path, int kind, int linux_flags) {
++    if (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT)) return -LINUX_EISDIR;
++    hl_vdir_t *vd = calloc(1, sizeof(*vd));
++    if (!vd) return -LINUX_ENOMEM;
++    vd->refcount = 1;
++    snprintf(vd->guest_path, sizeof(vd->guest_path), "%s", path);
++    vd->nums = calloc(kind == 3 ? MAX_THREADS : FD_TABLE_SIZE, sizeof(int));
++    if (!vd->nums) { free(vd); return -LINUX_ENOMEM; }
++    if (kind == 3) {
++        vd->num_type = DT_DIR;
++        thread_for_each(collect_tid, vd);
++    } else {
++        vd->num_type = kind == 1 ? DT_LNK : DT_REG;
++        pthread_mutex_lock(&fd_lock);
++        for (int i = 0; i < FD_TABLE_SIZE; i++)
++            if (fd_table[i].type != FD_CLOSED) vd->nums[vd->nnum++] = i;
++        pthread_mutex_unlock(&fd_lock);
++    }
++    int guest_fd = fd_alloc(FD_VIRTUAL_DIR, -1);
++    if (guest_fd < 0) { free(vd->nums); free(vd); return -LINUX_EMFILE; }
++    /* The listing includes the directory's own descriptor, as on Linux. */
++    if (kind != 3 && vd->nnum < FD_TABLE_SIZE) {
++        int at = vd->nnum;
++        while (at > 0 && vd->nums[at - 1] > guest_fd) { vd->nums[at] = vd->nums[at - 1]; at--; }
++        vd->nums[at] = guest_fd; vd->nnum++;
++    }
++    fd_table[guest_fd].dir = vd;
++    fd_table[guest_fd].linux_flags = linux_flags;
++    return guest_fd;
++}
++
+ /* ---------- open/close ---------- */
+ 
+ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -474,6 +531,10 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+         int64_t ns_fd = hl_ns_proc_open(path, linux_flags);
+         if (ns_fd != INT64_MIN) return ns_fd;
+     }
++    if (!confined && path[0] == '/') {
++        int kind = proc_listing_kind(path);
++        if (kind) return proc_listing_open(path, kind, linux_flags);
++    }
+     int64_t shared_fd = confined ? INT64_MIN : hl_wc_shm_open(path, linux_flags, mode);
+     if (shared_fd != INT64_MIN) return shared_fd;
+ 
+@@ -1398,10 +1459,13 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+         size_t pos = 0;
+         uint8_t ent[280];
+         /* "." and ".." first, then one entry per child mount component. */
+-        while (vd->pos < vd->n + 2) {
++        int total = vd->nums ? vd->nnum : vd->n;
++        while (vd->pos < total + 2) {
++            char numname[16];
++            if (vd->nums && vd->pos >= 2) snprintf(numname, sizeof(numname), "%d", vd->nums[vd->pos - 2]);
+             const char *name = (vd->pos == 0) ? "."
+                              : (vd->pos == 1) ? ".."
+-                             : vd->names[vd->pos - 2];
++                             : vd->nums ? numname : vd->names[vd->pos - 2];
+             size_t nl = strlen(name);
+             size_t reclen = (19 + nl + 1 + 7) & ~7ULL;
+             if (pos + reclen > count) break;
+@@ -1409,7 +1473,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+             lde.d_ino    = (uint64_t)(vd->pos + 1);
+             lde.d_off    = (int64_t)(vd->pos + 1);
+             lde.d_reclen = (uint16_t)reclen;
+-            lde.d_type   = DT_DIR;
++            lde.d_type   = (vd->nums && vd->pos >= 2) ? vd->num_type : DT_DIR;
+             memcpy(ent, &lde, sizeof(lde));
+             memcpy(ent + 19, name, nl + 1);
+             if (19 + nl + 1 < reclen)

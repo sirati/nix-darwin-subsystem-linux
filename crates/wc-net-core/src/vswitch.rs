@@ -1,0 +1,527 @@
+use crate::{netlink::*, *};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr},
+};
+mod views;
+pub type Endpoint = (u64, Transport, SocketAddr);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Path {
+    Local(u64, u32),
+    Host(u32),
+}
+#[derive(Clone)]
+pub struct Switch {
+    mode: NetPolicyMode,
+    next: u32,
+    host_ids: BTreeMap<u32, u32>,
+    spaces: BTreeMap<u64, NetSnapshot>,
+    pub endpoints: BTreeSet<Endpoint>,
+    pub forwards: Vec<PortForwardRule>,
+}
+fn empty() -> NetSnapshot {
+    NetSnapshot {
+        interfaces: vec![NetIface::new(1, "lo".into(), IfaceKind::Loopback)],
+        routes: vec![],
+    }
+}
+fn network(ip: IpAddr, p: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(a) => {
+            IpAddr::V4((u32::from(a) & u32::MAX.checked_shl(32 - p as u32).unwrap_or(0)).into())
+        }
+        IpAddr::V6(a) => {
+            IpAddr::V6((u128::from(a) & u128::MAX.checked_shl(128 - p as u32).unwrap_or(0)).into())
+        }
+    }
+}
+impl Switch {
+    pub fn new(mode: NetPolicyMode) -> Self {
+        Self {
+            mode,
+            next: 1024,
+            host_ids: BTreeMap::new(),
+            spaces: BTreeMap::from([(0, empty())]),
+            endpoints: BTreeSet::new(),
+            forwards: vec![],
+        }
+    }
+    pub fn spaces(&self) -> impl Iterator<Item = (&u64, &NetSnapshot)> {
+        self.spaces.iter()
+    }
+    pub fn snapshot(&self, id: u64) -> Result<&NetSnapshot> {
+        self.spaces.get(&id).ok_or(2)
+    }
+    pub fn create(&mut self, id: u64) -> Result<()> {
+        if self.spaces.contains_key(&id) {
+            return Err(17);
+        }
+        self.spaces.insert(id, empty());
+        Ok(())
+    }
+    pub fn destroy(&mut self, id: u64) -> Result<()> {
+        if id == 0 {
+            return Err(1);
+        }
+        let s = self.spaces.remove(&id).ok_or(2)?;
+        for i in s.interfaces {
+            if let Some(p) = i.peer {
+                self.remove(p)
+            }
+        }
+        self.endpoints.retain(|e| e.0 != id);
+        self.forwards.retain(|r| r.netns_id != id);
+        Ok(())
+    }
+    fn remove(&mut self, index: u32) {
+        for s in self.spaces.values_mut() {
+            s.interfaces.retain(|i| i.index != index);
+            s.routes.retain(|r| r.index != index);
+            for i in &mut s.interfaces {
+                if i.master == Some(index) {
+                    i.master = None
+                }
+            }
+        }
+    }
+    /// Input routes and interfaces are indexed by Darwin ifindex.
+    pub fn refresh(&mut self, mut host: NetSnapshot) -> Result<()> {
+        let primary = host
+            .routes
+            .iter()
+            .filter(|r| r.prefix == 0)
+            .min_by_key(|r| r.metric)
+            .map(|r| r.index)
+            .or_else(|| {
+                host.interfaces
+                    .iter()
+                    .find(|i| i.kind == IfaceKind::HostNic)
+                    .map(|i| i.index)
+            });
+        let mut map = BTreeMap::new();
+        for i in &mut host.interfaces {
+            let raw = i.index;
+            i.host = Some(raw);
+            i.index = if i.kind == IfaceKind::Loopback {
+                i.name = "lo".into();
+                1
+            } else {
+                if self.mode == NetPolicyMode::AndroidVirtual && Some(raw) == primary {
+                    i.name = "eth0".into()
+                }
+                let next = self.host_ids.len() as u32 + 2;
+                let idx = *self.host_ids.entry(raw).or_insert(next);
+                if idx >= 1024 {
+                    return Err(28);
+                }
+                idx
+            };
+            map.insert(raw, i.index);
+        }
+        host.routes.retain_mut(|r| {
+            if let Some(idx) = map.get(&r.index) {
+                r.index = *idx;
+                true
+            } else {
+                false
+            }
+        });
+        let root = self.spaces.get_mut(&0).unwrap();
+        root.interfaces.retain(|i| i.index >= 1024);
+        root.routes.retain(|r| r.index >= 1024);
+        if host.iface(1).is_none() {
+            host.interfaces.extend(empty().interfaces)
+        }
+        root.interfaces.extend(host.interfaces);
+        root.interfaces.sort_by_key(|i| i.index);
+        root.routes.extend(host.routes);
+        Ok(())
+    }
+    pub fn set_internal(&mut self, id: u64, index: u32, value: bool) -> Result<()> {
+        let i = self
+            .spaces
+            .get_mut(&id)
+            .ok_or(2)?
+            .interfaces
+            .iter_mut()
+            .find(|i| i.index == index && i.kind == IfaceKind::Bridge)
+            .ok_or(19)?;
+        i.internal = value;
+        Ok(())
+    }
+    fn find(&self, index: u32) -> Option<(u64, &NetIface)> {
+        self.spaces
+            .iter()
+            .find_map(|(&n, s)| s.iface(index).map(|i| (n, i)))
+    }
+    fn bridge(&self, i: &NetIface) -> Option<(u64, &NetIface)> {
+        let b = match i.kind {
+            IfaceKind::Bridge => i.index,
+            IfaceKind::Veth => self.find(i.peer?)?.1.master?,
+            _ => return None,
+        };
+        self.find(b)
+    }
+    /// A binding is always interpreted inside the caller's namespace.
+    pub fn bound_path(&self, id: u64, ip: IpAddr, index: u32) -> Result<Path> {
+        if index == 0 {
+            return self.path(id, ip);
+        }
+        let s = self.snapshot(id)?;
+        let i = s.iface(index).ok_or(19)?;
+        if i.host.is_some() {
+            if i.kind == IfaceKind::Loopback && !ip.is_loopback() {
+                return Err(101);
+            }
+            return Ok(Path::Host(index));
+        }
+        if !i.owns(ip) && s.route(ip).is_none_or(|r| r.index != index) {
+            return Err(101);
+        }
+        self.path(id, ip)
+    }
+    pub fn udp_worker(&self, ns: u64, idx: u32) -> Result<(u64, u32)> {
+        let i = self.snapshot(ns)?.iface(idx).ok_or(19)?;
+        Ok(self.bridge(i).map_or((ns, idx), |(n, b)| (n, b.index)))
+    }
+    pub fn path(&self, id: u64, ip: IpAddr) -> Result<Path> {
+        let s = self.snapshot(id)?;
+        if let Some(i) = s.interfaces.iter().find(|i| i.owns(ip)) {
+            return Ok(Path::Local(id, i.index));
+        }
+        let route = s.route(ip).ok_or(101)?;
+        let src = s.iface(route.index).ok_or(19)?;
+        if src.host.is_some() {
+            return Ok(Path::Host(src.index));
+        }
+        let (bn, b) = self.bridge(src).ok_or(101)?;
+        if b.owns(ip) {
+            return Ok(Path::Local(bn, b.index));
+        }
+        for (&n, space) in &self.spaces {
+            for i in &space.interfaces {
+                if i.owns(ip) && self.bridge(i).is_some_and(|(_, x)| x.index == b.index) {
+                    return Ok(Path::Local(n, i.index));
+                }
+            }
+        }
+        if b.internal || bn != 0 || route.gateway.is_none_or(|g| !b.owns(g)) {
+            return Err(101);
+        }
+        let root = self.snapshot(0)?;
+        let out = root
+            .iface(root.route(ip).ok_or(101)?.index)
+            .filter(|i| i.kind == IfaceKind::HostNic)
+            .ok_or(101)?;
+        Ok(Path::Host(out.index))
+    }
+    pub fn bind(&mut self, e: Endpoint) -> Result<()> {
+        let (n, t, a) = e;
+        if !a.ip().is_unspecified() && !self.snapshot(n)?.interfaces.iter().any(|i| i.owns(a.ip()))
+        {
+            return Err(99);
+        }
+        self.snapshot(n)?;
+        if self.endpoints.iter().any(|&(ns, tr, x)| {
+            ns == n
+                && tr == t
+                && x.port() == a.port()
+                && x.is_ipv4() == a.is_ipv4()
+                && (x.ip() == a.ip() || a.ip().is_unspecified() || x.ip().is_unspecified())
+        }) {
+            return Err(98);
+        }
+        self.endpoints.insert(e);
+        Ok(())
+    }
+    pub fn endpoint(&self, n: u64, t: Transport, a: SocketAddr) -> Result<Endpoint> {
+        self.endpoints
+            .iter()
+            .find(|&&(id, tr, x)| {
+                id == n
+                    && t == tr
+                    && x.port() == a.port()
+                    && x.is_ipv4() == a.is_ipv4()
+                    && (x.ip().is_unspecified() || x == a)
+            })
+            .copied()
+            .ok_or(111)
+    }
+    pub fn forward(&mut self, r: PortForwardRule, add: bool) -> Result<()> {
+        if add {
+            if !self
+                .snapshot(r.netns_id)?
+                .interfaces
+                .iter()
+                .any(|i| i.owns(r.target.ip()))
+            {
+                return Err(99);
+            }
+            if self
+                .forwards
+                .iter()
+                .any(|x| x.host == r.host && x.transport == r.transport)
+            {
+                return Err(98);
+            }
+            self.forwards.push(r)
+        } else {
+            self.forwards
+                .remove(self.forwards.iter().position(|x| *x == r).ok_or(2)?);
+        }
+        Ok(())
+    }
+    /// Stage both veth ends together so failed namespace resolution never leaves half a link.
+    pub fn mutate(
+        &mut self,
+        id: u64,
+        m: &Message,
+        fds: &BTreeMap<u32, u64>,
+    ) -> Result<Option<DarwinHostNetOp>> {
+        let mut stage = self.clone();
+        let plan = stage.apply(id, m, fds)?;
+        if plan.is_none() {
+            *self = stage
+        }
+        Ok(plan)
+    }
+    fn apply(
+        &mut self,
+        id: u64,
+        m: &Message,
+        fds: &BTreeMap<u32, u64>,
+    ) -> Result<Option<DarwinHostNetOp>> {
+        let s = self.snapshot(id)?;
+        let index = match &m.body {
+            Body::Link(l) => {
+                if l.index != 0 {
+                    l.index
+                } else {
+                    s.interfaces
+                        .iter()
+                        .find(|i| Some(&i.name) == l.name.as_ref())
+                        .map_or(0, |i| i.index)
+                }
+            }
+            Body::Address(idx, ..) => *idx,
+            Body::Route(r) => r.index,
+            _ => return Err(95),
+        };
+        if index == 0 && m.op == 16 {
+            let Body::Link(l) = &m.body else {
+                return Err(22);
+            };
+            let kind = l.kind.ok_or(22)?;
+            if !matches!(kind, IfaceKind::Bridge | IfaceKind::Veth) {
+                return Err(95);
+            }
+            let first = self.next;
+            self.next = first
+                .checked_add(if kind == IfaceKind::Veth { 2 } else { 1 })
+                .ok_or(28)?;
+            for (offset, x) in [(0, Some(l)), (1, l.peer.as_deref())] {
+                if offset == 1 && kind != IfaceKind::Veth {
+                    break;
+                }
+                let x = x.ok_or(22)?;
+                let mut i = NetIface::new(first + offset, x.name.clone().ok_or(22)?, kind);
+                if kind == IfaceKind::Veth {
+                    i.peer = Some(first + 1 - offset)
+                }
+                self.install(id, i, x, fds)?
+            }
+            return Ok(None);
+        }
+        let i = s.iface(index).ok_or(19)?.clone();
+        if i.host.is_some() {
+            if self.mode != NetPolicyMode::SystemView {
+                return Err(1);
+            }
+            return host_plan(&i, m).map(Some);
+        }
+        match &m.body {
+            Body::Link(_) if m.op == 17 => {
+                if index == 1 {
+                    return Err(1);
+                }
+                self.remove(index);
+                if let Some(p) = i.peer {
+                    self.remove(p)
+                }
+            }
+            Body::Link(l) if matches!(m.op, 16 | 19) => {
+                if m.op == 16 && m.flags & 0x200 != 0 {
+                    return Err(17);
+                }
+                let space = self.spaces.get_mut(&id).unwrap();
+                space.interfaces.retain(|i| i.index != index);
+                if l.ns_fd.is_some() {
+                    if index == 1 || i.kind == IfaceKind::Bridge {
+                        return Err(1);
+                    }
+                    space.routes.retain(|r| r.index != index)
+                }
+                self.install(id, i, l, fds)?
+            }
+            Body::Address(_, a, p, flags) if matches!(m.op, 20 | 21) => {
+                let space = self.spaces.get_mut(&id).unwrap();
+                let i = space
+                    .interfaces
+                    .iter_mut()
+                    .find(|i| i.index == index)
+                    .unwrap();
+                let exists = i.addresses().any(|x| x.0 == *a);
+                if m.op == 21 && !exists {
+                    return Err(99);
+                }
+                if m.op == 20 && exists && m.flags & 0x200 != 0 {
+                    return Err(17);
+                }
+                i.v4.retain(|x| IpAddr::V4(x.addr) != *a);
+                i.v6.retain(|x| IpAddr::V6(x.addr) != *a);
+                let r = RouteEntry {
+                    dst: network(*a, *p),
+                    prefix: *p,
+                    index,
+                    gateway: None,
+                    metric: 0,
+                };
+                if m.op == 20 {
+                    match a {
+                        IpAddr::V4(addr) => i.v4.push(Ipv4AddrEntry {
+                            addr: *addr,
+                            prefix: *p,
+                            flags: *flags,
+                        }),
+                        IpAddr::V6(addr) => i.v6.push(Ipv6AddrEntry {
+                            addr: *addr,
+                            prefix: *p,
+                            flags: *flags,
+                        }),
+                    }
+                    if flags & 0x200 == 0 && !space.routes.contains(&r) {
+                        space.routes.push(r)
+                    }
+                } else if !i.addresses().any(|(a, p, _)| p == r.prefix && r.matches(a)) {
+                    space.routes.retain(|x| x != &r)
+                }
+            }
+            Body::Route(r) if matches!(m.op, 24 | 25) => {
+                let routes = &mut self.spaces.get_mut(&id).unwrap().routes;
+                if m.op == 24 {
+                    if routes.contains(r) {
+                        return Err(17);
+                    }
+                    routes.push(*r)
+                } else {
+                    routes.remove(routes.iter().position(|x| x == r).ok_or(3)?);
+                }
+            }
+            _ => return Err(95),
+        }
+        Ok(None)
+    }
+    fn install(
+        &mut self,
+        id: u64,
+        mut i: NetIface,
+        l: &Link,
+        fds: &BTreeMap<u32, u64>,
+    ) -> Result<()> {
+        let target = if let Some(fd) = l.ns_fd {
+            i.master = None;
+            *fds.get(&fd).ok_or(9)?
+        } else {
+            id
+        };
+        let space = self.spaces.get_mut(&target).ok_or(2)?;
+        if let Some(n) = &l.name {
+            i.name = n.clone()
+        }
+        if space.interfaces.iter().any(|x| x.name == i.name) {
+            return Err(17);
+        }
+        if let Some(m) = l.master {
+            if m != 0
+                && (i.kind != IfaceKind::Veth
+                    || space.iface(m).is_none_or(|x| x.kind != IfaceKind::Bridge))
+            {
+                return Err(22);
+            }
+            i.master = (m != 0).then_some(m)
+        }
+        if let Some(mtu) = l.mtu {
+            if mtu < 68 {
+                return Err(22);
+            }
+            i.mtu = mtu
+        }
+        if let Some(mac) = l.mac {
+            i.mac = mac
+        }
+        i.flags = (i.flags & !l.change) | (l.flags & l.change);
+        space.interfaces.push(i);
+        Ok(())
+    }
+}
+fn host_plan(i: &NetIface, m: &Message) -> Result<DarwinHostNetOp> {
+    use DarwinHostNetOp::*;
+    let mut name = [0; 16];
+    let n = if i.kind == IfaceKind::Loopback {
+        "lo0"
+    } else {
+        &i.name
+    };
+    if n.len() > 15 {
+        return Err(22);
+    }
+    name[..n.len()].copy_from_slice(n.as_bytes());
+    Ok(match &m.body {
+        Body::Link(l)
+            if matches!(m.op, 16 | 19)
+                && l.master.is_none()
+                && l.ns_fd.is_none()
+                && l.mac.is_none()
+                && l.kind.is_none()
+                && l.name.as_ref().is_none_or(|x| x == &i.name) =>
+        {
+            match (l.mtu, l.change) {
+                (Some(v), 0) if v >= 68 => SetMtu(name, v),
+                (None, c) if c != 0 => SetFlags(name, l.flags, c),
+                _ => return Err(22),
+            }
+        }
+        Body::Address(_, a, p, f) if matches!(m.op, 20 | 21) => match a {
+            IpAddr::V4(addr) => {
+                let x = Ipv4AddrEntry {
+                    addr: *addr,
+                    prefix: *p,
+                    flags: *f,
+                };
+                if m.op == 20 {
+                    AddAddrV4(name, x)
+                } else {
+                    DelAddrV4(name, x)
+                }
+            }
+            IpAddr::V6(addr) => {
+                let x = Ipv6AddrEntry {
+                    addr: *addr,
+                    prefix: *p,
+                    flags: *f,
+                };
+                if m.op == 20 {
+                    AddAddrV6(name, x)
+                } else {
+                    DelAddrV6(name, x)
+                }
+            }
+        },
+        Body::Route(r) if matches!(m.op, 24 | 25) => {
+            let mut x = *r;
+            x.index = i.host.ok_or(19)?;
+            if m.op == 24 { AddRoute(x) } else { DelRoute(x) }
+        }
+        _ => return Err(95),
+    })
+}

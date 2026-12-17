@@ -1,0 +1,334 @@
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv6Addr},
+};
+use wc_net_core::{icmp::*, netlink::*, protocol::*, sandbox_policy::*, vswitch::*, *};
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+fn route(dst: &str, prefix: u8, index: u32, metric: u32) -> RouteEntry {
+    RouteEntry {
+        dst: ip(dst),
+        prefix,
+        index,
+        metric,
+        gateway: None,
+    }
+}
+fn msg(op: u16, data: &[u8]) -> Message {
+    decode(&frame(op, 5, 71, data)).unwrap().remove(0)
+}
+fn setup(mode: NetPolicyMode) -> Switch {
+    let mut sw = Switch::new(mode);
+    sw.refresh(NetSnapshot {
+        interfaces: vec![
+            NetIface::new(17, "en1".into(), IfaceKind::HostNic),
+            NetIface::new(92, "utun4".into(), IfaceKind::HostNic),
+        ],
+        routes: vec![route("0.0.0.0", 0, 92, 100), route("0.0.0.0", 0, 17, 210)],
+    })
+    .unwrap();
+    sw
+}
+fn apply(sw: &mut Switch, n: u64, op: u16, b: &[u8]) {
+    assert_eq!(
+        sw.mutate(n, &msg(op, b), &BTreeMap::from([(8, 1), (9, 2)])),
+        Ok(None)
+    )
+}
+fn link(name: &str) -> Link {
+    Link {
+        name: Some(name.into()),
+        ..Default::default()
+    }
+}
+fn bridge(sw: &mut Switch) {
+    apply(
+        sw,
+        0,
+        16,
+        &encode_link(&Link {
+            kind: Some(IfaceKind::Bridge),
+            ..link("podman1")
+        }),
+    );
+    apply(sw, 0, 20, &encode_address(1024, ip("10.89.0.1"), 24, 128))
+}
+fn topology() -> Switch {
+    let mut sw = setup(NetPolicyMode::ContainedVirtual);
+    bridge(&mut sw);
+    for n in 1..=2 {
+        sw.create(n).unwrap();
+        let veth = Link {
+            kind: Some(IfaceKind::Veth),
+            master: Some(1024),
+            peer: Some(Box::new(Link {
+                ns_fd: Some(n as u32 + 7),
+                ..link("eth0")
+            })),
+            ..link(&format!("veth{n}"))
+        };
+        apply(&mut sw, 0, 16, &encode_link(&veth));
+        let idx = 1024 + 2 * n as u32;
+        apply(
+            &mut sw,
+            n,
+            20,
+            &encode_address(idx, ip(&format!("10.89.0.{}", n + 1)), 24, 0x180),
+        );
+        apply(
+            &mut sw,
+            n,
+            24,
+            &encode_route(&RouteEntry {
+                gateway: Some(ip("10.89.0.1")),
+                ..route("0.0.0.0", 0, idx, 5)
+            }),
+        )
+    }
+    sw
+}
+#[test]
+fn stable_projection() {
+    let mut sw = setup(NetPolicyMode::AndroidVirtual);
+    let s = sw.snapshot(0).unwrap();
+    assert_eq!(s.iface(3).unwrap().name, "eth0");
+    assert_eq!(s.iface(2).unwrap().name, "en1");
+    sw.refresh(NetSnapshot {
+        interfaces: vec![NetIface::new(92, "utun4".into(), IfaceKind::HostNic)],
+        routes: vec![],
+    })
+    .unwrap();
+    assert_eq!(sw.snapshot(0).unwrap().iface(3).unwrap().host, Some(92))
+}
+#[test]
+fn longest_prefix() {
+    let s = NetSnapshot {
+        interfaces: vec![],
+        routes: vec![
+            route("::", 0, 1, 1),
+            route("2001:db8::", 32, 2, 100),
+            route("2001:db8::", 32, 3, 80),
+            route("10.0.0.0", 8, 5, 1),
+            route("10.2.0.0", 16, 6, 9),
+        ],
+    };
+    assert_eq!(s.route(ip("2001:db8::3")).unwrap().index, 3);
+    assert_eq!(s.route(ip("10.2.3.4")).unwrap().index, 6)
+}
+#[test]
+fn netavark_bridge_switch_and_internal() {
+    let mut sw = topology();
+    assert_eq!(sw.path(1, ip("1.1.1.1")), Ok(Path::Host(3)));
+    sw.set_internal(0, 1024, true).unwrap();
+    assert_eq!(sw.path(1, ip("1.1.1.1")), Err(101));
+    assert_eq!(sw.path(1, ip("10.89.0.3")), Ok(Path::Local(2, 1028)));
+    assert_eq!(sw.path(1, ip("10.89.0.1")), Ok(Path::Local(0, 1024)));
+    let dns = "10.89.0.1:53".parse().unwrap();
+    sw.bind((0, Transport::Udp, dns)).unwrap();
+    assert!(sw.endpoint(0, Transport::Udp, dns).is_ok());
+    assert_eq!(
+        sw.snapshot(1).unwrap().iface(1026).unwrap().v4[0].flags,
+        0x180
+    )
+}
+#[test]
+fn loopback_isolation_and_cleanup() {
+    let mut sw = topology();
+    let a = "127.0.0.1:123".parse().unwrap();
+    for n in 1..=2 {
+        sw.bind((n, Transport::Tcp, a)).unwrap();
+        assert_eq!(sw.path(n, a.ip()), Ok(Path::Local(n, 1)))
+    }
+    sw.forward(
+        PortForwardRule {
+            host: a,
+            target: "10.89.0.2:80".parse().unwrap(),
+            netns_id: 1,
+            transport: Transport::Tcp,
+        },
+        true,
+    )
+    .unwrap();
+    sw.destroy(1).unwrap();
+    assert!(sw.forwards.is_empty());
+    assert!(sw.snapshot(0).unwrap().iface(1025).is_none());
+    assert_eq!(sw.endpoints.len(), 1)
+}
+#[test]
+fn bad_fd_is_atomic() {
+    let mut sw = setup(NetPolicyMode::SystemView);
+    let m = msg(
+        16,
+        &encode_link(&Link {
+            kind: Some(IfaceKind::Veth),
+            peer: Some(Box::new(Link {
+                ns_fd: Some(7),
+                ..link("eth0")
+            })),
+            ..link("ve0")
+        }),
+    );
+    assert_eq!(sw.mutate(0, &m, &BTreeMap::new()), Err(9));
+    assert!(sw.snapshot(0).unwrap().iface(1024).is_none())
+}
+#[test]
+fn host_plans() {
+    let mut sw = setup(NetPolicyMode::SystemView);
+    let mut contained = setup(NetPolicyMode::ContainedVirtual);
+    for m in [
+        msg(
+            19,
+            &encode_link(&Link {
+                index: 2,
+                mtu: Some(9000),
+                ..Default::default()
+            }),
+        ),
+        msg(
+            16,
+            &encode_link(&Link {
+                index: 2,
+                change: 1,
+                flags: 1,
+                ..Default::default()
+            }),
+        ),
+        msg(20, &encode_address(2, ip("192.0.2.4"), 24, 128)),
+        msg(21, &encode_address(2, ip("2001:db8::1"), 64, 0)),
+        msg(24, &encode_route(&route("::", 0, 2, 100))),
+        msg(25, &encode_route(&route("0.0.0.0", 0, 2, 5))),
+    ] {
+        assert_eq!(contained.mutate(0, &m, &BTreeMap::new()), Err(1));
+        let plan = sw.mutate(0, &m, &BTreeMap::new()).unwrap().unwrap();
+        assert_eq!(DarwinHostNetOp::decode(&plan.encode()), Ok(plan));
+        if let DarwinHostNetOp::AddRoute(r) = plan {
+            assert_eq!(r.index, 17)
+        }
+    }
+    assert_eq!(sw.snapshot(0).unwrap().iface(2).unwrap().mtu, 1500)
+}
+#[test]
+fn dumps_and_ack() {
+    let sw = topology();
+    for op in [18, 22, 26, 34] {
+        let m = decode(&frame(op, 0x301, 10, &[0; 4])).unwrap().remove(0);
+        let b = query(sw.snapshot(0).unwrap(), &m).unwrap();
+        assert_eq!(&b[b.len() - 20..], done(10));
+        assert_eq!(ack(&m, 1).len(), 36);
+        {
+            let msgs = decode(&b).unwrap();
+            assert_eq!(msgs.last().unwrap().body, Body::Done)
+        }
+    }
+}
+#[test]
+fn malformed_lengths() {
+    let b = frame(16, 1, 1, &encode_link(&link("foo")));
+    for n in 1..b.len() {
+        assert!(decode(&b[..n]).is_err())
+    }
+    for n in [0, 1, 2, 3, 255] {
+        let mut c = b.clone();
+        c[32] = n;
+        assert!(decode(&c).is_err())
+    }
+}
+#[test]
+fn views() {
+    let sw = topology();
+    let s = sw.snapshot(1).unwrap();
+    assert_eq!(s.read("/sys/class/net/eth0/ifindex").unwrap(), "1026\n");
+    assert!(s.read("/proc/net/route").unwrap().contains("0100590A"));
+    assert!(s.read("/proc/net/if_inet6").unwrap().contains(" lo"));
+    assert!(s.read("/proc/net/dev").unwrap().contains("eth0:"));
+    let mut req = [0; 40];
+    req[..4].copy_from_slice(b"eth0");
+    assert_eq!(&s.ioctl(0x8915, &req).unwrap()[20..24], &[10, 89, 0, 2])
+}
+#[test]
+fn ping4() {
+    let reply = echo_reply(&[8, 0, 0, 0, 0, 1, 0, 2, 3], None).unwrap();
+    assert_eq!(checksum(&reply), 0);
+    let mut p = vec![0; 24];
+    p[0] = 0x46;
+    p[9] = 1;
+    p.extend(reply);
+    let fixed = normalize_darwin(&p, 0xabcd, false).unwrap();
+    assert_eq!(&fixed[4..6], &[0xab, 0xcd]);
+    assert_eq!(checksum(&fixed), 0);
+    assert_eq!(normalize_darwin(&p, 1, true).unwrap().len(), 33);
+    assert!(normalize_darwin(&p[..25], 1, false).is_none())
+}
+#[test]
+fn ping6() {
+    let a = Ipv6Addr::LOCALHOST;
+    let r = echo_reply(&[128, 0, 0, 0, 1, 2, 3, 4], Some((a, a))).unwrap();
+    assert_eq!(r[0], 129);
+    assert_eq!(
+        checksum(&[&a.octets()[..], &a.octets(), &[0, 0, 0, 8, 0, 0, 0, 58], &r].concat()),
+        0
+    )
+}
+#[test]
+fn profiles() {
+    let v = virtual_iface();
+    assert!(v.contains("(deny network*)"));
+    assert!(!v.contains("(allow"));
+    assert!(host_iface(true).contains("localhost:*"));
+    let c = coordinator("/bin/worker").unwrap();
+    assert!(!c.contains("AF_INET"));
+    assert!(coordinator("/x\"").is_none())
+}
+#[test]
+fn framing() {
+    let a = "[fe80::1%7]:42".parse().unwrap();
+    assert_eq!(parse_address(&address(a)), Ok(a));
+    let f = Frame {
+        op: OP_NET_UDP_SEND,
+        ns: 5,
+        id: 91,
+        data: address(a).to_vec(),
+        ..Default::default()
+    };
+    let b = f.encode().unwrap();
+    assert_eq!(Frame::decode(&b), Ok(f));
+    assert!(Frame::decode(&b[..47]).is_err())
+}
+
+#[test]
+fn ioctl_plans() {
+    let mut sw = setup(NetPolicyMode::SystemView);
+    let mut req = [0; 40];
+    req[..3].copy_from_slice(b"en1");
+    req[16..20].copy_from_slice(&9000u32.to_ne_bytes());
+    assert!(matches!(
+        sw.set_ioctl(0, 0x8922, &req),
+        Ok(Some(DarwinHostNetOp::SetMtu(_, 9000)))
+    ));
+    assert_eq!(
+        setup(NetPolicyMode::ContainedVirtual).set_ioctl(0, 0x8922, &req),
+        Err(1)
+    );
+    let mut sw = topology();
+    req[..4].copy_from_slice(b"eth0");
+    req[16..18].copy_from_slice(&2u16.to_ne_bytes());
+    req[20..24].copy_from_slice(&[255, 255, 255, 128]);
+    sw.set_ioctl(1, 0x891c, &req).unwrap();
+    assert_eq!(
+        sw.snapshot(1).unwrap().iface(1026).unwrap().v4[0].prefix,
+        25
+    );
+    req[20..24].copy_from_slice(&[255, 0, 255, 0]);
+    assert_eq!(sw.set_ioctl(1, 0x891c, &req), Err(22))
+}
+
+#[test]
+fn bound_device_is_namespace_local() {
+    let sw = topology();
+    let ip = ip("192.0.2.1");
+    assert_eq!(sw.bound_path(0, ip, 2), Ok(Path::Host(2)));
+    assert_eq!(sw.bound_path(1, ip, 2), Err(19));
+    assert_eq!(sw.bound_path(1, ip, 1), Err(101));
+    assert_eq!(sw.udp_worker(1, 1026), Ok((0, 1024)));
+}

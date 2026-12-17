@@ -1,0 +1,734 @@
+# ARM64 Linux Wine 11.19 ARM64EC + WoW64 (staging) with FEX translator DLLs
+# container sysroot, product launcher, and bounded headless verification test
+# for MacBook Neo (arm64).
+# Cross-assembled on Linux; zero compilation on macOS.
+{ pkgs, guestApps, native, hl, compositor, sessionServices,
+  guestIcd, guestMesa, guestFontsConf,
+  hlContainerTools ? null,
+  wineFex ? import ./wine-fex-dlls.nix { inherit pkgs guestApps; },
+  winePkg ? wineFex.wineArm64ec,
+  fexWineDlls ? wineFex.fexDlls,
+  wineTestExes ? wineFex.wineTestExes }:
+let
+  lib = pkgs.lib;
+
+  # Cross toolchain matching stack.nix / wine-fex-dlls.nix so custom ARM64
+  # Linux helper libs build natively on x86_64-linux without binfmt or
+  # rebuilding Wine.
+  guestCross = import pkgs.path {
+    localSystem = pkgs.stdenv.hostPlatform.system;
+    crossSystem = "aarch64-linux";
+    crossOverlays = [
+      (_final: prev: {
+        gcc16 = prev.gcc16.override {
+          cc = prev.gcc16.cc.overrideAttrs (old: {
+            configureFlags = (old.configureFlags or [ ]) ++ [ "--disable-werror" ];
+          });
+        };
+      })
+    ];
+    config.allowUnfree = true;
+  };
+
+  sdl3WineBuildInputs = with guestApps; [
+    libusb1
+    udev
+    dbus
+  ];
+
+  # Minimal patched SDL3 (3.4.12) for Wine's winebus.so (loaded via stock
+  # sdl2-compat + LD_LIBRARY_PATH, zero Wine rebuild). Raises the no-video
+  # fallback poll slice in SDL_WaitEventTimeoutNS from 1 ms to 10 ms while
+  # keeping joystick/gamepad/haptics/hidapi/udev/dbus 100% enabled.
+  sdl3Wine = guestCross.stdenv.mkDerivation {
+    pname = "sdl3-wine-novideo-10ms";
+    version = guestApps.sdl3.version;
+    src = guestApps.sdl3.src;
+
+    postPatch = ''
+      # Raise the no-video fallback poll slice in SDL_WaitEventTimeoutNS from
+      # 1 ms (1000 Hz) to 10 ms so headless Wine bus threads calling
+      # SDL_WaitEventTimeout(10) sleep the full 10 ms while shorter timeouts
+      # (1..9 ms) are still clamped by SDL_min((expiration - now), delay).
+      substituteInPlace src/events/SDL_events.c \
+        --replace-fail 'Uint64 delay = EVENT_POLL_INTERVAL_NS;' \
+                       'Uint64 delay = SDL_MS_TO_NS(10);'
+    '';
+
+    strictDeps = true;
+
+    nativeBuildInputs = [
+      pkgs.cmake
+      pkgs.ninja
+      guestCross.buildPackages.pkg-config
+    ];
+
+    buildInputs = sdl3WineBuildInputs;
+
+    preConfigure = ''
+      export PKG_CONFIG_PATH="${
+        lib.makeSearchPathOutput "dev" "lib/pkgconfig" sdl3WineBuildInputs
+      }:${
+        lib.makeSearchPathOutput "dev" "share/pkgconfig" sdl3WineBuildInputs
+      }''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    '';
+
+    cmakeFlags = [
+      "-DCMAKE_BUILD_TYPE=Release"
+      "-DBUILD_SHARED_LIBS=ON"
+      "-DSDL_STATIC=OFF"
+      "-DSDL_TEST_LIBRARY=OFF"
+      "-DSDL_TESTS=OFF"
+      "-DSDL_EXAMPLES=OFF"
+      "-DSDL_DEPS_SHARED=ON"
+      "-DSDL_AUDIO=OFF"
+      "-DSDL_VIDEO=OFF"
+      "-DSDL_RENDER=OFF"
+      "-DSDL_GPU=OFF"
+      "-DSDL_CAMERA=OFF"
+      "-DSDL_DIALOG=OFF"
+      "-DSDL_TRAY=OFF"
+      "-DSDL_IBUS=OFF"
+      "-DSDL_JOYSTICK=ON"
+      "-DSDL_HAPTIC=ON"
+      "-DSDL_HIDAPI=ON"
+      "-DSDL_HIDAPI_LIBUSB=ON"
+      "-DSDL_HIDAPI_LIBUSB_SHARED=OFF"
+      "-DSDL_LIBUDEV=ON"
+      "-DSDL_DBUS=ON"
+      "-DSDL_SENSOR=ON"
+      "-DSDL_UNIX_CONSOLE_BUILD=ON"
+      "-DSDL_RPATH=OFF"
+    ];
+
+    env.NIX_LDFLAGS = toString (
+      map (path: "-rpath " + path) (
+        map (x: "${lib.getLib x}/lib") ([ guestCross.stdenv.cc.cc guestApps.glibc ] ++ sdl3WineBuildInputs)
+      )
+    );
+
+    dontPatchELF = true;
+    doCheck = false;
+    enableParallelBuilding = true;
+  };
+
+  # Genuine upstream cache.nixos.org aarch64-linux runtime dependencies only.
+  # Never list custom papa-built derivations (wineArm64ec, fexDlls, wineTestExes,
+  # guestIcd, guestMesa) here so `nix copy --from https://cache.nixos.org` on
+  # tsneo succeeds cleanly.
+  wineRuntimeUpstreamLibs = map lib.getLib (with guestApps; [
+    freetype
+    libunwind
+    libcap
+    util-linux
+    wayland
+    libxkbcommon
+    libgbm
+    libGL
+    libGLU
+    libdrm
+    vulkan-loader
+    libx11
+    libxcomposite
+    libxcursor
+    libxext
+    libxfixes
+    libxi
+    libxrandr
+    libxrender
+    libxxf86vm
+    libxinerama
+    fontconfig
+    libpulseaudio
+    alsa-lib
+    openssl
+    gnutls
+    dbus
+    udev
+    SDL2
+    libusb1
+    ncurses
+    cairo
+    cups
+    ffmpeg-headless
+  ]);
+
+  upstreamPackages = [
+    guestApps.xwayland-satellite
+    guestApps.xwayland
+    guestApps.xkeyboard_config
+    guestApps.coreutils
+    guestApps.bashInteractive
+    guestApps.glibc
+    guestApps.tzdata
+  ] ++ wineRuntimeUpstreamLibs;
+
+  wineCorePackages = upstreamPackages ++ [
+    winePkg
+    guestIcd
+    guestMesa
+    sdl3Wine
+  ]
+  ++ lib.optional (fexWineDlls != null) fexWineDlls
+  ++ lib.optional (wineTestExes != null) wineTestExes;
+
+  closure = pkgs.closureInfo { rootPaths = wineCorePackages; };
+
+  upstreamRoots = pkgs.writeText "hyperlinux-wine-upstream-roots" (
+    lib.concatMapStringsSep "\n" (p: "${p}") upstreamPackages + "\n"
+  );
+
+  winePath = lib.concatStringsSep ":" [
+    "${winePkg}/bin"
+    "${guestApps.xwayland-satellite}/bin"
+    "${guestApps.xwayland}/bin"
+    "${guestApps.coreutils}/bin"
+    "${guestApps.bashInteractive}/bin"
+    "/bin"
+    "/usr/bin"
+  ];
+
+  wineSysroot = pkgs.runCommand "waycompose-hl-wine-sysroot" { } ''
+    mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" \
+      "$out/home/user" "$out/Users" "$out/Applications" "$out/Volumes" \
+      "$out/dev/dri" \
+      "$out/sys/dev/char" "$out/sys/class/drm" \
+      "$out/sys/bus/pci/devices" "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
+      "$out/sys/devices/system/cpu" \
+      "$out/etc/fonts" \
+      "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
+      "$out/run/opengl-driver/share/vulkan/icd.d" \
+      "$out/run/opengl-driver/lib/gbm" \
+      "$out/run/opengl-driver/lib/dri" \
+      "$out/tmp" "$out/var/tmp"
+
+    # DRM render node + PCI sysfs identity for stock libdrm / Mesa Zink / Vulkan.
+    touch "$out/dev/dri/renderD128"
+    pci="$out/sys/devices/pci0000:00/0000:00:02.0"
+    printf '0x1af4\n' > "$pci/vendor"
+    printf '0x1050\n' > "$pci/device"
+    printf '0x1af4\n' > "$pci/subsystem_vendor"
+    printf '0x1050\n' > "$pci/subsystem_device"
+    printf '0x030000\n' > "$pci/class"
+    printf '0x00\n' > "$pci/revision"
+    printf 'DRIVER=svdrm\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1050\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
+    printf '226:128\n' > "$pci/drm/renderD128/dev"
+    printf 'MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n' > "$pci/drm/renderD128/uevent"
+    ln -s ../../../bus/pci "$pci/subsystem"
+    ln -s ../.. "$pci/drm/renderD128/device"
+    ln -s ../../../../../class/drm "$pci/drm/renderD128/subsystem"
+    ln -s ../../devices/pci0000:00/0000:00:02.0/drm/renderD128 "$out/sys/dev/char/226:128"
+    ln -s ../../devices/pci0000:00/0000:00:02.0/drm/renderD128 "$out/sys/class/drm/renderD128"
+    ln -s ../../../devices/pci0000:00/0000:00:02.0 "$out/sys/bus/pci/devices/0000:00:02.0"
+
+    # Keep complete ARM64 Linux ELF closure referenced in the store.
+    cp ${closure}/store-paths "$out/store-paths"
+    ln -s ${guestApps.glibc}/lib/ld-linux-aarch64.so.1 "$out/lib/ld-linux-aarch64.so.1"
+    ln -s ${guestApps.bashInteractive}/bin/sh "$out/bin/sh"
+    ln -s ${guestApps.bashInteractive}/bin/bash "$out/bin/bash"
+    ln -s ${guestApps.coreutils}/bin/env "$out/usr/bin/env"
+    ln -s ${winePkg}/bin/wine "$out/usr/bin/wine"
+    ln -s ${winePkg}/bin/wineserver "$out/usr/bin/wineserver"
+
+    # Graphics driver discovery without environment overrides.
+    drivers="$out/run/opengl-driver"
+    ln -s ${guestMesa}/share/glvnd/egl_vendor.d/50_mesa.json "$drivers/share/glvnd/egl_vendor.d/"
+    ln -s ${guestIcd}/share/vulkan/icd.d/sv_icd.json "$drivers/share/vulkan/icd.d/"
+    ln -s ${guestMesa}/lib/gbm/dri_gbm.so "$drivers/lib/gbm/"
+    ln -s ${guestMesa}/lib/dri/zink_drv_video.so "$drivers/lib/dri/"
+    ln -s ${guestMesa}/lib/dri/zink_drv_video.so "$drivers/lib/dri/svdrm_drv_video.so"
+    cat > "$out/etc/drirc" <<'EOF'
+    <driconf>
+      <device driver="loader" kernel_driver="svdrm">
+        <application name="all">
+          <option name="dri_driver" value="zink"/>
+        </application>
+      </device>
+    </driconf>
+    EOF
+
+    ln -s ${guestFontsConf} "$out/etc/fonts/fonts.conf"
+    ln -s ${guestApps.xkeyboard_config}/share/X11/xkb "$out/usr/share/X11/xkb"
+    ln -s ${guestApps.tzdata}/share/zoneinfo/UTC "$out/etc/localtime"
+
+    cat > "$out/etc/hosts" <<'EOF'
+    127.0.0.1 localhost
+    ::1 localhost
+    EOF
+    cat > "$out/etc/nsswitch.conf" <<'EOF'
+    passwd: files
+    group: files
+    hosts: files dns
+    EOF
+    touch "$out/etc/passwd" "$out/etc/group"
+  '';
+
+  wineRunner = pkgs.writeTextFile {
+    name = "wc-hl-wine-runner";
+    executable = true;
+    destination = "/bin/wc-hl-wine-runner";
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      session=''${1:?native session directory}
+      shift
+      uid=$(id -u)
+      gid=$(id -g)
+      user=$(id -un)
+      group=$(id -gn)
+      [[ -d "$session" && -O "$session" ]]
+      mkdir -p "$session/tmp" "$session/shm" "$session/run/user/$uid" "$session/run/opengl-driver"
+
+      # Populate synthetic Linux /sys/devices/system/cpu topology matching host
+      # CPU count so Wine's ntdll create_logical_proc_info() + wineboot populate
+      # HKLM\Hardware\Description\System\CentralProcessor\{0..N-1} (including
+      # ARM64 ID registers CP 4000..CP 5801 required by libwow64fex/libarm64ecfex).
+      ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 4)
+      case "$ncpu" in
+        *[!0-9]*|""|0) ncpu=4 ;;
+      esac
+      (( ncpu > 64 )) && ncpu=64
+      sys_cpu="$session/sys-cpu"
+      if [[ ! -f "$sys_cpu/.ncpu" || "$(cat "$sys_cpu/.ncpu" 2>/dev/null || true)" != "$ncpu" ]]; then
+        sys_cpu_tmp="$session/sys-cpu.tmp.$$"
+        rm -rf "$sys_cpu_tmp"
+        mkdir -p "$sys_cpu_tmp"
+        if (( ncpu == 1 )); then
+          printf '0\n' > "$sys_cpu_tmp/present"
+          printf '0\n' > "$sys_cpu_tmp/online"
+        else
+          printf '0-%d\n' $((ncpu - 1)) > "$sys_cpu_tmp/present"
+          printf '0-%d\n' $((ncpu - 1)) > "$sys_cpu_tmp/online"
+        fi
+        for (( i = 0; i < ncpu; i++ )); do
+          mkdir -p "$sys_cpu_tmp/cpu$i/topology" "$sys_cpu_tmp/cpu$i/regs/identification"
+          printf '0\n' > "$sys_cpu_tmp/cpu$i/topology/physical_package_id"
+          printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/core_id"
+          printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/thread_siblings_list"
+          if (( i < 32 )); then
+            printf '%x\n' $((1 << i)) > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
+          else
+            printf '%x,%08x\n' $((1 << (i - 32))) 0 > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
+          fi
+          printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
+        done
+        printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
+        rm -rf "$sys_cpu"
+        mv "$sys_cpu_tmp" "$sys_cpu"
+      fi
+      passwd_tmp="$session/wine-passwd.$$"
+      printf 'root:x:0:0:root:/var/root:/bin/sh\n%s:x:%s:%s:%s:%s:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' \
+        "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp"
+      mv -f "$passwd_tmp" "$session/wine-passwd"
+      group_tmp="$session/wine-group.$$"
+      printf 'root:x:0:\n%s:x:%s:%s\nnogroup:x:65534:\n' \
+        "$group" "$gid" "$user" > "$group_tmp"
+      mv -f "$group_tmp" "$session/wine-group"
+
+      guest_runtime="/run/user/$uid"
+      guest_cwd="$PWD"
+      if [[ "$guest_cwd" == /private/tmp || "$guest_cwd" == /private/tmp/* ]]; then
+        guest_cwd="''${guest_cwd#/private}"
+      fi
+      case "$guest_cwd" in
+        "$HOME"|"$HOME"/*|/Users|/Users/*|/Applications|/Applications/*|/Volumes|/Volumes/*|/tmp|/tmp/*|/nix/store|/nix/store/*|"$session"|"$session"/*|/) ;;
+        *) guest_cwd="$HOME" ;;
+      esac
+
+      wine_prefix="''${WINEPREFIX:-$HOME/.local/state/waycompose/hl/wine/prefix}"
+      mkdir -p "$wine_prefix"
+
+      unset DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES
+      unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
+        LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
+
+      export USER="$user" LOGNAME="$user"
+      export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
+      export XDG_CONFIG_HOME="''${XDG_CONFIG_HOME:-$HOME/.config}"
+      export XDG_DATA_HOME="''${XDG_DATA_HOME:-$HOME/.local/share}"
+      export XDG_STATE_HOME="''${XDG_STATE_HOME:-$HOME/.local/state}"
+      export XDG_CACHE_HOME="''${XDG_CACHE_HOME:-$HOME/.cache}"
+      export XKB_CONFIG_ROOT="${guestApps.xkeyboard_config}/share/X11/xkb"
+      export LANG="''${LANG:-C.UTF-8}" LC_ALL="''${LC_ALL:-C.UTF-8}"
+      # Keep macOS host PATH untouched; pass Linux guest_path only into `hl`
+      # via guest coreutils `env` so host tools (mkdir, rm, cat, cp, seq, sleep)
+      # never resolve Linux aarch64 ELFs (exit 126 Exec format error).
+      guest_path="${winePath}"
+      export WINEPREFIX="$wine_prefix"
+      export WINEDLLOVERRIDES="''${WINEDLLOVERRIDES:-mscoree,mshtml=}"
+      ${lib.optionalString (fexWineDlls != null) ''
+      export WINEDLLPATH="${fexWineDlls}/lib/wine:${fexWineDlls}/lib/wine/aarch64-windows:${fexWineDlls}/lib/wine/aarch64-unix:${fexWineDlls}/lib:${fexWineDlls}''${WINEDLLPATH:+:$WINEDLLPATH}"
+      ''}
+      export SV_DRM_NODE=/dev/dri/renderD128
+      export DBUS_SESSION_BUS_ADDRESS="unix:path=$guest_runtime/bus"
+      export PULSE_SERVER="unix:$guest_runtime/pulse/native"
+      export PULSE_COOKIE="$guest_runtime/pulse/cookie"
+
+      wl_sock="''${WAYLAND_DISPLAY:-wayland-0}"
+      gpu_sock="''${HL_GPU_SOCKET:-sv-gpu}"
+      [[ -S "$session/$wl_sock.prime" ]] && export WC_HL_PRIME="$session/$wl_sock.prime"
+      [[ -S "$session/$gpu_sock.relay" ]] && export WC_HL_RELAY="$session/$gpu_sock.relay"
+      [[ -S "$session/$gpu_sock" ]] && export SV_SOCKET="$guest_runtime/$gpu_sock"
+      [[ -S "$session/$gpu_sock.bell" ]] && export SV_BELL="$guest_runtime/$gpu_sock.bell"
+
+      timeout_args=()
+      if [[ -n "''${HL_TIMEOUT:-}" ]]; then
+        timeout_args=(--timeout "$HL_TIMEOUT")
+      fi
+
+      binds=(
+        --bind "$session/run:/run"
+        --bind "$session:$guest_runtime"
+        --bind "$session/shm:/dev/shm"
+        --bind "/tmp:/tmp"
+        --bind "/tmp:/var/tmp"
+        --bind "${wineSysroot}/dev/dri:/dev/dri:ro"
+        --bind "${wineSysroot}/sys:/sys:ro"
+        --bind "$sys_cpu:/sys/devices/system/cpu:ro"
+        --bind "${wineSysroot}/run/opengl-driver:/run/opengl-driver:ro"
+        --bind "${wineSysroot}/etc:/etc:ro"
+        --bind "$session/wine-passwd:/etc/passwd:ro"
+        --bind "$session/wine-group:/etc/group:ro"
+        --bind "${wineSysroot}/usr:/usr:ro"
+        --bind "${wineSysroot}/bin:/bin:ro"
+        --bind "/nix/store:/nix/store:ro"
+      )
+      [[ -d /Users ]] && binds+=(--bind "/Users:/Users")
+      [[ -d /Applications ]] && binds+=(--bind "/Applications:/Applications:ro")
+      [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
+      if [[ -d "$HOME" && "$HOME" != /Users/* && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
+        binds+=(--bind "$HOME:$HOME")
+      fi
+      case "$wine_prefix" in
+        "$HOME"|"$HOME"/*|/Users/*|/tmp|/tmp/*|/Volumes/*) ;;
+        *) binds+=(--bind "$wine_prefix:$wine_prefix") ;;
+      esac
+
+      xws_pid=
+      child_pid=
+      cleanup() {
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
+        if [[ -n "$child_pid" ]]; then
+          kill -TERM "$child_pid" 2>/dev/null || true
+          for _ in $(seq 1 15); do
+            kill -0 "$child_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+          kill -KILL "$child_pid" 2>/dev/null || true
+        fi
+        if [[ -n "$xws_pid" ]]; then
+          kill -TERM "$xws_pid" 2>/dev/null || true
+          for _ in $(seq 1 10); do
+            kill -0 "$xws_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+          kill -KILL "$xws_pid" 2>/dev/null || true
+        fi
+        for p in "$child_pid" "$xws_pid"; do
+          [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+        done
+        exit "$status"
+      }
+      trap cleanup EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+
+      cmd_base="$(basename "''${1:-}")"
+      is_wineserver=0
+      if [[ "$cmd_base" == "wineserver" ]] || [[ "$cmd_base" == "wine" && "''${2:-}" == "wineserver" ]]; then
+        is_wineserver=1
+      fi
+      is_version_only=0
+      if [[ "$cmd_base" == "wine" && $# -eq 2 && "$2" == "--version" ]]; then
+        is_version_only=1
+      fi
+
+      # Override stock sdl2-compat's DT_RUNPATH lookup of libSDL3.so.0 with our
+      # patched 10 ms no-video wait SDL3 (zero Wine rebuild; gamepads/haptics stay on).
+      guest_env_args=(PATH="$guest_path" LD_LIBRARY_PATH="${sdl3Wine}/lib")
+      if [[ "$is_wineserver" -eq 0 && "''${HL_WINE_DRIVER:-wayland}" == "x11" ]]; then
+        xdisp_num="''${HL_WINE_XDISPLAY:-9}"
+        xdisp=":$xdisp_num"
+        mkdir -p /tmp/.X11-unix
+        rm -f "/tmp/.X11-unix/X$xdisp_num" "/tmp/.X$xdisp_num-lock"
+        env -u DISPLAY -u XAUTHORITY WAYLAND_DISPLAY="$wl_sock" \
+          ${hl}/bin/hl --audio-backend null --fs-mode=rooted --isolated --sysroot ${wineSysroot} \
+            --guest-home "$HOME" --guest-cwd "$guest_cwd" \
+            "''${binds[@]}" \
+            ${guestApps.coreutils}/bin/env -- PATH="$guest_path" \
+            ${guestApps.xwayland-satellite}/bin/xwayland-satellite "$xdisp" \
+            >"$session/hl-wine-xwayland.log" 2>&1 &
+        xws_pid=$!
+        for _ in $(seq 1 100); do
+          [[ -S "/tmp/.X11-unix/X$xdisp_num" ]] && break
+          kill -0 "$xws_pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        [[ -S "/tmp/.X11-unix/X$xdisp_num" ]] || {
+          echo "hyperlinux-wine: xwayland-satellite failed to open $xdisp" >&2
+          exit 1
+        }
+        # Prevent libwayland-client from falling back to $XDG_RUNTIME_DIR/wayland-0
+        # while keeping $XDG_RUNTIME_DIR mounted for D-Bus, PulseAudio, and GPU sockets.
+        # Pass DISPLAY and XAUTHORITY through guest coreutils `env` because standalone
+        # `hl` (without HL_CONTAINER_SOCKET) strips host DISPLAY/XAUTHORITY in hl.c.
+        export WAYLAND_DISPLAY=__disabled__
+        export DISPLAY="$xdisp"
+        guest_env_args+=(WAYLAND_DISPLAY=__disabled__ DISPLAY="$xdisp" XAUTHORITY=/dev/null)
+      else
+        unset DISPLAY XAUTHORITY
+        export WAYLAND_DISPLAY="$wl_sock"
+      fi
+
+      ${lib.optionalString (fexWineDlls != null) ''
+      # Copy FEX translator PE DLLs into system32 (wine.inf in wineArm64ec
+      # already registers HKLM\Software\Microsoft\Wow64\{x86,amd64} during
+      # wineboot --init, so never run a separate `wine reg add` pre-step).
+      if [[ "$is_wineserver" -eq 0 && "$is_version_only" -eq 0 ]]; then
+        fex_stamp="$wine_prefix/.hl-fex-dlls"
+        if [[ ! -f "$fex_stamp" || "$(cat "$fex_stamp" 2>/dev/null || true)" != "${fexWineDlls}" ]]; then
+          mkdir -p "$wine_prefix/drive_c/windows/system32"
+          for dll in libwow64fex.dll libarm64ecfex.dll; do
+            for candidate in \
+              "${fexWineDlls}/lib/wine/aarch64-windows/$dll" \
+              "${fexWineDlls}/lib/$dll" \
+              "${fexWineDlls}/$dll"; do
+              if [[ -f "$candidate" ]]; then
+                cp -f "$candidate" "$wine_prefix/drive_c/windows/system32/$dll"
+                break
+              fi
+            done
+          done
+          printf '%s\n' "${fexWineDlls}" > "$fex_stamp"
+        fi
+      fi
+      ''}
+      ${hl}/bin/hl "''${timeout_args[@]}" \
+        --audio-backend null --fs-mode=rooted --isolated --sysroot ${wineSysroot} \
+        --guest-home "$HOME" --guest-cwd "$guest_cwd" \
+        "''${binds[@]}" \
+        ${guestApps.coreutils}/bin/env -- "''${guest_env_args[@]}" \
+        "$@" &
+      child_pid=$!
+      rc=0
+      wait "$child_pid" || rc=$?
+      child_pid=
+      exit "$rc"
+    '';
+  };
+
+  wineLauncherScript = pkgs.writeTextFile {
+    name = "hyperlinux-wine-bin";
+    executable = true;
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      ulimit -n 10240 2>/dev/null || ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
+      uid=$(id -u)
+      session="$HOME/Library/Caches/waycompose/session-$uid"
+      ${sessionServices}/bin/wc-macos-session-services --ensure
+      [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
+        echo 'Hyper Linux native session services are not ready' >&2; exit 1;
+      }
+
+      # Usage:
+      #   hyperlinux-wine [wine-args...]           # defaults to winecfg
+      #   hyperlinux-wine wineserver [args...]     # runs wineserver directly
+      #   hyperlinux-wine --probe-i386 [args...]   # runs share/wine-probes/probe-i386.exe
+      #   hyperlinux-wine --probe-x86_64 [args...] # runs share/wine-probes/probe-x86_64.exe
+      wine_cmd="${winePkg}/bin/wine"
+      if [[ $# -eq 0 ]]; then
+        set -- winecfg
+      elif [[ "$1" == "wineserver" ]]; then
+        shift
+        wine_cmd="${winePkg}/bin/wineserver"
+      ${lib.optionalString (wineTestExes != null) ''
+      elif [[ "$1" == "--probe-i386" ]]; then
+        shift
+        set -- "${wineTestExes}/bin/probe-i386.exe" "$@"
+      elif [[ "$1" == "--probe-x86_64" ]]; then
+        shift
+        set -- "${wineTestExes}/bin/probe-x86_64.exe" "$@"
+      ''}
+      fi
+
+      if [[ "$wine_cmd" != "${winePkg}/bin/wineserver" ]]; then
+        ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+        [[ -S "$session/wayland-0" && -S "$session/sv-gpu" ]] || {
+          echo 'Hyper Linux Wayland/GPU endpoints are not ready' >&2; exit 1;
+        }
+      fi
+
+      child_pid=
+      cleanup() {
+        local status=$?
+        set +e
+        trap - EXIT INT TERM
+        if [[ -n "$child_pid" ]]; then
+          kill -TERM "$child_pid" 2>/dev/null || true
+          for _ in $(seq 1 15); do
+            kill -0 "$child_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+          kill -KILL "$child_pid" 2>/dev/null || true
+          wait "$child_pid" 2>/dev/null || true
+        fi
+        exit "$status"
+      }
+      trap cleanup EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+
+      ${wineRunner}/bin/wc-hl-wine-runner "$session" \
+        "$wine_cmd" "$@" &
+      child_pid=$!
+      rc=0
+      wait "$child_pid" || rc=$?
+      child_pid=
+      exit "$rc"
+    '';
+  };
+
+  wineLauncher = pkgs.runCommand "hyperlinux-wine" { } ''
+    mkdir -p "$out/bin"
+    cp ${wineLauncherScript} "$out/bin/hyperlinux-wine"
+    chmod +x "$out/bin/hyperlinux-wine"
+    ${lib.optionalString (wineTestExes != null) ''
+      mkdir -p "$out/share/wine-probes"
+      cp ${wineTestExes}/bin/probe-i386.exe "$out/share/wine-probes/probe-i386.exe"
+      cp ${wineTestExes}/bin/probe-x86_64.exe "$out/share/wine-probes/probe-x86_64.exe"
+    ''}
+    cp ${upstreamRoots} "$out/upstream-roots"
+  '';
+
+  defaultTestRunnerBin = lib.optionalString (hlContainerTools != null) "${hlContainerTools}/bin/wc-neo-testrunner";
+
+  liveIdleCpuHelper = ''
+    wc_check_live_idle_cpu() {
+      local label="''${1:?idle-cpu label}"
+      if [[ -n "''${WC_IDLE_CPU_REQUEST_FILE:-}" && -n "''${WC_IDLE_CPU_RESULT_FILE:-}" ]]; then
+        local req_tmp="''${WC_IDLE_CPU_REQUEST_FILE}.tmp.$$"
+        rm -f "$WC_IDLE_CPU_RESULT_FILE" "$req_tmp"
+        printf '%s\n' "$label" > "$req_tmp"
+        mv -f "$req_tmp" "$WC_IDLE_CPU_REQUEST_FILE"
+        local wait_secs="''${WC_IDLE_CPU_WAIT_SECS:-60}"
+        local deadline=$((SECONDS + wait_secs))
+        while [[ ! -f "$WC_IDLE_CPU_RESULT_FILE" ]]; do
+          if (( SECONDS >= deadline )); then
+            echo "[live-idle-cpu] ERROR: timed out waiting ''${wait_secs}s for $WC_IDLE_CPU_RESULT_FILE ($label)" >&2
+            return 1
+          fi
+          sleep 0.1
+        done
+        local res
+        res=$(cat "$WC_IDLE_CPU_RESULT_FILE")
+        echo "[live-idle-cpu] $label: $res"
+        return 0
+      fi
+      local runner_bin="''${WC_NEO_TESTRUNNER_BIN:-}"
+      if [[ -z "$runner_bin" || ! -x "$runner_bin" ]]; then
+        if [[ -n "${defaultTestRunnerBin}" && -x "${defaultTestRunnerBin}" ]]; then
+          runner_bin="${defaultTestRunnerBin}"
+        elif command -v wc-neo-testrunner >/dev/null 2>&1; then
+          runner_bin=$(command -v wc-neo-testrunner)
+        fi
+      fi
+      if [[ -z "$runner_bin" || ! -x "$runner_bin" ]]; then
+        echo "[live-idle-cpu] ERROR: wc-neo-testrunner binary not found for standalone idle-cpu check ($label)" >&2
+        return 1
+      fi
+      "$runner_bin" idle-cpu \
+        --label "$label" \
+        --settle-secs "''${WC_IDLE_CPU_SETTLE_SECS:-3}" \
+        --window-secs "''${WC_IDLE_CPU_WINDOW_SECS:-5}" \
+        --max-proc-pct "''${WC_IDLE_CPU_MAX_PROC_PCT:-1.0}" \
+        --max-total-pct "''${WC_IDLE_CPU_MAX_TOTAL_PCT:-1.0}"
+    }
+  '';
+
+  # Bounded headless smoke test: verify Wine 11.19 ARM64EC + WoW64 runs
+  # `cmd /c ver` and real i386 / x86_64 PE probes via FEX translator DLLs in
+  # an isolated temporary prefix without touching user state.
+  testWineHeadlessScript = pkgs.writeTextFile {
+    name = "hl-test-wine-headless-bin";
+    executable = true;
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      T=$(mktemp -d /tmp/hl-wine-test.XXXXXXXX)
+      mkdir -p "$T"/{home,run,prefix}
+      chmod 700 "$T/run"
+      cleanup() {
+        local status=$?
+        rm -rf -- "$T"
+        exit "$status"
+      }
+      trap cleanup EXIT
+      export HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=60
+      ver=$(${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine --version)
+      echo "Wine version: $ver"
+      grep -q 'wine-11' <<<"$ver"
+      out=$(${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine cmd /c ver | tr -d '\r')
+      echo "cmd /c ver: $out"
+      grep -qi 'Microsoft Windows' <<<"$out"
+      ${lib.optionalString (wineTestExes != null) ''
+      run_probe() {
+        local arch="$1"
+        local bits="$2"
+        local exe="$3"
+        local stdout_log="$T/probe-$arch.out"
+        local stderr_log="$T/probe-$arch.err"
+        local rc=0
+        ${wineRunner}/bin/wc-hl-wine-runner "$T/run" \
+          ${winePkg}/bin/wine "$exe" --auto-exit-ms 500 \
+          >"$stdout_log" 2>"$stderr_log" || rc=$?
+        local clean_out
+        clean_out=$(tr -d '\r' <"$stdout_log")
+        echo "probe-$arch (rc=$rc): $clean_out"
+        grep -q "HL_WINE_PROBE_START arch=$arch ptr_bits=$bits" <<<"$clean_out"
+        if [[ "$rc" -ne 0 ]]; then
+          if ! grep -q "HL_WINE_PROBE_ERROR CreateWindowExA failed" "$stderr_log"; then
+            cat "$stderr_log" >&2
+            return "$rc"
+          fi
+        fi
+      }
+      run_probe i386 32 "${wineTestExes}/bin/probe-i386.exe"
+      run_probe x86_64 64 "${wineTestExes}/bin/probe-x86_64.exe"
+      ''}
+      ${liveIdleCpuHelper}
+      wc_check_live_idle_cpu "hl-wine-headless"
+      echo "HYPERLINUX_WINE_WOW64_PASS"
+    '';
+  };
+
+  testWineHeadless = pkgs.runCommand "hyperlinux-wine-test" { } ''
+    mkdir -p "$out/bin"
+    cp ${testWineHeadlessScript} "$out/bin/hyperlinux-wine-test"
+    chmod +x "$out/bin/hyperlinux-wine-test"
+    ${lib.optionalString (wineTestExes != null) ''
+      mkdir -p "$out/share/wine-probes"
+      cp ${wineTestExes}/bin/probe-i386.exe "$out/share/wine-probes/probe-i386.exe"
+      cp ${wineTestExes}/bin/probe-x86_64.exe "$out/share/wine-probes/probe-x86_64.exe"
+    ''}
+    cp ${upstreamRoots} "$out/upstream-roots"
+  '';
+in {
+  inherit
+    wineFex
+    winePkg
+    fexWineDlls
+    sdl3Wine
+    wineTestExes
+    wineSysroot
+    wineRunner
+    wineLauncher
+    testWineHeadless
+    upstreamRoots;
+  wineApp = {
+    type = "app";
+    program = "${wineLauncher}/bin/hyperlinux-wine";
+  };
+}

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WC GPU benchmark</title>
+<style>body{margin:0;background:#111;color:#ddd}canvas{display:block}</style>
+<canvas></canvas><pre></pre>
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const test = q.get("test");
+const w = Number(q.get("width") || 1280), h = Number(q.get("height") || 720);
+const canvas = document.querySelector("canvas");
+canvas.width = w;
+canvas.height = h;
+canvas.style.width = w/devicePixelRatio + "px";
+canvas.style.height = h/devicePixelRatio + "px";
+const result = {test, run_id:q.get("run_id"), status:"skip", renderer:null, vendor:null,
+  webgpu_adapter:null, metric:"throughput", unit:null, median_ms:null, throughput:null,
+  fps:null, error:null, render_width:canvas.width, render_height:canvas.height,
+  device_pixel_ratio:devicePixelRatio};
+const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+function requireOk(ok, reason) { if (!ok) throw new Error(reason); }
+function fingerprint(gl) {
+  const ext = gl.getExtension("WEBGL_debug_renderer_info");
+  result.renderer = gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  result.vendor = gl.getParameter(ext ? ext.UNMASKED_VENDOR_WEBGL : gl.VENDOR);
+  result.unmasked = !!ext;
+}
+function webgl() {
+  const gl = canvas.getContext("webgl2", {antialias:false,depth:false});
+  requireOk(gl,"WebGL2 unavailable");
+  fingerprint(gl);
+  result.render_width = gl.drawingBufferWidth;
+  result.render_height = gl.drawingBufferHeight;
+  requireOk(result.render_width === w && result.render_height === h,"RESOLUTION_MISMATCH");
+  gl.viewport(0,0,w,h);
+  let execute, work;
+  if (test === "webgl-tex-upload") {
+    const data = new Uint8Array(1024*1024*4);
+    gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,1024,1024);
+    work = data.length/1e9;
+    result.unit = "GB/s";
+    execute = () => {
+      data[0]++;
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,1024,1024,gl.RGBA,gl.UNSIGNED_BYTE,data);
+    };
+  } else {
+    const draw = test === "webgl-draw-batch";
+    requireOk(draw || test === "webgl-frag-alu","unknown WebGL test");
+    const program = gl.createProgram();
+    function attach(type,source) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s,"#version 300 es\nprecision highp float;\n"+source);
+      gl.compileShader(s);
+      requireOk(gl.getShaderParameter(s,gl.COMPILE_STATUS),gl.getShaderInfoLog(s));
+      gl.attachShader(program,s);
+    }
+    attach(gl.VERTEX_SHADER,`void main(){
+      vec2 v=vec2(gl_VertexID==1,gl_VertexID==2);
+      ${draw ? "v=(v+vec2(gl_InstanceID%64,gl_InstanceID/64))/64.0;" : "v*=2.0;"}
+      gl_Position=vec4(2.0*v-1.0,0,1);
+    }`);
+    attach(gl.FRAGMENT_SHADER,`out vec4 c; void main(){
+      vec2 v=gl_FragCoord.xy*.001;
+      ${draw ? "" : "for(int i=0;i<96;i++)v=sin(v.yx*1.17+v+0.1);"}
+      c=vec4(v,0.5,1.0);
+    }`);
+    gl.linkProgram(program);
+    requireOk(gl.getProgramParameter(program,gl.LINK_STATUS),gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    work = draw ? 32*4096 : w*h/1e6;
+    result.unit = draw ? "triangles/s" : "MPix/s";
+    execute = draw ? () => {
+      for(let j=0;j<32;j++) gl.drawArraysInstanced(gl.TRIANGLES,0,3,4096);
+    } : () => gl.drawArrays(gl.TRIANGLES,0,3);
+  }
+  return {work, run() { execute(); gl.finish(); },
+    check() { requireOk(!gl.isContextLost() && gl.getError() === gl.NO_ERROR,"WebGL error"); }};
+}
+async function webgpu() {
+  requireOk(navigator.gpu,"navigator.gpu unavailable");
+  const adapter = await navigator.gpu.requestAdapter();
+  requireOk(adapter,"WebGPU adapter unavailable");
+  const info = adapter.info || (adapter.requestAdapterInfo && await adapter.requestAdapterInfo()) || {};
+  result.webgpu_adapter = Object.fromEntries(["vendor","architecture","device","description","isFallbackAdapter"]
+    .map(key => [key,info[key] ?? null]));
+  result.renderer = info.description || info.device || info.architecture || null;
+  result.vendor = info.vendor || null;
+  const device = await adapter.requestDevice();
+  let error;
+  device.lost.then(e => error = e.message || "Device lost");
+  device.onuncapturederror = e => error = e.error.message;
+  device.pushErrorScope("validation");
+  let encode, work;
+  if (test === "webgpu-render-tri") {
+    const ctx = canvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({device,format,alphaMode:"opaque"});
+    const module = device.createShaderModule({code:`
+      @vertex fn vs(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)
+          -> @builtin(position) vec4f {
+        let v = array<vec2f,3>(vec2f(0,0),vec2f(1,0),vec2f(0,1));
+        let p = (v[i]+vec2f(f32(j%64u),f32(j/64u)))/64.0;
+        return vec4f(p*2.0-1.0,0,1);
+      }
+      @fragment fn fs() -> @location(0) vec4f { return vec4f(0.3,0.5,0.8,1); }
+    `});
+    const pipeline = await device.createRenderPipelineAsync({layout:"auto",
+      vertex:{module,entryPoint:"vs"},fragment:{module,entryPoint:"fs",targets:[{format}]}});
+    work = 32*4096;
+    result.unit = "triangles/s";
+    encode = encoder => {
+      const texture = ctx.getCurrentTexture();
+      requireOk(texture.width===w && texture.height===h,"RESOLUTION_MISMATCH");
+      const pass = encoder.beginRenderPass({colorAttachments:[{view:texture.createView(),
+        clearValue:[0,0,0,1],loadOp:"clear",storeOp:"store"}]});
+      pass.setPipeline(pipeline);
+      for(let j=0;j<32;j++) pass.draw(3,4096);
+      pass.end();
+    };
+  } else {
+    const alu = test === "webgpu-compute-alu";
+    requireOk(alu || test === "webgpu-compute-bw","unknown WebGPU test");
+    const count = alu ? 262144 : 2097152;
+    const size = count*16;
+    const src = device.createBuffer({size,usage:GPUBufferUsage.STORAGE,mappedAtCreation:true});
+    new Float32Array(src.getMappedRange()).fill(0.21);
+    src.unmap();
+    const dst = device.createBuffer({size,usage:GPUBufferUsage.STORAGE});
+    const module = device.createShaderModule({code:`
+      @group(0) @binding(0) var<storage, read> src:array<vec4f>;
+      @group(0) @binding(1) var<storage, read_write> dst:array<vec4f>;
+      @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3u) {
+        var x = src[id.x];
+        ${alu ? "for(var k=0;k<256;k++){x=fract(x*vec4f(1.13,1.21,1.17,1.09)+x.wxyz+vec4f(0.01));}" : "x *= 1.01;"}
+        dst[id.x]=x;
+      }`});
+    const pipeline = await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"main"}});
+    const bind = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+      entries:[src,dst].map((buffer,binding)=>({binding,resource:{buffer}}))});
+    work = alu ? count/1e6 : 2*size/1e9;
+    result.unit = alu ? "Minvocations/s" : "GB/s";
+    encode = encoder => {
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0,bind);
+      pass.dispatchWorkgroups(count/128);
+      pass.end();
+    };
+  }
+  return {work, async run() {
+    const encoder = device.createCommandEncoder();
+    encode(encoder);
+    device.queue.submit([encoder.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    requireOk(!error,error);
+  }, async check() {
+    const validation = await device.popErrorScope();
+    requireOk(!validation && !error,validation?.message || error);
+  }};
+}
+async function main() {
+  try {
+    requireOk(w>0 && h>0 && canvas.width===w && canvas.height===h,"invalid dimensions");
+    const task = test.startsWith("webgpu-") ? await webgpu() : webgl();
+    for(let i=0;i<5;i++){ await frame(); await task.run(); }
+    const times = [], start = performance.now();
+    do {
+      await frame();
+      const before = performance.now();
+      await task.run();
+      times.push(performance.now()-before);
+    } while(performance.now()-start < 2200);
+    const elapsed = performance.now()-start;
+    await task.check();
+    times.sort((a,b)=>a-b);
+    const n = times.length, ms = (times[n>>1]+times[(n-1)>>1])/2;
+    requireOk(ms>0,"Timer resolution insufficient");
+    Object.assign(result,{status:"pass",samples:n,median_ms:ms,p95_ms:times[Math.ceil(.95*n)-1],
+      throughput:task.work*1000/ms,fps:1000*n/elapsed});
+  } catch(e) { result.reason = result.error = e.message || String(e); }
+  document.querySelector("pre").textContent = JSON.stringify(result);
+  await fetch("/result",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(result)});
+}
+main();
+</script>
+</html>

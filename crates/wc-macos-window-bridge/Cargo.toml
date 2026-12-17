@@ -1,0 +1,24 @@
+[package]
+name = "wc-macos-window-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+description = "Native macOS window proxy and on-demand zero-copy ScreenCaptureKit bridge for KWin"
+
+[lib]
+name = "wc_macos_window_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wc-macos-window-bridge"
+path = "src/bin/wc-macos-window-bridge.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+block2 = "0.6"

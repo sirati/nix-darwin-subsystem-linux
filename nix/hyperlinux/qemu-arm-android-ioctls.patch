@@ -1,0 +1,936 @@
+Subject: [PATCH] linux-user: add Android 64-bit Binder and Ashmem ioctl passthrough
+
+Add QEMU linux-user ioctl translation for Android 64-bit Binder (matching
+Android 13 32-bit ARM /system/lib/libbinder.so compiled without
+BINDER_IPC_32BIT, and Hyper Linux hl_container.c) and Android Ashmem
+(both 32-bit COMPAT_ASHMEM_* and 64-bit ASHMEM_* encodings).
+
+Pointer translation for BINDER_WRITE_READ (0xc0306201):
+  Under Hyper Linux (hl), qemu-arm reserves its 32-bit guest window above
+  MMAP_BASE (0x200000000), so guest_base is non-zero and 32-bit guest
+  addresses cannot be passed verbatim to host ioctl(). This patch makes zero
+  assumption about guest_base == 0 and translates all dereferenced pointers:
+  1. Top-level binder_write_read.{write_buffer,read_buffer} are marshaled
+     through host shadow buffers (stack fast-path up to 1024 B, heap above).
+  2. Outbound BC_TRANSACTION, BC_REPLY, BC_TRANSACTION_SG, and BC_REPLY_SG
+     translate data.ptr.{buffer,offsets} via g2h_untagged() after access_ok().
+     If the offsets array references BINDER_TYPE_PTR scatter-gather objects,
+     a temporary shadow copy of the payload is created so each
+     binder_buffer_object.buffer pointer is translated via g2h_untagged()
+     without mutating guest memory.
+  3. Outbound BC_FREE_BUFFER translates its binder_uintptr_t ring pointer via
+     g2h_untagged() so the host binder driver / hl releases the mmap ring
+     allocation instead of leaking it.
+  4. Inbound BR_TRANSACTION, BR_REPLY, and BR_TRANSACTION_SEC_CTX translate
+     data.ptr.{buffer,offsets} (and secctx) from host ring addresses back to
+     32-bit guest virtual addresses via h2g() after h2g_valid().
+  5. Opaque user tokens (flat_binder_object binder/cookie, BR_INCREFS /
+     BR_ACQUIRE / BR_RELEASE / BR_DECREFS, death/freeze cookies) are never
+     dereferenced by the kernel and pass through unmodified.
+
+Ashmem nuances:
+  ASHMEM_SET_SIZE / COMPAT_ASHMEM_SET_SIZE and ASHMEM_SET_PROT_MASK /
+  COMPAT_ASHMEM_SET_PROT_MASK take their argument by value (not a pointer)
+  despite using _IOW(). Both 32-bit compat and 64-bit encodings are normalized
+  to the 64-bit host ioctl number with zero-extended integer arguments so they
+  work under both Hyper Linux and native 64-bit Linux kernels.
+
+diff -ruN a/linux-user/ioctls.h b/linux-user/ioctls.h
+--- a/linux-user/ioctls.h	2026-12-16 16:58:06.358333571 +0100
++++ b/linux-user/ioctls.h	2026-12-16 16:58:35.151267420 +0100
+@@ -769,3 +769,33 @@
+ #ifdef TUNGETDEVNETNS
+   IOCTL(TUNGETDEVNETNS,  IOC_R, TYPE_NULL)
+ #endif
++
++  /* Android 64-bit Binder ioctls */
++  IOCTL_SPECIAL(BINDER_WRITE_READ,                   IOC_RW, do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_SET_IDLE_TIMEOUT,             IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_SET_MAX_THREADS,              IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_SET_IDLE_PRIORITY,            IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_SET_CONTEXT_MGR,              IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_THREAD_EXIT,                  IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_VERSION,                      IOC_RW, do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_GET_NODE_DEBUG_INFO,          IOC_RW, do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_GET_NODE_INFO_FOR_REF,        IOC_RW, do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_SET_CONTEXT_MGR_EXT,          IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_FREEZE,                       IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_GET_FROZEN_INFO,              IOC_RW, do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_ENABLE_ONEWAY_SPAM_DETECTION, IOC_W,  do_ioctl_binder, TYPE_PTRVOID)
++  IOCTL_SPECIAL(BINDER_GET_EXTENDED_ERROR,           IOC_RW, do_ioctl_binder, TYPE_PTRVOID)
++
++  /* Android Ashmem ioctls (32-bit compat + 64-bit UAPI) */
++  IOCTL_SPECIAL(ASHMEM_SET_NAME,             IOC_W, do_ioctl_ashmem, TYPE_PTRVOID)
++  IOCTL_SPECIAL(ASHMEM_GET_NAME,             IOC_R, do_ioctl_ashmem, TYPE_PTRVOID)
++  IOCTL_SPECIAL(ASHMEM_SET_SIZE,             IOC_W, do_ioctl_ashmem, TYPE_ULONG)
++  IOCTL_SPECIAL(COMPAT_ASHMEM_SET_SIZE,      IOC_W, do_ioctl_ashmem, TYPE_ULONG)
++  IOCTL_SPECIAL(ASHMEM_GET_SIZE,             0,     do_ioctl_ashmem, TYPE_NULL)
++  IOCTL_SPECIAL(ASHMEM_SET_PROT_MASK,        IOC_W, do_ioctl_ashmem, TYPE_ULONG)
++  IOCTL_SPECIAL(COMPAT_ASHMEM_SET_PROT_MASK, IOC_W, do_ioctl_ashmem, TYPE_ULONG)
++  IOCTL_SPECIAL(ASHMEM_GET_PROT_MASK,        0,     do_ioctl_ashmem, TYPE_NULL)
++  IOCTL_SPECIAL(ASHMEM_PIN,                  IOC_W, do_ioctl_ashmem, TYPE_PTRVOID)
++  IOCTL_SPECIAL(ASHMEM_UNPIN,                IOC_W, do_ioctl_ashmem, TYPE_PTRVOID)
++  IOCTL_SPECIAL(ASHMEM_GET_PIN_STATUS,       0,     do_ioctl_ashmem, TYPE_NULL)
++  IOCTL_SPECIAL(ASHMEM_PURGE_ALL_CACHES,     0,     do_ioctl_ashmem, TYPE_NULL)
+diff -ruN a/linux-user/syscall.c b/linux-user/syscall.c
+--- a/linux-user/syscall.c	2026-12-16 16:58:06.360446994 +0100
++++ b/linux-user/syscall.c	2026-12-16 17:00:02.160220515 +0100
+@@ -5682,6 +5682,818 @@
+     return get_errno(safe_ioctl(fd, ie->host_cmd, filter));
+ }
+ 
++/*
++ * Android 64-bit Binder and Ashmem ioctl passthrough.
++ *
++ * Android 13 32-bit ARM libbinder.so / libhwbinder.so compiles without
++ * BINDER_IPC_32BIT and uses the 64-bit Binder UAPI ABI (64-bit binder_size_t
++ * and binder_uintptr_t). Inside qemu-arm, guest addresses live in the
++ * [guest_base, guest_base + guest_addr_max] host window (guest_base is
++ * non-zero under Hyper Linux), so BINDER_WRITE_READ translates:
++ *   - write_buffer / read_buffer via host shadow buffers;
++ *   - outbound BC_TRANSACTION / BC_REPLY / BC_TRANSACTION_SG / BC_REPLY_SG
++ *     data.ptr.{buffer,offsets} via g2h_untagged(), plus embedded
++ *     BINDER_TYPE_PTR scatter-gather buffer pointers in a temporary payload
++ *     copy so guest memory is never mutated;
++ *   - outbound BC_FREE_BUFFER pointers via g2h_untagged() so the host binder
++ *     driver / Hyper Linux frees the mmap ring block;
++ *   - inbound BR_TRANSACTION / BR_REPLY / BR_TRANSACTION_SEC_CTX
++ *     data.ptr.{buffer,offsets} (and secctx) via h2g().
++ * Opaque user tokens (binder ptr/cookie in flat_binder_object, BR_INCREFS /
++ * BR_ACQUIRE / BR_RELEASE / BR_DECREFS, death/freeze cookies) are never
++ * dereferenced by the kernel and are passed through unmodified.
++ */
++
++#ifndef BINDER_WRITE_READ
++#define BINDER_WRITE_READ                    0xc0306201U
++#endif
++#ifndef BINDER_SET_IDLE_TIMEOUT
++#define BINDER_SET_IDLE_TIMEOUT              0x40086203U
++#endif
++#ifndef BINDER_SET_MAX_THREADS
++#define BINDER_SET_MAX_THREADS               0x40046205U
++#endif
++#ifndef BINDER_SET_IDLE_PRIORITY
++#define BINDER_SET_IDLE_PRIORITY             0x40046206U
++#endif
++#ifndef BINDER_SET_CONTEXT_MGR
++#define BINDER_SET_CONTEXT_MGR               0x40046207U
++#endif
++#ifndef BINDER_THREAD_EXIT
++#define BINDER_THREAD_EXIT                   0x40046208U
++#endif
++#ifndef BINDER_VERSION
++#define BINDER_VERSION                       0xc0046209U
++#endif
++#ifndef BINDER_GET_NODE_DEBUG_INFO
++#define BINDER_GET_NODE_DEBUG_INFO           0xc018620bU
++#endif
++#ifndef BINDER_GET_NODE_INFO_FOR_REF
++#define BINDER_GET_NODE_INFO_FOR_REF         0xc018620cU
++#endif
++#ifndef BINDER_SET_CONTEXT_MGR_EXT
++#define BINDER_SET_CONTEXT_MGR_EXT           0x4018620dU
++#endif
++#ifndef BINDER_FREEZE
++#define BINDER_FREEZE                        0x400c620eU
++#endif
++#ifndef BINDER_GET_FROZEN_INFO
++#define BINDER_GET_FROZEN_INFO               0xc00c620fU
++#endif
++#ifndef BINDER_ENABLE_ONEWAY_SPAM_DETECTION
++#define BINDER_ENABLE_ONEWAY_SPAM_DETECTION  0x40046210U
++#endif
++#ifndef BINDER_GET_EXTENDED_ERROR
++#define BINDER_GET_EXTENDED_ERROR            0xc00c6211U
++#endif
++
++#define QEMU_BC_TRANSACTION                  0x40406300U
++#define QEMU_BC_REPLY                        0x40406301U
++#define QEMU_BC_ACQUIRE_RESULT               0x40046302U
++#define QEMU_BC_FREE_BUFFER                  0x40086303U
++#define QEMU_BC_INCREFS                      0x40046304U
++#define QEMU_BC_ACQUIRE                      0x40046305U
++#define QEMU_BC_RELEASE                      0x40046306U
++#define QEMU_BC_DECREFS                      0x40046307U
++#define QEMU_BC_INCREFS_DONE                 0x40106308U
++#define QEMU_BC_ACQUIRE_DONE                 0x40106309U
++#define QEMU_BC_ATTEMPT_ACQUIRE              0x4008630aU
++#define QEMU_BC_REGISTER_LOOPER              0x0000630bU
++#define QEMU_BC_ENTER_LOOPER                 0x0000630cU
++#define QEMU_BC_EXIT_LOOPER                  0x0000630dU
++#define QEMU_BC_REQUEST_DEATH_NOTIFICATION   0x400c630eU
++#define QEMU_BC_CLEAR_DEATH_NOTIFICATION     0x400c630fU
++#define QEMU_BC_DEAD_BINDER_DONE             0x40086310U
++#define QEMU_BC_TRANSACTION_SG               0x40486311U
++#define QEMU_BC_REPLY_SG                     0x40486312U
++#define QEMU_BC_REQUEST_FREEZE_NOTIFICATION  0x400c6313U
++#define QEMU_BC_CLEAR_FREEZE_NOTIFICATION    0x400c6314U
++#define QEMU_BC_FREEZE_NOTIFICATION_DONE     0x40086315U
++
++#define QEMU_BR_ERROR                        0x80047200U
++#define QEMU_BR_OK                           0x00007201U
++#define QEMU_BR_TRANSACTION                  0x80407202U
++#define QEMU_BR_TRANSACTION_SEC_CTX          0x80487202U
++#define QEMU_BR_REPLY                        0x80407203U
++#define QEMU_BR_ACQUIRE_RESULT               0x80047204U
++#define QEMU_BR_DEAD_REPLY                   0x00007205U
++#define QEMU_BR_TRANSACTION_COMPLETE         0x00007206U
++#define QEMU_BR_INCREFS                      0x80107207U
++#define QEMU_BR_ACQUIRE                      0x80107208U
++#define QEMU_BR_RELEASE                      0x80107209U
++#define QEMU_BR_DECREFS                      0x8010720aU
++#define QEMU_BR_ATTEMPT_ACQUIRE              0x8018720bU
++#define QEMU_BR_NOOP                         0x0000720cU
++#define QEMU_BR_SPAWN_LOOPER                 0x0000720dU
++#define QEMU_BR_FINISHED                     0x0000720eU
++#define QEMU_BR_DEAD_BINDER                  0x8008720fU
++#define QEMU_BR_CLEAR_DEATH_NOTIFICATION_DONE 0x80087210U
++#define QEMU_BR_FAILED_REPLY                 0x00007211U
++#define QEMU_BR_FROZEN_REPLY                 0x00007212U
++#define QEMU_BR_ONEWAY_SPAM_SUSPECT          0x00007213U
++#define QEMU_BR_TRANSACTION_PENDING_FROZEN   0x00007214U
++#define QEMU_BR_FROZEN_BINDER                0x800c7215U
++#define QEMU_BR_CLEAR_FREEZE_NOTIFICATION_DONE 0x80087216U
++
++#define QEMU_BINDER_TYPE_PTR                 0x70742a85U
++#define QEMU_BINDER_MAX_BUF                  (16U * 1024U * 1024U)
++#define QEMU_BINDER_STACK_BUF                1024U
++
++#ifndef ASHMEM_SET_NAME
++#define ASHMEM_SET_NAME                      0x41007701U
++#endif
++#ifndef ASHMEM_GET_NAME
++#define ASHMEM_GET_NAME                      0x81007702U
++#endif
++#ifndef ASHMEM_SET_SIZE
++#define ASHMEM_SET_SIZE                      0x40087703U
++#endif
++#ifndef COMPAT_ASHMEM_SET_SIZE
++#define COMPAT_ASHMEM_SET_SIZE               0x40047703U
++#endif
++#ifndef ASHMEM_GET_SIZE
++#define ASHMEM_GET_SIZE                      0x00007704U
++#endif
++#ifndef ASHMEM_SET_PROT_MASK
++#define ASHMEM_SET_PROT_MASK                 0x40087705U
++#endif
++#ifndef COMPAT_ASHMEM_SET_PROT_MASK
++#define COMPAT_ASHMEM_SET_PROT_MASK          0x40047705U
++#endif
++#ifndef ASHMEM_GET_PROT_MASK
++#define ASHMEM_GET_PROT_MASK                 0x00007706U
++#endif
++#ifndef ASHMEM_PIN
++#define ASHMEM_PIN                           0x40087707U
++#endif
++#ifndef ASHMEM_UNPIN
++#define ASHMEM_UNPIN                         0x40087708U
++#endif
++#ifndef ASHMEM_GET_PIN_STATUS
++#define ASHMEM_GET_PIN_STATUS                0x00007709U
++#endif
++#ifndef ASHMEM_PURGE_ALL_CACHES
++#define ASHMEM_PURGE_ALL_CACHES              0x0000770aU
++#endif
++
++typedef struct {
++    uint64_t write_size;
++    uint64_t write_consumed;
++    uint64_t write_buffer;
++    uint64_t read_size;
++    uint64_t read_consumed;
++    uint64_t read_buffer;
++} qemu_binder_write_read_t;
++
++typedef struct {
++    uint64_t target;
++    uint64_t cookie;
++    uint32_t code;
++    uint32_t flags;
++    int32_t sender_pid;
++    uint32_t sender_euid;
++    uint64_t data_size;
++    uint64_t offsets_size;
++    uint64_t data_ptr;
++    uint64_t offsets_ptr;
++} qemu_binder_txn_data_t;
++
++typedef struct {
++    qemu_binder_txn_data_t txn;
++    uint64_t buffers_size;
++} qemu_binder_txn_data_sg_t;
++
++typedef struct {
++    uint32_t offset;
++    uint32_t len;
++} qemu_ashmem_pin_t;
++
++static bool binder_g2h_range(uint64_t gptr, uint64_t len, void **out_hptr)
++{
++    if (gptr == 0) {
++        *out_hptr = NULL;
++        return len == 0;
++    }
++#if TARGET_ABI_BITS == 32
++    if (gptr > UINT32_MAX || len > UINT32_MAX) {
++        return false;
++    }
++#endif
++    if (len > 0) {
++        if (!access_ok(thread_cpu, VERIFY_READ,
++                       (abi_ulong)gptr, (abi_ulong)len)) {
++            return false;
++        }
++    } else {
++        if (!guest_addr_valid_untagged((abi_ulong)gptr)) {
++            return false;
++        }
++    }
++    *out_hptr = g2h_untagged((abi_ulong)gptr);
++    return true;
++}
++
++static bool binder_h2g_ptr(uint64_t hptr, uint64_t *out_gptr)
++{
++    if (hptr == 0) {
++        *out_gptr = 0;
++        return true;
++    }
++    if (hptr > (uint64_t)UINTPTR_MAX) {
++        return false;
++    }
++    if (!h2g_valid((void *)(uintptr_t)hptr)) {
++        return false;
++    }
++    *out_gptr = (uint64_t)h2g((void *)(uintptr_t)hptr);
++    return true;
++}
++
++static void binder_swap_txn_data(qemu_binder_txn_data_t *td)
++{
++    td->target = tswap64(td->target);
++    td->cookie = tswap64(td->cookie);
++    td->code = tswap32(td->code);
++    td->flags = tswap32(td->flags);
++    td->sender_pid = (int32_t)tswap32((uint32_t)td->sender_pid);
++    td->sender_euid = tswap32(td->sender_euid);
++    td->data_size = tswap64(td->data_size);
++    td->offsets_size = tswap64(td->offsets_size);
++    td->data_ptr = tswap64(td->data_ptr);
++    td->offsets_ptr = tswap64(td->offsets_ptr);
++}
++
++static size_t binder_bc_arg_size(uint32_t bcmd)
++{
++    switch (bcmd) {
++    case QEMU_BC_REGISTER_LOOPER:
++    case QEMU_BC_ENTER_LOOPER:
++    case QEMU_BC_EXIT_LOOPER:
++        return 0;
++    case QEMU_BC_ACQUIRE_RESULT:
++    case QEMU_BC_INCREFS:
++    case QEMU_BC_ACQUIRE:
++    case QEMU_BC_RELEASE:
++    case QEMU_BC_DECREFS:
++        return 4;
++    case QEMU_BC_ATTEMPT_ACQUIRE:
++    case QEMU_BC_DEAD_BINDER_DONE:
++    case QEMU_BC_FREEZE_NOTIFICATION_DONE:
++        return 8;
++    case QEMU_BC_REQUEST_DEATH_NOTIFICATION:
++    case QEMU_BC_CLEAR_DEATH_NOTIFICATION:
++    case QEMU_BC_REQUEST_FREEZE_NOTIFICATION:
++    case QEMU_BC_CLEAR_FREEZE_NOTIFICATION:
++        return 12;
++    case QEMU_BC_INCREFS_DONE:
++    case QEMU_BC_ACQUIRE_DONE:
++        return 16;
++    default:
++        if (((bcmd >> 8) & 0xffU) == 'c') {
++            return (size_t)((bcmd >> 16) & 0x3fffU);
++        }
++        return (size_t)-1;
++    }
++}
++
++static size_t binder_br_arg_size(uint32_t rcmd)
++{
++    switch (rcmd) {
++    case QEMU_BR_OK:
++    case QEMU_BR_DEAD_REPLY:
++    case QEMU_BR_TRANSACTION_COMPLETE:
++    case QEMU_BR_NOOP:
++    case QEMU_BR_SPAWN_LOOPER:
++    case QEMU_BR_FINISHED:
++    case QEMU_BR_FAILED_REPLY:
++    case QEMU_BR_FROZEN_REPLY:
++    case QEMU_BR_ONEWAY_SPAM_SUSPECT:
++    case QEMU_BR_TRANSACTION_PENDING_FROZEN:
++        return 0;
++    case QEMU_BR_ERROR:
++    case QEMU_BR_ACQUIRE_RESULT:
++        return 4;
++    case QEMU_BR_DEAD_BINDER:
++    case QEMU_BR_CLEAR_DEATH_NOTIFICATION_DONE:
++    case QEMU_BR_CLEAR_FREEZE_NOTIFICATION_DONE:
++        return 8;
++    case QEMU_BR_FROZEN_BINDER:
++        return 12;
++    case QEMU_BR_INCREFS:
++    case QEMU_BR_ACQUIRE:
++    case QEMU_BR_RELEASE:
++    case QEMU_BR_DECREFS:
++        return 16;
++    case QEMU_BR_ATTEMPT_ACQUIRE:
++        return 24;
++    default:
++        if (((rcmd >> 8) & 0xffU) == 'r') {
++            return (size_t)((rcmd >> 16) & 0x3fffU);
++        }
++        return (size_t)-1;
++    }
++}
++
++static abi_long binder_translate_txn_out(qemu_binder_txn_data_t *td,
++                                         GPtrArray **temp_bufs)
++{
++    void *host_data = NULL;
++    void *host_offs = NULL;
++
++    if (td->data_size > 0) {
++        if (!binder_g2h_range(td->data_ptr, td->data_size, &host_data)) {
++            return -TARGET_EFAULT;
++        }
++    } else {
++        td->data_ptr = 0;
++    }
++
++    if (td->offsets_size > 0) {
++        if (!binder_g2h_range(td->offsets_ptr, td->offsets_size, &host_offs)) {
++            return -TARGET_EFAULT;
++        }
++    } else {
++        td->offsets_ptr = 0;
++    }
++
++    if (td->data_size > 0 && td->offsets_size >= 8 &&
++        (td->offsets_size % 8) == 0) {
++        size_t noff = (size_t)(td->offsets_size / 8);
++        bool has_ptr_obj = false;
++
++        for (size_t i = 0; i < noff; i++) {
++            uint64_t off;
++            memcpy(&off, (const uint8_t *)host_offs + i * 8, 8);
++            off = tswap64(off);
++            if (off <= td->data_size && td->data_size - off >= 4) {
++                uint32_t obj_type;
++                memcpy(&obj_type, (const uint8_t *)host_data + off, 4);
++                if (tswap32(obj_type) == QEMU_BINDER_TYPE_PTR) {
++                    has_ptr_obj = true;
++                    break;
++                }
++            }
++        }
++
++        if (has_ptr_obj) {
++            uint8_t *shadow_pl;
++
++            if (td->data_size > QEMU_BINDER_MAX_BUF) {
++                return -TARGET_EINVAL;
++            }
++            shadow_pl = g_malloc((size_t)td->data_size);
++            memcpy(shadow_pl, host_data, (size_t)td->data_size);
++            if (!*temp_bufs) {
++                *temp_bufs = g_ptr_array_new_with_free_func(g_free);
++            }
++            g_ptr_array_add(*temp_bufs, shadow_pl);
++
++            for (size_t i = 0; i < noff; i++) {
++                uint64_t off;
++                memcpy(&off, (const uint8_t *)host_offs + i * 8, 8);
++                off = tswap64(off);
++                if (off <= td->data_size && td->data_size - off >= 40) {
++                    uint32_t obj_type;
++                    memcpy(&obj_type, shadow_pl + off, 4);
++                    if (tswap32(obj_type) == QEMU_BINDER_TYPE_PTR) {
++                        uint64_t buf_gptr, buf_len;
++                        void *host_sg = NULL;
++
++                        memcpy(&buf_gptr, shadow_pl + off + 8, 8);
++                        memcpy(&buf_len, shadow_pl + off + 16, 8);
++                        buf_gptr = tswap64(buf_gptr);
++                        buf_len = tswap64(buf_len);
++                        if (buf_len > 0 || buf_gptr != 0) {
++                            uint64_t hval;
++                            if (!binder_g2h_range(buf_gptr, buf_len,
++                                                  &host_sg)) {
++                                return -TARGET_EFAULT;
++                            }
++                            hval = (uint64_t)(uintptr_t)host_sg;
++                            memcpy(shadow_pl + off + 8, &hval, 8);
++                        }
++                    }
++                }
++            }
++            host_data = shadow_pl;
++        }
++    }
++
++    if (td->data_size > 0) {
++        td->data_ptr = (uint64_t)(uintptr_t)host_data;
++    }
++    if (td->offsets_size > 0) {
++        td->offsets_ptr = (uint64_t)(uintptr_t)host_offs;
++    }
++    return 0;
++}
++
++static abi_long do_ioctl_binder_write_read(int fd, unsigned int host_cmd,
++                                           abi_long arg)
++{
++    qemu_binder_write_read_t guest_bwr, host_bwr;
++    qemu_binder_write_read_t *target_bwr;
++    uint8_t wbuf_stack[QEMU_BINDER_STACK_BUF];
++    uint8_t rbuf_stack[QEMU_BINDER_STACK_BUF];
++    uint8_t *shadow_wbuf = NULL;
++    uint8_t *shadow_rbuf = NULL;
++    GPtrArray *temp_bufs = NULL;
++    uint64_t orig_wpos, orig_rpos;
++    size_t wlen = 0, rlen = 0;
++    abi_long ret;
++
++    QEMU_BUILD_BUG_ON(sizeof(qemu_binder_write_read_t) != 48);
++    QEMU_BUILD_BUG_ON(sizeof(qemu_binder_txn_data_t) != 64);
++    QEMU_BUILD_BUG_ON(sizeof(qemu_binder_txn_data_sg_t) != 72);
++
++    target_bwr = lock_user(VERIFY_READ, arg, sizeof(guest_bwr), 1);
++    if (!target_bwr) {
++        return -TARGET_EFAULT;
++    }
++    guest_bwr.write_size = tswap64(target_bwr->write_size);
++    guest_bwr.write_consumed = tswap64(target_bwr->write_consumed);
++    guest_bwr.write_buffer = tswap64(target_bwr->write_buffer);
++    guest_bwr.read_size = tswap64(target_bwr->read_size);
++    guest_bwr.read_consumed = tswap64(target_bwr->read_consumed);
++    guest_bwr.read_buffer = tswap64(target_bwr->read_buffer);
++    unlock_user(target_bwr, arg, 0);
++
++    orig_wpos = guest_bwr.write_consumed;
++    orig_rpos = guest_bwr.read_consumed;
++    memset(&host_bwr, 0, sizeof(host_bwr));
++
++    if (guest_bwr.write_size > orig_wpos) {
++        uint64_t wlen64 = guest_bwr.write_size - orig_wpos;
++        uint64_t waddr64 = guest_bwr.write_buffer + orig_wpos;
++        void *target_wbuf;
++        size_t wpos = 0;
++
++        if (guest_bwr.write_buffer == 0) {
++            return -TARGET_EFAULT;
++        }
++        if (wlen64 > QEMU_BINDER_MAX_BUF ||
++            waddr64 < guest_bwr.write_buffer) {
++            return -TARGET_EINVAL;
++        }
++#if TARGET_ABI_BITS == 32
++        if (waddr64 > UINT32_MAX) {
++            return -TARGET_EFAULT;
++        }
++#endif
++        wlen = (size_t)wlen64;
++        shadow_wbuf = (wlen <= sizeof(wbuf_stack)) ? wbuf_stack : g_malloc(wlen);
++        target_wbuf = lock_user(VERIFY_READ, (abi_ulong)waddr64, wlen, 1);
++        if (!target_wbuf) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++        memcpy(shadow_wbuf, target_wbuf, wlen);
++        unlock_user(target_wbuf, (abi_ulong)waddr64, 0);
++
++        while (wpos + 4 <= wlen) {
++            size_t cmd_off = wpos;
++            uint32_t bcmd;
++
++            memcpy(&bcmd, shadow_wbuf + wpos, 4);
++            bcmd = tswap32(bcmd);
++            memcpy(shadow_wbuf + cmd_off, &bcmd, 4);
++            wpos += 4;
++
++            if (bcmd == QEMU_BC_TRANSACTION || bcmd == QEMU_BC_REPLY ||
++                bcmd == QEMU_BC_TRANSACTION_SG || bcmd == QEMU_BC_REPLY_SG) {
++                bool is_sg = (bcmd == QEMU_BC_TRANSACTION_SG ||
++                              bcmd == QEMU_BC_REPLY_SG);
++                size_t cmd_sz = is_sg ? sizeof(qemu_binder_txn_data_sg_t)
++                                      : sizeof(qemu_binder_txn_data_t);
++                qemu_binder_txn_data_t td;
++
++                if (wlen - wpos < cmd_sz) {
++                    break;
++                }
++                memcpy(&td, shadow_wbuf + wpos, sizeof(td));
++                binder_swap_txn_data(&td);
++                ret = binder_translate_txn_out(&td, &temp_bufs);
++                if (ret < 0) {
++                    goto out;
++                }
++                memcpy(shadow_wbuf + wpos, &td, sizeof(td));
++                if (is_sg) {
++                    uint64_t bsz;
++                    memcpy(&bsz, shadow_wbuf + wpos + sizeof(td), 8);
++                    bsz = tswap64(bsz);
++                    memcpy(shadow_wbuf + wpos + sizeof(td), &bsz, 8);
++                }
++                wpos += cmd_sz;
++            } else if (bcmd == QEMU_BC_FREE_BUFFER) {
++                uint64_t gptr;
++
++                if (wlen - wpos < 8) {
++                    break;
++                }
++                memcpy(&gptr, shadow_wbuf + wpos, 8);
++                gptr = tswap64(gptr);
++                if (gptr != 0) {
++                    void *hptr = NULL;
++                    uint64_t hval;
++
++                    if (!binder_g2h_range(gptr, 0, &hptr)) {
++                        ret = -TARGET_EFAULT;
++                        goto out;
++                    }
++                    hval = (uint64_t)(uintptr_t)hptr;
++                    memcpy(shadow_wbuf + wpos, &hval, 8);
++                }
++                wpos += 8;
++            } else {
++                size_t arg_sz = binder_bc_arg_size(bcmd);
++                if (arg_sz == (size_t)-1 || wlen - wpos < arg_sz) {
++                    break;
++                }
++                wpos += arg_sz;
++            }
++        }
++
++        host_bwr.write_size = wlen;
++        host_bwr.write_consumed = 0;
++        host_bwr.write_buffer = (uint64_t)(uintptr_t)shadow_wbuf;
++    }
++
++    if (guest_bwr.read_size > orig_rpos) {
++        uint64_t rlen64 = guest_bwr.read_size - orig_rpos;
++        uint64_t raddr64 = guest_bwr.read_buffer + orig_rpos;
++
++        if (guest_bwr.read_buffer == 0) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++        if (rlen64 > QEMU_BINDER_MAX_BUF ||
++            raddr64 < guest_bwr.read_buffer) {
++            ret = -TARGET_EINVAL;
++            goto out;
++        }
++#if TARGET_ABI_BITS == 32
++        if (raddr64 > UINT32_MAX) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++#endif
++        rlen = (size_t)rlen64;
++        if (!access_ok(thread_cpu, VERIFY_WRITE,
++                       (abi_ulong)raddr64, (abi_ulong)rlen)) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++        shadow_rbuf = (rlen <= sizeof(rbuf_stack)) ? rbuf_stack : g_malloc(rlen);
++        host_bwr.read_size = rlen;
++        host_bwr.read_consumed = 0;
++        host_bwr.read_buffer = (uint64_t)(uintptr_t)shadow_rbuf;
++    }
++
++    ret = get_errno(safe_ioctl(fd, host_cmd, &host_bwr));
++    if (is_error(ret)) {
++        goto out;
++    }
++
++    if (host_bwr.write_consumed > wlen || host_bwr.read_consumed > rlen) {
++        ret = -TARGET_EFAULT;
++        goto out;
++    }
++
++    if (host_bwr.read_consumed > 0) {
++        size_t rconsumed = (size_t)host_bwr.read_consumed;
++        size_t rpos = 0;
++        uint64_t raddr64 = guest_bwr.read_buffer + orig_rpos;
++        void *target_rbuf;
++
++        while (rpos + 4 <= rconsumed) {
++            size_t cmd_off = rpos;
++            uint32_t rcmd, target_rcmd;
++
++            memcpy(&rcmd, shadow_rbuf + rpos, 4);
++            target_rcmd = tswap32(rcmd);
++            memcpy(shadow_rbuf + cmd_off, &target_rcmd, 4);
++            rpos += 4;
++
++            if (rcmd == QEMU_BR_TRANSACTION || rcmd == QEMU_BR_REPLY ||
++                rcmd == QEMU_BR_TRANSACTION_SEC_CTX) {
++                bool is_secctx = (rcmd == QEMU_BR_TRANSACTION_SEC_CTX);
++                size_t cmd_sz = sizeof(qemu_binder_txn_data_t) +
++                                (is_secctx ? 8U : 0U);
++                qemu_binder_txn_data_t td;
++                uint64_t gptr;
++
++                if (rconsumed - rpos < cmd_sz) {
++                    break;
++                }
++                memcpy(&td, shadow_rbuf + rpos, sizeof(td));
++                if (!binder_h2g_ptr(td.data_ptr, &gptr)) {
++                    ret = -TARGET_EFAULT;
++                    goto out;
++                }
++                td.data_ptr = gptr;
++                if (!binder_h2g_ptr(td.offsets_ptr, &gptr)) {
++                    ret = -TARGET_EFAULT;
++                    goto out;
++                }
++                td.offsets_ptr = gptr;
++                binder_swap_txn_data(&td);
++                memcpy(shadow_rbuf + rpos, &td, sizeof(td));
++
++                if (is_secctx) {
++                    uint64_t secctx_hptr, secctx_gptr;
++                    memcpy(&secctx_hptr, shadow_rbuf + rpos + sizeof(td), 8);
++                    if (!binder_h2g_ptr(secctx_hptr, &secctx_gptr)) {
++                        ret = -TARGET_EFAULT;
++                        goto out;
++                    }
++                    secctx_gptr = tswap64(secctx_gptr);
++                    memcpy(shadow_rbuf + rpos + sizeof(td), &secctx_gptr, 8);
++                }
++                rpos += cmd_sz;
++            } else {
++                size_t arg_sz = binder_br_arg_size(rcmd);
++                if (arg_sz == (size_t)-1 || rconsumed - rpos < arg_sz) {
++                    break;
++                }
++                rpos += arg_sz;
++            }
++        }
++
++        target_rbuf = lock_user(VERIFY_WRITE, (abi_ulong)raddr64, rconsumed, 0);
++        if (!target_rbuf) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++        memcpy(target_rbuf, shadow_rbuf, rconsumed);
++        unlock_user(target_rbuf, (abi_ulong)raddr64, rconsumed);
++    }
++
++    target_bwr = lock_user(VERIFY_WRITE, arg, sizeof(guest_bwr), 0);
++    if (!target_bwr) {
++        ret = -TARGET_EFAULT;
++        goto out;
++    }
++    target_bwr->write_size = tswap64(guest_bwr.write_size);
++    target_bwr->write_consumed = tswap64(orig_wpos + host_bwr.write_consumed);
++    target_bwr->write_buffer = tswap64(guest_bwr.write_buffer);
++    target_bwr->read_size = tswap64(guest_bwr.read_size);
++    target_bwr->read_consumed = tswap64(orig_rpos + host_bwr.read_consumed);
++    target_bwr->read_buffer = tswap64(guest_bwr.read_buffer);
++    unlock_user(target_bwr, arg, sizeof(guest_bwr));
++
++out:
++    if (temp_bufs) {
++        g_ptr_array_free(temp_bufs, true);
++    }
++    if (shadow_wbuf && shadow_wbuf != wbuf_stack) {
++        g_free(shadow_wbuf);
++    }
++    if (shadow_rbuf && shadow_rbuf != rbuf_stack) {
++        g_free(shadow_rbuf);
++    }
++    return ret;
++}
++
++static abi_long do_ioctl_binder(const IOCTLEntry *ie, uint8_t *buf_temp,
++                                int fd, int cmd, abi_long arg)
++{
++    size_t sz;
++    void *argptr;
++    abi_long ret;
++
++    (void)cmd;
++
++    if (ie->host_cmd == BINDER_WRITE_READ) {
++        return do_ioctl_binder_write_read(fd, ie->host_cmd, arg);
++    }
++
++    /*
++     * AOSP servicemanager and IPCThreadState frequently pass arg == 0 (NULL)
++     * for BINDER_SET_CONTEXT_MGR / BINDER_THREAD_EXIT (and optionally _EXT).
++     */
++    if (arg == 0 &&
++        (ie->host_cmd == BINDER_SET_CONTEXT_MGR ||
++         ie->host_cmd == BINDER_SET_CONTEXT_MGR_EXT ||
++         ie->host_cmd == BINDER_THREAD_EXIT)) {
++        return get_errno(safe_ioctl(fd, ie->host_cmd, (uintptr_t)0));
++    }
++
++    sz = (size_t)((ie->host_cmd >> 16) & 0x3fffU);
++    if (sz == 0) {
++        return get_errno(safe_ioctl(fd, ie->host_cmd));
++    }
++    if (sz > MAX_STRUCT_SIZE) {
++        return -TARGET_EINVAL;
++    }
++
++    memset(buf_temp, 0, sz);
++    if (ie->access & IOC_W) {
++        argptr = lock_user(VERIFY_READ, arg, sz, 1);
++        if (!argptr) {
++            return -TARGET_EFAULT;
++        }
++        memcpy(buf_temp, argptr, sz);
++        unlock_user(argptr, arg, 0);
++    }
++
++    ret = get_errno(safe_ioctl(fd, ie->host_cmd, buf_temp));
++    if (!is_error(ret) && (ie->access & IOC_R)) {
++        argptr = lock_user(VERIFY_WRITE, arg, sz, 0);
++        if (!argptr) {
++            return -TARGET_EFAULT;
++        }
++        memcpy(argptr, buf_temp, sz);
++        unlock_user(argptr, arg, sz);
++    }
++    return ret;
++}
++
++static abi_long do_ioctl_ashmem(const IOCTLEntry *ie, uint8_t *buf_temp,
++                                int fd, int cmd, abi_long arg)
++{
++    abi_long ret;
++
++    (void)buf_temp;
++    (void)cmd;
++
++    QEMU_BUILD_BUG_ON(sizeof(qemu_ashmem_pin_t) != 8);
++
++    switch (ie->host_cmd) {
++    case ASHMEM_SET_NAME: {
++        char name[256];
++        char *p = lock_user_string(arg);
++        size_t len;
++
++        if (!p) {
++            return -TARGET_EFAULT;
++        }
++        memset(name, 0, sizeof(name));
++        len = strnlen(p, sizeof(name) - 1);
++        memcpy(name, p, len);
++        unlock_user(p, arg, 0);
++        return get_errno(safe_ioctl(fd, ASHMEM_SET_NAME, name));
++    }
++    case ASHMEM_GET_NAME: {
++        char name[256];
++
++        memset(name, 0, sizeof(name));
++        ret = get_errno(safe_ioctl(fd, ASHMEM_GET_NAME, name));
++        if (!is_error(ret)) {
++            size_t len;
++            void *p;
++
++            name[sizeof(name) - 1] = '\0';
++            len = strlen(name) + 1;
++            p = lock_user(VERIFY_WRITE, arg, len, 0);
++            if (!p) {
++                return -TARGET_EFAULT;
++            }
++            memcpy(p, name, len);
++            unlock_user(p, arg, len);
++        }
++        return ret;
++    }
++    case ASHMEM_SET_SIZE:
++    case COMPAT_ASHMEM_SET_SIZE: {
++        unsigned long sz = (ie->host_cmd == COMPAT_ASHMEM_SET_SIZE)
++            ? (unsigned long)(uint32_t)arg
++            : (unsigned long)(abi_ulong)arg;
++        return get_errno(safe_ioctl(fd, ASHMEM_SET_SIZE, sz));
++    }
++    case ASHMEM_SET_PROT_MASK:
++    case COMPAT_ASHMEM_SET_PROT_MASK: {
++        unsigned long prot = (ie->host_cmd == COMPAT_ASHMEM_SET_PROT_MASK)
++            ? (unsigned long)(uint32_t)arg
++            : (unsigned long)(abi_ulong)arg;
++        return get_errno(safe_ioctl(fd, ASHMEM_SET_PROT_MASK, prot));
++    }
++    case ASHMEM_GET_SIZE:
++    case ASHMEM_GET_PROT_MASK:
++    case ASHMEM_GET_PIN_STATUS:
++    case ASHMEM_PURGE_ALL_CACHES:
++        return get_errno(safe_ioctl(fd, ie->host_cmd));
++    case ASHMEM_PIN:
++    case ASHMEM_UNPIN: {
++        qemu_ashmem_pin_t pin;
++        qemu_ashmem_pin_t *target_pin;
++
++        if (arg == 0) {
++            return get_errno(safe_ioctl(fd, ie->host_cmd, (uintptr_t)0));
++        }
++        target_pin = lock_user(VERIFY_READ, arg, sizeof(pin), 1);
++        if (!target_pin) {
++            return -TARGET_EFAULT;
++        }
++        pin.offset = tswap32(target_pin->offset);
++        pin.len = tswap32(target_pin->len);
++        unlock_user(target_pin, arg, 0);
++        return get_errno(safe_ioctl(fd, ie->host_cmd, &pin));
++    }
++    default:
++        return -TARGET_ENOTTY;
++    }
++}
++
+ IOCTLEntry ioctl_entries[] = {
+ #define IOCTL(cmd, access, ...) \
+     { TARGET_ ## cmd, cmd, #cmd, access, 0, {  __VA_ARGS__ } },
+diff -ruN a/linux-user/syscall_defs.h b/linux-user/syscall_defs.h
+--- a/linux-user/syscall_defs.h	2026-12-16 16:58:06.362927861 +0100
++++ b/linux-user/syscall_defs.h	2026-12-16 16:58:35.143267332 +0100
+@@ -2516,6 +2516,36 @@
+ #define TARGET_KCOV_DISABLE    TARGET_IO('c', 101)
+ #define TARGET_KCOV_INIT_TRACE TARGET_IOR('c', 1, abi_ulong)
+ 
++/* Android 64-bit Binder ioctls (used by Android 13 32-bit ARM libbinder too) */
++#define TARGET_BINDER_WRITE_READ                   TARGET_IOC(TARGET_IOC_READ | TARGET_IOC_WRITE, 'b', 1, 48)
++#define TARGET_BINDER_SET_IDLE_TIMEOUT             TARGET_IOC(TARGET_IOC_WRITE, 'b', 3, 8)
++#define TARGET_BINDER_SET_MAX_THREADS              TARGET_IOC(TARGET_IOC_WRITE, 'b', 5, 4)
++#define TARGET_BINDER_SET_IDLE_PRIORITY            TARGET_IOC(TARGET_IOC_WRITE, 'b', 6, 4)
++#define TARGET_BINDER_SET_CONTEXT_MGR              TARGET_IOC(TARGET_IOC_WRITE, 'b', 7, 4)
++#define TARGET_BINDER_THREAD_EXIT                  TARGET_IOC(TARGET_IOC_WRITE, 'b', 8, 4)
++#define TARGET_BINDER_VERSION                      TARGET_IOC(TARGET_IOC_READ | TARGET_IOC_WRITE, 'b', 9, 4)
++#define TARGET_BINDER_GET_NODE_DEBUG_INFO          TARGET_IOC(TARGET_IOC_READ | TARGET_IOC_WRITE, 'b', 11, 24)
++#define TARGET_BINDER_GET_NODE_INFO_FOR_REF        TARGET_IOC(TARGET_IOC_READ | TARGET_IOC_WRITE, 'b', 12, 24)
++#define TARGET_BINDER_SET_CONTEXT_MGR_EXT          TARGET_IOC(TARGET_IOC_WRITE, 'b', 13, 24)
++#define TARGET_BINDER_FREEZE                       TARGET_IOC(TARGET_IOC_WRITE, 'b', 14, 12)
++#define TARGET_BINDER_GET_FROZEN_INFO              TARGET_IOC(TARGET_IOC_READ | TARGET_IOC_WRITE, 'b', 15, 12)
++#define TARGET_BINDER_ENABLE_ONEWAY_SPAM_DETECTION TARGET_IOC(TARGET_IOC_WRITE, 'b', 16, 4)
++#define TARGET_BINDER_GET_EXTENDED_ERROR           TARGET_IOC(TARGET_IOC_READ | TARGET_IOC_WRITE, 'b', 17, 12)
++
++/* Android Ashmem ioctls (both 32-bit compat and 64-bit UAPI encodings) */
++#define TARGET_ASHMEM_SET_NAME             TARGET_IOC(TARGET_IOC_WRITE, 0x77, 1, 256)
++#define TARGET_ASHMEM_GET_NAME             TARGET_IOC(TARGET_IOC_READ, 0x77, 2, 256)
++#define TARGET_ASHMEM_SET_SIZE             TARGET_IOC(TARGET_IOC_WRITE, 0x77, 3, 8)
++#define TARGET_COMPAT_ASHMEM_SET_SIZE      TARGET_IOC(TARGET_IOC_WRITE, 0x77, 3, 4)
++#define TARGET_ASHMEM_GET_SIZE             TARGET_IO(0x77, 4)
++#define TARGET_ASHMEM_SET_PROT_MASK        TARGET_IOC(TARGET_IOC_WRITE, 0x77, 5, 8)
++#define TARGET_COMPAT_ASHMEM_SET_PROT_MASK TARGET_IOC(TARGET_IOC_WRITE, 0x77, 5, 4)
++#define TARGET_ASHMEM_GET_PROT_MASK        TARGET_IO(0x77, 6)
++#define TARGET_ASHMEM_PIN                  TARGET_IOC(TARGET_IOC_WRITE, 0x77, 7, 8)
++#define TARGET_ASHMEM_UNPIN                TARGET_IOC(TARGET_IOC_WRITE, 0x77, 8, 8)
++#define TARGET_ASHMEM_GET_PIN_STATUS       TARGET_IO(0x77, 9)
++#define TARGET_ASHMEM_PURGE_ALL_CACHES     TARGET_IO(0x77, 10)
++
+ struct target_sysinfo {
+     abi_long uptime;                /* Seconds since boot */
+     abi_ulong loads[3];             /* 1, 5, and 15 minute load averages */

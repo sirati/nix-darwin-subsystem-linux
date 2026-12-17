@@ -1,0 +1,13 @@
+__pycache__/
+android-apk/.tools/
+perf-bench-runner.tar.gz
+*.apk
+*.idsig
+*.o
+bin/
+build/
+out/
+*.dylib
+*.so
+vk_microbench*
+!vk_microbench.c

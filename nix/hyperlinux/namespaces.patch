@@ -1,0 +1,1206 @@
+diff --git a/Makefile b/Makefile
+index 70cfbc8..47a9b08 100644
+--- a/Makefile
++++ b/Makefile
+@@ -87,7 +87,7 @@ HL_SRCS := $(addprefix $(SRC_DIR)/,hl.c guest.c elf.c syscall.c \
+            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
+            thread.c futex.c vdso.c crash_report.c rosetta.c \
+            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
+-           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c)
++           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c hl_ns.c)
+ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
+            syscall_internal.h syscall_fs.h syscall_io.h \
+            syscall_poll.h syscall_fd.h syscall_inotify.h \
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index c3dbab8..9492a2c 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -30,6 +30,7 @@
+ #include "audio_oss.h"
+ #include "audio.h"           /* hl_audio_backend_name */
+ #include "vfs.h"
++#include "hl_ns.h"
+ #include "trace.h"
+ 
+ #include <stdio.h>
+@@ -53,7 +54,7 @@
+ /* Magic values for IPC frame delimiters */
+ #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
+ #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
+-#define IPC_VERSION       12           /* v12: vfork release pipe and shared vfork memory */
++#define IPC_VERSION       13           /* v13: namespaces, fs struct, clone tls/tid */
+ #define IPC_MAGIC_RUN     0x484C5255U   /* "HLRU" */
+ #define IPC_MAGIC_MAPPED  0x484C4D50U   /* "HLMP": child holds its COW snapshot */
+ #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
+@@ -342,9 +343,6 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         fprintf(stderr, "hl: fork-child: pid=%lld ppid=%lld\n",
+                 (long long)hdr.child_pid, (long long)hdr.parent_pid);
+ 
+-    /* Set process identity via accessor (static state lives in syscall_proc.c) */
+-    proc_set_identity(hdr.child_pid, hdr.parent_pid);
+-
+     /* Step 2: Create guest VM — COW path (shm) or legacy path (region copy) */
+     guest_t g;
+ 
+@@ -394,6 +392,20 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         }
+     }
+ 
++    /* Namespaces, capabilities and the fs struct, then clone's tid/tls
++     * arguments. The child's own pid is its number in its pid namespace. */
++    int64_t view_pid = hdr.child_pid, view_ppid = hdr.parent_pid;
++    struct { uint64_t flags, ctid; } clone_args;
++    if (hl_ns_fork_receive(ipc_fd, &view_pid, &view_ppid) < 0 ||
++        ipc_read_all(ipc_fd, &clone_args, sizeof(clone_args)) < 0) {
++        fprintf(stderr, "hl: fork-child: failed to read namespace state\n");
++        guest_destroy(&g);
++        close(ipc_fd);
++        return 1;
++    }
++    /* Set process identity via accessor (static state lives in syscall_proc.c) */
++    proc_set_identity(view_pid, view_ppid);
++
+     /* Restore guest allocation state */
+     g.brk_base = hdr.brk_base;
+     g.brk_current = hdr.brk_current;
+@@ -1027,14 +1039,22 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+ 
+     proc_init();
+     /* Restore identity after proc_init (which resets pid/ppid to 1/0) */
+-    proc_set_identity(hdr.child_pid, hdr.parent_pid);
++    proc_set_identity(view_pid, view_ppid);
+     /* proc_set_shim was called above from IPC data (step 6d) */
+ 
+     /* Register the fork child's main thread in the thread table.
+      * Without this, current_thread is NULL and any syscall handler that
+      * accesses per-thread state (signal masks, ptrace, CLONE_THREAD)
+      * will dereference NULL. */
+-    thread_register_main(vcpu, vexit, hdr.child_pid, regs.sp_el1);
++    thread_register_main(vcpu, vexit, view_pid, regs.sp_el1);
++    /* CLONE_CHILD_SETTID writes the child's tid into its own memory;
++     * CLONE_CHILD_CLEARTID arms the exit-time clear and futex wake. */
++    if (clone_args.flags & HL_CLONE_CHILD_SETTID) {
++        int32_t tid32 = (int32_t)view_pid;
++        (void)guest_write(&g, clone_args.ctid, &tid32, sizeof(tid32));
++    }
++    if ((clone_args.flags & HL_CLONE_CHILD_CLEARTID) && current_thread)
++        current_thread->clear_child_tid = clone_args.ctid;
+ 
+     /* Now that current_thread is set, apply signal state. This must happen
+      * after thread_register_main() so the per-thread blocked mask and
+@@ -1647,13 +1667,19 @@ static void *vm_clone_thread_run(void *arg) {
+  * a decode thread from a worker. Large arrays are heap-allocated below. */
+ static void fork_quiesce_release(int *held) { if (*held) thread_quiesce_end(); }
+ static void fork_mmap_release(int *held) { if (*held) pthread_mutex_unlock(&mmap_lock); }
++static void fork_used_release(used_region_t **used) { free(*used); }
+ 
+ __attribute__((noinline))
+ static void fork_sp_el1_release(uint64_t *sp) { if (*sp) thread_free_sp_el1(*sp); }
+ static void fork_fd_release(int *fd) { if (*fd >= 0) close(*fd); }
+ 
+ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+-                              uint64_t child_stack, int share_vm, int verbose) {
++                              uint64_t child_stack, int share_vm,
++                              uint64_t ptid_gva, uint64_t tls, uint64_t ctid_gva,
++                              int verbose) {
++    /* A separate hl process, vfork-shared or not, can own namespaces. */
++    int64_t ns_check = hl_ns_clone_check(flags, 0);
++    if (ns_check < 0) return ns_check;
+     /* Live DRM descriptions and shared-VM clones have no fork semantics. */
+     if (thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
+         return -LINUX_EAGAIN;
+@@ -1865,6 +1891,16 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         pthread_mutex_unlock(&mmap_lock); mapping_locked = 0;
+     }
+ 
++    /* New namespaces are created here and owned by the child alone. */
++    {
++        int64_t ns_rc = hl_ns_fork_send(ipc_sock, flags, child_guest_pid);
++        struct { uint64_t flags, ctid; } clone_args = { flags, ctid_gva };
++        if (ns_rc < 0 || ipc_write_all(ipc_sock, &clone_args, sizeof(clone_args)) < 0) {
++            close(ipc_sock);
++            return ns_rc < 0 ? ns_rc : -LINUX_ENOMEM;
++        }
++    }
++
+     /* Registers -- capture current vCPU state */
+     ipc_registers_t regs = {0};
+     regs.elr_el1   = vcpu_get_sysreg(vcpu, HV_SYS_REG_ELR_EL1);
+@@ -1883,6 +1919,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         regs.x[i] = vcpu_get_gpr(vcpu, (unsigned)i);
+     /* Linux starts a clone child on the stack it was given. */
+     if (child_stack) regs.sp_el0 = child_stack;
++    if (flags & HL_CLONE_SETTLS) regs.tpidr_el0 = tls;
+     if (share_vm) regs.sp_el1 = spare_sp_el1;
+ 
+     if (ipc_write_all(ipc_sock, &regs, sizeof(regs)) < 0) {
+@@ -1905,8 +1942,10 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+          * of the allocator state (brk_current, mmap_next, etc.). Release
+          * before data send to avoid blocking other threads for too long.
+          * Lock order: mmap_lock(1) — acquired before fd_lock(3) below. */
+-        #define MAX_USED_REGIONS 16
+-        used_region_t used[MAX_USED_REGIONS];
++        #define MAX_USED_REGIONS (16 + GUEST_MAX_REGIONS)
++        used_region_t *used __attribute__((cleanup(fork_used_release))) =
++            calloc(MAX_USED_REGIONS, sizeof(*used));
++        if (!used) { close(ipc_sock); return -LINUX_ENOMEM; }
+         unsigned int shim_sz = proc_get_shim_size();
+         pthread_mutex_lock(&mmap_lock);
+         int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
+@@ -2177,8 +2216,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     /* Process info: cwd + umask (+ VFS config for rooted mode) */
+     char cwd[LINUX_PATH_MAX] = {0};
+     if (hl_vfs_mode() == HL_FS_ROOTED) {
+-        const char *gcwd = hl_vfs_cwd();
+-        if (gcwd) snprintf(cwd, sizeof(cwd), "%s", gcwd);
++        hl_vfs_cwd_copy(cwd, sizeof(cwd));
+     } else {
+         getcwd(cwd, sizeof(cwd));
+     }
+@@ -2412,6 +2450,12 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     }
+     close(run_fd);
+ 
++    /* CLONE_PARENT_SETTID: the parent's memory only (kernel_clone()). */
++    if (flags & HL_CLONE_PARENT_SETTID) {
++        int32_t tid32 = (int32_t)child_guest_pid;
++        (void)guest_write(g, ptid_gva, &tid32, sizeof(tid32));
++    }
++
+     /* Linux suspends only the vfork caller, not its siblings. */
+     thread_quiesce_end(); quiesced = 0;
+ 
+@@ -2435,6 +2479,8 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     /* CLONE_THREAD: create a new thread in the same VM (not a new process).
+      * Must stay a thin dispatcher — see sys_clone_fork comment about stack. */
+     if (flags & LINUX_CLONE_THREAD) {
++        int64_t ns_check = hl_ns_clone_check(flags, 1);
++        if (ns_check < 0) return ns_check;
+         return sys_clone_thread(vcpu, g, flags, child_stack,
+                                 ptid_gva, tls, ctid_gva, verbose);
+     }
+@@ -2448,11 +2494,15 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         /* posix_spawn and vfork: a separate process sharing memory until
+          * exec, with its own descriptor and signal tables. */
+         if ((flags & LINUX_CLONE_VFORK) && !(flags & 0x800U))
+-            return sys_clone_fork(vcpu, g, flags, child_stack, 1, verbose);
++            return sys_clone_fork(vcpu, g, flags, child_stack, 1,
++                                  ptid_gva, tls, ctid_gva, verbose);
+         if (!(flags & 0x800U)) return -95; /* CLONE_SIGHAND / EOPNOTSUPP */
++        int64_t ns_check = hl_ns_clone_check(flags, 1);
++        if (ns_check < 0) return ns_check;
+         return sys_clone_vm(vcpu, g, flags, child_stack,
+                             ptid_gva, tls, ctid_gva, verbose);
+     }
+ 
+-    return sys_clone_fork(vcpu, g, flags, child_stack, 0, verbose);
++    return sys_clone_fork(vcpu, g, flags, child_stack, 0,
++                          ptid_gva, tls, ctid_gva, verbose);
+ }
+diff --git a/src/guest.c b/src/guest.c
+index c1a79ed..00f75e7 100644
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -1074,6 +1074,25 @@ int guest_get_used_regions(const guest_t *g, unsigned int shim_size,
+         n++;
+     }
+ 
++    /* Every other mapped region, notably the dynamic linker at interp_base
++     * (guest_size - 4 GiB) with its data (_rtld_global, the stack guard).
++     * Without it a fork child's own children saw the grandparent's linker
++     * state: a process that does not own its primary file forks this way. */
++    int fixed = n;
++    for (int i = 0; i < g->nregions && n < max; i++) {
++        const guest_region_t *r = &g->regions[i];
++        if (r->prot == LINUX_PROT_NONE || r->end <= r->start || r->end > g->guest_size)
++            continue;
++        int covered = 0;
++        for (int k = 0; k < fixed && !covered; k++)
++            covered = r->start >= out[k].offset &&
++                      r->end <= out[k].offset + out[k].size;
++        if (covered) continue;
++        out[n].offset = r->start;
++        out[n].size = r->end - r->start;
++        n++;
++    }
++
+     return n;
+ }
+ 
+diff --git a/src/hl.c b/src/hl.c
+index 4581e82..abd254b 100644
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -44,6 +44,7 @@
+ #include "trace.h"
+ #include "syscall_stats.h"
+ #include "vfs.h"
++#include "hl_ns.h"
+ #include "audio.h"
+ #include "hl_script.h"
+ 
+@@ -932,6 +933,7 @@ too_many_regions:
+     /* ---- Step 6: Build Linux initial stack ---- */
+     syscall_init();
+     proc_init();
++    hl_ns_init();
+ 
+     /* Record the absolute path of the hl binary itself so that
+      * sub-processes (rosettad AOT translation) can invoke it. */
+diff --git a/src/proc_emulation.c b/src/proc_emulation.c
+index 5cdc889..c6bf09e 100644
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -24,6 +24,7 @@
+ #include "guest.h"
+ #include "fd_object.h"
+ #include "thread.h"          /* thread_active_count */
++#include "hl_ns.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -194,6 +195,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+         }
+ 
+         int threads = thread_active_count();
++        char cap_lines[512];
++        hl_ns_status_lines(cap_lines, sizeof(cap_lines));
+         char buf[2048];
+         int len = snprintf(buf, sizeof(buf),
+             "Name:\t%.15s\n"
+@@ -206,17 +209,18 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+             "VmPeak:\t%llu kB\n"
+             "VmSize:\t%llu kB\n"
+             "VmRSS:\t%llu kB\n"
+-            "Threads:\t%d\n",
++            "Threads:\t%d\n"
++            "%s",
+             name,
+             (long long)proc_get_pid(),
+             (long long)proc_get_pid(),
+             (long long)proc_get_ppid(),
+-            getuid(), geteuid(), geteuid(), geteuid(),
+-            getgid(), getegid(), getegid(), getegid(),
++            hl_ns_uid(), hl_ns_uid(), hl_ns_uid(), hl_ns_uid(),
++            hl_ns_gid(), hl_ns_gid(), hl_ns_gid(), hl_ns_gid(),
+             (unsigned long long)vm_size_kb,
+             (unsigned long long)vm_size_kb,
+             (unsigned long long)vm_rss_kb,
+-            threads);
++            threads, cap_lines);
+         if (len < 0) len = 0;
+         if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
+         return proc_synthetic_fd(buf, len);
+@@ -750,6 +754,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+ }
+ 
+ int proc_intercept_stat(const char *path, struct stat *st) {
++    int ns_rc = hl_ns_proc_stat(path, 1, st);
++    if (ns_rc != -2) return ns_rc;
+     /* Intercept stat for /proc paths that we emulate via proc_intercept_open.
+      * Without this, Haskell's getFileStatus on /proc/self/io fails before
+      * it ever tries to open the file (GHC checks existence via stat first).
+@@ -806,6 +812,10 @@ int proc_intercept_stat(const char *path, struct stat *st) {
+ }
+ 
+ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
++    /* /proc/self/ns/<name> -> "<name>:[inode]" */
++    int ns_len = hl_ns_proc_readlink(path, buf, bufsiz);
++    if (ns_len != -2) return ns_len;
++
+     /* /proc/self/exe -> path of current ELF binary */
+     if (strcmp(path, "/proc/self/exe") == 0) {
+         const char *exe = proc_get_elf_path();
+@@ -841,7 +851,9 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
+     if (strcmp(path, "/proc/self/cwd") == 0) {
+         char cwd[LINUX_PATH_MAX];
+         if (hl_vfs_mode() == HL_FS_ROOTED) {
+-            hl_vfs_cwd_copy(cwd, sizeof(cwd));
++            char real[LINUX_PATH_MAX];
++            hl_vfs_cwd_copy(real, sizeof(real));
++            hl_ns_root_view(real, cwd, sizeof(cwd));
+         } else if (!getcwd(cwd, sizeof(cwd))) {
+             return -1;
+         }
+diff --git a/src/stack.c b/src/stack.c
+index 09b19e1..55ac9bf 100644
+--- a/src/stack.c
++++ b/src/stack.c
+@@ -9,6 +9,7 @@
+  * area (auxv, envp, argv, argc) below.
+  */
+ #include "stack.h"
++#include "hl_ns.h"
+ 
+ #include <stdlib.h>
+ #include <string.h>
+@@ -245,14 +246,14 @@ uint64_t build_linux_stack(guest_t *g, uint64_t stack_top,
+     push_u64(g, &sp, query_hwcap()); push_u64(g, &sp, AT_HWCAP);
+     push_u64(g, &sp, query_hwcap2()); push_u64(g, &sp, AT_HWCAP2);
+ 
+-    /* The same native identity getuid() and friends report. hl never
++    /* The identity getuid() and friends report in this user namespace. hl never
+      * changes credentials on exec, so the image is never set-id. glibc and
+      * GLib read AT_SECURE; an absent entry makes getauxval fail ENOENT. */
+     push_u64(g, &sp, 0); push_u64(g, &sp, AT_SECURE);
+-    push_u64(g, &sp, getegid()); push_u64(g, &sp, AT_EGID);
+-    push_u64(g, &sp, getgid()); push_u64(g, &sp, AT_GID);
+-    push_u64(g, &sp, geteuid()); push_u64(g, &sp, AT_EUID);
+-    push_u64(g, &sp, getuid()); push_u64(g, &sp, AT_UID);
++    push_u64(g, &sp, hl_ns_gid()); push_u64(g, &sp, AT_EGID);
++    push_u64(g, &sp, hl_ns_gid()); push_u64(g, &sp, AT_GID);
++    push_u64(g, &sp, hl_ns_uid()); push_u64(g, &sp, AT_EUID);
++    push_u64(g, &sp, hl_ns_uid()); push_u64(g, &sp, AT_UID);
+     push_u64(g, &sp, 0); push_u64(g, &sp, AT_FLAGS);
+ 
+     push_u64(g, &sp, elf_info->entry + elf_load_base); push_u64(g, &sp, AT_ENTRY);
+diff --git a/src/syscall.c b/src/syscall.c
+index 1091a34..4b5730f 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -18,6 +18,7 @@
+  *   syscall_net.c  — socket networking
+  */
+ #include "syscall.h"
++#include "hl_ns.h"
+ #include "syscall_internal.h"
+ #include "syscall_shm.h"
+ #include "hl_shared.h"
+@@ -1281,6 +1282,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         goto seccomp_denied;
+     }
+ 
++    hl_ns_fs_sync();
+     switch ((int)x8) {
+     case 277: /* AArch64 seccomp */
+         result=hl_seccomp_syscall(g,x0,x1,x2);
+@@ -1646,10 +1648,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         break;
+ 
+     /* ---- Identity and info syscalls ---- */
+-    case SYS_getuid: result = getuid(); break;
+-    case SYS_geteuid: result = geteuid(); break;
+-    case SYS_getgid: result = getgid(); break;
+-    case SYS_getegid: result = getegid(); break;
++    /* Identity as the caller's user namespace reports it. */
++    case SYS_getuid: result = hl_ns_uid(); break;
++    case SYS_geteuid: result = hl_ns_uid(); break;
++    case SYS_getgid: result = hl_ns_gid(); break;
++    case SYS_getegid: result = hl_ns_gid(); break;
+     case SYS_gettimeofday:
+         result = sys_gettimeofday(g, x0, x1);
+         break;
+@@ -1663,7 +1666,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = sys_fstatfs(g, (int)x0, x1);
+         break;
+     case SYS_umask:
+-        result = (int64_t)umask((mode_t)x0);
++        result = hl_ns_umask((uint32_t)x0);
+         break;
+     case SYS_madvise:
+         result = 0;  /* Stub: ignore memory advice */
+@@ -1800,7 +1803,25 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = proc_get_pid();
+         break;
+     case SYS_getgroups:
+-        result = sys_getgroups(g, (int)x0, x1);
++        result = hl_ns_getgroups(g, (int)x0, x1);
++        break;
++    case SYS_setgroups:
++        result = hl_ns_setgroups(g, (int)x0, x1);
++        break;
++    case SYS_unshare:
++        result = hl_ns_unshare(x0);
++        break;
++    case SYS_capget:
++        result = hl_ns_capget(g, x0, x1);
++        break;
++    case SYS_capset:
++        result = hl_ns_capset(g, x0, x1);
++        break;
++    case SYS_setns:
++        /* No nsfs descriptor can be opened here, so every valid fd is
++         * "not a namespace" (EINVAL), as Linux reports for such an fd. */
++        result = ((int)x0 < 0 || (int)x0 >= FD_TABLE_SIZE ||
++                  fd_table[(int)x0].type == FD_CLOSED) ? -LINUX_EBADF : -LINUX_EINVAL;
+         break;
+     case SYS_getrusage:
+         result = sys_getrusage(g, (int)x0, x1);
+@@ -1874,7 +1895,8 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+             break;
+         }
+         default:
+-            result = -LINUX_ENOSYS;
++            if (!hl_ns_prctl((int)x0, x1, x2, x3, x4, &result))
++                result = -LINUX_ENOSYS;
+             break;
+         }
+         break;
+@@ -1945,14 +1967,15 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         } else if (sig == 0) {
+             /* Signal 0: just check if process exists */
+             result = (pid == (int)our_pid || pid == 0 || pid == -1
+-                      || pid == -(int)our_pid) ? 0 : -LINUX_ESRCH;
++                      || pid == -(int)our_pid) ? 0
++                   : pid > 0 ? proc_signal_child(pid, 0) : -LINUX_ESRCH;
+         } else if (pid == (int)our_pid || pid == 0 || pid == -1
+                    || pid == -(int)our_pid) {
+             /* Sending to self or our process group */
+             signal_queue(sig);
+             result = 0;
+         } else {
+-            result = -LINUX_ESRCH;
++            result = pid > 0 ? proc_signal_child(pid, sig) : -LINUX_ESRCH;
+         }
+         break;
+     }
+@@ -2118,7 +2141,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = 0;  /* Stub: pretend success */
+         break;
+     case SYS_getresuid: {
+-        uint32_t uid = (uint32_t)geteuid();
++        uint32_t uid = hl_ns_uid();
+         if ((x0 && guest_write(g, x0, &uid, 4) < 0) ||
+             (x1 && guest_write(g, x1, &uid, 4) < 0) ||
+             (x2 && guest_write(g, x2, &uid, 4) < 0)) {
+@@ -2129,7 +2152,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         break;
+     }
+     case SYS_getresgid: {
+-        uint32_t gid = (uint32_t)getegid();
++        uint32_t gid = hl_ns_gid();
+         if ((x0 && guest_write(g, x0, &gid, 4) < 0) ||
+             (x1 && guest_write(g, x1, &gid, 4) < 0) ||
+             (x2 && guest_write(g, x2, &gid, 4) < 0)) {
+@@ -2384,7 +2407,10 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+ 
+     /* ---- Misc stubs ---- */
+     case SYS_sethostname:
+-        result = -LINUX_EPERM;  /* Pretend we lack permission */
++        result = hl_ns_sethostname(g, x0, x1, 0);
++        break;
++    case SYS_setdomainname:
++        result = hl_ns_sethostname(g, x0, x1, 1);
+         break;
+     case SYS_memfd_create: {
+         /* A linked private backing, so /proc/self/fd/N reopen works. */
+diff --git a/src/syscall.h b/src/syscall.h
+index 758a5ce..29266b3 100644
+--- a/src/syscall.h
++++ b/src/syscall.h
+@@ -181,6 +181,12 @@
+ #define SYS_pwritev2        287
+ /* misc */
+ #define SYS_sethostname     161
++#define SYS_setdomainname   162
++#define SYS_capget          90
++#define SYS_capset          91
++#define SYS_unshare         97
++#define SYS_setgroups       159
++#define SYS_setns           268
+ #define SYS_memfd_create    279
+ #define SYS_membarrier      283
+ #define SYS_mlock           228
+diff --git a/src/syscall_exec.c b/src/syscall_exec.c
+index 34bf03e..3fe3c3d 100644
+--- a/src/syscall_exec.c
++++ b/src/syscall_exec.c
+@@ -25,6 +25,7 @@
+ #include "syscall_inotify.h" /* inotify_close */
+ #include "fd_object.h"       /* hl_descriptor_release, hl_open_file_release */
+ #include "vfs.h"             /* hl_vfs_mode, hl_vfs_resolve_at */
++#include "hl_ns.h"           /* hl_ns_exec_commit */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -314,6 +315,9 @@ int64_t sys_execve(hv_vcpu_t vcpu, guest_t *g,
+      * Failures below are unrecoverable — we exit fatally, matching the
+      * Linux kernel's behavior (SIGKILL after exec PNR). */
+ 
++    /* Capabilities are recomputed for the new image (commoncap.c). */
++    hl_ns_exec_commit(current_thread ? current_thread->no_new_privs : 0);
++
+     {
+     HL_FD_LIFECYCLE_SCOPE;
+     /* Step 4: Close CLOEXEC fds — snapshot under fd_lock, then do
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index 27fe166..4e1cb24 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -30,6 +30,7 @@
+ #include "fd_object.h"
+ #include "syscall_stats.h"   /* syscall_stats_clear_fd */
+ #include "vfs.h"
++#include "hl_ns.h"
+ #include "device.h"
+ #include "audio_oss.h"  /* hl_oss_fd_stat_meta */
+ #include "trace.h"
+@@ -78,8 +79,8 @@ static void translate_stat(const struct stat *mac, linux_stat_t *lin) {
+     lin->st_ino     = mac->st_ino;
+     lin->st_mode    = mac->st_mode;
+     lin->st_nlink   = (uint32_t)mac->st_nlink;
+-    lin->st_uid     = mac->st_uid;
+-    lin->st_gid     = mac->st_gid;
++    lin->st_uid     = hl_ns_uid_from_native((uint32_t)mac->st_uid);
++    lin->st_gid     = hl_ns_gid_from_native((uint32_t)mac->st_gid);
+     lin->st_rdev    = mac_to_linux_dev(mac->st_rdev);
+     lin->st_size    = mac->st_size;
+     lin->st_blksize = (int32_t)mac->st_blksize;
+@@ -125,6 +126,8 @@ typedef struct {
+  * Returns the resolved path (may point into buf) or the original path
+  * if no sysroot is set or no match is found. */
+ static const char *resolve_sysroot_path(const char *path, char *buf, size_t bufsz) {
++    /* After chroot(2) no absolute path may leave the new root. */
++    if (hl_ns_path_confined()) return path;
+     const char *sr = proc_get_sysroot();
+     if (!sr || !sr[0])
+         sr = hl_vfs_sysroot();
+@@ -464,18 +467,25 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
+         return -LINUX_EFAULT;
+ 
+-    int64_t shared_fd = hl_wc_shm_open(path, linux_flags, mode);
++    /* After chroot(2) the host-side /proc, /dev and /dev/shm shortcuts
++     * below do not exist in the new root; resolve through it instead. */
++    int confined = hl_ns_path_confined();
++    if (!confined) {
++        int64_t ns_fd = hl_ns_proc_open(path, linux_flags);
++        if (ns_fd != INT64_MIN) return ns_fd;
++    }
++    int64_t shared_fd = confined ? INT64_MIN : hl_wc_shm_open(path, linux_flags, mode);
+     if (shared_fd != INT64_MIN) return shared_fd;
+ 
+     /* Virtual device registry (OSS /dev/dsp, migrated pseudo devices). */
+-    {
++    if (!confined) {
+         int64_t dfd = hl_device_open(path, linux_flags, mode);
+         if (dfd != -2)
+             return dfd; /* success (>=0) or device error (<0, not -2) */
+     }
+ 
+     /* Intercept /proc and remaining /dev paths before host filesystem */
+-    int intercepted = proc_intercept_open(g, path, linux_flags, mode);
++    int intercepted = confined ? -2 : proc_intercept_open(g, path, linux_flags, mode);
+     if (intercepted >= 0) {
+         if ((linux_flags & LINUX_O_TRUNC) && hl_wc_ftruncate(intercepted, 0) < 0) {
+             int saved = errno; close(intercepted); errno = saved; return linux_errno();
+@@ -538,6 +548,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+             return rc;
+         }
+         if (r.is_virtual) {
++            int64_t ns_fd = hl_ns_proc_open(r.guest_abs, linux_flags);
++            if (ns_fd != INT64_MIN) return ns_fd;
+             int64_t dfd = hl_device_open(r.guest_abs, linux_flags, mode);
+             if (dfd != -2) return dfd;
+             intercepted = proc_intercept_open(g, r.guest_abs, linux_flags, mode);
+@@ -807,15 +819,21 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+         /* Device/virtual synthetic first */
+         uint32_t mode = 0;
+         uint64_t rdev = 0;
+-        int ds = hl_device_stat(path, &mode, &rdev);
+-        if (ds == 0) {
++        int confined = hl_ns_path_confined();
++        int ds = confined ? -2 : hl_device_stat(path, &mode, &rdev);
++        if (confined && hl_ns_dead_root_stat(path, &mac_st) == 0) {
++            /* filled */
++        } else if (ds == 0) {
+             memset(&mac_st, 0, sizeof(mac_st));
+             mac_st.st_mode = mode;
+             mac_st.st_rdev = (dev_t)rdev;
+             mac_st.st_nlink = 1;
+         } else {
+             /* Try /proc interception first (macOS has no /proc filesystem) */
+-            int intercepted = proc_intercept_stat(path, &mac_st);
++            int intercepted = confined ? -2 :
++                hl_ns_proc_stat(path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
++            if (intercepted == -2 && !confined)
++                intercepted = proc_intercept_stat(path, &mac_st);
+             if (intercepted == -1) return linux_errno();
+             if (intercepted == -2) {
+                 char hostbuf[LINUX_PATH_MAX];
+@@ -945,15 +963,19 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+          * very same path succeeded. */
+         uint32_t dmode = 0;
+         uint64_t drdev = 0;
+-        if (hl_device_stat(path, &dmode, &drdev) == 0) {
++        int confined = hl_ns_path_confined();
++        if (confined && hl_ns_dead_root_stat(path, &mac_st) == 0)
++            goto statx_have_stat;
++        if (!confined && hl_device_stat(path, &dmode, &drdev) == 0) {
+             memset(&mac_st, 0, sizeof(mac_st));
+             mac_st.st_mode = dmode;
+             mac_st.st_rdev = (dev_t)drdev;
+             mac_st.st_nlink = 1;
+             goto statx_have_stat;
+         }
+-        {
+-            int pi = proc_intercept_stat(path, &mac_st);
++        if (!confined) {
++            int pi = hl_ns_proc_stat(path, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
++            if (pi == -2) pi = proc_intercept_stat(path, &mac_st);
+             if (pi == -1) return linux_errno();
+             if (pi == 0) goto statx_have_stat;
+         }
+@@ -977,8 +999,8 @@ statx_have_stat:
+     sx.stx_mask = STATX_BASIC_STATS;
+     sx.stx_blksize = (uint32_t)mac_st.st_blksize;
+     sx.stx_nlink = (uint32_t)mac_st.st_nlink;
+-    sx.stx_uid = mac_st.st_uid;
+-    sx.stx_gid = mac_st.st_gid;
++    sx.stx_uid = hl_ns_uid_from_native((uint32_t)mac_st.st_uid);
++    sx.stx_gid = hl_ns_gid_from_native((uint32_t)mac_st.st_gid);
+     sx.stx_mode = (uint16_t)mac_st.st_mode;
+     sx.stx_ino = mac_st.st_ino;
+     sx.stx_size = mac_st.st_size;
+@@ -1476,7 +1498,11 @@ int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
+     char path[LINUX_PATH_MAX];
+     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
+         return -LINUX_EFAULT;
+-    /* Emulate chroot by updating the sysroot prefix.  All path resolution
++    /* Rooted mode: a real fs root shared through CLONE_FS (hl_ns.c). */
++    int64_t ns_rc = hl_ns_chroot(path);
++    if (ns_rc != -2) return ns_rc;
++    if (!hl_ns_capable(HL_CAP_SYS_CHROOT)) return -LINUX_EPERM;
++    /* Legacy mode: emulate chroot by updating the sysroot prefix.  All path resolution
+      * already redirects through sysroot.  chroot("/") is a no-op — the
+      * guest already sees "/" as root, and resetting sysroot to "/" would
+      * break dynamic linker resolution.  Real chroot() requires root and
+@@ -1595,7 +1621,8 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
+ 
+     /* Intercept /proc paths (e.g. /proc/self/exe, /proc/self/fd/N) */
+     char link[LINUX_PATH_MAX];
+-    int intercepted = proc_intercept_readlink(path, link, sizeof(link));
++    int intercepted = hl_ns_path_confined() ? -2
++                    : proc_intercept_readlink(path, link, sizeof(link));
+     if (intercepted >= 0) {
+         size_t copy_len = (size_t)intercepted < bufsiz
+                           ? (size_t)intercepted : bufsiz;
+@@ -1933,11 +1960,12 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
+     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
+         return -LINUX_EFAULT;
+ 
+-    if (hl_device_lookup(path))
++    int confined = hl_ns_path_confined();
++    if (!confined && hl_device_lookup(path))
+         return 0;
+ 
+     struct stat dummy_st;
+-    if (proc_intercept_stat(path, &dummy_st) == 0)
++    if (!confined && proc_intercept_stat(path, &dummy_st) == 0)
+         return 0;
+ 
+     char hostbuf[LINUX_PATH_MAX];
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+index 91344c2..7d19472 100644
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -24,6 +24,7 @@
+ #include "guest.h"           /* guest_ptr_avail */
+ #include "syscall_stats.h"
+ #include "trace.h"
++#include "hl_ns.h"
+ 
+ #include <stdio.h>
+ #include <string.h>
+@@ -96,9 +97,10 @@ static const char *hl_abstract_dir(void) {
+     const char *base = getenv("TMPDIR");
+     if (!base || base[0] != '/') base = "/tmp";
+     size_t bl = strlen(base);
+-    int n = snprintf(dir, sizeof(dir), "%s%shl-abstract-%u", base,
++    /* One directory per network namespace: abstract names are per netns. */
++    int n = snprintf(dir, sizeof(dir), "%s%shl-abstract-%u%s", base,
+                      (bl && base[bl - 1] == '/') ? "" : "/",
+-                     (unsigned)geteuid());
++                     (unsigned)geteuid(), hl_ns_net_suffix());
+     if (n < 0 || (size_t)n >= sizeof(dir)) return NULL;
+ 
+     if (mkdir(dir, 0700) != 0 && errno != EEXIST) return NULL;
+@@ -314,6 +316,15 @@ static int linux_to_mac_sockaddr_ex(const void *linux_sa, uint32_t linux_len,
+         return (int)un->sun_len;
+     }
+
++    /* Linux accepts sockaddr_storage padding. XNU needs the exact size
++     * both in ss_len (sin_len/sin6_len) and in the syscall argument. */
++    if (mac_family == AF_INET || mac_family == AF_INET6) {
++        uint32_t size = mac_family == AF_INET ? sizeof(struct sockaddr_in)
++                                             : sizeof(struct sockaddr_in6);
++        if (linux_len < size) return -1;
++        linux_len = size;
++    }
++
+     mac_sa->ss_len = (uint8_t)linux_len;
+     mac_sa->ss_family = (uint8_t)mac_family;
+
+@@ -568,6 +579,22 @@ int64_t sys_socketpair(guest_t *g, int domain, int type, int protocol,
+     return 0;
+ }
+ 
++static int linux_sa_family(const uint8_t *linux_sa, uint32_t len) {
++    uint16_t family = 0;
++    if (len >= sizeof(family)) memcpy(&family, linux_sa, sizeof(family));
++    return family;
++}
++
++/* An AF_INET/AF_INET6 socket used inside a non-initial network namespace.
++ * Its native socket is never bound, listened or connected (hl_ns.c). */
++static int isolated_inet_socket(int host_fd) {
++    if (!hl_ns_net_isolated()) return 0;
++    struct sockaddr_storage ss;
++    socklen_t len = sizeof(ss);
++    if (getsockname(host_fd, (struct sockaddr *)&ss, &len) < 0) return 0;
++    return ss.ss_family == AF_INET || ss.ss_family == AF_INET6;
++}
++
+ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+     hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
+@@ -578,6 +605,11 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+     uint8_t linux_sa[128];
+     if (addrlen > sizeof(linux_sa)) return -LINUX_EINVAL;
+     if (guest_read(g, addr_gva, linux_sa, addrlen) < 0) return -LINUX_EFAULT;
++    {
++        int gate = hl_ns_net_gate(0, linux_sa_family(linux_sa, addrlen), linux_sa, addrlen);
++        if (gate < 0) return gate;
++        if (gate == 1) return 0;
++    }
+ 
+     struct sockaddr_storage mac_sa;
+     int was_abstract = 0;
+@@ -640,6 +672,9 @@ int64_t sys_listen(int fd, int backlog) {
+     hl_open_file_t *description __attribute__((unused)) = native_ref.of;
+     if (hl_wc_socket_seqpacket_of(description)) return -LINUX_EOPNOTSUPP;
+ 
++    /* A native listen() would autobind a host port; in an isolated netns
++     * the socket listens on an address nothing can reach. */
++    if (isolated_inet_socket(host_fd)) return 0;
+     if (listen(host_fd, backlog) < 0)
+         return linux_errno();
+     return 0;
+@@ -656,6 +691,16 @@ static int64_t do_accept(guest_t *g, int fd, uint64_t addr_gva,
+     struct sockaddr_storage mac_sa;
+     socklen_t mac_len = sizeof(mac_sa);
+ 
++    /* No connection can arrive in an isolated netns: EAGAIN, or block
++     * until a signal interrupts the call. */
++    if (isolated_inet_socket(host_fd)) {
++        int fl = fcntl(host_fd, F_GETFL);
++        if (fl >= 0 && (fl & O_NONBLOCK)) return -LINUX_EAGAIN;
++        while (!atomic_load(&exit_group_requested) && !signal_wait_interrupt_pending())
++            usleep(20000);
++        return -LINUX_EINTR;
++    }
++
+     int new_fd = accept(host_fd, (struct sockaddr *)&mac_sa, &mac_len);
+     if (new_fd < 0) return linux_errno();
+ 
+@@ -721,6 +766,10 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+     uint8_t linux_sa[128];
+     if (addrlen > sizeof(linux_sa)) return -LINUX_EINVAL;
+     if (guest_read(g, addr_gva, linux_sa, addrlen) < 0) return -LINUX_EFAULT;
++    {
++        int gate = hl_ns_net_gate(1, linux_sa_family(linux_sa, addrlen), linux_sa, addrlen);
++        if (gate < 0) return gate;
++    }
+ 
+     /* Rosettad socketpair: already connected, return success immediately.
+      * The socketpair was created in sys_socket() when SOCK_SEQPACKET was
+@@ -733,9 +782,29 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+     }
+ 
+     struct sockaddr_storage mac_sa;
+-    int mac_len = linux_to_mac_sockaddr(linux_sa, addrlen, &mac_sa);
++    int was_abstract = 0;
++    int mac_len = linux_to_mac_sockaddr_ex(linux_sa, addrlen, &mac_sa, &was_abstract);
+     if (mac_len < 0) return -LINUX_EINVAL;
+ 
++    /* Android probes routes with UDP connect(address, 0), then closes
++     * the socket. XNU rejects port zero before routing. Use discard on
++     * the native address only, leaving wildcard disconnects alone. */
++    in_port_t *probe_port = NULL;
++    if (mac_sa.ss_family == AF_INET) {
++        struct sockaddr_in *sin = (struct sockaddr_in *)&mac_sa;
++        if (sin->sin_addr.s_addr != INADDR_ANY) probe_port = &sin->sin_port;
++    } else if (mac_sa.ss_family == AF_INET6) {
++        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&mac_sa;
++        if (!IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) probe_port = &sin6->sin6_port;
++    }
++    if (probe_port && *probe_port == 0) {
++        int type;
++        socklen_t len = sizeof(type);
++        if (getsockopt(host_fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 &&
++            type == SOCK_DGRAM)
++            *probe_port = htons(9);
++    }
++
+     /* Rooted-mode filesystem AF_UNIX confinement (VFS-F2): connect beneath the
+      * bind root via a per-thread cwd + relative leaf, so a confined guest
+      * cannot connect a socket at a host path outside its bind. Abstract names
+@@ -762,8 +831,11 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
+         }
+     }
+ 
+-    if (connect(host_fd, (struct sockaddr *)&mac_sa, (socklen_t)mac_len) < 0)
++    if (connect(host_fd, (struct sockaddr *)&mac_sa, (socklen_t)mac_len) < 0) {
++        /* An unbound abstract name has no stand-in file: Linux refuses. */
++        if (was_abstract && errno == ENOENT) return -LINUX_ECONNREFUSED;
+         return linux_errno();
++    }
+ connect_ok:
+ 
+     /* Tag X11 display sockets for syscall_stats.
+@@ -899,6 +971,8 @@ int64_t sys_sendto(guest_t *g, int fd, uint64_t buf_gva, uint64_t len,
+         if (addrlen > sizeof(linux_sa)) return -LINUX_EINVAL;
+         if (guest_read(g, dest_gva, linux_sa, addrlen) < 0)
+             return -LINUX_EFAULT;
++        int gate = hl_ns_net_gate(2, linux_sa_family(linux_sa, addrlen), linux_sa, addrlen);
++        if (gate < 0) return gate;
+ 
+         struct sockaddr_storage mac_sa;
+         int mac_len = linux_to_mac_sockaddr(linux_sa, addrlen, &mac_sa);
+@@ -1103,7 +1177,9 @@ int64_t sys_getsockopt(guest_t *g, int fd, int level, int optname,
+         if (getpeereid(host_fd, &uid, &gid) < 0 ||
+             getsockopt(host_fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &plen) < 0)
+             return linux_errno();
+-        cred.pid = (int32_t)pid; cred.uid = uid; cred.gid = gid;
++        cred.pid = (int32_t)pid;
++        cred.uid = hl_ns_uid_from_native((uint32_t)uid);
++        cred.gid = hl_ns_gid_from_native((uint32_t)gid);
+         uint32_t len;
+         if (guest_read(g, optlen_gva, &len, sizeof(len)) < 0) return -LINUX_EFAULT;
+         if (len > sizeof(cred)) len = sizeof(cred);
+@@ -1275,6 +1351,9 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+         if (lmsg.msg_namelen > sizeof(linux_sa)) return -LINUX_EINVAL;
+         if (guest_read(g, lmsg.msg_name, linux_sa, lmsg.msg_namelen) < 0)
+             return -LINUX_EFAULT;
++        int gate = hl_ns_net_gate(2, linux_sa_family(linux_sa, lmsg.msg_namelen),
++                                  linux_sa, lmsg.msg_namelen);
++        if (gate < 0) return gate;
+         int ml = linux_to_mac_sockaddr(linux_sa, lmsg.msg_namelen, &mac_sa);
+         if (ml < 0) return -LINUX_EINVAL;
+         dest_sa = (struct sockaddr *)&mac_sa;
+@@ -1350,7 +1429,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags) {
+                 struct { int32_t pid; uint32_t uid, gid; } cred;
+                 if (ldata_len != sizeof(cred)) return -LINUX_EINVAL;
+                 memcpy(&cred, linux_ctrl + lpos + 16, sizeof(cred));
+-                if (cred.uid != geteuid() || cred.gid != getegid() ||
++                if (cred.uid != hl_ns_uid() || cred.gid != hl_ns_gid() ||
+                     cred.pid != (int32_t)proc_get_pid()) return -LINUX_EPERM;
+                 lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
+                 continue;
+@@ -1575,7 +1654,11 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags) {
+                 memcpy(linux_ctrl + lpos, &size, 8);
+                 memcpy(linux_ctrl + lpos + 8, &level, 4);
+                 memcpy(linux_ctrl + lpos + 12, &type, 4);
+-                memcpy(linux_ctrl + lpos + 16, &peer, sizeof(peer));
++                /* Credentials as the receiver's user namespace maps them. */
++                hl_wc_ucred shown = peer;
++                shown.uid = hl_ns_uid_from_native(peer.uid);
++                shown.gid = hl_ns_gid_from_native(peer.gid);
++                memcpy(linux_ctrl + lpos + 16, &shown, sizeof(shown));
+                 lpos += space;
+             } else lmsg.msg_flags |= LINUX_MSG_CTRUNC;
+         }
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+index 62ab438..d4416a1 100644
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -13,6 +13,7 @@
+ #include "hl_user_regs.h"
+ #include "hl_copy.h"
+ #include "syscall_proc.h"
++#include "hl_ns.h"
+ #include "syscall_internal.h"
+ #include "syscall_signal.h"
+ #include "hv_util.h"
+@@ -379,6 +380,9 @@ void proc_set_identity(int64_t pid, int64_t ppid) {
+ }
+ 
+ int64_t proc_alloc_pid(void) {
++    /* Inside a non-initial pid namespace, members share one numbering. */
++    int64_t ns_pid = hl_ns_alloc_pid();
++    if (ns_pid > 0) return ns_pid;
+     pthread_mutex_lock(&pid_lock);
+     int64_t pid = next_guest_pid++;
+     pthread_mutex_unlock(&pid_lock);
+@@ -417,6 +421,31 @@ int proc_register_child_status(pid_t host_pid,int64_t guest_pid_val,int status_f
+     return -1;
+ }
+ 
++int proc_signal_child(int64_t guest_pid_val, int linux_sig) {
++    if (linux_sig != 0 && linux_sig != 9) return -LINUX_ESRCH;
++    pthread_mutex_lock(&pid_lock);
++    int rc = -LINUX_ESRCH;
++    for (int i = 0; i < PROC_TABLE_SIZE; i++) {
++        proc_entry_t *p = &proc_table[i];
++        if (!p->active || p->guest_pid != guest_pid_val) continue;
++        /* An unreaped child (zombie included) still owns its host pid. */
++        rc = 0;
++        if (linux_sig && !p->exited && kill(p->host_pid, SIGKILL) < 0 && errno != ESRCH)
++            rc = linux_errno();
++        break;
++    }
++    pthread_mutex_unlock(&pid_lock);
++    return rc;
++}
++
++void proc_kill_children(int host_sig) {
++    pthread_mutex_lock(&pid_lock);
++    for (int i = 0; i < PROC_TABLE_SIZE; i++)
++        if (proc_table[i].active && !proc_table[i].exited)
++            (void)kill(proc_table[i].host_pid, host_sig);
++    pthread_mutex_unlock(&pid_lock);
++}
++
+ /* ---------- sys_ptrace ---------- */
+ 
+ int64_t sys_ptrace(guest_t *g, uint64_t request, int64_t pid,
+@@ -783,7 +812,7 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
+                 memcpy(si + SIGINFO_OFF_SIGNO, &signo, 4);
+                 memcpy(si + SIGINFO_OFF_CODE, &si_code, 4);
+                 memcpy(si + SIGINFO_OFF_PID, &gpid32, 4);
+-                uint32_t uid = (uint32_t)getuid();
++                uint32_t uid = hl_ns_uid();
+                 memcpy(si + SIGINFO_OFF_UID, &uid, 4);
+                 memcpy(si + SIGINFO_OFF_STATUS, &si_status, 4);
+ 
+diff --git a/src/syscall_proc.h b/src/syscall_proc.h
+index e563001..701e680 100644
+--- a/src/syscall_proc.h
++++ b/src/syscall_proc.h
+@@ -99,6 +99,13 @@ typedef struct {
+ int proc_register_child(pid_t host_pid, int64_t guest_pid);
+ int proc_register_child_status(pid_t host_pid,int64_t guest_pid,int status_fd);
+ 
++/* Signal an unreaped direct child by guest pid: 0 probes, SIGKILL kills.
++ * Other signals have no host channel into a child's guest; -ESRCH there
++ * too, as before. */
++int proc_signal_child(int64_t guest_pid, int linux_sig);
++/* SIGKILL every unreaped direct child (an exiting pid-namespace init). */
++void proc_kill_children(int host_sig);
++
+ /* Wait for this exact child without consuming its Linux terminal status. */
+ int proc_wait_child_cached(pid_t host_pid,int64_t guest_pid);
+ 
+diff --git a/src/syscall_shm.c b/src/syscall_shm.c
+index c5ccef9..232c92f 100644
+--- a/src/syscall_shm.c
++++ b/src/syscall_shm.c
+@@ -25,6 +25,7 @@
+ #include "syscall_internal.h"
+ #include "guest.h"
+ #include "trace.h"
++#include "hl_ns.h"
+ 
+ #include <errno.h>
+ #include <pthread.h>
+@@ -312,9 +313,16 @@ sys_shmget(guest_t *g, int64_t key, uint64_t size, int shmflg)
+ 
+     hkey = (key == LINUX_IPC_PRIVATE) ? IPC_PRIVATE : (key_t)key;
+ 
+-    host_id = shmget(hkey, (size_t)size, host_flags);
+-    if (host_id < 0)
+-        return linux_errno();
++    /* A non-initial IPC namespace has its own key space (ipc/shm.c). */
++    int64_t ns_id;
++    if (hl_ns_shmget(key, (size_t)size, host_flags, &ns_id)) {
++        if (ns_id < 0) return ns_id;
++        host_id = (int)ns_id;
++    } else {
++        host_id = shmget(hkey, (size_t)size, host_flags);
++        if (host_id < 0)
++            return linux_errno();
++    }
+ 
+     pthread_mutex_lock(&shm_lock);
+     s = find_by_shmid(host_id);
+@@ -352,6 +360,8 @@ sys_shmat(guest_t *g, int shmid, uint64_t shmaddr, int shmflg)
+ 
+     if (shmaddr != 0 && (shmaddr & 4095))
+         return -LINUX_EINVAL;
++    int visible = hl_ns_shm_visible(shmid);
++    if (visible < 0) return visible;
+ 
+     pthread_mutex_lock(&shm_lock);
+     int slot_is_new = 0;
+@@ -706,6 +716,13 @@ sys_shmctl(guest_t *g, int shmid, int cmd, uint64_t buf_gva)
+     struct shmid_ds ds;
+     linux_shmid_ds_t lds;
+ 
++    if (cmd == LINUX_IPC_RMID || cmd == LINUX_IPC_SET || cmd == LINUX_IPC_STAT ||
++        cmd == LINUX_SHM_LOCK || cmd == LINUX_SHM_UNLOCK) {
++        int visible = hl_ns_shm_visible(shmid);
++        if (visible < 0) return visible;
++    }
++    if (cmd == LINUX_IPC_RMID) hl_ns_shm_removed(shmid);
++
+     if (cmd == LINUX_IPC_RMID) {
+         pthread_mutex_lock(&shm_lock);
+         s = find_by_shmid(shmid);
+diff --git a/src/syscall_sys.c b/src/syscall_sys.c
+index 8984ac5..e17a1b1 100644
+--- a/src/syscall_sys.c
++++ b/src/syscall_sys.c
+@@ -12,6 +12,7 @@
+ #include "syscall_internal.h"
+ #include "guest.h"
+ #include "vfs.h"
++#include "hl_ns.h"
+ 
+ #include <string.h>
+ #include <unistd.h>
+@@ -37,6 +38,7 @@ int64_t sys_uname(guest_t *g, uint64_t buf_gva) {
+     strncpy(uts.version, "#101-Ubuntu SMP PREEMPT_DYNAMIC", LINUX_UTSNAME_LEN - 1);
+     strncpy(uts.machine, "aarch64", LINUX_UTSNAME_LEN - 1);
+     strncpy(uts.domainname, "(none)", LINUX_UTSNAME_LEN - 1);
++    hl_ns_uts(uts.nodename, uts.domainname, LINUX_UTSNAME_LEN);
+ 
+     if (guest_write(g, buf_gva, &uts, sizeof(uts)) < 0)
+         return -LINUX_EFAULT;
+diff --git a/src/vfs.c b/src/vfs.c
+index d0b5244..1344a92 100644
+--- a/src/vfs.c
++++ b/src/vfs.c
+@@ -9,6 +9,7 @@
+ #include "trace.h"
+ #include "fd_object.h"
+ #include "hl_fd_lifecycle.h"
++#include "hl_ns.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -105,6 +106,8 @@ int hl_vfs_set_cwd(const char *guest_abs) {
+         v->cwd[--n] = '\0';
+     }
+     pthread_mutex_unlock(&vfs_lock);
++    /* CLONE_FS siblings share one cwd. */
++    (void)hl_ns_fs_cwd_set(guest_abs);
+     return 0;
+ }
+ 
+@@ -115,6 +118,7 @@ const char *hl_vfs_cwd(void) {
+ /* Stable snapshot of the virtual CWD for readers on other threads. */
+ void hl_vfs_cwd_copy(char *out, size_t out_sz) {
+     if (!out || out_sz == 0) return;
++    if (hl_ns_fs_cwd_get(out, out_sz)) return;
+     hl_vfs_t *v = hl_vfs_get();
+     pthread_mutex_lock(&vfs_lock);
+     snprintf(out, out_sz, "%s", v->cwd);
+@@ -534,6 +538,33 @@ static int dirfd_guest_path(int guest_fd, char *out, size_t out_sz) {
+     return rc;
+ }
+ 
++/* The root of an empty chroot (a dead /proc/<pid>/fdinfo): one read-only
++ * empty directory and nothing below it. A stable native empty directory
++ * stands in for it so open/stat/getdents behave as for any directory. */
++static hl_mount_t vfs_empty_mount;
++static pthread_mutex_t vfs_empty_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static int vfs_empty_root(const char *root, hl_vfs_resolve_t *out) {
++    const char *host = hl_ns_empty_root_host();
++    if (!host) return -LINUX_ENOENT;
++    pthread_mutex_lock(&vfs_empty_lock);
++    if (strcmp(vfs_empty_mount.guest_prefix, root) || !vfs_empty_mount.host_path[0]) {
++        snprintf(vfs_empty_mount.guest_prefix, sizeof(vfs_empty_mount.guest_prefix), "%s", root);
++        snprintf(vfs_empty_mount.host_path, sizeof(vfs_empty_mount.host_path), "%s", host);
++        vfs_empty_mount.flags = HL_MOUNT_RO;
++        vfs_empty_mount.guest_len = strlen(vfs_empty_mount.guest_prefix);
++    }
++    pthread_mutex_unlock(&vfs_empty_lock);
++    snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", root);
++    snprintf(out->host_path, sizeof(out->host_path), "%s", host);
++    snprintf(out->host_parent, sizeof(out->host_parent), "%s", host);
++    snprintf(out->leaf, sizeof(out->leaf), ".");
++    out->mount = &vfs_empty_mount;
++    out->is_virtual = 0;
++    out->phase = 3;
++    return 0;
++}
++
+ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+                       int follow_final_symlink, int create_mode,
+                       hl_vfs_resolve_t *out) {
+@@ -556,7 +587,26 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+     }
+ 
+     char base[HL_VFS_PATH_MAX];
+-    if (guest_path[0] == '/') {
++    int root_kind = hl_ns_root_kind();
++    if (root_kind != 0) {
++        /* chroot(2): absolute paths start at the caller's root and ".."
++         * stops there; a cwd outside the root still resolves as before. */
++        char dirbase[HL_VFS_PATH_MAX];
++        const char *from = NULL;
++        if (guest_path[0] != '/') {
++            if (dirfd_guest == LINUX_AT_FDCWD) {
++                hl_vfs_cwd_copy(dirbase, sizeof(dirbase));
++            } else {
++                int drc = dirfd_guest_path(dirfd_guest, dirbase, sizeof(dirbase));
++                if (drc < 0) return drc;
++            }
++            from = dirbase;
++        }
++        int empty = 0;
++        int crc = hl_ns_root_compose(from, guest_path, base, sizeof(base), &empty);
++        if (crc < 0) return crc;
++        if (empty) return vfs_empty_root(base, out);
++    } else if (guest_path[0] == '/') {
+         snprintf(base, sizeof(base), "%s", guest_path);
+     } else if (dirfd_guest == LINUX_AT_FDCWD) {
+         char cwd_snap[HL_VFS_PATH_MAX];
+@@ -671,7 +721,20 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+             ssize_t nr = readlink(out->host_path, linkbuf, sizeof(linkbuf) - 1);
+             if (nr < 0) return -LINUX_EIO;
+             linkbuf[nr] = '\0';
+-            if (linkbuf[0] == '/') {
++            if (root_kind != 0) {
++                /* Absolute targets restart at the chroot; relative ones
++                 * may not climb above it. */
++                char gparent[HL_VFS_PATH_MAX];
++                snprintf(gparent, sizeof(gparent), "%s", out->guest_abs);
++                char *gs = strrchr(gparent, '/');
++                if (gs && gs != gparent) *gs = '\0';
++                else snprintf(gparent, sizeof(gparent), "/");
++                int empty = 0;
++                int crc = hl_ns_root_compose(gparent, linkbuf, out->guest_abs,
++                                             sizeof(out->guest_abs), &empty);
++                if (crc < 0) return crc;
++                if (empty) return vfs_empty_root(out->guest_abs, out);
++            } else if (linkbuf[0] == '/') {
+                 /* Guest-absolute semantics: restart at guest root mapping.
+                  * Interpret absolute symlink as guest path. */
+                 snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", linkbuf);
+@@ -792,7 +855,10 @@ int hl_vfs_getcwd(char *buf, size_t sz) {
+         if (!getcwd(buf, sz)) return linux_errno();
+         return 0;
+     }
+-    const char *cwd = hl_vfs_cwd();
++    char real[HL_VFS_PATH_MAX], cwd[HL_VFS_PATH_MAX + 16];
++    hl_vfs_cwd_copy(real, sizeof(real));
++    /* Seen from inside a chroot, or "(unreachable)" when outside it. */
++    hl_ns_root_view(real, cwd, sizeof(cwd));
+     size_t n = strlen(cwd) + 1;
+     if (n > sz) return -LINUX_ERANGE;
+     memcpy(buf, cwd, n);
+diff --git a/test/host/stubs.c b/test/host/stubs.c
+index 374afd2..01527ae 100644
+--- a/test/host/stubs.c
++++ b/test/host/stubs.c
+@@ -21,3 +21,18 @@ const char *hl_vdir_path(const void *vdir) {
+     (void)vdir;
+     return NULL;
+ }
++
++/* hl_ns.c is not linked into host unit tests: no namespaces, no chroot. */
++#include "hl_ns.h"
++int hl_ns_root_kind(void) { return HL_NS_ROOT_NONE; }
++int hl_ns_root_compose(const char *base_dir, const char *path, char *out,
++                       size_t len, int *empty) {
++    (void)base_dir; (void)path; (void)out; (void)len; *empty = 0;
++    return -EINVAL;
++}
++void hl_ns_root_view(const char *real, char *out, size_t len) {
++    strncpy(out, real, len - 1); out[len - 1] = '\0';
++}
++const char *hl_ns_empty_root_host(void) { return NULL; }
++int hl_ns_fs_cwd_get(char *out, size_t len) { (void)out; (void)len; return 0; }
++int hl_ns_fs_cwd_set(const char *cwd) { (void)cwd; return 0; }

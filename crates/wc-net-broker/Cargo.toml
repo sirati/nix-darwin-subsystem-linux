@@ -1,0 +1,11 @@
+[package]
+name = "wc-net-broker"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+wc-net-core = { path = "../wc-net-core" }
+
+[lints]
+workspace = true
