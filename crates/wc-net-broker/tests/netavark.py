@@ -50,6 +50,8 @@ def client(tmp):
     dns = section('    if (!strcmp(norm, "/etc/resolv.conf")', '    if (strcmp(norm, "/sys/class/net")')
     dns = dns.replace('"/private/var/run/resolv.conf"', 'fixture')
     code = code.replace("/* DNS */", dns)
+    binding = ns[ns.index("static ns_bind_t *binding("):ns.index("/* Return 1 for a proc magic link")]
+    code = code.replace("/* BINDING */", binding)
     code = code.replace("/* RPC */", rpc).replace("/* PREFIX */", prefix)
     so = tmp / "client.so"
     subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
@@ -141,11 +143,22 @@ def setup(lib, system_only=False):
     bridge = index(0, b"podman1")
     assign(0, bridge, gateway)
     up(0, bridge)
-    peer = link(b"eth0") + attr(28, struct.pack("<I", 7))
-    info = attr(1, b"veth\0") + attr(0x8002, attr(1, peer))
-    request(0, 16, 0x605, link(b"veth1") + attr(10, struct.pack("<I", bridge))
-            + attr(0x8012, info))
-    up(0, index(0, b"veth1"))
+    # Netavark leaves the host name to the kernel and discovers its
+    # index via IFLA_LINK on the container side.
+    wire = bytes.fromhex((ROOT / "crates/wc-net-core/tests/netavark-veth.hex").read_text())
+    assert bridge == 1024 and wire[:16] == struct.pack("<IHHII", len(wire), 16, 0x605, seq + 1, 0)
+    assert lib.open_netns(b"/run/user/1000/netns/netns-test") == 7
+    request(0, 16, 0x605, wire[16:])
+    [(kind, body)] = request(123, 18, 1, link(b"eth0"))
+    peer_attrs = attrs(body[16:])
+    assert kind == 16 and peer_attrs[1] == bytes([2, 3, 4, 5, 6, 7])
+    assert peer_attrs[4] == struct.pack("<I", 1400)
+    [(kind, host)] = request(0, 18, 1, bytes(4) + peer_attrs[5] + bytes(8))
+    host_attrs = attrs(host[16:])
+    assert kind == 16 and host_attrs[3] == b"veth0\0"
+    assert host_attrs[10] == struct.pack("<I", bridge) and host_attrs[4] == peer_attrs[4]
+    assert host_attrs[5] == body[4:8]
+    up(0, struct.unpack("<I", peer_attrs[5])[0])
     eth = index(123, b"eth0")
     assign(123, eth, address)
     up(123, eth)

@@ -19,6 +19,7 @@
 #define LINUX_EMSGSIZE EMSGSIZE
 #define LINUX_EINPROGRESS EINPROGRESS
 static int linux_errno(void) { return -errno; }
+#ifdef __linux__
 static int getpeereid(int fd, uid_t *uid, gid_t *gid) {
     struct ucred cred;
     socklen_t len = sizeof(cred);
@@ -27,6 +28,7 @@ static int getpeereid(int fd, uid_t *uid, gid_t *gid) {
     *gid = cred.gid;
     return 0;
 }
+#endif
 static const char *hl_ns_net_suffix(void) { return ""; }
 /* RPC */
 
@@ -47,8 +49,24 @@ static pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
 static const uint64_t ns_init_ids[] = {1};
 static const int ns_ops;
 static const ns_obj_t ns = {NS_NET, 123};
-static const hl_open_file_t file = {&ns_ops, &ns};
-static struct { const hl_open_file_t *of; } fd_table[FD_TABLE_SIZE] = {[7] = {&file}};
+static struct { const hl_open_file_t *of; } fd_table[FD_TABLE_SIZE];
+
+/* Model an existing nsfs bind in the guest mount namespace. Use hl_ns.c's
+ * path lookup and expose its target as a typed open file to hl_ns_net_prefix. */
+enum { NS_BINDS = 1 };
+typedef struct { const char *path; int mnt; const ns_obj_t *target; } ns_bind_t;
+static struct { ns_bind_t binds[NS_BINDS]; } fixture_store = {
+    .binds = {{"/run/user/1000/netns/netns-test", 42, &ns}}
+}, *store = &fixture_store;
+/* BINDING */
+int open_netns(const char *path) {
+    static hl_open_file_t file;
+    ns_bind_t *b = binding(path, 42);
+    if (!b) return -ENOENT;
+    file = (hl_open_file_t){&ns_ops, b->target};
+    fd_table[7].of = &file;
+    return 7;
+}
 /* PREFIX */
 
 #define HL_LINUX_RTM_GETLINK 18

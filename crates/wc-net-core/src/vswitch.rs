@@ -347,7 +347,7 @@ impl Switch {
                     break;
                 }
                 let x = x.ok_or(22)?;
-                let mut i = NetIface::new(first + offset, x.name.clone().ok_or(22)?, kind);
+                let mut i = NetIface::new(first + offset, String::new(), kind);
                 if kind == IfaceKind::Veth {
                     i.peer = Some(first + 1 - offset)
                 }
@@ -460,6 +460,17 @@ impl Switch {
         let space = self.spaces.get_mut(&target).ok_or(2)?;
         if let Some(n) = &l.name {
             i.name = n.clone()
+        } else if i.name.is_empty() {
+            // Netavark omits IFLA_IFNAME for the host end. Allocate Linux's
+            // veth%d in the destination namespace, leaving existing links alone.
+            if i.kind != IfaceKind::Veth {
+                return Err(22);
+            }
+            let used: BTreeSet<_> = space.interfaces.iter().map(|x| x.name.as_str()).collect();
+            i.name = (0..=used.len())
+                .map(|n| format!("veth{n}"))
+                .find(|name| !used.contains(name.as_str()))
+                .ok_or(28)?;
         }
         if space.interfaces.iter().any(|x| x.name == i.name) {
             return Err(17);
@@ -547,4 +558,49 @@ fn host_plan(i: &NetIface, m: &Message) -> Result<DarwinHostNetOp> {
         }
         _ => return Err(95),
     })
+}
+
+#[cfg(all(test, target_endian = "little"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netavark_unnamed_host_veth() {
+        // Netavark create_veth_pair, serialized by netlink-packet-route
+        // 0.25.1 and 0.31.0 with a static MAC, MTU 1400 and netns fd 7.
+        let mut wire = Vec::new();
+        for line in include_str!("../tests/netavark-veth.hex").lines() {
+            for i in (0..line.len()).step_by(2) {
+                wire.push(u8::from_str_radix(&line[i..i + 2], 16).unwrap());
+            }
+        }
+        let [msg] = <[_; 1]>::try_from(decode(&wire).unwrap()).unwrap();
+        let mut sw = Switch::new(NetPolicyMode::ContainedVirtual);
+        let bridge = encode_link(&Link {
+            name: Some("podman1".into()),
+            kind: Some(IfaceKind::Bridge),
+            ..Default::default()
+        });
+        let create = decode(&frame(RTM_NEWLINK, 0x605, 5, &bridge)).unwrap();
+        sw.mutate(0, &create[0], &BTreeMap::new()).unwrap();
+        sw.create(123).unwrap();
+        sw.create(124).unwrap();
+        assert_eq!(sw.mutate(0, &msg, &BTreeMap::new()), Err(9));
+        // Also accept NLA_F_NESTED on LINKINFO, DATA, PEER and peer LINKINFO.
+        for offset in [32, 48, 52, 72] {
+            wire[offset + 3] |= 0x80;
+        }
+        let flagged = decode(&wire).unwrap();
+        for (ns, name, msg) in [(123, "veth0", &msg), (124, "veth1", &flagged[0])] {
+            assert_eq!(sw.mutate(0, msg, &BTreeMap::from([(7, ns)])), Ok(None));
+            let peer = &sw.snapshot(ns).unwrap().interfaces[1];
+            let host = sw.snapshot(0).unwrap().iface(peer.peer.unwrap()).unwrap();
+            assert_eq!(host.name, name);
+            assert_eq!(host.master, Some(1024));
+            assert_eq!(host.peer, Some(peer.index));
+            assert_eq!(peer.name, "eth0");
+            assert_eq!(peer.mac, [2, 3, 4, 5, 6, 7]);
+            assert_eq!((host.mtu, peer.mtu), (1400, 1400));
+        }
+    }
 }
