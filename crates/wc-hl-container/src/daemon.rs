@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -329,6 +329,7 @@ impl DaemonInner {
                 return true;
             }
             let byte = [1u8];
+            // SAFETY: The source buffer is readable for the supplied byte count.
             let rc = unsafe { libc::write(w.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
             // Keep watcher unless the peer closed its read end (EPIPE/EBADF).
             if rc < 0 {
@@ -536,24 +537,8 @@ impl DaemonInner {
                 let norm = crate::cgroup::CgroupTree::normalize(&path)?;
                 // Verify target cgroup exists.
                 self.state.cgroups.stat(&norm)?;
-                let mut fds = [0i32; 2];
-                if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                    return Err(-io::Error::last_os_error()
-                        .raw_os_error()
-                        .unwrap_or(libc::EMFILE));
-                }
-                let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-                let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-                for fd in [rfd.as_raw_fd(), wfd.as_raw_fd()] {
-                    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                    if fl >= 0 {
-                        unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
-                    }
-                    let fdfl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-                    if fdfl >= 0 {
-                        unsafe { libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC) };
-                    }
-                }
+                let (rfd, wfd) = crate::drm::create_nonblock_pipe()
+                    .map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
                 self.watchers.push(CgroupWatcher {
                     cgroup_path: norm,
                     write_fd: wfd,
@@ -995,7 +980,7 @@ pub struct ContainerDaemon {
     uevent: Arc<Mutex<UeventBroker>>,
     route: Arc<Mutex<RouteBroker>>,
     stop: Arc<AtomicBool>,
-    wake_wr: std::os::fd::RawFd,
+    wake: Arc<wc_unix_ipc::WakePipe>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -1020,23 +1005,11 @@ impl ContainerDaemon {
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
 
-        let mut wake_fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for &fd in &wake_fds {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-        let wake_rd = wake_fds[0];
-        let wake_wr = wake_fds[1];
+        let wake = Arc::new(wc_unix_ipc::WakePipe::new()?);
+        let thread_wake = Arc::clone(&wake);
 
-        let uid = unsafe { libc::geteuid() };
+        let uid = wc_unix_ipc::current_euid();
+        // SAFETY: getegid has no arguments or preconditions.
         let gid = unsafe { libc::getegid() };
         let mut daemon_inner = DaemonInner::new(container_id, uid, gid);
         daemon_inner.state.set_host_exec_config(host_exec);
@@ -1080,37 +1053,18 @@ impl ContainerDaemon {
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             let mut pfds = [
-                                libc::pollfd {
-                                    fd: listener.as_raw_fd(),
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
-                                libc::pollfd {
-                                    fd: wake_rd,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                },
+                                wc_unix_ipc::PollEntry::new(listener.as_fd(), libc::POLLIN),
+                                wc_unix_ipc::PollEntry::new(thread_wake.read_fd(), libc::POLLIN),
                             ];
-                            // Block indefinitely (0 wakeups/sec when idle); stop() writes to wake_wr.
-                            unsafe {
-                                libc::poll(pfds.as_mut_ptr(), 2, -1);
+                            if wc_unix_ipc::poll_fds(&mut pfds, -1).is_err() {
+                                break;
                             }
-                            if (pfds[1].revents & libc::POLLIN) != 0 {
-                                let mut drain = [0u8; 16];
-                                unsafe {
-                                    libc::read(
-                                        wake_rd,
-                                        drain.as_mut_ptr().cast(),
-                                        drain.len(),
-                                    );
-                                }
+                            if pfds[1].revents & libc::POLLIN != 0 {
+                                let _ = thread_wake.drain();
                             }
                         }
                         Err(_) => break,
                     }
-                }
-                unsafe {
-                    libc::close(wake_rd);
                 }
             })?;
 
@@ -1122,7 +1076,7 @@ impl ContainerDaemon {
             uevent,
             route,
             stop,
-            wake_wr,
+            wake,
             join: Some(join),
         })
     }
@@ -1181,20 +1135,9 @@ impl ContainerDaemon {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.wake_wr >= 0 {
-            let b: u8 = 1;
-            unsafe {
-                libc::write(self.wake_wr, (&b as *const u8).cast(), 1);
-            }
-        }
+        let _ = self.wake.wake();
         if let Some(j) = self.join.take() {
             let _ = j.join();
-        }
-        if self.wake_wr >= 0 {
-            unsafe {
-                libc::close(self.wake_wr);
-            }
-            self.wake_wr = -1;
         }
         let _ = std::fs::remove_file(&self.socket_path);
     }
@@ -1218,6 +1161,7 @@ impl ContainerDaemon {
                 .collect()
         };
         for pid in pids {
+            // SAFETY: Only positive guest process IDs are supplied, excluding the manager itself.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }

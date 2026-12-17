@@ -515,7 +515,9 @@ int hl_wc_memfd_backing(const char *name) {
         snprintf(path, sizeof(path), "%s/m-%016llx%016llx", dir, (unsigned long long)r[0], (unsigned long long)r[1]);
         int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_SHLOCK, 0600);
         if (fd < 0) { if (errno == EEXIST) continue; return -1; }
-        if (lock_shared(fd) < 0 || (name && name_set(fd, name, strnlen(name, 249)) < 0 && errno != ENOTSUP)) {
+        /* Linux memfds are executable by default. Keep the host backing
+         * owner-only, independent of the caller's umask. */
+        if (fchmod(fd, 0700) < 0 || lock_shared(fd) < 0 || (name && name_set(fd, name, strnlen(name, 249)) < 0 && errno != ENOTSUP)) {
             int saved = errno; unlink(path); close(fd); errno = saved; return -1;
         }
         return fd;

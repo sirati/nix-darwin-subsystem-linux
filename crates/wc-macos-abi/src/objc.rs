@@ -14,7 +14,8 @@ unsafe extern "C" {
     fn objc_autoreleasePoolPush() -> Ptr;
     fn objc_autoreleasePoolPop(p: Ptr);
     fn objc_getClass(name: *const std::ffi::c_char) -> Ptr;
-    fn sel_registerName(name: *const std::ffi::c_char) -> Ptr;
+    // The Objective-C runtime always returns an interned selector for a non-null name.
+    fn sel_registerName(name: *const std::ffi::c_char) -> NonNull<c_void>;
     pub(crate) fn objc_msgSend();
 }
 pub struct ObjcObject(NonNull<c_void>);
@@ -28,7 +29,12 @@ impl ObjcObject {
     /// Non-null p must be a live retainable object throughout this call.
     pub unsafe fn from_autoreleased(p: Ptr) -> Option<Self> {
         let p = NonNull::new(p)?;
-        // SAFETY: caller supplies a live object and null has been excluded.
+        // SAFETY: caller guarantees the object remains live through the retain.
+        Some(unsafe { Self::retain(p) })
+    }
+
+    unsafe fn retain(p: NonNull<c_void>) -> Self {
+        // SAFETY: p is a live object of the correct type.
         unsafe {
             #[cfg(target_os = "macos")]
             {
@@ -37,7 +43,7 @@ impl ObjcObject {
             #[cfg(not(target_os = "macos"))]
             crate::mock::change(p.as_ptr(), 1);
         }
-        Some(Self(p))
+        Self(p)
     }
     pub fn as_ptr(&self) -> Ptr {
         self.0.as_ptr()
@@ -46,7 +52,7 @@ impl ObjcObject {
 impl Clone for ObjcObject {
     fn clone(&self) -> Self {
         // SAFETY: self keeps the object alive.
-        unsafe { Self::from_autoreleased(self.as_ptr()).unwrap() }
+        unsafe { Self::retain(self.0) }
     }
 }
 impl Drop for ObjcObject {
@@ -123,7 +129,7 @@ pub struct Sel(NonNull<c_void>);
 impl Sel {
     pub fn register(name: &std::ffi::CStr) -> Self {
         // SAFETY: runtime interns a terminated selector name.
-        Self(NonNull::new(unsafe { sel_registerName(name.as_ptr()) }).expect("selector"))
+        Self(unsafe { sel_registerName(name.as_ptr()) })
     }
     pub fn as_ptr(&self) -> Ptr {
         self.0.as_ptr()

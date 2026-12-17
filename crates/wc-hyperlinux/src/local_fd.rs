@@ -107,7 +107,7 @@ pub fn receive_tag(sock: &UnixStream) -> io::Result<(u8, OwnedFd)> {
             "expected one descriptor bootstrap",
         ));
     }
-    let fd = fds.pop().unwrap();
+    let fd = fds.pop().ok_or(io::ErrorKind::InvalidData)?;
     // SAFETY: `fd` is a valid owned descriptor returned by `recvmsg`.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());

@@ -25,6 +25,7 @@
 //! every `write`, but keeps the one writable mapping of the sync page the
 //! creator made before sealing. Nothing else can write either page.
 
+#[cfg(test)]
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -154,7 +155,7 @@ pub fn create(t: &Token) -> Result<Created, TokenError> {
         return Err(TokenError::BadName);
     }
     let v2 = !t.record.is_empty();
-    let name = CString::new("sv-dmabuf").unwrap();
+    let name = c"sv-dmabuf";
     // SAFETY: a valid C string and flags; the result is checked.
     let raw = cvt(unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) })?;
     // SAFETY: memfd_create returned a fresh descriptor we own.

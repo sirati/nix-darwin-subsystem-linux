@@ -29,6 +29,7 @@
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -53,13 +54,13 @@
 #include <sys/proc_info.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
 #define LINUX_PR_SET_CHILD_SUBREAPER 36
 #define LINUX_PR_GET_CHILD_SUBREAPER 37
-#define LINUX_PR_SET_VMA             0x53564d41
 #define LINUX_AT_REMOVEDIR 0x200
 #define LINUX_MS_RDONLY      0x000001ULL
 #define LINUX_MS_REMOUNT     0x000020ULL
@@ -173,7 +174,7 @@
 
 static int g_active = 0;
 static int32_t g_vpid = 0;
-static int g_local_subreaper = 0;
+static _Atomic int g_local_subreaper;
 static uint8_t g_fd_mnt_id[FD_TABLE_SIZE];
 static uint8_t g_fd_is_mnt_root[FD_TABLE_SIZE];
 
@@ -691,6 +692,16 @@ void hl_container_init(const char *elf_path) {
     }
 }
 
+int32_t hl_container_register_thread(void) {
+    int32_t tid = wc_hl_container_register((int32_t)getpid(), g_vpid, HL_CLONE_THREAD, "", "");
+    /* Older managers deduplicate by host PID. Never retire the leader as a worker. */
+    return tid == g_vpid ? -1 : tid;
+}
+
+void hl_container_unregister_thread(int32_t tid) {
+    (void)wc_hl_container_exit(tid, 0);
+}
+
 int32_t hl_container_pre_register_child(pid_t child_host_pid, uint64_t clone_flags) {
     if (!g_active || g_vpid <= 0 || child_host_pid <= 0) return -1;
     const char *exe = proc_get_elf_path();
@@ -831,15 +842,61 @@ int hl_container_rewrite_proc_root(const char *path, char *out_path, size_t out_
  * prctl / mount / umount2
  * ========================================================================= */
 
+/* Bionic names the mapping before publishing the diagnostic text. */
+typedef struct { uint64_t addr, len; } abort_vma_t;
+static _Atomic(abort_vma_t) abort_vma;
+
+void hl_abort_vma_reset(void) {
+    atomic_store(&abort_vma, ((abort_vma_t){0}));
+}
+
+void hl_abort_vma_name(guest_t *g, uint64_t addr, uint64_t len, uint64_t name) {
+    char label[sizeof("abort message") + 1];
+    if (name && addr && len <= UINT64_MAX - addr &&
+        guest_read_str(g, name, label, sizeof(label)) >= 0 &&
+        strcmp(label, "abort message") == 0) {
+        atomic_store(&abort_vma, ((abort_vma_t){addr, len}));
+    } else {
+        abort_vma_t old = atomic_load(&abort_vma);
+        if (old.addr == addr)
+            atomic_compare_exchange_strong(&abort_vma, &old, ((abort_vma_t){0}));
+    }
+}
+
+void hl_abort_message(guest_t *g, char *out, size_t cap) {
+    abort_vma_t vma = atomic_load(&abort_vma);
+    if (!cap) return;
+    out[0] = 0;
+    if (vma.len <= 24) return;
+    uint64_t addr = vma.addr + 24, avail = 0;
+    if (!guest_ptr_avail(g, addr, &avail)) return;
+    size_t n = vma.len - 24;
+    if (n > avail) n = avail;
+    if (n >= cap) n = cap - 1;
+    /* guest_read also guards against faults on truncatable mappings. */
+    if (!n || guest_read(g, addr, out, n) < 0) {
+        out[0] = 0;
+        return;
+    }
+    out[n] = 0;
+    for (size_t i = 0; out[i]; i++) {
+        unsigned char c = (unsigned char)out[i];
+        if (c < 32 || c > 126 || c == '"' || c == '\\') out[i] = '?';
+    }
+}
+
 int hl_container_prctl(guest_t *g, int option, uint64_t a2, int64_t *result) {
     if (option == LINUX_PR_SET_CHILD_SUBREAPER) {
         int en = (a2 != 0) ? 1 : 0;
-        g_local_subreaper = en;
         if (g_active && g_vpid > 0) {
             int32_t rc = wc_hl_container_set_subreaper(g_vpid, en);
             *result = (rc < 0) ? host_err_to_linux(rc) : 0;
         } else {
             *result = 0;
+        }
+        if (*result == 0) {
+            g_local_subreaper = en;
+            proc_set_subreaper(en && g_active ? g_vpid : 0);
         }
         return 1;
     }
@@ -921,7 +978,18 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
 
     const char *dst_key = dst;
     hl_vfs_resolve_t rdst;
-    if (rooted &&
+    /* crun mounts procfs, /dev and devpts on /proc/self/fd/N. Register the directory
+     * beneath the new root, or pivot_root moves the mount to the old
+     * root along with the proc-fd link used to name it. */
+    int fd_mount = !strcmp(fstype, "proc") || !strcmp(fstype, "devpts") ||
+                   !strcmp(fstype, "tmpfs");
+    int proc_target = rooted && fd_mount && !(flags & (LINUX_MS_BIND | LINUX_MS_MOVE))
+                    ? parse_proc_self_fd_path(dst) : -1;
+    if (proc_target >= 0) {
+        int rc = hl_vfs_resolve_at(proc_target, ".", 1, 0, &rdst);
+        if (rc < 0) return rc;
+        dst_key = rdst.guest_abs;
+    } else if (rooted &&
         hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, 1, 0, &rdst) == 0 &&
         rdst.guest_abs[0] == '/') {
         dst_key = rdst.guest_abs;
@@ -984,7 +1052,14 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
         strcmp(fstype, "sysfs") == 0 ||
         strcmp(fstype, "cgroup2") == 0) {
         if (rooted && dst_key[0] == '/') {
-            (void)hl_vfs_upsert_bind(dst_key, "", HL_MOUNT_VIRTUAL);
+            uint32_t mount_flags = HL_MOUNT_VIRTUAL;
+            /* crun reopens the mountpoint through rootfsfd before pivot.
+             * Keep the underlying directory visible until it becomes /proc. */
+            if (!strcmp(fstype, "proc") && !strcmp(strrchr(dst_key, '/'), "/proc"))
+                mount_flags |= HL_MOUNT_PROCFS;
+            if (hl_vfs_upsert_bind(dst_key, "", mount_flags) < 0 &&
+                (mount_flags & HL_MOUNT_PROCFS))
+                return -LINUX_ENOSPC;
         }
         if (!g_active || private_ns) return 0;
         int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, fstype, data);
@@ -998,11 +1073,17 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
                 return linux_errno();
             char ptmx_path[HL_VFS_PATH_MAX];
             int pn = snprintf(ptmx_path, sizeof(ptmx_path), "%s/ptmx", backing_dir);
-            if (pn > 0 && (size_t)pn < sizeof(ptmx_path)) {
-                int pfd = open(ptmx_path, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
-                if (pfd >= 0) close(pfd);
+            if (pn < 0 || (size_t)pn >= sizeof(ptmx_path)) return -LINUX_ENAMETOOLONG;
+            int pfd = open(ptmx_path, O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
+            if (pfd < 0) return linux_errno();
+            if (hl_mark_chrdev(pfd, 0x0502) < 0) {
+                int err = linux_errno();
+                close(pfd);
+                return err;
             }
-            (void)hl_vfs_upsert_bind(dst_key, backing_dir, 0);
+            close(pfd);
+            if (hl_vfs_upsert_bind(dst_key, backing_dir, ro_flag) < 0)
+                return -LINUX_ENOSPC;
         }
         if (!g_active || private_ns) return 0;
         int32_t rc = wc_hl_container_mount(g_vpid, src, dst_key, fstype, data);
@@ -1030,17 +1111,17 @@ int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags) {
             ((flags & LINUX_MNT_DETACH) != 0 &&
              (strcmp(dst, ".") == 0 || strcmp(dst_key, "/") == 0) &&
              hl_vfs_has_oldroot())) {
-            (void)hl_vfs_detach_oldroot();
-            if (!g_active || private_ns) return 0;
+            int removed = hl_vfs_detach_oldroot();
+            if (private_ns) return removed > 0 ? 0 : -LINUX_EINVAL;
         } else if (dst_key[0] == '/' && dst_key[1] != '\0') {
-            (void)hl_vfs_remove_bind(dst_key, (flags & LINUX_MNT_DETACH) != 0);
-            if (!g_active || private_ns) return 0;
-        } else if (private_ns) {
-            return 0;
+            int rc = hl_vfs_remove_bind(dst_key, (flags & LINUX_MNT_DETACH) != 0);
+            if (private_ns) return rc;
         }
     }
 
-    if (!g_active || private_ns) return 0;
+    /* crun retries MNT_DETACH on "." until the old root is gone. */
+    if (private_ns) return -LINUX_EINVAL;
+    if (!g_active) return 0;
     int32_t rc = wc_hl_container_umount(g_vpid, dst);
     return (rc < 0) ? host_err_to_linux(rc) : 0;
 }
@@ -1629,8 +1710,21 @@ int64_t hl_container_rmdir(const char *path, int linux_flags) {
     return (rc < 0) ? host_err_to_linux(rc) : 0;
 }
 
+/* Only translate an exact devpts number. Never pass guest path components
+ * to the host, or allow an overflowing number to alias another terminal. */
+static int devpts_slave_path(const char *path, char *out, size_t size) {
+    if (strncmp(path, "/dev/pts/", 9) || path[9] < '0' || path[9] > '9') return 0;
+    char *end;
+    unsigned long n = strtoul(path + 9, &end, 10);
+    if (*end || n > UINT32_MAX) return 0;
+    int len = snprintf(out, size, "/dev/ttys%03lu", n);
+    return len > 0 && (size_t)len < size;
+}
+
 int hl_container_stat(const char *path, struct stat *st) {
     if (!path || !st) return -2;
+    char slave[64];
+    if (devpts_slave_path(path, slave, sizeof(slave))) return stat(slave, st);
     char norm[LINUX_PATH_MAX];
     if (!normalize_proc_path(path, norm, sizeof(norm))) return -2;
 
@@ -1771,11 +1865,16 @@ int hl_container_stat(const char *path, struct stat *st) {
 }
 
 typedef struct container_pidfd {
+    dispatch_source_t exit_watch;
     int64_t target_pid;
     int write_fd;
     int slot;
 } container_pidfd_t;
 static const hl_fd_ops_t container_pidfd_ops;
+
+int hl_container_is_pidfd(const hl_open_file_t *of) {
+    return of && of->ops == &container_pidfd_ops;
+}
 
 int hl_container_fstat_meta(int guest_fd, struct stat *st) {
     if (!st || guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return 0;
@@ -2348,34 +2447,14 @@ int64_t hl_container_open(const char *path, int linux_flags) {
     if (strcmp(path, "/dev/binderfs/hwbinder") == 0) return binder_open_domain(1, linux_flags);
     if (strcmp(path, "/dev/binderfs/vndbinder") == 0) return binder_open_domain(2, linux_flags);
 
-    /* /dev/ptmx, /dev/pts/ptmx, and /dev/pts/N mapped onto native Darwin PTYs. */
-    if (strcmp(path, "/dev/ptmx") == 0 || strcmp(path, "/dev/pts/ptmx") == 0) {
-        int oflags = O_RDWR | O_NOCTTY;
-        if (linux_flags & 04000 /* O_NONBLOCK */) oflags |= O_NONBLOCK;
-        int mfd = posix_openpt(oflags);
-        if (mfd < 0) return linux_errno();
-        (void)grantpt(mfd);
-        (void)unlockpt(mfd);
-        fcntl(mfd, F_SETFD, FD_CLOEXEC);
-        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
-            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
-        if (!of) { close(mfd); return -LINUX_ENOMEM; }
-        int gfd = hl_fd_install(of, mfd, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
-        if (gfd < 0) return -LINUX_EMFILE;
-        fd_table[gfd].linux_flags = linux_flags;
-        return gfd;
-    }
-    if (strncmp(path, "/dev/pts/", 9) == 0 && path[9] >= '0' && path[9] <= '9') {
-        unsigned int n = (unsigned int)strtoul(path + 9, NULL, 10);
-        char slave[64];
-        snprintf(slave, sizeof(slave), "/dev/ttys%03u", n);
-        int oflags = O_RDWR | O_NOCTTY;
-        if ((linux_flags & 3) == 0) oflags = O_RDONLY | O_NOCTTY;
-        else if ((linux_flags & 3) == 1) oflags = O_WRONLY | O_NOCTTY;
-        if (linux_flags & 04000 /* O_NONBLOCK */) oflags |= O_NONBLOCK;
+    /* The device registry owns both ptmx aliases and their fd identity. */
+    char slave[64];
+    if (devpts_slave_path(path, slave, sizeof(slave))) {
+        if (linux_flags & LINUX_O_DIRECTORY) return -LINUX_ENOTDIR;
+        int oflags = (linux_flags & 3) | O_NOCTTY | O_CLOEXEC;
+        if (linux_flags & LINUX_O_NONBLOCK) oflags |= O_NONBLOCK;
         int sfd = open(slave, oflags);
         if (sfd < 0) return linux_errno();
-        fcntl(sfd, F_SETFD, FD_CLOEXEC);
         hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
             (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), NULL);
         if (!of) { close(sfd); return -LINUX_ENOMEM; }
@@ -2535,12 +2614,13 @@ int64_t hl_container_open(const char *path, int linux_flags) {
                 char query_path[128];
                 if (is_tid_dir) snprintf(query_path, sizeof(query_path), "/proc/%d", vpid);
                 else snprintf(query_path, sizeof(query_path), "%s", norm);
-                wc_hl_dir_entry *ents = calloc(64, sizeof(*ents));
+                size_t cap = is_task_dir ? MAX_THREADS : 64;
+                wc_hl_dir_entry *ents = calloc(cap, sizeof(*ents));
                 if (!ents) return -LINUX_ENOMEM;
                 size_t cnt = 0;
-                int32_t rrc = wc_hl_proc_readdir(query_path, ents, 64, &cnt);
+                int32_t rrc = wc_hl_proc_readdir(query_path, ents, cap, &cnt);
                 if (rrc < 0) { free(ents); return host_err_to_linux(rrc); }
-                if (cnt > 64) cnt = 64;
+                if (cnt > cap) { free(ents); return -LINUX_EOVERFLOW; }
                 int host = make_synthetic_fd(NULL, 0);
                 if (host < 0) { free(ents); return linux_errno(); }
                 container_file_t *cf = container_file_alloc();
@@ -5078,7 +5158,136 @@ typedef struct {
     uint32_t nl_groups;
 } linux_sockaddr_nl_t;
 
+/* WCN1 is little endian, as is the Darwin arm64 host. The manager
+ * serializes short-lived connections onto the broker's inherited stream. */
+enum { NET_QUERY = 1, NET_MUTATE = 2, NET_IOCTL = 3, NET_READ = 4,
+       NET_CREATE = 5, NET_TCP_CONNECT = 8, NET_CLOSE = 18, NET_BIND = 19, NET_PATH = 20,
+       NET_MAX = 65535 - 24 };
+typedef struct {
+    char magic[4];
+    uint16_t op;
+    int16_t status;
+    uint32_t id, size;
+    uint64_t ns;
+} net_header_t;
+_Static_assert(sizeof(net_header_t) == 24, "WCN1 header");
+
+static const char *net_endpoint(void) {
+    const char *path = getenv("WC_NET_BROKER_SOCK");
+    if (path && *path) return path;
+    const char *system = getenv("HL_SYSTEM_VIEW");
+    if (!system || strcmp(system, "1")) return NULL;
+    const char *mgr = getenv("HL_CONTAINER_SOCKET");
+    static _Thread_local char derived[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    if (!mgr || !*mgr || strlen(mgr) + 5 > sizeof(derived)) return "";
+    snprintf(derived, sizeof(derived), "%s.net", mgr);
+    return derived;
+}
+
+static uint64_t net_space(void) {
+    const char *suffix = hl_ns_net_suffix();
+    return *suffix ? strtoull(suffix + 4, NULL, 10) : 0;
+}
+
+/* One budget covers connect, partial frames and interrupted I/O. */
+static int64_t net_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int net_wait(int fd, short events, int64_t deadline) {
+    struct pollfd p = { .fd = fd, .events = events };
+    for (;;) {
+        int64_t now = net_now_ms();
+        if (now < 0 || now >= deadline) return -1;
+        int n = poll(&p, 1, (int)(deadline - now));
+        if (n < 0 && errno == EINTR) continue;
+        return n > 0 && (p.revents & events) ? 0 : -1;
+    }
+}
+
+static int net_transfer(int fd, void *data, size_t size, int writing, int64_t deadline) {
+    uint8_t *p = data;
+    while (size) {
+        if (net_wait(fd, writing ? POLLOUT : POLLIN, deadline)) return -1;
+        ssize_t n = writing ? send(fd, p, size, 0) : recv(fd, p, size, 0);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n <= 0) return -1;
+        size -= (size_t)n;
+        p += n;
+    }
+    return 0;
+}
+
+static int net_rpc(uint64_t ns, uint16_t op, void *body, size_t len,
+                   void *out, size_t cap, int *received) {
+    struct sockaddr_un sa = { .sun_family = AF_UNIX, .sun_len = sizeof(sa) };
+    const char *path = net_endpoint();
+    if (!path || *path != '/' || strlen(path) >= sizeof(sa.sun_path)) return -LINUX_EINVAL;
+    if (len > NET_MAX) return -LINUX_EMSGSIZE;
+    memcpy(sa.sun_path, path, strlen(path) + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return (int)linux_errno();
+    int rc = -LINUX_EIO, one = 1, passed = -1;
+    int64_t deadline = net_now_ms();
+    if (deadline < 0) goto done;
+    deadline += 750;
+    uid_t uid;
+    gid_t gid;
+    net_header_t h = { .magic = { 'W', 'C', 'N', '1' }, .op = op, .size = (uint32_t)len, .ns = ns };
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) ||
+        fcntl(fd, F_SETFL, O_NONBLOCK) < 0) goto done;
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
+        int error = 0;
+        socklen_t size = sizeof(error);
+        if (errno != EINPROGRESS || net_wait(fd, POLLOUT, deadline) ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) || error) goto done;
+    }
+    if (getpeereid(fd, &uid, &gid) || uid != geteuid() ||
+        net_transfer(fd, &h, sizeof(h), 1, deadline) ||
+        net_transfer(fd, body, len, 1, deadline)) goto done;
+    union { struct cmsghdr align; uint8_t bytes[CMSG_SPACE(sizeof(int))]; } control;
+    struct iovec vec = { .iov_base = &h, .iov_len = sizeof(h) };
+    struct msghdr msg = { .msg_iov = &vec, .msg_iovlen = 1,
+                          .msg_control = control.bytes, .msg_controllen = sizeof(control) };
+    ssize_t n;
+    do {
+        if (net_wait(fd, POLLIN, deadline)) goto done;
+        n = recvmsg(fd, &msg, 0);
+    } while (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK));
+    if (n <= 0) goto done;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+        c->cmsg_len == CMSG_LEN(sizeof(int))) memcpy(&passed, CMSG_DATA(c), sizeof(int));
+    if ((msg.msg_flags & MSG_CTRUNC) || net_transfer(fd, (uint8_t *)&h + n, sizeof(h) - (size_t)n, 0, deadline) ||
+        memcmp(h.magic, "WCN1", 4) || h.op != op || h.ns != ns || h.id || h.size > NET_MAX) goto done;
+    if (h.status < 0) { rc = h.status; goto done; }
+    /* Never execute Darwin host mutation plans from a guest. */
+    if (h.status == 1) { rc = -LINUX_EPERM; goto done; }
+    if (h.size > cap) { rc = -LINUX_EMSGSIZE; goto done; }
+    if (net_transfer(fd, out, h.size, 0, deadline)) goto done;
+    if (received) {
+        if (passed < 0 || fcntl(passed, F_SETFD, FD_CLOEXEC) < 0) goto done;
+        *received = passed;
+        passed = -1;
+    }
+    rc = h.status == 2 ? -LINUX_EINPROGRESS : (int)h.size;
+done:
+    if (passed >= 0) close(passed);
+    close(fd);
+    return rc;
+}
+
+static int net_prepare(uint64_t ns) {
+    if (!ns) return 0;
+    int rc = net_rpc(ns, NET_CREATE, NULL, 0, NULL, 0, NULL);
+    return rc == -LINUX_EEXIST ? 0 : rc;
+}
+
 typedef struct container_netlink {
+    uint64_t net_space;
     hl_open_file_t *of;
     uint64_t object_id;
     uint32_t nl_pid;
@@ -5119,12 +5328,55 @@ int hl_container_is_netlink(hl_open_file_t *of) {
     return found;
 }
 
+/* Separate from the netlink registry: these are still INET descriptors. */
+typedef struct net_binding {
+    hl_open_file_t *of;
+    uint64_t ns;
+    uint8_t address[25];
+    struct net_binding *next;
+} net_binding_t;
+static net_binding_t *net_bindings;
+
+static int net_reserve(hl_fd_ref_t *ref, uint64_t ns, const uint8_t *wire) {
+    int type = 0;
+    socklen_t len = sizeof(type);
+    if (getsockopt(ref->host_fd, SOL_SOCKET, SO_TYPE, &type, &len)) return (int)linux_errno();
+    if (type != SOCK_DGRAM && type != SOCK_STREAM) return -LINUX_EOPNOTSUPP;
+    net_binding_t *b = calloc(1, sizeof(*b));
+    if (!b) return -LINUX_ENOMEM;
+    b->of = ref->of;
+    b->ns = ns;
+    memcpy(b->address, wire, 24);
+    b->address[24] = type == SOCK_DGRAM ? 17 : 6;
+    pthread_mutex_lock(&g_nl_lock);
+    for (net_binding_t *cur = net_bindings; cur; cur = cur->next) {
+        if (cur->of == ref->of) {
+            pthread_mutex_unlock(&g_nl_lock);
+            free(b);
+            return -LINUX_EINVAL;
+        }
+    }
+    int rc = net_rpc(ns, NET_BIND, b->address, sizeof(b->address), b->address, 24, NULL);
+    if (rc == 24) {
+        b->next = net_bindings;
+        net_bindings = b;
+    } else {
+        free(b);
+    }
+    pthread_mutex_unlock(&g_nl_lock);
+    return rc == 24 ? 0 : (rc < 0 ? rc : -LINUX_EPROTO);
+}
+
 void hl_container_netlink_drop(hl_open_file_t *of) {
     if (!of) return;
     int close_rfd = -1;
     container_netlink_t *victim = NULL;
     uint64_t oid = of->object_id;
     pthread_mutex_lock(&g_nl_lock);
+    net_binding_t **bp = &net_bindings;
+    while (*bp && (*bp)->of != of) bp = &(*bp)->next;
+    net_binding_t *binding = *bp;
+    if (binding) *bp = binding->next;
     container_netlink_t **pp = &g_nl_head;
     while (*pp) {
         container_netlink_t *cur = *pp;
@@ -5137,6 +5389,10 @@ void hl_container_netlink_drop(hl_open_file_t *of) {
         pp = &cur->next;
     }
     pthread_mutex_unlock(&g_nl_lock);
+    if (binding) {
+        (void)net_rpc(binding->ns, NET_CLOSE, binding->address, 25, binding->address, 25, NULL);
+        free(binding);
+    }
     if (close_rfd >= 0) close(close_rfd);
     free(victim);
 }
@@ -5165,6 +5421,7 @@ static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
     slot->object_id = of->object_id;
     slot->nl_pid = 0;
     slot->nl_groups = 0;
+    slot->net_space = net_space();
     slot->protocol = protocol;
     slot->reply_fd = reply_fd;
     slot->passcred = 0;
@@ -6181,6 +6438,43 @@ static void nl_respond_locked(container_netlink_t *nl, const uint8_t *hdr_bytes,
     memcpy(&req, hdr_bytes, sizeof(req));
     uint32_t dst_pid = nl->nl_pid ? nl->nl_pid : (uint32_t)(g_vpid > 0 ? g_vpid : (int32_t)getpid());
     if (nl->protocol == LINUX_NETLINK_ROUTE) {
+        if (net_endpoint()) {
+            nl_batch_t batch = { .reply_fd = nl->reply_fd };
+            uint8_t *wire = malloc(NET_MAX);
+            int rc = wire ? net_prepare(nl->net_space) : -LINUX_ENOMEM;
+            if (rc == 0 && (have != total_len || have > NET_MAX - 4)) rc = -LINUX_EMSGSIZE;
+            if (rc == 0) {
+                /* A single dump never references namespace fds. Avoid taking
+                 * fd_lock under g_nl_lock or preparing unrelated namespaces. */
+                int query = req.nlmsg_len == have &&
+                    (req.nlmsg_type == HL_LINUX_RTM_GETLINK || req.nlmsg_type == HL_LINUX_RTM_GETADDR ||
+                     req.nlmsg_type == HL_LINUX_RTM_GETROUTE || req.nlmsg_type == HL_LINUX_RTM_GETRULE);
+                int prefix = 4;
+                if (query) memset(wire, 0, 4);
+                else prefix = hl_ns_net_prefix(wire, NET_MAX - have, net_prepare);
+                if (prefix < 0) {
+                    rc = prefix;
+                } else {
+                    memcpy(wire + (size_t)prefix, hdr_bytes, have);
+                    uint16_t op = !query && (hl_ns_capable(12 /* CAP_NET_ADMIN */) || hl_container_geteuid() == 0)
+                        ? NET_MUTATE : NET_QUERY;
+                    rc = net_rpc(nl->net_space, op, wire, have + (size_t)prefix, wire, NET_MAX, NULL);
+                }
+            }
+            if (rc < 0) nl_emit_error(&batch, &req, dst_pid, rc);
+            for (size_t off = 0; rc > 0 && off + sizeof(req) <= (size_t)rc;) {
+                linux_nlmsghdr_t h;
+                memcpy(&h, wire + off, sizeof(h));
+                if (h.nlmsg_len < sizeof(h) || h.nlmsg_len > (size_t)rc - off) break;
+                h.nlmsg_pid = dst_pid;
+                memcpy(wire + off, &h, sizeof(h));
+                nl_batch_push(&batch, wire + off, h.nlmsg_len);
+                off += (h.nlmsg_len + 3U) & ~3U;
+            }
+            nl_batch_flush(&batch);
+            free(wire);
+            return;
+        }
         nl_respond_route(nl->reply_fd, dst_pid, &req, hdr_bytes, have, mcast_out);
         return;
     }
@@ -6205,6 +6499,24 @@ static void nl_respond_locked(container_netlink_t *nl, const uint8_t *hdr_bytes,
 
 int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
     if (!g) return -LINUX_EFAULT;
+    if (net_endpoint() && cmd == HL_LINUX_SIOCGIFCONF) {
+        linux_ifconf_t ifc;
+        if (guest_read(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
+        if (ifc.buf_gva && ifc.ifc_len < 0) return -LINUX_EINVAL;
+        uint32_t op = (uint32_t)cmd;
+        uint8_t data[NET_MAX];
+        uint64_t ns = net_space();
+        int n = net_prepare(ns);
+        if (!n) n = net_rpc(ns, NET_IOCTL, &op, sizeof(op), data, sizeof(data), NULL);
+        if (n < 0) return n;
+        if (ifc.buf_gva) {
+            if (n > ifc.ifc_len) n = ifc.ifc_len;
+            n -= n % (int)sizeof(linux_ifreq_t);
+            if (guest_write(g, ifc.buf_gva, data, (size_t)n) < 0) return -LINUX_EFAULT;
+        }
+        ifc.ifc_len = n;
+        return guest_write(g, arg, &ifc, sizeof(ifc)) < 0 ? -LINUX_EFAULT : 0;
+    }
     if (cmd == HL_LINUX_SIOCGIFCONF) {
         linux_ifconf_t ifc;
         if (guest_read(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
@@ -6253,6 +6565,20 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
 
     linux_ifreq_t ifr;
     if (guest_read(g, arg, &ifr, sizeof(ifr)) < 0) return -LINUX_EFAULT;
+    if (net_endpoint()) {
+        if ((cmd == HL_LINUX_SIOCSIFFLAGS || cmd == HL_LINUX_SIOCSIFMTU ||
+             cmd == HL_LINUX_SIOCSIFADDR || cmd == HL_LINUX_SIOCSIFNETMASK) &&
+            !hl_ns_capable(12) && hl_container_geteuid() != 0) return -LINUX_EPERM;
+        uint8_t data[4 + sizeof(ifr)];
+        memcpy(data, &cmd, 4);
+        memcpy(data + 4, &ifr, sizeof(ifr));
+        uint64_t ns = net_space();
+        int n = net_prepare(ns);
+        if (!n) n = net_rpc(ns, NET_IOCTL, data, sizeof(data), &ifr, sizeof(ifr), NULL);
+        if (n <= 0) return n;
+        if (n != (int)sizeof(ifr)) return -LINUX_EIO;
+        return guest_write(g, arg, &ifr, sizeof(ifr)) < 0 ? -LINUX_EFAULT : 0;
+    }
     hl_net_iface_t ifaces[2];
     hl_net_snapshot(ifaces);
 
@@ -6349,6 +6675,14 @@ static int net_format_sysfs_attr(const hl_net_iface_t *iface, const char *attr,
 }
 
 static int net_format_proc_file(const char *leaf, char *buf, size_t cap) {
+    if (net_endpoint() && (!strcmp(leaf, "dev") || !strcmp(leaf, "route") ||
+                           !strcmp(leaf, "if_inet6") || !strcmp(leaf, "ipv6_route"))) {
+        char path[40];
+        int len = snprintf(path, sizeof(path), "/proc/net/%s", leaf);
+        uint64_t ns = net_space();
+        int rc = net_prepare(ns);
+        return rc < 0 ? rc : net_rpc(ns, NET_READ, path, (size_t)len, buf, cap, NULL);
+    }
     hl_net_iface_t ifaces[2];
     hl_net_snapshot(ifaces);
 
@@ -6430,6 +6764,40 @@ static int classify_proc_sys_net(const char *norm) {
     return 1;
 }
 
+static int net_read_view(const char *path, char *out, size_t cap) {
+    uint64_t ns = net_space();
+    int rc = net_prepare(ns);
+    return rc < 0 ? rc : net_rpc(ns, NET_READ, (void *)path, strlen(path), out, cap, NULL);
+}
+
+static int net_view_stat(const char *norm, struct stat *st) {
+    const char *sub = norm + 15;
+    const char *slash = strchr(sub, '/');
+    size_t len = slash ? (size_t)(slash - sub) : strlen(sub);
+    if (!len || len >= 16) return -LINUX_ENOENT;
+    char path[48], value[128];
+    snprintf(path, sizeof(path), "/sys/class/net/%.*s/ifindex", (int)len, sub);
+    int rc = net_read_view(path, value, sizeof(value) - 1);
+    if (rc < 0) return rc;
+    value[rc] = '\0';
+    uint32_t index = (uint32_t)strtoul(value, NULL, 10);
+    if (!index) return -LINUX_ENOENT;
+    memset(st, 0, sizeof(*st));
+    st->st_ino = 0x50000010ULL + index;
+    st->st_dev = (dev_t)3;
+    st->st_mode = S_IFDIR | 0555;
+    st->st_nlink = 2;
+    if (slash) {
+        rc = net_read_view(norm, value, sizeof(value));
+        if (rc < 0) return rc;
+        st->st_ino = 0x50000100ULL + 32ULL * index;
+        st->st_size = rc;
+        st->st_mode = S_IFREG | 0444;
+        st->st_nlink = 1;
+    }
+    return 0;
+}
+
 static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents, size_t *out_cnt) {
     static const char *const k_net_ifaces[] = { "lo", "eth0" };
     static const char *const k_sys_attrs[] = {
@@ -6445,8 +6813,37 @@ static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents
     size_t n = 0;
     int entries_are_dir = 0;
 
+    if (net_endpoint() && !strcmp(norm, "/sys/class/net")) {
+        char *data = malloc(NET_MAX);
+        if (!data) return -LINUX_ENOMEM;
+        int len = net_read_view(norm, data, NET_MAX);
+        if (len <= 0 || data[len - 1]) {
+            free(data);
+            return len < 0 ? len : -LINUX_EIO;
+        }
+        for (int j = 0; j < len; j++) if (!data[j]) n++;
+        wc_hl_dir_entry *entries = calloc(n, sizeof(*entries));
+        if (!entries) { free(data); return -LINUX_ENOMEM; }
+        const char *name = data;
+        for (size_t j = 0; j < n; j++) {
+            snprintf(entries[j].name, sizeof(entries[j].name), "%s", name);
+            entries[j].ino = 0x50000010ULL + j;
+            entries[j].is_dir = 1;
+            name += strlen(name) + 1;
+        }
+        free(data);
+        *out_ents = entries;
+        *out_cnt = n;
+        return 0;
+    }
+
     if (strcmp(norm, "/sys/class/net") == 0) {
         names = k_net_ifaces; n = 2; entries_are_dir = 1;
+    } else if (net_endpoint() && !strncmp(norm, "/sys/class/net/", 15)) {
+        static const char *const attrs[] = { "ifindex", "iflink", "flags", "operstate", "carrier",
+            "type", "address", "mtu", "addr_len", "broadcast" };
+        names = attrs;
+        n = sizeof(attrs) / sizeof(attrs[0]);
     } else if (strcmp(norm, "/sys/class/net/lo") == 0 || strcmp(norm, "/sys/class/net/eth0") == 0) {
         names = k_sys_attrs; n = sizeof(k_sys_attrs) / sizeof(k_sys_attrs[0]); entries_are_dir = 0;
     } else if (strcmp(norm, "/proc/net") == 0 || strcmp(norm, "/proc/self/net") == 0) {
@@ -6480,6 +6877,11 @@ static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents
 }
 
 static int net_vfs_stat(const char *norm, struct stat *st) {
+    if (net_endpoint() && !strncmp(norm, "/sys/class/net/", 15)) {
+        int rc = net_view_stat(norm, st);
+        if (rc < 0) { errno = rc == -LINUX_ENOENT ? ENOENT : EIO; return -1; }
+        return 0;
+    }
     /* Strictly match /sys/class/net[/...] (never /sys/class/drm or /sys/class/input). */
     if (strcmp(norm, "/sys/class/net") == 0) {
         memset(st, 0, sizeof(*st));
@@ -6535,8 +6937,11 @@ static int net_vfs_stat(const char *norm, struct stat *st) {
     if (strncmp(norm, "/proc/net/", 10) == 0) pnet = norm + 10;
     else if (strncmp(norm, "/proc/self/net/", 15) == 0) pnet = norm + 15;
     if (pnet) {
-        char tmp[1024];
-        int n = net_format_proc_file(pnet, tmp, sizeof(tmp));
+        char small[1024];
+        char *tmp = net_endpoint() ? malloc(NET_MAX + 1) : small;
+        if (!tmp) { errno = ENOMEM; return -1; }
+        int n = net_format_proc_file(pnet, tmp, tmp == small ? sizeof(small) : NET_MAX + 1);
+        if (tmp != small) free(tmp);
         if (n < 0) return -2;
         memset(st, 0, sizeof(*st));
         st->st_ino = 0x51000010ULL;
@@ -6608,6 +7013,29 @@ static int64_t net_vfs_install_file(const char *norm, const char *data, size_t l
 }
 
 static int64_t net_vfs_open(const char *norm, int linux_flags) {
+    if (net_endpoint() && !strncmp(norm, "/sys/class/net/", 15)) {
+        struct stat st;
+        int rc = net_view_stat(norm, &st);
+        if (rc < 0) return rc;
+        if (S_ISDIR(st.st_mode)) return net_vfs_install_dir(norm, 1, st.st_ino, linux_flags);
+        char value[128];
+        rc = net_read_view(norm, value, sizeof(value));
+        if (rc < 0) return rc;
+        return net_vfs_install_file(norm, value, (size_t)rc, 1, 0, st.st_ino, linux_flags);
+    }
+    if (!strcmp(norm, "/etc/resolv.conf") && !net_space()) {
+        const char *system = getenv("HL_SYSTEM_VIEW");
+        if (system && !strcmp(system, "1")) {
+            if (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) return -LINUX_EACCES;
+            int fd = open("/private/var/run/resolv.conf", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) return INT64_MIN;
+            char dns[8192];
+            ssize_t n = read(fd, dns, sizeof(dns));
+            close(fd);
+            if (n <= 0) return INT64_MIN;
+            return net_vfs_install_file(norm, dns, (size_t)n, 0, 0, 0x51000020ULL, linux_flags);
+        }
+    }
     if (strcmp(norm, "/sys/class/net") == 0) {
         return net_vfs_install_dir(norm, 1, 0x50000001ULL, linux_flags);
     }
@@ -6643,11 +7071,20 @@ static int64_t net_vfs_open(const char *norm, int linux_flags) {
     if (strncmp(norm, "/proc/net/", 10) == 0) pnet = norm + 10;
     else if (strncmp(norm, "/proc/self/net/", 15) == 0) pnet = norm + 15;
     if (pnet) {
-        char buf[1024];
-        int n = net_format_proc_file(pnet, buf, sizeof(buf));
-        if (n < 0) return INT64_MIN;
-        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1U;
-        return net_vfs_install_file(norm, buf, len, 0, 0, 0x51000010ULL, linux_flags);
+        char small[1024];
+        char *buf = net_endpoint() ? malloc(NET_MAX + 1) : small;
+        if (!buf) return -LINUX_ENOMEM;
+        size_t cap = buf == small ? sizeof(small) : NET_MAX + 1;
+        int n = net_format_proc_file(pnet, buf, cap);
+        int64_t result = INT64_MIN;
+        if (n >= 0) {
+            size_t len = (size_t)n < cap ? (size_t)n : cap - 1U;
+            result = net_vfs_install_file(norm, buf, len, 0, 0, 0x51000010ULL, linux_flags);
+        } else if (buf != small && n != -1) {
+            result = n;
+        }
+        if (buf != small) free(buf);
+        return result;
     }
 
     int ps = classify_proc_sys_net(norm);
@@ -6708,6 +7145,69 @@ int64_t hl_container_netlink_socket(int domain, int real_type, int protocol, int
     return gfd;
 }
 
+/* sys_bind/sys_connect call these hooks before the native network gate.
+ * Keep native sockets for host routes. A virtual destination must never
+ * fall through to a Darwin connect, even after an RPC failure. */
+static int64_t net_inet(guest_t *g, hl_fd_ref_t *ref, uint64_t addr, uint32_t len, int dial) {
+    if (!net_endpoint() || len < 2) return INT64_MIN;
+    uint8_t sa[28], wire[24] = {0};
+    if (guest_read(g, addr, sa, 2) < 0) return -LINUX_EFAULT;
+    if (sa[1] || (sa[0] != 2 && sa[0] != 10)) return INT64_MIN;
+    int v6 = sa[0] == 10;
+    size_t size = v6 ? 28 : 16;
+    if (len < size) return -LINUX_EINVAL;
+    if (guest_read(g, addr, sa, size) < 0) return -LINUX_EFAULT;
+    struct sockaddr_storage local;
+    socklen_t slen = sizeof(local);
+    if (getsockname(ref->host_fd, (struct sockaddr *)&local, &slen) ||
+        local.ss_family != (v6 ? AF_INET6 : AF_INET)) return INT64_MIN;
+    memcpy(wire, sa, 4);
+    memcpy(wire + 4, sa + (v6 ? 8 : 4), v6 ? 20 : 4);
+    uint64_t ns = net_space();
+    int rc = net_prepare(ns);
+    if (rc < 0) return rc;
+    if (!dial && ns) return net_reserve(ref, ns, wire);
+    uint32_t index = 0;
+    rc = net_rpc(ns, dial ? NET_PATH : NET_BIND, wire, sizeof(wire), &index, sizeof(index), NULL);
+    if (rc < 0) return rc;
+    if (!dial) return INT64_MIN;
+    if (rc != (int)sizeof(index)) return -LINUX_EPROTO;
+    if (!ns && index) {
+        int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
+        int option = v6 ? IPV6_BOUND_IF : IP_BOUND_IF;
+        if (setsockopt(ref->host_fd, level, option, &index, sizeof(index))) return linux_errno();
+        return INT64_MIN;
+    }
+    int type = 0;
+    slen = sizeof(type);
+    if (getsockopt(ref->host_fd, SOL_SOCKET, SO_TYPE, &type, &slen) || type != SOCK_STREAM)
+        return -LINUX_EOPNOTSUPP;
+    if (!ref->desc || ref->owns_host_fd) return -LINUX_EBADF;
+    int flags = fcntl(ref->host_fd, F_GETFL);
+    int descriptor_flags = fcntl(ref->host_fd, F_GETFD);
+    if (flags < 0 || descriptor_flags < 0) return linux_errno();
+    int connected = -1;
+    rc = net_rpc(ns, NET_TCP_CONNECT, wire, sizeof(wire), wire, sizeof(wire), &connected);
+    if (connected < 0) return rc < 0 ? rc : -LINUX_EIO;
+    if (rc == -LINUX_EINPROGRESS && !(flags & O_NONBLOCK)) {
+        struct pollfd pfd = { .fd = connected, .events = POLLOUT };
+        int error = 0;
+        slen = sizeof(error);
+        if (poll(&pfd, 1, -1) < 0 || getsockopt(connected, SOL_SOCKET, SO_ERROR, &error, &slen) || error) {
+            if (error) errno = error;
+            rc = (int)linux_errno();
+            close(connected);
+            return rc;
+        }
+        rc = 0;
+    }
+    if (fcntl(connected, F_SETFL, flags & O_NONBLOCK) < 0 ||
+        dup2(connected, ref->host_fd) < 0 || fcntl(ref->host_fd, F_SETFD, descriptor_flags) < 0)
+        rc = (int)linux_errno();
+    close(connected);
+    return rc < 0 ? rc : 0;
+}
+
 int64_t hl_container_netlink_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen) {
     hl_fd_ref_t ref = {0};
     if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
@@ -6715,8 +7215,9 @@ int64_t hl_container_netlink_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_
     container_netlink_t *nl = nl_find_locked(ref.of);
     if (!nl) {
         pthread_mutex_unlock(&g_nl_lock);
+        int64_t rc = net_inet(g, &ref, addr_gva, addrlen, 0);
         hl_fd_put(&ref);
-        return INT64_MIN;
+        return rc;
     }
     if (addrlen < sizeof(linux_sockaddr_nl_t)) {
         pthread_mutex_unlock(&g_nl_lock);
@@ -6784,8 +7285,9 @@ int64_t hl_container_netlink_connect(guest_t *g, int fd, uint64_t addr_gva, uint
     pthread_mutex_lock(&g_nl_lock);
     container_netlink_t *nl = nl_find_locked(ref.of);
     pthread_mutex_unlock(&g_nl_lock);
+    int64_t rc = nl ? 0 : net_inet(g, &ref, addr_gva, addrlen, 1);
     hl_fd_put(&ref);
-    if (!nl) return INT64_MIN;
+    if (!nl) return rc;
     if (addrlen < sizeof(linux_sockaddr_nl_t)) return -LINUX_EINVAL;
     linux_sockaddr_nl_t sa;
     if (guest_read(g, addr_gva, &sa, sizeof(sa)) < 0) return -LINUX_EFAULT;
@@ -6799,6 +7301,20 @@ int64_t hl_container_netlink_getsockname(guest_t *g, int fd, uint64_t addr_gva, 
     pthread_mutex_lock(&g_nl_lock);
     container_netlink_t *nl = nl_find_locked(ref.of);
     if (!nl) {
+        for (net_binding_t *b = net_bindings; b; b = b->next) {
+            if (b->of != ref.of) continue;
+            uint8_t local[28] = {0};
+            int v6 = b->address[0] == 10;
+            uint32_t actual = v6 ? 28 : 16, cap = 0;
+            memcpy(local, b->address, 4);
+            memcpy(local + (v6 ? 8 : 4), b->address + 4, v6 ? 20 : 4);
+            pthread_mutex_unlock(&g_nl_lock);
+            hl_fd_put(&ref);
+            if (guest_read(g, addrlen_gva, &cap, sizeof(cap)) < 0 ||
+                (cap && guest_write(g, addr_gva, local, cap < actual ? cap : actual) < 0) ||
+                guest_write(g, addrlen_gva, &actual, sizeof(actual)) < 0) return -LINUX_EFAULT;
+            return 0;
+        }
         pthread_mutex_unlock(&g_nl_lock);
         hl_fd_put(&ref);
         return INT64_MIN;
@@ -6977,13 +7493,21 @@ int64_t hl_container_netlink_sendto_buf(guest_t *g, int fd, uint64_t buf_gva, ui
         hl_fd_put(&ref);
         return INT64_MIN;
     }
-    uint8_t hdr[2048];
-    size_t want = len < sizeof(hdr) ? (size_t)len : sizeof(hdr);
+    uint8_t small[2048];
+    size_t cap = nl->protocol == LINUX_NETLINK_ROUTE && net_endpoint() ? NET_MAX - 4 : sizeof(small);
+    size_t want = len < cap ? (size_t)len : cap;
+    uint8_t *hdr = want <= sizeof(small) ? small : malloc(want);
+    if (!hdr) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return -LINUX_ENOMEM;
+    }
     size_t have = 0;
     if (want > 0 && guest_read(g, buf_gva, hdr, want) == 0) have = want;
     nl_route_mcast_t mcast;
     nl_respond_locked(nl, hdr, have, (size_t)len, &mcast);
     pthread_mutex_unlock(&g_nl_lock);
+    if (hdr != small) free(hdr);
     nl_route_deliver_mcast(&mcast);
     hl_fd_put(&ref);
     return (int64_t)len;
@@ -6999,13 +7523,20 @@ int64_t hl_container_netlink_send_iov(int fd, const struct iovec *iov, int iovcn
         hl_fd_put(&ref);
         return INT64_MIN;
     }
-    uint8_t hdr[2048];
+    uint8_t small[2048];
+    size_t cap = nl->protocol == LINUX_NETLINK_ROUTE && net_endpoint() ? NET_MAX - 4 : sizeof(small);
+    uint8_t *hdr = cap == sizeof(small) ? small : malloc(cap);
+    if (!hdr) {
+        pthread_mutex_unlock(&g_nl_lock);
+        hl_fd_put(&ref);
+        return -LINUX_ENOMEM;
+    }
     size_t have = 0;
     size_t total = 0;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_base && iov[i].iov_len > 0) {
-            if (have < sizeof(hdr)) {
-                size_t take = sizeof(hdr) - have;
+            if (have < cap) {
+                size_t take = cap - have;
                 if (take > iov[i].iov_len) take = iov[i].iov_len;
                 memcpy(hdr + have, iov[i].iov_base, take);
                 have += take;
@@ -7016,6 +7547,7 @@ int64_t hl_container_netlink_send_iov(int fd, const struct iovec *iov, int iovcn
     nl_route_mcast_t mcast;
     nl_respond_locked(nl, hdr, have, total, &mcast);
     pthread_mutex_unlock(&g_nl_lock);
+    if (hdr != small) free(hdr);
     nl_route_deliver_mcast(&mcast);
     hl_fd_put(&ref);
     return (int64_t)total;
@@ -7061,6 +7593,20 @@ _Static_assert(sizeof(linux_pidfd_info_t) == 64, "linux_pidfd_info_t ABI size");
 static pthread_mutex_t g_pidfd_lock = PTHREAD_MUTEX_INITIALIZER;
 static container_pidfd_t *g_pidfd_slots[HL_PIDFD_MAX];
 
+/* Called under g_pidfd_lock by both the local reaper and the process watch. */
+static void pidfd_mark_exited(container_pidfd_t *st) {
+    if (st->write_fd >= 0) {
+        close(st->write_fd);
+        st->write_fd = -1;
+    }
+}
+
+static void pidfd_process_exit(void *context) {
+    pthread_mutex_lock(&g_pidfd_lock);
+    pidfd_mark_exited(context);
+    pthread_mutex_unlock(&g_pidfd_lock);
+}
+
 static void pidfd_destroy(hl_open_file_t *of) {
     if (!of || !of->state) return;
     container_pidfd_t *st = of->state;
@@ -7068,12 +7614,16 @@ static void pidfd_destroy(hl_open_file_t *of) {
     if (st->slot >= 0 && st->slot < HL_PIDFD_MAX && g_pidfd_slots[st->slot] == st) {
         g_pidfd_slots[st->slot] = NULL;
     }
-    if (st->write_fd >= 0) {
-        close(st->write_fd);
-        st->write_fd = -1;
-    }
+    pidfd_mark_exited(st);
     pthread_mutex_unlock(&g_pidfd_lock);
-    free(st);
+    dispatch_source_t watch = st->exit_watch;
+    if (watch) {
+        /* The cancel handler frees st after any in-flight callback. */
+        dispatch_source_cancel(watch);
+        dispatch_release(watch);
+    } else {
+        free(st);
+    }
     of->state = NULL;
 }
 
@@ -7132,6 +7682,17 @@ static const hl_fd_ops_t container_pidfd_ops = {
 
 static int pidfd_install_for_pid(int64_t pid, uint32_t flags, int cloexec,
                                  hl_descriptor_t **identity) {
+    /* Daemonized processes (notably conmon) aren't our waitpid children.
+     * Resolve before publishing a pipe that would otherwise never wake. */
+    int32_t host_pid = 0;
+    if (g_active && pid != proc_get_pid()) {
+        if (pid <= 0 || pid > INT32_MAX) { errno = ESRCH; return -1; }
+        host_pid = wc_hl_container_resolve_pid((int32_t)pid);
+        if (host_pid <= 0) {
+            errno = host_pid < 0 ? -host_pid : ESRCH;
+            return -1;
+        }
+    }
     int pfd[2] = { -1, -1 };
     if (pipe(pfd) < 0) return -1;
     fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
@@ -7153,6 +7714,15 @@ static int pidfd_install_for_pid(int64_t pid, uint32_t flags, int cloexec,
     st->write_fd = pfd[1];
     st->slot = -1;
 
+    uint32_t status_flags = nb ? LINUX_O_NONBLOCK : 0;
+    hl_open_file_t *of = hl_open_file_create(FD_PIPE, &container_pidfd_ops, status_flags, st);
+    if (!of) {
+        free(st);
+        close(pfd[0]);
+        close(pfd[1]);
+        errno = ENOMEM;
+        return -1;
+    }
     pthread_mutex_lock(&g_pidfd_lock);
     for (int i = 0; i < HL_PIDFD_MAX; i++) {
         if (!g_pidfd_slots[i]) {
@@ -7163,24 +7733,27 @@ static int pidfd_install_for_pid(int64_t pid, uint32_t flags, int cloexec,
     }
     pthread_mutex_unlock(&g_pidfd_lock);
     if (st->slot < 0) {
-        free(st);
+        hl_open_file_release(of);
         close(pfd[0]);
-        close(pfd[1]);
         errno = EMFILE;
         return -1;
     }
 
-    uint32_t status_flags = nb ? LINUX_O_NONBLOCK : 0;
-    hl_open_file_t *of = hl_open_file_create(FD_PIPE, &container_pidfd_ops, status_flags, st);
-    if (!of) {
-        pthread_mutex_lock(&g_pidfd_lock);
-        g_pidfd_slots[st->slot] = NULL;
-        pthread_mutex_unlock(&g_pidfd_lock);
-        free(st);
-        close(pfd[0]);
-        close(pfd[1]);
-        errno = ENOMEM;
-        return -1;
+    if (host_pid > 0) {
+        /* Darwin dispatch also delivers PROC_EXIT if the process has
+         * already disappeared when the kernel registers the watch. */
+        st->exit_watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC,
+            (uintptr_t)host_pid, DISPATCH_PROC_EXIT, dispatch_get_global_queue(0, 0));
+        if (!st->exit_watch) {
+            hl_open_file_release(of);
+            close(pfd[0]);
+            errno = ENOMEM;
+            return -1;
+        }
+        dispatch_set_context(st->exit_watch, st);
+        dispatch_source_set_event_handler_f(st->exit_watch, pidfd_process_exit);
+        dispatch_source_set_cancel_handler_f(st->exit_watch, free);
+        dispatch_resume(st->exit_watch);
     }
     int gfd = hl_fd_install_retained(of, pfd[0], cloexec ? LINUX_O_CLOEXEC : 0, identity);
     if (gfd < 0) {
@@ -7269,10 +7842,7 @@ void hl_container_pidfd_notify_exit(int64_t exited_pid) {
     pthread_mutex_lock(&g_pidfd_lock);
     for (int i = 0; i < HL_PIDFD_MAX; i++) {
         container_pidfd_t *st = g_pidfd_slots[i];
-        if (st && st->target_pid == exited_pid && st->write_fd >= 0) {
-            close(st->write_fd);
-            st->write_fd = -1;
-        }
+        if (st && st->target_pid == exited_pid) pidfd_mark_exited(st);
     }
     pthread_mutex_unlock(&g_pidfd_lock);
 }

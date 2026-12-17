@@ -78,8 +78,6 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         mac_backend: M,
         capture_backend: C,
     ) -> Self {
-        let mut capture_backend = capture_backend;
-        capture_backend.watch_events(mac_backend.event_fd());
         Self {
             display,
             reconciler,
@@ -114,9 +112,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     /// Event-driven `AXObserver` + `NSWorkspace` wake pipe descriptor for
     /// zero-polling `libc::poll(timeout = -1)`.
     pub fn mac_event_fd(&self) -> Option<RawFd> {
-        self.capture_backend
-            .event_fd()
-            .or_else(|| self.mac_backend.event_fd())
+        self.mac_backend.event_fd()
     }
 
     pub fn tracked_window_count(&self) -> usize {
@@ -183,7 +179,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         let mut ids: Vec<u32> = self.windows.keys().copied().collect();
         ids.sort_unstable_by_key(|id| {
             (
-                self.windows[id].bundle_id != "org.waycompose.EmbeddedWebView",
+                self.windows
+                    .get(id)
+                    .is_none_or(|w| w.bundle_id != "org.waycompose.EmbeddedWebView"),
                 *id,
             )
         });
@@ -373,13 +371,19 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     pub fn render_mode(&self, id: u32) -> Option<RenderMode> {
         let w = self.windows.get(&id)?;
         let mode = RenderMode::route(&w.bundle_id, true, self.fallback.contains(&id));
-        if mode == RenderMode::ZeroCopyScreenCapture
-            && !self
-                .capture_backend
-                .permission()
-                .unwrap_or(self.recording_active)
-        {
-            return Some(RenderMode::HolePunchDirect);
+        if mode == RenderMode::ZeroCopyScreenCapture {
+            // The owned Cocoa fixture is explicitly toggled by set_recording.
+            // Its backend can supply a test frame without screen recording access.
+            let enabled = if self.mac_backend.is_in_process_window(id) {
+                self.recording_active
+            } else {
+                self.capture_backend
+                    .permission()
+                    .unwrap_or(self.recording_active)
+            };
+            if !enabled {
+                return Some(RenderMode::HolePunchDirect);
+            }
         }
         Some(mode)
     }
@@ -396,10 +400,17 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         if let Some(proxy) = self.proxy.as_mut() {
             proxy.set_input_target(id, w.host_pid, w.macos_rect, self.display.scale);
         }
-        if self.capturing.contains_key(&id) && (!wanted || self.capturing[&id] != size) {
+        if self
+            .capturing
+            .get(&id)
+            .is_some_and(|current| !wanted || *current != size)
+        {
             self.capture_backend.stop_capture(id)?;
             self.capturing.remove(&id);
-            self.windows.get_mut(&id).unwrap().render_mode = ProxyMode::NoRenderPlane;
+            self.windows
+                .get_mut(&id)
+                .ok_or(io::ErrorKind::NotFound)?
+                .render_mode = ProxyMode::NoRenderPlane;
             if let Some(proxy) = self.proxy.as_mut() {
                 proxy.revert_to_no_render_plane(id)?;
             }
@@ -408,8 +419,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             match self.capture_backend.start_capture(id, size.0, size.1) {
                 Ok(CaptureStatus::Active) => {
                     self.capturing.insert(id, size);
-                    self.windows.get_mut(&id).unwrap().render_mode =
-                        ProxyMode::ZeroCopyScreenRecord;
+                    self.windows
+                        .get_mut(&id)
+                        .ok_or(io::ErrorKind::NotFound)?
+                        .render_mode = ProxyMode::ZeroCopyScreenRecord;
                 }
                 _ => {
                     self.fallback.insert(id);
@@ -597,7 +610,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             ) {
                 Ok(()) => {
                     let st = self.capture_backend.status(cg_window_id).as_str();
-                    let wjson = format_window_json(&self.windows[&cg_window_id], st);
+                    let Some(window) = self.windows.get(&cg_window_id) else {
+                        return format_err_reply("window not found");
+                    };
+                    let wjson = format_window_json(window, st);
                     format_ok_reply(&format!("\"window\":{wjson}"))
                 }
                 Err(e) => format_err_reply(&e.to_string()),
@@ -695,9 +711,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 ids.sort_unstable();
                 let items: Vec<String> = ids
                     .into_iter()
-                    .map(|id| {
+                    .filter_map(|id| {
                         let st = self.capture_backend.status(id).as_str();
-                        format_window_json(&self.windows[&id], st)
+                        Some(format_window_json(self.windows.get(&id)?, st))
                     })
                     .collect();
                 format_ok_reply(&format!(
@@ -714,7 +730,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     return format_err_reply("window not found");
                 };
                 let st = self.capture_backend.status(id).as_str();
-                let wjson = format_window_json(&self.windows[&id], st);
+                let Some(window) = self.windows.get(&id) else {
+                    return format_err_reply("window not found");
+                };
+                let wjson = format_window_json(window, st);
                 format_ok_reply(&format!("\"window\":{wjson}"))
             }
         }
@@ -1114,6 +1133,71 @@ mod policy_tests {
         .unwrap();
         b
     }
+    #[test]
+    fn test_cocoa_window_follows_kwin_recording_rpcs() {
+        const APP: &str = "macos-org.waycompose.test-cocoa-window";
+        for granted in [false, true] {
+            let mut mac = MockMacWindowBackend::new();
+            mac.mark_in_process(7);
+            let mut capture = MockCaptureBackend::new();
+            capture.permission = Some(granted);
+            let mut b = WindowBridge::new(
+                DisplayGeometry {
+                    kwin_origin_x: 100.0,
+                    kwin_origin_y: 120.0,
+                    ..Default::default()
+                },
+                WindowReconciler::default(),
+                None,
+                mac,
+                capture,
+            );
+            b.register_window(
+                7,
+                42,
+                "org.waycompose.test-cocoa-window",
+                "Waycompose Test Window",
+                Some(APP),
+                Rect::new(80, 80, 480, 320),
+            )
+            .unwrap();
+            let mut rpc = |line: &str| {
+                let reply = b.handle_ipc(IpcMessage::parse_line(line), Instant::now());
+                assert!(reply.contains(r#""ok":true"#), "{reply}");
+                b.step(Instant::now()).unwrap();
+                reply
+            };
+            rpc(r#"{"cmd":"ping"}"#);
+            let list = rpc(r#"{"cmd":"list_windows"}"#);
+            assert!(list.contains(r#""render_mode":"no_render_plane""#));
+            rpc(&format!(
+                r#"{{"event":"geometry","app_id":"{APP}","x":140,"y":90,"w":640,"h":420,"active":true,"minimized":false}}"#
+            ));
+            let state = format!(r#"{{"cmd":"get_window_state","app_id":"{APP}"}}"#);
+            let moved = rpc(&state);
+            assert!(moved.contains(r#""render_mode":"no_render_plane""#));
+            assert!(
+                moved.contains(r#""macos_rect":{"x":240.00,"y":210.00"#),
+                "{moved}"
+            );
+            rpc(r#"{"cmd":"set_recording","active":true}"#);
+            let on = rpc(&state);
+            assert!(
+                on.contains(r#""render_mode":"zero_copy_screen_record""#),
+                "{on}"
+            );
+            assert!(on.contains(r#""capture_status":"active""#));
+            rpc(r#"{"cmd":"set_recording","active":false}"#);
+            let off = rpc(&state);
+            assert!(off.contains(r#""render_mode":"no_render_plane""#));
+            assert!(off.contains(r#""capture_status":"idle""#));
+            assert!(!b.is_recording_active());
+            assert_eq!(b.capture_backend().active_capture_count(), 0);
+            assert!(b.capturing.is_empty());
+            assert_eq!(b.capture_backend().stop_calls, 1);
+        }
+    }
+
     #[test]
     fn protected_apps_never_start_capture() {
         for bundle in [

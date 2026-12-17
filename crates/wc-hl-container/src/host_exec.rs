@@ -541,6 +541,7 @@ fn set_one_rlimit_impl(
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: cur is writable rlimit storage for the selected resource.
     let clamped = if unsafe { libc::getrlimit(resource, &mut cur) } == 0 {
         (limit as libc::rlim_t).min(cur.rlim_max)
     } else {
@@ -550,6 +551,7 @@ fn set_one_rlimit_impl(
         rlim_cur: clamped,
         rlim_max: clamped,
     };
+    // SAFETY: rl is initialized and remains live through setrlimit.
     if unsafe { libc::setrlimit(resource, &rl) } != 0 {
         let err = std::io::Error::last_os_error()
             .raw_os_error()

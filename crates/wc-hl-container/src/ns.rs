@@ -358,6 +358,8 @@ pub struct ContainerState {
     pub native_gid: u32,
     pub cgroups: CgroupTree,
     pub procs: BTreeMap<i32, ProcessEntry>,
+    // Non-leader TIDs share the PID allocator but are never waitable children.
+    thread_groups: BTreeMap<i32, i32>,
     pub host_to_vpid: BTreeMap<i32, i32>,
     pub user_ns: BTreeMap<u64, UserNs>,
     pub uts_ns: BTreeMap<u64, UtsNs>,
@@ -405,6 +407,7 @@ impl ContainerState {
             native_gid,
             cgroups: CgroupTree::new(),
             procs: BTreeMap::new(),
+            thread_groups: BTreeMap::new(),
             host_to_vpid: BTreeMap::new(),
             user_ns,
             uts_ns,
@@ -439,18 +442,26 @@ impl ContainerState {
         cmdline: Vec<String>,
         clone_flags: u64,
     ) -> Result<(i32, Vec<CgroupEventChange>), i32> {
+        if clone_flags & CLONE_THREAD != 0 {
+            let tgid = parent_vpid.ok_or(-libc::ESRCH)?;
+            let leader = self.procs.get(&tgid).ok_or(-libc::ESRCH)?;
+            if leader.state != ProcState::Running || leader.host_pid != host_pid {
+                return Err(-libc::ESRCH);
+            }
+            let tid = self.alloc_vpid();
+            self.thread_groups.insert(tid, tgid);
+            return Ok((tid, Vec::new()));
+        }
         // If the parent pre-registered this child's host PID before returning
         // from clone/fork, reuse that exact vpid when the child connects.
-        if host_pid > 0 {
-            if let Some(&existing_vpid) = self.host_to_vpid.get(&host_pid) {
-                if self
-                    .procs
-                    .get(&existing_vpid)
-                    .is_some_and(|p| p.state == ProcState::Running)
-                {
-                    return Ok((existing_vpid, Vec::new()));
-                }
-            }
+        if host_pid > 0
+            && let Some(&existing_vpid) = self.host_to_vpid.get(&host_pid)
+            && self
+                .procs
+                .get(&existing_vpid)
+                .is_some_and(|p| p.state == ProcState::Running)
+        {
+            return Ok((existing_vpid, Vec::new()));
         }
         let vpid = self.alloc_vpid();
         let (vppid, pgid, sid, mut ns, caps, nnp, smode, sfilt, host_exec_caps, cgroup_path, vcred) =
@@ -634,6 +645,7 @@ impl ContainerState {
         cmdline: Vec<String>,
     ) -> Result<(), i32> {
         let proc = self.procs.get_mut(&vpid).ok_or(-libc::ESRCH)?;
+        self.thread_groups.retain(|_, group| *group != vpid);
         proc.comm = comm;
         proc.exe = exe;
         proc.cmdline = cmdline;
@@ -804,6 +816,10 @@ impl ContainerState {
         vpid: i32,
         wait_status: i32,
     ) -> Result<(i32, Vec<CgroupEventChange>), i32> {
+        if let Some(tgid) = self.thread_groups.remove(&vpid) {
+            return Ok((tgid, Vec::new()));
+        }
+        self.thread_groups.retain(|_, group| *group != vpid);
         let reaper = self.find_reaper(vpid);
         let children: Vec<i32> = self
             .procs
@@ -1054,7 +1070,9 @@ impl ContainerState {
             first.parse::<i32>().map_err(|_| -libc::ENOENT)?
         };
 
-        let proc = self.procs.get(&target_vpid).ok_or(-libc::ENOENT)?;
+        let mut tid = target_vpid;
+        let target_vpid = self.proc_tgid(tid)?;
+        let proc = self.procs.get(&target_vpid).ok_or(-libc::ESRCH)?;
         let user_ns = self.user_ns.get(&proc.ns.user);
         let uid = UserNs::map_from_native(
             user_ns.and_then(|u| u.uid_map.as_deref()),
@@ -1067,12 +1085,18 @@ impl ContainerState {
 
         let rest = if let Some(after_task) = rest.strip_prefix("task/") {
             let mut tparts = after_task.splitn(2, '/');
-            let _tid_str = tparts.next().unwrap_or("");
+            tid = tparts.next().unwrap_or("").parse().map_err(|_| -libc::ENOENT)?;
+            if self.proc_tgid(tid)? != target_vpid {
+                return Err(-libc::ENOENT);
+            }
             tparts.next().unwrap_or("")
         } else {
             rest
         };
 
+        let thread_count = || {
+            1 + self.thread_groups.values().filter(|&&group| group == target_vpid).count()
+        };
         match rest {
             "cgroup" => {
                 let cg = self.cgroups.cgroup_of_pid(target_vpid);
@@ -1095,8 +1119,8 @@ impl ContainerState {
                     ProcState::Zombie(_) => 'Z',
                 };
                 Ok(format!(
-                    "{} ({}) {} {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-                    proc.vpid, proc.comm, state_ch, proc.vppid, proc.pgid, proc.sid
+                    "{} ({}) {} {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {} 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                    tid, proc.comm, state_ch, proc.vppid, proc.pgid, proc.sid, thread_count()
                 )
                 .into_bytes())
             }
@@ -1112,13 +1136,14 @@ impl ContainerState {
                         (uid, uid, uid, uid, gid, gid, gid, gid)
                     };
                 let s = format!(
-                    "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{ruid}\t{euid}\t{suid}\t{fsuid}\nGid:\t{rgid}\t{egid}\t{sgid}\t{fsgid}\nNSpid:\t{}\nVmPeak:\t0 kB\nVmSize:\t0 kB\nVmRSS:\t0 kB\nThreads:\t1\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n",
+                    "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{ruid}\t{euid}\t{suid}\t{fsuid}\nGid:\t{rgid}\t{egid}\t{sgid}\t{fsgid}\nNSpid:\t{}\nVmPeak:\t0 kB\nVmSize:\t0 kB\nVmRSS:\t0 kB\nThreads:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n",
                     proc.comm,
                     state_str,
                     proc.vpid,
-                    proc.vpid,
+                    tid,
                     proc.vppid,
-                    proc.vpid,
+                    tid,
+                    thread_count(),
                     proc.caps.inheritable,
                     proc.caps.permitted,
                     proc.caps.effective,
@@ -1150,7 +1175,7 @@ impl ContainerState {
             "loginuid" => Ok(b"4294967295\n".to_vec()),
             "sessionid" => Ok(b"4294967295\n".to_vec()),
             "oom_score_adj" => Ok(b"0\n".to_vec()),
-            "sched" => Ok(format!("{} ({}, #threads: 1)\n", proc.comm, proc.vpid).into_bytes()),
+            "sched" => Ok(format!("{} ({}, #threads: {})\n", proc.comm, tid, thread_count()).into_bytes()),
             "setgroups" => {
                 let denied = user_ns.is_some_and(|u| u.setgroups_denied);
                 Ok(if denied { b"deny\n".to_vec() } else { b"allow\n".to_vec() })
@@ -1239,6 +1264,11 @@ impl ContainerState {
         }
     }
 
+    fn proc_tgid(&self, tid: i32) -> Result<i32, i32> {
+        let tgid = self.thread_groups.get(&tid).copied().unwrap_or(tid);
+        self.procs.contains_key(&tgid).then_some(tgid).ok_or(-libc::ENOENT)
+    }
+
     pub fn proc_readdir(&self, path: &str) -> Result<Vec<VfsDirEntry>, i32> {
         let norm = CgroupTree::normalize(path)?;
         if norm == "/proc" {
@@ -1274,21 +1304,23 @@ impl ContainerState {
         }
         if let Some(rel) = norm.strip_prefix("/proc/") {
             if let Some(pid_str) = rel.strip_suffix("/task") {
-                let vpid = pid_str.parse::<i32>().map_err(|_| -libc::ENOENT)?;
-                if !self.procs.contains_key(&vpid) {
-                    return Err(-libc::ENOENT);
-                }
-                return Ok(vec![VfsDirEntry {
-                    name: vpid.to_string(),
-                    ino: 0x2800_0000 + (vpid as u64),
-                    kind: VfsEntryKind::Dir,
-                }]);
+                let tid = pid_str.parse::<i32>().map_err(|_| -libc::ENOENT)?;
+                let tgid = self.proc_tgid(tid)?;
+                let workers = self.thread_groups.iter().filter_map(|(&tid, &group)| {
+                    (group == tgid).then_some(tid)
+                });
+                return Ok(std::iter::once(tgid)
+                    .chain(workers)
+                    .map(|tid| VfsDirEntry {
+                        name: tid.to_string(),
+                        ino: 0x2800_0000 + (tid as u64),
+                        kind: VfsEntryKind::Dir,
+                    })
+                    .collect());
             }
             if !rel.contains('/') {
                 let vpid = rel.parse::<i32>().map_err(|_| -libc::ENOENT)?;
-                if !self.procs.contains_key(&vpid) {
-                    return Err(-libc::ENOENT);
-                }
+                self.proc_tgid(vpid)?;
                 let pid_entries = [
                     ("stat", VfsEntryKind::File),
                     ("status", VfsEntryKind::File),
@@ -1498,6 +1530,41 @@ mod tests {
         let (_, kill_vpids) = st.cgroups.write_file("/app.slice/cgroup.kill", b"1", p1).unwrap();
         assert!(kill_vpids.contains(&native_vpid));
         assert_eq!(st.resolve_host_pid(native_vpid).unwrap(), 9001);
+    }
+
+    #[test]
+    fn proc_task_from_non_leader_tracks_live_group() {
+        let mut st = ContainerState::new("tasks".into(), 501, 20);
+        let mut register = |host, parent, flags| {
+            st.register_process(host, parent, "netd".into(), String::new(), vec![], flags)
+                .unwrap().0
+        };
+        let leader = register(101, None, 0);
+        let tid = register(101, Some(leader), CLONE_THREAD);
+        let other = register(102, Some(leader), 0);
+        let unrelated = register(102, Some(other), CLONE_THREAD);
+        let sibling = register(101, Some(leader), CLONE_THREAD);
+        let tasks = |st: &ContainerState, id| {
+            st.proc_readdir(&format!("/proc/{id}/task")).map(|entries| {
+                entries.into_iter().map(|e| e.name.parse::<i32>().unwrap()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(tasks(&st, tid), Ok(vec![leader, tid, sibling]));
+        assert_eq!(tasks(&st, leader), tasks(&st, tid));
+        assert!(st.proc_read(other, &format!("/proc/{tid}/comm")).is_ok());
+        let status = st.proc_read(other, &format!("/proc/{tid}/task/{sibling}/status")).unwrap();
+        let status = String::from_utf8(status).unwrap();
+        assert!(status.contains(&format!("Tgid:\t{leader}\nPid:\t{sibling}\n")));
+        assert!(status.contains("Threads:\t3\n"));
+        assert!(!st.procs.contains_key(&tid));
+        st.process_exit(sibling, 0).unwrap();
+        assert_eq!(tasks(&st, sibling), Err(-libc::ENOENT));
+        assert_eq!(tasks(&st, tid), Ok(vec![leader, tid]));
+        st.update_exec(leader, "new".into(), String::new(), vec![]).unwrap();
+        assert_eq!(tasks(&st, tid), Err(-libc::ENOENT));
+        assert_eq!(tasks(&st, leader), Ok(vec![leader]));
+        st.process_exit(other, 0).unwrap();
+        assert_eq!(tasks(&st, unrelated), Err(-libc::ENOENT));
     }
 
     #[test]

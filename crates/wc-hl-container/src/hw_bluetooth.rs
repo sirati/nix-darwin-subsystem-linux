@@ -484,16 +484,23 @@ impl MockBluetoothBackend {
     }
 
     pub fn set_nearby_devices(&self, nearby: Vec<BtDeviceInfo>) {
-        self.inner.lock().unwrap().nearby_devices = nearby;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nearby_devices = nearby;
     }
 
     pub fn set_power_control_supported(&self, supported: bool) {
-        self.inner.lock().unwrap().adapter.power_control_supported = supported;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adapter
+            .power_control_supported = supported;
     }
 
     pub fn inject_battery_update(&self, address: &str, percentage: Option<u8>) {
         let norm = normalize_bt_address(address);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(dev) = g.devices.get_mut(&norm) {
             dev.battery_percentage = percentage;
         }
@@ -513,7 +520,7 @@ impl MockBluetoothBackend {
 
 impl BluetoothBackend for MockBluetoothBackend {
     fn snapshot(&self) -> BtSnapshot {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         BtSnapshot {
             adapter: g.adapter.clone(),
             devices: g.devices.values().cloned().collect(),
@@ -521,7 +528,7 @@ impl BluetoothBackend for MockBluetoothBackend {
     }
 
     fn set_powered(&self, powered: bool) -> Result<bool, BtError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.adapter.power_control_supported {
             return Err(BtError::NotSupported(
                 "IOBluetoothPreferenceSetControllerPowerState unavailable (read-only fallback)"
@@ -541,7 +548,7 @@ impl BluetoothBackend for MockBluetoothBackend {
     }
 
     fn start_discovery(&self) -> Result<(), BtError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.adapter.powered {
             return Err(BtError::NotReady);
         }
@@ -552,8 +559,8 @@ impl BluetoothBackend for MockBluetoothBackend {
         let nearby = g.nearby_devices.clone();
         for d in nearby {
             let key = normalize_bt_address(&d.address);
-            if !g.devices.contains_key(&key) {
-                g.devices.insert(key, d.clone());
+            if let std::collections::btree_map::Entry::Vacant(e) = g.devices.entry(key) {
+                e.insert(d.clone());
                 Self::broadcast(&mut g, BtEvent::DeviceAdded(d));
             }
         }
@@ -562,7 +569,7 @@ impl BluetoothBackend for MockBluetoothBackend {
     }
 
     fn stop_discovery(&self) -> Result<(), BtError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.adapter.discovering = false;
         Self::broadcast(&mut g, BtEvent::DiscoveryChanged(false));
         Ok(())
@@ -570,7 +577,7 @@ impl BluetoothBackend for MockBluetoothBackend {
 
     fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
         let norm = normalize_bt_address(address);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.adapter.powered {
             return Err(BtError::NotReady);
         }
@@ -588,7 +595,7 @@ impl BluetoothBackend for MockBluetoothBackend {
 
     fn remove_device(&self, address: &str) -> Result<(), BtError> {
         let norm = normalize_bt_address(address);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.devices.remove(&norm).is_none() {
             return Err(BtError::DoesNotExist(norm));
         }
@@ -598,7 +605,7 @@ impl BluetoothBackend for MockBluetoothBackend {
 
     fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
         let norm = normalize_bt_address(address);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.adapter.powered {
             return Err(BtError::NotReady);
         }
@@ -617,7 +624,7 @@ impl BluetoothBackend for MockBluetoothBackend {
 
     fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
         let norm = normalize_bt_address(address);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let dev = g
             .devices
             .get_mut(&norm)
@@ -633,7 +640,7 @@ impl BluetoothBackend for MockBluetoothBackend {
 
     fn set_trusted(&self, address: &str, trusted: bool) -> Result<BtDeviceInfo, BtError> {
         let norm = normalize_bt_address(address);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let dev = g
             .devices
             .get_mut(&norm)
@@ -646,7 +653,7 @@ impl BluetoothBackend for MockBluetoothBackend {
 
     fn set_alias(&self, address: &str, alias: &str) -> Result<BtDeviceInfo, BtError> {
         let norm = normalize_bt_address(address);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let dev = g
             .devices
             .get_mut(&norm)
@@ -658,7 +665,11 @@ impl BluetoothBackend for MockBluetoothBackend {
     }
 
     fn start_observing(&self, tx: mpsc::Sender<BtEvent>) -> Result<BtObserverGuard, BtError> {
-        self.inner.lock().unwrap().subscribers.push(tx);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribers
+            .push(tx);
         Ok(BtObserverGuard::noop())
     }
 }
@@ -702,14 +713,17 @@ pub mod macos {
     const K_BT_HCI_POWER_STATE_ON: c_int = 1;
 
     unsafe fn open_lib(path: &CStr) -> *mut c_void {
+        // SAFETY: The caller supplies a trusted framework path as a NUL-terminated C string.
         unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_LOCAL) }
     }
 
     unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        // SAFETY: The caller keeps the image loaded and name is NUL-terminated.
         let p = unsafe { dlsym(handle, name.as_ptr()) };
         if p.is_null() {
             None
         } else {
+            // SAFETY: The caller selects the matching pointer-sized function type for this symbol.
             Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
         }
     }
@@ -786,10 +800,12 @@ pub mod macos {
 
     // SAFETY: Function pointers and immutable framework handles are safe across threads.
     unsafe impl Send for BtMacApi {}
+    // SAFETY: Shared access only reads immutable symbols from process-lifetime images.
     unsafe impl Sync for BtMacApi {}
 
     impl BtMacApi {
         fn load() -> Option<Self> {
+            // SAFETY: Only system frameworks are opened. The table stores their exact C signatures and keeps the images loaded.
             unsafe {
                 let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
                 let foundation =
@@ -874,6 +890,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_ptr(&self, obj: *mut c_void, sel: &CStr) -> *mut c_void {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                     std::mem::transmute(self.objc_msg_send);
@@ -882,6 +899,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_void(&self, obj: *mut c_void, sel: &CStr) {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
                     std::mem::transmute(self.objc_msg_send);
@@ -890,6 +908,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_bool(&self, obj: *mut c_void, sel: &CStr) -> bool {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
                     std::mem::transmute(self.objc_msg_send);
@@ -898,6 +917,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_i32(&self, obj: *mut c_void, sel: &CStr) -> i32 {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
                     std::mem::transmute(self.objc_msg_send);
@@ -906,6 +926,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_u32(&self, obj: *mut c_void, sel: &CStr) -> u32 {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32 =
                     std::mem::transmute(self.objc_msg_send);
@@ -914,6 +935,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_i8(&self, obj: *mut c_void, sel: &CStr) -> i8 {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
                     std::mem::transmute(self.objc_msg_send);
@@ -922,6 +944,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_isize(&self, obj: *mut c_void, sel: &CStr) -> isize {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
                     std::mem::transmute(self.objc_msg_send);
@@ -930,6 +953,7 @@ pub mod macos {
         }
 
         unsafe fn msg1_ptr(&self, obj: *mut c_void, sel: &CStr, a1: *mut c_void) -> *mut c_void {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
                     std::mem::transmute(self.objc_msg_send);
@@ -938,6 +962,7 @@ pub mod macos {
         }
 
         unsafe fn msg1_usize_ptr(&self, obj: *mut c_void, sel: &CStr, a1: usize) -> *mut c_void {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
                     std::mem::transmute(self.objc_msg_send);
@@ -952,6 +977,7 @@ pub mod macos {
             a1: *mut c_void,
             a2: *mut c_void,
         ) -> *mut c_void {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(
                     *mut c_void,
@@ -967,6 +993,7 @@ pub mod macos {
             if obj.is_null() {
                 return None;
             }
+            // SAFETY: The caller lends an NSString and UTF8String is copied before the borrow ends.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
                     std::mem::transmute(self.objc_msg_send);
@@ -983,6 +1010,7 @@ pub mod macos {
             let Ok(cs) = CString::new(s) else {
                 return ptr::null_mut();
             };
+            // SAFETY: The NSString factory copies the NUL-terminated bytes during this call.
             unsafe {
                 let cls = (self.objc_get_class)(c"NSString".as_ptr());
                 if cls.is_null() {
@@ -999,8 +1027,10 @@ pub mod macos {
         }
 
         unsafe fn cf_dict_get_string(&self, dict: CFDictionaryRef, key: &CStr) -> Option<String> {
+            // SAFETY: The borrowed dictionary remains live while the checked CFString is copied.
             unsafe {
-                let k = (self.cf_string_create)(ptr::null(), key.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+                let k =
+                    (self.cf_string_create)(ptr::null(), key.as_ptr(), K_CF_STRING_ENCODING_UTF8);
                 if k.is_null() {
                     return None;
                 }
@@ -1029,8 +1059,10 @@ pub mod macos {
         }
 
         unsafe fn cf_dict_get_i64(&self, dict: CFDictionaryRef, key: &CStr) -> Option<i64> {
+            // SAFETY: The borrowed dictionary owns the checked CFNumber and the output is a writable i64.
             unsafe {
-                let k = (self.cf_string_create)(ptr::null(), key.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+                let k =
+                    (self.cf_string_create)(ptr::null(), key.as_ptr(), K_CF_STRING_ENCODING_UTF8);
                 if k.is_null() {
                     return None;
                 }
@@ -1056,6 +1088,7 @@ pub mod macos {
         /// Query IORegistry `AppleDeviceManagementHIDEventService` for Bluetooth device battery percentages.
         unsafe fn read_hid_batteries(&self) -> BTreeMap<String, u8> {
             let mut out = BTreeMap::new();
+            // SAFETY: The matching API consumes its dictionary and each iterator result is released after inspection.
             unsafe {
                 let matching =
                     (self.io_service_matching)(c"AppleDeviceManagementHIDEventService".as_ptr());
@@ -1085,12 +1118,11 @@ pub mod macos {
                     ) == 0
                         && !props.is_null()
                     {
-                        if let Some(addr) = self.cf_dict_get_string(props, c"DeviceAddress") {
-                            if let Some(pct) = self.cf_dict_get_i64(props, c"BatteryPercent") {
-                                if (0..=100).contains(&pct) {
-                                    out.insert(normalize_bt_address(&addr), pct as u8);
-                                }
-                            }
+                        if let Some(addr) = self.cf_dict_get_string(props, c"DeviceAddress")
+                            && let Some(pct) = self.cf_dict_get_i64(props, c"BatteryPercent")
+                            && (0..=100).contains(&pct)
+                        {
+                            out.insert(normalize_bt_address(&addr), pct as u8);
                         }
                         (self.cf_release)(props);
                     }
@@ -1109,9 +1141,9 @@ pub mod macos {
             if dev.is_null() {
                 return None;
             }
+            // SAFETY: The device is borrowed during the synchronous IOBluetooth getter calls.
             unsafe {
-                let addr_raw = self
-                    .ns_string_to_rust(self.msg0_ptr(dev, c"addressString"))?;
+                let addr_raw = self.ns_string_to_rust(self.msg0_ptr(dev, c"addressString"))?;
                 let address = normalize_bt_address(&addr_raw);
                 let name = self
                     .ns_string_to_rust(self.msg0_ptr(dev, c"nameOrAddress"))
@@ -1133,6 +1165,7 @@ pub mod macos {
         }
 
         unsafe fn device_for_address(&self, address: &str) -> *mut c_void {
+            // SAFETY: The temporary NSString survives the IOBluetoothDevice lookup.
             unsafe {
                 let cls = (self.objc_get_class)(c"IOBluetoothDevice".as_ptr());
                 if cls.is_null() {
@@ -1162,7 +1195,9 @@ pub mod macos {
         if refcon.is_null() {
             return;
         }
+        // SAFETY: The registration keeps this boxed observer context alive until removal.
         let ctx = unsafe { &*(refcon as *const BtObserverCtx) };
+        // SAFETY: IOKit lends the service while its properties are copied and inspected.
         unsafe {
             let mut props: CFDictionaryRef = ptr::null();
             if (ctx.api.io_registry_entry_create_cf_properties)(
@@ -1192,7 +1227,9 @@ pub mod macos {
         if refcon.is_null() {
             return;
         }
+        // SAFETY: The registration keeps this boxed observer context alive until removal.
         let ctx = unsafe { &*(refcon as *const BtObserverCtx) };
+        // SAFETY: The matching callback receives a live iterator and retains registrations until teardown.
         unsafe {
             loop {
                 let svc = (ctx.api.io_iterator_next)(iter);
@@ -1211,7 +1248,10 @@ pub mod macos {
                 ) == 0
                     && notif != 0
                 {
-                    ctx.interest_handles.lock().unwrap().push(notif);
+                    ctx.interest_handles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(notif);
                 }
                 hid_battery_interest_cb(refcon, svc, 0, ptr::null_mut());
                 let _ = (ctx.api.io_object_release)(svc);
@@ -1225,6 +1265,7 @@ pub mod macos {
         _notif: *mut c_void,
         device: *mut c_void,
     ) {
+        // SAFETY: The IOBluetooth callback lends the device while its properties are copied.
         dispatch_bt_observer(this, |ctx| unsafe {
             let batteries = ctx.api.read_hid_batteries();
             if let Some(info) = ctx.api.parse_io_bt_device(device, &batteries) {
@@ -1246,6 +1287,7 @@ pub mod macos {
         _notif: *mut c_void,
         device: *mut c_void,
     ) {
+        // SAFETY: The IOBluetooth callback lends the device while its properties are copied.
         dispatch_bt_observer(this, |ctx| unsafe {
             let batteries = ctx.api.read_hid_batteries();
             if let Some(mut info) = ctx.api.parse_io_bt_device(device, &batteries) {
@@ -1261,6 +1303,7 @@ pub mod macos {
         _sender: *mut c_void,
         device: *mut c_void,
     ) {
+        // SAFETY: The IOBluetooth callback lends the device while its properties are copied.
         dispatch_bt_observer(this, |ctx| unsafe {
             let batteries = ctx.api.read_hid_batteries();
             if let Some(info) = ctx.api.parse_io_bt_device(device, &batteries) {
@@ -1285,6 +1328,7 @@ pub mod macos {
         if this.is_null() {
             return;
         }
+        // SAFETY: The registered observer stores a live BtObserverCtx under BT_OBSERVER_CTX_KEY.
         unsafe {
             let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
             if objc.is_null() {
@@ -1325,6 +1369,7 @@ pub mod macos {
         }
 
         fn read_adapter(&self) -> BtAdapterInfo {
+            // SAFETY: The shared IOBluetooth host controller owns the values returned by these getters.
             unsafe {
                 let cls = (self.api.objc_get_class)(c"IOBluetoothHostController".as_ptr());
                 if cls.is_null() {
@@ -1367,6 +1412,7 @@ pub mod macos {
         fn snapshot(&self) -> BtSnapshot {
             let adapter = self.read_adapter();
             let mut devices = Vec::new();
+            // SAFETY: The backend owns the framework table and copies borrowed device properties before returning.
             unsafe {
                 let batteries = self.api.read_hid_batteries();
                 let cls = (self.api.objc_get_class)(c"IOBluetoothDevice".as_ptr());
@@ -1393,6 +1439,7 @@ pub mod macos {
                         .to_string(),
                 ));
             };
+            // SAFETY: The resolved power setter takes an integer Bluetooth power state.
             unsafe {
                 set_pwr(c_int::from(powered));
             }
@@ -1403,10 +1450,14 @@ pub mod macos {
             if !self.read_adapter().powered {
                 return Err(BtError::NotReady);
             }
-            let mut guard = self.active_inquiry.lock().unwrap();
+            let mut guard = self
+                .active_inquiry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if *guard != 0 {
                 return Err(BtError::InProgress);
             }
+            // SAFETY: The inquiry is initialized and retained before its delegate is used.
             unsafe {
                 let cls = (self.api.objc_get_class)(c"IOBluetoothDeviceInquiry".as_ptr());
                 if cls.is_null() {
@@ -1433,10 +1484,14 @@ pub mod macos {
         }
 
         fn stop_discovery(&self) -> Result<(), BtError> {
-            let mut guard = self.active_inquiry.lock().unwrap();
+            let mut guard = self
+                .active_inquiry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let raw = std::mem::replace(&mut *guard, 0);
             self.discovering.store(false, Ordering::Relaxed);
             if raw != 0 {
+                // SAFETY: Taking the inquiry slot transfers its retained object for stop and release.
                 unsafe {
                     let inq = raw as *mut c_void;
                     let _ = self.api.msg0_i32(inq, c"stop");
@@ -1447,6 +1502,7 @@ pub mod macos {
         }
 
         fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+            // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
                 let dev = self.api.device_for_address(address);
                 if dev.is_null() {
@@ -1476,6 +1532,7 @@ pub mod macos {
         }
 
         fn remove_device(&self, address: &str) -> Result<(), BtError> {
+            // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
                 let dev = self.api.device_for_address(address);
                 if dev.is_null() {
@@ -1483,12 +1540,13 @@ pub mod macos {
                 }
                 let _ = self.api.msg0_i32(dev, c"closeConnection");
                 // Private/legacy unpair selector if present on IOBluetoothDevice.
-                let _ = self.api.msg0_void(dev, c"remove");
+                self.api.msg0_void(dev, c"remove");
                 Ok(())
             }
         }
 
         fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+            // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
                 let dev = self.api.device_for_address(address);
                 if dev.is_null() {
@@ -1509,6 +1567,7 @@ pub mod macos {
         }
 
         fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+            // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
                 let dev = self.api.device_for_address(address);
                 if dev.is_null() {
@@ -1528,8 +1587,11 @@ pub mod macos {
         }
 
         fn set_trusted(&self, address: &str, trusted: bool) -> Result<BtDeviceInfo, BtError> {
+            // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
             let batteries = unsafe { self.api.read_hid_batteries() };
+            // SAFETY: The device lookup borrows the address only for this call.
             let dev = unsafe { self.api.device_for_address(address) };
+            // SAFETY: The device remains borrowed from the lookup through property collection.
             let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
                 .ok_or_else(|| BtError::DoesNotExist(address.to_string()))?;
             info.trusted = trusted;
@@ -1537,8 +1599,11 @@ pub mod macos {
         }
 
         fn set_alias(&self, address: &str, alias: &str) -> Result<BtDeviceInfo, BtError> {
+            // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
             let batteries = unsafe { self.api.read_hid_batteries() };
+            // SAFETY: The device lookup borrows the address only for this call.
             let dev = unsafe { self.api.device_for_address(address) };
+            // SAFETY: The device remains borrowed from the lookup through property collection.
             let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
                 .ok_or_else(|| BtError::DoesNotExist(address.to_string()))?;
             info.alias = alias.to_string();
@@ -1557,6 +1622,7 @@ pub mod macos {
 
             thread::Builder::new()
                 .name("wc-bt-observer".to_string())
+                // SAFETY: The observer thread owns the context and registrations until its run loop stops.
                 .spawn(move || unsafe {
                     let notify_port = (api.io_notification_port_create)(K_IO_MAIN_PORT_DEFAULT);
                     let ctx = Box::new(BtObserverCtx {
@@ -1568,7 +1634,7 @@ pub mod macos {
                     let ctx_ptr = Box::into_raw(ctx);
 
                     let rl = (api.cf_run_loop_get_current)();
-                    *rl_slot_bg.lock().unwrap() = rl as usize;
+                    *rl_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = rl as usize;
 
                     // 1. Register IOKit AppleDeviceManagementHIDEventService battery notifications (0 Hz).
                     let mut match_iter: IoIteratorT = 0;
@@ -1669,7 +1735,12 @@ pub mod macos {
                         let _ = (api.io_object_release)(match_iter);
                     }
                     let ctx_owned = Box::from_raw(ctx_ptr);
-                    for h in ctx_owned.interest_handles.lock().unwrap().drain(..) {
+                    for h in ctx_owned
+                        .interest_handles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain(..)
+                    {
                         let _ = (api.io_object_release)(h);
                     }
                     if !notify_port.is_null() {
@@ -1681,8 +1752,9 @@ pub mod macos {
             Ok(BtObserverGuard::new(
                 stop_flag,
                 Box::new(move || {
-                    let rl = *rl_slot.lock().unwrap();
+                    let rl = *rl_slot.lock().unwrap_or_else(|e| e.into_inner());
                     if rl != 0 {
+                        // SAFETY: The observer publishes the run loop while it is live and CFRunLoopStop is thread-safe.
                         unsafe {
                             (api_stop.cf_run_loop_stop)(rl as CFRunLoopRef);
                         }
@@ -1838,8 +1910,12 @@ impl DbusWriter {
         self.align(elem_align);
         let start = self.buf.len();
         f(self);
-        let byte_len = (self.buf.len() - start) as u32;
-        self.buf[len_pos..len_pos + 4].copy_from_slice(&self.endian.u32_to_bytes(byte_len));
+        // The callback can replace the writer, invalidating the reserved length field.
+        if let Some(byte_len) = self.buf.len().checked_sub(start)
+            && let Some(field) = self.buf.get_mut(len_pos..len_pos + 4)
+        {
+            field.copy_from_slice(&self.endian.u32_to_bytes(byte_len as u32));
+        }
     }
 
     pub fn put_dict_entry_sv<F>(&mut self, key: &str, f: F)
@@ -1952,7 +2028,10 @@ impl<'a> DbusReader<'a> {
 
     pub fn get_u16(&mut self) -> io::Result<u16> {
         self.align(2)?;
-        let b: [u8; 2] = self.take(2)?.try_into().unwrap();
+        let b: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         Ok(self.endian.u16_from_bytes(b))
     }
 
@@ -1962,7 +2041,10 @@ impl<'a> DbusReader<'a> {
 
     pub fn get_u32(&mut self) -> io::Result<u32> {
         self.align(4)?;
-        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        let b: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         Ok(self.endian.u32_from_bytes(b))
     }
 
@@ -2172,9 +2254,21 @@ impl DbusMessage {
         let endian = DbusEndian::from_byte(raw[0])?;
         let msg_type = raw[1];
         let flags = raw[2];
-        let body_len = endian.u32_from_bytes(raw[4..8].try_into().unwrap()) as usize;
-        let serial = endian.u32_from_bytes(raw[8..12].try_into().unwrap());
-        let fields_len = endian.u32_from_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let body_len = endian.u32_from_bytes(
+            raw[4..8]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
+        let serial = endian.u32_from_bytes(
+            raw[8..12]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
+        let fields_len = endian.u32_from_bytes(
+            raw[12..16]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
         let fields_end = 16 + fields_len;
         let body_start = align_up(fields_end, 8);
         let total = body_start + body_len;
@@ -2315,11 +2409,11 @@ impl<B: BluetoothBackend> BluezService<B> {
                     } else if old_bat.is_some() && new_bat.is_none() {
                         let p = dev.object_path(&self.adapter.path);
                         sigs.push(self.sig_interfaces_removed(&p, &[BLUEZ_BATTERY_IFACE]));
-                    } else if old_bat != new_bat {
-                        if let Some(pct) = new_bat {
-                            let p = dev.object_path(&self.adapter.path);
-                            sigs.push(self.sig_battery_props_changed(&p, pct));
-                        }
+                    } else if old_bat != new_bat
+                        && let Some(pct) = new_bat
+                    {
+                        let p = dev.object_path(&self.adapter.path);
+                        sigs.push(self.sig_battery_props_changed(&p, pct));
                     }
                 }
                 _ => {}
@@ -2390,11 +2484,11 @@ impl<B: BluetoothBackend> BluezService<B> {
                         {
                             let p = dev.object_path(&self.adapter.path);
                             sigs.push(self.sig_interfaces_removed(&p, &[BLUEZ_BATTERY_IFACE]));
-                        } else if prev.battery_percentage != dev.battery_percentage {
-                            if let Some(pct) = dev.battery_percentage {
-                                let p = dev.object_path(&self.adapter.path);
-                                sigs.push(self.sig_battery_props_changed(&p, pct));
-                            }
+                        } else if prev.battery_percentage != dev.battery_percentage
+                            && let Some(pct) = dev.battery_percentage
+                        {
+                            let p = dev.object_path(&self.adapter.path);
+                            sigs.push(self.sig_battery_props_changed(&p, pct));
                         }
                     }
                 }
@@ -2491,10 +2585,10 @@ impl<B: BluetoothBackend> BluezService<B> {
         }
 
         // org.bluez.Device1 on /org/bluez/hci0/dev_XX_XX_XX_XX_XX_XX
-        if let Some(addr) = address_from_device_path(path) {
-            if iface == BLUEZ_DEVICE_IFACE || iface.is_empty() {
-                return self.handle_device_method(msg, &addr, member);
-            }
+        if let Some(addr) = address_from_device_path(path)
+            && (iface == BLUEZ_DEVICE_IFACE || iface.is_empty())
+        {
+            return self.handle_device_method(msg, &addr, member);
         }
 
         self.reply_err(
@@ -2775,30 +2869,30 @@ impl<B: BluetoothBackend> BluezService<B> {
             };
         }
 
-        if let Some(addr) = address_from_device_path(path) {
-            if iface == BLUEZ_DEVICE_IFACE {
-                return match (prop.as_str(), val) {
-                    ("Trusted", DbusVal::Bool(t)) => match self.backend.set_trusted(&addr, t) {
-                        Ok(_) => {
-                            let mut sigs = self.refresh_from_backend();
-                            let mut out = self.reply_empty(msg);
-                            out.append(&mut sigs);
-                            out
-                        }
-                        Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
-                    },
-                    ("Alias", DbusVal::Str(a)) => match self.backend.set_alias(&addr, &a) {
-                        Ok(_) => {
-                            let mut sigs = self.refresh_from_backend();
-                            let mut out = self.reply_empty(msg);
-                            out.append(&mut sigs);
-                            out
-                        }
-                        Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
-                    },
-                    _ => self.reply_err(msg, ERR_PROPERTY_READ_ONLY, &prop),
-                };
-            }
+        if let Some(addr) = address_from_device_path(path)
+            && iface == BLUEZ_DEVICE_IFACE
+        {
+            return match (prop.as_str(), val) {
+                ("Trusted", DbusVal::Bool(t)) => match self.backend.set_trusted(&addr, t) {
+                    Ok(_) => {
+                        let mut sigs = self.refresh_from_backend();
+                        let mut out = self.reply_empty(msg);
+                        out.append(&mut sigs);
+                        out
+                    }
+                    Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
+                },
+                ("Alias", DbusVal::Str(a)) => match self.backend.set_alias(&addr, &a) {
+                    Ok(_) => {
+                        let mut sigs = self.refresh_from_backend();
+                        let mut out = self.reply_empty(msg);
+                        out.append(&mut sigs);
+                        out
+                    }
+                    Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
+                },
+                _ => self.reply_err(msg, ERR_PROPERTY_READ_ONLY, &prop),
+            };
         }
 
         self.reply_err(msg, ERR_UNKNOWN_OBJECT, path)

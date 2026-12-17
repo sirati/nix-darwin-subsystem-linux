@@ -17,6 +17,13 @@ fn v4(a: Ipv4Addr) -> u32 {
 impl NetSnapshot {
     pub fn read(&self, path: &str) -> Result<String> {
         let mut out = String::new();
+        if path == "/sys/class/net" {
+            for i in &self.interfaces {
+                out.push_str(&i.name);
+                out.push('\0');
+            }
+            return Ok(out);
+        }
         if let Some(rest) = path.strip_prefix("/sys/class/net/") {
             let (n, file) = rest.split_once('/').ok_or(2)?;
             let i = self.interfaces.iter().find(|i| i.name == n).ok_or(2)?;
@@ -66,7 +73,7 @@ impl NetSnapshot {
                         "{:>6}: {a} {b} {c} {d} 0 0 0 0 {e} {f} {g} {h} 0 0 0 0",
                         i.name
                     )
-                    .unwrap()
+                    .map_err(|_| 5)?
                 }
             }
             "/proc/net/if_inet6" => {
@@ -88,7 +95,7 @@ impl NetSnapshot {
                             a.flags,
                             i.name
                         )
-                        .unwrap()
+                        .map_err(|_| 5)?
                     }
                 }
             }
@@ -119,7 +126,7 @@ impl NetSnapshot {
                                 v4(g),
                                 r.metric
                             )
-                            .unwrap()
+                            .map_err(|_| 5)?
                         }
                         IpAddr::V6(a) if !ipv4 => {
                             let g = if let Some(IpAddr::V6(g)) = r.gateway {
@@ -127,7 +134,7 @@ impl NetSnapshot {
                             } else {
                                 Ipv6Addr::UNSPECIFIED
                             };
-                            writeln!(out,"{:032x} {:02x} {:032x} 00 {:032x} {:08x} 00000000 00000000 {flags:08x} {}",u128::from(a),r.prefix,0,u128::from(g),r.metric,i.name).unwrap()
+                            writeln!(out,"{:032x} {:02x} {:032x} 00 {:032x} {:08x} 00000000 00000000 {flags:08x} {}",u128::from(a),r.prefix,0,u128::from(g),r.metric,i.name).map_err(|_| 5)?
                         }
                         _ => (),
                     }
@@ -144,7 +151,10 @@ impl NetSnapshot {
             for i in &self.interfaces {
                 for a in &i.v4 {
                     let mut b = [0; 40];
-                    b[..i.name.len()].copy_from_slice(i.name.as_bytes());
+                    b[..16]
+                        .get_mut(..i.name.len())
+                        .ok_or(22)?
+                        .copy_from_slice(i.name.as_bytes());
                     b[16] = 2;
                     b[20..24].copy_from_slice(&a.addr.octets());
                     all.extend(b)
@@ -154,15 +164,18 @@ impl NetSnapshot {
         }
         let mut b: [u8; 40] = req.try_into().map_err(|_| 22)?;
         let i = if op == 0x8910 {
-            self.iface(u32::from_ne_bytes(b[16..20].try_into().unwrap()))
+            self.iface(u32::from_ne_bytes(b[16..20].try_into().map_err(|_| 22)?))
         } else {
-            self.interfaces
-                .iter()
-                .find(|i| i.name.as_bytes() == b[..16].split(|x| *x == 0).next().unwrap())
+            self.interfaces.iter().find(|i| {
+                i.name.as_bytes() == b[..16].split(|x| *x == 0).next().unwrap_or_default()
+            })
         }
         .ok_or(19)?;
         b.fill(0);
-        b[..i.name.len()].copy_from_slice(i.name.as_bytes());
+        b[..16]
+            .get_mut(..i.name.len())
+            .ok_or(22)?
+            .copy_from_slice(i.name.as_bytes());
         match op {
             0x8910 => (),
             0x8913 => b[16..18].copy_from_slice(&(i.flags as u16).to_ne_bytes()),
@@ -199,7 +212,7 @@ impl Switch {
         if req.len() != 40 {
             return Err(22);
         }
-        let name = req[..16].split(|x| *x == 0).next().unwrap();
+        let name = req[..16].split(|x| *x == 0).next().unwrap_or_default();
         let i = self
             .snapshot(n)?
             .interfaces
@@ -213,7 +226,7 @@ impl Switch {
                 RTM_SETLINK,
                 encode_link(&Link {
                     index,
-                    flags: u16::from_ne_bytes(req[16..18].try_into().unwrap()) as u32,
+                    flags: u16::from_ne_bytes(req[16..18].try_into().map_err(|_| 22)?) as u32,
                     change: 0xffff,
                     ..Default::default()
                 }),
@@ -222,15 +235,15 @@ impl Switch {
                 RTM_SETLINK,
                 encode_link(&Link {
                     index,
-                    mtu: Some(u32::from_ne_bytes(req[16..20].try_into().unwrap())),
+                    mtu: Some(u32::from_ne_bytes(req[16..20].try_into().map_err(|_| 22)?)),
                     ..Default::default()
                 }),
             ),
             0x8916 | 0x891c => {
-                if u16::from_ne_bytes(req[16..18].try_into().unwrap()) != 2 {
+                if u16::from_ne_bytes(req[16..18].try_into().map_err(|_| 22)?) != 2 {
                     return Err(97);
                 }
-                let v = u32::from_be_bytes(req[20..24].try_into().unwrap());
+                let v = u32::from_be_bytes(req[20..24].try_into().map_err(|_| 22)?);
                 let old = i.v4.first().copied();
                 let (a, p) = if op == 0x8916 {
                     (Ipv4Addr::from(v), old.map_or(32, |a| a.prefix))
@@ -251,9 +264,17 @@ impl Switch {
         let fds = BTreeMap::new();
         if let Some(a) = previous {
             let del = encode_address(index, a.addr.into(), a.prefix, a.flags);
-            stage.apply(n, &decode(&frame(RTM_DELADDR, 1, 0, &del))?[0], &fds)?;
+            stage.apply(
+                n,
+                decode(&frame(RTM_DELADDR, 1, 0, &del))?.first().ok_or(22)?,
+                &fds,
+            )?;
         }
-        let plan = stage.apply(n, &decode(&frame(kind, 1, 0, &data))?[0], &fds)?;
+        let plan = stage.apply(
+            n,
+            decode(&frame(kind, 1, 0, &data))?.first().ok_or(22)?,
+            &fds,
+        )?;
         if plan.is_none() {
             *self = stage
         }

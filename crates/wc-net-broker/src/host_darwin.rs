@@ -43,7 +43,7 @@ pub fn parse_routes(mut b: &[u8]) -> io::Result<Vec<RouteEntry>> {
             continue;
         }
         let index = u16::from_ne_bytes([msg[4], msg[5]]) as u32;
-        let flags = u32::from_ne_bytes(msg[8..12].try_into().unwrap());
+        let flags = u32::from_ne_bytes(msg[8..12].try_into().map_err(|_| bad())?);
         let bits = msg[12];
         if flags & 1 == 0 || flags & (8 | 0x1000 | 0x400) != 0 {
             continue;

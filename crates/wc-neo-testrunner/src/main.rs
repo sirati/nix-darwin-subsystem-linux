@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 //! CLI entry point for `wc-neo-testrunner`.
 //!
 //! Suite mode:

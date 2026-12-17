@@ -54,11 +54,11 @@ pub struct Message {
     pub body: Body,
     pub header: [u8; 16],
 }
-fn short(b: &[u8]) -> u16 {
-    u16::from_ne_bytes([b[0], b[1]])
+fn short(b: &[u8]) -> Result<u16> {
+    Ok(u16::from_ne_bytes(*b.first_chunk().ok_or(22)?))
 }
-fn word(b: &[u8]) -> u32 {
-    u32::from_ne_bytes(b[..4].try_into().unwrap())
+fn word(b: &[u8]) -> Result<u32> {
+    Ok(u32::from_ne_bytes(*b.first_chunk().ok_or(22)?))
 }
 fn number(b: &[u8]) -> Result<u32> {
     Ok(u32::from_ne_bytes(b.try_into().map_err(|_| 22)?))
@@ -72,11 +72,11 @@ fn attrs(mut b: &[u8]) -> Result<Vec<(u16, &[u8])>> {
         if b.len() < 4 {
             return Err(22);
         }
-        let n = short(b) as usize;
+        let n = short(b)? as usize;
         if n < 4 || n > b.len() {
             return Err(22);
         }
-        out.push((short(&b[2..]) & 0x3fff, &b[4..n]));
+        out.push((short(&b[2..])? & 0x3fff, &b[4..n]));
         b = &b[align(n).min(b.len())..];
     }
     Ok(out)
@@ -123,9 +123,9 @@ fn link(b: &[u8], peer: bool) -> Result<Link> {
             _ => (),
         }
     }
-    l.index = word(&b[4..]);
-    l.flags = word(&b[8..]);
-    l.change = word(&b[12..]);
+    l.index = word(&b[4..])?;
+    l.flags = word(&b[8..])?;
+    l.change = word(&b[12..])?;
     Ok(l)
 }
 fn ip(f: u8, b: &[u8]) -> Result<IpAddr> {
@@ -138,14 +138,16 @@ fn ip(f: u8, b: &[u8]) -> Result<IpAddr> {
 pub fn decode(mut bytes: &[u8]) -> Result<Vec<Message>> {
     let mut out = vec![];
     while !bytes.is_empty() {
-        let header: [u8; 16] = bytes.get(..16).ok_or(22)?.try_into().unwrap();
-        let n = word(bytes) as usize;
+        let header: [u8; 16] = *bytes.first_chunk().ok_or(22)?;
+        let n = word(bytes)? as usize;
         let b = bytes.get(16..n).ok_or(22)?;
-        let op = short(&header[4..]);
-        let flags = short(&header[6..]);
+        let op = short(&header[4..])?;
+        let flags = short(&header[6..])?;
         let f = b.first().copied().unwrap_or(0);
         let body = match op {
-            2 if b.len() >= 20 => Body::Error(word(b) as i32, b[4..20].try_into().unwrap()),
+            2 if b.len() >= 20 => {
+                Body::Error(word(b)? as i32, b[4..20].try_into().map_err(|_| 22)?)
+            }
             3 => Body::Done,
             18 if flags & 0x300 == 0 && b.len() >= 16 => Body::Link(link(b, false)?),
             26 if flags & 0x300 == 0 && b.len() >= 12 && matches!(f, 2 | 10) => {
@@ -183,7 +185,7 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<Message>> {
                 if b[1] > if addr.is_ipv4() { 32 } else { 128 } {
                     return Err(22);
                 }
-                Body::Address(word(&b[4..]), addr, b[1], fl)
+                Body::Address(word(&b[4..])?, addr, b[1], fl)
             }
             24 | 25 => Body::Route(parse_route(b)?),
             _ => return Err(95),
@@ -191,7 +193,7 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<Message>> {
         out.push(Message {
             op,
             flags,
-            seq: word(&header[8..]),
+            seq: word(&header[8..])?,
             body,
             header,
         });

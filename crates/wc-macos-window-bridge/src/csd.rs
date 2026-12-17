@@ -104,7 +104,7 @@ pub fn hit_test_csd(
 
     // 1. Check circular headerbar buttons first so clicks near the top-right
     // corner never accidentally initiate a resize instead of Close.
-    if yi >= 0 && yi < CSD_HEADER_HEIGHT {
+    if (0..CSD_HEADER_HEIGHT).contains(&yi) {
         for btn in [CsdButton::Close, CsdButton::Maximize, CsdButton::Minimize] {
             let (cx, cy) = button_center(width, btn);
             let dx = xi - cx;
@@ -134,7 +134,7 @@ pub fn hit_test_csd(
     }
 
     // 3. Remaining headerbar area drags the window.
-    if yi >= 0 && yi < CSD_HEADER_HEIGHT {
+    if (0..CSD_HEADER_HEIGHT).contains(&yi) {
         return CsdHitZone::TitlebarDrag;
     }
 
@@ -428,32 +428,40 @@ impl MockHostClipboard {
     }
 
     pub fn set_external_text(&self, text: impl Into<String>) -> i64 {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.0 += 1;
         g.1 = Some(text.into());
         g.0
     }
 
     pub fn current_text(&self) -> Option<String> {
-        self.state.lock().unwrap().1.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
     }
 
     pub fn current_change_count(&self) -> i64 {
-        self.state.lock().unwrap().0
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
     }
 }
 
 impl HostClipboardBackend for MockHostClipboard {
     fn change_count(&self) -> i64 {
-        self.state.lock().unwrap().0
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
     }
 
     fn read_utf8(&self) -> Option<String> {
-        self.state.lock().unwrap().1.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
     }
 
     fn write_utf8(&mut self, text: &str) -> i64 {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.0 += 1;
         g.1 = Some(text.to_string());
         g.0
@@ -484,6 +492,7 @@ impl HostClipboardBackend for MacOsPasteboardBackend {
     fn change_count(&self) -> i64 {
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
+        // SAFETY: The shared pasteboard is live and changeCount returns NSInteger.
         unsafe {
             let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
             if pb.is_null() {
@@ -498,6 +507,7 @@ impl HostClipboardBackend for MacOsPasteboardBackend {
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
         use objc2_foundation::NSString;
+        // SAFETY: The pasteboard lends the requested NSString through its conversion to Rust.
         unsafe {
             let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
             if pb.is_null() {
@@ -516,6 +526,7 @@ impl HostClipboardBackend for MacOsPasteboardBackend {
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
         use objc2_foundation::NSString;
+        // SAFETY: The pasteboard and both NSString arguments remain live through setString:forType:.
         unsafe {
             let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
             if pb.is_null() {

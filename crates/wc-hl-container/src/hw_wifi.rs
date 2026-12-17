@@ -648,19 +648,22 @@ impl MockWifiBackend {
     }
 
     pub fn set_scan_catalog(&self, aps: Vec<AccessPointInfo>) {
-        self.inner.lock().unwrap().scan_catalog = aps;
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_catalog = aps;
     }
 
     pub fn set_network_password(&self, ssid: &str, password: &str) {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .passwords
             .insert(ssid.to_string(), password.to_string());
     }
 
     pub fn add_keychain_network(&self, ssid: &str, password: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.keychain_ssids
             .insert(ssid.to_string(), password.to_string());
         if !g.state.saved_profiles.iter().any(|p| p.ssid == ssid) {
@@ -671,7 +674,10 @@ impl MockWifiBackend {
     }
 
     pub fn scan_count(&self) -> u32 {
-        self.inner.lock().unwrap().scan_count
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scan_count
     }
 
     pub fn inject_connectivity(
@@ -680,7 +686,7 @@ impl MockWifiBackend {
         ethernet_connected: bool,
         tailscale_vpn_active: bool,
     ) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.state.connectivity = connectivity;
         g.state.ethernet_connected = ethernet_connected;
         g.state.tailscale_vpn_active = tailscale_vpn_active;
@@ -694,7 +700,7 @@ impl MockWifiBackend {
     }
 
     pub fn inject_rssi(&self, rssi_dbm: i32, bitrate_kbps: u32) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let strength = rssi_to_strength(rssi_dbm);
         g.state.bitrate_kbps = bitrate_kbps;
         if let Some(ref active) = g.state.active_ssid.clone() {
@@ -722,11 +728,15 @@ impl MockWifiBackend {
 
 impl WifiBackend for MockWifiBackend {
     fn snapshot(&self) -> WifiState {
-        self.inner.lock().unwrap().state.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .clone()
     }
 
     fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.state.wireless_enabled {
             return Err(WifiError::Disabled);
         }
@@ -738,7 +748,7 @@ impl WifiBackend for MockWifiBackend {
     }
 
     fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.state.wireless_enabled = enabled;
         if !enabled {
             g.state.active_ssid = None;
@@ -754,7 +764,7 @@ impl WifiBackend for MockWifiBackend {
     }
 
     fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.state.wireless_enabled {
             return Err(WifiError::Disabled);
         }
@@ -805,7 +815,7 @@ impl WifiBackend for MockWifiBackend {
     }
 
     fn disassociate(&self) -> Result<WifiState, WifiError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.state.active_ssid = None;
         g.state.active_bssid = None;
         g.state.bitrate_kbps = 0;
@@ -820,15 +830,28 @@ impl WifiBackend for MockWifiBackend {
     }
 
     fn saved_profiles(&self) -> Vec<SavedProfile> {
-        self.inner.lock().unwrap().state.saved_profiles.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .saved_profiles
+            .clone()
     }
 
     fn check_connectivity(&self) -> NetworkConnectivity {
-        self.inner.lock().unwrap().state.connectivity
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .connectivity
     }
 
     fn start_observing(&self, tx: mpsc::Sender<WifiEvent>) -> Result<WifiObserverGuard, WifiError> {
-        self.inner.lock().unwrap().subscribers.push(tx);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribers
+            .push(tx);
         Ok(WifiObserverGuard::noop())
     }
 }
@@ -911,14 +934,17 @@ pub mod macos {
     }
 
     unsafe fn open_lib(path: &CStr) -> *mut c_void {
+        // SAFETY: The caller supplies a trusted framework path as a NUL-terminated C string.
         unsafe { dlopen(path.as_ptr(), RTLD_LAZY | RTLD_LOCAL) }
     }
 
     unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        // SAFETY: The caller keeps the image loaded and name is NUL-terminated.
         let p = unsafe { dlsym(handle, name.as_ptr()) };
         if p.is_null() {
             None
         } else {
+            // SAFETY: The caller selects the matching pointer-sized function type for this symbol.
             Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
         }
     }
@@ -1009,10 +1035,12 @@ pub mod macos {
 
     // SAFETY: Function pointers and immutable framework handles are thread-safe to share.
     unsafe impl Send for CoreWlanApi {}
+    // SAFETY: Shared access only reads immutable symbols from process-lifetime images.
     unsafe impl Sync for CoreWlanApi {}
 
     impl CoreWlanApi {
         fn load() -> Option<Self> {
+            // SAFETY: Only system frameworks are opened. The table stores their exact C signatures and keeps the images loaded.
             unsafe {
                 let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
                 let foundation =
@@ -1123,6 +1151,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_ptr(&self, obj: *mut c_void, sel: &CStr) -> *mut c_void {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                     std::mem::transmute(self.objc_msg_send);
@@ -1131,6 +1160,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_void(&self, obj: *mut c_void, sel: &CStr) {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
                     std::mem::transmute(self.objc_msg_send);
@@ -1139,6 +1169,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_bool(&self, obj: *mut c_void, sel: &CStr) -> bool {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
                     std::mem::transmute(self.objc_msg_send);
@@ -1147,6 +1178,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_isize(&self, obj: *mut c_void, sel: &CStr) -> isize {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
                     std::mem::transmute(self.objc_msg_send);
@@ -1155,6 +1187,7 @@ pub mod macos {
         }
 
         unsafe fn msg0_f64(&self, obj: *mut c_void, sel: &CStr) -> f64 {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> f64 =
                     std::mem::transmute(self.objc_msg_send);
@@ -1163,6 +1196,7 @@ pub mod macos {
         }
 
         unsafe fn msg1_ptr(&self, obj: *mut c_void, sel: &CStr, a1: *mut c_void) -> *mut c_void {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
                     std::mem::transmute(self.objc_msg_send);
@@ -1171,6 +1205,7 @@ pub mod macos {
         }
 
         unsafe fn msg1_usize_ptr(&self, obj: *mut c_void, sel: &CStr, a1: usize) -> *mut c_void {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
                     std::mem::transmute(self.objc_msg_send);
@@ -1179,6 +1214,7 @@ pub mod macos {
         }
 
         unsafe fn msg1_isize_bool(&self, obj: *mut c_void, sel: &CStr, a1: isize) -> bool {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
                     std::mem::transmute(self.objc_msg_send);
@@ -1190,6 +1226,7 @@ pub mod macos {
             let Ok(cs) = CString::new(s) else {
                 return ptr::null();
             };
+            // SAFETY: cs is a live NUL-terminated UTF-8 string and null selects the default allocator.
             unsafe { (self.cf_string_create)(ptr::null(), cs.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
         }
 
@@ -1197,6 +1234,7 @@ pub mod macos {
             if s.is_null() {
                 return None;
             }
+            // SAFETY: The CF type is checked before copying into a bounded UTF-8 buffer.
             unsafe {
                 if (self.cf_get_type_id)(s) != (self.cf_string_get_type_id)() {
                     return None;
@@ -1221,6 +1259,7 @@ pub mod macos {
             if obj.is_null() {
                 return None;
             }
+            // SAFETY: The caller lends an NSString and UTF8String is copied before the borrow ends.
             unsafe {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
                     std::mem::transmute(self.objc_msg_send);
@@ -1237,6 +1276,7 @@ pub mod macos {
             let Ok(cs) = CString::new(s) else {
                 return ptr::null_mut();
             };
+            // SAFETY: The NSString factory copies the NUL-terminated bytes during this call.
             unsafe {
                 let cls = (self.objc_get_class)(c"NSString".as_ptr());
                 if cls.is_null() {
@@ -1253,6 +1293,7 @@ pub mod macos {
         }
 
         unsafe fn shared_wifi_client(&self) -> *mut c_void {
+            // SAFETY: CWWiFiClient responds to sharedWiFiClient with a borrowed object.
             unsafe {
                 let cls = (self.objc_get_class)(c"CWWiFiClient".as_ptr());
                 if cls.is_null() {
@@ -1263,6 +1304,7 @@ pub mod macos {
         }
 
         unsafe fn default_interface(&self) -> *mut c_void {
+            // SAFETY: The shared client remains live while its interface selector is invoked.
             unsafe {
                 let client = self.shared_wifi_client();
                 if client.is_null() {
@@ -1276,6 +1318,7 @@ pub mod macos {
             if net.is_null() {
                 return None;
             }
+            // SAFETY: The caller lends a CWNetwork and each getter uses its declared return type.
             unsafe {
                 let ssid = self
                     .ns_string_to_rust(self.msg0_ptr(net, c"ssid"))
@@ -1350,6 +1393,7 @@ pub mod macos {
             &self,
             wifi_bsd_name: Option<&str>,
         ) -> (NetworkConnectivity, bool, bool) {
+            // SAFETY: The store borrows a live CFString name and its creation reference is released here.
             unsafe {
                 let name = self.cf_str("waycompose-wifi-connectivity");
                 let store = (self.sc_store_create)(ptr::null(), name, None, ptr::null_mut());
@@ -1370,6 +1414,7 @@ pub mod macos {
             store: SCDynamicStoreRef,
             wifi_bsd_name: Option<&str>,
         ) -> (NetworkConnectivity, bool, bool) {
+            // SAFETY: The store remains live for all queries and copied CF values are released after use.
             unsafe {
                 let mut has_global_route = false;
                 for key in ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"] {
@@ -1455,6 +1500,7 @@ pub mod macos {
         }
         // SAFETY: `info` is an `ObserverCtx` owned by the observer thread while the run loop runs.
         let ctx = unsafe { &*(info as *const ObserverCtx) };
+        // SAFETY: SystemConfiguration supplies the live store registered with this context.
         let (connectivity, ethernet_connected, tailscale_vpn_active) = unsafe {
             ctx.api
                 .query_sc_connectivity_with_store(store, ctx.wifi_bsd_name.as_deref())
@@ -1471,6 +1517,7 @@ pub mod macos {
         _cmd: *mut c_void,
         _iface_name: *mut c_void,
     ) {
+        // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
@@ -1485,6 +1532,7 @@ pub mod macos {
         _cmd: *mut c_void,
         _iface_name: *mut c_void,
     ) {
+        // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
@@ -1499,6 +1547,7 @@ pub mod macos {
         _cmd: *mut c_void,
         _iface_name: *mut c_void,
     ) {
+        // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
@@ -1536,6 +1585,7 @@ pub mod macos {
         _cmd: *mut c_void,
         _iface_name: *mut c_void,
     ) {
+        // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
             let iface = ctx.api.default_interface();
             if iface.is_null() {
@@ -1557,7 +1607,7 @@ pub mod macos {
                     aps.push(ap);
                 }
             }
-            *ctx.cached_aps.lock().unwrap() = aps.clone();
+            *ctx.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) = aps.clone();
             let _ = ctx.tx.send(WifiEvent::ScanCompleted(aps));
         });
     }
@@ -1568,6 +1618,7 @@ pub mod macos {
         }
         // Obtain ObserverCtx pointer stored via objc_setAssociatedObject.
         // We keep a raw pointer to CoreWlanApi inside ObserverCtx; retrieve via dlsym.
+        // SAFETY: The delegate stores its ObserverCtx under DELEGATE_CTX_KEY for its callback lifetime.
         unsafe {
             let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
             if objc.is_null() {
@@ -1606,6 +1657,7 @@ pub mod macos {
         }
 
         fn read_saved_profiles_inner(&self) -> Vec<SavedProfile> {
+            // SAFETY: The interface owns its configuration while the profile collection is enumerated.
             unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
@@ -1645,6 +1697,7 @@ pub mod macos {
 
     impl WifiBackend for MacOsWifiBackend {
         fn snapshot(&self) -> WifiState {
+            // SAFETY: The backend owns the framework table and copies borrowed device properties before returning.
             unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
@@ -1683,31 +1736,31 @@ pub mod macos {
                 let (connectivity, ethernet_connected, tailscale_vpn_active) =
                     self.api.query_sc_connectivity(bsd_name.as_deref());
 
-                let mut aps = self.cached_aps.lock().unwrap().clone();
-                if let Some(ref ssid) = active_ssid {
-                    if !aps.iter().any(|a| &a.ssid == ssid) {
-                        let sec = cw_security_to_wifi_security(
-                            self.api.msg0_isize(iface, c"security"),
-                        );
-                        let chan_obj = self.api.msg0_ptr(iface, c"wlanChannel");
-                        let freq = if !chan_obj.is_null() {
-                            channel_to_freq_mhz(
-                                self.api.msg0_isize(chan_obj, c"channelNumber") as i64,
-                            )
-                        } else {
-                            5180
-                        };
-                        aps.push(AccessPointInfo::new(
-                            ssid.clone(),
-                            active_bssid
-                                .clone()
-                                .unwrap_or_else(|| "00:00:00:00:00:00".to_string()),
-                            rssi,
-                            freq,
-                            bitrate_kbps.max(54_000),
-                            sec,
-                        ));
-                    }
+                let mut aps = self
+                    .cached_aps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(ref ssid) = active_ssid
+                    && !aps.iter().any(|a| &a.ssid == ssid)
+                {
+                    let sec = cw_security_to_wifi_security(self.api.msg0_isize(iface, c"security"));
+                    let chan_obj = self.api.msg0_ptr(iface, c"wlanChannel");
+                    let freq = if !chan_obj.is_null() {
+                        channel_to_freq_mhz(self.api.msg0_isize(chan_obj, c"channelNumber") as i64)
+                    } else {
+                        5180
+                    };
+                    aps.push(AccessPointInfo::new(
+                        ssid.clone(),
+                        active_bssid
+                            .clone()
+                            .unwrap_or_else(|| "00:00:00:00:00:00".to_string()),
+                        rssi,
+                        freq,
+                        bitrate_kbps.max(54_000),
+                        sec,
+                    ));
                 }
 
                 let mut state = WifiState {
@@ -1732,6 +1785,7 @@ pub mod macos {
         }
 
         fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
+            // SAFETY: The live CoreWLAN interface receives a nullable SSID and writable NSError slot.
             unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
@@ -1767,12 +1821,13 @@ pub mod macos {
                         aps.push(ap);
                     }
                 }
-                *self.cached_aps.lock().unwrap() = aps.clone();
+                *self.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) = aps.clone();
                 Ok(aps)
             }
         }
 
         fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
+            // SAFETY: The interface receives a BOOL and writable NSError output with the setPower:error: ABI.
             unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
@@ -1802,6 +1857,7 @@ pub mod macos {
         }
 
         fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError> {
+            // SAFETY: The chosen CWNetwork and password remain live until the association selector returns.
             unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
@@ -1860,6 +1916,7 @@ pub mod macos {
         }
 
         fn disassociate(&self) -> Result<WifiState, WifiError> {
+            // SAFETY: The borrowed CWInterface implements the no-argument disassociate selector.
             unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
@@ -1875,6 +1932,7 @@ pub mod macos {
         }
 
         fn check_connectivity(&self) -> NetworkConnectivity {
+            // SAFETY: The interface and framework table remain live through the synchronous store query.
             unsafe {
                 let iface = self.api.default_interface();
                 let bsd = if iface.is_null() {
@@ -1900,6 +1958,7 @@ pub mod macos {
 
             thread::Builder::new()
                 .name("wc-wifi-observer".to_string())
+                // SAFETY: The observer thread owns the context and registrations until its run loop stops.
                 .spawn(move || unsafe {
                     let iface = api.default_interface();
                     let wifi_bsd_name = if iface.is_null() {
@@ -2031,7 +2090,7 @@ pub mod macos {
                     }
 
                     let rl = (api.cf_run_loop_get_current)();
-                    *rl_slot_bg.lock().unwrap() = rl as usize;
+                    *rl_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = rl as usize;
 
                     let mut rl_source: CFRunLoopSourceRef = ptr::null_mut();
                     if !store.is_null() {
@@ -2124,8 +2183,9 @@ pub mod macos {
             Ok(WifiObserverGuard::new(
                 stop_flag,
                 Box::new(move || {
-                    let rl = *rl_slot.lock().unwrap();
+                    let rl = *rl_slot.lock().unwrap_or_else(|e| e.into_inner());
                     if rl != 0 {
+                        // SAFETY: The observer publishes the run loop while it is live and CFRunLoopStop is thread-safe.
                         unsafe {
                             (api_stop.cf_run_loop_stop)(rl as CFRunLoopRef);
                         }
@@ -2142,6 +2202,7 @@ pub mod macos {
         else {
             return (NetworkConnectivity::Unknown, false, false);
         };
+        // SAFETY: The caller lends an nw_path and both resolved getters use the Network framework ABI.
         unsafe {
             let satisfied = get_st(path) == NW_PATH_STATUS_SATISFIED;
             let wired = uses_type(path, NW_INTERFACE_TYPE_WIRED);
@@ -2282,8 +2343,12 @@ impl DbusWriter {
         self.align(elem_align);
         let start = self.buf.len();
         f(self);
-        let byte_len = (self.buf.len() - start) as u32;
-        self.buf[len_pos..len_pos + 4].copy_from_slice(&self.endian.u32_to_bytes(byte_len));
+        // The callback can replace the writer, invalidating the reserved length field.
+        if let Some(byte_len) = self.buf.len().checked_sub(start)
+            && let Some(field) = self.buf.get_mut(len_pos..len_pos + 4)
+        {
+            field.copy_from_slice(&self.endian.u32_to_bytes(byte_len as u32));
+        }
     }
 
     pub fn put_dict_entry_sv<F>(&mut self, key: &str, f: F)
@@ -2391,7 +2456,10 @@ impl<'a> DbusReader<'a> {
 
     pub fn get_u32(&mut self) -> io::Result<u32> {
         self.align(4)?;
-        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        let b: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         Ok(self.endian.u32_from_bytes(b))
     }
 
@@ -2630,9 +2698,21 @@ impl DbusMessage {
         let endian = DbusEndian::from_byte(raw[0])?;
         let msg_type = raw[1];
         let flags = raw[2];
-        let body_len = endian.u32_from_bytes(raw[4..8].try_into().unwrap()) as usize;
-        let serial = endian.u32_from_bytes(raw[8..12].try_into().unwrap());
-        let fields_len = endian.u32_from_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let body_len = endian.u32_from_bytes(
+            raw[4..8]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
+        let serial = endian.u32_from_bytes(
+            raw[8..12]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
+        let fields_len = endian.u32_from_bytes(
+            raw[12..16]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
         let fields_end = 16 + fields_len;
         let body_start = align_up(fields_end, 8);
         let total = body_start + body_len;
@@ -2799,17 +2879,16 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     }
 
     fn active_ap_path(&self) -> String {
-        if let Some(ref bssid) = self.state.active_bssid {
-            if let Some(p) = self.ap_paths.get(bssid) {
-                return p.clone();
-            }
+        if let Some(ref bssid) = self.state.active_bssid
+            && let Some(p) = self.ap_paths.get(bssid)
+        {
+            return p.clone();
         }
-        if let Some(ref ssid) = self.state.active_ssid {
-            if let Some(ap) = self.state.access_points.iter().find(|a| &a.ssid == ssid) {
-                if let Some(p) = self.ap_paths.get(&Self::ap_key(ap)) {
-                    return p.clone();
-                }
-            }
+        if let Some(ref ssid) = self.state.active_ssid
+            && let Some(ap) = self.state.access_points.iter().find(|a| &a.ssid == ssid)
+            && let Some(p) = self.ap_paths.get(&Self::ap_key(ap))
+        {
+            return p.clone();
         }
         "/".to_string()
     }
@@ -2839,7 +2918,8 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         let removed_paths: Vec<String> = self
             .ap_paths
             .iter()
-            .filter_map(|(old_k, old_p)| (!new_keys.contains_key(old_k)).then(|| old_p.clone()))
+            .filter(|&(old_k, _old_p)| !new_keys.contains_key(old_k))
+            .map(|(_old_k, old_p)| old_p.clone())
             .collect();
         self.ap_paths = new_keys;
 

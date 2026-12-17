@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 //! Crash-safe hardware test runner for MacBook Neo.
 //!
 //! Guarantees:

@@ -13,8 +13,8 @@
 //! `wc-hl-manager` or inherited across `fork`) gives true cross-process
 //! `eventfd` semantics across separate HVF boxes.
 
-use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -40,56 +40,15 @@ const PAGE_LEN: usize = 4096;
 
 pub struct CrossEventFd {
     backing_fd: OwnedFd,
-    read_fd: OwnedFd,
-    write_fd: OwnedFd,
+    read_fd: std::fs::File,
+    write_fd: std::fs::File,
     shared: NonNull<EventFdShared>,
 }
 
 // SAFETY: `EventFdShared` uses only atomic operations and the fds are owned.
 unsafe impl Send for CrossEventFd {}
+// SAFETY: Concurrent accesses use atomic fields and the mapping lives until Drop.
 unsafe impl Sync for CrossEventFd {}
-
-fn set_nonblock_cloexec(fd: i32) -> io::Result<()> {
-    // SAFETY: fcntl on a valid newly created fd.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if fd_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn create_unlinked_backing() -> io::Result<OwnedFd> {
-    let mut tmpl = b"/tmp/wc-hl-efd-XXXXXX\0".to_vec();
-    // SAFETY: writable NUL-terminated template for mkstemp.
-    let raw = unsafe { libc::mkstemp(tmpl.as_mut_ptr().cast()) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // Unlink immediately so no leftover file survives a crash.
-    unsafe {
-        libc::unlink(tmpl.as_ptr().cast());
-    }
-    // SAFETY: mkstemp returned an owned valid fd.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-    if fd_flags >= 0 {
-        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
-    }
-    if unsafe { libc::ftruncate(fd.as_raw_fd(), PAGE_LEN as libc::off_t) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
-}
 
 fn map_shared(fd: BorrowedFd<'_>) -> io::Result<NonNull<EventFdShared>> {
     // SAFETY: regular 4096-byte file mapped MAP_SHARED read/write.
@@ -106,7 +65,14 @@ fn map_shared(fd: BorrowedFd<'_>) -> io::Result<NonNull<EventFdShared>> {
     if ptr == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
-    Ok(NonNull::new(ptr.cast()).expect("mmap returned null"))
+    let Some(mapping) = NonNull::new(ptr) else {
+        // SAFETY: mmap succeeded at address zero. Release the entire unused mapping.
+        unsafe {
+            libc::munmap(ptr, PAGE_LEN);
+        }
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    Ok(mapping.cast())
 }
 
 impl CrossEventFd {
@@ -115,21 +81,13 @@ impl CrossEventFd {
     }
 
     pub fn new_with_id(id: u64, initval: u64, flags: u32) -> io::Result<Self> {
-        let backing_fd = create_unlinked_backing()?;
-        let mut fds = [0i32; 2];
-        // SAFETY: valid 2-element array for pipe(2).
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: pipe returned two owned fds.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_nonblock_cloexec(read_fd.as_raw_fd())?;
-        set_nonblock_cloexec(write_fd.as_raw_fd())?;
-
-        let shared = map_shared(unsafe { BorrowedFd::borrow_raw(backing_fd.as_raw_fd()) })?;
+        let backing_fd = wc_unix_ipc::create_private_shm("wc-hl-efd", PAGE_LEN)?;
+        // Both ends must travel over SCM_RIGHTS. A coalescing WakePipe cannot
+        // export its writer or report EAGAIN for the EPOLLET retry below.
+        let (read_fd, write_fd) = crate::drm::create_nonblock_pipe()?;
+        let mut shared = map_shared(backing_fd.as_fd())?;
         // SAFETY: page was freshly zeroed by ftruncate; initialize header and atomics.
-        let s = unsafe { shared.as_ptr().as_mut().unwrap() };
+        let s = unsafe { shared.as_mut() };
         s.magic = EVENTFD_MAGIC;
         s.id = id;
         s.counter.store(initval, Ordering::Release);
@@ -137,8 +95,8 @@ impl CrossEventFd {
 
         let efd = Self {
             backing_fd,
-            read_fd,
-            write_fd,
+            read_fd: read_fd.into(),
+            write_fd: write_fd.into(),
             shared,
         };
         if initval > 0 {
@@ -153,7 +111,9 @@ impl CrossEventFd {
         if raw_fd < 0 {
             return None;
         }
+        // SAFETY: libc::stat contains only fields with valid all-zero representations.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat receives writable stat storage and only borrows the descriptor.
         if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
             return None;
         }
@@ -161,6 +121,7 @@ impl CrossEventFd {
             return None;
         }
         let mut hdr = [0u8; 16];
+        // SAFETY: The output buffer covers the requested byte count at this offset.
         let n = unsafe { libc::pread(raw_fd, hdr.as_mut_ptr().cast(), hdr.len(), 0) };
         if n != hdr.len() as isize {
             return None;
@@ -186,13 +147,13 @@ impl CrossEventFd {
     /// Adopt an existing `CrossEventFd` from three duplicated host descriptors
     /// (transferred via `SCM_RIGHTS` or `fork`).
     pub fn from_fds(backing_fd: OwnedFd, read_fd: OwnedFd, write_fd: OwnedFd) -> io::Result<Self> {
-        set_nonblock_cloexec(read_fd.as_raw_fd())?;
-        set_nonblock_cloexec(write_fd.as_raw_fd())?;
-        let shared = map_shared(unsafe { BorrowedFd::borrow_raw(backing_fd.as_raw_fd()) })?;
+        crate::drm::set_nonblock_cloexec(&read_fd)?;
+        crate::drm::set_nonblock_cloexec(&write_fd)?;
+        let shared = map_shared(backing_fd.as_fd())?;
         Ok(Self {
             backing_fd,
-            read_fd,
-            write_fd,
+            read_fd: read_fd.into(),
+            write_fd: write_fd.into(),
             shared,
         })
     }
@@ -200,8 +161,8 @@ impl CrossEventFd {
     pub fn try_clone_fds(&self) -> io::Result<(OwnedFd, OwnedFd, OwnedFd)> {
         Ok((
             self.backing_fd.try_clone()?,
-            self.read_fd.try_clone()?,
-            self.write_fd.try_clone()?,
+            self.read_fd.try_clone()?.into(),
+            self.write_fd.try_clone()?.into(),
         ))
     }
 
@@ -224,46 +185,21 @@ impl CrossEventFd {
         // the pipe (preserving level-triggered readiness) and retry so the
         // edge-triggered wakeup still fires reliably.
         for attempt in 0..4 {
-            let mut err;
-            loop {
-                let n = unsafe { libc::write(self.write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-                if n > 0 {
-                    return;
-                }
-                err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if err != libc::EINTR {
-                    break;
-                }
-            }
-            if attempt < 3 && (err == libc::EAGAIN || err == libc::EWOULDBLOCK) {
-                let mut scratch = [0u8; 4096];
-                loop {
-                    let r = unsafe {
-                        libc::read(
-                            self.read_fd.as_raw_fd(),
-                            scratch.as_mut_ptr().cast(),
-                            scratch.len(),
-                        )
-                    };
-                    if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                        continue;
+            match (&self.write_fd).write_all(&byte) {
+                Err(err) if attempt < 3 && err.kind() == io::ErrorKind::WouldBlock => {
+                    let mut scratch = [0; 4096];
+                    while matches!((&self.read_fd).read(&mut scratch), Err(e) if e.kind() == io::ErrorKind::Interrupted)
+                    {
                     }
-                    break;
                 }
-                continue;
+                _ => return,
             }
-            return;
         }
     }
 
     fn drain_pipe(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let n = unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
+        let mut buf = [0; 64];
+        while matches!((&self.read_fd).read(&mut buf), Ok(n) if n > 0) {}
     }
 
     /// Linux `eventfd` write semantics. Returns `Err(-EAGAIN)` if adding `val`
@@ -296,6 +232,7 @@ impl CrossEventFd {
     /// Linux `eventfd` non-blocking read semantics. Returns `Err(-EAGAIN)` when
     /// the counter is 0. Respects `EFD_SEMAPHORE`.
     pub fn try_read(&self) -> Result<u64, i32> {
+        // SAFETY: The page stays mapped while self is borrowed and the counter is atomic.
         let s = unsafe { self.shared.as_ref() };
         let semaphore = (s.flags.load(Ordering::Acquire) & EFD_SEMAPHORE) != 0;
         loop {
@@ -336,6 +273,8 @@ impl CrossEventFd {
                         events: libc::POLLIN,
                         revents: 0,
                     };
+                    // Keep EINTR observable to the guest. poll_fds retries it.
+                    // SAFETY: pfd is one writable entry borrowing the live pipe.
                     let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
                     if rc < 0 {
                         let err = io::Error::last_os_error()
@@ -355,6 +294,7 @@ impl CrossEventFd {
 
 impl Drop for CrossEventFd {
     fn drop(&mut self) {
+        // SAFETY: Drop has exclusive access to the original page mapping and length.
         unsafe {
             libc::munmap(self.shared.as_ptr().cast(), PAGE_LEN);
         }
@@ -364,6 +304,7 @@ impl Drop for CrossEventFd {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::FromRawFd;
 
     #[test]
     fn cross_box_eventfd_accumulates_and_wakes_peer() {
@@ -376,13 +317,9 @@ mod tests {
         // Writer in box A signals twice; reader in box B sees sum and pollable fd.
         a.write(3).unwrap();
         a.write(4).unwrap();
-        let mut pfd = libc::pollfd {
-            fd: b.poll_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 100) }, 1);
-        assert_ne!(pfd.revents & libc::POLLIN, 0);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(b.read_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 100).unwrap(), 1);
+        assert_ne!(pfd[0].revents & libc::POLLIN, 0);
         assert_eq!(b.try_read().unwrap(), 7);
         assert_eq!(b.try_read(), Err(-libc::EAGAIN));
     }
@@ -414,15 +351,27 @@ mod tests {
     impl EdgeWatcher {
         #[cfg(target_os = "linux")]
         fn new(target_fd: i32) -> Self {
+            // SAFETY: EPOLL_CLOEXEC is a valid flag and no pointers are passed.
             let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-            assert!(ep >= 0, "epoll_create1 failed: {}", io::Error::last_os_error());
+            assert!(
+                ep >= 0,
+                "epoll_create1 failed: {}",
+                io::Error::last_os_error()
+            );
             let mut ev = libc::epoll_event {
                 events: (libc::EPOLLIN | libc::EPOLLET) as u32,
                 u64: target_fd as u64,
             };
+            // SAFETY: The target is open and ev is initialized for EPOLL_CTL_ADD.
             let rc = unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, target_fd, &mut ev) };
-            assert_eq!(rc, 0, "epoll_ctl ADD failed: {}", io::Error::last_os_error());
+            assert_eq!(
+                rc,
+                0,
+                "epoll_ctl ADD failed: {}",
+                io::Error::last_os_error()
+            );
             Self {
+                // SAFETY: The successful syscall transferred a fresh descriptor, adopted exactly once.
                 fd: unsafe { OwnedFd::from_raw_fd(ep) },
             }
         }
@@ -430,6 +379,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         fn wait_ready(&self, timeout_ms: i32) -> bool {
             let mut ev = libc::epoll_event { events: 0, u64: 0 };
+            // SAFETY: The output slot can hold the single requested epoll event.
             let n = unsafe { libc::epoll_wait(self.fd.as_raw_fd(), &mut ev, 1, timeout_ms) };
             assert!(n >= 0, "epoll_wait failed: {}", io::Error::last_os_error());
             n == 1 && (ev.events & (libc::EPOLLIN as u32)) != 0
@@ -437,6 +387,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         fn new(target_fd: i32) -> Self {
+            // SAFETY: kqueue takes no arguments and returns a fresh descriptor on success.
             let kq = unsafe { libc::kqueue() };
             assert!(kq >= 0, "kqueue failed: {}", io::Error::last_os_error());
             let kev = libc::kevent {
@@ -447,9 +398,12 @@ mod tests {
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            let rc = unsafe { libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+            // SAFETY: The change and event counts match the supplied kevent storage.
+            let rc =
+                unsafe { libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
             assert_eq!(rc, 0, "kevent ADD failed: {}", io::Error::last_os_error());
             Self {
+                // SAFETY: The successful syscall transferred a fresh descriptor, adopted exactly once.
                 fd: unsafe { OwnedFd::from_raw_fd(kq) },
             }
         }
@@ -468,16 +422,9 @@ mod tests {
                 tv_sec: (timeout_ms / 1000) as libc::time_t,
                 tv_nsec: ((timeout_ms % 1000) * 1_000_000) as libc::c_long,
             };
-            let n = unsafe {
-                libc::kevent(
-                    self.fd.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    &mut ev,
-                    1,
-                    &ts,
-                )
-            };
+            // SAFETY: The change and event counts match the supplied kevent storage.
+            let n =
+                unsafe { libc::kevent(self.fd.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
             assert!(n >= 0, "kevent wait failed: {}", io::Error::last_os_error());
             n == 1 && ev.filter == libc::EVFILT_READ
         }
@@ -537,13 +484,9 @@ mod tests {
         );
 
         // Partial drain must keep the pipe non-empty for level-triggered waiters.
-        let mut pfd = libc::pollfd {
-            fd: e.poll_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
-        assert_ne!(pfd.revents & libc::POLLIN, 0);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(e.read_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 0).unwrap(), 1);
+        assert_ne!(pfd[0].revents & libc::POLLIN, 0);
 
         // Continue up to 69,999 unread writes, clear the edge, then issue the
         // 70,000th write and confirm the final wakeup is never lost.
@@ -562,7 +505,7 @@ mod tests {
         assert_eq!(e.try_read().unwrap(), 70_000);
         assert_eq!(e.try_read(), Err(-libc::EAGAIN));
 
-        pfd.revents = 0;
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+        pfd[0].revents = 0;
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 0).unwrap(), 0);
     }
 }

@@ -15,15 +15,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use wc_unix_ipc::{PollEntry, WakePipe};
 
-use crate::drm::{create_nonblock_pipe, drain_wake_pipe, set_nonblock_cloexec, signal_wake_pipe};
 use crate::protocol::{Decoder, Encoder, peer_uid, recv_frame, send_frame};
 
 /// Default Unix socket filename inside the Waycompose session directory.
@@ -755,11 +754,14 @@ pub trait HwBridgeBackend: Send + Sync + 'static {
     }
 }
 
+type TouchCallback = Box<dyn FnOnce(TouchIdResult) + Send>;
+type EventSink = Arc<dyn Fn(HwBridgeEvent) + Send + Sync>;
+
 /// Deterministic in-memory hardware backend for unit tests and non-macOS hosts.
 pub struct MockHwBackend {
     state: Mutex<HwSnapshot>,
-    pending_touch_id: Mutex<HashMap<u64, Box<dyn FnOnce(TouchIdResult) + Send>>>,
-    sink: Mutex<Option<Arc<dyn Fn(HwBridgeEvent) + Send + Sync>>>,
+    pending_touch_id: Mutex<HashMap<u64, TouchCallback>>,
+    sink: Mutex<Option<EventSink>>,
     auto_complete_touch_id: Mutex<Option<TouchIdStatus>>,
 }
 
@@ -782,13 +784,16 @@ impl MockHwBackend {
     /// Configure Touch ID requests to resolve immediately with `status` (or
     /// `None` to hold them pending until [`Self::complete_touch_id`] or cancel).
     pub fn set_auto_complete_touch_id(&self, status: Option<TouchIdStatus>) {
-        *self.auto_complete_touch_id.lock().unwrap() = status;
+        *self
+            .auto_complete_touch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = status;
     }
 
     /// Push a simulated host hardware event to all connected subscribers.
     pub fn emit_event(&self, event: HwBridgeEvent) {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match &event {
                 HwBridgeEvent::PowerSupplyChanged(p) => st.power_supply = p.clone(),
                 HwBridgeEvent::BacklightChanged(b) => st.backlight = *b,
@@ -797,7 +802,7 @@ impl MockHwBackend {
                 HwBridgeEvent::SystemSleep(_) | HwBridgeEvent::TouchIdResult(_) => {}
             }
         }
-        if let Some(sink) = self.sink.lock().unwrap().clone() {
+        if let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             sink(event);
         }
     }
@@ -809,7 +814,11 @@ impl MockHwBackend {
         status: TouchIdStatus,
         detail: impl Into<String>,
     ) -> bool {
-        let cb = self.pending_touch_id.lock().unwrap().remove(&request_id);
+        let cb = self
+            .pending_touch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
         if let Some(cb) = cb {
             cb(TouchIdResult {
                 request_id,
@@ -823,25 +832,28 @@ impl MockHwBackend {
     }
 
     pub fn pending_touch_id_count(&self) -> usize {
-        self.pending_touch_id.lock().unwrap().len()
+        self.pending_touch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
 impl HwBridgeBackend for MockHwBackend {
     fn snapshot(&self) -> HwSnapshot {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn set_backlight(&self, brightness: u32) -> Result<BacklightState, i32> {
         let updated = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.backlight.can_change {
                 return Err(-libc::EOPNOTSUPP);
             }
             st.backlight.brightness = brightness.min(st.backlight.max_brightness);
             st.backlight
         };
-        if let Some(sink) = self.sink.lock().unwrap().clone() {
+        if let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             sink(HwBridgeEvent::BacklightChanged(updated));
         }
         Ok(updated)
@@ -849,12 +861,12 @@ impl HwBridgeBackend for MockHwBackend {
 
     fn set_power_profile(&self, profile: PowerProfile) -> Result<PowerProfileState, i32> {
         let updated = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.power_profile.active_profile = profile;
             st.power_profile.low_power_mode = profile == PowerProfile::PowerSaver;
             st.power_profile
         };
-        if let Some(sink) = self.sink.lock().unwrap().clone() {
+        if let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             sink(HwBridgeEvent::PowerProfileChanged(updated));
         }
         Ok(updated)
@@ -865,7 +877,12 @@ impl HwBridgeBackend for MockHwBackend {
         req: TouchIdRequest,
         on_result: Box<dyn FnOnce(TouchIdResult) + Send>,
     ) -> Result<(), i32> {
-        let avail = self.state.lock().unwrap().touch_id.available;
+        let avail = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch_id
+            .available;
         if !avail {
             on_result(TouchIdResult {
                 request_id: req.request_id,
@@ -874,7 +891,11 @@ impl HwBridgeBackend for MockHwBackend {
             });
             return Ok(());
         }
-        if let Some(status) = *self.auto_complete_touch_id.lock().unwrap() {
+        if let Some(status) = *self
+            .auto_complete_touch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
             on_result(TouchIdResult {
                 request_id: req.request_id,
                 status,
@@ -884,13 +905,18 @@ impl HwBridgeBackend for MockHwBackend {
         }
         self.pending_touch_id
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(req.request_id, on_result);
         Ok(())
     }
 
     fn touch_id_cancel(&self, request_id: u64) -> Result<(), i32> {
-        if let Some(cb) = self.pending_touch_id.lock().unwrap().remove(&request_id) {
+        if let Some(cb) = self
+            .pending_touch_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id)
+        {
             cb(TouchIdResult {
                 request_id,
                 status: TouchIdStatus::Cancelled,
@@ -904,7 +930,7 @@ impl HwBridgeBackend for MockHwBackend {
         &self,
         sink: Arc<dyn Fn(HwBridgeEvent) + Send + Sync>,
     ) -> Result<(), i32> {
-        *self.sink.lock().unwrap() = Some(sink);
+        *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
         Ok(())
     }
 }
@@ -941,7 +967,7 @@ enum OutboundEvent {
 pub struct HwBridgeServer {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
-    wake_wfd: OwnedFd,
+    wake: Arc<WakePipe>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -960,42 +986,38 @@ impl HwBridgeServer {
             let _ = std::fs::remove_file(&socket_path);
         }
 
-        let listener = UnixListener::bind(&socket_path)?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-        set_nonblock_cloexec(listener.as_raw_fd())?;
-
-        let (wake_rfd, wake_wfd) = create_nonblock_pipe()?;
-        let wake_wfd_for_sink = wake_wfd.try_clone()?;
+        let listener = wc_unix_ipc::bind_unix_socket_0600(&socket_path)?;
+        listener.set_nonblocking(true)?;
+        let wake = Arc::new(WakePipe::new()?);
+        let thread_wake = Arc::clone(&wake);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
         let outbound: Arc<Mutex<VecDeque<OutboundEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
         let outbound_sink = Arc::clone(&outbound);
-        let wake_wfd_sink = Arc::new(wake_wfd_for_sink);
 
         let broadcast_sink: Arc<dyn Fn(HwBridgeEvent) + Send + Sync> = {
             let outbound_sink = Arc::clone(&outbound_sink);
-            let wake_wfd_sink = Arc::clone(&wake_wfd_sink);
+            let wake = Arc::clone(&wake);
             Arc::new(move |evt: HwBridgeEvent| {
                 outbound_sink
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push_back(OutboundEvent::Broadcast(evt));
-                signal_wake_pipe(wake_wfd_sink.as_raw_fd());
+                let _ = wake.wake();
             })
         };
 
         let _ = backend.start_observers(broadcast_sink);
 
-        let expected_uid = unsafe { libc::geteuid() as u32 };
+        let expected_uid = wc_unix_ipc::current_euid();
         let thread = thread::Builder::new()
             .name("wc-hw-bridge-srv".to_string())
             .spawn(move || {
                 run_server_loop(
                     listener,
-                    wake_rfd,
-                    wake_wfd_sink,
+                    thread_wake,
                     stop_thread,
                     backend,
                     outbound,
@@ -1006,7 +1028,7 @@ impl HwBridgeServer {
         Ok(Self {
             socket_path,
             stop,
-            wake_wfd,
+            wake,
             thread: Some(thread),
         })
     }
@@ -1017,7 +1039,7 @@ impl HwBridgeServer {
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        signal_wake_pipe(self.wake_wfd.as_raw_fd());
+        let _ = self.wake.wake();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -1033,8 +1055,7 @@ impl Drop for HwBridgeServer {
 
 fn run_server_loop(
     listener: UnixListener,
-    wake_rfd: OwnedFd,
-    wake_wfd: Arc<OwnedFd>,
+    wake: Arc<WakePipe>,
     stop: Arc<AtomicBool>,
     backend: Arc<dyn HwBridgeBackend>,
     outbound: Arc<Mutex<VecDeque<OutboundEvent>>>,
@@ -1047,40 +1068,23 @@ fn run_server_loop(
         let mut pollfds = Vec::with_capacity(2 + clients.len());
         let mut client_ids = Vec::with_capacity(clients.len());
 
-        pollfds.push(libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        pollfds.push(libc::pollfd {
-            fd: wake_rfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        pollfds.push(PollEntry::new(listener.as_fd(), libc::POLLIN));
+        pollfds.push(PollEntry::new(wake.read_fd(), libc::POLLIN));
         for (&cid, client) in &clients {
-            pollfds.push(libc::pollfd {
-                fd: client.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
+            pollfds.push(PollEntry::new(client.stream.as_fd(), libc::POLLIN));
             client_ids.push(cid);
         }
-
-        // Event-driven wait: blocks indefinitely until socket/event activity.
-        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
+        if wc_unix_ipc::poll_fds(&mut pollfds, -1).is_err() {
             break;
         }
+        // Release socket borrows before accepting or removing clients.
+        let ready: Vec<_> = pollfds.into_iter().map(|entry| entry.revents).collect();
         if stop.load(Ordering::SeqCst) {
             break;
         }
 
         // 1. Accept any pending clients, authenticating peer UID.
-        if (pollfds[0].revents & libc::POLLIN) != 0 {
+        if (ready[0] & libc::POLLIN) != 0 {
             loop {
                 match listener.accept() {
                     Ok((stream, _addr)) => {
@@ -1090,17 +1094,6 @@ fn run_server_loop(
                         if !ok {
                             drop(stream);
                             continue;
-                        }
-                        #[cfg(target_os = "macos")]
-                        unsafe {
-                            let one: libc::c_int = 1;
-                            libc::setsockopt(
-                                stream.as_raw_fd(),
-                                libc::SOL_SOCKET,
-                                libc::SO_NOSIGPIPE,
-                                (&one as *const libc::c_int).cast(),
-                                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                            );
                         }
                         let cid = next_client_id;
                         next_client_id = next_client_id.wrapping_add(1).max(1);
@@ -1120,12 +1113,15 @@ fn run_server_loop(
         }
 
         // 2. Drain wake pipe and deliver queued outbound hardware events.
-        if (pollfds[1].revents & libc::POLLIN) != 0 {
-            drain_wake_pipe(wake_rfd.as_raw_fd());
+        if (ready[1] & libc::POLLIN) != 0 {
+            let _ = wake.drain();
         }
         let mut dead_clients = Vec::new();
         loop {
-            let next_evt = outbound.lock().unwrap().pop_front();
+            let next_evt = outbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
             let Some(item) = next_evt else {
                 break;
             };
@@ -1153,7 +1149,7 @@ fn run_server_loop(
 
         // 3. Dispatch incoming requests from ready clients.
         for (idx, &cid) in client_ids.iter().enumerate() {
-            let revents = pollfds[2 + idx].revents;
+            let revents = ready[2 + idx];
             if revents == 0 {
                 continue;
             }
@@ -1203,15 +1199,17 @@ fn run_server_loop(
                             }
                             HwBridgeRequest::TouchIdVerify(req) => {
                                 let outbound_cb = Arc::clone(&outbound);
-                                let wake_cb = Arc::clone(&wake_wfd);
+                                let wake_cb = Arc::clone(&wake);
                                 let on_result = Box::new(move |res: TouchIdResult| {
-                                    outbound_cb.lock().unwrap().push_back(
-                                        OutboundEvent::SingleClient {
+                                    outbound_cb
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push_back(OutboundEvent::SingleClient {
                                             client_id: cid,
                                             event: HwBridgeEvent::TouchIdResult(res),
                                         },
                                     );
-                                    signal_wake_pipe(wake_cb.as_raw_fd());
+                                    let _ = wake_cb.wake();
                                 });
                                 match backend.touch_id_verify(req, on_result) {
                                     Ok(()) => HwBridgeResponse::Ack,
@@ -1379,13 +1377,7 @@ impl HwBridgeClient {
 
 /// Create a connected in-memory `AF_UNIX` `SOCK_STREAM` socketpair for tests.
 pub fn hw_bridge_socketpair() -> io::Result<(UnixStream, UnixStream)> {
-    let mut fds = [-1i32; 2];
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let a = unsafe { UnixStream::from_raw_fd(fds[0]) };
-    let b = unsafe { UnixStream::from_raw_fd(fds[1]) };
-    Ok((a, b))
+    UnixStream::pair()
 }
 
 // ----------------------------------------- macOS event-driven backend ---
@@ -1394,23 +1386,34 @@ pub fn hw_bridge_socketpair() -> io::Result<(UnixStream, UnixStream)> {
 pub mod macos {
     //! Event-driven macOS hardware observers & actuators (0 Hz polling).
     //!
-    //! Resolves `CoreFoundation`, `IOKit`, `CoreGraphics`, `DisplayServices`,
-    //! `Foundation`, `LocalAuthentication`, and `libobjc` dynamically via
-    //! `dlopen`/`dlsym` so no extra linker flags or external ObjC crates are
-    //! required.
+    //! Use the audited bindings for shared APIs. Keep observer callbacks and
+    //! the extended battery properties here, alongside their event handling.
 
     use super::*;
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use block2::RcBlock;
+    use objc2::{
+        msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject, Bool},
+    };
+    use objc2_foundation::{NSError, NSProcessInfo, NSString};
+    use std::ffi::{c_char, c_void};
     use std::process::Command;
     use std::ptr;
     use std::sync::OnceLock;
+    use wc_macos_abi::{
+        auth::{LAContext, Policy},
+        cf::{CfDict, CfRef, CfString},
+        display,
+        dylib::DynamicLibrary,
+        objc::AutoreleasePool,
+        power,
+    };
 
     type CFTypeRef = *const c_void;
     type CFDictionaryRef = *const c_void;
     type CFArrayRef = *const c_void;
     type CFStringRef = *const c_void;
-    type CFNumberRef = *const c_void;
-    type CFBooleanRef = *const c_void;
     type CFRunLoopRef = *mut c_void;
     type CFRunLoopSourceRef = *mut c_void;
     type CFNotificationCenterRef = *mut c_void;
@@ -1419,11 +1422,6 @@ pub mod macos {
     type IoServiceT = u32;
     type IoConnectT = u32;
     type KernReturnT = i32;
-    type CfStringEncoding = u32;
-    type CfIndex = isize;
-
-    const K_CF_STRING_ENCODING_UTF8: CfStringEncoding = 0x0800_0100;
-    const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
     const K_IO_MASTER_PORT_DEFAULT: u32 = 0;
 
     // IOKit system power message constants (`IOMessage.h`).
@@ -1431,829 +1429,266 @@ pub mod macos {
     const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
     const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
 
-    // LocalAuthentication LAPolicyDeviceOwnerAuthenticationWithBiometrics = 1.
-    const LA_POLICY_BIOMETRICS: isize = 1;
-
-    // Objective-C block ABI flag indicating copy/dispose helpers are present.
-    const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
-
-    unsafe fn open_lib(path: &CStr) -> *mut c_void {
-        unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }
-    }
-
-    unsafe fn sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
-        let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
-        if p.is_null() {
-            None
-        } else {
-            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
-        }
-    }
-
-    struct CfApi {
-        _lib: *mut c_void,
-        cf_release: unsafe extern "C" fn(CFTypeRef),
-        cf_string_create:
-            unsafe extern "C" fn(*const c_void, *const c_char, CfStringEncoding) -> CFStringRef,
-        cf_string_get_cstring:
-            unsafe extern "C" fn(CFStringRef, *mut c_char, CfIndex, CfStringEncoding) -> u8,
-        cf_dictionary_get_value:
-            unsafe extern "C" fn(CFDictionaryRef, *const c_void) -> *const c_void,
-        cf_array_get_count: unsafe extern "C" fn(CFArrayRef) -> CfIndex,
-        cf_array_get_value_at_index: unsafe extern "C" fn(CFArrayRef, CfIndex) -> *const c_void,
-        cf_number_get_value: unsafe extern "C" fn(CFNumberRef, i32, *mut c_void) -> u8,
-        cf_boolean_get_value: unsafe extern "C" fn(CFBooleanRef) -> u8,
-        cf_get_type_id: unsafe extern "C" fn(CFTypeRef) -> usize,
-        cf_string_get_type_id: unsafe extern "C" fn() -> usize,
-        cf_number_get_type_id: unsafe extern "C" fn() -> usize,
-        cf_boolean_get_type_id: unsafe extern "C" fn() -> usize,
-        cf_run_loop_get_current: unsafe extern "C" fn() -> CFRunLoopRef,
-        cf_run_loop_add_source:
-            unsafe extern "C" fn(CFRunLoopRef, CFRunLoopSourceRef, CFStringRef),
-        cf_run_loop_run: unsafe extern "C" fn(),
-        cf_notification_center_get_local: unsafe extern "C" fn() -> CFNotificationCenterRef,
-        cf_notification_center_add_observer: unsafe extern "C" fn(
-            CFNotificationCenterRef,
-            *const c_void,
-            extern "C" fn(
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: CFStringRef;
+        fn CFArrayGetCount(array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(array: CFArrayRef, index: isize) -> CFTypeRef;
+        fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+        fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+        fn CFRunLoopRun();
+        fn CFNotificationCenterGetLocalCenter() -> CFNotificationCenterRef;
+        fn CFNotificationCenterAddObserver(
+            center: CFNotificationCenterRef,
+            ctx: *const c_void,
+            callback: extern "C" fn(
                 CFNotificationCenterRef,
                 *mut c_void,
                 CFStringRef,
                 *const c_void,
                 CFDictionaryRef,
             ),
-            CFStringRef,
-            *const c_void,
-            isize,
-        ),
-        k_cf_run_loop_default_mode: CFStringRef,
+            name: CFStringRef,
+            object: *const c_void,
+            behavior: isize,
+        );
     }
 
-    // SAFETY: `CfApi` stores process-lifetime `dlopen`/`dlsym` pointers and the
-    // immutable `kCFRunLoopDefaultMode` constant, initialized once in `CF_API`.
-    unsafe impl Send for CfApi {}
-    unsafe impl Sync for CfApi {}
-
-    static CF_API: OnceLock<Option<CfApi>> = OnceLock::new();
-
-    impl CfApi {
-        fn load() -> Option<&'static Self> {
-            CF_API.get_or_init(Self::load_uncached).as_ref()
-        }
-
-        fn load_uncached() -> Option<Self> {
-            unsafe {
-                let lib = open_lib(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
-                if lib.is_null() {
-                    return None;
-                }
-                let mode_sym: *const CFStringRef =
-                    libc::dlsym(lib, c"kCFRunLoopDefaultMode".as_ptr()).cast();
-                if mode_sym.is_null() {
-                    libc::dlclose(lib);
-                    return None;
-                }
-                let loaded = (|| {
-                    Some(Self {
-                        _lib: lib,
-                        cf_release: sym(lib, c"CFRelease")?,
-                        cf_string_create: sym(lib, c"CFStringCreateWithCString")?,
-                        cf_string_get_cstring: sym(lib, c"CFStringGetCString")?,
-                        cf_dictionary_get_value: sym(lib, c"CFDictionaryGetValue")?,
-                        cf_array_get_count: sym(lib, c"CFArrayGetCount")?,
-                        cf_array_get_value_at_index: sym(lib, c"CFArrayGetValueAtIndex")?,
-                        cf_number_get_value: sym(lib, c"CFNumberGetValue")?,
-                        cf_boolean_get_value: sym(lib, c"CFBooleanGetValue")?,
-                        cf_get_type_id: sym(lib, c"CFGetTypeID")?,
-                        cf_string_get_type_id: sym(lib, c"CFStringGetTypeID")?,
-                        cf_number_get_type_id: sym(lib, c"CFNumberGetTypeID")?,
-                        cf_boolean_get_type_id: sym(lib, c"CFBooleanGetTypeID")?,
-                        cf_run_loop_get_current: sym(lib, c"CFRunLoopGetCurrent")?,
-                        cf_run_loop_add_source: sym(lib, c"CFRunLoopAddSource")?,
-                        cf_run_loop_run: sym(lib, c"CFRunLoopRun")?,
-                        cf_notification_center_get_local: sym(
-                            lib,
-                            c"CFNotificationCenterGetLocalCenter",
-                        )?,
-                        cf_notification_center_add_observer: sym(
-                            lib,
-                            c"CFNotificationCenterAddObserver",
-                        )?,
-                        k_cf_run_loop_default_mode: *mode_sym,
-                    })
-                })();
-                if loaded.is_none() {
-                    libc::dlclose(lib);
-                }
-                loaded
-            }
-        }
-
-        unsafe fn make_str(&self, s: &CStr) -> CFStringRef {
-            unsafe { (self.cf_string_create)(ptr::null(), s.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
-        }
-
-        unsafe fn dict_get_i64(&self, dict: CFDictionaryRef, key: &CStr) -> Option<i64> {
-            unsafe {
-                let k = self.make_str(key);
-                if k.is_null() {
-                    return None;
-                }
-                let val = (self.cf_dictionary_get_value)(dict, k);
-                (self.cf_release)(k);
-                if val.is_null() || (self.cf_get_type_id)(val) != (self.cf_number_get_type_id)() {
-                    return None;
-                }
-                let mut out: i64 = 0;
-                if (self.cf_number_get_value)(
-                    val,
-                    K_CF_NUMBER_SINT64_TYPE,
-                    (&mut out as *mut i64).cast(),
-                ) != 0
-                {
-                    Some(out)
-                } else {
-                    None
-                }
-            }
-        }
-
-        unsafe fn dict_get_bool(&self, dict: CFDictionaryRef, key: &CStr) -> Option<bool> {
-            unsafe {
-                let k = self.make_str(key);
-                if k.is_null() {
-                    return None;
-                }
-                let val = (self.cf_dictionary_get_value)(dict, k);
-                (self.cf_release)(k);
-                if val.is_null() || (self.cf_get_type_id)(val) != (self.cf_boolean_get_type_id)() {
-                    return None;
-                }
-                Some((self.cf_boolean_get_value)(val) != 0)
-            }
-        }
-
-        unsafe fn dict_get_string(&self, dict: CFDictionaryRef, key: &CStr) -> Option<String> {
-            unsafe {
-                let k = self.make_str(key);
-                if k.is_null() {
-                    return None;
-                }
-                let val = (self.cf_dictionary_get_value)(dict, k);
-                (self.cf_release)(k);
-                if val.is_null() || (self.cf_get_type_id)(val) != (self.cf_string_get_type_id)() {
-                    return None;
-                }
-                let mut buf = [0u8; 256];
-                if (self.cf_string_get_cstring)(
-                    val,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as CfIndex,
-                    K_CF_STRING_ENCODING_UTF8,
-                ) != 0
-                {
-                    let cstr = CStr::from_ptr(buf.as_ptr().cast());
-                    Some(cstr.to_string_lossy().into_owned())
-                } else {
-                    None
-                }
-            }
-        }
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+        fn IOPSCopyPowerSourcesList(info: CFTypeRef) -> CFArrayRef;
+        fn IOPSGetPowerSourceDescription(info: CFTypeRef, source: CFTypeRef) -> CFDictionaryRef;
+        fn IOPSNotificationCreateRunLoopSource(
+            callback: extern "C" fn(*mut c_void),
+            ctx: *mut c_void,
+        ) -> CFRunLoopSourceRef;
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingService(port: u32, matching: *mut c_void) -> IoServiceT;
+        fn IORegistryEntryCreateCFProperties(
+            service: IoObjectT,
+            properties: *mut CFDictionaryRef,
+            allocator: *const c_void,
+            options: u32,
+        ) -> KernReturnT;
+        fn IOObjectRelease(service: IoObjectT) -> KernReturnT;
+        fn IONotificationPortCreate(port: u32) -> IONotificationPortRef;
+        fn IONotificationPortGetRunLoopSource(port: IONotificationPortRef) -> CFRunLoopSourceRef;
+        fn IOServiceAddInterestNotification(
+            port: IONotificationPortRef,
+            service: IoServiceT,
+            interest: *const c_char,
+            callback: extern "C" fn(*mut c_void, IoServiceT, u32, *mut c_void),
+            ctx: *mut c_void,
+            notifier: *mut IoObjectT,
+        ) -> KernReturnT;
+        fn IORegisterForSystemPower(
+            ctx: *mut c_void,
+            port: *mut IONotificationPortRef,
+            callback: extern "C" fn(*mut c_void, IoServiceT, u32, *mut c_void),
+            notifier: *mut IoObjectT,
+        ) -> IoConnectT;
+        fn IOAllowPowerChange(conn: IoConnectT, id: isize) -> KernReturnT;
     }
 
-    struct IoKitApi {
-        _lib: *mut c_void,
-        iops_copy_power_sources_info: unsafe extern "C" fn() -> CFTypeRef,
-        iops_copy_power_sources_list: unsafe extern "C" fn(CFTypeRef) -> CFArrayRef,
-        iops_get_power_source_description:
-            unsafe extern "C" fn(CFTypeRef, CFTypeRef) -> CFDictionaryRef,
-        iops_notification_create_run_loop_source: unsafe extern "C" fn(
-            extern "C" fn(*mut c_void),
-            *mut c_void,
-        ) -> CFRunLoopSourceRef,
-        io_service_matching: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-        io_service_get_matching_service: unsafe extern "C" fn(u32, *mut c_void) -> IoServiceT,
-        io_registry_entry_create_cf_properties:
-            unsafe extern "C" fn(IoObjectT, *mut CFDictionaryRef, *const c_void, u32) -> KernReturnT,
-        io_registry_entry_create_cf_property:
-            unsafe extern "C" fn(IoObjectT, CFStringRef, *const c_void, u32) -> CFTypeRef,
-        io_object_release: unsafe extern "C" fn(IoObjectT) -> KernReturnT,
-        io_notification_port_create: unsafe extern "C" fn(u32) -> IONotificationPortRef,
-        io_notification_port_get_run_loop_source:
-            unsafe extern "C" fn(IONotificationPortRef) -> CFRunLoopSourceRef,
-        io_service_add_interest_notification: unsafe extern "C" fn(
-            IONotificationPortRef,
-            IoServiceT,
-            *const c_char,
-            extern "C" fn(*mut c_void, IoServiceT, u32, *mut c_void),
-            *mut c_void,
-            *mut IoObjectT,
-        ) -> KernReturnT,
-        io_register_for_system_power: unsafe extern "C" fn(
-            *mut c_void,
-            *mut IONotificationPortRef,
-            extern "C" fn(*mut c_void, IoServiceT, u32, *mut c_void),
-            *mut IoObjectT,
-        ) -> IoConnectT,
-        io_allow_power_change: unsafe extern "C" fn(IoConnectT, isize) -> KernReturnT,
-    }
-
-    // SAFETY: `IoKitApi` stores immutable process-lifetime `dlopen`/`dlsym` pointers.
-    unsafe impl Send for IoKitApi {}
-    unsafe impl Sync for IoKitApi {}
-
-    static IOKIT_API: OnceLock<Option<IoKitApi>> = OnceLock::new();
-
-    impl IoKitApi {
-        fn load() -> Option<&'static Self> {
-            IOKIT_API.get_or_init(Self::load_uncached).as_ref()
-        }
-
-        fn load_uncached() -> Option<Self> {
-            unsafe {
-                let lib = open_lib(c"/System/Library/Frameworks/IOKit.framework/IOKit");
-                if lib.is_null() {
-                    return None;
-                }
-                let loaded = (|| {
-                    Some(Self {
-                        _lib: lib,
-                        iops_copy_power_sources_info: sym(lib, c"IOPSCopyPowerSourcesInfo")?,
-                        iops_copy_power_sources_list: sym(lib, c"IOPSCopyPowerSourcesList")?,
-                        iops_get_power_source_description: sym(
-                            lib,
-                            c"IOPSGetPowerSourceDescription",
-                        )?,
-                        iops_notification_create_run_loop_source: sym(
-                            lib,
-                            c"IOPSNotificationCreateRunLoopSource",
-                        )?,
-                        io_service_matching: sym(lib, c"IOServiceMatching")?,
-                        io_service_get_matching_service: sym(lib, c"IOServiceGetMatchingService")?,
-                        io_registry_entry_create_cf_properties: sym(
-                            lib,
-                            c"IORegistryEntryCreateCFProperties",
-                        )?,
-                        io_registry_entry_create_cf_property: sym(
-                            lib,
-                            c"IORegistryEntryCreateCFProperty",
-                        )?,
-                        io_object_release: sym(lib, c"IOObjectRelease")?,
-                        io_notification_port_create: sym(lib, c"IONotificationPortCreate")?,
-                        io_notification_port_get_run_loop_source: sym(
-                            lib,
-                            c"IONotificationPortGetRunLoopSource",
-                        )?,
-                        io_service_add_interest_notification: sym(
-                            lib,
-                            c"IOServiceAddInterestNotification",
-                        )?,
-                        io_register_for_system_power: sym(lib, c"IORegisterForSystemPower")?,
-                        io_allow_power_change: sym(lib, c"IOAllowPowerChange")?,
-                    })
-                })();
-                if loaded.is_none() {
-                    libc::dlclose(lib);
-                }
-                loaded
-            }
-        }
-    }
+    type RegisterBrightness =
+        unsafe extern "C" fn(u32, u32, extern "C" fn(*mut c_void, *mut c_void), *mut c_void) -> i32;
 
     struct DisplayServicesApi {
-        _ds_lib: *mut c_void,
-        _cg_lib: *mut c_void,
-        cg_main_display_id: unsafe extern "C" fn() -> u32,
-        get_brightness: unsafe extern "C" fn(u32, *mut f32) -> i32,
-        set_brightness: unsafe extern "C" fn(u32, f32) -> i32,
         can_change_brightness: unsafe extern "C" fn(u32) -> bool,
-        register_notifications: Option<
-            unsafe extern "C" fn(
-                u32,
-                u32,
-                extern "C" fn(*mut c_void, *mut c_void),
-                *mut c_void,
-            ) -> i32,
-        >,
+        register_notifications: Option<RegisterBrightness>,
+        _library: DynamicLibrary,
     }
-
-    // SAFETY: `DisplayServicesApi` stores immutable process-lifetime `dlopen`/`dlsym` pointers.
-    unsafe impl Send for DisplayServicesApi {}
-    unsafe impl Sync for DisplayServicesApi {}
-
-    static DISPLAY_SERVICES_API: OnceLock<Option<DisplayServicesApi>> = OnceLock::new();
 
     impl DisplayServicesApi {
         fn load() -> Option<&'static Self> {
-            DISPLAY_SERVICES_API
-                .get_or_init(Self::load_uncached)
-                .as_ref()
-        }
-
-        fn load_uncached() -> Option<Self> {
-            unsafe {
-                let ds_lib = open_lib(
-                    c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices",
-                );
-                let cg_lib =
-                    open_lib(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
-                if ds_lib.is_null() || cg_lib.is_null() {
-                    if !ds_lib.is_null() {
-                        libc::dlclose(ds_lib);
-                    }
-                    if !cg_lib.is_null() {
-                        libc::dlclose(cg_lib);
-                    }
-                    return None;
-                }
-                let loaded = (|| {
-                    Some(Self {
-                        _ds_lib: ds_lib,
-                        _cg_lib: cg_lib,
-                        cg_main_display_id: sym(cg_lib, c"CGMainDisplayID")?,
-                        get_brightness: sym(ds_lib, c"DisplayServicesGetBrightness")?,
-                        set_brightness: sym(ds_lib, c"DisplayServicesSetBrightness")?,
-                        can_change_brightness: sym(ds_lib, c"DisplayServicesCanChangeBrightness")?,
-                        register_notifications: sym(
-                            ds_lib,
-                            c"DisplayServicesRegisterForBrightnessChangeNotifications",
-                        ),
-                    })
-                })();
-                if loaded.is_none() {
-                    libc::dlclose(ds_lib);
-                    libc::dlclose(cg_lib);
-                }
-                loaded
-            }
+            static API: OnceLock<Option<DisplayServicesApi>> = OnceLock::new();
+            // SAFETY: system framework and matching C signatures. API owns the
+            // loader reference for the lifetime of the cached functions.
+            API.get_or_init(|| unsafe {
+                let lib = DynamicLibrary::open(
+                    "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices",
+                )
+                .ok()?;
+                Some(Self {
+                    can_change_brightness: *lib
+                        .symbol("DisplayServicesCanChangeBrightness")
+                        .ok()?,
+                    register_notifications: lib
+                        .symbol("DisplayServicesRegisterForBrightnessChangeNotifications")
+                        .ok()
+                        .map(|f| *f),
+                    _library: lib,
+                })
+            })
+            .as_ref()
         }
 
         fn read_state(&self) -> BacklightState {
-            unsafe {
-                let disp = (self.cg_main_display_id)();
-                let can_change = (self.can_change_brightness)(disp);
-                let mut level: f32 = 1.0;
-                let rc = (self.get_brightness)(disp, &mut level);
-                let brightness = if rc == 0 {
-                    (level.clamp(0.0, 1.0) * BACKLIGHT_MAX_DEFAULT as f32).round() as u32
-                } else {
-                    BACKLIGHT_MAX_DEFAULT
-                };
-                BacklightState {
-                    brightness,
-                    max_brightness: BACKLIGHT_MAX_DEFAULT,
-                    can_change,
-                }
+            let disp = display::main_display_id();
+            let level = display::brightness(disp).unwrap_or(1.0);
+            BacklightState {
+                brightness: (level * BACKLIGHT_MAX_DEFAULT as f32).round() as u32,
+                max_brightness: BACKLIGHT_MAX_DEFAULT,
+                // SAFETY: the display ID comes directly from CoreGraphics.
+                can_change: unsafe { (self.can_change_brightness)(disp) },
             }
         }
 
         fn write_brightness(&self, brightness: u32) -> Result<BacklightState, i32> {
-            unsafe {
-                let disp = (self.cg_main_display_id)();
-                if !(self.can_change_brightness)(disp) {
-                    return Err(-libc::EOPNOTSUPP);
-                }
-                let clamped = brightness.min(BACKLIGHT_MAX_DEFAULT);
-                let level = clamped as f32 / BACKLIGHT_MAX_DEFAULT as f32;
-                let rc = (self.set_brightness)(disp, level);
-                if rc != 0 {
-                    return Err(-libc::EIO);
-                }
-                Ok(BacklightState {
-                    brightness: clamped,
-                    max_brightness: BACKLIGHT_MAX_DEFAULT,
-                    can_change: true,
-                })
+            let disp = display::main_display_id();
+            // SAFETY: the display ID comes directly from CoreGraphics.
+            if !unsafe { (self.can_change_brightness)(disp) } {
+                return Err(-libc::EOPNOTSUPP);
             }
+            let brightness = brightness.min(BACKLIGHT_MAX_DEFAULT);
+            display::set_brightness(disp, brightness as f32 / BACKLIGHT_MAX_DEFAULT as f32)
+                .map_err(|_| -libc::EIO)?;
+            Ok(BacklightState {
+                brightness,
+                max_brightness: BACKLIGHT_MAX_DEFAULT,
+                can_change: true,
+            })
         }
     }
 
-    struct ObjCApi {
-        _objc_lib: *mut c_void,
-        _foundation_lib: *mut c_void,
-        _la_lib: *mut c_void,
-        objc_get_class: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-        sel_register_name: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-        objc_msg_send: *mut c_void,
-        ns_concrete_stack_block: *const c_void,
+    fn read_power_profile() -> PowerProfileState {
+        AutoreleasePool::scoped(|| {
+            let info = NSProcessInfo::processInfo();
+            PowerProfileState::from_macos_state(
+                info.isLowPowerModeEnabled(),
+                info.thermalState().0.clamp(0, 3) as u8,
+            )
+        })
     }
 
-    // SAFETY: `ObjCApi` stores immutable process-lifetime `dlopen`/`dlsym` pointers.
-    unsafe impl Send for ObjCApi {}
-    unsafe impl Sync for ObjCApi {}
+    // The audited boolean reply cannot distinguish LAError cancellation from
+    // authentication failure. Keep the NSError-bearing selector for verification.
+    struct ActiveContext(Retained<AnyObject>);
 
-    static OBJC_API: OnceLock<Option<ObjCApi>> = OnceLock::new();
+    // SAFETY: only LAContext is stored. Its invalidate and release operations
+    // may run on another thread, including the framework's reply queue.
+    unsafe impl Send for ActiveContext {}
+    // SAFETY: LAContext permits invalidation during an asynchronous evaluation.
+    // No other operations are exposed through this shared handle.
+    unsafe impl Sync for ActiveContext {}
 
-    impl ObjCApi {
-        fn load() -> Option<&'static Self> {
-            OBJC_API.get_or_init(Self::load_uncached).as_ref()
-        }
-
-        fn load_uncached() -> Option<Self> {
-            unsafe {
-                let objc_lib = open_lib(c"/usr/lib/libobjc.A.dylib");
-                if objc_lib.is_null() {
-                    return None;
-                }
-                let foundation_lib =
-                    open_lib(c"/System/Library/Frameworks/Foundation.framework/Foundation");
-                let la_lib = open_lib(
-                    c"/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication",
-                );
-                let objc_msg_send = libc::dlsym(objc_lib, c"objc_msgSend".as_ptr());
-                if objc_msg_send.is_null() {
-                    if !la_lib.is_null() {
-                        libc::dlclose(la_lib);
-                    }
-                    if !foundation_lib.is_null() {
-                        libc::dlclose(foundation_lib);
-                    }
-                    libc::dlclose(objc_lib);
-                    return None;
-                }
-                let ns_concrete_stack_block =
-                    libc::dlsym(libc::RTLD_DEFAULT, c"_NSConcreteStackBlock".as_ptr());
-                let loaded = (|| {
-                    Some(Self {
-                        _objc_lib: objc_lib,
-                        _foundation_lib: foundation_lib,
-                        _la_lib: la_lib,
-                        objc_get_class: sym(objc_lib, c"objc_getClass")?,
-                        sel_register_name: sym(objc_lib, c"sel_registerName")?,
-                        objc_msg_send,
-                        ns_concrete_stack_block,
-                    })
-                })();
-                if loaded.is_none() {
-                    if !la_lib.is_null() {
-                        libc::dlclose(la_lib);
-                    }
-                    if !foundation_lib.is_null() {
-                        libc::dlclose(foundation_lib);
-                    }
-                    libc::dlclose(objc_lib);
-                }
-                loaded
-            }
-        }
-
-        unsafe fn msg0_ptr(&self, obj: *mut c_void, sel: &CStr) -> *mut c_void {
-            unsafe {
-                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                    std::mem::transmute(self.objc_msg_send);
-                f(obj, (self.sel_register_name)(sel.as_ptr()))
-            }
-        }
-
-        unsafe fn msg0_void(&self, obj: *mut c_void, sel: &CStr) {
-            unsafe {
-                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-                    std::mem::transmute(self.objc_msg_send);
-                f(obj, (self.sel_register_name)(sel.as_ptr()));
-            }
-        }
-
-        unsafe fn msg0_bool(&self, obj: *mut c_void, sel: &CStr) -> bool {
-            unsafe {
-                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
-                    std::mem::transmute(self.objc_msg_send);
-                f(obj, (self.sel_register_name)(sel.as_ptr())) != 0
-            }
-        }
-
-        unsafe fn msg0_isize(&self, obj: *mut c_void, sel: &CStr) -> isize {
-            unsafe {
-                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
-                    std::mem::transmute(self.objc_msg_send);
-                f(obj, (self.sel_register_name)(sel.as_ptr()))
-            }
-        }
-
-        unsafe fn read_power_profile(&self) -> PowerProfileState {
-            unsafe {
-                let cls = (self.objc_get_class)(c"NSProcessInfo".as_ptr());
-                if cls.is_null() {
-                    return PowerProfileState::default();
-                }
-                let info = self.msg0_ptr(cls, c"processInfo");
-                if info.is_null() {
-                    return PowerProfileState::default();
-                }
-                let low_power = self.msg0_bool(info, c"isLowPowerModeEnabled");
-                let thermal = self.msg0_isize(info, c"thermalState").clamp(0, 3) as u8;
-                PowerProfileState::from_macos_state(low_power, thermal)
-            }
-        }
-
-        unsafe fn touch_id_available(&self) -> bool {
-            unsafe {
-                let cls = (self.objc_get_class)(c"LAContext".as_ptr());
-                if cls.is_null() {
-                    return false;
-                }
-                let alloc = self.msg0_ptr(cls, c"alloc");
-                let ctx = self.msg0_ptr(alloc, c"init");
-                if ctx.is_null() {
-                    return false;
-                }
-                let can_eval: unsafe extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    isize,
-                    *mut *mut c_void,
-                ) -> i8 = std::mem::transmute(self.objc_msg_send);
-                let mut err: *mut c_void = ptr::null_mut();
-                let ok = can_eval(
-                    ctx,
-                    (self.sel_register_name)(c"canEvaluatePolicy:error:".as_ptr()),
-                    LA_POLICY_BIOMETRICS,
-                    &mut err,
-                ) != 0;
-                self.msg0_void(ctx, c"release");
-                ok
-            }
+    impl ActiveContext {
+        fn cancel(&self) {
+            // SAFETY: the retained LAContext implements -invalidate returning void.
+            unsafe { msg_send![&*self.0, invalidate] }
         }
     }
 
-    // Objective-C block ABI for `LAContext evaluatePolicy:localizedReason:reply:`.
-    #[repr(C)]
-    struct BlockDescriptor {
-        reserved: libc::c_ulong,
-        size: libc::c_ulong,
-        copy_helper: extern "C" fn(*mut c_void, *const c_void),
-        dispose_helper: extern "C" fn(*mut c_void),
-    }
-
-    #[repr(C)]
-    struct TouchIdReplyBlock {
-        isa: *const c_void,
-        flags: i32,
-        reserved: i32,
-        invoke: extern "C" fn(*mut TouchIdReplyBlock, i8, *mut c_void),
-        descriptor: *const BlockDescriptor,
-        state: *const TouchIdReplyState,
-    }
-
-    /// Single-owner synchronized slot for an active `LAContext`.
-    ///
-    /// Both `touch_id_cancel` and `touch_id_block_invoke` take the raw pointer
-    /// out of `active_la_context` via `Option::take()` under the mutex,
-    /// guaranteeing at most one release (and never `invalidate` after `release`).
-    struct LaContextHandle {
-        active_la_context: Mutex<Option<*mut c_void>>,
-    }
-
-    // SAFETY: `LAContext` supports cross-thread `invalidate`/`release`, and all
-    // accesses to the stored pointer are serialized via `active_la_context`.
-    unsafe impl Send for LaContextHandle {}
-    unsafe impl Sync for LaContextHandle {}
-
-    impl LaContextHandle {
-        fn new(ctx: *mut c_void) -> Self {
-            Self {
-                active_la_context: Mutex::new(Some(ctx)),
-            }
-        }
-
-        fn release_once(&self) {
-            let ctx = self.active_la_context.lock().unwrap().take();
-            if let Some(ctx) = ctx
-                && let Some(objc) = ObjCApi::load()
-            {
-                unsafe {
-                    objc.msg0_void(ctx, c"release");
-                }
-            }
-        }
-
-        fn cancel_and_release_once(&self) {
-            let ctx = self.active_la_context.lock().unwrap().take();
-            if let Some(ctx) = ctx
-                && let Some(objc) = ObjCApi::load()
-            {
-                unsafe {
-                    objc.msg0_void(ctx, c"invalidate");
-                    objc.msg0_void(ctx, c"release");
-                }
-            }
-        }
-    }
-
-    impl Drop for LaContextHandle {
-        fn drop(&mut self) {
-            self.release_once();
-        }
-    }
-
-    struct TouchIdReplyState {
-        request_id: u64,
-        la_context: Arc<LaContextHandle>,
-        active_contexts: Arc<Mutex<HashMap<u64, Arc<LaContextHandle>>>>,
-        callback: Mutex<Option<Box<dyn FnOnce(TouchIdResult) + Send>>>,
-    }
-
-    extern "C" fn touch_id_block_copy(dst: *mut c_void, src: *const c_void) {
-        unsafe {
-            let s = &*(src as *const TouchIdReplyBlock);
-            let d = &mut *(dst as *mut TouchIdReplyBlock);
-            if !s.state.is_null() {
-                Arc::increment_strong_count(s.state);
-            }
-            d.state = s.state;
-        }
-    }
-
-    extern "C" fn touch_id_block_dispose(blk: *mut c_void) {
-        unsafe {
-            let b = &*(blk as *const TouchIdReplyBlock);
-            if !b.state.is_null() {
-                Arc::decrement_strong_count(b.state);
-            }
-        }
-    }
-
-    extern "C" fn touch_id_block_invoke(
-        blk: *mut TouchIdReplyBlock,
-        success: i8,
-        error_obj: *mut c_void,
-    ) {
-        unsafe {
-            let state = &*(*blk).state;
-            {
-                let mut active = state.active_contexts.lock().unwrap();
-                if active
-                    .get(&state.request_id)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &state.la_context))
-                {
-                    active.remove(&state.request_id);
-                }
-            }
-            state.la_context.release_once();
-            if let Some(cb) = state.callback.lock().unwrap().take() {
-                let status = if success != 0 {
-                    TouchIdStatus::Match
-                } else if !error_obj.is_null() {
-                    // LAError codes: -1 AuthFailed, -2 UserCancel, -4 SystemCancel, -9 AppCancel
-                    let code = ObjCApi::load()
-                        .map(|o| o.msg0_isize(error_obj, c"code"))
-                        .unwrap_or(-1);
-                    match code {
-                        -2 | -4 | -9 => TouchIdStatus::Cancelled,
-                        -1 => TouchIdStatus::NoMatch,
-                        _ => TouchIdStatus::Error,
-                    }
-                } else {
-                    TouchIdStatus::NoMatch
-                };
-                cb(TouchIdResult {
-                    request_id: state.request_id,
-                    status,
-                    detail: String::new(),
-                });
-            }
-        }
-    }
-
-    static TOUCH_ID_BLOCK_DESC: BlockDescriptor = BlockDescriptor {
-        reserved: 0,
-        size: std::mem::size_of::<TouchIdReplyBlock>() as libc::c_ulong,
-        copy_helper: touch_id_block_copy,
-        dispose_helper: touch_id_block_dispose,
-    };
-
-    fn read_power_supply_snapshot(cf: &CfApi, iokit: &IoKitApi) -> PowerSupplySnapshot {
+    fn read_power_supply_snapshot() -> PowerSupplySnapshot {
         let mut snap = PowerSupplySnapshot::default();
+        // SAFETY: Copy/Create transfer +1 CF references. The source list and
+        // descriptions borrow the same live IOPS snapshot, with bounded indices.
         unsafe {
-            // 1. IOPS summary (AC online, basic charging state, capacity).
-            let blob = (iokit.iops_copy_power_sources_info)();
-            if !blob.is_null() {
-                let list = (iokit.iops_copy_power_sources_list)(blob);
-                if !list.is_null() {
-                    let count = (cf.cf_array_get_count)(list);
-                    for i in 0..count {
-                        let ps = (cf.cf_array_get_value_at_index)(list, i);
-                        let desc = (iokit.iops_get_power_source_description)(blob, ps);
-                        if desc.is_null() {
-                            continue;
-                        }
-                        if let Some(src) = cf.dict_get_string(desc, c"Power Source State") {
-                            snap.ac_online = src == "AC Power";
-                        }
-                        if let Some(present) = cf.dict_get_bool(desc, c"Is Present") {
-                            snap.bat_present = present;
-                        }
-                        if let Some(cap) = cf.dict_get_i64(desc, c"Current Capacity") {
-                            snap.capacity = cap.clamp(0, 100) as u8;
-                        }
-                        if let Some(charged) = cf.dict_get_bool(desc, c"Is Charged")
-                            && charged
-                        {
-                            snap.status = BatteryStatus::Full;
-                        } else if let Some(charging) = cf.dict_get_bool(desc, c"Is Charging") {
-                            snap.status = if charging {
-                                BatteryStatus::Charging
-                            } else if snap.ac_online {
-                                BatteryStatus::NotCharging
-                            } else {
-                                BatteryStatus::Discharging
-                            };
-                        }
+            // Include external sources and Is Present / Is Charged, which the
+            // internal-battery-only power::battery snapshot does not report.
+            if let Some(blob) = CfRef::<()>::from_owned(IOPSCopyPowerSourcesInfo().cast_mut())
+                && let Some(list) =
+                    CfRef::<()>::from_owned(IOPSCopyPowerSourcesList(blob.as_ptr()).cast_mut())
+            {
+                for i in 0..CFArrayGetCount(list.as_ptr()) {
+                    let ps = CFArrayGetValueAtIndex(list.as_ptr(), i);
+                    let Some(desc) = CfDict::from_borrowed(
+                        IOPSGetPowerSourceDescription(blob.as_ptr(), ps).cast_mut(),
+                    ) else {
+                        continue;
+                    };
+                    if let Some(src) = desc.string("Power Source State") {
+                        snap.ac_online = src == "AC Power";
                     }
-                    (cf.cf_release)(list);
+                    if let Some(present) = desc.boolean("Is Present") {
+                        snap.bat_present = present;
+                    }
+                    if let Some(cap) = desc.integer("Current Capacity") {
+                        snap.capacity = cap.clamp(0, 100) as u8;
+                    }
+                    if let Some(charged) = desc.boolean("Is Charged")
+                        && charged
+                    {
+                        snap.status = BatteryStatus::Full;
+                    } else if let Some(charging) = desc.boolean("Is Charging") {
+                        snap.status = if charging {
+                            BatteryStatus::Charging
+                        } else if snap.ac_online {
+                            BatteryStatus::NotCharging
+                        } else {
+                            BatteryStatus::Discharging
+                        };
+                    }
                 }
-                (cf.cf_release)(blob);
             }
 
-            // 2. Detailed AppleSmartBattery IORegistry properties.
-            let matching = (iokit.io_service_matching)(c"AppleSmartBattery".as_ptr());
+            // Detailed AppleSmartBattery IORegistry properties.
+            let matching = IOServiceMatching(c"AppleSmartBattery".as_ptr());
             if !matching.is_null() {
-                let svc = (iokit.io_service_get_matching_service)(K_IO_MASTER_PORT_DEFAULT, matching);
+                let svc = IOServiceGetMatchingService(K_IO_MASTER_PORT_DEFAULT, matching);
                 if svc != 0 {
                     let mut props: CFDictionaryRef = ptr::null();
-                    if (iokit.io_registry_entry_create_cf_properties)(
-                        svc,
-                        &mut props,
-                        ptr::null(),
-                        0,
-                    ) == 0
-                        && !props.is_null()
+                    if IORegistryEntryCreateCFProperties(svc, &mut props, ptr::null(), 0) == 0
+                        && let Some(props) = CfDict::from_owned(props.cast_mut())
                     {
-                        if let Some(v) = cf.dict_get_bool(props, c"ExternalConnected") {
+                        if let Some(v) = props.boolean("ExternalConnected") {
                             snap.ac_online = v;
                         }
-                        if let Some(v) = cf.dict_get_bool(props, c"BatteryInstalled") {
+                        if let Some(v) = props.boolean("BatteryInstalled") {
                             snap.bat_present = v;
                         }
-                        if let Some(mv) = cf.dict_get_i64(props, c"Voltage") {
+                        if let Some(mv) = props.integer("Voltage") {
                             snap.voltage_uv = (mv.max(0) as u32).saturating_mul(1000);
                         }
-                        if let Some(ma) = cf.dict_get_i64(props, c"InstantAmperage")
-                            .or_else(|| cf.dict_get_i64(props, c"Amperage"))
+                        if let Some(ma) = props
+                            .integer("InstantAmperage")
+                            .or_else(|| props.integer("Amperage"))
                         {
                             snap.current_ua = (ma as i32).saturating_mul(1000);
                         }
                         let v_mv = (snap.voltage_uv / 1000) as u64;
                         let i_ma = (snap.current_ua / 1000).unsigned_abs() as u64;
                         snap.power_uw = (v_mv.saturating_mul(i_ma)).min(u32::MAX as u64) as u32;
-                        if let Some(mah) = cf.dict_get_i64(props, c"AppleRawCurrentCapacity")
-                            .or_else(|| cf.dict_get_i64(props, c"CurrentCapacity"))
+                        if let Some(mah) = props
+                            .integer("AppleRawCurrentCapacity")
+                            .or_else(|| props.integer("CurrentCapacity"))
                         {
                             snap.charge_now_uah = (mah.max(0) as u32).saturating_mul(1000);
                         }
-                        if let Some(mah) = cf.dict_get_i64(props, c"AppleRawMaxCapacity")
-                            .or_else(|| cf.dict_get_i64(props, c"MaxCapacity"))
+                        if let Some(mah) = props
+                            .integer("AppleRawMaxCapacity")
+                            .or_else(|| props.integer("MaxCapacity"))
                         {
                             snap.charge_full_uah = (mah.max(0) as u32).saturating_mul(1000);
                         }
-                        if let Some(mah) = cf.dict_get_i64(props, c"DesignCapacity") {
+                        if let Some(mah) = props.integer("DesignCapacity") {
                             snap.charge_full_design_uah = (mah.max(0) as u32).saturating_mul(1000);
                         }
-                        if let Some(cycles) = cf.dict_get_i64(props, c"CycleCount") {
+                        if let Some(cycles) = props.integer("CycleCount") {
                             snap.cycle_count = cycles.max(0) as u32;
                         }
-                        if let Some(temp_dk) = cf.dict_get_i64(props, c"Temperature") {
+                        if let Some(temp_dk) = props.integer("Temperature") {
                             // AppleSmartBattery reports Temperature in 0.01 K (e.g. 29815 = 25.0 C).
                             snap.temp_deci_c = ((temp_dk - 27315) / 10) as i32;
                         }
-                        if let Some(m) = cf.dict_get_string(props, c"Manufacturer") {
+                        if let Some(m) = props.string("Manufacturer") {
                             snap.manufacturer = m;
                         }
-                        if let Some(m) = cf.dict_get_string(props, c"DeviceName") {
+                        if let Some(m) = props.string("DeviceName") {
                             snap.model = m;
                         }
-                        (cf.cf_release)(props);
                     }
-                    (iokit.io_object_release)(svc);
+                    IOObjectRelease(svc);
                 }
             }
         }
         snap
     }
 
-    fn read_lid_state(cf: &CfApi, iokit: &IoKitApi) -> LidState {
-        unsafe {
-            let matching = (iokit.io_service_matching)(c"IOPMrootDomain".as_ptr());
-            if matching.is_null() {
-                return LidState::default();
-            }
-            let svc = (iokit.io_service_get_matching_service)(K_IO_MASTER_PORT_DEFAULT, matching);
-            if svc == 0 {
-                return LidState::default();
-            }
-            let key = cf.make_str(c"AppleClamshellState");
-            let mut closed = false;
-            if !key.is_null() {
-                let prop = (iokit.io_registry_entry_create_cf_property)(svc, key, ptr::null(), 0);
-                (cf.cf_release)(key);
-                if !prop.is_null() {
-                    if (cf.cf_get_type_id)(prop) == (cf.cf_boolean_get_type_id)() {
-                        closed = (cf.cf_boolean_get_value)(prop) != 0;
-                    }
-                    (cf.cf_release)(prop);
-                }
-            }
-            (iokit.io_object_release)(svc);
-            LidState { closed }
+    fn read_lid_state() -> LidState {
+        LidState {
+            closed: power::lid_state() == power::LidState::Closed,
         }
     }
 
@@ -2264,21 +1699,18 @@ pub mod macos {
     }
 
     extern "C" fn on_power_source_change(ctx: *mut c_void) {
-        unsafe {
-            let obs = &*(ctx as *const ObserverCtx);
-            if let (Some(cf), Some(iokit)) = (CfApi::load(), IoKitApi::load()) {
-                let snap = read_power_supply_snapshot(cf, iokit);
-                (obs.sink)(HwBridgeEvent::PowerSupplyChanged(snap));
-            }
-        }
+        // SAFETY: registration leaks the observer context for the run loop lifetime.
+        let obs = unsafe { &*ctx.cast::<ObserverCtx>() };
+        (obs.sink)(HwBridgeEvent::PowerSupplyChanged(
+            read_power_supply_snapshot(),
+        ));
     }
 
     extern "C" fn on_brightness_change(_display_id: *mut c_void, ctx: *mut c_void) {
-        unsafe {
-            let obs = &*(ctx as *const ObserverCtx);
-            if let Some(ds) = DisplayServicesApi::load() {
-                (obs.sink)(HwBridgeEvent::BacklightChanged(ds.read_state()));
-            }
+        // SAFETY: the display registration borrows the process-lifetime context.
+        let obs = unsafe { &*ctx.cast::<ObserverCtx>() };
+        if let Some(ds) = DisplayServicesApi::load() {
+            (obs.sink)(HwBridgeEvent::BacklightChanged(ds.read_state()));
         }
     }
 
@@ -2288,16 +1720,13 @@ pub mod macos {
         _message_type: u32,
         _message_arg: *mut c_void,
     ) {
-        unsafe {
-            let obs = &*(ctx as *const ObserverCtx);
-            if let (Some(cf), Some(iokit)) = (CfApi::load(), IoKitApi::load()) {
-                let lid = read_lid_state(cf, iokit);
-                let mut prev = obs.last_lid.lock().unwrap();
-                if *prev != Some(lid.closed) {
-                    *prev = Some(lid.closed);
-                    (obs.sink)(HwBridgeEvent::LidChanged(lid));
-                }
-            }
+        // SAFETY: the root domain registration borrows the process-lifetime context.
+        let obs = unsafe { &*ctx.cast::<ObserverCtx>() };
+        let lid = read_lid_state();
+        let mut prev = obs.last_lid.lock().unwrap_or_else(|e| e.into_inner());
+        if *prev != Some(lid.closed) {
+            *prev = Some(lid.closed);
+            (obs.sink)(HwBridgeEvent::LidChanged(lid));
         }
     }
 
@@ -2307,31 +1736,28 @@ pub mod macos {
         message_type: u32,
         message_arg: *mut c_void,
     ) {
-        unsafe {
-            let obs = &*(ctx as *const ObserverCtx);
-            match message_type {
-                K_IO_MESSAGE_CAN_SYSTEM_SLEEP => {
-                    let conn = *obs.root_power_conn.lock().unwrap();
-                    if let Some(iokit) = IoKitApi::load() {
-                        (iokit.io_allow_power_change)(conn, message_arg as isize);
-                    }
-                }
-                K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+        // SAFETY: the power registration borrows the process-lifetime context.
+        let obs = unsafe { &*ctx.cast::<ObserverCtx>() };
+        match message_type {
+            K_IO_MESSAGE_CAN_SYSTEM_SLEEP | K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+                if message_type == K_IO_MESSAGE_SYSTEM_WILL_SLEEP {
                     (obs.sink)(HwBridgeEvent::SystemSleep(SystemSleepEvent {
                         preparing: true,
                     }));
-                    let conn = *obs.root_power_conn.lock().unwrap();
-                    if let Some(iokit) = IoKitApi::load() {
-                        (iokit.io_allow_power_change)(conn, message_arg as isize);
-                    }
                 }
-                K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
-                    (obs.sink)(HwBridgeEvent::SystemSleep(SystemSleepEvent {
-                        preparing: false,
-                    }));
-                }
-                _ => {}
+                let conn = *obs
+                    .root_power_conn
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                // SAFETY: acknowledge the notification ID on its registering connection.
+                unsafe { IOAllowPowerChange(conn, message_arg as isize) };
             }
+            K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
+                (obs.sink)(HwBridgeEvent::SystemSleep(SystemSleepEvent {
+                    preparing: false,
+                }));
+            }
+            _ => {}
         }
     }
 
@@ -2342,18 +1768,14 @@ pub mod macos {
         _object: *const c_void,
         _user_info: CFDictionaryRef,
     ) {
-        unsafe {
-            let obs = &*(ctx as *const ObserverCtx);
-            if let Some(objc) = ObjCApi::load() {
-                let state = objc.read_power_profile();
-                (obs.sink)(HwBridgeEvent::PowerProfileChanged(state));
-            }
-        }
+        // SAFETY: the notification center passes back our process-lifetime context.
+        let obs = unsafe { &*ctx.cast::<ObserverCtx>() };
+        (obs.sink)(HwBridgeEvent::PowerProfileChanged(read_power_profile()));
     }
 
     /// Production macOS event-driven hardware services backend.
     pub struct MacOsHwBackend {
-        active_touch_id: Arc<Mutex<HashMap<u64, Arc<LaContextHandle>>>>,
+        active_touch_id: Arc<Mutex<HashMap<u64, Arc<ActiveContext>>>>,
         observers_started: AtomicBool,
     }
 
@@ -2374,27 +1796,16 @@ pub mod macos {
 
     impl HwBridgeBackend for MacOsHwBackend {
         fn snapshot(&self) -> HwSnapshot {
-            let (power_supply, lid) = match (CfApi::load(), IoKitApi::load()) {
-                (Some(cf), Some(iokit)) => (
-                    read_power_supply_snapshot(cf, iokit),
-                    read_lid_state(cf, iokit),
-                ),
-                _ => (PowerSupplySnapshot::default(), LidState::default()),
-            };
+            let power_supply = read_power_supply_snapshot();
+            let lid = read_lid_state();
             let backlight = DisplayServicesApi::load()
                 .map(|ds| ds.read_state())
                 .unwrap_or_default();
-            let (power_profile, touch_id) = match ObjCApi::load() {
-                Some(objc) => unsafe {
-                    (
-                        objc.read_power_profile(),
-                        TouchIdAvailability {
-                            available: objc.touch_id_available(),
-                            biometry_name: "Apple Touch ID".to_string(),
-                        },
-                    )
-                },
-                None => (PowerProfileState::default(), TouchIdAvailability::default()),
+            let power_profile = read_power_profile();
+            let touch_id = TouchIdAvailability {
+                available: LAContext::new()
+                    .is_some_and(|ctx| ctx.can_evaluate_policy(Policy::Biometrics)),
+                biometry_name: "Apple Touch ID".to_string(),
             };
             HwSnapshot {
                 power_supply,
@@ -2422,11 +1833,7 @@ pub mod macos {
             if !status.success() {
                 return Err(-libc::EACCES);
             }
-            Ok(ObjCApi::load()
-                .map(|o| unsafe { o.read_power_profile() })
-                .unwrap_or_else(|| {
-                    PowerProfileState::from_macos_state(profile == PowerProfile::PowerSaver, 0)
-                }))
+            Ok(read_power_profile())
         }
 
         fn touch_id_verify(
@@ -2434,102 +1841,77 @@ pub mod macos {
             req: TouchIdRequest,
             on_result: Box<dyn FnOnce(TouchIdResult) + Send>,
         ) -> Result<(), i32> {
-            let Some(objc) = ObjCApi::load() else {
+            let request_id = req.request_id;
+            let Some(class) = AnyClass::get(c"LAContext") else {
                 on_result(TouchIdResult {
-                    request_id: req.request_id,
+                    request_id,
                     status: TouchIdStatus::Unavailable,
-                    detail: "LocalAuthentication unavailable".to_string(),
+                    detail: "LAContext class missing".into(),
                 });
                 return Ok(());
             };
-            let Some(cf) = CfApi::load() else {
-                return Err(-libc::ENOSYS);
-            };
-            if objc.ns_concrete_stack_block.is_null() {
-                return Err(-libc::ENOSYS);
+            // SAFETY: +new returns a retained LAContext or nil.
+            let context: Option<Retained<AnyObject>> = unsafe { msg_send![class, new] };
+            let context = Arc::new(ActiveContext(context.ok_or(-libc::ENOMEM)?));
+            let active = Arc::clone(&self.active_touch_id);
+            let previous = active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request_id, Arc::clone(&context));
+            if let Some(previous) = previous {
+                previous.cancel();
             }
-            unsafe {
-                let cls = (objc.objc_get_class)(c"LAContext".as_ptr());
-                if cls.is_null() {
-                    on_result(TouchIdResult {
-                        request_id: req.request_id,
-                        status: TouchIdStatus::Unavailable,
-                        detail: "LAContext class missing".to_string(),
-                    });
-                    return Ok(());
+            let current = Arc::downgrade(&context);
+            let callback = Mutex::new(Some(on_result));
+            let reply = RcBlock::new(move |success: Bool, error: *mut NSError| {
+                let mut requests = active.lock().unwrap_or_else(|e| e.into_inner());
+                if requests
+                    .get(&request_id)
+                    .is_some_and(|ctx| current.ptr_eq(&Arc::downgrade(ctx)))
+                {
+                    requests.remove(&request_id);
                 }
-                let alloc = objc.msg0_ptr(cls, c"alloc");
-                let ctx = objc.msg0_ptr(alloc, c"init");
-                if ctx.is_null() {
-                    return Err(-libc::ENOMEM);
-                }
-
-                let reason_c = CString::new(req.reason.as_str())
-                    .unwrap_or_else(|_| CString::new("Authenticate with Touch ID").unwrap());
-                let cf_reason = cf.make_str(&reason_c);
-                if cf_reason.is_null() {
-                    objc.msg0_void(ctx, c"release");
-                    return Err(-libc::ENOMEM);
-                }
-
-                // Retain a dedicated reference for `LaContextHandle` before
-                // starting evaluation so `ctx` stays alive across `eval` even
-                // if `touch_id_cancel` or `touch_id_block_invoke` runs
-                // concurrently and releases the handle's reference.
-                let retained_ctx = objc.msg0_ptr(ctx, c"retain");
-                let la_handle = Arc::new(LaContextHandle::new(retained_ctx));
-                let prev = self
-                    .active_touch_id
-                    .lock()
-                    .unwrap()
-                    .insert(req.request_id, Arc::clone(&la_handle));
-                if let Some(prev) = prev {
-                    prev.cancel_and_release_once();
-                }
-
-                let state = Arc::new(TouchIdReplyState {
-                    request_id: req.request_id,
-                    la_context: la_handle,
-                    active_contexts: Arc::clone(&self.active_touch_id),
-                    callback: Mutex::new(Some(on_result)),
-                });
-                let state_ptr = Arc::into_raw(state);
-                let mut block = TouchIdReplyBlock {
-                    isa: objc.ns_concrete_stack_block,
-                    flags: BLOCK_HAS_COPY_DISPOSE,
-                    reserved: 0,
-                    invoke: touch_id_block_invoke,
-                    descriptor: &TOUCH_ID_BLOCK_DESC,
-                    state: state_ptr,
+                drop(requests);
+                let status = if success.as_bool() {
+                    TouchIdStatus::Match
+                } else {
+                    // SAFETY: LocalAuthentication lends a nullable NSError for this reply.
+                    match unsafe { error.as_ref() }.map(NSError::code) {
+                        Some(-2 | -4 | -9) => TouchIdStatus::Cancelled,
+                        None | Some(-1) => TouchIdStatus::NoMatch,
+                        _ => TouchIdStatus::Error,
+                    }
                 };
-
-                let eval: unsafe extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    isize,
-                    CFStringRef,
-                    *mut TouchIdReplyBlock,
-                ) = std::mem::transmute(objc.objc_msg_send);
-                eval(
-                    ctx,
-                    (objc.sel_register_name)(c"evaluatePolicy:localizedReason:reply:".as_ptr()),
-                    LA_POLICY_BIOMETRICS,
-                    cf_reason,
-                    &mut block,
-                );
-                // Drop stack reference; any heap copy made by LAContext holds its own Arc ref.
-                Arc::decrement_strong_count(state_ptr);
-                (cf.cf_release)(cf_reason);
-                // Release this scope's local +1 reference from `alloc`/`init`.
-                objc.msg0_void(ctx, c"release");
+                if let Some(cb) = callback.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    cb(TouchIdResult {
+                        request_id,
+                        status,
+                        detail: String::new(),
+                    });
+                }
+            });
+            let reason = NSString::from_str(if req.reason.contains('\0') {
+                "Authenticate with Touch ID"
+            } else {
+                &req.reason
+            });
+            // SAFETY: LAPolicy is NSInteger, reason is an NSString, and the
+            // copied block takes the platform BOOL and a nullable NSError.
+            unsafe {
+                let _: () = msg_send![&*context.0, evaluatePolicy: Policy::Biometrics as isize,
+                    localizedReason: &*reason, reply: &*reply];
             }
             Ok(())
         }
 
         fn touch_id_cancel(&self, request_id: u64) -> Result<(), i32> {
-            let handle = self.active_touch_id.lock().unwrap().remove(&request_id);
+            let handle = self
+                .active_touch_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&request_id);
             if let Some(handle) = handle {
-                handle.cancel_and_release_once();
+                handle.cancel();
             }
             Ok(())
         }
@@ -2544,9 +1926,6 @@ pub mod macos {
             let _ = thread::Builder::new()
                 .name("wc-macos-hw-obs".to_string())
                 .spawn(move || {
-                    let (Some(cf), Some(iokit)) = (CfApi::load(), IoKitApi::load()) else {
-                        return;
-                    };
                     let ctx = Box::leak(Box::new(ObserverCtx {
                         sink,
                         last_lid: Mutex::new(None),
@@ -2554,49 +1933,40 @@ pub mod macos {
                     }));
                     let ctx_ptr: *mut c_void = (ctx as *mut ObserverCtx).cast();
 
+                    // SAFETY: the observer context is leaked for the run loop lifetime.
+                    // Each registration uses the framework callback signature above.
                     unsafe {
-                        let rl = (cf.cf_run_loop_get_current)();
+                        let rl = CFRunLoopGetCurrent();
 
                         // 1. IOPS power supply observer (0 Hz).
-                        let ps_src = (iokit.iops_notification_create_run_loop_source)(
-                            on_power_source_change,
-                            ctx_ptr,
-                        );
+                        let ps_src =
+                            IOPSNotificationCreateRunLoopSource(on_power_source_change, ctx_ptr);
                         if !ps_src.is_null() {
-                            (cf.cf_run_loop_add_source)(rl, ps_src, cf.k_cf_run_loop_default_mode);
+                            CFRunLoopAddSource(rl, ps_src, kCFRunLoopDefaultMode);
                         }
 
                         // 2. DisplayServices brightness change observer (0 Hz).
                         if let Some(ds) = DisplayServicesApi::load()
                             && let Some(reg) = ds.register_notifications
                         {
-                            let disp = (ds.cg_main_display_id)();
+                            let disp = display::main_display_id();
                             let _ = reg(disp, disp, on_brightness_change, ctx_ptr);
                         }
 
                         // 3. IOPMrootDomain clamshell lid interest notification (0 Hz).
-                        let notify_port =
-                            (iokit.io_notification_port_create)(K_IO_MASTER_PORT_DEFAULT);
+                        let notify_port = IONotificationPortCreate(K_IO_MASTER_PORT_DEFAULT);
                         if !notify_port.is_null() {
-                            let port_src =
-                                (iokit.io_notification_port_get_run_loop_source)(notify_port);
+                            let port_src = IONotificationPortGetRunLoopSource(notify_port);
                             if !port_src.is_null() {
-                                (cf.cf_run_loop_add_source)(
-                                    rl,
-                                    port_src,
-                                    cf.k_cf_run_loop_default_mode,
-                                );
+                                CFRunLoopAddSource(rl, port_src, kCFRunLoopDefaultMode);
                             }
-                            let matching =
-                                (iokit.io_service_matching)(c"IOPMrootDomain".as_ptr());
+                            let matching = IOServiceMatching(c"IOPMrootDomain".as_ptr());
                             if !matching.is_null() {
-                                let svc = (iokit.io_service_get_matching_service)(
-                                    K_IO_MASTER_PORT_DEFAULT,
-                                    matching,
-                                );
+                                let svc =
+                                    IOServiceGetMatchingService(K_IO_MASTER_PORT_DEFAULT, matching);
                                 if svc != 0 {
                                     let mut notif: IoObjectT = 0;
-                                    let _ = (iokit.io_service_add_interest_notification)(
+                                    let _ = IOServiceAddInterestNotification(
                                         notify_port,
                                         svc,
                                         c"IOGeneralInterest".as_ptr(),
@@ -2604,7 +1974,7 @@ pub mod macos {
                                         ctx_ptr,
                                         &mut notif,
                                     );
-                                    (iokit.io_object_release)(svc);
+                                    IOObjectRelease(svc);
                                 }
                             }
                         }
@@ -2612,49 +1982,44 @@ pub mod macos {
                         // 4. IORegisterForSystemPower sleep/wake observer (0 Hz).
                         let mut sleep_port: IONotificationPortRef = ptr::null_mut();
                         let mut sleep_notifier: IoObjectT = 0;
-                        let root_conn = (iokit.io_register_for_system_power)(
+                        let root_conn = IORegisterForSystemPower(
                             ctx_ptr,
                             &mut sleep_port,
                             on_system_power,
                             &mut sleep_notifier,
                         );
                         if root_conn != 0 && !sleep_port.is_null() {
-                            *ctx.root_power_conn.lock().unwrap() = root_conn;
-                            let sleep_src =
-                                (iokit.io_notification_port_get_run_loop_source)(sleep_port);
+                            *ctx.root_power_conn
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = root_conn;
+                            let sleep_src = IONotificationPortGetRunLoopSource(sleep_port);
                             if !sleep_src.is_null() {
-                                (cf.cf_run_loop_add_source)(
-                                    rl,
-                                    sleep_src,
-                                    cf.k_cf_run_loop_default_mode,
-                                );
+                                CFRunLoopAddSource(rl, sleep_src, kCFRunLoopDefaultMode);
                             }
                         }
 
                         // 5. NSProcessInfo Low Power Mode & Thermal State notifications (0 Hz).
-                        let center = (cf.cf_notification_center_get_local)();
+                        let center = CFNotificationCenterGetLocalCenter();
                         if !center.is_null() {
                             for name in [
-                                c"NSProcessInfoPowerStateDidChangeNotification",
-                                c"NSProcessInfoThermalStateDidChangeNotification",
+                                "NSProcessInfoPowerStateDidChangeNotification",
+                                "NSProcessInfoThermalStateDidChangeNotification",
                             ] {
-                                let cf_name = cf.make_str(name);
-                                if !cf_name.is_null() {
-                                    (cf.cf_notification_center_add_observer)(
+                                if let Some(cf_name) = CfString::new(name) {
+                                    CFNotificationCenterAddObserver(
                                         center,
                                         ctx_ptr,
                                         on_process_info_notification,
-                                        cf_name,
+                                        cf_name.as_ptr(),
                                         ptr::null(),
                                         2, // CFNotificationSuspensionBehaviorCoalesce
                                     );
-                                    (cf.cf_release)(cf_name);
                                 }
                             }
                         }
 
                         // Block indefinitely in CFRunLoop (0% idle CPU).
-                        (cf.cf_run_loop_run)();
+                        CFRunLoopRun();
                     }
                 });
             Ok(())
@@ -2665,6 +2030,7 @@ pub mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_sock_path(tag: &str) -> PathBuf {

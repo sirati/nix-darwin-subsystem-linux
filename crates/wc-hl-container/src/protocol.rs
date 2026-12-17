@@ -7,7 +7,7 @@
 //! pipes. No cryptography.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 
 use crate::cgroup::{VfsDirEntry, VfsEntryKind, VfsStat};
 
@@ -189,19 +189,27 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn u16(&mut self) -> Result<u16, i32> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(
+            self.take(2)?.try_into().map_err(|_| -libc::EINVAL)?,
+        ))
     }
 
     pub fn i32(&mut self) -> Result<i32, i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(i32::from_le_bytes(
+            self.take(4)?.try_into().map_err(|_| -libc::EINVAL)?,
+        ))
     }
 
     pub fn u32(&mut self) -> Result<u32, i32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().map_err(|_| -libc::EINVAL)?,
+        ))
     }
 
     pub fn u64(&mut self) -> Result<u64, i32> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().map_err(|_| -libc::EINVAL)?,
+        ))
     }
 
     pub fn bytes(&mut self) -> Result<&'a [u8], i32> {
@@ -267,188 +275,111 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// Send one length-prefixed frame with optional `SCM_RIGHTS` file descriptors.
+/// Best-effort tuning for the netlink emulation socketpairs. Darwin needs
+/// larger buffers for bursts of hotplugs and suppresses SIGPIPE per socket.
+pub(crate) fn tune_datagram(socket: &impl AsRawFd, writer: bool) {
+    let set = |option, value: libc::c_int| {
+        // SAFETY: all options below take a c_int, borrowed only during setsockopt.
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw const value).cast(),
+                size_of_val(&value) as libc::socklen_t,
+            );
+        }
+    };
+    if writer {
+        set(libc::SO_SNDBUF, 65536);
+        #[cfg(target_os = "macos")]
+        set(libc::SO_NOSIGPIPE, 1);
+    } else {
+        set(libc::SO_RCVBUF, 65536);
+    }
+}
+
+// Keep raw descriptor borrows local to a synchronous syscall. The public
+// wire API accepts descriptor numbers owned by the caller.
+fn with_fd<T>(fd: i32, call: impl FnOnce(BorrowedFd<'_>) -> io::Result<T>) -> io::Result<T> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: the caller keeps the socket open through this call. The
+    // higher-ranked callback cannot return a borrow of the descriptor.
+    call(unsafe { BorrowedFd::borrow_raw(fd) })
+}
+
+/// Send one length-prefixed frame with optional SCM_RIGHTS descriptors.
 pub fn send_frame(sock: i32, payload: &[u8], fds: &[i32]) -> io::Result<()> {
     if payload.len() > MAX_FRAME_LEN || fds.len() > MAX_FDS_PER_MSG {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    let header = (payload.len() as u32).to_le_bytes();
-    send_with_fds(sock, &header, fds)?;
-    let mut off = 0usize;
-    while off < payload.len() {
-        let n = unsafe {
-            libc::send(
-                sock,
-                payload[off..].as_ptr().cast(),
-                payload.len() - off,
-                0,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+    with_fd(sock, |socket| {
+        if fds.iter().any(|&fd| fd < 0) {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        // SAFETY: the sender holds the rights through sendmsg. No borrow escapes.
+        let rights: Vec<_> = fds
+            .iter()
+            .map(|&fd| unsafe { BorrowedFd::borrow_raw(fd) })
+            .collect();
+        let header = (payload.len() as u32).to_le_bytes();
+        if wc_unix_ipc::send_with_fds(socket, &header, &rights)? != header.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short header send",
+            ));
+        }
+        let mut rest = payload;
+        while !rest.is_empty() {
+            let n = wc_unix_ipc::send_with_fds(socket, rest, &[])?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
             }
-            return Err(err);
+            rest = &rest[n..];
         }
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed"));
-        }
-        off += n as usize;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
-fn send_with_fds(sock: i32, data: &[u8], fds: &[i32]) -> io::Result<()> {
-    let mut iov = libc::iovec {
-        iov_base: data.as_ptr() as *mut libc::c_void,
-        iov_len: data.len(),
-    };
-    let mut cbuf = [0u64; 128];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    if !fds.is_empty() {
-        let fd_bytes = std::mem::size_of_val(fds);
-        let space = unsafe { libc::CMSG_SPACE(fd_bytes as _) } as usize;
-        assert!(space <= std::mem::size_of_val(&cbuf));
-        msg.msg_control = cbuf.as_mut_ptr().cast();
-        msg.msg_controllen = space as _;
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as _) as _;
-            std::ptr::copy_nonoverlapping(
-                fds.as_ptr().cast::<u8>(),
-                libc::CMSG_DATA(cmsg),
-                fd_bytes,
-            );
-        }
-    }
-    loop {
-        let n = unsafe { libc::sendmsg(sock, &msg, 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if (n as usize) != data.len() {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "short header send"));
-        }
-        return Ok(());
-    }
-}
-
-/// Receive one length-prefixed frame and any attached `SCM_RIGHTS` fds.
+/// Receive one length-prefixed frame and the rights attached to its header.
 pub fn recv_frame(sock: i32) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
-    let mut hdr = [0u8; 4];
-    let mut fds = Vec::new();
-    let mut off = 0usize;
-    while off < 4 {
-        let mut iov = libc::iovec {
-            iov_base: hdr[off..].as_mut_ptr().cast(),
-            iov_len: 4 - off,
-        };
-        let mut cbuf = [0u64; 128];
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf.as_mut_ptr().cast();
-        msg.msg_controllen = std::mem::size_of_val(&cbuf) as _;
-        let n = unsafe { libc::recvmsg(sock, &mut msg, 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+    with_fd(sock, |socket| {
+        let mut hdr = [0; 4];
+        let mut fds = Vec::new();
+        let mut off = 0;
+        while off < hdr.len() {
+            let (n, rights) =
+                wc_unix_ipc::recv_with_fds(socket, &mut hdr[off..], MAX_FDS_PER_MSG - fds.len())?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            return Err(err);
+            fds.extend(rights);
+            off += n;
         }
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"));
+        let len = u32::from_le_bytes(hdr) as usize;
+        if len > MAX_FRAME_LEN {
+            return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
         }
-        off += n as usize;
-        unsafe {
-            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-            while !cmsg.is_null() {
-                if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                    && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-                {
-                    let base_len = libc::CMSG_LEN(0) as usize;
-                    let total_len = (*cmsg).cmsg_len as usize;
-                    if total_len > base_len {
-                        let count = (total_len - base_len) / std::mem::size_of::<i32>();
-                        let ptr = libc::CMSG_DATA(cmsg).cast::<i32>();
-                        for i in 0..count {
-                            let fd = std::ptr::read_unaligned(ptr.add(i));
-                            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-                            if fd_flags >= 0 {
-                                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-                            }
-                            fds.push(OwnedFd::from_raw_fd(fd));
-                        }
-                    }
-                }
-                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        let mut payload = vec![0; len];
+        let mut pos = 0;
+        while pos < len {
+            let (n, _) = wc_unix_ipc::recv_with_fds(socket, &mut payload[pos..], 0)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated frame",
+                ));
             }
+            pos += n;
         }
-    }
-
-    let len = u32::from_le_bytes(hdr) as usize;
-    if len > MAX_FRAME_LEN {
-        return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
-    }
-    let mut payload = vec![0u8; len];
-    let mut pos = 0usize;
-    while pos < len {
-        let n = unsafe { libc::recv(sock, payload[pos..].as_mut_ptr().cast(), len - pos, 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame"));
-        }
-        pos += n as usize;
-    }
-    Ok((payload, fds))
+        Ok((payload, fds))
+    })
 }
 
-/// Return the peer UID on a connected `AF_UNIX` stream socket using OS kernel
-/// credentials (`getpeereid` on macOS, `SO_PEERCRED` on Linux).
 pub fn peer_uid(sock: i32) -> io::Result<u32> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut uid: libc::uid_t = 0;
-        let mut gid: libc::gid_t = 0;
-        if unsafe { libc::getpeereid(sock, &mut uid, &mut gid) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(uid)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        if unsafe {
-            libc::getsockopt(
-                sock,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(cred.uid)
-    }
+    with_fd(sock, |socket| Ok(wc_unix_ipc::get_peer_cred(socket)?.uid))
 }
 
 pub fn dup_raw_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
@@ -457,4 +388,37 @@ pub fn dup_raw_fd(fd: &OwnedFd) -> io::Result<OwnedFd> {
 
 pub fn raw_fds(fds: &[OwnedFd]) -> Vec<i32> {
     fds.iter().map(AsRawFd::as_raw_fd).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn split_header_preserves_rights_and_frame_boundary() -> io::Result<()> {
+        let (mut tx, rx) = UnixStream::pair()?;
+        let (first, mut left) = UnixStream::pair()?;
+        let (second, mut right) = UnixStream::pair()?;
+        let header = 3u32.to_le_bytes();
+        wc_unix_ipc::send_with_fds(tx.as_fd(), &header[..2], &[first.as_fd()])?;
+        wc_unix_ipc::send_with_fds(tx.as_fd(), &header[2..], &[second.as_fd()])?;
+        tx.write_all(b"abc")?;
+        send_frame(tx.as_raw_fd(), b"", &[])?;
+        let (payload, rights) = recv_frame(rx.as_raw_fd())?;
+        assert_eq!(payload, b"abc");
+        assert_eq!(rights.len(), 2);
+        for (index, fd) in rights.into_iter().enumerate() {
+            UnixStream::from(fd).write_all(&[index as u8])?;
+        }
+        let mut bytes = [0; 2];
+        left.read_exact(&mut bytes[..1])?;
+        right.read_exact(&mut bytes[1..])?;
+        assert_eq!(bytes, [0, 1]);
+        let (payload, rights) = recv_frame(rx.as_raw_fd())?;
+        assert!(payload.is_empty() && rights.is_empty());
+        Ok(())
+    }
 }

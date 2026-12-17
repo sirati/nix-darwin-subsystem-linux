@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Native macOS window proxy and on-demand zero-copy ScreenCaptureKit bridge
 //! for unmodified KWin.
 //!
@@ -286,9 +290,7 @@ mod tests {
                     let _mime = r.get_string()?;
                     if let Some(fd) = self.rx_fds.pop_front() {
                         let data = b"copied-from-linux-wayland";
-                        unsafe {
-                            libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len());
-                        }
+                        std::io::Write::write_all(&mut std::fs::File::from(fd), data)?;
                     }
                 }
                 ("wl_compositor", opcodes::WL_COMPOSITOR_CREATE_REGION) => {
@@ -1619,6 +1621,7 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: poll receives one initialized, writable pollfd and a count of one.
         let pr = unsafe { libc::poll(&mut pfd, 1, 100) };
         assert_eq!(pr, 1);
         assert_ne!(pfd.revents & libc::POLLIN, 0);
@@ -1678,8 +1681,7 @@ mod tests {
 
         // Verify source.send writes cached UTF-8 into the pipe fd passed via SCM_RIGHTS.
         let src_id = state.lock().unwrap().data_control_selections[0];
-        let mut pipe_fds = [-1 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (mut reader, writer) = std::io::pipe().unwrap();
         {
             let mut w = WireWriter::new();
             w.put_string("text/plain;charset=utf-8");
@@ -1689,16 +1691,15 @@ mod tests {
                     src_id,
                     opcodes::DATA_CONTROL_SOURCE_EVT_SEND,
                     &w.into_bytes(),
-                    pipe_fds[1],
+                    writer.as_raw_fd(),
                 )
                 .unwrap();
         }
-        unsafe { libc::close(pipe_fds[1]) };
+        drop(writer);
         proxy.poll_events().unwrap();
         let mut read_buf = [0u8; 64];
-        let n = unsafe { libc::read(pipe_fds[0], read_buf.as_mut_ptr().cast(), read_buf.len()) };
-        unsafe { libc::close(pipe_fds[0]) };
-        assert_eq!(&read_buf[..n as usize], b"hello-from-macos");
+        let n = std::io::Read::read(&mut reader, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n], b"hello-from-macos");
 
         // Linux -> macOS: compositor announces a new offer + selection.
         let dev_id = state.lock().unwrap().data_control_device_ids[0];

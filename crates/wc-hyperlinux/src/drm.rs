@@ -972,7 +972,7 @@ fn ioctl_remote(
         let mut prime_token = Vec::new();
         let mut prime_host_fd: Option<OwnedFd> = None;
         if nr == DRM_PRIME_FD_TO_HANDLE && data.len() == 12 {
-            let guest_fd = i32::from_ne_bytes(data[8..12].try_into().unwrap());
+            let guest_fd = i32::from_ne_bytes(data[8..12].try_into().map_err(|_| libc::EINVAL)?);
             let mut tok_buf = [0u8; 448];
             if let Some(f) = remote.token_fd_fn.func {
                 let mut raw_host_fd: i32 = -1;

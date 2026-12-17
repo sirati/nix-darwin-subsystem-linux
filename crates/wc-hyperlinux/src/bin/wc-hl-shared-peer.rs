@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Offline/native peer for the ARM64 hl mapping acceptance test.
 //! Only one-byte notifications use the socket. Test data stays in the backing.
 #[cfg(unix)]

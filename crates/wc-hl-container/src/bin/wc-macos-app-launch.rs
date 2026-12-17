@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Lightweight Linux guest CLI binary that asks `wc-hl-manager` to launch a
 //! macOS `.app` bundle on the host via `OP_MACOS_LAUNCH_APP`.
 //!
@@ -49,12 +53,12 @@ fn resolve_socket_path(
 
     let runtime_dir = xdg_runtime_dir.filter(|v| !v.is_empty()).map(Path::new);
     if let Some(rt) = runtime_dir {
-        if let Some(v) = env_socket {
-            if let Some(name) = Path::new(v).file_name() {
-                let candidate = rt.join(name);
-                if candidate.exists() {
-                    return Ok(candidate);
-                }
+        if let Some(v) = env_socket
+            && let Some(name) = Path::new(v).file_name()
+        {
+            let candidate = rt.join(name);
+            if candidate.exists() {
+                return Ok(candidate);
             }
         }
         let default_candidate = rt.join(DEFAULT_DESKTOP_MGR_SOCKET_NAME);

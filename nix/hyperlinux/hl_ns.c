@@ -33,7 +33,7 @@
 #define HL_NS_MAGIC     0x484c4e53U /* "HLNS" */
 #define HL_NS_FS_MAGIC  0x484c4653U /* "HLFS" */
 #define HL_NS_IPC_MAGIC 0x484c4e58U /* "HLNX": fork blob */
-#define HL_NS_IPC_VERSION 2
+#define HL_NS_IPC_VERSION 3
 #define NS_PATH  HL_VFS_PATH_MAX
 #define MAX_DEPTH 32            /* Linux: user and pid namespace nesting */
 #define MAX_EXTENTS 5           /* UID_GID_MAP_MAX_BASE_EXTENTS */
@@ -71,7 +71,8 @@ typedef struct {
     uint32_t id;           /* nsfs inode number */
     uint32_t owner;        /* id of the owning user namespace */
     _Atomic uint32_t lock;
-    uint32_t pad;
+    _Atomic uint32_t refs;
+    int owner_slot, pid_parent;
     union {
         struct {
             uint32_t level, parent;
@@ -102,8 +103,8 @@ typedef struct {
     char cwd[NS_PATH];
 } ns_fs_t;
 
-typedef struct { void *p; int fd; } ns_ref_t;
-#define NS_REF_INIT { NULL, -1 }
+typedef struct { ns_obj_t *p; } ns_ref_t;
+#define NS_REF_INIT { NULL }
 
 typedef struct {
     uint64_t eff, prm, inh, bnd, amb;
@@ -141,8 +142,8 @@ static ns_fs_t *fs = &fs_local;
 static int fs_fd = -1;
 static _Atomic uint32_t fs_applied_umask;
 static int registered_exit;
+static _Atomic int64_t published_pid;
 
-static size_t obj_size(void) { return 16384; }
 static size_t fs_size(void) { return (sizeof(ns_fs_t) + 16383) & ~(size_t)16383; }
 
 static void slock(_Atomic uint32_t *l) {
@@ -152,7 +153,7 @@ static void sunlock(_Atomic uint32_t *l) {
     atomic_store_explicit(l, 0, memory_order_release);
 }
 
-static ns_obj_t *obj(const ns_ref_t *r) { return (ns_obj_t *)r->p; }
+static ns_obj_t *obj(const ns_ref_t *r) { return r->p; }
 static ns_obj_t *user_obj(void) { return depth ? obj(&users[depth]) : NULL; }
 static uint32_t ref_id(int type, const ns_ref_t *r) {
     return r->p ? obj(r)->id : ns_init_ids[type];
@@ -184,7 +185,7 @@ static void *shared_create(size_t size, int *fd_out) {
         if (ftruncate(fd, (off_t)size) < 0) { close(fd); return NULL; }
         void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED) { close(fd); return NULL; }
-        memset(p, 0, size);
+        /* A newly created shm object is already zero-filled. */
         *fd_out = fd;
         return p;
     }
@@ -199,23 +200,163 @@ static void *shared_attach(int fd, size_t size) {
     return p == MAP_FAILED ? NULL : p;
 }
 
-static void ref_drop(ns_ref_t *r, size_t size) {
-    if (r->p) munmap(r->p, size);
-    if (r->fd >= 0) close(r->fd);
-    r->p = NULL; r->fd = -1;
+/* A fork family shares one private, unlinked arena. Only slot numbers cross
+ * fork IPC. No guest descriptor ever exposes the writable backing file.
+ * Initial slots are immortal. Dynamic slots pin their owner and PID parent. */
+#define NS_SLOTS 2048
+#define NS_TASKS 4096
+#define NS_BINDS 256
+typedef struct {
+    pid_t host;
+    int64_t pid, outer;
+    int slot[NS_NTYPES + 1]; /* last slot is pid_for_children */
+} ns_task_t;
+typedef struct { int mnt, target; char path[NS_PATH]; } ns_bind_t;
+typedef struct {
+    _Atomic uint32_t lock;
+    uint32_t next;
+    _Atomic unsigned nbinds;
+    ns_task_t tasks[NS_TASKS];
+    ns_bind_t binds[NS_BINDS];
+    ns_obj_t objects[NS_SLOTS];
+} ns_store_t;
+static ns_store_t *store;
+static int store_fd = -1;
+/* Host exit can bypass the normal descriptor close sweep. Count open file
+ * descriptions locally so inherited arena slots are released on exit. */
+static _Atomic unsigned open_refs[NS_SLOTS];
+static int64_t outer_pid;
+static ns_task_t *own_task;
+
+static int slot_of(const ns_obj_t *o) { return (int)(o - store->objects); }
+static int slot(int t, const ns_ref_t *r) { return r->p ? slot_of(obj(r)) : t; }
+static int active(int t) {
+    return t == NS_USER ? slot(t, &users[depth]) : slot(t, &cur[t]);
+}
+static ns_obj_t *retain(int s) {
+    ns_obj_t *o = &store->objects[s];
+    if (s >= NS_NTYPES) atomic_fetch_add(&o->refs, 1);
+    return o;
+}
+static void release(ns_obj_t *o);
+static void drop_mount(ns_obj_t *o) {
+    int targets[NS_BINDS], n = 0;
+    slock(&store->lock);
+    if (atomic_fetch_sub(&o->refs, 1) != 1) {
+        sunlock(&store->lock);
+        return;
+    }
+    int owner = o->owner_slot;
+    for (int i = 0; i < NS_BINDS; i++) {
+        ns_bind_t *b = &store->binds[i];
+        if (b->path[0] && b->mnt == slot_of(o)) {
+            targets[n++] = b->target;
+            b->path[0] = 0;
+        }
+    }
+    store->nbinds -= n;
+    sunlock(&store->lock);
+    for (int i = 0; i < n; i++) release(&store->objects[targets[i]]);
+    release(&store->objects[owner]);
+}
+static void release(ns_obj_t *o) {
+    if (!o || slot_of(o) < NS_NTYPES) return;
+    if (o->type == NS_MNT) { drop_mount(o); return; }
+    /* Snapshot the edges before dropping the last reference allows reuse. */
+    int owner = o->owner_slot, parent = o->pid_parent;
+    if (atomic_fetch_sub(&o->refs, 1) != 1) return;
+    release(&store->objects[owner]);
+    if (parent) release(&store->objects[parent]);
+}
+static void ref_drop(ns_ref_t *r) {
+    release(obj(r));
+    r->p = NULL;
+}
+static ns_ref_t pin(int s) {
+    return (ns_ref_t){ s < NS_NTYPES ? NULL : retain(s) };
+}
+/* A new mount namespace starts with a private copy of the parent's binds. */
+static int copy_binds(int from, int to) {
+    unsigned need = 0;
+    for (int i = 0; i < NS_BINDS; i++)
+        if (store->binds[i].path[0] && store->binds[i].mnt == from) need++;
+    if (need > NS_BINDS - store->nbinds) return -1;
+    int j = 0;
+    for (int i = 0; i < NS_BINDS; i++) {
+        ns_bind_t *b = &store->binds[i];
+        if (!b->path[0] || b->mnt != from) continue;
+        while (j < NS_BINDS && store->binds[j].path[0]) j++;
+        if (j == NS_BINDS) return -1;
+        store->binds[j] = *b;
+        store->binds[j].mnt = to;
+        retain(b->target);
+        store->nbinds++;
+    }
+    return 0;
+}
+static ns_obj_t *obj_create(int type, int owner, ns_ref_t *out) {
+    if (!store) return NULL;
+    slock(&store->lock);
+    ns_obj_t *o = NULL;
+    for (int i = NS_NTYPES; i < NS_SLOTS; i++) {
+        ns_obj_t *candidate = &store->objects[i];
+        if (atomic_load(&candidate->refs)) continue;
+        if (type == NS_MNT && copy_binds(active(NS_MNT), i) < 0) break;
+        o = candidate;
+        memset(o, 0, sizeof(*o));
+        atomic_store(&o->refs, 1);
+        o->magic = HL_NS_MAGIC;
+        o->type = type;
+        o->id = store->next++;
+        if (store->next < 4026532000U) store->next = 4026532000U;
+        o->owner_slot = owner;
+        o->owner = retain(owner)->id;
+        if (type == NS_PID) {
+            o->pid_parent = slot(NS_PID, &pid_children);
+            retain(o->pid_parent);
+        }
+        out->p = o;
+        break;
+    }
+    sunlock(&store->lock);
+    return o;
 }
 
-static ns_obj_t *obj_create(int type, uint32_t owner, ns_ref_t *out) {
-    int fd = -1;
-    ns_obj_t *o = shared_create(obj_size(), &fd);
-    if (!o) return NULL;
-    o->magic = HL_NS_MAGIC;
-    o->type = (uint32_t)type;
-    /* Fresh nsfs inode numbers lie above the fixed initial ones. */
-    o->id = 4026532000U + arc4random_uniform(268000000U);
-    o->owner = owner;
-    out->p = o; out->fd = fd;
-    return o;
+/* Called with ns_mu held. Readers pin the target before leaving store->lock.
+ * Publish before releasing any reference from the previous snapshot. */
+static void publish(int64_t pid) {
+    if (!store) return;
+    slock(&store->lock);
+    if (!own_task) {
+        for (int i = 0; i < NS_TASKS; i++) {
+            ns_task_t *p = &store->tasks[i];
+            if (!p->host || (kill(p->host, 0) < 0 && errno == ESRCH)) {
+                own_task = p;
+                break;
+            }
+        }
+    }
+    if (own_task) {
+        published_pid = pid;
+        own_task->host = getpid();
+        own_task->pid = pid;
+        own_task->outer = outer_pid;
+        for (int t = 0; t < NS_NTYPES; t++) own_task->slot[t] = active(t);
+        own_task->slot[NS_NTYPES] = slot(NS_PID, &pid_children);
+    }
+    sunlock(&store->lock);
+}
+static void store_init(void) {
+    store = shared_create(sizeof(*store), &store_fd);
+    if (!store) return;
+    store->next = 4026532000U + arc4random_uniform(200000000U);
+    for (int t = 0; t < NS_NTYPES; t++) {
+        ns_obj_t *o = &store->objects[t];
+        o->magic = HL_NS_MAGIC;
+        o->type = t;
+        o->id = ns_init_ids[t];
+        o->owner = ns_init_ids[NS_USER];
+    }
 }
 
 /* ---------- identity (kernel/user_namespace.c map_id_up/down) ---------- */
@@ -422,7 +563,9 @@ static int capable_in_locked(uint32_t owner, int cap) {
     return 0;
 }
 
-void hl_ns_init(void) {
+static void exit_handler(void);
+static void init_state(void) {
+    if (!registered_exit) { atexit(exit_handler); registered_exit = 1; }
     for (int i = 0; i <= MAX_DEPTH; i++) users[i] = (ns_ref_t)NS_REF_INIT;
     for (int i = 0; i < NS_NTYPES; i++) cur[i] = (ns_ref_t)NS_REF_INIT;
     pid_children = (ns_ref_t)NS_REF_INIT;
@@ -445,6 +588,12 @@ void hl_ns_init(void) {
     snprintf(fs_local.root, sizeof(fs_local.root), "/");
 }
 
+void hl_ns_init(void) {
+    init_state();
+    store_init();
+    publish(proc_get_pid());
+}
+
 /* ---------- pid namespaces ---------- */
 
 static ns_obj_t *pid_active(void) { return obj(&cur[NS_PID]); }
@@ -457,7 +606,14 @@ int64_t hl_ns_alloc_pid(void) {
     return r;
 }
 
-static void exit_handler(void) { hl_ns_exit(); }
+static void exit_handler(void) {
+    hl_ns_exit();
+    if (!store) return;
+    for (int s = NS_NTYPES; s < NS_SLOTS; s++) {
+        unsigned n = atomic_exchange(&open_refs[s], 0);
+        while (n--) release(&store->objects[s]);
+    }
+}
 
 /* zap_pid_ns_processes(): when init of a pid namespace exits, the kernel
  * kills every other member. hl reaches the members it can name safely:
@@ -467,6 +623,16 @@ void hl_ns_exit(void) {
     ns_obj_t *p = pid_active();
     int init = p && proc_get_pid() == 1;
     if (init) atomic_store(&p->u.pid.init_state, 2);
+    if (own_task) {
+        slock(&store->lock);
+        own_task->host = 0;
+        sunlock(&store->lock);
+        own_task = NULL;
+    }
+    for (int i = 1; i <= depth; i++) ref_drop(&users[i]);
+    depth = 0;
+    for (int i = 1; i < NS_NTYPES; i++) ref_drop(&cur[i]);
+    ref_drop(&pid_children);
     pthread_mutex_unlock(&ns_mu);
     if (init) proc_kill_children(SIGKILL);
 }
@@ -686,15 +852,30 @@ void hl_ns_exec_commit(int no_new_privs) {
 
 /* ---------- UTS ---------- */
 
-void hl_ns_uts(char *nodename, char *domainname, size_t len) {
-    pthread_mutex_lock(&ns_mu);
+/* ns_mu protects the reference. Snapshot both fields under the shared
+ * object lock so clone, uname and procfs observe the same UTS state. */
+static void uts_snapshot_locked(char *nodename, char *domainname, size_t len) {
+    if (!len) return;
     ns_obj_t *u = obj(&cur[NS_UTS]);
     if (u) {
         slock(&u->lock);
         snprintf(nodename, len, "%s", u->u.uts.nodename);
         snprintf(domainname, len, "%s", u->u.uts.domainname);
         sunlock(&u->lock);
+        if (nodename[0]) return;
+    } else {
+        snprintf(domainname, len, "(none)");
     }
+    char host[256] = {0};
+    if (gethostname(host, sizeof(host) - 1) != 0 || !host[0])
+        snprintf(nodename, len, "hyperlinux");
+    else
+        snprintf(nodename, len, "%s", host);
+}
+
+void hl_ns_uts(char *nodename, char *domainname, size_t len) {
+    pthread_mutex_lock(&ns_mu);
+    uts_snapshot_locked(nodename, domainname, len);
     pthread_mutex_unlock(&ns_mu);
 }
 
@@ -808,6 +989,12 @@ int hl_ns_fs_cwd_set(const char *cwd) {
 }
 
 void hl_ns_fs_sync(void) {
+    /* The container manager assigns the initial vpid after hl_ns_init. */
+    if (published_pid != proc_get_pid()) {
+        pthread_mutex_lock(&ns_mu);
+        publish(proc_get_pid());
+        pthread_mutex_unlock(&ns_mu);
+    }
     pthread_rwlock_rdlock(&fs_rwlock);
     if (fs_fd < 0) {
         pthread_rwlock_unlock(&fs_rwlock);
@@ -1103,8 +1290,8 @@ typedef struct {
 } ns_new_t;
 
 static void new_drop(ns_new_t *n) {
-    ref_drop(&n->user, obj_size());
-    for (int t = 0; t < NS_NTYPES; t++) ref_drop(&n->ns[t], obj_size());
+    ref_drop(&n->user);
+    for (int t = 0; t < NS_NTYPES; t++) ref_drop(&n->ns[t]);
 }
 
 static int userns_disabled_by_env(void) {
@@ -1145,19 +1332,19 @@ static int64_t create_checks_locked(uint64_t flags) {
 static int64_t create_locked(uint64_t flags, ns_new_t *n) {
     n->user = (ns_ref_t)NS_REF_INIT;
     for (int t = 0; t < NS_NTYPES; t++) n->ns[t] = (ns_ref_t)NS_REF_INIT;
-    uint32_t owner = user_id();
+    int owner = active(NS_USER);
     if (flags & HL_CLONE_NEWUSER) {
         ns_obj_t *u = obj_create(NS_USER, owner, &n->user);
         if (!u) return -LINUX_ENOMEM;
         ns_obj_t *parent = user_obj();
         u->u.user.level = (uint32_t)depth + 1;
-        u->u.user.parent = owner;
+        u->u.user.parent = u->owner;
         u->u.user.owner_uid = (uint32_t)geteuid();
         u->u.user.owner_gid = (uint32_t)getegid();
         /* create_user_ns(): ns->flags = parent_ns->flags. */
         atomic_store(&u->u.user.setgroups_allowed,
                      parent ? atomic_load(&parent->u.user.setgroups_allowed) : 1);
-        owner = u->id;
+        owner = slot_of(u);
     }
     for (int t = 1; t < NS_NTYPES; t++) {
         if (!(flags & ns_clone_flag[t])) continue;
@@ -1167,28 +1354,10 @@ static int64_t create_locked(uint64_t flags, ns_new_t *n) {
             ns_obj_t *p = obj(&pid_children);
             o->u.pid.level = (p ? p->u.pid.level : 0) + 1;
         } else if (t == NS_UTS) {
-            ns_obj_t *u = obj(&cur[NS_UTS]);
-            if (u) {
-                slock(&u->lock);
-                memcpy(&o->u.uts, &u->u.uts, sizeof(o->u.uts));
-                sunlock(&u->lock);
-            } else {
-                snprintf(o->u.uts.nodename, sizeof(o->u.uts.nodename), "hl");
-                snprintf(o->u.uts.domainname, sizeof(o->u.uts.domainname), "(none)");
-            }
+            uts_snapshot_locked(o->u.uts.nodename, o->u.uts.domainname,
+                                sizeof(o->u.uts.nodename));
         }
     }
-    return 0;
-}
-
-static int dup_ref(const ns_ref_t *r, ns_ref_t *out) {
-    *out = (ns_ref_t)NS_REF_INIT;
-    if (!r->p) return 0;
-    int fd = fcntl(r->fd, F_DUPFD_CLOEXEC, 3);
-    if (fd < 0) return -1;
-    void *p = shared_attach(fd, obj_size());
-    if (!p) { close(fd); return -1; }
-    out->p = p; out->fd = fd;
     return 0;
 }
 
@@ -1206,6 +1375,13 @@ int64_t hl_ns_unshare(uint64_t flags) {
     if ((flags & (HL_CLONE_THREAD | HL_CLONE_SIGHAND | HL_CLONE_VM)) &&
         (thread_active_count() > 1 || thread_count_active_vm_clones() != 0))
         return -LINUX_EINVAL;
+    /* Snapshot outside ns_mu. Publish only after all namespace checks pass. */
+    hl_fd_table_t *files = NULL;
+    if (flags & HL_CLONE_FILES) {
+        if (!current_thread) return -LINUX_EINVAL;
+        files = hl_fd_clone(0);
+        if (!files) return linux_errno();
+    }
     pthread_mutex_lock(&ns_mu);
     int64_t rc = create_checks_locked(flags);
     /* copy_pid_ns(): only from a task whose pid_for_children is active. */
@@ -1214,7 +1390,11 @@ int64_t hl_ns_unshare(uint64_t flags) {
         rc = -LINUX_EINVAL;
     ns_new_t n;
     if (!rc) rc = create_locked(flags, &n);
-    if (rc) { pthread_mutex_unlock(&ns_mu); return rc; }
+    if (rc) {
+        pthread_mutex_unlock(&ns_mu);
+        hl_fd_put_table(files);
+        return rc;
+    }
     if (flags & HL_CLONE_FS) fs_unshare_locked();
     if (n.user.p) {
         users[++depth] = n.user;
@@ -1226,20 +1406,24 @@ int64_t hl_ns_unshare(uint64_t flags) {
     }
     for (int t = 1; t < NS_NTYPES; t++) {
         if (!n.ns[t].p) continue;
-        if (t == NS_PID) {
-            ref_drop(&pid_children, obj_size());
-            pid_children = n.ns[t];
-        } else {
-            ref_drop(&cur[t], obj_size());
-            cur[t] = n.ns[t];
-        }
+        ns_ref_t *dst = t == NS_PID ? &pid_children : &cur[t];
+        ns_ref_t old = *dst;
+        *dst = n.ns[t];
+        n.ns[t] = old;
     }
+    publish(proc_get_pid());
+    for (int t = 1; t < NS_NTYPES; t++) ref_drop(&n.ns[t]);
     if (flags & HL_CLONE_NEWNS) mnt_ns_private = 1;
     if (hl_trace_on(HL_TRACE_FORK))
         hl_trace(HL_TRACE_FORK, "ns unshare flags=0x%llx user=%u net=%u ipc=%u pid_for_children=%u",
                  (unsigned long long)flags, user_id(), ref_id(NS_NET, &cur[NS_NET]),
                  ref_id(NS_IPC, &cur[NS_IPC]), ref_id(NS_PID, &pid_children));
     pthread_mutex_unlock(&ns_mu);
+    if (files) {
+        hl_fd_table_t *old = current_thread->files;
+        current_thread->files = files;
+        hl_fd_put_table(old);
+    }
     return 0;
 }
 
@@ -1284,7 +1468,7 @@ typedef struct {
     int32_t nfds;
     int32_t user_slot[MAX_DEPTH + 1];
     int32_t ns_slot[NS_NTYPES];
-    int32_t pidc_slot;
+    int64_t outer;
     int32_t fs_slot;
     int64_t pid, ppid;
     uint64_t eff, prm, inh, bnd, amb;
@@ -1311,7 +1495,7 @@ static int io_all(int fd, void *buf, size_t n, int sending) {
 static int send_rights(int sock, const int *fds, int count) {
     char byte = 'N';
     struct iovec iov = { &byte, 1 };
-    char ctl[CMSG_SPACE(sizeof(int) * (MAX_DEPTH + NS_NTYPES + 4))];
+    char ctl[CMSG_SPACE(sizeof(int) * 2)];
     memset(ctl, 0, sizeof(ctl));
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
     if (count) {
@@ -1330,7 +1514,7 @@ static int send_rights(int sock, const int *fds, int count) {
 static int recv_rights(int sock, int *fds, int count) {
     char byte;
     struct iovec iov = { &byte, 1 };
-    char ctl[CMSG_SPACE(sizeof(int) * (MAX_DEPTH + NS_NTYPES + 4))];
+    char ctl[CMSG_SPACE(sizeof(int) * 2)];
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
                           .msg_control = ctl, .msg_controllen = sizeof(ctl) };
     ssize_t r;
@@ -1340,9 +1524,10 @@ static int recv_rights(int sock, int *fds, int count) {
     struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
     if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
         got = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
-    if (got > 0) memcpy(fds, CMSG_DATA(c), sizeof(int) * (size_t)(got < count ? got : count));
-    if (got != count) {
-        for (int i = 0; i < got && i < count; i++) close(fds[i]);
+    if (got > 2) return -1;
+    if (got > 0) memcpy(fds, CMSG_DATA(c), sizeof(int) * (size_t)got);
+    if (got != count || (msg.msg_flags & MSG_CTRUNC)) {
+        for (int i = 0; i < got; i++) close(fds[i]);
         return -1;
     }
     return 0;
@@ -1351,7 +1536,7 @@ static int recv_rights(int sock, int *fds, int count) {
 int64_t hl_ns_fork_send(int sock, uint64_t flags, int64_t child_tid) {
     ns_blob_t *b = calloc(1, sizeof(*b));
     if (!b) return -LINUX_ENOMEM;
-    int fds[MAX_DEPTH + NS_NTYPES + 4];
+    int fds[2];
     int nfds = 0;
     ns_new_t n;
     pthread_mutex_lock(&ns_mu);
@@ -1362,20 +1547,28 @@ int64_t hl_ns_fork_send(int sock, uint64_t flags, int64_t child_tid) {
         for (int t = 0; t < NS_NTYPES; t++) n.ns[t] = (ns_ref_t)NS_REF_INIT;
     }
     if (!rc && (flags & HL_CLONE_FS)) rc = fs_share_locked();
-    if (rc) { pthread_mutex_unlock(&ns_mu); free(b); return rc; }
+    if (rc) { pthread_mutex_unlock(&ns_mu); new_drop(&n); free(b); return rc; }
 
     b->magic = HL_NS_IPC_MAGIC; b->version = HL_NS_IPC_VERSION;
     b->depth = depth + (n.user.p ? 1 : 0);
-    for (int l = 0; l <= MAX_DEPTH; l++) b->user_slot[l] = -1;
-    for (int l = 1; l <= depth; l++) { b->user_slot[l] = nfds; fds[nfds++] = users[l].fd; }
-    if (n.user.p) { b->user_slot[depth + 1] = nfds; fds[nfds++] = n.user.fd; }
-    for (int t = 0; t < NS_NTYPES; t++) {
-        b->ns_slot[t] = -1;
-        if (t == NS_USER) continue;
-        const ns_ref_t *r = n.ns[t].p ? &n.ns[t] : (t == NS_PID ? &pid_children : &cur[t]);
-        if (r->p) { b->ns_slot[t] = nfds; fds[nfds++] = r->fd; }
+    if (!store) {
+        pthread_mutex_unlock(&ns_mu);
+        new_drop(&n);
+        free(b);
+        return -LINUX_ENOMEM;
     }
-    b->pidc_slot = b->ns_slot[NS_PID]; /* a child starts with for_children == active */
+    fds[nfds++] = store_fd;
+    /* child_tid is visible in the parent's active PID namespace. */
+    b->outer = pid_active() ? 0 : child_tid;
+    for (int l = 1; l <= b->depth; l++) {
+        b->user_slot[l] = slot(NS_USER, l > depth ? &n.user : &users[l]);
+        retain(b->user_slot[l]);
+    }
+    for (int t = 1; t < NS_NTYPES; t++) {
+        const ns_ref_t *r = n.ns[t].p ? &n.ns[t] : (t == NS_PID ? &pid_children : &cur[t]);
+        b->ns_slot[t] = slot(t, r);
+        retain(b->ns_slot[t]);
+    }
 
     /* Which pid the child sees: its own number in its active namespace. */
     ns_obj_t *child_pid_ns = n.ns[NS_PID].p ? obj(&n.ns[NS_PID]) : obj(&pid_children);
@@ -1421,6 +1614,10 @@ int64_t hl_ns_fork_send(int sock, uint64_t flags, int64_t child_tid) {
     pthread_mutex_unlock(&ns_mu);
 
     int failed = io_all(sock, b, sizeof(*b), 1) < 0 || send_rights(sock, fds, nfds) < 0;
+    if (failed) {
+        for (int l = 1; l <= b->depth; l++) release(&store->objects[b->user_slot[l]]);
+        for (int t = 1; t < NS_NTYPES; t++) release(&store->objects[b->ns_slot[t]]);
+    }
     /* The child holds its new namespaces; the parent keeps none of them. */
     new_drop(&n);
     free(b);
@@ -1430,35 +1627,30 @@ int64_t hl_ns_fork_send(int sock, uint64_t flags, int64_t child_tid) {
 int hl_ns_fork_receive(int sock, int64_t *pid, int64_t *ppid) {
     ns_blob_t *b = calloc(1, sizeof(*b));
     if (!b) return -1;
-    int fds[MAX_DEPTH + NS_NTYPES + 4];
+    int fds[2];
     if (io_all(sock, b, sizeof(*b), 0) < 0 || b->magic != HL_NS_IPC_MAGIC ||
-        b->version != HL_NS_IPC_VERSION || b->nfds < 0 ||
-        b->nfds > MAX_DEPTH + NS_NTYPES + 4 || b->depth < 0 || b->depth > MAX_DEPTH ||
+        b->version != HL_NS_IPC_VERSION || b->nfds < 1 ||
+        b->nfds > 2 || b->depth < 0 || b->depth > MAX_DEPTH ||
         recv_rights(sock, fds, b->nfds) < 0) {
         free(b); return -1;
     }
     for (int i = 0; i < b->nfds; i++) fds[i] = high_fd(fds[i]);
-    hl_ns_init();
-    int ok = 1;
+    init_state();
+    outer_pid = b->outer;
+    store_fd = fds[0]; fds[0] = -1;
+    store = shared_attach(store_fd, sizeof(*store));
+    int ok = store && store->objects[NS_USER].magic == HL_NS_MAGIC;
     for (int l = 1; l <= b->depth && ok; l++) {
         int s = b->user_slot[l];
-        if (s < 0 || s >= b->nfds) { ok = 0; break; }
-        users[l].fd = fds[s]; fds[s] = -1;
-        users[l].p = shared_attach(users[l].fd, obj_size());
-        ok = users[l].p && obj(&users[l])->magic == HL_NS_MAGIC &&
-             obj(&users[l])->type == NS_USER;
+        ok = s >= NS_NTYPES && s < NS_SLOTS && store->objects[s].type == NS_USER;
+        if (ok) users[++depth].p = &store->objects[s];
     }
-    depth = b->depth;
     for (int t = 1; t < NS_NTYPES && ok; t++) {
         int s = b->ns_slot[t];
-        if (s < 0) continue;
-        if (s >= b->nfds || fds[s] < 0) { ok = 0; break; }
-        cur[t].fd = fds[s]; fds[s] = -1;
-        cur[t].p = shared_attach(cur[t].fd, obj_size());
-        ok = cur[t].p && obj(&cur[t])->magic == HL_NS_MAGIC &&
-             obj(&cur[t])->type == (uint32_t)t;
+        ok = s >= 0 && s < NS_SLOTS && store->objects[s].type == (uint32_t)t;
+        if (ok && s >= NS_NTYPES) cur[t].p = &store->objects[s];
     }
-    if (ok && cur[NS_PID].p && dup_ref(&cur[NS_PID], &pid_children) < 0) ok = 0;
+    if (ok) pid_children = pin(b->ns_slot[NS_PID]);
     mnt_ns_private = (b->private_mnt_ns || cur[NS_MNT].p != NULL) ? 1 : 0;
     ns_caps_t recv_c = { 0 };
     recv_c.eff = b->eff & CAP_FULL; recv_c.prm = b->prm & CAP_FULL;
@@ -1489,10 +1681,7 @@ int hl_ns_fork_receive(int sock, int64_t *pid, int64_t *ppid) {
     atomic_store(&fs_applied_umask, (uint32_t)-1);
     for (int i = 0; i < b->nfds; i++) if (fds[i] >= 0) close(fds[i]);
     *pid = b->pid; *ppid = b->ppid;
-    if (ok && cur[NS_PID].p && b->pid == 1 && !registered_exit) {
-        registered_exit = 1;
-        atexit(exit_handler);
-    }
+    if (ok) { publish(b->pid); ok = own_task != NULL; }
     free(b);
     return ok ? 0 : -1;
 }
@@ -1511,40 +1700,143 @@ static const char *proc_self_rest(const char *path) {
     return NULL;
 }
 
-static int ns_link(const char *name, char *buf, size_t len) {
+/* ns_mu serializes changes to this process. store->lock protects snapshots
+ * from other hl processes and mount bindings, in that lock order. */
+static int task_slots(int64_t pid, int *slots) {
+    if (pid == proc_get_pid()) {
+        for (int t = 0; t < NS_NTYPES; t++) slots[t] = active(t);
+        slots[NS_NTYPES] = slot(NS_PID, &pid_children);
+        return 0;
+    }
+    int self = active(NS_PID);
+    for (int i = 0; i < NS_TASKS; i++) {
+        ns_task_t *p = &store->tasks[i];
+        if (!p->host) continue;
+        if (p->slot[NS_PID] == self ? p->pid != pid :
+            (self != NS_PID || p->outer != pid)) continue;
+        if (kill(p->host, 0) < 0 && errno == ESRCH) continue;
+        memcpy(slots, p->slot, sizeof(p->slot));
+        return 0;
+    }
+    return -LINUX_ESRCH;
+}
+
+static const char *ns_path(const char *path, int64_t *pid) {
+    if (strncmp(path, "/proc/", 6)) return NULL;
+    const char *p = path + 6;
+    if (!strncmp(p, "self/", 5) || !strncmp(p, "thread-self/", 12)) {
+        *pid = proc_get_pid();
+        p = strchr(p, '/') + 1;
+    } else {
+        if (*p < '1' || *p > '9') return NULL;
+        char *end;
+        long n = strtol(p, &end, 10);
+        if (n > INT32_MAX || *end != '/') return NULL;
+        *pid = n;
+        p = end + 1;
+    }
+    if (!strncmp(p, "task/", 5) && *pid == proc_get_pid()) {
+        char *end;
+        long tid = strtol(p + 5, &end, 10);
+        if (*end != '/' || tid <= 0 || (tid != *pid && !thread_tid_alive(tid))) return NULL;
+        p = end + 1;
+    }
+    return !strncmp(p, "ns/", 3) ? p + 3 : NULL;
+}
+
+static ns_bind_t *binding(const char *path, int mnt) {
+    for (int i = 0; i < NS_BINDS; i++) {
+        ns_bind_t *b = &store->binds[i];
+        if (b->path[0] && b->mnt == mnt && !strcmp(b->path, path)) return b;
+    }
+    return NULL;
+}
+
+/* Return 1 for a proc magic link, 0 for a bind mount, -2 for other paths. */
+static int lookup(const char *path, ns_obj_t **out) {
+    int64_t pid = 0;
+    const char *name = ns_path(path, &pid);
+    if (!store || path[0] != '/' || (!name && !store->nbinds)) return -2;
+    int t = -1;
+    if (name) {
+        for (int i = 0; i < NS_NTYPES; i++)
+            if (!strcmp(name, ns_names[i])) t = i;
+        if (!strcmp(name, "pid_for_children")) t = NS_NTYPES;
+        if (t < 0) { errno = ENOENT; return -1; }
+    }
     pthread_mutex_lock(&ns_mu);
-    int t = -1, children = 0;
-    for (int i = 0; i < NS_NTYPES; i++) if (!strcmp(name, ns_names[i])) t = i;
-    if (!strcmp(name, "pid_for_children")) { t = NS_PID; children = 1; }
-    if (t < 0) { pthread_mutex_unlock(&ns_mu); return -LINUX_ENOENT; }
-    uint32_t id;
-    if (t == NS_USER) id = user_id();
-    else if (children) {
-        ns_obj_t *p = obj(&pid_children);
-        /* pidns_for_children_get(): no link until the namespace has init. */
-        if (p && p != pid_active() && atomic_load(&p->u.pid.init_state) == 0) {
-            pthread_mutex_unlock(&ns_mu);
-            return -LINUX_ENOENT;
+    slock(&store->lock);
+    int rc = -2;
+    if (name) {
+        int slots[NS_NTYPES + 1];
+        rc = -1;
+        if (!task_slots(pid, slots)) {
+            ns_obj_t *o = &store->objects[slots[t]];
+            if (t != NS_NTYPES || slots[t] == slots[NS_PID] ||
+                atomic_load(&o->u.pid.init_state)) {
+                *out = retain(slots[t]);
+                rc = 1;
+            }
         }
-        id = ref_id(NS_PID, &pid_children);
-    } else id = ref_id(t, &cur[t]);
+    } else {
+        ns_bind_t *b = binding(path, active(NS_MNT));
+        if (b) { *out = retain(b->target); rc = 0; }
+    }
+    sunlock(&store->lock);
     pthread_mutex_unlock(&ns_mu);
-    int n = snprintf(buf, len, "%s:[%u]", ns_names[t], id);
-    return n < 0 ? -LINUX_EINVAL : n;
+    if (rc == -1) errno = ENOENT;
+    return rc;
 }
 
 int hl_ns_proc_readlink(const char *path, char *buf, size_t bufsiz) {
-    const char *rest = proc_self_rest(path);
-    if (!rest || strncmp(rest, "ns/", 3)) return -2;
+    ns_obj_t *o;
+    int rc = lookup(path, &o);
+    if (rc < 0) return rc;
     char link[64];
-    int n = ns_link(rest + 3, link, sizeof(link));
-    if (n < 0) { errno = n == -LINUX_ENOENT ? ENOENT : EINVAL; return -1; }
+    int n = snprintf(link, sizeof(link), "%s:[%u]", ns_names[o->type], o->id);
+    release(o);
+    if (!rc || n < 0 || !bufsiz) { errno = EINVAL; return -1; }
     if ((size_t)n > bufsiz) n = (int)bufsiz;
     memcpy(buf, link, (size_t)n);
     return n;
 }
 
+int64_t hl_ns_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
+                         uint64_t buf, uint64_t size) {
+    char path[NS_PATH], resolved[NS_PATH], link[64];
+    if (guest_read_str(g, path_gva, path, sizeof(path)) < 0) return -LINUX_EFAULT;
+    const char *p = path;
+    if (path[0] != '/' && hl_container_resolve_dirfd(dirfd, path, resolved, sizeof(resolved)))
+        p = resolved;
+    int64_t pid;
+    if (!ns_path(p, &pid) || !hl_vfs_emulates(p)) return INT64_MIN;
+    int n = hl_ns_proc_readlink(p, link, size < sizeof(link) ? size : sizeof(link));
+    if (n < 0) return linux_errno();
+    return guest_write(g, buf, link, (size_t)n) < 0 ? -LINUX_EFAULT : n;
+}
+
+static void ns_stat(ns_obj_t *o, struct stat *st) {
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_blksize = 4096;
+    st->st_dev = makedev(0, 4);
+    st->st_ino = o->id;
+}
+
 int hl_ns_proc_stat(const char *path, int follow, struct stat *st) {
+    ns_obj_t *o;
+    int rc = lookup(path, &o);
+    if (rc >= 0) {
+        ns_stat(o, st);
+        if (rc && !follow) {
+            st->st_mode = S_IFLNK | 0777;
+            st->st_size = snprintf(NULL, 0, "%s:[%u]", ns_names[o->type], o->id);
+        }
+        release(o);
+        return 0;
+    }
+    if (rc == -1) return -1;
     const char *rest = proc_self_rest(path);
     if (!rest) return -2;
     memset(st, 0, sizeof(*st));
@@ -1559,17 +1851,6 @@ int hl_ns_proc_stat(const char *path, int follow, struct stat *st) {
     if (!strcmp(rest, "uid_map") || !strcmp(rest, "gid_map") ||
         !strcmp(rest, "setgroups")) {
         st->st_mode = S_IFREG | 0644; return 0;
-    }
-    if (!strncmp(rest, "ns/", 3)) {
-        char link[64];
-        int n = ns_link(rest + 3, link, sizeof(link));
-        if (n < 0) { errno = ENOENT; return -1; }
-        if (!follow) { st->st_mode = S_IFLNK | 0777; st->st_size = n; return 0; }
-        /* The nsfs inode the link names. */
-        st->st_mode = S_IFREG | 0444;
-        st->st_dev = makedev(0, 4);
-        st->st_ino = strtoull(strchr(link, '[') + 1, NULL, 10);
-        return 0;
     }
     return -2;
 }
@@ -1740,15 +2021,308 @@ static void map_file_ops_init(void) {
     map_file_ops.destroy = map_file_destroy;
 }
 
+static const hl_fd_ops_t ns_ops;
+static int64_t ns_install(ns_obj_t *o, int flags, int at, int host) {
+    if (at < 0) host = high_fd(open("/dev/null", O_RDONLY | O_CLOEXEC));
+    if (host < 0) { release(o); return linux_errno(); }
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &ns_ops,
+        (uint32_t)(flags & ~LINUX_O_CLOEXEC), o);
+    if (!of) { close(host); release(o); return -LINUX_ENOMEM; }
+    atomic_fetch_add(&open_refs[slot_of(o)], 1);
+    int fd = at < 0 ? hl_fd_install(of, host, flags & LINUX_O_CLOEXEC)
+                    : hl_fd_install_at(at, of, host, flags & LINUX_O_CLOEXEC, 1);
+    return fd < 0 ? -LINUX_EMFILE : fd;
+}
+
+static int64_t ns_fstat(hl_open_file_t *of, int host, guest_t *g, uint64_t addr) {
+    (void)host;
+    const ns_obj_t *o = of->state;
+    linux_stat_t st = { .st_mode = S_IFREG | 0444, .st_ino = o->id,
+        .st_dev = makedev(0, 4), .st_nlink = 1, .st_blksize = 4096 };
+    return guest_write(g, addr, &st, sizeof(st)) < 0 ? -LINUX_EFAULT : 0;
+}
+
+static int descendant(int s, int ancestor, int type) {
+    while (s != ancestor && s >= NS_NTYPES) {
+        ns_obj_t *o = &store->objects[s];
+        s = type == NS_USER ? o->owner_slot : o->pid_parent;
+    }
+    return s == ancestor;
+}
+
+static int64_t ns_ioctl(hl_open_file_t *of, int host, guest_t *g,
+                        uint64_t request, uint64_t arg) {
+    (void)host;
+    ns_obj_t *o = of->state;
+    int s;
+    switch (request) {
+    case 0xb703: return ns_clone_flag[o->type]; /* NS_GET_NSTYPE */
+    case 0xb704: { /* NS_GET_OWNER_UID */
+        if (o->type != NS_USER) return -LINUX_EINVAL;
+        uint32_t uid = hl_ns_uid_from_native(o->u.user.owner_uid);
+        return guest_write(g, arg, &uid, sizeof(uid)) < 0 ? -LINUX_EFAULT : 0;
+    }
+    case 0xb702: /* NS_GET_PARENT */
+        if (o->type != NS_USER && o->type != NS_PID) return -LINUX_EINVAL;
+        if (slot_of(o) < NS_NTYPES) return -LINUX_EPERM;
+        s = o->type == NS_PID ? o->pid_parent : o->owner_slot;
+        break;
+    case 0xb701: /* NS_GET_USERNS */
+        if (slot_of(o) == NS_USER) return -LINUX_EPERM;
+        s = o->owner_slot;
+        break;
+    default: return -LINUX_ENOTTY;
+    }
+    pthread_mutex_lock(&ns_mu);
+    int type = store->objects[s].type;
+    int visible = descendant(s, active(type), type);
+    pthread_mutex_unlock(&ns_mu);
+    return visible ? ns_install(retain(s), LINUX_O_CLOEXEC, -1, -1) : -LINUX_EPERM;
+}
+
+/* wc-net-broker netlink prefix, little-endian on both supported hosts.
+ * Snapshot the typed files under fd_lock. Broker RPC must run outside it.
+ * The caller reserves space for the original netlink message in advance. */
+int hl_ns_net_prefix(uint8_t *wire, size_t capacity, int (*prepare)(uint64_t)) {
+    if (!wire || capacity < 4) return -LINUX_EMSGSIZE;
+    uint32_t count = 0;
+    size_t off = 4;
+    pthread_mutex_lock(&fd_lock);
+    for (uint32_t fd = 0; fd < FD_TABLE_SIZE; fd++) {
+        const hl_open_file_t *of = fd_table[fd].of;
+        if (!of || of->ops != &ns_ops) continue;
+        const ns_obj_t *o = of->state;
+        if (o->type != NS_NET) continue;
+        if (capacity - off < 12) {
+            pthread_mutex_unlock(&fd_lock);
+            return -LINUX_EMSGSIZE;
+        }
+        uint64_t id = o->id == ns_init_ids[NS_NET] ? 0 : o->id;
+        memcpy(wire + off, &fd, 4);
+        memcpy(wire + off + 4, &id, 8);
+        count++;
+        off += 12;
+    }
+    pthread_mutex_unlock(&fd_lock);
+    memcpy(wire, &count, 4);
+    for (size_t i = 4; prepare && i < off; i += 12) {
+        uint64_t id;
+        memcpy(&id, wire + i + 4, 8);
+        int rc = prepare(id);
+        if (rc < 0) return rc;
+    }
+    return (int)off;
+}
+
+static void ns_destroy(hl_open_file_t *of) {
+    atomic_fetch_sub(&open_refs[slot_of(of->state)], 1);
+    release(of->state);
+}
+static const hl_fd_ops_t ns_ops = {
+    .ioctl = ns_ioctl, .fstat = ns_fstat, .destroy = ns_destroy
+};
+
+int hl_ns_fd_stat(int fd, struct stat *st) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get(fd, &ref) < 0) return 0;
+    int found = ref.of && ref.of->ops == &ns_ops;
+    if (found) ns_stat(ref.of->state, st);
+    hl_fd_put(&ref);
+    return found;
+}
+
+int64_t hl_ns_statfs(guest_t *g, int fd, uint64_t path_gva, uint64_t buf) {
+    if (path_gva) {
+        char path[NS_PATH];
+        if (guest_read_str(g, path_gva, path, sizeof(path)) < 0) return -LINUX_EFAULT;
+        ns_obj_t *o;
+        if (!hl_vfs_emulates(path) || lookup(path, &o) < 0) return INT64_MIN;
+        release(o);
+    } else {
+        struct stat st;
+        if (!hl_ns_fd_stat(fd, &st)) return INT64_MIN;
+    }
+    linux_statfs_t fsinfo = { .f_type = 0x6e736673, .f_bsize = 4096,
+                              .f_frsize = 4096, .f_namelen = 255 };
+    return guest_write(g, buf, &fsinfo, sizeof(fsinfo)) < 0 ? -LINUX_EFAULT : 0;
+}
+
+/* Low two bits are reserved for the OSS/epoll fork records. */
+int hl_ns_fd_export(int fd) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get(fd, &ref) < 0) return 0;
+    int tag = 0;
+    if (ref.of && ref.of->ops == &ns_ops) {
+        int s = slot_of(ref.of->state);
+        retain(s);
+        tag = (s + 1) << 2;
+    }
+    hl_fd_put(&ref);
+    return tag;
+}
+
+int hl_ns_fd_import(int fd, int tag, int flags) {
+    int s = (tag >> 2) - 1;
+    if (!store || s < 0 || s >= NS_SLOTS || fd < 0 || fd >= FD_TABLE_SIZE ||
+        (tag & 3) || (s >= NS_NTYPES && !atomic_load(&store->objects[s].refs))) return -1;
+    int host = fcntl(fd_table[fd].host_fd, F_DUPFD_CLOEXEC, 3);
+    return ns_install(&store->objects[s], flags, fd, host) < 0 ? -1 : 0;
+}
+
+int64_t hl_ns_setns(int fd, uint32_t mask) {
+    hl_fd_ref_t ref = {0};
+    if (hl_fd_get(fd, &ref) < 0) return -LINUX_EBADF;
+    ns_obj_t *o = ref.of && ref.of->ops == &ns_ops ? ref.of->state : NULL;
+    int64_t pid = o ? 0 : hl_container_pidfd_get_pid(fd);
+    int64_t rc = -LINUX_EINVAL;
+    if (!store || (mask & ~HL_CLONE_NEWNS_ANY)) goto out;
+    int slots[NS_NTYPES + 1] = {0};
+    if (o) {
+        if (mask && mask != ns_clone_flag[o->type]) goto out;
+        mask = ns_clone_flag[o->type];
+        slots[o->type] = slot_of(o);
+    } else {
+        if (pid <= 0 || !mask) goto out;
+        /* pidfd_get_pid performs a second lookup. Reject a concurrent
+         * close/reuse instead of combining two different descriptions. */
+        hl_fd_ref_t check = {0};
+        if (hl_fd_get(fd, &check) < 0) goto out;
+        int same = ref.of && check.of == ref.of;
+        hl_fd_put(&check);
+        if (!same) goto out;
+    }
+    if ((mask & HL_CLONE_NEWUSER) &&
+        (thread_active_count() > 1 || thread_count_active_vm_clones())) goto out;
+
+    pthread_mutex_lock(&ns_mu);
+    slock(&store->lock);
+    if (!o && task_slots(pid, slots)) {
+        sunlock(&store->lock);
+        rc = -LINUX_ESRCH;
+        goto unlock;
+    }
+    ns_ref_t next[NS_NTYPES] = {0};
+    for (int t = 0; t < NS_NTYPES; t++)
+        if (mask & ns_clone_flag[t]) next[t] = pin(slots[t]);
+    sunlock(&store->lock);
+    /* Validate the complete pidfd mask before committing any changes. */
+    int user = active(NS_USER);
+    if ((mask & HL_CLONE_NEWUSER) && user == slots[NS_USER]) goto drop;
+    if ((mask & (HL_CLONE_NEWUSER | HL_CLONE_NEWNS)) && fs_fd >= 0) goto drop;
+    rc = -LINUX_EPERM;
+    uint64_t caps = caps_for_current_locked(0)->eff;
+    if (!(caps & (1ULL << HL_CAP_SYS_ADMIN))) goto drop;
+    if ((mask & HL_CLONE_NEWNS) && !(caps & (1ULL << HL_CAP_SYS_CHROOT))) goto drop;
+    for (int t = 0; t < NS_NTYPES; t++) {
+        if (!(mask & ns_clone_flag[t])) continue;
+        ns_obj_t *target = &store->objects[slots[t]];
+        if (!descendant(t == NS_USER ? slots[t] : target->owner_slot, user, NS_USER))
+            goto drop;
+    }
+    if ((mask & HL_CLONE_NEWPID) && !descendant(slots[NS_PID], active(NS_PID), NS_PID)) {
+        rc = -LINUX_EINVAL;
+        goto drop;
+    }
+    if (mask & HL_CLONE_NEWUSER) {
+        int s = slots[NS_USER];
+        while (s != user) {
+            ns_obj_t *u = &store->objects[s];
+            users[u->u.user.level] = pin(s);
+            s = u->owner_slot;
+        }
+        depth = obj(&next[NS_USER])->u.user.level;
+        ns_caps_t c = { .eff = CAP_FULL, .prm = CAP_FULL, .bnd = CAP_FULL };
+        caps_reset_table_locked(&c);
+    }
+    for (int t = 1; t < NS_NTYPES; t++) {
+        if (!(mask & ns_clone_flag[t])) continue;
+        ns_ref_t *dst = t == NS_PID ? &pid_children : &cur[t];
+        ns_ref_t old = *dst;
+        *dst = next[t];
+        next[t] = old;
+    }
+    if (mask & HL_CLONE_NEWNS) mnt_ns_private = cur[NS_MNT].p != NULL;
+    publish(proc_get_pid());
+    rc = 0;
+drop:
+    for (int t = 0; t < NS_NTYPES; t++) ref_drop(&next[t]);
+unlock:
+    pthread_mutex_unlock(&ns_mu);
+out:
+    hl_fd_put(&ref);
+    return rc;
+}
+
+/* Handle only nsfs bind mounts. Ordinary mounts and propagation changes
+ * continue through the container VFS. The binding itself pins the object. */
+int64_t hl_ns_mount(guest_t *g, uint64_t src, uint64_t dst, uint64_t flags, int unmount) {
+    const uint64_t ms_bind = 0x1000, ms_remount = 0x20;
+    if (!store || (unmount && !store->nbinds) ||
+        (!unmount && (!(flags & ms_bind) || (flags & ms_remount)))) return INT64_MIN;
+    char path[NS_PATH], source[NS_PATH];
+    ns_obj_t *o = NULL;
+    if (!unmount) {
+        if (!src || guest_read_str(g, src, source, sizeof(source)) < 0) return INT64_MIN;
+        if (!hl_vfs_emulates(source)) return INT64_MIN;
+        int rc = lookup(source, &o);
+        if (rc < 0) return rc == -2 ? INT64_MIN : -LINUX_ENOENT;
+    }
+    if (!dst || guest_read_str(g, dst, path, sizeof(path)) < 0) {
+        release(o);
+        return -LINUX_EFAULT;
+    }
+    if (path[0] != '/' || !hl_vfs_emulates(path)) {
+        release(o);
+        return unmount ? INT64_MIN : -LINUX_EINVAL;
+    }
+    pthread_mutex_lock(&ns_mu);
+    int mnt = active(NS_MNT);
+    int admin = (caps_for_current_locked(0)->eff >> HL_CAP_SYS_ADMIN) & 1;
+    slock(&store->lock);
+    ns_bind_t *b = binding(path, mnt);
+    int64_t rc = 0;
+    if (unmount && !b) rc = INT64_MIN;
+    else if (!admin) rc = -LINUX_EPERM;
+    else if (unmount) {
+        o = &store->objects[b->target];
+        b->path[0] = 0;
+        store->nbinds--;
+    } else if (b) rc = -LINUX_EBUSY;
+    else {
+        rc = -LINUX_ENOSPC;
+        for (int i = 0; i < NS_BINDS; i++) {
+            b = &store->binds[i];
+            if (b->path[0]) continue;
+            store->nbinds++;
+            b->mnt = mnt;
+            b->target = slot_of(o);
+            memcpy(b->path, path, strlen(path) + 1);
+            o = NULL;
+            rc = 0;
+            break;
+        }
+    }
+    sunlock(&store->lock);
+    pthread_mutex_unlock(&ns_mu);
+    release(o);
+    return rc;
+}
+
+
 int64_t hl_ns_proc_open(const char *path, int linux_flags) {
+    ns_obj_t *o;
+    int rc = lookup(path, &o);
+    if (rc >= 0) {
+        if (linux_flags & LINUX_O_DIRECTORY) rc = -LINUX_ENOTDIR;
+        else if (rc && (linux_flags & LINUX_O_NOFOLLOW)) rc = -LINUX_ELOOP;
+        else if (linux_flags & 3) rc = -LINUX_EACCES;
+        else return ns_install(o, linux_flags, -1, -1);
+        release(o);
+        return rc;
+    }
+    if (rc == -1) return -LINUX_ENOENT;
     const char *rest = proc_self_rest(path);
     if (!rest) return INT64_MIN;
-    if (!strncmp(rest, "ns/", 3)) {
-        char link[64];
-        if (ns_link(rest + 3, link, sizeof(link)) < 0) return -LINUX_ENOENT;
-        /* nsfs descriptors and setns() are not provided. */
-        return -LINUX_EACCES;
-    }
     int which;
     if (!strcmp(rest, "uid_map")) which = MAP_UID;
     else if (!strcmp(rest, "gid_map")) which = MAP_GID;

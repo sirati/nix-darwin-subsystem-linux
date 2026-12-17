@@ -38,8 +38,8 @@ fn invalid(reason: &str) -> io::Error {
 }
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct Identity {
-    dev: u64,
-    ino: u64,
+    dev: libc::dev_t,
+    ino: libc::ino_t,
 }
 fn identity(fd: BorrowedFd<'_>) -> io::Result<(Identity, u64)> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -53,8 +53,8 @@ fn identity(fd: BorrowedFd<'_>) -> io::Result<(Identity, u64)> {
     }
     Ok((
         Identity {
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
+            dev: st.st_dev,
+            ino: st.st_ino,
         },
         st.st_size as u64,
     ))
@@ -137,7 +137,7 @@ impl Default for State {
 #[derive(Clone, Default)]
 pub struct Registry(Arc<Mutex<State>>);
 impl Registry {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn limited(owner_limit: usize, entry_limit: usize) -> Self {
         Self(Arc::new(Mutex::new(State {
             owner_limit,
@@ -252,7 +252,7 @@ impl Owner {
             *state
                 .owner_counts
                 .get_mut(&self.id)
-                .expect("live registration owner") += 1;
+                .ok_or_else(|| invalid("missing registration owner"))? += 1;
         }
         Ok(())
     }
@@ -355,7 +355,7 @@ fn receive(stream: &mut UnixStream) -> io::Result<Option<(OwnedFd, [u8; REQUEST_
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                 let base = libc::CMSG_LEN(0) as usize;
                 let len = (*c).cmsg_len as usize;
-                if len < base || (len - base) % std::mem::size_of::<libc::c_int>() != 0 {
+                if len < base || !(len - base).is_multiple_of(std::mem::size_of::<libc::c_int>()) {
                     bad = true;
                     break;
                 }
@@ -376,7 +376,7 @@ fn receive(stream: &mut UnixStream) -> io::Result<Option<(OwnedFd, [u8; REQUEST_
     if bad || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 || fds.len() != 1 {
         return Err(invalid("expected exactly one token FD"));
     }
-    let fd = fds.pop().unwrap();
+    let fd = fds.pop().ok_or_else(|| invalid("missing token FD"))?;
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -402,7 +402,7 @@ pub fn serve_connection(
     }
     let owner = registry.owner()?;
     while let Some((fd, request)) = receive(&mut stream)? {
-        let n = u32::from_le_bytes(request[..4].try_into().unwrap()) as usize;
+        let n = u32::from_le_bytes(crate::field(&request, 0)) as usize;
         let result = if n == 0 || n > MAX_HEADER || request[4 + n..].iter().any(|b| *b != 0) {
             Err(invalid("invalid registration frame"))
         } else {
@@ -778,8 +778,8 @@ mod fork_tests {
             let status = if okay {
                 let st = unsafe { st.assume_init() };
                 i32::from(
-                    st.st_dev as u64 != expected.dev
-                        || st.st_ino as u64 != expected.ino
+                    st.st_dev != expected.dev
+                        || st.st_ino != expected.ino
                         || st.st_size as u64 != len,
                 )
             } else {

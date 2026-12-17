@@ -346,9 +346,21 @@ impl<'a> BplistParser<'a> {
         if !matches!(object_ref_size, 1 | 2 | 4 | 8) {
             return Err(format!("invalid bplist object_ref_size: {object_ref_size}"));
         }
-        let num_objects = u64::from_be_bytes(trailer[8..16].try_into().unwrap());
-        let top_object = u64::from_be_bytes(trailer[16..24].try_into().unwrap());
-        let offset_table_offset_u64 = u64::from_be_bytes(trailer[24..32].try_into().unwrap());
+        let num_objects = u64::from_be_bytes(
+            trailer[8..16]
+                .try_into()
+                .map_err(|_| "invalid bplist field width")?,
+        );
+        let top_object = u64::from_be_bytes(
+            trailer[16..24]
+                .try_into()
+                .map_err(|_| "invalid bplist field width")?,
+        );
+        let offset_table_offset_u64 = u64::from_be_bytes(
+            trailer[24..32]
+                .try_into()
+                .map_err(|_| "invalid bplist field width")?,
+        );
 
         if num_objects == 0 || num_objects > MAX_BPLIST_OBJECTS {
             return Err(format!("invalid bplist num_objects: {num_objects}"));
@@ -482,9 +494,13 @@ impl<'a> BplistParser<'a> {
                 let slice = &self.bytes[pos..end];
                 let v = match width {
                     1 | 2 | 4 => read_be_u64(slice)? as i64,
-                    8 => i64::from_be_bytes(slice.try_into().unwrap()),
-                    16 => i128::from_be_bytes(slice.try_into().unwrap()) as i64,
-                    _ => unreachable!(),
+                    8 => i64::from_be_bytes(
+                        slice.try_into().map_err(|_| "invalid bplist field width")?,
+                    ),
+                    16 => i128::from_be_bytes(
+                        slice.try_into().map_err(|_| "invalid bplist field width")?,
+                    ) as i64,
+                    _ => return Err("invalid bplist integer width".into()),
                 };
                 Ok(PlistValue::Int(v))
             }
@@ -1684,7 +1700,7 @@ impl MacAppSyncer {
 /// an infinite wait timeout so idle CPU usage is 0.0% (zero wakeups/sec).
 pub struct DirWatcherHandle {
     stop_flag: Arc<AtomicBool>,
-    stop_wr: libc::c_int,
+    wake: Arc<wc_unix_ipc::WakePipe>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -1695,14 +1711,7 @@ impl DirWatcherHandle {
 
     fn stop_inner(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        if self.stop_wr >= 0 {
-            let b: u8 = 1;
-            unsafe {
-                let _ = libc::write(self.stop_wr, (&b as *const u8).cast(), 1);
-                libc::close(self.stop_wr);
-            }
-            self.stop_wr = -1;
-        }
+        let _ = self.wake.wake();
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -1713,23 +1722,6 @@ impl Drop for DirWatcherHandle {
     fn drop(&mut self) {
         self.stop_inner();
     }
-}
-
-fn make_nonblock_pipe() -> io::Result<(libc::c_int, libc::c_int)> {
-    let mut fds = [-1 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for &fd in &fds {
-        unsafe {
-            let fl = libc::fcntl(fd, libc::F_GETFL);
-            if fl >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-            }
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-    Ok((fds[0], fds[1]))
 }
 
 const WATCH_COALESCE_MS: i32 = 150;
@@ -1750,33 +1742,27 @@ pub fn spawn_dir_watcher<F>(
 where
     F: FnMut() + Send + 'static,
 {
-    let (stop_rd, stop_wr) = make_nonblock_pipe()?;
+    use std::os::fd::AsRawFd;
+    let wake = Arc::new(wc_unix_ipc::WakePipe::new()?);
+    let thread_wake = Arc::clone(&wake);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_flag);
-
     let join = thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
-            run_dir_watcher_loop(&roots, watch_depth2, stop_rd, &thread_stop, on_change);
-            unsafe {
-                libc::close(stop_rd);
-            }
-        });
-
-    match join {
-        Ok(handle) => Ok(DirWatcherHandle {
-            stop_flag,
-            stop_wr,
-            join: Some(handle),
-        }),
-        Err(e) => {
-            unsafe {
-                libc::close(stop_rd);
-                libc::close(stop_wr);
-            }
-            Err(e)
-        }
-    }
+            run_dir_watcher_loop(
+                &roots,
+                watch_depth2,
+                thread_wake.read_fd().as_raw_fd(),
+                &thread_stop,
+                on_change,
+            );
+        })?;
+    Ok(DirWatcherHandle {
+        stop_flag,
+        wake,
+        join: Some(join),
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1789,11 +1775,13 @@ fn run_dir_watcher_loop<F>(
 ) where
     F: FnMut(),
 {
+    // SAFETY: kqueue takes no arguments and returns a fresh descriptor on success.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         park_until_stop(stop_rd, stop_flag);
         return;
     }
+    // SAFETY: The descriptor is live and the command takes integer flags.
     unsafe {
         libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC);
     }
@@ -1807,16 +1795,8 @@ fn run_dir_watcher_loop<F>(
         data: 0,
         udata: std::ptr::null_mut(),
     };
-    let _ = unsafe {
-        libc::kevent(
-            kq,
-            &stop_ev,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    };
+    // SAFETY: The change and event counts match the supplied kevent storage.
+    let _ = unsafe { libc::kevent(kq, &stop_ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
 
     let open_and_register = |kq: libc::c_int| -> Vec<libc::c_int> {
         let mut fds = Vec::new();
@@ -1824,6 +1804,7 @@ fn run_dir_watcher_loop<F>(
             let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
                 continue;
             };
+            // SAFETY: cpath is NUL-terminated and O_EVTONLY does not require a mode.
             let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
             if fd < 0 {
                 continue;
@@ -1841,12 +1822,11 @@ fn run_dir_watcher_loop<F>(
                 data: 0,
                 udata: std::ptr::null_mut(),
             };
-            if unsafe {
-                libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null())
-            } == 0
-            {
+            // SAFETY: The change and event counts match the supplied kevent storage.
+            if unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } == 0 {
                 fds.push(fd);
             } else {
+                // SAFETY: This scope owns the raw descriptor and does not use it after close.
                 unsafe {
                     libc::close(fd);
                 }
@@ -1857,6 +1837,7 @@ fn run_dir_watcher_loop<F>(
 
     let close_all = |fds: Vec<libc::c_int>| {
         for fd in fds {
+            // SAFETY: This scope owns the raw descriptor and does not use it after close.
             unsafe {
                 libc::close(fd);
             }
@@ -1864,9 +1845,11 @@ fn run_dir_watcher_loop<F>(
     };
 
     let mut watched_fds = open_and_register(kq);
+    // SAFETY: All-zero integer and pointer fields form valid kevent output storage.
     let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 32];
 
     while !stop_flag.load(Ordering::Acquire) {
+        // SAFETY: The change and event counts match the supplied kevent storage.
         let n = unsafe {
             libc::kevent(
                 kq,
@@ -1909,6 +1892,7 @@ fn run_dir_watcher_loop<F>(
             tv_sec: 0,
             tv_nsec: i64::from(WATCH_COALESCE_MS) * 1_000_000,
         };
+        // SAFETY: The change and event counts match the supplied kevent storage.
         let n2 = unsafe {
             libc::kevent(
                 kq,
@@ -1938,6 +1922,7 @@ fn run_dir_watcher_loop<F>(
     }
 
     close_all(watched_fds);
+    // SAFETY: This scope owns the raw descriptor and does not use it after close.
     unsafe {
         libc::close(kq);
     }
@@ -1953,6 +1938,7 @@ fn run_dir_watcher_loop<F>(
 ) where
     F: FnMut(),
 {
+    // SAFETY: Both flags are supported and no pointers are passed.
     let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if inotify_fd < 0 {
         park_until_stop(stop_rd, stop_flag);
@@ -1976,6 +1962,7 @@ fn run_dir_watcher_loop<F>(
             let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
                 continue;
             };
+            // SAFETY: The inotify instance is live and cpath is NUL-terminated.
             let wd = unsafe { libc::inotify_add_watch(inotify_fd, cpath.as_ptr(), watch_mask) };
             if wd >= 0 {
                 watched.insert(dir);
@@ -1999,6 +1986,7 @@ fn run_dir_watcher_loop<F>(
                 revents: 0,
             },
         ];
+        // SAFETY: The poll array is initialized and exclusively borrowed for the supplied count.
         let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
         if pr < 0 {
             let err = io::Error::last_os_error();
@@ -2016,13 +2004,9 @@ fn run_dir_watcher_loop<F>(
 
         // Drain pending inotify events and coalesce short bursts.
         loop {
-            let r = unsafe {
-                libc::read(
-                    inotify_fd,
-                    drain_buf.as_mut_ptr().cast(),
-                    drain_buf.len(),
-                )
-            };
+            // SAFETY: The destination buffer is writable for the requested byte count.
+            let r =
+                unsafe { libc::read(inotify_fd, drain_buf.as_mut_ptr().cast(), drain_buf.len()) };
             if r <= 0 {
                 break;
             }
@@ -2033,18 +2017,15 @@ fn run_dir_watcher_loop<F>(
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: poll receives one initialized, writable pollfd and a count of one.
         let _ = unsafe { libc::poll(&mut cpfd, 1, WATCH_COALESCE_MS) };
         if stop_flag.load(Ordering::Acquire) || (cpfd.revents & libc::POLLIN) != 0 {
             break;
         }
         loop {
-            let r = unsafe {
-                libc::read(
-                    inotify_fd,
-                    drain_buf.as_mut_ptr().cast(),
-                    drain_buf.len(),
-                )
-            };
+            // SAFETY: The destination buffer is writable for the requested byte count.
+            let r =
+                unsafe { libc::read(inotify_fd, drain_buf.as_mut_ptr().cast(), drain_buf.len()) };
             if r <= 0 {
                 break;
             }
@@ -2055,6 +2036,7 @@ fn run_dir_watcher_loop<F>(
         sync_watches(inotify_fd, &mut watched_paths);
     }
 
+    // SAFETY: This scope owns the raw descriptor and does not use it after close.
     unsafe {
         libc::close(inotify_fd);
     }
@@ -2080,6 +2062,7 @@ fn park_until_stop(stop_rd: libc::c_int, stop_flag: &AtomicBool) {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: poll receives one initialized, writable pollfd and a count of one.
         let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
         if pr < 0 {
             let err = io::Error::last_os_error();

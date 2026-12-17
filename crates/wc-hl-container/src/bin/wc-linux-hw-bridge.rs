@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Linux container hardware D-Bus bridge daemon (`wc-linux-hw-bridge`).
 //!
 //! Pure-Rust (zero external crates) D-Bus v1 binary protocol daemon connecting
@@ -192,8 +196,12 @@ impl DbusWriter {
         self.align(elem_align);
         let start = self.buf.len();
         f(self);
-        let byte_len = (self.buf.len() - start) as u32;
-        self.buf[len_pos..len_pos + 4].copy_from_slice(&self.endian.u32_to_bytes(byte_len));
+        // The callback can replace the writer, invalidating the reserved length field.
+        if let Some(byte_len) = self.buf.len().checked_sub(start)
+            && let Some(field) = self.buf.get_mut(len_pos..len_pos + 4)
+        {
+            field.copy_from_slice(&self.endian.u32_to_bytes(byte_len as u32));
+        }
     }
 
     fn put_variant_str(&mut self, s: &str) {
@@ -286,7 +294,10 @@ impl<'a> DbusReader<'a> {
 
     fn get_u32(&mut self) -> io::Result<u32> {
         self.align(4)?;
-        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        let b: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         Ok(self.endian.u32_from_bytes(b))
     }
 
@@ -427,9 +438,21 @@ impl DbusMessage {
                 format!("unsupported D-Bus protocol version {version}"),
             ));
         }
-        let body_len = endian.u32_from_bytes(fixed[4..8].try_into().unwrap()) as usize;
-        let serial = endian.u32_from_bytes(fixed[8..12].try_into().unwrap());
-        let fields_len = endian.u32_from_bytes(fixed[12..16].try_into().unwrap()) as usize;
+        let body_len = endian.u32_from_bytes(
+            fixed[4..8]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
+        let serial = endian.u32_from_bytes(
+            fixed[8..12]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
+        let fields_len = endian.u32_from_bytes(
+            fixed[12..16]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
         let padded_header_tail = align_up(16 + fields_len, 8) - 16;
         if padded_header_tail + body_len > MAX_DBUS_MSG_LEN {
             return Err(io::Error::new(
@@ -514,7 +537,7 @@ fn read_crlf_line<R: Read>(r: &mut R) -> io::Result<String> {
 }
 
 fn dbus_sasl_external_auth(stream: &mut UnixStream) -> io::Result<()> {
-    let uid = unsafe { libc::geteuid() as u32 };
+    let uid = wc_unix_ipc::current_euid();
     let hex_uid = encode_hex_uid(uid);
     let mut req = Vec::with_capacity(20 + hex_uid.len());
     req.push(0);
@@ -773,11 +796,9 @@ impl HwDbusService {
             HwBridgeEvent::TouchIdResult(res) => {
                 self.handle_touch_id_result(res, &mut out);
             }
-            HwBridgeEvent::PowerProfileChanged(new_state) => {
-                if new_state != self.power_profile {
-                    self.power_profile = new_state;
-                    self.emit_power_profile_changed(&mut out);
-                }
+            HwBridgeEvent::PowerProfileChanged(new_state) if new_state != self.power_profile => {
+                self.power_profile = new_state;
+                self.emit_power_profile_changed(&mut out);
             }
             _ => {}
         }
@@ -810,7 +831,7 @@ impl HwDbusService {
         if active.request_id != res.request_id {
             return;
         }
-        let _sender = self.active_verify.take().unwrap().sender;
+        let _sender = self.active_verify.take().map(|verify| verify.sender);
         let mut w = DbusWriter::new_le();
         w.put_str(res.status.as_fprint_status());
         w.put_bool(true);
@@ -1211,7 +1232,7 @@ impl HwDbusService {
                             w.put_dict_entry_sv("PerformanceDegraded", |w| {
                                 w.put_variant_str(self.power_profile.performance_degraded.as_str());
                             });
-                            w.put_dict_entry_sv("Profiles", |w| write_profiles_variant(w));
+                            w.put_dict_entry_sv("Profiles", write_profiles_variant);
                             w.put_dict_entry_sv("Actions", |w| w.put_variant_str_array(&[]));
                             w.put_dict_entry_sv("ActiveProfileHolds", |w| {
                                 self.write_holds_variant(w);
@@ -1518,6 +1539,7 @@ fn run_daemon(dbus_sock: &Path, hw_sock: &Path) -> io::Result<()> {
             },
         ];
 
+        // SAFETY: The poll array is initialized and exclusively borrowed for the supplied count.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             let err = io::Error::last_os_error();

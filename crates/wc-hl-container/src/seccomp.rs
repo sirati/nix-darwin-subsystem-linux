@@ -49,7 +49,7 @@ const _: () = assert!(std::mem::size_of::<SockFilter>() == 8);
 const _: () = assert!(std::mem::size_of::<SeccompData>() == 64);
 
 impl SeccompData {
-    fn load_u32(&self, offset: usize) -> u32 {
+    fn load_u32(&self, offset: usize) -> Option<u32> {
         // SAFETY: SeccompData is repr(C) and 64 bytes with no padding bytes
         // between fields (i32 + u32 + u64 + [u64; 6]).
         let bytes = unsafe {
@@ -58,9 +58,7 @@ impl SeccompData {
                 std::mem::size_of::<Self>(),
             )
         };
-        let mut word = [0u8; 4];
-        word.copy_from_slice(&bytes[offset..offset + 4]);
-        u32::from_ne_bytes(word)
+        Some(u32::from_ne_bytes(*bytes.get(offset..)?.first_chunk()?))
     }
 }
 
@@ -203,15 +201,27 @@ pub fn run(prog: &[SockFilter], data: &SeccompData) -> u32 {
         let s = prog[pc];
         let v = if (s.code & 8) != 0 { x } else { s.k };
         match s.code {
-            0x20 => a = data.load_u32(s.k as usize),
+            0x20 => {
+                let Some(word) = data.load_u32(s.k as usize) else {
+                    return 0;
+                };
+                a = word;
+            }
             0x00 => a = s.k,
             0x01 => x = s.k,
             0x80 => a = std::mem::size_of::<SeccompData>() as u32,
             0x81 => x = std::mem::size_of::<SeccompData>() as u32,
-            0x60 => a = mem[s.k as usize],
-            0x61 => x = mem[s.k as usize],
-            0x02 => mem[s.k as usize] = a,
-            0x03 => mem[s.k as usize] = x,
+            0x60 | 0x61 | 0x02 | 0x03 => {
+                let Some(slot) = mem.get_mut(s.k as usize) else {
+                    return 0;
+                };
+                match s.code {
+                    0x60 => a = *slot,
+                    0x61 => x = *slot,
+                    0x02 => *slot = a,
+                    _ => *slot = x,
+                }
+            }
             0x04 | 0x0c => a = a.wrapping_add(v),
             0x14 | 0x1c => a = a.wrapping_sub(v),
             0x24 | 0x2c => a = a.wrapping_mul(v),
@@ -396,10 +406,11 @@ impl ThreadSeccomp {
         if bytes.len() < 12 {
             return Err(-libc::EINVAL);
         }
-        let nnp = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
-        let count = u32::from_ne_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        let body_len = u32::from_ne_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        if nnp > 1 || count > SECCOMP_MAX_PATH || bytes.len() != 12 + body_len {
+        let nnp = u32::from_ne_bytes(bytes[0..4].try_into().map_err(|_| -libc::EINVAL)?);
+        let count = u32::from_ne_bytes(bytes[4..8].try_into().map_err(|_| -libc::EINVAL)?) as usize;
+        let body_len =
+            u32::from_ne_bytes(bytes[8..12].try_into().map_err(|_| -libc::EINVAL)?) as usize;
+        if nnp > 1 || count > SECCOMP_MAX_PATH || bytes.len() - 12 != body_len {
             return Err(-libc::EINVAL);
         }
         let mut pos = 12usize;
@@ -409,7 +420,8 @@ impl ThreadSeccomp {
             if bytes.len() - pos < 4 {
                 return Err(-libc::EINVAL);
             }
-            let len = u32::from_ne_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let len = u32::from_ne_bytes(bytes[pos..pos + 4].try_into().map_err(|_| -libc::EINVAL)?)
+                as usize;
             pos += 4;
             if len == 0 || len > SECCOMP_MAX_INSNS || bytes.len() - pos < len * 8 {
                 return Err(-libc::EINVAL);
@@ -422,10 +434,15 @@ impl ThreadSeccomp {
             }
             let mut insns = Vec::with_capacity(len);
             for _ in 0..len {
-                let code = u16::from_ne_bytes(bytes[pos..pos + 2].try_into().unwrap());
+                let code =
+                    u16::from_ne_bytes(bytes[pos..pos + 2].try_into().map_err(|_| -libc::EINVAL)?);
                 let jt = bytes[pos + 2];
                 let jf = bytes[pos + 3];
-                let k = u32::from_ne_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+                let k = u32::from_ne_bytes(
+                    bytes[pos + 4..pos + 8]
+                        .try_into()
+                        .map_err(|_| -libc::EINVAL)?,
+                );
                 pos += 8;
                 insns.push(SockFilter { code, jt, jf, k });
             }
@@ -456,6 +473,25 @@ impl ThreadSeccomp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_loads_and_stores_fail_closed_even_without_validation() {
+        let data = SeccompData {
+            nr: 0,
+            arch: 0,
+            instruction_pointer: 0,
+            args: [0; 6],
+        };
+        for code in [0x20, 0x60, 0x61, 0x02, 0x03] {
+            let insn = SockFilter {
+                code,
+                k: u32::MAX,
+                jt: 0,
+                jf: 0,
+            };
+            assert_eq!(run(&[insn, ret_k(SECCOMP_RET_ALLOW)], &data), 0);
+        }
+    }
 
     fn ret_k(k: u32) -> SockFilter {
         SockFilter {

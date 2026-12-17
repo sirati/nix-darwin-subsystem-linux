@@ -364,8 +364,8 @@ impl DrmModeInfo {
         if b.len() != MODEINFO_SIZE {
             return None;
         }
-        let u16_at = |o: usize| u16::from_ne_bytes(b[o..o + 2].try_into().unwrap());
-        let u32_at = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
+        let u16_at = |o: usize| u16::from_ne_bytes(crate::field(b, o));
+        let u32_at = |o: usize| u32::from_ne_bytes(crate::field(b, o));
         let mut name = [0u8; DRM_DISPLAY_MODE_LEN];
         name.copy_from_slice(&b[36..68]);
         Some(Self {
@@ -703,14 +703,14 @@ impl DrmEventVblank {
         if b.len() < DRM_EVENT_VBLANK_SIZE {
             return None;
         }
-        let u32_at = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_ne_bytes(crate::field(b, o));
         let length = u32_at(4) as usize;
         if length != DRM_EVENT_VBLANK_SIZE {
             return None;
         }
         Some(Self {
             event_type: u32_at(0),
-            user_data: u64::from_ne_bytes(b[8..16].try_into().unwrap()),
+            user_data: u64::from_ne_bytes(crate::field(b, 8)),
             tv_sec: u32_at(16),
             tv_usec: u32_at(20),
             sequence: u32_at(24),
@@ -973,11 +973,11 @@ impl GemStore {
     /// Register or reuse the shared GEM object for a PRIME token (keyed by nonce),
     /// incrementing its refcount by 1.
     pub fn acquire_prime(&mut self, token: Token) -> u64 {
-        if let Some(&gem_id) = self.prime_by_nonce.get(&token.nonce) {
-            if let Some(e) = self.gems.get_mut(&gem_id) {
-                e.refcount += 1;
-                return gem_id;
-            }
+        if let Some(&gem_id) = self.prime_by_nonce.get(&token.nonce)
+            && let Some(e) = self.gems.get_mut(&gem_id)
+        {
+            e.refcount += 1;
+            return gem_id;
         }
         let gem_id = self.alloc_gem_id();
         self.prime_by_nonce.insert(token.nonce, gem_id);
@@ -1030,15 +1030,15 @@ impl GemStore {
         } else {
             false
         };
-        if drop_entry {
-            if let Some(e) = self.gems.remove(&gem_id) {
-                match &e.obj.backing {
-                    GemBacking::Prime(t) => {
-                        self.prime_by_nonce.remove(&t.nonce);
-                    }
-                    GemBacking::Dumb(d) => {
-                        self.dumb_by_offset.remove(&d.mmap_offset);
-                    }
+        if drop_entry
+            && let Some(e) = self.gems.remove(&gem_id)
+        {
+            match &e.obj.backing {
+                GemBacking::Prime(t) => {
+                    self.prime_by_nonce.remove(&t.nonce);
+                }
+                GemBacking::Dumb(d) => {
+                    self.dumb_by_offset.remove(&d.mmap_offset);
                 }
             }
         }
@@ -1429,8 +1429,8 @@ impl DrmCore {
         loop {
             let m = self.next_magic;
             self.next_magic = self.next_magic.wrapping_add(1).max(1);
-            if !self.magic_to_fh.contains_key(&m) {
-                self.magic_to_fh.insert(m, fh);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.magic_to_fh.entry(m) {
+                e.insert(fh);
                 *existing = m;
                 return m;
             }
@@ -1504,7 +1504,8 @@ impl DrmCore {
             if out.len() + ev.len() > max_bytes {
                 break;
             }
-            out.extend_from_slice(&q.pop_front().unwrap());
+            out.extend_from_slice(ev);
+            q.pop_front();
         }
         Ok(out)
     }
@@ -1991,12 +1992,13 @@ impl DrmCore {
 
     /// Clean up detached old mode blob when `MODE_ID` changes.
     pub fn cleanup_detached_blob(&mut self, old_blob_id: u32) {
-        if old_blob_id != 0 && old_blob_id != self.display.crtc.mode_id {
-            if let Some(b) = self.blobs.get(&old_blob_id) {
-                if !b.immutable && b.owner_fh.is_none() {
-                    self.blobs.remove(&old_blob_id);
-                }
-            }
+        if old_blob_id != 0
+            && old_blob_id != self.display.crtc.mode_id
+            && let Some(b) = self.blobs.get(&old_blob_id)
+            && !b.immutable
+            && b.owner_fh.is_none()
+        {
+            self.blobs.remove(&old_blob_id);
         }
     }
 }

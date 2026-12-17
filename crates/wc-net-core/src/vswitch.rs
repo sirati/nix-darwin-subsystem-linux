@@ -126,7 +126,7 @@ impl Switch {
                 false
             }
         });
-        let root = self.spaces.get_mut(&0).unwrap();
+        let root = self.spaces.get_mut(&0).ok_or(2)?;
         root.interfaces.retain(|i| i.index >= 1024);
         root.routes.retain(|r| r.index >= 1024);
         if host.iface(1).is_none() {
@@ -279,6 +279,29 @@ impl Switch {
         fds: &BTreeMap<u32, u64>,
     ) -> Result<Option<DarwinHostNetOp>> {
         let mut stage = self.clone();
+        // Netavark supplies a gateway without RTA_OIF. Resolve it through
+        // a directly connected route in the requesting namespace only.
+        let resolved;
+        let m = if let Body::Route(mut route) = m.body
+            && route.index == 0
+            && let Some(gateway) = route.gateway
+        {
+            route.index = self
+                .snapshot(id)?
+                .routes
+                .iter()
+                .filter(|r| r.gateway.is_none() && r.matches(gateway))
+                .min_by_key(|r| (std::cmp::Reverse(r.prefix), r.metric))
+                .ok_or(101)?
+                .index;
+            resolved = Message {
+                body: Body::Route(route),
+                ..m.clone()
+            };
+            &resolved
+        } else {
+            m
+        };
         let plan = stage.apply(id, m, fds)?;
         if plan.is_none() {
             *self = stage
@@ -353,7 +376,7 @@ impl Switch {
                 if m.op == 16 && m.flags & 0x200 != 0 {
                     return Err(17);
                 }
-                let space = self.spaces.get_mut(&id).unwrap();
+                let space = self.spaces.get_mut(&id).ok_or(2)?;
                 space.interfaces.retain(|i| i.index != index);
                 if l.ns_fd.is_some() {
                     if index == 1 || i.kind == IfaceKind::Bridge {
@@ -364,12 +387,12 @@ impl Switch {
                 self.install(id, i, l, fds)?
             }
             Body::Address(_, a, p, flags) if matches!(m.op, 20 | 21) => {
-                let space = self.spaces.get_mut(&id).unwrap();
+                let space = self.spaces.get_mut(&id).ok_or(2)?;
                 let i = space
                     .interfaces
                     .iter_mut()
                     .find(|i| i.index == index)
-                    .unwrap();
+                    .ok_or(19)?;
                 let exists = i.addresses().any(|x| x.0 == *a);
                 if m.op == 21 && !exists {
                     return Err(99);
@@ -407,7 +430,7 @@ impl Switch {
                 }
             }
             Body::Route(r) if matches!(m.op, 24 | 25) => {
-                let routes = &mut self.spaces.get_mut(&id).unwrap().routes;
+                let routes = &mut self.spaces.get_mut(&id).ok_or(2)?.routes;
                 if m.op == 24 {
                     if routes.contains(r) {
                         return Err(17);

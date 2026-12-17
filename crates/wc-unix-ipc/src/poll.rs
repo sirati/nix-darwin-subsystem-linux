@@ -187,7 +187,7 @@ impl EventQueue {
                 )
             }
         })?;
-        for (slot, event) in tokens.iter_mut().zip(&events[..n]) {
+        for (slot, event) in tokens.iter_mut().zip(events.iter().take(n)) {
             #[cfg(target_os = "linux")]
             {
                 *slot = event.u64;

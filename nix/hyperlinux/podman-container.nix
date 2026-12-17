@@ -9,6 +9,9 @@ let
 
   podmanPackages = [
     guestApps.podman
+    guestApps.netavark
+    guestApps.aardvark-dns
+    guestApps.iproute2
     guestApps.crun
     guestApps.conmon
     guestApps.coreutils
@@ -89,6 +92,32 @@ let
     ]
   '';
 
+  # Loaded only by the broker-enabled runner. The broker owns egress
+  # policy and the guest has no host nftables/iptables authority.
+  networkConf = pkgs.writeText "waycompose-podman-network.conf" ''
+    [containers]
+    netns = "bridge"
+
+    [network]
+    network_backend = "netavark"
+    network_config_dir = "/var/lib/containers/networks"
+    default_network = "podman"
+    default_subnet = "10.88.0.0/16"
+    firewall_driver = "none"
+
+    [engine]
+    helper_binaries_dir = [
+      "${guestApps.netavark}/bin",
+      "${guestApps.aardvark-dns}/bin",
+      "${guestApps.podman}/libexec/podman",
+      "${guestApps.crun}/bin",
+      "${guestApps.conmon}/bin",
+      "${guestApps.shadow}/bin",
+      "${guestApps.util-linux}/bin",
+      "/usr/libexec/podman", "/usr/bin", "/bin"
+    ]
+  '';
+
   policyJson = pkgs.writeText "waycompose-podman-policy.json" ''
     {
       "default": [
@@ -118,7 +147,7 @@ let
       "$out/dev/shm" "$out/proc" "$out/sys/fs/cgroup" \
       "$out/etc/containers" "$out/etc/ssl/certs" \
       "$out/run/containers/storage" "$out/run/crun" "$out/run/libpod" "$out/run/user/0" \
-      "$out/var/lib/containers/storage" "$out/var/tmp" "$out/tmp"
+      "$out/var/cache" "$out/var/lib/cni" "$out/var/lib/containers" "$out/var/tmp" "$out/tmp"
 
     # Keep complete ARM64 Linux ELF closure referenced in the store.
     cp ${podmanClosure}/store-paths "$out/store-paths"
@@ -488,6 +517,7 @@ let
       host_home="''${HOME:-$session/home}"
       storage_dir="''${HL_PODMAN_STORAGE:-$session/var/lib/containers}"
       mkdir -p "$host_home" "$session/tmp" "$session/var/tmp" "$session/shm" \
+        "$session/var/cache" "$session/var/lib/cni" \
         "$session/root/.config" "$session/root/.local/share" "$session/root/.cache" \
         "$session/run/containers/storage" "$session/run/crun" "$session/run/libpod" "$session/run/user/0" \
         "$storage_dir/storage"
@@ -525,7 +555,11 @@ let
       }
       write_host_resolv_conf "$session/resolv.conf"
 
-      export HL_VIRTUAL_ROOT="''${HL_VIRTUAL_ROOT:-1}"
+      if [[ "''${HL_SYSTEM_VIEW:-}" == 1 ]]; then
+        export HL_VIRTUAL_ROOT=0
+      else
+        export HL_VIRTUAL_ROOT="''${HL_VIRTUAL_ROOT:-1}"
+      fi
       export HOME=/root
       export USER=root
       export LOGNAME=root
@@ -542,6 +576,25 @@ let
 
       if [[ -z "''${HL_CONTAINER_SOCKET:-}" && -S "$session/wc-hl-podman.mgr.sock" ]]; then
         export HL_CONTAINER_SOCKET="$session/wc-hl-podman.mgr.sock"
+      fi
+
+      if [[ "''${HL_SYSTEM_VIEW:-}" == 1 && -z "''${WC_NET_BROKER_SOCK:-}" ]]; then
+        export WC_NET_BROKER_SOCK="''${HL_CONTAINER_SOCKET:?missing manager socket}.net"
+      fi
+      # Keep the control socket on the host side of hl. Podman persists
+      # network definitions on create and invokes Netavark later, on run.
+      network_env=()
+      if [[ -n "''${WC_NET_BROKER_SOCK:-}" ]]; then
+        [[ -S "$WC_NET_BROKER_SOCK" ]] || { echo "missing network broker socket" >&2; exit 1; }
+        network_env=(CONTAINERS_CONF_OVERRIDE=${networkConf})
+        mkdir -p "$storage_dir/networks"
+        for config in "$storage_dir/networks/"*.json; do
+          [[ -f "$config" ]] || continue
+          bridge=$(${native.jq}/bin/jq -er 'if .driver == "bridge" then .network_interface else "-" end' "$config")
+          [[ "$bridge" != - ]] || continue
+          internal=$(${native.jq}/bin/jq -r '.internal // false' "$config")
+          ${hlContainerTools}/bin/wc-net-broker --bridge-policy "$bridge" "$internal"
+        done
       fi
 
       # Keep macOS host PATH untouched; pass Linux guest_path only into `hl`
@@ -562,6 +615,11 @@ let
         --bind "$session/run:/run"
         --bind "$session/shm:/dev/shm"
         --bind "$session/tmp:/tmp"
+        # SQLite resolves each parent of db.sql. Keep macOS's /var -> /private/var
+        # symlink out of that walk while retaining the writable child binds.
+        --bind "${podmanSysroot}/var:/var:ro"
+        --bind "$session/var/cache:/var/cache"
+        --bind "$session/var/lib/cni:/var/lib/cni"
         --bind "$session/var/tmp:/var/tmp"
         --bind "$storage_dir:/var/lib/containers"
         --bind "${podmanSysroot}/sys:/sys:ro"
@@ -578,7 +636,7 @@ let
         --audio-backend null --fs-mode=rooted --isolated --sysroot ${podmanSysroot} \
         --guest-home /root --guest-cwd /root \
         "''${binds[@]}" \
-        ${guestApps.coreutils}/bin/env -- PATH="$guest_path" \
+        ${guestApps.coreutils}/bin/env -- PATH="$guest_path" "''${network_env[@]}" \
         "$@"
     '';
   };
@@ -598,6 +656,11 @@ let
       mkdir -p "$session" "$storage_dir/storage"
       chmod 700 "$session" 2>/dev/null || true
 
+      if [[ "''${HL_SYSTEM_VIEW:-}" == 1 ]]; then
+        export HL_VIRTUAL_ROOT=0
+      else
+        export HL_VIRTUAL_ROOT=1
+      fi
       mgr_pid=""
       mgr_sock=""
       if [[ -z "''${HL_CONTAINER_SOCKET:-}" || ! -S "''${HL_CONTAINER_SOCKET:-}" ]]; then
@@ -639,7 +702,6 @@ let
         export HL_CONTAINER_SOCKET="$mgr_sock"
       fi
 
-      export HL_VIRTUAL_ROOT=1
       export HL_PODMAN_STORAGE="$storage_dir"
       rc=0
       ${podmanRunner}/bin/wc-hl-podman-runner "$session" \

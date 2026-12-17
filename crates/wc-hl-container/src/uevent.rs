@@ -10,10 +10,10 @@
 //! `input` (`event2`, `event3`), with [`UeventBroker::broadcast_drm_hotplug`] as
 //! a thin wrapper for `/dev/dri/card0` hotplugs.
 
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#![forbid(unsafe_code)]
 
-use crate::drm::set_nonblock_cloexec;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixDatagram;
 
 /// Netlink multicast group bit for raw kernel uevents (`UDEV_MONITOR_KERNEL`).
 pub const UEVENT_GROUP_KERNEL: u32 = 1;
@@ -115,7 +115,11 @@ pub fn build_kernel_uevent_datagram(
     out.extend_from_slice(devpath.as_bytes());
     out.push(0);
 
-    for (k, v) in [("ACTION", action), ("DEVPATH", devpath), ("SUBSYSTEM", subsystem)] {
+    for (k, v) in [
+        ("ACTION", action),
+        ("DEVPATH", devpath),
+        ("SUBSYSTEM", subsystem),
+    ] {
         out.extend_from_slice(k.as_bytes());
         out.push(b'=');
         out.extend_from_slice(v.as_bytes());
@@ -155,7 +159,11 @@ pub fn build_udev_uevent_datagram(
     // systemd 261 device_update_properties_bufs() prefixes the database
     // version before the device properties. Version 1 includes CURRENT_TAGS.
     props.extend_from_slice(b"UDEV_DATABASE_VERSION=1\0");
-    for (k, v) in [("ACTION", action), ("DEVPATH", devpath), ("SUBSYSTEM", subsystem)] {
+    for (k, v) in [
+        ("ACTION", action),
+        ("DEVPATH", devpath),
+        ("SUBSYSTEM", subsystem),
+    ] {
         props.extend_from_slice(k.as_bytes());
         props.push(b'=');
         props.extend_from_slice(v.as_bytes());
@@ -219,29 +227,13 @@ pub fn build_udev_uevent_datagram(
     msg
 }
 
-fn send_datagram(fd: i32, payload: &[u8]) -> Result<(), i32> {
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_NOSIGNAL;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-
-    loop {
-        // SAFETY: valid fd and readable payload slice.
-        let n = unsafe { libc::send(fd, payload.as_ptr().cast(), payload.len(), flags) };
-        if n >= 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
-        if err == libc::EINTR {
-            continue;
-        }
-        return Err(err);
-    }
+pub(crate) fn send_datagram(fd: &OwnedFd, payload: &[u8]) -> Result<(), i32> {
+    wc_unix_ipc::send_with_fds(fd.as_fd(), payload, &[])
+        .map(|_| ())
+        .map_err(|err| err.raw_os_error().unwrap_or(libc::EIO))
 }
 
-fn is_disconnected_errno(err: i32) -> bool {
+pub(crate) fn is_disconnected_errno(err: i32) -> bool {
     matches!(
         err,
         libc::EPIPE | libc::ECONNRESET | libc::ECONNREFUSED | libc::ENOTCONN | libc::EBADF
@@ -266,59 +258,22 @@ impl UeventBroker {
     /// Returns the non-blocking `AF_UNIX` `SOCK_DGRAM` read end that receives
     /// broadcast hotplug datagrams.
     pub fn subscribe(&mut self, nl_groups: u32) -> Result<OwnedFd, i32> {
-        let mut fds = [-1i32; 2];
-        // SAFETY: valid 2-element array for socketpair(2).
-        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) } != 0 {
-            return Err(-io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EMFILE));
-        }
-        // SAFETY: socketpair returned two valid owned fds.
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
-        set_nonblock_cloexec(read_fd.as_raw_fd())
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
-        set_nonblock_cloexec(write_fd.as_raw_fd())
-            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
-
-        // Best-effort bump socket buffers so multiple hotplugs never hit ENOBUFS on Darwin.
-        let buf_sz: libc::c_int = 65536;
-        unsafe {
-            libc::setsockopt(
-                write_fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&buf_sz as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                read_fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&buf_sz as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+        let (read_fd, write_fd) =
+            UnixDatagram::pair().map_err(|e| -e.raw_os_error().unwrap_or(libc::EMFILE))?;
+        for socket in [&read_fd, &write_fd] {
+            socket
+                .set_nonblocking(true)
+                .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
         }
 
-        // Prevent SIGPIPE on macOS when peer closes the read end.
-        #[cfg(target_os = "macos")]
-        unsafe {
-            let one: libc::c_int = 1;
-            libc::setsockopt(
-                write_fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&one as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        crate::protocol::tune_datagram(&write_fd, true);
+        crate::protocol::tune_datagram(&read_fd, false);
 
         self.subscribers.push(Subscriber {
-            write_fd,
+            write_fd: write_fd.into(),
             nl_groups,
         });
-        Ok(read_fd)
+        Ok(read_fd.into())
     }
 
     /// Broadcast an arbitrary `action`/`devpath`/`subsystem` uevent with
@@ -346,7 +301,7 @@ impl UeventBroker {
 
         let mut delivered = 0usize;
         self.subscribers.retain(|sub| {
-            let fd = sub.write_fd.as_raw_fd();
+            let fd = &sub.write_fd;
             if (sub.nl_groups & UEVENT_GROUP_KERNEL) != 0 {
                 match send_datagram(fd, &kernel_msg) {
                     Ok(()) => delivered += 1,
@@ -397,11 +352,11 @@ impl UeventBroker {
 mod tests {
     use super::*;
 
-    fn recv_dgram(fd: i32) -> Vec<u8> {
-        let mut buf = vec![0u8; 4096];
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-        assert!(n > 0, "expected datagram, got {n}");
-        buf.truncate(n as usize);
+    fn recv_dgram(fd: &OwnedFd) -> Vec<u8> {
+        let mut buf = vec![0; 4096];
+        let (n, _) = wc_unix_ipc::recv_with_fds(fd.as_fd(), &mut buf, 0).unwrap();
+        assert!(n > 0);
+        buf.truncate(n);
         buf
     }
 
@@ -420,7 +375,7 @@ mod tests {
             DEVNAME=/dev/dri/card0\0DEVTYPE=drm_minor\0MAJOR=226\0MINOR=0\0\
             HOTPLUG=1\0ID_SEAT=seat0\0TAGS=:seat:master-of-seat:\0\
             CURRENT_TAGS=:seat:master-of-seat:\0SEQNUM=1\0";
-        assert_eq!(recv_dgram(fd.as_raw_fd()).as_slice(), expected);
+        assert_eq!(recv_dgram(&fd).as_slice(), expected);
     }
 
     #[test]
@@ -432,7 +387,7 @@ mod tests {
 
         assert_eq!(broker.broadcast_drm_hotplug(), 2);
 
-        let kmsg = recv_dgram(kfd.as_raw_fd());
+        let kmsg = recv_dgram(&kfd);
         let ktext = String::from_utf8_lossy(&kmsg);
         assert!(ktext.starts_with("change@/devices/pci0000:00/0000:00:02.0/drm/card0\0"));
         assert!(ktext.contains("ACTION=change\0"));
@@ -444,7 +399,7 @@ mod tests {
         assert!(ktext.contains("HOTPLUG=1\0"));
         assert!(ktext.contains("SEQNUM=1\0"));
 
-        let umsg = recv_dgram(ufd.as_raw_fd());
+        let umsg = recv_dgram(&ufd);
         assert!(umsg.len() > UDEV_MONITOR_HEADER_SIZE);
         assert_eq!(&umsg[0..8], b"libudev\0");
         assert_eq!(
@@ -463,8 +418,7 @@ mod tests {
             u32::from_be_bytes(umsg[28..32].try_into().unwrap()),
             murmur_hash2(b"drm_minor", 0)
         );
-        let expected_bloom =
-            udev_string_bloom64("seat") | udev_string_bloom64("master-of-seat");
+        let expected_bloom = udev_string_bloom64("seat") | udev_string_bloom64("master-of-seat");
         assert_eq!(
             u32::from_be_bytes(umsg[32..36].try_into().unwrap()),
             (expected_bloom >> 32) as u32
@@ -485,7 +439,7 @@ mod tests {
         drop(kfd);
         assert_eq!(broker.broadcast_drm_hotplug(), 1);
         assert_eq!(broker.subscriber_count(), 1);
-        let umsg2 = recv_dgram(ufd.as_raw_fd());
+        let umsg2 = recv_dgram(&ufd);
         let props2 = String::from_utf8_lossy(&umsg2[40..]);
         assert!(props2.contains("SEQNUM=2\0"));
     }
@@ -503,27 +457,20 @@ mod tests {
         // 1 (wild kernel) + 1 (udev) + 2 (both kernel + udev) = 4 datagrams.
         assert_eq!(broker.broadcast_drm_hotplug(), 4);
 
-        let wmsg = recv_dgram(wild.as_raw_fd());
+        let wmsg = recv_dgram(&wild);
         assert!(!wmsg.starts_with(b"libudev\0"));
         assert!(String::from_utf8_lossy(&wmsg).contains("ACTION=change\0"));
 
         // Ensure no second binary libudev frame was queued to the wildcard listener.
         let mut extra = [0u8; 64];
-        let n = unsafe {
-            libc::recv(
-                wild.as_raw_fd(),
-                extra.as_mut_ptr().cast(),
-                extra.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        assert_eq!(n, -1);
+        let err = wc_unix_ipc::recv_with_fds(wild.as_fd(), &mut extra, 0).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
 
-        let umsg = recv_dgram(udev.as_raw_fd());
+        let umsg = recv_dgram(&udev);
         assert!(umsg.starts_with(b"libudev\0"));
 
-        let b1 = recv_dgram(both.as_raw_fd());
-        let b2 = recv_dgram(both.as_raw_fd());
+        let b1 = recv_dgram(&both);
+        let b2 = recv_dgram(&both);
         assert!(String::from_utf8_lossy(&b1).contains("ACTION=change\0"));
         assert!(b2.starts_with(b"libudev\0"));
     }
@@ -548,7 +495,7 @@ mod tests {
         );
         assert_eq!(delivered, 2);
 
-        let kmsg = recv_dgram(kfd.as_raw_fd());
+        let kmsg = recv_dgram(&kfd);
         let ktext = String::from_utf8_lossy(&kmsg);
         assert!(
             ktext.starts_with(
@@ -560,7 +507,7 @@ mod tests {
         assert!(ktext.contains("POWER_SUPPLY_CAPACITY=82\0"));
         assert!(ktext.contains("SEQNUM=1\0"));
 
-        let umsg = recv_dgram(ufd.as_raw_fd());
+        let umsg = recv_dgram(&ufd);
         assert_eq!(&umsg[0..8], b"libudev\0");
         assert_eq!(
             u32::from_be_bytes(umsg[8..12].try_into().unwrap()),
@@ -588,13 +535,13 @@ mod tests {
         );
         assert_eq!(delivered, 2);
 
-        let kmsg = recv_dgram(kfd.as_raw_fd());
+        let kmsg = recv_dgram(&kfd);
         let ktext = String::from_utf8_lossy(&kmsg);
         assert!(ktext.starts_with("change@/devices/virtual/backlight/apple-panel-bl\0"));
         assert!(ktext.contains("SUBSYSTEM=backlight\0"));
         assert!(!ktext.contains("TAGS="));
 
-        let umsg = recv_dgram(ufd.as_raw_fd());
+        let umsg = recv_dgram(&ufd);
         assert_eq!(
             u32::from_be_bytes(umsg[24..28].try_into().unwrap()),
             murmur_hash2(b"backlight", 0)
@@ -624,16 +571,15 @@ mod tests {
         );
         assert_eq!(delivered, 2);
 
-        let kmsg = recv_dgram(kfd.as_raw_fd());
+        let kmsg = recv_dgram(&kfd);
         let ktext = String::from_utf8_lossy(&kmsg);
         assert!(ktext.contains("DEVNAME=input/event2\0"));
-        let umsg = recv_dgram(ufd.as_raw_fd());
+        let umsg = recv_dgram(&ufd);
         assert_eq!(
             u32::from_be_bytes(umsg[24..28].try_into().unwrap()),
             murmur_hash2(b"input", 0)
         );
-        let expected_bloom =
-            udev_string_bloom64("seat") | udev_string_bloom64("power-switch");
+        let expected_bloom = udev_string_bloom64("seat") | udev_string_bloom64("power-switch");
         assert_eq!(
             u32::from_be_bytes(umsg[32..36].try_into().unwrap()),
             (expected_bloom >> 32) as u32

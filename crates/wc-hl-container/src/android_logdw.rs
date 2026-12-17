@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -236,6 +236,7 @@ impl LogdrClient {
     fn new(stream: UnixStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         #[cfg(target_os = "macos")]
+        // SAFETY: The socket is live and each option points to a c_int of the supplied size.
         unsafe {
             let fd = stream.as_raw_fd();
             let one: libc::c_int = 1;
@@ -308,8 +309,14 @@ impl LogdrClient {
         loop {
             if let Some((ref frame, ref mut off)) = self.cur_frame {
                 let rem = &frame[*off..];
+                // SAFETY: The socket borrows the live byte slice for the duration of send.
                 let n = unsafe {
-                    libc::send(self.stream.as_raw_fd(), rem.as_ptr().cast(), rem.len(), flags)
+                    libc::send(
+                        self.stream.as_raw_fd(),
+                        rem.as_ptr().cast(),
+                        rem.len(),
+                        flags,
+                    )
                 };
                 if n > 0 {
                     *off += n as usize;
@@ -333,6 +340,7 @@ impl LogdrClient {
                 return true;
             };
             let frame = rec.encode_logger_entry_frame();
+            // SAFETY: The socket borrows the live byte slice for the duration of send.
             let n = unsafe {
                 libc::send(
                     self.stream.as_raw_fd(),
@@ -372,7 +380,7 @@ pub struct AndroidLogdwListener {
     socket_path: PathBuf,
     logdr_socket_path: PathBuf,
     stop: Arc<AtomicBool>,
-    wake_wr: RawFd,
+    wake: Arc<wc_unix_ipc::WakePipe>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -406,21 +414,8 @@ impl AndroidLogdwListener {
             .truncate(true)
             .open(&log_path)?;
 
-        let mut wake_fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for &fd in &wake_fds {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-        let wake_rd = wake_fds[0];
-        let wake_wr = wake_fds[1];
+        let wake = Arc::new(wc_unix_ipc::WakePipe::new()?);
+        let thread_wake = Arc::clone(&wake);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -432,7 +427,6 @@ impl AndroidLogdwListener {
                 let mut read_tmp = [0u8; 512];
                 let mut ring: VecDeque<LogRecord> = VecDeque::with_capacity(256);
                 let mut clients: Vec<LogdrClient> = Vec::new();
-                let mut pfds: Vec<libc::pollfd> = Vec::new();
 
                 while !stop_bg.load(Ordering::Acquire) {
                     // 1. Drain all pending logdw datagrams into file + ring buffer + streaming readers.
@@ -462,9 +456,6 @@ impl AndroidLogdwListener {
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => {
-                                unsafe {
-                                    libc::close(wake_rd);
-                                }
                                 return;
                             }
                         }
@@ -502,22 +493,16 @@ impl AndroidLogdwListener {
                     }
 
                     // 4. Block event-driven on [wake_rd, logdw, logdr_listener, ...clients].
-                    pfds.clear();
-                    pfds.push(libc::pollfd {
-                        fd: wake_rd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    });
-                    pfds.push(libc::pollfd {
-                        fd: sock.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    });
-                    pfds.push(libc::pollfd {
-                        fd: logdr_listener.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    });
+                    let mut pfds = Vec::with_capacity(clients.len() + 3);
+                    pfds.push(wc_unix_ipc::PollEntry::new(
+                        thread_wake.read_fd(),
+                        libc::POLLIN,
+                    ));
+                    pfds.push(wc_unix_ipc::PollEntry::new(sock.as_fd(), libc::POLLIN));
+                    pfds.push(wc_unix_ipc::PollEntry::new(
+                        logdr_listener.as_fd(),
+                        libc::POLLIN,
+                    ));
                     for c in &clients {
                         let mut ev: libc::c_short = 0;
                         if !c.peer_read_eof {
@@ -526,33 +511,22 @@ impl AndroidLogdwListener {
                         if c.has_pending_out() {
                             ev |= libc::POLLOUT;
                         }
-                        pfds.push(libc::pollfd {
-                            fd: c.stream.as_raw_fd(),
-                            events: ev,
-                            revents: 0,
-                        });
+                        pfds.push(wc_unix_ipc::PollEntry::new(c.stream.as_fd(), ev));
                     }
 
-                    let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-                    if pr < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
+                    if wc_unix_ipc::poll_fds(&mut pfds, -1).is_err() {
                         break;
                     }
+                    let ready: Vec<_> = pfds.into_iter().map(|p| p.revents).collect();
 
-                    if (pfds[0].revents & libc::POLLIN) != 0 {
-                        let mut drain = [0u8; 16];
-                        unsafe {
-                            libc::read(wake_rd, drain.as_mut_ptr().cast(), drain.len());
-                        }
+                    if (ready[0] & libc::POLLIN) != 0 {
+                        let _ = thread_wake.drain();
                     }
 
                     // 5. Handle readable/writable/closed logdr clients.
                     let mut remove_indices: Vec<usize> = Vec::new();
                     for (ci, c) in clients.iter_mut().enumerate() {
-                        let rev = pfds[3 + ci].revents;
+                        let rev = ready[3 + ci];
                         if rev == 0 {
                             continue;
                         }
@@ -618,16 +592,13 @@ impl AndroidLogdwListener {
                         clients.swap_remove(ci);
                     }
                 }
-                unsafe {
-                    libc::close(wake_rd);
-                }
             })?;
 
         Ok(Self {
             socket_path,
             logdr_socket_path,
             stop,
-            wake_wr,
+            wake,
             join: Some(join),
         })
     }
@@ -642,20 +613,9 @@ impl AndroidLogdwListener {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.wake_wr >= 0 {
-            let b: u8 = 1;
-            unsafe {
-                libc::write(self.wake_wr, (&b as *const u8).cast(), 1);
-            }
-        }
+        let _ = self.wake.wake();
         if let Some(j) = self.join.take() {
             let _ = j.join();
-        }
-        if self.wake_wr >= 0 {
-            unsafe {
-                libc::close(self.wake_wr);
-            }
-            self.wake_wr = -1;
         }
         let _ = std::fs::remove_file(&self.socket_path);
         let _ = std::fs::remove_file(&self.logdr_socket_path);

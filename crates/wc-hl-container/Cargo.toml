@@ -25,3 +25,15 @@ path = "src/bin/wc-linux-hw-bridge.rs"
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 dwsl-drm.workspace = true
+
+[dependencies]
+wc-unix-ipc = { path = "../wc-unix-ipc" }
+wc-macos-abi = { path = "../wc-macos-abi" }
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+block2 = "0.6"

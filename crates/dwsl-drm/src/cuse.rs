@@ -214,7 +214,7 @@ impl<'a> Rd<'a> {
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
         let s = self.b.get(self.o..self.o + N)?;
         self.o += N;
-        Some(s.try_into().unwrap())
+        s.try_into().ok()
     }
     pub fn u16(&mut self) -> Option<u16> {
         self.take().map(u16::from_ne_bytes)
@@ -1009,6 +1009,7 @@ pub(crate) mod tests {
     }
 
     /// The loop over a descriptor that keeps message boundaries, as /dev/cuse.
+    #[cfg(target_os = "linux")]
     #[test]
     fn serve_over_a_seqpacket_socketpair() {
         use std::os::fd::{AsFd, FromRawFd, OwnedFd};

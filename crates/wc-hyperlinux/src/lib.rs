@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Native host backing for Hyper Linux. Linux ELF libraries stay in the guest.
 //! No guest payload is copied, and no worker or helper process is started.
 #![cfg(unix)]
@@ -81,9 +85,16 @@ impl Backing {
         if base == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        let Some(mapping) = NonNull::new(base) else {
+            // SAFETY: mmap succeeded at address zero. Release the entire unused mapping.
+            unsafe {
+                libc::munmap(base, mapped_len);
+            }
+            return Err(io::ErrorKind::InvalidData.into());
+        };
         Ok(Self {
             fd,
-            base: NonNull::new(base).expect("mmap returned null"),
+            base: mapping,
             mapped_len,
             delta,
             offset,

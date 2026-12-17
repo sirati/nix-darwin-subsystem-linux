@@ -67,7 +67,7 @@ pub fn decode_connect(b: &[u8]) -> Result<(i32, String), i32> {
     if b.len() != CONNECT_SIZE {
         return Err(libc::EINVAL);
     }
-    let fd = i32::from_ne_bytes(b[0..4].try_into().unwrap());
+    let fd = i32::from_ne_bytes(crate::field(b, 0));
     let field = &b[4..];
     let end = field.iter().position(|&c| c == 0).ok_or(libc::EINVAL)?;
     let name = std::str::from_utf8(&field[..end]).map_err(|_| libc::EINVAL)?;

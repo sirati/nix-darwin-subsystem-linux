@@ -1,11 +1,10 @@
 /* hl_ns.h — Linux namespaces, capabilities and the shared fs struct for hl
  *
- * Each hl process is one Linux process. Namespace instances other than the
- * initial ones, and an fs struct shared through CLONE_FS, live in small
- * unlinked POSIX shared-memory objects. Every member process maps the same
- * object, so writes (uid_map, hostname, chroot, chdir, umask) are seen by all
- * members, as with the single kernel object Linux keeps. fork transfers the
- * objects' descriptors over the private fork socket; exec keeps them.
+ * Each hl process is one Linux process. A fork family shares a namespace
+ * registry and, with CLONE_FS, an fs struct through unlinked POSIX shm.
+ * Each member maps the same objects, so updates to uid_map, hostname,
+ * chroot, chdir and umask are visible to other members. Fork transfers
+ * the backing descriptors over its private socket. Exec keeps them.
  *
  * Identity stays the native macOS uid/gid. User namespaces only change how
  * that identity is reported to the guest and which capabilities the guest
@@ -88,6 +87,16 @@ void hl_ns_thread_exit(int64_t tid);
 
 /* ---- syscalls ---- */
 int64_t hl_ns_unshare(uint64_t flags);
+int64_t hl_ns_setns(int fd, uint32_t mask);
+int64_t hl_ns_mount(guest_t *g, uint64_t src, uint64_t dst, uint64_t flags, int unmount);
+int64_t hl_ns_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
+                         uint64_t buf, uint64_t size);
+int64_t hl_ns_statfs(guest_t *g, int fd, uint64_t path_gva, uint64_t buf);
+/* Return the byte length of the broker fd map, or a negative Linux errno. */
+int hl_ns_net_prefix(uint8_t *wire, size_t capacity, int (*prepare)(uint64_t));
+int hl_ns_fd_stat(int fd, struct stat *st);
+int hl_ns_fd_export(int fd);
+int hl_ns_fd_import(int fd, int tag, int flags);
 int64_t hl_ns_capget(guest_t *g, uint64_t hdr_gva, uint64_t data_gva);
 int64_t hl_ns_capset(guest_t *g, uint64_t hdr_gva, uint64_t data_gva);
 /* prctl options owned here (capability bounding/ambient sets, keepcaps).

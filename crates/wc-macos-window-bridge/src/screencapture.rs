@@ -69,6 +69,23 @@ pub enum CaptureBuffer {
     },
 }
 
+// A synthetic frame for test windows only. wl_shm pool sizes are signed i32.
+fn test_shm_buffer(width: i32, height: i32) -> io::Result<CaptureBuffer> {
+    let stride = width.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?;
+    let size = stride
+        .checked_mul(height)
+        .filter(|_| width > 0 && height > 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(CaptureBuffer::ShmFd {
+        fd: create_zeroed_shm_fd(size as usize)?,
+        offset: 0,
+        width,
+        height,
+        stride,
+        format: WL_SHM_FORMAT_ARGB8888,
+    })
+}
+
 /// One frame produced by an active window capture session.
 #[derive(Debug)]
 pub struct CapturedFrame {
@@ -83,7 +100,6 @@ pub trait WindowCaptureBackend: Send {
     fn permission(&self) -> Option<bool> {
         None
     }
-    fn watch_events(&mut self, _fd: Option<std::os::fd::RawFd>) {}
     fn event_fd(&self) -> Option<std::os::fd::RawFd> {
         None
     }
@@ -194,12 +210,12 @@ impl WindowCaptureBackend for MockCaptureBackend {
         };
         let seq = state.next_seq;
         state.next_seq += 1;
-        let stride = state.width.saturating_mul(4);
-        let byte_size = (stride as usize)
-            .saturating_mul(state.height as usize)
-            .max(4);
-        let fd = create_zeroed_shm_fd(byte_size)?;
         let buffer = if self.use_dmabuf_frames {
+            let stride = state.width.saturating_mul(4);
+            let byte_size = (stride as usize)
+                .saturating_mul(state.height as usize)
+                .max(4);
+            let fd = create_zeroed_shm_fd(byte_size)?;
             CaptureBuffer::DmabufFd {
                 fd,
                 width: state.width,
@@ -209,14 +225,7 @@ impl WindowCaptureBackend for MockCaptureBackend {
                 modifier: 0,
             }
         } else {
-            CaptureBuffer::ShmFd {
-                fd,
-                offset: 0,
-                width: state.width,
-                height: state.height,
-                stride,
-                format: WL_SHM_FORMAT_ARGB8888,
-            }
+            test_shm_buffer(state.width, state.height)?
         };
         Ok(Some(CapturedFrame {
             cg_window_id,
@@ -278,9 +287,66 @@ fn complete_sample(status: isize) -> Result<bool, &'static str> {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+struct Mailbox {
+    latest: std::sync::Mutex<Result<Option<CapturedFrame>, &'static str>>,
+    wake: std::sync::Arc<wc_unix_ipc::WakePipe>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl Mailbox {
+    fn send(&self, result: Result<Option<CapturedFrame>, &'static str>) {
+        if let Ok(mut slot) = self.latest.lock()
+            && slot.is_ok()
+        {
+            *slot = result;
+            let _ = self.wake.wake();
+        }
+    }
+
+    // Serialize cancellation with publication. SCStream callbacks can
+    // outlive stopCaptureWithCompletionHandler.
+    fn cancel(&self) {
+        if let Ok(mut slot) = self.latest.lock() {
+            *slot = Err("capture cancelled");
+        }
+    }
+}
+
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn stopped_capture_ignores_late_callback_and_leaves_poll_quiet() {
+        use std::sync::Arc;
+        use wc_unix_ipc::{PollEntry, WakePipe, poll_fds};
+
+        let wake = Arc::new(WakePipe::new().unwrap());
+        let mailbox = Arc::new(Mailbox {
+            latest: std::sync::Mutex::new(Ok(None)),
+            wake: wake.clone(),
+        });
+        let mut fds = [PollEntry::new(wake.read_fd(), libc::POLLIN)];
+        let (resume, wait) = std::sync::mpsc::channel();
+        let callback = mailbox.clone();
+        let worker = std::thread::spawn(move || {
+            callback.send(Ok(Some(CapturedFrame {
+                cg_window_id: 7,
+                sequence: 1,
+                buffer: test_shm_buffer(8, 8).unwrap(),
+            })));
+            wait.recv().unwrap();
+            callback.send(Err("late stream callback"));
+        });
+        assert_eq!(poll_fds(&mut fds, 2000).unwrap(), 1);
+        mailbox.cancel();
+        wake.drain().unwrap();
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(poll_fds(&mut fds, 100).unwrap(), 0);
+    }
+
     #[test]
     fn only_complete_samples_export() {
         assert_eq!(complete_sample(0), Ok(true));
@@ -327,8 +393,7 @@ mod macos_sck {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFRelease(cf: CFTypeRef);
-        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+
         fn CFDictionaryCreate(
             allocator: CFTypeRef,
             keys: *const CFTypeRef,
@@ -368,7 +433,9 @@ mod macos_sck {
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
     const BGRA_FOURCC: u32 = u32::from_be_bytes(*b"BGRA");
 
-    struct OwnedIosurface(NonNull<c_void>);
+    use wc_macos_abi::cf::CfRef;
+
+    struct OwnedIosurface(CfRef<()>);
 
     // SAFETY: IOSurfaceRef is a thread-safe CoreFoundation object.
     unsafe impl Send for OwnedIosurface {}
@@ -379,34 +446,27 @@ mod macos_sck {
             let h = height.max(1);
             let bpe: i32 = 4;
             let fmt: i32 = BGRA_FOURCC as i32;
+            // SAFETY: the four CFNumbers copy signed 32-bit inputs. The
+            // dictionary retains each number, and Create results transfer +1.
             unsafe {
-                let n_w = CFNumberCreate(
-                    std::ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&w as *const i32).cast(),
-                );
-                let n_h = CFNumberCreate(
-                    std::ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&h as *const i32).cast(),
-                );
-                let n_bpe = CFNumberCreate(
-                    std::ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&bpe as *const i32).cast(),
-                );
-                let n_fmt = CFNumberCreate(
-                    std::ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&fmt as *const i32).cast(),
-                );
+                let number = |value: i32| {
+                    CfRef::<()>::from_owned(
+                        CFNumberCreate(
+                            std::ptr::null(),
+                            K_CF_NUMBER_SINT32_TYPE,
+                            (&raw const value).cast(),
+                        )
+                        .cast_mut(),
+                    )
+                };
+                let values = [number(w)?, number(h)?, number(bpe)?, number(fmt)?];
                 let keys = [
                     kIOSurfaceWidth,
                     kIOSurfaceHeight,
                     kIOSurfaceBytesPerElement,
                     kIOSurfacePixelFormat,
                 ];
-                let vals = [n_w, n_h, n_bpe, n_fmt];
+                let vals = values.each_ref().map(|n| n.as_ptr().cast_const());
                 let dict = CFDictionaryCreate(
                     std::ptr::null(),
                     keys.as_ptr(),
@@ -415,14 +475,8 @@ mod macos_sck {
                     &kCFTypeDictionaryKeyCallBacks,
                     &kCFTypeDictionaryValueCallBacks,
                 );
-                let surf = IOSurfaceCreate(dict);
-                CFRelease(dict);
-                for v in vals {
-                    if !v.is_null() {
-                        CFRelease(v);
-                    }
-                }
-                NonNull::new(surf).map(Self)
+                let dict = CfRef::<()>::from_owned(dict.cast_mut())?;
+                CfRef::from_owned(IOSurfaceCreate(dict.as_ptr())).map(Self)
             }
         }
 
@@ -430,40 +484,34 @@ mod macos_sck {
             if pixel_buffer.is_null() {
                 return None;
             }
-            unsafe {
-                let surf = CVPixelBufferGetIOSurface(pixel_buffer);
-                if surf.is_null() {
-                    return None;
-                }
-                CFRetain(surf.cast());
-                NonNull::new(surf).map(Self)
-            }
+            // SAFETY: the sample owns the pixel buffer through this callback.
+            // Retain its borrowed IOSurface before returning.
+            unsafe { CfRef::from_borrowed(CVPixelBufferGetIOSurface(pixel_buffer)).map(Self) }
         }
 
         fn id(&self) -> u32 {
+            // SAFETY: The owned IOSurface remains live for this property query.
             unsafe { IOSurfaceGetID(self.0.as_ptr()) }
         }
 
         fn width(&self) -> i32 {
+            // SAFETY: The owned IOSurface remains live for this property query.
             unsafe { IOSurfaceGetWidth(self.0.as_ptr()) as i32 }
         }
 
         fn height(&self) -> i32 {
+            // SAFETY: The owned IOSurface remains live for this property query.
             unsafe { IOSurfaceGetHeight(self.0.as_ptr()) as i32 }
         }
 
         fn bytes_per_row(&self) -> i32 {
+            // SAFETY: The owned IOSurface remains live for this property query.
             unsafe { IOSurfaceGetBytesPerRow(self.0.as_ptr()) as i32 }
         }
 
         fn pixel_format(&self) -> u32 {
+            // SAFETY: The owned IOSurface remains live for this property query.
             unsafe { IOSurfaceGetPixelFormat(self.0.as_ptr()) }
-        }
-    }
-
-    impl Drop for OwnedIosurface {
-        fn drop(&mut self) {
-            unsafe { CFRelease(self.0.as_ptr().cast()) };
         }
     }
 
@@ -475,7 +523,7 @@ mod macos_sck {
     };
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::{
-        fd::{AsRawFd, FromRawFd, RawFd},
+        fd::{AsFd, AsRawFd, RawFd},
         unix::net::UnixStream,
     };
     use std::ptr::{null, null_mut};
@@ -517,6 +565,7 @@ mod macos_sck {
     struct Right(u32, bool);
     impl Drop for Right {
         fn drop(&mut self) {
+            // SAFETY: Right owns exactly one receive or send right in the current task.
             unsafe {
                 if self.1 {
                     mach_port_mod_refs(mach_task_self_, self.0, 1, -1);
@@ -537,6 +586,7 @@ mod macos_sck {
         }
         let mut dest = 0;
         let mut reply = 0;
+        // SAFETY: Service is NUL-terminated. Port outputs are writable and the Mach message owns its buffers.
         unsafe {
             if bootstrap_look_up(bootstrap_port, service.as_ptr(), &mut dest) != 0 {
                 return Err(io::Error::other("section service unavailable"));
@@ -649,6 +699,7 @@ mod macos_sck {
                 });
             let mut prime = connect(path)?;
             let yes: libc::c_int = 1;
+            // SAFETY: The socket is live and each option points to a c_int of the supplied size.
             if unsafe {
                 libc::setsockopt(
                     prime.as_raw_fd(),
@@ -661,18 +712,11 @@ mod macos_sck {
             {
                 return Err(io::Error::last_os_error());
             }
-            let (mut uid, mut gid) = (0, 0);
-            if unsafe {
-                libc::getpeereid(prime.as_raw_fd(), &mut uid, &mut gid) != 0
-                    || uid != libc::geteuid()
-            } {
-                return Err(io::Error::other("PRIME endpoint UID"));
+            wc_unix_ipc::verify_same_uid(prime.as_fd())
+                .map_err(|_| io::Error::other("PRIME endpoint UID"))?;
+            if wc_unix_ipc::send_with_fds(prime.as_fd(), &request[..1], &[file.as_fd()])? != 1 {
+                return Err(io::ErrorKind::WriteZero.into());
             }
-            crate::wayland_wire::send_with_fds(
-                prime.as_raw_fd(),
-                &request[..1],
-                &[file.as_raw_fd()],
-            )?;
             prime.write_all(&request[1..])?;
             let mut ack = [1];
             prime.read_exact(&mut ack)?;
@@ -687,87 +731,18 @@ mod macos_sck {
         }
     }
 
-    #[derive(Debug)]
     pub struct FrameLease {
+        _pixel: Option<CfRef<()>>,
         _registration: Arc<Registration>,
-        pixel: Option<NonNull<c_void>>,
     }
-    // Core Video buffers may be retained and released on different queues.
+    impl std::fmt::Debug for FrameLease {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FrameLease").finish_non_exhaustive()
+        }
+    }
+    // SAFETY: Core Video buffers may be retained and released on different queues.
     unsafe impl Send for FrameLease {}
-    impl Drop for FrameLease {
-        fn drop(&mut self) {
-            if let Some(pixel) = self.pixel {
-                unsafe { CFRelease(pixel.as_ptr()) };
-            }
-        }
-    }
 
-    // Combine the AX pipe and damage notifications on the existing poll fd.
-    struct Wake(OwnedFd);
-    impl Wake {
-        fn change(&self, ident: usize, filter: i16, flags: u16, fflags: u32) -> bool {
-            let ev = libc::kevent {
-                ident,
-                filter,
-                flags,
-                fflags,
-                data: 0,
-                udata: null_mut(),
-            };
-            unsafe { libc::kevent(self.0.as_raw_fd(), &ev, 1, null_mut(), 0, null()) == 0 }
-        }
-        fn new(ax: Option<RawFd>) -> Option<Self> {
-            let fd = unsafe { libc::kqueue() };
-            if fd < 0 {
-                return None;
-            }
-            let w = Self(unsafe { OwnedFd::from_raw_fd(fd) });
-            if !w.change(1, libc::EVFILT_USER, libc::EV_ADD | libc::EV_CLEAR, 0) {
-                return None;
-            }
-            if let Some(fd) = ax
-                && !w.change(fd as usize, libc::EVFILT_READ, libc::EV_ADD, 0)
-            {
-                return None;
-            }
-            Some(w)
-        }
-        fn signal(&self) {
-            self.change(1, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER);
-        }
-        fn drain(&self) {
-            let mut events = [std::mem::MaybeUninit::<libc::kevent>::uninit(); 2];
-            let zero = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            unsafe {
-                libc::kevent(
-                    self.0.as_raw_fd(),
-                    null(),
-                    0,
-                    events.as_mut_ptr().cast(),
-                    2,
-                    &zero,
-                );
-            }
-        }
-    }
-
-    struct Mailbox {
-        latest: Mutex<Result<Option<CapturedFrame>, &'static str>>,
-        wake: Arc<Wake>,
-    }
-    impl Mailbox {
-        fn send(&self, result: Result<Option<CapturedFrame>, &'static str>) {
-            if let Ok(mut slot) = self.latest.lock()
-                && slot.is_ok()
-            {
-                *slot = result;
-                self.wake.signal();
-            }
-        }
-    }
     struct OutputState {
         id: u32,
         mailbox: Arc<Mailbox>,
@@ -799,11 +774,13 @@ mod macos_sck {
                 }
                 pool.insert(surface.id(), Arc::new(Registration::new(&surface)?));
             }
-            let registration = pool[&surface.id()].clone();
+            let registration = pool
+                .get(&surface.id())
+                .ok_or(io::ErrorKind::NotFound)?
+                .clone();
             let fd = registration.fd.try_clone()?;
-            if let Some(p) = pixel {
-                unsafe { CFRetain(p.as_ptr()) };
-            }
+            // SAFETY: the sample lends this CVPixelBuffer until the callback returns.
+            let pixel = pixel.and_then(|p| unsafe { CfRef::from_borrowed(p.as_ptr()) });
             self.mailbox.send(Ok(Some(CapturedFrame {
                 cg_window_id: self.id,
                 sequence: self
@@ -818,7 +795,7 @@ mod macos_sck {
                     prime_fd: Some(fd),
                     lease: FrameLease {
                         _registration: registration,
-                        pixel,
+                        _pixel: pixel,
                     },
                 },
             })));
@@ -827,9 +804,15 @@ mod macos_sck {
     }
 
     extern_protocol!(
+        /// # Safety
+        /// Implement the sample output selector with the ScreenCaptureKit ABI.
+        #[expect(clippy::missing_safety_doc, reason = "Clippy misses the docs on objc2 macro-generated protocols")]
         unsafe trait SCStreamOutput: NSObjectProtocol {}
     );
     extern_protocol!(
+        /// # Safety
+        /// Delegate selectors must match their ScreenCaptureKit signatures.
+        #[expect(clippy::missing_safety_doc, reason = "Clippy misses the docs on objc2 macro-generated protocols")]
         unsafe trait SCStreamDelegate: NSObjectProtocol {}
     );
     define_class!(
@@ -838,8 +821,11 @@ mod macos_sck {
         #[ivars=OutputState]
         struct Output;
 
+        // SAFETY: Output inherits the NSObject implementation.
         unsafe impl NSObjectProtocol for Output {}
+        // SAFETY: Output implements the sample callback with the SCStreamOutput ABI.
         unsafe impl SCStreamOutput for Output {}
+        // SAFETY: Output implements the stop callback with the SCStreamDelegate ABI.
         unsafe impl SCStreamDelegate for Output {}
         impl Output {
             #[unsafe(method(stream:didStopWithError:))]
@@ -854,6 +840,7 @@ mod macos_sck {
                 }
                 // A blank sample may not have an image. Check metadata first.
                 let state = self.ivars();
+                // SAFETY: ScreenCaptureKit lends the sample and attachments for this output callback.
                 unsafe {
                     let array = CMSampleBufferGetSampleAttachmentsArray(sample, 0);
                     if array.is_null() { return; }
@@ -885,9 +872,11 @@ mod macos_sck {
         _output: Retained<Output>,
     }
     // SCStream's start/stop APIs are queue independent. No AppKit objects cross threads.
+    // SAFETY: SCStream supports cross-queue stop and release. Output uses synchronized state.
     unsafe impl Send for Running {}
     impl Drop for Running {
         fn drop(&mut self) {
+            // SAFETY: The retained SCStream accepts a nullable completion block.
             unsafe {
                 let _: () = msg_send![&*self.stream, stopCaptureWithCompletionHandler: None::<&block2::DynBlock<dyn Fn(*mut AnyObject)>>];
             }
@@ -911,12 +900,14 @@ mod macos_sck {
                     session.mailbox.send(Err("SCWindow unavailable"));
                 }
             });
+            // SAFETY: The block signature matches the content/error completion and the API copies it.
             unsafe {
                 let _: () = msg_send![objc2::class!(SCShareableContent),getShareableContentExcludingDesktopWindows:true,onScreenWindowsOnly:false,completionHandler:&*ready];
             }
         }
         fn configure(&self, content: *mut AnyObject, id: u32, width: i32, height: i32) -> bool {
             // The completion block owns content for the duration of this call.
+            // SAFETY: The completion lends SCShareableContent and indexed windows are bounded by count.
             unsafe {
                 let windows: *mut AnyObject = msg_send![content, windows];
                 let count: usize = msg_send![windows, count];
@@ -982,14 +973,14 @@ mod macos_sck {
     #[derive(Default)]
     pub struct MacOsScreenCaptureBackend {
         sessions: HashMap<u32, Arc<Session>>,
-        wake: Option<Arc<Wake>>,
+        wake: Option<Arc<wc_unix_ipc::WakePipe>>,
         last_status: HashMap<u32, CaptureStatus>,
         test_windows: std::collections::HashSet<u32>,
     }
     impl MacOsScreenCaptureBackend {
         pub fn new() -> Self {
             Self {
-                wake: Wake::new(None).map(Arc::new),
+                wake: wc_unix_ipc::WakePipe::new().ok().map(Arc::new),
                 ..Default::default()
             }
         }
@@ -997,19 +988,51 @@ mod macos_sck {
             self.test_windows.insert(id);
         }
         pub fn has_screen_recording_permission() -> bool {
+            // SAFETY: This non-prompting permission query has no arguments.
             unsafe { CGPreflightScreenCaptureAccess() }
         }
     }
+    #[test]
+    fn last_stop_detaches_capture_pipe_and_releases_session() {
+        let mut backend = MacOsScreenCaptureBackend::new();
+        let wake = backend.wake.clone().unwrap();
+        let mailbox = Arc::new(Mailbox {
+            latest: Mutex::new(Ok(None)),
+            wake: wake.clone(),
+        });
+        let session = Arc::new(Session {
+            mailbox: mailbox.clone(),
+            running: Default::default(),
+        });
+        let weak = Arc::downgrade(&session);
+        backend.sessions.insert(7, session);
+        assert!(backend.event_fd().is_some());
+        mailbox.send(Ok(Some(CapturedFrame {
+            cg_window_id: 7,
+            sequence: 1,
+            buffer: test_shm_buffer(8, 8).unwrap(),
+        })));
+        backend.stop_capture(7).unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(backend.status(7), CaptureStatus::Idle);
+        assert!(backend.event_fd().is_none());
+        mailbox.send(Err("late stream callback"));
+        let mut fds = [wc_unix_ipc::PollEntry::new(wake.read_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut fds, 100).unwrap(), 0);
+    }
+
     impl WindowCaptureBackend for MacOsScreenCaptureBackend {
-        fn watch_events(&mut self, fd: Option<RawFd>) {
-            self.wake = Wake::new(fd).map(Arc::new);
-        }
         fn event_fd(&self) -> Option<RawFd> {
-            self.wake.as_ref().map(|w| w.0.as_raw_fd())
+            if self.sessions.is_empty() {
+                return None;
+            }
+            self.wake.as_ref().map(|w| w.read_fd().as_raw_fd())
         }
         fn drain_wake(&self) {
-            if let Some(w) = &self.wake {
-                w.drain();
+            if !self.sessions.is_empty()
+                && let Some(w) = &self.wake
+            {
+                let _ = w.drain();
             }
         }
         fn permission(&self) -> Option<bool> {
@@ -1029,7 +1052,15 @@ mod macos_sck {
                 }),
                 running: Default::default(),
             });
-            if !Self::has_screen_recording_permission() {
+            // Nested KWin can advertise dmabuf while only its parent compositor
+            // has the Mach section service required for IOSurface publication.
+            if self.test_windows.contains(&id) && std::env::var_os("WC_GPU_SECTIONS").is_none() {
+                session.mailbox.send(Ok(Some(CapturedFrame {
+                    cg_window_id: id,
+                    sequence: 1,
+                    buffer: test_shm_buffer(width, height)?,
+                })));
+            } else if !Self::has_screen_recording_permission() {
                 if self.test_windows.contains(&id) {
                     // Explicit test-only fixture. Production windows never synthesize pixels.
                     let surface = OwnedIosurface::create_bgra(width, height)
@@ -1052,12 +1083,24 @@ mod macos_sck {
             Ok(CaptureStatus::Active)
         }
         fn stop_capture(&mut self, id: u32) -> io::Result<()> {
-            self.sessions.remove(&id);
+            if let Some(session) = self.sessions.remove(&id) {
+                session.mailbox.cancel();
+            }
+            if self.sessions.is_empty()
+                && let Some(wake) = &self.wake
+            {
+                wake.drain()?;
+            }
             self.last_status.remove(&id);
             Ok(())
         }
         fn stop_all(&mut self) -> io::Result<()> {
-            self.sessions.clear();
+            for (_, session) in self.sessions.drain() {
+                session.mailbox.cancel();
+            }
+            if let Some(wake) = &self.wake {
+                wake.drain()?;
+            }
             self.last_status.clear();
             Ok(())
         }

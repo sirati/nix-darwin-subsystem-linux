@@ -44,7 +44,7 @@ impl ControlBus {
     }
 
     fn apply(&self, cmd: ControlCmd) {
-        let mut st = self.lock.lock().unwrap();
+        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match cmd {
             ControlCmd::Start => st.approved = Some(true),
             ControlCmd::Cancel => {
@@ -59,7 +59,7 @@ impl ControlBus {
     }
 
     fn mark_closed(&self) {
-        let mut st = self.lock.lock().unwrap();
+        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.ui_closed = true;
         if st.approved.is_none() {
             st.approved = Some(false);
@@ -68,24 +68,24 @@ impl ControlBus {
     }
 
     fn wait_approval(&self) -> bool {
-        let mut st = self.lock.lock().unwrap();
+        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while st.approved.is_none() && !st.ui_closed {
-            st = self.cv.wait(st).unwrap();
+            st = self.cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         st.approved.unwrap_or(false)
     }
 
     fn is_pause_or_stop(&self) -> (bool, bool) {
-        let st = self.lock.lock().unwrap();
+        let st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (st.pause_requested, st.stop_requested)
     }
 
     /// Blocks while paused until the user clicks Resume or Stop (or closes UI).
     /// Returns `true` to continue, `false` to stop.
     fn wait_while_paused(&self) -> bool {
-        let mut st = self.lock.lock().unwrap();
+        let mut st = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while st.pause_requested && !st.stop_requested && !st.ui_closed {
-            st = self.cv.wait(st).unwrap();
+            st = self.cv.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         !st.stop_requested
     }

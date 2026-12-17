@@ -958,7 +958,7 @@ impl EvdevBroker {
                 if size != 4 || in_data.len() < 4 {
                     return Err(-libc::EINVAL);
                 }
-                let arg = i32::from_le_bytes(in_data[0..4].try_into().unwrap());
+                let arg = i32::from_le_bytes(in_data[0..4].try_into().map_err(|_| -libc::EINVAL)?);
                 let idx = kind.index();
                 if arg != 0 {
                     if let Some(owner) = self.grabber[idx]
@@ -997,7 +997,8 @@ impl EvdevBroker {
                 if size != 4 || in_data.len() < 4 {
                     return Err(-libc::EINVAL);
                 }
-                let clock_id = i32::from_le_bytes(in_data[0..4].try_into().unwrap());
+                let clock_id =
+                    i32::from_le_bytes(in_data[0..4].try_into().map_err(|_| -libc::EINVAL)?);
                 if clock_id != LINUX_CLOCK_REALTIME && clock_id != LINUX_CLOCK_MONOTONIC {
                     return Err(-libc::EINVAL);
                 }
@@ -1235,12 +1236,14 @@ impl EvdevBroker {
 
         // 2. Update existing contacts and assign slots for new contacts.
         for contact in &active {
-            if let Some(slot) = self
-                .mt_slots
-                .iter()
-                .position(|s| s.is_some_and(|st| st.id == contact.id))
+            if let Some((slot, prev)) =
+                self.mt_slots.iter().enumerate().find_map(|(slot, entry)| {
+                    entry
+                        .as_ref()
+                        .filter(|st| st.id == contact.id)
+                        .map(|st| (slot, st))
+                })
             {
-                let prev = self.mt_slots[slot].unwrap();
                 if prev.x != contact.x || prev.y != contact.y {
                     if self.mt_current_slot != slot as i32 {
                         batch.push((EV_ABS, ABS_MT_SLOT, slot as i32));
@@ -1361,6 +1364,7 @@ impl EvdevBroker {
 mod tests {
     use super::*;
     use crate::drm::{DEV_TRANSFER_MAGIC, probe_transfer_fd};
+    use std::os::fd::AsFd;
 
     fn decode_events(raw: &[u8]) -> Vec<LinuxInputEvent> {
         assert_eq!(raw.len() % 24, 0);
@@ -1583,13 +1587,9 @@ mod tests {
             .ioctl(id1, EVIOCREVOKE, &0i32.to_le_bytes(), 0)
             .unwrap();
 
-        let mut pfd = libc::pollfd {
-            fd: wake1.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 100) }, 1);
-        assert_ne!(pfd.revents & libc::POLLHUP, 0);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(wake1.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 100).unwrap(), 1);
+        assert_ne!(pfd[0].revents & libc::POLLHUP, 0);
 
         assert_eq!(
             broker.poll(id1).unwrap(),
@@ -1600,13 +1600,9 @@ mod tests {
 
         // id2 still receives events normally.
         broker.inject_key(30, false);
-        let mut pfd2 = libc::pollfd {
-            fd: wake2.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd2, 1, 100) }, 1);
-        assert_ne!(pfd2.revents & libc::POLLIN, 0);
+        let mut pfd2 = [wc_unix_ipc::PollEntry::new(wake2.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd2, 100).unwrap(), 1);
+        assert_ne!(pfd2[0].revents & libc::POLLIN, 0);
         let evs2 = decode_events(&broker.read(id2, 240).unwrap());
         assert_eq!(evs2.len(), 2);
         assert_eq!((evs2[0].type_, evs2[0].code, evs2[0].value), (EV_KEY, 30, 0));

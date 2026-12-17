@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 
 use crate::geometry::MacRect;
@@ -97,62 +97,7 @@ pub enum MacOsEvent {
     },
 }
 
-struct WakePipe {
-    read_fd: RawFd,
-    write_fd: RawFd,
-}
-
-impl WakePipe {
-    fn new() -> io::Result<Self> {
-        let mut fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for &fd in &fds {
-            unsafe {
-                let fl = libc::fcntl(fd, libc::F_GETFL);
-                if fl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-        Ok(Self {
-            read_fd: fds[0],
-            write_fd: fds[1],
-        })
-    }
-
-    fn wake(&self) {
-        let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(self.write_fd, (&byte as *const u8).cast(), 1);
-        }
-    }
-
-    fn drain_pipe(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
-    }
-}
-
-impl Drop for WakePipe {
-    fn drop(&mut self) {
-        unsafe {
-            if self.read_fd >= 0 {
-                libc::close(self.read_fd);
-            }
-            if self.write_fd >= 0 {
-                libc::close(self.write_fd);
-            }
-        }
-    }
-}
+use wc_unix_ipc::WakePipe;
 
 /// Cloneable, thread-safe sender half of [`MacEventChannel`] that pushes
 /// [`MacOsEvent`] items and wakes the bridge's `poll()` loop via self-pipe.
@@ -167,7 +112,7 @@ impl MacEventSender {
         if let Ok(mut q) = self.queue.lock() {
             q.push_back(event);
         }
-        self.pipe.wake();
+        let _ = self.pipe.wake();
     }
 }
 
@@ -194,11 +139,11 @@ impl MacEventChannel {
     }
 
     pub fn raw_fd(&self) -> RawFd {
-        self.pipe.read_fd
+        self.pipe.read_fd().as_raw_fd()
     }
 
     pub fn drain(&self) -> Vec<MacOsEvent> {
-        self.pipe.drain_pipe();
+        let _ = self.pipe.drain();
         match self.queue.lock() {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => Vec::new(),
@@ -501,10 +446,15 @@ impl MacWindowBackend for MockMacWindowBackend {
 mod macos_impl {
     use super::*;
     use crate::geometry::{DisplayGeometry, compute_crop_top_from_rects};
-    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::JoinHandle;
+    use wc_macos_abi::{
+        ax::{self, AxElement},
+        cf::{CfDict, CfRef, CfString},
+        display,
+    };
 
     use block2::RcBlock;
     use objc2::rc::Retained;
@@ -537,8 +487,6 @@ mod macos_impl {
     const K_AX_ERROR_SUCCESS: AXError = 0;
     const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
     const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
     const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
     const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
@@ -580,27 +528,9 @@ mod macos_impl {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
-        fn CFRelease(cf: CFTypeRef);
         fn CFArrayGetCount(array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> CFTypeRef;
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
-        fn CFStringCreateWithCString(
-            alloc: CFTypeRef,
-            c_str: *const c_char,
-            encoding: u32,
-        ) -> CFStringRef;
-        fn CFStringGetCString(
-            the_string: CFStringRef,
-            buffer: *mut c_char,
-            buffer_size: isize,
-            encoding: u32,
-        ) -> bool;
-        fn CFNumberGetValue(
-            number: CFTypeRef,
-            the_type: isize,
-            value_ptr: *mut c_void,
-        ) -> bool;
         fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         fn CFRunLoopRun();
@@ -631,25 +561,14 @@ mod macos_impl {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
-        fn CGRectMakeWithDictionaryRepresentation(
-            dict: CFDictionaryRef,
-            rect: *mut CGRect,
-        ) -> bool;
-        fn CGMainDisplayID() -> u32;
+        fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
+        -> bool;
         fn CGDisplayBounds(display: u32) -> CGRect;
-        static kCGWindowNumber: CFStringRef;
-        static kCGWindowOwnerPID: CFStringRef;
-        static kCGWindowName: CFStringRef;
-        static kCGWindowOwnerName: CFStringRef;
         static kCGWindowBounds: CFStringRef;
-        static kCGWindowLayer: CFStringRef;
-        static kCGWindowIsOnscreen: CFStringRef;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-        fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
         fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
         fn AXUIElementCopyAttributeValue(
             element: AXUIElementRef,
@@ -707,53 +626,36 @@ mod macos_impl {
         );
     }
 
-    fn cf_str(s: &str) -> CFStringRef {
-        let c = CString::new(s).expect("CFString interior NUL");
-        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
+    fn cf_str(name: &str) -> io::Result<CfString> {
+        CfString::new(name).ok_or_else(|| io::ErrorKind::OutOfMemory.into())
     }
 
     fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
-        if s.is_null() {
-            return None;
-        }
-        let mut buf = [0u8; 1024];
-        let ok = unsafe {
-            CFStringGetCString(
-                s,
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len() as isize,
-                K_CF_STRING_ENCODING_UTF8,
-            )
-        };
-        if !ok {
-            return None;
-        }
-        let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) };
-        Some(cstr.to_string_lossy().into_owned())
+        // SAFETY: AX supplies a borrowed notification or string attribute.
+        unsafe { CfString::from_borrowed(s.cast_mut()) }?.to_utf8()
     }
 
-    fn dict_i32(dict: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
-        let val = unsafe { CFDictionaryGetValue(dict, key) };
-        if val.is_null() {
-            return None;
-        }
-        let mut out: i32 = 0;
-        let ok = unsafe {
-            CFNumberGetValue(
-                val,
-                K_CF_NUMBER_SINT32_TYPE,
-                (&mut out as *mut i32).cast::<c_void>(),
-            )
+    // The bridge needs minimized windows, bounds, and per-ID queries, which
+    // are absent from the on-screen-only AX metadata snapshot.
+    fn window_dictionaries(options: u32, relative: u32) -> impl Iterator<Item = CfDict> {
+        // SAFETY: Copy returns a +1 array of CF dictionaries or null.
+        let list = unsafe {
+            CfRef::<()>::from_owned(CGWindowListCopyWindowInfo(options, relative).cast_mut())
         };
-        ok.then_some(out)
+        list.into_iter().flat_map(|list| {
+            // SAFETY: the iterator owns the array until the final indexed read.
+            let count = unsafe { CFArrayGetCount(list.as_ptr()) };
+            (0..count).filter_map(move |i| {
+                // SAFETY: i is in bounds. Retain the dictionary before yielding it.
+                unsafe {
+                    CfDict::from_borrowed(CFArrayGetValueAtIndex(list.as_ptr(), i).cast_mut())
+                }
+            })
+        })
     }
 
-    fn dict_bool(dict: CFDictionaryRef, key: CFStringRef) -> bool {
-        let val = unsafe { CFDictionaryGetValue(dict, key) };
-        if val.is_null() {
-            return false;
-        }
-        unsafe { CFBooleanGetValue(val) }
+    fn dict_i32(dict: &CfDict, key: &str) -> Option<i32> {
+        dict.integer(key)?.try_into().ok()
     }
 
     fn bundle_id_for_pid(pid: i32) -> Option<String> {
@@ -764,72 +666,80 @@ mod macos_impl {
     /// Resolve an `AXUIElementRef`'s `CGWindowID` via `_AXUIElementGetWindow` when available.
     fn ax_window_id(elem: AXUIElementRef) -> Option<u32> {
         type GetWindowFn = unsafe extern "C" fn(AXUIElementRef, *mut u32) -> AXError;
-        let sym = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                c"_AXUIElementGetWindow".as_ptr(),
-            )
-        };
-        if sym.is_null() {
-            return None;
-        }
-        let func: GetWindowFn = unsafe { std::mem::transmute(sym) };
+        use wc_macos_abi::dylib::DynamicLibrary;
+        static LIB: std::sync::OnceLock<Option<DynamicLibrary>> = std::sync::OnceLock::new();
+        // SAFETY: trusted Apple umbrella framework, retained for process lifetime.
+        let lib = LIB
+            .get_or_init(|| unsafe {
+                DynamicLibrary::open(
+                    "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+                )
+                .ok()
+            })
+            .as_ref()?;
+        // SAFETY: the optional export takes an AX element and a writable CGWindowID.
+        let func = unsafe { lib.symbol::<GetWindowFn>("_AXUIElementGetWindow") }.ok()?;
         let mut wid: u32 = 0;
+        // SAFETY: The AX element is borrowed from a live array and wid is writable.
         let err = unsafe { func(elem, &mut wid) };
         (err == K_AX_ERROR_SUCCESS && wid != 0).then_some(wid)
     }
 
-    fn ax_copy_attr(elem: AXUIElementRef, name: &str) -> Option<CFTypeRef> {
-        let key = cf_str(name);
+    fn ax_attribute(elem: AXUIElementRef, name: &str) -> Result<CfRef<()>, AXError> {
+        let key = cf_str(name).map_err(|_| -25200)?;
         let mut val: CFTypeRef = std::ptr::null();
-        let err = unsafe { AXUIElementCopyAttributeValue(elem, key, &mut val) };
-        unsafe { CFRelease(key) };
-        if err == K_AX_ERROR_SUCCESS && !val.is_null() {
-            Some(val)
-        } else {
-            None
+        // SAFETY: elem is live through the call, key is a CFString, and Copy
+        // writes a +1 reference on success.
+        unsafe {
+            let err = AXUIElementCopyAttributeValue(elem, key.as_ptr(), &mut val);
+            if err != K_AX_ERROR_SUCCESS {
+                return Err(err);
+            }
+            CfRef::from_owned(val.cast_mut()).ok_or(err)
         }
+    }
+
+    fn ax_copy_attr(elem: AXUIElementRef, name: &str) -> Option<CfRef<()>> {
+        ax_attribute(elem, name).ok()
     }
 
     fn ax_copy_point(elem: AXUIElementRef, attr: &str) -> Option<CGPoint> {
         let val = ax_copy_attr(elem, attr)?;
         let mut pt = CGPoint::default();
+        // SAFETY: The output struct matches the requested AXValue type and val is retained.
         let ok = unsafe {
             AXValueGetValue(
-                val as AXValueRef,
+                val.as_ptr(),
                 K_AX_VALUE_TYPE_CGPOINT,
                 (&mut pt as *mut CGPoint).cast(),
             )
         };
-        unsafe { CFRelease(val) };
         ok.then_some(pt)
     }
 
     fn ax_copy_size(elem: AXUIElementRef, attr: &str) -> Option<CGSize> {
         let val = ax_copy_attr(elem, attr)?;
         let mut sz = CGSize::default();
+        // SAFETY: The output struct matches the requested AXValue type and val is retained.
         let ok = unsafe {
             AXValueGetValue(
-                val as AXValueRef,
+                val.as_ptr(),
                 K_AX_VALUE_TYPE_CGSIZE,
                 (&mut sz as *mut CGSize).cast(),
             )
         };
-        unsafe { CFRelease(val) };
         ok.then_some(sz)
     }
 
     fn ax_copy_string(elem: AXUIElementRef, attr: &str) -> Option<String> {
         let val = ax_copy_attr(elem, attr)?;
-        let out = cf_string_to_rust(val);
-        unsafe { CFRelease(val) };
-        out
+        cf_string_to_rust(val.as_ptr())
     }
 
     fn ax_copy_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
         let val = ax_copy_attr(elem, attr)?;
-        let b = unsafe { CFBooleanGetValue(val) };
-        unsafe { CFRelease(val) };
+        // SAFETY: The requested AX attribute is boolean and val owns the returned reference.
+        let b = unsafe { CFBooleanGetValue(val.as_ptr()) };
         Some(b)
     }
 
@@ -847,22 +757,23 @@ mod macos_impl {
         };
 
         let close_rect = ax_copy_attr(win, "AXCloseButton").and_then(|btn| {
-            let r = ax_copy_rect(btn as AXUIElementRef);
-            unsafe { CFRelease(btn) };
+            let r = ax_copy_rect(btn.as_ptr());
             r.map(|r| (r.y, r.height))
         });
 
         let toolbar_bottom_y = ax_copy_attr(win, "AXToolbar").and_then(|tb| {
-            let r = ax_copy_rect(tb as AXUIElementRef);
-            unsafe { CFRelease(tb) };
+            let r = ax_copy_rect(tb.as_ptr());
             r.map(|r| r.y + r.height)
         });
 
         let mut content_y: Option<f64> = None;
         if let Some(children) = ax_copy_attr(win, "AXChildren") {
-            let count = unsafe { CFArrayGetCount(children) };
+            // SAFETY: The retained AX attribute is an array and outlives this count query.
+            let count = unsafe { CFArrayGetCount(children.as_ptr()) };
             for i in 0..count {
-                let child = unsafe { CFArrayGetValueAtIndex(children, i) as AXUIElementRef };
+                // SAFETY: The index is below the retained array’s count and the element stays borrowed.
+                let child =
+                    unsafe { CFArrayGetValueAtIndex(children.as_ptr(), i) as AXUIElementRef };
                 if child.is_null() {
                     continue;
                 }
@@ -889,7 +800,6 @@ mod macos_impl {
                     });
                 }
             }
-            unsafe { CFRelease(children) };
         }
 
         compute_crop_top_from_rects(
@@ -911,8 +821,8 @@ mod macos_impl {
     }
 
     struct ObservedApp {
-        observer: AXObserverRef,
-        app_elem: AXUIElementRef,
+        observer: CfRef<()>,
+        app_elem: AxElement,
         refcon: *mut AxCallbackContext,
     }
 
@@ -933,8 +843,6 @@ mod macos_impl {
     // across threads per Apple CoreFoundation documentation; `observed_apps` is
     // mutated exclusively on the dedicated observer CFRunLoop thread.
     unsafe impl Send for ObservedApp {}
-    unsafe impl Send for RunLoopControl {}
-    unsafe impl Sync for RunLoopControl {}
 
     unsafe extern "C" fn ax_observer_callback(
         _observer: AXObserverRef,
@@ -945,6 +853,7 @@ mod macos_impl {
         if refcon.is_null() {
             return;
         }
+        // SAFETY: The observer retains its boxed callback context until deregistration.
         let ctx = unsafe { &*(refcon as *const AxCallbackContext) };
         let Some(notif) = cf_string_to_rust(notification) else {
             return;
@@ -953,6 +862,7 @@ mod macos_impl {
         let mut pid = ctx.pid;
         if !element.is_null() {
             let mut elem_pid: i32 = 0;
+            // SAFETY: The callback lends a live element and elem_pid is writable.
             if unsafe { AXUIElementGetPid(element, &mut elem_pid) } == K_AX_ERROR_SUCCESS
                 && elem_pid > 0
             {
@@ -1060,17 +970,19 @@ mod macos_impl {
         if info.is_null() {
             return;
         }
+        // SAFETY: The observer thread holds ctrl for the source’s entire lifetime.
         let ctrl = unsafe { &*(info as *const RunLoopControl) };
         let cmds: Vec<ObserverCmd> = match ctrl.commands.lock() {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => return,
         };
+        // SAFETY: The returned loop belongs to the calling thread.
         let current_rl = unsafe { CFRunLoopGetCurrent() };
 
         for cmd in cmds {
             match cmd {
                 ObserverCmd::WatchPid(pid) => {
-                    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+                    if pid <= 0 || !ax::is_process_trusted() {
                         continue;
                     }
                     let Ok(mut map) = ctrl.observed_apps.lock() else {
@@ -1080,33 +992,40 @@ mod macos_impl {
                         continue;
                     }
                     let mut observer: AXObserverRef = std::ptr::null_mut();
+                    // SAFETY: The callback matches AXObserverCallback and observer is writable.
                     let err = unsafe { AXObserverCreate(pid, ax_observer_callback, &mut observer) };
                     if err != K_AX_ERROR_SUCCESS || observer.is_null() {
                         continue;
                     }
-                    let app_elem = unsafe { AXUIElementCreateApplication(pid) };
-                    if app_elem.is_null() {
-                        unsafe { CFRelease(observer.cast()) };
+                    // SAFETY: successful AXObserverCreate transfers one reference.
+                    let Some(observer) = (unsafe { CfRef::<()>::from_owned(observer) }) else {
                         continue;
-                    }
+                    };
+                    let Some(app_elem) = AxElement::application(pid) else {
+                        continue;
+                    };
                     let refcon = Box::into_raw(Box::new(AxCallbackContext {
                         pid,
                         sender: ctrl.sender.clone(),
                     }));
                     for notif in AX_OBSERVED_NOTIFICATIONS {
-                        let cf_notif = cf_str(notif);
+                        let Ok(cf_notif) = cf_str(notif) else {
+                            continue;
+                        };
+                        // SAFETY: The app, observer and callback context survive until notification removal.
                         let _ = unsafe {
                             AXObserverAddNotification(
-                                observer,
-                                app_elem,
-                                cf_notif,
+                                observer.as_ptr(),
+                                app_elem.as_ptr(),
+                                cf_notif.as_ptr(),
                                 refcon.cast::<c_void>(),
                             )
                         };
-                        unsafe { CFRelease(cf_notif) };
                     }
-                    let src = unsafe { AXObserverGetRunLoopSource(observer) };
+                    // SAFETY: The observer owns this borrowed source while registered.
+                    let src = unsafe { AXObserverGetRunLoopSource(observer.as_ptr()) };
                     if !src.is_null() {
+                        // SAFETY: The source and run loop are live and the default mode is a CF constant.
                         unsafe { CFRunLoopAddSource(current_rl, src, kCFRunLoopDefaultMode) };
                     }
                     map.insert(
@@ -1131,6 +1050,7 @@ mod macos_impl {
                             detach_observed_app(current_rl, app);
                         }
                     }
+                    // SAFETY: The callback is executing on this live run loop.
                     unsafe { CFRunLoopStop(current_rl) };
                 }
             }
@@ -1138,18 +1058,22 @@ mod macos_impl {
     }
 
     fn detach_observed_app(rl: CFRunLoopRef, app: ObservedApp) {
+        // SAFETY: Detach runs once on the observer thread before freeing the boxed context.
         unsafe {
             for notif in AX_OBSERVED_NOTIFICATIONS {
-                let cf_notif = cf_str(notif);
-                let _ = AXObserverRemoveNotification(app.observer, app.app_elem, cf_notif);
-                CFRelease(cf_notif);
+                let Ok(cf_notif) = cf_str(notif) else {
+                    continue;
+                };
+                let _ = AXObserverRemoveNotification(
+                    app.observer.as_ptr(),
+                    app.app_elem.as_ptr(),
+                    cf_notif.as_ptr(),
+                );
             }
-            let src = AXObserverGetRunLoopSource(app.observer);
+            let src = AXObserverGetRunLoopSource(app.observer.as_ptr());
             if !src.is_null() {
                 CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
             }
-            CFRelease(app.app_elem.cast());
-            CFRelease(app.observer.cast());
             drop(Box::from_raw(app.refcon));
         }
     }
@@ -1158,6 +1082,7 @@ mod macos_impl {
         if note.is_null() {
             return None;
         }
+        // SAFETY: The notification lends its userInfo and NSRunningApplication for the callback.
         unsafe {
             let user_info: *mut AnyObject = msg_send![note, userInfo];
             if user_info.is_null() {
@@ -1231,6 +1156,7 @@ mod macos_impl {
                 && rl_ptr != 0
                 && src_ptr != 0
             {
+                // SAFETY: The run-loop mutex prevents teardown while the source and loop are signalled.
                 unsafe {
                     CFRunLoopSourceSignal(src_ptr as CFRunLoopSourceRef);
                     CFRunLoopWakeUp(rl_ptr as CFRunLoopRef);
@@ -1265,8 +1191,10 @@ mod macos_impl {
     }
 
     fn run_ax_observer_thread(ctrl: Arc<RunLoopControl>) {
+        // SAFETY: The returned loop belongs to the calling thread.
         let rl = unsafe { CFRunLoopGetCurrent() };
-        unsafe { CFRetain(rl.cast()) };
+        // SAFETY: the current thread owns the run loop for this function.
+        let _loop_ref = unsafe { CfRef::<()>::from_borrowed(rl) };
 
         let mut ctx = CFRunLoopSourceContext {
             version: 0,
@@ -1280,14 +1208,19 @@ mod macos_impl {
             cancel: None,
             perform: Some(runloop_source_perform),
         };
+        // SAFETY: The context points to ctrl, held until the source is invalidated.
         let source = unsafe { CFRunLoopSourceCreate(std::ptr::null(), 0, &mut ctx) };
+        // SAFETY: Create transfers a single reference or returns null.
+        let _source_ref = unsafe { CfRef::<()>::from_owned(source) };
         if !source.is_null() {
+            // SAFETY: The source and run loop are live and the default mode is a CF constant.
             unsafe { CFRunLoopAddSource(rl, source, kCFRunLoopDefaultMode) };
         }
 
         // Register NSWorkspace launch / activate / terminate notifications (0 Hz idle polling).
         let mut ws_tokens: Vec<*mut AnyObject> = Vec::new();
         let mut ws_blocks: Vec<RcBlock<dyn Fn(NonNull<AnyObject>)>> = Vec::new();
+        // SAFETY: The shared workspace owns its notification center.
         let ws_center: *mut AnyObject = unsafe {
             let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
             if ws.is_null() {
@@ -1324,6 +1257,7 @@ mod macos_impl {
                     }
                 });
                 let ns_name = NSString::from_str(notif_name);
+                // SAFETY: The notification center copies the block and the token is kept until removal.
                 let token: *mut AnyObject = unsafe {
                     msg_send![
                         ws_center,
@@ -1347,6 +1281,7 @@ mod macos_impl {
 
         // Process any commands queued before the runloop became ready.
         if !source.is_null() {
+            // SAFETY: this thread retains both the source and run loop.
             unsafe {
                 CFRunLoopSourceSignal(source);
                 CFRunLoopWakeUp(rl);
@@ -1354,11 +1289,13 @@ mod macos_impl {
         }
 
         // Block indefinitely inside CoreFoundation RunLoop (0.0% idle CPU).
+        // SAFETY: Sources and callback contexts remain live until the loop stops.
         unsafe { CFRunLoopRun() };
 
         // Clean up NSWorkspace observers, CFRunLoopSource, and retained CFRunLoop.
         if !ws_center.is_null() {
             for token in ws_tokens {
+                // SAFETY: The workspace center owns each token until this single removal.
                 unsafe {
                     let _: () = msg_send![ws_center, removeObserver: token];
                 }
@@ -1369,17 +1306,17 @@ mod macos_impl {
             *guard = Some((0, 0));
         }
         if !source.is_null() {
+            // SAFETY: The source is still retained here and has been unpublished.
             unsafe {
                 CFRunLoopSourceInvalidate(source);
-                CFRelease(source.cast());
             }
         }
-        unsafe { CFRelease(rl.cast()) };
     }
 
     /// Query primary macOS display height and scale factor.
     pub fn primary_display_geometry(kwin_origin_x: f64, kwin_origin_y: f64) -> DisplayGeometry {
-        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        // SAFETY: The display ID was obtained from CoreGraphics.
+        let bounds = unsafe { CGDisplayBounds(display::main_display_id()) };
         let height = if bounds.size.height > 0.0 {
             bounds.size.height
         } else {
@@ -1411,36 +1348,27 @@ mod macos_impl {
         where
             F: FnOnce(AXUIElementRef) -> io::Result<()>,
         {
-            if !unsafe { AXIsProcessTrusted() } {
+            if !ax::is_process_trusted() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "macOS Accessibility permission (AXIsProcessTrusted) is not granted",
                 ));
             }
-            let app = unsafe { AXUIElementCreateApplication(host_pid) };
-            if app.is_null() {
-                return Err(io::Error::other(format!(
+            let app = AxElement::application(host_pid).ok_or_else(|| {
+                io::Error::other(format!(
                     "AXUIElementCreateApplication failed for pid {host_pid}"
-                )));
-            }
-            let k_windows = cf_str("AXWindows");
-            let mut value: CFTypeRef = std::ptr::null();
-            let err = unsafe { AXUIElementCopyAttributeValue(app, k_windows, &mut value) };
-            unsafe {
-                CFRelease(k_windows);
-                CFRelease(app.cast());
-            }
-            if err != K_AX_ERROR_SUCCESS || value.is_null() {
-                return Err(io::Error::other(format!(
-                    "AXUIElementCopyAttributeValue(AXWindows) failed for pid {host_pid} (AXError={err})"
-                )));
-            }
-
-            let count = unsafe { CFArrayGetCount(value) };
+                ))
+            })?;
+            let value = ax_attribute(app.as_ptr(), "AXWindows").map_err(|err| io::Error::other(format!(
+                "AXUIElementCopyAttributeValue(AXWindows) failed for pid {host_pid} (AXError={err})"
+            )))?;
+            // SAFETY: the AXWindows attribute is a retained array of AX elements.
+            let count = unsafe { CFArrayGetCount(value.as_ptr()) };
             let mut matched: Option<AXUIElementRef> = None;
             let mut first: Option<AXUIElementRef> = None;
             for i in 0..count {
-                let elem = unsafe { CFArrayGetValueAtIndex(value, i) as AXUIElementRef };
+                // SAFETY: The index is below the retained array’s count and the element stays borrowed.
+                let elem = unsafe { CFArrayGetValueAtIndex(value.as_ptr(), i) as AXUIElementRef };
                 if elem.is_null() {
                     continue;
                 }
@@ -1453,21 +1381,19 @@ mod macos_impl {
                 }
             }
 
-            let res = match matched.or(first) {
+            match matched.or(first) {
                 Some(win_elem) => f(win_elem),
                 None => Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("no AXWindow found for pid {host_pid} cg_window_id {cg_window_id}"),
                 )),
-            };
-            unsafe { CFRelease(value) };
-            res
+            }
         }
     }
 
     impl MacWindowBackend for MacOsAxBackend {
         fn accessibility_status(&self) -> AccessibilityStatus {
-            let trusted = unsafe { AXIsProcessTrusted() };
+            let trusted = ax::is_process_trusted();
             AccessibilityStatus {
                 trusted,
                 detail: if trusted {
@@ -1485,33 +1411,21 @@ mod macos_impl {
             filter_bundles: &[String],
         ) -> io::Result<Vec<NativeWindowInfo>> {
             let _ = self.primary_screen_height;
-            let arr = unsafe {
-                CGWindowListCopyWindowInfo(
-                    K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-                    0,
-                )
-            };
-            if arr.is_null() {
-                return Ok(Vec::new());
-            }
-
             let mut out = Vec::new();
             let mut bundle_cache: HashMap<i32, Option<String>> = HashMap::new();
-            let count = unsafe { CFArrayGetCount(arr) };
-            for i in 0..count {
-                let dict = unsafe { CFArrayGetValueAtIndex(arr, i) };
-                if dict.is_null() {
-                    continue;
-                }
+            for dict in window_dictionaries(
+                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            ) {
                 // Only standard application windows (layer == 0).
-                let layer = dict_i32(dict, unsafe { kCGWindowLayer }).unwrap_or(-1);
+                let layer = dict_i32(&dict, "kCGWindowLayer").unwrap_or(-1);
                 if layer != 0 {
                     continue;
                 }
-                let Some(wid) = dict_i32(dict, unsafe { kCGWindowNumber }) else {
+                let Some(wid) = dict_i32(&dict, "kCGWindowNumber") else {
                     continue;
                 };
-                let Some(pid) = dict_i32(dict, unsafe { kCGWindowOwnerPID }) else {
+                let Some(pid) = dict_i32(&dict, "kCGWindowOwnerPID") else {
                     continue;
                 };
 
@@ -1523,19 +1437,13 @@ mod macos_impl {
                 }
 
                 let bundle_id = if filter_bundles.is_empty() {
-                    cf_string_to_rust(unsafe { CFDictionaryGetValue(dict, kCGWindowOwnerName) })
-                        .unwrap_or_default()
+                    dict.string("kCGWindowOwnerName").unwrap_or_default()
                 } else {
                     bundle_cache
                         .entry(pid)
                         .or_insert_with(|| bundle_id_for_pid(pid))
                         .clone()
-                        .unwrap_or_else(|| {
-                            cf_string_to_rust(unsafe {
-                                CFDictionaryGetValue(dict, kCGWindowOwnerName)
-                            })
-                            .unwrap_or_default()
-                        })
+                        .unwrap_or_else(|| dict.string("kCGWindowOwnerName").unwrap_or_default())
                 };
 
                 let bundle_match =
@@ -1547,24 +1455,22 @@ mod macos_impl {
                     continue;
                 }
 
-                let bounds_dict = unsafe { CFDictionaryGetValue(dict, kCGWindowBounds) };
+                // SAFETY: The retained window dictionary owns the borrowed bounds value.
+                let bounds_dict = unsafe { CFDictionaryGetValue(dict.as_ptr(), kCGWindowBounds) };
                 let mut cg_rect = CGRect::default();
                 if bounds_dict.is_null()
+                    // SAFETY: The bounds dictionary is non-null and cg_rect is writable.
                     || !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
                 {
                     continue;
                 }
 
-                let title =
-                    cf_string_to_rust(unsafe { CFDictionaryGetValue(dict, kCGWindowName) })
-                        .filter(|t| !t.is_empty())
-                        .or_else(|| {
-                            cf_string_to_rust(unsafe {
-                                CFDictionaryGetValue(dict, kCGWindowOwnerName)
-                            })
-                        })
-                        .unwrap_or_default();
-                let on_screen = dict_bool(dict, unsafe { kCGWindowIsOnscreen });
+                let title = dict
+                    .string("kCGWindowName")
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| dict.string("kCGWindowOwnerName"))
+                    .unwrap_or_default();
+                let on_screen = dict.boolean("kCGWindowIsOnscreen").unwrap_or(false);
 
                 out.push(NativeWindowInfo {
                     cg_window_id: wid as u32,
@@ -1583,7 +1489,6 @@ mod macos_impl {
                     active: false,
                 });
             }
-            unsafe { CFRelease(arr) };
             Ok(out)
         }
 
@@ -1597,54 +1502,44 @@ mod macos_impl {
             for &wid in tracked_ids {
                 // O(1) per tracked CGWindowID: avoids serializing every window on
                 // macOS and avoids per-window NSRunningApplication LaunchServices XPC.
-                let arr = unsafe {
-                    CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid)
-                };
-                if arr.is_null() {
-                    continue;
-                }
-                let count = unsafe { CFArrayGetCount(arr) };
-                if count > 0 {
-                    let dict = unsafe { CFArrayGetValueAtIndex(arr, 0) };
-                    if !dict.is_null() {
-                        let pid = dict_i32(dict, unsafe { kCGWindowOwnerPID }).unwrap_or(0);
-                        let bounds_dict = unsafe { CFDictionaryGetValue(dict, kCGWindowBounds) };
-                        let mut cg_rect = CGRect::default();
-                        if !bounds_dict.is_null()
+                if let Some(dict) =
+                    window_dictionaries(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, wid).next()
+                {
+                    let pid = dict_i32(&dict, "kCGWindowOwnerPID").unwrap_or(0);
+                    // SAFETY: The retained window dictionary owns the borrowed bounds value.
+                    let bounds_dict =
+                        unsafe { CFDictionaryGetValue(dict.as_ptr(), kCGWindowBounds) };
+                    let mut cg_rect = CGRect::default();
+                    if !bounds_dict.is_null()
+                            // SAFETY: The bounds dictionary is non-null and cg_rect is writable.
                             && unsafe {
                                 CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect)
                             }
-                        {
-                            let owner_name = cf_string_to_rust(unsafe {
-                                CFDictionaryGetValue(dict, kCGWindowOwnerName)
-                            })
-                            .unwrap_or_default();
-                            let title = cf_string_to_rust(unsafe {
-                                CFDictionaryGetValue(dict, kCGWindowName)
-                            })
+                    {
+                        let owner_name = dict.string("kCGWindowOwnerName").unwrap_or_default();
+                        let title = dict
+                            .string("kCGWindowName")
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| owner_name.clone());
-                            let on_screen = dict_bool(dict, unsafe { kCGWindowIsOnscreen });
-                            out.push(NativeWindowInfo {
-                                cg_window_id: wid,
-                                host_pid: pid,
-                                bundle_id: owner_name,
-                                title,
-                                quartz_rect: MacRect::new(
-                                    cg_rect.origin.x,
-                                    cg_rect.origin.y,
-                                    cg_rect.size.width,
-                                    cg_rect.size.height,
-                                ),
-                                crop_top: 0.0,
-                                on_screen,
-                                minimized: !on_screen,
-                                active: false,
-                            });
-                        }
+                        let on_screen = dict.boolean("kCGWindowIsOnscreen").unwrap_or(false);
+                        out.push(NativeWindowInfo {
+                            cg_window_id: wid,
+                            host_pid: pid,
+                            bundle_id: owner_name,
+                            title,
+                            quartz_rect: MacRect::new(
+                                cg_rect.origin.x,
+                                cg_rect.origin.y,
+                                cg_rect.size.width,
+                                cg_rect.size.height,
+                            ),
+                            crop_top: 0.0,
+                            on_screen,
+                            minimized: !on_screen,
+                            active: false,
+                        });
                     }
                 }
-                unsafe { CFRelease(arr) };
             }
             Ok(out)
         }
@@ -1664,19 +1559,26 @@ mod macos_impl {
                     width: quartz_rect.width.max(1.0),
                     height: quartz_rect.height.max(1.0),
                 };
-                let k_pos = cf_str("AXPosition");
-                let k_size = cf_str("AXSize");
-                let v_pos = unsafe { AXValueCreate(K_AX_VALUE_TYPE_CGPOINT, (&pt as *const CGPoint).cast()) };
-                let v_size = unsafe { AXValueCreate(K_AX_VALUE_TYPE_CGSIZE, (&sz as *const CGSize).cast()) };
-
-                let e1 = unsafe { AXUIElementSetAttributeValue(win, k_pos, v_pos.cast()) };
-                let e2 = unsafe { AXUIElementSetAttributeValue(win, k_size, v_size.cast()) };
-                unsafe {
-                    CFRelease(v_pos.cast());
-                    CFRelease(v_size.cast());
-                    CFRelease(k_pos);
-                    CFRelease(k_size);
-                }
+                let k_pos = cf_str("AXPosition")?;
+                let k_size = cf_str("AXSize")?;
+                // SAFETY: each type tag matches its input struct. AXValueCreate
+                // copies the value and returns a +1 CF object.
+                let (e1, e2) = unsafe {
+                    let pos = CfRef::<()>::from_owned(AXValueCreate(
+                        K_AX_VALUE_TYPE_CGPOINT,
+                        (&raw const pt).cast(),
+                    ))
+                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                    let size = CfRef::<()>::from_owned(AXValueCreate(
+                        K_AX_VALUE_TYPE_CGSIZE,
+                        (&raw const sz).cast(),
+                    ))
+                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                    (
+                        AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr()),
+                        AXUIElementSetAttributeValue(win, k_size.as_ptr(), size.as_ptr()),
+                    )
+                };
                 if e1 != K_AX_ERROR_SUCCESS || e2 != K_AX_ERROR_SUCCESS {
                     return Err(io::Error::other(format!(
                         "AX set_geometry failed (pos_err={e1}, size_err={e2})"
@@ -1693,7 +1595,8 @@ mod macos_impl {
             minimized: bool,
         ) -> io::Result<()> {
             self.with_ax_window(host_pid, cg_window_id, |win| {
-                let k_min = cf_str("AXMinimized");
+                let k_min = cf_str("AXMinimized")?;
+                // SAFETY: Both CFBoolean constants have process lifetime.
                 let v = unsafe {
                     if minimized {
                         kCFBooleanTrue
@@ -1701,8 +1604,8 @@ mod macos_impl {
                         kCFBooleanFalse
                     }
                 };
-                let err = unsafe { AXUIElementSetAttributeValue(win, k_min, v) };
-                unsafe { CFRelease(k_min) };
+                // SAFETY: The window is borrowed by with_ax_window and the key and boolean are live.
+                let err = unsafe { AXUIElementSetAttributeValue(win, k_min.as_ptr(), v) };
                 if err != K_AX_ERROR_SUCCESS {
                     return Err(io::Error::other(format!(
                         "AX set_minimized({minimized}) failed (err={err})"
@@ -1717,16 +1620,19 @@ mod macos_impl {
             // (0usize, NOT NSApplicationActivateAllWindows or IgnoringOtherApps)
             // and do NOT invoke `AXRaise`, so level-0 native windows stay strictly
             // beneath Waycompose's level-3 floating desktop overlay.
-            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(host_pid)
+            if let Some(app) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(host_pid)
             {
+                // SAFETY: NSRunningApplication takes an NSUInteger options mask and returns BOOL.
                 let _: bool = unsafe { msg_send![&*app, activateWithOptions: 0usize] };
             }
             // Keep relative window ordering within level 0 by marking the target
             // window as AXMain (best-effort; never raises above level-3 overlay).
             let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
-                let k_main = cf_str("AXMain");
-                let _ = unsafe { AXUIElementSetAttributeValue(win, k_main, kCFBooleanTrue) };
-                unsafe { CFRelease(k_main) };
+                let k_main = cf_str("AXMain")?;
+                // SAFETY: The window is borrowed by with_ax_window and the key and boolean are live.
+                let _ =
+                    unsafe { AXUIElementSetAttributeValue(win, k_main.as_ptr(), kCFBooleanTrue) };
                 Ok(())
             });
             Ok(())
@@ -1768,21 +1674,12 @@ mod macos_impl {
 
         fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
             self.with_ax_window(host_pid, cg_window_id, |win| {
-                let k_close = cf_str("AXCloseButton");
-                let mut btn: CFTypeRef = std::ptr::null();
-                let err = unsafe { AXUIElementCopyAttributeValue(win, k_close, &mut btn) };
-                unsafe { CFRelease(k_close) };
-                if err != K_AX_ERROR_SUCCESS || btn.is_null() {
-                    return Err(io::Error::other(format!(
-                        "AXCloseButton lookup failed (err={err})"
-                    )));
-                }
-                let k_press = cf_str("AXPress");
-                let perr = unsafe { AXUIElementPerformAction(btn as AXUIElementRef, k_press) };
-                unsafe {
-                    CFRelease(k_press);
-                    CFRelease(btn);
-                }
+                let btn = ax_attribute(win, "AXCloseButton").map_err(|err| {
+                    io::Error::other(format!("AXCloseButton lookup failed (err={err})"))
+                })?;
+                let k_press = cf_str("AXPress")?;
+                // SAFETY: the retained close button and action name outlive the call.
+                let perr = unsafe { AXUIElementPerformAction(btn.as_ptr(), k_press.as_ptr()) };
                 if perr != K_AX_ERROR_SUCCESS {
                     return Err(io::Error::other(format!(
                         "AXCloseButton AXPress failed (err={perr})"
@@ -1839,6 +1736,7 @@ mod macos_impl {
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
                 | NSWindowStyleMask::Resizable;
+            // SAFETY: The main-thread marker authorizes AppKit allocation and the initializer consumes it.
             let window = unsafe {
                 NSWindow::initWithContentRect_styleMask_backing_defer(
                     NSWindow::alloc(mtm),
@@ -1848,6 +1746,7 @@ mod macos_impl {
                     false,
                 )
             };
+            // SAFETY: The newly created window is main-thread owned and retained by Rust.
             unsafe { window.setReleasedWhenClosed(false) };
             window.setTitle(&NSString::from_str(title));
             window.makeKeyAndOrderFront(None);
@@ -1901,6 +1800,7 @@ mod macos_impl {
 
         fn run_on_main<F: FnOnce(&NSWindow) + Send>(&self, f: F) {
             if MainThreadMarker::new().is_some() {
+                // SAFETY: The window is retained until Drop and this access runs on the main thread.
                 let win = unsafe { &*(self.window_ptr as *const NSWindow) };
                 f(win);
                 return;
@@ -1910,8 +1810,10 @@ mod macos_impl {
                 f: Option<F>,
             }
             extern "C" fn trampoline<F: FnOnce(&NSWindow)>(ctx: *mut c_void) {
+                // SAFETY: dispatch_sync_f borrows the stack context exclusively until this callback returns.
                 let ctx = unsafe { &mut *(ctx as *mut Ctx<F>) };
                 if let Some(f) = ctx.f.take() {
+                    // SAFETY: The window is retained until Drop and this access runs on the main thread.
                     let win = unsafe { &*(ctx.ptr as *const NSWindow) };
                     f(win);
                 }
@@ -1920,6 +1822,7 @@ mod macos_impl {
                 ptr: self.window_ptr,
                 f: Some(f),
             };
+            // SAFETY: Synchronous dispatch keeps the stack context live through the trampoline.
             unsafe {
                 dispatch_sync_f(
                     &_dispatch_main_q,
@@ -1986,6 +1889,7 @@ mod macos_impl {
                 return;
             }
             extern "C" fn close_and_release_window(ptr: *mut c_void) {
+                // SAFETY: Drop transfers the one retained window reference to this main-thread callback.
                 if let Some(window) = unsafe { Retained::<NSWindow>::from_raw(ptr.cast()) } {
                     window.close();
                     drop(window);
@@ -1997,6 +1901,7 @@ mod macos_impl {
                 // Dispatch asynchronously onto `_dispatch_main_q` so dropping from
                 // a worker thread while the main thread is joining cannot deadlock,
                 // while still closing and releasing the `NSWindow` on the main thread.
+                // SAFETY: The callback takes ownership of the retained window on the main queue.
                 unsafe {
                     dispatch_async_f(
                         &_dispatch_main_q,

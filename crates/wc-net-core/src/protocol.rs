@@ -33,6 +33,13 @@ pub const OP_NET_PORT_FWD_DEL: u16 = 15;
 pub const OP_NET_HOST_REFRESH: u16 = 16;
 pub const OP_NET_INTERNAL: u16 = 17;
 pub const OP_NET_CLOSE: u16 = 18;
+/// Check a local bind address. An appended protocol (6 or 17) reserves a
+/// virtual port and returns the assigned address, released with OP_NET_CLOSE.
+pub const OP_NET_CHECK_BIND: u16 = 19;
+/// Destination lookup returns Darwin ifindex, zero for virtual paths.
+pub const OP_NET_PATH: u16 = 20;
+/// Boolean followed by Podman bridge name. Applies before and after NEWLINK.
+pub const OP_NET_BRIDGE_POLICY: u16 = 21;
 pub const MAX_FRAME: usize = 65535;
 /// Host fd is nonblocking. Complete Linux EINPROGRESS via writability and SO_ERROR.
 pub const CONNECTING: i16 = 2;
@@ -70,15 +77,13 @@ impl Frame {
             op: u16::from_le_bytes([b[4], b[5]]),
             status: i16::from_le_bytes([b[6], b[7]]),
             id: num(&b[8..])?,
-            ns: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            ns: u64::from_le_bytes(b[16..24].try_into().map_err(|_| 22)?),
             data: b[24..].into(),
         })
     }
 }
 pub fn num(b: &[u8]) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        b.get(..4).ok_or(22)?.try_into().unwrap(),
-    ))
+    Ok(u32::from_le_bytes(*b.first_chunk().ok_or(22)?))
 }
 pub fn address(a: SocketAddr) -> [u8; 24] {
     let mut b = [0; 24];
@@ -107,7 +112,7 @@ pub fn parse_address(b: &[u8]) -> Result<SocketAddr> {
             port,
         )),
         10 => Ok(std::net::SocketAddrV6::new(
-            Ipv6Addr::from(<[u8; 16]>::try_from(&b[4..20]).unwrap()),
+            Ipv6Addr::from(<[u8; 16]>::try_from(&b[4..20]).map_err(|_| 22)?),
             port,
             0,
             num(&b[20..])?,
@@ -169,22 +174,23 @@ impl DarwinHostNetOp {
         if b.len() != 64 {
             return Err(22);
         }
-        let n = b[4..20].try_into().unwrap();
+        let n = b[4..20].try_into().map_err(|_| 22)?;
         let x = num(&b[20..])?;
         let flags = num(&b[24..])?;
-        let ip = |i: usize, v4: bool| {
-            if v4 {
-                std::net::IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&b[i..i + 4]).unwrap()))
+        let ip = |i: usize, v4: bool| -> Result<std::net::IpAddr> {
+            let bytes = b.get(i..).ok_or(22)?;
+            Ok(if v4 {
+                std::net::IpAddr::V4(Ipv4Addr::from(*bytes.first_chunk::<4>().ok_or(22)?))
             } else {
-                Ipv6Addr::from(<[u8; 16]>::try_from(&b[i..i + 16]).unwrap()).into()
-            }
+                Ipv6Addr::from(*bytes.first_chunk::<16>().ok_or(22)?).into()
+            })
         };
         Ok(match b[0] {
             1 => SetFlags(n, x, flags),
             2 => SetMtu(n, x),
             3 | 4 if x <= 32 => {
                 let a = Ipv4AddrEntry {
-                    addr: Ipv4Addr::from(<[u8; 4]>::try_from(&b[28..32]).unwrap()),
+                    addr: Ipv4Addr::from(<[u8; 4]>::try_from(&b[28..32]).map_err(|_| 22)?),
                     prefix: x as u8,
                     flags,
                 };
@@ -196,7 +202,7 @@ impl DarwinHostNetOp {
             }
             5 | 6 if x <= 128 => {
                 let a = Ipv6AddrEntry {
-                    addr: Ipv6Addr::from(<[u8; 16]>::try_from(&b[28..44]).unwrap()),
+                    addr: Ipv6Addr::from(<[u8; 16]>::try_from(&b[28..44]).map_err(|_| 22)?),
                     prefix: x as u8,
                     flags,
                 };
@@ -208,9 +214,9 @@ impl DarwinHostNetOp {
             }
             7 | 8 if matches!(b[2], 2 | 10) && b[1] <= if b[2] == 2 { 32 } else { 128 } => {
                 let r = RouteEntry {
-                    dst: ip(28, b[2] == 2),
+                    dst: ip(28, b[2] == 2)?,
                     prefix: b[1],
-                    gateway: (b[3] != 0).then(|| ip(44, b[2] == 2)),
+                    gateway: (b[3] != 0).then(|| ip(44, b[2] == 2)).transpose()?,
                     index: x,
                     metric: flags,
                 };

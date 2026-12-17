@@ -3,6 +3,7 @@
  * posix_spawn children by CLOEXEC_DEFAULT. No PID or process identity is changed. */
 #include "hl_status.h"
 #include "thread.h"
+#include "syscall_proc.h"
 #include <errno.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -12,12 +13,38 @@
 typedef struct { uint32_t magic, version, kind, value; } terminal_record;
 #define STATUS_MAGIC 0x48535453U
 #define STATUS_VERSION 1U
+/* The spawned child binds its private socket before starting guest threads.
+ * A CLONE_VM process can share this VM without owning this wait status. */
+static int terminal_fd = -1;
+static int64_t terminal_tgid;
+static pthread_mutex_t terminal_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void hl_status_bind(int fd) {
+    terminal_fd = fd;
+    terminal_tgid = current_thread->seccomp_tgid;
+}
+
+void hl_status_commit(int status) {
+    if (!current_thread || current_thread->seccomp_tgid != terminal_tgid)
+        return;
+
+    /* Serialize through the entire send. A competing teardown must not
+     * close the PTY while the first publisher is still writing. */
+    pthread_mutex_lock(&terminal_lock);
+    if (terminal_fd >= 0) {
+        hl_status_publish(terminal_fd, status);
+        terminal_fd = -1;
+    }
+    pthread_mutex_unlock(&terminal_lock);
+}
+
 static void mark_one(thread_entry_t *t, void *opaque) {
     int sig=*(int *)opaque;
     if (current_thread && t->seccomp_tgid==current_thread->seccomp_tgid)
         atomic_store(&t->termination_signal,sig);
 }
 void hl_status_mark_signal(int linux_signal) {
+    hl_status_commit(linux_signal);
     pthread_mutex_lock(thread_get_lock());
     thread_for_each_locked(mark_one,&linux_signal);
     pthread_mutex_unlock(thread_get_lock());
@@ -63,22 +90,35 @@ static int linux_signal(int sig) {
     default:return sig;
     }
 }
-int hl_status_collect(int fd,int host_status) {
-    terminal_record rec={0};
-    size_t have=0;
-    if (fd>=0) {
-        while (have<sizeof(rec)) {
-            ssize_t n=recv(fd,(char *)&rec+have,sizeof(rec)-have,MSG_DONTWAIT);
-            if (n<0 && errno==EINTR) continue;
-            if (n<=0) break;
-            have+=(size_t)n;
-        }
-        close(fd);
+/* Only a full, validated record commits a guest result. A peek can miss
+ * an in-flight write, so collection checks again even after host SIGKILL. */
+static int read_terminal(int fd, int flags) {
+    terminal_record rec;
+    size_t have = 0;
+    while (have < sizeof(rec)) {
+        ssize_t n = recv(fd, (char *)&rec + have, sizeof(rec) - have,
+                         MSG_DONTWAIT | flags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        have += (size_t)n;
+        if (flags & MSG_PEEK) break;
     }
-    if (WIFEXITED(host_status) && have==sizeof(rec) &&
-        rec.magic==STATUS_MAGIC && rec.version==STATUS_VERSION) {
-        if (rec.kind==0 && rec.value<=255) return (int)rec.value<<8;
-        if (rec.kind==1 && rec.value>0 && rec.value<=64) return (int)rec.value;
+    if (have != sizeof(rec) || rec.magic != STATUS_MAGIC || rec.version != STATUS_VERSION)
+        return -1;
+    if (rec.kind == 0 && rec.value <= 255) return (int)rec.value << 8;
+    if (rec.kind == 1 && rec.value > 0 && rec.value <= 64) return (int)rec.value;
+    return -1;
+}
+
+int hl_status_committed(int fd) {
+    return fd >= 0 && read_terminal(fd, MSG_PEEK) >= 0;
+}
+
+int hl_status_collect(int fd,int host_status) {
+    if (fd >= 0) {
+        int status = read_terminal(fd, 0);
+        close(fd);
+        if (status >= 0) return status;
     }
     if (WIFEXITED(host_status)) return WEXITSTATUS(host_status)<<8;
     if (WIFSIGNALED(host_status))

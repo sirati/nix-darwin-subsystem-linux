@@ -1898,39 +1898,45 @@ EOF
       chmod 700 "$T/run" "$T/keys" "$data_dir/misc/keystore"
 
       broker= comp= mgr= init_pid=
-      cleanup() {
-        status=$?
-        set +e
-        for p in "$init_pid" "$mgr" "$comp" "$broker"; do
-          [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
-        done
-        sleep 0.3
-        for p in "$init_pid" "$mgr" "$comp" "$broker"; do
-          [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
-        done
-        if [[ -n "$work" ]]; then
-          pkill -9 -f "$work" 2>/dev/null || true
-        fi
-        if [[ -n "$rootfs" ]]; then
-          pkill -9 -f "$rootfs/system/bin/init" 2>/dev/null || true
-        fi
-        for p in "$init_pid" "$mgr" "$comp" "$broker"; do
-          [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
-        done
-        if [[ -n "$work" ]]; then
-          for _ in $(seq 1 30); do
-            if ! pgrep -f "$work" >/dev/null 2>&1; then
-              break
-            fi
-            pkill -9 -f "$work" 2>/dev/null || true
+      # Bash reaps background jobs asynchronously. Never block in wait on
+      # a Darwin process stuck exiting with live HVF or GPU resources.
+      stop_stage() {
+        local signal attempt pid
+        local -a remaining
+        for signal in TERM KILL; do
+          kill -"$signal" -- "$@" 2>/dev/null || true
+          for ((attempt=0; attempt<20; attempt++)); do
+            remaining=()
+            for pid in "$@"; do
+              if kill -0 -- "$pid" 2>/dev/null; then remaining+=("$pid"); fi
+            done
+            (( ''${#remaining[@]} )) || return 0
+            set -- "''${remaining[@]}"
             sleep 0.1
           done
-          if pgrep -f "$work" >/dev/null 2>&1; then
-            echo "ERROR: orphaned processes still referencing $work:" >&2
-            pgrep -fl "$work" >&2 || true
-            [[ $status -eq 0 ]] && status=1
-          fi
+        done
+        echo "ERROR: processes still exiting after SIGKILL: $*" >&2
+        return 1
+      }
+
+      cleanup() {
+        local status=$? pid
+        trap - EXIT INT TERM
+        set +e
+        # Forked hl processes use guest argv and can lose the work path.
+        # Signal init's private group as well as work-scoped hl helpers.
+        local -a guests=()
+        if [[ -n "$init_pid" ]]; then guests+=("-$init_pid" "$init_pid"); fi
+        while read -r pid; do
+          guests+=("$pid")
+        done < <(pgrep -f "^/[^ ]*/bin/hl .*''${work}/" 2>/dev/null)
+        if (( ''${#guests[@]} )); then
+          stop_stage "''${guests[@]}" || { (( status )) || status=1; }
         fi
+        for pid in "$mgr" "$comp" "$broker"; do
+          [[ -n "$pid" ]] || continue
+          stop_stage "$pid" || { (( status )) || status=1; }
+        done
         if [[ $status -ne 0 ]]; then
           for f in "$T/broker.log" "$T/comp.log" "$work/mgr.log" "$work/init.log" "$work/android.log"; do
             [[ -f "$f" ]] && { echo "--- $f ---"; tail -n 80 "$f"; }
@@ -2132,6 +2138,8 @@ EOF
           "$rootfs/system/bin/sh" -c "$*"
       }
 
+      # Give init and its hl descendants a private process group for teardown.
+      set -m
       env \
         HL_CONTAINER_SOCKET="$mgr_sock" \
         HL_VIRTUAL_ROOT=1 \
@@ -2141,6 +2149,7 @@ EOF
         PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin \
         ${hl}/bin/hl --timeout 320 --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/init" second_stage \
         >"$work/init.log" 2>&1 & init_pid=$!
+      set +m
 
       # Wait for Android init to claim VPID 1 and bind property_service before
       # spawning any run_android helper (otherwise sh can race init for VPID 1).
@@ -2236,13 +2245,13 @@ EOF
         exit 1
       }
 
-      # 6. Close active foreground test apps, return to Android Launcher3, and
-      # let the app-close transition animation settle before measuring live idle
-      # CPU (strict < 1.0% gate unchanged).
-      HL_TIMEOUT=20 run_android "/system/bin/am force-stop com.shatteredpixel.shatteredpixeldungeon" || true
-      HL_TIMEOUT=20 run_android "/system/bin/am force-stop org.telegram.messenger.web" || true
-      HL_TIMEOUT=20 run_android "/system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME" >/dev/null 2>&1 || true
-      sleep 10
+      # Allow post-boot and package-install work to settle on the live home
+      # screen. Keep the strict < 1.0% gate without forcing sleep or Doze.
+      HL_TIMEOUT=20 run_android "/system/bin/am force-stop com.shatteredpixel.shatteredpixeldungeon"
+      HL_TIMEOUT=20 run_android "/system/bin/am force-stop org.telegram.messenger.web"
+      home_start=$(HL_TIMEOUT=20 run_android "/system/bin/am start -W -a android.intent.action.MAIN -c android.intent.category.HOME")
+      grep -q 'Status: ok' <<<"$home_start" || { echo "HOME launch failed: $home_start" >&2; exit 1; }
+      sleep 30
 
       ${liveIdleCpuHelper}
       wc_check_live_idle_cpu "hl-lepton-android13-gapps-apps"

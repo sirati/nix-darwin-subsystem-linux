@@ -99,7 +99,7 @@ pub fn recv(mut s: &UnixStream) -> io::Result<(Frame, Option<OwnedFd>)> {
         n as usize
     };
     s.read_exact(&mut b[n..])?;
-    let len = num(&b[12..]).unwrap() as usize;
+    let len = num(&b[12..]).map_err(|_| io::ErrorKind::InvalidData)? as usize;
     if len > MAX_FRAME - 24 {
         return Err(io::ErrorKind::InvalidData.into());
     }

@@ -1,0 +1,245 @@
+"""Linux host regression. Build wc-hl-container and wc-net-broker --bins first.
+Run with python3 crates/wc-net-broker/tests/netavark.py [target/debug].
+"""
+import ctypes
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+BIN = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target/debug"
+
+
+def client(tmp):
+    # Compile the live C routines with a small typed guest fd table and Linux
+    # equivalents of Darwin's Unix socket options. No mock WCN1 implementation.
+    src = ROOT / "nix/hyperlinux"
+    c = (src / "hl_container.c").read_text()
+    ns = (src / "hl_ns.c").read_text()
+    rpc = c[c.index("enum { NET_QUERY"):c.index("typedef struct container_netlink")]
+    prefix = ns[ns.index("int hl_ns_net_prefix("):ns.index("static void ns_destroy(", ns.index("int hl_ns_net_prefix("))]
+    rpc = rpc.replace(", .sun_len = sizeof(sa)", "").replace(
+        "SO_NOSIGPIPE, &one", "SO_KEEPALIVE, &one")
+    # Exercise the actual NETLINK_ROUTE broker branch and its ACK batching.
+    # Omit the Darwin-only fallback for guests without a broker.
+    def section(start, end):
+        pos = c.index(start)
+        return c[pos:c.index(end, pos)]
+
+    def typedef(name):
+        end = c.index("} " + name + ";")
+        return c[c.rindex("typedef struct", 0, end):c.index(";", end) + 1]
+
+    route = "\n".join(typedef(name) for name in (
+        "container_netlink_t", "linux_nlmsghdr_t", "linux_nlmsgerr_t",
+        "nl_batch_t", "nl_route_mcast_t"))
+    route += section("static void nl_batch_flush(", "static size_t nl_attr_append(")
+    route += section("static void nl_emit_error(", "static void nl_emit_done(")
+    route += section("static void nl_respond_locked(", "        nl_respond_route(") + "}}"
+    code = Path(__file__).with_name("netavark.c").read_text().replace("/* ROUTE */", route)
+    rpc += section("static int net_format_proc_file(", "    hl_net_iface_t ifaces[2];")
+    rpc += "    return -EINVAL;\n}\n"
+    rpc += "int proc_file(const char *leaf, char *out) { return net_format_proc_file(leaf, out, NET_MAX); }"
+    dns = section('    if (!strcmp(norm, "/etc/resolv.conf")', '    if (strcmp(norm, "/sys/class/net")')
+    dns = dns.replace('"/private/var/run/resolv.conf"', 'fixture')
+    code = code.replace("/* DNS */", dns)
+    code = code.replace("/* RPC */", rpc).replace("/* PREFIX */", prefix)
+    so = tmp / "client.so"
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+                    "-x", "c", "-", "-o", so], input=code.encode(), check=True)
+    lib = ctypes.CDLL(str(so))
+    lib.resolver.restype = ctypes.c_int64
+    lib.request.argtypes = [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
+    return lib
+
+
+def attr(kind, data):
+    return struct.pack("<HH", 4 + len(data), kind) + data + bytes(-len(data) % 4)
+
+
+def attrs(data):
+    result = {}
+    while data:
+        n, kind = struct.unpack_from("<HH", data)
+        assert 4 <= n <= len(data)
+        result[kind & 0x3fff] = data[4:n]
+        data = data[(n + 3) & ~3:]
+    return result
+
+
+def setup(lib, system_only=False):
+    seq = 0
+
+    def request(ns, op, flags, body):
+        nonlocal seq
+        seq += 1
+        msg = struct.pack("<IHHII", 16 + len(body), op, flags, seq, 0) + body
+        buf = ctypes.create_string_buffer(65511)
+        n = lib.request(ns, msg, len(msg), buf)
+        assert n > 0, (ns, op, n)
+        data = buf.raw[:n]
+        replies = []
+        while data:
+            size, kind, _, serial, _ = struct.unpack_from("<IHHII", data)
+            assert serial == seq and 16 <= size <= len(data)
+            replies.append((kind, data[16:size]))
+            data = data[(size + 3) & ~3:]
+        if replies[0][0] == 2:
+            errno = struct.unpack_from("<i", replies[0][1])[0]
+            assert errno == 0 or (seq == 1 and errno == -19), (ns, op, errno)
+        if flags == 0x301:
+            assert replies.pop()[0] == 3
+        elif op != 18:
+            assert replies == [(2, bytes(4) + msg[:16])], (op, replies)
+        return replies
+
+    def link(name):
+        return bytes(16) + attr(3, name + b"\0")
+
+    def index(ns, name):
+        [(kind, body)] = request(ns, 18, 1, link(name))
+        assert kind == 16 and attrs(body[16:])[3] == name + b"\0"
+        return struct.unpack_from("<I", body, 4)[0]
+
+    def assign(ns, idx, ip):
+        request(ns, 20, 0x605, struct.pack("<BBBBI", 2, 24, 0, 0, idx)
+                + attr(1, ip) + attr(2, ip))
+
+    def up(ns, idx):
+        request(ns, 19, 0x605, struct.pack("<IIII", 0, idx, 1, 1))
+
+    if system_only:
+        def proc(leaf):
+            buf = ctypes.create_string_buffer(65511)
+            n = lib.proc_file(leaf, buf)
+            assert n > 0, (leaf, n)
+            return buf.raw[:n].splitlines()
+
+        dev = proc(b"dev")
+        assert {line.split(b":")[0].strip() for line in dev[2:]} == {b"lo", b"en0"}
+        route = proc(b"route")
+        assert route[1].split() == b"en0 00000000 00000000 0001 0 0 100 00000000 0 0 0".split()
+        links = request(0, 18, 0x301, bytes(16))
+        assert {attrs(b[16:])[3]: struct.unpack_from("<I", b, 4)[0]
+                for k, b in links if k == 16} == {b"lo\0": 1, b"en0\0": 2}
+        routes = request(0, 26, 0x301, bytes(12))
+        assert any(k == 24 and b[:2] == bytes([2, 0]) and
+                   attrs(b[12:])[4] == struct.pack("<I", 2) for k, b in routes)
+        return
+
+    gateway, address = bytes([10, 89, 0, 1]), bytes([10, 89, 0, 2])
+    [(kind, error)] = request(0, 18, 1, link(b"podman1"))
+    assert kind == 2 and struct.unpack_from("<i", error)[0] == -19
+    request(0, 16, 0x605, link(b"podman1") + attr(0x8012, attr(1, b"bridge\0")))
+    bridge = index(0, b"podman1")
+    assign(0, bridge, gateway)
+    up(0, bridge)
+    peer = link(b"eth0") + attr(28, struct.pack("<I", 7))
+    info = attr(1, b"veth\0") + attr(0x8002, attr(1, peer))
+    request(0, 16, 0x605, link(b"veth1") + attr(10, struct.pack("<I", bridge))
+            + attr(0x8012, info))
+    up(0, index(0, b"veth1"))
+    eth = index(123, b"eth0")
+    assign(123, eth, address)
+    up(123, eth)
+    route = bytes([2, 0, 0, 0, 254, 4, 0, 1]) + bytes(4)
+    request(123, 24, 0x405, route + attr(1, bytes(4)) + attr(5, gateway)
+            + attr(6, struct.pack("<I", 100)))
+    links = request(123, 18, 0x301, bytes(16))
+    assert {attrs(b[16:])[3] for k, b in links if k == 16} == {b"lo\0", b"eth0\0"}
+    assert any(struct.unpack_from("<I", b, 4)[0] == eth and b[8] & 1 for _, b in links)
+    addrs = request(123, 22, 0x301, bytes(8))
+    assert any(k == 20 and b[1] == 24 and attrs(b[8:])[2] == address
+               for k, b in addrs if b[0] == 2)
+    routes = request(123, 26, 0x301, bytes(12))
+    assert any(k == 24 and b[1] == 0 and attrs(b[12:])[5] == gateway
+               and attrs(b[12:])[4] == struct.pack("<I", eth) for k, b in routes)
+
+
+with tempfile.TemporaryDirectory() as directory:
+    tmp = Path(directory)
+    lib = client(tmp)
+    for binary in ("wc-hl-manager", "wc-net-broker", "wc-net-iface"):
+        shutil.copy(BIN / binary, tmp / binary)
+    os.environ.update(HL_SYSTEM_VIEW="1", HL_CONTAINER_SOCKET=str(tmp / "mgr.sock"))
+    os.environ.pop("WC_NET_BROKER_SOCK", None)
+    os.environ.pop("HL_VIRTUAL_ROOT", None)
+    resolver = tmp / "resolv.conf"
+    resolver.write_bytes(b"nameserver 192.0.2.53\n")
+    for explicit, system_manager in ((True, True), (True, False), (False, True)):
+        if explicit:
+            os.environ["WC_NET_BROKER_SOCK"] = str(tmp / "explicit.sock")
+        else:
+            os.environ.pop("WC_NET_BROKER_SOCK")
+        # Wave 46 enabled system view only on the final guest invocation.
+        env = os.environ.copy()
+        if not system_manager:
+            env.pop("HL_SYSTEM_VIEW")
+        start = time.monotonic()
+        with subprocess.Popen([tmp / "wc-hl-manager", "--socket", tmp / "mgr.sock"],
+                              stdout=subprocess.PIPE, env=env) as manager:
+            try:
+                signal.alarm(2)
+                assert manager.stdout.readline().startswith(b"READY ")
+                setup(lib, system_only=True)
+                dns = ctypes.create_string_buffer(8192)
+                n = lib.resolver(os.fsencode(resolver), dns)
+                assert n > 0 and dns.raw[:n] == resolver.read_bytes()
+                elapsed = time.monotonic() - start
+                assert elapsed < 1, elapsed
+                print(f"System view explicit={explicit} manager={system_manager} passed in {elapsed:.3f}s")
+                if not system_manager:
+                    # Trigger the coordinator's lazy host refresh.
+                    signal.alarm(0)
+                    time.sleep(2.05)
+                    signal.alarm(2)
+                    start = time.monotonic()
+                    setup(lib, system_only=True)
+                    assert time.monotonic() - start < 1
+            finally:
+                signal.alarm(0)
+                manager.terminate()
+                manager.wait(timeout=2)
+
+    # A listening broker which never replies must not stall guest reads.
+    with socket.socket(socket.AF_UNIX) as stalled:
+        stalled.bind(str(tmp / "stalled.sock"))
+        stalled.listen()
+        os.environ["WC_NET_BROKER_SOCK"] = str(tmp / "stalled.sock")
+        start = time.monotonic()
+        assert lib.proc_file(b"dev", ctypes.create_string_buffer(65511)) < 0
+        elapsed = time.monotonic() - start
+        assert 0.5 < elapsed < 1, elapsed
+        print(f"Stalled broker returned an error in {elapsed:.3f}s")
+        os.environ.pop("WC_NET_BROKER_SOCK")
+
+    # A worker that never sends its sandbox-ready frame must fail startup.
+    worker = tmp / "wc-net-iface"
+    worker.rename(tmp / "real-iface")
+    worker.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(10)\n")
+    worker.chmod(0o700)
+    start = time.monotonic()
+    failed = subprocess.run([tmp / "wc-hl-manager", "--socket", tmp / "mgr.sock"],
+                            capture_output=True, timeout=2)
+    assert failed.returncode and b"network broker startup failed" in failed.stderr
+    assert time.monotonic() - start < 1
+    (tmp / "real-iface").replace(worker)
+
+    with subprocess.Popen([tmp / "wc-hl-manager", "--socket", tmp / "mgr.sock"],
+                          stdout=subprocess.PIPE) as manager:
+        try:
+            assert manager.stdout.readline().startswith(b"READY ")
+            # Model a child exiting before its handshake under inherited Seatbelt.
+            (tmp / "wc-net-iface").unlink()
+            (tmp / "wc-net-iface").symlink_to(shutil.which("false"))
+            setup(lib)
+            print("Netavark bridge, veth, addresses, IFF_UP, route and dumps passed")
+        finally:
+            manager.terminate()

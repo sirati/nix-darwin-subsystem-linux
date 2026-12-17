@@ -196,8 +196,13 @@ dependencies = [
 name = "wc-hl-container"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "dwsl-drm",
  "libc",
+ "objc2",
+ "objc2-foundation",
+ "wc-macos-abi",
+ "wc-unix-ipc",
 ]
 
 [[package]]
@@ -225,6 +230,8 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "wc-macos-abi",
+ "wc-unix-ipc",
 ]
 
 [[package]]

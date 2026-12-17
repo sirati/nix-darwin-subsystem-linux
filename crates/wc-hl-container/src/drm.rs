@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -136,64 +136,29 @@ impl DevTransferHeader {
 }
 
 /// Set `O_NONBLOCK` and `FD_CLOEXEC` on a freshly created host fd.
-pub(crate) fn set_nonblock_cloexec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: valid freshly created fd.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if fd_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+pub(crate) fn set_nonblock_cloexec(fd: &impl AsFd) -> io::Result<()> {
+    wc_unix_ipc::set_nonblocking(fd.as_fd(), true)?;
+    // SAFETY: F_SETFD takes the integer descriptor flags for this live fd.
+    if unsafe { libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// Create a non-blocking, close-on-exec host pipe `(read_fd, write_fd)`.
+/// Create a close-on-exec pipe whose two ends can be exported independently.
 pub(crate) fn create_nonblock_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1i32; 2];
-    // SAFETY: valid 2-element array for pipe(2).
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe returned two owned valid fds.
-    let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    set_nonblock_cloexec(rfd.as_raw_fd())?;
-    set_nonblock_cloexec(wfd.as_raw_fd())?;
-    Ok((rfd, wfd))
+    let (reader, writer) = io::pipe()?;
+    wc_unix_ipc::set_nonblocking(reader.as_fd(), true)?;
+    wc_unix_ipc::set_nonblocking(writer.as_fd(), true)?;
+    Ok((reader.into(), writer.into()))
 }
 
-/// Create an unlinked `0600` regular file sized to `size` bytes with `FD_CLOEXEC`.
+/// Allocate private anonymous backing storage.
 pub(crate) fn create_unlinked_file(template_with_nul: &[u8], size: u64) -> io::Result<OwnedFd> {
-    let mut tmpl = template_with_nul.to_vec();
-    // SAFETY: writable NUL-terminated template for mkstemp(3).
-    let raw = unsafe { libc::mkstemp(tmpl.as_mut_ptr().cast()) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // Unlink immediately so no leftover file survives a crash.
-    unsafe {
-        libc::unlink(tmpl.as_ptr().cast());
-    }
-    // SAFETY: mkstemp returned an owned valid fd.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-    if fd_flags >= 0 {
-        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
-    }
-    let off_size = libc::off_t::try_from(size)
-        .map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
-    if unsafe { libc::ftruncate(fd.as_raw_fd(), off_size) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
+    let name = std::ffi::CStr::from_bytes_with_nul(template_with_nul)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    let len = usize::try_from(size).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+    wc_unix_ipc::create_private_shm(&name.to_string_lossy(), len)
 }
 
 /// Write `data` at `offset` in `fd` using `pwrite(2)` without modifying the
@@ -203,6 +168,7 @@ pub(crate) fn pwrite_all(fd: RawFd, data: &[u8], offset: u64) -> io::Result<()> 
     while written < data.len() {
         let off = libc::off_t::try_from(offset + written as u64)
             .map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+        // SAFETY: The source slice covers the requested byte count for the entire call.
         let n = unsafe {
             libc::pwrite(
                 fd,
@@ -270,7 +236,9 @@ pub fn probe_transfer_fd(raw_fd: RawFd) -> Option<DevTransferHeader> {
     if raw_fd < 0 {
         return None;
     }
+    // SAFETY: libc::stat contains only fields with valid all-zero representations.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat receives writable stat storage and only borrows the descriptor.
     if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
         return None;
     }
@@ -282,6 +250,7 @@ pub fn probe_transfer_fd(raw_fd: RawFd) -> Option<DevTransferHeader> {
     let mut buf = [0u8; 32];
     let mut read_so_far = 0usize;
     while read_so_far < buf.len() {
+        // SAFETY: The output buffer covers the requested byte count at this offset.
         let n = unsafe {
             libc::pread(
                 raw_fd,
@@ -867,7 +836,8 @@ impl DrmBroker {
                     && result == 0
                     && data.len() >= 4
                 {
-                    let handle = u32::from_ne_bytes(data[0..4].try_into().unwrap());
+                    let handle =
+                        u32::from_ne_bytes(data[0..4].try_into().map_err(|_| -libc::EINVAL)?);
                     let gem_id = self.node.gem_id_for_handle(fh, handle);
                     if let Ok(mut backings) = self.backings.lock() {
                         if let Some(host_fd) = maybe_fd {
@@ -1001,7 +971,9 @@ fn validate_prime_host_fd(raw_fd: RawFd, expected_min_size: u64) -> Result<(), i
     if raw_fd < 0 {
         return Err(-libc::EBADF);
     }
+    // SAFETY: libc::stat contains only fields with valid all-zero representations.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat receives writable stat storage and only borrows the descriptor.
     if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
         return Err(-libc::EINVAL);
     }

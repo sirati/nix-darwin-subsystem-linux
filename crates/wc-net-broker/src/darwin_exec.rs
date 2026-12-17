@@ -118,7 +118,7 @@ pub fn execute_darwin_host_net_op(op: &DarwinHostNetOp) -> io::Result<()> {
                 (n, 288, 25)
             }
         }
-        _ => unreachable!(),
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     if !n.contains(&0) {
         return Err(io::ErrorKind::InvalidInput.into());

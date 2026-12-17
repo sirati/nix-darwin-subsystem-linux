@@ -12,18 +12,22 @@ impl<T> CfRef<T> {
     /// # Safety
     /// A non-null pointer must be a live CF object of type T through this call.
     pub unsafe fn from_borrowed(p: Ptr) -> Option<Self> {
-        // SAFETY: caller supplies a live borrow, retained before returning.
-        let obj = unsafe { Self::from_owned(p) }?;
-        // SAFETY: null excluded above and caller guarantees liveness.
+        let p = NonNull::new(p)?;
+        // SAFETY: caller guarantees the object remains live through the retain.
+        Some(unsafe { Self::retain(p) })
+    }
+
+    unsafe fn retain(p: NonNull<c_void>) -> Self {
+        // SAFETY: p is a live object of the correct type.
         unsafe {
             #[cfg(target_os = "macos")]
             {
-                CFRetain(p);
+                CFRetain(p.as_ptr());
             }
             #[cfg(not(target_os = "macos"))]
-            crate::mock::change(p, 1);
+            crate::mock::change(p.as_ptr(), 1);
         }
-        Some(obj)
+        Self(p, PhantomData)
     }
     pub fn as_ptr(&self) -> Ptr {
         self.0.as_ptr()
@@ -32,7 +36,7 @@ impl<T> CfRef<T> {
 impl<T> Clone for CfRef<T> {
     fn clone(&self) -> Self {
         // SAFETY: self owns a live, non-null reference of type T.
-        unsafe { Self::from_borrowed(self.as_ptr()).unwrap() }
+        unsafe { Self::retain(self.0) }
     }
 }
 impl<T> Drop for CfRef<T> {

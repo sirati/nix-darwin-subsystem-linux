@@ -148,7 +148,7 @@ impl Conn {
                 return Step::Closed;
             };
             self.read = 0;
-            let n = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+            let n = u32::from_le_bytes(crate::field(&self.buf, 0)) as usize;
             let result = if n == 0 || n > MAX_HEADER || self.buf[4 + n..].iter().any(|b| *b != 0) {
                 Err(invalid("invalid registration frame"))
             } else {
@@ -216,7 +216,7 @@ fn try_recv_first(stream: &UnixStream, bytes: &mut [u8; REQUEST_LEN]) -> io::Res
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                 let base = libc::CMSG_LEN(0) as usize;
                 let len = (*c).cmsg_len as usize;
-                if len < base || (len - base) % std::mem::size_of::<libc::c_int>() != 0 {
+                if len < base || !(len - base).is_multiple_of(std::mem::size_of::<libc::c_int>()) {
                     bad = true;
                     break;
                 }
@@ -242,7 +242,7 @@ fn try_recv_first(stream: &UnixStream, bytes: &mut [u8; REQUEST_LEN]) -> io::Res
     {
         return Err(invalid("expected exactly one token FD"));
     }
-    let fd = fds.pop().unwrap();
+    let fd = fds.pop().ok_or_else(|| invalid("missing token FD"))?;
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -522,6 +522,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_for_active(owners: &Connections, expected: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while owners.active_count() != expected {
@@ -621,7 +622,7 @@ mod tests {
             (fd, bytes)
         };
 
-        assert!(MAX_CONNECTIONS >= 1024);
+        const { assert!(MAX_CONNECTIONS >= 1024) };
         let socket = Socket::new();
         let registry = Registry::default();
         let mut owners = Connections::default();

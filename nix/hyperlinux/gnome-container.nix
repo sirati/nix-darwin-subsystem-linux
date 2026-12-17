@@ -879,15 +879,13 @@ let
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/default.target.wants/wireplumber.service"
     fi
 
-    # With accelerated Xwayland on the virtual GPU, Shell stops dispatching
-    # both DRM hotplugs and D-Bus calls after its first frames. Keep X11
-    # clients on software rendering without changing native Wayland rendering.
     # Select the bridge mode for the user session only. The runtime drop-ins
     # below replace ExecStart for headless and devkit sessions.
+    # Hardware Xwayland Glamor runs enabled by default (Wave 46 fixed directed
+    # SIGSETXID interruption of host-blocked worker I/O).
     mkdir -p "$out/etc/systemd/user/org.gnome.Shell@user.service.d"
     cat > "$out/etc/systemd/user/org.gnome.Shell@user.service.d/01-waycompose.conf" <<'EOF'
     [Service]
-    Environment=XWAYLAND_NO_GLAMOR=1
     ExecStart=
     ExecStart=${guestApps.gnome-shell}/bin/gnome-shell --mode=waycompose
     EOF

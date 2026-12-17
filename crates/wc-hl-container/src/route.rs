@@ -10,10 +10,14 @@
 //! updates (`RTM_NEWADDR`/`DELADDR`, `RTM_NEWLINK`/`DELLINK`,
 //! `RTM_NEWROUTE`/`DELROUTE`).
 
-use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+#![forbid(unsafe_code)]
+
+use std::os::fd::OwnedFd;
+#[cfg(test)]
+use std::os::unix::net::UnixDatagram;
 
 use crate::drm::set_nonblock_cloexec;
+use crate::uevent::{is_disconnected_errno, send_datagram};
 
 /// `RTMGRP_LINK` (`1 << 0`).
 pub const RTMGRP_LINK: u32 = 1 << 0;
@@ -44,58 +48,9 @@ impl Default for RouteBroker {
     }
 }
 
-fn send_datagram(fd: i32, payload: &[u8]) -> Result<(), i32> {
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_NOSIGNAL;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-
-    loop {
-        // SAFETY: valid fd and readable payload slice.
-        let n = unsafe { libc::send(fd, payload.as_ptr().cast(), payload.len(), flags) };
-        if n >= 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
-        if err == libc::EINTR {
-            continue;
-        }
-        return Err(err);
-    }
-}
-
-fn is_disconnected_errno(err: i32) -> bool {
-    matches!(
-        err,
-        libc::EPIPE | libc::ECONNRESET | libc::ECONNREFUSED | libc::ENOTCONN | libc::EBADF
-    )
-}
-
-fn configure_write_fd(fd: i32) -> Result<(), i32> {
+fn configure_write_fd(fd: &OwnedFd) -> Result<(), i32> {
     set_nonblock_cloexec(fd).map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
-    let buf_sz: libc::c_int = 65536;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&buf_sz as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let one: libc::c_int = 1;
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
+    crate::protocol::tune_datagram(fd, true);
     Ok(())
 }
 
@@ -129,7 +84,7 @@ impl RouteBroker {
                     return Ok(0);
                 }
                 if let Some(fd) = write_fd {
-                    configure_write_fd(fd.as_raw_fd())?;
+                    configure_write_fd(&fd)?;
                     self.subscribers[idx].write_fd = fd;
                 }
                 self.subscribers[idx].nl_groups = nl_groups;
@@ -143,7 +98,7 @@ impl RouteBroker {
             return Ok(0);
         }
         let fd = write_fd.ok_or(-libc::EINVAL)?;
-        configure_write_fd(fd.as_raw_fd())?;
+        configure_write_fd(&fd)?;
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.subscribers.push(RouteSubscriber {
@@ -166,7 +121,7 @@ impl RouteBroker {
             if (sub.nl_groups & group_bit) == 0 {
                 return true;
             }
-            match send_datagram(sub.write_fd.as_raw_fd(), payload) {
+            match send_datagram(&sub.write_fd, payload) {
                 Ok(()) => {
                     delivered += 1;
                     true
@@ -182,26 +137,18 @@ impl RouteBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::FromRawFd;
 
-    fn dgram_pair() -> (OwnedFd, OwnedFd) {
-        let mut fds = [-1i32; 2];
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
-            0
-        );
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    fn dgram_pair() -> (UnixDatagram, OwnedFd) {
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        (reader, writer.into())
     }
 
-    fn recv_nonblock(fd: i32) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; 2048];
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
-        if n > 0 {
-            buf.truncate(n as usize);
-            Some(buf)
-        } else {
-            None
-        }
+    fn recv_nonblock(fd: &UnixDatagram) -> Option<Vec<u8>> {
+        let mut buf = vec![0; 2048];
+        let n = fd.recv(&mut buf).ok()?;
+        buf.truncate(n);
+        Some(buf)
     }
 
     #[test]
@@ -219,8 +166,8 @@ mod tests {
 
         let pkt_addr = [0x24u8, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(broker.broadcast(RTMGRP_IPV4_IFADDR, &pkt_addr), 1);
-        assert_eq!(recv_nonblock(r_addr.as_raw_fd()).as_deref(), Some(&pkt_addr[..]));
-        assert_eq!(recv_nonblock(r_link.as_raw_fd()), None);
+        assert_eq!(recv_nonblock(&r_addr).as_deref(), Some(&pkt_addr[..]));
+        assert_eq!(recv_nonblock(&r_link), None);
 
         // Update link subscriber via NETLINK_ADD_MEMBERSHIP path (no new fd needed).
         assert_eq!(
@@ -230,14 +177,14 @@ mod tests {
             id_link
         );
         assert_eq!(broker.broadcast(RTMGRP_IPV4_IFADDR, &pkt_addr), 2);
-        assert_eq!(recv_nonblock(r_addr.as_raw_fd()).as_deref(), Some(&pkt_addr[..]));
-        assert_eq!(recv_nonblock(r_link.as_raw_fd()).as_deref(), Some(&pkt_addr[..]));
+        assert_eq!(recv_nonblock(&r_addr).as_deref(), Some(&pkt_addr[..]));
+        assert_eq!(recv_nonblock(&r_link).as_deref(), Some(&pkt_addr[..]));
 
         // Closing one read end prunes that subscriber on the next matching broadcast.
         drop(r_addr);
         assert_eq!(broker.broadcast(RTMGRP_IPV4_IFADDR, &pkt_addr), 1);
         assert_eq!(broker.subscriber_count(), 1);
-        assert_eq!(recv_nonblock(r_link.as_raw_fd()).as_deref(), Some(&pkt_addr[..]));
+        assert_eq!(recv_nonblock(&r_link).as_deref(), Some(&pkt_addr[..]));
 
         // Dropping all memberships removes the remaining subscriber cleanly.
         assert_eq!(broker.subscribe(id_link, 0, None).unwrap(), 0);

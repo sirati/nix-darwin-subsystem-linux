@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -173,7 +177,7 @@ mod tests {
     #[test]
     fn private_socket() -> io::Result<()> {
         let path =
-            std::env::temp_dir().join(format!("wc-{}-{}", std::process::id(), monotonic_nanos()));
+            std::env::temp_dir().join(format!("wc-{}-{}", std::process::id(), monotonic_nanos()?));
         let listener = bind_unix_socket_0600(&path)?;
         assert_cloexec(listener.as_fd());
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);

@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Native Rust container engine for Hyper Linux (`hl`).
 //!
 //! Moves Linux kernel simulation (seccomp-BPF, cgroupfs v2, namespaces,
@@ -24,6 +28,7 @@ pub mod hw_wifi;
 pub mod kms_presenter;
 pub mod linux_to_mac_apps;
 pub mod macos_apps;
+pub mod net;
 pub mod ns;
 pub mod protocol;
 pub mod route;

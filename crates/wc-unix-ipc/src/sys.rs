@@ -11,15 +11,17 @@ pub fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-pub fn monotonic_nanos() -> u64 {
+pub fn monotonic_nanos() -> io::Result<u64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: CLOCK_MONOTONIC is supported and ts is writable.
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    assert_eq!(rc, 0, "CLOCK_MONOTONIC unavailable");
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
 }
 
 /// Anonymous, close-on-exec storage. The name is diagnostic only on Linux.

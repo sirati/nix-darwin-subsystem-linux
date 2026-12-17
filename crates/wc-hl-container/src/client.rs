@@ -45,7 +45,7 @@ impl ContainerClient {
     pub fn connect(socket_path: &Path) -> io::Result<Self> {
         let stream = UnixStream::connect(socket_path)?;
         let sock = stream.as_raw_fd();
-        let expected_uid = unsafe { libc::geteuid() };
+        let expected_uid = wc_unix_ipc::current_euid();
         let peer = protocol::peer_uid(sock)?;
         if peer != expected_uid {
             return Err(io::Error::from_raw_os_error(libc::EPERM));
@@ -369,9 +369,9 @@ impl ContainerClient {
         if fds.len() != 3 {
             return Err(-libc::EIO);
         }
-        let w_fd = fds.pop().unwrap();
-        let r_fd = fds.pop().unwrap();
-        let b_fd = fds.pop().unwrap();
+        let w_fd = fds.pop().ok_or(-libc::EIO)?;
+        let r_fd = fds.pop().ok_or(-libc::EIO)?;
+        let b_fd = fds.pop().ok_or(-libc::EIO)?;
         let efd = CrossEventFd::from_fds(b_fd, r_fd, w_fd)
             .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
         Ok((id, efd))
@@ -382,9 +382,9 @@ impl ContainerClient {
         if fds.len() != 3 {
             return Err(-libc::EIO);
         }
-        let w_fd = fds.pop().unwrap();
-        let r_fd = fds.pop().unwrap();
-        let b_fd = fds.pop().unwrap();
+        let w_fd = fds.pop().ok_or(-libc::EIO)?;
+        let r_fd = fds.pop().ok_or(-libc::EIO)?;
+        let b_fd = fds.pop().ok_or(-libc::EIO)?;
         CrossEventFd::from_fds(b_fd, r_fd, w_fd)
             .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))
     }
@@ -899,8 +899,8 @@ impl ContainerClient {
         if fds.len() != 2 {
             return Err(-libc::EIO);
         }
-        let transfer_fd = fds.pop().unwrap();
-        let wake_rfd = fds.pop().unwrap();
+        let transfer_fd = fds.pop().ok_or(-libc::EIO)?;
+        let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
         Ok((fh, wake_rfd, transfer_fd))
     }
 
@@ -912,8 +912,8 @@ impl ContainerClient {
         if fds.len() != 2 {
             return Err(-libc::EIO);
         }
-        let transfer_fd = fds.pop().unwrap();
-        let wake_rfd = fds.pop().unwrap();
+        let transfer_fd = fds.pop().ok_or(-libc::EIO)?;
+        let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
         Ok((kind, wake_rfd, transfer_fd))
     }
 
@@ -1064,8 +1064,8 @@ impl ContainerClient {
         if fds.len() != 2 {
             return Err(-libc::EIO);
         }
-        let transfer_fd = fds.pop().unwrap();
-        let wake_rfd = fds.pop().unwrap();
+        let transfer_fd = fds.pop().ok_or(-libc::EIO)?;
+        let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
         Ok((id, wake_rfd, transfer_fd))
     }
 
@@ -1077,8 +1077,8 @@ impl ContainerClient {
         if fds.len() != 2 {
             return Err(-libc::EIO);
         }
-        let transfer_fd = fds.pop().unwrap();
-        let wake_rfd = fds.pop().unwrap();
+        let transfer_fd = fds.pop().ok_or(-libc::EIO)?;
+        let wake_rfd = fds.pop().ok_or(-libc::EIO)?;
         Ok((kind, wake_rfd, transfer_fd))
     }
 
@@ -1176,6 +1176,7 @@ impl ContainerClient {
 mod tests {
     use super::*;
     use crate::daemon::ContainerDaemon;
+    use std::os::fd::AsFd;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_sock(tag: &str) -> std::path::PathBuf {
@@ -1225,13 +1226,10 @@ mod tests {
             .unwrap();
 
         // Watch fd immediately wakes on populated 0 -> 1.
-        let mut pfd = libc::pollfd {
-            fd: watch_fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 200) }, 1);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(watch_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 200).unwrap(), 1);
         let mut byte = [0u8; 8];
+        // SAFETY: The destination buffer is writable for the requested byte count.
         let n = unsafe { libc::read(watch_fd.as_raw_fd(), byte.as_mut_ptr().cast(), byte.len()) };
         assert!(n >= 1);
 
@@ -1249,8 +1247,8 @@ mod tests {
         drop(c1_pw);
 
         // Watch fd wakes on populated 1 -> 0 after automatic crash cleanup!
-        pfd.revents = 0;
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 500) }, 1);
+        pfd[0].revents = 0;
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
         let ev_txt = String::from_utf8(
             c1_init
                 .cgroup_read("/system.slice/pipewire.service/cgroup.events")
@@ -1288,8 +1286,10 @@ mod tests {
 
         // App sends a synchronous Binder transaction with an attached pipe fd to servicemanager.
         let mut pipe_fds = [0i32; 2];
+        // SAFETY: The output array contains exactly two writable descriptor slots.
         assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
         assert_eq!(
+            // SAFETY: The source buffer is readable for the supplied byte count.
             unsafe { libc::write(pipe_fds[1], b"lepton".as_ptr().cast(), 6) },
             6
         );
@@ -1307,38 +1307,47 @@ mod tests {
             &[pipe_fds[0]],
         )
         .unwrap();
+        // SAFETY: This scope owns the raw descriptor and does not use it after close.
         unsafe {
             libc::close(pipe_fds[0]);
             libc::close(pipe_fds[1]);
         }
 
-        let mut pfd = libc::pollfd {
-            fd: mgr_wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 200) }, 1);
-        let msg = mgr.binder_recv(BinderDomain::Binder, mgr_pid).unwrap().unwrap();
+        let mut pfd = [wc_unix_ipc::PollEntry::new(mgr_wake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 200).unwrap(), 1);
+        let msg = mgr
+            .binder_recv(BinderDomain::Binder, mgr_pid)
+            .unwrap()
+            .unwrap();
         assert!(!msg.is_reply);
         assert_eq!(msg.code, 42);
         assert_eq!(msg.fds.len(), 1);
         let mut buf = [0u8; 6];
         assert_eq!(
+            // SAFETY: The destination buffer is writable for the requested byte count.
             unsafe { libc::read(msg.fds[0].as_raw_fd(), buf.as_mut_ptr().cast(), 6) },
             6
         );
         assert_eq!(&buf, b"lepton");
 
         // Manager sends synchronous reply; app wakes and receives it.
-        mgr.binder_reply(BinderDomain::Binder, mgr_pid, 0, 0, 0, b"READY".as_slice(), &[], &[])
+        mgr.binder_reply(
+            BinderDomain::Binder,
+            mgr_pid,
+            0,
+            0,
+            0,
+            b"READY".as_slice(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut apfd = [wc_unix_ipc::PollEntry::new(app_wake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut apfd, 200).unwrap(), 1);
+        let rep = app
+            .binder_recv(BinderDomain::Binder, app_pid)
+            .unwrap()
             .unwrap();
-        let mut apfd = libc::pollfd {
-            fd: app_wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut apfd, 1, 200) }, 1);
-        let rep = app.binder_recv(BinderDomain::Binder, app_pid).unwrap().unwrap();
         assert!(rep.is_reply);
         assert_eq!(rep.payload, b"READY");
 
@@ -1502,8 +1511,10 @@ mod tests {
         let mut raw_write_fds = Vec::new();
         for tag in [b"bufA", b"bufB", b"sync"] {
             let mut p = [0i32; 2];
+            // SAFETY: The output array contains exactly two writable descriptor slots.
             assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
             assert_eq!(
+                // SAFETY: The source buffer is readable for the supplied byte count.
                 unsafe { libc::write(p[1], tag.as_ptr().cast(), tag.len()) },
                 tag.len() as isize
             );
@@ -1548,15 +1559,12 @@ mod tests {
             )
             .unwrap();
         for fd in raw_read_fds.into_iter().chain(raw_write_fds) {
+            // SAFETY: This scope owns the raw descriptor and does not use it after close.
             unsafe { libc::close(fd) };
         }
 
-        let mut pfd = libc::pollfd {
-            fd: hw_wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 200) }, 1);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(hw_wake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 200).unwrap(), 1);
         let msg = hwmgr
             .binder_recv_v2(BinderDomain::HwBinder, hw_cid, hwmgr_pid, 6001)
             .unwrap()
@@ -1572,6 +1580,7 @@ mod tests {
         for (i, expected) in [b"bufA", b"bufB", b"sync"].iter().enumerate() {
             let mut b = [0u8; 4];
             assert_eq!(
+                // SAFETY: The destination buffer is writable for the requested byte count.
                 unsafe { libc::read(msg.fds[i].as_raw_fd(), b.as_mut_ptr().cast(), 4) },
                 4
             );
@@ -1836,6 +1845,7 @@ mod tests {
 
         // Drain mgr_wake before subscribing.
         let mut drain = [0u8; 64];
+        // SAFETY: The destination buffer is writable for the requested byte count.
         while unsafe { libc::read(mgr_wake.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) }
             > 0
         {}
@@ -1853,12 +1863,8 @@ mod tests {
         // Simulate hwcomposer crashing (drop socket without OP_EXIT or binder_close).
         drop(svc);
 
-        let mut pfd = libc::pollfd {
-            fd: mgr_wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 500) }, 1);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(mgr_wake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
         let msg = mgr
             .binder_recv_v2(BinderDomain::Binder, mgr_cid, mgr_pid, 8001)
             .unwrap()
@@ -1998,8 +2004,10 @@ mod tests {
         let mut w_fds = Vec::with_capacity(N_FDS);
         for i in 0..N_FDS {
             let mut p = [0i32; 2];
+            // SAFETY: The output array contains exactly two writable descriptor slots.
             assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
             let b = [i as u8];
+            // SAFETY: The source buffer is readable for the supplied byte count.
             assert_eq!(unsafe { libc::write(p[1], b.as_ptr().cast(), 1) }, 1);
             r_fds.push(p[0]);
             w_fds.push(p[1]);
@@ -2032,6 +2040,7 @@ mod tests {
         )
         .unwrap();
         for fd in r_fds.into_iter().chain(w_fds) {
+            // SAFETY: This scope owns the raw descriptor and does not use it after close.
             unsafe { libc::close(fd) };
         }
 
@@ -2045,6 +2054,7 @@ mod tests {
             assert_eq!(idx, i as u32);
             let mut b = [0u8; 1];
             assert_eq!(
+                // SAFETY: The destination buffer is writable for the requested byte count.
                 unsafe { libc::read(msg.fds[i].as_raw_fd(), b.as_mut_ptr().cast(), 1) },
                 1
             );
@@ -2367,7 +2377,15 @@ mod tests {
         assert_eq!(dumb_mmap.size, size);
         let pattern = [0xdeu8, 0xad, 0xbe, 0xef];
         assert_eq!(
-            unsafe { libc::pwrite(dumb_mmap.backing_fd.as_raw_fd(), pattern.as_ptr().cast(), 4, 0) },
+            // SAFETY: The source slice covers the requested byte count for the entire call.
+            unsafe {
+                libc::pwrite(
+                    dumb_mmap.backing_fd.as_raw_fd(),
+                    pattern.as_ptr().cast(),
+                    4,
+                    0,
+                )
+            },
             4
         );
 
@@ -2487,6 +2505,7 @@ mod tests {
                 .expect("dumb backing fd");
             let mut verify = [0u8; 4];
             assert_eq!(
+                // SAFETY: The output buffer covers the requested byte count at this offset.
                 unsafe { libc::pread(presenter_fd.as_raw_fd(), verify.as_mut_ptr().cast(), 4, 0) },
                 4
             );
@@ -2494,13 +2513,9 @@ mod tests {
         }
 
         // Wake pipe signaled and OP_DRM_READ_EVENTS delivers 32-byte DRM_EVENT_FLIP_COMPLETE.
-        let mut pfd = libc::pollfd {
-            fd: comp_wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 200) }, 1);
-        assert_ne!(pfd.revents & libc::POLLIN, 0);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(comp_wake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 200).unwrap(), 1);
+        assert_ne!(pfd[0].revents & libc::POLLIN, 0);
         assert_eq!(
             comp.drm_poll_fd(fh).unwrap(),
             (libc::POLLIN | libc::POLLRDNORM) as u32
@@ -2566,11 +2581,11 @@ mod tests {
             record: String::new(),
         };
         let encoded = token.encode();
-        let native_fd = crate::drm::create_unlinked_file(b"/tmp/wc-test-prime-XXXXXX\0", token.size)
-            .unwrap();
+        let native_fd =
+            crate::drm::create_unlinked_file(b"/tmp/wc-test-prime-XXXXXX\0", token.size).unwrap();
         crate::drm::pwrite_all(native_fd.as_raw_fd(), &encoded, 0).unwrap();
-        let mut orig_st: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::fstat(native_fd.as_raw_fd(), &mut orig_st) }, 0);
+        use std::os::unix::fs::MetadataExt;
+        let orig_st = std::fs::File::from(native_fd.try_clone().unwrap()).metadata().unwrap();
 
         // Client 1 (renderD128): PRIME_FD_TO_HANDLE
         let mut rmem = MockGuestMem::new();
@@ -2609,9 +2624,11 @@ mod tests {
         assert!(!export.is_dumb);
         assert_eq!(export.token_bytes, encoded);
         assert_eq!(export.dumb_size, token.size);
-        let mut exp_st: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::fstat(export.fd.as_raw_fd(), &mut exp_st) }, 0);
-        assert_eq!((exp_st.st_dev, exp_st.st_ino), (orig_st.st_dev, orig_st.st_ino));
+        let exp_st = std::fs::File::from(export.fd.try_clone().unwrap()).metadata().unwrap();
+        assert_eq!(
+            (exp_st.dev(), exp_st.ino()),
+            (orig_st.dev(), orig_st.ino())
+        );
 
         // Client 2 (card0): import exported PRIME fd -> ADDFB2 succeeds using shared GEM object!
         let mut cmem = MockGuestMem::new();
@@ -2658,9 +2675,11 @@ mod tests {
             .unwrap()
             .prime_fd_by_nonce(&token.nonce)
             .expect("retained prime fd");
-        let mut ret_st: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::fstat(retained.as_raw_fd(), &mut ret_st) }, 0);
-        assert_eq!((ret_st.st_dev, ret_st.st_ino), (orig_st.st_dev, orig_st.st_ino));
+        let ret_st = std::fs::File::from(retained.try_clone().unwrap()).metadata().unwrap();
+        assert_eq!(
+            (ret_st.dev(), ret_st.ino()),
+            (orig_st.dev(), orig_st.ino())
+        );
         assert!(matches!(
             daemon.shared_drm().gem_object(export.gem_id).map(|g| g.backing),
             Some(GemBacking::Prime(ref t)) if t.nonce == token.nonce
@@ -2775,6 +2794,7 @@ mod tests {
         assert_eq!(sent, 2);
 
         let mut kbuf = [0u8; 2048];
+        // SAFETY: The receive buffer is writable for the supplied length.
         let kn = unsafe { libc::recv(kfd.as_raw_fd(), kbuf.as_mut_ptr().cast(), kbuf.len(), 0) };
         assert!(kn > 0);
         let ktext = String::from_utf8_lossy(&kbuf[..kn as usize]);
@@ -2782,6 +2802,7 @@ mod tests {
         assert!(ktext.contains("SUBSYSTEM=drm\0"));
 
         let mut ubuf = [0u8; 2048];
+        // SAFETY: The receive buffer is writable for the supplied length.
         let un = unsafe { libc::recv(ufd.as_raw_fd(), ubuf.as_mut_ptr().cast(), ubuf.len(), 0) };
         assert!(un as usize > UDEV_MONITOR_HEADER_SIZE);
         let umsg = &ubuf[..un as usize];
@@ -2893,13 +2914,9 @@ mod tests {
         }
 
         // Keyboard wake pipe + read exact 24-byte LinuxInputEvent records ending in SYN_REPORT.
-        let mut kpfd = libc::pollfd {
-            fd: kwake2.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut kpfd, 1, 200) }, 1);
-        assert_ne!(kpfd.revents & libc::POLLIN, 0);
+        let mut kpfd = [wc_unix_ipc::PollEntry::new(kwake2.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut kpfd, 200).unwrap(), 1);
+        assert_ne!(kpfd[0].revents & libc::POLLIN, 0);
         assert_eq!(
             comp.evdev_poll(kbd_id).unwrap(),
             (libc::POLLIN | libc::POLLRDNORM) as u32
@@ -2916,13 +2933,9 @@ mod tests {
         assert_eq!((kevs[3].type_, kevs[3].code, kevs[3].value), (EV_SYN, SYN_REPORT, 0));
 
         // Pointer wake pipe + read abs motion, button, and wheel batches.
-        let mut ppfd = libc::pollfd {
-            fd: pwake2.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut ppfd, 1, 200) }, 1);
-        assert_ne!(ppfd.revents & libc::POLLIN, 0);
+        let mut ppfd = [wc_unix_ipc::PollEntry::new(pwake2.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut ppfd, 200).unwrap(), 1);
+        assert_ne!(ppfd[0].revents & libc::POLLIN, 0);
         let praw = comp.evdev_read(ptr_id, 480).unwrap();
         let pevs: Vec<LinuxInputEvent> = praw
             .chunks_exact(24)
@@ -2953,13 +2966,9 @@ mod tests {
         logind
             .evdev_ioctl(kbd_id, EVIOCREVOKE, &0i32.to_le_bytes(), 0)
             .unwrap();
-        let mut hup_pfd = libc::pollfd {
-            fd: kwake2.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut hup_pfd, 1, 200) }, 1);
-        assert_ne!(hup_pfd.revents & libc::POLLHUP, 0);
+        let mut hup_pfd = [wc_unix_ipc::PollEntry::new(kwake2.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut hup_pfd, 200).unwrap(), 1);
+        assert_ne!(hup_pfd[0].revents & libc::POLLHUP, 0);
         assert_eq!(
             comp.evdev_poll(kbd_id).unwrap(),
             (libc::POLLHUP | libc::POLLERR) as u32
@@ -3048,14 +3057,18 @@ mod tests {
         let make_pair = || {
             let mut fds = [-1i32; 2];
             assert_eq!(
+                // SAFETY: The output array contains two writable socket descriptor slots.
                 unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) },
                 0
             );
+            // SAFETY: The successful syscall transferred a fresh descriptor, adopted exactly once.
             unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
         };
         let recv_nb = |fd: i32| -> Option<Vec<u8>> {
             let mut buf = vec![0u8; 2048];
-            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+            // SAFETY: The receive buffer is writable for the supplied length.
+            let n =
+                unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
             if n > 0 {
                 buf.truncate(n as usize);
                 Some(buf)

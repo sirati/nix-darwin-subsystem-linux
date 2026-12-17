@@ -92,6 +92,7 @@ in pkgs.writeTextFile {
       plutil -create xml1 "$plist"
       plutil -insert Label -string "$label" "$plist"
       plutil -insert LimitLoadToSessionType -string Aqua "$plist"
+      plutil -insert ProcessType -string Interactive "$plist"
       plutil -insert ProgramArguments -json '[]' "$plist"
       args=( ${compositorRunner}/bin/wc-hl-compositor-run "$runtime" "$wayland" "$gpu" )
       for i in "''${!args[@]}"; do plutil -insert "ProgramArguments.$i" -string "''${args[$i]}" "$plist"; done

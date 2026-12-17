@@ -115,14 +115,14 @@ impl Token {
         if b[..8] != MAGIC {
             return Err(TokenError::BadMagic);
         }
-        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(crate::field(b, o));
         let version = u32_at(8);
         if version != VERSION_1 && version != VERSION {
             return Err(TokenError::BadVersion(version));
         }
         let hdr_len = u32_at(12) as usize;
-        let size = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let nonce: [u8; 16] = b[24..40].try_into().unwrap();
+        let size = u64::from_le_bytes(crate::field(b, 16));
+        let nonce: [u8; 16] = crate::field(b, 24);
         let name_len = u32_at(40) as usize;
         if name_len > MAX_NAME || b.len() < hdr_len || hdr_len < FIXED + name_len {
             return Err(TokenError::BadLength);

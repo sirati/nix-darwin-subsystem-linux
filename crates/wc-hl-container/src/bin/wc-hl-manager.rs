@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Standalone native container manager daemon for Hyper Linux.
 //!
 //! Usage:
@@ -156,7 +160,7 @@ where
             "--sync-linux-apps-once" => {
                 let dir = match args.peek() {
                     Some(next) if !next.starts_with("--") && !next.trim().is_empty() => {
-                        PathBuf::from(args.next().unwrap())
+                        PathBuf::from(args.next().ok_or("missing app directory")?)
                     }
                     _ => default_mac_apps_dir(),
                 };
@@ -285,6 +289,7 @@ extern "C" fn on_signal(_sig: libc::c_int) {
     let fd = SIG_WAKE_WR.load(Ordering::Acquire);
     if fd >= 0 {
         let b: u8 = 1;
+        // SAFETY: The source buffer is readable for the supplied byte count.
         unsafe {
             libc::write(fd, (&b as *const u8).cast(), 1);
         }
@@ -371,24 +376,21 @@ fn main() {
     }
 
     let host_exec_cfg = resolve_host_exec_config(&parsed);
-    let socket_path = parsed
-        .socket
-        .expect("socket required when not running --sync-linux-apps-once");
+    let Some(socket_path) = parsed.socket else {
+        eprintln!("socket required when not running --sync-linux-apps-once");
+        std::process::exit(2);
+    };
 
-    let mut sig_pipe = [-1 as libc::c_int; 2];
-    if unsafe { libc::pipe(sig_pipe.as_mut_ptr()) } == 0 {
-        for &fd in &sig_pipe {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-        SIG_WAKE_WR.store(sig_pipe[1], Ordering::Release);
-    }
+    use std::os::fd::{AsFd, AsRawFd};
+    let sig_pipe = std::io::pipe().ok().and_then(|(reader, writer)| {
+        wc_unix_ipc::set_nonblocking(reader.as_fd(), true).ok()?;
+        wc_unix_ipc::set_nonblocking(writer.as_fd(), true).ok()?;
+        SIG_WAKE_WR.store(writer.as_raw_fd(), Ordering::Release);
+        Some((reader, writer))
+    });
 
+    // SAFETY: rlimit points to initialized storage. Both signal handlers have
+    // the C signal ABI and limit their work to atomics and write(2).
     unsafe {
         let mut rl = libc::rlimit {
             rlim_cur: 0,
@@ -408,6 +410,10 @@ fn main() {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
 
+    let _network = wc_hl_container::net::start(&socket_path).unwrap_or_else(|e| {
+        eprintln!("wc-hl-manager: network broker startup failed: {e}");
+        std::process::exit(1);
+    });
     let daemon = match ContainerDaemon::spawn_with_host_exec(
         parsed.name.clone(),
         socket_path.clone(),
@@ -512,26 +518,14 @@ fn main() {
 
     // Block with 0 wakeups/sec until SIGINT/SIGTERM arrives on the self-pipe.
     while !STOP.load(Ordering::Acquire) {
-        if sig_pipe[0] >= 0 {
-            let mut pfd = libc::pollfd {
-                fd: sig_pipe[0],
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            unsafe {
-                libc::poll(&mut pfd, 1, -1);
-            }
+        if let Some((reader, _)) = &sig_pipe {
+            let mut entries = [wc_unix_ipc::PollEntry::new(reader.as_fd(), libc::POLLIN)];
+            let _ = wc_unix_ipc::poll_fds(&mut entries, -1);
         } else {
             thread::sleep(Duration::from_secs(1));
         }
     }
-    if sig_pipe[0] >= 0 {
-        SIG_WAKE_WR.store(-1, Ordering::Release);
-        unsafe {
-            libc::close(sig_pipe[0]);
-            libc::close(sig_pipe[1]);
-        }
-    }
+    SIG_WAKE_WR.store(-1, Ordering::Release);
     if let Some(handle) = sync_handle {
         handle.stop();
     }

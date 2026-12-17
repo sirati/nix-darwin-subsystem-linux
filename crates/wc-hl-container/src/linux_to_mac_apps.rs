@@ -587,12 +587,24 @@ pub fn png_dimensions(png_bytes: &[u8]) -> Result<(u32, u32), String> {
     if png_bytes.len() < 24 || &png_bytes[..8] != PNG_MAGIC {
         return Err("invalid PNG header".into());
     }
-    let chunk_len = u32::from_be_bytes(png_bytes[8..12].try_into().unwrap());
+    let chunk_len = u32::from_be_bytes(
+        png_bytes[8..12]
+            .try_into()
+            .map_err(|_| "truncated PNG header")?,
+    );
     if chunk_len < 13 || &png_bytes[12..16] != b"IHDR" {
         return Err("PNG missing IHDR chunk".into());
     }
-    let width = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
-    let height = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
+    let width = u32::from_be_bytes(
+        png_bytes[16..20]
+            .try_into()
+            .map_err(|_| "truncated PNG header")?,
+    );
+    let height = u32::from_be_bytes(
+        png_bytes[20..24]
+            .try_into()
+            .map_err(|_| "truncated PNG header")?,
+    );
     if width == 0 || height == 0 {
         return Err("PNG has zero dimension".into());
     }
@@ -1161,7 +1173,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
             self.bytes.get(self.pos).copied()
         }
 
-        fn expect(&mut self, b: u8) -> Result<(), String> {
+        fn expect_byte(&mut self, b: u8) -> Result<(), String> {
             self.skip_ws();
             if self.bytes.get(self.pos) == Some(&b) {
                 self.pos += 1;
@@ -1172,7 +1184,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
         }
 
         fn parse_string(&mut self) -> Result<String, String> {
-            self.expect(b'"')?;
+            self.expect_byte(b'"')?;
             let mut out = String::new();
             while self.pos < self.bytes.len() {
                 let b = self.bytes[self.pos];
@@ -1214,7 +1226,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
                     let start = self.pos - 1;
                     let rest = std::str::from_utf8(&self.bytes[start..])
                         .map_err(|e| format!("invalid UTF-8 in JSON: {e}"))?;
-                    let ch = rest.chars().next().unwrap();
+                    let ch = rest.chars().next().ok_or("truncated JSON string")?;
                     out.push(ch);
                     self.pos = start + ch.len_utf8();
                 }
@@ -1236,7 +1248,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
         }
 
         fn parse_object(&mut self) -> Result<DockAction, String> {
-            self.expect(b'{')?;
+            self.expect_byte(b'{')?;
             let mut id = String::new();
             let mut title = String::new();
             let mut key = String::new();
@@ -1247,7 +1259,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
             if self.peek() != Some(b'}') {
                 loop {
                     let field = self.parse_string()?;
-                    self.expect(b':')?;
+                    self.expect_byte(b':')?;
                     match field.as_str() {
                         "id" => id = self.parse_string()?,
                         "title" => title = self.parse_string()?,
@@ -1271,7 +1283,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
                     }
                 }
             }
-            self.expect(b'}')?;
+            self.expect_byte(b'}')?;
             Ok(DockAction {
                 id,
                 title,
@@ -1287,7 +1299,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
         bytes: input.as_bytes(),
         pos: 0,
     };
-    p.expect(b'[')?;
+    p.expect_byte(b'[')?;
     let mut items = Vec::new();
     if p.peek() != Some(b']') {
         loop {
@@ -1299,7 +1311,7 @@ pub fn parse_dock_actions_json(input: &str) -> Result<Vec<DockAction>, String> {
             }
         }
     }
-    p.expect(b']')?;
+    p.expect_byte(b']')?;
     Ok(items)
 }
 

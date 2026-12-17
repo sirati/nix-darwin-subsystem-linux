@@ -30,6 +30,11 @@ fn os<T>(x: io::Result<T>) -> Result<T> {
 impl Worker {
     fn spawn(path: &FsPath, n: u64, i: &NetIface) -> io::Result<Self> {
         let (a, b) = UnixStream::pair()?;
+        // A worker inheriting Seatbelt can stall before its ready frame.
+        // Leave time for the manager to receive the error on its own stream.
+        let limit = Some(std::time::Duration::from_millis(500));
+        a.set_read_timeout(limit)?;
+        a.set_write_timeout(limit)?;
         let kind = match i.kind {
             IfaceKind::Loopback if i.host.is_none() => "lo",
             IfaceKind::Loopback | IfaceKind::HostNic => "host",
@@ -66,8 +71,11 @@ impl Worker {
         Ok(w)
     }
     fn call(&self, f: &mut Frame, fd: Option<RawFd>) -> Result<Option<OwnedFd>> {
-        os(send(&self.s, f, fd))?;
-        let (r, file) = os(recv(&self.s))?;
+        let (r, file) = os(send(&self.s, f, fd)
+            .and_then(|()| recv(&self.s))
+            .inspect_err(|_| {
+                let _ = self.s.shutdown(std::net::Shutdown::Both);
+            }))?;
         if (f.op, f.id) != (r.op, r.id) || r.status == i16::MIN {
             return Err(71);
         }
@@ -82,16 +90,20 @@ impl Worker {
 struct Broker {
     path: PathBuf,
     sw: Switch,
+    // Only host workers have interface-specific state (bound ifindex and
+    // listeners). Virtual requests carry their own socket or ICMP packet.
+    virtual_worker: Worker,
     workers: BTreeMap<Key, Worker>,
     pending: BTreeMap<Endpoint, VecDeque<(OwnedFd, SocketAddr)>>,
     udp: BTreeMap<Endpoint, (UnixDatagram, UnixDatagram)>,
     listeners: BTreeMap<SocketAddr, Key>,
+    policies: BTreeMap<String, bool>,
 }
 impl Broker {
     fn sync(&mut self) -> Result<()> {
         let mut new = BTreeMap::new();
         for (&n, s) in self.sw.spaces() {
-            for i in &s.interfaces {
+            for i in s.interfaces.iter().filter(|i| i.host.is_some()) {
                 let key = (n, i.index);
                 if self
                     .workers
@@ -103,14 +115,21 @@ impl Broker {
                 new.insert(key, os(Worker::spawn(&self.path, n, i))?);
             }
         }
-        self.workers
-            .retain(|&(n, index), _| self.sw.snapshot(n).is_ok_and(|s| s.iface(index).is_some()));
+        self.workers.retain(|&(n, index), _| {
+            self.sw
+                .snapshot(n)
+                .is_ok_and(|s| s.iface(index).is_some_and(|i| i.host.is_some()))
+        });
         self.workers.extend(new);
         self.pending.retain(|e, _| self.sw.endpoints.contains(e));
         self.udp.retain(|e, _| self.sw.endpoints.contains(e));
         Ok(())
     }
     fn call(&self, key: Key, f: &mut Frame, fd: Option<RawFd>) -> Result<Option<OwnedFd>> {
+        let iface = self.sw.snapshot(key.0)?.iface(key.1).ok_or(19)?;
+        if iface.host.is_none() {
+            return self.virtual_worker.call(f, fd);
+        }
         self.workers.get(&key).ok_or(19)?.call(f, fd)
     }
     fn host(&self, a: SocketAddr) -> Result<Key> {
@@ -124,6 +143,18 @@ impl Broker {
             .ok_or(101)?;
         Ok((0, i.index))
     }
+    fn apply_policy(&mut self, name: &str, internal: bool) -> Result<()> {
+        if let Some(i) = self
+            .sw
+            .snapshot(0)?
+            .interfaces
+            .iter()
+            .find(|i| i.kind == IfaceKind::Bridge && i.name == name)
+        {
+            self.sw.set_internal(0, i.index, internal)?;
+        }
+        Ok(())
+    }
     fn netlink(&mut self, f: &mut Frame) -> Result<()> {
         let count = num(&f.data)? as usize;
         let mut data = &f.data[4..];
@@ -132,7 +163,7 @@ impl Broker {
             let pair = data.get(..12).ok_or(22)?;
             map.insert(
                 num(pair)?,
-                u64::from_le_bytes(pair[4..].try_into().unwrap()),
+                u64::from_le_bytes(pair[4..].try_into().map_err(|_| 22)?),
             );
             data = &data[12..]
         }
@@ -154,6 +185,13 @@ impl Broker {
                         out.extend(plan.encode())
                     }
                     Ok(None) => {
+                        if f.ns == 0
+                            && let Body::Link(link) = &m.body
+                            && let Some(name) = &link.name
+                            && let Some(&internal) = self.policies.get(name)
+                        {
+                            self.apply_policy(name, internal)?;
+                        }
                         if m.flags & 4 != 0 {
                             out.extend(ack(m, 0))
                         }
@@ -176,6 +214,20 @@ impl Broker {
                 self.sw.destroy(n)?
             }
             OP_NET_HOST_REFRESH => self.sw.refresh(os(host_darwin::scan())?)?,
+            OP_NET_BRIDGE_POLICY if n == 0 => {
+                let (&flag, name) = f.data.split_first().ok_or(22)?;
+                let name = std::str::from_utf8(name).map_err(|_| 22)?;
+                if flag > 1
+                    || name.is_empty()
+                    || name.len() >= 16
+                    || name.contains(['/', '\0', '\n'])
+                {
+                    return Err(22);
+                }
+                self.apply_policy(name, flag == 1)?;
+                self.policies.insert(name.into(), flag == 1);
+                f.data.clear();
+            }
             OP_NET_INTERNAL => {
                 let idx = num(&f.data)?;
                 let value = *f.data.get(4).ok_or(22)?;
@@ -244,6 +296,57 @@ impl Broker {
         let tcp = (n, Transport::Tcp, a);
         let udp = (n, Transport::Udp, a);
         match f.op {
+            OP_NET_CHECK_BIND => {
+                if !a.ip().is_unspecified()
+                    && !self
+                        .sw
+                        .snapshot(n)?
+                        .interfaces
+                        .iter()
+                        .any(|i| i.owns(a.ip()))
+                {
+                    return Err(99);
+                }
+                match f.data.get(24..) {
+                    Some([]) => f.data.clear(),
+                    Some([proto @ (6 | 17)]) if n != 0 => {
+                        let transport = if *proto == 6 {
+                            Transport::Tcp
+                        } else {
+                            Transport::Udp
+                        };
+                        let mut local = a;
+                        if local.port() == 0 {
+                            let port = (32768..=60999)
+                                .find(|port| {
+                                    !self.sw.endpoints.iter().any(|(ns, t, x)| {
+                                        *ns == n && *t == transport && x.port() == *port
+                                    })
+                                })
+                                .ok_or(98)?;
+                            local.set_port(port);
+                        }
+                        self.sw.bind((n, transport, local))?;
+                        f.data = address(local).to_vec();
+                    }
+                    _ => return Err(22),
+                }
+            }
+            OP_NET_PATH => {
+                let (ns, index) = match self.sw.path(n, a.ip())? {
+                    Path::Host(i) => (0, i),
+                    Path::Local(ns, i) => (ns, i),
+                };
+                f.data = self
+                    .sw
+                    .snapshot(ns)?
+                    .iface(index)
+                    .ok_or(19)?
+                    .host
+                    .unwrap_or(0)
+                    .to_le_bytes()
+                    .to_vec();
+            }
             OP_NET_TCP_LISTEN => {
                 self.sw.bind(tcp)?;
                 if n == 0
@@ -442,22 +545,40 @@ pub fn run() -> io::Result<()> {
     let path = std::env::current_exe()?.with_file_name("wc-net-iface");
     let profile = sandbox_policy::coordinator(path.to_str().ok_or(io::ErrorKind::InvalidInput)?)
         .ok_or(io::ErrorKind::InvalidInput)?;
+    // A child launched after sandbox() inherits the coordinator's Darwin
+    // restrictions and can exit before sending its own sandbox-ready frame.
+    // Start the stateless, network-denied worker before entering Seatbelt.
+    // Namespace creation and veth/bridge changes then need no child launch.
+    let virtual_worker = Worker::spawn(
+        &path,
+        0,
+        &NetIface::new(1, "lo".into(), IfaceKind::Loopback),
+    )?;
     let mut b = Broker {
+        virtual_worker,
         path,
         sw: Switch::new(mode),
         workers: BTreeMap::new(),
         pending: BTreeMap::new(),
         udp: BTreeMap::new(),
         listeners: BTreeMap::new(),
+        policies: BTreeMap::new(),
     };
     b.sw.refresh(host_darwin::scan()?)
         .map_err(io::Error::from_raw_os_error)?;
     b.sync().map_err(io::Error::from_raw_os_error)?;
     sandbox(&profile)?;
+    let mut scanned = std::time::Instant::now();
     loop {
-        let mut fds = vec![ctl.as_raw_fd()];
+        let mut fds = vec![ctl.as_raw_fd(), b.virtual_worker.s.as_raw_fd()];
         fds.extend(b.workers.values().map(|w| w.s.as_raw_fd()));
         let ready = events.wait(&fds)?;
+        if ready.contains(&b.virtual_worker.s.as_raw_fd()) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "virtual network worker exited",
+            ));
+        }
         if ready.iter().any(|&fd| fd != ctl.as_raw_fd()) {
             b.workers.retain(|_, w| !ready.contains(&w.s.as_raw_fd()));
             b.sync().map_err(io::Error::from_raw_os_error)?;
@@ -471,6 +592,23 @@ pub fn run() -> io::Result<()> {
         };
         if extra.is_some() || f.status != 0 {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        if f.ns == 0
+            && matches!(
+                f.op,
+                OP_NET_QUERY | OP_NET_MUTATE | OP_NET_VFS_READ | OP_NET_IOCTL | OP_NET_PATH
+            )
+            && scanned.elapsed().as_secs() >= 2
+        {
+            let old = b.sw.clone();
+            if os(host_darwin::scan())
+                .and_then(|host| b.sw.refresh(host))
+                .and_then(|()| b.sync())
+                .is_err()
+            {
+                b.sw = old;
+            }
+            scanned = std::time::Instant::now();
         }
         let topology = matches!(
             f.op,

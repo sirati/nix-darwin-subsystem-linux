@@ -168,7 +168,7 @@ pub fn parse_sasl_line(line: &str) -> SaslResponse {
 }
 
 fn current_euid() -> u32 {
-    unsafe { libc::geteuid() as u32 }
+    wc_unix_ipc::current_euid()
 }
 
 // ----------------------------------------------------- D-Bus binary codec ---
@@ -376,7 +376,9 @@ impl<'a> DbusReader<'a> {
                 "truncated D-Bus u16",
             ));
         }
-        let b: [u8; 2] = self.buf[self.pos..self.pos + 2].try_into().unwrap();
+        let b: [u8; 2] = self.buf[self.pos..self.pos + 2]
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         self.pos += 2;
         Ok(self.endian.u16_from_bytes(b))
     }
@@ -393,7 +395,9 @@ impl<'a> DbusReader<'a> {
                 "truncated D-Bus u32",
             ));
         }
-        let b: [u8; 4] = self.buf[self.pos..self.pos + 4].try_into().unwrap();
+        let b: [u8; 4] = self.buf[self.pos..self.pos + 4]
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         self.pos += 4;
         Ok(self.endian.u32_from_bytes(b))
     }
@@ -410,7 +414,9 @@ impl<'a> DbusReader<'a> {
                 "truncated D-Bus u64",
             ));
         }
-        let b: [u8; 8] = self.buf[self.pos..self.pos + 8].try_into().unwrap();
+        let b: [u8; 8] = self.buf[self.pos..self.pos + 8]
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         self.pos += 8;
         Ok(self.endian.u64_from_bytes(b))
     }
@@ -821,15 +827,27 @@ impl DbusMessage {
                 format!("unsupported D-Bus protocol version {version}"),
             ));
         }
-        let body_len = endian.u32_from_bytes(buf[4..8].try_into().unwrap()) as usize;
-        let serial = endian.u32_from_bytes(buf[8..12].try_into().unwrap());
+        let body_len = endian.u32_from_bytes(
+            buf[4..8]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
+        let serial = endian.u32_from_bytes(
+            buf[8..12]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
         if serial == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "D-Bus message has invalid serial 0",
             ));
         }
-        let fields_len = endian.u32_from_bytes(buf[12..16].try_into().unwrap()) as usize;
+        let fields_len = endian.u32_from_bytes(
+            buf[12..16]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ) as usize;
 
         let fields_end = 16usize
             .checked_add(fields_len)
@@ -1141,7 +1159,7 @@ fn decode_window_state_args(
                 while r.position() < end {
                     vals.push(r.get_i32()?);
                 }
-                vals.chunks_exact(4)
+                vals.as_chunks::<4>().0.iter()
                     .map(|c| Rect::new(c[0], c[1], c[2], c[3]))
                     .filter(Rect::has_positive_size)
                     .collect()
@@ -2655,6 +2673,7 @@ mod tests {
                 };
                 // Use -1 once Ready (0 Hz idle), bounded only by test deadline safety.
                 let timeout = if dbus.is_ready() { 2000 } else { 250 };
+                // SAFETY: poll receives one initialized, writable pollfd and a count of one.
                 unsafe {
                     libc::poll(&mut pfd, 1, timeout);
                 }

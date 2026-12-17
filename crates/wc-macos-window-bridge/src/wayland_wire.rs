@@ -1,4 +1,4 @@
-//! Minimal, zero-dependency Wayland binary wire client over Unix domain
+//! Minimal Wayland binary wire client over Unix domain
 //! sockets with `SCM_RIGHTS` file-descriptor passing.
 //!
 //! Covers the exact protocol subset needed by the macOS window proxy:
@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -80,7 +80,11 @@ impl<'a> WireReader<'a> {
         if self.pos + 4 > self.buf.len() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated u32"));
         }
-        let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+        let v = u32::from_le_bytes(
+            self.buf[self.pos..self.pos + 4]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        );
         self.pos += 4;
         Ok(v)
     }
@@ -155,122 +159,57 @@ pub fn encode_frame(object_id: u32, opcode: u16, payload: &[u8]) -> io::Result<V
 
 // --------------------------------------------------- Low-level SCM_RIGHTS ---
 
-#[cfg(unix)]
-pub fn send_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
-    let mut offset = 0usize;
-    let mut fds_sent = fds.is_empty();
-
-    while offset < data.len() {
-        let slice = &data[offset..];
-        let mut iov = libc::iovec {
-            iov_base: slice.as_ptr() as *mut libc::c_void,
-            iov_len: slice.len(),
-        };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-
-        let mut cmsg_buf = [0u8; 256];
-        if !fds_sent {
-            let fds_bytes = std::mem::size_of_val(fds);
-            let space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize;
-            if space > cmsg_buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "too many fds for single SCM_RIGHTS message",
-                ));
-            }
-            msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = space as _;
-            unsafe {
-                let cmsg = libc::CMSG_FIRSTHDR(&msg);
-                (*cmsg).cmsg_level = libc::SOL_SOCKET;
-                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-                (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as _;
-                std::ptr::copy_nonoverlapping(
-                    fds.as_ptr() as *const u8,
-                    libc::CMSG_DATA(cmsg),
-                    fds_bytes,
-                );
-            }
-        }
-
-        let n = unsafe { libc::sendmsg(fd, &msg, 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "wayland socket closed during sendmsg",
-            ));
-        }
-        offset += n as usize;
-        fds_sent = true;
+// Keep raw descriptor borrows local to a synchronous syscall. The public
+// wire API accepts descriptor numbers owned by the caller.
+fn with_fd<T>(fd: i32, call: impl FnOnce(BorrowedFd<'_>) -> io::Result<T>) -> io::Result<T> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
     }
-    Ok(())
+    // SAFETY: the caller keeps the socket open through this call. The
+    // higher-ranked callback cannot return a borrow of the descriptor.
+    call(unsafe { BorrowedFd::borrow_raw(fd) })
 }
 
-#[cfg(unix)]
+// Keep the original 256-byte ancillary buffer limit.
+const MAX_RIGHTS: usize = (256 - size_of::<libc::cmsghdr>()) / size_of::<RawFd>();
+
+pub fn send_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    if fds.len() > MAX_RIGHTS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    with_fd(fd, |socket| {
+        if fds.iter().any(|&fd| fd < 0) {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        // SAFETY: the sender holds the rights through sendmsg. No borrow escapes.
+        let rights: Vec<_> = fds
+            .iter()
+            .map(|&fd| unsafe { BorrowedFd::borrow_raw(fd) })
+            .collect();
+        let mut rest = data;
+        let mut attached = rights.as_slice();
+        while !rest.is_empty() {
+            let n = wc_unix_ipc::send_with_fds(socket, rest, attached)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            rest = &rest[n..];
+            attached = &[];
+        }
+        Ok(())
+    })
+}
+
 pub fn recv_with_fds(
     fd: RawFd,
     buf: &mut [u8],
     out_fds: &mut VecDeque<OwnedFd>,
 ) -> io::Result<usize> {
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: buf.len(),
-    };
-    let mut cmsg_buf = [0u8; 256];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = cmsg_buf.len() as _;
-
-    loop {
-        let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        unsafe {
-            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-            while !cmsg.is_null() {
-                if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                    && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-                {
-                    let data_ptr = libc::CMSG_DATA(cmsg);
-                    let header_len = data_ptr as usize - cmsg as usize;
-                    let cmsg_len = (*cmsg).cmsg_len as usize;
-                    if cmsg_len >= header_len {
-                        let payload_bytes = cmsg_len - header_len;
-                        let count = payload_bytes / std::mem::size_of::<RawFd>();
-                        for i in 0..count {
-                            let mut raw_fd: RawFd = -1;
-                            std::ptr::copy_nonoverlapping(
-                                data_ptr.add(i * std::mem::size_of::<RawFd>()),
-                                (&mut raw_fd as *mut RawFd).cast::<u8>(),
-                                std::mem::size_of::<RawFd>(),
-                            );
-                            if raw_fd >= 0 {
-                                out_fds.push_back(OwnedFd::from_raw_fd(raw_fd));
-                            }
-                        }
-                    }
-                }
-                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-            }
-        }
-        return Ok(n as usize);
-    }
+    let (n, rights) = with_fd(fd, |socket| {
+        wc_unix_ipc::recv_with_fds(socket, buf, MAX_RIGHTS)
+    })?;
+    out_fds.extend(rights);
+    Ok(n)
 }
 
 // ------------------------------------------------------ Protocol opcodes ---
@@ -516,10 +455,16 @@ impl WaylandConnection {
     fn decode_buffered_messages(&mut self) -> io::Result<()> {
         let mut cursor = 0usize;
         while self.rx_bytes.len() - cursor >= 8 {
-            let object_id =
-                u32::from_le_bytes(self.rx_bytes[cursor..cursor + 4].try_into().unwrap());
-            let word1 =
-                u32::from_le_bytes(self.rx_bytes[cursor + 4..cursor + 8].try_into().unwrap());
+            let object_id = u32::from_le_bytes(
+                self.rx_bytes[cursor..cursor + 4]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            );
+            let word1 = u32::from_le_bytes(
+                self.rx_bytes[cursor + 4..cursor + 8]
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            );
             let size = (word1 >> 16) as usize;
             let opcode = (word1 & 0xffff) as u16;
             if size < 8 || !size.is_multiple_of(4) {
@@ -1072,76 +1017,13 @@ impl WaylandConnection {
 /// Create a zeroed anonymous shared-memory file descriptor of `size` bytes
 /// suitable for `wl_shm.create_pool`.
 pub fn create_zeroed_shm_fd(size: usize) -> io::Result<OwnedFd> {
-    let size = size.max(4);
-    #[cfg(target_os = "linux")]
-    {
-        let name = c"wc-macos-proxy-shm";
-        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        if unsafe { libc::ftruncate(owned.as_raw_fd(), size as libc::off_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(owned)
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = unsafe { libc::getpid() };
-        let path = format!("/tmp/wc-proxy-shm-{pid}-{seq}.bin\0");
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr().cast::<libc::c_char>(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        unsafe {
-            libc::unlink(path.as_ptr().cast::<libc::c_char>());
-        }
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        if unsafe { libc::ftruncate(owned.as_raw_fd(), size as libc::off_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(owned)
-    }
+    wc_unix_ipc::create_private_shm("wc-macos-proxy-shm", size.max(4))
 }
 
-/// Create an anonymous shared-memory file descriptor populated with `bytes`,
-/// suitable for `wl_shm.create_pool`.
+/// Create an anonymous shared-memory file populated with the supplied bytes.
 pub fn create_shm_fd_with_bytes(bytes: &[u8]) -> io::Result<OwnedFd> {
-    let fd = create_zeroed_shm_fd(bytes.len().max(4))?;
-    let mut off = 0usize;
-    while off < bytes.len() {
-        let n = unsafe {
-            libc::pwrite(
-                fd.as_raw_fd(),
-                bytes[off..].as_ptr().cast(),
-                bytes.len() - off,
-                off as libc::off_t,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "short pwrite to shm fd",
-            ));
-        }
-        off += n as usize;
-    }
-    Ok(fd)
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::from(create_zeroed_shm_fd(bytes.len())?);
+    file.write_all_at(bytes, 0)?;
+    Ok(file.into())
 }

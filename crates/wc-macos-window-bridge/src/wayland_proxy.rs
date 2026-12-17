@@ -20,8 +20,8 @@
 //!   focus/paste transitions with 0 Hz polling.
 
 use std::collections::HashMap;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -863,7 +863,10 @@ impl WaylandProxyClient {
         self.conn.surface_damage(wl_surface_id, 0, 0, w, h)?;
         self.conn.surface_commit(wl_surface_id)?;
 
-        let surface = self.surfaces.get_mut(&frame.cg_window_id).unwrap();
+        let surface = self
+            .surfaces
+            .get_mut(&frame.cg_window_id)
+            .ok_or(io::ErrorKind::NotFound)?;
         surface.render_mode = RenderMode::ZeroCopyScreenRecord;
         surface.width = w;
         surface.height = h;
@@ -1074,47 +1077,28 @@ impl WaylandProxyClient {
             return Ok(());
         };
 
-        let mut pipe_fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        let Ok((read_fd, write_fd)) = io::pipe() else {
             let _ = self.conn.data_control_offer_destroy(offer_id);
             return Ok(());
-        }
-        let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-        unsafe {
-            libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-            let fl = libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL);
-            if fl >= 0 {
-                libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
-            }
-        }
+        };
+        wc_unix_ipc::set_nonblocking(read_fd.as_fd(), true)?;
 
         self.conn
             .data_control_offer_receive(offer_id, &mime, write_fd.as_raw_fd())?;
         drop(write_fd);
         // Wait briefly (up to 100ms) for the Wayland clipboard owner to write into the pipe.
         let mut collected = Vec::new();
-        let mut pfd = libc::pollfd {
-            fd: read_fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut entries = [wc_unix_ipc::PollEntry::new(read_fd.as_fd(), libc::POLLIN)];
         let mut buf = [0u8; 4096];
         for _ in 0..8 {
-            let pr = unsafe { libc::poll(&mut pfd, 1, 20) };
-            if pr <= 0 {
+            if wc_unix_ipc::poll_fds(&mut entries, 20).unwrap_or(0) == 0 {
                 break;
             }
-            let n = unsafe {
-                libc::read(
-                    read_fd.as_raw_fd(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
+            let Ok(n) = (&read_fd).read(&mut buf) else {
+                break;
             };
             if n > 0 {
-                collected.extend_from_slice(&buf[..n as usize]);
+                collected.extend_from_slice(&buf[..n]);
                 if collected.len() >= 1024 * 1024 {
                     break;
                 }
@@ -1174,10 +1158,11 @@ impl WaylandProxyClient {
                     self.conn.send(msg.object_id, 1, &id.to_ne_bytes())?; // wl_seat.get_keyboard
                     self.native.keyboard = Some(id);
                 }
-                if (caps & opcodes::WL_SEAT_CAPABILITY_POINTER) != 0 && self.pointer_id.is_none() {
-                    if let Some(seat_id) = self.globals.seat_id {
-                        self.pointer_id = Some(self.conn.seat_get_pointer(seat_id)?);
-                    }
+                if (caps & opcodes::WL_SEAT_CAPABILITY_POINTER) != 0
+                    && self.pointer_id.is_none()
+                    && let Some(seat_id) = self.globals.seat_id
+                {
+                    self.pointer_id = Some(self.conn.seat_get_pointer(seat_id)?);
                 }
                 continue;
             }
@@ -1330,24 +1315,12 @@ impl WaylandProxyClient {
                             let mut r = WireReader::new(&msg.payload);
                             let _mime = r.get_string()?;
                             if let Some(fd) = self.conn.take_rx_fd()
-                                && let Some(text) =
-                                    self.clipboard.as_ref().and_then(|c| c.offered_utf8.as_deref())
+                                && let Some(text) = self
+                                    .clipboard
+                                    .as_ref()
+                                    .and_then(|c| c.offered_utf8.as_deref())
                             {
-                                let bytes = text.as_bytes();
-                                let mut off = 0usize;
-                                while off < bytes.len() {
-                                    let n = unsafe {
-                                        libc::write(
-                                            fd.as_raw_fd(),
-                                            bytes[off..].as_ptr().cast(),
-                                            bytes.len() - off,
-                                        )
-                                    };
-                                    if n <= 0 {
-                                        break;
-                                    }
-                                    off += n as usize;
-                                }
+                                let _ = std::fs::File::from(fd).write_all(text.as_bytes());
                             }
                         }
                         opcodes::DATA_CONTROL_SOURCE_EVT_CANCELLED => {
@@ -1438,8 +1411,8 @@ impl WaylandProxyClient {
                         let mut resizing = false;
                         let mut maximized = false;
                         let mut fullscreen = false;
-                        for chunk in states_raw.chunks_exact(4) {
-                            let s = u32::from_le_bytes(chunk.try_into().unwrap());
+                        for &chunk in states_raw.as_chunks::<4>().0 {
+                            let s = u32::from_le_bytes(chunk);
                             match s {
                                 opcodes::XDG_TOPLEVEL_STATE_MAXIMIZED => maximized = true,
                                 opcodes::XDG_TOPLEVEL_STATE_FULLSCREEN => fullscreen = true,
@@ -1477,7 +1450,10 @@ impl WaylandProxyClient {
                 self.conn.xdg_surface_ack_configure(msg.object_id, serial)?;
 
                 let (mode, focus_changed, event) = {
-                    let surf = self.surfaces.get_mut(&cg_id).unwrap();
+                    let surf = self
+                        .surfaces
+                        .get_mut(&cg_id)
+                        .ok_or(io::ErrorKind::NotFound)?;
                     let pending = surf.pending_configure.take().unwrap_or_default();
                     if pending.width > 0 {
                         surf.width = pending.width;
@@ -1611,7 +1587,6 @@ mod native_input {
             ...
         ) -> Event;
         fn CGEventPostToPid(pid: i32, event: Event);
-        fn CFRelease(value: *const c_void);
     }
     #[derive(Default)]
     pub(super) struct Input {
@@ -1621,16 +1596,17 @@ mod native_input {
         drag: Option<(u32, u32)>,
     }
     fn post(pid: i32, event: Event) {
-        if !event.is_null() {
-            unsafe {
-                CGEventPostToPid(pid, event);
-                CFRelease(event);
-            }
+        // SAFETY: each caller transfers one CGEventCreate result, possibly null.
+        if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(event) } {
+            // SAFETY: the retained event lives through this synchronous post.
+            unsafe { CGEventPostToPid(pid, event.as_ptr()) };
         }
     }
     impl Input {
         pub fn mouse(&mut self, id: u32, x: f64, y: f64, button: Option<(u32, bool)>) {
-            let (pid, rect, scale) = self.targets[&id];
+            let Some(&(pid, rect, scale)) = self.targets.get(&id) else {
+                return;
+            };
             let point = Point {
                 x: rect.x + x / scale,
                 y: rect.y + y / scale,
@@ -1651,6 +1627,7 @@ mod native_input {
                     None => (5, 0),
                 },
             };
+            // SAFETY: CoreGraphics accepts a null default source and the selected mouse event and button.
             post(pid, unsafe {
                 CGEventCreateMouseEvent(null_mut(), kind, point, button)
             });
@@ -1658,7 +1635,11 @@ mod native_input {
         pub fn scroll(&self, id: u32, axis: u32, value: f64) {
             let delta = -value.round() as i32;
             let (v, h) = if axis == 0 { (delta, 0) } else { (0, delta) };
-            post(self.targets[&id].0, unsafe {
+            let Some(&(pid, _, _)) = self.targets.get(&id) else {
+                return;
+            };
+            // SAFETY: The wheel count matches the supplied signed 32-bit deltas.
+            post(pid, unsafe {
                 CGEventCreateScrollWheelEvent(null_mut(), 0, 2, v, h)
             });
         }
@@ -1691,7 +1672,11 @@ mod native_input {
                 126 => 54,
                 _ => return,
             };
-            post(self.targets[&id].0, unsafe {
+            let Some(&(pid, _, _)) = self.targets.get(&id) else {
+                return;
+            };
+            // SAFETY: CoreGraphics accepts a null source, a virtual key code and a key-down flag.
+            post(pid, unsafe {
                 CGEventCreateKeyboardEvent(null_mut(), key, down)
             });
         }

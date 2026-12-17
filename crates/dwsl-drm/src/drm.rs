@@ -161,8 +161,8 @@ impl Abi {
     }
     fn get(self, b: &[u8], off: usize) -> u64 {
         match self {
-            Abi::B64 => u64::from_ne_bytes(b[off..off + 8].try_into().unwrap()),
-            Abi::B32 => u32::from_ne_bytes(b[off..off + 4].try_into().unwrap()) as u64,
+            Abi::B64 => u64::from_ne_bytes(crate::field(b, off)),
+            Abi::B32 => u32::from_ne_bytes(crate::field(b, off)) as u64,
         }
     }
     fn put(self, b: &mut [u8], off: usize, v: u64) {
@@ -492,11 +492,11 @@ impl SharedDrm {
     /// Replace the advertised virtual connector display modes (e.g. when a
     /// Waycompose macOS window resizes) and refresh the synthesized EDID blob.
     pub fn set_modes(&self, modes: Vec<DrmModeInfo>) {
-        if !modes.is_empty() {
-            if let Ok(mut c) = self.0.lock() {
-                c.config.modes = modes;
-                c.refresh_edid_blob();
-            }
+        if !modes.is_empty()
+            && let Ok(mut c) = self.0.lock()
+        {
+            c.config.modes = modes;
+            c.refresh_edid_blob();
         }
     }
 
@@ -750,15 +750,15 @@ fn with_out_ptrs(
 }
 
 fn read_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
+    u32::from_ne_bytes(crate::field(b, o))
 }
 
 fn read_i32(b: &[u8], o: usize) -> i32 {
-    i32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
+    i32::from_ne_bytes(crate::field(b, o))
 }
 
 fn read_u64(b: &[u8], o: usize) -> u64 {
-    u64::from_ne_bytes(b[o..o + 8].try_into().unwrap())
+    u64::from_ne_bytes(crate::field(b, o))
 }
 
 fn write_u32(b: &mut [u8], o: usize, v: u32) {
@@ -814,7 +814,9 @@ impl<R: FdResolver> DrmNode<R> {
                 }
             }
             DRM_GET_MAGIC => {
-                let file = self.files.get_mut(&fh).unwrap();
+                let Some(file) = self.files.get_mut(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, 4, true, |_| {
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
@@ -834,7 +836,9 @@ impl<R: FdResolver> DrmNode<R> {
 
             // ---- Client capabilities ----
             DRM_SET_CLIENT_CAP => {
-                let file = self.files.get_mut(&fh).unwrap();
+                let Some(file) = self.files.get_mut(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 fixed(a, data, 16, false, |d| {
                     let cap = read_u64(d, 0);
                     let val = read_u64(d, 8);
@@ -1060,11 +1064,11 @@ impl<R: FdResolver> DrmNode<R> {
                     write_u32(&mut out, 20, core.display.primary.src_x >> 16);
                     write_u32(&mut out, 24, core.display.primary.src_y >> 16);
                     write_u32(&mut out, 28, 0); // gamma_size
-                    if let Some(ref mode) = core.display.crtc.mode {
-                        if core.display.crtc.active {
-                            write_u32(&mut out, 32, 1);
-                            out[36..104].copy_from_slice(&mode.to_bytes());
-                        }
+                    if let Some(ref mode) = core.display.crtc.mode
+                        && core.display.crtc.active
+                    {
+                        write_u32(&mut out, 32, 1);
+                        out[36..104].copy_from_slice(&mode.to_bytes());
                     }
                     Ok(out)
                 })
@@ -1359,7 +1363,9 @@ impl<R: FdResolver> DrmNode<R> {
 
             // ---- Dumb buffers ----
             DRM_MODE_CREATE_DUMB => {
-                let file = self.files.get_mut(&fh).unwrap();
+                let Some(file) = self.files.get_mut(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, CREATE_DUMB_SIZE, true, |d| {
                     let height = read_u32(d, 0);
@@ -1381,7 +1387,9 @@ impl<R: FdResolver> DrmNode<R> {
             }
 
             DRM_MODE_MAP_DUMB => {
-                let file = self.files.get(&fh).unwrap();
+                let Some(file) = self.files.get(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, MAP_DUMB_SIZE, true, |d| {
                     let handle = read_u32(d, 0);
@@ -1395,7 +1403,9 @@ impl<R: FdResolver> DrmNode<R> {
             }
 
             DRM_MODE_DESTROY_DUMB => {
-                let file = self.files.get_mut(&fh).unwrap();
+                let Some(file) = self.files.get_mut(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, DESTROY_DUMB_SIZE, true, |d| {
                     let handle = read_u32(d, 0);
@@ -1412,7 +1422,9 @@ impl<R: FdResolver> DrmNode<R> {
 
             // ---- Framebuffers ----
             DRM_MODE_ADDFB => {
-                let file = self.files.get(&fh).unwrap();
+                let Some(file) = self.files.get(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, FB_CMD_SIZE, true, |d| {
                     let width = read_u32(d, 4);
@@ -1443,7 +1455,9 @@ impl<R: FdResolver> DrmNode<R> {
             }
 
             DRM_MODE_ADDFB2 => {
-                let file = self.files.get(&fh).unwrap();
+                let Some(file) = self.files.get(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, FB_CMD2_SIZE, true, |d| {
                     let width = read_u32(d, 4);
@@ -1486,7 +1500,9 @@ impl<R: FdResolver> DrmNode<R> {
             }
 
             DRM_MODE_GETFB => {
-                let file = self.files.get_mut(&fh).unwrap();
+                let Some(file) = self.files.get_mut(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, FB_CMD_SIZE, true, |d| {
                     let fb_id = read_u32(d, 0);
@@ -1518,7 +1534,9 @@ impl<R: FdResolver> DrmNode<R> {
             }
 
             DRM_MODE_GETFB2 => {
-                let file = self.files.get_mut(&fh).unwrap();
+                let Some(file) = self.files.get_mut(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, FB_CMD2_SIZE, true, |d| {
                     let fb_id = read_u32(d, 0);
@@ -1528,10 +1546,9 @@ impl<R: FdResolver> DrmNode<R> {
                     let mut handles = [0u32; 4];
                     if is_master {
                         let mut assigned: HashMap<u64, u32> = HashMap::new();
-                        for i in 0..4 {
-                            let gid = info.plane_gem_ids[i];
+                        for (handle, gid) in handles.iter_mut().zip(info.plane_gem_ids) {
                             if gid != 0 {
-                                handles[i] = if let Some(&h) = assigned.get(&gid) {
+                                *handle = if let Some(&h) = assigned.get(&gid) {
                                     h
                                 } else {
                                     let h = file.alloc_fresh_gem_handle(gid);
@@ -1548,8 +1565,8 @@ impl<R: FdResolver> DrmNode<R> {
                     write_u32(&mut out, 8, info.height);
                     write_u32(&mut out, 12, info.fourcc);
                     write_u32(&mut out, 16, info.flags);
-                    for i in 0..4 {
-                        write_u32(&mut out, 20 + i * 4, handles[i]);
+                    for (i, handle) in handles.into_iter().enumerate() {
+                        write_u32(&mut out, 20 + i * 4, handle);
                         write_u32(&mut out, 36 + i * 4, info.pitches[i]);
                         write_u32(&mut out, 52 + i * 4, info.offsets[i]);
                         write_u64(&mut out, 72 + i * 8, info.modifiers[i]);
@@ -1666,7 +1683,9 @@ impl<R: FdResolver> DrmNode<R> {
 
             DRM_MODE_CURSOR | DRM_MODE_CURSOR2 => {
                 let sz = if nr == DRM_MODE_CURSOR2 { CURSOR2_SIZE } else { CURSOR_SIZE };
-                let file = self.files.get(&fh).unwrap();
+                let Some(file) = self.files.get(&fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 let mut post = None;
                 let reply = fixed(a, data, sz, true, |d| {
@@ -1783,7 +1802,7 @@ impl<R: FdResolver> DrmNode<R> {
 
             DRM_SET_CLIENT_NAME => fixed(a, data, SET_CLIENT_NAME_SIZE, true, |d| Ok(d.to_vec())),
 
-            DRM_MODE_FIRST..=DRM_MODE_LAST => {
+            _ if (DRM_MODE_FIRST..=DRM_MODE_LAST).contains(&nr) => {
                 self.log_once(nr, a.cmd, hdr.pid, "unsupported KMS ioctl on primary node: EOPNOTSUPP");
                 IoctlReply::Error(libc::EOPNOTSUPP)
             }
@@ -2091,13 +2110,13 @@ impl<R: FdResolver> Device for DrmNode<R> {
     }
 
     fn release(&mut self, fh: u64) {
-        if let Some(file) = self.files.remove(&fh) {
-            if let Ok(mut core) = self.shared.0.lock() {
-                for &gid in file.gem_handles.values() {
-                    core.gems.release(gid);
-                }
-                core.release_file(fh);
+        if let Some(file) = self.files.remove(&fh)
+            && let Ok(mut core) = self.shared.0.lock()
+        {
+            for &gid in file.gem_handles.values() {
+                core.gems.release(gid);
             }
+            core.release_file(fh);
         }
     }
 
@@ -2190,36 +2209,40 @@ impl<R: FdResolver> Device for DrmNode<R> {
                 Ok(d)
             }),
             DRM_GET_CAP => fixed(a, data, 16, true, |d| {
-                let cap = u64::from_ne_bytes(d[0..8].try_into().unwrap());
+                let cap = u64::from_ne_bytes(crate::field(d, 0));
                 let v = cap_value_for(kind, cap).ok_or(libc::EINVAL)?;
                 let mut d = d.to_vec();
                 d[8..16].copy_from_slice(&v.to_ne_bytes());
                 Ok(d)
             }),
             DRM_GEM_CLOSE => {
-                let file = self.files.get_mut(&a.fh).unwrap();
+                let Some(file) = self.files.get_mut(&a.fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, 8, false, |d| {
-                    let h = u32::from_ne_bytes(d[0..4].try_into().unwrap());
-                    let pad = u32::from_ne_bytes(d[4..8].try_into().unwrap());
+                    let h = u32::from_ne_bytes(crate::field(d, 0));
+                    let pad = u32::from_ne_bytes(crate::field(d, 4));
                     if pad != 0 {
                         return Err(libc::EINVAL);
                     }
                     let closed = file.close_gem(h).ok_or(libc::EINVAL)?;
-                    if let Some(gid) = closed {
-                        if let Ok(mut core) = shared.0.lock() {
-                            core.gems.release(gid);
-                        }
+                    if let Some(gid) = closed
+                        && let Ok(mut core) = shared.0.lock()
+                    {
+                        core.gems.release(gid);
                     }
                     Ok(vec![])
                 })
             }
             DRM_PRIME_FD_TO_HANDLE => {
                 let resolver = &self.resolver;
-                let file = self.files.get_mut(&a.fh).unwrap();
+                let Some(file) = self.files.get_mut(&a.fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, 12, true, |d| {
-                    let fd = i32::from_ne_bytes(d[8..12].try_into().unwrap());
+                    let fd = i32::from_ne_bytes(crate::field(d, 8));
                     let t = resolver.token(pid, fd)?;
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
                     let gem_id = core.gems.acquire_prime(t.clone());
@@ -2239,7 +2262,9 @@ impl<R: FdResolver> Device for DrmNode<R> {
                     self.log_once(nr, cmd, pid, "PRIME_HANDLE_TO_FD: a CUSE server cannot hand out fds (ENOSYS)");
                     return IoctlReply::Error(libc::ENOSYS);
                 };
-                let file = self.files.get(&a.fh).unwrap();
+                let Some(file) = self.files.get(&a.fh) else {
+                    return IoctlReply::Error(libc::EBADF);
+                };
                 let shared = &self.shared;
                 fixed(a, data, 12, true, |d| {
                     let handle = read_u32(d, 0);
@@ -2308,7 +2333,6 @@ impl<R: FdResolver> Device for DrmNode<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token;
     use crate::cuse::tests::{Got, decode_ioctl_reply, init_req, req, req_as};
     use crate::cuse::{
         DevInfo, FUSE_IOCTL_32BIT, FUSE_IOCTL_UNRESTRICTED, FUSE_OPEN, FUSE_RELEASE, OutHeader, ReleaseIn, Server,
@@ -2646,11 +2670,12 @@ mod tests {
         assert_eq!(s.dev.files[&fh2].handles.len(), 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_proc_resolver_reads_real_tokens_of_the_calling_pid() {
         use std::os::fd::AsRawFd;
         let t = tok(9);
-        let fd = token::create(&t).unwrap().fd;
+        let fd = crate::token::create(&t).unwrap().fd;
         let pid = std::process::id();
         assert_eq!(ProcResolver.token(pid, fd.as_raw_fd()), Ok(t.clone()));
 
@@ -2689,10 +2714,12 @@ mod tests {
 
     // ---- §112: the connect ioctl, through the kernel's retry loop ----
 
-    use crate::relay::{
-        CONNECT_SIZE, DRM_IOCTL_SVDRM_CONNECT, Registration, Scope, Services, bind_services, encode_connect, peer_cred,
-    };
+    use crate::relay_api::{DRM_IOCTL_SVDRM_CONNECT, encode_connect};
+    #[cfg(target_os = "linux")]
+    use crate::relay::{CONNECT_SIZE, Registration, Scope, Services, bind_services, peer_cred};
+    #[cfg(target_os = "linux")]
     use std::io::{Read, Write};
+    #[cfg(target_os = "linux")]
     use std::os::unix::net::UnixStream;
 
     fn connect_arg(fd: i32, name: &str) -> UserMem {
@@ -2713,6 +2740,7 @@ mod tests {
     /// a name nobody registered is ENOENT, a name registered by another uid
     /// is EACCES (the caller's uid is the FUSE header's), and a granted one
     /// reaches the service with the client's own `SO_PEERCRED`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn connect_is_forwarded_only_to_the_callers_own_service() {
         let svc = Services::new();
@@ -2764,6 +2792,7 @@ mod tests {
     /// The same through [`crate::cuse::serve`] over a seqpacket socketpair, as
     /// `/dev/cuse` carries it, with the registration made on a real control
     /// socket.
+    #[cfg(target_os = "linux")]
     #[test]
     fn connect_through_the_serve_loop_and_a_control_socket() {
         use crate::cuse::{IoctlOut, serve};
@@ -2945,26 +2974,23 @@ mod tests {
         (u32_at(m.st(), 16), u32_at(m.st(), 20), u64_at(m.st(), 24))
     }
 
-    fn addfb2<R: FdResolver>(
+    fn add_linear_fb2<R: FdResolver>(
         s: &mut Server<DrmNode<R>>,
         pid: u32,
         fh: u64,
-        w: u32,
-        h: u32,
+        (w, h): (u32, u32),
         fourcc: u32,
-        flags: u32,
         handle: u32,
         pitch: u32,
-        modifier: u64,
     ) -> u32 {
         let mut st = vec![0u8; FB_CMD2_SIZE];
         write_u32(&mut st, 4, w);
         write_u32(&mut st, 8, h);
         write_u32(&mut st, 12, fourcc);
-        write_u32(&mut st, 16, flags);
+        write_u32(&mut st, 16, DRM_MODE_FB_MODIFIERS);
         write_u32(&mut st, 20, handle);
         write_u32(&mut st, 36, pitch);
-        write_u64(&mut st, 72, modifier);
+        write_u64(&mut st, 72, DRM_FORMAT_MOD_LINEAR);
         let mut m = UserMem::new(0x8000, st);
         assert_eq!(drive(s, pid, fh, IOCTL_MODE_ADDFB2, 0, &mut m).0, 0);
         u32_at(m.st(), 0)
@@ -3319,9 +3345,8 @@ mod tests {
         let mmap_off = u64_at(mmd.st(), 8);
         assert_eq!(s.dev.dumb_buffer_by_offset(mmap_off).unwrap().pitch, dumb_pitch);
 
-        let fb_id = addfb2(
-            &mut s, 100, fh, 1280, 800, DRM_FORMAT_XRGB8888, DRM_MODE_FB_MODIFIERS,
-            dumb_h, dumb_pitch, DRM_FORMAT_MOD_LINEAR,
+        let fb_id = add_linear_fb2(
+            &mut s, 100, fh, (1280, 800), DRM_FORMAT_XRGB8888, dumb_h, dumb_pitch,
         );
         // ADDFB2 with DRM_MODE_FB_MODIFIERS must reject DRM_FORMAT_MOD_INVALID and non-linear modifiers.
         for bad_mod in [DRM_FORMAT_MOD_INVALID, 0x0100_0000_0000_0001] {
@@ -3352,9 +3377,8 @@ mod tests {
         assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_RMFB, 0, &mut rm_nomod).0, 0);
 
         let (cur_h, cur_pitch, _) = create_dumb(&mut s, 100, fh, 64, 64, 32);
-        let cur_fb = addfb2(
-            &mut s, 100, fh, 64, 64, DRM_FORMAT_ARGB8888, DRM_MODE_FB_MODIFIERS,
-            cur_h, cur_pitch, DRM_FORMAT_MOD_LINEAR,
+        let cur_fb = add_linear_fb2(
+            &mut s, 100, fh, (64, 64), DRM_FORMAT_ARGB8888, cur_h, cur_pitch,
         );
 
         // GETFB / GETFB2 return handles for master and 0 for non-master.
@@ -3558,13 +3582,11 @@ mod tests {
         let h_card2 = u32_at(m_imp2.st(), 0);
 
         // Register PRIME handles as KMS framebuffers via ADDFB2.
-        let fb1 = addfb2(
-            &mut card_srv, 100, fh_card, 1920, 1080, DRM_FORMAT_XRGB8888, DRM_MODE_FB_MODIFIERS,
-            h_card1, 1920 * 4, DRM_FORMAT_MOD_LINEAR,
+        let fb1 = add_linear_fb2(
+            &mut card_srv, 100, fh_card, (1920, 1080), DRM_FORMAT_XRGB8888, h_card1, 1920 * 4,
         );
-        let fb2 = addfb2(
-            &mut card_srv, 100, fh_card, 1920, 1080, DRM_FORMAT_XRGB8888, DRM_MODE_FB_MODIFIERS,
-            h_card2, 1920 * 4, DRM_FORMAT_MOD_LINEAR,
+        let fb2 = add_linear_fb2(
+            &mut card_srv, 100, fh_card, (1920, 1080), DRM_FORMAT_XRGB8888, h_card2, 1920 * 4,
         );
 
         // Enable atomic + create 1920x1080 mode blob + commit fb1.

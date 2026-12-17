@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! Audited macOS bindings. Framework-specific operations are available on macOS.
 //! Raw ownership transfers and arbitrary symbol signatures require unsafe callers.
 #![deny(unsafe_op_in_unsafe_fn)]

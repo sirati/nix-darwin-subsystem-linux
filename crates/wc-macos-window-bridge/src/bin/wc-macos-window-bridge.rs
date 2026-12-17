@@ -1,3 +1,7 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! CLI daemon for `wc-macos-window-bridge`.
 //!
 //! Bridges native macOS windows into KWin as zero-overhead `xdg_toplevel`
@@ -13,7 +17,7 @@ fn main() {
 
 #[cfg(unix)]
 mod unix_main {
-use std::os::fd::RawFd;
+use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -25,6 +29,7 @@ use wc_macos_window_bridge::dbus_bridge::DbusBridge;
 use wc_macos_window_bridge::geometry::DisplayGeometry;
 use wc_macos_window_bridge::geometry::WindowReconciler;
 use wc_macos_window_bridge::kwin_ipc::KwinIpcServer;
+use wc_macos_window_bridge::screencapture::WindowCaptureBackend;
 use wc_macos_window_bridge::wayland_proxy::WaylandProxyClient;
 
 struct CliArgs {
@@ -172,6 +177,7 @@ fn wake_signal_pipe() {
     let fd = SIG_WAKE_WR.load(Ordering::Acquire);
     if fd >= 0 {
         let b: u8 = 1;
+        // SAFETY: The source buffer is readable for the supplied byte count.
         unsafe {
             libc::write(fd, (&b as *const u8).cast(), 1);
         }
@@ -189,101 +195,75 @@ static SIG_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(unix)]
 fn install_signal_handlers() {
-    let mut fds = [-1 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == 0 {
-        for &fd in &fds {
-            unsafe {
-                let fl = libc::fcntl(fd, libc::F_GETFL);
-                if fl >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-                }
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-        SIG_WAKE_RD.store(fds[0], Ordering::Release);
-        SIG_WAKE_WR.store(fds[1], Ordering::Release);
+    // The signal handler must use async-signal-safe write(2) directly.
+    // These descriptors live until process exit, including during shutdown.
+    if let Ok((reader, writer)) = std::io::pipe()
+        && wc_unix_ipc::set_nonblocking(reader.as_fd(), true).is_ok()
+        && wc_unix_ipc::set_nonblocking(writer.as_fd(), true).is_ok()
+    {
+        SIG_WAKE_RD.store(reader.into_raw_fd(), Ordering::Release);
+        SIG_WAKE_WR.store(writer.into_raw_fd(), Ordering::Release);
     }
+    // SAFETY: handle_signal has the C signal ABI and uses only atomics and write.
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 }
 
 /// Block event-driven on all IPC, D-Bus, Wayland, `AXObserver`/`NSWorkspace`,
 /// and signal self-pipe FDs.
 ///
-/// Uses 0 wakeups/sec (`timeout = -1`) whenever D-Bus is connected & ready and
-/// screen recording is not active (0.0% idle CPU); wakes immediately on any
-/// socket or native macOS `AXObserver`/`NSWorkspace` activity, or at 16ms
-/// exclusively while screen recording is active.
+/// Capture callbacks and AX have independent pipes. Only a disconnected
+/// D-Bus socket needs a deadline, including during recording.
 fn wait_for_bridge_events(
     ipc: &KwinIpcServer,
     dbus: &DbusBridge,
     wayland_fd: Option<RawFd>,
     mac_event_fd: Option<RawFd>,
-    recording_active: bool,
-) {
+    capture_fd: Option<RawFd>,
+) -> std::io::Result<()> {
     let mut raw_fds: Vec<RawFd> = Vec::with_capacity(10);
     ipc.collect_poll_fds(&mut raw_fds);
-    let mut pfds: Vec<libc::pollfd> = raw_fds
+    raw_fds.extend(wayland_fd);
+    raw_fds.extend(mac_event_fd);
+    raw_fds.extend(capture_fd);
+    raw_fds.push(SIG_WAKE_RD.load(Ordering::Acquire));
+    let mut pfds: Vec<_> = raw_fds
         .into_iter()
-        .map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
+        .filter(|&fd| fd >= 0)
+        .map(|fd| {
+            // SAFETY: the single-threaded bridge holds these event sources open
+            // through poll. The signal pipe lives for the process lifetime.
+            wc_unix_ipc::PollEntry::new(unsafe { BorrowedFd::borrow_raw(fd) }, libc::POLLIN)
         })
         .collect();
     if let Some(fd) = dbus.raw_fd() {
-        let mut events = libc::POLLIN;
-        if dbus.has_pending_tx() {
-            events |= libc::POLLOUT;
-        }
-        pfds.push(libc::pollfd {
-            fd,
+        let events = if dbus.has_pending_tx() {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        // SAFETY: dbus owns this socket and remains borrowed through poll.
+        pfds.push(wc_unix_ipc::PollEntry::new(
+            unsafe { BorrowedFd::borrow_raw(fd) },
             events,
-            revents: 0,
-        });
+        ));
     }
-    if let Some(fd) = wayland_fd {
-        pfds.push(libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
+    let timeout_ms = dbus.time_until_retry(Instant::now()).map_or(-1, |d| {
+        d.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+    });
+    wc_unix_ipc::poll_fds(&mut pfds, timeout_ms)?;
+    if pfds.iter().any(|entry| entry.revents & libc::POLLNVAL != 0) {
+        return Err(std::io::Error::other("invalid bridge event descriptor"));
     }
-    if let Some(fd) = mac_event_fd {
-        pfds.push(libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-    }
-    let sig_rd = SIG_WAKE_RD.load(Ordering::Acquire);
-    if sig_rd >= 0 {
-        pfds.push(libc::pollfd {
-            fd: sig_rd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-    }
-    let timeout_ms: libc::c_int = if recording_active {
-        16
-    } else if !dbus.is_connected() {
-        dbus.time_until_retry(Instant::now())
-            .map(|d| d.as_millis().clamp(1, 500) as libc::c_int)
-            .unwrap_or(500)
-    } else if !dbus.is_ready() {
-        250
-    } else {
-        -1
-    };
-    if !pfds.is_empty() {
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
-        }
-    } else if timeout_ms > 0 {
-        std::thread::sleep(Duration::from_millis(timeout_ms as u64));
-    }
+    Ok(())
 }
 
 fn connect_kwin_proxy(args: &CliArgs) -> Result<Option<WaylandProxyClient>, String> {
@@ -347,6 +327,7 @@ mod macos_app_stop {
             let app = NSApplication::sharedApplication(mtm);
             // Post a synthetic event so `nextEventMatchingMask:untilDate:distantFuture`
             // wakes up immediately and observes `STOP_FLAG`.
+            // SAFETY: the main queue invokes this trampoline with AppKit initialized.
             unsafe {
                 let ev: Option<Retained<NSEvent>> = msg_send![
                     NSEvent::class(),
@@ -493,25 +474,30 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                         break;
                     }
                 }
-                wait_for_bridge_events(
+                if let Err(e) = wait_for_bridge_events(
                     &ipc,
                     &dbus,
                     bridge.wayland_raw_fd(),
                     bridge.mac_event_fd(),
-                    bridge.is_recording_active(),
-                );
+                    bridge.capture_backend().event_fd(),
+                ) {
+                    eprintln!("wc-macos-window-bridge: poll failed: {e}");
+                    break;
+                }
             }
             let _ = bridge.set_recording_active(false);
+            STOP_FLAG.store(true, Ordering::Release);
             macos_app_stop::request_stop_on_main();
         });
 
-        let mtm = MainThreadMarker::new().unwrap();
+        let mtm = MainThreadMarker::new().ok_or("event loop requires the macOS main thread")?;
         let app = NSApplication::sharedApplication(mtm);
         // Block indefinitely on `[NSDate distantFuture]` inside an autorelease
         // pool (0 Hz idle wakeups) without invoking `app.run()` /
         // `finishLaunching` App Nap side effects; `request_stop_on_main()` posts
         // a synthetic `ApplicationDefined` event to wake this loop immediately.
         while !STOP_FLAG.load(Ordering::Acquire) {
+            // SAFETY: the main thread owns the event loop and the pool bounds autoreleased events.
             objc2::rc::autoreleasepool(|_| unsafe {
                 let date: *mut objc2::runtime::AnyObject =
                     objc2::msg_send![objc2::class!(NSDate), distantFuture];
@@ -549,13 +535,16 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                     break;
                 }
             }
-            wait_for_bridge_events(
+            if let Err(e) = wait_for_bridge_events(
                 &ipc,
                 &dbus,
                 bridge.wayland_raw_fd(),
                 bridge.mac_event_fd(),
-                bridge.is_recording_active(),
-            );
+                bridge.capture_backend().event_fd(),
+            ) {
+                eprintln!("wc-macos-window-bridge: poll failed: {e}");
+                break;
+            }
         }
         let _ = bridge.set_recording_active(false);
         Ok(())
@@ -616,13 +605,16 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                 break;
             }
         }
-        wait_for_bridge_events(
+        if let Err(e) = wait_for_bridge_events(
             &ipc,
             &dbus,
             bridge.wayland_raw_fd(),
             bridge.mac_event_fd(),
-            bridge.is_recording_active(),
-        );
+            bridge.capture_backend().event_fd(),
+        ) {
+            eprintln!("wc-macos-window-bridge: poll failed: {e}");
+            break;
+        }
     }
     let _ = bridge.set_recording_active(false);
     Ok(())

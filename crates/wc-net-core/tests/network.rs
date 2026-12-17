@@ -89,6 +89,32 @@ fn topology() -> Switch {
     sw
 }
 #[test]
+fn netavark_gateway_without_output_interface() {
+    let mut sw = topology();
+    let mut body = vec![2, 0, 0, 0, 254, 4, 0, 1, 0, 0, 0, 0];
+    attr(&mut body, 1, &[0; 4]);
+    attr(&mut body, 5, &[10, 89, 0, 1]);
+    attr(&mut body, 6, &100u32.to_ne_bytes());
+    for (ns, index) in [(1, 1026), (2, 1028)] {
+        apply(&mut sw, ns, RTM_NEWROUTE, &body);
+        let routes = &sw.snapshot(ns).unwrap().routes;
+        assert!(routes.iter().any(|r| r.metric == 100 && r.index == index));
+        apply(&mut sw, ns, RTM_DELROUTE, &body);
+        assert!(
+            sw.snapshot(ns)
+                .unwrap()
+                .routes
+                .iter()
+                .all(|r| r.metric != 100)
+        );
+    }
+    sw.create(3).unwrap();
+    assert_eq!(
+        sw.mutate(3, &msg(RTM_NEWROUTE, &body), &BTreeMap::new()),
+        Err(101)
+    );
+}
+#[test]
 fn stable_projection() {
     let mut sw = setup(NetPolicyMode::AndroidVirtual);
     let s = sw.snapshot(0).unwrap();
@@ -331,4 +357,40 @@ fn bound_device_is_namespace_local() {
     assert_eq!(sw.bound_path(1, ip, 2), Err(19));
     assert_eq!(sw.bound_path(1, ip, 1), Err(101));
     assert_eq!(sw.udp_worker(1, 1026), Ok((0, 1024)));
+}
+
+#[test]
+fn system_view_multi_nic_dumps_survive_bridge_teardown() {
+    let mut sw = setup(NetPolicyMode::SystemView);
+    bridge(&mut sw);
+    let links = |sw: &Switch| {
+        let m = decode(&frame(RTM_GETLINK, 0x301, 22, &[0; 4]))
+            .unwrap()
+            .remove(0);
+        decode(&query(sw.snapshot(0).unwrap(), &m).unwrap())
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| match m.body {
+                Body::Link(l) => l.name,
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(links(&sw).len(), 4);
+    apply(
+        &mut sw,
+        0,
+        RTM_DELLINK,
+        &encode_link(&Link {
+            index: 1024,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(links(&sw), ["lo", "en1", "utun4"]);
+    assert_eq!(
+        sw.snapshot(0).unwrap().read("/sys/class/net").unwrap(),
+        "lo\0en1\0utun4\0"
+    );
+    let routes = sw.snapshot(0).unwrap().read("/proc/net/route").unwrap();
+    assert!(routes.contains("utun4") && routes.contains("en1"));
 }

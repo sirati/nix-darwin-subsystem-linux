@@ -211,13 +211,20 @@ static int ipa_used_overlaps_locked(uint64_t lo, uint64_t span) {
 }
 
 #ifndef HL_WC_SHARED_TEST
-static uint64_t ipa_find_gap_locked(uint64_t start, uint64_t hi, uint64_t span, uint64_t gran) {
-    uint64_t cand = (start + gran - 1) & ~(gran - 1);
+/* Search for an IPA congruent to phase modulo align. All candidates
+ * are bounded by the guest IPA window (at most 40 bits). */
+static uint64_t ipa_align(uint64_t start, uint64_t align, uint64_t phase) {
+    return start + ((phase - start) & (align - 1));
+}
+
+static uint64_t ipa_find_gap_locked(uint64_t start, uint64_t hi, uint64_t span,
+                                    uint64_t align, uint64_t phase) {
+    uint64_t cand = ipa_align(start, align, phase);
     if (cand < start || cand > hi || span > hi - cand) return 0;
     size_t idx = range_lower_bound_hi(ipa_used, ipa_used_len, cand);
     while (cand <= hi && span <= hi - cand) {
         if (idx >= ipa_used_len || ipa_used[idx].lo >= cand + span) return cand;
-        uint64_t next = (ipa_used[idx].hi + gran - 1) & ~(gran - 1);
+        uint64_t next = ipa_align(ipa_used[idx].hi, align, phase);
         if (next < ipa_used[idx].hi) return 0;
         if (next > cand) cand = next;
         idx++;
@@ -451,7 +458,7 @@ int hl_wc_ipa_busy(uint64_t lo, uint64_t span) {
     return busy;
 }
 #ifndef HL_WC_SHARED_TEST
-static uint64_t find_ipa(guest_t *g, uint64_t span) {
+static uint64_t find_ipa(guest_t *g, uint64_t span, uint64_t align, uint64_t phase) {
     uint64_t gran = ipa_granule();
     uint64_t lo = (g->mmap_limit + 0x80000000ULL + BLOCK - 1) & ~(BLOCK - 1);
     uint64_t hi = g->interp_base & ~(gran - 1);
@@ -480,7 +487,7 @@ static uint64_t find_ipa(guest_t *g, uint64_t span) {
         size_t start_idx = range_lower_bound_hi(ipa_free, ipa_free_len, skip_below);
         for (size_t i = start_idx; i < ipa_free_len; i++) {
             uint64_t f_lo = ipa_free[i].lo > skip_below ? ipa_free[i].lo : skip_below;
-            f_lo = (f_lo + gran - 1) & ~(gran - 1);
+            f_lo = ipa_align(f_lo, align, phase);
             if (f_lo <= ipa_free[i].hi) {
                 uint64_t avail = ipa_free[i].hi - f_lo;
                 if (avail > seen_max) seen_max = avail;
@@ -492,7 +499,7 @@ static uint64_t find_ipa(guest_t *g, uint64_t span) {
         }
         pthread_rwlock_unlock(&lock);
         if (!cand) {
-            if (skip_below == lo) {
+            if (skip_below == lo && align == gran) {
                 pthread_rwlock_wrlock(&lock);
                 if (ipa_free_max > seen_max) ipa_free_max = seen_max;
                 pthread_rwlock_unlock(&lock);
@@ -509,7 +516,7 @@ static uint64_t find_ipa(guest_t *g, uint64_t span) {
     uint64_t probe = cur_cursor;
     while (probe <= hi && span <= hi - probe) {
         pthread_rwlock_rdlock(&lock);
-        uint64_t cand = ipa_find_gap_locked(probe, hi, span, gran);
+        uint64_t cand = ipa_find_gap_locked(probe, hi, span, align, phase);
         pthread_rwlock_unlock(&lock);
         if (!cand) break;
         if (!hl_shm_ipa_busy(cand, span)) {
@@ -529,7 +536,7 @@ static uint64_t find_ipa(guest_t *g, uint64_t span) {
         probe = lo;
         while (probe <= hi && span <= hi - probe) {
             pthread_rwlock_rdlock(&lock);
-            uint64_t cand = ipa_find_gap_locked(probe, hi, span, gran);
+            uint64_t cand = ipa_find_gap_locked(probe, hi, span, align, phase);
             pthread_rwlock_unlock(&lock);
             if (!cand) break;
             if (!hl_shm_ipa_busy(cand, span)) {
@@ -1019,7 +1026,8 @@ int hl_wc_cow_prepare_write(guest_t *g, uint64_t va, uint64_t len) {
 static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
     int flags, int hfd, uint64_t offset, int inherited, void *prime,
     const struct stat *pre_identity, int pre_access,
-    uint64_t fixed_ipa, int is_cow) {
+    const hl_wc_fork_record *parent, int is_cow) {
+    uint64_t fixed_ipa = parent ? parent->ipa : 0;
     if (g->is_rosetta) { wc_hl_prime_release(prime); return -LINUX_EOPNOTSUPP; }
     int exec_view = (prot & LINUX_PROT_EXEC) != 0;
     if (is_cow && exec_view) {
@@ -1030,6 +1038,12 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
         wc_hl_prime_release(prime); return -LINUX_EACCES;
     }
     int shared_vm_import = (g->vm_shared != 0 && fixed_ipa != 0);
+    uint64_t view_offset = shared_vm_import ? parent->view_offset : 0;
+    uint64_t owner_len = shared_vm_import ? parent->owner_len : len;
+    if (view_offset > offset || view_offset > owner_len || len > owner_len - view_offset) {
+        wc_hl_prime_release(prime);
+        return -LINUX_EINVAL;
+    }
     if (shared_vm_import) {
         /* If an earlier split view already imported this parent owner at
          * fixed_ipa, share the same Stage-2 owner without remapping it or
@@ -1040,14 +1054,18 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
             if (ev->o && ev->o->ipa == fixed_ipa) { existing = ev->o; break; }
         }
         if (existing) {
+            if (existing->map.len != owner_len ||
+                existing->map.file_offset != offset - view_offset) {
+                pthread_rwlock_unlock(&lock);
+                wc_hl_prime_release(prime);
+                return -LINUX_EINVAL;
+            }
             view *v = calloc(1, sizeof(*v));
             if (!v || view_reserve_locked(view_len + 1) < 0) {
                 free(v); pthread_rwlock_unlock(&lock); wc_hl_prime_release(prime); return -LINUX_ENOMEM;
             }
             existing->refs++;
-            uint64_t view_off = (offset >= existing->map.file_offset)
-                ? (offset - existing->map.file_offset) : 0;
-            *v = (view){ .va = addr, .end = addr + len, .offset = view_off,
+            *v = (view){ .va = addr, .end = addr + len, .offset = view_offset,
                          .prot = prot, .is_cow = is_cow, .o = existing };
             v->next = views; views = v;
             if (view_index_insert_locked(v) < 0) abort();
@@ -1089,7 +1107,7 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
             int e = errno; hl_wc_seal_end(&guard); wc_hl_prime_release(o->prime); free(o); free(v); errno = e; return linux_errno();
         }
         if (!inherited && !hl_wc_seal_writable(&guard)) o->writable = 0;
-        if (hl_wc_seal_track(&guard, offset, len, o->writable, &o->seal_id) < 0) {
+        if (hl_wc_seal_track(&guard, offset - view_offset, owner_len, o->writable, &o->seal_id) < 0) {
             int e = errno; hl_wc_seal_end(&guard); wc_hl_prime_release(o->prime); free(o); free(v); errno = e; return linux_errno();
         }
         if (o->seal_id) o->seal_fd = fcntl(hfd, F_DUPFD_CLOEXEC, 0);
@@ -1098,14 +1116,42 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
     }
     int close_afd = 0;
     int afd = admission_fd(hfd, access, &identity, &close_afd);
-    int rc = afd < 0 ? -errno : wc_hl_backing_map(afd, offset, len, o->writable, &o->backing, &o->map);
+    /* Shared page tables still address the entire original owner, even
+     * when the first surviving view starts in its middle. */
+    int rc = afd < 0 ? -errno : wc_hl_backing_map(afd, offset - view_offset,
+        owner_len, o->writable, &o->backing, &o->map);
     if (close_afd && afd >= 0) close(afd);
     if (rc) { map_error(afd < 0 ? "admission-descriptor" : "native-shared-view", rc); hl_wc_seal_untrack(o->seal_fd, o->seal_id); if (o->seal_fd >= 0) close(o->seal_fd);
         wc_hl_prime_release(o->prime); free(o); free(v); errno = -rc; return linux_errno(); }
     uint64_t gran = ipa_granule();
     if (o->map.mapped_len > UINT64_MAX - gran + 1) goto no_memory;
     o->span = (o->map.mapped_len + gran - 1) & ~(gran - 1);
-    o->ipa = shared_vm_import ? fixed_ipa : find_ipa(g, o->span);
+    int fixed = flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE);
+    /* HVF requires host-page alignment only. Rust owns the exact host
+     * mapping. Match the low bits of the guest VA and the data IPA so
+     * even a fixed, unaligned mapping can have a block-sized interior. */
+    if (!fixed) {
+        uint64_t hint = addr;
+        addr = UINT64_MAX;
+        if (!hint && len >= BLOCK && len <= g->mmap_limit &&
+            BLOCK - 4096 <= g->mmap_limit - len) {
+            uint64_t gap = hl_wc_find_va(g, len + BLOCK - 4096);
+            if (gap != UINT64_MAX)
+                addr = ipa_align(gap, BLOCK, o->map.data_offset);
+        }
+        if (addr == UINT64_MAX) addr = hl_wc_find_va_hint(g, hint, len);
+    }
+    if (addr == UINT64_MAX || !addr || addr > GUEST_USER_VA_MAX ||
+        len > GUEST_USER_VA_MAX - addr) goto no_memory;
+    uint64_t phase = (addr - o->map.data_offset) & (BLOCK - 1);
+    uint64_t head = (-addr) & (BLOCK - 1);
+    if (shared_vm_import) {
+        o->ipa = fixed_ipa;
+    } else {
+        if (len >= head + BLOCK && !(phase & (gran - 1)))
+            o->ipa = find_ipa(g, o->span, BLOCK, phase);
+        if (!o->ipa) o->ipa = find_ipa(g, o->span, gran, 0);
+    }
     if (!o->ipa) goto no_memory;
     pthread_rwlock_wrlock(&lock);
     if (ipa_insert_locked(o->ipa, o->ipa + o->span) < 0) {
@@ -1114,9 +1160,6 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
     }
     o->ipa_tracked = 1;
     pthread_rwlock_unlock(&lock);
-    int fixed = flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE);
-    if (!fixed) addr = hl_wc_find_va_hint(g, addr, len);
-    if (addr == UINT64_MAX || !addr || addr > GUEST_USER_VA_MAX || len > GUEST_USER_VA_MAX - addr) goto no_memory;
     if ((flags & LINUX_MAP_FIXED_NOREPLACE) && guest_region_overlaps(g, addr, addr + len)) {
         pthread_rwlock_wrlock(&lock);
         if (o->ipa_tracked) { ipa_remove_locked(o->ipa, o->ipa + o->span); o->ipa_tracked = 0; }
@@ -1151,20 +1194,20 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
             : (MEM_PERM_R | ((prot & LINUX_PROT_WRITE) ? MEM_PERM_W : 0) | (exec_view ? MEM_PERM_X : 0));
         if (guest_map_shared_pages(g, addr, len, o->ipa + o->map.data_offset,
             prot ? perms : 0) < 0) {
-            guest_invalidate_ptes(g, addr, addr + len);
             pthread_rwlock_wrlock(&lock); release_owner(g, o); pthread_rwlock_unlock(&lock); free(v); return -LINUX_ENOMEM;
         }
     }
     guest_region_remove(g, addr, addr + len);
     if (guest_region_add(g, addr, addr + len, prot, flags, offset, "[waycompose-shared]") < 0) {
-        if (!shared_vm_import) guest_invalidate_ptes(g, addr, addr + len);
+        if (!shared_vm_import && guest_map_shared_pages(g, addr, len, g->ipa_base + addr, 0) < 0) abort();
         pthread_rwlock_wrlock(&lock); release_owner(g, o); pthread_rwlock_unlock(&lock); free(v); return -LINUX_ENOMEM;
     }
-    *v = (view){ .va = addr, .end = addr + len, .prot = prot, .is_cow = is_cow, .o = o };
+    *v = (view){ .va = addr, .end = addr + len, .offset = view_offset,
+                 .prot = prot, .is_cow = is_cow, .o = o };
     pthread_rwlock_wrlock(&lock);
     if (view_reserve_locked(view_len + 1) < 0) {
         pthread_rwlock_unlock(&lock);
-        if (!shared_vm_import) guest_invalidate_ptes(g, addr, addr + len);
+        if (!shared_vm_import && guest_map_shared_pages(g, addr, len, g->ipa_base + addr, 0) < 0) abort();
         guest_region_remove(g, addr, addr + len);
         pthread_rwlock_wrlock(&lock); release_owner(g, o); pthread_rwlock_unlock(&lock); free(v); return -LINUX_ENOMEM;
     }
@@ -1202,7 +1245,7 @@ int64_t hl_wc_mmap(guest_t *g, uint64_t addr, uint64_t len, int prot,
     if (hl_fd_get_pinned(fd, &fdref) < 0 || fdref.host_fd < 0) return -LINUX_EBADF;
     void *prime = (fdref.of && fdref.of->state && hl_wc_is_memfd(fdref.of))
         ? wc_hl_prime_clone(fdref.of->state) : NULL;
-    return map_host(g, addr, len, prot, flags, fdref.host_fd, (uint64_t)offset, 0, prime, NULL, -1, 0, 0);
+    return map_host(g, addr, len, prot, flags, fdref.host_fd, (uint64_t)offset, 0, prime, NULL, -1, NULL, 0);
 }
 int64_t hl_wc_mmap_cow(guest_t *g, uint64_t addr, uint64_t len, int prot,
     int flags, int fd, int64_t offset) {
@@ -1225,7 +1268,7 @@ int64_t hl_wc_mmap_cow(guest_t *g, uint64_t addr, uint64_t len, int prot,
         return -LINUX_ENODEV;
     }
     void *prime = (is_memfd && fdref.of->state) ? wc_hl_prime_clone(fdref.of->state) : NULL;
-    return map_host(g, addr, len, prot, flags, hfd, (uint64_t)offset, 0, prime, &st, mode, 0, 1);
+    return map_host(g, addr, len, prot, flags, hfd, (uint64_t)offset, 0, prime, &st, mode, NULL, 1);
 }
 void hl_wc_reset(guest_t *g) {
     if (g->vm_shared) {
@@ -1267,6 +1310,7 @@ int hl_wc_fork_export(int index, hl_wc_fork_record *out, int *fd) {
     if (!v) return -1;
     *out = (hl_wc_fork_record){ .va = v->va, .len = v->end - v->va,
         .offset = v->o->map.file_offset + v->offset, .ipa = v->o->ipa,
+        .view_offset = v->offset, .owner_len = v->o->map.len,
         .prot = v->prot, .writable = v->o->writable, .is_cow = v->is_cow };
     return wc_hl_backing_export_fd(v->o->backing, fd);
 }
@@ -1278,7 +1322,7 @@ int hl_wc_fork_import(guest_t *g, const hl_wc_fork_record *in, int fd) {
     int map_flags = LINUX_MAP_FIXED | (in->is_cow ? LINUX_MAP_PRIVATE : LINUX_MAP_SHARED);
     int inherited = in->is_cow ? 1 : (in->writable ? 2 : 1);
     int64_t rc = map_host(g, in->va, in->len, in->prot, map_flags, fd, in->offset,
-        inherited, prime, NULL, -1, g->vm_shared ? in->ipa : 0, in->is_cow);
+        inherited, prime, NULL, -1, g->vm_shared ? in : NULL, in->is_cow);
     return rc == (int64_t)in->va ? 0 : -1;
 }
 

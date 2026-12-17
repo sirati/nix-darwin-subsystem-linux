@@ -25,7 +25,8 @@ nix build --builders "" .#packages.aarch64-darwin.hyperlinux-bash
 The package names describe the destination. Copy the closure to an ARM64
 Mac before running it. The standalone Bash launcher starts in a rooted Linux
 environment using the Podman sysroot and virtual root. `hyperlinux-podman`
-runs Podman with crun and conmon. `hyperlinux-podman-test` exercises a
+runs Podman with crun and conmon. Set `HL_SYSTEM_VIEW=1` to disable virtual
+root and use the network broker with Netavark. `hyperlinux-podman-test` exercises a
 NixOS OCI image and its multi-user Nix daemon on the Mac. The manager,
 network workers, window bridge and test runner share one tools package.
 

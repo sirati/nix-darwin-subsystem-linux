@@ -63,6 +63,21 @@ index c3dbab8..9492a2c 100644
      /* Restore guest allocation state */
      g.brk_base = hdr.brk_base;
      g.brk_current = hdr.brk_current;
+@@ -610,3 +624,14 @@
++        /* Restore typed namespace files after the generic SCM_RIGHTS pass. */
++        for (uint32_t i = 0; i < num_fds; i++) {
++            if (fd_entries[i].type == FD_REGULAR && fd_entries[i].pad >= 4 &&
++                hl_ns_fd_import(fd_entries[i].guest_fd, fd_entries[i].pad,
++                                fd_entries[i].linux_flags) < 0) {
++                free(host_fds);
++                free(fd_entries);
++                guest_destroy(&g);
++                return 1;
++            }
++        }
+         free(host_fds);
+         free(fd_entries);
+     }
 @@ -1027,14 +1039,22 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
  
      proc_init();
@@ -88,7 +103,55 @@ index c3dbab8..9492a2c 100644
  
      /* Now that current_thread is set, apply signal state. This must happen
       * after thread_register_main() so the per-thread blocked mask and
-@@ -1647,13 +1667,19 @@ static void *vm_clone_thread_run(void *arg) {
+@@ -1137,6 +1157,13 @@
+         return -LINUX_EAGAIN;
+     }
+ 
++    t->files = hl_fd_clone(flags & HL_CLONE_FILES);
++    if (!t->files) {
++        int err = linux_errno();
++        thread_deactivate(t);
++        return err;
++    }
++
+     /* Inherit parent's signal mask (POSIX: clone inherits blocked mask) */
+     if (current_thread)
+         t->blocked = current_thread->blocked;
+@@ -1348,6 +1375,9 @@
+      * live HVF handle. An immediate exit_group would otherwise race
+      * hv_vcpus_exit against hv_vcpu_destroy. */
+     thread_retire_vcpu(t);
++    /* Release files before clear_child_tid makes exit visible to joiners. */
++    hl_fd_put_table(t->files);
++    t->files = NULL;
+ 
+     /* CLONE_CHILD_CLEARTID: write 0 to the address and wake one waiter only
+      * after the worker's vCPU handle is gone. */
+@@ -1408,6 +1438,13 @@
+         return -LINUX_EAGAIN;
+     }
+ 
++    t->files = hl_fd_clone(flags & HL_CLONE_FILES);
++    if (!t->files) {
++        int err = linux_errno();
++        thread_deactivate(t);
++        return err;
++    }
++
+     /* Mark as VM-clone child (waitable via wait4, not CLONE_THREAD) */
+     t->is_vm_clone = 1;
+     t->parent_tid  = current_thread ? current_thread->guest_tid : 0;
+@@ -1592,6 +1629,9 @@
+     /* Retire the handle before exposing child exit through clear_child_tid or
+      * wait4. The active slot remains reserved until the parent collects it. */
+     thread_retire_vcpu(t);
++    /* Release files before clear_child_tid makes exit visible to joiners. */
++    hl_fd_put_table(t->files);
++    t->files = NULL;
+ 
+     /* CLONE_CHILD_CLEARTID cleanup */
+     if (clear_child_tid != 0) {
+@@ -1647,13 +1687,19 @@ static void *vm_clone_thread_run(void *arg) {
   * a decode thread from a worker. Large arrays are heap-allocated below. */
  static void fork_quiesce_release(int *held) { if (*held) thread_quiesce_end(); }
  static void fork_mmap_release(int *held) { if (*held) pthread_mutex_unlock(&mmap_lock); }
@@ -109,7 +172,7 @@ index c3dbab8..9492a2c 100644
      /* Live DRM descriptions and shared-VM clones have no fork semantics. */
      if (thread_count_active_vm_clones() != 0 || hl_wc_drm_has_open())
          return -LINUX_EAGAIN;
-@@ -1865,6 +1891,16 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+@@ -1865,6 +1911,16 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
          pthread_mutex_unlock(&mmap_lock); mapping_locked = 0;
      }
  
@@ -126,7 +189,7 @@ index c3dbab8..9492a2c 100644
      /* Registers -- capture current vCPU state */
      ipc_registers_t regs = {0};
      regs.elr_el1   = vcpu_get_sysreg(vcpu, HV_SYS_REG_ELR_EL1);
-@@ -1883,6 +1919,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+@@ -1883,6 +1939,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
          regs.x[i] = vcpu_get_gpr(vcpu, (unsigned)i);
      /* Linux starts a clone child on the stack it was given. */
      if (child_stack) regs.sp_el0 = child_stack;
@@ -134,7 +197,7 @@ index c3dbab8..9492a2c 100644
      if (share_vm) regs.sp_el1 = spare_sp_el1;
  
      if (ipc_write_all(ipc_sock, &regs, sizeof(regs)) < 0) {
-@@ -1905,8 +1942,10 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+@@ -1905,8 +1962,10 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
           * of the allocator state (brk_current, mmap_next, etc.). Release
           * before data send to avoid blocking other threads for too long.
           * Lock order: mmap_lock(1) — acquired before fd_lock(3) below. */
@@ -147,7 +210,15 @@ index c3dbab8..9492a2c 100644
          unsigned int shim_sz = proc_get_shim_size();
          pthread_mutex_lock(&mmap_lock);
          int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
-@@ -2177,8 +2216,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+@@ -2074,5 +2130,7 @@
+         else
+             fd_entries[num_fds].pad = has_object ? IPC_FD_HAS_OBJECT : 0;
++        if (scan[s].type == FD_REGULAR && !has_object)
++            fd_entries[num_fds].pad = hl_ns_fd_export(i);
+         host_fds_to_send[num_fds] = host_fd;
+         host_fds_duped[num_fds] = was_duped;
+         num_fds++;
+@@ -2177,8 +2236,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
      /* Process info: cwd + umask (+ VFS config for rooted mode) */
      char cwd[LINUX_PATH_MAX] = {0};
      if (hl_vfs_mode() == HL_FS_ROOTED) {
@@ -157,7 +228,7 @@ index c3dbab8..9492a2c 100644
      } else {
          getcwd(cwd, sizeof(cwd));
      }
-@@ -2412,6 +2450,12 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+@@ -2412,6 +2470,12 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
      }
      close(run_fd);
  
@@ -170,7 +241,7 @@ index c3dbab8..9492a2c 100644
      /* Linux suspends only the vfork caller, not its siblings. */
      thread_quiesce_end(); quiesced = 0;
  
-@@ -2435,6 +2479,8 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+@@ -2435,6 +2499,8 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
      /* CLONE_THREAD: create a new thread in the same VM (not a new process).
       * Must stay a thin dispatcher — see sys_clone_fork comment about stack. */
      if (flags & LINUX_CLONE_THREAD) {
@@ -179,7 +250,7 @@ index c3dbab8..9492a2c 100644
          return sys_clone_thread(vcpu, g, flags, child_stack,
                                  ptid_gva, tls, ctid_gva, verbose);
      }
-@@ -2448,11 +2494,15 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+@@ -2448,11 +2514,15 @@ int64_t sys_clone(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
          /* posix_spawn and vfork: a separate process sharing memory until
           * exec, with its own descriptor and signal tables. */
          if ((flags & LINUX_CLONE_VFORK) && !(flags & 0x800U))
@@ -366,11 +437,16 @@ index 1091a34..4b5730f 100644
  #include "syscall_internal.h"
  #include "syscall_shm.h"
  #include "hl_shared.h"
-@@ -1281,6 +1282,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -1281,6 +1282,12 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
          goto seccomp_denied;
      }
  
 +    hl_ns_fs_sync();
++    if (x8 == SYS_mount || x8 == SYS_umount2) {
++        result = x8 == SYS_mount ? hl_ns_mount(g, x0, x1, x3, 0)
++                                 : hl_ns_mount(g, 0, x0, x1, 1);
++        if (result != INT64_MIN) goto seccomp_denied;
++    }
      switch ((int)x8) {
      case 277: /* AArch64 seccomp */
          result=hl_seccomp_syscall(g,x0,x1,x2);
@@ -390,7 +466,15 @@ index 1091a34..4b5730f 100644
      case SYS_gettimeofday:
          result = sys_gettimeofday(g, x0, x1);
          break;
-@@ -1663,7 +1666,7 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -1659,11 +1662,15 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+     case SYS_statfs:
++        result = hl_ns_statfs(g, -1, x0, x1);
++        if (result != INT64_MIN) break;
+         result = sys_statfs(g, x0, x1);
+         break;
+     case SYS_fstatfs:
++        result = hl_ns_statfs(g, (int)x0, 0, x1);
++        if (result != INT64_MIN) break;
          result = sys_fstatfs(g, (int)x0, x1);
          break;
      case SYS_umask:
@@ -399,7 +483,14 @@ index 1091a34..4b5730f 100644
          break;
      case SYS_madvise:
          result = 0;  /* Stub: ignore memory advice */
-@@ -1800,7 +1803,25 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -1752,4 +1762,6 @@
+         break;
+     case SYS_readlinkat:
++        result = hl_ns_readlinkat(g, (int)x0, x1, x2, x3);
++        if (result != INT64_MIN) break;
+         result = sys_readlinkat(g, (int)x0, x1, x2, x3);
+         break;
+@@ -1800,7 +1803,22 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
          result = proc_get_pid();
          break;
      case SYS_getgroups:
@@ -419,10 +510,7 @@ index 1091a34..4b5730f 100644
 +        result = hl_ns_capset(g, x0, x1);
 +        break;
 +    case SYS_setns:
-+        /* No nsfs descriptor can be opened here, so every valid fd is
-+         * "not a namespace" (EINVAL), as Linux reports for such an fd. */
-+        result = ((int)x0 < 0 || (int)x0 >= FD_TABLE_SIZE ||
-+                  fd_table[(int)x0].type == FD_CLOSED) ? -LINUX_EBADF : -LINUX_EINVAL;
++        result = hl_ns_setns((int)x0, (uint32_t)x1);
          break;
      case SYS_getrusage:
          result = sys_getrusage(g, (int)x0, x1);
@@ -618,6 +706,12 @@ index 27fe166..4e1cb24 100644
              if (intercepted == -1) return linux_errno();
              if (intercepted == -2) {
                  char hostbuf[LINUX_PATH_MAX];
+@@ -933,4 +951,5 @@
+             goto statx_have_stat;
+         }
++        if (hl_ns_fd_stat(dirfd, &mac_st)) goto statx_have_stat;
+         if (host_dirfd < 0 || host_dirfd == AT_FDCWD) return -LINUX_EBADF;
+         if (fstat(host_dirfd, &mac_st) < 0)
 @@ -945,15 +963,19 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
           * very same path succeeded. */
          uint32_t dmode = 0;
@@ -1185,6 +1279,14 @@ diff --git a/test/host/stubs.c b/test/host/stubs.c
 index 374afd2..01527ae 100644
 --- a/test/host/stubs.c
 +++ b/test/host/stubs.c
+@@ -7,2 +7,7 @@
++#ifdef fd_table
++static hl_fd_table_t stub_table;
++hl_fd_table_t *hl_fd_current(void) { return &stub_table; }
++#else
+ fd_entry_t fd_table[FD_TABLE_SIZE];
++#endif
+ pthread_mutex_t fd_lock;
 @@ -21,3 +21,18 @@ const char *hl_vdir_path(const void *vdir) {
      (void)vdir;
      return NULL;

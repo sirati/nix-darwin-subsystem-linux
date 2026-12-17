@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -238,7 +238,7 @@ impl<'a> WlReader<'a> {
     fn u32(&mut self) -> Option<u32> {
         let s = self.buf.get(self.pos..self.pos + 4)?;
         self.pos += 4;
-        Some(u32::from_ne_bytes(s.try_into().unwrap()))
+        Some(u32::from_ne_bytes(s.try_into().ok()?))
     }
 
     fn i32(&mut self) -> Option<i32> {
@@ -269,8 +269,9 @@ struct WaylandConn {
 
 impl WaylandConn {
     fn new(stream: UnixStream) -> io::Result<Self> {
-        set_nonblock_cloexec(stream.as_raw_fd())?;
+        set_nonblock_cloexec(&stream)?;
         #[cfg(target_os = "macos")]
+        // SAFETY: The socket is live and each option points to a c_int of the supplied size.
         unsafe {
             let one: libc::c_int = 1;
             libc::setsockopt(
@@ -288,136 +289,39 @@ impl WaylandConn {
         })
     }
 
-    fn raw_fd(&self) -> RawFd {
-        self.stream.as_raw_fd()
-    }
-
-    fn send(&mut self, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        let flags = libc::MSG_NOSIGNAL;
-        #[cfg(not(target_os = "linux"))]
-        let flags = 0;
-
-        let mut off = 0usize;
-        let mut pending_fds = fds;
-        while off < bytes.len() {
-            let mut iov = libc::iovec {
-                iov_base: bytes[off..].as_ptr() as *mut libc::c_void,
-                iov_len: bytes.len() - off,
-            };
-            let mut cbuf = [0u64; 16];
-            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            if !pending_fds.is_empty() {
-                let fd_bytes = std::mem::size_of_val(pending_fds);
-                let space = unsafe { libc::CMSG_SPACE(fd_bytes as _) } as usize;
-                assert!(space <= std::mem::size_of_val(&cbuf));
-                msg.msg_control = cbuf.as_mut_ptr().cast();
-                msg.msg_controllen = space as _;
-                unsafe {
-                    let cmsg = libc::CMSG_FIRSTHDR(&msg);
-                    (*cmsg).cmsg_level = libc::SOL_SOCKET;
-                    (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-                    (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as _) as _;
-                    std::ptr::copy_nonoverlapping(
-                        pending_fds.as_ptr().cast::<u8>(),
-                        libc::CMSG_DATA(cmsg),
-                        fd_bytes,
-                    );
+    fn send(&mut self, mut bytes: &[u8], mut fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+        let socket = self.stream.as_fd();
+        while !bytes.is_empty() {
+            match wc_unix_ipc::send_with_fds(socket, bytes, fds) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    fds = &[];
                 }
-            }
-
-            let n = unsafe { libc::sendmsg(self.raw_fd(), &msg, flags) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    let mut writable = [wc_unix_ipc::PollEntry::new(socket, libc::POLLOUT)];
+                    wc_unix_ipc::poll_fds(&mut writable, 100)?;
                 }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    let mut pfd = libc::pollfd {
-                        fd: self.raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    unsafe {
-                        libc::poll(&mut pfd, 1, 100);
-                    }
-                    continue;
-                }
-                return Err(err);
+                Err(err) => return Err(err),
             }
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "wayland peer closed",
-                ));
-            }
-            off += n as usize;
-            pending_fds = &[];
         }
         Ok(())
     }
 
-    /// Drain all currently readable bytes + ancillary fds from the non-blocking
-    /// socket. Returns `Ok(false)` on clean EOF.
+    /// Drain bytes and rights until the nonblocking socket would block.
     fn read_available(&mut self) -> io::Result<bool> {
-        let mut tmp = [0u8; 4096];
+        let mut tmp = [0; 4096];
         let mut read_any = false;
         loop {
-            let mut iov = libc::iovec {
-                iov_base: tmp.as_mut_ptr().cast(),
-                iov_len: tmp.len(),
-            };
-            let mut cbuf = [0u64; 64];
-            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = cbuf.as_mut_ptr().cast();
-            msg.msg_controllen = std::mem::size_of_val(&cbuf) as _;
-
-            let n = unsafe { libc::recvmsg(self.raw_fd(), &mut msg, 0) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            match wc_unix_ipc::recv_with_fds(self.stream.as_fd(), &mut tmp, 124) {
+                Ok((0, _)) => return Ok(read_any),
+                Ok((n, rights)) => {
+                    read_any = true;
+                    self.rx_buf.extend_from_slice(&tmp[..n]);
+                    self.rx_fds.extend(rights);
                 }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(true);
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Ok(read_any);
-            }
-            read_any = true;
-            self.rx_buf.extend_from_slice(&tmp[..n as usize]);
-            unsafe {
-                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-                while !cmsg.is_null() {
-                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-                    {
-                        let base_len = libc::CMSG_LEN(0) as usize;
-                        let total_len = (*cmsg).cmsg_len as usize;
-                        if total_len > base_len {
-                            let count = (total_len - base_len) / std::mem::size_of::<i32>();
-                            let ptr = libc::CMSG_DATA(cmsg).cast::<i32>();
-                            for i in 0..count {
-                                let fd = std::ptr::read_unaligned(ptr.add(i));
-                                let fl = libc::fcntl(fd, libc::F_GETFD);
-                                if fl >= 0 {
-                                    libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-                                }
-                                self.rx_fds.push_back(OwnedFd::from_raw_fd(fd));
-                            }
-                        }
-                    }
-                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -426,8 +330,8 @@ impl WaylandConn {
         if self.rx_buf.len() < 8 {
             return None;
         }
-        let obj = u32::from_ne_bytes(self.rx_buf[0..4].try_into().unwrap());
-        let word = u32::from_ne_bytes(self.rx_buf[4..8].try_into().unwrap());
+        let obj = u32::from_ne_bytes(self.rx_buf[0..4].try_into().ok()?);
+        let word = u32::from_ne_bytes(self.rx_buf[4..8].try_into().ok()?);
         let opcode = (word & 0xffff) as u16;
         let size = (word >> 16) as usize;
         if size < 8 || self.rx_buf.len() < size {
@@ -641,24 +545,23 @@ impl PresenterState {
         }
     }
 
-    fn alloc_id(&mut self) -> u32 {
+    fn alloc_id(&mut self) -> io::Result<u32> {
         if let Some(id) = self.free_ids.pop_front() {
             self.live_ids.insert(id);
-            return id;
+            return Ok(id);
         }
         let id = self.next_id;
-        assert!(
-            (FIRST_CLIENT_ID..MAX_CLIENT_ID).contains(&id),
-            "Wayland client object ID space exhausted"
-        );
+        if !(FIRST_CLIENT_ID..MAX_CLIENT_ID).contains(&id) {
+            return Err(io::Error::other("Wayland client object ID space exhausted"));
+        }
         self.next_id += 1;
         self.live_ids.insert(id);
-        id
+        Ok(id)
     }
 
     fn send_hello(&mut self) -> io::Result<()> {
-        let registry_id = self.alloc_id();
-        let sync_id = self.alloc_id();
+        let registry_id = self.alloc_id()?;
+        let sync_id = self.alloc_id()?;
         self.registry_id = Some(registry_id);
         self.init_sync_id = Some(sync_id);
         let mut out = wl_msg(WL_DISPLAY, REQ_DISPLAY_GET_REGISTRY, &[registry_id]);
@@ -689,9 +592,9 @@ impl PresenterState {
         self.bound = true;
         self.compositor_version = comp.1.min(4);
 
-        let compositor_id = self.alloc_id();
-        let shm_id = self.alloc_id();
-        let wm_base_id = self.alloc_id();
+        let compositor_id = self.alloc_id()?;
+        let shm_id = self.alloc_id()?;
+        let wm_base_id = self.alloc_id()?;
         self.compositor_id = Some(compositor_id);
         self.shm_id = Some(shm_id);
         self.wm_base_id = Some(wm_base_id);
@@ -713,7 +616,7 @@ impl PresenterState {
         ));
 
         if let Some((name, ver)) = self.globals.dmabuf {
-            let dmabuf_id = self.alloc_id();
+            let dmabuf_id = self.alloc_id()?;
             self.dmabuf_id = Some(dmabuf_id);
             out.extend_from_slice(&wl_bind(
                 registry_id,
@@ -725,17 +628,17 @@ impl PresenterState {
         }
         if let Some((name, ver)) = self.globals.seat {
             let bind_ver = ver.min(8);
-            let seat_id = self.alloc_id();
+            let seat_id = self.alloc_id()?;
             self.seat_id = Some(seat_id);
             out.extend_from_slice(&wl_bind(registry_id, name, "wl_seat", bind_ver, seat_id));
             self.seat_version = bind_ver;
         }
 
         // Create main scanout surface + hardware cursor surface + xdg toplevel.
-        let surface_id = self.alloc_id();
-        let cursor_surface_id = self.alloc_id();
-        let xdg_surface_id = self.alloc_id();
-        let toplevel_id = self.alloc_id();
+        let surface_id = self.alloc_id()?;
+        let cursor_surface_id = self.alloc_id()?;
+        let xdg_surface_id = self.alloc_id()?;
+        let toplevel_id = self.alloc_id()?;
         self.surface_id = Some(surface_id);
         self.cursor_surface_id = Some(cursor_surface_id);
         self.xdg_surface_id = Some(xdg_surface_id);
@@ -912,12 +815,12 @@ impl PresenterState {
             if let Some(caps) = r.u32() {
                 let mut out = Vec::new();
                 if (caps & SEAT_CAP_KEYBOARD) != 0 && self.keyboard_id.is_none() {
-                    let kbd_id = self.alloc_id();
+                    let kbd_id = self.alloc_id()?;
                     self.keyboard_id = Some(kbd_id);
                     out.extend_from_slice(&wl_msg(obj, REQ_SEAT_GET_KEYBOARD, &[kbd_id]));
                 }
                 if (caps & SEAT_CAP_POINTER) != 0 && self.pointer_id.is_none() {
-                    let ptr_id = self.alloc_id();
+                    let ptr_id = self.alloc_id()?;
                     self.pointer_id = Some(ptr_id);
                     out.extend_from_slice(&wl_msg(obj, REQ_SEAT_GET_POINTER, &[ptr_id]));
                 }
@@ -1204,8 +1107,8 @@ impl PresenterState {
                     }
                 }
 
-                let params_id = self.alloc_id();
-                let buf_id = self.alloc_id();
+                let params_id = self.alloc_id()?;
+                let buf_id = self.alloc_id()?;
 
                 let create_params = wl_msg(dmabuf_id, REQ_DMABUF_CREATE_PARAMS, &[params_id]);
                 self.conn.send(&create_params, &[])?;
@@ -1217,7 +1120,7 @@ impl PresenterState {
                     REQ_DMABUF_PARAMS_ADD,
                     &[0, 0, stride, mod_hi, mod_lo],
                 );
-                self.conn.send(&add_plane, &[native_fd.as_raw_fd()])?;
+                self.conn.send(&add_plane, &[native_fd.as_fd()])?;
 
                 let mut tail = wl_msg(
                     params_id,
@@ -1266,16 +1169,12 @@ impl PresenterState {
                 let Some(shm_id) = self.shm_id else {
                     return Ok(None);
                 };
-                let pool_id = self.alloc_id();
-                let buf_id = self.alloc_id();
+                let pool_id = self.alloc_id()?;
+                let buf_id = self.alloc_id()?;
                 let pool_size = i32::try_from(info.size).unwrap_or(i32::MAX);
 
-                let create_pool = wl_msg(
-                    shm_id,
-                    REQ_SHM_CREATE_POOL,
-                    &[pool_id, pool_size as u32],
-                );
-                self.conn.send(&create_pool, &[backing_fd.as_raw_fd()])?;
+                let create_pool = wl_msg(shm_id, REQ_SHM_CREATE_POOL, &[pool_id, pool_size as u32]);
+                self.conn.send(&create_pool, &[backing_fd.as_fd()])?;
 
                 let create_buf = wl_msg(
                     pool_id,
@@ -1333,7 +1232,7 @@ impl PresenterState {
 
         let mut committed = false;
         if let (Some(buf_id), Some(surface_id)) = (primary_buf, self.surface_id) {
-            let cb_id = self.alloc_id();
+            let cb_id = self.alloc_id()?;
             let mut out = wl_msg(surface_id, REQ_SURFACE_ATTACH, &[buf_id, 0, 0]);
             out.extend_from_slice(&self.damage_request(surface_id, commit.width, commit.height));
             out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_FRAME, &[cb_id]));
@@ -1645,40 +1544,21 @@ fn run_presenter_loop(
 ) {
     while !stop.load(Ordering::Acquire) && !state.closed {
         let mut pfds = [
-            libc::pollfd {
-                fd: state.conn.raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: commit_rfd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: stop_rfd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            wc_unix_ipc::PollEntry::new(state.conn.stream.as_fd(), libc::POLLIN),
+            wc_unix_ipc::PollEntry::new(commit_rfd.as_fd(), libc::POLLIN),
+            wc_unix_ipc::PollEntry::new(stop_rfd.as_fd(), libc::POLLIN),
         ];
-
-        // Block indefinitely with 0 wakeups/sec when idle.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, -1) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
+        if wc_unix_ipc::poll_fds(&mut pfds, -1).is_err() {
             break;
         }
+        let [socket, commit, shutdown] = pfds.map(|p| p.revents);
 
-        if (pfds[2].revents & (libc::POLLIN | libc::POLLHUP)) != 0
-            || stop.load(Ordering::Acquire)
-        {
+        if (shutdown & (libc::POLLIN | libc::POLLHUP)) != 0 || stop.load(Ordering::Acquire) {
             drain_wake_pipe(stop_rfd.as_raw_fd());
             break;
         }
 
-        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        if (socket & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             match state.conn.read_available() {
                 Ok(true) => {
                     if let Err(e) = state.process_wayland_events() {
@@ -1699,17 +1579,14 @@ fn run_presenter_loop(
                     break;
                 }
             }
-            if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 && state.closed {
+            if (socket & (libc::POLLHUP | libc::POLLERR)) != 0 && state.closed {
                 break;
             }
         }
 
-        if (pfds[1].revents & libc::POLLIN) != 0 {
+        if (commit & libc::POLLIN) != 0 {
             drain_wake_pipe(commit_rfd.as_raw_fd());
-            let maybe_commit = latest_commit
-                .lock()
-                .ok()
-                .and_then(|mut slot| slot.take());
+            let maybe_commit = latest_commit.lock().ok().and_then(|mut slot| slot.take());
             if let Some(commit) = maybe_commit
                 && let Err(e) = state.on_new_commit(commit)
             {
@@ -1965,17 +1842,20 @@ mod tests {
                     return (obj, op, body, fds);
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
-                assert!(!rem.is_zero(), "timed out waiting for Wayland client message");
-                let mut pfd = libc::pollfd {
-                    fd: self.conn.raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for Wayland client message"
+                );
+                let mut pfd = [wc_unix_ipc::PollEntry::new(
+                    self.conn.stream.as_fd(),
+                    libc::POLLIN,
+                )];
                 let ms = rem.as_millis().min(i32::MAX as u128) as i32;
-                let rc = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
-                assert!(rc >= 0);
-                if rc > 0 {
-                    assert!(self.conn.read_available().unwrap(), "client disconnected early");
+                if wc_unix_ipc::poll_fds(&mut pfd, ms.max(1)).unwrap() > 0 {
+                    assert!(
+                        self.conn.read_available().unwrap(),
+                        "client disconnected early"
+                    );
                 }
             }
         }
@@ -2319,11 +2199,10 @@ mod tests {
             record: String::new(),
         };
         let encoded = token.encode();
-        let native_fd =
-            create_unlinked_file(b"/tmp/wc-kms-prime-XXXXXX\0", token.size).unwrap();
+        let native_fd = create_unlinked_file(b"/tmp/wc-kms-prime-XXXXXX\0", token.size).unwrap();
         pwrite_all(native_fd.as_raw_fd(), &encoded, 0).unwrap();
-        let mut orig_st: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::fstat(native_fd.as_raw_fd(), &mut orig_st) }, 0);
+        use std::os::unix::fs::MetadataExt;
+        let orig_st = std::fs::File::from(native_fd.try_clone().unwrap()).metadata().unwrap();
 
         let mut prime_in = [0u8; 12];
         prime_in[8..12].copy_from_slice(&5i32.to_ne_bytes());
@@ -2372,10 +2251,16 @@ mod tests {
             .iter()
             .find(|(obj, op, _, _)| *obj == params_id && *op == REQ_DMABUF_PARAMS_ADD)
             .expect("zwp_linux_buffer_params_v1.add");
-        assert_eq!(add_msg.3.len(), 1, "dmabuf add must pass native fd via SCM_RIGHTS");
-        let mut rx_st: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::fstat(add_msg.3[0].as_raw_fd(), &mut rx_st) }, 0);
-        assert_eq!((rx_st.st_dev, rx_st.st_ino), (orig_st.st_dev, orig_st.st_ino));
+        assert_eq!(
+            add_msg.3.len(),
+            1,
+            "dmabuf add must pass native fd via SCM_RIGHTS"
+        );
+        let rx_st = std::fs::File::from(add_msg.3[0].try_clone().unwrap()).metadata().unwrap();
+        assert_eq!(
+            (rx_st.dev(), rx_st.ino()),
+            (orig_st.dev(), orig_st.ino())
+        );
 
         let create_immed = prime_msgs
             .iter()
@@ -2447,7 +2332,15 @@ mod tests {
             u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
         let dumb_info = drm.lock().unwrap().dumb_mmap(fh, mmap_offset).unwrap();
         assert_eq!(
-            unsafe { libc::pwrite(dumb_info.backing_fd.as_raw_fd(), b"RGBA".as_ptr().cast(), 4, 0) },
+            // SAFETY: The source slice covers the requested byte count for the entire call.
+            unsafe {
+                libc::pwrite(
+                    dumb_info.backing_fd.as_raw_fd(),
+                    b"RGBA".as_ptr().cast(),
+                    4,
+                    0,
+                )
+            },
             4
         );
 
@@ -2478,10 +2371,22 @@ mod tests {
             .find(|(obj, op, _, _)| *obj == shm_id && *op == REQ_SHM_CREATE_POOL)
             .expect("wl_shm.create_pool");
         let pool_id = u32::from_ne_bytes(create_pool.2[0..4].try_into().unwrap());
-        assert_eq!(create_pool.3.len(), 1, "wl_shm.create_pool must pass backing fd");
+        assert_eq!(
+            create_pool.3.len(),
+            1,
+            "wl_shm.create_pool must pass backing fd"
+        );
         let mut magic = [0u8; 4];
         assert_eq!(
-            unsafe { libc::pread(create_pool.3[0].as_raw_fd(), magic.as_mut_ptr().cast(), 4, 0) },
+            // SAFETY: The output buffer covers the requested byte count at this offset.
+            unsafe {
+                libc::pread(
+                    create_pool.3[0].as_raw_fd(),
+                    magic.as_mut_ptr().cast(),
+                    4,
+                    0,
+                )
+            },
             4
         );
         assert_eq!(&magic, b"RGBA");
@@ -2540,13 +2445,10 @@ mod tests {
         });
 
         // Verify hotplug uevent arrived on udev_fd.
-        let mut pfd = libc::pollfd {
-            fd: udev_fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 500) }, 1);
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
         let mut buf = [0u8; 2048];
+        // SAFETY: The receive buffer is writable for the supplied length.
         let n = unsafe { libc::recv(udev_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
         assert!(n as usize > UDEV_MONITOR_HEADER_SIZE);
         let props = String::from_utf8_lossy(&buf[UDEV_MONITOR_HEADER_SIZE..n as usize]);
@@ -2654,12 +2556,8 @@ mod tests {
         });
 
         // Verify keyboard received key press (30, 1) + SYN_REPORT, then leave -> release (30, 0) + SYN_REPORT.
-        let mut kpfd = libc::pollfd {
-            fd: kwake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut kpfd, 1, 200) }, 1);
+        let mut kpfd = [wc_unix_ipc::PollEntry::new(kwake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut kpfd, 200).unwrap(), 1);
         let kraw = evdev.lock().unwrap().read(kbd_id, 240).unwrap();
         let kevs: Vec<LinuxInputEvent> = kraw
             .chunks_exact(24)
@@ -2673,12 +2571,8 @@ mod tests {
 
         // Verify pointer received midpoint abs motion (32768, 32768), BTN_LEFT press,
         // and negated vertical scroll (-120 hi-res, -1 legacy detent).
-        let mut ppfd = libc::pollfd {
-            fd: pwake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut ppfd, 1, 200) }, 1);
+        let mut ppfd = [wc_unix_ipc::PollEntry::new(pwake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut ppfd, 200).unwrap(), 1);
         let praw = evdev.lock().unwrap().read(ptr_id, 480).unwrap();
         let pevs: Vec<LinuxInputEvent> = praw
             .chunks_exact(24)

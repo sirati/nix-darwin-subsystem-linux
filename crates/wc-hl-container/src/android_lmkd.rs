@@ -13,7 +13,7 @@
 //! (0 wakeups/sec when idle, 0.0% idle CPU, zero external processes).
 
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -66,7 +66,7 @@ fn can_parse_known_stream(slice: &[u8]) -> bool {
     if slice.is_empty() {
         return true;
     }
-    if slice.len() % 4 != 0 {
+    if !slice.len().is_multiple_of(4) {
         return false;
     }
     let mut off = 0usize;
@@ -97,11 +97,9 @@ fn can_parse_known_stream(slice: &[u8]) -> bool {
                         off += 20;
                     } else if can_parse_known_stream(&rem[16..]) {
                         return true;
-                    } else if (0..=MAX_PROC_TYPE).contains(&w4) && can_parse_known_stream(&rem[20..])
-                    {
-                        return true;
                     } else {
-                        return false;
+                        return (0..=MAX_PROC_TYPE).contains(&w4)
+                            && can_parse_known_stream(&rem[20..]);
                     }
                 } else {
                     off += 16;
@@ -144,7 +142,7 @@ fn parse_target_len(buf: &[u8]) -> Option<usize> {
         }
         // Also handle trailing single-word commands like `LMK_UPDATE_PROPS` (4 bytes)
         // or `LMK_GETKILLCNT` (12 bytes) when total length isn't `4 + 8*k`.
-        if (buf.len() - 4) % 8 != 0 && can_parse_known_stream(&buf[next_off..]) {
+        if !(buf.len() - 4).is_multiple_of(8) && can_parse_known_stream(&buf[next_off..]) {
             break;
         }
         prev_minfree = next_minfree;
@@ -241,6 +239,7 @@ impl LmkdClient {
     fn new(stream: UnixStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         #[cfg(target_os = "macos")]
+        // SAFETY: The socket is live and each option points to a c_int of the supplied size.
         unsafe {
             let one: libc::c_int = 1;
             libc::setsockopt(
@@ -267,6 +266,7 @@ impl LmkdClient {
             #[cfg(not(target_os = "linux"))]
             let flags = 0;
 
+            // SAFETY: The socket borrows the live byte slice for the duration of send.
             let n = unsafe {
                 libc::send(
                     self.stream.as_raw_fd(),
@@ -295,7 +295,7 @@ impl LmkdClient {
 pub struct AndroidLmkdListener {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
-    wake_wr: RawFd,
+    wake: Arc<wc_unix_ipc::WakePipe>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -313,21 +313,8 @@ impl AndroidLmkdListener {
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666))?;
         listener.set_nonblocking(true)?;
 
-        let mut wake_fds = [-1 as libc::c_int; 2];
-        if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for &fd in &wake_fds {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-        let wake_rd = wake_fds[0];
-        let wake_wr = wake_fds[1];
+        let wake = Arc::new(wc_unix_ipc::WakePipe::new()?);
+        let thread_wake = Arc::clone(&wake);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -336,48 +323,31 @@ impl AndroidLmkdListener {
             .name("wc-android-lmkd".into())
             .spawn(move || {
                 let mut clients: Vec<LmkdClient> = Vec::new();
-                let mut pfds: Vec<libc::pollfd> = Vec::new();
                 let mut read_tmp = [0u8; 4096];
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    pfds.clear();
-                    pfds.push(libc::pollfd {
-                        fd: wake_rd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    });
-                    pfds.push(libc::pollfd {
-                        fd: listener.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    });
+                    let mut pfds = Vec::with_capacity(clients.len() + 3);
+                    pfds.push(wc_unix_ipc::PollEntry::new(
+                        thread_wake.read_fd(),
+                        libc::POLLIN,
+                    ));
+                    pfds.push(wc_unix_ipc::PollEntry::new(listener.as_fd(), libc::POLLIN));
                     for client in &clients {
                         let mut ev = libc::POLLIN;
                         if !client.out_buf.is_empty() {
                             ev |= libc::POLLOUT;
                         }
-                        pfds.push(libc::pollfd {
-                            fd: client.stream.as_raw_fd(),
-                            events: ev,
-                            revents: 0,
-                        });
+                        pfds.push(wc_unix_ipc::PollEntry::new(client.stream.as_fd(), ev));
                     }
 
-                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
-                    if rc < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
+                    if wc_unix_ipc::poll_fds(&mut pfds, -1).is_err() {
                         break;
                     }
+                    let ready: Vec<_> = pfds.into_iter().map(|p| p.revents).collect();
 
                     // 1. Shutdown wake pipe.
-                    if (pfds[0].revents & libc::POLLIN) != 0 {
-                        let mut drain = [0u8; 16];
-                        unsafe {
-                            libc::read(wake_rd, drain.as_mut_ptr().cast(), drain.len());
-                        }
+                    if (ready[0] & libc::POLLIN) != 0 {
+                        let _ = thread_wake.drain();
                         if stop_bg.load(Ordering::Acquire) {
                             break;
                         }
@@ -387,7 +357,7 @@ impl AndroidLmkdListener {
                     let mut idx = clients.len();
                     while idx > 0 {
                         idx -= 1;
-                        let revents = pfds[2 + idx].revents;
+                        let revents = ready[2 + idx];
                         if revents == 0 {
                             continue;
                         }
@@ -435,7 +405,7 @@ impl AndroidLmkdListener {
                     }
 
                     // 3. Accept newly arriving connections.
-                    if (pfds[1].revents & libc::POLLIN) != 0 {
+                    if (ready[1] & libc::POLLIN) != 0 {
                         loop {
                             match listener.accept() {
                                 Ok((stream, _)) => {
@@ -457,15 +427,12 @@ impl AndroidLmkdListener {
 
                 drop(clients);
                 drop(listener);
-                unsafe {
-                    libc::close(wake_rd);
-                }
             })?;
 
         Ok(Self {
             socket_path,
             stop,
-            wake_wr,
+            wake,
             join: Some(join),
         })
     }
@@ -476,20 +443,9 @@ impl AndroidLmkdListener {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.wake_wr >= 0 {
-            let b: u8 = 1;
-            unsafe {
-                libc::write(self.wake_wr, (&b as *const u8).cast(), 1);
-            }
-        }
+        let _ = self.wake.wake();
         if let Some(j) = self.join.take() {
             let _ = j.join();
-        }
-        if self.wake_wr >= 0 {
-            unsafe {
-                libc::close(self.wake_wr);
-            }
-            self.wake_wr = -1;
         }
         let _ = std::fs::remove_file(&self.socket_path);
     }

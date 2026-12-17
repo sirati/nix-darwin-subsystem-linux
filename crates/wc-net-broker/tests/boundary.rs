@@ -160,6 +160,7 @@ fn bridge_rpc() {
         reply
     };
     rpc(124, OP_NET_NS_CREATE, vec![]);
+    rpc(0, OP_NET_BRIDGE_POLICY, b"\x01podman1".to_vec());
     let change = |ns, op, data: Vec<u8>, peer: u64| {
         let mut b = 1u32.to_le_bytes().to_vec();
         b.extend(7u32.to_le_bytes());
@@ -223,6 +224,10 @@ fn bridge_rpc() {
             0,
         );
     }
+    let external = address("192.0.2.1:80".parse().unwrap());
+    assert_eq!(h.request(OP_NET_PATH, &external).0.status, -101);
+    rpc(0, OP_NET_BRIDGE_POLICY, b"\x00podman1".to_vec());
+    assert_ne!(rpc(123, OP_NET_PATH, external.to_vec()).0.data, [0; 4]);
     rpc(0, OP_NET_INTERNAL, vec![0, 4, 0, 0, 1]);
     let addr = address("10.89.0.3:80".parse().unwrap()).to_vec();
     rpc(124, OP_NET_TCP_LISTEN, addr.clone());
@@ -254,4 +259,80 @@ fn bridge_rpc() {
         rpc(0, OP_NET_UDP_RECV, dns).0.data,
         [src, b"dns".to_vec()].concat()
     );
+}
+
+#[test]
+fn system_view_and_private_namespace() {
+    use wc_net_core::netlink::*;
+    let (a, b) = UnixStream::pair().unwrap();
+    a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_wc-net-broker"))
+        .env_clear()
+        .env("HL_SYSTEM_VIEW", "1")
+        .stdin(Stdio::from(OwnedFd::from(b)))
+        .spawn()
+        .unwrap();
+    let h = Harness(a, child);
+    h.call(OP_NET_NS_CREATE, &[]);
+    for ns in [0, 123] {
+        let request = |op, data| {
+            send(
+                &h.0,
+                &Frame {
+                    op,
+                    ns,
+                    data,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let reply = recv(&h.0).unwrap().0;
+            assert_eq!(reply.status, 0);
+            reply.data
+        };
+        let mut data = vec![0; 4];
+        data.extend(frame(RTM_GETLINK, 0x301, 42, &[0; 4]));
+        let links = decode(&request(OP_NET_QUERY, data)).unwrap();
+        let dev = String::from_utf8(request(OP_NET_VFS_READ, b"/proc/net/dev".to_vec())).unwrap();
+        let names: Vec<_> = links
+            .iter()
+            .filter_map(|m| match &m.body {
+                Body::Link(l) => l.name.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert!(names.contains(&"lo"));
+        for name in &names {
+            assert!(dev.contains(&format!("{name}:")));
+        }
+        if ns == 0 {
+            assert!(names.len() >= 2);
+        } else {
+            assert_eq!(names, ["lo"]);
+        }
+    }
+    assert_eq!(
+        h.request(OP_NET_CHECK_BIND, &address("192.0.2.1:80".parse().unwrap()))
+            .0
+            .status,
+        -99
+    );
+    h.call(OP_NET_CHECK_BIND, &address("127.0.0.1:80".parse().unwrap()));
+}
+
+#[test]
+fn private_bind_reserves_and_releases_port() {
+    let h = Harness::new();
+    for proto in [6, 17] {
+        let mut req = address("0.0.0.0:0".parse().unwrap()).to_vec();
+        req.push(proto);
+        let mut assigned = h.call(OP_NET_CHECK_BIND, &req).0.data;
+        assert_ne!(parse_address(&assigned).unwrap().port(), 0);
+        assigned.push(proto);
+        assert_eq!(h.request(OP_NET_CHECK_BIND, &assigned).0.status, -98);
+        h.call(OP_NET_CLOSE, &assigned);
+        h.call(OP_NET_CHECK_BIND, &assigned);
+        h.call(OP_NET_CLOSE, &assigned);
+    }
 }
