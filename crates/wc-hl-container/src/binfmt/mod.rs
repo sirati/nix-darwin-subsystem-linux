@@ -260,6 +260,27 @@ mod tests {
         assert_eq!(fs::read(slot.join("linux")).unwrap(), b"#!/new\n");
     }
     #[test]
+    fn missing_path_entries_are_preserved() {
+        let f = Fixture::new();
+        exe(&f.bin.join("tool"), ELF);
+        let missing = f.dir.join("does-not-exist");
+        let mut m = f.mirror(None);
+        let translated = m
+            .translate_path(&[
+                ("/bin", Some(f.bin.as_path())),
+                ("/missing/bin", Some(missing.as_path())),
+            ])
+            .unwrap();
+        let parts: Vec<&str> = translated.split(':').collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].starts_with(f.root.to_str().unwrap()));
+        assert_eq!(parts[1], "/missing/bin");
+        assert_eq!(
+            reverse_path(&f.root, &translated).unwrap(),
+            "/bin:/missing/bin"
+        );
+    }
+    #[test]
     fn unsafe_roots_and_scripts_rejected() {
         let f = Fixture::new();
         symlink(&f.bin, &f.root).unwrap();

@@ -153,11 +153,19 @@ impl Mirror {
     pub fn translate_path(&mut self, dirs: &[(&str, Option<&Path>)]) -> io::Result<String> {
         let mut out = Vec::new();
         for &(guest, host) in dirs {
-            if guest.is_empty() || Path::new(guest).starts_with(&self.root) || host.is_none() {
+            if guest.is_empty() || Path::new(guest).starts_with(&self.root) {
                 out.push(guest.to_owned());
                 continue;
             }
-            let id = self.registry.register(guest, host.ok_or_else(invalid)?)?;
+            let Some(host) = host else {
+                out.push(guest.to_owned());
+                continue;
+            };
+            if !host.is_dir() {
+                out.push(guest.to_owned());
+                continue;
+            }
+            let id = self.registry.register(guest, host)?;
             self.sync_slot(&id, false)?;
             out.push(self.root.join(id).to_str().ok_or_else(invalid)?.to_owned());
         }
