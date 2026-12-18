@@ -263,7 +263,8 @@ let
       "$out/dev/dri" "$out/dev/binderfs" \
       "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/fs/cgroup" \
       "$out/sys/bus/pci/devices" "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
-      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/systemd/user" \
+      "$out/sys/devices/system/cpu" \
+      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/systemd/user" "$out/etc/profiles" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
       "$out/run/opengl-driver/share/vulkan/icd.d" \
       "$out/run/opengl-driver/lib/gbm" \
@@ -344,9 +345,9 @@ let
 
     printf '0123456789abcdef0123456789abcdef\n' > "$out/etc/machine-id"
     cat > "$out/etc/os-release" <<'EOF'
-    NAME="Waycompose Hyper Linux"
-    ID=waycompose
-    PRETTY_NAME="Waycompose Hyper Linux ARM64 Container"
+    NAME="Darwin Subsystem for Linux"
+    ID=darwin-subsystem-linux
+    PRETTY_NAME="Darwin Subsystem for Linux (ARM64, rootless containerized system)"
     EOF
     cat > "$out/etc/hosts" <<'EOF'
     127.0.0.1 localhost
@@ -623,6 +624,52 @@ let
     }
   '';
 
+  # Populate a cached Linux /sys/devices/system/cpu topology directory matching
+  # the host macOS logical CPU count so Linux tools like htop, lscpu, and nproc
+  # see every Apple Silicon core instead of falling back to 1 core.
+  sysCpuHelper = ''
+    ensure_sys_cpu() {
+      local sys_cpu="$1"
+      if [[ -f "$sys_cpu/.ncpu" ]]; then
+        return 0
+      fi
+      local ncpu
+      ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 4)
+      case "$ncpu" in
+        *[!0-9]*|""|0) ncpu=4 ;;
+      esac
+      (( ncpu > 64 )) && ncpu=64
+      local sys_cpu_tmp="''${sys_cpu}.tmp.$$"
+      mkdir -p "$sys_cpu_tmp"
+      local range="0"
+      if (( ncpu > 1 )); then
+        range="0-$((ncpu - 1))"
+      fi
+      printf '%s\n' "$range" > "$sys_cpu_tmp/present"
+      printf '%s\n' "$range" > "$sys_cpu_tmp/online"
+      printf '%s\n' "$range" > "$sys_cpu_tmp/possible"
+      local i
+      for (( i = 0; i < ncpu; i++ )); do
+        mkdir -p "$sys_cpu_tmp/cpu$i/topology" "$sys_cpu_tmp/cpu$i/regs/identification"
+        printf '1\n' > "$sys_cpu_tmp/cpu$i/online"
+        printf '0\n' > "$sys_cpu_tmp/cpu$i/topology/physical_package_id"
+        printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/core_id"
+        printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/thread_siblings_list"
+        printf '%s\n' "$range" > "$sys_cpu_tmp/cpu$i/topology/core_siblings_list"
+        if (( i < 32 )); then
+          printf '%x\n' $((1 << i)) > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
+        else
+          printf '%x,%08x\n' $((1 << (i - 32))) 0 > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
+        fi
+        printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
+      done
+      printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
+      if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
+        find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
+      fi
+    }
+  '';
+
   # Pre-seed Android 13's EthernetConfigStore binary v3 ipconfig.txt for eth0
   # with the live macOS primary IPv4/prefix/gateway and host IPv4 DNS servers
   # (fallback 10.0.2.15/24 gw 10.0.2.2, DNS 1.1.1.1 / 8.8.8.8). Also populates
@@ -763,8 +810,11 @@ let
         "$gid" > "$group_tmp"
       mv -f "$group_tmp" "$session/container-group"
       ${hostResolvConfHelper}
+      ${sysCpuHelper}
       write_host_resolv_conf "$session/resolv.conf"
+      ensure_sys_cpu "$session/sys-cpu"
       guest_runtime="/run/user/$uid"
+      export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
       export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
       export XDG_CONFIG_HOME=/home/user/.config
       export XDG_DATA_HOME=/home/user/.local/share
@@ -814,6 +864,7 @@ let
         --bind "$session/tmp:/var/tmp" \
         --bind "${desktopSysroot}/dev/dri:/dev/dri:ro" \
         --bind "${desktopSysroot}/sys:/sys:ro" \
+        --bind "$session/sys-cpu:/sys/devices/system/cpu:ro" \
         --bind "${desktopSysroot}/run/opengl-driver:/run/opengl-driver:ro" \
         --bind "${desktopSysroot}/etc:/etc:ro" \
         --bind "$session/container-passwd:/etc/passwd:ro" \
@@ -903,22 +954,31 @@ let
       set -euo pipefail
       session=''${1:?native session directory}
       shift
-      uid=$(id -u)
+      uid="''${UID:-$(id -u)}"
       gid=$(id -g)
-      user=$(id -un)
-      group=$(id -gn)
+      user="''${USER:-$(id -un)}"
       [[ -d "$session" && -O "$session" ]]
       mkdir -p "$session/shm" "$session/run/user/$uid" "$session/run/systemd/system" "$session/run/opengl-driver"
-      passwd_tmp="$session/passwd.$$"
-      printf 'root:x:0:0:root:/var/root:/bin/sh\n%s:x:%s:%s:%s:%s:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' \
-        "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp"
-      mv -f "$passwd_tmp" "$session/passwd"
-      group_tmp="$session/group.$$"
-      printf 'root:x:0:\n%s:x:%s:%s\nnogroup:x:65534:\n' \
-        "$group" "$gid" "$user" > "$group_tmp"
-      mv -f "$group_tmp" "$session/group"
+      passwd_sig="$user:$uid:$gid:$HOME"
+      if [[ ! -f "$session/passwd" || ! -f "$session/group" || "$(cat "$session/.id.sig" 2>/dev/null || true)" != "$passwd_sig" ]]; then
+        group=$(id -gn)
+        passwd_tmp="$session/passwd.$$"
+        printf 'root:x:0:0:root:/var/root:/bin/sh\n%s:x:%s:%s:%s:%s:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' \
+          "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp"
+        mv -f "$passwd_tmp" "$session/passwd"
+        group_tmp="$session/group.$$"
+        printf 'root:x:0:\n%s:x:%s:%s\nnogroup:x:65534:\n' \
+          "$group" "$gid" "$user" > "$group_tmp"
+        mv -f "$group_tmp" "$session/group"
+        printf '%s\n' "$passwd_sig" > "$session/.id.sig.$$"
+        mv -f "$session/.id.sig.$$" "$session/.id.sig"
+      fi
       ${hostResolvConfHelper}
-      write_host_resolv_conf "$session/resolv.conf"
+      ${sysCpuHelper}
+      if [[ ! -s "$session/resolv.conf" ]] || { [[ -r /private/var/run/resolv.conf ]] && [[ /private/var/run/resolv.conf -nt "$session/resolv.conf" ]]; }; then
+        write_host_resolv_conf "$session/resolv.conf"
+      fi
+      ensure_sys_cpu "$session/sys-cpu"
       guest_runtime="/run/user/$uid"
       guest_cwd="$PWD"
       if [[ "$guest_cwd" == /private/tmp || "$guest_cwd" == /private/tmp/* ]]; then
@@ -955,6 +1015,7 @@ let
       export TERMINFO_DIRS="/usr/share/terminfo:${native.ncurses}/share/terminfo"
       export TERM="''${TERM:-xterm-256color}"
       export LANG=C.UTF-8 LC_ALL=C.UTF-8
+      export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
       export PATH="${guestCliBinPath}:${plasmaBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin"
       unset DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES
       unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
@@ -972,6 +1033,7 @@ let
         --bind "/tmp:/var/tmp"
         --bind "${desktopSysroot}/dev/dri:/dev/dri:ro"
         --bind "${desktopSysroot}/sys:/sys:ro"
+        --bind "$session/sys-cpu:/sys/devices/system/cpu:ro"
         --bind "${desktopSysroot}/run/opengl-driver:/run/opengl-driver:ro"
         --bind "${desktopSysroot}/etc:/etc:ro"
         --bind "$session/passwd:/etc/passwd:ro"
@@ -981,11 +1043,33 @@ let
         --bind "${desktopSysroot}/bin:/bin:ro"
         --bind "/nix/store:/nix/store:ro"
       )
+      [[ -d /etc/profiles ]] && binds+=(--bind "/etc/profiles:/etc/profiles:ro")
+      if [[ -d /run/current-system ]]; then
+        mkdir -p "$session/run/current-system"
+        binds+=(--bind "/run/current-system:/run/current-system:ro")
+      fi
       [[ -d /Users ]] && binds+=(--bind "/Users:/Users")
       [[ -d /Applications ]] && binds+=(--bind "/Applications:/Applications:ro")
       [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
       if [[ -d "$HOME" && "$HOME" != /Users/* && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
         binds+=(--bind "$HOME:$HOME")
+      fi
+      cmd_bin="$1"
+      if [[ "$cmd_bin" != /* && "$cmd_bin" != *=* ]]; then
+        resolved_bin=""
+        IFS=: read -r -a _pdirs <<< "$PATH"
+        for _d in "''${_pdirs[@]}"; do
+          if [[ "$_d" == /nix/store/* && -x "$_d/$cmd_bin" && ! -d "$_d/$cmd_bin" ]]; then
+            resolved_bin="$_d/$cmd_bin"
+            break
+          fi
+        done
+        if [[ -n "$resolved_bin" ]]; then
+          shift
+          set -- "$resolved_bin" "$@"
+        else
+          set -- ${guestApps.coreutils}/bin/env -- "$@"
+        fi
       fi
       exec ${hl}/bin/hl "''${timeout_args[@]}" \
         --audio-backend null --fs-mode=rooted --isolated --sysroot ${desktopSysroot} \
@@ -1456,7 +1540,7 @@ let
         [[ -S "$session/sv-gpu.relay" ]] && export WC_HL_RELAY="''${WC_HL_RELAY:-$session/sv-gpu.relay}"
         [[ -S "$session/sv-gpu" ]] && export SV_SOCKET="''${SV_SOCKET:-/run/user/$uid/sv-gpu}"
         [[ -S "$session/sv-gpu.bell" ]] && export SV_BELL="''${SV_BELL:-/run/user/$uid/sv-gpu.bell}"
-        exec ${hostRunner}/bin/wc-hl-host-runner "$session" ${guestApps.coreutils}/bin/env -- "$@"
+        exec ${hostRunner}/bin/wc-hl-host-runner "$session" "$@"
       fi
 
       ${sessionServices}/bin/wc-macos-session-services --ensure
@@ -1949,6 +2033,7 @@ EOF
     text = ''
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
+      export HL_NET_ANDROID_ETH0=1
       ulimit -n 10240 2>/dev/null || ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
 
       # Resolve Android assets before isolating HOME into the private temp dir.
@@ -2342,6 +2427,7 @@ EOF
     text = ''
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
+      export HL_NET_ANDROID_ETH0=1
       ulimit -n 10240 2>/dev/null || ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
       uid=$(id -u)
       session="$HOME/Library/Caches/waycompose/session-$uid"

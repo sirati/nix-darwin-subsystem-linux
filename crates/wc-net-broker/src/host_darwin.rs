@@ -224,3 +224,23 @@ pub fn scan() -> io::Result<NetSnapshot> {
     }
     Err(io::ErrorKind::WouldBlock.into())
 }
+
+#[test]
+fn darwin_ipv6_sockaddrs_strip_only_embedded_zones() {
+    for (first, second, expected) in [
+        (0xfe80, 5, 0),
+        (0xff02, 7, 0),
+        (0x2001, 0xdb8, 0xdb8),
+        (0xfd00, 5, 5),
+        (0, 0, 0),
+    ] {
+        let mut sa = [0; 28];
+        sa[..2].copy_from_slice(&[28, 30]);
+        sa[8..24].copy_from_slice(&Ipv6Addr::new(first, second, 0, 0, 0, 0, 0, 1).octets());
+        assert_eq!(
+            ip(&sa),
+            Some(Ipv6Addr::new(first, expected, 0, 0, 0, 0, 0, 1).into())
+        );
+        assert_eq!(ip(&sa[..23]), None);
+    }
+}

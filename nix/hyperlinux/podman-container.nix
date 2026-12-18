@@ -178,9 +178,9 @@ let
     ln -s /proc/self/mounts "$out/etc/mtab"
     printf '0123456789abcdef0123456789abcdef\n' > "$out/etc/machine-id"
     cat > "$out/etc/os-release" <<'EOF'
-    NAME="Waycompose Hyper Linux"
-    ID=waycompose
-    PRETTY_NAME="Waycompose Hyper Linux ARM64 Container (Podman)"
+    NAME="Darwin Subsystem for Linux"
+    ID=darwin-subsystem-linux
+    PRETTY_NAME="Darwin Subsystem for Linux (ARM64, rootless containerized Podman host)"
     EOF
     cat > "$out/etc/hosts" <<'EOF'
     127.0.0.1 localhost

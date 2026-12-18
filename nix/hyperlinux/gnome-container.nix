@@ -427,6 +427,7 @@ let
       "$out/sys/bus/pci/devices" "$out/sys/bus/platform/devices" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-Virtual-1" \
+      "$out/sys/devices/system/cpu" \
       "$out/sys/devices/platform/waycompose-input/input/input0/id" \
       "$out/sys/devices/platform/waycompose-input/input/input0/capabilities" \
       "$out/sys/devices/platform/waycompose-input/input/input0/event0" \
@@ -743,9 +744,9 @@ let
 
     printf '0123456789abcdef0123456789abcdef\n' > "$out/etc/machine-id"
     cat > "$out/etc/os-release" <<'EOF'
-    NAME="Waycompose Hyper Linux"
-    ID=waycompose
-    PRETTY_NAME="Waycompose Hyper Linux ARM64 Container (GNOME 50)"
+    NAME="Darwin Subsystem for Linux"
+    ID=darwin-subsystem-linux
+    PRETTY_NAME="Darwin Subsystem for Linux (ARM64, rootless containerized GNOME 50)"
     EOF
     cat > "$out/etc/hosts" <<'EOF'
     127.0.0.1 localhost
@@ -1210,6 +1211,43 @@ let
         "$HOME"/{.config,.local/share,.local/state,.cache}
       chmod 700 "$gnome_runtime" 2>/dev/null || true
 
+      # Populate cached Linux /sys/devices/system/cpu topology matching host CPU count.
+      sys_cpu="$session/sys-cpu"
+      if [[ ! -f "$sys_cpu/.ncpu" ]]; then
+        ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 4)
+        case "$ncpu" in
+          *[!0-9]*|""|0) ncpu=4 ;;
+        esac
+        (( ncpu > 64 )) && ncpu=64
+        sys_cpu_tmp="''${sys_cpu}.tmp.$$"
+        mkdir -p "$sys_cpu_tmp"
+        range="0"
+        if (( ncpu > 1 )); then
+          range="0-$((ncpu - 1))"
+        fi
+        printf '%s\n' "$range" > "$sys_cpu_tmp/present"
+        printf '%s\n' "$range" > "$sys_cpu_tmp/online"
+        printf '%s\n' "$range" > "$sys_cpu_tmp/possible"
+        for (( i = 0; i < ncpu; i++ )); do
+          mkdir -p "$sys_cpu_tmp/cpu$i/topology" "$sys_cpu_tmp/cpu$i/regs/identification"
+          printf '1\n' > "$sys_cpu_tmp/cpu$i/online"
+          printf '0\n' > "$sys_cpu_tmp/cpu$i/topology/physical_package_id"
+          printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/core_id"
+          printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/thread_siblings_list"
+          printf '%s\n' "$range" > "$sys_cpu_tmp/cpu$i/topology/core_siblings_list"
+          if (( i < 32 )); then
+            printf '%x\n' $((1 << i)) > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
+          else
+            printf '%x,%08x\n' $((1 << (i - 32))) 0 > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
+          fi
+          printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
+        done
+        printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
+        if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
+          find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
+        fi
+      fi
+
       # Populate minimal /run/udev/data/* database for sd-device / libudev / logind seat0.
       if [[ ! -f "$session/run/udev/data/c226:0" ]]; then
         cat > "$session/run/udev/data/c226:0.$$" <<'EOF'
@@ -1449,6 +1487,7 @@ let
       export LANG="''${LANG:-C.UTF-8}" LC_ALL="''${LC_ALL:-C.UTF-8}"
       # Keep macOS host PATH untouched; pass Linux guest_path only into `hl`
       # via guest coreutils `env` so host tools never resolve Linux aarch64 ELFs.
+      export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
       guest_path="${gnomePath}"
 
       unset DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES
@@ -1474,6 +1513,7 @@ let
         --bind "${gnomeSysroot}/dev/dri:/dev/dri:ro"
         --bind "${gnomeSysroot}/dev/input:/dev/input:ro"
         --bind "${gnomeSysroot}/sys:/sys:ro"
+        --bind "$sys_cpu:/sys/devices/system/cpu:ro"
         --bind "${gnomeSysroot}/run/opengl-driver:/run/opengl-driver:ro"
         --bind "${gnomeSysroot}/etc:/etc:ro"
         --bind "$session/gnome-passwd:/etc/passwd:ro"

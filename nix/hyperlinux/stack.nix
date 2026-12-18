@@ -821,7 +821,7 @@ PLIST
       exec ${hlContainerTools}/bin/wc-neo-testrunner \
         --manifest ${neoTestManifest} \
         --log "$LOG_PATH" \
-        --title "Waycompose Hyper Linux ARM64 Suite" \
+        --title "Darwin Subsystem for Linux ARM64 Suite" \
         --ui-app ${neoTestRunnerUi}/Applications/NeoTestRunner.app \
         --shell ${native.bashNonInteractive}/bin/bash \
         "''${EXTRA_ARGS[@]}"

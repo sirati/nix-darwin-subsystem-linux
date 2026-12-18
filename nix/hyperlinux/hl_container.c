@@ -35,6 +35,7 @@
 #include <ifaddrs.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
+#include <inttypes.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #ifdef __APPLE__
@@ -5431,7 +5432,7 @@ static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
 }
 
 /* =========================================================================
- * Host-backed virtual network interfaces (lo + eth0), NETLINK_ROUTE,
+ * Host-backed virtual network interfaces, NETLINK_ROUTE,
  * SIOCGIF* / SIOCSIF* ioctls, and /sys/class/net + /proc/net + /proc/sys/net
  * ========================================================================= */
 
@@ -5441,6 +5442,7 @@ static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
 #define HL_LINUX_IFF_UP              0x0001U
 #define HL_LINUX_IFF_BROADCAST       0x0002U
 #define HL_LINUX_IFF_LOOPBACK        0x0008U
+#define HL_LINUX_IFF_POINTOPOINT     0x0010U
 #define HL_LINUX_IFF_RUNNING         0x0040U
 #define HL_LINUX_IFF_MULTICAST       0x1000U
 
@@ -5483,6 +5485,8 @@ static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
 #define HL_LINUX_IFLA_BROADCAST      2U
 #define HL_LINUX_IFLA_IFNAME         3U
 #define HL_LINUX_IFLA_MTU            4U
+#define HL_LINUX_IFLA_STATS          7U
+#define HL_LINUX_IFLA_STATS64        23U
 #define HL_LINUX_IFLA_TXQLEN         13U
 #define HL_LINUX_IFLA_OPERSTATE      16U
 #define HL_LINUX_IFLA_CARRIER        33U
@@ -5526,23 +5530,33 @@ static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
 #define HL_LINUX_SIOCGIFHWADDR       0x8927ULL
 #define HL_LINUX_SIOCGIFINDEX        0x8933ULL
 
+enum { HL_NET_MAX_IFACES = 64, HL_NET_MAX_V4 = 8, HL_NET_MAX_V6 = 16 };
+
+typedef struct {
+    uint32_t ipv4_be, mask4_be, bcast4_be;
+    uint8_t prefix4;
+} hl_net_v4_t;
+
+typedef struct {
+    uint8_t ipv6[16], prefix6, scope6;
+} hl_net_v6_t;
+
+/* First ten fields of Linux rtnl_link_stats{,64}, in wire order. */
+typedef struct {
+    uint64_t rx_packets, tx_packets, rx_bytes, tx_bytes;
+    uint64_t rx_errors, tx_errors, rx_dropped, tx_dropped, multicast, collisions;
+} hl_net_stats_t;
+
 typedef struct {
     int ifindex;
     char name[16];
-    uint32_t flags;
-    uint32_t mtu;
+    uint32_t flags, mtu, gw4_be, speed;
     uint16_t arphrd;
     uint8_t mac[6];
-    uint8_t has_ipv4;
-    uint32_t ipv4_be;
-    uint32_t mask4_be;
-    uint8_t prefix4;
-    uint32_t bcast4_be;
-    uint32_t gw4_be;
-    uint8_t has_ipv6;
-    uint8_t ipv6[16];
-    uint8_t prefix6;
-    uint8_t scope6;
+    hl_net_stats_t stats;
+    unsigned n4, n6;
+    hl_net_v4_t v4[HL_NET_MAX_V4];
+    hl_net_v6_t v6[HL_NET_MAX_V6];
 } hl_net_iface_t;
 
 typedef struct {
@@ -5629,9 +5643,14 @@ _Static_assert(sizeof(linux_ifreq_t) == 40, "linux_ifreq_t must be 40 bytes");
 _Static_assert(sizeof(linux_ifconf_t) == 16, "linux_ifconf_t must be 16 bytes");
 
 static pthread_mutex_t g_net_lock = PTHREAD_MUTEX_INITIALIZER;
-static hl_net_iface_t g_net_cache[2];
-static int g_net_cache_valid = 0;
-static time_t g_net_cache_sec = 0;
+typedef struct {
+    size_t count;
+    int android;
+    hl_net_iface_t ifaces[HL_NET_MAX_IFACES];
+} hl_net_snapshot_t;
+
+static hl_net_snapshot_t g_net_cache;
+static int64_t g_net_cache_ms;
 
 static uint8_t ipv4_mask_prefix(uint32_t mask_be) {
     uint32_t m = ntohl(mask_be);
@@ -5673,7 +5692,7 @@ static int darwin_iface_priority(const char *name) {
 }
 
 #ifdef __APPLE__
-static uint32_t darwin_default_gateway4(void) {
+static uint32_t darwin_default_gateway4(unsigned *index) {
     int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0};
     size_t size = 0;
     if (sysctl(mib, 6, NULL, &size, NULL, 0) < 0 || !size) return 0;
@@ -5718,6 +5737,7 @@ static uint32_t darwin_default_gateway4(void) {
             if (bits) continue;
         }
         gateway = gw.sin_addr.s_addr;
+        if (index) *index = rt.rtm_index;
         break;
     }
 out:
@@ -5726,24 +5746,28 @@ out:
 }
 #endif
 
-static void hl_net_refresh_locked(void) {
-    hl_net_iface_t *lo = &g_net_cache[0];
-    hl_net_iface_t *eth = &g_net_cache[1];
-    memset(g_net_cache, 0, sizeof(g_net_cache));
+/* Android's seeded EthernetConfigStore expects a single eth0. */
+static void hl_net_android(hl_net_snapshot_t *net) {
+    net->android = 1;
+    net->count = 2;
+    hl_net_iface_t *lo = &net->ifaces[0];
+    hl_net_iface_t *eth = &net->ifaces[1];
+    eth->stats.rx_bytes = eth->stats.tx_bytes = 4096;
+    eth->stats.rx_packets = eth->stats.tx_packets = 16;
 
     lo->ifindex = 1;
     snprintf(lo->name, sizeof(lo->name), "lo");
     lo->flags = HL_LINUX_IFF_UP | HL_LINUX_IFF_LOOPBACK | HL_LINUX_IFF_RUNNING;
     lo->mtu = 65536U;
     lo->arphrd = HL_LINUX_ARPHRD_LOOPBACK;
-    lo->has_ipv4 = 1;
-    lo->ipv4_be = htonl(0x7f000001U); /* 127.0.0.1 */
-    lo->mask4_be = htonl(0xff000000U); /* /8 */
-    lo->prefix4 = 8U;
-    lo->has_ipv6 = 1;
-    lo->ipv6[15] = 1U; /* ::1 */
-    lo->prefix6 = 128U;
-    lo->scope6 = HL_LINUX_RT_SCOPE_HOST;
+    lo->n4 = 1;
+    lo->v4[0].ipv4_be = htonl(0x7f000001U); /* 127.0.0.1 */
+    lo->v4[0].mask4_be = htonl(0xff000000U); /* /8 */
+    lo->v4[0].prefix4 = 8U;
+    lo->n6 = 1;
+    lo->v6[0].ipv6[15] = 1U; /* ::1 */
+    lo->v6[0].prefix6 = 128U;
+    lo->v6[0].scope6 = HL_LINUX_RT_SCOPE_HOST;
 
     eth->ifindex = 2;
     snprintf(eth->name, sizeof(eth->name), "eth0");
@@ -5753,11 +5777,11 @@ static void hl_net_refresh_locked(void) {
     eth->arphrd = HL_LINUX_ARPHRD_ETHER;
     eth->mac[0] = 0x02U;
     eth->mac[5] = 0x01U;
-    eth->has_ipv4 = 1;
-    eth->ipv4_be = htonl(0x0a00020fU); /* 10.0.2.15 fallback */
-    eth->mask4_be = htonl(0xffffff00U); /* /24 */
-    eth->prefix4 = 24U;
-    eth->bcast4_be = htonl(0x0a0002ffU);
+    eth->n4 = 1;
+    eth->v4[0].ipv4_be = htonl(0x0a00020fU); /* 10.0.2.15 fallback */
+    eth->v4[0].mask4_be = htonl(0xffffff00U); /* /24 */
+    eth->v4[0].prefix4 = 24U;
+    eth->v4[0].bcast4_be = htonl(0x0a0002ffU);
     eth->gw4_be = htonl(0x0a000202U); /* 10.0.2.2 fallback */
 
     struct ifaddrs *ifa_list = NULL;
@@ -5778,23 +5802,23 @@ static void hl_net_refresh_locked(void) {
             if (prio > best_prio) {
                 best_prio = prio;
                 snprintf(chosen, sizeof(chosen), "%s", ifa->ifa_name);
-                eth->ipv4_be = sin->sin_addr.s_addr;
+                eth->v4[0].ipv4_be = sin->sin_addr.s_addr;
                 uint32_t mask_be = htonl(0xffffff00U);
                 if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
                     const struct sockaddr_in *msin =
                         (const struct sockaddr_in *)(const void *)ifa->ifa_netmask;
                     if (msin->sin_addr.s_addr != 0U) mask_be = msin->sin_addr.s_addr;
                 }
-                eth->mask4_be = mask_be;
-                eth->prefix4 = ipv4_mask_prefix(mask_be);
-                if (eth->prefix4 == 0U) {
-                    eth->mask4_be = htonl(0xffffff00U);
-                    eth->prefix4 = 24U;
+                eth->v4[0].mask4_be = mask_be;
+                eth->v4[0].prefix4 = ipv4_mask_prefix(mask_be);
+                if (eth->v4[0].prefix4 == 0U) {
+                    eth->v4[0].mask4_be = htonl(0xffffff00U);
+                    eth->v4[0].prefix4 = 24U;
                 }
-                eth->bcast4_be = (eth->ipv4_be & eth->mask4_be) | ~eth->mask4_be;
-                uint32_t net_h = ntohl(eth->ipv4_be) & ntohl(eth->mask4_be);
-                uint32_t gw_h = (eth->prefix4 < 31U) ? (net_h | 1U) : ntohl(eth->ipv4_be);
-                if (gw_h == ntohl(eth->ipv4_be) && eth->prefix4 < 31U) {
+                eth->v4[0].bcast4_be = (eth->v4[0].ipv4_be & eth->v4[0].mask4_be) | ~eth->v4[0].mask4_be;
+                uint32_t net_h = ntohl(eth->v4[0].ipv4_be) & ntohl(eth->v4[0].mask4_be);
+                uint32_t gw_h = (eth->v4[0].prefix4 < 31U) ? (net_h | 1U) : ntohl(eth->v4[0].ipv4_be);
+                if (gw_h == ntohl(eth->v4[0].ipv4_be) && eth->v4[0].prefix4 < 31U) {
                     gw_h = net_h | 2U;
                 }
                 eth->gw4_be = htonl(gw_h);
@@ -5802,7 +5826,7 @@ static void hl_net_refresh_locked(void) {
         }
         if (chosen[0] != '\0') {
 #ifdef __APPLE__
-            uint32_t gateway = darwin_default_gateway4();
+            uint32_t gateway = darwin_default_gateway4(NULL);
             if (gateway) eth->gw4_be = gateway;
 #endif
             int best_v6_prio = -1;
@@ -5828,55 +5852,176 @@ static void hl_net_refresh_locked(void) {
                     int v6_prio = ((b[0] & 0xe0U) == 0x20U) ? 2 : 1; /* Global > ULA */
                     if (v6_prio > best_v6_prio) {
                         best_v6_prio = v6_prio;
-                        eth->has_ipv6 = 1;
-                        memcpy(eth->ipv6, b, 16);
-                        eth->prefix6 = 64U;
+                        eth->n6 = 1;
+                        memcpy(eth->v6[0].ipv6, b, 16);
+                        eth->v6[0].prefix6 = 64U;
                         if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET6) {
                             const struct sockaddr_in6 *msin6 =
                                 (const struct sockaddr_in6 *)(const void *)ifa->ifa_netmask;
                             uint8_t p6 = ipv6_mask_prefix(msin6->sin6_addr.s6_addr);
-                            if (p6 > 0U && p6 <= 128U) eth->prefix6 = p6;
+                            if (p6 > 0U && p6 <= 128U) eth->v6[0].prefix6 = p6;
                         }
-                        eth->scope6 = HL_LINUX_RT_SCOPE_UNIVERSE;
+                        eth->v6[0].scope6 = HL_LINUX_RT_SCOPE_UNIVERSE;
                     }
                 }
             }
         }
         freeifaddrs(ifa_list);
     }
-
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        g_net_cache_sec = ts.tv_sec;
-    }
-    g_net_cache_valid = 1;
 }
 
-static void hl_net_snapshot(hl_net_iface_t out[2]) {
-    struct timespec ts;
-    time_t now = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) ? ts.tv_sec : 0;
+static const hl_net_iface_t *hl_net_find_name(const hl_net_snapshot_t *net, const char *name) {
+    for (size_t i = 0; i < net->count; i++)
+        if (!strcmp(net->ifaces[i].name, name)) return &net->ifaces[i];
+    return NULL;
+}
+
+static const hl_net_iface_t *hl_net_find_index(const hl_net_snapshot_t *net, int index) {
+    for (size_t i = 0; i < net->count; i++)
+        if (net->ifaces[i].ifindex == index) return &net->ifaces[i];
+    return NULL;
+}
+
+static void hl_net_collect(hl_net_snapshot_t *net, const struct ifaddrs *list) {
+    for (const struct ifaddrs *a = list; a; a = a->ifa_next) {
+        if (!a->ifa_name || !a->ifa_addr) continue;
+        const char *name = !strcmp(a->ifa_name, "lo0") ? "lo" : a->ifa_name;
+        size_t i = 0;
+        while (i < net->count && strcmp(net->ifaces[i].name, name)) i++;
+        if (i == HL_NET_MAX_IFACES) continue;
+        hl_net_iface_t *f = &net->ifaces[i];
+        if (i == net->count) {
+            unsigned idx = if_nametoindex(a->ifa_name);
+            if (!idx) continue; /* Disappeared during enumeration. */
+            net->count++;
+            f->ifindex = (int)idx;
+            snprintf(f->name, sizeof(f->name), "%s", name);
+            unsigned flags = a->ifa_flags;
+            f->flags = ((flags & IFF_UP) ? HL_LINUX_IFF_UP : 0) |
+                       ((flags & IFF_RUNNING) ? HL_LINUX_IFF_RUNNING : 0) |
+                       ((flags & IFF_LOOPBACK) ? HL_LINUX_IFF_LOOPBACK : 0) |
+                       ((flags & IFF_POINTOPOINT) ? HL_LINUX_IFF_POINTOPOINT : 0) |
+                       ((flags & IFF_BROADCAST) ? HL_LINUX_IFF_BROADCAST : 0) |
+                       ((flags & IFF_MULTICAST) ? HL_LINUX_IFF_MULTICAST : 0);
+            f->arphrd = (flags & IFF_LOOPBACK) ? HL_LINUX_ARPHRD_LOOPBACK :
+                        (flags & IFF_POINTOPOINT) ? 65534U : HL_LINUX_ARPHRD_ETHER;
+        }
+        int family = a->ifa_addr->sa_family;
+        if (family == AF_LINK) {
+            const struct sockaddr_dl *dl = (const void *)a->ifa_addr;
+            if (dl->sdl_alen == 6 && offsetof(struct sockaddr_dl, sdl_data) + dl->sdl_nlen + 6 <= dl->sdl_len)
+                memcpy(f->mac, LLADDR(dl), 6);
+            if (!a->ifa_data) continue;
+            struct if_data d;
+            memcpy(&d, a->ifa_data, sizeof(d));
+            f->mtu = d.ifi_mtu;
+            f->speed = d.ifi_baudrate / 1000000U;
+            f->stats = (hl_net_stats_t){
+                .rx_bytes = d.ifi_ibytes, .rx_packets = d.ifi_ipackets,
+                .rx_errors = d.ifi_ierrors, .rx_dropped = d.ifi_iqdrops,
+                .multicast = d.ifi_imcasts, .collisions = d.ifi_collisions,
+                .tx_bytes = d.ifi_obytes, .tx_packets = d.ifi_opackets,
+                .tx_errors = d.ifi_oerrors
+            };
+        } else if (family == AF_INET && f->n4 < HL_NET_MAX_V4) {
+            hl_net_v4_t *v = &f->v4[f->n4++];
+            const struct sockaddr_in *ip = (const void *)a->ifa_addr;
+            const struct sockaddr_in *mask = (const void *)a->ifa_netmask;
+            v->ipv4_be = ip->sin_addr.s_addr;
+            v->mask4_be = mask ? mask->sin_addr.s_addr : UINT32_MAX;
+            v->prefix4 = ipv4_mask_prefix(v->mask4_be);
+            if (a->ifa_flags & IFF_BROADCAST) {
+                const struct sockaddr_in *bc = (const void *)a->ifa_broadaddr;
+                v->bcast4_be = bc ? bc->sin_addr.s_addr : v->ipv4_be | ~v->mask4_be;
+            }
+        } else if (family == AF_INET6 && f->n6 < HL_NET_MAX_V6) {
+            hl_net_v6_t *v = &f->v6[f->n6++];
+            const struct sockaddr_in6 *ip = (const void *)a->ifa_addr;
+            const struct sockaddr_in6 *mask = (const void *)a->ifa_netmask;
+            v->prefix6 = mask ? ipv6_mask_prefix(mask->sin6_addr.s6_addr) : 128;
+            uint8_t *b = v->ipv6;
+            memcpy(b, ip->sin6_addr.s6_addr, 16);
+            /* Darwin embeds the zone in the second word of scoped addresses. */
+            if ((b[0] == 0xfe && (b[1] & 0xc0) == 0x80) || (b[0] == 0xff && b[1] == 2)) {
+                b[2] = b[3] = 0;
+                v->scope6 = HL_LINUX_RT_SCOPE_LINK;
+            } else {
+                v->scope6 = IN6_IS_ADDR_LOOPBACK(&ip->sin6_addr) ?
+                    HL_LINUX_RT_SCOPE_HOST : HL_LINUX_RT_SCOPE_UNIVERSE;
+            }
+        }
+    }
+}
+
+#ifdef __APPLE__
+/* AF_LINK if_data counters wrap every 4 GiB. Prefer the wider routing
+ * records when available, retaining the getifaddrs values on failure. */
+static void darwin_net_stats64(hl_net_snapshot_t *net) {
+    int mib[] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
+    size_t size = 0;
+    if (sysctl(mib, 6, NULL, &size, NULL, 0) < 0 || !size) return;
+    uint8_t *buf = malloc(size);
+    if (!buf) return;
+    if (sysctl(mib, 6, buf, &size, NULL, 0) == 0) {
+        for (size_t off = 0; size - off >= 4;) {
+            uint16_t len;
+            memcpy(&len, buf + off, sizeof(len));
+            if (len < 4 || len > size - off) break;
+            const uint8_t *record = buf + off;
+            off += len;
+            if (record[2] != RTM_VERSION || record[3] != RTM_IFINFO2 ||
+                len < sizeof(struct if_msghdr2)) continue;
+            struct if_msghdr2 msg;
+            memcpy(&msg, record, sizeof(msg));
+            for (size_t i = 0; i < net->count; i++) {
+                hl_net_iface_t *f = &net->ifaces[i];
+                if (f->ifindex != msg.ifm_index) continue;
+                const struct if_data64 *d = &msg.ifm_data;
+                f->speed = (uint32_t)(d->ifi_baudrate / 1000000U);
+                f->stats = (hl_net_stats_t){
+                    .rx_bytes = d->ifi_ibytes, .rx_packets = d->ifi_ipackets,
+                    .rx_errors = d->ifi_ierrors, .rx_dropped = d->ifi_iqdrops,
+                    .multicast = d->ifi_imcasts, .collisions = d->ifi_collisions,
+                    .tx_bytes = d->ifi_obytes, .tx_packets = d->ifi_opackets,
+                    .tx_errors = d->ifi_oerrors, .tx_dropped = (uint32_t)msg.ifm_snd_drops
+                };
+                break;
+            }
+        }
+    }
+    free(buf);
+}
+#endif
+
+static void hl_net_snapshot(hl_net_snapshot_t *out) {
     pthread_mutex_lock(&g_net_lock);
-    if (!g_net_cache_valid || now == 0 || now - g_net_cache_sec >= 5) {
-        hl_net_refresh_locked();
+    int64_t now = net_now_ms();
+    const char *mode = getenv("HL_NET_ANDROID_ETH0");
+    int android = mode && !strcmp(mode, "1");
+    if (now <= 0 || g_net_cache_ms <= 0 || android != g_net_cache.android ||
+        now - g_net_cache_ms >= (android ? 5000U : 250U)) {
+        struct ifaddrs *list = NULL;
+        if (android || getifaddrs(&list) == 0) {
+            memset(&g_net_cache, 0, sizeof(g_net_cache));
+            if (android) {
+                hl_net_android(&g_net_cache);
+            } else {
+                hl_net_collect(&g_net_cache, list);
+                if (list) freeifaddrs(list);
+#ifdef __APPLE__
+                darwin_net_stats64(&g_net_cache);
+                unsigned index = 0;
+                uint32_t gw = darwin_default_gateway4(&index);
+                for (size_t i = 0; i < g_net_cache.count; i++)
+                    if (g_net_cache.ifaces[i].ifindex == (int)index)
+                        g_net_cache.ifaces[i].gw4_be = gw;
+#endif
+            }
+            g_net_cache_ms = now;
+        }
     }
-    out[0] = g_net_cache[0];
-    out[1] = g_net_cache[1];
+    *out = g_net_cache;
     pthread_mutex_unlock(&g_net_lock);
-}
-
-static const hl_net_iface_t *hl_net_find_name(const hl_net_iface_t ifaces[2], const char *name) {
-    if (!name || !name[0]) return NULL;
-    for (int i = 0; i < 2; i++) {
-        if (strcmp(ifaces[i].name, name) == 0) return &ifaces[i];
-    }
-    return NULL;
-}
-
-static const hl_net_iface_t *hl_net_find_index(const hl_net_iface_t ifaces[2], int ifindex) {
-    for (int i = 0; i < 2; i++) {
-        if (ifaces[i].ifindex == ifindex) return &ifaces[i];
-    }
-    return NULL;
 }
 
 typedef struct {
@@ -5958,8 +6103,8 @@ static void nl_emit_done(nl_batch_t *b, const linux_nlmsghdr_t *req, uint32_t ds
 
 static void nl_emit_newlink(nl_batch_t *b, const linux_nlmsghdr_t *req,
                             uint32_t dst_pid, uint16_t nl_flags,
-                            const hl_net_iface_t *iface) {
-    uint8_t msg[256];
+                            const hl_net_iface_t *iface, int android) {
+    uint8_t msg[512];
     memset(msg, 0, sizeof(msg));
     size_t pos = sizeof(linux_nlmsghdr_t);
 
@@ -5979,14 +6124,23 @@ static void nl_emit_newlink(nl_batch_t *b, const linux_nlmsghdr_t *req,
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_MTU, &mtu, sizeof(mtu));
     uint32_t txq = 1000U;
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_TXQLEN, &txq, sizeof(txq));
-    uint8_t oper = (uint8_t)HL_LINUX_IF_OPER_UP;
+    uint8_t carrier = !!(iface->flags & HL_LINUX_IFF_RUNNING);
+    uint8_t oper = carrier && (iface->flags & HL_LINUX_IFF_UP) ? HL_LINUX_IF_OPER_UP : 2U;
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_OPERSTATE, &oper, sizeof(oper));
-    uint8_t carrier = 1U;
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_CARRIER, &carrier, sizeof(carrier));
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_ADDRESS, iface->mac, 6U);
     uint8_t bcast_mac[6];
     memset(bcast_mac, (iface->arphrd == HL_LINUX_ARPHRD_ETHER) ? 0xff : 0x00, sizeof(bcast_mac));
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFLA_BROADCAST, bcast_mac, 6U);
+
+    if (!android) {
+        uint64_t stats64[25] = {0};
+        uint32_t stats[24] = {0};
+        memcpy(stats64, &iface->stats, sizeof(iface->stats));
+        for (size_t i = 0; i < 24; i++) stats[i] = (uint32_t)stats64[i];
+        pos = nl_attr_append(msg, pos, sizeof(msg), HL_LINUX_IFLA_STATS64, stats64, sizeof(stats64));
+        pos = nl_attr_append(msg, pos, sizeof(msg), HL_LINUX_IFLA_STATS, stats, sizeof(stats));
+    }
 
     linux_nlmsghdr_t hdr;
     hdr.nlmsg_len = (uint32_t)pos;
@@ -6000,8 +6154,7 @@ static void nl_emit_newlink(nl_batch_t *b, const linux_nlmsghdr_t *req,
 
 static void nl_emit_newaddr_v4(nl_batch_t *b, const linux_nlmsghdr_t *req,
                                uint32_t dst_pid, uint16_t nl_flags,
-                               const hl_net_iface_t *iface) {
-    if (!iface->has_ipv4) return;
+                               const hl_net_iface_t *iface, const hl_net_v4_t *v) {
     uint8_t msg[192];
     memset(msg, 0, sizeof(msg));
     size_t pos = sizeof(linux_nlmsghdr_t);
@@ -6009,19 +6162,19 @@ static void nl_emit_newaddr_v4(nl_batch_t *b, const linux_nlmsghdr_t *req,
     linux_ifaddrmsg_t ifa;
     memset(&ifa, 0, sizeof(ifa));
     ifa.ifa_family = HL_LINUX_AF_INET;
-    ifa.ifa_prefixlen = iface->prefix4;
+    ifa.ifa_prefixlen = v->prefix4;
     ifa.ifa_flags = (uint8_t)HL_LINUX_IFA_F_PERMANENT;
-    ifa.ifa_scope = (iface->ifindex == 1)
+    ifa.ifa_scope = (iface->flags & HL_LINUX_IFF_LOOPBACK)
         ? (uint8_t)HL_LINUX_RT_SCOPE_HOST
         : (uint8_t)HL_LINUX_RT_SCOPE_UNIVERSE;
     ifa.ifa_index = (uint32_t)iface->ifindex;
     memcpy(msg + pos, &ifa, sizeof(ifa));
     pos += sizeof(ifa);
 
-    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, &iface->ipv4_be, 4U);
-    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LOCAL, &iface->ipv4_be, 4U);
-    if (iface->bcast4_be != 0U) {
-        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_BROADCAST, &iface->bcast4_be, 4U);
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, &v->ipv4_be, 4U);
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LOCAL, &v->ipv4_be, 4U);
+    if (v->bcast4_be != 0U) {
+        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_BROADCAST, &v->bcast4_be, 4U);
     }
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LABEL,
                          iface->name, strlen(iface->name) + 1U);
@@ -6044,8 +6197,7 @@ static void nl_emit_newaddr_v4(nl_batch_t *b, const linux_nlmsghdr_t *req,
 
 static void nl_emit_newaddr_v6(nl_batch_t *b, const linux_nlmsghdr_t *req,
                                uint32_t dst_pid, uint16_t nl_flags,
-                               const hl_net_iface_t *iface) {
-    if (!iface->has_ipv6) return;
+                               const hl_net_iface_t *iface, const hl_net_v6_t *v) {
     uint8_t msg[160];
     memset(msg, 0, sizeof(msg));
     size_t pos = sizeof(linux_nlmsghdr_t);
@@ -6053,14 +6205,14 @@ static void nl_emit_newaddr_v6(nl_batch_t *b, const linux_nlmsghdr_t *req,
     linux_ifaddrmsg_t ifa;
     memset(&ifa, 0, sizeof(ifa));
     ifa.ifa_family = HL_LINUX_AF_INET6;
-    ifa.ifa_prefixlen = iface->prefix6;
+    ifa.ifa_prefixlen = v->prefix6;
     ifa.ifa_flags = (uint8_t)HL_LINUX_IFA_F_PERMANENT;
-    ifa.ifa_scope = iface->scope6;
+    ifa.ifa_scope = v->scope6;
     ifa.ifa_index = (uint32_t)iface->ifindex;
     memcpy(msg + pos, &ifa, sizeof(ifa));
     pos += sizeof(ifa);
 
-    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, iface->ipv6, 16U);
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, v->ipv6, 16U);
     uint32_t ifa_flags = (uint32_t)HL_LINUX_IFA_F_PERMANENT;
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_FLAGS,
                          &ifa_flags, sizeof(ifa_flags));
@@ -6078,45 +6230,69 @@ static void nl_emit_newaddr_v6(nl_batch_t *b, const linux_nlmsghdr_t *req,
     nl_batch_push(b, msg, pos);
 }
 
-static void nl_emit_newroute_v4(nl_batch_t *b, const linux_nlmsghdr_t *req,
-                                uint32_t dst_pid, uint16_t nl_flags,
-                                uint8_t dst_len, uint8_t table, uint8_t proto,
-                                uint8_t scope, uint8_t rtype,
-                                uint32_t oif, int has_dst, uint32_t dst_be,
-                                int has_gw, uint32_t gw_be,
-                                int has_prefsrc, uint32_t prefsrc_be) {
+static void hl_net_subnet6(const hl_net_v6_t *v, uint8_t dst[16]) {
+    for (int i = 0; i < 16; i++) {
+        int bits = v->prefix6 - 8 * i;
+        dst[i] = bits <= 0 ? 0 : bits >= 8 ? v->ipv6[i] : v->ipv6[i] & (0xffU << (8 - bits));
+    }
+}
+
+/* Aliases and IPv6 privacy addresses can share one connected route. */
+static int hl_net_first_subnet4(const hl_net_iface_t *f, unsigned j) {
+    const hl_net_v4_t *v = &f->v4[j];
+    for (unsigned i = 0; i < j; i++)
+        if (f->v4[i].mask4_be == v->mask4_be &&
+            !((f->v4[i].ipv4_be ^ v->ipv4_be) & v->mask4_be)) return 0;
+    return 1;
+}
+
+static int hl_net_first_subnet6(const hl_net_iface_t *f, unsigned j, uint8_t dst[16]) {
+    hl_net_subnet6(&f->v6[j], dst);
+    for (unsigned i = 0; i < j; i++) {
+        if (f->v6[i].prefix6 != f->v6[j].prefix6) continue;
+        uint8_t previous[16];
+        hl_net_subnet6(&f->v6[i], previous);
+        if (!memcmp(previous, dst, 16)) return 0;
+    }
+    return 1;
+}
+
+static void nl_emit_newroute(nl_batch_t *b, const linux_nlmsghdr_t *req, uint32_t dst_pid,
+                             const hl_net_iface_t *iface, uint8_t family, uint8_t dst_len,
+                             const void *dst, const void *src) {
+    int local = !!(iface->flags & HL_LINUX_IFF_LOOPBACK);
+    uint32_t oif = (uint32_t)iface->ifindex;
+    size_t width = family == HL_LINUX_AF_INET ? 4 : 16;
     uint8_t msg[160];
     memset(msg, 0, sizeof(msg));
     size_t pos = sizeof(linux_nlmsghdr_t);
 
     linux_rtmsg_t rtm;
     memset(&rtm, 0, sizeof(rtm));
-    rtm.rtm_family = HL_LINUX_AF_INET;
+    rtm.rtm_family = family;
     rtm.rtm_dst_len = dst_len;
-    rtm.rtm_table = table;
-    rtm.rtm_protocol = proto;
-    rtm.rtm_scope = scope;
-    rtm.rtm_type = rtype;
+    rtm.rtm_table = local ? HL_LINUX_RT_TABLE_LOCAL : HL_LINUX_RT_TABLE_MAIN;
+    rtm.rtm_protocol = dst ? HL_LINUX_RTPROT_KERNEL : HL_LINUX_RTPROT_BOOT;
+    rtm.rtm_scope = local ? HL_LINUX_RT_SCOPE_HOST :
+        dst ? HL_LINUX_RT_SCOPE_LINK : HL_LINUX_RT_SCOPE_UNIVERSE;
+    rtm.rtm_type = local ? HL_LINUX_RTN_LOCAL : HL_LINUX_RTN_UNICAST;
     memcpy(msg + pos, &rtm, sizeof(rtm));
     pos += sizeof(rtm);
 
-    uint32_t tbl32 = (uint32_t)table;
-    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_TABLE, &tbl32, 4U);
-    if (has_dst) {
-        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_DST, &dst_be, 4U);
-    }
-    if (has_gw) {
-        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_GATEWAY, &gw_be, 4U);
-    }
-    if (has_prefsrc) {
-        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_PREFSRC, &prefsrc_be, 4U);
+    uint32_t tbl32 = rtm.rtm_table;
+    pos = nl_attr_append(msg, pos, sizeof(msg), HL_LINUX_RTA_TABLE, &tbl32, 4U);
+    if (dst) {
+        pos = nl_attr_append(msg, pos, sizeof(msg), HL_LINUX_RTA_DST, dst, width);
+        pos = nl_attr_append(msg, pos, sizeof(msg), HL_LINUX_RTA_PREFSRC, src, width);
+    } else {
+        pos = nl_attr_append(msg, pos, sizeof(msg), HL_LINUX_RTA_GATEWAY, &iface->gw4_be, 4U);
     }
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_RTA_OIF, &oif, 4U);
 
     linux_nlmsghdr_t hdr;
     hdr.nlmsg_len = (uint32_t)pos;
     hdr.nlmsg_type = (uint16_t)HL_LINUX_RTM_NEWROUTE;
-    hdr.nlmsg_flags = nl_flags;
+    hdr.nlmsg_flags = HL_LINUX_NLM_F_MULTI;
     hdr.nlmsg_seq = req->nlmsg_seq;
     hdr.nlmsg_pid = dst_pid;
     memcpy(msg, &hdr, sizeof(hdr));
@@ -6152,7 +6328,7 @@ static uint32_t nl_route_mutation_group(const linux_nlmsghdr_t *req,
     }
 }
 
-static void nl_route_build_mcast(const hl_net_iface_t ifaces[2],
+static void nl_route_build_mcast(const hl_net_snapshot_t *net,
                                  const linux_nlmsghdr_t *req,
                                  const uint8_t *req_bytes, size_t have,
                                  nl_route_mcast_t *mcast) {
@@ -6212,7 +6388,7 @@ static void nl_route_build_mcast(const hl_net_iface_t ifaces[2],
                                  (uint16_t)HL_LINUX_IFA_ADDRESS, addr_copy, local_len);
         }
         if (!has_label) {
-            const hl_net_iface_t *iface = hl_net_find_index(ifaces, (int)ifa.ifa_index);
+            const hl_net_iface_t *iface = hl_net_find_index(net, (int)ifa.ifa_index);
             if (iface) {
                 pos = nl_attr_append(mcast->buf, pos, sizeof(mcast->buf),
                                      (uint16_t)HL_LINUX_IFA_LABEL,
@@ -6298,8 +6474,8 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
                              const linux_nlmsghdr_t *req,
                              const uint8_t *req_bytes, size_t have,
                              nl_route_mcast_t *mcast_out) {
-    hl_net_iface_t ifaces[2];
-    hl_net_snapshot(ifaces);
+    hl_net_snapshot_t net;
+    hl_net_snapshot(&net);
 
     nl_batch_t batch;
     batch.len = 0;
@@ -6317,8 +6493,8 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
 
     if (req->nlmsg_type == HL_LINUX_RTM_GETLINK) {
         if (is_dump) {
-            nl_emit_newlink(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[0]);
-            nl_emit_newlink(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[1]);
+            for (size_t i = 0; i < net.count; i++)
+                nl_emit_newlink(&batch, req, dst_pid, HL_LINUX_NLM_F_MULTI, &net.ifaces[i], net.android);
             nl_emit_done(&batch, req, dst_pid);
         } else {
             const hl_net_iface_t *found = NULL;
@@ -6327,7 +6503,7 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
                 linux_ifinfomsg_t q;
                 memcpy(&q, req_bytes + sizeof(linux_nlmsghdr_t), sizeof(q));
                 req_idx = q.ifi_index;
-                if (req_idx > 0) found = hl_net_find_index(ifaces, req_idx);
+                if (req_idx > 0) found = hl_net_find_index(&net, req_idx);
                 if (!found) {
                     size_t off = sizeof(linux_nlmsghdr_t) + sizeof(linux_ifinfomsg_t);
                     while (off + sizeof(linux_nlattr_t) <= have) {
@@ -6340,7 +6516,7 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
                             if (sl >= sizeof(name_buf)) sl = sizeof(name_buf) - 1U;
                             memcpy(name_buf, req_bytes + off + sizeof(a), sl);
                             name_buf[sl] = '\0';
-                            found = hl_net_find_name(ifaces, name_buf);
+                            found = hl_net_find_name(&net, name_buf);
                             break;
                         }
                         size_t step = ((size_t)a.nla_len + 3U) & ~3U;
@@ -6350,7 +6526,7 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
                 }
             }
             if (found) {
-                nl_emit_newlink(&batch, req, dst_pid, 0, found);
+                nl_emit_newlink(&batch, req, dst_pid, 0, found, net.android);
             } else {
                 nl_emit_error(&batch, req, dst_pid, -LINUX_ENODEV);
             }
@@ -6359,47 +6535,43 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
         return;
     }
 
-    if (req->nlmsg_type == HL_LINUX_RTM_GETADDR) {
-        uint8_t fam = 0;
-        if (have >= sizeof(linux_nlmsghdr_t) + 1U) {
-            fam = req_bytes[sizeof(linux_nlmsghdr_t)];
+    if (req->nlmsg_type == HL_LINUX_RTM_GETADDR || req->nlmsg_type == HL_LINUX_RTM_GETROUTE) {
+        uint8_t fam = have > sizeof(*req) ? req_bytes[sizeof(*req)] : 0;
+        int routes = req->nlmsg_type == HL_LINUX_RTM_GETROUTE;
+        if (!fam || fam == HL_LINUX_AF_INET) {
+            for (size_t i = 0; i < net.count; i++) {
+                /* Android expects the default and connected routes before lo. */
+                const hl_net_iface_t *f = &net.ifaces[net.android && routes ? 1 - i : i];
+                if (routes && f->gw4_be)
+                    nl_emit_newroute(&batch, req, dst_pid, f, HL_LINUX_AF_INET, 0, NULL, NULL);
+                for (unsigned j = 0; j < f->n4; j++) {
+                    const hl_net_v4_t *v = &f->v4[j];
+                    if (routes) {
+                        if (!hl_net_first_subnet4(f, j)) continue;
+                        uint32_t dst = v->ipv4_be & v->mask4_be;
+                        nl_emit_newroute(&batch, req, dst_pid, f, HL_LINUX_AF_INET,
+                                         v->prefix4, &dst, &v->ipv4_be);
+                    } else {
+                        nl_emit_newaddr_v4(&batch, req, dst_pid, HL_LINUX_NLM_F_MULTI, f, v);
+                    }
+                }
+            }
         }
-        if (fam == 0 || fam == HL_LINUX_AF_INET) {
-            nl_emit_newaddr_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[0]);
-            nl_emit_newaddr_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[1]);
-        }
-        if (fam == 0 || fam == HL_LINUX_AF_INET6) {
-            nl_emit_newaddr_v6(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[0]);
-            nl_emit_newaddr_v6(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI, &ifaces[1]);
-        }
-        nl_emit_done(&batch, req, dst_pid);
-        nl_batch_flush(&batch);
-        return;
-    }
-
-    if (req->nlmsg_type == HL_LINUX_RTM_GETROUTE) {
-        uint8_t fam = 0;
-        if (have >= sizeof(linux_nlmsghdr_t) + 1U) {
-            fam = req_bytes[sizeof(linux_nlmsghdr_t)];
-        }
-        if (fam == 0 || fam == HL_LINUX_AF_INET) {
-            /* Default route: 0.0.0.0/0 via gw dev eth0 */
-            nl_emit_newroute_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI,
-                0U, (uint8_t)HL_LINUX_RT_TABLE_MAIN, (uint8_t)HL_LINUX_RTPROT_BOOT,
-                (uint8_t)HL_LINUX_RT_SCOPE_UNIVERSE, (uint8_t)HL_LINUX_RTN_UNICAST,
-                (uint32_t)ifaces[1].ifindex, 0, 0U, 1, ifaces[1].gw4_be, 0, 0U);
-            /* Connected eth0 subnet route */
-            uint32_t net_be = ifaces[1].ipv4_be & ifaces[1].mask4_be;
-            nl_emit_newroute_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI,
-                ifaces[1].prefix4, (uint8_t)HL_LINUX_RT_TABLE_MAIN, (uint8_t)HL_LINUX_RTPROT_KERNEL,
-                (uint8_t)HL_LINUX_RT_SCOPE_LINK, (uint8_t)HL_LINUX_RTN_UNICAST,
-                (uint32_t)ifaces[1].ifindex, 1, net_be, 0, 0U, 1, ifaces[1].ipv4_be);
-            /* Loopback route: 127.0.0.0/8 dev lo */
-            uint32_t lo_net_be = ifaces[0].ipv4_be & ifaces[0].mask4_be;
-            nl_emit_newroute_v4(&batch, req, dst_pid, (uint16_t)HL_LINUX_NLM_F_MULTI,
-                ifaces[0].prefix4, (uint8_t)HL_LINUX_RT_TABLE_LOCAL, (uint8_t)HL_LINUX_RTPROT_KERNEL,
-                (uint8_t)HL_LINUX_RT_SCOPE_HOST, (uint8_t)HL_LINUX_RTN_LOCAL,
-                (uint32_t)ifaces[0].ifindex, 1, lo_net_be, 0, 0U, 1, ifaces[0].ipv4_be);
+        if ((!fam || fam == HL_LINUX_AF_INET6) && !(net.android && routes)) {
+            for (size_t i = 0; i < net.count; i++) {
+                const hl_net_iface_t *f = &net.ifaces[i];
+                for (unsigned j = 0; j < f->n6; j++) {
+                    const hl_net_v6_t *v = &f->v6[j];
+                    if (routes) {
+                        uint8_t dst[16];
+                        if (!hl_net_first_subnet6(f, j, dst)) continue;
+                        nl_emit_newroute(&batch, req, dst_pid, f, HL_LINUX_AF_INET6,
+                                         v->prefix6, dst, v->ipv6);
+                    } else {
+                        nl_emit_newaddr_v6(&batch, req, dst_pid, HL_LINUX_NLM_F_MULTI, f, v);
+                    }
+                }
+            }
         }
         nl_emit_done(&batch, req, dst_pid);
         nl_batch_flush(&batch);
@@ -6418,7 +6590,7 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
         req->nlmsg_type == HL_LINUX_RTM_NEWADDR || req->nlmsg_type == HL_LINUX_RTM_DELADDR ||
         req->nlmsg_type == HL_LINUX_RTM_NEWROUTE || req->nlmsg_type == HL_LINUX_RTM_DELROUTE ||
         req->nlmsg_type == HL_LINUX_RTM_NEWRULE || req->nlmsg_type == HL_LINUX_RTM_DELRULE) {
-        nl_route_build_mcast(ifaces, req, req_bytes, have, mcast_out);
+        nl_route_build_mcast(&net, req, req_bytes, have, mcast_out);
         if ((req->nlmsg_flags & HL_LINUX_NLM_F_ACK) != 0) {
             nl_emit_error(&batch, req, dst_pid, 0);
             nl_batch_flush(&batch);
@@ -6520,9 +6692,11 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
     if (cmd == HL_LINUX_SIOCGIFCONF) {
         linux_ifconf_t ifc;
         if (guest_read(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
-        hl_net_iface_t ifaces[2];
-        hl_net_snapshot(ifaces);
-        int32_t needed = (int32_t)(2U * sizeof(linux_ifreq_t));
+        hl_net_snapshot_t net;
+        hl_net_snapshot(&net);
+        int32_t needed = 0;
+        for (size_t i = 0; i < net.count; i++)
+            needed += (int32_t)(net.ifaces[i].n4 * sizeof(linux_ifreq_t));
         if (ifc.buf_gva == 0ULL) {
             ifc.ifc_len = needed;
             if (guest_write(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
@@ -6530,15 +6704,18 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
         }
         if (ifc.ifc_len < 0) return -LINUX_EINVAL;
         size_t max_entries = (size_t)ifc.ifc_len / sizeof(linux_ifreq_t);
-        size_t n = max_entries < 2U ? max_entries : 2U;
-        for (size_t i = 0; i < n; i++) {
-            linux_ifreq_t ifr;
-            memset(&ifr, 0, sizeof(ifr));
-            snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifaces[i].name);
-            ifr.u.sin.family = HL_LINUX_AF_INET;
-            ifr.u.sin.addr = ifaces[i].ipv4_be;
-            if (guest_write(g, ifc.buf_gva + i * sizeof(linux_ifreq_t), &ifr, sizeof(ifr)) < 0)
-                return -LINUX_EFAULT;
+        size_t n = 0;
+        for (size_t i = 0; i < net.count; i++) {
+            const hl_net_iface_t *f = &net.ifaces[i];
+            for (unsigned j = 0; j < f->n4 && n < max_entries; j++) {
+                linux_ifreq_t ifr = {0};
+                snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", f->name);
+                ifr.u.sin.family = HL_LINUX_AF_INET;
+                ifr.u.sin.addr = f->v4[j].ipv4_be;
+                if (guest_write(g, ifc.buf_gva + n * sizeof(ifr), &ifr, sizeof(ifr)) < 0)
+                    return -LINUX_EFAULT;
+                n++;
+            }
         }
         ifc.ifc_len = (int32_t)(n * sizeof(linux_ifreq_t));
         if (guest_write(g, arg, &ifc, sizeof(ifc)) < 0) return -LINUX_EFAULT;
@@ -6579,11 +6756,11 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
         if (n != (int)sizeof(ifr)) return -LINUX_EIO;
         return guest_write(g, arg, &ifr, sizeof(ifr)) < 0 ? -LINUX_EFAULT : 0;
     }
-    hl_net_iface_t ifaces[2];
-    hl_net_snapshot(ifaces);
+    hl_net_snapshot_t net;
+    hl_net_snapshot(&net);
 
     if (cmd == HL_LINUX_SIOCGIFNAME) {
-        const hl_net_iface_t *iface = hl_net_find_index(ifaces, ifr.u.ival);
+        const hl_net_iface_t *iface = hl_net_find_index(&net, ifr.u.ival);
         if (!iface) return -LINUX_ENODEV;
         memset(ifr.ifr_name, 0, sizeof(ifr.ifr_name));
         snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface->name);
@@ -6594,7 +6771,7 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
     char name[17];
     memcpy(name, ifr.ifr_name, 16);
     name[16] = '\0';
-    const hl_net_iface_t *iface = hl_net_find_name(ifaces, name);
+    const hl_net_iface_t *iface = hl_net_find_name(&net, name);
     if (!iface) return -LINUX_ENODEV;
 
     switch (cmd) {
@@ -6610,17 +6787,20 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
     case HL_LINUX_SIOCGIFADDR:
         memset(&ifr.u, 0, sizeof(ifr.u));
         ifr.u.sin.family = HL_LINUX_AF_INET;
-        ifr.u.sin.addr = iface->ipv4_be;
+        if (!iface->n4) return -LINUX_EADDRNOTAVAIL;
+        ifr.u.sin.addr = iface->v4[0].ipv4_be;
         break;
     case HL_LINUX_SIOCGIFBRDADDR:
         memset(&ifr.u, 0, sizeof(ifr.u));
         ifr.u.sin.family = HL_LINUX_AF_INET;
-        ifr.u.sin.addr = iface->bcast4_be;
+        if (!iface->n4) return -LINUX_EADDRNOTAVAIL;
+        ifr.u.sin.addr = iface->v4[0].bcast4_be;
         break;
     case HL_LINUX_SIOCGIFNETMASK:
         memset(&ifr.u, 0, sizeof(ifr.u));
         ifr.u.sin.family = HL_LINUX_AF_INET;
-        ifr.u.sin.addr = iface->mask4_be;
+        if (!iface->n4) return -LINUX_EADDRNOTAVAIL;
+        ifr.u.sin.addr = iface->v4[0].mask4_be;
         break;
     case HL_LINUX_SIOCGIFMTU:
         memset(&ifr.u, 0, sizeof(ifr.u));
@@ -6645,16 +6825,34 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
 
 /* ---------- Virtual /sys/class/net, /proc/net, /proc/sys/net ---------- */
 
+static const char *const net_stat_names[] = {
+    "rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_errors",
+    "tx_errors", "rx_dropped", "tx_dropped", "multicast", "collisions"
+};
+
 static int net_format_sysfs_attr(const hl_net_iface_t *iface, const char *attr,
                                  char *buf, size_t cap) {
+    if (!strncmp(attr, "statistics/", 11)) {
+        uint64_t values[sizeof(net_stat_names) / sizeof(net_stat_names[0])];
+        _Static_assert(sizeof(values) == sizeof(iface->stats), "statistics layout");
+        memcpy(values, &iface->stats, sizeof(values));
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++)
+            if (!strcmp(attr + 11, net_stat_names[i]))
+                return snprintf(buf, cap, "%" PRIu64 "\n", values[i]);
+        return -1;
+    }
+    if (!strcmp(attr, "speed"))
+        return snprintf(buf, cap, "%d\n", iface->speed ? (int)iface->speed : -1);
     if (strcmp(attr, "ifindex") == 0)
         return snprintf(buf, cap, "%d\n", iface->ifindex);
     if (strcmp(attr, "flags") == 0)
         return snprintf(buf, cap, "0x%x\n", iface->flags);
     if (strcmp(attr, "operstate") == 0)
-        return snprintf(buf, cap, "%s\n", iface->ifindex == 1 ? "unknown" : "up");
+        return snprintf(buf, cap, "%s\n", !(iface->flags & HL_LINUX_IFF_UP) ? "down" :
+                        (iface->flags & HL_LINUX_IFF_LOOPBACK) ? "unknown" :
+                        (iface->flags & HL_LINUX_IFF_RUNNING) ? "up" : "down");
     if (strcmp(attr, "carrier") == 0)
-        return snprintf(buf, cap, "1\n");
+        return snprintf(buf, cap, "%d\n", !!(iface->flags & HL_LINUX_IFF_RUNNING));
     if (strcmp(attr, "type") == 0)
         return snprintf(buf, cap, "%u\n", (unsigned)iface->arphrd);
     if (strcmp(attr, "address") == 0)
@@ -6674,6 +6872,11 @@ static int net_format_sysfs_attr(const hl_net_iface_t *iface, const char *attr,
     return -1;
 }
 
+/* Longest row is an IPv6 route, including a 15-character name. */
+static size_t net_proc_capacity(void) {
+    return net_endpoint() ? NET_MAX + 1U : HL_NET_MAX_IFACES * HL_NET_MAX_V6 * 192U + 1U;
+}
+
 static int net_format_proc_file(const char *leaf, char *buf, size_t cap) {
     if (net_endpoint() && (!strcmp(leaf, "dev") || !strcmp(leaf, "route") ||
                            !strcmp(leaf, "if_inet6") || !strcmp(leaf, "ipv6_route"))) {
@@ -6683,57 +6886,79 @@ static int net_format_proc_file(const char *leaf, char *buf, size_t cap) {
         int rc = net_prepare(ns);
         return rc < 0 ? rc : net_rpc(ns, NET_READ, path, (size_t)len, buf, cap, NULL);
     }
-    hl_net_iface_t ifaces[2];
-    hl_net_snapshot(ifaces);
+    hl_net_snapshot_t net;
+    hl_net_snapshot(&net);
 
-    if (strcmp(leaf, "dev") == 0) {
-        return snprintf(buf, cap,
-            "Inter-|   Receive                                                |  Transmit\n"
-            " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
-            "    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"
-            "  eth0:    4096      16    0    0    0     0          0         0     4096      16    0    0    0     0       0          0\n");
+    size_t pos = 0;
+#define NET_APPEND(...) do { \
+    int written = snprintf(buf + pos, cap - pos, __VA_ARGS__); \
+    if (written < 0 || (size_t)written >= cap - pos) return -LINUX_EMSGSIZE; \
+    pos += (size_t)written; \
+} while (0)
+    int dev = !strcmp(leaf, "dev"), route = !strcmp(leaf, "route");
+    int addr6 = !strcmp(leaf, "if_inet6");
+    if (dev) {
+        NET_APPEND("Inter-|   Receive                                                |  Transmit\n"
+                   " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+    } else if (route) {
+        NET_APPEND("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n");
+    } else if (!addr6 && strcmp(leaf, "ipv6_route")) {
+        return -1;
     }
-    if (strcmp(leaf, "route") == 0) {
-        uint32_t net_be = ifaces[1].ipv4_be & ifaces[1].mask4_be;
-        return snprintf(buf, cap,
-            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
-            "eth0\t00000000\t%08X\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
-            "eth0\t%08X\t00000000\t0001\t0\t0\t0\t%08X\t0\t0\t0\n",
-            (unsigned)ifaces[1].gw4_be,
-            (unsigned)net_be,
-            (unsigned)ifaces[1].mask4_be);
-    }
-    if (strcmp(leaf, "if_inet6") == 0) {
-        int pos = 0;
-        for (int i = 0; i < 2; i++) {
-            if (!ifaces[i].has_ipv6) continue;
-            char hex[33];
-            for (int k = 0; k < 16; k++) {
-                snprintf(hex + k * 2, 3, "%02x", ifaces[i].ipv6[k]);
+    for (size_t i = 0; i < net.count; i++) {
+        const hl_net_iface_t *f = &net.ifaces[i];
+        if (dev) {
+            const hl_net_stats_t *d = &f->stats;
+            NET_APPEND("%6s: %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " 0 0 0 %" PRIu64
+                       " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " 0 %" PRIu64 " 0 0\n",
+                       f->name, d->rx_bytes, d->rx_packets, d->rx_errors, d->rx_dropped,
+                       d->multicast, d->tx_bytes, d->tx_packets, d->tx_errors, d->tx_dropped,
+                       d->collisions);
+        } else if (route) {
+            if (f->flags & HL_LINUX_IFF_LOOPBACK) continue;
+            if (f->gw4_be)
+                NET_APPEND("%s\t00000000\t%08X\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+                           f->name, f->gw4_be);
+            for (unsigned j = 0; j < f->n4; j++) {
+                const hl_net_v4_t *v = &f->v4[j];
+                if (!hl_net_first_subnet4(f, j)) continue;
+                NET_APPEND("%s\t%08X\t00000000\t0001\t0\t0\t0\t%08X\t0\t0\t0\n",
+                           f->name, v->ipv4_be & v->mask4_be, v->mask4_be);
             }
-            hex[32] = '\0';
-            uint8_t proc_scope = (ifaces[i].scope6 == HL_LINUX_RT_SCOPE_HOST) ? 0x10U : 0x00U;
-            int n = snprintf(buf + pos, cap - (size_t)pos,
-                "%s %02x %02x %02x 80 %8s\n",
-                hex, (unsigned)ifaces[i].ifindex, (unsigned)ifaces[i].prefix6,
-                (unsigned)proc_scope, ifaces[i].name);
-            if (n > 0 && (size_t)(pos + n) < cap) pos += n;
+        } else {
+            if (net.android && !addr6 && i != 0) continue;
+            for (unsigned j = 0; j < f->n6; j++) {
+                const hl_net_v6_t *v = &f->v6[j];
+                uint8_t dst[16];
+                if (!addr6 && !hl_net_first_subnet6(f, j, dst)) continue;
+                const uint8_t *bytes = addr6 ? v->ipv6 : dst;
+                char hex[33];
+                for (int k = 0; k < 16; k++) snprintf(hex + k * 2, 3, "%02x", bytes[k]);
+                if (addr6) {
+                    unsigned scope = v->scope6 == HL_LINUX_RT_SCOPE_HOST ? 0x10 :
+                                     v->scope6 == HL_LINUX_RT_SCOPE_LINK ? 0x20 : 0;
+                    NET_APPEND("%s %02x %02x %02x 80 %8s\n", hex, f->ifindex, v->prefix6, scope, f->name);
+                } else {
+                    NET_APPEND("%s %02x 00000000000000000000000000000000 00 "
+                               "00000000000000000000000000000000 00000000 00000001 00000000 00000001 %8s\n",
+                               hex, v->prefix6, f->name);
+                }
+            }
         }
-        return pos;
     }
-    if (strcmp(leaf, "ipv6_route") == 0) {
-        return snprintf(buf, cap,
-            "00000000000000000000000000000001 80 00000000000000000000000000000000 00 "
-            "00000000000000000000000000000000 00000000 00000001 00000000 00000001       lo\n");
-    }
-    return -1;
+#undef NET_APPEND
+    return (int)pos;
 }
 
 static int is_valid_sysctl_iface(const char *seg, size_t len) {
-    return (len == 3 && memcmp(seg, "all", 3) == 0) ||
-           (len == 7 && memcmp(seg, "default", 7) == 0) ||
-           (len == 2 && memcmp(seg, "lo", 2) == 0) ||
-           (len == 4 && memcmp(seg, "eth0", 4) == 0);
+    if ((len == 3 && !memcmp(seg, "all", 3)) || (len == 7 && !memcmp(seg, "default", 7))) return 1;
+    if (net_endpoint())
+        return (len == 2 && !memcmp(seg, "lo", 2)) || (len == 4 && !memcmp(seg, "eth0", 4));
+    hl_net_snapshot_t net;
+    hl_net_snapshot(&net);
+    for (size_t i = 0; i < net.count; i++)
+        if (strlen(net.ifaces[i].name) == len && !memcmp(seg, net.ifaces[i].name, len)) return 1;
+    return 0;
 }
 
 /* Classify /proc/sys/net[/...] paths:
@@ -6787,7 +7012,9 @@ static int net_view_stat(const char *norm, struct stat *st) {
     st->st_dev = (dev_t)3;
     st->st_mode = S_IFDIR | 0555;
     st->st_nlink = 2;
-    if (slash) {
+    if (slash && !strcmp(slash + 1, "statistics")) {
+        st->st_ino = 0x50000200ULL + index;
+    } else if (slash) {
         rc = net_read_view(norm, value, sizeof(value));
         if (rc < 0) return rc;
         st->st_ino = 0x50000100ULL + 32ULL * index;
@@ -6799,10 +7026,11 @@ static int net_view_stat(const char *norm, struct stat *st) {
 }
 
 static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents, size_t *out_cnt) {
-    static const char *const k_net_ifaces[] = { "lo", "eth0" };
+    hl_net_snapshot_t net;
+    const char *dynamic_names[HL_NET_MAX_IFACES + 2] = { "all", "default" };
     static const char *const k_sys_attrs[] = {
         "ifindex", "flags", "operstate", "carrier", "type", "address",
-        "mtu", "tx_queue_len", "addr_assign_type", "dormant", "link_mode"
+        "mtu", "tx_queue_len", "addr_assign_type", "dormant", "link_mode", "speed", "statistics"
     };
     static const char *const k_proc_net[] = { "dev", "route", "if_inet6", "ipv6_route" };
     static const char *const k_sys_net_root[] = { "core", "ipv4", "ipv6" };
@@ -6838,14 +7066,28 @@ static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents
     }
 
     if (strcmp(norm, "/sys/class/net") == 0) {
-        names = k_net_ifaces; n = 2; entries_are_dir = 1;
+        hl_net_snapshot(&net);
+        for (size_t i = 0; i < net.count; i++) dynamic_names[n++] = net.ifaces[i].name;
+        names = dynamic_names;
+        entries_are_dir = 1;
     } else if (net_endpoint() && !strncmp(norm, "/sys/class/net/", 15)) {
         static const char *const attrs[] = { "ifindex", "iflink", "flags", "operstate", "carrier",
-            "type", "address", "mtu", "addr_len", "broadcast" };
-        names = attrs;
-        n = sizeof(attrs) / sizeof(attrs[0]);
-    } else if (strcmp(norm, "/sys/class/net/lo") == 0 || strcmp(norm, "/sys/class/net/eth0") == 0) {
-        names = k_sys_attrs; n = sizeof(k_sys_attrs) / sizeof(k_sys_attrs[0]); entries_are_dir = 0;
+            "type", "address", "mtu", "addr_len", "broadcast", "statistics" };
+        if (strchr(norm + 15, '/')) {
+            names = net_stat_names;
+            n = 8; /* Broker exports the first eight counters. */
+        } else {
+            names = attrs;
+            n = sizeof(attrs) / sizeof(attrs[0]);
+        }
+    } else if (!strncmp(norm, "/sys/class/net/", 15)) {
+        if (strchr(norm + 15, '/')) {
+            names = net_stat_names;
+            n = sizeof(net_stat_names) / sizeof(net_stat_names[0]);
+        } else {
+            names = k_sys_attrs;
+            n = sizeof(k_sys_attrs) / sizeof(k_sys_attrs[0]);
+        }
     } else if (strcmp(norm, "/proc/net") == 0 || strcmp(norm, "/proc/self/net") == 0) {
         names = k_proc_net; n = sizeof(k_proc_net) / sizeof(k_proc_net[0]); entries_are_dir = 0;
     } else if (strcmp(norm, "/proc/sys/net") == 0) {
@@ -6856,7 +7098,16 @@ static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents
                strcmp(norm, "/proc/sys/net/ipv6/conf") == 0 ||
                strcmp(norm, "/proc/sys/net/ipv4/neigh") == 0 ||
                strcmp(norm, "/proc/sys/net/ipv6/neigh") == 0) {
-        names = k_sys_conf; n = 4; entries_are_dir = 1;
+        if (net_endpoint()) {
+            names = k_sys_conf;
+            n = 4;
+        } else {
+            hl_net_snapshot(&net);
+            n = 2;
+            for (size_t i = 0; i < net.count; i++) dynamic_names[n++] = net.ifaces[i].name;
+            names = dynamic_names;
+        }
+        entries_are_dir = 1;
     } else {
         /* Empty synthetic sysctl leaf dir (/proc/sys/net/core or /conf/eth0) */
         *out_ents = NULL;
@@ -6869,7 +7120,7 @@ static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents
     for (size_t i = 0; i < n; i++) {
         snprintf(ents[i].name, sizeof(ents[i].name), "%s", names[i]);
         ents[i].ino = 0x50000000ULL + (uint64_t)i + 1ULL;
-        ents[i].is_dir = (uint8_t)entries_are_dir;
+        ents[i].is_dir = entries_are_dir || !strcmp(names[i], "statistics");
     }
     *out_ents = ents;
     *out_cnt = n;
@@ -6894,10 +7145,10 @@ static int net_vfs_stat(const char *norm, struct stat *st) {
     if (strncmp(norm, "/sys/class/net/", 15) == 0) {
         const char *sub = norm + 15;
         const char *slash = strchr(sub, '/');
-        hl_net_iface_t ifaces[2];
-        hl_net_snapshot(ifaces);
+        hl_net_snapshot_t net;
+        hl_net_snapshot(&net);
         if (!slash) {
-            const hl_net_iface_t *iface = hl_net_find_name(ifaces, sub);
+            const hl_net_iface_t *iface = hl_net_find_name(&net, sub);
             if (!iface) { errno = ENOENT; return -1; }
             memset(st, 0, sizeof(*st));
             st->st_ino = 0x50000010ULL + (uint64_t)iface->ifindex;
@@ -6911,8 +7162,16 @@ static int net_vfs_stat(const char *norm, struct stat *st) {
         if (il >= sizeof(iname)) { errno = ENOENT; return -1; }
         memcpy(iname, sub, il);
         iname[il] = '\0';
-        const hl_net_iface_t *iface = hl_net_find_name(ifaces, iname);
-        if (!iface || strchr(slash + 1, '/') != NULL) { errno = ENOENT; return -1; }
+        const hl_net_iface_t *iface = hl_net_find_name(&net, iname);
+        if (!iface) { errno = ENOENT; return -1; }
+        if (!strcmp(slash + 1, "statistics")) {
+            memset(st, 0, sizeof(*st));
+            st->st_ino = 0x50000200ULL + (uint64_t)iface->ifindex;
+            st->st_dev = (dev_t)3;
+            st->st_mode = S_IFDIR | 0555;
+            st->st_nlink = 2;
+            return 0;
+        }
         char tmp[128];
         int n = net_format_sysfs_attr(iface, slash + 1, tmp, sizeof(tmp));
         if (n < 0) { errno = ENOENT; return -1; }
@@ -6937,11 +7196,11 @@ static int net_vfs_stat(const char *norm, struct stat *st) {
     if (strncmp(norm, "/proc/net/", 10) == 0) pnet = norm + 10;
     else if (strncmp(norm, "/proc/self/net/", 15) == 0) pnet = norm + 15;
     if (pnet) {
-        char small[1024];
-        char *tmp = net_endpoint() ? malloc(NET_MAX + 1) : small;
+        size_t cap = net_proc_capacity();
+        char *tmp = malloc(cap);
         if (!tmp) { errno = ENOMEM; return -1; }
-        int n = net_format_proc_file(pnet, tmp, tmp == small ? sizeof(small) : NET_MAX + 1);
-        if (tmp != small) free(tmp);
+        int n = net_format_proc_file(pnet, tmp, cap);
+        free(tmp);
         if (n < 0) return -2;
         memset(st, 0, sizeof(*st));
         st->st_ino = 0x51000010ULL;
@@ -7042,10 +7301,10 @@ static int64_t net_vfs_open(const char *norm, int linux_flags) {
     if (strncmp(norm, "/sys/class/net/", 15) == 0) {
         const char *sub = norm + 15;
         const char *slash = strchr(sub, '/');
-        hl_net_iface_t ifaces[2];
-        hl_net_snapshot(ifaces);
+        hl_net_snapshot_t net;
+        hl_net_snapshot(&net);
         if (!slash) {
-            const hl_net_iface_t *iface = hl_net_find_name(ifaces, sub);
+            const hl_net_iface_t *iface = hl_net_find_name(&net, sub);
             if (!iface) return -LINUX_ENOENT;
             return net_vfs_install_dir(norm, 1, 0x50000010ULL + (uint64_t)iface->ifindex, linux_flags);
         }
@@ -7054,8 +7313,10 @@ static int64_t net_vfs_open(const char *norm, int linux_flags) {
         if (il >= sizeof(iname)) return -LINUX_ENOENT;
         memcpy(iname, sub, il);
         iname[il] = '\0';
-        const hl_net_iface_t *iface = hl_net_find_name(ifaces, iname);
-        if (!iface || strchr(slash + 1, '/') != NULL) return -LINUX_ENOENT;
+        const hl_net_iface_t *iface = hl_net_find_name(&net, iname);
+        if (!iface) return -LINUX_ENOENT;
+        if (!strcmp(slash + 1, "statistics"))
+            return net_vfs_install_dir(norm, 1, 0x50000200ULL + (uint64_t)iface->ifindex, linux_flags);
         char buf[128];
         int n = net_format_sysfs_attr(iface, slash + 1, buf, sizeof(buf));
         if (n < 0) return -LINUX_ENOENT;
@@ -7071,19 +7332,18 @@ static int64_t net_vfs_open(const char *norm, int linux_flags) {
     if (strncmp(norm, "/proc/net/", 10) == 0) pnet = norm + 10;
     else if (strncmp(norm, "/proc/self/net/", 15) == 0) pnet = norm + 15;
     if (pnet) {
-        char small[1024];
-        char *buf = net_endpoint() ? malloc(NET_MAX + 1) : small;
+        size_t cap = net_proc_capacity();
+        char *buf = malloc(cap);
         if (!buf) return -LINUX_ENOMEM;
-        size_t cap = buf == small ? sizeof(small) : NET_MAX + 1;
         int n = net_format_proc_file(pnet, buf, cap);
         int64_t result = INT64_MIN;
         if (n >= 0) {
             size_t len = (size_t)n < cap ? (size_t)n : cap - 1U;
             result = net_vfs_install_file(norm, buf, len, 0, 0, 0x51000010ULL, linux_flags);
-        } else if (buf != small && n != -1) {
+        } else if (n != -1) {
             result = n;
         }
-        if (buf != small) free(buf);
+        free(buf);
         return result;
     }
 
@@ -7117,7 +7377,8 @@ int64_t hl_container_netlink_socket(int domain, int real_type, int protocol, int
         if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) < 0) return linux_errno();
         fd = pair[0];
         reply_fd = pair[1];
-        int buf_sz = 65536;
+        /* The complete multipart dump is queued before the guest can read it. */
+        int buf_sz = protocol == LINUX_NETLINK_ROUTE ? 256 * 1024 : 65536;
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
         (void)setsockopt(reply_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
         fcntl(reply_fd, F_SETFD, FD_CLOEXEC);
