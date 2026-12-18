@@ -15,6 +15,7 @@ pub struct Switch {
     mode: NetPolicyMode,
     next: u32,
     host_ids: BTreeMap<u32, u32>,
+    bridge_policies: BTreeMap<String, bool>,
     spaces: BTreeMap<u64, NetSnapshot>,
     pub endpoints: BTreeSet<Endpoint>,
     pub forwards: Vec<PortForwardRule>,
@@ -41,6 +42,7 @@ impl Switch {
             mode,
             next: 1024,
             host_ids: BTreeMap::new(),
+            bridge_policies: BTreeMap::new(),
             spaces: BTreeMap::from([(0, empty())]),
             endpoints: BTreeSet::new(),
             forwards: vec![],
@@ -137,6 +139,11 @@ impl Switch {
         root.routes.extend(host.routes);
         Ok(())
     }
+    /// Podman publishes policies by bridge name before Netavark installs links.
+    /// Keep them across namespace creation and consult them on every dial.
+    pub fn set_bridge_policy(&mut self, name: String, internal: bool) {
+        self.bridge_policies.insert(name, internal);
+    }
     pub fn set_internal(&mut self, id: u64, index: u32, value: bool) -> Result<()> {
         let i = self
             .spaces
@@ -209,7 +216,18 @@ impl Switch {
                 }
             }
         }
-        if b.internal || bn != 0 || route.gateway.is_none_or(|g| !b.owns(g)) {
+        // Netavark can install both ends and the bridge in the container
+        // namespace. Only an explicitly external bridge may exit that space.
+        let internal = self
+            .bridge_policies
+            .get(&b.name)
+            .copied()
+            .unwrap_or(bn != 0);
+        if b.internal
+            || internal
+            || (bn != 0 && bn != id)
+            || route.gateway.is_none_or(|g| !b.owns(g))
+        {
             return Err(101);
         }
         let root = self.snapshot(0)?;
@@ -463,6 +481,13 @@ impl Switch {
         };
         let space = self.spaces.get_mut(&target).ok_or(2)?;
         if let Some(n) = &l.name {
+            // Renaming an internal bridge must not drop its isolation.
+            if i.kind == IfaceKind::Bridge
+                && i.name != *n
+                && self.bridge_policies.get(&i.name) == Some(&true)
+            {
+                i.internal = true;
+            }
             i.name = n.clone()
         } else if i.name.is_empty() {
             // Netavark omits IFLA_IFNAME for the host end. Allocate Linux's

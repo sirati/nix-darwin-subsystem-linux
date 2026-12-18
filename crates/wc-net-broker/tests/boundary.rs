@@ -35,6 +35,41 @@ fn scope_and_scoped_route() {
     assert!(parse_routes(&b[..100]).is_err());
 }
 #[test]
+fn darwin_unscoped_default_wins_over_utun() {
+    use wc_net_core::{IfaceKind, NetIface, NetSnapshot};
+
+    // Put the scoped link#9 default first to catch order-dependent selection.
+    let mut dump = Vec::new();
+    for (index, scoped) in [(9, true), (6, false)] {
+        let mut msg = vec![0; 92];
+        msg[2] = 5;
+        msg[4] = index;
+        msg[8] = if scoped { 1 } else { 3 };
+        msg[11] = u8::from(scoped);
+        msg[12] = 7;
+        msg.extend([16, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        if scoped {
+            msg.extend([8, 18, 9, 0, 0, 0, 0, 0]);
+        } else {
+            msg.extend([16, 2, 0, 0, 172, 19, 158, 124, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        msg.extend([0; 4]);
+        msg[0] = msg.len() as u8;
+        dump.extend(msg);
+    }
+    let host = NetSnapshot {
+        interfaces: vec![
+            NetIface::new(9, "utun1".into(), IfaceKind::HostNic),
+            NetIface::new(6, "en0".into(), IfaceKind::HostNic),
+        ],
+        routes: parse_routes(&dump).unwrap(),
+    };
+    let route = host.route("1.1.1.1".parse().unwrap()).unwrap();
+    assert_eq!(host.iface(route.index).unwrap().name, "en0");
+    assert_eq!(route.gateway.unwrap().to_string(), "172.19.158.124");
+}
+
+#[test]
 fn rights_survive_sender_close() {
     let (a, b) = UnixStream::pair().unwrap();
     let (x, mut y) = UnixStream::pair().unwrap();

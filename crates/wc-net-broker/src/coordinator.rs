@@ -97,7 +97,6 @@ struct Broker {
     pending: BTreeMap<Endpoint, VecDeque<(OwnedFd, SocketAddr)>>,
     udp: BTreeMap<Endpoint, (UnixDatagram, UnixDatagram)>,
     listeners: BTreeMap<SocketAddr, Key>,
-    policies: BTreeMap<String, bool>,
 }
 impl Broker {
     fn sync(&mut self) -> Result<()> {
@@ -143,18 +142,6 @@ impl Broker {
             .ok_or(101)?;
         Ok((0, i.index))
     }
-    fn apply_policy(&mut self, name: &str, internal: bool) -> Result<()> {
-        if let Some(i) = self
-            .sw
-            .snapshot(0)?
-            .interfaces
-            .iter()
-            .find(|i| i.kind == IfaceKind::Bridge && i.name == name)
-        {
-            self.sw.set_internal(0, i.index, internal)?;
-        }
-        Ok(())
-    }
     fn netlink(&mut self, f: &mut Frame) -> Result<()> {
         let count = num(&f.data)? as usize;
         let mut data = &f.data[4..];
@@ -185,13 +172,6 @@ impl Broker {
                         out.extend(plan.encode())
                     }
                     Ok(None) => {
-                        if f.ns == 0
-                            && let Body::Link(link) = &m.body
-                            && let Some(name) = &link.name
-                            && let Some(&internal) = self.policies.get(name)
-                        {
-                            self.apply_policy(name, internal)?;
-                        }
                         if m.flags & 4 != 0 {
                             out.extend(ack(m, 0))
                         }
@@ -224,8 +204,7 @@ impl Broker {
                 {
                     return Err(22);
                 }
-                self.apply_policy(name, flag == 1)?;
-                self.policies.insert(name.into(), flag == 1);
+                self.sw.set_bridge_policy(name.into(), flag == 1);
                 f.data.clear();
             }
             OP_NET_INTERNAL => {
@@ -568,7 +547,6 @@ pub fn run() -> io::Result<()> {
         pending: BTreeMap::new(),
         udp: BTreeMap::new(),
         listeners: BTreeMap::new(),
-        policies: BTreeMap::new(),
     };
     b.sw.refresh(host_darwin::scan()?)
         .map_err(io::Error::from_raw_os_error)?;

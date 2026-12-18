@@ -148,3 +148,15 @@ int policy(int internal) {
     uint8_t data[] = { internal, 'p','o','d','m','a','n','1' };
     return net_rpc(0, 21, data, sizeof(data), NULL, 0, NULL);
 }
+int private_routes(char *out) {
+    suffix = "-net123";
+    int n = proc_file("route", out);
+    suffix = "";
+    return n;
+}
+int external_path(void) {
+    uint8_t wire[24] = {2, 0, 0, 80, 1, 1, 1, 1};
+    uint32_t index = 0;
+    int rc = net_rpc(123, NET_PATH, wire, sizeof(wire), &index, sizeof(index), NULL);
+    return rc < 0 ? rc : (int)index;
+}

@@ -81,7 +81,7 @@ def attrs(data):
     return result
 
 
-def setup(lib, system_only=False):
+def setup(lib, system_only=False, shared=False):
     seq = 0
 
     def request(ns, op, flags, body):
@@ -142,28 +142,29 @@ def setup(lib, system_only=False):
         return
 
     gateway, address = bytes([10, 89, 0, 1]), bytes([10, 89, 0, 2])
-    [(kind, error)] = request(0, 18, 1, link(b"podman1"))
+    parent = 123 if shared else 0
+    [(kind, error)] = request(parent, 18, 1, link(b"podman1"))
     assert kind == 2 and struct.unpack_from("<i", error)[0] == -19
-    request(0, 16, 0x605, link(b"podman1") + attr(0x8012, attr(1, b"bridge\0")))
-    bridge = index(0, b"podman1")
-    assign(0, bridge, gateway)
-    up(0, bridge)
+    request(parent, 16, 0x605, link(b"podman1") + attr(0x8012, attr(1, b"bridge\0")))
+    bridge = index(parent, b"podman1")
+    assign(parent, bridge, gateway)
+    up(parent, bridge)
     # Netavark leaves the host name to the kernel and discovers its
     # index via IFLA_LINK on the container side.
     wire = bytes.fromhex((ROOT / "crates/wc-net-core/tests/netavark-veth.hex").read_text())
     assert bridge == 1024 and wire[:16] == struct.pack("<IHHII", len(wire), 16, 0x605, seq + 1, 0)
     assert lib.open_netns(b"/run/user/1000/netns/netns-test") == 7
-    request(0, 16, 0x605, wire[16:])
+    request(parent, 16, 0x605, wire[16:])
     [(kind, body)] = request(123, 18, 1, link(b"eth0"))
     peer_attrs = attrs(body[16:])
     assert kind == 16 and peer_attrs[1] == bytes([2, 3, 4, 5, 6, 7])
     assert peer_attrs[4] == struct.pack("<I", 1400)
-    [(kind, host)] = request(0, 18, 1, bytes(4) + peer_attrs[5] + bytes(8))
+    [(kind, host)] = request(parent, 18, 1, bytes(4) + peer_attrs[5] + bytes(8))
     host_attrs = attrs(host[16:])
     assert kind == 16 and host_attrs[3] == b"veth0\0"
     assert host_attrs[10] == struct.pack("<I", bridge) and host_attrs[4] == peer_attrs[4]
     assert host_attrs[5] == body[4:8]
-    up(0, struct.unpack("<I", peer_attrs[5])[0])
+    up(parent, struct.unpack("<I", peer_attrs[5])[0])
     eth = index(123, b"eth0")
     assign(123, eth, address)
     up(123, eth)
@@ -171,14 +172,32 @@ def setup(lib, system_only=False):
     request(123, 24, 0x405, route + attr(1, bytes(4)) + attr(5, gateway)
             + attr(6, struct.pack("<I", 100)))
     links = request(123, 18, 0x301, bytes(16))
-    assert {attrs(b[16:])[3] for k, b in links if k == 16} == {b"lo\0", b"eth0\0"}
+    names = {attrs(b[16:])[3] for k, b in links if k == 16}
+    expected = {b"lo\0", b"eth0\0"}
+    if shared:
+        expected.update({b"podman1\0", b"veth0\0"})
+    assert names == expected
     assert any(struct.unpack_from("<I", b, 4)[0] == eth and b[8] & 1 for _, b in links)
     addrs = request(123, 22, 0x301, bytes(8))
     assert any(k == 20 and b[1] == 24 and attrs(b[8:])[2] == address
                for k, b in addrs if b[0] == 2)
     routes = request(123, 26, 0x301, bytes(12))
     assert any(k == 24 and b[1] == 0 and attrs(b[12:])[5] == gateway
-               and attrs(b[12:])[4] == struct.pack("<I", eth) for k, b in routes)
+               and attrs(b[12:])[4] == struct.pack("<I", bridge if shared else eth) for k, b in routes)
+    if shared:
+        buf = ctypes.create_string_buffer(65511)
+        n = lib.private_routes(buf)
+        assert [line.split() for line in buf.raw[:n].splitlines()[1:]] == [
+            b"podman1 0000590A 00000000 0001 0 0 0 00FFFFFF 0 0 0".split(),
+            b"eth0 0000590A 00000000 0001 0 0 0 00FFFFFF 0 0 0".split(),
+            b"podman1 00000000 0100590A 0003 0 0 100 00000000 0 0 0".split(),
+        ]
+        assert lib.external_path() == -101
+        assert lib.policy(0) == 0
+        path = lib.external_path()
+        assert path == 2, path
+        assert lib.policy(1) == 0
+        assert lib.external_path() == -101
 
 
 def egress(lib):
@@ -297,15 +316,19 @@ with tempfile.TemporaryDirectory() as directory:
     assert time.monotonic() - start < 1
     (tmp / "real-iface").replace(worker)
 
-    with subprocess.Popen([tmp / "wc-hl-manager", "--socket", tmp / "mgr.sock"],
-                          stdout=subprocess.PIPE) as manager:
-        try:
-            assert manager.stdout.readline().startswith(b"READY ")
-            # Model a child exiting before its handshake under inherited Seatbelt.
-            (tmp / "wc-net-iface").unlink()
-            (tmp / "wc-net-iface").symlink_to(shutil.which("false"))
-            setup(lib)
-            egress(lib)
-            print("Netavark bridge, veth, addresses, IFF_UP, route and dumps passed")
-        finally:
-            manager.terminate()
+    for shared in (False, True):
+        with subprocess.Popen([tmp / "wc-hl-manager", "--socket", tmp / "mgr.sock"],
+                              stdout=subprocess.PIPE) as manager:
+            try:
+                assert manager.stdout.readline().startswith(b"READY ")
+                # Model a child exiting before its handshake under inherited Seatbelt.
+                worker.unlink()
+                worker.symlink_to(shutil.which("false"))
+                setup(lib, shared=shared)
+                egress(lib)
+                print(f"Netavark bridge, veth, addresses, IFF_UP, route and dumps passed (shared={shared})")
+            finally:
+                manager.terminate()
+                manager.wait(timeout=2)
+                worker.unlink()
+                shutil.copy(BIN / "wc-net-iface", worker)

@@ -889,6 +889,14 @@ let
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/default.target.wants/wireplumber.service"
     fi
 
+    # Standard upstream Linux gating: skip xdg-document-portal when /dev/fuse
+    # is absent so it does not stall/SIGKILL and trigger xdg-desktop-portal ABRT.
+    mkdir -p "$out/etc/systemd/user/xdg-document-portal.service.d"
+    cat > "$out/etc/systemd/user/xdg-document-portal.service.d/10-fuse-condition.conf" <<'EOF'
+    [Unit]
+    ConditionPathExists=/dev/fuse
+    EOF
+
     # Select the bridge mode for the user session only. The runtime drop-ins
     # below replace ExecStart for headless and devkit sessions.
     # Hardware Xwayland Glamor runs enabled by default (Wave 46 fixed directed
