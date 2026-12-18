@@ -887,23 +887,6 @@ let
     '';
   };
 
-  # Fast (<5 ms) Unix domain socket connect liveness probe for macOS/Linux host
-  # scripts: returns 0 only if a listener accepts connect(), avoiding false
-  # positives from stale dead socket inodes (ECONNREFUSED) left behind on disk.
-  liveUnixSocketHelper = ''
-    is_live_unix_socket() {
-      local sock="$1"
-      [[ -S "$sock" ]] || return 1
-      if [[ -x /usr/bin/perl ]]; then
-        /usr/bin/perl -MSocket -e 'alarm 1; my $s; socket($s, PF_UNIX, SOCK_STREAM, 0) && connect($s, sockaddr_un($ARGV[0])) or exit 1; close($s);' "$sock" 2>/dev/null
-      elif command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(0.2); s.connect(sys.argv[1]); s.close()' "$sock" 2>/dev/null
-      else
-        return 0
-      fi
-    }
-  '';
-
   # Shared live in-session idle-CPU gate helper for desktop/container/app tests.
   # Under wc-neo-testrunner ($WC_IDLE_CPU_REQUEST_FILE set): triggers a live
   # in-session sample before teardown so the runner records + enforces < 1.0%.
@@ -951,144 +934,37 @@ let
     }
   '';
 
+  # Static configuration consumed by the native Rust `wc-dsl-launch` binary so
+  # standalone CLI entry points execute directly with zero Bash or Perl scripts.
+  hostRunnerConf = pkgs.writeText "host-runner.conf" ''
+    hl_bin=${hl}/bin/hl
+    sysroot=${desktopSysroot}
+    trampoline_bin=${hlContainerTools}/bin/wc-elf-trampoline
+    linux_bash=${guestApps.bashInteractive}/bin/bash
+    linux_htop=${guestApps.htop}/bin/htop
+    linux_btop=${guestApps.btop}/bin/btop
+    guest_coreutils_env=${guestApps.coreutils}/bin/env
+    guest_path=${guestCliBinPath}:${plasmaBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin
+    plasma_data_dirs=${plasmaDataDirs}
+    plasma_config_dirs=${plasmaConfigDirs}
+    plasma_plugin_paths=${plasmaPluginPaths}
+    plasma_qml_paths=${plasmaQmlPaths}
+    plasma_icon_dirs=${plasmaIconDirs}
+    xkb_config_root=${guestApps.xkeyboard_config}/share/X11/xkb
+    spa_plugin_dir=${guestApps.pipewire}/lib/spa-0.2
+    pipewire_module_dir=${guestApps.pipewire}/lib/pipewire-0.3
+    native_terminfo_dir=${native.ncurses}/share/terminfo
+  '';
+
   # Uncontained host runner for standalone CLI tools (darwin-subsystem-linux-bash, htop, btop):
-  # runs as a parallel Linux ELF view of the macOS system with real host PIDs,
-  # real $HOME and $PWD, real /Users /Applications /Volumes /tmp, and generated
-  # /etc/passwd & /etc/group matching the macOS user.
-  hostRunner = pkgs.writeTextFile {
-    name = "wc-hl-host-runner";
-    executable = true;
-    destination = "/bin/wc-hl-host-runner";
-    text = ''
-      #!${native.bashNonInteractive}/bin/bash
-      set -euo pipefail
-      session=''${1:?native session directory}
-      shift
-      uid="''${UID:-$(id -u)}"
-      gid=$(id -g)
-      user="''${USER:-$(id -un)}"
-      [[ -d "$session" && -O "$session" ]]
-      mkdir -p "$session/shm" "$session/run/user/$uid" "$session/run/systemd/system" "$session/run/opengl-driver" "$session/run/current-system"
-      passwd_sig="$user:$uid:$gid:$HOME"
-      if [[ ! -f "$session/passwd" || ! -f "$session/group" || "$(cat "$session/.id.sig" 2>/dev/null || true)" != "$passwd_sig" ]]; then
-        group=$(id -gn)
-        passwd_tmp="$session/passwd.$$"
-        printf 'root:x:0:0:root:/var/root:/bin/sh\n%s:x:%s:%s:%s:%s:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' \
-          "$user" "$uid" "$gid" "$user" "$HOME" > "$passwd_tmp"
-        mv -f "$passwd_tmp" "$session/passwd"
-        group_tmp="$session/group.$$"
-        printf 'root:x:0:\n%s:x:%s:%s\nnogroup:x:65534:\n' \
-          "$group" "$gid" "$user" > "$group_tmp"
-        mv -f "$group_tmp" "$session/group"
-        printf '%s\n' "$passwd_sig" > "$session/.id.sig.$$"
-        mv -f "$session/.id.sig.$$" "$session/.id.sig"
-      fi
-      ${hostResolvConfHelper}
-      ${sysCpuHelper}
-      if [[ ! -s "$session/resolv.conf" ]] || { [[ -r /private/var/run/resolv.conf ]] && [[ /private/var/run/resolv.conf -nt "$session/resolv.conf" ]]; }; then
-        write_host_resolv_conf "$session/resolv.conf"
-      fi
-      ensure_sys_cpu "$session/sys-cpu"
-      guest_runtime="/run/user/$uid"
-      guest_cwd="$PWD"
-      if [[ "$guest_cwd" == /private/tmp || "$guest_cwd" == /private/tmp/* ]]; then
-        guest_cwd="''${guest_cwd#/private}"
-      fi
-      case "$guest_cwd" in
-        "$HOME"|"$HOME"/*|/Users|/Users/*|/Applications|/Applications/*|/Volumes|/Volumes/*|/tmp|/tmp/*|/nix/store|/nix/store/*|"$session"|"$session"/*|/) ;;
-        *) guest_cwd="$HOME" ;;
-      esac
-      export USER="$user" LOGNAME="$user" SHELL=/bin/bash
-      export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
-      ${liveUnixSocketHelper}
-      if [[ -n "''${WAYLAND_DISPLAY:-}" && "''${WAYLAND_DISPLAY}" != /* ]] && ! is_live_unix_socket "$session/''${WAYLAND_DISPLAY}"; then
-        if is_live_unix_socket "$session/wayland-0" || [[ "''${WAYLAND_DISPLAY}" == "kwin-0" ]]; then
-          export WAYLAND_DISPLAY=wayland-0
-        fi
-      fi
-      export XDG_CONFIG_HOME="''${XDG_CONFIG_HOME:-$HOME/.config}"
-      export XDG_DATA_HOME="''${XDG_DATA_HOME:-$HOME/.local/share}"
-      export XDG_STATE_HOME="''${XDG_STATE_HOME:-$HOME/.local/state}"
-      export XDG_CACHE_HOME="''${XDG_CACHE_HOME:-$HOME/.cache}"
-      export XDG_DATA_DIRS="$HOME/.local/share:${plasmaDataDirs}:/usr/share"
-      export XDG_CONFIG_DIRS="${plasmaConfigDirs}:/etc/xdg"
-      export QT_PLUGIN_PATH="${plasmaPluginPaths}"
-      export QML_IMPORT_PATH="${plasmaQmlPaths}"
-      export QML2_IMPORT_PATH="${plasmaQmlPaths}"
-      export NIXPKGS_QT6_QML_IMPORT_PATH="${plasmaQmlPaths}"
-      export XCURSOR_PATH="$HOME/.local/share/icons:${plasmaIconDirs}:/usr/share/icons"
-      export XCURSOR_THEME="''${XCURSOR_THEME:-breeze_cursors}"
-      export XCURSOR_SIZE="''${XCURSOR_SIZE:-24}"
-      export XKB_CONFIG_ROOT="${guestApps.xkeyboard_config}/share/X11/xkb"
-      export SPA_PLUGIN_DIR="${guestApps.pipewire}/lib/spa-0.2"
-      export PIPEWIRE_MODULE_DIR="${guestApps.pipewire}/lib/pipewire-0.3"
-      export TERMINFO_DIRS="/usr/share/terminfo:${native.ncurses}/share/terminfo"
-      export TERM="''${TERM:-xterm-256color}"
-      export LANG=C.UTF-8 LC_ALL=C.UTF-8
-      export HL_BINFMT_MIRROR_ROOT="$session/binfmt"
-      export HL_ELF_TRAMPOLINE="${hlContainerTools}/bin/wc-elf-trampoline"
-      export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
-      guest_path="${guestCliBinPath}:${plasmaBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin"
-      unset DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES
-      unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
-        LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
-      export SV_DRM_NODE=/dev/dri/renderD128
-      timeout_args=()
-      if [[ -n "''${HL_TIMEOUT:-}" ]]; then
-        timeout_args=(--timeout "$HL_TIMEOUT")
-      fi
-      binds=(
-        --bind "$session/run:/run"
-        --bind "$session:$guest_runtime"
-        --bind "$session/shm:/dev/shm"
-        --bind "/tmp:/tmp"
-        --bind "/tmp:/var/tmp"
-        --bind "${desktopSysroot}/dev/dri:/dev/dri:ro"
-        --bind "${desktopSysroot}/sys:/sys:ro"
-        --bind "$session/sys-cpu:/sys/devices/system/cpu:ro"
-        --bind "${desktopSysroot}/run/opengl-driver:/run/opengl-driver:ro"
-        --bind "${desktopSysroot}/etc:/etc:ro"
-        --bind "$session/passwd:/etc/passwd:ro"
-        --bind "$session/group:/etc/group:ro"
-        --bind "$session/resolv.conf:/etc/resolv.conf:ro"
-        --bind "${desktopSysroot}/usr:/usr:ro"
-        --bind "${desktopSysroot}/bin:/bin:ro"
-        --bind "/nix/store:/nix/store:ro"
-      )
-      [[ -d /etc/profiles ]] && binds+=(--bind "/etc/profiles:/etc/profiles:ro")
-      [[ -d /etc/static ]] && binds+=(--bind "/etc/static:/etc/static:ro")
-      [[ -d /run/current-system ]] && binds+=(--bind "/run/current-system:/run/current-system:ro")
-      [[ -d /Users ]] && binds+=(--bind "/Users:/Users")
-      [[ -d /Applications ]] && binds+=(--bind "/Applications:/Applications:ro")
-      [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
-      if [[ -d "$HOME" && "$HOME" != /Users/* && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
-        binds+=(--bind "$HOME:$HOME")
-      fi
-      cmd_bin="$1"
-      if [[ "$cmd_bin" != /* && "$cmd_bin" != *=* ]]; then
-        resolved_bin=""
-        IFS=: read -r -a _pdirs <<< "$guest_path"
-        for _d in "''${_pdirs[@]}"; do
-          if [[ "$_d" == /nix/store/* && -x "$_d/$cmd_bin" && ! -d "$_d/$cmd_bin" ]]; then
-            resolved_bin="$_d/$cmd_bin"
-            break
-          fi
-        done
-        if [[ -n "$resolved_bin" ]]; then
-          shift
-          set -- "$resolved_bin" "$@"
-        else
-          set -- ${guestApps.coreutils}/bin/env -- "$@"
-        fi
-      fi
-      export PATH="$guest_path"
-      exec ${hl}/bin/hl "''${timeout_args[@]}" \
-        --audio-backend null --fs-mode=rooted --isolated --sysroot ${desktopSysroot} \
-        --guest-home "$HOME" --guest-cwd "$guest_cwd" \
-        "''${binds[@]}" \
-        "$@"
-    '';
-  };
+  # runs as a parallel Linux ELF view of the macOS system via the native Rust
+  # `wc-dsl-launch` binary (preserving Mach-O ad-hoc signature).
+  hostRunner = pkgs.runCommand "wc-hl-host-runner" { } ''
+    mkdir -p "$out/bin" "$out/share/darwin-subsystem-linux"
+    cp ${hlContainerTools}/bin/wc-dsl-launch "$out/bin/wc-dsl-launch"
+    ln -s wc-dsl-launch "$out/bin/wc-hl-host-runner"
+    cp ${hostRunnerConf} "$out/share/darwin-subsystem-linux/host-runner.conf"
+  '';
 
   # 1. Cross-box eventfd over SCM_RIGHTS + cgroupfs v2 statfs/readdir/inotify
   testCrossBoxEventfdInotify = pkgs.writeTextFile {
@@ -1524,34 +1400,7 @@ let
 
       if [[ "''${1:-}" == "--cmd" ]]; then
         shift
-        if [[ $# -lt 1 ]]; then
-          echo "Usage: darwin-subsystem-linux-desktop --cmd <program> [args...]" >&2
-          exit 2
-        fi
-        mkdir -p "$session"
-        chmod 700 "$session" 2>/dev/null || true
-        ${liveUnixSocketHelper}
-        # Run uncontained by default (inheriting HL_CONTAINER_SOCKET only when
-        # explicitly provided or running inside a KWin desktop session).
-        if [[ -n "''${WAYLAND_DISPLAY:-}" ]]; then
-          if [[ "''${WAYLAND_DISPLAY}" != /* ]] && ! is_live_unix_socket "$session/''${WAYLAND_DISPLAY}"; then
-            if is_live_unix_socket "$session/wayland-0" || [[ "''${WAYLAND_DISPLAY}" == "kwin-0" ]]; then
-              export WAYLAND_DISPLAY=wayland-0
-            fi
-          fi
-        else
-          if is_live_unix_socket "$session/kwin-0"; then
-            export WAYLAND_DISPLAY=kwin-0
-          elif is_live_unix_socket "$session/wayland-0"; then
-            export WAYLAND_DISPLAY=wayland-0
-          fi
-        fi
-        [[ -S "$session/bus" ]] && export DBUS_SESSION_BUS_ADDRESS="''${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$uid/bus}"
-        [[ -S "$session/wayland-0.prime" ]] && export WC_HL_PRIME="''${WC_HL_PRIME:-$session/wayland-0.prime}"
-        [[ -S "$session/sv-gpu.relay" ]] && export WC_HL_RELAY="''${WC_HL_RELAY:-$session/sv-gpu.relay}"
-        [[ -S "$session/sv-gpu" ]] && export SV_SOCKET="''${SV_SOCKET:-/run/user/$uid/sv-gpu}"
-        [[ -S "$session/sv-gpu.bell" ]] && export SV_BELL="''${SV_BELL:-/run/user/$uid/sv-gpu.bell}"
-        exec ${hostRunner}/bin/wc-hl-host-runner "$session" "$@"
+        exec ${hostRunner}/bin/wc-dsl-launch --cmd "$@"
       fi
 
       ${sessionServices}/bin/wc-macos-session-services --ensure
@@ -1713,29 +1562,17 @@ let
   };
 
   desktopLauncher = pkgs.runCommand "darwin-subsystem-linux-desktop" { } ''
-    mkdir -p "$out/bin"
-    cp ${desktopLauncherScript} "$out/bin/darwin-subsystem-linux-desktop"
-    chmod +x "$out/bin/darwin-subsystem-linux-desktop"
-    ln -s darwin-subsystem-linux-desktop "$out/bin/darwin-subsystem-linux-kwin"
-    cat > "$out/bin/darwin-subsystem-linux-bash" <<EOF
-    #!${native.bashNonInteractive}/bin/bash
-    if [[ \$# -eq 0 ]]; then
-      if [[ -f "\$HOME/.bashrc" ]]; then
-        exec "$out/bin/darwin-subsystem-linux-desktop" --cmd bash --rcfile "\$HOME/.bashrc" -i
-      else
-        exec "$out/bin/darwin-subsystem-linux-desktop" --cmd bash -i
-      fi
-    fi
-    exec "$out/bin/darwin-subsystem-linux-desktop" --cmd bash "\$@"
-    EOF
-    chmod +x "$out/bin/darwin-subsystem-linux-bash"
-    for tool in htop btop; do
-      cat > "$out/bin/darwin-subsystem-linux-$tool" <<EOF
-    #!${native.bashNonInteractive}/bin/bash
-    exec "$out/bin/darwin-subsystem-linux-desktop" --cmd "$tool" "\$@"
-    EOF
-      chmod +x "$out/bin/darwin-subsystem-linux-$tool"
-    done
+    mkdir -p "$out/bin" "$out/libexec" "$out/share/darwin-subsystem-linux"
+    cp ${hlContainerTools}/bin/wc-dsl-launch "$out/bin/wc-dsl-launch"
+    cp ${desktopLauncherScript} "$out/libexec/darwin-subsystem-linux-desktop-session"
+    chmod +x "$out/libexec/darwin-subsystem-linux-desktop-session"
+    cp ${hostRunnerConf} "$out/share/darwin-subsystem-linux/host-runner.conf"
+    ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-desktop"
+    ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-kwin"
+    ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-bash"
+    ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-htop"
+    ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-btop"
+    ln -s wc-dsl-launch "$out/bin/wc-hl-host-runner"
   '';
 
   # 8. Automatic macOS .app -> Linux XDG .desktop discovery + host launch bridge

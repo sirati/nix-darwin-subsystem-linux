@@ -149,15 +149,17 @@ int main(void) {
                      (mach_vm_address_t)(uintptr_t)dst) != KERN_SUCCESS) {
         fprintf(stderr, "mach_vm_copy failed\n"); return 2;
     }
-    check("anon-mach-vm-copy-dst", dst, 8 * MiB, R | W | X, G, HL_HVMAP_COW);
-    check("anon-mach-vm-copy-src", src, 8 * MiB, R | W | X, G, HL_HVMAP_COW);
+    check("anon-mach-vm-copy-dst", dst, 8 * MiB, R | W | X, G, HL_HVMAP_ALLOW);
+    check("anon-mach-vm-copy-src", src, 8 * MiB, R | W | X, G, HL_HVMAP_ALLOW);
+    check("anon-mach-vm-copy-dst-ext", dst, 8 * MiB, R | W, E, HL_HVMAP_COW);
     char *forked = anon_map(4 * MiB, 5);
     memset(forked, 6, 4 * MiB);
     fflush(stdout);
     pid_t pid = fork();
     if (pid == 0) _exit(0);
     if (pid < 0 || waitpid(pid, NULL, 0) != pid) { perror("fork"); return 2; }
-    check("anon-after-fork", forked, 4 * MiB, R | W, G, HL_HVMAP_COW);
+    check("anon-after-fork", forked, 4 * MiB, R | W, G, HL_HVMAP_ALLOW);
+    check("anon-after-fork-ext", forked, 4 * MiB, R | W, E, HL_HVMAP_COW);
 
     /* (e) Stage-2 flags beyond a lowered max protection. */
     char *rwmax = anon_map(MiB, 6);

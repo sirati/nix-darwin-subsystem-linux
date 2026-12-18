@@ -5,8 +5,12 @@
 /* All mutating calls require mmap_lock, never fd_lock. */
 int64_t hl_wc_mmap(guest_t *, uint64_t, uint64_t, int, int, int, int64_t);
 int64_t hl_wc_mmap_cow(guest_t *, uint64_t, uint64_t, int, int, int, int64_t);
+int64_t hl_wc_mmap_cow_host_fd(guest_t *, uint64_t, uint64_t, int, int, int, int64_t, const char *);
+uint64_t hl_wc_shared_file_min_bytes(void);
 int hl_wc_unmap(guest_t *, uint64_t, uint64_t);
 int hl_wc_protect(guest_t *, uint64_t, uint64_t, int);
+int hl_wc_materialize_cow_range(guest_t *, uint64_t, uint64_t);
+int hl_wc_overlaps_non_cow(uint64_t lo, uint64_t len);
 void hl_wc_reset(guest_t *);
 void hl_wc_vm_destroyed(void);
 uint64_t hl_wc_find_va(guest_t *, uint64_t);
@@ -38,8 +42,30 @@ void hl_wc_access_end(hl_wc_access_scope *);
 #define HL_WC_ACCESS_SCOPE hl_wc_access_scope wc_access_scope \
     __attribute__((cleanup(hl_wc_access_end))); hl_wc_access_begin(&wc_access_scope)
 void *hl_wc_resolve(uint64_t, uint64_t *, int write, int *found);
-/* Numeric records only. Each record's backing fd travels via SCM_RIGHTS. */
-typedef struct { uint64_t va, len, offset, ipa, view_offset, owner_len; int32_t prot, writable, is_cow; } hl_wc_fork_record;
+/* Numeric records only. Unique owner backing fds travel in batches via SCM_RIGHTS. */
+typedef struct {
+    uint64_t ipa, file_offset, owner_len;
+    int32_t writable, is_cow, exec_stage2, _pad;
+    char guest_path[64];
+} hl_wc_fork_owner;
+typedef struct {
+    uint64_t va, len, offset, ipa, view_offset, owner_len;
+    int32_t prot, writable, is_cow, owner_idx;
+} hl_wc_fork_record;
+typedef struct hl_wc_fork_plan hl_wc_fork_plan;
+typedef struct hl_wc_fork_import_ctx hl_wc_fork_import_ctx;
+hl_wc_fork_plan *hl_wc_fork_begin(int32_t *out_owners, int32_t *out_views);
+int hl_wc_fork_export_owner(hl_wc_fork_plan *plan, int32_t owner_idx,
+                            hl_wc_fork_owner *out, int *fd_out);
+int hl_wc_fork_export_view(const hl_wc_fork_plan *plan, int32_t view_idx,
+                           hl_wc_fork_record *out);
+void hl_wc_fork_end(hl_wc_fork_plan *plan);
+hl_wc_fork_import_ctx *hl_wc_fork_import_begin(int32_t n_owners);
+int hl_wc_fork_import_owner(guest_t *g, hl_wc_fork_import_ctx *ctx,
+                            int32_t owner_idx, const hl_wc_fork_owner *in, int fd);
+int hl_wc_fork_import_view(guest_t *g, hl_wc_fork_import_ctx *ctx,
+                           const hl_wc_fork_record *in);
+void hl_wc_fork_import_end(guest_t *g, hl_wc_fork_import_ctx *ctx);
 int hl_wc_fork_count(void);
 int hl_wc_fork_export(int, hl_wc_fork_record *, int *);
 int hl_wc_fork_import(guest_t *, const hl_wc_fork_record *, int);

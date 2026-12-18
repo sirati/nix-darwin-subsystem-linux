@@ -25044,3 +25044,2875 @@ diff -ruN a/src/syscall_internal.h b/src/syscall_internal.h
          return -LINUX_EFAULT;
 
      /* Linux zeroes remaining bytes past the 8-byte mask.
+diff --git a/src/elf.c b/src/elf.c
+index 7023b49..c5a7add 100644
+--- a/src/elf.c
++++ b/src/elf.c
+@@ -209,6 +209,7 @@ int elf_load_fd(int fd, const char *path, elf_info_t *info) {
+     /* Store program header file offset for later phdr_gpa calculation.
+      * We place program headers at the same GPA as they would be in
+      * the first PT_LOAD segment (they're typically within it). */
++    info->phoff = ehdr.e_phoff;
+     info->phdr_gpa = info->load_min + ehdr.e_phoff;
+
+     free(ph_buf);
+@@ -225,8 +226,104 @@ int elf_map_segments(const elf_info_t *info, const char *path,
+     return rc;
+ }
+
++uint32_t elf_ro_shareable_mask(const elf_info_t *info, uint64_t load_base,
++                               uint64_t threshold) {
++    if (!info || info->num_segments <= 0 || info->num_segments > ELF_MAX_SEGMENTS)
++        return 0;
++    if ((load_base & 4095ULL) != 0)
++        return 0;
++    uint64_t phdr_dest = info->phdr_gpa + load_base;
++    uint64_t ph_total = (uint64_t)info->phnum * info->phentsize;
++    uint32_t mask = 0;
++
++    for (int i = 0; i < info->num_segments; i++) {
++        uint64_t vaddr = info->segments[i].gpa;
++        uint64_t off = info->segments[i].offset;
++        uint64_t filesz = info->segments[i].filesz;
++        uint64_t memsz = info->segments[i].memsz;
++        int flags = info->segments[i].flags;
++
++        if (flags & PF_W) continue;
++        if (filesz == 0 || filesz != memsz) continue;
++        if ((vaddr & 4095ULL) != (off & 4095ULL)) continue;
++        if (memsz < threshold) continue;
++
++        uint64_t seg_va = vaddr + load_base;
++        if (seg_va < vaddr || memsz > UINT64_MAX - seg_va) continue;
++        uint64_t seg_end = seg_va + memsz;
++        if (seg_end > UINT64_MAX - 4095ULL) continue;
++        uint64_t s_lo = seg_va & ~4095ULL;
++        uint64_t s_hi = (seg_end + 4095ULL) & ~4095ULL;
++        if (s_hi <= s_lo) continue;
++
++        /* Skip if another PT_LOAD segment shares a boundary 4 KiB page. */
++        int overlap_other = 0;
++        for (int j = 0; j < info->num_segments; j++) {
++            if (j == i) continue;
++            uint64_t o_va = info->segments[j].gpa + load_base;
++            uint64_t o_end = o_va + info->segments[j].memsz;
++            uint64_t o_lo = o_va & ~4095ULL;
++            uint64_t o_hi = (o_end <= UINT64_MAX - 4095ULL)
++                ? ((o_end + 4095ULL) & ~4095ULL) : UINT64_MAX;
++            if (s_lo < o_hi && o_lo < s_hi) {
++                overlap_other = 1;
++                break;
++            }
++        }
++        if (overlap_other) continue;
++
++        /* If this segment's pages overlap AT_PHDR, ensure the file bytes at
++         * phdr_dest match e_phoff so AT_PHDR remains readable when externally
++         * backed via hl_wc_mmap_cow. */
++        if (ph_total > 0 && phdr_dest <= UINT64_MAX - ph_total &&
++            s_lo < phdr_dest + ph_total && phdr_dest < s_hi) {
++            if (phdr_dest < seg_va ||
++                phdr_dest + ph_total > seg_va + filesz ||
++                (phdr_dest - seg_va) + off != info->phoff) {
++                continue;
++            }
++        }
++
++        mask |= (1U << i);
++    }
++    return mask;
++}
++
++int elf_map_one_segment_fd(int fd, const elf_info_t *info, int seg_idx,
++                           const char *path, void *guest_base,
++                           uint64_t guest_size, uint64_t load_base) {
++    if (!info || seg_idx < 0 || seg_idx >= info->num_segments) return -1;
++    uint64_t gpa = info->segments[seg_idx].gpa + load_base;
++    uint64_t filesz = info->segments[seg_idx].filesz;
++    uint64_t memsz = info->segments[seg_idx].memsz;
++    uint64_t offset = info->segments[seg_idx].offset;
++    uint64_t zero_len = 0;
++    if (filesz > memsz || elf_zero_span(guest_size, gpa, memsz, &zero_len)) {
++        fprintf(stderr, "%s: fallback segment %d out of bounds\n", path, seg_idx);
++        return -1;
++    }
++    memset((uint8_t *)guest_base + gpa, 0, zero_len);
++    if (filesz > 0) {
++        size_t nread = elf_read_at(fd, (uint8_t *)guest_base + gpa, filesz, offset);
++        if (nread != filesz) {
++            fprintf(stderr, "%s: short read for segment at 0x%llx "
++                    "(got %zu, expected %llu)\n",
++                    path, (unsigned long long)gpa, nread,
++                    (unsigned long long)filesz);
++            return -1;
++        }
++    }
++    return 0;
++}
++
+ int elf_map_segments_fd(int fd, const elf_info_t *info, const char *path,
+                         void *guest_base, uint64_t guest_size, uint64_t load_base) {
++    return elf_map_segments_fd_masked(fd, info, path, guest_base, guest_size, load_base, 0);
++}
++
++int elf_map_segments_fd_masked(int fd, const elf_info_t *info, const char *path,
++                               void *guest_base, uint64_t guest_size,
++                               uint64_t load_base, uint32_t skip_mask) {
+     if (elf_validate_layout(info, guest_size, load_base)) return -1;
+
+     /* Re-read ELF header to get phoff */
+@@ -274,13 +371,10 @@ int elf_map_segments_fd(int fd, const elf_info_t *info, const char *path,
+     if (checked_segments != info->num_segments) goto invalid_snapshot;
+
+     /* Copy program headers into guest memory at phdr_gpa + load_base
+-     * (needed for AT_PHDR auxv entry).  Fail hard if they don't fit —
+-     * a missing copy would leave AT_PHDR pointing at uninitialised
+-     * memory, crashing the dynamic linker. */
+-    /* Note: phdr_gpa + load_base may wrap via 2's complement for
+-     * high-VA binaries like rosetta (load_base is a negative offset
+-     * from 128TB VA to the low GPA). The bounds check below catches
+-     * invalid results. */
++     * (needed for AT_PHDR auxv entry).  Skip writing into host_base when
++     * the covering segment is deferred to external RO sharing (its file
++     * mapping provides the exact program headers, and fallback loads the
++     * full segment). */
+     uint64_t phdr_dest = info->phdr_gpa + load_base;
+     if (phdr_dest + ph_total < phdr_dest ||
+         phdr_dest + ph_total > guest_size) {
+@@ -290,7 +384,19 @@ int elf_map_segments_fd(int fd, const elf_info_t *info, const char *path,
+         free(ph_buf);
+         return -1;
+     }
+-    memcpy((uint8_t *)guest_base + phdr_dest, ph_buf, ph_total);
++    int phdr_covered_by_skip = 0;
++    for (int s = 0; s < info->num_segments; s++) {
++        if (!(skip_mask & (1U << s))) continue;
++        uint64_t seg_va = info->segments[s].gpa + load_base;
++        if (phdr_dest >= seg_va &&
++            phdr_dest + ph_total <= seg_va + info->segments[s].filesz &&
++            (phdr_dest - seg_va) + info->segments[s].offset == ehdr.e_phoff) {
++            phdr_covered_by_skip = 1;
++            break;
++        }
++    }
++    if (!phdr_covered_by_skip)
++        memcpy((uint8_t *)guest_base + phdr_dest, ph_buf, ph_total);
+
+     /* Load each PT_LOAD segment (adjusted by load_base for ET_DYN) */
+     int seg_idx = 0;
+@@ -302,6 +408,11 @@ int elf_map_segments_fd(int fd, const elf_info_t *info, const char *path,
+         if (ph->p_type != PT_LOAD)
+             continue;
+
++        if (skip_mask & (1U << seg_idx)) {
++            seg_idx++;
++            continue;
++        }
++
+         /* Note: p_vaddr + load_base may wrap via 2's complement for
+          * high-VA binaries (see comment above). Bounds check below
+          * catches invalid results. */
+diff --git a/src/elf.h b/src/elf.h
+index 85d19e1..1603cdd 100644
+--- a/src/elf.h
++++ b/src/elf.h
+@@ -104,6 +104,7 @@ typedef struct {
+
+     /* Program headers location in guest memory (for AT_PHDR auxv) */
+     uint64_t phdr_gpa;     /* GPA of program headers in guest memory */
++    uint64_t phoff;        /* File offset of program headers (e_phoff) */
+
+     /* PT_INTERP: dynamic linker path (empty if statically linked) */
+     char     interp_path[256];
+@@ -188,6 +189,14 @@ int elf_probe_arch_fd(int fd, elf_arch_info_t *arch);
+ int elf_load_fd(int fd, const char *path, elf_info_t *info);
+ int elf_map_segments_fd(int fd, const elf_info_t *info, const char *path,
+                         void *guest_base, uint64_t guest_size, uint64_t load_base);
++uint32_t elf_ro_shareable_mask(const elf_info_t *info, uint64_t load_base,
++                               uint64_t threshold);
++int elf_map_segments_fd_masked(int fd, const elf_info_t *info, const char *path,
++                               void *guest_base, uint64_t guest_size,
++                               uint64_t load_base, uint32_t skip_mask);
++int elf_map_one_segment_fd(int fd, const elf_info_t *info, int seg_idx,
++                           const char *path, void *guest_base,
++                           uint64_t guest_size, uint64_t load_base);
+
+ /* Validate every loader write, including PHDR and rounded zero tails, against
+  * guest bounds and protected control storage. Safe before exec's PNR. */
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 7b20960..edd13b3 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -69,7 +69,7 @@
+ /* Magic values for IPC frame delimiters */
+ #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
+ #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
+-#define IPC_VERSION       16           /* v16: staged sparse snapshots */
++#define IPC_VERSION       17           /* v17: owner-deduplicated batched wc_fork */
+ #define IPC_MAGIC_RUN     0x484C5255U   /* "HLRU" */
+ #define IPC_MAGIC_MAPPED  0x484C4D50U   /* "HLMP": child has mapped safe shared backing */
+ #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
+@@ -953,42 +953,79 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         }
+     }
+
+-    /* Reconstruct each external view from a transferable fd. No Rust pointer
+-     * or copied primary-buffer bytes identify the inherited allocation. */
++    /* Reconstruct each unique external owner (1 FD + 1 hv_vm_map per owner)
++     * in FORK_FD_BATCH batches, then attach all views referencing owner_idx. */
+     {
+-        int32_t count = 0;
+-        if (ipc_read_all(ipc_fd, &count, sizeof(count)) < 0 || count < 0 || count > 1048576) {
+-            fprintf(stderr, "hl: fork-child: bad wc_fork count=%d errno=%d\n", count, errno);
++        int32_t counts[2] = {0, 0}; /* [0] = n_owners, [1] = n_views */
++        if (ipc_read_all(ipc_fd, counts, sizeof(counts)) < 0 ||
++            counts[0] < 0 || counts[0] > 1048576 ||
++            counts[1] < 0 || counts[1] > 1048576 ||
++            (counts[1] > 0 && counts[0] == 0)) {
++            fprintf(stderr, "hl: fork-child: bad wc_fork counts=(%d,%d) errno=%d\n",
++                    counts[0], counts[1], errno);
+             guest_destroy(&g); return 1;
+         }
+-        for (int32_t offset = 0; offset < count; ) {
+-            int batch = (int)(count - offset);
++        int32_t n_owners = counts[0];
++        int32_t n_views = counts[1];
++        hl_wc_fork_import_ctx *ictx = n_owners > 0 ? hl_wc_fork_import_begin(n_owners) : NULL;
++        if (n_owners > 0 && !ictx) {
++            fprintf(stderr, "hl: fork-child: wc_fork_import_begin failed n_owners=%d errno=%d\n",
++                    n_owners, errno);
++            guest_destroy(&g); return 1;
++        }
++        for (int32_t offset = 0; offset < n_owners; ) {
++            int batch = (int)(n_owners - offset);
+             if (batch > FORK_FD_BATCH) batch = FORK_FD_BATCH;
+-            hl_wc_fork_record recs[FORK_FD_BATCH];
++            hl_wc_fork_owner orecs[FORK_FD_BATCH];
+             int fds[FORK_FD_BATCH];
+             int n = 0;
+-            if (ipc_read_all(ipc_fd, recs, (size_t)batch * sizeof(recs[0])) < 0 ||
++            if (ipc_read_all(ipc_fd, orecs, (size_t)batch * sizeof(orecs[0])) < 0 ||
+                 recv_fds(ipc_fd, fds, batch, &n) < 0 || n != batch) {
+-                fprintf(stderr, "hl: fork-child: wc_fork recv failed offset=%d/%d batch=%d n=%d errno=%d\n",
+-                        offset, count, batch, n, errno);
++                fprintf(stderr, "hl: fork-child: wc_fork owner recv failed offset=%d/%d batch=%d n=%d errno=%d\n",
++                        offset, n_owners, batch, n, errno);
+                 for (int j = 0; j < n; j++) {
+                     if (fds[j] >= 0) close(fds[j]);
+                 }
++                hl_wc_fork_import_end(&g, ictx);
+                 guest_destroy(&g); return 1;
+             }
+             for (int j = 0; j < batch; j++) {
+-                int rc = hl_wc_fork_import(&g, &recs[j], fds[j]);
++                int rc = hl_wc_fork_import_owner(&g, ictx, offset + j, &orecs[j], fds[j]);
+                 close(fds[j]);
+                 if (rc < 0) {
+                     int saved_errno = errno;
+                     for (int k = j + 1; k < batch; k++) close(fds[k]);
+-                    fprintf(stderr, "hl: fork-child: hl_wc_fork_import failed i=%d/%d va=0x%llx len=0x%llx errno=%d\n",
+-                            offset + j, count, (unsigned long long)recs[j].va, (unsigned long long)recs[j].len, saved_errno);
++                    fprintf(stderr, "hl: fork-child: hl_wc_fork_import_owner failed idx=%d/%d len=0x%llx errno=%d\n",
++                            offset + j, n_owners, (unsigned long long)orecs[j].owner_len, saved_errno);
++                    hl_wc_fork_import_end(&g, ictx);
+                     guest_destroy(&g); return 1;
+                 }
+             }
+             offset += batch;
+         }
++        for (int32_t offset = 0; offset < n_views; ) {
++            int batch = (int)(n_views - offset);
++            if (batch > FORK_FD_BATCH) batch = FORK_FD_BATCH;
++            hl_wc_fork_record vrecs[FORK_FD_BATCH];
++            if (ipc_read_all(ipc_fd, vrecs, (size_t)batch * sizeof(vrecs[0])) < 0) {
++                fprintf(stderr, "hl: fork-child: wc_fork view recv failed offset=%d/%d batch=%d errno=%d\n",
++                        offset, n_views, batch, errno);
++                hl_wc_fork_import_end(&g, ictx);
++                guest_destroy(&g); return 1;
++            }
++            for (int j = 0; j < batch; j++) {
++                if (hl_wc_fork_import_view(&g, ictx, &vrecs[j]) < 0) {
++                    int saved_errno = errno;
++                    fprintf(stderr, "hl: fork-child: hl_wc_fork_import_view failed i=%d/%d va=0x%llx len=0x%llx owner=%d errno=%d\n",
++                            offset + j, n_views, (unsigned long long)vrecs[j].va,
++                            (unsigned long long)vrecs[j].len, vrecs[j].owner_idx, saved_errno);
++                    hl_wc_fork_import_end(&g, ictx);
++                    guest_destroy(&g); return 1;
++                }
++            }
++            offset += batch;
++        }
++        hl_wc_fork_import_end(&g, ictx);
+     }
+     /* Shared socket options follow the original native socket aliases. */
+     {
+@@ -2942,42 +2979,69 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     }
+
+     {
+-        /* The outer mmap_lock and parked siblings protect this export. */
+-        int32_t count = hl_wc_fork_count();
+-        hl_wc_fork_record *records = count > 0 ? calloc((size_t)count, sizeof(*records)) : NULL;
+-        int *fds = count > 0 ? calloc((size_t)count, sizeof(*fds)) : NULL;
+-        int retained = 0;
++        /* The outer mmap_lock and parked siblings protect this export.
++         * Deduplicate by owner and export/send/close dup'd FDs in batches of
++         * FORK_FD_BATCH (64) so large Zygote/system_server forks never hit EMFILE. */
++        int32_t n_owners = 0;
++        int32_t n_views = 0;
++        errno = 0;
++        hl_wc_fork_plan *plan = hl_wc_fork_begin(&n_owners, &n_views);
+         int saved_errno = 0;
+-        int failed = count < 0 || (count > 0 && (!records || !fds));
+-        if (failed) saved_errno = count < 0 ? errno : ENOMEM;
+-        while (!failed && retained < count) {
+-            if (hl_wc_fork_export(retained, &records[retained], &fds[retained]) < 0) {
++        int failed = (!plan && errno != 0);
++        if (failed) saved_errno = errno;
++
++        int32_t counts[2] = { n_owners, n_views };
++        if (!failed && ipc_write_all(ipc_sock, counts, sizeof(counts)) < 0) {
++            saved_errno = errno;
++            failed = 1;
++        }
++        int32_t owners_sent = 0;
++        for (int32_t offset = 0; !failed && offset < n_owners; ) {
++            int batch = (int)(n_owners - offset);
++            if (batch > FORK_FD_BATCH) batch = FORK_FD_BATCH;
++            hl_wc_fork_owner orecs[FORK_FD_BATCH];
++            int fds[FORK_FD_BATCH];
++            int exported = 0;
++            while (exported < batch) {
++                if (hl_wc_fork_export_owner(plan, offset + exported,
++                                            &orecs[exported], &fds[exported]) < 0) {
++                    saved_errno = errno;
++                    failed = 1;
++                    break;
++                }
++                exported++;
++            }
++            if (!failed &&
++                (ipc_write_all(ipc_sock, orecs, (size_t)batch * sizeof(orecs[0])) < 0 ||
++                 send_fds(ipc_sock, fds, batch) < 0)) {
+                 saved_errno = errno;
+                 failed = 1;
+-            } else {
+-                retained++;
+             }
++            for (int j = 0; j < exported; j++) close(fds[j]);
++            if (!failed) owners_sent += batch;
++            offset += batch;
+         }
+-        if (!failed && ipc_write_all(ipc_sock, &count, sizeof(count)) < 0) {
+-            saved_errno = errno;
+-            failed = 1;
+-        }
+-        for (int32_t offset = 0; !failed && offset < count; ) {
+-            int batch = (int)(count - offset);
++        for (int32_t offset = 0; !failed && offset < n_views; ) {
++            int batch = (int)(n_views - offset);
+             if (batch > FORK_FD_BATCH) batch = FORK_FD_BATCH;
+-            if (ipc_write_all(ipc_sock, &records[offset], (size_t)batch * sizeof(*records)) < 0 ||
+-                send_fds(ipc_sock, &fds[offset], batch) < 0) {
++            hl_wc_fork_record vrecs[FORK_FD_BATCH];
++            for (int j = 0; j < batch; j++) {
++                if (hl_wc_fork_export_view(plan, offset + j, &vrecs[j]) < 0) {
++                    saved_errno = errno;
++                    failed = 1;
++                    break;
++                }
++            }
++            if (!failed && ipc_write_all(ipc_sock, vrecs, (size_t)batch * sizeof(vrecs[0])) < 0) {
+                 saved_errno = errno;
+                 failed = 1;
+             }
+             offset += batch;
+         }
+-        for (int i = 0; i < retained; i++) close(fds[i]);
+-        free(fds);
+-        free(records);
++        hl_wc_fork_end(plan);
+         if (failed) {
+-            fprintf(stderr, "hl: clone: wc_fork export/send failed (count=%d retained=%d errno=%d)\n",
+-                    count, retained, saved_errno);
++            fprintf(stderr, "hl: clone: wc_fork export/send failed (owners=%d/%d views=%d errno=%d)\n",
++                    owners_sent, n_owners, n_views, saved_errno);
+             close(ipc_sock); return -LINUX_EIO;
+         }
+     }
+diff --git a/src/hl.c b/src/hl.c
+index 9d40f71..0d27420 100644
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -43,6 +43,7 @@
+ #include "fork_ipc.h"
+ #include "stack.h"
+ #include "vdso.h"
++#include "hl_shared.h"
+ #include "thread.h"
+ #include "rosetta.h"
+ #include "gdb_stub.h"
+@@ -1030,24 +1031,37 @@ int main(int argc, char **argv) {
+                 (unsigned long long)(g.guest_size / (1024ULL * 1024 * 1024)));
+     }
+
++    /* Randomize initial mmap RW/RX arenas for per-process ASLR. */
++    mmap_randomize_hints(&g);
++
+     /* ---- Step 3: Load ELF segments into guest memory ---- */
+     /* PIE executables (ET_DYN) have virtual addresses starting near 0,
+      * which would overlap with the page table pool and shim. Load them
+-     * at PIE_LOAD_BASE (0x400000) instead. ET_EXEC binaries already
+-     * have absolute addresses (typically 0x400000+), so use base 0. */
++     * at a randomized page-aligned PIE base (or TANGO_LOAD_BASE for 32-bit
++     * translators, or PIE_LOAD_BASE when HL_DISABLE_ASLR=1). ET_EXEC binaries
++     * already have absolute addresses, so use base 0. */
+     uint64_t elf_load_base = (elf_info.e_type == ET_DYN)
+-        ? (binfmt_high_base ? TANGO_LOAD_BASE : PIE_LOAD_BASE)
++        ? (need_rosetta ? PIE_LOAD_BASE
++                        : hl_aslr_pie_base(elf_info.load_max, g.guest_size, binfmt_high_base))
+         : 0;
+
+-    /* Map ELF segments into guest memory. For x86_64 binaries, the kernel
+-     * would have already mapped the binary before launching Rosetta as the
+-     * binfmt_misc interpreter. Rosetta reads /proc/self/maps to discover
+-     * the binary layout, then either reuses existing mappings or re-maps
+-     * via MAP_FIXED. Pre-mapping ensures correct /proc/self/maps output
+-     * and consistent binary data in guest memory. */
+-    if (elf_map_segments(&elf_info, elf_path,
+-                         g.host_base, g.guest_size, elf_load_base) < 0) {
++    int elf_fd = open(elf_path, O_RDONLY | O_CLOEXEC);
++    if (elf_fd < 0) {
++        perror(elf_path);
++        guest_destroy(&g);
++        return 1;
++    }
++    uint32_t elf_ro_mask = need_rosetta
++        ? 0
++        : elf_ro_shareable_mask(&elf_info, elf_load_base, hl_wc_shared_file_min_bytes());
++
++    /* Map ELF segments into guest memory (deferring shareable RO PT_LOAD
++     * segments to hl_wc_mmap_cow after guest_build_page_tables). */
++    if (elf_map_segments_fd_masked(elf_fd, &elf_info, elf_path,
++                                   g.host_base, g.guest_size, elf_load_base,
++                                   elf_ro_mask) < 0) {
+         fprintf(stderr, "hl: failed to map ELF segments\n");
++        close(elf_fd);
+         guest_destroy(&g);
+         return 1;
+     }
+@@ -1080,6 +1094,10 @@ int main(int argc, char **argv) {
+     /* ---- Step 3b: Load dynamic linker if PT_INTERP present ---- */
+     elf_info_t interp_info;
+     uint64_t interp_base = 0;
++    int interp_fd = -1;
++    uint32_t interp_ro_mask = 0;
++    char interp_resolved[LINUX_PATH_MAX];
++    interp_resolved[0] = '\0';
+     memset(&interp_info, 0, sizeof(interp_info));
+
+     /* Skip PT_INTERP for x86_64 + rosetta: rosetta handles x86_64
+@@ -1087,25 +1105,32 @@ int main(int argc, char **argv) {
+      * We only handle aarch64 interpreters here. */
+     if (!need_rosetta && elf_info.interp_path[0] != '\0') {
+         /* Resolve interpreter path, applying sysroot if set */
+-        char interp_resolved[LINUX_PATH_MAX];
+         elf_resolve_interp(sysroot, elf_info.interp_path,
+                        interp_resolved, sizeof(interp_resolved));
+
+         if (verbose)
+             fprintf(stderr, "hl: loading interpreter: %s\n", interp_resolved);
+
+-        if (elf_load(interp_resolved, &interp_info) < 0) {
++        interp_fd = open(interp_resolved, O_RDONLY | O_CLOEXEC);
++        if (interp_fd < 0 || elf_load_fd(interp_fd, interp_resolved, &interp_info) < 0) {
+             fprintf(stderr, "hl: failed to load interpreter: %s\n",
+                     interp_resolved);
++            if (interp_fd >= 0) close(interp_fd);
++            close(elf_fd);
+             guest_destroy(&g);
+             return 1;
+         }
+
+-        /* Load interpreter at dynamic interp_base (computed from guest_size) */
+-        interp_base = g.interp_base;
+-        if (elf_map_segments(&interp_info, interp_resolved,
+-                             g.host_base, g.guest_size, interp_base) < 0) {
++        /* Load interpreter at randomized base within [g.interp_base, SHIM_DATA_BASE_FOR). */
++        interp_base = hl_aslr_interp_base(&g, interp_info.load_max);
++        interp_ro_mask = elf_ro_shareable_mask(&interp_info, interp_base,
++                                               hl_wc_shared_file_min_bytes());
++        if (elf_map_segments_fd_masked(interp_fd, &interp_info, interp_resolved,
++                                       g.host_base, g.guest_size, interp_base,
++                                       interp_ro_mask) < 0) {
+             fprintf(stderr, "hl: failed to map interpreter segments\n");
++            close(interp_fd);
++            close(elf_fd);
+             guest_destroy(&g);
+             return 1;
+         }
+@@ -1122,6 +1147,8 @@ int main(int argc, char **argv) {
+     /* ---- Step 4: Load shim into guest at SHIM_BASE ---- */
+     if (shim_bin_len > BLOCK_2MB) {
+         fprintf(stderr, "hl: shim binary too large (%u bytes)\n", shim_bin_len);
++        if (interp_fd >= 0) close(interp_fd);
++        close(elf_fd);
+         guest_destroy(&g);
+         return 1;
+     }
+@@ -1133,14 +1160,10 @@ int main(int argc, char **argv) {
+     }
+
+     /* ---- Step 4b: Invalidate I-cache for all loaded code ----
+-     * ARM64 I-cache and D-cache are not coherent. memcpy above writes
+-     * code to the D-cache, but the I-cache may hold stale data at these
+-     * addresses. While fresh mmap'd memory should have cold I-cache,
+-     * this is defensive — ensures correctness regardless of macOS
+-     * prefaulting or speculative instruction fetch behavior. */
++     * Skip deferred RO-shareable segments so host_base stays untouched. */
+     if (!need_rosetta) {
+         for (int i = 0; i < elf_info.num_segments; i++) {
+-            if (elf_info.segments[i].flags & PF_X) {
++            if ((elf_info.segments[i].flags & PF_X) && !(elf_ro_mask & (1U << i))) {
+                 void *host_addr = (uint8_t *)g.host_base +
+                                   elf_info.segments[i].gpa + elf_load_base;
+                 sys_icache_invalidate(host_addr, elf_info.segments[i].memsz);
+@@ -1148,7 +1171,7 @@ int main(int argc, char **argv) {
+         }
+     }
+     for (int i = 0; i < interp_info.num_segments; i++) {
+-        if (interp_info.segments[i].flags & PF_X) {
++        if ((interp_info.segments[i].flags & PF_X) && !(interp_ro_mask & (1U << i))) {
+             void *host_addr = (uint8_t *)g.host_base +
+                               interp_info.segments[i].gpa + interp_base;
+             sys_icache_invalidate(host_addr, interp_info.segments[i].memsz);
+@@ -1178,6 +1201,8 @@ int main(int argc, char **argv) {
+     if (need_rosetta) {
+         if (rosetta_prepare(&g, elf_realpath, regions, &nregions,
+                             MAX_REGIONS, verbose, &rr) < 0) {
++            if (interp_fd >= 0) close(interp_fd);
++            close(elf_fd);
+             guest_destroy(&g);
+             return 1;
+         }
+@@ -1286,6 +1311,8 @@ int main(int argc, char **argv) {
+ too_many_regions:
+         fprintf(stderr, "hl: too many memory regions (%d >= %d)\n",
+                 nregions, MAX_REGIONS);
++        if (interp_fd >= 0) close(interp_fd);
++        close(elf_fd);
+         guest_destroy(&g);
+         return 1;
+     }
+@@ -1293,11 +1320,13 @@ too_many_regions:
+     uint64_t ttbr0 = guest_build_page_tables(&g, regions, nregions);
+     if (!ttbr0) {
+         fprintf(stderr, "hl: failed to build page tables\n");
++        if (interp_fd >= 0) close(interp_fd);
++        close(elf_fd);
+         guest_destroy(&g);
+         return 1;
+     }
+
+-    /* ---- Step 5b: Record semantic regions for /proc/self/maps ---- */
++    /* ---- Step 5b: Record semantic regions & share RO PT_LOAD segments ---- */
+     guest_region_add(&g, SHIM_BASE, SHIM_BASE + shim_bin_len,
+                      LINUX_PROT_READ | LINUX_PROT_EXEC, LINUX_MAP_PRIVATE,
+                      0, "[shim]");
+@@ -1309,34 +1338,78 @@ too_many_regions:
+      * regions[]. Rosetta expects to reserve the binary's address range
+      * via MAP_FIXED_NOREPLACE and then map the binary itself. */
+     if (!need_rosetta) {
++        char elf_guest_name[LINUX_PATH_MAX];
++        if (hl_vfs_host_to_guest(elf_realpath, elf_guest_name, sizeof(elf_guest_name)) != 0)
++            snprintf(elf_guest_name, sizeof(elf_guest_name), "%s", elf_realpath);
+         for (int i = 0; i < elf_info.num_segments; i++) {
+-            int prot = LINUX_PROT_READ;
+-            if (elf_info.segments[i].flags & PF_W) prot |= LINUX_PROT_WRITE;
+-            if (elf_info.segments[i].flags & PF_X) prot |= LINUX_PROT_EXEC;
+-            guest_region_add(&g, elf_info.segments[i].gpa + elf_load_base,
+-                             elf_info.segments[i].gpa + elf_info.segments[i].memsz + elf_load_base,
+-                             prot, LINUX_MAP_PRIVATE,
+-                             elf_info.segments[i].offset, elf_realpath);
++            int seg_prot = LINUX_PROT_READ;
++            if (elf_info.segments[i].flags & PF_W) seg_prot |= LINUX_PROT_WRITE;
++            if (elf_info.segments[i].flags & PF_X) seg_prot |= LINUX_PROT_EXEC;
++            uint64_t seg_va = elf_info.segments[i].gpa + elf_load_base;
++            uint64_t seg_memsz = elf_info.segments[i].memsz;
++            if (elf_ro_mask & (1U << i)) {
++                uint64_t map_va = seg_va & ~4095ULL;
++                uint64_t map_end = (seg_va + seg_memsz + 4095ULL) & ~4095ULL;
++                uint64_t map_off = elf_info.segments[i].offset & ~4095ULL;
++                int64_t rc = hl_wc_mmap_cow_host_fd(
++                    &g, map_va, map_end - map_va, seg_prot,
++                    LINUX_MAP_PRIVATE | LINUX_MAP_FIXED, elf_fd,
++                    (int64_t)map_off, elf_guest_name);
++                if (rc == (int64_t)map_va) continue;
++                if (elf_map_one_segment_fd(elf_fd, &elf_info, i, elf_path,
++                                           g.host_base, g.guest_size, elf_load_base) < 0) {
++                    if (interp_fd >= 0) close(interp_fd);
++                    close(elf_fd);
++                    guest_destroy(&g);
++                    return 1;
++                }
++                if (elf_info.segments[i].flags & PF_X)
++                    sys_icache_invalidate((uint8_t *)g.host_base + seg_va, seg_memsz);
++            }
++            guest_region_add(&g, seg_va, seg_va + seg_memsz,
++                             seg_prot, LINUX_MAP_PRIVATE,
++                             elf_info.segments[i].offset, elf_guest_name);
+         }
+     }
++    close(elf_fd);
++    elf_fd = -1;
+
+-    /* Interpreter semantic regions (if dynamic linking) */
++    /* Interpreter semantic regions & RO PT_LOAD sharing (if dynamic linking) */
+     if (interp_info.num_segments > 0) {
+-        char interp_resolved[LINUX_PATH_MAX];
+-        elf_resolve_interp(sysroot, elf_info.interp_path,
+-                       interp_resolved, sizeof(interp_resolved));
+-
++        const char *interp_name = elf_info.interp_path[0] ? elf_info.interp_path : interp_resolved;
+         for (int i = 0; i < interp_info.num_segments; i++) {
+-            int prot = LINUX_PROT_READ;
+-            if (interp_info.segments[i].flags & PF_W) prot |= LINUX_PROT_WRITE;
+-            if (interp_info.segments[i].flags & PF_X) prot |= LINUX_PROT_EXEC;
+-            guest_region_add(&g,
+-                             interp_info.segments[i].gpa + interp_base,
+-                             interp_info.segments[i].gpa + interp_info.segments[i].memsz + interp_base,
+-                             prot, LINUX_MAP_PRIVATE,
+-                             interp_info.segments[i].offset, interp_resolved);
++            int seg_prot = LINUX_PROT_READ;
++            if (interp_info.segments[i].flags & PF_W) seg_prot |= LINUX_PROT_WRITE;
++            if (interp_info.segments[i].flags & PF_X) seg_prot |= LINUX_PROT_EXEC;
++            uint64_t seg_va = interp_info.segments[i].gpa + interp_base;
++            uint64_t seg_memsz = interp_info.segments[i].memsz;
++            if (interp_fd >= 0 && (interp_ro_mask & (1U << i))) {
++                uint64_t map_va = seg_va & ~4095ULL;
++                uint64_t map_end = (seg_va + seg_memsz + 4095ULL) & ~4095ULL;
++                uint64_t map_off = interp_info.segments[i].offset & ~4095ULL;
++                int64_t rc = hl_wc_mmap_cow_host_fd(
++                    &g, map_va, map_end - map_va, seg_prot,
++                    LINUX_MAP_PRIVATE | LINUX_MAP_FIXED, interp_fd,
++                    (int64_t)map_off, interp_name);
++                if (rc == (int64_t)map_va) continue;
++                if (elf_map_one_segment_fd(interp_fd, &interp_info, i, interp_resolved,
++                                           g.host_base, g.guest_size, interp_base) < 0) {
++                    close(interp_fd);
++                    guest_destroy(&g);
++                    return 1;
++                }
++                if (interp_info.segments[i].flags & PF_X)
++                    sys_icache_invalidate((uint8_t *)g.host_base + seg_va, seg_memsz);
++            }
++            guest_region_add(&g, seg_va, seg_va + seg_memsz,
++                             seg_prot, LINUX_MAP_PRIVATE,
++                             interp_info.segments[i].offset, interp_name);
+         }
+     }
++    if (interp_fd >= 0) {
++        close(interp_fd);
++        interp_fd = -1;
++    }
+
+     /* Heap starts at brk_base (initially empty, grows via sys_brk) */
+     if (g.brk_base < g.brk_current) {
+diff --git a/src/syscall.c b/src/syscall.c
+index 3015caa..021cb8d 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -661,13 +661,88 @@ int linux_to_mac_status_flags(int linux_flags) {
+  * Reset to 0 on munmap when the freed region is before the hint. */
+ static uint64_t mmap_rw_gap_hint = 0;
+ static uint64_t mmap_rx_gap_hint = 0;
++static uint64_t mmap_rw_aslr_base = 0;
++static uint64_t mmap_rx_aslr_base = 0;
+
+-/* Reset mmap gap hints after execve. Without this, the gap-finder starts
+- * searching past the previous binary's allocations, wasting address space
+- * and potentially causing issues with the new dynamic linker. */
++int hl_aslr_enabled(void) {
++    const char *env = getenv("HL_DISABLE_ASLR");
++    return !(env && env[0] != '\0' && strcmp(env, "0") != 0);
++}
++
++static uint64_t hl_aslr_rand_u64(void) {
++    uint64_t v = 0;
++#ifdef __APPLE__
++    arc4random_buf(&v, sizeof(v));
++#else
++    if (getentropy(&v, sizeof(v)) != 0)
++        v = (uint64_t)getpid() * 0x9e3779b97f4a7c15ULL;
++#endif
++    return v;
++}
++
++uint64_t hl_aslr_pie_base(uint64_t load_max, uint64_t guest_size, int binfmt_high_base) {
++    if (binfmt_high_base) return TANGO_LOAD_BASE;
++    if (!hl_aslr_enabled()) return PIE_LOAD_BASE;
++    /* Keep PIE + brk headroom safely below the default stack so randomizing
++     * PIE never pushes the stack into MMAP_RX_BASE. */
++    uint64_t safe_hi = STACK_TOP_DEFAULT - STACK_SIZE - 0x04000000ULL;
++    if (safe_hi > guest_size) safe_hi = guest_size;
++    uint64_t span = (load_max <= UINT64_MAX - 4095ULL)
++        ? ((load_max + 4095ULL) & ~4095ULL) : UINT64_MAX;
++    if (safe_hi <= PIE_LOAD_BASE || span >= safe_hi - PIE_LOAD_BASE)
++        return PIE_LOAD_BASE;
++    uint64_t avail = safe_hi - PIE_LOAD_BASE - span;
++    uint64_t max_slide = avail < 0x04000000ULL ? avail : 0x04000000ULL;
++    uint64_t pages = max_slide >> 12;
++    if (pages == 0) return PIE_LOAD_BASE;
++    return PIE_LOAD_BASE + ((hl_aslr_rand_u64() % pages) << 12);
++}
++
++uint64_t hl_aslr_interp_base(const guest_t *g, uint64_t load_max) {
++    if (!g) return INTERP_LOAD_DEFAULT;
++    uint64_t base = g->interp_base;
++    if (!hl_aslr_enabled()) return base;
++    uint64_t shim_data = SHIM_DATA_BASE_FOR(g->guest_size);
++    uint64_t safe_hi = (shim_data > BLOCK_2MB) ? (shim_data - BLOCK_2MB) : 0;
++    uint64_t span = (load_max <= UINT64_MAX - 4095ULL)
++        ? ((load_max + 4095ULL) & ~4095ULL) : UINT64_MAX;
++    if (safe_hi <= base || span >= safe_hi - base)
++        return base;
++    uint64_t avail = safe_hi - base - span;
++    uint64_t max_slide = avail < 0x80000000ULL ? avail : 0x80000000ULL;
++    uint64_t pages = max_slide >> 12;
++    if (pages == 0) return base;
++    return base + ((hl_aslr_rand_u64() % pages) << 12);
++}
++
++/* Reset mmap gap hints after execve or fork. */
+ void mmap_reset_hints(void) {
+     mmap_rw_gap_hint = 0;
+     mmap_rx_gap_hint = 0;
++    mmap_rw_aslr_base = 0;
++    mmap_rx_aslr_base = 0;
++}
++
++void mmap_randomize_hints(const guest_t *g) {
++    mmap_reset_hints();
++    if (!g || !hl_aslr_enabled() || g->tango_mmap_base != 0)
++        return;
++    /* RW mmap arena: up to 1 GiB page-aligned slide above MMAP_BASE. */
++    if (g->mmap_limit > MMAP_BASE + 0x80000000ULL) {
++        uint64_t avail = g->mmap_limit - MMAP_BASE - 0x40000000ULL;
++        uint64_t max_slide = avail < 0x40000000ULL ? avail : 0x40000000ULL;
++        uint64_t pages = max_slide >> 12;
++        if (pages > 0) {
++            mmap_rw_aslr_base = MMAP_BASE + ((hl_aslr_rand_u64() % pages) << 12);
++            mmap_rw_gap_hint = mmap_rw_aslr_base;
++        }
++    }
++    /* RX mmap arena: up to 128 MiB page-aligned slide above MMAP_RX_BASE. */
++    if (MMAP_RX_INITIAL_END > MMAP_RX_BASE + 0x08000000ULL) {
++        uint64_t pages = 0x08000000ULL >> 12;
++        mmap_rx_aslr_base = MMAP_RX_BASE + ((hl_aslr_rand_u64() % pages) << 12);
++        mmap_rx_gap_hint = mmap_rx_aslr_base;
++    }
+ }
+
+ static uint64_t find_free_gap_inner(const guest_t *g, uint64_t length,
+@@ -1198,11 +1273,12 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+             return sr;
+     }
+     if (!is_anon && (flags & LINUX_MAP_PRIVATE) &&
+-        !(prot & LINUX_PROT_EXEC) && prot != LINUX_PROT_NONE) {
+-        /* Stage-1 lazy-COW for MAP_PRIVATE on O_RDWR/memfd files (e.g.
+-         * Wine's \KernelObjects\__wine_session): Stage-2 maps host
+-         * MAP_SHARED read-only (SPTM-safe), Stage-1 stays RO so reads
+-         * observe live writers, and first write copies into private RAM. */
++        prot != LINUX_PROT_NONE &&
++        !((prot & LINUX_PROT_WRITE) && (prot & LINUX_PROT_EXEC))) {
++        /* Stage-1 lazy-COW for MAP_PRIVATE on regular/memfd files (.so, .oat,
++         * .art, .vdex, .apk, .dex, Wine session): Stage-2 maps host MAP_SHARED
++         * read-only or read-exec (never HV_MEMORY_WRITE, SPTM-safe), Stage-1
++         * stays RO/RX, and first write copies into private guest RAM. */
+         int64_t cr = hl_wc_mmap_cow(g, addr, length, prot, flags, fd, offset);
+         if (cr != -LINUX_ENODEV && cr != -LINUX_ENOMEM && cr != -LINUX_EACCES)
+             return cr;
+@@ -1673,8 +1749,35 @@ static int64_t sys_mremap(guest_t *g, uint64_t old_addr, uint64_t old_size,
+     uint64_t old_off = old_addr - g->ipa_base;
+     if (old_off > g->guest_size || old_size > g->guest_size - old_off)
+         return -LINUX_EFAULT;
+-    if (hl_wc_overlaps(old_addr, old_size ? old_size : 1))
+-        return -LINUX_ENOMEM;
++    int fixed = (flags & LINUX_MREMAP_FIXED) != 0;
++    int maymove = (flags & LINUX_MREMAP_MAYMOVE) != 0;
++    int dontunmap = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
++
++    if (hl_wc_overlaps(old_addr, old_size ? old_size : 1)) {
++        if (old_size == 0 || hl_wc_overlaps_non_cow(old_addr, old_size))
++            return -LINUX_ENOMEM;
++        if (!fixed && !dontunmap && new_size == old_size)
++            return (int64_t)old_addr;
++        if (!fixed && !dontunmap && new_size < old_size) {
++            uint64_t trim_va = old_addr + new_size;
++            uint64_t trim_off = old_off + new_size;
++            uint64_t trim_len = old_size - new_size;
++            if (hl_wc_unmap(g, trim_va, trim_len) < 0)
++                return -LINUX_ENOMEM;
++            guest_invalidate_ptes(g, trim_off, trim_off + trim_len);
++            guest_region_remove(g, trim_off, trim_off + trim_len);
++            guest_zero_range(g, trim_off, trim_len);
++            uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++            if (trim_off >= rw_floor && trim_off < mmap_rw_gap_hint)
++                mmap_rw_gap_hint = trim_off;
++            g->need_tlbi = 1;
++            return (int64_t)old_addr;
++        }
++        /* Grow/move/fixed/dontunmap on is_cow views: materialize into private
++         * guest RAM first so data and permissions move cleanly. */
++        if (hl_wc_materialize_cow_range(g, old_addr, old_size) < 0)
++            return -LINUX_ENOMEM;
++    }
+
+     /* Look up existing protection flags for [old_off, old_off + old_size). */
+     int prot = LINUX_PROT_READ | LINUX_PROT_WRITE;
+@@ -1696,10 +1799,6 @@ static int64_t sys_mremap(guest_t *g, uint64_t old_addr, uint64_t old_size,
+     }
+     if (!found_any) old_flags = HL_REGION_EVER_MAPPED;
+
+-    int fixed = (flags & LINUX_MREMAP_FIXED) != 0;
+-    int maymove = (flags & LINUX_MREMAP_MAYMOVE) != 0;
+-    int dontunmap = (flags & LINUX_MREMAP_DONTUNMAP) != 0;
+-
+     if (!fixed && !dontunmap) {
+         if (new_size == old_size) return (int64_t)old_addr;
+         if (new_size < old_size) {
+@@ -1708,7 +1807,9 @@ static int64_t sys_mremap(guest_t *g, uint64_t old_addr, uint64_t old_size,
+             guest_invalidate_ptes(g, trim_off, trim_off + trim_len);
+             guest_region_remove(g, trim_off, trim_off + trim_len);
+             guest_zero_range(g, trim_off, trim_len);
+-            if (trim_off < mmap_rw_gap_hint) mmap_rw_gap_hint = trim_off;
++            uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++            if (trim_off >= rw_floor && trim_off < mmap_rw_gap_hint)
++                mmap_rw_gap_hint = trim_off;
+             g->need_tlbi = 1;
+             return (int64_t)old_addr;
+         }
+@@ -1794,7 +1895,8 @@ static int64_t sys_mremap(guest_t *g, uint64_t old_addr, uint64_t old_size,
+         guest_invalidate_ptes(g, old_off, old_off + old_size);
+         guest_region_remove(g, old_off, old_off + old_size);
+         if (!virgin_none) guest_zero_range(g, old_off, old_size);
+-        if (old_off < mmap_rw_gap_hint) mmap_rw_gap_hint = old_off;
++        uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++        if (old_off >= rw_floor && old_off < mmap_rw_gap_hint) mmap_rw_gap_hint = old_off;
+     } else if (dontunmap && old_size > 0 && !virgin_none) {
+         guest_zero_range(g, old_off, old_size);
+     }
+@@ -2128,9 +2230,11 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+                  * so the next mmap will find the newly available gap.
+                  * Set hint to the freed address rather than 0 to avoid
+                  * a full scan from the region base. */
+-                if (unmap_off < mmap_rw_gap_hint)
++                uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++                uint64_t rx_floor = mmap_rx_aslr_base ? mmap_rx_aslr_base : MMAP_RX_BASE;
++                if (unmap_off >= rw_floor && unmap_off < mmap_rw_gap_hint)
+                     mmap_rw_gap_hint = unmap_off;
+-                if (unmap_off < mmap_rx_gap_hint)
++                if (unmap_off >= rx_floor && unmap_off < MMAP_BASE && unmap_off < mmap_rx_gap_hint)
+                     mmap_rx_gap_hint = unmap_off;
+             } else {
+                 /* High-VA path: address above primary buffer (Wine reserved
+@@ -2191,7 +2295,8 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+                             uint64_t freed_gpa = r->start;
+                             guest_unmap_va_range_collapse(g, rva_start, rva_block_end);
+                             guest_region_remove(g, r->start, r->end);
+-                            if (freed_gpa < mmap_rw_gap_hint)
++                            uint64_t rw_floor = mmap_rw_aslr_base ? mmap_rw_aslr_base : MMAP_BASE;
++                            if (freed_gpa >= rw_floor && freed_gpa < mmap_rw_gap_hint)
+                                 mmap_rw_gap_hint = freed_gpa;
+                         }
+                     }
+diff --git a/src/syscall.h b/src/syscall.h
+index 18cf4d7..bdd5e92 100644
+--- a/src/syscall.h
++++ b/src/syscall.h
+@@ -643,8 +643,14 @@ typedef struct {
+ /* Initialize the syscall subsystem (FD table, etc.) */
+ void syscall_init(void);
+
+-/* Reset mmap gap-finder hints after execve. */
++/* Reset mmap gap-finder hints after execve or fork. */
+ void mmap_reset_hints(void);
++void mmap_randomize_hints(const guest_t *g);
++
++/* Per-process ASLR helpers (default ON; disable with HL_DISABLE_ASLR=1). */
++int hl_aslr_enabled(void);
++uint64_t hl_aslr_pie_base(uint64_t load_max, uint64_t guest_size, int binfmt_high_base);
++uint64_t hl_aslr_interp_base(const guest_t *g, uint64_t load_max);
+
+ /* Reset per-process prctl state (dumpable / pdeathsig) on execve or fork. */
+ void hl_prctl_reset_exec(void);
+diff --git a/src/syscall_exec.c b/src/syscall_exec.c
+index b4313cd..21d29b8 100644
+--- a/src/syscall_exec.c
++++ b/src/syscall_exec.c
+@@ -32,6 +32,7 @@
+ #include "fork_ipc.h"        /* fork_vfork_release */
+ #include "hl_container.h"    /* hl_container_sync_binds, hl_container_update_exec, hl_container_host_exec_prepare */
+ #include "hl_launch.h"   /* WC_HL_HOST_EXEC_* */
++#include "hl_shared.h"       /* hl_wc_mmap_cow_host_fd, hl_wc_shared_file_min_bytes */
+
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -839,10 +840,11 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+     int need_rosetta = (elf_info.e_machine == EM_X86_64);
+
+     /* Compute load base once (used for size check and later mapping).
+-     * PIE (ET_DYN) binaries start near address 0 and would overlap with
+-     * the shim; load them at PIE_LOAD_BASE instead. */
++     * PIE (ET_DYN) binaries get page-aligned per-process ASLR (default ON;
++     * HL_DISABLE_ASLR=1 falls back to PIE_LOAD_BASE). */
+     uint64_t elf_load_base = (elf_info.e_type == ET_DYN)
+-        ? (binfmt_high_base ? TANGO_LOAD_BASE : PIE_LOAD_BASE)
++        ? (need_rosetta ? PIE_LOAD_BASE
++                        : hl_aslr_pie_base(elf_info.load_max, g->guest_size, binfmt_high_base))
+         : 0;
+
+     /* Validate that the ELF fits within the guest address space */
+@@ -890,9 +892,13 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+         }
+     }
+
++    uint64_t interp_base = 0;
++    if (!need_rosetta && elf_info.interp_path[0] != '\0')
++        interp_base = hl_aslr_interp_base(g, interp_info.load_max);
++
+     if (elf_validate_layout(&elf_info, g->guest_size, elf_load_base) ||
+         (!need_rosetta && elf_info.interp_path[0] &&
+-         elf_validate_layout(&interp_info, g->guest_size, g->interp_base))) {
++         elf_validate_layout(&interp_info, g->guest_size, interp_base))) {
+         free(argv_buf); free(envp_buf);
+         return -LINUX_ENOEXEC;
+     }
+@@ -921,7 +927,7 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+
+     /* Step 5: Reset guest memory (zero ELF, brk, stack, mmap regions) */
+     guest_reset(g);
+-    mmap_reset_hints();
++    mmap_randomize_hints(g);
+     if (current_thread) {
+         current_thread->compat_robust_head = 0;
+         current_thread->compat_robust_len = 0;
+@@ -945,27 +951,49 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+         memcpy((uint8_t *)g->host_base + SHIM_BASE, shim_ptr, shim_size);
+     }
+
+-    /* Step 7: Map ELF segments into guest memory (validated pre-PNR) */
+-    int map_rc = image_fd >= 0
+-        ? elf_map_segments_fd(image_fd, &elf_info, path, g->host_base, g->guest_size, elf_load_base)
+-        : elf_map_segments(&elf_info, path, g->host_base, g->guest_size, elf_load_base);
++    /* Step 7: Map ELF segments into guest memory (validated pre-PNR),
++     * deferring shareable RO PT_LOAD segments to hl_wc_mmap_cow after
++     * guest_build_page_tables. */
++    int own_elf_fd = 0;
++    int elf_fd = image_fd;
++    if (elf_fd < 0) {
++        elf_fd = open(path, O_RDONLY | O_CLOEXEC);
++        if (elf_fd < 0) {
++            fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
++                    "failed to open ELF %s\n", path);
++            exit(128);
++        }
++        own_elf_fd = 1;
++    }
++    uint32_t elf_ro_mask = need_rosetta
++        ? 0
++        : elf_ro_shareable_mask(&elf_info, elf_load_base, hl_wc_shared_file_min_bytes());
++    int map_rc = elf_map_segments_fd_masked(elf_fd, &elf_info, path,
++                                            g->host_base, g->guest_size,
++                                            elf_load_base, elf_ro_mask);
+     if (map_rc < 0) {
+         fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
+                 "failed to map ELF segments for %s\n", path);
+         exit(128);
+     }
+
+-    proc_commit_exe_fd(image_fd);
+-    image_fd = -1;
+-
+     /* Step 7b: Map interpreter segments (pre-validated before PNR).
+      * For x86_64 + rosetta, rosetta handles dynamic linking internally. */
+-    uint64_t interp_base = 0;
++    int interp_fd = -1;
++    uint32_t interp_ro_mask = 0;
+
+     if (!need_rosetta && elf_info.interp_path[0] != '\0') {
+-        interp_base = g->interp_base;
+-        if (elf_map_segments(&interp_info, interp_resolved,
+-                             g->host_base, g->guest_size, interp_base) < 0) {
++        interp_fd = open(interp_resolved, O_RDONLY | O_CLOEXEC);
++        if (interp_fd < 0) {
++            fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
++                    "failed to open interpreter %s\n", interp_resolved);
++            exit(128);
++        }
++        interp_ro_mask = elf_ro_shareable_mask(&interp_info, interp_base,
++                                               hl_wc_shared_file_min_bytes());
++        if (elf_map_segments_fd_masked(interp_fd, &interp_info, interp_resolved,
++                                       g->host_base, g->guest_size, interp_base,
++                                       interp_ro_mask) < 0) {
+             fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
+                     "failed to map interpreter segments\n");
+             exit(128);
+@@ -981,19 +1009,17 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+     }
+
+     /* Step 7c: Invalidate I-cache for loaded code regions.
+-     * Rosetta handles I-cache coherence internally, so skip in that path.
+-     * The interpreter loop is inside the guard because interp_info is only
+-     * populated for non-rosetta loads. */
++     * Skip deferred RO-shareable segments so host_base stays untouched. */
+     if (!need_rosetta) {
+         for (int i = 0; i < elf_info.num_segments; i++) {
+-            if (elf_info.segments[i].flags & PF_X) {
++            if ((elf_info.segments[i].flags & PF_X) && !(elf_ro_mask & (1U << i))) {
+                 void *host_addr = (uint8_t *)g->host_base +
+                                   elf_info.segments[i].gpa + elf_load_base;
+                 sys_icache_invalidate(host_addr, elf_info.segments[i].memsz);
+             }
+         }
+         for (int i = 0; i < interp_info.num_segments; i++) {
+-            if (interp_info.segments[i].flags & PF_X) {
++            if ((interp_info.segments[i].flags & PF_X) && !(interp_ro_mask & (1U << i))) {
+                 void *host_addr = (uint8_t *)g->host_base +
+                                   interp_info.segments[i].gpa + interp_base;
+                 sys_icache_invalidate(host_addr, interp_info.segments[i].memsz);
+@@ -1140,28 +1166,79 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+     /* In rosetta mode, don't register x86_64 binary segments (rosetta
+      * reserves them via MAP_FIXED_NOREPLACE) */
+     if (!need_rosetta) {
++        const char *elf_region_name = guest_path[0] ? guest_path : path;
+         for (int i = 0; i < elf_info.num_segments; i++) {
+             int seg_prot = LINUX_PROT_READ;
+             if (elf_info.segments[i].flags & PF_W) seg_prot |= LINUX_PROT_WRITE;
+             if (elf_info.segments[i].flags & PF_X) seg_prot |= LINUX_PROT_EXEC;
+-            guest_region_add(g, elf_info.segments[i].gpa + elf_load_base,
+-                             elf_info.segments[i].gpa + elf_info.segments[i].memsz + elf_load_base,
++            uint64_t seg_va = elf_info.segments[i].gpa + elf_load_base;
++            uint64_t seg_memsz = elf_info.segments[i].memsz;
++            if (elf_ro_mask & (1U << i)) {
++                uint64_t map_va = seg_va & ~4095ULL;
++                uint64_t map_end = (seg_va + seg_memsz + 4095ULL) & ~4095ULL;
++                uint64_t map_off = elf_info.segments[i].offset & ~4095ULL;
++                int64_t rc = hl_wc_mmap_cow_host_fd(
++                    g, map_va, map_end - map_va, seg_prot,
++                    LINUX_MAP_PRIVATE | LINUX_MAP_FIXED, elf_fd,
++                    (int64_t)map_off, elf_region_name);
++                if (rc == (int64_t)map_va) continue;
++                if (elf_map_one_segment_fd(elf_fd, &elf_info, i, path,
++                                           g->host_base, g->guest_size,
++                                           elf_load_base) < 0) {
++                    fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
++                            "fallback map ELF segment %d for %s\n", i, path);
++                    exit(128);
++                }
++                if (elf_info.segments[i].flags & PF_X)
++                    sys_icache_invalidate((uint8_t *)g->host_base + seg_va, seg_memsz);
++            }
++            guest_region_add(g, seg_va, seg_va + seg_memsz,
+                              seg_prot, LINUX_MAP_PRIVATE,
+-                             elf_info.segments[i].offset, path);
++                             elf_info.segments[i].offset, elf_region_name);
+         }
+     }
+-    /* Interpreter semantic regions (interp_resolved populated pre-PNR) */
++    if (own_elf_fd) {
++        close(elf_fd);
++    } else {
++        proc_commit_exe_fd(image_fd);
++        image_fd = -1;
++    }
++    /* Interpreter semantic regions & RO PT_LOAD sharing (interp_resolved populated pre-PNR) */
+     if (interp_info.num_segments > 0) {
++        const char *interp_name = elf_info.interp_path[0] ? elf_info.interp_path : interp_resolved;
+         for (int i = 0; i < interp_info.num_segments; i++) {
+             int seg_prot = LINUX_PROT_READ;
+             if (interp_info.segments[i].flags & PF_W) seg_prot |= LINUX_PROT_WRITE;
+             if (interp_info.segments[i].flags & PF_X) seg_prot |= LINUX_PROT_EXEC;
+-            guest_region_add(g, interp_info.segments[i].gpa + interp_base,
+-                             interp_info.segments[i].gpa + interp_info.segments[i].memsz + interp_base,
++            uint64_t seg_va = interp_info.segments[i].gpa + interp_base;
++            uint64_t seg_memsz = interp_info.segments[i].memsz;
++            if (interp_fd >= 0 && (interp_ro_mask & (1U << i))) {
++                uint64_t map_va = seg_va & ~4095ULL;
++                uint64_t map_end = (seg_va + seg_memsz + 4095ULL) & ~4095ULL;
++                uint64_t map_off = interp_info.segments[i].offset & ~4095ULL;
++                int64_t rc = hl_wc_mmap_cow_host_fd(
++                    g, map_va, map_end - map_va, seg_prot,
++                    LINUX_MAP_PRIVATE | LINUX_MAP_FIXED, interp_fd,
++                    (int64_t)map_off, interp_name);
++                if (rc == (int64_t)map_va) continue;
++                if (elf_map_one_segment_fd(interp_fd, &interp_info, i, interp_resolved,
++                                           g->host_base, g->guest_size, interp_base) < 0) {
++                    fprintf(stderr, "hl: FATAL: execve failed after point of no return: "
++                            "fallback map interpreter segment %d\n", i);
++                    exit(128);
++                }
++                if (interp_info.segments[i].flags & PF_X)
++                    sys_icache_invalidate((uint8_t *)g->host_base + seg_va, seg_memsz);
++            }
++            guest_region_add(g, seg_va, seg_va + seg_memsz,
+                              seg_prot, LINUX_MAP_PRIVATE,
+-                             interp_info.segments[i].offset, interp_resolved);
++                             interp_info.segments[i].offset, interp_name);
+         }
+     }
++    if (interp_fd >= 0) {
++        close(interp_fd);
++        interp_fd = -1;
++    }
+     /* Stack guard page: PROT_NONE at bottom to catch overflow */
+     guest_invalidate_ptes(g, g->stack_base, g->stack_base + STACK_GUARD_SIZE);
+     guest_region_add(g, g->stack_base, g->stack_base + STACK_GUARD_SIZE,
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index edd13b3..0933c9f 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -43,6 +43,7 @@
+
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <stddef.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+@@ -62,6 +63,7 @@
+ #ifdef __APPLE__
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
++#include "hl_hvmap.h"
+ #endif
+
+ /* ---------- IPC Protocol for fork ---------- */
+@@ -69,13 +71,20 @@
+ /* Magic values for IPC frame delimiters */
+ #define IPC_MAGIC_HEADER  0x484C464BU  /* "HLFK" */
+ #define IPC_MAGIC_SENTINEL 0x484C4F4BU /* "HLOK" */
+-#define IPC_VERSION       17           /* v17: owner-deduplicated batched wc_fork */
++#define IPC_VERSION       18           /* v18: Mach COW fork + compact pt_free_list + compact VFS */
+ #define IPC_MAGIC_RUN     0x484C5255U   /* "HLRU" */
+ #define IPC_MAGIC_MAPPED  0x484C4D50U   /* "HLMP": child has mapped safe shared backing */
+ #define IPC_FD_HAS_OBJECT 1            /* ipc_fd_entry_t.pad: synthetic open-file follows */
+ #define IPC_FD_RECREATE_EPOLL 2        /* ipc_fd_entry_t.pad: epoll state follows */
+ #define IPC_FD_DETACHED_BINDER (-2)    /* ipc_fd_entry_t.pad: detached binder placeholder (client_id=0) */
+
++#define FORK_MACH_TIMEOUT_MS     5000U
++#define FORK_MACH_MSG_ID_HELLO   0x484C4D31
++#define FORK_MACH_MSG_ID_PORTS   0x484C4D32
++#define FORK_MACH_OOL_BATCH      256U
++#define FORK_MACH_COW_MAX_CHUNKS 4096U
++#define FORK_MACH_COW_GAP_BRIDGE (64ULL * 1024ULL)
++
+ /* IPC header: sent first over socketpair */
+ typedef struct {
+     uint32_t magic;
+@@ -96,6 +105,8 @@ typedef struct {
+     uint64_t ttbr0;
+     /* Rosetta state (v3+) */
+     uint32_t is_rosetta;     /* Non-zero when running x86_64 via rosetta */
++    uint32_t mach_cow;       /* Non-zero: guest RAM + overflow arrive via Mach COW OOL ports */
++    int32_t  mach_cow_slot;  /* mach_ports_register slot inherited by child (-1 if none) */
+     uint32_t pad;
+     uint64_t ttbr1;          /* TTBR1 value for kernel VA page tables */
+     uint64_t kbuf_gpa;       /* GPA of kernel VA buffer in primary region */
+@@ -107,14 +118,40 @@ typedef struct {
+     uint64_t rosetta_size;       /* 2MB-aligned total rosetta span */
+     uint32_t share_vm;           /* CLONE_VM|CLONE_VFORK: map parent memory shared */
+     uint32_t vfork_release;      /* A release pipe follows the shm fd */
+-    uint32_t pt_free_count;
++    uint32_t pt_free_count;      /* Count of uint64_t entries following ipc_header_t */
+     uint32_t noverflow;
+-    uint64_t pt_free_list[PT_POOL_SIZE / 4096];
+     uint64_t overflow_ipa_next;
+     uint64_t tango_mmap_base;
+     hl_guest_rlimits_t rlimits;
+ } ipc_header_t;
+
++typedef struct {
++    int32_t  arena_idx;      /* -1 = primary g->host_base, >= 0 = g->overflow[arena_idx] */
++    uint32_t pad;
++    uint64_t offset;         /* Host-page aligned offset within arena */
++    uint64_t size;           /* Host-page aligned byte length */
++} ipc_mach_cow_chunk_t;
++
++typedef struct {
++    uint32_t mode;
++    uint32_t nmounts;
++    int32_t  pivoted;
++    uint32_t pad;
++    uint64_t next_mount_id;
++    uint32_t cwd_len;
++    uint32_t guest_home_len;
++    uint32_t sysroot_len;
++    uint32_t pad2;
++} ipc_vfs_hdr_t;
++
++typedef struct {
++    uint64_t id;
++    uint32_t flags;
++    uint32_t guest_len;
++    uint32_t host_len;
++    uint32_t pad;
++} ipc_vfs_mount_hdr_t;
++
+ /* IPC register state */
+ typedef struct {
+     uint64_t elr_el1;
+@@ -481,6 +518,1130 @@ static int fork_send_runs(int sock, const uint8_t *base,
+     return 0;
+ }
+
++/* ---------- Compact VFS IPC serialization ---------- */
++
++/* Serialize only active VFS mounts and exact path string lengths instead of
++ * the full ~2 MiB hl_vfs_t (256 x 8 KiB mount slots). */
++static int fork_send_vfs_compact(int sock) {
++    const hl_vfs_t *vfs = hl_vfs_get();
++    if (!vfs || vfs->nmounts < 0 || vfs->nmounts > HL_VFS_MAX_MOUNTS)
++        return -1;
++    uint32_t cwd_len = (uint32_t)strnlen(vfs->cwd, HL_VFS_PATH_MAX - 1);
++    uint32_t home_len = (uint32_t)strnlen(vfs->guest_home, HL_VFS_PATH_MAX - 1);
++    uint32_t sr_len = (uint32_t)strnlen(vfs->sysroot, HL_VFS_PATH_MAX - 1);
++    ipc_vfs_hdr_t vhdr = {
++        .mode = (uint32_t)vfs->mode,
++        .nmounts = (uint32_t)vfs->nmounts,
++        .pivoted = (int32_t)vfs->pivoted,
++        .pad = 0,
++        .next_mount_id = vfs->next_mount_id,
++        .cwd_len = cwd_len,
++        .guest_home_len = home_len,
++        .sysroot_len = sr_len,
++        .pad2 = 0,
++    };
++    if (ipc_write_all(sock, &vhdr, sizeof(vhdr)) < 0) return -1;
++    if (cwd_len > 0 && ipc_write_all(sock, vfs->cwd, cwd_len) < 0) return -1;
++    if (home_len > 0 && ipc_write_all(sock, vfs->guest_home, home_len) < 0) return -1;
++    if (sr_len > 0 && ipc_write_all(sock, vfs->sysroot, sr_len) < 0) return -1;
++    for (int mi = 0; mi < vfs->nmounts; mi++) {
++        const hl_mount_t *m = &vfs->mounts[mi];
++        uint32_t glen = (uint32_t)strnlen(m->guest_prefix, HL_VFS_PATH_MAX - 1);
++        uint32_t hlen = (uint32_t)strnlen(m->host_path, HL_VFS_PATH_MAX - 1);
++        ipc_vfs_mount_hdr_t mhdr = {
++            .id = m->id,
++            .flags = m->flags,
++            .guest_len = glen,
++            .host_len = hlen,
++            .pad = 0,
++        };
++        if (ipc_write_all(sock, &mhdr, sizeof(mhdr)) < 0) return -1;
++        if (glen > 0 && ipc_write_all(sock, m->guest_prefix, glen) < 0) return -1;
++        if (hlen > 0 && ipc_write_all(sock, m->host_path, hlen) < 0) return -1;
++    }
++    return 0;
++}
++
++static int fork_recv_vfs_compact(int sock) {
++    ipc_vfs_hdr_t vhdr;
++    if (ipc_read_all(sock, &vhdr, sizeof(vhdr)) < 0) return -1;
++    if (vhdr.nmounts > HL_VFS_MAX_MOUNTS ||
++        vhdr.cwd_len >= HL_VFS_PATH_MAX ||
++        vhdr.guest_home_len >= HL_VFS_PATH_MAX ||
++        vhdr.sysroot_len >= HL_VFS_PATH_MAX ||
++        (vhdr.mode != (uint32_t)HL_FS_LEGACY && vhdr.mode != (uint32_t)HL_FS_ROOTED))
++        return -1;
++    hl_vfs_t *vfs = hl_vfs_get();
++    if (!vfs) return -1;
++    vfs->mode = (hl_fs_mode_t)vhdr.mode;
++    vfs->nmounts = (int)vhdr.nmounts;
++    vfs->pivoted = (int)vhdr.pivoted;
++    vfs->next_mount_id = vhdr.next_mount_id;
++    if (vhdr.cwd_len > 0 && ipc_read_all(sock, vfs->cwd, vhdr.cwd_len) < 0) return -1;
++    vfs->cwd[vhdr.cwd_len] = '\0';
++    if (vhdr.guest_home_len > 0 &&
++        ipc_read_all(sock, vfs->guest_home, vhdr.guest_home_len) < 0) return -1;
++    vfs->guest_home[vhdr.guest_home_len] = '\0';
++    if (vhdr.sysroot_len > 0 &&
++        ipc_read_all(sock, vfs->sysroot, vhdr.sysroot_len) < 0) return -1;
++    vfs->sysroot[vhdr.sysroot_len] = '\0';
++    for (uint32_t mi = 0; mi < vhdr.nmounts; mi++) {
++        ipc_vfs_mount_hdr_t mhdr;
++        if (ipc_read_all(sock, &mhdr, sizeof(mhdr)) < 0 ||
++            mhdr.guest_len >= HL_VFS_PATH_MAX ||
++            mhdr.host_len >= HL_VFS_PATH_MAX)
++            return -1;
++        hl_mount_t *m = &vfs->mounts[mi];
++        m->id = mhdr.id;
++        m->flags = mhdr.flags;
++        m->guest_len = (size_t)mhdr.guest_len;
++        if (mhdr.guest_len > 0 &&
++            ipc_read_all(sock, m->guest_prefix, mhdr.guest_len) < 0)
++            return -1;
++        m->guest_prefix[mhdr.guest_len] = '\0';
++        if (mhdr.host_len > 0 &&
++            ipc_read_all(sock, m->host_path, mhdr.host_len) < 0)
++            return -1;
++        m->host_path[mhdr.host_len] = '\0';
++    }
++    return 0;
++}
++
++/* ---------- Interval utilities for fork memory snapshots ---------- */
++
++static int cmp_used_region(const void *a, const void *b) {
++    const used_region_t *ra = (const used_region_t *)a;
++    const used_region_t *rb = (const used_region_t *)b;
++    if (ra->offset < rb->offset) return -1;
++    if (ra->offset > rb->offset) return 1;
++    if (ra->size < rb->size) return -1;
++    if (ra->size > rb->size) return 1;
++    return 0;
++}
++
++static size_t fork_ranges_merge(used_region_t *arr, size_t n, uint64_t limit) {
++    if (n == 0 || limit == 0) return 0;
++    qsort(arr, n, sizeof(*arr), cmp_used_region);
++    size_t out = 0;
++    for (size_t k = 0; k < n; k++) {
++        uint64_t s = arr[k].offset;
++        if (s >= limit || arr[k].size == 0) continue;
++        uint64_t e = (arr[k].size > limit - s) ? limit : (s + arr[k].size);
++        if (out > 0) {
++            uint64_t pe = arr[out - 1].offset + arr[out - 1].size;
++            if (s <= pe) {
++                if (e > pe) arr[out - 1].size = e - arr[out - 1].offset;
++                continue;
++            }
++        }
++        arr[out++] = (used_region_t){ .offset = s, .size = e - s };
++    }
++    return out;
++}
++
++static int fork_ranges_subtract(const used_region_t *src, size_t nsrc,
++                                const used_region_t *excl, size_t nexcl,
++                                used_region_t **out_arr, size_t *out_n) {
++    *out_arr = NULL;
++    *out_n = 0;
++    if (nsrc == 0) return 0;
++    size_t cap = nsrc + nexcl + 8;
++    used_region_t *res = malloc(cap * sizeof(*res));
++    if (!res) return -1;
++    size_t nres = 0;
++    size_t ei = 0;
++    for (size_t si = 0; si < nsrc; si++) {
++        uint64_t cur = src[si].offset;
++        uint64_t end = cur + src[si].size;
++        while (ei < nexcl && excl[ei].offset + excl[ei].size <= cur) ei++;
++        size_t ej = ei;
++        while (ej < nexcl && excl[ej].offset < end) {
++            uint64_t es = excl[ej].offset;
++            uint64_t ee = es + excl[ej].size;
++            if (es > cur) {
++                if (nres == cap) {
++                    if (cap > SIZE_MAX / 2 / sizeof(*res)) { free(res); return -1; }
++                    size_t ncap = cap * 2;
++                    used_region_t *tmp = realloc(res, ncap * sizeof(*res));
++                    if (!tmp) { free(res); return -1; }
++                    res = tmp;
++                    cap = ncap;
++                }
++                res[nres++] = (used_region_t){ .offset = cur, .size = es - cur };
++            }
++            if (ee >= end) {
++                cur = end;
++                break;
++            }
++            if (ee > cur) cur = ee;
++            ej++;
++        }
++        if (cur < end) {
++            if (nres == cap) {
++                if (cap > SIZE_MAX / 2 / sizeof(*res)) { free(res); return -1; }
++                size_t ncap = cap * 2;
++                used_region_t *tmp = realloc(res, ncap * sizeof(*res));
++                if (!tmp) { free(res); return -1; }
++                res = tmp;
++                cap = ncap;
++            }
++            res[nres++] = (used_region_t){ .offset = cur, .size = end - cur };
++        }
++    }
++    *out_arr = res;
++    *out_n = nres;
++    return 0;
++}
++
++static size_t fork_ranges_align_outward(used_region_t *arr, size_t n,
++                                        uint64_t host_page, uint64_t limit) {
++    if (n == 0 || host_page == 0 || (host_page & (host_page - 1)) != 0)
++        return 0;
++    uint64_t aligned_limit = limit & ~(host_page - 1);
++    for (size_t k = 0; k < n; k++) {
++        uint64_t s = arr[k].offset & ~(host_page - 1);
++        uint64_t raw_e = arr[k].offset + arr[k].size;
++        uint64_t e = (raw_e > UINT64_MAX - (host_page - 1))
++            ? aligned_limit : ((raw_e + host_page - 1) & ~(host_page - 1));
++        if (e > aligned_limit) e = aligned_limit;
++        arr[k].offset = s;
++        arr[k].size = (e > s) ? (e - s) : 0;
++    }
++    return fork_ranges_merge(arr, n, aligned_limit);
++}
++
++#ifdef __APPLE__
++/* ---------- Mach COW fork (MAP_MEM_VM_COPY + mach_ports_register) ---------- */
++
++static int fork_mach_cow_enabled(void) {
++    const char *env = getenv("HL_FORK_MACH_COW");
++    if (env && env[0] == '0' && env[1] == '\0') return 0;
++    return 1;
++}
++
++static pthread_mutex_t g_mach_spawn_lock = PTHREAD_MUTEX_INITIALIZER;
++
++typedef struct {
++    int                     locked;
++    int                     registered;
++    int32_t                 slot;
++    mach_port_t             rendezvous_port;
++    mach_port_array_t       orig_ports;
++    mach_msg_type_number_t  orig_count;
++} fork_mach_spawn_ctx_t;
++
++static void fork_mach_rendezvous_cleanup(mach_port_t *p) {
++    if (p && MACH_PORT_VALID(*p)) {
++        (void)mach_port_destruct(mach_task_self(), *p, -1, 0);
++        *p = MACH_PORT_NULL;
++    }
++}
++
++static void fork_mach_recv_only_cleanup(mach_port_t *p) {
++    if (p && MACH_PORT_VALID(*p)) {
++        (void)mach_port_destruct(mach_task_self(), *p, 0, 0);
++        *p = MACH_PORT_NULL;
++    }
++}
++
++static void fork_mach_send_right_cleanup(mach_port_t *p) {
++    if (p && MACH_PORT_VALID(*p)) {
++        (void)mach_port_deallocate(mach_task_self(), *p);
++        *p = MACH_PORT_NULL;
++    }
++}
++
++/* Allocate a one-shot rendezvous port, lock g_mach_spawn_lock, preserve any
++ * pre-existing mach_ports_register slots, and install our send right in a free
++ * slot in [0, MACH_PORTS_SLOTS_USED). Caller MUST invoke
++ * fork_mach_spawn_restore_and_unlock() immediately after posix_spawn. */
++static int fork_mach_spawn_lock_and_register(fork_mach_spawn_ctx_t *ctx) {
++    memset(ctx, 0, sizeof(*ctx));
++    ctx->slot = -1;
++    ctx->rendezvous_port = MACH_PORT_NULL;
++
++    mach_port_t rport = MACH_PORT_NULL;
++    kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &rport);
++    if (kr != KERN_SUCCESS || !MACH_PORT_VALID(rport)) return -1;
++    kr = mach_port_insert_right(mach_task_self(), rport, rport, MACH_MSG_TYPE_MAKE_SEND);
++    if (kr != KERN_SUCCESS) {
++        (void)mach_port_destruct(mach_task_self(), rport, 0, 0);
++        return -1;
++    }
++
++    pthread_mutex_lock(&g_mach_spawn_lock);
++    ctx->locked = 1;
++
++    mach_port_array_t orig = NULL;
++    mach_msg_type_number_t orig_cnt = 0;
++    kr = mach_ports_lookup(mach_task_self(), &orig, &orig_cnt);
++    if (kr != KERN_SUCCESS) {
++        pthread_mutex_unlock(&g_mach_spawn_lock);
++        ctx->locked = 0;
++        (void)mach_port_destruct(mach_task_self(), rport, -1, 0);
++        return -1;
++    }
++
++    mach_port_t reg_ports[MACH_PORTS_SLOTS_USED];
++    for (int s = 0; s < MACH_PORTS_SLOTS_USED; s++) reg_ports[s] = MACH_PORT_NULL;
++    mach_msg_type_number_t copy_n = orig_cnt < MACH_PORTS_SLOTS_USED ? orig_cnt : MACH_PORTS_SLOTS_USED;
++    for (mach_msg_type_number_t s = 0; s < copy_n; s++) reg_ports[s] = orig[s];
++
++    int free_slot = -1;
++    for (int s = MACH_PORTS_SLOTS_USED - 1; s >= 0; s--) {
++        if (!MACH_PORT_VALID(reg_ports[s])) {
++            free_slot = s;
++            break;
++        }
++    }
++    if (free_slot < 0) {
++        for (mach_msg_type_number_t s = 0; s < orig_cnt; s++) {
++            if (MACH_PORT_VALID(orig[s]))
++                (void)mach_port_deallocate(mach_task_self(), orig[s]);
++        }
++        if (orig && orig_cnt > 0)
++            (void)mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)orig,
++                                     (mach_vm_size_t)orig_cnt * sizeof(mach_port_t));
++        pthread_mutex_unlock(&g_mach_spawn_lock);
++        ctx->locked = 0;
++        (void)mach_port_destruct(mach_task_self(), rport, -1, 0);
++        return -1;
++    }
++
++    reg_ports[free_slot] = rport;
++    mach_msg_type_number_t reg_cnt = orig_cnt > (mach_msg_type_number_t)(free_slot + 1)
++        ? orig_cnt : (mach_msg_type_number_t)(free_slot + 1);
++    if (reg_cnt > MACH_PORTS_SLOTS_USED) reg_cnt = MACH_PORTS_SLOTS_USED;
++    kr = mach_ports_register(mach_task_self(), reg_ports, reg_cnt);
++    if (kr != KERN_SUCCESS) {
++        for (mach_msg_type_number_t s = 0; s < orig_cnt; s++) {
++            if (MACH_PORT_VALID(orig[s]))
++                (void)mach_port_deallocate(mach_task_self(), orig[s]);
++        }
++        if (orig && orig_cnt > 0)
++            (void)mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)orig,
++                                     (mach_vm_size_t)orig_cnt * sizeof(mach_port_t));
++        pthread_mutex_unlock(&g_mach_spawn_lock);
++        ctx->locked = 0;
++        (void)mach_port_destruct(mach_task_self(), rport, -1, 0);
++        return -1;
++    }
++
++    ctx->registered = 1;
++    ctx->slot = (int32_t)free_slot;
++    ctx->rendezvous_port = rport;
++    ctx->orig_ports = orig;
++    ctx->orig_count = orig_cnt;
++    return 0;
++}
++
++static void fork_mach_spawn_restore_and_unlock(fork_mach_spawn_ctx_t *ctx) {
++    if (!ctx) return;
++    if (ctx->registered) {
++        (void)mach_ports_register(mach_task_self(), ctx->orig_ports, ctx->orig_count);
++        ctx->registered = 0;
++    }
++    if (ctx->orig_ports) {
++        for (mach_msg_type_number_t s = 0; s < ctx->orig_count; s++) {
++            if (MACH_PORT_VALID(ctx->orig_ports[s]))
++                (void)mach_port_deallocate(mach_task_self(), ctx->orig_ports[s]);
++        }
++        if (ctx->orig_count > 0)
++            (void)mach_vm_deallocate(mach_task_self(),
++                                     (mach_vm_address_t)(uintptr_t)ctx->orig_ports,
++                                     (mach_vm_size_t)ctx->orig_count * sizeof(mach_port_t));
++        ctx->orig_ports = NULL;
++        ctx->orig_count = 0;
++    }
++    if (ctx->locked) {
++        pthread_mutex_unlock(&g_mach_spawn_lock);
++        ctx->locked = 0;
++    }
++}
++
++typedef struct {
++    mach_msg_header_t  hdr;
++    mach_msg_trailer_t trailer;
++} fork_mach_hello_msg_t;
++
++typedef struct {
++    mach_msg_header_t               hdr;
++    mach_msg_body_t                 body;
++    mach_msg_ool_ports_descriptor_t ool;
++    mach_msg_trailer_t              trailer;
++} fork_mach_ports_msg_t;
++
++_Static_assert(offsetof(fork_mach_ports_msg_t, body) == sizeof(mach_msg_header_t),
++               "mach body offset");
++_Static_assert(offsetof(fork_mach_ports_msg_t, ool) ==
++               sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t),
++               "mach ool_ports offset");
++_Static_assert(offsetof(fork_mach_ports_msg_t, trailer) ==
++               sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t) +
++               sizeof(mach_msg_ool_ports_descriptor_t),
++               "mach trailer offset");
++
++typedef struct {
++    int32_t  arena_idx;
++    uint64_t offset;
++    uint64_t size;
++} fork_mach_cow_run_t;
++
++typedef struct {
++    ipc_mach_cow_chunk_t *chunks;
++    mach_port_t          *ports;
++    size_t                nchunks;
++    size_t                chunks_cap;
++    fork_mach_cow_run_t  *runs;
++    size_t                nruns;
++    size_t                runs_cap;
++} fork_mach_cow_plan_t;
++
++static void fork_mach_cow_plan_destroy(fork_mach_cow_plan_t *plan) {
++    if (!plan) return;
++    if (plan->ports) {
++        for (size_t k = 0; k < plan->nchunks; k++) {
++            if (MACH_PORT_VALID(plan->ports[k])) {
++                (void)mach_port_deallocate(mach_task_self(), plan->ports[k]);
++                plan->ports[k] = MACH_PORT_NULL;
++            }
++        }
++        free(plan->ports);
++        plan->ports = NULL;
++    }
++    free(plan->chunks);
++    plan->chunks = NULL;
++    free(plan->runs);
++    plan->runs = NULL;
++    plan->nchunks = 0;
++    plan->chunks_cap = 0;
++    plan->nruns = 0;
++    plan->runs_cap = 0;
++}
++
++static int fork_mach_cow_push_run(fork_mach_cow_plan_t *plan, int32_t arena_idx,
++                                  uint64_t offset, uint64_t size) {
++    if (size == 0) return 0;
++    if (plan->nruns > 0) {
++        fork_mach_cow_run_t *prev = &plan->runs[plan->nruns - 1];
++        if (prev->arena_idx == arena_idx && prev->offset + prev->size == offset) {
++            prev->size += size;
++            return 0;
++        }
++    }
++    if (plan->nruns >= FORK_MACH_COW_MAX_CHUNKS) return -1;
++    if (plan->nruns == plan->runs_cap) {
++        size_t ncap = plan->runs_cap ? plan->runs_cap * 2 : 64;
++        if (ncap > FORK_MACH_COW_MAX_CHUNKS) ncap = FORK_MACH_COW_MAX_CHUNKS;
++        fork_mach_cow_run_t *nr = realloc(plan->runs, ncap * sizeof(*nr));
++        if (!nr) return -1;
++        plan->runs = nr;
++        plan->runs_cap = ncap;
++    }
++    plan->runs[plan->nruns++] = (fork_mach_cow_run_t){
++        .arena_idx = arena_idx,
++        .offset = offset,
++        .size = size,
++    };
++    return 0;
++}
++
++static int fork_mach_cow_push_chunk(fork_mach_cow_plan_t *plan, int32_t arena_idx,
++                                    uint64_t offset, uint64_t size,
++                                    mach_port_t port) {
++    if (plan->nchunks >= FORK_MACH_COW_MAX_CHUNKS) return -1;
++    if (plan->nchunks == plan->chunks_cap) {
++        size_t ncap = plan->chunks_cap ? plan->chunks_cap * 2 : 64;
++        if (ncap > FORK_MACH_COW_MAX_CHUNKS) ncap = FORK_MACH_COW_MAX_CHUNKS;
++        ipc_mach_cow_chunk_t *nc = realloc(plan->chunks, ncap * sizeof(*nc));
++        if (!nc) return -1;
++        plan->chunks = nc;
++        mach_port_t *np = realloc(plan->ports, ncap * sizeof(*np));
++        if (!np) return -1;
++        plan->ports = np;
++        plan->chunks_cap = ncap;
++    }
++    plan->chunks[plan->nchunks] = (ipc_mach_cow_chunk_t){
++        .arena_idx = arena_idx,
++        .pad = 0,
++        .offset = offset,
++        .size = size,
++    };
++    plan->ports[plan->nchunks] = port;
++    plan->nchunks++;
++    return 0;
++}
++
++static int fork_mach_cow_scan_mincore(const uint8_t *base, int32_t arena_idx,
++                                      uint64_t sub_start, uint64_t sub_end,
++                                      uint64_t host_page,
++                                      fork_mach_cow_plan_t *plan,
++                                      int *in_run, uint64_t *run_start,
++                                      uint64_t *run_end) {
++    const unsigned char present_mask =
++        (unsigned char)(MINCORE_INCORE | MINCORE_PAGED_OUT |
++                        MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER |
++                        MINCORE_COPIED);
++    char vec[1024]; /* 16 MiB per mincore() call on 16 KiB arm64 */
++
++    for (uint64_t chunk_off = sub_start; chunk_off < sub_end; ) {
++        uint64_t chunk_bytes = sub_end - chunk_off;
++        uint64_t max_chunk = (uint64_t)sizeof(vec) * host_page;
++        if (chunk_bytes > max_chunk) chunk_bytes = max_chunk;
++        size_t npages = (size_t)(chunk_bytes / host_page);
++        int mc = mincore((const void *)(base + chunk_off), (size_t)chunk_bytes, vec);
++        for (size_t p = 0; p < npages; p++) {
++            uint64_t p_start = chunk_off + (uint64_t)p * host_page;
++            uint64_t p_end = p_start + host_page;
++            int present = (mc != 0) || (((unsigned char)vec[p] & present_mask) != 0);
++            if (present) {
++                if (!*in_run) {
++                    *run_start = p_start;
++                    *run_end = p_end;
++                    *in_run = 1;
++                } else if (p_start - *run_end <= FORK_MACH_COW_GAP_BRIDGE) {
++                    *run_end = p_end;
++                } else {
++                    if (fork_mach_cow_push_run(plan, arena_idx, *run_start,
++                                               *run_end - *run_start) < 0)
++                        return -1;
++                    *run_start = p_start;
++                    *run_end = p_end;
++                }
++            } else if (*in_run && (p_start - *run_end > FORK_MACH_COW_GAP_BRIDGE)) {
++                if (fork_mach_cow_push_run(plan, arena_idx, *run_start,
++                                           *run_end - *run_start) < 0)
++                    return -1;
++                *in_run = 0;
++            }
++        }
++        chunk_off += chunk_bytes;
++    }
++    return 0;
++}
++
++static int fork_mach_cow_scan_arena(const uint8_t *base, int32_t arena_idx,
++                                    const used_region_t *cands, size_t ncands,
++                                    uint64_t host_page,
++                                    fork_mach_cow_plan_t *plan) {
++    for (size_t ci = 0; ci < ncands; ci++) {
++        uint64_t a_start = cands[ci].offset;
++        uint64_t a_end = a_start + cands[ci].size;
++        int in_run = 0;
++        uint64_t run_start = 0;
++        uint64_t run_end = 0;
++
++        if (a_end - a_start > (16ULL * 1024 * 1024)) {
++            uintptr_t base_addr = (uintptr_t)base;
++            mach_vm_address_t cur = (mach_vm_address_t)(base_addr + a_start);
++            mach_vm_address_t limit = (mach_vm_address_t)(base_addr + a_end);
++            natural_t depth = 0;
++            while (cur < limit) {
++                mach_vm_address_t qaddr = cur;
++                mach_vm_size_t qsize = 0;
++                vm_region_submap_info_data_64_t info;
++                mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
++                kern_return_t kr = mach_vm_region_recurse(
++                    mach_task_self(), &qaddr, &qsize, &depth,
++                    (vm_region_recurse_info_t)&info, &count);
++                if (kr != KERN_SUCCESS || qsize == 0) {
++                    if (fork_mach_cow_scan_mincore(base, arena_idx,
++                            (uint64_t)(cur - base_addr), a_end, host_page,
++                            plan, &in_run, &run_start, &run_end) < 0)
++                        return -1;
++                    break;
++                }
++                if (qaddr >= limit) break;
++                if (info.is_submap && depth < 64) {
++                    depth++;
++                    continue;
++                }
++                mach_vm_address_t sub_start = qaddr < cur ? cur : qaddr;
++                mach_vm_address_t sub_end = (qsize > UINT64_MAX - qaddr)
++                    ? limit : (qaddr + qsize);
++                if (sub_end > limit) sub_end = limit;
++                int is_empty = (!info.is_submap &&
++                                info.external_pager == 0 &&
++                                info.share_mode != SM_COW &&
++                                info.shadow_depth == 0 &&
++                                info.pages_resident == 0 &&
++                                info.pages_swapped_out == 0 &&
++                                info.pages_dirtied == 0 &&
++                                info.pages_shared_now_private == 0 &&
++                                info.pages_reusable == 0);
++                if (sub_start > cur || is_empty) {
++                    if (in_run) {
++                        if (fork_mach_cow_push_run(plan, arena_idx, run_start,
++                                                   run_end - run_start) < 0)
++                            return -1;
++                        in_run = 0;
++                    }
++                }
++                if (!is_empty && sub_end > sub_start) {
++                    if (fork_mach_cow_scan_mincore(base, arena_idx,
++                            (uint64_t)(sub_start - base_addr),
++                            (uint64_t)(sub_end - base_addr), host_page,
++                            plan, &in_run, &run_start, &run_end) < 0)
++                        return -1;
++                }
++                if (sub_end <= cur) break;
++                cur = sub_end;
++                depth = 0;
++            }
++        } else {
++            if (fork_mach_cow_scan_mincore(base, arena_idx, a_start, a_end,
++                                           host_page, plan, &in_run,
++                                           &run_start, &run_end) < 0)
++                return -1;
++        }
++        if (in_run) {
++            if (fork_mach_cow_push_run(plan, arena_idx, run_start,
++                                       run_end - run_start) < 0)
++                return -1;
++        }
++    }
++    return 0;
++}
++
++/* Snapshot resident anonymous guest RAM (primary + overflow) with
++ * mach_make_memory_entry_64(MAP_MEM_VM_COPY) and refresh parent Stage-2
++ * mappings so subsequent parent writes break COW cleanly. Caller holds
++ * mmap_lock and has parked all sibling vCPUs. */
++static int fork_mach_cow_snapshot(const guest_t *g,
++                                  const hl_wc_fork_plan *wc_plan,
++                                  int32_t wc_n_views,
++                                  fork_mach_cow_plan_t *plan,
++                                  int verbose) {
++    memset(plan, 0, sizeof(*plan));
++    long hps = sysconf(_SC_PAGESIZE);
++    uint64_t host_page = (hps >= 4096 && (hps & (hps - 1)) == 0)
++        ? (uint64_t)hps : 16384ULL;
++
++    size_t max_in = (size_t)(32 + 2 * GUEST_MAX_REGIONS);
++    used_region_t *raw = calloc(max_in, sizeof(*raw));
++    if (!raw) return -1;
++    size_t nraw = 0;
++    raw[nraw++] = (used_region_t){ .offset = 0, .size = BLOCK_2MB };
++    int nused = guest_get_used_regions(g, proc_get_shim_size(),
++                                       raw + nraw, (int)(max_in - nraw));
++    if (nused > 0) nraw += (size_t)nused;
++    for (int ri = 0; ri < g->nregions && nraw < max_in; ri++) {
++        const guest_region_t *r = &g->regions[ri];
++        if (r->prot == LINUX_PROT_NONE &&
++            (r->flags & HL_REGION_EVER_MAPPED) &&
++            r->end > r->start &&
++            r->end <= g->guest_size) {
++            uint64_t rs = r->start & ~4095ULL;
++            uint64_t re = (r->end <= UINT64_MAX - 4095ULL)
++                ? ((r->end + 4095ULL) & ~4095ULL) : g->guest_size;
++            if (re > g->guest_size) re = g->guest_size;
++            raw[nraw++] = (used_region_t){ .offset = rs, .size = re - rs };
++        }
++    }
++    size_t nmerged = fork_ranges_merge(raw, nraw, g->guest_size);
++
++    /* Exclude active hl_shared view VAs before host-page alignment so any
++     * private 4 KiB page sharing a 16 KiB host page with a shared view stays
++     * covered while full host pages owned by hl_shared are skipped. */
++    used_region_t *excl = NULL;
++    size_t nexcl = 0;
++    if (wc_plan && wc_n_views > 0) {
++        excl = calloc((size_t)wc_n_views, sizeof(*excl));
++        if (!excl) { free(raw); return -1; }
++        for (int32_t vi = 0; vi < wc_n_views; vi++) {
++            hl_wc_fork_record vrec;
++            if (hl_wc_fork_export_view(wc_plan, vi, &vrec) == 0 &&
++                vrec.va < g->guest_size && vrec.len > 0) {
++                uint64_t vlen = (vrec.len > g->guest_size - vrec.va)
++                    ? (g->guest_size - vrec.va) : vrec.len;
++                excl[nexcl++] = (used_region_t){ .offset = vrec.va, .size = vlen };
++            }
++        }
++        nexcl = fork_ranges_merge(excl, nexcl, g->guest_size);
++    }
++
++    used_region_t *cands = NULL;
++    size_t ncands = 0;
++    if (fork_ranges_subtract(raw, nmerged, excl, nexcl, &cands, &ncands) < 0) {
++        free(excl);
++        free(raw);
++        return -1;
++    }
++    free(excl);
++    free(raw);
++
++    ncands = fork_ranges_align_outward(cands, ncands, host_page, g->guest_size);
++
++    /* Never snapshot or unmap/remap any IPA owned by hl_shared or SysV SHM. */
++    used_region_t *clean = NULL;
++    size_t nclean = 0;
++    size_t clean_cap = ncands ? ncands : 1;
++    clean = malloc(clean_cap * sizeof(*clean));
++    if (!clean) { free(cands); return -1; }
++    for (size_t ci = 0; ci < ncands; ci++) {
++        uint64_t cs = cands[ci].offset;
++        uint64_t clen = cands[ci].size;
++        if (!hl_wc_ipa_busy(g->ipa_base + cs, clen) &&
++            !hl_shm_ipa_busy(g->ipa_base + cs, clen)) {
++            if (nclean == clean_cap) {
++                size_t ncap = clean_cap * 2;
++                used_region_t *tmp = realloc(clean, ncap * sizeof(*clean));
++                if (!tmp) { free(clean); free(cands); return -1; }
++                clean = tmp;
++                clean_cap = ncap;
++            }
++            clean[nclean++] = cands[ci];
++        } else {
++            uint64_t seg_s = 0;
++            int in_seg = 0;
++            for (uint64_t p = cs; p < cs + clen; p += host_page) {
++                int busy = hl_wc_ipa_busy(g->ipa_base + p, host_page) ||
++                           hl_shm_ipa_busy(g->ipa_base + p, host_page);
++                if (!busy) {
++                    if (!in_seg) { seg_s = p; in_seg = 1; }
++                } else if (in_seg) {
++                    if (nclean == clean_cap) {
++                        size_t ncap = clean_cap * 2;
++                        used_region_t *tmp = realloc(clean, ncap * sizeof(*clean));
++                        if (!tmp) { free(clean); free(cands); return -1; }
++                        clean = tmp;
++                        clean_cap = ncap;
++                    }
++                    clean[nclean++] = (used_region_t){ .offset = seg_s, .size = p - seg_s };
++                    in_seg = 0;
++                }
++            }
++            if (in_seg) {
++                if (nclean == clean_cap) {
++                    size_t ncap = clean_cap * 2;
++                    used_region_t *tmp = realloc(clean, ncap * sizeof(*clean));
++                    if (!tmp) { free(clean); free(cands); return -1; }
++                    clean = tmp;
++                    clean_cap = ncap;
++                }
++                clean[nclean++] = (used_region_t){ .offset = seg_s, .size = (cs + clen) - seg_s };
++            }
++        }
++    }
++    free(cands);
++
++    if (fork_mach_cow_scan_arena((const uint8_t *)g->host_base, -1,
++                                 clean, nclean, host_page, plan) < 0) {
++        free(clean);
++        fork_mach_cow_plan_destroy(plan);
++        return -1;
++    }
++    free(clean);
++
++    for (int oi = 0; oi < g->noverflow; oi++) {
++        if (g->overflow[oi].next == 0) continue;
++        uint64_t olen = (g->overflow[oi].next + host_page - 1) & ~(host_page - 1);
++        if (olen > g->overflow[oi].size) olen = g->overflow[oi].size & ~(host_page - 1);
++        used_region_t ov_cand = { .offset = 0, .size = olen };
++        if (fork_mach_cow_scan_arena((const uint8_t *)g->overflow[oi].host_base,
++                                     (int32_t)oi, &ov_cand, 1, host_page, plan) < 0) {
++            fork_mach_cow_plan_destroy(plan);
++            return -1;
++        }
++    }
++
++    uint64_t total_bytes = 0;
++    for (size_t ri = 0; ri < plan->nruns; ri++) {
++        const fork_mach_cow_run_t *r = &plan->runs[ri];
++        const uint8_t *arena_base = (r->arena_idx < 0)
++            ? (const uint8_t *)g->host_base
++            : (const uint8_t *)g->overflow[r->arena_idx].host_base;
++        uint64_t pos = r->offset;
++        uint64_t end = r->offset + r->size;
++        while (pos < end) {
++            memory_object_size_t req = (memory_object_size_t)(end - pos);
++            memory_object_size_t got = req;
++            mach_port_t entry = MACH_PORT_NULL;
++            kern_return_t kr = mach_make_memory_entry_64(
++                mach_task_self(), &got,
++                (memory_object_offset_t)(uintptr_t)(arena_base + pos),
++                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | MAP_MEM_VM_COPY,
++                &entry, MACH_PORT_NULL);
++            if (kr != KERN_SUCCESS || got == 0 || (got & (host_page - 1)) != 0 ||
++                !MACH_PORT_VALID(entry)) {
++                if (MACH_PORT_VALID(entry))
++                    (void)mach_port_deallocate(mach_task_self(), entry);
++                fork_mach_cow_plan_destroy(plan);
++                return -1;
++            }
++            if (got > req) got = req;
++            if (fork_mach_cow_push_chunk(plan, r->arena_idx, pos, (uint64_t)got, entry) < 0) {
++                (void)mach_port_deallocate(mach_task_self(), entry);
++                fork_mach_cow_plan_destroy(plan);
++                return -1;
++            }
++            pos += (uint64_t)got;
++            total_bytes += (uint64_t)got;
++        }
++    }
++
++    /* Validate every snapshotted run against the Stage-2 guard BEFORE touching
++     * the parent's HVF mappings so any unexpected VM attribute falls back cleanly. */
++    for (size_t ri = 0; ri < plan->nruns; ri++) {
++        const fork_mach_cow_run_t *r = &plan->runs[ri];
++        const uint8_t *arena_base = (r->arena_idx < 0)
++            ? (const uint8_t *)g->host_base
++            : (const uint8_t *)g->overflow[r->arena_idx].host_base;
++        if (hl_hv_map_dry_run(arena_base + r->offset, (size_t)r->size,
++                              HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
++                              HL_HVMAP_GUEST_RAM, NULL) != HL_HVMAP_ALLOW) {
++            fork_mach_cow_plan_destroy(plan);
++            return -1;
++        }
++    }
++
++    /* Parent Stage-2 COW coherence: drop any pre-existing writable Stage-2 PTEs
++     * for snapshotted ranges and re-register demand-fault RWX Stage-2 views so
++     * subsequent parent guest writes trigger XNU COW instead of writing into
++     * shared physical pages owned with the child. */
++    for (size_t ri = 0; ri < plan->nruns; ri++) {
++        const fork_mach_cow_run_t *r = &plan->runs[ri];
++        uint8_t *arena_base = (r->arena_idx < 0)
++            ? (uint8_t *)g->host_base
++            : (uint8_t *)g->overflow[r->arena_idx].host_base;
++        uint64_t arena_ipa = (r->arena_idx < 0)
++            ? g->ipa_base
++            : g->overflow[r->arena_idx].ipa_start;
++        hv_return_t ur = hv_vm_unmap(arena_ipa + r->offset, (size_t)r->size);
++        if (ur != HV_SUCCESS) {
++            fork_mach_cow_plan_destroy(plan);
++            return -1;
++        }
++        hv_return_t mr = hl_hv_map_guest_ram(
++            arena_base + r->offset, arena_ipa + r->offset, (size_t)r->size,
++            HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
++        if (mr != HV_SUCCESS) {
++            fprintf(stderr, "hl: FATAL: fork COW parent Stage-2 remap failed "
++                    "ipa=0x%llx size=0x%llx ret=%d\n",
++                    (unsigned long long)(arena_ipa + r->offset),
++                    (unsigned long long)r->size, (int)mr);
++            abort();
++        }
++    }
++
++    if (verbose)
++        fprintf(stderr, "hl: clone: Mach COW snapshot %zu runs -> %zu chunks (%llu KiB)\n",
++                plan->nruns, plan->nchunks, (unsigned long long)(total_bytes / 1024ULL));
++    return 0;
++}
++
++static int fork_mach_cow_send(int ipc_sock, fork_mach_cow_plan_t *plan,
++                              mach_port_t *rendezvous_port_ptr, int verbose) {
++    uint32_t nchunks = (uint32_t)plan->nchunks;
++    if (ipc_write_all(ipc_sock, &nchunks, sizeof(nchunks)) < 0) return -1;
++    if (nchunks > 0 &&
++        ipc_write_all(ipc_sock, plan->chunks,
++                      (size_t)nchunks * sizeof(plan->chunks[0])) < 0)
++        return -1;
++
++    if (nchunks == 0) {
++        fork_mach_rendezvous_cleanup(rendezvous_port_ptr);
++        return 0;
++    }
++
++    fork_mach_hello_msg_t hello;
++    memset(&hello, 0, sizeof(hello));
++    kern_return_t kr = mach_msg(&hello.hdr, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
++                                0, (mach_msg_size_t)sizeof(hello),
++                                *rendezvous_port_ptr, FORK_MACH_TIMEOUT_MS,
++                                MACH_PORT_NULL);
++    fork_mach_rendezvous_cleanup(rendezvous_port_ptr);
++    if (kr != MACH_MSG_SUCCESS) {
++        fprintf(stderr, "hl: clone: Mach COW handshake recv failed kr=0x%x\n", (unsigned)kr);
++        return -1;
++    }
++    mach_port_t child_reply __attribute__((cleanup(fork_mach_send_right_cleanup))) =
++        hello.hdr.msgh_remote_port;
++    if (hello.hdr.msgh_id != FORK_MACH_MSG_ID_HELLO || !MACH_PORT_VALID(child_reply)) {
++        fprintf(stderr, "hl: clone: Mach COW bad handshake id=0x%x\n",
++                (unsigned)hello.hdr.msgh_id);
++        return -1;
++    }
++
++    size_t sent = 0;
++    while (sent < plan->nchunks) {
++        size_t batch = plan->nchunks - sent;
++        if (batch > FORK_MACH_OOL_BATCH) batch = FORK_MACH_OOL_BATCH;
++
++        fork_mach_ports_msg_t pmsg;
++        memset(&pmsg, 0, sizeof(pmsg));
++        pmsg.hdr.msgh_bits = MACH_MSGH_BITS_COMPLEX |
++                             MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
++        pmsg.hdr.msgh_size = (mach_msg_size_t)offsetof(fork_mach_ports_msg_t, trailer);
++        pmsg.hdr.msgh_remote_port = child_reply;
++        pmsg.hdr.msgh_local_port = MACH_PORT_NULL;
++        pmsg.hdr.msgh_id = FORK_MACH_MSG_ID_PORTS;
++        pmsg.body.msgh_descriptor_count = 1;
++        pmsg.ool.address = &plan->ports[sent];
++        pmsg.ool.count = (mach_msg_size_t)batch;
++        pmsg.ool.deallocate = FALSE;
++        pmsg.ool.copy = MACH_MSG_PHYSICAL_COPY;
++        pmsg.ool.disposition = MACH_MSG_TYPE_MOVE_SEND;
++        pmsg.ool.type = MACH_MSG_OOL_PORTS_DESCRIPTOR;
++
++        kr = mach_msg(&pmsg.hdr, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
++                      pmsg.hdr.msgh_size, 0, MACH_PORT_NULL,
++                      FORK_MACH_TIMEOUT_MS, MACH_PORT_NULL);
++        if (kr != MACH_MSG_SUCCESS) {
++            fprintf(stderr, "hl: clone: Mach COW OOL ports send failed kr=0x%x batch=%zu\n",
++                    (unsigned)kr, batch);
++            mach_msg_destroy(&pmsg.hdr);
++            for (size_t k = 0; k < batch; k++) plan->ports[sent + k] = MACH_PORT_NULL;
++            return -1;
++        }
++        /* MOVE_SEND transferred all batch send rights to the child. */
++        for (size_t k = 0; k < batch; k++) plan->ports[sent + k] = MACH_PORT_NULL;
++        sent += batch;
++    }
++
++    if (verbose)
++        fprintf(stderr, "hl: clone: Mach COW transferred %u memory entry ports\n", nchunks);
++    return 0;
++}
++
++static void fork_mach_child_claim_rendezvous(int32_t slot, mach_port_t *out_port) {
++    *out_port = MACH_PORT_NULL;
++    if (slot < 0 || slot >= MACH_PORTS_SLOTS_USED) return;
++    mach_port_array_t ports = NULL;
++    mach_msg_type_number_t count = 0;
++    if (mach_ports_lookup(mach_task_self(), &ports, &count) != KERN_SUCCESS)
++        return;
++    if ((mach_msg_type_number_t)slot < count) {
++        *out_port = ports[slot];
++        ports[slot] = MACH_PORT_NULL;
++        /* Clear our slot immediately so grandchildren never inherit a stale port. */
++        (void)mach_ports_register(mach_task_self(), ports, count);
++    }
++    for (mach_msg_type_number_t k = 0; k < count; k++) {
++        if (MACH_PORT_VALID(ports[k]))
++            (void)mach_port_deallocate(mach_task_self(), ports[k]);
++    }
++    if (ports && count > 0)
++        (void)mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)ports,
++                                 (mach_vm_size_t)count * sizeof(mach_port_t));
++}
++
++static int fork_mach_cow_map_arena_stage2(void *arena_base, uint64_t arena_ipa,
++                                          uint64_t arena_size, int32_t arena_idx,
++                                          const ipc_mach_cow_chunk_t *chunks,
++                                          uint32_t nchunks) {
++    const hv_memory_flags_t rwx = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
++    /* Fast path: map the whole arena (SM_EMPTY gaps + anonymous SM_COW chunks)
++     * in a single Stage-2 slot without reading any mapped pages. */
++    if (hl_hv_map_guest_ram(arena_base, arena_ipa, (size_t)arena_size, rwx) == HV_SUCCESS)
++        return 0;
++
++    /* Defensive piecewise fallback: map every virgin gap and COW chunk
++     * individually at its exact IPA. */
++    uint64_t cursor = 0;
++    for (uint32_t ci = 0; ci < nchunks; ci++) {
++        if (chunks[ci].arena_idx != arena_idx) continue;
++        uint64_t cs = chunks[ci].offset;
++        uint64_t ce = cs + chunks[ci].size;
++        if (cs < cursor || ce < cs || ce > arena_size)
++            return -1;
++        if (cs > cursor) {
++            if (hl_hv_map_guest_ram((uint8_t *)arena_base + cursor, arena_ipa + cursor,
++                                    (size_t)(cs - cursor), rwx) != HV_SUCCESS)
++                return -1;
++        }
++        if (hl_hv_map_guest_ram((uint8_t *)arena_base + cs, arena_ipa + cs,
++                                (size_t)chunks[ci].size, rwx) != HV_SUCCESS)
++            return -1;
++        cursor = ce;
++    }
++    if (cursor < arena_size) {
++        if (hl_hv_map_guest_ram((uint8_t *)arena_base + cursor, arena_ipa + cursor,
++                                (size_t)(arena_size - cursor), rwx) != HV_SUCCESS)
++            return -1;
++    }
++    return 0;
++}
++
++static int fork_mach_cow_receive(int ipc_fd, guest_t *g,
++                                 mach_port_t *parent_port_ptr, int verbose) {
++    uint32_t nchunks = 0;
++    if (ipc_read_all(ipc_fd, &nchunks, sizeof(nchunks)) < 0 ||
++        nchunks > FORK_MACH_COW_MAX_CHUNKS) {
++        fork_mach_send_right_cleanup(parent_port_ptr);
++        return -1;
++    }
++    long hps = sysconf(_SC_PAGESIZE);
++    uint64_t host_page = (hps >= 4096 && (hps & (hps - 1)) == 0)
++        ? (uint64_t)hps : 16384ULL;
++
++    ipc_mach_cow_chunk_t *chunks = NULL;
++    if (nchunks > 0) {
++        chunks = calloc((size_t)nchunks, sizeof(*chunks));
++        if (!chunks ||
++            ipc_read_all(ipc_fd, chunks, (size_t)nchunks * sizeof(*chunks)) < 0) {
++            free(chunks);
++            fork_mach_send_right_cleanup(parent_port_ptr);
++            return -1;
++        }
++        for (uint32_t ci = 0; ci < nchunks; ci++) {
++            const ipc_mach_cow_chunk_t *c = &chunks[ci];
++            if (c->arena_idx < -1 || c->arena_idx >= g->noverflow) {
++                free(chunks);
++                fork_mach_send_right_cleanup(parent_port_ptr);
++                return -1;
++            }
++            uint64_t limit = (c->arena_idx < 0)
++                ? g->guest_size : g->overflow[c->arena_idx].size;
++            if (c->size == 0 ||
++                (c->offset & (host_page - 1)) != 0 ||
++                (c->size & (host_page - 1)) != 0 ||
++                c->offset > limit || c->size > limit - c->offset) {
++                free(chunks);
++                fork_mach_send_right_cleanup(parent_port_ptr);
++                return -1;
++            }
++        }
++
++        if (!MACH_PORT_VALID(*parent_port_ptr)) {
++            free(chunks);
++            return -1;
++        }
++
++        mach_port_t reply_port __attribute__((cleanup(fork_mach_recv_only_cleanup))) = MACH_PORT_NULL;
++        if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE,
++                               &reply_port) != KERN_SUCCESS ||
++            !MACH_PORT_VALID(reply_port)) {
++            free(chunks);
++            fork_mach_send_right_cleanup(parent_port_ptr);
++            return -1;
++        }
++        mach_port_limits_t qlim = { .mpl_qlimit = 32 };
++        (void)mach_port_set_attributes(mach_task_self(), reply_port,
++                                       MACH_PORT_LIMITS_INFO,
++                                       (mach_port_info_t)&qlim,
++                                       MACH_PORT_LIMITS_INFO_COUNT);
++
++        fork_mach_hello_msg_t hello;
++        memset(&hello, 0, sizeof(hello));
++        hello.hdr.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND,
++                                             MACH_MSG_TYPE_MAKE_SEND);
++        hello.hdr.msgh_size = (mach_msg_size_t)sizeof(mach_msg_header_t);
++        hello.hdr.msgh_remote_port = *parent_port_ptr;
++        hello.hdr.msgh_local_port = reply_port;
++        hello.hdr.msgh_id = FORK_MACH_MSG_ID_HELLO;
++
++        kern_return_t kr = mach_msg(&hello.hdr, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
++                                    hello.hdr.msgh_size, 0, MACH_PORT_NULL,
++                                    FORK_MACH_TIMEOUT_MS, MACH_PORT_NULL);
++        fork_mach_send_right_cleanup(parent_port_ptr);
++        if (kr != MACH_MSG_SUCCESS) {
++            fprintf(stderr, "hl: fork-child: Mach COW handshake send failed kr=0x%x\n",
++                    (unsigned)kr);
++            free(chunks);
++            return -1;
++        }
++
++        uint32_t mapped = 0;
++        while (mapped < nchunks) {
++            uint32_t expected = nchunks - mapped;
++            if (expected > FORK_MACH_OOL_BATCH) expected = FORK_MACH_OOL_BATCH;
++
++            fork_mach_ports_msg_t pmsg;
++            memset(&pmsg, 0, sizeof(pmsg));
++            kr = mach_msg(&pmsg.hdr, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
++                          0, (mach_msg_size_t)sizeof(pmsg), reply_port,
++                          FORK_MACH_TIMEOUT_MS, MACH_PORT_NULL);
++            if (kr != MACH_MSG_SUCCESS) {
++                fprintf(stderr, "hl: fork-child: Mach COW OOL ports recv failed kr=0x%x\n",
++                        (unsigned)kr);
++                free(chunks);
++                return -1;
++            }
++            if (pmsg.hdr.msgh_id != FORK_MACH_MSG_ID_PORTS ||
++                !(pmsg.hdr.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
++                pmsg.body.msgh_descriptor_count != 1 ||
++                pmsg.ool.type != MACH_MSG_OOL_PORTS_DESCRIPTOR ||
++                pmsg.ool.count != expected ||
++                !pmsg.ool.address) {
++                fprintf(stderr, "hl: fork-child: Mach COW malformed OOL ports msg\n");
++                mach_msg_destroy(&pmsg.hdr);
++                free(chunks);
++                return -1;
++            }
++
++            mach_port_t *entries = (mach_port_t *)pmsg.ool.address;
++            int map_err = 0;
++            for (uint32_t bi = 0; bi < expected; bi++) {
++                mach_port_t eport = entries[bi];
++                if (!map_err) {
++                    const ipc_mach_cow_chunk_t *c = &chunks[mapped + bi];
++                    uint8_t *arena_base = (c->arena_idx < 0)
++                        ? (uint8_t *)g->host_base
++                        : (uint8_t *)g->overflow[c->arena_idx].host_base;
++                    mach_vm_address_t dst =
++                        (mach_vm_address_t)(uintptr_t)(arena_base + c->offset);
++                    if (!MACH_PORT_VALID(eport)) {
++                        map_err = 1;
++                    } else {
++                        kr = mach_vm_map(
++                            mach_task_self(), &dst, (mach_vm_size_t)c->size, 0,
++                            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                            eport, 0, TRUE,
++                            VM_PROT_READ | VM_PROT_WRITE,
++                            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE,
++                            VM_INHERIT_NONE);
++                        if (kr != KERN_SUCCESS) {
++                            fprintf(stderr, "hl: fork-child: mach_vm_map COW failed "
++                                    "arena=%d off=0x%llx sz=0x%llx kr=0x%x\n",
++                                    c->arena_idx, (unsigned long long)c->offset,
++                                    (unsigned long long)c->size, (unsigned)kr);
++                            map_err = 1;
++                        }
++                    }
++                }
++                if (MACH_PORT_VALID(eport))
++                    (void)mach_port_deallocate(mach_task_self(), eport);
++            }
++            (void)mach_vm_deallocate(mach_task_self(),
++                                     (mach_vm_address_t)(uintptr_t)pmsg.ool.address,
++                                     (mach_vm_size_t)pmsg.ool.count * sizeof(mach_port_t));
++            if (map_err) {
++                free(chunks);
++                return -1;
++            }
++            mapped += expected;
++        }
++    } else {
++        fork_mach_send_right_cleanup(parent_port_ptr);
++    }
++
++    /* Map primary + overflow arenas into HVF Stage-2 WITHOUT host-reading
++     * the COW-mapped pages (avoids XNU phys_footprint double-charging). */
++    if (fork_mach_cow_map_arena_stage2(g->host_base, GUEST_IPA_BASE, g->guest_size,
++                                       -1, chunks, nchunks) < 0) {
++        fprintf(stderr, "hl: fork-child: Stage-2 map failed for Mach COW primary\n");
++        free(chunks);
++        return -1;
++    }
++    for (int oi = 0; oi < g->noverflow; oi++) {
++        if (fork_mach_cow_map_arena_stage2(g->overflow[oi].host_base,
++                                           g->overflow[oi].ipa_start,
++                                           g->overflow[oi].size,
++                                           (int32_t)oi, chunks, nchunks) < 0) {
++            fprintf(stderr, "hl: fork-child: Stage-2 map failed for Mach COW overflow %d\n", oi);
++            free(chunks);
++            return -1;
++        }
++    }
++
++    if (verbose)
++        fprintf(stderr, "hl: fork-child: Mach COW mapped %u chunks\n", nchunks);
++    free(chunks);
++    return 0;
++}
++#endif /* __APPLE__ */
++
+ /* ---------- fork_child_main ---------- */
+
+ /* Write end of the parent's vfork release pipe. Closing it (exec moved this
+@@ -507,12 +1668,44 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         return 1;
+     }
+
++    uint64_t wire_pt_free[256];
++    if (hdr.pt_free_count > (uint32_t)(sizeof(wire_pt_free) / sizeof(wire_pt_free[0]))) {
++        fprintf(stderr, "hl: fork-child: bad pt_free_count %u\n", hdr.pt_free_count);
++        close(ipc_fd);
++        return 1;
++    }
++    if (hdr.pt_free_count > 0 &&
++        ipc_read_all(ipc_fd, wire_pt_free,
++                     (size_t)hdr.pt_free_count * sizeof(wire_pt_free[0])) < 0) {
++        fprintf(stderr, "hl: fork-child: failed to read pt_free_list\n");
++        close(ipc_fd);
++        return 1;
++    }
++
++#ifdef __APPLE__
++    /* Immediately claim and clear any inherited mach_ports_register slot so
++     * grandchildren can never inherit a stale rendezvous send right. */
++    mach_port_t parent_mach_port __attribute__((cleanup(fork_mach_send_right_cleanup))) =
++        MACH_PORT_NULL;
++    if (hdr.mach_cow_slot >= 0) {
++        fork_mach_child_claim_rendezvous(hdr.mach_cow_slot, &parent_mach_port);
++        if (!hdr.mach_cow)
++            fork_mach_send_right_cleanup(&parent_mach_port);
++    }
++#else
++    if (hdr.mach_cow) {
++        fprintf(stderr, "hl: fork-child: Mach COW unsupported on this host\n");
++        close(ipc_fd);
++        return 1;
++    }
++#endif
++
+     hl_rlimits_restore(&hdr.rlimits);
+     if (verbose)
+         fprintf(stderr, "hl: fork-child: pid=%lld ppid=%lld\n",
+                 (long long)hdr.child_pid, (long long)hdr.parent_pid);
+
+-    /* Step 2: Create guest VM from safe shared backing or semantic copy. */
++    /* Step 2: Create guest VM from safe shared backing, Mach COW, or sparse copy. */
+     guest_t g;
+
+     if (hdr.has_shm) {
+@@ -552,7 +1745,7 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         if (verbose)
+             fprintf(stderr, "hl: fork-child: safe shared-file fork\n");
+     } else {
+-        /* Anonymous / semantic transfer path: allocate fresh swappable guest RAM. */
++        /* Anonymous / Mach COW / sparse transfer path. */
+         if (hdr.vfork_release) {
+             int release = -1, count = 0;
+             if (recv_fds(ipc_fd, &release, 1, &count) < 0 || count != 1) {
+@@ -564,7 +1757,10 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+             if (release < 0) { close(ipc_fd); return 1; }
+             vfork_release_fd = release;
+         }
+-        if (guest_init(&g, hdr.guest_size, hdr.ipa_bits, (int)hdr.is_rosetta) < 0) {
++        int init_rc = hdr.mach_cow
++            ? guest_init_reserved(&g, hdr.guest_size, hdr.ipa_bits, (int)hdr.is_rosetta)
++            : guest_init(&g, hdr.guest_size, hdr.ipa_bits, (int)hdr.is_rosetta);
++        if (init_rc < 0) {
+             fprintf(stderr, "hl: fork-child: failed to init guest\n");
+             close(ipc_fd);
+             return 1;
+@@ -574,7 +1770,7 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+     if (hdr.pt_pool_next > guest_page_table_pool_end(&g) ||
+         hl_fork_free_list_copy(g.pt_free_list,
+             sizeof(g.pt_free_list) / sizeof(g.pt_free_list[0]),
+-            hdr.pt_free_list, sizeof(hdr.pt_free_list) / sizeof(hdr.pt_free_list[0]),
++            wire_pt_free, sizeof(wire_pt_free) / sizeof(wire_pt_free[0]),
+             hdr.pt_free_count, guest_page_table_pool_base(&g), hdr.pt_pool_next) < 0 ||
+         hdr.noverflow > GUEST_MAX_OVERFLOW ||
+         (hdr.share_vm && hdr.noverflow)) {
+@@ -595,15 +1791,28 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         void *host = mmap(NULL, seg.size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0);
+         if (host == MAP_FAILED) { guest_destroy(&g); close(ipc_fd); return 1; }
+-        if (ipc_read_all(ipc_fd, host, (size_t)seg.next) < 0 ||
+-            hl_hv_map_guest_ram(host, seg.ipa, seg.size,
+-                HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) {
+-            munmap(host, seg.size); guest_destroy(&g); close(ipc_fd); return 1;
++        if (!hdr.mach_cow) {
++            if (ipc_read_all(ipc_fd, host, (size_t)seg.next) < 0 ||
++                hl_hv_map_guest_ram(host, seg.ipa, seg.size,
++                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) != HV_SUCCESS) {
++                munmap(host, seg.size); guest_destroy(&g); close(ipc_fd); return 1;
++            }
+         }
+         g.overflow[i] = (guest_overflow_t){host, seg.ipa, seg.size, seg.next};
+         g.noverflow++;
+     }
+
++#ifdef __APPLE__
++    if (hdr.mach_cow) {
++        if (fork_mach_cow_receive(ipc_fd, &g, &parent_mach_port, verbose) < 0) {
++            fprintf(stderr, "hl: fork-child: Mach COW receive failed\n");
++            guest_destroy(&g);
++            close(ipc_fd);
++            return 1;
++        }
++    }
++#endif
++
+     /* Namespaces, capabilities and the fs struct, then clone's tid/tls
+      * arguments. The child's own pid is its number in its pid namespace. */
+     int64_t view_pid = hdr.child_pid, view_ppid = hdr.parent_pid;
+@@ -651,8 +1860,8 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         return 1;
+     }
+
+-    /* File-backed guests already have the complete primary snapshot. */
+-    if (!hdr.has_shm && fork_recv_sparse_regions(ipc_fd, &g) < 0) {
++    /* File-backed and Mach COW guests already have their complete RAM image. */
++    if (!hdr.has_shm && !hdr.mach_cow && fork_recv_sparse_regions(ipc_fd, &g) < 0) {
+         fprintf(stderr, "hl: fork-child: invalid sparse snapshot\n");
+         guest_destroy(&g);
+         close(ipc_fd);
+@@ -907,15 +2116,11 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         return 1;
+     }
+
+-    /* VFS config reconstruction */
+-    {
+-        hl_vfs_t vfs_snap;
+-        if (ipc_read_all(ipc_fd, &vfs_snap, sizeof(vfs_snap)) < 0) {
+-            fprintf(stderr, "hl: fork-child: failed to read VFS config\n");
+-            guest_destroy(&g);
+-            return 1;
+-        }
+-        hl_vfs_fork_import(&vfs_snap);
++    /* Compact VFS config reconstruction (avoids 2 MiB stack frame & socket copy) */
++    if (fork_recv_vfs_compact(ipc_fd) < 0) {
++        fprintf(stderr, "hl: fork-child: failed to read VFS config\n");
++        guest_destroy(&g);
++        return 1;
+     }
+
+     /* SysV SHM segments: re-attach the same shmids and restore the Stage-2
+@@ -2061,14 +3266,14 @@ static void fork_mmap_release(int *held) { if (*held) pthread_mutex_unlock(&mmap
+ __attribute__((noinline))
+ static void fork_sp_el1_release(uint64_t *sp) { if (*sp) thread_free_sp_el1(*sp); }
+ static void fork_fd_release(int *fd) { if (*fd >= 0) close(*fd); }
+-
+-static int cmp_used_region(const void *a, const void *b) {
+-    const used_region_t *ra = (const used_region_t *)a;
+-    const used_region_t *rb = (const used_region_t *)b;
+-    if (ra->offset < rb->offset) return -1;
+-    if (ra->offset > rb->offset) return 1;
+-    return 0;
++static void fork_wc_plan_release(hl_wc_fork_plan **plan) {
++    if (plan && *plan) { hl_wc_fork_end(*plan); *plan = NULL; }
++}
++#ifdef __APPLE__
++static void fork_mach_cow_plan_cleanup(fork_mach_cow_plan_t *plan) {
++    fork_mach_cow_plan_destroy(plan);
+ }
++#endif
+
+ static int page_is_nonzero(const uint8_t *p, size_t n) {
+     /* The scanner calls this on at most one guest page. Let libc use
+@@ -2103,7 +3308,8 @@ static int fork_scan_mincore_subrange(const uint8_t *base,
+ #ifdef __APPLE__
+     const unsigned char present_mask =
+         (unsigned char)(MINCORE_INCORE | MINCORE_PAGED_OUT |
+-                        MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER);
++                        MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER |
++                        MINCORE_COPIED);
+ #else
+     const unsigned char present_mask = 1;
+ #endif
+@@ -2259,6 +3465,8 @@ static int fork_send_sparse_regions(int ipc_sock, const guest_t *g,
+                 if (sub_end > limit) sub_end = limit;
+                 int is_empty = (!info.is_submap &&
+                                 info.external_pager == 0 &&
++                                info.share_mode != SM_COW &&
++                                info.shadow_depth == 0 &&
+                                 info.pages_resident == 0 &&
+                                 info.pages_swapped_out == 0 &&
+                                 info.pages_dirtied == 0 &&
+@@ -2451,9 +3659,31 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     if (verbose) spawn_env[ei++] = "HL_FORK_VERBOSE=1";
+     spawn_env[ei] = NULL;
+
++#ifdef __APPLE__
++    int want_mach_cow = (g->shm_fd < 0) && fork_mach_cow_enabled();
++    fork_mach_spawn_ctx_t mach_spawn;
++    memset(&mach_spawn, 0, sizeof(mach_spawn));
++    mach_spawn.slot = -1;
++    mach_spawn.rendezvous_port = MACH_PORT_NULL;
++    if (want_mach_cow) {
++        if (fork_mach_spawn_lock_and_register(&mach_spawn) < 0)
++            want_mach_cow = 0;
++    }
++#endif
++
+     pid_t child_host_pid;
+     int spawn_ret = posix_spawn(&child_host_pid, self_path, &file_actions,
+                                  &spawn_attr, child_argv, spawn_env);
++
++#ifdef __APPLE__
++    mach_port_t rendezvous_port __attribute__((cleanup(fork_mach_rendezvous_cleanup))) =
++        mach_spawn.rendezvous_port;
++    int32_t mach_cow_slot = mach_spawn.slot;
++    fork_mach_spawn_restore_and_unlock(&mach_spawn);
++#else
++    int32_t mach_cow_slot = -1;
++#endif
++
+     free(spawn_env);
+     hl_container_fork_envp_free(base_env);
+     posix_spawn_file_actions_destroy(&file_actions);
+@@ -2524,6 +3754,17 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+      * publisher too, so control pages have a complete seqlock sample. */
+     pthread_mutex_lock(&mmap_lock); mapping_locked = 1;
+     vdso_publisher_stop();
++
++    /* Snapshot the Track 2 hl_shared fork plan once under mmap_lock so both
++     * Mach COW view-exclusion and Track 2 batched export share the exact view. */
++    int32_t wc_n_owners = 0;
++    int32_t wc_n_views = 0;
++    errno = 0;
++    hl_wc_fork_plan *wc_plan __attribute__((cleanup(fork_wc_plan_release))) =
++        hl_wc_fork_begin(&wc_n_owners, &wc_n_views);
++    int wc_plan_failed = (!wc_plan && errno != 0);
++    int wc_plan_errno = wc_plan_failed ? errno : 0;
++
+     int primary_fd __attribute__((cleanup(fork_fd_release))) = -1;
+     if (use_shm && !share_vm) primary_fd = guest_fork_snapshot(g);
+     if (use_shm && !share_vm && primary_fd < 0) {
+@@ -2532,6 +3773,24 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     }
+     if (use_shm && !g->vm_shared) vdso_publisher_start(g);
+
++    int use_mach_cow = 0;
++#ifdef __APPLE__
++    fork_mach_cow_plan_t cow_plan __attribute__((cleanup(fork_mach_cow_plan_cleanup))) = {0};
++    if (!use_shm && want_mach_cow && mach_cow_slot >= 0 &&
++        MACH_PORT_VALID(rendezvous_port) && !wc_plan_failed) {
++        if (fork_mach_cow_snapshot(g, wc_plan, wc_n_views, &cow_plan, verbose) == 0) {
++            use_mach_cow = 1;
++            if (!g->vm_shared) vdso_publisher_start(g);
++        } else {
++            /* Fall back seamlessly to sparse socket streaming. The child still
++             * receives mach_cow_slot so it clears and drops its inherited port. */
++            fork_mach_rendezvous_cleanup(&rendezvous_port);
++        }
++    } else if (MACH_PORT_VALID(rendezvous_port)) {
++        fork_mach_rendezvous_cleanup(&rendezvous_port);
++    }
++#endif
++
+     /* Header */
+     ipc_header_t hdr = {
+         .magic = IPC_MAGIC_HEADER,
+@@ -2551,6 +3810,9 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         .ttbr0 = g->ttbr0,
+         /* Rosetta state */
+         .is_rosetta = (uint32_t)g->is_rosetta,
++        .mach_cow = (uint32_t)use_mach_cow,
++        .mach_cow_slot = mach_cow_slot,
++        .pad = 0,
+         .ttbr1 = g->ttbr1,
+         .kbuf_gpa = g->kbuf_gpa,
+         .mmap_rx_next = g->mmap_rx_next,
+@@ -2566,15 +3828,21 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         .tango_mmap_base = g->tango_mmap_base,
+     };
+     hl_rlimits_snapshot(&hdr.rlimits);
++    uint64_t wire_pt_free[256];
+     if (g->pt_pool_next > guest_page_table_pool_end(g) ||
+-        hl_fork_free_list_copy(hdr.pt_free_list,
+-            sizeof(hdr.pt_free_list) / sizeof(hdr.pt_free_list[0]),
++        hl_fork_free_list_copy(wire_pt_free,
++            sizeof(wire_pt_free) / sizeof(wire_pt_free[0]),
+             g->pt_free_list, sizeof(g->pt_free_list) / sizeof(g->pt_free_list[0]),
+             (size_t)g->pt_free_count, guest_page_table_pool_base(g), g->pt_pool_next) < 0) {
++        if (!use_shm && !use_mach_cow && !g->vm_shared) vdso_publisher_start(g);
+         close(ipc_sock); return -LINUX_EAGAIN;
+     }
+-    if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0) {
++    if (ipc_write_all(ipc_sock, &hdr, sizeof(hdr)) < 0 ||
++        (hdr.pt_free_count > 0 &&
++         ipc_write_all(ipc_sock, wire_pt_free,
++                       (size_t)hdr.pt_free_count * sizeof(wire_pt_free[0])) < 0)) {
+         fprintf(stderr, "hl: clone: failed to send header\n");
++        if (!use_shm && !use_mach_cow && !g->vm_shared) vdso_publisher_start(g);
+         close(ipc_sock);
+         return -LINUX_ENOMEM;
+     }
+@@ -2598,7 +3866,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     } else if (release_write >= 0) {
+         if (send_fds(ipc_sock, &release_write, 1) < 0) {
+             fprintf(stderr, "hl: clone: failed to send vfork release fd\n");
+-            if (!g->vm_shared) vdso_publisher_start(g);
++            if (!use_mach_cow && !g->vm_shared) vdso_publisher_start(g);
+             close(ipc_sock);
+             return -LINUX_ENOMEM;
+         }
+@@ -2606,16 +3874,28 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+     }
+
+     /* Overflow IPAs are independent anonymous guest RAM in the child.
+-     * Transfer the whole allocated prefix, including pages not resident. */
++     * In Mach COW mode, overflow pages travel via COW OOL ports below;
++     * otherwise transfer the allocated prefix over the socket. */
+     for (int i = 0; i < g->noverflow; i++) {
+         const guest_overflow_t *o = &g->overflow[i];
+         struct { uint64_t ipa, size, next; } seg = {o->ipa_start, o->size, o->next};
+         if (ipc_write_all(ipc_sock, &seg, sizeof(seg)) < 0 ||
+-            ipc_write_all(ipc_sock, o->host_base, (size_t)o->next) < 0) {
++            (!use_mach_cow && ipc_write_all(ipc_sock, o->host_base, (size_t)o->next) < 0)) {
++            if (!use_shm && !use_mach_cow && !g->vm_shared) vdso_publisher_start(g);
+             close(ipc_sock); return -LINUX_ENOMEM;
+         }
+     }
+
++#ifdef __APPLE__
++    if (use_mach_cow) {
++        if (fork_mach_cow_send(ipc_sock, &cow_plan, &rendezvous_port, verbose) < 0) {
++            close(ipc_sock);
++            return -LINUX_ENOMEM;
++        }
++        fork_mach_cow_plan_destroy(&cow_plan);
++    }
++#endif
++
+     /* New namespaces are created here and owned by the child alone. */
+     {
+         int64_t ns_rc = hl_ns_fork_send(ipc_sock, flags, child_guest_pid);
+@@ -2653,7 +3933,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         return -LINUX_ENOMEM;
+     }
+
+-    if (!use_shm) {
++    if (!use_shm && !use_mach_cow) {
+         int sparse_rc = fork_send_sparse_regions(ipc_sock, g, verbose);
+         if (!g->vm_shared) vdso_publisher_start(g);
+         if (sparse_rc < 0) {
+@@ -2938,21 +4218,10 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         return -LINUX_ENOMEM;
+     }
+
+-    /* VFS config reconstruction (mounts + mode + cwd). Heap-allocate:
+-     * hl_vfs_t is ~0.5MB (64 mounts × path pairs) — too big for worker stacks. */
+-    {
+-        hl_vfs_t *vfs_snap = calloc(1, sizeof(*vfs_snap));
+-        if (!vfs_snap) {
+-            close(ipc_sock);
+-            return -LINUX_ENOMEM;
+-        }
+-        hl_vfs_fork_export(vfs_snap);
+-        int werr = ipc_write_all(ipc_sock, vfs_snap, sizeof(*vfs_snap));
+-        free(vfs_snap);
+-        if (werr < 0) {
+-            close(ipc_sock);
+-            return -LINUX_ENOMEM;
+-        }
++    /* Compact VFS config reconstruction (mounts + mode + cwd). */
++    if (fork_send_vfs_compact(ipc_sock) < 0) {
++        close(ipc_sock);
++        return -LINUX_ENOMEM;
+     }
+
+     /* Attached SysV SHM segments. They must stay SHARED across fork, but the
+@@ -2980,15 +4249,12 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+
+     {
+         /* The outer mmap_lock and parked siblings protect this export.
+-         * Deduplicate by owner and export/send/close dup'd FDs in batches of
+-         * FORK_FD_BATCH (64) so large Zygote/system_server forks never hit EMFILE. */
+-        int32_t n_owners = 0;
+-        int32_t n_views = 0;
+-        errno = 0;
+-        hl_wc_fork_plan *plan = hl_wc_fork_begin(&n_owners, &n_views);
+-        int saved_errno = 0;
+-        int failed = (!plan && errno != 0);
+-        if (failed) saved_errno = errno;
++         * Reuse the hoisted wc_plan and export/send/close dup'd FDs in batches
++         * of FORK_FD_BATCH (64) so large Zygote/system_server forks never hit EMFILE. */
++        int32_t n_owners = wc_n_owners;
++        int32_t n_views = wc_n_views;
++        int saved_errno = wc_plan_errno;
++        int failed = wc_plan_failed;
+
+         int32_t counts[2] = { n_owners, n_views };
+         if (!failed && ipc_write_all(ipc_sock, counts, sizeof(counts)) < 0) {
+@@ -3003,7 +4269,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+             int fds[FORK_FD_BATCH];
+             int exported = 0;
+             while (exported < batch) {
+-                if (hl_wc_fork_export_owner(plan, offset + exported,
++                if (hl_wc_fork_export_owner(wc_plan, offset + exported,
+                                             &orecs[exported], &fds[exported]) < 0) {
+                     saved_errno = errno;
+                     failed = 1;
+@@ -3026,7 +4292,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+             if (batch > FORK_FD_BATCH) batch = FORK_FD_BATCH;
+             hl_wc_fork_record vrecs[FORK_FD_BATCH];
+             for (int j = 0; j < batch; j++) {
+-                if (hl_wc_fork_export_view(plan, offset + j, &vrecs[j]) < 0) {
++                if (hl_wc_fork_export_view(wc_plan, offset + j, &vrecs[j]) < 0) {
+                     saved_errno = errno;
+                     failed = 1;
+                     break;
+@@ -3038,7 +4304,7 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+             }
+             offset += batch;
+         }
+-        hl_wc_fork_end(plan);
++        fork_wc_plan_release(&wc_plan);
+         if (failed) {
+             fprintf(stderr, "hl: clone: wc_fork export/send failed (owners=%d/%d views=%d errno=%d)\n",
+                     owners_sent, n_owners, n_views, saved_errno);
+diff --git a/src/guest.c b/src/guest.c
+index 2229be7..33e4bbd 100644
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -388,6 +388,45 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
+     return 0;
+ }
+
++int guest_init_reserved(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta) {
++    memset(g, 0, sizeof(*g));
++    g->is_rosetta = is_rosetta;
++    g->shm_fd = -1;
++    g->ipa_base = GUEST_IPA_BASE;
++    g->brk_base = BRK_BASE_DEFAULT;
++    g->brk_current = BRK_BASE_DEFAULT;
++    g->mmap_next = MMAP_BASE;
++    g->mmap_rx_next = MMAP_RX_BASE;
++
++    uint32_t vm_ipa = guest_pick_ipa(ipa_bits, NULL);
++    uint32_t buf_bits = (vm_ipa > 40) ? 40 : vm_ipa;
++    uint64_t buf_capacity = 1ULL << buf_bits;
++    if (size == 0 || size > buf_capacity)
++        return -1;
++    g->guest_size = size;
++    g->ipa_bits = vm_ipa;
++    g->pt_pool_next = guest_page_table_pool_base(g);
++    guest_compute_layout(g);
++
++    g->host_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
++                        MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (g->host_base == MAP_FAILED) {
++        perror("guest: mmap (reserved)");
++        g->host_base = NULL;
++        return -1;
++    }
++
++    hv_return_t ret = guest_create_vm_ipa(vm_ipa);
++    if (ret != HV_SUCCESS) {
++        munmap(g->host_base, size);
++        g->host_base = NULL;
++        return -1;
++    }
++
++    g->overflow_ipa_next = g->guest_size;
++    return 0;
++}
++
+ /* Caller has parked all sibling guest/syscall cycles and holds mmap_lock.
+  * Copy the complete control block, pool, semantic regions, and allocator
+  * spans. Include PROT_NONE regions: mprotect must not discard old contents. */
+@@ -845,15 +884,15 @@ static void *gva_resolve(const guest_t *g, uint64_t gva, uint64_t *avail,
+     /* Check physical storage after resolution, including optional native
+      * resolvers and nonidentity aliases. Never trust the VA alone. */
+     if (value >= base && value - base < g->guest_size) {
+-        uint64_t off = value - base;
++        uint64_t phys_off = value - base;
+         uint64_t shim_data = SHIM_DATA_BASE_FOR(g->guest_size);
+-        if (off < BLOCK_2MB) {
++        if (phys_off < BLOCK_2MB) {
+             /* vvar/vDSO are the only public low pages, both immutable. */
+-            if (write || off < 0xe000 || off >= 0x10000) return NULL;
+-            if (span > 0x10000 - off) span = 0x10000 - off;
++            if (write || phys_off < 0xe000 || phys_off >= 0x10000) return NULL;
++            if (span > 0x10000 - phys_off) span = 0x10000 - phys_off;
+         } else {
+-            if (off >= shim_data) return NULL;
+-            if (span > shim_data - off) span = shim_data - off;
++            if (phys_off >= shim_data) return NULL;
++            if (span > shim_data - phys_off) span = shim_data - phys_off;
+         }
+     }
+     if (avail) *avail = span;
+@@ -1044,7 +1083,8 @@ static void guest_zero_mincore_span(uint8_t *base, uint64_t off, uint64_t end,
+                                     uint64_t a_lo, uint64_t a_hi, uint64_t ps) {
+     const unsigned char present_mask =
+         (unsigned char)(MINCORE_INCORE | MINCORE_PAGED_OUT |
+-                        MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER);
++                        MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER |
++                        MINCORE_COPIED);
+     char vec[256];
+     for (uint64_t chunk_off = a_lo; chunk_off < a_hi; ) {
+         uint64_t chunk_bytes = a_hi - chunk_off;
+@@ -1181,6 +1221,8 @@ void guest_zero_range(guest_t *g, uint64_t off, uint64_t len) {
+                 if (sub_end > limit) sub_end = limit;
+                 int is_empty = (!info.is_submap &&
+                                 info.external_pager == 0 &&
++                                info.share_mode != SM_COW &&
++                                info.shadow_depth == 0 &&
+                                 info.pages_resident == 0 &&
+                                 info.pages_swapped_out == 0 &&
+                                 info.pages_dirtied == 0 &&
+diff --git a/src/guest.h b/src/guest.h
+index d77b4b4..0cf5b69 100644
+--- a/src/guest.h
++++ b/src/guest.h
+@@ -293,6 +293,11 @@ void *guest_trusted_ptr(const guest_t *, uint64_t, uint64_t);
+  * Returns 0 on success, -1 on failure. */
+ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
+
++/* Reserve anonymous primary guest RAM and create the HVF VM without calling
++ * hv_vm_map yet. Used by Mach COW fork children so mach_vm_map(OVERWRITE)
++ * overlays all COW entries before Stage-2 mapping occurs. */
++int guest_init_reserved(guest_t *g, uint64_t size, uint32_t ipa_bits, int is_rosetta);
++
+ /* Consume a file fd and map it MAP_SHARED through the admission guard.
+  * Ordinary fork consumes an independent snapshot and owns its fd; shared
+  * vfork maps the parent's file until exec and closes the received fd. */

@@ -47,3 +47,7 @@ name = "wc-elf-trampoline"
 path = "src/bin/wc-elf-trampoline.rs"
 # The test executable doubles as the kernel's shebang interpreter.
 harness = false
+
+[[bin]]
+name = "wc-dsl-launch"
+path = "src/bin/wc-dsl-launch.rs"

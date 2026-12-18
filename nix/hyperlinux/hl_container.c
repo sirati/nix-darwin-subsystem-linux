@@ -6229,7 +6229,17 @@ static void nl_emit_newaddr_v6(nl_batch_t *b, const linux_nlmsghdr_t *req,
     pos += sizeof(ifa);
 
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, v->ipv6, 16U);
-    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LOCAL, v->ipv6, 16U);
+    /* Match Linux inet6_fill_ifaddr(): emit IFA_LOCAL for IPv6 only on
+     * point-to-point (non-broadcast) links such as utun*, where glibc
+     * getifaddrs() reads IFA_LOCAL for ifa_addr and IFA_ADDRESS for
+     * ifa_dstaddr. On broadcast interfaces (eth0/en0), emitting both causes
+     * Android Bionic getifaddrs() to populate ifa_broadaddr with an AF_INET6
+     * sockaddr, crashing libcore NetworkInterface.getAll() with a
+     * ClassCastException to Inet4Address. */
+    if ((iface->flags & HL_LINUX_IFF_POINTOPOINT) != 0U &&
+        (iface->flags & HL_LINUX_IFF_BROADCAST) == 0U) {
+        pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LOCAL, v->ipv6, 16U);
+    }
     uint32_t ifa_flags = (uint32_t)HL_LINUX_IFA_F_PERMANENT;
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_FLAGS,
                          &ifa_flags, sizeof(ifa_flags));

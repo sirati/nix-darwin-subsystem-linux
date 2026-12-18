@@ -20,10 +20,12 @@ enum { HL_VM_INHERIT_SHARE = 0, HL_VM_INHERIT_COPY = 1, HL_VM_INHERIT_NONE = 2 }
 enum { HL_HV_MEMORY_READ = 1, HL_HV_MEMORY_WRITE = 2, HL_HV_MEMORY_EXEC = 4 };
 
 /* GUEST_RAM: the caller's host address lies, by construction, in hl's own
- * MAP_ANON or MAP_SHARED guest-RAM reservation (primary or overflow). Only
- * there may an entry without a VM object (SM_EMPTY: untouched anonymous
- * memory) be admitted; elsewhere SM_EMPTY can also be physically contiguous
- * device memory. EXTERNAL: everything else. */
+ * MAP_ANON, MAP_MEM_VM_COPY COW, or MAP_SHARED guest-RAM reservation (primary
+ * or overflow). Only there may an entry without a VM object (SM_EMPTY:
+ * untouched anonymous memory) or an anonymous COW entry (!external_pager,
+ * SM_COW / shadow_depth) be admitted; elsewhere SM_EMPTY can also be
+ * physically contiguous device memory and COW is refused. File-backed
+ * (external_pager) COW is always refused. EXTERNAL: everything else. */
 typedef enum { HL_HVMAP_EXTERNAL, HL_HVMAP_GUEST_RAM } hl_hvmap_origin;
 
 typedef enum {

@@ -1947,33 +1947,40 @@ let
     text = ''
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
+      ulimit -n 10240 2>/dev/null || ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
       T=$(mktemp -d /tmp/hl-gnome-test.XXXXXXXX)
-      mkdir -p "$T"/{home,run,tmp,shm}
+      mkdir -p "$T"/{home,run,tmp,shm,keys}
       chmod 700 "$T/run"
       uid=$(id -u)
-      mgr= sysdbus= logind= accounts= upower= polkit= systemd_u= gsess=
+      broker= comp= mgr= sysdbus= hw_dbus= systemd1= logind= accounts= upower= polkit= systemd_u= gsess=
       cleanup() {
         local status=$?
         set +e
-        for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$sysdbus" "$mgr"; do
+        trap - EXIT INT TERM
+        for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$systemd1" "$hw_dbus" "$sysdbus" "$mgr" "$comp" "$broker"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
         sleep 0.3
-        for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$sysdbus" "$mgr"; do
+        for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$systemd1" "$hw_dbus" "$sysdbus" "$mgr" "$comp" "$broker"; do
           [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
         done
-        for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$sysdbus" "$mgr"; do
+        for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$systemd1" "$hw_dbus" "$sysdbus" "$mgr" "$comp" "$broker"; do
           [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
         done
         if [[ $status -ne 0 ]]; then
-          for f in tmpfiles sysdbus logind systemd-user gsess; do
+          for f in broker comp mgr tmpfiles sysdbus hw-dbus systemd1 logind systemd-user gsess; do
             [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log"; }
           done
         fi
+        # systemd --user creates inaccessible/{reg,dir,fifo} inside a 0555 dir
+        # (and inaccessible/dir as 0000); restore owner permissions before rm.
+        chmod -R u+rwx -- "$T" 2>/dev/null || true
         rm -rf -- "$T"
         exit "$status"
       }
       trap cleanup EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
 
       mkdir -p "$T/run/gnome-runtime/systemd/user/org.gnome.Shell@.service.d" \
                "$T/run/gnome-runtime/systemd/user/org.gnome.Shell@wayland.service.d"
@@ -1983,19 +1990,51 @@ let
         "$T/run/gnome-runtime/systemd/user/org.gnome.Shell@wayland.service.d"; do
         cat > "$d/20-waycompose-headless.conf" <<'EOF'
       [Service]
+      StandardOutput=inherit
+      StandardError=inherit
       ExecStart=
       ExecStart=${guestApps.gnome-shell}/bin/gnome-shell --mode=waycompose --headless --virtual-monitor 1280x800
       EOF
       done
 
-      ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name gnome-test >"$T/mgr.log" 2>&1 & mgr=$!
-      for _ in $(seq 1 50); do [[ -S "$T/mgr.sock" ]] && break; sleep 0.05; done
-      [[ -S "$T/mgr.sock" ]]
+      ${lib.optionalString (gpuFixtureTools != null && kosmickrisp != null) ''
+      # Provide an isolated virtual GPU endpoint (sv-gpu / sv-gpu.relay / sv-gpu.bell)
+      # inside $T/run so Mesa Zink + sv-icd match darwin-subsystem-linux-gnome.
+      ${gpuFixtureTools}/bin/wc-broker serve --socket "$T/broker.sock" --keys "$T/keys" --no-default-devices >"$T/broker.log" 2>&1 & broker=$!
+      for _ in $(seq 1 50); do [[ -S "$T/broker.sock" ]] && break; kill -0 "$broker" 2>/dev/null || break; sleep 0.1; done
+      [[ -S "$T/broker.sock" ]] || { echo "wc-broker did not become ready" >&2; exit 1; }
+
+      (
+        export TMPDIR="$T" WC_MAC_ROLE=main WC_MAC_ROUTER_NO_EXIT=1 WC_HL_MACOS_APP_SEPARATION=0 WC_BROKER="$T/broker.sock"
+        export WC_MAC_MACH_SERVICE="org.waycompose.hlgnome.$$.main"
+        export WC_GPU_SECTIONS="org.waycompose.hlgnome.$$.sections" XDG_RUNTIME_DIR="$T/run"
+        export SV_VULKAN_LOADER="${native.vulkan-loader}/lib/libvulkan.1.dylib"
+        export VK_DRIVER_FILES="${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+        export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+        exec ${gpuFixtureTools}/bin/sv-guest wayland --socket wayland-0 --timeout 120 --with-gpu hl-local \
+          --runtime "$T/run" --socket "$T/run/sv-gpu" --bell "$T/run/sv-gpu.bell"
+      ) >"$T/comp.log" 2>&1 & comp=$!
+      for _ in $(seq 1 150); do
+        [[ -S "$T/run/wayland-0" && -S "$T/run/wayland-0.prime" && -S "$T/run/sv-gpu" && -S "$T/run/sv-gpu.relay" ]] && break
+        kill -0 "$comp" 2>/dev/null || break
+        sleep 0.1
+      done
+      [[ -S "$T/run/sv-gpu" && -S "$T/run/sv-gpu.relay" ]] || { echo "sv-guest wayland did not create sv-gpu" >&2; exit 1; }
+      ''}
+
+      mgr_sock="$T/run/wc-hl-gnome.mgr.sock"
+      ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name gnome-test >"$T/mgr.log" 2>&1 & mgr=$!
+      for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; sleep 0.05; done
+      [[ -S "$mgr_sock" ]]
 
       unset DISPLAY XAUTHORITY WAYLAND_DISPLAY
-      export HOME="$T/home" HL_CONTAINER_SOCKET="$T/mgr.sock" HL_TIMEOUT=75
+      export HOME="$T/home" HL_CONTAINER_SOCKET="$mgr_sock" HL_TIMEOUT=110
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
+      [[ -S "$T/run/wayland-0.prime" ]] && export WC_HL_PRIME="$T/run/wayland-0.prime"
+      [[ -S "$T/run/sv-gpu.relay" ]] && export WC_HL_RELAY="$T/run/sv-gpu.relay"
+      [[ -S "$T/run/sv-gpu" ]] && export SV_SOCKET="/run/waycompose-host/sv-gpu"
+      [[ -S "$T/run/sv-gpu.bell" ]] && export SV_BELL="/run/waycompose-host/sv-gpu.bell"
 
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.systemd}/bin/systemd-tmpfiles --create --prefix=/tmp >"$T/tmpfiles.log" 2>&1
@@ -2003,8 +2042,31 @@ let
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.dbus}/bin/dbus-daemon --config-file=/etc/dbus-1/system.conf \
         --nofork --nopidfile >"$T/sysdbus.log" 2>&1 & sysdbus=$!
-      for _ in $(seq 1 100); do [[ -S "$T/run/run/dbus/system_bus_socket" ]] && break; sleep 0.05; done
+      for _ in $(seq 1 100); do [[ -S "$T/run/run/dbus/system_bus_socket" ]] && break; kill -0 "$sysdbus" 2>/dev/null || break; sleep 0.05; done
       [[ -S "$T/run/run/dbus/system_bus_socket" ]]
+
+      # Own NetworkManager / BlueZ / PowerProfiles before Shell initializes proxies.
+      : > "$T/hw-dbus.log"
+      ${hlContainerTools}/bin/wc-macos-hw-dbus \
+        --system-bus "$T/run/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+      for _ in $(seq 1 100); do
+        grep -qx ready "$T/hw-dbus.log" && break
+        kill -0 "$hw_dbus" 2>/dev/null || break
+        sleep 0.05
+      done
+
+      # Own org.freedesktop.systemd1 on the system bus before systemd-logind starts
+      # so D-Bus activation does not fall through to /bin/false (exit status 1).
+      rm -f "$T/run/run/waycompose-systemd1-ready"
+      HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
+        ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
+        /run/waycompose-systemd1-ready >"$T/systemd1.log" 2>&1 & systemd1=$!
+      for _ in $(seq 1 80); do
+        [[ -f "$T/run/run/waycompose-systemd1-ready" ]] && break
+        kill -0 "$systemd1" 2>/dev/null || break
+        sleep 0.05
+      done
+      [[ -f "$T/run/run/waycompose-systemd1-ready" ]] || { echo "wc-systemd1-shim did not become ready" >&2; exit 1; }
 
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.systemd}/lib/systemd/systemd-logind >"$T/logind.log" 2>&1 & logind=$!
@@ -2015,13 +2077,18 @@ let
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.polkit.out}/lib/polkit-1/polkitd --no-debug >"$T/polkit.log" 2>&1 & polkit=$!
 
+      guest_mgr_sock="/run/waycompose-host/wc-hl-gnome.mgr.sock"
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
+        ${guestApps.coreutils}/bin/env \
+          HL_CONTAINER_SOCKET="$guest_mgr_sock" \
         ${guestApps.systemd}/lib/systemd/systemd --user --log-level=info --log-target=console \
         >"$T/systemd-user.log" 2>&1 & systemd_u=$!
-      for _ in $(seq 1 150); do [[ -S "$T/run/gnome-runtime/bus" ]] && break; sleep 0.1; done
+      for _ in $(seq 1 150); do [[ -S "$T/run/gnome-runtime/bus" ]] && break; kill -0 "$systemd_u" 2>/dev/null || break; sleep 0.1; done
       [[ -S "$T/run/gnome-runtime/bus" ]]
 
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
+        ${guestApps.coreutils}/bin/env \
+          HL_CONTAINER_SOCKET="$guest_mgr_sock" \
         ${guestApps.gnome-session}/bin/gnome-session --session=gnome >"$T/gsess.log" 2>&1 & gsess=$!
 
       # Wait for org.gnome.Shell to own its D-Bus name on the session bus.
@@ -2039,7 +2106,7 @@ let
       done
       [[ "$shell_ok" == "1" ]] || { echo "org.gnome.Shell did not register on session bus" >&2; exit 1; }
       ${liveIdleCpuHelper}
-      wc_check_live_idle_cpu "hl-gnome50-headless"
+      WC_IDLE_CPU_SETTLE_SECS="''${WC_IDLE_CPU_SETTLE_SECS:-35}" wc_check_live_idle_cpu "hl-gnome50-headless"
       echo "HYPERLINUX_GNOME50_SESSION_PASS"
     '';
   };

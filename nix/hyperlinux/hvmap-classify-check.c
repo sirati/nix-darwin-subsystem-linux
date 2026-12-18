@@ -38,13 +38,16 @@ static const row rows[] = {
     { "sysv shm RW", ENTRY(0, HL_SM_SHARED, 0, 0, PR|PW, SHARE), R|W, E, HL_HVMAP_ALLOW },
     { "sysv shm RDONLY", ENTRY(0, HL_SM_SHARED, 0, 0, PR, SHARE), R|W, E, HL_HVMAP_MAX_NO_WRITE },
     { "posix shm RW", ENTRY(0, HL_SM_TRUESHARED, 0, 0, PR|PW, SHARE), R|W, E, HL_HVMAP_ALLOW },
-    /* (a) copy-on-write, whatever the backing, origin or inheritance. */
+    /* (a) copy-on-write: file-backed or external COW is refused; anonymous
+     * GUEST_RAM COW is admitted. */
     { "incident: private RO file", ENTRY(0, HL_SM_COW, 1, 0, PR|PW|PX, COPY), R, E, HL_HVMAP_COW },
     { "private file written", ENTRY(0, HL_SM_COW, 1, 1, PR|PW|PX, COPY), R|W|X, G, HL_HVMAP_COW },
     { "COW fork child primary", ENTRY(0, HL_SM_COW, 1, 0, PR|PW|PX, COPY), R|W|X, G, HL_HVMAP_COW },
-    { "anon after mach_vm_copy", ENTRY(0, HL_SM_COW, 0, 0, PR|PW|PX, COPY), R|W|X, G, HL_HVMAP_COW },
-    { "anon after fork", ENTRY(0, HL_SM_COW, 0, 0, PR|PW|PX, COPY), R|W, G, HL_HVMAP_COW },
-    { "shadow without COW mode", ENTRY(0, HL_SM_PRIVATE, 0, 2, PR|PW|PX, COPY), R|W, G, HL_HVMAP_COW },
+    { "anon after mach_vm_copy", ENTRY(0, HL_SM_COW, 0, 0, PR|PW|PX, COPY), R|W|X, G, HL_HVMAP_ALLOW },
+    { "anon after fork", ENTRY(0, HL_SM_COW, 0, 0, PR|PW|PX, COPY), R|W, G, HL_HVMAP_ALLOW },
+    { "shadow without COW mode", ENTRY(0, HL_SM_PRIVATE, 0, 2, PR|PW|PX, COPY), R|W, G, HL_HVMAP_ALLOW },
+    { "anon COW external", ENTRY(0, HL_SM_COW, 0, 0, PR|PW|PX, COPY), R|W, E, HL_HVMAP_COW },
+    { "anon shadow external", ENTRY(0, HL_SM_PRIVATE, 0, 2, PR|PW|PX, COPY), R|W, E, HL_HVMAP_COW },
     { "COW with share inherit", ENTRY(0, HL_SM_COW, 1, 0, PR|PW|PX, SHARE), R, E, HL_HVMAP_COW },
     /* (b) external pager mapped other than shared. */
     { "file private, copy inherit", ENTRY(0, HL_SM_PRIVATE, 1, 0, PR|PW|PX, COPY), R|W, E, HL_HVMAP_FILE_PRIVATE },

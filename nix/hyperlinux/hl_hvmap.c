@@ -18,10 +18,14 @@ hl_hvmap_verdict hl_hvmap_classify(const hl_hvmap_entry *e, uint64_t flags,
                     ((flags & HL_HV_MEMORY_WRITE) ? HL_VM_PROT_WRITE : 0) |
                     ((flags & HL_HV_MEMORY_EXEC) ? HL_VM_PROT_EXECUTE : 0);
     if (need & ~e->max_protection) return HL_HVMAP_FLAGS_EXCEED_MAX;
-    /* The kernel reports needs-copy or any shadow object as SM_COW; the
-     * shadow depth is checked as well in case a future kernel splits them. */
-    if (e->share_mode == HL_SM_COW || e->shadow_depth) return HL_HVMAP_COW;
+    /* File-backed (external_pager) copy-on-write or shadowed views panicked
+     * macOS 26 (SPTM, sptm_map_page) and are always refused. Anonymous
+     * HL_HVMAP_GUEST_RAM COW views created via MAP_MEM_VM_COPY +
+     * mach_vm_map(copy=TRUE) have no external pager and are admitted safely
+     * (proven on Apple A18 Pro / macOS 27.2.1); external/non-guest-RAM COW
+     * remains strictly refused. */
     if (e->external_pager) {
+        if (e->share_mode == HL_SM_COW || e->shadow_depth) return HL_HVMAP_COW;
         switch (e->share_mode) {
         case HL_SM_SHARED: case HL_SM_TRUESHARED: case HL_SM_SHARED_ALIASED:
             return HL_HVMAP_ALLOW;
@@ -36,10 +40,14 @@ hl_hvmap_verdict hl_hvmap_classify(const hl_hvmap_entry *e, uint64_t flags,
             return HL_HVMAP_FILE_PRIVATE;
         }
     }
+    if (origin != HL_HVMAP_GUEST_RAM &&
+        (e->share_mode == HL_SM_COW || e->shadow_depth))
+        return HL_HVMAP_COW;
     switch (e->share_mode) {
     case HL_SM_PRIVATE: case HL_SM_PRIVATE_ALIASED: case HL_SM_SHARED:
     case HL_SM_TRUESHARED: case HL_SM_SHARED_ALIASED: case HL_SM_LARGE_PAGE:
         return HL_HVMAP_ALLOW;
+    case HL_SM_COW:
     case HL_SM_EMPTY:
         return origin == HL_HVMAP_GUEST_RAM ? HL_HVMAP_ALLOW : HL_HVMAP_UNCLASSIFIED;
     default:
