@@ -190,7 +190,7 @@ let
 
   # Real 32-bit i386 and 64-bit x86_64 Windows Win32 GDI GUI probe binaries.
   wineTestExes = pkgs.stdenvNoCC.mkDerivation {
-    pname = "hyperlinux-wine-gui-probes";
+    pname = "darwin-subsystem-linux-wine-gui-probes";
     version = "0.1.0";
     dontUnpack = true;
     dontConfigure = true;

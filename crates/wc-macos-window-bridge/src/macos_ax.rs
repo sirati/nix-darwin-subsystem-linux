@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::geometry::MacRect;
 
+pub(crate) const WEBKIT_ID: &str = "org.waycompose.safari-webkit";
+
 /// Accessibility notifications registered on every watched PID's `AXObserver`.
 pub const AX_OBSERVED_NOTIFICATIONS: &[&str] = &[
     "AXMoved",
@@ -160,6 +162,18 @@ pub struct AccessibilityStatus {
 
 /// Platform-independent interface for listing, observing, and driving native macOS windows.
 pub trait MacWindowBackend: Send {
+    /// Attach to an already-running application even if it has no visible windows.
+    fn watch_bundle(&mut self, _bundle: &str) {}
+
+    fn open_webkit(
+        &mut self,
+        _url: &str,
+        _display: crate::geometry::DisplayGeometry,
+        _rect: crate::geometry::Rect,
+    ) -> io::Result<u32> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     fn accessibility_status(&self) -> AccessibilityStatus;
 
     fn list_windows(
@@ -314,6 +328,34 @@ impl MockMacWindowBackend {
 }
 
 impl MacWindowBackend for MockMacWindowBackend {
+    fn open_webkit(
+        &mut self,
+        url: &str,
+        display: crate::geometry::DisplayGeometry,
+        rect: crate::geometry::Rect,
+    ) -> io::Result<u32> {
+        let id = self
+            .windows
+            .keys()
+            .max()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.insert_window(NativeWindowInfo {
+            cg_window_id: id,
+            host_pid: std::process::id() as i32,
+            bundle_id: WEBKIT_ID.into(),
+            title: url.into(),
+            quartz_rect: display.kwin_to_quartz(rect),
+            crop_top: 0.0,
+            on_screen: true,
+            active: true,
+            minimized: false,
+        });
+        self.mark_in_process(id);
+        Ok(id)
+    }
+
     fn accessibility_status(&self) -> AccessibilityStatus {
         AccessibilityStatus {
             trusted: self.trusted,
@@ -1692,6 +1734,128 @@ mod macos_impl {
 
     // ----------------------------------------- In-process NSWindow control ---
 
+    #[link(name = "WebKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    use objc2::DefinedClass;
+    use objc2_app_kit::{NSAutoresizingMaskOptions as Mask, NSTextField, NSView};
+    use objc2_foundation::{NSURL, NSURLRequest};
+
+    objc2::define_class!(
+        // SAFETY: NSView supports subclassing and the action uses the
+        // standard AppKit sender signature on the main thread.
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "WaycomposeBrowserView"]
+        #[ivars = Retained<NSView>]
+        struct BrowserView;
+
+        impl BrowserView {
+            #[unsafe(method(navigate:))]
+            fn navigate(&self, sender: &NSTextField) {
+                let _ = self.load(&sender.stringValue().to_string());
+            }
+        }
+    );
+
+    impl BrowserView {
+        fn load(&self, value: &str) -> io::Result<()> {
+            if !crate::kwin_ipc::valid_web_url(value) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let url = NSURL::URLWithString(&NSString::from_str(value))
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let request = NSURLRequest::requestWithURL(&url);
+            // SAFETY: The ivar always owns a WKWebView on the AppKit thread.
+            let nav: *mut AnyObject = unsafe { msg_send![&**self.ivars(), loadRequest: &*request] };
+            if nav.is_null() {
+                return Err(io::Error::other("WebKit rejected navigation"));
+            }
+            Ok(())
+        }
+
+        fn install(mtm: MainThreadMarker, window: &NSWindow, url: &str) -> io::Result<()> {
+            let frame = window
+                .contentView()
+                .ok_or(io::ErrorKind::NotFound)?
+                .bounds();
+            let mut page = frame;
+            page.size.height = (page.size.height - 32.0).max(1.0);
+            // SAFETY: WKWebView inherits NSView. The main thread initializes
+            // it with WebKit's default media and content protection policy.
+            let view: Retained<Self> = unsafe {
+                let config: Retained<AnyObject> = msg_send![class!(WKWebViewConfiguration), new];
+                let alloc: objc2::rc::Allocated<NSView> = msg_send![class!(WKWebView), alloc];
+                let web: Retained<NSView> =
+                    msg_send![alloc, initWithFrame: page, configuration: &*config];
+                let this = Self::alloc(mtm).set_ivars(web);
+                msg_send![super(this), initWithFrame: frame]
+            };
+            let field = NSTextField::textFieldWithString(&NSString::from_str(url), mtm);
+            field.setFrame(NSRect::new(
+                NSPoint::new(4.0, page.size.height + 4.0),
+                NSSize::new((frame.size.width - 8.0).max(1.0), 24.0),
+            ));
+            field.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewMinYMargin);
+            // SAFETY: The parent outlives its field and implements navigate:.
+            unsafe {
+                field.setTarget(Some(&view));
+                field.setAction(Some(objc2::sel!(navigate:)));
+            }
+            view.ivars()
+                .setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+            view.addSubview(view.ivars());
+            view.addSubview(&field);
+            window.setContentView(Some(&view));
+            window.makeFirstResponder(Some(view.ivars()));
+            view.load(url)
+        }
+    }
+
+    fn create_browser(
+        url: &str,
+        display: DisplayGeometry,
+        rect: MacRect,
+    ) -> io::Result<OwnedTestCocoaWindow> {
+        struct Request<'a> {
+            url: &'a str,
+            display: DisplayGeometry,
+            rect: MacRect,
+            result: io::Result<OwnedTestCocoaWindow>,
+        }
+        extern "C" fn create(ctx: *mut c_void) {
+            // SAFETY: Synchronous main-queue dispatch borrows this request exclusively.
+            let req = unsafe { &mut *ctx.cast::<Request<'_>>() };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let owned = OwnedTestCocoaWindow::create_on_main_thread(
+                mtm,
+                "Safari WebKit (Embedded)",
+                WEBKIT_ID,
+                req.rect,
+                req.display,
+            );
+            // SAFETY: owned holds the retained NSWindow and this is the main thread.
+            let window = unsafe { &*(owned.window_ptr as *const NSWindow) };
+            req.result = BrowserView::install(mtm, window, req.url).map(|()| owned);
+        }
+        let mut req = Request {
+            url,
+            display,
+            rect,
+            result: Err(io::Error::other("no AppKit thread")),
+        };
+        let ptr = std::ptr::from_mut(&mut req).cast();
+        if MainThreadMarker::new().is_some() {
+            create(ptr);
+        } else {
+            // SAFETY: dispatch_sync_f completes before req or url can be dropped.
+            unsafe { dispatch_sync_f(&_dispatch_main_q, ptr, create) };
+        }
+        req.result
+    }
+
     /// Shared state for a real self-owned Cocoa `NSWindow` (`--test-cocoa-window`).
     /// Controlled directly via AppKit on the main thread without needing TCC
     /// Accessibility consent.
@@ -1702,6 +1866,7 @@ mod macos_impl {
         title: String,
         display: DisplayGeometry,
         window_ptr: usize,
+        crop_top: f64,
         state: Arc<Mutex<OwnedWindowState>>,
     }
 
@@ -1732,10 +1897,15 @@ mod macos_impl {
                 NSPoint::new(cocoa.x, cocoa.y),
                 NSSize::new(cocoa.width.max(100.0), cocoa.height.max(80.0)),
             );
-            let style = NSWindowStyleMask::Titled
-                | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable;
+            // The Linux WM owns close/resize controls for browser windows.
+            let style = if bundle_id == WEBKIT_ID {
+                NSWindowStyleMask::Titled | NSWindowStyleMask::Miniaturizable
+            } else {
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable
+                    | NSWindowStyleMask::Resizable
+            };
             // SAFETY: The main-thread marker authorizes AppKit allocation and the initializer consumes it.
             let window = unsafe {
                 NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -1751,6 +1921,12 @@ mod macos_impl {
             window.setTitle(&NSString::from_str(title));
             window.makeKeyAndOrderFront(None);
 
+            let crop_top = if bundle_id == WEBKIT_ID {
+                let frame = window.frame();
+                (frame.size.height - window.contentRectForFrameRect(frame).size.height).max(0.0)
+            } else {
+                crate::geometry::DEFAULT_MACOS_TITLEBAR_PT
+            };
             let wn = window.windowNumber();
             let cg_window_id = if wn > 0 { wn as u32 } else { 0x7fff_0001 };
             let raw_ptr = Retained::into_raw(window) as usize;
@@ -1763,6 +1939,7 @@ mod macos_impl {
                 title: title.to_string(),
                 display,
                 window_ptr: raw_ptr,
+                crop_top,
                 state: Arc::new(Mutex::new(OwnedWindowState {
                     quartz_rect: initial_quartz,
                     minimized: false,
@@ -1791,7 +1968,7 @@ mod macos_impl {
                 bundle_id: self.bundle_id.clone(),
                 title: self.title.clone(),
                 quartz_rect: st.quartz_rect,
-                crop_top: crate::geometry::DEFAULT_MACOS_TITLEBAR_PT,
+                crop_top: self.crop_top,
                 on_screen: !st.minimized,
                 minimized: st.minimized,
                 active: st.active,
@@ -1917,25 +2094,54 @@ mod macos_impl {
     /// via AppKit and delegates external macOS app windows to [`MacOsAxBackend`].
     pub struct HybridMacBackend {
         ax: MacOsAxBackend,
-        owned_test_window: Option<OwnedTestCocoaWindow>,
+        owned: HashMap<u32, OwnedTestCocoaWindow>,
     }
 
     impl HybridMacBackend {
         pub fn new(primary_screen_height: f64, owned_test_window: Option<OwnedTestCocoaWindow>) -> Self {
             Self {
                 ax: MacOsAxBackend::new(primary_screen_height),
-                owned_test_window,
+                owned: owned_test_window
+                    .into_iter()
+                    .map(|w| (w.cg_window_id(), w))
+                    .collect(),
             }
         }
 
         fn matches_owned(&self, cg_window_id: u32) -> Option<&OwnedTestCocoaWindow> {
-            self.owned_test_window
-                .as_ref()
-                .filter(|w| w.cg_window_id() == cg_window_id)
+            self.owned.get(&cg_window_id)
         }
     }
 
     impl MacWindowBackend for HybridMacBackend {
+        fn watch_bundle(&mut self, bundle: &str) {
+            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                &NSString::from_str(bundle),
+            );
+            for app in apps.iter() {
+                let pid = app.processIdentifier();
+                if pid > 0 {
+                    let _ = self.ax.watch_pid(pid);
+                }
+            }
+        }
+
+        fn open_webkit(
+            &mut self,
+            url: &str,
+            display: DisplayGeometry,
+            rect: crate::geometry::Rect,
+        ) -> io::Result<u32> {
+            let window = create_browser(url, display, display.kwin_to_quartz(rect))?;
+            let id = window.cg_window_id();
+            window.apply_quartz_geometry(crate::geometry::apply_crop_top_to_quartz(
+                display.kwin_to_quartz(rect),
+                window.crop_top,
+            ));
+            self.owned.insert(id, window);
+            Ok(id)
+        }
+
         fn accessibility_status(&self) -> AccessibilityStatus {
             self.ax.accessibility_status()
         }
@@ -1946,12 +2152,9 @@ mod macos_impl {
             filter_bundles: &[String],
         ) -> io::Result<Vec<NativeWindowInfo>> {
             let mut list = self.ax.list_windows(filter_pids, filter_bundles)?;
-            if let Some(owned) = &self.owned_test_window
-                && let Some(info) = owned.info()
-                && !list.iter().any(|w| w.cg_window_id == info.cg_window_id)
-            {
-                list.push(info);
-            }
+            list.retain(|info| !self.owned.contains_key(&info.cg_window_id));
+            list.extend(self.owned.values().filter_map(OwnedTestCocoaWindow::info));
+
             Ok(list)
         }
 
@@ -2021,7 +2224,7 @@ mod macos_impl {
         }
 
         fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
-            if let Some(owned) = self.matches_owned(cg_window_id) {
+            if let Some(owned) = self.owned.remove(&cg_window_id) {
                 owned.apply_close();
                 return Ok(());
             }
@@ -2029,8 +2232,8 @@ mod macos_impl {
         }
 
         fn window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> f64 {
-            if self.matches_owned(cg_window_id).is_some() {
-                return crate::geometry::DEFAULT_MACOS_TITLEBAR_PT;
+            if let Some(window) = self.matches_owned(cg_window_id) {
+                return window.crop_top;
             }
             self.ax.window_crop_top(cg_window_id, host_pid)
         }

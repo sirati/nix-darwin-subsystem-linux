@@ -2443,7 +2443,11 @@ impl<B: BluetoothBackend> BluezService<B> {
     /// Process a raw D-Bus wire frame and return encoded reply + signal frames.
     pub fn handle_raw(&mut self, raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let msg = DbusMessage::decode(raw)?;
-        let out = self.handle_message(&msg);
+        let mut out = match msg.member.as_deref() {
+            Some("GetManagedObjects" | "Get" | "GetAll") => self.refresh_from_backend(),
+            _ => Vec::new(),
+        };
+        out.extend(self.handle_message(&msg));
         Ok(out.into_iter().map(|m| m.encode()).collect())
     }
 

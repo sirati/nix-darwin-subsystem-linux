@@ -164,6 +164,7 @@ impl Switch {
     }
     /// A binding is always interpreted inside the caller's namespace.
     pub fn bound_path(&self, id: u64, ip: IpAddr, index: u32) -> Result<Path> {
+        let ip = ip.to_canonical();
         if index == 0 {
             return self.path(id, ip);
         }
@@ -185,6 +186,9 @@ impl Switch {
         Ok(self.bridge(i).map_or((ns, idx), |(n, b)| (n, b.index)))
     }
     pub fn path(&self, id: u64, ip: IpAddr) -> Result<Path> {
+        // Dual-stack sockets use the IPv4 routing table for mapped peers.
+        // Canonicalize before local delivery and bridge policy checks too.
+        let ip = ip.to_canonical();
         let s = self.snapshot(id)?;
         if let Some(i) = s.interfaces.iter().find(|i| i.owns(ip)) {
             return Ok(Path::Local(id, i.index));

@@ -29,7 +29,8 @@ static int getpeereid(int fd, uid_t *uid, gid_t *gid) {
     return 0;
 }
 #endif
-static const char *hl_ns_net_suffix(void) { return ""; }
+static const char *suffix = "";
+static const char *hl_ns_net_suffix(void) { return suffix; }
 /* RPC */
 
 #define LINUX_O_WRONLY O_WRONLY
@@ -103,4 +104,47 @@ int request(uint64_t id, const void *msg, size_t len, uint8_t *wire) {
     close(pair[0]);
     close(pair[1]);
     return size;
+}
+
+#include <netinet/in.h>
+#define IP_BOUND_IF 0
+#define IPV6_BOUND_IF 0
+#define LINUX_EFAULT EFAULT
+#define LINUX_EPROTO EPROTO
+#define LINUX_EBADF EBADF
+#define LINUX_EOPNOTSUPP EOPNOTSUPP
+typedef int guest_t;
+typedef struct { int host_fd, desc, owns_host_fd; } hl_fd_ref_t;
+static int guest_read(guest_t *g, uint64_t addr, void *out, size_t n) {
+    (void)g;
+    memcpy(out, (const void *)addr, n);
+    return 0;
+}
+static int net_reserve(hl_fd_ref_t *ref, uint64_t id, const uint8_t *wire) {
+    (void)ref; (void)id; (void)wire;
+    return -EINVAL;
+}
+typedef uint64_t *hv_vcpu_t;
+static uint64_t regs[9];
+static struct { int vcpu_valid; hv_vcpu_t vcpu; } thread = {1, regs}, *current_thread = &thread;
+enum { HV_REG_X3 = 3, HV_REG_X4, HV_REG_X5, HV_REG_X8 = 8, SYS_sendto = 206 };
+static int hv_vcpu_get_reg(hv_vcpu_t cpu, int reg, uint64_t *out) {
+    *out = cpu[reg];
+    return 0;
+}
+/* INET */
+int64_t dial(int fd, const void *sa, int size, const char *data) {
+    hl_fd_ref_t ref = {.host_fd = fd, .desc = 1};
+    suffix = "-net123";
+    regs[8] = SYS_sendto;
+    regs[4] = (uint64_t)sa;
+    regs[5] = size;
+    int64_t rc = data ? net_sendto(NULL, &ref, (uint64_t)data, strlen(data))
+                      : net_inet(NULL, &ref, (uint64_t)sa, size, 1, NULL);
+    suffix = "";
+    return rc;
+}
+int policy(int internal) {
+    uint8_t data[] = { internal, 'p','o','d','m','a','n','1' };
+    return net_rpc(0, 21, data, sizeof(data), NULL, 0, NULL);
 }

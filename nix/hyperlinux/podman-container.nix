@@ -1,6 +1,6 @@
 # Full ARM64 Linux Podman + crun + conmon container sysroot, hermetic
 # multi-user NixOS OCI test image (nix-daemon + nixbld1..4 + setpriv),
-# product launcher (`hyperlinux-podman`), and bounded verification test
+# product launcher (`darwin-subsystem-linux-podman`), and bounded verification test
 # for MacBook Neo (arm64).
 # Cross-assembled on Linux; zero compilation on macOS, zero Linux VM.
 { pkgs, guestApps, native, hl, hlContainerTools }:
@@ -41,7 +41,7 @@ let
   podmanClosure = pkgs.closureInfo { rootPaths = podmanPackages; };
   nixosImageClosure = pkgs.closureInfo { rootPaths = nixosImagePackages; };
 
-  upstreamRoots = pkgs.writeText "hyperlinux-podman-upstream-roots" (
+  upstreamRoots = pkgs.writeText "darwin-subsystem-linux-podman-upstream-roots" (
     lib.concatMapStringsSep "\n" (p: "${p}") upstreamPackages + "\n"
   );
 
@@ -644,7 +644,7 @@ let
   # Product launcher wrapper: runs arbitrary `podman` commands natively under
   # `hl` + `wc-hl-manager` + `HL_VIRTUAL_ROOT=1` with live `/etc/resolv.conf`.
   mkLauncher = program: pkgs.writeTextFile {
-    name = "hyperlinux-podman-bin";
+    name = "darwin-subsystem-linux-podman-bin";
     executable = true;
     text = ''
       #!${native.bashNonInteractive}/bin/bash
@@ -695,7 +695,7 @@ let
           sleep 0.05
         done
         [[ -S "$mgr_sock" ]] || {
-          echo "hyperlinux-podman: wc-hl-manager failed to open $mgr_sock" >&2
+          echo "darwin-subsystem-linux-podman: wc-hl-manager failed to open $mgr_sock" >&2
           cat "$session/hl-podman-manager.$$.log" >&2 || true
           exit 1
         }
@@ -711,13 +711,13 @@ let
   };
 
   podmanLauncherScript = mkLauncher "${guestApps.podman}/bin/podman";
-  bashLauncher = pkgs.runCommand "hyperlinux-bash" { } ''
-    install -Dm755 ${mkLauncher "${guestApps.bashInteractive}/bin/bash"} "$out/bin/hyperlinux-bash"
+  bashLauncher = pkgs.runCommand "darwin-subsystem-linux-bash" { } ''
+    install -Dm755 ${mkLauncher "${guestApps.bashInteractive}/bin/bash"} "$out/bin/darwin-subsystem-linux-bash"
   '';
-  podmanLauncher = pkgs.runCommand "hyperlinux-podman" { } ''
+  podmanLauncher = pkgs.runCommand "darwin-subsystem-linux-podman" { } ''
     mkdir -p "$out/bin"
-    cp ${podmanLauncherScript} "$out/bin/hyperlinux-podman"
-    chmod +x "$out/bin/hyperlinux-podman"
+    cp ${podmanLauncherScript} "$out/bin/darwin-subsystem-linux-podman"
+    chmod +x "$out/bin/darwin-subsystem-linux-podman"
     cp ${upstreamRoots} "$out/upstream-roots"
   '';
 
@@ -803,10 +803,10 @@ let
     '';
   };
 
-  testPodmanNixosDaemon = pkgs.runCommand "hyperlinux-podman-test" { } ''
+  testPodmanNixosDaemon = pkgs.runCommand "darwin-subsystem-linux-podman-test" { } ''
     mkdir -p "$out/bin"
-    cp ${testPodmanNixosDaemonScript} "$out/bin/hyperlinux-podman-test"
-    chmod +x "$out/bin/hyperlinux-podman-test"
+    cp ${testPodmanNixosDaemonScript} "$out/bin/darwin-subsystem-linux-podman-test"
+    chmod +x "$out/bin/darwin-subsystem-linux-podman-test"
     cp ${upstreamRoots} "$out/upstream-roots"
   '';
 in {
@@ -819,9 +819,9 @@ in {
     testPodmanNixosDaemon
     testPodmanNixosDaemonScript
     upstreamRoots;
-  "hyperlinux-podman" = podmanLauncher;
+  "darwin-subsystem-linux-podman" = podmanLauncher;
   podmanApp = {
     type = "app";
-    program = "${podmanLauncher}/bin/hyperlinux-podman";
+    program = "${podmanLauncher}/bin/darwin-subsystem-linux-podman";
   };
 }

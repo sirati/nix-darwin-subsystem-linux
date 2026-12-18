@@ -742,6 +742,52 @@ mod tests {
     // ----------------------------- Proxy lifecycle & on-demand capture ---
 
     #[test]
+    fn webkit_rpc_maps_a_wayland_toplevel_with_both_decoration_modes() {
+        for server_decorations in [false, true] {
+            let (proxy, comp, state) = spawn_mock_proxy_with(true, true, server_decorations, true);
+            let mut bridge = WindowBridge::new(
+                DisplayGeometry::default(),
+                WindowReconciler::default(),
+                Some(proxy),
+                MockMacWindowBackend::new(),
+                MockCaptureBackend::new(),
+            );
+            let now = Instant::now();
+            let reply = bridge.handle_ipc(
+                crate::kwin_ipc::IpcMessage::parse_line(
+                    r#"{"cmd":"open_webkit","url":"https://example.org/path"}"#,
+                ),
+                now,
+            );
+            assert!(reply.contains("\"ok\":true"));
+            comp.lock().unwrap().pump_once().unwrap();
+            bridge.step(now).unwrap();
+            comp.lock().unwrap().pump_once().unwrap();
+            let app_id = "macos-org.waycompose.safari-webkit";
+            assert!(
+                state
+                    .lock()
+                    .unwrap()
+                    .app_ids
+                    .values()
+                    .any(|id| id == app_id)
+            );
+            let id = bridge.window_by_app_id(app_id).unwrap().cg_window_id;
+            assert_eq!(
+                bridge.mac_backend().window(id).unwrap().title,
+                "https://example.org/path"
+            );
+            bridge.set_recording_active(true).unwrap();
+            assert_eq!(bridge.capture_backend().start_calls, 0);
+            let paints = bridge.proxy().unwrap().csd_paint_count(id);
+            bridge.step(now + Duration::from_secs(30)).unwrap();
+            assert_eq!(bridge.proxy().unwrap().csd_paint_count(id), paints);
+            bridge.handle_kwin_close(id).unwrap();
+            assert_eq!(bridge.tracked_window_count(), 0);
+        }
+    }
+
+    #[test]
     fn proxy_lifecycle_no_render_plane_then_zero_copy_on_demand_and_teardown() {
         let (proxy, comp, state) = spawn_mock_proxy(true, true);
         assert!(proxy.uses_single_pixel_no_render_plane());

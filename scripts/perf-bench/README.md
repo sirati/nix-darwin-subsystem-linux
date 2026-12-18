@@ -51,21 +51,21 @@ FrameTime, which are kept as reported.
   `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` with a discoverable Vulkan loader,
   or set `BENCH_VULKAN_LIB` to an absolute loader or driver dylib.
   The first enumerated device is used. Check device_name and driver_info.
-* **hl-linux** reuses the installed hyperlinux-firefox mk-app runner and a live
+* **hl-linux** reuses the installed darwin-subsystem-linux-firefox mk-app runner and a live
   Wayland session. It supplies sv_icd.json, SV_SOCKET, SV_BELL and the guest
   filesystem. If auto-discovery fails, set `BENCH_HL_EXEC` to a shell-quoted
-  argv prefix, e.g. `/nix/store/.../bin/hyperlinux-firefox-runner /Users/.../Library/Caches/waycompose/session-501`.
+  argv prefix, e.g. `/nix/store/.../bin/darwin-subsystem-linux-firefox-runner /Users/.../Library/Caches/waycompose/session-501`.
   It must accept the guest executable and arguments. The prebuilt Linux ELF
   uses the interpreter and RUNPATH from papa's arm64 vkmark package. Deploy
   that package closure with the matching stack. Optional overrides are
   `BENCH_HL_VULKAN_LIB`, `BENCH_HL_VK` (guest-visible path) and `BENCH_MAC_VK`.
 * **mac-firefox** launches /Applications/Firefox.app/Contents/MacOS/firefox.
-  **hl-firefox** launches ~/.local/bin/hyperlinux-firefox. Override with
+  **hl-firefox** launches ~/.local/bin/darwin-subsystem-linux-firefox. Override with
   `BENCH_MAC_FIREFOX` or `BENCH_HL_FIREFOX`. Each gets a disposable HOME,
   XDG paths and explicit -profile. The HyperLinux wrapper needs a running
   Waycompose session. The temporary HOME links only its session directory.
 * **android-vk**, **android-apk** and **android-browser** require an already
-  booted hyperlinux-lepton. Set `BENCH_LEPTON` for a nonstandard launcher.
+  booted darwin-subsystem-linux-lepton. Set `BENCH_LEPTON` for a nonstandard launcher.
   The shell must have access to Android services, logcat and host loopback.
   The runner follows HL_ANDROID_DIR and HL_ANDROID_DATA for staging through
   /data/local/tmp. The standalone ELF uses Android libvulkan.so. The APK

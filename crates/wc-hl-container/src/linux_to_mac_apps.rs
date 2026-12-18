@@ -133,7 +133,7 @@ pub struct MacAppSeparationConfig {
     /// Search roots for resolving Linux icon theme names (e.g. `/usr/share/icons`).
     pub icon_search_dirs: Vec<PathBuf>,
     /// Optional explicit host launcher overrides keyed by `app_id`, `desktop_id`,
-    /// or `"*"` (e.g. `"firefox" => "/Users/.../.local/bin/hyperlinux-firefox"`).
+    /// or `"*"` (e.g. `"firefox" => "/Users/.../.local/bin/darwin-subsystem-linux-firefox"`).
     pub host_launchers: BTreeMap<String, String>,
 }
 
@@ -2252,7 +2252,7 @@ X-Waycompose-MacOS-App=true
         let mut launchers = BTreeMap::new();
         launchers.insert(
             "firefox".to_string(),
-            "/Users/sirati/.local/bin/hyperlinux-firefox".to_string(),
+            "/Users/sirati/.local/bin/darwin-subsystem-linux-firefox".to_string(),
         );
 
         let cfg = MacAppSeparationConfig {
@@ -2288,7 +2288,7 @@ X-Waycompose-MacOS-App=true
         let plist_text = String::from_utf8(plist_bytes.clone()).unwrap();
         assert!(plist_text.contains("<key>CFBundleExecutable</key>\n\t<string>wc-hl-face</string>"));
         assert!(plist_text.contains(
-            "<key>WaycomposeHostLauncher</key>\n\t<string>/Users/sirati/.local/bin/hyperlinux-firefox</string>"
+            "<key>WaycomposeHostLauncher</key>\n\t<string>/Users/sirati/.local/bin/darwin-subsystem-linux-firefox</string>"
         ));
         assert!(plist_text.contains("<key>CFBundleIconFile</key>\n\t<string>AppIcon.icns</string>"));
         let parsed = macos_apps::parse_info_plist(&plist_bytes).unwrap();
@@ -2306,11 +2306,11 @@ X-Waycompose-MacOS-App=true
         assert_eq!(actions.len(), 2);
         assert_eq!(
             actions[0].host_launcher.as_deref(),
-            Some("/Users/sirati/.local/bin/hyperlinux-firefox")
+            Some("/Users/sirati/.local/bin/darwin-subsystem-linux-firefox")
         );
         assert_eq!(
             actions[1].host_launcher.as_deref(),
-            Some("/Users/sirati/.local/bin/hyperlinux-firefox")
+            Some("/Users/sirati/.local/bin/darwin-subsystem-linux-firefox")
         );
 
         // Re-syncing identical Mach-O binary is a no-op (unchanged_bundles == 1).

@@ -36,7 +36,7 @@ let
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.stdenv.cc}/bin/cc";
   };
   backend = t.rustPlatform.buildRustPackage {
-    pname = "wc-hyperlinux-backend"; version = "0.1.0";
+    pname = "darwin-subsystem-linux-backend"; version = "0.1.0";
     src = project; cargoLock.lockFile = ../../Cargo.lock;
     cargoBuildFlags = [ "-p" "wc-hyperlinux" "--lib" "--bin" "wc-hl-shared-peer" ];
     env = rustEnv; doCheck = false; dontStrip = true;
@@ -50,7 +50,7 @@ let
   };
   inherit (graphics) hostTools gpuFixtureTools kosmickrisp guestIcd session;
   hl = t.stdenv.mkDerivation {
-    pname = "hl-waycompose"; version = "0.3.0-rc2";
+    pname = "darwin-subsystem-linux-runtime"; version = "0.3.0-rc2";
     src = import ./source.nix;
     patches = runtimeInputs.patches;
     nativeBuildInputs = [ pkgs.gnumake pkgs.python3 pkgs.rcodesign ];
@@ -295,7 +295,13 @@ let
     nativeBash = native.bashNonInteractive;
     sessionServices = session.package;
   };
-  firefox = mkApp { name = "hyperlinux-firefox"; program = guestApps.firefox; };
+  firefox = mkApp { name = "darwin-subsystem-linux-firefox"; program = guestApps.firefox; };
+  # On Wayland Qt 6.11's generic Unix theme uses QDBusTrayIcon on the
+  # session bus supplied by mkApp, including when the watcher starts late.
+  copyq = mkApp {
+    name = "darwin-subsystem-linux-copyq";
+    program = guestApps.copyq;
+  };
   # The fixture uses only this sysroot; it starts its own compositor and hl.
   # Stock, unmodified third-party Wayland GPU clients from the same app set.
   stockVkmark = guestApps.vkmark;
@@ -309,14 +315,14 @@ let
   waylandGpuFixtureRoot = waylandGpuFixture.root;
   waylandGpuFixtureRunner = waylandGpuFixture.runner;
   waylandGpuController = pkgs.writeTextFile {
-    name = "hl-wayland-gpu-fixture"; executable = true;
-    destination = "/bin/hl-wayland-gpu-fixture";
+    name = "darwin-subsystem-linux-gpu-fixture"; executable = true;
+    destination = "/bin/darwin-subsystem-linux-gpu-fixture";
     text = lib.replaceStrings
-      [ "#!/bin/bash" "@HL@" "@TOOLS@" "@RUNNER@" "@CLIENTS@" "@KK@" "@LOADER@" "@GLMARK2@" "@VKMARK@" "@CHECK@" ]
+      [ "#!/bin/bash" "@HL@" "@TOOLS@" "@RUNNER@" "@CLIENTS@" "@KK@" "@LOADER@" "@GLMARK2@" "@VKMARK@" "@CHECK@" "Usage: hl-wayland-gpu-fixture" ]
       [ "#!${native.bashNonInteractive}/bin/bash" "${hl}" "${gpuFixtureTools}" "${waylandGpuFixtureRunner}"
         "${waylandGpuClients}" "${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"
         "${native.vulkan-loader}/lib/libvulkan.1.dylib" "${stockGlmark2}" "${stockVkmark}"
-        "${../../scripts/hl-wayland-gpu-check.sh}" ]
+        "${../../scripts/hl-wayland-gpu-check.sh}" "Usage: darwin-subsystem-linux-gpu-fixture" ]
       (builtins.readFile ./wayland-gpu-fixture.sh);
   };
   probeClient = guest.callPackage ./client-probe.nix { };
@@ -524,12 +530,12 @@ let
   socketClient = guest.callPackage ./client-probe.nix {
     programName = "hl-socket-client"; source = ./socket-client.c;
   };
-  probeRoot = pkgs.runCommand "hyperlinux-probe-sysroot" {} ''
+  probeRoot = pkgs.runCommand "darwin-subsystem-linux-probe-sysroot" {} ''
     mkdir -p "$out/lib"
     ln -s ${guest.glibc}/lib/ld-linux-aarch64.so.1 "$out/lib/ld-linux-aarch64.so.1"
   '';
   probeRunner = pkgs.writeTextFile {
-    name = "hyperlinux-probe-runner"; executable = true;
+    name = "darwin-subsystem-linux-probe-runner"; executable = true;
     text = ''
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
@@ -543,8 +549,8 @@ let
     '';
   };
   probe = pkgs.writeTextFile {
-    name = "hyperlinux-shared-probe"; executable = true;
-    destination = "/bin/hyperlinux-shared-probe";
+    name = "darwin-subsystem-linux-shared-probe"; executable = true;
+    destination = "/bin/darwin-subsystem-linux-shared-probe";
     text = ''
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
@@ -592,7 +598,7 @@ let
     pname = "wc-hl-container-tools"; version = "0.1.0";
     src = project; cargoLock.lockFile = ../../Cargo.lock;
     cargoBuildFlags = [
-      "-p" "wc-hl-container" "--bin" "wc-hl-manager"
+      "-p" "wc-hl-container" "--bin" "wc-hl-manager" "--bin" "wc-macos-hw-dbus"
       "-p" "wc-macos-window-bridge" "--bin" "wc-macos-window-bridge"
       "-p" "wc-net-broker" "--bin" "wc-net-broker" "--bin" "wc-net-iface"
       "-p" "wc-neo-testrunner" "--bin" "wc-neo-testrunner"
@@ -601,7 +607,7 @@ let
     installPhase = ''
       mkdir -p "$out/bin"
       release=target/aarch64-apple-darwin/release
-      cp "$release/wc-hl-manager" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
+      cp "$release/wc-hl-manager" "$release/wc-macos-hw-dbus" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
         "$release/wc-net-broker" "$release/wc-net-iface" "$out/bin/"
       for program in "$out"/bin/*; do
         ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$program"
@@ -786,17 +792,17 @@ PLIST
   podmanContainer = import ./podman-container.nix {
     inherit pkgs guestApps native hl hlContainerTools;
   };
-  neoTestManifest = pkgs.writeText "hyperlinux-neo-suite.manifest" ''
+  neoTestManifest = pkgs.writeText "darwin-subsystem-linux-neo-suite.manifest" ''
     # name	timeout_secs	risk	command
     hl-cross-box-eventfd-inotify	35	medium	${desktopContainer.testCrossBoxEventfdInotify}
     hl-lepton-binder-ashmem-arm64	35	medium	${desktopContainer.testLeptonBinderAshmem}
     hl-dbus-unmodified-cross-box	35	medium	${desktopContainer.testDbusUnmodified}
     hl-pipewire-unmodified-cross-box	35	medium	${desktopContainer.testPipewireUnmodified}
     hl-systemd-unmodified	45	medium	${desktopContainer.testSystemdUnmodified}
-    hl-zero-copy-gpu-vulkan	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture vulkan
-    hl-zero-copy-gpu-egl	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture egl
-    hl-zero-copy-gpu-glmark2	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture glmark2
-    hl-zero-copy-gpu-vkmark	45	medium	${waylandGpuController}/bin/hl-wayland-gpu-fixture vkmark
+    hl-zero-copy-gpu-vulkan	45	medium	${waylandGpuController}/bin/darwin-subsystem-linux-gpu-fixture vulkan
+    hl-zero-copy-gpu-egl	45	medium	${waylandGpuController}/bin/darwin-subsystem-linux-gpu-fixture egl
+    hl-zero-copy-gpu-glmark2	45	medium	${waylandGpuController}/bin/darwin-subsystem-linux-gpu-fixture glmark2
+    hl-zero-copy-gpu-vkmark	45	medium	${waylandGpuController}/bin/darwin-subsystem-linux-gpu-fixture vkmark
     hl-xwayland-satellite-x11	45	medium	${desktopContainer.testXwaylandSatellite}
     hl-kwin-wayland-compositor	55	medium	${desktopContainer.testKwinWayland}
     hl-macos-apps-desktop-bridge	35	medium	${desktopContainer.testMacosAppsDesktopBridge}
@@ -805,12 +811,12 @@ PLIST
     hl-lepton-android13-gapps-apps	300	medium	${desktopContainer.testLeptonAndroid13GappsApps}
   '';
   neoTestSuite = pkgs.writeTextFile {
-    name = "hyperlinux-neo-suite"; executable = true;
-    destination = "/bin/hyperlinux-neo-suite";
+    name = "darwin-subsystem-linux-neo-suite"; executable = true;
+    destination = "/bin/darwin-subsystem-linux-neo-suite";
     text = ''
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
-      LOG_PATH="''${HL_NEO_LOG:-/tmp/hyperlinux-neo-suite.jsonl}"
+      LOG_PATH="''${HL_NEO_LOG:-/tmp/darwin-subsystem-linux-neo-suite.jsonl}"
       EXTRA_ARGS=("$@")
       exec ${hlContainerTools}/bin/wc-neo-testrunner \
         --manifest ${neoTestManifest} \
@@ -823,7 +829,7 @@ PLIST
   };
 in {
   inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer podmanContainer arm32Qemu;
-  inherit hl backend hostTools kosmickrisp session compositor firefox probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
-  hyperlinux-podman = podmanContainer.podmanLauncher;
-  hyperlinux-podman-test = podmanContainer.testPodmanNixosDaemon;
+  inherit hl backend hostTools kosmickrisp session compositor firefox copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
+  darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;
+  darwin-subsystem-linux-podman-test = podmanContainer.testPodmanNixosDaemon;
 }

@@ -26,7 +26,7 @@ Usage: setup-waycompose-user.sh [OPTIONS] [username]
 Options:
   --user <name>     Target macOS username (default: waycompose-linux)
   --de <path>       Desktop launcher path inside target user's LaunchAgent
-                    (default: /Users/<username>/.local/bin/hyperlinux-gnome)
+                    (default: /Users/<username>/.local/bin/darwin-subsystem-linux-gnome)
   --dry-run         Print all actions without modifying the system
   --uninstall       Remove LaunchAgent plist and scoped sudoers rule
   --delete-user     With --uninstall, also remove the macOS user via sysadminctl
@@ -158,7 +158,7 @@ fi
 
 TARGET_HOME="/Users/$TARGET_USER"
 if [[ -z "$DE_LAUNCHER" ]]; then
-  DE_LAUNCHER="$TARGET_HOME/.local/bin/hyperlinux-gnome"
+  DE_LAUNCHER="$TARGET_HOME/.local/bin/darwin-subsystem-linux-gnome"
 fi
 PLIST_PATH="$TARGET_HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 

@@ -44,6 +44,8 @@ let
     guestApps.systemd
     guestApps.accountsservice
     guestApps.upower
+    guestApps.networkmanager
+    guestApps.gnome-bluetooth
     guestApps.polkit.out
     guestApps.polkit.bin
     guestApps.xwayland
@@ -84,7 +86,7 @@ let
 
   closure = pkgs.closureInfo { rootPaths = gnomeCorePackages; };
 
-  upstreamRoots = pkgs.writeText "hyperlinux-gnome-upstream-roots" (
+  upstreamRoots = pkgs.writeText "darwin-subsystem-linux-gnome-upstream-roots" (
     lib.concatMapStringsSep "\n" (p: "${p}") upstreamPackages + "\n"
   );
 
@@ -243,6 +245,12 @@ let
         <allow user="*"/>
         <deny own="*"/>
         <deny send_type="method_call"/>
+        <!-- Native peers map to virtual root, which already has ownership below. -->
+        <allow send_destination="org.freedesktop.NetworkManager"/>
+        <allow send_destination="org.bluez"/>
+        <allow send_destination="org.freedesktop.UPower.PowerProfiles"/>
+        <allow send_destination="net.hadess.PowerProfiles"/>
+        <allow send_destination="net.reactivated.Fprint"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -403,6 +411,8 @@ let
     "${guestApps.tinysparql}/lib/girepository-1.0"
     "${guestApps.accountsservice}/lib/girepository-1.0"
     "${guestApps.upower}/lib/girepository-1.0"
+    "${guestApps.networkmanager}/lib/girepository-1.0"
+    "${guestApps.gnome-bluetooth}/lib/girepository-1.0"
     "${guestApps.polkit.out}/lib/girepository-1.0"
   ];
 
@@ -1491,7 +1501,7 @@ let
   #    with the Waycompose session mode, animations ON, Xwayland ON, all
   #    upstream GSD/portal/dconf/gvfs/pipewire/wireplumber/keyring/at-spi2 units).
   gnomeLauncherScript = pkgs.writeTextFile {
-    name = "hyperlinux-gnome-bin";
+    name = "darwin-subsystem-linux-gnome-bin";
     executable = true;
     text = ''
       #!${native.bashNonInteractive}/bin/bash
@@ -1579,17 +1589,17 @@ let
       mgr_pid=$!
       echo "$mgr_pid" > "$session/wc-hl-gnome.mgr.pid"
 
-      bridge_pid= sysdbus_pid= systemd1_pid= logind_pid= session_leader_pid= accounts_pid= upower_pid= polkit_pid= systemd_pid= session_pid=
+      bridge_pid= hw_dbus_pid= sysdbus_pid= systemd1_pid= logind_pid= session_leader_pid= accounts_pid= upower_pid= polkit_pid= systemd_pid= session_pid=
       cleanup() {
         local status=$?
         set +e
         trap - EXIT INT TERM
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$sysdbus_pid" "$mgr_pid"; do
+        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
         for _ in $(seq 1 15); do
           alive=0
-          for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$sysdbus_pid" "$mgr_pid"; do
+          for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
             if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
               alive=1
               break
@@ -1598,10 +1608,10 @@ let
           [[ "$alive" == "0" ]] && break
           sleep 0.1
         done
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$sysdbus_pid" "$mgr_pid"; do
+        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
         done
-        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$sysdbus_pid" "$mgr_pid"; do
+        for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
         done
         rm -f "$session/wc-hl-gnome.mgr.pid" "$mgr_sock" "$bridge_sock" \
@@ -1654,9 +1664,24 @@ let
         sleep 0.05
       done
       [[ -S "$session/run/dbus/system_bus_socket" ]] || {
-        echo "hyperlinux-gnome: system dbus-daemon did not create /run/dbus/system_bus_socket" >&2
+        echo "darwin-subsystem-linux-gnome: system dbus-daemon did not create /run/dbus/system_bus_socket" >&2
         exit 1
       }
+
+      # Own both names before Shell initializes its NMClient and BlueZ proxies.
+      hw_log="$session/hl-gnome-hw-dbus.log"
+      : > "$hw_log"
+      ${hlContainerTools}/bin/wc-macos-hw-dbus \
+        --system-bus "$session/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      hw_dbus_pid=$!
+      for _ in $(seq 1 100); do
+        grep -qx ready "$hw_log" && break
+        kill -0 "$hw_dbus_pid" 2>/dev/null || break
+        sleep 0.05
+      done
+      if ! grep -qx ready "$hw_log"; then
+        echo "darwin-subsystem-linux-gnome: hardware bridge unavailable, see $hw_log" >&2
+      fi
 
       # 2b. Lightweight org.freedesktop.systemd1 system-bus responder so
       #     unmodified systemd-logind's StartUnit / StartTransientUnit calls
@@ -1750,7 +1775,7 @@ let
         sleep 0.1
       done
       [[ -S "$gnome_runtime/bus" ]] || {
-        echo "hyperlinux-gnome: systemd --user did not open session D-Bus at $gnome_runtime/bus" >&2
+        echo "darwin-subsystem-linux-gnome: systemd --user did not open session D-Bus at $gnome_runtime/bus" >&2
         exit 1
       }
 
@@ -1804,10 +1829,10 @@ let
     '';
   };
 
-  gnomeLauncher = pkgs.runCommand "hyperlinux-gnome" { } ''
+  gnomeLauncher = pkgs.runCommand "darwin-subsystem-linux-gnome" { } ''
     mkdir -p "$out/bin"
-    cp ${gnomeLauncherScript} "$out/bin/hyperlinux-gnome"
-    chmod +x "$out/bin/hyperlinux-gnome"
+    cp ${gnomeLauncherScript} "$out/bin/darwin-subsystem-linux-gnome"
+    chmod +x "$out/bin/darwin-subsystem-linux-gnome"
     cp ${upstreamRoots} "$out/upstream-roots"
   '';
 
@@ -1962,10 +1987,10 @@ let
     '';
   };
 
-  testGnomeHeadless = pkgs.runCommand "hyperlinux-gnome-test" { } ''
+  testGnomeHeadless = pkgs.runCommand "darwin-subsystem-linux-gnome-test" { } ''
     mkdir -p "$out/bin"
-    cp ${testGnomeHeadlessScript} "$out/bin/hyperlinux-gnome-test"
-    chmod +x "$out/bin/hyperlinux-gnome-test"
+    cp ${testGnomeHeadlessScript} "$out/bin/darwin-subsystem-linux-gnome-test"
+    chmod +x "$out/bin/darwin-subsystem-linux-gnome-test"
     cp ${upstreamRoots} "$out/upstream-roots"
   '';
 in {
@@ -1978,6 +2003,6 @@ in {
     upstreamRoots;
   gnomeApp = {
     type = "app";
-    program = "${gnomeLauncher}/bin/hyperlinux-gnome";
+    program = "${gnomeLauncher}/bin/darwin-subsystem-linux-gnome";
   };
 }

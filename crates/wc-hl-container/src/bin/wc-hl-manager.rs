@@ -565,7 +565,7 @@ mod tests {
             "--linux-icon-dirs",
             "/nix/store/firefox/share/icons:/usr/share/icons",
             "--host-launcher",
-            "firefox=/Users/test/.local/bin/hyperlinux-firefox",
+            "firefox=/Users/test/.local/bin/darwin-subsystem-linux-firefox",
         ]
         .into_iter()
         .map(String::from);
@@ -594,7 +594,7 @@ mod tests {
         );
         assert_eq!(
             parsed.host_launchers.get("firefox").map(String::as_str),
-            Some("/Users/test/.local/bin/hyperlinux-firefox")
+            Some("/Users/test/.local/bin/darwin-subsystem-linux-firefox")
         );
 
         let cfg = build_separation_config(
@@ -614,7 +614,7 @@ mod tests {
         );
         assert_eq!(
             cfg.host_launchers.get("firefox").map(String::as_str),
-            Some("/Users/test/.local/bin/hyperlinux-firefox")
+            Some("/Users/test/.local/bin/darwin-subsystem-linux-firefox")
         );
     }
 
@@ -629,7 +629,7 @@ mod tests {
                 "--linux-desktop-dirs",
                 "/nix/store/ff/share/applications",
                 "--host-launcher",
-                "firefox=/Users/test/.local/bin/hyperlinux-firefox",
+                "firefox=/Users/test/.local/bin/darwin-subsystem-linux-firefox",
             ]
             .into_iter()
             .map(String::from),

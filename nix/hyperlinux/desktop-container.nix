@@ -36,6 +36,10 @@ let
     guestApps.kdePackages.plasma-integration
     guestApps.kdePackages.plasma5support
     guestApps.kdePackages.plasma-pa
+    guestApps.kdePackages.plasma-nm
+    guestApps.kdePackages.networkmanager-qt
+    guestApps.kdePackages.bluedevil
+    guestApps.kdePackages.bluez-qt
     guestApps.kdePackages.plasma-activities
     guestApps.kdePackages.plasma-activities-stats
     guestApps.kdePackages.kirigami.unwrapped
@@ -206,6 +210,36 @@ let
     ]
   '';
 
+  # Native bridge connections authenticate as virtual root via SO_PEERCRED.
+  dbusSystemConf = pkgs.writeText "waycompose-desktop-dbus-system.conf" ''
+    <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+     "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+    <busconfig>
+      <type>system</type>
+      <auth>EXTERNAL</auth>
+      <listen>unix:path=/run/dbus/system_bus_socket</listen>
+      <policy context="default">
+        <allow user="*"/>
+        <deny own="*"/>
+        <deny send_type="method_call"/>
+        <allow send_destination="org.freedesktop.DBus"/>
+        <allow send_destination="org.freedesktop.NetworkManager"/>
+        <allow send_destination="org.bluez"/>
+        <allow send_destination="org.freedesktop.UPower"/>
+        <allow send_type="signal"/>
+        <allow send_requested_reply="true" send_type="method_return"/>
+        <allow send_requested_reply="true" send_type="error"/>
+        <allow receive_sender="*"/>
+      </policy>
+      <policy user="root">
+        <allow own="org.freedesktop.NetworkManager"/>
+        <allow own="org.bluez"/>
+        <allow own="org.freedesktop.UPower"/>
+        <allow send_type="method_call"/>
+      </policy>
+    </busconfig>
+  '';
+
   dbusSessionConf = pkgs.writeText "waycompose-dbus-session.conf" ''
     <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
      "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
@@ -302,6 +336,7 @@ let
         [ -d "$d" ] && cp -rL --no-preserve=mode "$d" "$out/usr/share/terminfo/"
       done
     )
+    ln -s ${dbusSystemConf} "$out/etc/dbus-1/system.conf"
     ln -s ${dbusSessionConf} "$out/etc/dbus-1/session.conf"
     ln -s ${pipewireTestConf} "$out/etc/pipewire/pipewire-test.conf"
     ln -s ${pipewireDesktopConf} "$out/etc/pipewire/pipewire.conf"
@@ -329,6 +364,7 @@ let
     # transient scopes (e.g. KIO launching dolphin/systemsettings from Plasma).
     cat > "$out/etc/systemd/user.conf" <<'EOF'
     [Manager]
+    DefaultEnvironment="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"
     DefaultEnvironment="PATH=${guestPath}"
     DefaultEnvironment="XDG_SEAT=seat0"
     DefaultEnvironment="XDG_VTNR=1"
@@ -854,7 +890,7 @@ let
     }
   '';
 
-  # Uncontained host runner for standalone CLI tools (hyperlinux-bash, htop, btop):
+  # Uncontained host runner for standalone CLI tools (darwin-subsystem-linux-bash, htop, btop):
   # runs as a parallel Linux ELF view of the macOS system with real host PIDs,
   # real $HOME and $PWD, real /Users /Applications /Volumes /tmp, and generated
   # /etc/passwd & /etc/group matching the macOS user.
@@ -1382,7 +1418,7 @@ let
   # session with XDG_SEAT=seat0, automatic macOS .app -> .desktop sync, and
   # native macOS window proxy bridge for KWin.
   desktopLauncherScript = pkgs.writeTextFile {
-    name = "wc-hl-desktop-bin";
+    name = "darwin-subsystem-linux-desktop-bin";
     executable = true;
     text = ''
       #!${native.bashNonInteractive}/bin/bash
@@ -1394,7 +1430,7 @@ let
       if [[ "''${1:-}" == "--cmd" ]]; then
         shift
         if [[ $# -lt 1 ]]; then
-          echo "Usage: wc-hl-desktop --cmd <program> [args...]" >&2
+          echo "Usage: darwin-subsystem-linux-desktop --cmd <program> [args...]" >&2
           exit 2
         fi
         mkdir -p "$session"
@@ -1450,6 +1486,8 @@ let
       mgr_pid=$!
       echo "$mgr_pid" > "$session/wc-hl-desktop.mgr.pid"
       bridge_pid=
+      sysdbus_pid=
+      hw_dbus_pid=
       child_pid=
       cleanup() {
         local status=$?
@@ -1463,19 +1501,25 @@ let
           done
           kill -KILL "$child_pid" 2>/dev/null || true
         fi
-        [[ -n "$bridge_pid" ]] && kill -TERM "$bridge_pid" 2>/dev/null || true
-        [[ -n "$mgr_pid" ]] && kill -TERM "$mgr_pid" 2>/dev/null || true
-        if [[ -n "$mgr_pid" ]]; then
-          for _ in $(seq 1 15); do
-            kill -0 "$mgr_pid" 2>/dev/null || break
-            sleep 0.1
-          done
-          kill -KILL "$mgr_pid" 2>/dev/null || true
-        fi
-        [[ -n "$bridge_pid" ]] && kill -KILL "$bridge_pid" 2>/dev/null || true
-        for p in "$child_pid" "$bridge_pid" "$mgr_pid"; do
-          [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+        local p alive
+        local services=("$bridge_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid")
+        for p in "''${services[@]}"; do
+          [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null
         done
+        for _ in $(seq 1 15); do
+          alive=
+          for p in "''${services[@]}"; do
+            [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null && alive=1
+          done
+          [[ -n "$alive" ]] || break
+          sleep 0.1
+        done
+        for p in "$child_pid" "''${services[@]}"; do
+          [[ -n "$p" ]] || continue
+          kill -KILL "$p" 2>/dev/null
+          wait "$p" 2>/dev/null
+        done
+        rm -f "$session/run/dbus/system_bus_socket"
         rm -f "$session/wc-hl-desktop.mgr.pid" "$mgr_sock" "$bridge_sock" \
               "$session/kwin-0" "$session/kwin-0.lock" \
               "$session/pipewire-0" "$session/pipewire-0.lock" \
@@ -1505,6 +1549,39 @@ let
       export WC_HL_RELAY="$session/sv-gpu.relay"
       export SV_SOCKET="/run/user/$uid/sv-gpu"
       export SV_BELL="/run/user/$uid/sv-gpu.bell"
+
+      # The runner binds the entire session/run tree at /run in every box.
+      export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
+      mkdir -p "$session/run/dbus"
+      rm -f "$session/run/dbus/system_bus_socket"
+      HL_VIRTUAL_ROOT=1 ${containerRunner}/bin/wc-hl-container-runner "$session" \
+        ${guestApps.dbus}/bin/dbus-daemon --config-file=/etc/dbus-1/system.conf \
+        --nofork --nopidfile >"$session/hl-system-dbus.log" 2>&1 &
+      sysdbus_pid=$!
+      for _ in $(seq 1 100); do
+        [[ -S "$session/run/dbus/system_bus_socket" ]] && break
+        kill -0 "$sysdbus_pid" 2>/dev/null || break
+        sleep 0.05
+      done
+      [[ -S "$session/run/dbus/system_bus_socket" ]] || {
+        echo "darwin-subsystem-linux-desktop: system bus unavailable, see $session/hl-system-dbus.log" >&2
+        exit 1
+      }
+
+      # Wait for both bus names before kded6 and the tray initialize their proxies.
+      hw_log="$session/hl-hw-dbus.log"
+      : > "$hw_log"
+      ${hlContainerTools}/bin/wc-macos-hw-dbus \
+        --system-bus "$session/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      hw_dbus_pid=$!
+      for _ in $(seq 1 100); do
+        grep -qx ready "$hw_log" && break
+        kill -0 "$hw_dbus_pid" 2>/dev/null || break
+        sleep 0.05
+      done
+      if ! grep -qx ready "$hw_log"; then
+        echo "darwin-subsystem-linux-desktop: hardware bridge unavailable, see $hw_log" >&2
+      fi
 
       # Background macOS window proxy bridge attaches once KWin exposes kwin-0,
       # and connects to the container session D-Bus for KWin's waycompose-window-bridge JS script.
@@ -1540,29 +1617,29 @@ let
     '';
   };
 
-  desktopLauncher = pkgs.runCommand "wc-hl-desktop" { } ''
+  desktopLauncher = pkgs.runCommand "darwin-subsystem-linux-desktop" { } ''
     mkdir -p "$out/bin"
-    cp ${desktopLauncherScript} "$out/bin/wc-hl-desktop"
-    chmod +x "$out/bin/wc-hl-desktop"
-    ln -s wc-hl-desktop "$out/bin/hyperlinux-kwin"
-    cat > "$out/bin/hyperlinux-bash" <<EOF
+    cp ${desktopLauncherScript} "$out/bin/darwin-subsystem-linux-desktop"
+    chmod +x "$out/bin/darwin-subsystem-linux-desktop"
+    ln -s darwin-subsystem-linux-desktop "$out/bin/darwin-subsystem-linux-kwin"
+    cat > "$out/bin/darwin-subsystem-linux-bash" <<EOF
     #!${native.bashNonInteractive}/bin/bash
     if [[ \$# -eq 0 ]]; then
       if [[ -f "\$HOME/.bashrc" ]]; then
-        exec "$out/bin/wc-hl-desktop" --cmd bash --rcfile "\$HOME/.bashrc" -i
+        exec "$out/bin/darwin-subsystem-linux-desktop" --cmd bash --rcfile "\$HOME/.bashrc" -i
       else
-        exec "$out/bin/wc-hl-desktop" --cmd bash -i
+        exec "$out/bin/darwin-subsystem-linux-desktop" --cmd bash -i
       fi
     fi
-    exec "$out/bin/wc-hl-desktop" --cmd bash "\$@"
+    exec "$out/bin/darwin-subsystem-linux-desktop" --cmd bash "\$@"
     EOF
-    chmod +x "$out/bin/hyperlinux-bash"
+    chmod +x "$out/bin/darwin-subsystem-linux-bash"
     for tool in htop btop; do
-      cat > "$out/bin/hyperlinux-$tool" <<EOF
+      cat > "$out/bin/darwin-subsystem-linux-$tool" <<EOF
     #!${native.bashNonInteractive}/bin/bash
-    exec "$out/bin/wc-hl-desktop" --cmd "$tool" "\$@"
+    exec "$out/bin/darwin-subsystem-linux-desktop" --cmd "$tool" "\$@"
     EOF
-      chmod +x "$out/bin/hyperlinux-$tool"
+      chmod +x "$out/bin/darwin-subsystem-linux-$tool"
     done
   '';
 
@@ -2260,7 +2337,7 @@ EOF
   };
 
   leptonLauncherScript = pkgs.writeTextFile {
-    name = "wc-hl-lepton-bin";
+    name = "darwin-subsystem-linux-lepton-bin";
     executable = true;
     text = ''
       #!${native.bashNonInteractive}/bin/bash
@@ -2276,7 +2353,7 @@ EOF
       mgr_sock="$work/sock/mgr.sock"
 
       if [[ ! -x "$rootfs/system/bin/init" ]]; then
-        echo "hyperlinux-lepton: Android ARM64 rootfs not found at $rootfs" >&2
+        echo "darwin-subsystem-linux-lepton: Android ARM64 rootfs not found at $rootfs" >&2
         exit 1
       fi
 
@@ -2324,7 +2401,7 @@ EOF
       if [[ "''${1:-}" == "shell" ]]; then
         shift
         [[ -S "$mgr_sock" && -S "$work/dev/socket/property_service" ]] || {
-          echo "hyperlinux-lepton: container not ready (missing $mgr_sock or $work/dev/socket/property_service)" >&2
+          echo "darwin-subsystem-linux-lepton: container not ready (missing $mgr_sock or $work/dev/socket/property_service)" >&2
           exit 1
         }
         [[ -f "$work/resolv.conf" ]] || write_host_resolv_conf "$work/resolv.conf"
@@ -2509,7 +2586,7 @@ EOF
       echo "Starting ARM64 Android 13 (Lepton / GAPPS) on Waycompose..." >&2
       echo "  Logs: $work/android.log" >&2
       echo "  Init log: $work/init.log (set HL_ANDROID_KMSG=1 for live kmsg on stderr)" >&2
-      echo "  Shell: hyperlinux-lepton shell" >&2
+      echo "  Shell: darwin-subsystem-linux-lepton shell" >&2
       if [[ "$kmsg" != "0" && -n "$kmsg" ]]; then
         env \
           HL_CONTAINER_SOCKET="$mgr_sock" \
@@ -2538,11 +2615,10 @@ EOF
     '';
   };
 
-  leptonLauncher = pkgs.runCommand "wc-hl-lepton" { } ''
+  leptonLauncher = pkgs.runCommand "darwin-subsystem-linux-lepton" { } ''
     mkdir -p "$out/bin"
-    cp ${leptonLauncherScript} "$out/bin/wc-hl-lepton"
-    chmod +x "$out/bin/wc-hl-lepton"
-    ln -s wc-hl-lepton "$out/bin/hyperlinux-lepton"
+    cp ${leptonLauncherScript} "$out/bin/darwin-subsystem-linux-lepton"
+    chmod +x "$out/bin/darwin-subsystem-linux-lepton"
   '';
 in {
   inherit

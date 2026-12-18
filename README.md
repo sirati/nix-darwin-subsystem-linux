@@ -19,14 +19,14 @@ On x86_64 Linux with Nix flakes enabled, run
 
 ```sh
 nix develop --builders "" -c cargo test --workspace
-nix build --builders "" .#packages.aarch64-darwin.hyperlinux-bash
+nix build --builders "" .#packages.aarch64-darwin.darwin-subsystem-linux-bash
 ```
 
 The package names describe the destination. Copy the closure to an ARM64
 Mac before running it. The standalone Bash launcher starts in a rooted Linux
-environment using the Podman sysroot and virtual root. `hyperlinux-podman`
+environment using the Podman sysroot and virtual root. `darwin-subsystem-linux-podman`
 runs Podman with crun and conmon. Set `HL_SYSTEM_VIEW=1` to disable virtual
-root and use the network broker with Netavark. `hyperlinux-podman-test` exercises a
+root and use the network broker with Netavark. `darwin-subsystem-linux-podman-test` exercises a
 NixOS OCI image and its multi-user Nix daemon on the Mac. The manager,
 network workers, window bridge and test runner share one tools package.
 
@@ -39,7 +39,7 @@ A consuming flake can supply a pinned WayVulkan source input that provides
 packages.aarch64-darwin = dwsl.lib.withWayVulkan wayvulkan;
 ```
 
-This adds KWin (`hyperlinux-desktop`), GNOME, Firefox, Lepton for Android,
+This adds KWin (`darwin-subsystem-linux-desktop`), GNOME, Firefox, CopyQ, Lepton for Android,
 Wine and the Neo test suite. WayVulkan supplies the compositor and GPU tools,
 guest Vulkan ICD, Metal driver and session services. Android system images
 and apps are supplied separately. Benchmark sources live in `scripts/perf-bench`.

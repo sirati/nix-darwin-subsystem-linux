@@ -80,8 +80,9 @@ fn relay(mut client: UnixStream, mut ctl: &UnixStream) -> io::Result<()> {
 // Probe the inherited stream before advertising manager readiness. Successful
 // worker spawn and sandbox setup both precede the broker's first response.
 fn probe(mut socket: &UnixStream) -> io::Result<()> {
-    // Keep the timeout for subsequent requests on the inherited stream.
-    let limit = Some(Duration::from_millis(650));
+    // The coordinator starts one sandboxed worker per host interface serially.
+    // Their aggregate cold start can exceed the normal single-RPC timeout.
+    let limit = Some(Duration::from_secs(5));
     socket.set_read_timeout(limit)?;
     socket.set_write_timeout(limit)?;
     let mut header = [0; 24];
@@ -95,7 +96,9 @@ fn probe(mut socket: &UnixStream) -> io::Result<()> {
     if header[4..8] != [4, 0, 0, 0] || body(&header, socket)?.is_empty() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok(())
+    let limit = Some(Duration::from_millis(650));
+    socket.set_read_timeout(limit)?;
+    socket.set_write_timeout(limit)
 }
 
 pub fn start(manager: &Path) -> io::Result<Option<Network>> {
@@ -149,6 +152,22 @@ pub fn start(manager: &Path) -> io::Result<Option<Network>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cold_start_has_a_separate_budget() -> io::Result<()> {
+        let (ctl, mut broker) = UnixStream::pair()?;
+        let worker = std::thread::spawn(move || -> io::Result<()> {
+            let mut request = [0; 24 + b"/proc/net/dev".len()];
+            broker.read_exact(&mut request)?;
+            broker.write_all(&request[..4])?;
+            std::thread::sleep(Duration::from_millis(800));
+            broker.write_all(&request[4..])
+        });
+        probe(&ctl)?;
+        worker.join().unwrap()?;
+        assert!(ctl.read_timeout()?.unwrap() < Duration::from_secs(1));
+        Ok(())
+    }
+
     #[test]
     fn stalled_broker_cannot_reply_to_a_later_client() -> io::Result<()> {
         let (ctl, mut broker) = UnixStream::pair()?;

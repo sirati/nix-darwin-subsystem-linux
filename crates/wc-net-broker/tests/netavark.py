@@ -53,10 +53,15 @@ def client(tmp):
     binding = ns[ns.index("static ns_bind_t *binding("):ns.index("/* Return 1 for a proc magic link")]
     code = code.replace("/* BINDING */", binding)
     code = code.replace("/* RPC */", rpc).replace("/* PREFIX */", prefix)
+    inet = section("static int64_t net_inet(", "int64_t hl_container_netlink_bind(")
+    inet += section("static int64_t net_sendto(", "int64_t hl_container_netlink_sendto_buf(")
+    code = code.replace("/* INET */", inet.replace("SO_NOSIGPIPE", "SO_KEEPALIVE"))
     so = tmp / "client.so"
     subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
                     "-x", "c", "-", "-o", so], input=code.encode(), check=True)
     lib = ctypes.CDLL(str(so))
+    lib.dial.restype = ctypes.c_int64
+    lib.dial.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p]
     lib.resolver.restype = ctypes.c_int64
     lib.request.argtypes = [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p]
     return lib
@@ -176,6 +181,53 @@ def setup(lib, system_only=False):
                and attrs(b[12:])[4] == struct.pack("<I", eth) for k, b in routes)
 
 
+def egress(lib):
+    # A local non-loopback address is external to the virtual bridge. UDP
+    # connect selects the source address without transmitting any packets.
+    with socket.socket(type=socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 53))
+        host = probe.getsockname()[0]
+    for kind, data, family in ((socket.SOCK_STREAM, None, socket.AF_INET),
+                               (socket.SOCK_STREAM, None, socket.AF_INET6),
+                               (socket.SOCK_DGRAM, None, socket.AF_INET),
+                               (socket.SOCK_DGRAM, b"dns", socket.AF_INET)):
+        with socket.socket(type=kind) as server, socket.socket(family, kind) as client:
+            server.settimeout(2)
+            server.bind((host, 0))
+            if kind == socket.SOCK_STREAM:
+                server.listen()
+            port = struct.pack("!H", server.getsockname()[1])
+            if family == socket.AF_INET6:
+                mapped = socket.inet_pton(family, "::ffff:" + host)
+                sa = b"\x0a\0" + port + bytes(4) + mapped + bytes(4)
+            else:
+                sa = b"\x02\0" + port + socket.inet_aton(host) + bytes(8)
+            assert lib.policy(1) == 0
+            assert lib.dial(client.fileno(), sa, len(sa), data) == -101
+            assert lib.policy(0) == 0
+            rc = lib.dial(client.fileno(), sa, len(sa), data)
+            assert rc == (len(data) if data else 0), rc
+            client.settimeout(2)
+            if not data:
+                client.sendall(b"dns")
+            if kind == socket.SOCK_STREAM:
+                peer, _ = server.accept()
+                with peer:
+                    peer.settimeout(2)
+                    assert peer.recv(3) == b"dns"
+                    peer.sendall(b"yes")
+            else:
+                msg, peer = server.recvfrom(32)
+                assert msg == b"dns"
+                server.sendto(b"yes", peer)
+            assert client.recv(3) == b"yes"
+            if data:
+                assert lib.policy(1) == 0
+                assert lib.dial(client.fileno(), sa, len(sa), data) == -101
+                assert lib.policy(0) == 0
+    print("Bridge TCP, UDP connect and sendto replies and internal isolation passed")
+
+
 with tempfile.TemporaryDirectory() as directory:
     tmp = Path(directory)
     lib = client(tmp)
@@ -253,6 +305,7 @@ with tempfile.TemporaryDirectory() as directory:
             (tmp / "wc-net-iface").unlink()
             (tmp / "wc-net-iface").symlink_to(shutil.which("false"))
             setup(lib)
+            egress(lib)
             print("Netavark bridge, veth, addresses, IFF_UP, route and dumps passed")
         finally:
             manager.terminate()

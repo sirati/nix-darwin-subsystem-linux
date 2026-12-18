@@ -6,7 +6,7 @@
 //! macOS `.app` bundle on the host via `OP_MACOS_LAUNCH_APP`.
 //!
 //! Usage:
-//! `wc-macos-app-launch --bundle-id <id> --app-path <path> [--verbose] [--] [args...]`
+//! `wc-macos-app-launch --bundle-id <id> --app-path <path> [--mode passthrough|webkit] [--verbose] [--] [args...]`
 
 use std::path::{Path, PathBuf};
 
@@ -16,28 +16,32 @@ const DEFAULT_DESKTOP_MGR_SOCKET_NAME: &str = "wc-hl-desktop.mgr.sock";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: wc-macos-app-launch --bundle-id <id> --app-path <path> [--verbose] [--] [args...]"
+        "usage: wc-macos-app-launch --bundle-id <id> --app-path <path> [--mode passthrough|webkit] [--verbose] [--] [args...]"
     );
     std::process::exit(2);
 }
+
+const GNOME_SOCKET: &str = "/run/waycompose-host/wc-hl-gnome.mgr.sock";
 
 /// Resolve the container manager socket path for `wc-macos-app-launch`.
 ///
 /// Order of precedence:
 /// 1. Explicit `--socket <path>` CLI override.
 /// 2. `HL_CONTAINER_SOCKET` if non-empty and the path exists inside the guest.
-/// 3. If `HL_CONTAINER_SOCKET` is unset, empty, or points to a nonexistent path
+/// 3. The GNOME host mount, when present.
+/// 4. If `HL_CONTAINER_SOCKET` is unset, empty, or points to a nonexistent path
 ///    (for example a macOS host path inherited into a rooted Linux container),
 ///    fall back inside `XDG_RUNTIME_DIR`:
 ///    - `$XDG_RUNTIME_DIR/<basename(HL_CONTAINER_SOCKET)>` if it exists,
 ///    - `$XDG_RUNTIME_DIR/wc-hl-desktop.mgr.sock` if it exists.
-/// 4. If none of the existing candidates match, preserve a non-empty
+/// 5. If none of the existing candidates match, preserve a non-empty
 ///    `HL_CONTAINER_SOCKET` or `$XDG_RUNTIME_DIR/wc-hl-desktop.mgr.sock` so
 ///    `connect()` reports the expected path; fail if neither env var is set.
 fn resolve_socket_path(
     socket_override: Option<PathBuf>,
     env_socket: Option<&str>,
     xdg_runtime_dir: Option<&str>,
+    gnome: &Path,
 ) -> Result<PathBuf, String> {
     if let Some(p) = socket_override {
         return Ok(p);
@@ -51,6 +55,9 @@ fn resolve_socket_path(
         }
     }
 
+    if gnome.exists() {
+        return Ok(gnome.to_owned());
+    }
     let runtime_dir = xdg_runtime_dir.filter(|v| !v.is_empty()).map(Path::new);
     if let Some(rt) = runtime_dir {
         if let Some(v) = env_socket
@@ -77,8 +84,18 @@ fn resolve_socket_path(
     Err("HL_CONTAINER_SOCKET is not set and XDG_RUNTIME_DIR is unavailable".to_string())
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
+struct Launch {
+    bundle_id: String,
+    app_path: String,
+    socket_override: Option<PathBuf>,
+    caller_vpid_override: Option<i32>,
+    wayland_override: Option<String>,
+    verbose: bool,
+    app_args: Vec<String>,
+}
+
+fn parse_launch(mut args: impl Iterator<Item = String>) -> Result<Launch, &'static str> {
+    let mut mode = None;
     let mut bundle_id: Option<String> = None;
     let mut app_path: Option<String> = None;
     let mut socket_override: Option<PathBuf> = None;
@@ -100,6 +117,12 @@ fn main() {
             }
             "--app-path" => {
                 app_path = Some(args.next().unwrap_or_else(|| usage()));
+            }
+            "--mode" => {
+                if mode.is_some() {
+                    return Err("duplicate --mode");
+                }
+                mode = Some(args.next().ok_or("missing --mode value")?);
             }
             "--socket" => {
                 socket_override = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())));
@@ -127,12 +150,48 @@ fn main() {
     };
     let bundle_id = bundle_id.unwrap_or_default();
 
+    // The existing protocol already carries both fields. Keep legacy
+    // arguments opaque, including anything after the -- separator.
+    match mode.as_deref() {
+        None => (),
+        Some("passthrough") if app_path.ends_with(".app") => (),
+        Some("webkit")
+            if app_path == "waycompose://webkit"
+                && bundle_id == "org.waycompose.safari-webkit"
+                && app_args.len() <= 1 => {}
+        _ => return Err("invalid --mode or incompatible launch target"),
+    }
+    Ok(Launch {
+        bundle_id,
+        app_path,
+        socket_override,
+        caller_vpid_override,
+        wayland_override,
+        verbose,
+        app_args,
+    })
+}
+
+fn main() {
+    let Launch {
+        bundle_id,
+        app_path,
+        socket_override,
+        caller_vpid_override,
+        wayland_override,
+        verbose,
+        app_args,
+    } = parse_launch(std::env::args().skip(1)).unwrap_or_else(|err| {
+        eprintln!("wc-macos-app-launch: {err}");
+        usage()
+    });
     let env_socket = std::env::var("HL_CONTAINER_SOCKET").ok();
     let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
     let socket_path = match resolve_socket_path(
         socket_override,
         env_socket.as_deref(),
         xdg_runtime_dir.as_deref(),
+        Path::new(GNOME_SOCKET),
     ) {
         Ok(p) => p,
         Err(msg) => {
@@ -189,6 +248,66 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn resolve_socket_path(
+        explicit: Option<PathBuf>,
+        env: Option<&str>,
+        rt: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        super::resolve_socket_path(explicit, env, rt, Path::new("/nonexistent/gnome.sock"))
+    }
+
+    #[test]
+    fn modes_and_gnome_mount() {
+        let dir = make_temp_dir("gnome");
+        let sock = dir.join("wc-hl-gnome.mgr.sock");
+        fs::write(&sock, b"").unwrap();
+        assert_eq!(
+            super::resolve_socket_path(None, None, None, &sock).unwrap(),
+            sock
+        );
+        fs::remove_dir_all(dir).unwrap();
+        let parse = |mode: &str, path: &str| {
+            parse_launch(
+                [
+                    "--mode",
+                    mode,
+                    "--bundle-id",
+                    if mode == "passthrough" {
+                        "com.apple.Safari"
+                    } else {
+                        "org.waycompose.safari-webkit"
+                    },
+                    "--app-path",
+                    path,
+                    "--",
+                    "https://example.org",
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+        };
+        assert_eq!(
+            parse("webkit", "waycompose://webkit").unwrap().app_args,
+            ["https://example.org"]
+        );
+        assert!(parse("passthrough", "/Applications/Safari.app").is_ok());
+        assert!(parse("webkit", "/Applications/Safari.app").is_err());
+        assert!(parse("unknown", "waycompose://webkit").is_err());
+        let legacy = parse_launch(
+            [
+                "--app-path",
+                "/Applications/Safari.app",
+                "--",
+                "--mode",
+                "other",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(legacy.app_args, ["--mode", "other"]);
+    }
+
     fn make_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -233,7 +352,8 @@ mod tests {
         let guest_sock = dir.join(DEFAULT_DESKTOP_MGR_SOCKET_NAME);
         fs::write(&guest_sock, b"").unwrap();
 
-        let host_path = "/Users/example/Library/Caches/waycompose/session-501/wc-hl-desktop.mgr.sock";
+        let host_path =
+            "/Users/example/Library/Caches/waycompose/session-501/wc-hl-desktop.mgr.sock";
         let resolved = resolve_socket_path(None, Some(host_path), dir.to_str()).unwrap();
         assert_eq!(resolved, guest_sock);
 
@@ -264,7 +384,8 @@ mod tests {
         let guest_custom = dir.join("alt-desktop.mgr.sock");
         fs::write(&guest_custom, b"").unwrap();
 
-        let host_custom = "/Users/example/Library/Caches/waycompose/session-501/alt-desktop.mgr.sock";
+        let host_custom =
+            "/Users/example/Library/Caches/waycompose/session-501/alt-desktop.mgr.sock";
         let resolved = resolve_socket_path(None, Some(host_custom), dir.to_str()).unwrap();
         assert_eq!(resolved, guest_custom);
 

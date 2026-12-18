@@ -174,7 +174,7 @@ let
 
   closure = pkgs.closureInfo { rootPaths = wineCorePackages; };
 
-  upstreamRoots = pkgs.writeText "hyperlinux-wine-upstream-roots" (
+  upstreamRoots = pkgs.writeText "darwin-subsystem-linux-wine-upstream-roots" (
     lib.concatMapStringsSep "\n" (p: "${p}") upstreamPackages + "\n"
   );
 
@@ -467,7 +467,7 @@ let
           sleep 0.1
         done
         [[ -S "/tmp/.X11-unix/X$xdisp_num" ]] || {
-          echo "hyperlinux-wine: xwayland-satellite failed to open $xdisp" >&2
+          echo "darwin-subsystem-linux-wine: xwayland-satellite failed to open $xdisp" >&2
           exit 1
         }
         # Prevent libwayland-client from falling back to $XDG_RUNTIME_DIR/wayland-0
@@ -520,7 +520,7 @@ let
   };
 
   wineLauncherScript = pkgs.writeTextFile {
-    name = "hyperlinux-wine-bin";
+    name = "darwin-subsystem-linux-wine-bin";
     executable = true;
     text = ''
       #!${native.bashNonInteractive}/bin/bash
@@ -534,10 +534,10 @@ let
       }
 
       # Usage:
-      #   hyperlinux-wine [wine-args...]           # defaults to winecfg
-      #   hyperlinux-wine wineserver [args...]     # runs wineserver directly
-      #   hyperlinux-wine --probe-i386 [args...]   # runs share/wine-probes/probe-i386.exe
-      #   hyperlinux-wine --probe-x86_64 [args...] # runs share/wine-probes/probe-x86_64.exe
+      #   darwin-subsystem-linux-wine [wine-args...]           # defaults to winecfg
+      #   darwin-subsystem-linux-wine wineserver [args...]     # runs wineserver directly
+      #   darwin-subsystem-linux-wine --probe-i386 [args...]   # runs share/wine-probes/probe-i386.exe
+      #   darwin-subsystem-linux-wine --probe-x86_64 [args...] # runs share/wine-probes/probe-x86_64.exe
       wine_cmd="${winePkg}/bin/wine"
       if [[ $# -eq 0 ]]; then
         set -- winecfg
@@ -591,10 +591,10 @@ let
     '';
   };
 
-  wineLauncher = pkgs.runCommand "hyperlinux-wine" { } ''
+  wineLauncher = pkgs.runCommand "darwin-subsystem-linux-wine" { } ''
     mkdir -p "$out/bin"
-    cp ${wineLauncherScript} "$out/bin/hyperlinux-wine"
-    chmod +x "$out/bin/hyperlinux-wine"
+    cp ${wineLauncherScript} "$out/bin/darwin-subsystem-linux-wine"
+    chmod +x "$out/bin/darwin-subsystem-linux-wine"
     ${lib.optionalString (wineTestExes != null) ''
       mkdir -p "$out/share/wine-probes"
       cp ${wineTestExes}/bin/probe-i386.exe "$out/share/wine-probes/probe-i386.exe"
@@ -704,10 +704,10 @@ let
     '';
   };
 
-  testWineHeadless = pkgs.runCommand "hyperlinux-wine-test" { } ''
+  testWineHeadless = pkgs.runCommand "darwin-subsystem-linux-wine-test" { } ''
     mkdir -p "$out/bin"
-    cp ${testWineHeadlessScript} "$out/bin/hyperlinux-wine-test"
-    chmod +x "$out/bin/hyperlinux-wine-test"
+    cp ${testWineHeadlessScript} "$out/bin/darwin-subsystem-linux-wine-test"
+    chmod +x "$out/bin/darwin-subsystem-linux-wine-test"
     ${lib.optionalString (wineTestExes != null) ''
       mkdir -p "$out/share/wine-probes"
       cp ${wineTestExes}/bin/probe-i386.exe "$out/share/wine-probes/probe-i386.exe"
@@ -729,6 +729,6 @@ in {
     upstreamRoots;
   wineApp = {
     type = "app";
-    program = "${wineLauncher}/bin/hyperlinux-wine";
+    program = "${wineLauncher}/bin/darwin-subsystem-linux-wine";
   };
 }

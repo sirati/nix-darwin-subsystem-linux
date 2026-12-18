@@ -2365,6 +2365,14 @@ impl DbusWriter {
         self.put_u8(v);
     }
 
+    // libnm derives NMDevice.state from the first member of StateReason.
+    fn put_state_reason(&mut self, state: NmDeviceState) {
+        self.put_sig("(uu)");
+        self.align(8);
+        self.put_u32(state.as_u32());
+        self.put_u32(0);
+    }
+
     pub fn put_variant_bool(&mut self, v: bool) {
         self.put_sig("b");
         self.put_bool(v);
@@ -2535,6 +2543,10 @@ impl<'a> DbusReader<'a> {
             "y" => Ok(DbusVal::Byte(self.get_u8()?)),
             "b" => Ok(DbusVal::Bool(self.get_bool()?)),
             "u" => Ok(DbusVal::U32(self.get_u32()?)),
+            "(uu)" => {
+                self.align(8)?;
+                Ok(DbusVal::U32Pair(self.get_u32()?, self.get_u32()?))
+            }
             "i" => Ok(DbusVal::I32(self.get_u32()? as i32)),
             "s" => Ok(DbusVal::Str(self.get_str()?)),
             "o" => Ok(DbusVal::ObjPath(self.get_str()?)),
@@ -2594,6 +2606,7 @@ pub enum DbusVal {
     Byte(u8),
     Bool(bool),
     U32(u32),
+    U32Pair(u32, u32),
     I32(i32),
     Str(String),
     ObjPath(String),
@@ -2943,6 +2956,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         }
 
         // Sync ActiveConnection paths.
+        let previous_active = self.active_connection_paths();
         if self.state.active_ssid.is_some() {
             if self.active_wifi_conn_path.is_none() || old.active_ssid != self.state.active_ssid {
                 let id = self.next_active_id;
@@ -2976,6 +2990,27 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             self.active_vpn_conn_path = None;
         }
 
+        // Publish objects before libnm sees the new ActiveConnections property.
+        let active = self.active_connection_paths();
+        for path in &active {
+            if !previous_active.contains(path) {
+                let mut w = DbusWriter::new_le();
+                self.write_active_object(&mut w, path);
+                signals.push(self.make_signal(
+                    "/org/freedesktop",
+                    DBUS_OBJMGR_IFACE,
+                    "InterfacesAdded",
+                    "oa{sa{sv}}",
+                    w.finish(),
+                ));
+            }
+        }
+        for path in previous_active {
+            if !active.contains(&path) {
+                signals.push(self.sig_interfaces_removed(&path, &[NM_ACTIVE_CONN_IFACE]));
+            }
+        }
+
         // Emit manager PropertiesChanged if top-level state changed.
         if old.wireless_enabled != self.state.wireless_enabled
             || old.connectivity != self.state.connectivity
@@ -2988,6 +3023,20 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             if old.nm_state != self.state.nm_state {
                 signals.push(self.sig_nm_state_changed(self.state.nm_state.as_u32()));
             }
+        }
+
+        if old.device_state != self.state.device_state || old.active_ssid != self.state.active_ssid {
+            let mut w = DbusWriter::new_le();
+            w.put_str(NM_DEVICE_IFACE);
+            self.write_wifi_device_props(&mut w);
+            w.put_array(4, |_| {});
+            signals.push(self.make_signal(
+                NM_WIFI_DEVICE_PATH,
+                DBUS_PROPS_IFACE,
+                "PropertiesChanged",
+                "sa{sv}as",
+                w.finish(),
+            ));
         }
 
         // Emit wireless device PropertiesChanged if wireless state changed.
@@ -3005,7 +3054,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     /// Process a raw D-Bus wire frame and return encoded reply + signal frames.
     pub fn handle_raw(&mut self, raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let msg = DbusMessage::decode(raw)?;
-        let out = self.handle_message(&msg);
+        let mut out = match msg.member.as_deref() {
+            Some("GetManagedObjects" | "Get" | "GetAll" | "GetDevices" | "GetAllDevices") => {
+                self.apply_state(self.backend.snapshot())
+            }
+            _ => Vec::new(),
+        };
+        out.extend(self.handle_message(&msg));
         Ok(out.into_iter().map(|m| m.encode()).collect())
     }
 
@@ -3090,6 +3145,17 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         }
 
         match (path, iface, member) {
+            (NM_PATH, NM_IFACE | "", "GetPermissions") => {
+                let mut w = DbusWriter::new_le();
+                w.put_array(8, |w| {
+                    for permission in ["enable-disable-wifi", "wifi.scan", "network-control"] {
+                        w.align(8);
+                        w.put_str(&format!("{NM_IFACE}.{permission}"));
+                        w.put_str("yes");
+                    }
+                });
+                self.reply_ok(msg, "a{ss}", w.finish())
+            }
             (NM_PATH, NM_IFACE | "", "GetDevices" | "GetAllDevices") => {
                 let devices = self.device_paths();
                 let mut w = DbusWriter::new_le();
@@ -3391,6 +3457,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "State") => {
                 w.put_variant_u32(self.state.device_state.as_u32());
             }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "StateReason") => {
+                w.put_state_reason(self.state.device_state);
+            }
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "ActiveConnection") => {
                 w.put_variant_obj_path(
                     self.active_wifi_conn_path.as_deref().unwrap_or("/"),
@@ -3568,6 +3637,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.put_dict_entry_sv("State", |w| {
                 w.put_variant_u32(self.state.device_state.as_u32())
             });
+            w.put_dict_entry_sv("StateReason", |w| w.put_state_reason(self.state.device_state));
             w.put_dict_entry_sv("ActiveConnection", |w| w.put_variant_obj_path(active));
             w.put_dict_entry_sv("Managed", |w| w.put_variant_bool(true));
             w.put_dict_entry_sv("Autoconnect", |w| w.put_variant_bool(true));
@@ -3588,6 +3658,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.put_dict_entry_sv("State", |w| {
                 w.put_variant_u32(NmDeviceState::Activated.as_u32())
             });
+            w.put_dict_entry_sv("StateReason", |w| w.put_state_reason(NmDeviceState::Activated));
             w.put_dict_entry_sv("ActiveConnection", |w| {
                 w.put_variant_obj_path(active.unwrap_or("/"))
             });
@@ -3812,16 +3883,32 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 self.write_settings_props(w);
             });
 
+            // libnm waits for every referenced Settings.Connection before
+            // completing NMClient initialization.
+            for path in self.settings_paths.values() {
+                w.align(8);
+                w.put_obj_path(path);
+                w.put_array(8, |w| {
+                    w.align(8);
+                    w.put_str(NM_SETTINGS_CONN_IFACE);
+                    w.put_array(8, |_| {});
+                });
+            }
+
             // ActiveConnections
             for path in self.active_connection_paths() {
                 w.align(8);
-                w.put_obj_path(&path);
-                w.put_array(8, |w| {
-                    w.align(8);
-                    w.put_str(NM_ACTIVE_CONN_IFACE);
-                    let _ = self.write_active_conn_props(w, &path);
-                });
+                self.write_active_object(w, &path);
             }
+        });
+    }
+
+    fn write_active_object(&self, w: &mut DbusWriter, path: &str) {
+        w.put_obj_path(path);
+        w.put_array(8, |w| {
+            w.align(8);
+            w.put_str(NM_ACTIVE_CONN_IFACE);
+            self.write_active_conn_props(w, path);
         });
     }
 
@@ -3834,6 +3921,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     <method name="GetManagedObjects"><arg name="objects" type="a{{oa{{sa{{sv}}}}}}" direction="out"/></method>
   </interface>
   <interface name="{NM_IFACE}">
+    <method name="GetPermissions"><arg name="permissions" type="a{{ss}}" direction="out"/></method>
     <method name="GetDevices"><arg name="devices" type="ao" direction="out"/></method>
     <method name="GetAllDevices"><arg name="devices" type="ao" direction="out"/></method>
     <method name="ActivateConnection">
@@ -3982,7 +4070,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             Self::write_ap_props(w, ap);
         });
         self.make_signal(
-            NM_PATH,
+            "/org/freedesktop",
             DBUS_OBJMGR_IFACE,
             "InterfacesAdded",
             "oa{sa{sv}}",
@@ -3999,7 +4087,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
         });
         self.make_signal(
-            NM_PATH,
+            "/org/freedesktop",
             DBUS_OBJMGR_IFACE,
             "InterfacesRemoved",
             "oas",
@@ -4306,7 +4394,7 @@ mod tests {
 
         let om_req = DbusMessage::method_call(
             22,
-            NM_PATH,
+            "/org/freedesktop",
             DBUS_OBJMGR_IFACE,
             "GetManagedObjects",
             None,
@@ -4332,5 +4420,11 @@ mod tests {
         assert!(objects.iter().any(|(p, _)| p == NM_PATH));
         assert!(objects.iter().any(|(p, _)| p == NM_WIFI_DEVICE_PATH));
         assert!(objects.iter().any(|(p, _)| p == NM_SETTINGS_PATH));
+        assert!(!svc.settings_paths.is_empty());
+        for path in svc.settings_paths.values() {
+            assert!(objects.iter().any(|(p, interfaces)| {
+                p == path && interfaces.iter().any(|i| i == NM_SETTINGS_CONN_IFACE)
+            }));
+        }
     }
 }

@@ -36,7 +36,7 @@ impl RenderMode {
             "com.apple.Music",
             "com.apple.QuickTimePlayerX",
         ];
-        if bundle == "org.waycompose.EmbeddedWebView" {
+        if bundle == "org.waycompose.EmbeddedWebView" || bundle == crate::macos_ax::WEBKIT_ID {
             Self::EmbeddedWebView
         } else if blank || !granted || DIRECT.iter().any(|id| id.eq_ignore_ascii_case(bundle)) {
             Self::HolePunchDirect
@@ -57,6 +57,7 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     reconciler: WindowReconciler,
     windows: HashMap<u32, TrackedMacWindow>,
     app_id_index: HashMap<String, u32>,
+    launched: std::collections::HashSet<String>,
     fallback: std::collections::HashSet<u32>,
     capturing: HashMap<u32, (i32, i32)>,
     recording_active: bool,
@@ -83,6 +84,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             reconciler,
             windows: HashMap::new(),
             app_id_index: HashMap::new(),
+            launched: Default::default(),
             fallback: Default::default(),
             capturing: Default::default(),
             recording_active: false,
@@ -334,6 +336,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         };
         if self.app_id_index.get(&removed.app_id) == Some(&cg_window_id) {
             self.app_id_index.remove(&removed.app_id);
+            if let Some(other) = self.windows.values().find(|w| w.app_id == removed.app_id) {
+                self.app_id_index
+                    .insert(other.app_id.clone(), other.cg_window_id);
+            }
         }
         self.last_emitted_holes.remove(&cg_window_id);
         self.fallback.remove(&cg_window_id);
@@ -565,6 +571,34 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         self.handle_ipc(Ok(event.into()), now)
     }
 
+    fn discover_bundle(&mut self, bundle: &str, now: Instant) -> io::Result<()> {
+        let filter = [bundle.to_owned()];
+        for info in self.mac_backend.list_windows(&[], &filter)? {
+            if info.bundle_id == bundle && info.on_screen {
+                self.handle_macos_event(MacOsEvent::WindowCreated { info }, &[], &filter, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_webkit(&mut self, url: &str) -> io::Result<(u32, i32)> {
+        let rect = Rect::new(80, 80, 1024, 720);
+        let id = self.mac_backend.open_webkit(url, self.display, rect)?;
+        let pid = std::process::id() as i32;
+        if let Err(err) = self.register_window(
+            id,
+            pid,
+            crate::macos_ax::WEBKIT_ID,
+            "Safari WebKit (Embedded)",
+            None,
+            rect,
+        ) {
+            let _ = self.handle_kwin_close(id);
+            return Err(err);
+        }
+        Ok((id, pid))
+    }
+
     /// Handle one parsed JSON-lines IPC message and return the JSON reply line.
     pub fn handle_ipc(&mut self, msg: Result<IpcMessage, String>, now: Instant) -> String {
         let msg = match msg {
@@ -572,6 +606,20 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             Err(e) => return format_err_reply(&e),
         };
         match msg {
+            IpcMessage::WatchBundle { bundle_id } => {
+                self.launched.insert(bundle_id.clone());
+                self.mac_backend.watch_bundle(&bundle_id);
+                match self.discover_bundle(&bundle_id, now) {
+                    Ok(()) => format_ok_reply(""),
+                    Err(e) => format_err_reply(&e.to_string()),
+                }
+            }
+            IpcMessage::OpenWebKit { url } => match self.open_webkit(&url) {
+                Ok((id, pid)) => {
+                    format_ok_reply(&format!("\"host_pid\":{pid},\"cg_window_id\":{id}"))
+                }
+                Err(e) => format_err_reply(&e.to_string()),
+            },
             IpcMessage::Ping => format_ok_reply("\"pong\":true"),
             IpcMessage::SetKwinOrigin {
                 x,
@@ -988,7 +1036,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 Ok(None)
             }
             MacOsEvent::WindowCreated { info } => {
-                let matches_watch = (!watch_pids.is_empty() && watch_pids.contains(&info.host_pid))
+                let matches_watch = self.launched.contains(&info.bundle_id)
+                    || watch_pids.contains(&info.host_pid)
                     || (!watch_bundles.is_empty()
                         && watch_bundles.iter().any(|b| b == &info.bundle_id))
                     || self.windows.values().any(|w| w.host_pid == info.host_pid);
@@ -1024,8 +1073,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             } => {
                 let matches_watch = (!watch_pids.is_empty() && watch_pids.contains(&host_pid))
                     || (!watch_bundles.is_empty() && watch_bundles.iter().any(|b| b == &bundle_id));
-                if matches_watch && host_pid > 0 {
+                if (matches_watch || self.launched.contains(&bundle_id)) && host_pid > 0 {
                     let _ = self.mac_backend.watch_pid(host_pid);
+                    if self.launched.contains(&bundle_id) {
+                        self.discover_bundle(&bundle_id, now)?;
+                    }
                 }
                 Ok(None)
             }
@@ -1033,6 +1085,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 host_pid,
                 bundle_id,
             } => {
+                if self.launched.contains(&bundle_id) {
+                    let _ = self.mac_backend.watch_pid(host_pid);
+                    self.discover_bundle(&bundle_id, now)?;
+                }
                 if let Some(win) = self.windows.values().find(|w| {
                     w.host_pid == host_pid || (!bundle_id.is_empty() && w.bundle_id == bundle_id)
                 }) {
@@ -1133,6 +1189,71 @@ mod policy_tests {
         .unwrap();
         b
     }
+    #[test]
+    fn webkit_rpc_lifecycle_and_idle() {
+        let mut b = bridge(true);
+        let now = Instant::now();
+        assert!(
+            IpcMessage::parse_line(r#"{"cmd":"open_webkit","url":"javascript:alert(1)"}"#).is_err()
+        );
+        let reply = b.handle_ipc(IpcMessage::parse_line(r#"{"cmd":"open_webkit"}"#), now);
+        assert!(reply.contains("\"ok\":true"));
+        let id = b
+            .window_by_app_id("macos-org.waycompose.safari-webkit")
+            .unwrap()
+            .cg_window_id;
+        assert_eq!(b.render_mode(id), Some(RenderMode::EmbeddedWebView));
+        assert_eq!(
+            b.mac_backend().window(id).unwrap().title,
+            "https://www.apple.com"
+        );
+        let rect = Rect::new(220, 180, 640, 480);
+        b.apply_kwin_geometry(id, rect, true, false, now).unwrap();
+        let host = b.mac_backend().window(id).unwrap();
+        assert_eq!(host.quartz_rect, b.display().kwin_to_quartz(rect));
+        assert!(host.active);
+        assert!(b.mac_backend().commands.iter().any(|cmd| matches!(cmd,
+            crate::macos_ax::MockMacCommand::RaiseAndFocus { cg_window_id, .. } if *cg_window_id == id)));
+        let commands = b.mac_backend().commands.len();
+        b.drain_hole_updates();
+        b.step(now + std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(b.mac_backend().commands.len(), commands);
+        assert!(b.drain_hole_updates().is_empty());
+        assert!(b.mac_backend_mut().drain_events().is_empty());
+        b.handle_kwin_close(id).unwrap();
+        assert!(b.window(id).is_none());
+        assert!(b.mac_backend().window(id).is_none());
+    }
+
+    #[test]
+    fn watch_bundle_discovers_existing_and_late_safari_windows() {
+        let now = Instant::now();
+        let mut b = bridge(true);
+        let mut info = crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 43,
+            host_pid: 123,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari".into(),
+            quartz_rect: crate::geometry::MacRect::new(0., 0., 800., 600.),
+            crop_top: 0.,
+            on_screen: true,
+            active: true,
+            minimized: false,
+        };
+        b.mac_backend_mut().insert_window(info.clone());
+        let reply = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"watch_bundle","bundle_id":"com.apple.Safari"}"#),
+            now,
+        );
+        assert!(reply.contains("\"ok\":true"));
+        assert_eq!(b.render_mode(43), Some(RenderMode::HolePunchDirect));
+        b.handle_kwin_close(43).unwrap();
+        info.cg_window_id = 44;
+        b.handle_macos_event(MacOsEvent::WindowCreated { info }, &[], &[], now)
+            .unwrap();
+        assert_eq!(b.window(44).unwrap().app_id, "macos-com.apple.Safari");
+    }
+
     #[test]
     fn test_cocoa_window_follows_kwin_recording_rpcs() {
         const APP: &str = "macos-org.waycompose.test-cocoa-window";

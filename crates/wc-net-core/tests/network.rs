@@ -143,6 +143,26 @@ fn longest_prefix() {
     assert_eq!(s.route(ip("10.2.3.4")).unwrap().index, 6)
 }
 #[test]
+fn bridge_egress_requires_route_and_policy_for_dual_stack_clients() {
+    let mut sw = topology();
+    let default = encode_route(&RouteEntry {
+        gateway: Some(ip("10.89.0.1")),
+        ..route("0.0.0.0", 0, 1026, 5)
+    });
+    for dst in ["1.1.1.1", "8.8.8.8", "::ffff:1.1.1.1", "::ffff:8.8.8.8"] {
+        assert_eq!(sw.bound_path(1, ip(dst), 1026), Ok(Path::Host(3)));
+    }
+    assert_eq!(sw.path(1, ip("::ffff:127.0.0.1")), Ok(Path::Local(1, 1)));
+    apply(&mut sw, 1, RTM_DELROUTE, &default);
+    assert_eq!(sw.path(1, ip("8.8.8.8")), Err(101));
+    sw.set_internal(0, 1024, true).unwrap();
+    apply(&mut sw, 1, RTM_NEWROUTE, &default);
+    for dst in ["1.1.1.1", "8.8.8.8", "::ffff:1.1.1.1", "::ffff:8.8.8.8"] {
+        assert_eq!(sw.bound_path(1, ip(dst), 1026), Err(101));
+    }
+}
+
+#[test]
 fn netavark_bridge_switch_and_internal() {
     let mut sw = topology();
     assert_eq!(sw.path(1, ip("1.1.1.1")), Ok(Path::Host(3)));

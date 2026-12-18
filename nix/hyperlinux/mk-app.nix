@@ -106,7 +106,7 @@ let
   # The session directory is supplied by the caller; services remain owned by
   # the product launcher, so a fixture can use private endpoints.
   runner = pkgs.writeTextFile {
-    name = "${name}-hyperlinux-runner";
+    name = "${name}-runner";
     executable = true;
     destination = "/bin/${name}-runner";
     text = ''
@@ -514,7 +514,7 @@ let
     '';
   };
   launcher = pkgs.writeTextFile {
-    name = "${name}-hyperlinux";
+    inherit name;
     executable = true;
     destination = "/bin/${name}";
     text = ''

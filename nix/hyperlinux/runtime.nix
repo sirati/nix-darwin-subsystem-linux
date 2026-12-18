@@ -7,7 +7,7 @@ assert lib.assertMsg (hlCross.stdenv.buildPlatform.isLinux &&
   hlCross.stdenv.hostPlatform.system == "aarch64-darwin")
   "Hyper Linux must cross-build on Linux, not on the real Mac or its guest";
 hlCross.overrideAttrs (old: {
-  pname = "hl-waycompose";
+  pname = "darwin-subsystem-linux-runtime";
   src = import ./source.nix;
   patches = (old.patches or [ ]) ++ runtimeInputs.patches;
   postPatch = (old.postPatch or "") + "\n" +

@@ -329,6 +329,12 @@ pub enum IpcMessage {
         cg_window_id: Option<u32>,
         app_id: Option<String>,
     },
+    WatchBundle {
+        bundle_id: String,
+    },
+    OpenWebKit {
+        url: String,
+    },
     Ping,
 }
 
@@ -509,6 +515,26 @@ impl IpcMessage {
                         cg_window_id,
                     })
                 }
+                "watch_bundle" => {
+                    let bundle_id = obj
+                        .get("bundle_id")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= 512)
+                        .ok_or("watch_bundle requires a bundle_id")?;
+                    Ok(Self::WatchBundle {
+                        bundle_id: bundle_id.into(),
+                    })
+                }
+                "open_webkit" => {
+                    let url = match obj.get("url") {
+                        None => "https://www.apple.com",
+                        Some(value) => value.as_str().ok_or("expected URL string")?,
+                    };
+                    if !valid_web_url(url) {
+                        return Err("expected HTTP(S) URL or about:blank".into());
+                    }
+                    Ok(Self::OpenWebKit { url: url.into() })
+                }
                 "ping" => Ok(Self::Ping),
                 other => Err(format!("unknown IPC cmd {other:?}")),
             };
@@ -590,7 +616,11 @@ pub fn format_window_json(win: &TrackedMacWindow, capture_status: &str) -> Strin
         win.macos_rect.height,
         win.active,
         win.minimized,
-        json_escape(win.render_mode.as_str()),
+        json_escape(match win.bundle_id.as_str() {
+            crate::macos_ax::WEBKIT_ID => "embedded_webview",
+            "com.apple.Safari" => "hole_punch_drm",
+            _ => win.render_mode.as_str(),
+        }),
         json_escape(capture_status),
     )
 }
@@ -744,4 +774,15 @@ impl KwinIpcClient {
         reader.read_line(&mut reply)?;
         Ok(reply)
     }
+}
+
+pub(crate) fn valid_web_url(url: &str) -> bool {
+    url.len() <= 16384
+        && !url.chars().any(char::is_control)
+        && (url == "about:blank"
+            || url.split_once("://").is_some_and(|(scheme, rest)| {
+                (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+                    && !rest.is_empty()
+                    && !rest.starts_with('/')
+            }))
 }

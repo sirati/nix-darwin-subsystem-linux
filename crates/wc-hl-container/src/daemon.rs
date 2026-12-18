@@ -63,7 +63,42 @@ struct CgroupWatcher {
     write_fd: OwnedFd,
 }
 
+// The guest cannot choose a host socket. Both desktop sessions put their
+// bridge alongside the manager, even when the guest sees a different mount.
+fn session_bridge(manager: &Path) -> PathBuf {
+    manager.with_file_name(
+        if manager
+            .file_name()
+            .is_some_and(|n| n == "wc-hl-gnome.mgr.sock")
+        {
+            "gnome-window-bridge.sock"
+        } else {
+            "kwin-window-bridge.sock"
+        },
+    )
+}
+
+fn bridge_request(socket: &Path, cmd: &str, key: &str, value: &str) -> io::Result<String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    if value.chars().any(char::is_control) || value.len() > 16384 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut stream = UnixStream::connect(socket)?;
+    let limit = Some(std::time::Duration::from_secs(5));
+    stream.set_write_timeout(limit)?;
+    stream.set_read_timeout(limit)?;
+    writeln!(stream, "{{\"cmd\":\"{cmd}\",\"{key}\":\"{escaped}\"}}")?;
+    let mut reply = String::new();
+    BufReader::new(stream.take(4096)).read_line(&mut reply)?;
+    if !reply.starts_with("{\"ok\":true,") && reply.trim() != "{\"ok\":true}" {
+        return Err(io::Error::other(format!("bridge rejected {cmd}: {reply}")));
+    }
+    Ok(reply)
+}
+
 struct DaemonInner {
+    bridge_sock: PathBuf,
     state: ContainerState,
     watchers: Vec<CgroupWatcher>,
     eventfds: BTreeMap<u64, CrossEventFd>,
@@ -77,6 +112,7 @@ struct DaemonInner {
 impl DaemonInner {
     fn new(container_id: String, uid: u32, gid: u32) -> Self {
         Self {
+            bridge_sock: PathBuf::new(),
             state: ContainerState::new(container_id, uid, gid),
             watchers: Vec::new(),
             eventfds: BTreeMap::new(),
@@ -122,6 +158,19 @@ impl DaemonInner {
             decision,
         )?;
 
+        if !effective_bundle_id.is_empty() && self.bridge_sock.exists() {
+            let socket = self.bridge_sock.clone();
+            let id = effective_bundle_id.clone();
+            // The PID returned by open belongs to the LaunchServices helper.
+            // Discover the real owner by bundle and keep watching launch events.
+            let _ = thread::Builder::new()
+                .name("wc-macos-watch".into())
+                .spawn(move || {
+                    if let Err(e) = bridge_request(&socket, "watch_bundle", "bundle_id", &id) {
+                        eprintln!("wc-hl-manager: cannot watch {id}: {e}");
+                    }
+                });
+        }
         let app_stem = Path::new(&norm_app_path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -200,7 +249,7 @@ impl DaemonInner {
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit());
             if !args.is_empty() {
-                cmd.arg("--args").args(args);
+                cmd.arg("--").args(args);
             }
             if !wayland_display.is_empty() {
                 cmd.env("WAYLAND_DISPLAY", wayland_display);
@@ -287,7 +336,7 @@ impl DaemonInner {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if !args.is_empty() {
-            cmd.arg("--args").args(args);
+            cmd.arg("--").args(args);
         }
         if !wayland_display.is_empty() {
             cmd.env("WAYLAND_DISPLAY", wayland_display);
@@ -944,17 +993,6 @@ impl DaemonInner {
                 self.notify_cgroup_changes(&changes);
                 enc.i32(vpid);
             }
-            OP_MACOS_LAUNCH_APP => {
-                let caller_vpid = dec.i32()?;
-                let bundle_id = dec.str()?;
-                let app_path = dec.str()?;
-                let wayland_display = dec.str()?;
-                let args = dec.str_list()?;
-                let (host_pid, registered_vpid) =
-                    self.launch_macos_app(caller_vpid, bundle_id, app_path, wayland_display, args)?;
-                enc.i32(host_pid);
-                enc.i32(registered_vpid);
-            }
             OP_MACOS_LIST_LAUNCHED => {
                 enc.u32(self.launched_macos_apps.len() as u32);
                 for app in &self.launched_macos_apps {
@@ -1012,6 +1050,7 @@ impl ContainerDaemon {
         // SAFETY: getegid has no arguments or preconditions.
         let gid = unsafe { libc::getegid() };
         let mut daemon_inner = DaemonInner::new(container_id, uid, gid);
+        daemon_inner.bridge_sock = session_bridge(&socket_path);
         daemon_inner.state.set_host_exec_config(host_exec);
         let inner = Arc::new(Mutex::new(daemon_inner));
         let drm = Arc::new(Mutex::new(DrmBroker::new()));
@@ -1387,6 +1426,50 @@ fn handle_evdev_request(
     Ok((enc.finish(), out_fds))
 }
 
+fn handle_app_launch(
+    inner: &Mutex<DaemonInner>,
+    dec: &mut Decoder<'_>,
+) -> Result<(Vec<u8>, Vec<OwnedFd>), i32> {
+    let caller = dec.i32()?;
+    let bundle = dec.str()?;
+    let path = dec.str()?;
+    let display = dec.str()?;
+    let args = dec.str_list()?;
+    let mut daemon = inner.lock().unwrap_or_else(|e| e.into_inner());
+    let (pid, vpid) = if path == "waycompose://webkit" {
+        if bundle != "org.waycompose.safari-webkit" || args.len() > 1 {
+            return Err(-libc::EINVAL);
+        }
+        // An existing bridge process cannot inherit a child's sandbox.
+        if !matches!(
+            daemon.state.evaluate_host_exec(caller, None)?,
+            HostExecDecision::AllowUnrestricted
+        ) {
+            return Err(-libc::EPERM);
+        }
+        let socket = daemon.bridge_sock.clone();
+        // AppKit initialization may block. Leave the manager available to the WM.
+        drop(daemon);
+        let url = args.first().map_or("https://www.apple.com", String::as_str);
+        let reply = bridge_request(&socket, "open_webkit", "url", url)
+            .map_err(|e| -e.raw_os_error().unwrap_or(libc::EIO))?;
+        let pid = reply
+            .split_once("\"host_pid\":")
+            .and_then(|(_, tail)| tail.split([',', '}']).next())
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|p| *p > 0)
+            .ok_or(-libc::EPROTO)?;
+        // No child was spawned. Never put the shared bridge in cgroup.kill.
+        (pid, 0)
+    } else {
+        daemon.launch_macos_app(caller, bundle, path, display, args)?
+    };
+    let mut enc = Encoder::new();
+    enc.i32(pid);
+    enc.i32(vpid);
+    Ok((enc.finish(), Vec::new()))
+}
+
 fn handle_client(
     stream: UnixStream,
     inner: Arc<Mutex<DaemonInner>>,
@@ -1411,6 +1494,7 @@ fn handle_client(
     while let Ok((payload, in_fds)) = protocol::recv_frame(sock) {
         let mut dec = Decoder::new(&payload);
         let reply = match dec.u16() {
+            Ok(OP_MACOS_LAUNCH_APP) => handle_app_launch(&inner, &mut dec),
             Ok(op @ (OP_DRM_OPEN..=OP_DRM_DUMB_MMAP | OP_DRM_TRANSFER_REF)) => {
                 handle_drm_request(&drm, op, &mut dec, in_fds, &mut conn_drm_fhs)
             }
@@ -1503,6 +1587,70 @@ fn handle_client(
             if let Ok((_parent, changes)) = guard.state.process_exit(vpid, 9) {
                 guard.notify_cgroup_changes(&changes);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn webkit_uses_session_bridge_and_respects_host_exec_capability() {
+        for (manager, bridge) in [
+            ("wc-hl-gnome.mgr.sock", "gnome-window-bridge.sock"),
+            ("wc-hl-desktop.mgr.sock", "kwin-window-bridge.sock"),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "wc-browser-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let listener = UnixListener::bind(dir.join(bridge)).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim(),
+                    r#"{"cmd":"open_webkit","url":"https://example.org/?q=\"abc\""}"#
+                );
+                stream
+                    .write_all(b"{\"ok\":true,\"host_pid\":123,\"cg_window_id\":12}\n")
+                    .unwrap();
+            });
+            let socket = dir.join(manager);
+            let daemon = ContainerDaemon::spawn_with_host_exec(
+                "desktop".into(),
+                socket.clone(),
+                HostExecConfig {
+                    policy: HostExecPolicy::Unrestricted,
+                    allow_host_exec: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut client = crate::client::ContainerClient::connect(&socket).unwrap();
+            let caller = client
+                .register_process(1212, None, 0, "shell", "/bin/sh", &[])
+                .unwrap();
+            let launch = |client: &mut crate::client::ContainerClient| {
+                client.macos_launch_app(
+                    caller,
+                    "org.waycompose.safari-webkit",
+                    "waycompose://webkit",
+                    "wayland-0",
+                    &["https://example.org/?q=\"abc\"".into()],
+                )
+            };
+            assert_eq!(launch(&mut client), Ok((123, 0)));
+            client.drop_host_exec_cap(caller).unwrap();
+            assert_eq!(launch(&mut client), Err(-libc::EPERM));
+            server.join().unwrap();
+            daemon.stop();
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 }

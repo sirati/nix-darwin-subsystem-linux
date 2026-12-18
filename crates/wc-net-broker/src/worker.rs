@@ -55,7 +55,7 @@ fn internet(index: u32, a: SocketAddr, op: u16, status: &mut i16) -> io::Result<
             ))?;
         }
         check(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK))?;
-        if op == OP_NET_ICMP_OPEN {
+        if matches!(op, OP_NET_ICMP_OPEN | OP_NET_UDP_SOCKET) {
             return Ok(out);
         }
         let mut s4: libc::sockaddr_in = mem::zeroed();
@@ -173,9 +173,8 @@ fn host_request(
             f.data = address(peer).to_vec();
             Ok(Some(s.into()))
         }
-        OP_NET_TCP_CONNECT | OP_NET_UDP_OPEN | OP_NET_UDP_SEND | OP_NET_ICMP_OPEN => {
-            internet(index, a, f.op, &mut f.status).map(Some)
-        }
+        OP_NET_TCP_CONNECT | OP_NET_UDP_CONNECT | OP_NET_UDP_SOCKET | OP_NET_UDP_OPEN
+        | OP_NET_UDP_SEND | OP_NET_ICMP_OPEN => internet(index, a, f.op, &mut f.status).map(Some),
         _ => Err(io::ErrorKind::InvalidInput.into()),
     }
 }

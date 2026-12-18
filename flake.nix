@@ -21,10 +21,11 @@
     core = makeStack {};
     packages = {
       hl = core.hl;
-      hyperlinux-runtime = core.hl;
-      inherit (core) hyperlinux-podman hyperlinux-podman-test;
-      hyperlinux-bash = core.podmanContainer.bashLauncher;
+      darwin-subsystem-linux-runtime = core.hl;
+      inherit (core) darwin-subsystem-linux-podman darwin-subsystem-linux-podman-test;
+      darwin-subsystem-linux-bash = core.podmanContainer.bashLauncher;
       wc-hl-manager = core.hlContainerTools;
+      wc-macos-hw-dbus = core.hlContainerTools;
       wc-net-broker = core.hlContainerTools;
       wc-net-iface = core.hlContainerTools;
       wc-neo-testrunner = core.hlContainerTools;
@@ -36,12 +37,13 @@
       graphics = import (wayvulkan + "/nix/hyperlinux/stack.nix") { inputs = runtimeInputs; };
       stack = makeStack graphics;
     in packages // {
-      hyperlinux-desktop = stack.desktopContainer.desktopLauncher;
-      hyperlinux-gnome = stack.gnomeContainer.gnomeLauncher;
-      hyperlinux-firefox = stack.firefox.launcher;
-      hyperlinux-lepton = stack.desktopContainer.leptonLauncher;
-      hyperlinux-wine = stack.wineContainer.wineLauncher;
-      hyperlinux-neo-suite = stack.neoTestSuite;
+      darwin-subsystem-linux-desktop = stack.desktopContainer.desktopLauncher;
+      darwin-subsystem-linux-gnome = stack.gnomeContainer.gnomeLauncher;
+      darwin-subsystem-linux-firefox = stack.firefox.launcher;
+      darwin-subsystem-linux-copyq = stack.copyq.launcher;
+      darwin-subsystem-linux-lepton = stack.desktopContainer.leptonLauncher;
+      darwin-subsystem-linux-wine = stack.wineContainer.wineLauncher;
+      darwin-subsystem-linux-neo-suite = stack.neoTestSuite;
     };
     devShells.x86_64-linux.default = pkgs.mkShell {
       packages = [ pkgs.rust-bin.stable.latest.default ];

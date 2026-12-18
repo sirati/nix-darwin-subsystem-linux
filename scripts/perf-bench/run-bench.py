@@ -131,11 +131,11 @@ def json_line(text, test):
 def lepton(script, deadline):
     launcher = setting(
         "LEPTON",
-        shutil.which("hyperlinux-lepton") or HOME / ".local/bin/hyperlinux-lepton",
+        shutil.which("darwin-subsystem-linux-lepton") or HOME / ".local/bin/darwin-subsystem-linux-lepton",
     )
     if not shutil.which(launcher):
         raise RuntimeError(
-            "hyperlinux-lepton unavailable; install the launcher and boot the container"
+            "darwin-subsystem-linux-lepton unavailable; install the launcher and boot the container"
         )
     return command([launcher, "shell", script], deadline)
 
@@ -200,7 +200,7 @@ def android(a, deadline, run_id):
 def firefox(a, folder, url):
     hl = a.target == "hl-firefox"
     exe = (
-        setting("HL_FIREFOX", HOME / ".local/bin/hyperlinux-firefox")
+        setting("HL_FIREFOX", HOME / ".local/bin/darwin-subsystem-linux-firefox")
         if hl
         else setting("MAC_FIREFOX", "/Applications/Firefox.app/Contents/MacOS/firefox")
     )
@@ -289,9 +289,9 @@ def browser(a, deadline, run_id):
 def guest_prefix():
     if "BENCH_HL_EXEC" in os.environ:
         return shlex.split(os.environ["BENCH_HL_EXEC"])
-    launcher = Path(setting("HL_FIREFOX", HOME / ".local/bin/hyperlinux-firefox"))
+    launcher = Path(setting("HL_FIREFOX", HOME / ".local/bin/darwin-subsystem-linux-firefox"))
     match = re.search(
-        rb"(/nix/store/[\w.+-]+/bin/hyperlinux-firefox-runner)\b", launcher.read_bytes()
+        rb"(/nix/store/[\w.+-]+/bin/darwin-subsystem-linux-firefox-runner)\b", launcher.read_bytes()
     )
     if not match:
         raise RuntimeError(

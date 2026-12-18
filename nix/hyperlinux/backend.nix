@@ -2,7 +2,7 @@
 assert lib.assertMsg (stdenv.buildPlatform.isLinux && stdenv.hostPlatform.system == "aarch64-darwin")
   "Build the hl native Rust backend on Linux for ARM64 Darwin";
 rustPlatform.buildRustPackage {
-  pname = "wc-hyperlinux-backend";
+  pname = "darwin-subsystem-linux-backend";
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ../..;

@@ -5161,7 +5161,7 @@ typedef struct {
 /* WCN1 is little endian, as is the Darwin arm64 host. The manager
  * serializes short-lived connections onto the broker's inherited stream. */
 enum { NET_QUERY = 1, NET_MUTATE = 2, NET_IOCTL = 3, NET_READ = 4,
-       NET_CREATE = 5, NET_TCP_CONNECT = 8, NET_CLOSE = 18, NET_BIND = 19, NET_PATH = 20,
+       NET_CREATE = 5, NET_TCP_CONNECT = 8, NET_CLOSE = 18, NET_BIND = 19, NET_PATH = 20, NET_UDP_CONNECT = 22, NET_UDP_SOCKET = 23,
        NET_MAX = 65535 - 24 };
 typedef struct {
     char magic[4];
@@ -7148,7 +7148,7 @@ int64_t hl_container_netlink_socket(int domain, int real_type, int protocol, int
 /* sys_bind/sys_connect call these hooks before the native network gate.
  * Keep native sockets for host routes. A virtual destination must never
  * fall through to a Darwin connect, even after an RPC failure. */
-static int64_t net_inet(guest_t *g, hl_fd_ref_t *ref, uint64_t addr, uint32_t len, int dial) {
+static int64_t net_inet(guest_t *g, hl_fd_ref_t *ref, uint64_t addr, uint32_t len, int dial, struct sockaddr_storage *dest) {
     if (!net_endpoint() || len < 2) return INT64_MIN;
     uint8_t sa[28], wire[24] = {0};
     if (guest_read(g, addr, sa, 2) < 0) return -LINUX_EFAULT;
@@ -7159,35 +7159,69 @@ static int64_t net_inet(guest_t *g, hl_fd_ref_t *ref, uint64_t addr, uint32_t le
     if (guest_read(g, addr, sa, size) < 0) return -LINUX_EFAULT;
     struct sockaddr_storage local;
     socklen_t slen = sizeof(local);
-    if (getsockname(ref->host_fd, (struct sockaddr *)&local, &slen) ||
-        local.ss_family != (v6 ? AF_INET6 : AF_INET)) return INT64_MIN;
+    int family = getsockname(ref->host_fd, (struct sockaddr *)&local, &slen) ? 0 : local.ss_family;
+#ifdef __APPLE__
+    /* An unbound socket need not have a usable local address. Check the
+     * socket domain before falling through to the empty-netns gate. */
+    if (!family) {
+        struct socket_fdinfo info;
+        if (proc_pidfdinfo(getpid(), ref->host_fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) ==
+            (int)sizeof(info)) family = info.psi.soi_family;
+    }
+#endif
+    if (family != (v6 ? AF_INET6 : AF_INET)) return INT64_MIN;
     memcpy(wire, sa, 4);
     memcpy(wire + 4, sa + (v6 ? 8 : 4), v6 ? 20 : 4);
     uint64_t ns = net_space();
     int rc = net_prepare(ns);
     if (rc < 0) return rc;
     if (!dial && ns) return net_reserve(ref, ns, wire);
-    uint32_t index = 0;
-    rc = net_rpc(ns, dial ? NET_PATH : NET_BIND, wire, sizeof(wire), &index, sizeof(index), NULL);
-    if (rc < 0) return rc;
-    if (!dial) return INT64_MIN;
-    if (rc != (int)sizeof(index)) return -LINUX_EPROTO;
-    if (!ns && index) {
-        int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
-        int option = v6 ? IPV6_BOUND_IF : IP_BOUND_IF;
-        if (setsockopt(ref->host_fd, level, option, &index, sizeof(index))) return linux_errno();
-        return INT64_MIN;
+    if (!ns) {
+        uint32_t index = 0;
+        rc = net_rpc(ns, dial ? NET_PATH : NET_BIND, wire, sizeof(wire), &index, sizeof(index), NULL);
+        if (rc < 0) return rc;
+        if (!dial) return INT64_MIN;
+        if (rc != (int)sizeof(index)) return -LINUX_EPROTO;
+        if (index) {
+            int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
+            int option = v6 ? IPV6_BOUND_IF : IP_BOUND_IF;
+            if (setsockopt(ref->host_fd, level, option, &index, sizeof(index))) return linux_errno();
+            return INT64_MIN;
+        }
     }
+    /* The coordinator must select the worker and check the route together.
+     * A private socket must never fall back to a native host connect. */
     int type = 0;
     slen = sizeof(type);
-    if (getsockopt(ref->host_fd, SOL_SOCKET, SO_TYPE, &type, &slen) || type != SOCK_STREAM)
-        return -LINUX_EOPNOTSUPP;
+    if (getsockopt(ref->host_fd, SOL_SOCKET, SO_TYPE, &type, &slen)) return linux_errno();
+    if (type != SOCK_STREAM && type != SOCK_DGRAM) return -LINUX_EOPNOTSUPP;
+    if (dest) {
+        if (type != SOCK_DGRAM) return INT64_MIN;
+        /* Use exactly the address checked by the broker, even if a guest
+         * thread changes its sockaddr while the RPC is in flight. */
+        memcpy(dest, sa, size);
+#ifdef __APPLE__
+        dest->ss_len = (uint8_t)size;
+#endif
+        dest->ss_family = family;
+        int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
+        int option = v6 ? IPV6_BOUND_IF : IP_BOUND_IF;
+        uint32_t bound = 0, index = 0;
+        slen = sizeof(bound);
+        if (!getsockopt(ref->host_fd, level, option, &bound, &slen) && bound) {
+            rc = net_rpc(ns, NET_PATH, wire, sizeof(wire), &index, sizeof(index), NULL);
+            if (rc < 0) return rc;
+            if (rc != (int)sizeof(index)) return -LINUX_EPROTO;
+            if (index == bound) return 0; /* Preserve source port and pending replies. */
+        }
+    }
     if (!ref->desc || ref->owns_host_fd) return -LINUX_EBADF;
     int flags = fcntl(ref->host_fd, F_GETFL);
     int descriptor_flags = fcntl(ref->host_fd, F_GETFD);
     if (flags < 0 || descriptor_flags < 0) return linux_errno();
     int connected = -1;
-    rc = net_rpc(ns, NET_TCP_CONNECT, wire, sizeof(wire), wire, sizeof(wire), &connected);
+    uint16_t op = dest ? NET_UDP_SOCKET : type == SOCK_DGRAM ? NET_UDP_CONNECT : NET_TCP_CONNECT;
+    rc = net_rpc(ns, op, wire, sizeof(wire), wire, sizeof(wire), &connected);
     if (connected < 0) return rc < 0 ? rc : -LINUX_EIO;
     if (rc == -LINUX_EINPROGRESS && !(flags & O_NONBLOCK)) {
         struct pollfd pfd = { .fd = connected, .events = POLLOUT };
@@ -7201,7 +7235,9 @@ static int64_t net_inet(guest_t *g, hl_fd_ref_t *ref, uint64_t addr, uint32_t le
         }
         rc = 0;
     }
-    if (fcntl(connected, F_SETFL, flags & O_NONBLOCK) < 0 ||
+    int one = 1;
+    if (setsockopt(connected, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) ||
+        fcntl(connected, F_SETFL, flags & O_NONBLOCK) < 0 ||
         dup2(connected, ref->host_fd) < 0 || fcntl(ref->host_fd, F_SETFD, descriptor_flags) < 0)
         rc = (int)linux_errno();
     close(connected);
@@ -7215,7 +7251,7 @@ int64_t hl_container_netlink_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_
     container_netlink_t *nl = nl_find_locked(ref.of);
     if (!nl) {
         pthread_mutex_unlock(&g_nl_lock);
-        int64_t rc = net_inet(g, &ref, addr_gva, addrlen, 0);
+        int64_t rc = net_inet(g, &ref, addr_gva, addrlen, 0, NULL);
         hl_fd_put(&ref);
         return rc;
     }
@@ -7285,7 +7321,7 @@ int64_t hl_container_netlink_connect(guest_t *g, int fd, uint64_t addr_gva, uint
     pthread_mutex_lock(&g_nl_lock);
     container_netlink_t *nl = nl_find_locked(ref.of);
     pthread_mutex_unlock(&g_nl_lock);
-    int64_t rc = nl ? 0 : net_inet(g, &ref, addr_gva, addrlen, 1);
+    int64_t rc = nl ? 0 : net_inet(g, &ref, addr_gva, addrlen, 1, NULL);
     hl_fd_put(&ref);
     if (!nl) return rc;
     if (addrlen < sizeof(linux_sockaddr_nl_t)) return -LINUX_EINVAL;
@@ -7483,6 +7519,34 @@ int64_t hl_container_netlink_sendto(int fd, uint64_t len) {
     return (int64_t)len;
 }
 
+/* The shared write/sendto hook only receives the buffer arguments. Read
+ * the remaining AArch64 sendto arguments while still in syscall dispatch.
+ * Plain writes and sends without a destination use the installed socket. */
+static int64_t net_sendto(guest_t *g, hl_fd_ref_t *ref, uint64_t buf, uint64_t len) {
+    if (!current_thread || !current_thread->vcpu_valid || !net_endpoint()) return INT64_MIN;
+    hv_vcpu_t cpu = current_thread->vcpu;
+    uint64_t nr, flags, dest, size;
+    if (hv_vcpu_get_reg(cpu, HV_REG_X8, &nr) || nr != SYS_sendto ||
+        hv_vcpu_get_reg(cpu, HV_REG_X4, &dest) || !dest ||
+        hv_vcpu_get_reg(cpu, HV_REG_X5, &size) || !size ||
+        hv_vcpu_get_reg(cpu, HV_REG_X3, &flags) || !net_space()) return INT64_MIN;
+    struct sockaddr_storage peer = {0};
+    int64_t rc = net_inet(g, ref, dest, (uint32_t)size, 1, &peer);
+    if (rc) return rc;
+    if (len > 65535) return -LINUX_EMSGSIZE;
+    uint8_t *data = malloc(len ? (size_t)len : 1);
+    if (!data) return -LINUX_ENOMEM;
+    if (len && guest_read(g, buf, data, len)) rc = -LINUX_EFAULT;
+    else {
+        socklen_t slen = peer.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+        ssize_t n = sendto(ref->host_fd, data, len, flags & 0x40 ? MSG_DONTWAIT : 0,
+                           (struct sockaddr *)&peer, slen);
+        rc = n < 0 ? linux_errno() : n;
+    }
+    free(data);
+    return rc;
+}
+
 int64_t hl_container_netlink_sendto_buf(guest_t *g, int fd, uint64_t buf_gva, uint64_t len) {
     hl_fd_ref_t ref = {0};
     if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
@@ -7490,8 +7554,9 @@ int64_t hl_container_netlink_sendto_buf(guest_t *g, int fd, uint64_t buf_gva, ui
     container_netlink_t *nl = nl_find_locked(ref.of);
     if (!nl) {
         pthread_mutex_unlock(&g_nl_lock);
+        int64_t rc = net_sendto(g, &ref, buf_gva, len);
         hl_fd_put(&ref);
-        return INT64_MIN;
+        return rc;
     }
     uint8_t small[2048];
     size_t cap = nl->protocol == LINUX_NETLINK_ROUTE && net_endpoint() ? NET_MAX - 4 : sizeof(small);

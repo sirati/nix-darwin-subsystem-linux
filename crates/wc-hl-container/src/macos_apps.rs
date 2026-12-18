@@ -1026,10 +1026,58 @@ fn sips_convert_to_png(src_path: &Path) -> Option<Vec<u8>> {
 // App bundle directory scanning
 // ---------------------------------------------------------------------------
 
+const CRYPTEX_APPS: &str = "/System/Cryptexes/App/System/Applications";
+
+fn sync_safari_entries(
+    dir: &Path,
+    apps: &[MacAppInfo],
+    launcher: &str,
+    icons: &BTreeSet<String>,
+) -> io::Result<usize> {
+    let path = apps
+        .iter()
+        .find(|app| app.bundle_id == "com.apple.Safari")
+        .map(|app| app.app_path.clone())
+        .unwrap_or_else(|| Path::new(CRYPTEX_APPS).join("Safari.app"));
+    let icon = if icons.contains("macos-com.apple.Safari.png") {
+        "macos-com.apple.Safari"
+    } else {
+        "web-browser"
+    };
+    let launcher = format_exec_bin(launcher);
+    let mut written = 0;
+    for (mode, name, comment, id, target) in [
+        (
+            "passthrough",
+            "Safari (macOS Pass-Through)",
+            "Native macOS Safari managed by Waycompose with 4K FairPlay DRM pass-through",
+            "com.apple.Safari",
+            quote_desktop_exec_arg(&path.to_string_lossy()),
+        ),
+        (
+            "webkit",
+            "Safari WebKit (Embedded)",
+            "Embedded macOS WKWebView browser inside a native Wayland window",
+            "org.waycompose.safari-webkit",
+            "waycompose://webkit".to_owned(),
+        ),
+    ] {
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nComment={comment}\n\
+            Exec={launcher} --bundle-id {id} --app-path {target} --mode {mode} -- %u\n\
+            Icon={icon}\nStartupWMClass=macos-{id}\nTerminal=false\nCategories=Network;WebBrowser;\n\
+            MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\n"
+        );
+        let file = dir.join(format!("waycompose-safari-{mode}.desktop"));
+        written += usize::from(atomic_write_if_changed(&file, entry.as_bytes())?);
+    }
+    Ok(written)
+}
+
 /// Default macOS application search directories in deduplication precedence
-/// order (`~/Applications` > `/Applications` > `/System/Applications`).
+/// order (user, local, system, then Cryptex).
 pub fn default_macos_app_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::with_capacity(3);
+    let mut dirs = Vec::with_capacity(4);
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
@@ -1037,6 +1085,7 @@ pub fn default_macos_app_dirs() -> Vec<PathBuf> {
     }
     dirs.push(PathBuf::from("/Applications"));
     dirs.push(PathBuf::from("/System/Applications"));
+    dirs.push(PathBuf::from(CRYPTEX_APPS));
     dirs
 }
 
@@ -1340,6 +1389,8 @@ pub fn sync_desktop_entries(
         }
         keep_desktops.insert(desktop_file);
     }
+
+    stats.written_desktop += sync_safari_entries(&apps_dir, apps, launcher_bin, &keep_icons)?;
 
     // Remove stale macos-*.desktop files.
     for entry in fs::read_dir(&apps_dir)? {
@@ -1651,6 +1702,8 @@ impl MacAppSyncer {
             keep_desktops.insert(desktop_file);
         }
 
+        sync_stats.written_desktop +=
+            sync_safari_entries(&apps_dir, &apps, &self.launcher_bin, &keep_icons)?;
         self.icon_cache.retain(|k, _| live_stems.contains(k));
 
         for entry in fs::read_dir(&apps_dir)? {
@@ -2370,6 +2423,37 @@ mod tests {
     }
 
     #[test]
+    fn cryptex_safari_and_browser_modes() {
+        assert_eq!(
+            default_macos_app_dirs().last().unwrap(),
+            Path::new(CRYPTEX_APPS)
+        );
+        let root = tmp_dir("cryptex");
+        let dir = root.join(&CRYPTEX_APPS[1..]);
+        let contents = dir.join("Safari.app/Contents");
+        fs::create_dir_all(&contents).unwrap();
+        fs::write(contents.join("Info.plist"), "<plist><dict><key>CFBundleIdentifier</key><string>com.apple.Safari</string><key>CFBundleName</key><string>Safari</string></dict></plist>").unwrap();
+        let apps = scan_app_dirs(std::slice::from_ref(&dir));
+        sync_desktop_entries(&apps, &root, "/usr/bin/wc-macos-app-launch").unwrap();
+        let read = |name| fs::read_to_string(root.join("applications").join(name)).unwrap();
+        assert!(
+            read("macos-com.apple.Safari.desktop")
+                .contains("StartupWMClass=macos-com.apple.Safari\n")
+        );
+        let native = read("waycompose-safari-passthrough.desktop");
+        assert!(native.contains(&format!(
+            "\"{}/Safari.app\" --mode passthrough -- %u",
+            dir.display()
+        )));
+        assert!(native.contains("StartupWMClass=macos-com.apple.Safari\n"));
+        let web = read("waycompose-safari-webkit.desktop");
+        assert!(web.contains("waycompose://webkit --mode webkit -- %u"));
+        assert!(web.contains("StartupWMClass=macos-org.waycompose.safari-webkit\n"));
+        assert!(web.contains("Icon=web-browser\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn scan_app_dirs_handles_depth_2_no_bundle_recursion_and_precedence() {
         let root = tmp_dir("scan");
         let user_apps = root.join("user_apps");
@@ -2478,7 +2562,7 @@ mod tests {
 
         let stats = sync_desktop_entries(&apps, &xdg, "wc-macos-app-launch").unwrap();
         assert_eq!(stats.total_apps, 2);
-        assert_eq!(stats.written_desktop, 2);
+        assert_eq!(stats.written_desktop, 4);
         assert_eq!(stats.removed_desktop, 1);
         assert_eq!(stats.written_icons, 1);
         assert_eq!(stats.removed_icons, 1);
@@ -2562,7 +2646,7 @@ mod tests {
         assert_eq!(s1.parsed_bundles, 1);
         assert_eq!(s1.extracted_icons, 1);
         assert_eq!(s1.sync.total_apps, 1);
-        assert_eq!(s1.sync.written_desktop, 1);
+        assert_eq!(s1.sync.written_desktop, 3);
         assert_eq!(s1.sync.written_icons, 1);
 
         // Unchanged directories skip completely: zero parses, zero icon extractions, zero writes.
@@ -2636,7 +2720,7 @@ mod tests {
             "wc-macos-app-launch".into(),
         );
         let init = syncer.sync_if_changed().unwrap();
-        assert_eq!(init.sync.written_desktop, 1);
+        assert_eq!(init.sync.written_desktop, 3);
 
         let wakeups = Arc::new(AtomicUsize::new(0));
         let wakeups_cb = Arc::clone(&wakeups);

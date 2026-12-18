@@ -6414,7 +6414,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
  #include <sys/stat.h>
  #include <sys/socket.h>
  #include <sys/time.h>
-@@ -41,6 +48,65 @@
+@@ -41,6 +48,83 @@
  #include <sys/sysctl.h>
  #include <sys/param.h>
  
@@ -6434,6 +6434,24 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
 +    return path;
 +}
 +
++/* Linux hides the kernel wait channel from unprivileged readers. */
++static int proc_is_wchan(const char *path) {
++    if (strncmp(path, "/proc/", 6)) return 0;
++    const char *p = path + 6;
++    if (!strncmp(p, "self/", 5)) p += 5;
++    else {
++        if (*p < '1' || *p > '9') return 0;
++        p += strspn(p, "0123456789");
++        if (*p++ != '/') return 0;
++    }
++    if (!strncmp(p, "task/", 5)) {
++        p += 5;
++        if (*p < '1' || *p > '9') return 0;
++        p += strspn(p, "0123456789");
++        if (*p++ != '/') return 0;
++    }
++    return !strcmp(p, "wchan");
++}
 +int proc_is_self_exe(const char *path) {
 +    char alias[LINUX_PATH_MAX];
 +    return strcmp(proc_alias_own_pid(path, alias, sizeof(alias)), "/proc/self/exe") == 0;
@@ -6480,7 +6498,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
  /* procfd opens must not turn protocol sockets into untyped host aliases.
   * Resolve the guest descriptor (including guest stdio), pin its native alias,
   * then reject sockets as Linux does for opening socket procfd paths. */
-@@ -95,9 +161,328 @@
+@@ -95,9 +179,329 @@
      return fd;
  }
  
@@ -6795,6 +6813,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
 +    char self_alias[LINUX_PATH_MAX];
 +    path = proc_alias_own_pid(path, self_alias, sizeof(self_alias));
 +
++    if (proc_is_wchan(path)) return proc_synthetic_fd("0", 1);
 +    int sysfd = proc_sys_open(path);
 +    if (sysfd != -2) return sysfd;
 +
@@ -6809,7 +6828,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
  
      /* /dev/null -> host /dev/null */
      if (strcmp(path, "/dev/null") == 0) {
-@@ -111,9 +496,10 @@
+@@ -111,9 +515,10 @@
          return fd >= 0 ? fd : -1;
      }
  
@@ -6822,7 +6841,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
          int fd = open("/dev/urandom", O_RDONLY);
          return fd >= 0 ? fd : -1;
      }
-@@ -143,10 +529,7 @@
+@@ -143,10 +548,7 @@
       * Unlike readlinkat (which returns the path string), openat needs
       * to return an actual file descriptor to the binary. */
      if (strcmp(path, "/proc/self/exe") == 0) {
@@ -6834,7 +6853,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
      }
 
      /* /proc/cpuinfo -> synthetic file with CPU count */
-@@ -257,8 +640,10 @@
+@@ -257,8 +659,10 @@
       * and runtime. hl's shim/brk/mmap regions are host implementation
       * details that rosetta should not see. */
      if (strcmp(path, "/proc/self/maps") == 0) {
@@ -6847,7 +6866,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
  
          /* Build a flat array of (va_start, va_end, prot, flags, offset,
           * name) from regions[] + preannounced[] with merging. */
-@@ -268,7 +653,8 @@
+@@ -268,7 +672,8 @@
              uint64_t offset;
              char name[64];
          } maps_entry_t;
@@ -6857,7 +6876,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
          int nentries = 0;
  
          /* First pass: convert regions[] to VA-space entries */
-@@ -387,7 +773,7 @@
+@@ -387,7 +792,7 @@
          }
  
          /* Emit formatted output */
@@ -6866,7 +6885,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
              const maps_entry_t *e = &entries[i];
              char perms[5];
              perms[0] = (e->prot & 0x1) ? 'r' : '-';
-@@ -422,22 +808,72 @@
+@@ -422,22 +827,72 @@
                  if (lineoff < (int)sizeof(line) - 1)
                      line[lineoff++] = ' ';
              }
@@ -6947,7 +6966,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
      if (strcmp(path, "/proc/uptime") == 0) {
          struct timeval boottime;
          size_t bt_len = sizeof(boottime);
-@@ -448,21 +884,37 @@
+@@ -448,21 +903,37 @@
          gettimeofday(&now, NULL);
          double uptime = (double)(now.tv_sec - boottime.tv_sec)
                        + (double)(now.tv_usec - boottime.tv_usec) / 1e6;
@@ -6989,7 +7008,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
                             (long long)proc_get_pid());
          if (len < 0) len = 0;
          if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
-@@ -492,25 +944,6 @@
+@@ -492,25 +963,6 @@
          return proc_synthetic_fd(&entry, sizeof(entry));
      }
  
@@ -7015,7 +7034,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
      /* /proc/version -> synthetic kernel version string */
      if (strcmp(path, "/proc/version") == 0) {
          char buf[256];
-@@ -525,10 +958,14 @@
+@@ -525,10 +977,14 @@
      /* /proc/filesystems -> supported filesystem types */
      if (strcmp(path, "/proc/filesystems") == 0) {
          const char *data =
@@ -7034,7 +7053,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
              "\text4\n"
              "\tvfat\n";
          return proc_synthetic_fd(data, strlen(data));
-@@ -572,19 +1009,52 @@
+@@ -572,19 +1028,52 @@
          return proc_guest_fd_reopen((int)n, linux_flags);
      }
  
@@ -7092,7 +7111,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
          char buf[2048];
          int len = snprintf(buf, sizeof(buf),
              "MemTotal:       %llu kB\n"
-@@ -595,20 +1065,20 @@
+@@ -595,20 +1084,20 @@
              "SwapCached:     0 kB\n"
              "Active:         %llu kB\n"
              "Inactive:       %llu kB\n"
@@ -7118,7 +7137,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
              "VmallocTotal:   0 kB\n"
              "VmallocUsed:    0 kB\n"
              "VmallocChunk:   0 kB\n",
-@@ -617,11 +1087,16 @@
+@@ -617,11 +1106,16 @@
              (unsigned long long)avail_kb,
              (unsigned long long)buffers_kb,
              (unsigned long long)cached_kb,
@@ -7140,7 +7159,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
          if (len < 0) len = 0;
          if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
          return proc_synthetic_fd(buf, len);
-@@ -679,11 +1154,12 @@
+@@ -679,11 +1173,12 @@
           *   cmajflt(13) utime(14) stime(15) cutime(16) cstime(17)
           *   priority(18) nice(19) num_threads(20) itrealvalue(21)
           *   starttime(22) vsize(23) rss(24) rsslim(25) ... (52 fields total) */
@@ -7154,7 +7173,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
              "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",  /* 32-52 */
              (long long)proc_get_pid(),
              comm,
-@@ -694,71 +1170,246 @@
+@@ -694,71 +1189,253 @@
              stime_ticks,
              thread_active_count(),
              (unsigned long long)vsize,
@@ -7409,6 +7428,13 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
 +        return stat(exe, st);
 +    }
 -    int ns_rc = hl_ns_proc_stat(path, 1, st);
++    if (proc_is_wchan(path)) {
++        memset(st, 0, sizeof(*st));
++        st->st_mode = S_IFREG | 0444;
++        st->st_nlink = 1;
++        st->st_blksize = 4096;
++        return 0;
++    }
 +    int ns_rc = hl_ns_proc_stat(path, follow, st);
      if (ns_rc != -2) return ns_rc;
 +    int net_rc = net_sysctl_stat(path, st);
@@ -7424,7 +7450,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
      /* Intercept stat for /proc paths that we emulate via proc_intercept_open.
       * Without this, Haskell's getFileStatus on /proc/self/io fails before
       * it ever tries to open the file (GHC checks existence via stat first).
-@@ -768,10 +1419,11 @@
+@@ -768,10 +1445,11 @@
      static const char *known_proc_files[] = {
          "/proc/self/io",
          "/proc/self/stat",
@@ -7437,7 +7463,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
          "/proc/self/mountinfo",
          "/proc/self/mounts",
          "/proc/cpuinfo",
-@@ -781,8 +1433,12 @@
+@@ -781,8 +1459,12 @@
          "/proc/loadavg",
          "/proc/version",
          "/proc/filesystems",
@@ -7452,7 +7478,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
          NULL,
      };
  
-@@ -798,12 +1454,22 @@
+@@ -798,12 +1480,22 @@
          }
      }
  
@@ -7475,7 +7501,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
          hl_fd_ref_t ref __attribute__((cleanup(hl_fd_put))) = {0};
          if (hl_fd_get_pinned((int)n, &ref) < 0 || ref.host_fd < 0) { errno = EBADF; return -1; }
          int host_fd = ref.host_fd;
-@@ -815,6 +1481,36 @@
+@@ -815,6 +1507,36 @@
  }
  
  int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
@@ -7512,7 +7538,7 @@ diff -ruN a/src/proc_emulation.c b/src/proc_emulation.c
      /* /proc/self/ns/<name> -> "<name>:[inode]" */
      int ns_len = hl_ns_proc_readlink(path, buf, bufsiz);
      if (ns_len != -2) return ns_len;
-@@ -823,6 +1519,15 @@
+@@ -823,6 +1545,15 @@
      if (strcmp(path, "/proc/self/exe") == 0) {
          const char *exe = proc_get_elf_path();
          if (!exe) { errno = ENOENT; return -1; }
@@ -18576,15 +18602,23 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
  
  /* ---------- Process state ---------- */
  
-@@ -73,6 +76,7 @@
+@@ -73,6 +76,15 @@
  static proc_entry_t proc_table[PROC_TABLE_SIZE];
  static int64_t next_guest_pid = 2;
  static int child_watcher_started;
++static int child_watch_scanning; /* protected by pid_lock */
 +static int child_watch_kq = -1;
++static void proc_wake_child_watch_unlocked(void) {
++    if (child_watch_kq >= 0) {
++        struct kevent trig;
++        EV_SET(&trig, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
++        (void)kevent(child_watch_kq, &trig, 1, NULL, 0, NULL);
++    }
++}
  static void *proc_child_watch(void *unused);
  typedef struct { int64_t pid; int status; } child_notice;
  static child_notice child_notices[PROC_TABLE_SIZE];
-@@ -100,6 +104,8 @@
+@@ -100,6 +112,8 @@
      pthread_mutex_unlock(&exit_group_lock);
  
      wakeup_pipe_signal();
@@ -18593,7 +18627,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
      thread_interrupt_all();
      return preserved_code;
  }
-@@ -137,6 +143,42 @@
+@@ -137,6 +151,42 @@
      return NULL;
  }
  
@@ -18636,7 +18670,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
  static void log_fault_region(const char *prefix, const guest_t *g,
                               const char *label, uint64_t addr) {
      uint64_t start = 0;
-@@ -275,9 +317,13 @@
+@@ -275,9 +325,13 @@
  /* ---------- Public API ---------- */
  
  void proc_init(void) {
@@ -18653,7 +18687,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
      memset(proc_table, 0, sizeof(proc_table));
      thread_init();
      futex_init();
-@@ -380,8 +426,15 @@
+@@ -380,8 +434,15 @@
  }
  
  void proc_set_identity(int64_t pid, int64_t ppid) {
@@ -18669,7 +18703,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
  }
  
  int64_t proc_alloc_pid(void) {
-@@ -390,6 +443,9 @@
+@@ -390,6 +451,9 @@
      if (ns_pid > 0) return ns_pid;
      pthread_mutex_lock(&pid_lock);
      int64_t pid = next_guest_pid++;
@@ -18679,7 +18713,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
      pthread_mutex_unlock(&pid_lock);
      return pid;
  }
-@@ -407,8 +463,16 @@
+@@ -407,8 +471,19 @@
      for (int i = 0; i < PROC_TABLE_SIZE; i++) {
          if (!proc_table[i].active) {
              if (!child_watcher_started) {
@@ -18688,7 +18722,10 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
 +                    fcntl(child_watch_kq, F_SETFD, FD_CLOEXEC);
 +                    struct kevent uev;
 +                    EV_SET(&uev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-+                    (void)kevent(child_watch_kq, &uev, 1, NULL, 0, NULL);
++                    if (kevent(child_watch_kq, &uev, 1, NULL, 0, NULL) < 0) {
++                        close(child_watch_kq);
++                        child_watch_kq = -1;
++                    }
 +                }
                  pthread_t watcher;
                  if (pthread_create(&watcher, NULL, proc_child_watch, NULL)) {
@@ -18696,19 +18733,15 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
                      pthread_mutex_unlock(&pid_lock); return -1;
                  }
                  (void)pthread_detach(watcher);
-@@ -422,6 +486,11 @@
+@@ -422,6 +497,7 @@
              proc_table[i].exit_status = 0;
              proc_table[i].status_fd = status_fd;
              pthread_cond_broadcast(&pid_cond);
-+            if (child_watch_kq >= 0) {
-+                struct kevent trig;
-+                EV_SET(&trig, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-+                (void)kevent(child_watch_kq, &trig, 1, NULL, 0, NULL);
-+            }
++            proc_wake_child_watch_unlocked();
              pthread_mutex_unlock(&pid_lock);
              return 0;
          }
-@@ -436,20 +505,161 @@
+@@ -436,20 +512,161 @@
      return -1;
  }
  
@@ -18872,7 +18905,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
      return rc;
  }
  
-@@ -624,6 +833,56 @@
+@@ -624,6 +840,95 @@
      return guest_write(g, gva, &lru, sizeof(lru));
  }
 
@@ -18882,17 +18915,15 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
 +    pthread_mutex_lock(&pid_lock);
 +    subreaper_vpid = vpid;
 +    pthread_cond_broadcast(&pid_cond);
-+    if (child_watch_kq >= 0) {
-+        struct kevent trig;
-+        EV_SET(&trig, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-+        (void)kevent(child_watch_kq, &trig, 1, NULL, 0, NULL);
-+    }
++    proc_wake_child_watch_unlocked();
 +    pthread_mutex_unlock(&pid_lock);
 +}
 +
 +static void proc_publish_exit_unlocked(proc_entry_t *p) {
 +    if (child_notice_count < PROC_TABLE_SIZE)
 +        child_notices[child_notice_count++] = (child_notice){p->guest_pid, p->exit_status};
++    /* A guest waiter may reap during discovery, before NOTE_EXIT is armed. */
++    if (!child_watch_scanning) proc_wake_child_watch_unlocked();
 +    hl_container_pidfd_notify_exit(p->guest_pid);
 +    pthread_cond_broadcast(&pid_cond);
 +}
@@ -18926,10 +18957,51 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
 +    }
 +}
 +
++/* wait_child(-1) reports direct children too. Snapshot only on events,
++ * outside pid_lock. A child can become ours when its parent exits, so
++ * refresh the watch set on every NOTE_EXIT. Never wait4 an adopted PID:
++ * Darwin only supplies the wakeup, the manager owns its Linux status.
++ * Return false if coverage is incomplete or an exit raced discovery. */
++static int proc_watch_adopted(int32_t caller, const int32_t *direct,
++                              pid_t *hosts, int *count) {
++    const size_t cap = 2048;
++    wc_hl_dir_entry *entries = calloc(cap, sizeof(*entries));
++    if (!entries) return 0;
++    size_t n = 0;
++    int complete = wc_hl_proc_readdir("/proc", entries, cap, &n) == 0 && n <= cap;
++    int native = *count;
++    for (size_t i = 0; complete && i < n; ++i) {
++        if (!entries[i].is_dir) continue;
++        int32_t pid = atoi(entries[i].name);
++        if (pid <= 0 || pid == caller) continue;
++        int j = 0;
++        while (j < native && direct[j] != pid) ++j;
++        if (j < native) continue;
++
++        char path[48], info[1024];
++        size_t len = 0;
++        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
++        int rc = wc_hl_proc_read(caller, path, (uint8_t *)info, sizeof(info)-1, &len);
++        if (rc == -ENOENT || rc == -ESRCH) continue;
++        if (rc || len >= sizeof(info)) { complete = 0; break; }
++        info[len] = 0;
++        /* comm may itself contain spaces and closing parentheses. */
++        const char *end = strrchr(info, ')');
++        int parent;
++        if (!end || sscanf(end + 1, " %*c %d", &parent) != 1) { complete = 0; break; }
++        if (parent != caller) continue;
++        int32_t host = wc_hl_container_resolve_pid(pid);
++        if (host <= 0 || *count == PROC_TABLE_SIZE) { complete = 0; break; }
++        hosts[(*count)++] = host;
++    }
++    free(entries);
++    return complete;
++}
++
  /* Terminal private-fd reads are bounded and nonblocking. Caller owns pid_lock.
   * Consuming waiters remove the identity before copying results to guest memory,
   * so a second waiter cannot observe the same terminal event. */
-@@ -634,11 +893,14 @@
+@@ -634,11 +939,14 @@
          p->exit_status=hl_status_collect(p->status_fd,host_status);
          p->status_fd=-1; p->exited=1;
          if (usage) p->usage=*usage;
@@ -18949,16 +19021,18 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
      }
      return p->exit_status;
  }
-@@ -651,6 +913,8 @@
+@@ -651,25 +959,70 @@
      (void)unused;
      for (;;) {
          child_notice notices[PROC_TABLE_SIZE];
++        int32_t direct[PROC_TABLE_SIZE];
 +        pid_t live_pids[PROC_TABLE_SIZE];
 +        int nlive = 0;
          pthread_mutex_lock(&pid_lock);
++        child_watch_scanning = 1;
          for (int i=0; i<PROC_TABLE_SIZE; i++) {
              proc_entry_t *p=&proc_table[i];
-@@ -658,18 +922,68 @@
+             if (!p->active || p->exited) continue;
              int status;
              struct rusage usage={0};
              pid_t got=wait4(p->host_pid,&status,WNOHANG,&usage);
@@ -18966,18 +19040,21 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
 +            if (got==p->host_pid) {
 +                (void)proc_collect_status_unlocked(p,status,&usage);
 +            } else if (got == 0 && nlive < PROC_TABLE_SIZE) {
++                direct[nlive] = (int32_t)p->guest_pid;
 +                live_pids[nlive++] = p->host_pid;
 +            }
          }
-+        int monitor = proc_adopt_unlocked(-1);
++        int32_t caller = proc_adopt_unlocked(-1) ? subreaper_vpid : 0;
          unsigned count=child_notice_count;
          memcpy(notices,child_notices,count*sizeof(*notices));
          child_notice_count=0;
++        child_watch_scanning = 0;
 +        int kq = child_watch_kq;
          pthread_mutex_unlock(&pid_lock);
          for (unsigned i=0; i<count; i++)
              signal_queue_child_exit(notices[i].pid,notices[i].status);
-+        if (nlive == 0 && !monitor) {
++        int retry = caller && (kq < 0 || !proc_watch_adopted(caller, direct, live_pids, &nlive));
++        if (nlive == 0 && !retry) {
 +            /* No live children: park indefinitely (0 wakeups/sec) until
 +             * proc_register_child_status() registers a new child. */
 +            pthread_mutex_lock(&pid_lock);
@@ -18990,12 +19067,8 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
 +            pthread_mutex_unlock(&pid_lock);
 +            continue;
 +        }
-+        /* Manager wait is nonblocking and has no notification fd. Only
-+         * subreapers with outstanding children need a bounded rescan. */
 +        if (kq >= 0 && nlive > 0) {
-+            /* Event-driven child exit monitoring via EVFILT_PROC|NOTE_EXIT
-+             * (0 wakeups/sec while children stay alive). If any PID already
-+             * exited before registration (EV_ERROR/ESRCH), re-scan immediately. */
++            /* EV_RECEIPT reports exits racing registration and denied watches. */
 +            struct kevent changes[PROC_TABLE_SIZE];
 +            struct kevent evs[PROC_TABLE_SIZE];
 +            for (int i = 0; i < nlive; i++) {
@@ -19003,33 +19076,24 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
 +                       EV_ADD | EV_ONESHOT | EV_RECEIPT, NOTE_EXIT, 0, NULL);
 +            }
 +            int reg_n = kevent(kq, changes, nlive, evs, nlive, NULL);
-+            int need_rescan = 0;
-+            if (reg_n < 0) {
-+                need_rescan = 1;
-+            } else {
-+                for (int i = 0; i < reg_n; i++) {
-+                    if ((evs[i].flags & EV_ERROR) && evs[i].data != 0) {
-+                        need_rescan = 1;
-+                        break;
-+                    }
-+                }
-+            }
-+            if (!need_rescan) {
-+                struct kevent out[16];
-+                struct timespec timeout = { .tv_nsec = 50000000 };
-+                (void)kevent(kq, NULL, 0, out, 16, monitor ? &timeout : NULL);
-+            }
++            if (reg_n != nlive) retry = 1;
++            for (int i = 0; i < reg_n; i++)
++                if ((evs[i].flags & EV_ERROR) && evs[i].data != 0) retry = 1;
++            /* NOTE_EXIT and the registration/subreaper EVFILT_USER trigger
++             * are sufficient unless a watch failed or raced an exit. */
++            struct kevent out[16];
++            struct timespec timeout = { .tv_nsec = 10000000 };
++            (void)kevent(kq, NULL, 0, out, 16, retry ? &timeout : NULL);
 +            continue;
 +        }
          pthread_mutex_lock(&pid_lock);
          struct timespec deadline;
          clock_gettime(CLOCK_REALTIME,&deadline);
--        deadline.tv_nsec+=10000000;
-+        deadline.tv_nsec += monitor ? 50000000 : 10000000;
+         deadline.tv_nsec+=10000000;
          if (deadline.tv_nsec>=1000000000) {deadline.tv_sec++;deadline.tv_nsec-=1000000000;}
          (void)pthread_cond_timedwait(&pid_cond,&pid_lock,&deadline);
          pthread_mutex_unlock(&pid_lock);
-@@ -717,6 +1031,7 @@
+@@ -717,6 +1070,7 @@
      /* Terminal child notification is published by the exit observer, even
       * when the guest has not called a wait syscall. Keep legacy stop events. */
      if (!WIFEXITED(status) && !WIFSIGNALED(status)) signal_queue(LINUX_SIGCHLD);
@@ -19037,7 +19101,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
      return gpid;
  }
  
-@@ -732,7 +1047,7 @@
+@@ -732,7 +1086,7 @@
      if (options & 8) mac_options|=WCONTINUED;
      pthread_mutex_lock(&pid_lock);
      for (;;) {
@@ -19046,7 +19110,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
          for (int i=0;i<PROC_TABLE_SIZE;++i) {
              proc_entry_t *p=&proc_table[i];
              if (!p->active || (pid!=-1 && p->guest_pid!=pid)) continue;
-@@ -812,6 +1127,12 @@
+@@ -812,6 +1166,12 @@
      switch (idtype) {
      case P_ALL:  wait_pid = -1; break;
      case P_PID:  wait_pid = (pid_t)id; break;
@@ -19059,7 +19123,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
      case P_PGID: return -LINUX_EINVAL; /* Guest process groups are not tracked. */
      default:     return -LINUX_EINVAL;
      }
-@@ -1004,6 +1325,15 @@
+@@ -1004,6 +1364,15 @@
  
      while (running) {
          thread_guest_enter();
@@ -19075,7 +19139,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
          if (thread_seccomp_terminated()) { exit_code=128+LINUX_SIGSYS; break; }
          /* Check if another thread called exit_group */
          if ((atomic_load(&exit_group_requested) || thread_seccomp_terminated())) {
-@@ -1123,6 +1453,15 @@
+@@ -1123,6 +1492,15 @@
                      }
  
                      int ret = syscall_dispatch(vcpu, g, &exit_code, verbose);
@@ -19091,7 +19155,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
                      if (ret == 1)
                          running = 0;
                      /* ret == SYSCALL_EXEC_HAPPENED: exec replaced the process,
-@@ -1432,11 +1771,22 @@
+@@ -1432,11 +1810,22 @@
                                      prefix, sr, ur);
                      } else {
                          pthread_mutex_lock(&mmap_lock);
@@ -19118,7 +19182,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
                              hv_vcpu_set_reg(vcpu, HV_REG_X0, 1);
                              break;
                          }
-@@ -1585,13 +1935,14 @@
+@@ -1585,13 +1974,14 @@
                              const char *code_name =
                                  (si_code == LINUX_SEGV_MAPERR) ? "MAPERR"
                                                                 : "ACCERR";
@@ -19134,7 +19198,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
                              hv_vcpu_get_reg(vcpu, HV_REG_X18, &x18);
                              hv_vcpu_get_reg(vcpu, HV_REG_X21, &x21);
                              hv_vcpu_get_reg(vcpu, HV_REG_X24, &x24);
-@@ -1601,21 +1952,26 @@
+@@ -1601,21 +1991,26 @@
                                                  &tpidr);
                              hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &sp);
                              fprintf(stderr, "%s: EL0 %s fault at 0x%llx "
@@ -19164,7 +19228,7 @@ diff -ruN a/src/syscall_proc.c b/src/syscall_proc.c
                                      (unsigned long long)x18,
                                      (unsigned long long)x21,
                                      (unsigned long long)x24,
-@@ -1643,9 +1999,14 @@
+@@ -1643,9 +2038,14 @@
                                      (unsigned long long)esr, fault_ec);
                      }
  

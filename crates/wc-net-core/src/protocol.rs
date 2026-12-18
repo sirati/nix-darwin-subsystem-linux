@@ -40,6 +40,12 @@ pub const OP_NET_CHECK_BIND: u16 = 19;
 pub const OP_NET_PATH: u16 = 20;
 /// Boolean followed by Podman bridge name. Applies before and after NEWLINK.
 pub const OP_NET_BRIDGE_POLICY: u16 = 21;
+/// Destination only. Return a connected datagram socket from the selected
+/// host worker. Never expose a host socket for a virtual destination.
+pub const OP_NET_UDP_CONNECT: u16 = 22;
+/// As UDP_CONNECT, but keep the interface-pinned socket unconnected for
+/// sendto. The guest hook checks each destination before sending.
+pub const OP_NET_UDP_SOCKET: u16 = 23;
 pub const MAX_FRAME: usize = 65535;
 /// Host fd is nonblocking. Complete Linux EINPROGRESS via writability and SO_ERROR.
 pub const CONNECTING: i16 = 2;

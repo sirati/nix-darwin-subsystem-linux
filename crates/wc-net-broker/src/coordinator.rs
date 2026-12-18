@@ -451,6 +451,12 @@ impl Broker {
                 }
                 return Err(11);
             }
+            OP_NET_UDP_CONNECT | OP_NET_UDP_SOCKET => {
+                let Path::Host(idx) = self.sw.path(n, a.ip())? else {
+                    return Err(95);
+                };
+                return self.call((0, idx), f, None);
+            }
             OP_NET_UDP_OPEN => {
                 if n == 0
                     && (a.ip().is_unspecified()
@@ -593,11 +599,20 @@ pub fn run() -> io::Result<()> {
         if extra.is_some() || f.status != 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if f.ns == 0
+        // Private namespaces also depend on the host route snapshot. A
+        // guest may be the first caller after a host network change.
+        if (matches!(
+            f.op,
+            OP_NET_PATH
+                | OP_NET_TCP_CONNECT
+                | OP_NET_UDP_CONNECT
+                | OP_NET_UDP_SOCKET
+                | OP_NET_UDP_SEND
+        ) || (f.ns == 0
             && matches!(
                 f.op,
-                OP_NET_QUERY | OP_NET_MUTATE | OP_NET_VFS_READ | OP_NET_IOCTL | OP_NET_PATH
-            )
+                OP_NET_QUERY | OP_NET_MUTATE | OP_NET_VFS_READ | OP_NET_IOCTL
+            )))
             && scanned.elapsed().as_secs() >= 2
         {
             let old = b.sw.clone();

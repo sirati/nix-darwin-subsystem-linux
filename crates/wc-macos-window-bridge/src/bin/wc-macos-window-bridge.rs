@@ -376,12 +376,14 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         display.primary_screen_height = h;
     }
 
+    // WebKit can be requested at any time. Initialize AppKit on main
+    // before the AX worker starts using NSWorkspace.
+    let mtm = MainThreadMarker::new().ok_or("event loop requires the macOS main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
     let mut owned_window: Option<OwnedTestCocoaWindow> = None;
     let mut initial_test_info: Option<(u32, i32)> = None;
 
     if args.test_cocoa_window {
-        let mtm = MainThreadMarker::new()
-            .ok_or("--test-cocoa-window must be invoked on the macOS main thread")?;
         let win = OwnedTestCocoaWindow::create_on_main_thread(
             mtm,
             "Waycompose Test Window",
@@ -450,75 +452,11 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     let watch_bundles = args.watch_bundles.clone();
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
 
-    if args.test_cocoa_window {
-        // Run the bridge event loop on a worker thread while AppKit runs a true
-        // blocking loop on the main thread (0 Hz idle wakeups).
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let handle = std::thread::spawn(move || {
-            while !STOP_FLAG.load(Ordering::Relaxed) && !stop_bg.load(Ordering::Relaxed) {
-                let now = Instant::now();
-                let _ = ipc.poll(|msg| bridge.handle_ipc(msg, now));
-                dbus.poll(now, |ev| {
-                    let _ = bridge.handle_dbus_event(ev, now);
-                });
-                let _ = bridge.drain_macos_events(&watch_pids, &watch_bundles, now);
-                for app_id in bridge.drain_wm_activations() {
-                    dbus.send_activate_window(&app_id);
-                }
-                if let Err(e) = bridge.step(now) {
-                    eprintln!("wc-macos-window-bridge: step error: {e}");
-                    if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) {
-                        stop_bg.store(true, Ordering::SeqCst);
-                        STOP_FLAG.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-                if let Err(e) = wait_for_bridge_events(
-                    &ipc,
-                    &dbus,
-                    bridge.wayland_raw_fd(),
-                    bridge.mac_event_fd(),
-                    bridge.capture_backend().event_fd(),
-                ) {
-                    eprintln!("wc-macos-window-bridge: poll failed: {e}");
-                    break;
-                }
-            }
-            let _ = bridge.set_recording_active(false);
-            STOP_FLAG.store(true, Ordering::Release);
-            macos_app_stop::request_stop_on_main();
-        });
-
-        let mtm = MainThreadMarker::new().ok_or("event loop requires the macOS main thread")?;
-        let app = NSApplication::sharedApplication(mtm);
-        // Block indefinitely on `[NSDate distantFuture]` inside an autorelease
-        // pool (0 Hz idle wakeups) without invoking `app.run()` /
-        // `finishLaunching` App Nap side effects; `request_stop_on_main()` posts
-        // a synthetic `ApplicationDefined` event to wake this loop immediately.
-        while !STOP_FLAG.load(Ordering::Acquire) {
-            // SAFETY: the main thread owns the event loop and the pool bounds autoreleased events.
-            objc2::rc::autoreleasepool(|_| unsafe {
-                let date: *mut objc2::runtime::AnyObject =
-                    objc2::msg_send![objc2::class!(NSDate), distantFuture];
-                let mode = objc2_foundation::NSString::from_str("kCFRunLoopDefaultMode");
-                let ev: *mut objc2::runtime::AnyObject = objc2::msg_send![
-                    &*app,
-                    nextEventMatchingMask: u64::MAX,
-                    untilDate: date,
-                    inMode: &*mode,
-                    dequeue: true
-                ];
-                if !ev.is_null() {
-                    let _: () = objc2::msg_send![&*app, sendEvent: ev];
-                }
-            });
-        }
-        stop.store(true, Ordering::SeqCst);
-        wake_signal_pipe();
-        let _ = handle.join();
-        Ok(())
-    } else {
+    // Run the bridge event loop on a worker thread while AppKit runs a true
+    // blocking loop on the main thread (0 Hz idle wakeups).
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker_finished = finished.clone();
+    let handle = std::thread::spawn(move || {
         while !STOP_FLAG.load(Ordering::Relaxed) {
             let now = Instant::now();
             let _ = ipc.poll(|msg| bridge.handle_ipc(msg, now));
@@ -532,6 +470,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
             if let Err(e) = bridge.step(now) {
                 eprintln!("wc-macos-window-bridge: step error: {e}");
                 if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) {
+                    STOP_FLAG.store(true, Ordering::SeqCst);
                     break;
                 }
             }
@@ -547,8 +486,36 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
             }
         }
         let _ = bridge.set_recording_active(false);
-        Ok(())
+        worker_finished.store(true, Ordering::Release);
+        macos_app_stop::request_stop_on_main();
+    });
+
+    // Block indefinitely on `[NSDate distantFuture]` inside an autorelease
+    // pool (0 Hz idle wakeups) without invoking `app.run()` /
+    // `finishLaunching` App Nap side effects; `request_stop_on_main()` posts
+    // a synthetic `ApplicationDefined` event to wake this loop immediately.
+    // A shutdown signal can race synchronous WebKit creation. Keep serving
+    // main-queue requests until the worker has finished its last dispatch.
+    while !finished.load(Ordering::Acquire) {
+        // SAFETY: the main thread owns the event loop and the pool bounds autoreleased events.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let date: *mut objc2::runtime::AnyObject =
+                objc2::msg_send![objc2::class!(NSDate), distantFuture];
+            let mode = objc2_foundation::NSString::from_str("kCFRunLoopDefaultMode");
+            let ev: *mut objc2::runtime::AnyObject = objc2::msg_send![
+                &*app,
+                nextEventMatchingMask: u64::MAX,
+                untilDate: date,
+                inMode: &*mode,
+                dequeue: true
+            ];
+            if !ev.is_null() {
+                let _: () = objc2::msg_send![&*app, sendEvent: ev];
+            }
+        });
     }
+    let _ = handle.join();
+    Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
