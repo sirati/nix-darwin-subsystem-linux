@@ -16,6 +16,7 @@ use wc_hl_container::host_exec::{
     HostBindMount, HostExecDecision, HostExecPolicy, HostExecRequest, check_host_exec_policy,
     evaluate_host_exec,
 };
+pub mod binfmt_ffi;
 pub mod container;
 pub mod drm;
 pub mod ffi_check;

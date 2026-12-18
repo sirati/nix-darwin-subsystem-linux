@@ -1213,7 +1213,7 @@ let
 
       # Populate cached Linux /sys/devices/system/cpu topology matching host CPU count.
       sys_cpu="$session/sys-cpu"
-      if [[ ! -f "$sys_cpu/.ncpu" ]]; then
+      if [[ ! -f "$sys_cpu/.ncpu" || ! -f "$sys_cpu/possible" || ! -f "$sys_cpu/cpu0/online" ]]; then
         ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 4)
         case "$ncpu" in
           *[!0-9]*|""|0) ncpu=4 ;;
@@ -1243,7 +1243,14 @@ let
           printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
         done
         printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
-        if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
+        if [[ -d "$sys_cpu" ]]; then
+          sys_cpu_old="''${sys_cpu}.old.$$"
+          mv "$sys_cpu" "$sys_cpu_old" 2>/dev/null || true
+          if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
+            find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
+          fi
+          find "$sys_cpu_old" -depth -delete 2>/dev/null || true
+        elif ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
           find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
         fi
       fi
@@ -1487,6 +1494,8 @@ let
       export LANG="''${LANG:-C.UTF-8}" LC_ALL="''${LC_ALL:-C.UTF-8}"
       # Keep macOS host PATH untouched; pass Linux guest_path only into `hl`
       # via guest coreutils `env` so host tools never resolve Linux aarch64 ELFs.
+      export HL_BINFMT_MIRROR_ROOT="$session/binfmt"
+      export HL_ELF_TRAMPOLINE="${hlContainerTools}/bin/wc-elf-trampoline"
       export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
       guest_path="${gnomePath}"
 

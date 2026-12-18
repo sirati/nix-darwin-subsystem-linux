@@ -89,6 +89,7 @@ let
     guestApps.less
     guestApps.diffutils
     guestApps.file
+    guestApps.iproute2
     guestApps.htop
     guestApps.btop
   ];
@@ -264,7 +265,7 @@ let
       "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/fs/cgroup" \
       "$out/sys/bus/pci/devices" "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
       "$out/sys/devices/system/cpu" \
-      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/systemd/user" "$out/etc/profiles" \
+      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/systemd/user" "$out/etc/profiles" "$out/etc/static" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
       "$out/run/opengl-driver/share/vulkan/icd.d" \
       "$out/run/opengl-driver/lib/gbm" \
@@ -630,7 +631,7 @@ let
   sysCpuHelper = ''
     ensure_sys_cpu() {
       local sys_cpu="$1"
-      if [[ -f "$sys_cpu/.ncpu" ]]; then
+      if [[ -f "$sys_cpu/.ncpu" && -f "$sys_cpu/possible" && -f "$sys_cpu/cpu0/online" ]]; then
         return 0
       fi
       local ncpu
@@ -664,7 +665,14 @@ let
         printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
       done
       printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
-      if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
+      if [[ -d "$sys_cpu" ]]; then
+        local sys_cpu_old="''${sys_cpu}.old.$$"
+        mv "$sys_cpu" "$sys_cpu_old" 2>/dev/null || true
+        if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
+          find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
+        fi
+        find "$sys_cpu_old" -depth -delete 2>/dev/null || true
+      elif ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
         find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
       fi
     }
@@ -814,6 +822,8 @@ let
       write_host_resolv_conf "$session/resolv.conf"
       ensure_sys_cpu "$session/sys-cpu"
       guest_runtime="/run/user/$uid"
+      export HL_BINFMT_MIRROR_ROOT="$session/binfmt"
+      export HL_ELF_TRAMPOLINE="${hlContainerTools}/bin/wc-elf-trampoline"
       export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
       export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
       export XDG_CONFIG_HOME=/home/user/.config
@@ -958,7 +968,7 @@ let
       gid=$(id -g)
       user="''${USER:-$(id -un)}"
       [[ -d "$session" && -O "$session" ]]
-      mkdir -p "$session/shm" "$session/run/user/$uid" "$session/run/systemd/system" "$session/run/opengl-driver"
+      mkdir -p "$session/shm" "$session/run/user/$uid" "$session/run/systemd/system" "$session/run/opengl-driver" "$session/run/current-system"
       passwd_sig="$user:$uid:$gid:$HOME"
       if [[ ! -f "$session/passwd" || ! -f "$session/group" || "$(cat "$session/.id.sig" 2>/dev/null || true)" != "$passwd_sig" ]]; then
         group=$(id -gn)
@@ -1015,8 +1025,10 @@ let
       export TERMINFO_DIRS="/usr/share/terminfo:${native.ncurses}/share/terminfo"
       export TERM="''${TERM:-xterm-256color}"
       export LANG=C.UTF-8 LC_ALL=C.UTF-8
+      export HL_BINFMT_MIRROR_ROOT="$session/binfmt"
+      export HL_ELF_TRAMPOLINE="${hlContainerTools}/bin/wc-elf-trampoline"
       export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
-      export PATH="${guestCliBinPath}:${plasmaBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin"
+      guest_path="${guestCliBinPath}:${plasmaBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin"
       unset DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES
       unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
         LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
@@ -1044,10 +1056,8 @@ let
         --bind "/nix/store:/nix/store:ro"
       )
       [[ -d /etc/profiles ]] && binds+=(--bind "/etc/profiles:/etc/profiles:ro")
-      if [[ -d /run/current-system ]]; then
-        mkdir -p "$session/run/current-system"
-        binds+=(--bind "/run/current-system:/run/current-system:ro")
-      fi
+      [[ -d /etc/static ]] && binds+=(--bind "/etc/static:/etc/static:ro")
+      [[ -d /run/current-system ]] && binds+=(--bind "/run/current-system:/run/current-system:ro")
       [[ -d /Users ]] && binds+=(--bind "/Users:/Users")
       [[ -d /Applications ]] && binds+=(--bind "/Applications:/Applications:ro")
       [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
@@ -1057,7 +1067,7 @@ let
       cmd_bin="$1"
       if [[ "$cmd_bin" != /* && "$cmd_bin" != *=* ]]; then
         resolved_bin=""
-        IFS=: read -r -a _pdirs <<< "$PATH"
+        IFS=: read -r -a _pdirs <<< "$guest_path"
         for _d in "''${_pdirs[@]}"; do
           if [[ "$_d" == /nix/store/* && -x "$_d/$cmd_bin" && ! -d "$_d/$cmd_bin" ]]; then
             resolved_bin="$_d/$cmd_bin"
@@ -1071,6 +1081,7 @@ let
           set -- ${guestApps.coreutils}/bin/env -- "$@"
         fi
       fi
+      export PATH="$guest_path"
       exec ${hl}/bin/hl "''${timeout_args[@]}" \
         --audio-backend null --fs-mode=rooted --isolated --sysroot ${desktopSysroot} \
         --guest-home "$HOME" --guest-cwd "$guest_cwd" \

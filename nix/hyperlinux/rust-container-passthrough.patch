@@ -1184,7 +1184,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  /* ---------- IPC I/O helpers ---------- */
  
  /* Write exactly len bytes to fd (retry on EINTR/short writes) */
-@@ -250,74 +274,314 @@
+@@ -250,74 +274,211 @@
      return result;
  }
  
@@ -1404,91 +1404,10 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
 +    }
  }
  
-+/* Quiescence serializes forks. Keep one bounded staging area per forking
-+ * process, never mapped into HVF. Darwin shm objects can only be sized once.
-+ * Larger snapshots use the stream without reserving more wired resources. */
-+#define FORK_STAGE_LIMIT (17U * 1024 * 1024)
-+static int fork_stage_fd = -1;
-+static uint8_t *fork_stage;
-+
-+static void fork_stage_drop(void) {
-+    if (fork_stage_fd >= 0) {
-+        munmap(fork_stage, FORK_STAGE_LIMIT);
-+        close(fork_stage_fd);
-+        fork_stage_fd = -1;
-+        fork_stage = NULL;
-+    }
-+}
-+
-+static int fork_stage_open(void) {
-+    if (fork_stage_fd >= 0) return fork_stage_fd;
-+    char name[32];
-+    snprintf(name, sizeof(name), "/hl.%08x%08x%08x",
-+             arc4random(), arc4random(), arc4random());
-+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
-+    if (fd < 0) return -1;
-+    if (shm_unlink(name) < 0) { close(fd); return -1; }
-+    fd = hl_fork_private_fd(fd);
-+    if (fd < 0) return -1;
-+    if (ftruncate(fd, FORK_STAGE_LIMIT) < 0) { close(fd); return -1; }
-+    void *p = mmap(NULL, FORK_STAGE_LIMIT, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-+    if (p == MAP_FAILED) { close(fd); return -1; }
-+    fork_stage = p;
-+    fork_stage_fd = fd;
-+    return fd;
-+}
-+
-+typedef struct {
-+    uint32_t count;
-+    int32_t fd;      /* Explicitly inherited via posix_spawn, or -1 */
-+    uint64_t bytes;  /* Packed run table and data, zero for stream */
-+} fork_sparse_t;
-+
-+static int fork_unpack_runs(guest_t *g, const uint8_t *map, size_t bytes,
-+                            uint32_t count) {
-+    if (count > bytes / sizeof(used_region_t)) return -1;
-+    size_t pos = count * sizeof(used_region_t);
-+    uint64_t end = 0;
-+    for (uint32_t i = 0; i < count; i++) {
-+        used_region_t r;
-+        memcpy(&r, map + i * sizeof(r), sizeof(r));
-+        if (!r.size || r.offset < end || r.offset > g->guest_size ||
-+            r.size > g->guest_size - r.offset || r.size > bytes - pos)
-+            return -1;
-+        memcpy((uint8_t *)g->host_base + r.offset, map + pos, r.size);
-+        pos += r.size;
-+        end = r.offset + r.size;
-+    }
-+    return pos == bytes ? 0 : -1;
-+}
-+
 +static int fork_recv_sparse_regions(int sock, guest_t *g) {
-+    fork_sparse_t msg;
-+    if (ipc_read_all(sock, &msg, sizeof(msg)) < 0) return -1;
-+    if (msg.fd >= 0) {
-+        if (msg.fd < 3 || msg.fd == sock) return -1;
-+        struct stat st;
-+        int valid = msg.bytes <= FORK_STAGE_LIMIT &&
-+                    fstat(msg.fd, &st) == 0 && st.st_size >= (off_t)msg.bytes;
-+        void *map = valid && msg.bytes
-+            ? mmap(NULL, msg.bytes, PROT_READ, MAP_SHARED, msg.fd, 0) : MAP_FAILED;
-+        close(msg.fd);
-+        if (!valid) return -1;
-+        if (msg.bytes) {
-+            uint8_t copied = map != MAP_FAILED;
-+            if (copied) {
-+                int rc = fork_unpack_runs(g, map, msg.bytes, msg.count);
-+                munmap(map, msg.bytes);
-+                if (rc < 0) return -1;
-+            }
-+            /* Only release the parent's staging area after the final read.
-+             * If the child couldn't map it, request the same runs inline. */
-+            if (ipc_write_all(sock, &copied, 1) < 0) return -1;
-+            if (copied) return 0;
-+        }
-+    } else if (msg.bytes) return -1;
-+
-+    for (uint32_t i = 0; i < msg.count; i++) {
++    uint32_t count;
++    if (ipc_read_all(sock, &count, sizeof(count)) < 0) return -1;
++    for (uint32_t i = 0; i < count; i++) {
 +        ipc_region_header_t r;
 +        if (ipc_read_all(sock, &r, sizeof(r)) < 0 ||
 +            r.offset > g->guest_size || r.size > g->guest_size - r.offset)
@@ -1504,40 +1423,18 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
 +    return 0;
 +}
 +
-+static int fork_send_runs(int sock, int fd, const uint8_t *base,
++static int fork_send_runs(int sock, const uint8_t *base,
 +                          const used_region_t *runs, size_t count, int verbose) {
 +    if (count > UINT32_MAX) return -1;
-+    size_t table = count * sizeof(*runs);
-+    size_t bytes = table;
++    size_t bytes = 0;
 +    for (size_t i = 0; i < count; i++) {
 +        if (runs[i].size > SIZE_MAX - bytes) return -1;
 +        bytes += runs[i].size;
 +    }
-+    fork_sparse_t msg = { .count = (uint32_t)count, .fd = fd };
-+    if (fd >= 0 && bytes <= FORK_STAGE_LIMIT && count) {
-+        memcpy(fork_stage, runs, table);
-+        size_t pos = table;
-+        for (size_t i = 0; i < count; i++) {
-+            memcpy(fork_stage + pos, base + runs[i].offset, runs[i].size);
-+            pos += runs[i].size;
-+        }
-+        msg.bytes = bytes;
-+    }
 +    if (verbose)
-+        fprintf(stderr, "hl: clone: %zu sparse runs, %zu bytes via %s\n",
-+                count, bytes - table, msg.bytes ? "shm" : "stream");
-+    if (ipc_write_all(sock, &msg, sizeof(msg)) < 0) {
-+        if (msg.bytes) fork_stage_drop();
-+        return -1;
-+    }
-+    if (msg.bytes) {
-+        uint8_t copied;
-+        if (ipc_read_all(sock, &copied, 1) < 0 || copied > 1) {
-+            fork_stage_drop();
-+            return -1;
-+        }
-+        if (copied) return 0;
-+    }
++        fprintf(stderr, "hl: clone: %zu sparse runs, %zu bytes\n", count, bytes);
++    uint32_t wire_count = (uint32_t)count;
++    if (ipc_write_all(sock, &wire_count, sizeof(wire_count)) < 0) return -1;
 +    for (size_t i = 0; i < count; i++) {
 +        ipc_region_header_t r = { .offset = runs[i].offset, .size = runs[i].size };
 +        if (ipc_write_all(sock, &r, sizeof(r)) < 0) return -1;
@@ -1555,7 +1452,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  /* ---------- fork_child_main ---------- */
 
  /* Write end of the parent's vfork release pipe. Closing it (exec moved this
-@@ -344,6 +608,7 @@
+@@ -344,6 +505,7 @@
          return 1;
      }
  
@@ -1563,7 +1460,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      if (verbose)
          fprintf(stderr, "hl: fork-child: pid=%lld ppid=%lld\n",
                  (long long)hdr.child_pid, (long long)hdr.parent_pid);
-@@ -388,7 +653,18 @@
+@@ -388,7 +550,18 @@
          if (verbose)
              fprintf(stderr, "hl: fork-child: safe shared-file fork\n");
      } else {
@@ -1583,7 +1480,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          if (guest_init(&g, hdr.guest_size, hdr.ipa_bits, (int)hdr.is_rosetta) < 0) {
              fprintf(stderr, "hl: fork-child: failed to init guest\n");
              close(ipc_fd);
-@@ -442,6 +718,7 @@
+@@ -442,6 +615,7 @@
      }
      /* Set process identity via accessor (static state lives in syscall_proc.c) */
      proc_set_identity(view_pid, view_ppid);
@@ -1591,7 +1488,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  
      /* Restore guest allocation state */
      g.brk_base = hdr.brk_base;
-@@ -459,6 +736,7 @@
+@@ -459,6 +633,7 @@
      g.kbuf_gpa = hdr.kbuf_gpa;
      g.mmap_rx_next = hdr.mmap_rx_next;
      g.mmap_rx_end = hdr.mmap_rx_end;
@@ -1599,7 +1496,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      g.rosetta_guest_base = hdr.rosetta_guest_base;
      g.rosetta_va_base    = hdr.rosetta_va_base;
      g.rosetta_size       = hdr.rosetta_size;
-@@ -474,53 +752,14 @@
+@@ -474,53 +649,14 @@
          return 1;
      }
 
@@ -1657,7 +1554,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      /* Step 5: Read FD table */
      uint32_t num_fds;
      if (ipc_read_all(ipc_fd, &num_fds, sizeof(num_fds)) < 0) {
-@@ -566,7 +805,8 @@
+@@ -566,7 +702,8 @@
  
          int received_count = 0;
          if (recv_fds(ipc_fd, host_fds, (int)num_fds, &received_count) < 0) {
@@ -1667,7 +1564,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
              free(host_fds);
              free(fd_entries);
              guest_destroy(&g);
-@@ -603,13 +843,25 @@
+@@ -603,13 +740,25 @@
                      close(host_fds[i]);
                  fd_table[gfd].linux_flags = fd_entries[i].linux_flags;
              } else if ((int)i < received_count) {
@@ -1694,7 +1591,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
                      /* Placeholder only — close; a later semantic import fills
                       * the slot with process-local host state. */
                      close(host_fds[i]);
-@@ -621,7 +873,10 @@
+@@ -621,7 +770,10 @@
                      /* Use fd_alloc_at to properly update the bitmap.
                       * Without this, fd_alloc() would see these slots as
                       * free and overwrite them on the first allocation. */
@@ -1706,7 +1603,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
                      fd_table[gfd].linux_flags = fd_entries[i].linux_flags;
                      if (fd_entries[i].type == FD_REGULAR && hl_wc_memfd_restore(gfd) < 0) {
                          fprintf(stderr, "hl: fork-child: failed to adopt shared memfd\n");
-@@ -630,9 +885,13 @@
+@@ -630,9 +782,13 @@
  
                      /* Re-derive FD_DEVICE's registry pointer from the index
                       * carried in pad, so fstat keeps the Linux numbers (V6). */
@@ -1723,7 +1620,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  
                      /* Reconstruct DIR* for directory FDs. The parent's DIR*
                       * pointer is meaningless in the child's address space.
-@@ -798,43 +1057,113 @@
+@@ -798,43 +954,113 @@
      /* Reconstruct each external view from a transferable fd. No Rust pointer
       * or copied primary-buffer bytes identify the inherited allocation. */
      {
@@ -1857,7 +1754,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      if (hl_vfs_mode() == HL_FS_ROOTED) {
          if (cwd[0] != '\0')
              hl_vfs_set_cwd(cwd);
-@@ -893,6 +1222,7 @@
+@@ -893,6 +1119,7 @@
                  return 1;
              }
              proc_set_cmdline_raw(cmdline_buf, cmdline_len_u32);
@@ -1865,7 +1762,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
              free(cmdline_buf);
          } else {
              /* Drain cmdline bytes to keep the IPC stream synchronized —
-@@ -1066,8 +1396,10 @@
+@@ -1066,8 +1293,10 @@
       * SCTLR must include MMU-enable (M), caches (C, I), RES1 bits,
       * and EL0 cache maintenance access (UCI, UCT) for JIT translators. */
      uint64_t sctlr_with_mmu = SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_I
@@ -1877,7 +1774,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  
      /* Restore all 31 GPRs from parent state, then override X0=0 (child
       * clone return value). This preserves X1-X30 exactly as they were when
-@@ -1086,8 +1418,10 @@
+@@ -1086,8 +1315,10 @@
      HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0)); /* EL0t */
  
      proc_init();
@@ -1888,7 +1785,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      /* proc_set_shim was called above from IPC data (step 6d) */
  
      /* Register the fork child's main thread in the thread table.
-@@ -1141,11 +1475,16 @@
+@@ -1141,11 +1372,16 @@
      if (verbose)
          fprintf(stderr, "hl: fork-child: entering vCPU loop\n");
  
@@ -1906,7 +1803,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      guest_destroy(&g);
      return exit_code;
  }
-@@ -1195,16 +1534,20 @@
+@@ -1195,16 +1431,20 @@
                                  uint64_t flags, uint64_t child_stack,
                                  uint64_t ptid_gva, uint64_t tls,
                                  uint64_t ctid_gva, int verbose) {
@@ -1929,7 +1826,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      t->files = hl_fd_clone(flags & HL_CLONE_FILES);
      if (!t->files) {
          int err = linux_errno();
-@@ -1348,15 +1691,23 @@
+@@ -1348,15 +1588,23 @@
   * registers from parent state, then enters the run loop. On exit,
   * performs CLONE_CHILD_CLEARTID cleanup (write 0 + FUTEX_WAKE). */
  static void *thread_create_and_run(void *arg) {
@@ -1953,7 +1850,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          fprintf(stderr, "hl: thread tid=%lld: hv_vcpu_create failed: %d\n",
                  (long long)t->guest_tid, (int)r);
          free(tca);
-@@ -1364,8 +1715,6 @@
+@@ -1364,8 +1612,6 @@
          return NULL;
      }
  
@@ -1962,7 +1859,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      /* Copy system registers from parent (shared page tables, same MMU config) */
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, tca->vbar));
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MAIR_EL1, tca->mair));
-@@ -1376,7 +1725,10 @@
+@@ -1376,7 +1622,10 @@
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CPACR_EL1, tca->cpacr));
  
      /* MMU already on — set SCTLR with M=1 directly (page tables exist) */
@@ -1974,7 +1871,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  
      /* Per-thread SP_EL1 (each vCPU needs its own EL1 exception stack) */
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, tca->sp_el1));
-@@ -1404,6 +1756,8 @@
+@@ -1404,6 +1653,8 @@
      HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, tca->elr));
      HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0)); /* EL0t */
  
@@ -1983,7 +1880,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      int verbose = tca->verbose;
      free(tca);
  
-@@ -1458,7 +1812,7 @@
+@@ -1458,7 +1709,7 @@
          if (verbose)
              fprintf(stderr, "hl: last worker exited, interrupting "
                      "main thread futex_wait/poll\n");
@@ -1992,7 +1889,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          wakeup_pipe_signal();
          thread_interrupt_all();
      }
-@@ -1610,15 +1964,23 @@
+@@ -1610,15 +1861,23 @@
  /* Worker entry for vm-clone children. Sets up vCPU, runs guest code,
   * then marks exit status for parent's wait4 to collect. */
  static void *vm_clone_thread_run(void *arg) {
@@ -2016,7 +1913,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          fprintf(stderr, "hl: vm_clone tid=%lld: hv_vcpu_create failed: %d\n",
                  (long long)t->guest_tid, (int)r);
          free(tca);
-@@ -1626,8 +1988,6 @@
+@@ -1626,8 +1885,6 @@
          return NULL;
      }
  
@@ -2025,7 +1922,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      /* Copy system registers from parent */
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_VBAR_EL1, tca->vbar));
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MAIR_EL1, tca->mair));
-@@ -1636,7 +1996,10 @@
+@@ -1636,7 +1893,10 @@
      if (tca->ttbr1)
          HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_TTBR1_EL1, tca->ttbr1));
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CPACR_EL1, tca->cpacr));
@@ -2037,7 +1934,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL1, tca->sp_el1));
      HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_SP_EL0, tca->child_stack));
  
-@@ -1660,6 +2023,8 @@
+@@ -1660,6 +1920,8 @@
      HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, tca->elr));
      HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0)); /* EL0t */
  
@@ -2046,7 +1943,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      int verbose = tca->verbose;
      free(tca);
  
-@@ -1741,12 +2106,259 @@
+@@ -1741,12 +2003,259 @@
  }
  static void fork_quiesce_release(int *held) { if (*held) thread_quiesce_end(); }
  static void fork_mmap_release(int *held) { if (*held) pthread_mutex_unlock(&mmap_lock); }
@@ -2147,7 +2044,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
 +}
 +
 +static int fork_send_sparse_regions(int ipc_sock, const guest_t *g,
-+                                    int stage_fd, int verbose) {
++                                    int verbose) {
 +    size_t max_in = (size_t)(32 + 2 * GUEST_MAX_REGIONS);
 +    used_region_t *raw = calloc(max_in, sizeof(*raw));
 +    if (!raw) return -1;
@@ -2299,7 +2196,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
 +    }
 +    free(raw);
 +
-+    int rc = fork_send_runs(ipc_sock, stage_fd, base, runs, nruns, verbose);
++    int rc = fork_send_runs(ipc_sock, base, runs, nruns, verbose);
 +    free(runs);
 +    return rc;
 +}
@@ -2307,7 +2204,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
                                uint64_t child_stack, int share_vm,
                                uint64_t ptid_gva, uint64_t tls, uint64_t ctid_gva,
-@@ -1756,8 +2368,10 @@
+@@ -1756,8 +2265,10 @@
      if (ns_check < 0) return ns_check;
      /* A vfork child cannot stop writers in its parent process. */
      if (g->vm_shared || atomic_load(&shared_vfork_children)) return -LINUX_EAGAIN;
@@ -2320,7 +2217,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          return -LINUX_EAGAIN;
      /* Park complete guest/syscall cycles, not just hv_vcpu_run. */
      if (thread_quiesce_begin() < 0) return -LINUX_EAGAIN;
-@@ -1781,13 +2395,17 @@
+@@ -1781,13 +2292,17 @@
          return -LINUX_ENOMEM;
      }
  
@@ -2339,7 +2236,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      }
  
      /* Step 2: Find our own executable path */
-@@ -1800,30 +2418,39 @@
+@@ -1800,30 +2315,39 @@
          return -LINUX_ENOMEM;
      }
  
@@ -2400,18 +2297,9 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      child_argv[ci] = NULL;
  
      /* Set up spawn attributes — close all inherited FDs by default.
-@@ -1844,10 +2471,48 @@
-     posix_spawn_file_actions_addinherit_np(&file_actions, STDERR_FILENO);
+@@ -1845,9 +2369,39 @@
      posix_spawn_file_actions_addinherit_np(&file_actions, sock_fds[1]);
  
-+    /* Inherit the unlinked scratch fd directly. No SCM_RIGHTS round trip
-+     * is needed and the child never receives the parent's guest RAM fd. */
-+    int use_shm = !g->is_rosetta && g->shm_fd >= 0;
-+    int stage_fd = use_shm ? -1 : fork_stage_open();
-+    if (stage_fd >= 0 &&
-+        posix_spawn_file_actions_addinherit_np(&file_actions, stage_fd) != 0)
-+        stage_fd = -1;
-+
      extern char **environ;
 +    char **base_env = hl_container_fork_envp(environ);
 +    char *const *src_env = base_env ? base_env : environ;
@@ -2450,7 +2338,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      posix_spawn_file_actions_destroy(&file_actions);
      posix_spawnattr_destroy(&spawn_attr);
  
-@@ -1865,14 +2530,36 @@
+@@ -1865,14 +2419,37 @@
      close(sock_fds[1]);
      int ipc_sock = sock_fds[0];
  
@@ -2488,11 +2376,12 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
 -     * fallback primary. Rosetta retains its semantic reinitialization path. */
 -    int use_shm = !g->is_rosetta;
 +    /* Anonymous RAM cannot be shared with a separately spawned VM. */
++    int use_shm = !g->is_rosetta && g->shm_fd >= 0;
 +    if (share_vm && g->shm_fd < 0) share_vm = 0;
      if (share_vm && (!use_shm || g->shm_fd < 0 || g->noverflow)) {
          close(ipc_sock); return -LINUX_EOPNOTSUPP;
      }
-@@ -1883,7 +2570,7 @@
+@@ -1883,7 +2460,7 @@
      int release_pipe[2] = { -1, -1 };
      int release_read __attribute__((cleanup(fork_fd_release))) = -1;
      int release_write __attribute__((cleanup(fork_fd_release))) = -1;
@@ -2501,7 +2390,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          if (pipe(release_pipe) < 0) { close(ipc_sock); return -LINUX_ENOMEM; }
          release_read = release_pipe[0]; release_write = release_pipe[1];
          fcntl(release_read, F_SETFD, FD_CLOEXEC); fcntl(release_write, F_SETFD, FD_CLOEXEC);
-@@ -1899,7 +2586,7 @@
+@@ -1899,7 +2476,7 @@
          if (!g->vm_shared) vdso_publisher_start(g);
          close(ipc_sock); return -LINUX_ENOMEM;
      }
@@ -2510,7 +2399,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  
      /* Header */
      ipc_header_t hdr = {
-@@ -1928,11 +2615,13 @@
+@@ -1928,11 +2505,13 @@
          .rosetta_va_base    = g->rosetta_va_base,
          .rosetta_size       = g->rosetta_size,
          .share_vm = (uint32_t)share_vm,
@@ -2525,7 +2414,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      if (g->pt_pool_next > guest_page_table_pool_end(g) ||
          hl_fork_free_list_copy(hdr.pt_free_list,
              sizeof(hdr.pt_free_list) / sizeof(hdr.pt_free_list[0]),
-@@ -1962,7 +2651,14 @@
+@@ -1962,7 +2541,14 @@
              close(ipc_sock);
              return -LINUX_ENOMEM;
          }
@@ -2541,7 +2430,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      }
  
      /* Overflow IPAs are independent anonymous guest RAM in the child.
-@@ -2013,51 +2709,13 @@
+@@ -2013,51 +2599,13 @@
          return -LINUX_ENOMEM;
      }
 
@@ -2564,7 +2453,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
 -        uint32_t num_regions = (uint32_t)nregions;
 -        if (ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0) {
 +    if (!use_shm) {
-+        int sparse_rc = fork_send_sparse_regions(ipc_sock, g, stage_fd, verbose);
++        int sparse_rc = fork_send_sparse_regions(ipc_sock, g, verbose);
 +        if (!g->vm_shared) vdso_publisher_start(g);
 +        if (sparse_rc < 0) {
              close(ipc_sock);
@@ -2597,7 +2486,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      }
 
      /* FD table -- count open fds and send entries + host fds via SCM_RIGHTS.
-@@ -2075,7 +2733,7 @@
+@@ -2075,7 +2623,7 @@
          calloc(FD_TABLE_SIZE, sizeof(*obj_records));
      int32_t *obj_gfds = calloc(FD_TABLE_SIZE, sizeof(*obj_gfds));
      /* Snapshot of the table taken under fd_lock. Everything that can block
@@ -2606,7 +2495,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
       * runs afterwards with the lock released. */
      struct fd_scan {
          int gfd;
-@@ -2083,6 +2741,8 @@
+@@ -2083,6 +2631,8 @@
          int linux_flags;
          int host_fd;
          int dev_index;        /* FD_DEVICE registry index, else -1 */
@@ -2615,7 +2504,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          hl_open_file_t *of;   /* retained when set; released after use */
      } *scan = calloc(FD_TABLE_SIZE, sizeof(*scan));
      if (!fd_entries || !host_fds_to_send || !host_fds_duped ||
-@@ -2099,7 +2759,9 @@
+@@ -2099,7 +2649,9 @@
      uint32_t num_fds = 0;
      uint32_t num_objects = 0;
  
@@ -2626,7 +2515,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
       *
       * The OSS export must NOT run here: it takes the audio stream mutex,
       * which CLAUDE.md documents as a leaf lock to be taken only after
-@@ -2109,23 +2771,39 @@
+@@ -2109,23 +2661,39 @@
       * thread indefinitely. Retain the open-file so it stays alive once the
       * lock is dropped. */
      int nscan = 0;
@@ -2673,7 +2562,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
  
      /* Pass 2: blocking work with fd_lock released. */
      for (int s = 0; s < nscan; s++) {
-@@ -2155,6 +2833,11 @@
+@@ -2155,6 +2723,11 @@
              num_objects++;
              was_duped = 1;
              hl_open_file_release(scan[s].of);
@@ -2685,7 +2574,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          } else if (scan[s].type == FD_EPOLL) {
              /* kqueue fds cannot be sent with SCM_RIGHTS on Darwin.  Preserve
               * the 1:1 descriptor framing with a transferable placeholder;
-@@ -2163,16 +2846,10 @@
+@@ -2163,16 +2736,10 @@
              if (host_fd < 0) continue;
              recreate_epoll = 1;
              was_duped = 1;
@@ -2704,7 +2593,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          }
  
          fd_entries[num_fds].guest_fd = i;
-@@ -2182,7 +2859,9 @@
+@@ -2182,7 +2749,9 @@
           * the registry-node index — the child re-derives its .dir from it so
           * fstat on an inherited /dev fd keeps the Linux device numbers (V6).
           * -1 stays -1 (no node). */
@@ -2715,7 +2604,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
              fd_entries[num_fds].pad = scan[s].dev_index;
          else if (recreate_epoll)
              fd_entries[num_fds].pad = IPC_FD_RECREATE_EPOLL;
-@@ -2198,7 +2877,10 @@
+@@ -2198,7 +2767,10 @@
      scan = NULL;
      int num_host_fds = (int)num_fds; /* 1:1 with fd_entries */
  
@@ -2727,7 +2616,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
          for (uint32_t fi = 0; fi < num_fds; fi++)
              if (host_fds_duped[fi]) close(host_fds_to_send[fi]);
          free(fd_entries);
-@@ -2223,9 +2905,10 @@
+@@ -2223,9 +2795,10 @@
              return -LINUX_ENOMEM;
          }
  
@@ -2740,7 +2629,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
              for (uint32_t fi = 0; fi < num_fds; fi++) {
                  if (host_fds_duped[fi])
                      close(host_fds_to_send[fi]);
-@@ -2357,39 +3040,107 @@
+@@ -2357,39 +2930,107 @@
          hl_wc_fork_record *records = count > 0 ? calloc((size_t)count, sizeof(*records)) : NULL;
          int *fds = count > 0 ? calloc((size_t)count, sizeof(*fds)) : NULL;
          int retained = 0;
@@ -2864,7 +2753,7 @@ diff -ruN a/src/fork_ipc.c b/src/fork_ipc.c
      }
      /* Sysroot path (for dynamic linker library resolution) */
      char sysroot_ipc[LINUX_PATH_MAX] = {0};
-@@ -2519,6 +3270,14 @@
+@@ -2519,6 +3160,14 @@
          return -LINUX_EAGAIN;
      }
      unregistered_child=0; /* The process table now owns its identity/channel. */
@@ -24759,3 +24648,399 @@ diff -ruN a/src/syscall_internal.h b/src/syscall_internal.h
          }
          l3[(at >> 12) & 511] = desc;
      }
+--- a/src/hl_launch.h
++++ b/src/hl_launch.h
+@@ -0,0 +1,27 @@
++#ifndef HL_LAUNCH_H
++#define HL_LAUNCH_H
++
++#include "wc_hyperlinux.h"
++
++typedef struct {
++    const char *guest_dir;
++    const char *host_dir;
++} WcHlBinfmtDir;
++
++/* Both calls accept NULL, 0 for sizing. out_len excludes the NUL. */
++int32_t wc_hl_binfmt_translate_path(
++    const char *mirror_root, const char *trampoline_bin, const char *hl_bin,
++    const char *const *hl_argv, size_t hl_argc,
++    const WcHlBinfmtDir *dirs, size_t dir_count,
++    const wc_hl_host_bind_mount *mounts, size_t mount_count,
++    char *buf, size_t cap, size_t *out_len);
++int32_t wc_hl_binfmt_reverse_path(const char *mirror_root, const char *path_env,
++                                  char *buf, size_t cap, size_t *out_len);
++
++const char *hl_launch_bin(void);
++const char *const *hl_launch_argv(void);
++size_t hl_launch_argc(void);
++const char *hl_launch_data(size_t *size);
++int hl_launch_import(char *data, size_t size);
++
++#endif
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -53,6 +53,8 @@
+ #include "hl_container.h"
+ #include "audio.h"
+ #include "hl_script.h"
++#include "hl_launch.h"
++#include <limits.h>
+
+ extern void signal_queue(int signum);
+ void hl_host_signals_init(void);
+@@ -330,6 +332,53 @@
+
+ /* ---------- Main ---------- */
+
++/* Keep a process-lifetime copy independent of the rewritten process title.
++ * Fork children receive these NUL-separated flags alongside proc_get_hl_path. */
++static char *launch_data;
++static size_t launch_size, launch_count;
++static const char **launch_args;
++
++const char *hl_launch_bin(void) { return proc_get_hl_path(); }
++const char *const *hl_launch_argv(void) { return launch_args; }
++size_t hl_launch_argc(void) { return launch_count; }
++const char *hl_launch_data(size_t *size) {
++    *size = launch_size;
++    return launch_data;
++}
++
++/* Takes ownership on success. */
++int hl_launch_import(char *data, size_t size) {
++    if (!size) return 0;
++    if (data[size - 1]) return -1;
++    size_t count = 0;
++    for (size_t i = 0; i < size; i++) count += data[i] == 0;
++    const char **args = calloc(count, sizeof(*args));
++    if (!args) return -1;
++    char *arg = data;
++    for (size_t i = 0; i < count; i++) {
++        args[i] = arg;
++        arg += strlen(arg) + 1;
++    }
++    launch_data = data;
++    launch_size = size;
++    launch_args = args;
++    launch_count = count;
++    return 0;
++}
++
++static void reverse_launch_path(void) {
++    const char *root = getenv("HL_BINFMT_MIRROR_ROOT");
++    const char *path = getenv("PATH");
++    size_t len = 0;
++    if (!root || !*root || !path ||
++        wc_hl_binfmt_reverse_path(root, path, NULL, 0, &len) != 0) return;
++    char *reversed = malloc(len + 1);
++    if (!reversed) return;
++    if (wc_hl_binfmt_reverse_path(root, path, reversed, len + 1, &len) == 0)
++        setenv("PATH", reversed, 1);
++    free(reversed);
++}
++
+ int main(int argc, char **argv) {
+ #ifdef __APPLE__
+     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+@@ -468,8 +517,12 @@
+     if (getenv("HL_AUDIO_BACKEND") && getenv("HL_AUDIO_BACKEND")[0])
+         audio_backend_set = 1;
+
++    /* Capture complete options as parsed, including separate values. */
++    char *flags = NULL;
++    size_t flags_len = 0;
+     /* Parse hl options */
+     while (arg_start < argc && argv[arg_start][0] == '-') {
++        int first = arg_start;
+         if (strcmp(argv[arg_start], "--verbose") == 0 ||
+             strcmp(argv[arg_start], "-v") == 0) {
+             verbose = 1;
+@@ -613,6 +666,24 @@
+                     "[--gdb PORT] [--gdb-stop-on-entry] <elf-path> [args...]\n");
+             return 1;
+         }
++        if (!strcmp(argv[first], "--timeout") || !strcmp(argv[first], "-t") ||
++            !strcmp(argv[first], "--guest-cwd") || !strcmp(argv[first], "--fork-child"))
++            continue;
++        for (int i = first; i < arg_start; i++) {
++            size_t len = strlen(argv[i]) + 1;
++            if (len > ARG_MAX - flags_len) {
++                free(flags);
++                return 1;
++            }
++            char *grown = realloc(flags, flags_len + len);
++            if (!grown) {
++                free(flags);
++                return 1;
++            }
++            flags = grown;
++            memcpy(flags + flags_len, argv[i], len);
++            flags_len += len;
++        }
+     }
+
+     /* Syscall volume profiling: HL_SYSCALL_STATS=1 or HL_TRACE=sys / --trace=sys */
+@@ -623,10 +694,23 @@
+     /* Fork-child mode: receive VM state over IPC and run.
+      * Do not apply host profile defaults — child imports VFS from parent. */
+     if (fork_child_fd >= 0) {
++        free(flags);
+         hl_proctitle_init(argc, argv);
+         return fork_child_main(fork_child_fd, verbose, timeout_sec);
+     }
+
++    if (hl_launch_import(flags, flags_len) < 0) {
++        free(flags);
++        return 1;
++    }
++    proc_set_hl_path(argv[0]);
++#ifdef __APPLE__
++    char self_path[LINUX_PATH_MAX];
++    uint32_t path_len = sizeof(self_path);
++    if (_NSGetExecutablePath(self_path, &path_len) == 0)
++        proc_set_hl_path(self_path);
++#endif
++
+     /* ---- Default profile (interactive / product path) ---- */
+     if (!fs_mode_set)
+         hl_vfs_set_mode(HL_FS_ROOTED);
+@@ -1322,15 +1406,6 @@
+     hl_ns_init();
+     hl_container_init(elf_path);
+
+-    /* Record the absolute path of the hl binary itself so that
+-     * sub-processes (rosettad AOT translation) can invoke it. */
+-    {
+-        char self_path[LINUX_PATH_MAX];
+-        uint32_t path_len = sizeof(self_path);
+-        if (_NSGetExecutablePath(self_path, &path_len) == 0)
+-            proc_set_hl_path(self_path);
+-    }
+-
+     proc_set_shim(shim_bin, shim_bin_len);
+     if (!need_rosetta)
+         proc_set_elf_path(elf_path);
+@@ -1338,6 +1413,7 @@
+         proc_set_sysroot(sysroot);
+     extern char **environ;
+
++    reverse_launch_path();
+     /* Build guest environ: start from host environ, then override keys
+      * that must be guest-visible paths under rooted VFS / Linux X11. */
+     const char **guest_env = (const char **)environ;
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -35,6 +35,8 @@
+ #include "audio_oss.h"
+ #include "audio.h"           /* hl_audio_backend_name */
+ #include "vfs.h"
++#include "hl_launch.h"
++#include <limits.h>
+ #include "hl_ns.h"
+ #include "hl_container.h"
+ #include "trace.h"
+@@ -1202,6 +1204,21 @@
+     if (hl_path_ipc[0] != '\0')
+         proc_set_hl_path(hl_path_ipc);
+
++    size_t flags_len;
++    if (ipc_read_all(ipc_fd, &flags_len, sizeof(flags_len)) < 0 || flags_len > ARG_MAX) {
++        guest_destroy(&g);
++        return 1;
++    }
++    if (flags_len) {
++        char *flags = malloc(flags_len);
++        if (!flags || ipc_read_all(ipc_fd, flags, flags_len) < 0 ||
++            hl_launch_import(flags, flags_len) < 0) {
++            free(flags);
++            guest_destroy(&g);
++            return 1;
++        }
++    }
++
+     /* Step 6a3: Read cmdline (/proc/self/cmdline) */
+     uint32_t cmdline_len_u32;
+     if (ipc_read_all(ipc_fd, &cmdline_len_u32, sizeof(cmdline_len_u32)) < 0) {
+@@ -3164,6 +3181,14 @@
+         return -LINUX_ENOMEM;
+     }
+
++    size_t flags_len;
++    const char *flags_data = hl_launch_data(&flags_len);
++    if (ipc_write_all(ipc_sock, &flags_len, sizeof(flags_len)) < 0 ||
++        (flags_len && ipc_write_all(ipc_sock, flags_data, flags_len) < 0)) {
++        close(ipc_sock);
++        return -LINUX_EIO;
++    }
++
+     /* Cmdline (for /proc/self/cmdline) */
+     size_t cmdline_len = 0;
+     const char *cmdline = proc_get_cmdline(&cmdline_len);
+--- a/src/syscall_exec.c
++++ b/src/syscall_exec.c
+@@ -31,7 +31,7 @@
+ #include "hl_ns.h"           /* hl_ns_exec_commit */
+ #include "fork_ipc.h"        /* fork_vfork_release */
+ #include "hl_container.h"    /* hl_container_sync_binds, hl_container_update_exec, hl_container_host_exec_prepare */
+-#include "wc_hyperlinux.h"   /* WC_HL_HOST_EXEC_* */
++#include "hl_launch.h"   /* WC_HL_HOST_EXEC_* */
+
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -55,6 +55,89 @@
+     errno = saved_errno;
+ }
+
++static const char *exec_env(char *const *envp, int envc, const char *key) {
++    size_t len = strlen(key);
++    for (int i = 0; i < envc && envp[i]; i++)
++        if (!strncmp(envp[i], key, len) && envp[i][len] == '=')
++            return envp[i] + len + 1;
++    return NULL;
++}
++
++static const char *exec_setting(char *const *envp, int envc, const char *key) {
++    const char *value = exec_env(envp, envc, key);
++    return value ? value : getenv(key);
++}
++
++/* Return an owned PATH= entry. Leave unresolved and empty components intact. */
++static char *native_mirror_path(const char *root, const char *trampoline,
++                                const char *path, int restricted) {
++    if (!root || !*root || !trampoline || !*trampoline || !path || !hl_launch_bin())
++        return NULL;
++
++    WcHlBinfmtDir dirs[256] = {0};
++    wc_hl_host_bind_mount mounts[HL_VFS_MAX_MOUNTS] = {0};
++    hl_vfs_t *snapshot = NULL;
++    size_t count = 0, nmounts = 0, len = 0;
++    int rooted = hl_vfs_mode() == HL_FS_ROOTED;
++    char *result = NULL;
++    char *copy = strdup(path);
++    if (!copy) return NULL;
++    char *next = copy;
++    while (next) {
++        if (count == sizeof(dirs) / sizeof(dirs[0])) goto done;
++        WcHlBinfmtDir *dir = &dirs[count++];
++        dir->guest_dir = strsep(&next, ":");
++        if (!rooted) {
++            dir->host_dir = dir->guest_dir;
++        } else if (*dir->guest_dir) {
++            hl_vfs_resolve_t r;
++            if (hl_vfs_resolve_at(LINUX_AT_FDCWD, dir->guest_dir, 1, 1, &r) == 0 &&
++                !r.is_virtual && r.host_path[0]) {
++                dir->host_dir = strdup(r.host_path);
++                if (!dir->host_dir) goto done;
++            }
++        }
++    }
++
++    /* The manager returns a policy and SBPL. Snapshot the synchronized VFS
++     * so mount strings stay valid across both calls, even during remounts. */
++    if (restricted) {
++        snapshot = malloc(sizeof(*snapshot));
++        if (!snapshot) goto done;
++        hl_vfs_fork_export(snapshot);
++        for (int i = 0; i < snapshot->nmounts; i++) {
++            const hl_mount_t *m = &snapshot->mounts[i];
++            if (!m->host_path[0] || (m->flags & (HL_MOUNT_VIRTUAL | HL_MOUNT_OLDROOT)))
++                continue;
++            mounts[nmounts++] = (wc_hl_host_bind_mount){
++                .host_path = m->host_path, .container_path = m->guest_prefix,
++                .read_only = !!(m->flags & HL_MOUNT_RO),
++                .no_exec = !!(m->flags & HL_MOUNT_NOEXEC),
++            };
++        }
++    }
++    /* A non-NULL empty list stays restricted. */
++    const wc_hl_host_bind_mount *binds = restricted ? mounts : NULL;
++    if (wc_hl_binfmt_translate_path(root, trampoline, hl_launch_bin(),
++            hl_launch_argv(), hl_launch_argc(), dirs, count, binds, nmounts,
++            NULL, 0, &len) != 0 || !len) goto done;
++    result = malloc(sizeof("PATH=") + len);
++    if (!result) goto done;
++    memcpy(result, "PATH=", 5);
++    if (wc_hl_binfmt_translate_path(root, trampoline, hl_launch_bin(),
++            hl_launch_argv(), hl_launch_argc(), dirs, count, binds, nmounts,
++            result + 5, len + 1, &len) != 0 || !len) {
++        free(result);
++        result = NULL;
++    }
++done:
++    if (rooted)
++        for (size_t i = 0; i < count; i++) free((void *)dirs[i].host_dir);
++    free(snapshot);
++    free(copy);
++    return result;
++}
++
+ /* Spawn a native macOS Mach-O executable via posix_spawn(2), tear down this
+  * process's Hypervisor.framework VM cleanly, wait for the child, and _exit
+  * with its status.
+@@ -92,23 +175,33 @@
+     };
+-    const char *host_search_path = NULL;
+-    for (int i = 0; i < envc && envp[i]; i++) {
+-        if (strncmp(envp[i], "HL_HOST_PATH=", 13) == 0) {
+-            host_search_path = envp[i] + 13;
+-            break;
+-        }
+-    }
+-    if (!host_search_path) host_search_path = getenv("HL_HOST_PATH");
+-
+-    char **host_env = calloc((size_t)envc + 2, sizeof(char *));
+-    char **owned = calloc((size_t)envc + 2, sizeof(char *));
++    const char *root = exec_setting(envp, envc, "HL_BINFMT_MIRROR_ROOT");
++    const char *trampoline = exec_setting(envp, envc, "HL_ELF_TRAMPOLINE");
++    const char *host_search_path = exec_setting(envp, envc, "HL_HOST_PATH");
++    char **host_env = calloc((size_t)envc + 4, sizeof(char *));
++    char **owned = calloc((size_t)envc + 4, sizeof(char *));
+     int n_owned = 0;
+     if (!host_env || !owned) {
+         free(host_env); free(owned);
+         return -LINUX_ENOMEM;
+     }
+     int out_i = 0;
+-    char *native_path = NULL;
+-    if (host_search_path && *host_search_path) {
++    char *native_path = native_mirror_path(root, trampoline, exec_env(envp, envc, "PATH"),
++                                            sbpl && *sbpl);
++    if (native_path) {
++        owned[n_owned++] = native_path;
++        /* Explicit guest settings are already forwarded by the loop below. */
++        const char *keys[] = {"HL_BINFMT_MIRROR_ROOT", "HL_ELF_TRAMPOLINE"};
++        const char *values[] = {root, trampoline};
++        for (size_t i = 0; i < 2; i++) {
++            if (exec_env(envp, envc, keys[i])) continue;
++            char *entry;
++            if (asprintf(&entry, "%s=%s", keys[i], values[i]) < 0) {
++                for (int j = 0; j < n_owned; j++) free(owned[j]);
++                free(owned); free(host_env);
++                return -LINUX_ENOMEM;
++            }
++            host_env[out_i++] = owned[n_owned++] = entry;
++        }
++    } else if (host_search_path && *host_search_path) {
+         if (asprintf(&native_path, "PATH=%s", host_search_path) < 0) {
+             free(host_env); free(owned);
+             return -LINUX_ENOMEM;
+--- a/src/syscall_sys.c
++++ b/src/syscall_sys.c
+@@ -91,12 +91,13 @@
+ int64_t sys_sched_getaffinity(guest_t *g, int pid, uint64_t size,
+                               uint64_t mask_gva) {
+     (void)pid;
+-    /* Return a 1-CPU affinity mask for simplicity.
+-     * sched_setaffinity is not implemented; all threads see CPU 0. */
+     if (size < 8) return -LINUX_EINVAL;
+
+-    uint64_t mask = 1;  /* CPU 0 only */
++    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
++    if (ncpu < 1) ncpu = 1;
++    if (ncpu > 64) ncpu = 64;
++    uint64_t mask = (ncpu >= 64) ? ~0ULL : ((1ULL << (unsigned)ncpu) - 1ULL);
+     if (guest_write(g, mask_gva, &mask, 8) < 0)
+         return -LINUX_EFAULT;
+
+     /* Linux zeroes remaining bytes past the 8-byte mask.

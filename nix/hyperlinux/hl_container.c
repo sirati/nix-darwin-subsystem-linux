@@ -5959,10 +5959,26 @@ static void hl_net_collect(hl_net_snapshot_t *net, const struct ifaddrs *list) {
 static void darwin_net_stats64(hl_net_snapshot_t *net) {
     int mib[] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
     size_t size = 0;
-    if (sysctl(mib, 6, NULL, &size, NULL, 0) < 0 || !size) return;
-    uint8_t *buf = malloc(size);
-    if (!buf) return;
-    if (sysctl(mib, 6, buf, &size, NULL, 0) == 0) {
+    uint8_t *buf = NULL;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (sysctl(mib, 6, NULL, &size, NULL, 0) < 0 || !size) {
+            free(buf);
+            return;
+        }
+        size += size / 4 + 4096U;
+        uint8_t *next = realloc(buf, size);
+        if (!next) {
+            free(buf);
+            return;
+        }
+        buf = next;
+        if (sysctl(mib, 6, buf, &size, NULL, 0) == 0) break;
+        if (errno != ENOMEM || attempt == 2) {
+            free(buf);
+            return;
+        }
+    }
+    if (buf) {
         for (size_t off = 0; size - off >= 4;) {
             uint16_t len;
             memcpy(&len, buf + off, sizeof(len));
@@ -6198,7 +6214,7 @@ static void nl_emit_newaddr_v4(nl_batch_t *b, const linux_nlmsghdr_t *req,
 static void nl_emit_newaddr_v6(nl_batch_t *b, const linux_nlmsghdr_t *req,
                                uint32_t dst_pid, uint16_t nl_flags,
                                const hl_net_iface_t *iface, const hl_net_v6_t *v) {
-    uint8_t msg[160];
+    uint8_t msg[192];
     memset(msg, 0, sizeof(msg));
     size_t pos = sizeof(linux_nlmsghdr_t);
 
@@ -6213,6 +6229,7 @@ static void nl_emit_newaddr_v6(nl_batch_t *b, const linux_nlmsghdr_t *req,
     pos += sizeof(ifa);
 
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_ADDRESS, v->ipv6, 16U);
+    pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_LOCAL, v->ipv6, 16U);
     uint32_t ifa_flags = (uint32_t)HL_LINUX_IFA_F_PERMANENT;
     pos = nl_attr_append(msg, pos, sizeof(msg), (uint16_t)HL_LINUX_IFA_FLAGS,
                          &ifa_flags, sizeof(ifa_flags));

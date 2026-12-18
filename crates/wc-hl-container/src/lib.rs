@@ -15,6 +15,7 @@
 pub mod android_lmkd;
 pub mod android_logdw;
 pub mod binder;
+pub mod binfmt;
 pub mod cgroup;
 pub mod client;
 pub mod daemon;
