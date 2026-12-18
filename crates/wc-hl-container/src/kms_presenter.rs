@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use dwsl_drm::kms::{
-    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DrmModeInfo, GemBacking, KmsCommitSink,
-    KmsScanoutCommit,
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    DrmModeInfo, GemBacking, KmsCommitSink, KmsScanoutCommit,
 };
 
 use crate::drm::{
@@ -361,12 +361,29 @@ impl KmsCommitSink for WakeCommitSink {
     }
 }
 
+/// Normalize opaque 32-bit cursor plane formats to their alpha-bearing
+/// counterparts so transparent cursor pixels are never forced opaque (`0xFF`)
+/// by `wl_shm` / `zwp_linux_dmabuf_v1` consumers.
+fn cursor_plane_fourcc(fourcc: u32) -> u32 {
+    match fourcc {
+        DRM_FORMAT_XRGB8888 => DRM_FORMAT_ARGB8888,
+        DRM_FORMAT_XBGR8888 => DRM_FORMAT_ABGR8888,
+        other => other,
+    }
+}
+
+fn clamp_cursor_hotspot(hot: i32, extent: u32) -> i32 {
+    let max_coord = extent.saturating_sub(1).min(i32::MAX as u32) as i32;
+    hot.clamp(0, max_coord)
+}
+
 struct BufferDesc<'a> {
     gem_id: u64,
     backing: &'a GemBacking,
     width: u32,
     height: u32,
     stride: u32,
+    offset: u32,
     fourcc: u32,
     modifier: u64,
 }
@@ -377,6 +394,7 @@ struct DmabufKey {
     width: u32,
     height: u32,
     stride: u32,
+    offset: u32,
     fourcc: u32,
     modifier: u64,
 }
@@ -387,6 +405,7 @@ struct ShmKey {
     width: u32,
     height: u32,
     stride: u32,
+    offset: u32,
     shm_fmt: u32,
 }
 
@@ -399,10 +418,14 @@ struct ShmBufEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CursorApplied {
     enabled: bool,
+    fb_id: u32,
     gem_id: u64,
     buf_id: u32,
+    width: u32,
+    height: u32,
     hot_x: i32,
     hot_y: i32,
+    applied_serial: Option<u32>,
 }
 
 #[derive(Default)]
@@ -1017,6 +1040,7 @@ impl PresenterState {
             width,
             height,
             stride,
+            offset,
             fourcc,
             modifier,
         } = desc;
@@ -1039,6 +1063,7 @@ impl PresenterState {
                     width,
                     height,
                     stride,
+                    offset,
                     fourcc,
                     modifier,
                 };
@@ -1118,7 +1143,7 @@ impl PresenterState {
                 let add_plane = wl_msg(
                     params_id,
                     REQ_DMABUF_PARAMS_ADD,
-                    &[0, 0, stride, mod_hi, mod_lo],
+                    &[0, offset, stride, mod_hi, mod_lo],
                 );
                 self.conn.send(&add_plane, &[native_fd.as_fd()])?;
 
@@ -1134,6 +1159,22 @@ impl PresenterState {
                 Ok(Some(buf_id))
             }
             GemBacking::Dumb(info) => {
+                let Some(row_bytes) = u64::from(width).checked_mul(4) else {
+                    return Ok(None);
+                };
+                if u64::from(stride) < row_bytes {
+                    return Ok(None);
+                }
+                let Some(required_end) = u64::from(stride)
+                    .checked_mul(u64::from(height - 1))
+                    .and_then(|n| n.checked_add(row_bytes))
+                    .and_then(|n| n.checked_add(u64::from(offset)))
+                else {
+                    return Ok(None);
+                };
+                if required_end > info.size {
+                    return Ok(None);
+                }
                 let shm_fmt = match fourcc {
                     DRM_FORMAT_ARGB8888 => WL_SHM_FORMAT_ARGB8888,
                     DRM_FORMAT_XRGB8888 => WL_SHM_FORMAT_XRGB8888,
@@ -1144,6 +1185,7 @@ impl PresenterState {
                     width,
                     height,
                     stride,
+                    offset,
                     shm_fmt,
                 };
                 if let Some(entry) = self.shm_cache.get(&key) {
@@ -1179,7 +1221,7 @@ impl PresenterState {
                 let create_buf = wl_msg(
                     pool_id,
                     REQ_SHM_POOL_CREATE_BUFFER,
-                    &[buf_id, 0, width, height, stride, shm_fmt],
+                    &[buf_id, offset, width, height, stride, shm_fmt],
                 );
                 self.conn.send(&create_buf, &[])?;
 
@@ -1207,12 +1249,14 @@ impl PresenterState {
         let primary_buf = if commit.active
             && let Some(ref backing) = commit.backing
         {
+            let primary_offset = commit.primary_fb.as_ref().map_or(0, |fb| fb.offset);
             self.ensure_buffer_for_backing(BufferDesc {
                 gem_id: commit.gem_id,
                 backing,
                 width: commit.width,
                 height: commit.height,
                 stride: commit.stride,
+                offset: primary_offset,
                 fourcc: commit.fourcc,
                 modifier: commit.modifier,
             })?
@@ -1266,45 +1310,113 @@ impl PresenterState {
 
     fn apply_cursor_state(&mut self, commit: &KmsScanoutCommit) -> io::Result<()> {
         let cur = &commit.cursor;
-        let next_applied = if cur.enabled
-            && let Some(ref fb) = cur.fb
-        {
-            if let Some(buf_id) = self.ensure_buffer_for_backing(BufferDesc {
-                gem_id: fb.gem_id,
-                backing: &fb.backing,
-                width: fb.width,
-                height: fb.height,
-                stride: fb.stride,
-                fourcc: fb.fourcc,
-                modifier: fb.modifier,
-            })? {
-                CursorApplied {
-                    enabled: true,
-                    gem_id: fb.gem_id,
-                    buf_id,
-                    hot_x: cur.hot_x,
-                    hot_y: cur.hot_y,
-                }
-            } else {
-                CursorApplied {
-                    enabled: false,
-                    gem_id: 0,
-                    buf_id: 0,
-                    hot_x: 0,
-                    hot_y: 0,
-                }
-            }
-        } else {
-            CursorApplied {
-                enabled: false,
-                gem_id: 0,
-                buf_id: 0,
-                hot_x: 0,
-                hot_y: 0,
-            }
+        let disabled = CursorApplied {
+            enabled: false,
+            fb_id: 0,
+            gem_id: 0,
+            buf_id: 0,
+            width: 0,
+            height: 0,
+            hot_x: 0,
+            hot_y: 0,
+            applied_serial: self.last_pointer_enter_serial,
         };
 
-        if self.applied_cursor == Some(next_applied) {
+        let next_applied = if cur.enabled {
+            if let Some(ref fb) = cur.fb {
+                let fourcc = cursor_plane_fourcc(fb.fourcc);
+                if let Some(buf_id) = self.ensure_buffer_for_backing(BufferDesc {
+                    gem_id: fb.gem_id,
+                    backing: &fb.backing,
+                    width: fb.width,
+                    height: fb.height,
+                    stride: fb.stride,
+                    offset: fb.offset,
+                    fourcc,
+                    modifier: fb.modifier,
+                })? {
+                    CursorApplied {
+                        enabled: true,
+                        fb_id: fb.fb_id,
+                        gem_id: fb.gem_id,
+                        buf_id,
+                        width: fb.width,
+                        height: fb.height,
+                        hot_x: clamp_cursor_hotspot(cur.hot_x, fb.width),
+                        hot_y: clamp_cursor_hotspot(cur.hot_y, fb.height),
+                        applied_serial: self.last_pointer_enter_serial,
+                    }
+                } else {
+                    disabled
+                }
+            } else if cur.gem_id != 0 {
+                // Legacy `DRM_MODE_CURSOR` / `DRM_MODE_CURSOR2` path: raw GEM
+                // handle without an `ADDFB2` wrapper is always ARGB8888.
+                let gem_obj = {
+                    self.drm
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .shared()
+                        .gem_object(cur.gem_id)
+                };
+                if let Some(obj) = gem_obj {
+                    let (w, h, stride) = match &obj.backing {
+                        GemBacking::Dumb(info) => (
+                            if cur.width > 0 { cur.width } else { info.width },
+                            if cur.height > 0 {
+                                cur.height
+                            } else {
+                                info.height
+                            },
+                            info.pitch,
+                        ),
+                        GemBacking::Prime(_) => {
+                            (cur.width, cur.height, cur.width.saturating_mul(4))
+                        }
+                    };
+                    if let Some(buf_id) = self.ensure_buffer_for_backing(BufferDesc {
+                        gem_id: obj.gem_id,
+                        backing: &obj.backing,
+                        width: w,
+                        height: h,
+                        stride,
+                        offset: 0,
+                        fourcc: DRM_FORMAT_ARGB8888,
+                        modifier: 0,
+                    })? {
+                        CursorApplied {
+                            enabled: true,
+                            fb_id: 0,
+                            gem_id: obj.gem_id,
+                            buf_id,
+                            width: w,
+                            height: h,
+                            hot_x: clamp_cursor_hotspot(cur.hot_x, w),
+                            hot_y: clamp_cursor_hotspot(cur.hot_y, h),
+                            applied_serial: self.last_pointer_enter_serial,
+                        }
+                    } else {
+                        disabled
+                    }
+                } else {
+                    disabled
+                }
+            } else {
+                disabled
+            }
+        } else {
+            disabled
+        };
+
+        // Re-commit on cursor-only commits (primary fb unchanged) even when the
+        // compositor rewrote pixels in-place inside the same cursor BO/FB.
+        let primary_unchanged = self
+            .last_presented_commit
+            .as_ref()
+            .is_some_and(|prev| prev.fb_id == commit.fb_id && prev.gem_id == commit.gem_id);
+        let in_place_cursor_update = next_applied.enabled && primary_unchanged;
+
+        if self.applied_cursor == Some(next_applied) && !in_place_cursor_update {
             return Ok(());
         }
         self.applied_cursor = Some(next_applied);
@@ -1313,17 +1425,10 @@ impl PresenterState {
             let Some(cursor_surface_id) = self.cursor_surface_id else {
                 return Ok(());
             };
-            let (cw, ch) = cur
-                .fb
-                .as_ref()
-                .map_or((cur.width, cur.height), |fb| (fb.width, fb.height));
-            let mut out = wl_msg(
-                cursor_surface_id,
-                REQ_SURFACE_ATTACH,
-                &[next_applied.buf_id, 0, 0],
-            );
-            out.extend_from_slice(&self.damage_request(cursor_surface_id, cw, ch));
-            out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_COMMIT, &[]));
+            let mut out = Vec::new();
+            // Send `wl_pointer.set_cursor` BEFORE `wl_surface.attach`+`commit`
+            // so `wc-compositor` assigns `CURSOR_IMAGE_ROLE` and records the
+            // new hotspot before processing the cursor surface commit.
             if let (Some(serial), Some(pointer_id)) =
                 (self.last_pointer_enter_serial, self.pointer_id)
             {
@@ -1338,6 +1443,17 @@ impl PresenterState {
                     ],
                 ));
             }
+            out.extend_from_slice(&wl_msg(
+                cursor_surface_id,
+                REQ_SURFACE_ATTACH,
+                &[next_applied.buf_id, 0, 0],
+            ));
+            out.extend_from_slice(&self.damage_request(
+                cursor_surface_id,
+                next_applied.width,
+                next_applied.height,
+            ));
+            out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_COMMIT, &[]));
             self.conn.send(&out, &[])?;
             self.attached_cursor_buf = Some(next_applied.buf_id);
         } else {
@@ -1356,23 +1472,30 @@ impl PresenterState {
         let Some(pointer_id) = self.pointer_id else {
             return Ok(());
         };
-        match self.applied_cursor {
-            Some(c) if c.enabled => {
-                let Some(cursor_surface_id) = self.cursor_surface_id else {
-                    return Ok(());
-                };
-                let msg = wl_msg(
-                    pointer_id,
-                    REQ_POINTER_SET_CURSOR,
-                    &[serial, cursor_surface_id, c.hot_x as u32, c.hot_y as u32],
-                );
-                self.conn.send(&msg, &[])
-            }
-            Some(_) => {
-                let msg = wl_msg(pointer_id, REQ_POINTER_SET_CURSOR, &[serial, 0, 0, 0]);
-                self.conn.send(&msg, &[])
-            }
-            None => Ok(()),
+        let Some(mut c) = self.applied_cursor else {
+            return Ok(());
+        };
+        c.applied_serial = Some(serial);
+        self.applied_cursor = Some(c);
+        if c.enabled {
+            let Some(cursor_surface_id) = self.cursor_surface_id else {
+                return Ok(());
+            };
+            // Assign `CURSOR_IMAGE_ROLE` via `set_cursor` first, then re-commit
+            // the attached cursor buffer so a cursor committed before the first
+            // `wl_pointer.enter` is read by `wc-compositor` immediately.
+            let mut out = wl_msg(
+                pointer_id,
+                REQ_POINTER_SET_CURSOR,
+                &[serial, cursor_surface_id, c.hot_x as u32, c.hot_y as u32],
+            );
+            out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_ATTACH, &[c.buf_id, 0, 0]));
+            out.extend_from_slice(&self.damage_request(cursor_surface_id, c.width, c.height));
+            out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_COMMIT, &[]));
+            self.conn.send(&out, &[])
+        } else {
+            let msg = wl_msg(pointer_id, REQ_POINTER_SET_CURSOR, &[serial, 0, 0, 0]);
+            self.conn.send(&msg, &[])
         }
     }
 
@@ -1606,13 +1729,14 @@ mod tests {
         DRM_PRIME_FD_TO_HANDLE, DRM_SET_CLIENT_CAP, DrmNodeKind, drm_ioc,
     };
     use dwsl_drm::kms::{
-        ATOMIC_SIZE, CONNECTOR_ID, CREATE_BLOB_SIZE, CREATE_DUMB_SIZE, CRTC_ID, CURSOR_PLANE_ID,
-        DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_ADDFB2, DRM_MODE_ATOMIC,
-        DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_CREATE_DUMB, DRM_MODE_CREATEPROPBLOB,
-        DRM_MODE_GETCONNECTOR, DRM_MODE_MAP_DUMB, FB_CMD2_SIZE, GET_CONNECTOR_SIZE,
-        MAP_DUMB_SIZE, MODEINFO_SIZE, PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID,
-        PROP_CRTC_W, PROP_CRTC_X, PROP_CRTC_Y, PROP_FB_ID, PROP_HOTSPOT_X, PROP_HOTSPOT_Y,
-        PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y,
+        ATOMIC_SIZE, CONNECTOR_ID, CREATE_BLOB_SIZE, CREATE_DUMB_SIZE, CRTC_ID, CURSOR2_SIZE,
+        CURSOR_PLANE_ID, DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_MODE_ADDFB2,
+        DRM_MODE_ATOMIC, DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_CREATE_DUMB,
+        DRM_MODE_CREATEPROPBLOB, DRM_MODE_CURSOR2, DRM_MODE_CURSOR_BO, DRM_MODE_CURSOR_MOVE,
+        DRM_MODE_GETCONNECTOR, DRM_MODE_MAP_DUMB, FB_CMD2_SIZE, GET_CONNECTOR_SIZE, MAP_DUMB_SIZE,
+        MODEINFO_SIZE, PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W,
+        PROP_CRTC_X, PROP_CRTC_Y, PROP_FB_ID, PROP_HOTSPOT_X, PROP_HOTSPOT_Y, PROP_MODE_ID,
+        PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y,
     };
     use dwsl_drm::token_wire::Token;
 
@@ -3331,6 +3455,346 @@ mod tests {
                 .any(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_ATTACH),
             "post-initial ack commit without pending KMS frame must not attach a null/new buffer: {msgs:?}"
         );
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn cursor_format_stride_role_ordering_reapply_on_enter_and_inplace_update() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let pointer_id = server.pointer_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+        let cursor_surface_id = server.cursor_surface_id.unwrap();
+        let shm_id = server.shm_id.unwrap();
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 41).unwrap();
+        let mut mem = LocalMem::new();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cap.to_ne_bytes());
+            b[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(b.to_vec());
+            broker_ioctl(&drm, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None);
+        }
+
+        // Create a 24x24 cursor dumb buffer (raw_pitch = 96 -> aligned pitch = 128)
+        // and register its FB with opaque DRM_FORMAT_XRGB8888 to verify cursor plane
+        // normalization to WL_SHM_FORMAT_ARGB8888 (preserving alpha) and exact pitch.
+        let mut dumb_req = [0u8; CREATE_DUMB_SIZE];
+        dumb_req[0..4].copy_from_slice(&24u32.to_ne_bytes()); // height
+        dumb_req[4..8].copy_from_slice(&24u32.to_ne_bytes()); // width
+        dumb_req[8..12].copy_from_slice(&32u32.to_ne_bytes()); // bpp
+        let d_addr = mem.alloc(dumb_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+            d_addr,
+            &[],
+            None,
+        );
+        let d_out = mem.read(d_addr, CREATE_DUMB_SIZE);
+        let cur_h = u32::from_ne_bytes(d_out[16..20].try_into().unwrap());
+        let cur_pitch = u32::from_ne_bytes(d_out[20..24].try_into().unwrap());
+        assert_eq!(cur_pitch, 128, "24px * 4 = 96 must align up to 128 bytes");
+
+        let mut map_req = [0u8; MAP_DUMB_SIZE];
+        map_req[0..4].copy_from_slice(&cur_h.to_ne_bytes());
+        let m_addr = mem.alloc(map_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+            m_addr,
+            &[],
+            None,
+        );
+        let cur_off =
+            u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
+        let _ = drm.lock().unwrap().dumb_mmap(fh, cur_off).unwrap();
+
+        let mut cur_fb = [0u8; FB_CMD2_SIZE];
+        cur_fb[4..8].copy_from_slice(&24u32.to_ne_bytes());
+        cur_fb[8..12].copy_from_slice(&24u32.to_ne_bytes());
+        cur_fb[12..16].copy_from_slice(&DRM_FORMAT_XRGB8888.to_ne_bytes());
+        cur_fb[20..24].copy_from_slice(&cur_h.to_ne_bytes());
+        cur_fb[36..40].copy_from_slice(&cur_pitch.to_ne_bytes());
+        let cur_fb_addr = mem.alloc(cur_fb.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+            cur_fb_addr,
+            &[],
+            None,
+        );
+        let cur_fb_id = u32::from_ne_bytes(mem.read(cur_fb_addr, 4).try_into().unwrap());
+
+        let commit_cursor = |mem: &mut LocalMem, hot_x: i32, hot_y: i32| {
+            let objs: [u32; 1] = [CURSOR_PLANE_ID];
+            let counts: [u32; 1] = [12];
+            let props: [u32; 12] = [
+                PROP_CRTC_ID,
+                PROP_FB_ID,
+                PROP_SRC_X,
+                PROP_SRC_Y,
+                PROP_SRC_W,
+                PROP_SRC_H,
+                PROP_CRTC_X,
+                PROP_CRTC_Y,
+                PROP_CRTC_W,
+                PROP_CRTC_H,
+                PROP_HOTSPOT_X,
+                PROP_HOTSPOT_Y,
+            ];
+            let vals: [u64; 12] = [
+                CRTC_ID as u64,
+                cur_fb_id as u64,
+                0,
+                0,
+                24 << 16,
+                24 << 16,
+                10,
+                20,
+                24,
+                24,
+                hot_x as i64 as u64,
+                hot_y as i64 as u64,
+            ];
+            let objs_ptr = mem.alloc(objs.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let cnt_ptr = mem.alloc(counts.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let props_ptr = mem.alloc(props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let vals_ptr = mem.alloc(vals.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let mut areq = [0u8; ATOMIC_SIZE];
+            areq[4..8].copy_from_slice(&1u32.to_ne_bytes());
+            areq[8..16].copy_from_slice(&objs_ptr.to_ne_bytes());
+            areq[16..24].copy_from_slice(&cnt_ptr.to_ne_bytes());
+            areq[24..32].copy_from_slice(&props_ptr.to_ne_bytes());
+            areq[32..40].copy_from_slice(&vals_ptr.to_ne_bytes());
+            let a_addr = mem.alloc(areq.to_vec());
+            broker_ioctl(
+                &drm,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+                a_addr,
+                &[],
+                None,
+            );
+        };
+
+        // 1) Commit cursor BEFORE wl_pointer.enter (hotspot out-of-range clamped to 23).
+        commit_cursor(&mut mem, 3, 99);
+        let pre_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == cursor_surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let pool_id = pre_msgs
+            .iter()
+            .find_map(|(obj, op, body, _)| {
+                (*obj == shm_id && *op == REQ_SHM_CREATE_POOL)
+                    .then(|| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            })
+            .expect("expected wl_shm.create_pool for cursor");
+        let create_buf = pre_msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == pool_id && *op == REQ_SHM_POOL_CREATE_BUFFER)
+            .expect("expected wl_shm_pool.create_buffer for cursor");
+        let off = u32::from_ne_bytes(create_buf.2[4..8].try_into().unwrap());
+        let w = u32::from_ne_bytes(create_buf.2[8..12].try_into().unwrap());
+        let h = u32::from_ne_bytes(create_buf.2[12..16].try_into().unwrap());
+        let stride = u32::from_ne_bytes(create_buf.2[16..20].try_into().unwrap());
+        let fmt = u32::from_ne_bytes(create_buf.2[20..24].try_into().unwrap());
+        assert_eq!((off, w, h, stride), (0, 24, 24, 128));
+        assert_eq!(
+            fmt, WL_SHM_FORMAT_ARGB8888,
+            "cursor plane must normalize XRGB8888 to WL_SHM_FORMAT_ARGB8888 for transparency"
+        );
+
+        // 2) Send wl_pointer.enter: presenter must send set_cursor BEFORE attach+commit
+        //    so wc-compositor assigns CURSOR_IMAGE_ROLE before reading pixels!
+        server.send(&wl_msg(pointer_id, EVT_POINTER_ENTER, &[77, surface_id, 0, 0]));
+        let enter_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == cursor_surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let set_idx = enter_msgs
+            .iter()
+            .position(|(obj, op, body, _)| {
+                *obj == pointer_id
+                    && *op == REQ_POINTER_SET_CURSOR
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 77
+                    && u32::from_ne_bytes(body[4..8].try_into().unwrap()) == cursor_surface_id
+                    && u32::from_ne_bytes(body[8..12].try_into().unwrap()) == 3
+                    && u32::from_ne_bytes(body[12..16].try_into().unwrap()) == 23
+            })
+            .expect("expected set_cursor(77, cursor_surface, 3, 23) on pointer enter");
+        let commit_idx = enter_msgs
+            .iter()
+            .position(|(obj, op, _, _)| *obj == cursor_surface_id && *op == REQ_SURFACE_COMMIT)
+            .expect("expected cursor_surface.commit after set_cursor on pointer enter");
+        assert!(
+            set_idx < commit_idx,
+            "wl_pointer.set_cursor must precede cursor_surface.commit: {enter_msgs:?}"
+        );
+
+        // 3) Re-commit the SAME cursor fb_id + hotspot (in-place pixel rewrite):
+        //    presenter must still re-commit cursor_surface with set_cursor before commit.
+        commit_cursor(&mut mem, 3, 23);
+        let inplace_msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == cursor_surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let set_idx2 = inplace_msgs
+            .iter()
+            .position(|(obj, op, _, _)| *obj == pointer_id && *op == REQ_POINTER_SET_CURSOR)
+            .expect("expected set_cursor on in-place cursor update");
+        let commit_idx2 = inplace_msgs
+            .iter()
+            .position(|(obj, op, _, _)| *obj == cursor_surface_id && *op == REQ_SURFACE_COMMIT)
+            .expect("expected cursor_surface.commit on in-place cursor update");
+        assert!(
+            set_idx2 < commit_idx2,
+            "wl_pointer.set_cursor must precede cursor_surface.commit on update: {inplace_msgs:?}"
+        );
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn legacy_drm_mode_cursor2_forwards_argb8888_dumb_buffer_and_hotspot() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let pointer_id = server.pointer_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+        let cursor_surface_id = server.cursor_surface_id.unwrap();
+        let shm_id = server.shm_id.unwrap();
+
+        server.send(&wl_msg(pointer_id, EVT_POINTER_ENTER, &[55, surface_id, 0, 0]));
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 42).unwrap();
+        let mut mem = LocalMem::new();
+        let mut dumb_req = [0u8; CREATE_DUMB_SIZE];
+        dumb_req[0..4].copy_from_slice(&64u32.to_ne_bytes());
+        dumb_req[4..8].copy_from_slice(&64u32.to_ne_bytes());
+        dumb_req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        let d_addr = mem.alloc(dumb_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+            d_addr,
+            &[],
+            None,
+        );
+        let d_out = mem.read(d_addr, CREATE_DUMB_SIZE);
+        let cur_h = u32::from_ne_bytes(d_out[16..20].try_into().unwrap());
+        let cur_pitch = u32::from_ne_bytes(d_out[20..24].try_into().unwrap());
+        assert_eq!(cur_pitch, 256);
+
+        let mut map_req = [0u8; MAP_DUMB_SIZE];
+        map_req[0..4].copy_from_slice(&cur_h.to_ne_bytes());
+        let m_addr = mem.alloc(map_req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+            m_addr,
+            &[],
+            None,
+        );
+        let cur_off =
+            u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
+        let _ = drm.lock().unwrap().dumb_mmap(fh, cur_off).unwrap();
+
+        // Issue legacy DRM_MODE_CURSOR2 with raw GEM handle (no ADDFB2).
+        let mut cur2 = [0u8; CURSOR2_SIZE];
+        cur2[0..4].copy_from_slice(&(DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE).to_ne_bytes());
+        cur2[4..8].copy_from_slice(&CRTC_ID.to_ne_bytes());
+        cur2[8..12].copy_from_slice(&120i32.to_ne_bytes());
+        cur2[12..16].copy_from_slice(&240i32.to_ne_bytes());
+        cur2[16..20].copy_from_slice(&64u32.to_ne_bytes());
+        cur2[20..24].copy_from_slice(&64u32.to_ne_bytes());
+        cur2[24..28].copy_from_slice(&cur_h.to_ne_bytes());
+        cur2[28..32].copy_from_slice(&4i32.to_ne_bytes());
+        cur2[32..36].copy_from_slice(&6i32.to_ne_bytes());
+        let c_addr = mem.alloc(cur2.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CURSOR2, CURSOR2_SIZE as u32),
+            c_addr,
+            &[],
+            None,
+        );
+
+        let msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == cursor_surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let pool_id = msgs
+            .iter()
+            .find_map(|(obj, op, body, _)| {
+                (*obj == shm_id && *op == REQ_SHM_CREATE_POOL)
+                    .then(|| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            })
+            .expect("expected wl_shm.create_pool for legacy cursor");
+        let create_buf = msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == pool_id && *op == REQ_SHM_POOL_CREATE_BUFFER)
+            .expect("expected wl_shm_pool.create_buffer for legacy cursor");
+        assert_eq!(u32::from_ne_bytes(create_buf.2[8..12].try_into().unwrap()), 64);
+        assert_eq!(u32::from_ne_bytes(create_buf.2[12..16].try_into().unwrap()), 64);
+        assert_eq!(u32::from_ne_bytes(create_buf.2[16..20].try_into().unwrap()), 256);
+        assert_eq!(
+            u32::from_ne_bytes(create_buf.2[20..24].try_into().unwrap()),
+            WL_SHM_FORMAT_ARGB8888
+        );
+        let set_idx = msgs
+            .iter()
+            .position(|(obj, op, body, _)| {
+                *obj == pointer_id
+                    && *op == REQ_POINTER_SET_CURSOR
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 55
+                    && u32::from_ne_bytes(body[4..8].try_into().unwrap()) == cursor_surface_id
+                    && u32::from_ne_bytes(body[8..12].try_into().unwrap()) == 4
+                    && u32::from_ne_bytes(body[12..16].try_into().unwrap()) == 6
+            })
+            .expect("expected set_cursor(55, cursor_surface, 4, 6) for legacy cursor");
+        let commit_idx = msgs
+            .iter()
+            .position(|(obj, op, _, _)| *obj == cursor_surface_id && *op == REQ_SURFACE_COMMIT)
+            .expect("expected cursor_surface.commit for legacy cursor");
+        assert!(set_idx < commit_idx);
 
         presenter.stop();
     }

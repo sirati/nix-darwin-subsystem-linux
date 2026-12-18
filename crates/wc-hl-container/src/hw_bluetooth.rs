@@ -13,8 +13,8 @@
 //!   (0 Hz idle polling).
 //! - Pure-Rust `org.bluez` D-Bus v1 binary protocol service ([`BluezService`])
 //!   implementing `org.freedesktop.DBus.ObjectManager`, `org.bluez.AgentManager1`,
-//!   `org.bluez.Adapter1`, `org.bluez.Device1` (with CoD -> icon mapping and A2DP
-//!   Sink UUIDs), and `org.bluez.Battery1`.
+//!   `org.bluez.ProfileManager1`, `org.bluez.Adapter1`, `org.bluez.Device1`
+//!   (with CoD -> icon mapping and A2DP Sink UUIDs), and `org.bluez.Battery1`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -30,6 +30,7 @@ pub const BLUEZ_MANAGER_PATH: &str = "/org/bluez";
 pub const BLUEZ_ADAPTER_PATH: &str = "/org/bluez/hci0";
 
 pub const BLUEZ_AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
+pub const BLUEZ_PROFILE_MANAGER_IFACE: &str = "org.bluez.ProfileManager1";
 pub const BLUEZ_ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 pub const BLUEZ_DEVICE_IFACE: &str = "org.bluez.Device1";
 pub const BLUEZ_BATTERY_IFACE: &str = "org.bluez.Battery1";
@@ -69,7 +70,6 @@ const BLUEZ_ERR_AUTH_FAILED: &str = "org.bluez.Error.AuthenticationFailed";
 const BLUEZ_ERR_DOES_NOT_EXIST: &str = "org.bluez.Error.DoesNotExist";
 const BLUEZ_ERR_NOT_SUPPORTED: &str = "org.bluez.Error.NotSupported";
 const BLUEZ_ERR_INVALID_ARGS: &str = "org.bluez.Error.InvalidArguments";
-const BLUEZ_ERR_ALREADY_EXISTS: &str = "org.bluez.Error.AlreadyExists";
 
 // -------------------------------------------------- Platform-neutral types ---
 
@@ -674,6 +674,704 @@ impl BluetoothBackend for MockBluetoothBackend {
     }
 }
 
+// --------------------------------------------- Minimal zero-dep JSON parser ---
+
+pub(crate) mod mini_json {
+    //! Minimal RFC 8259 JSON parser with zero external crates and panic-free bounds checks.
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum JsonValue {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Str(String),
+        Array(Vec<JsonValue>),
+        Object(Vec<(String, JsonValue)>),
+    }
+
+    impl JsonValue {
+        pub fn get(&self, key: &str) -> Option<&JsonValue> {
+            match self {
+                Self::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        pub fn as_i64(&self) -> Option<i64> {
+            match self {
+                Self::Int(n) => Some(*n),
+                Self::Float(f) if f.is_finite() => Some(f.round() as i64),
+                _ => None,
+            }
+        }
+
+        pub fn as_f64(&self) -> Option<f64> {
+            match self {
+                Self::Float(f) => Some(*f),
+                Self::Int(n) => Some(*n as f64),
+                _ => None,
+            }
+        }
+
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Self::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+
+        pub fn as_array(&self) -> Option<&[JsonValue]> {
+            match self {
+                Self::Array(items) => Some(items.as_slice()),
+                _ => None,
+            }
+        }
+
+        pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+            match self {
+                Self::Object(entries) => Some(entries.as_slice()),
+                _ => None,
+            }
+        }
+    }
+
+    pub fn parse(input: &str) -> Option<JsonValue> {
+        let mut p = Parser {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let val = p.parse_value(0)?;
+        p.skip_ws();
+        if p.pos == p.bytes.len() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    const MAX_DEPTH: usize = 64;
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn next_byte(&mut self) -> Option<u8> {
+            let b = self.bytes.get(self.pos).copied()?;
+            self.pos += 1;
+            Some(b)
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(b) = self.peek() {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            self.skip_ws();
+            match self.peek()? {
+                b'{' => self.parse_object(depth + 1),
+                b'[' => self.parse_array(depth + 1),
+                b'"' => self.parse_string().map(JsonValue::Str),
+                b't' => {
+                    if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
+                        self.pos += 4;
+                        Some(JsonValue::Bool(true))
+                    } else {
+                        None
+                    }
+                }
+                b'f' => {
+                    if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
+                        self.pos += 5;
+                        Some(JsonValue::Bool(false))
+                    } else {
+                        None
+                    }
+                }
+                b'n' => {
+                    if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
+                        self.pos += 4;
+                        Some(JsonValue::Null)
+                    } else {
+                        None
+                    }
+                }
+                b'-' | b'0'..=b'9' => self.parse_number(),
+                _ => None,
+            }
+        }
+
+        fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
+            if self.next_byte()? != b'{' {
+                return None;
+            }
+            let mut entries = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Some(JsonValue::Object(entries));
+            }
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.next_byte()? != b':' {
+                    return None;
+                }
+                let val = self.parse_value(depth)?;
+                entries.push((key, val));
+                self.skip_ws();
+                match self.next_byte()? {
+                    b',' => continue,
+                    b'}' => return Some(JsonValue::Object(entries)),
+                    _ => return None,
+                }
+            }
+        }
+
+        fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
+            if self.next_byte()? != b'[' {
+                return None;
+            }
+            let mut items = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Some(JsonValue::Array(items));
+            }
+            loop {
+                let val = self.parse_value(depth)?;
+                items.push(val);
+                self.skip_ws();
+                match self.next_byte()? {
+                    b',' => continue,
+                    b']' => return Some(JsonValue::Array(items)),
+                    _ => return None,
+                }
+            }
+        }
+
+        fn parse_hex4(&mut self) -> Option<u16> {
+            let slice = self.bytes.get(self.pos..self.pos + 4)?;
+            let s = std::str::from_utf8(slice).ok()?;
+            let val = u16::from_str_radix(s, 16).ok()?;
+            self.pos += 4;
+            Some(val)
+        }
+
+        fn parse_string(&mut self) -> Option<String> {
+            if self.next_byte()? != b'"' {
+                return None;
+            }
+            let mut out = String::new();
+            let mut raw_start = self.pos;
+            while let Some(b) = self.peek() {
+                match b {
+                    b'"' => {
+                        let chunk = std::str::from_utf8(self.bytes.get(raw_start..self.pos)?).ok()?;
+                        out.push_str(chunk);
+                        self.pos += 1;
+                        return Some(out);
+                    }
+                    b'\\' => {
+                        let chunk = std::str::from_utf8(self.bytes.get(raw_start..self.pos)?).ok()?;
+                        out.push_str(chunk);
+                        self.pos += 1;
+                        let esc = self.next_byte()?;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let code = self.parse_hex4()?;
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    if self.next_byte()? != b'\\' || self.next_byte()? != b'u' {
+                                        return None;
+                                    }
+                                    let low = self.parse_hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return None;
+                                    }
+                                    let cp = 0x10000
+                                        + (((u32::from(code) - 0xD800) << 10)
+                                            | (u32::from(low) - 0xDC00));
+                                    out.push(char::from_u32(cp)?);
+                                } else {
+                                    out.push(char::from_u32(u32::from(code))?);
+                                }
+                            }
+                            _ => return None,
+                        }
+                        raw_start = self.pos;
+                    }
+                    0x00..=0x1F => return None,
+                    _ => self.pos += 1,
+                }
+            }
+            None
+        }
+
+        fn parse_number(&mut self) -> Option<JsonValue> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            let digits_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == digits_start {
+                return None;
+            }
+            let mut is_float = false;
+            if self.peek() == Some(b'.') {
+                is_float = true;
+                self.pos += 1;
+                let frac_start = self.pos;
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+                if self.pos == frac_start {
+                    return None;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                is_float = true;
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                let exp_start = self.pos;
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+                if self.pos == exp_start {
+                    return None;
+                }
+            }
+            let slice = std::str::from_utf8(self.bytes.get(start..self.pos)?).ok()?;
+            if is_float {
+                slice.parse::<f64>().ok().map(JsonValue::Float)
+            } else {
+                slice
+                    .parse::<i64>()
+                    .ok()
+                    .map(JsonValue::Int)
+                    .or_else(|| slice.parse::<f64>().ok().map(JsonValue::Float))
+            }
+        }
+    }
+}
+
+/// Returns true when a normalized Bluetooth MAC address is syntactically valid and non-zero.
+pub fn is_valid_bt_address(raw: &str) -> bool {
+    let norm = normalize_bt_address(raw);
+    norm.len() == 17
+        && norm != "00:00:00:00:00:00"
+        && norm.split(':').count() == 6
+        && norm
+            .split(':')
+            .all(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Map macOS `system_profiler SPBluetoothDataType` `device_minorType` string to a 24-bit Bluetooth CoD.
+pub fn minor_type_to_cod(minor_type: &str) -> u32 {
+    let lower = minor_type.trim().to_ascii_lowercase();
+    if lower.contains("headset") {
+        0x240404
+    } else if lower.contains("headphone") || lower.contains("earbud") || lower.contains("airpod") {
+        0x240418
+    } else if lower.contains("speaker") || lower.contains("audio") || lower.contains("hifi") {
+        0x240414
+    } else if lower.contains("phone") || lower.contains("mobile") || lower.contains("cellular") {
+        0x5a020c
+    } else if lower.contains("mouse") || lower.contains("trackpad") {
+        0x002580
+    } else if lower.contains("keyboard") {
+        0x002540
+    } else if lower.contains("gamepad") || lower.contains("joystick") || lower.contains("controller")
+    {
+        0x002508
+    } else if lower.contains("tablet") {
+        0x000514
+    } else if lower.contains("computer")
+        || lower.contains("laptop")
+        || lower.contains("desktop")
+        || lower.contains("mac")
+    {
+        0x00010c
+    } else if lower.contains("printer") {
+        0x000680
+    } else if lower.contains("camera") {
+        0x000620
+    } else if lower.contains("watch") || lower.contains("wearable") {
+        0x000704
+    } else {
+        0
+    }
+}
+
+/// Parse BlueZ UUIDs advertised in `system_profiler` `device_services` (e.g. `"0x980019 < HFP AVRCP A2DP HID ACL >"`).
+pub fn parse_bt_services_uuids(services: &str) -> Vec<String> {
+    let upper = services.to_ascii_uppercase();
+    let mut uuids = Vec::new();
+    let mut push_unique = |uuid: &str| {
+        if !uuids.iter().any(|u: &String| u.eq_ignore_ascii_case(uuid)) {
+            uuids.push(uuid.to_string());
+        }
+    };
+    if upper.contains("A2DP") {
+        push_unique(UUID_A2DP_SINK);
+    }
+    if upper.contains("AVRCP") {
+        push_unique(UUID_AVRCP_REMOTE);
+    }
+    if upper.contains("HFP") {
+        push_unique(UUID_HANDSFREE);
+    }
+    if upper.contains("HSP") {
+        push_unique(UUID_HEADSET);
+    }
+    if upper.contains("HID") {
+        push_unique(UUID_HID);
+    }
+    uuids
+}
+
+fn parse_sp_bool_attr(val: Option<&mini_json::JsonValue>) -> Option<bool> {
+    let v = val?;
+    if let Some(b) = v.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n != 0);
+    }
+    let s = v.as_str()?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "attrib_on" | "attrib_yes" | "on" | "yes" | "true" | "1" => Some(true),
+        "attrib_off" | "attrib_no" | "off" | "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_sp_battery_pct(val: Option<&mini_json::JsonValue>) -> Option<u8> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return (0..=100).contains(&n).then_some(n as u8);
+    }
+    let s = v.as_str()?.trim().trim_end_matches('%').trim();
+    let n: i64 = s.parse().ok()?;
+    (0..=100).contains(&n).then_some(n as u8)
+}
+
+fn parse_sp_device_entry(
+    name: &str,
+    props: &mini_json::JsonValue,
+    default_connected: bool,
+    default_paired: bool,
+) -> Option<BtDeviceInfo> {
+    let raw_addr = props.get("device_address")?.as_str()?;
+    let address = normalize_bt_address(raw_addr);
+    if !is_valid_bt_address(&address) {
+        return None;
+    }
+    let minor_type = props
+        .get("device_minorType")
+        .and_then(mini_json::JsonValue::as_str)
+        .unwrap_or("");
+    let services = props
+        .get("device_services")
+        .and_then(mini_json::JsonValue::as_str)
+        .unwrap_or("");
+    let mut class = minor_type_to_cod(minor_type);
+    let svc_uuids = parse_bt_services_uuids(services);
+    if class == 0 {
+        if svc_uuids.iter().any(|u| u == UUID_A2DP_SINK || u == UUID_HANDSFREE) {
+            class = 0x240404;
+        } else if svc_uuids.iter().any(|u| u == UUID_HID) {
+            class = 0x002580;
+        }
+    }
+
+    let mut info = BtDeviceInfo::new(&address, name.trim(), class, 0);
+    for uuid in svc_uuids {
+        if !info.uuids.iter().any(|u| u.eq_ignore_ascii_case(&uuid)) {
+            info.uuids.push(uuid);
+        }
+    }
+
+    let connected = parse_sp_bool_attr(props.get("device_connected")).unwrap_or(default_connected);
+    let paired = parse_sp_bool_attr(props.get("device_ispaired"))
+        .unwrap_or(default_paired || connected);
+    info.connected = connected;
+    info.paired = paired;
+    info.bonded = paired;
+    info.trusted = paired;
+
+    let battery = parse_sp_battery_pct(props.get("device_batteryLevelMain"))
+        .or_else(|| parse_sp_battery_pct(props.get("device_batteryLevel")))
+        .or_else(|| {
+            let parts = [
+                parse_sp_battery_pct(props.get("device_batteryLevelLeft")),
+                parse_sp_battery_pct(props.get("device_batteryLevelRight")),
+                parse_sp_battery_pct(props.get("device_batteryLevelCase")),
+            ];
+            parts.into_iter().flatten().min()
+        });
+    info.battery_percentage = battery;
+
+    if let Some(rssi_val) = props.get("device_rssi") {
+        let rssi = rssi_val
+            .as_i64()
+            .or_else(|| rssi_val.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        if let Some(r) = rssi
+            && r != 0
+            && r != 127
+            && (i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&r)
+        {
+            info.rssi = Some(r as i16);
+        }
+    }
+    Some(info)
+}
+
+/// Parse `/usr/sbin/system_profiler SPBluetoothDataType -json` output into a [`BtSnapshot`].
+pub fn parse_sp_bluetooth_json(json: &str) -> Option<BtSnapshot> {
+    let root = mini_json::parse(json)?;
+    let arr = root.get("SPBluetoothDataType")?.as_array()?;
+    let section = arr.first()?;
+
+    let mut adapter = BtAdapterInfo::default();
+    if let Some(ctrl) = section.get("controller_properties") {
+        if let Some(addr) = ctrl
+            .get("controller_address")
+            .and_then(mini_json::JsonValue::as_str)
+        {
+            let norm = normalize_bt_address(addr);
+            if is_valid_bt_address(&norm) {
+                adapter.address = norm;
+            }
+        }
+        if let Some(powered) = parse_sp_bool_attr(ctrl.get("controller_state")) {
+            adapter.powered = powered;
+        }
+        if let Some(discoverable) = parse_sp_bool_attr(ctrl.get("controller_discoverable")) {
+            adapter.discoverable = discoverable;
+        }
+        if let Some(name) = ctrl
+            .get("controller_name")
+            .or_else(|| ctrl.get("controller_chipset"))
+            .and_then(mini_json::JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            adapter.name = name.to_string();
+            adapter.alias = name.to_string();
+        }
+    }
+
+    let mut devices = BTreeMap::new();
+    for (list_key, default_connected, default_paired) in [
+        ("device_connected", true, true),
+        ("device_not_connected", false, true),
+        ("devices_list", false, true),
+        ("device_title", false, true),
+    ] {
+        let Some(entries) = section
+            .get(list_key)
+            .and_then(mini_json::JsonValue::as_array)
+        else {
+            continue;
+        };
+        for item in entries {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            for (dev_name, dev_props) in obj {
+                if let Some(dev) =
+                    parse_sp_device_entry(dev_name, dev_props, default_connected, default_paired)
+                {
+                    let key = normalize_bt_address(&dev.address);
+                    devices.entry(key).or_insert(dev);
+                }
+            }
+        }
+    }
+
+    Some(BtSnapshot {
+        adapter,
+        devices: devices.into_values().collect(),
+    })
+}
+
+/// Merge `IOBluetooth`, `system_profiler SPBluetoothDataType`, live inquiry discoveries,
+/// and any in-flight power transition into one authoritative [`BtSnapshot`].
+pub fn merge_bt_snapshots(
+    io_bt: Option<&BtSnapshot>,
+    profiler: Option<&BtSnapshot>,
+    discovered: &[BtDeviceInfo],
+    pending_power: Option<bool>,
+) -> BtSnapshot {
+    let io_bt_healthy = io_bt.is_some_and(|s| is_valid_bt_address(&s.adapter.address));
+    let mut adapter = if io_bt_healthy {
+        io_bt.map(|s| s.adapter.clone()).unwrap_or_default()
+    } else if let Some(p) = profiler {
+        p.adapter.clone()
+    } else {
+        io_bt.map(|s| s.adapter.clone()).unwrap_or_default()
+    };
+
+    if let Some(p) = profiler {
+        if !is_valid_bt_address(&adapter.address) && is_valid_bt_address(&p.adapter.address) {
+            adapter.address = p.adapter.address.clone();
+        }
+        if (adapter.name.is_empty() || adapter.name == "MacBook Bluetooth")
+            && !p.adapter.name.is_empty()
+            && p.adapter.name != "MacBook Bluetooth"
+        {
+            adapter.name = p.adapter.name.clone();
+            adapter.alias = p.adapter.alias.clone();
+        }
+        if !io_bt_healthy {
+            adapter.discoverable = p.adapter.discoverable;
+        }
+    }
+
+    if let Some(io) = io_bt {
+        adapter.power_control_supported = io.adapter.power_control_supported;
+        adapter.discovering = io.adapter.discovering;
+        if io.adapter.class != 0 {
+            adapter.class = io.adapter.class;
+        }
+    }
+
+    adapter.powered = if let Some(target) = pending_power {
+        target
+    } else if io_bt_healthy {
+        let io_pwr = io_bt.is_some_and(|s| s.adapter.powered);
+        if !io_pwr
+            && io_bt.is_some_and(|s| s.devices.is_empty())
+            && profiler.is_some_and(|p| p.adapter.powered)
+        {
+            true
+        } else {
+            io_pwr
+        }
+    } else if let Some(p) = profiler {
+        p.adapter.powered
+    } else {
+        io_bt.is_some_and(|s| s.adapter.powered)
+    };
+
+    let mut devices: BTreeMap<String, BtDeviceInfo> = BTreeMap::new();
+    if let Some(p) = profiler {
+        for dev in &p.devices {
+            devices.insert(normalize_bt_address(&dev.address), dev.clone());
+        }
+    }
+    if let Some(io) = io_bt {
+        for dev in &io.devices {
+            let key = normalize_bt_address(&dev.address);
+            if !is_valid_bt_address(&key) {
+                continue;
+            }
+            if let Some(existing) = devices.get_mut(&key) {
+                if !dev.name.is_empty()
+                    && !dev.name.eq_ignore_ascii_case(&key)
+                    && (existing.name.is_empty() || existing.name.eq_ignore_ascii_case(&key))
+                {
+                    existing.name = dev.name.clone();
+                    existing.alias = dev.alias.clone();
+                }
+                if dev.class != 0 && existing.class == 0 {
+                    existing.class = dev.class;
+                    existing.icon = dev.icon.clone();
+                }
+                existing.paired |= dev.paired;
+                existing.bonded |= dev.bonded;
+                existing.trusted |= dev.trusted;
+                existing.connected |= dev.connected;
+                if dev.rssi.is_some() {
+                    existing.rssi = dev.rssi;
+                }
+                if dev.battery_percentage.is_some() {
+                    existing.battery_percentage = dev.battery_percentage;
+                }
+                for uuid in &dev.uuids {
+                    if !existing.uuids.iter().any(|u| u.eq_ignore_ascii_case(uuid)) {
+                        existing.uuids.push(uuid.clone());
+                    }
+                }
+            } else {
+                devices.insert(key, dev.clone());
+            }
+        }
+    }
+    for dev in discovered {
+        let key = normalize_bt_address(&dev.address);
+        if !is_valid_bt_address(&key) {
+            continue;
+        }
+        if let Some(existing) = devices.get_mut(&key) {
+            if existing.rssi.is_none() && dev.rssi.is_some() {
+                existing.rssi = dev.rssi;
+            }
+            if (existing.name.is_empty() || existing.name.eq_ignore_ascii_case(&key))
+                && !dev.name.is_empty()
+                && !dev.name.eq_ignore_ascii_case(&key)
+            {
+                existing.name = dev.name.clone();
+                existing.alias = dev.alias.clone();
+            }
+            if existing.class == 0 && dev.class != 0 {
+                existing.class = dev.class;
+                existing.icon = dev.icon.clone();
+            }
+        } else {
+            devices.insert(key, dev.clone());
+        }
+    }
+
+    if !adapter.powered {
+        adapter.discovering = false;
+        for dev in devices.values_mut() {
+            dev.connected = false;
+        }
+    }
+
+    BtSnapshot {
+        adapter,
+        devices: devices.into_values().collect(),
+    }
+}
+
 // ----------------------------------------- macOS IOBluetooth + IORegistry ---
 
 #[cfg(target_os = "macos")]
@@ -684,8 +1382,10 @@ pub mod macos {
 
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::process::{Command, Stdio};
     use std::ptr;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     const RTLD_LAZY: c_int = 0x1;
     const RTLD_LOCAL: c_int = 0x4;
@@ -766,6 +1466,7 @@ pub mod macos {
         cf_run_loop_add_source:
             unsafe extern "C" fn(CFRunLoopRef, CFRunLoopSourceRef, CFStringRef),
         cf_run_loop_run: unsafe extern "C" fn(),
+        cf_run_loop_run_in_mode: unsafe extern "C" fn(CFStringRef, f64, u8) -> i32,
         cf_run_loop_stop: unsafe extern "C" fn(CFRunLoopRef),
         k_cf_run_loop_default_mode: CFStringRef,
         // IOKit
@@ -858,6 +1559,7 @@ pub mod macos {
                     cf_run_loop_get_current: sym(cf, c"CFRunLoopGetCurrent")?,
                     cf_run_loop_add_source: sym(cf, c"CFRunLoopAddSource")?,
                     cf_run_loop_run: sym(cf, c"CFRunLoopRun")?,
+                    cf_run_loop_run_in_mode: sym(cf, c"CFRunLoopRunInMode")?,
                     cf_run_loop_stop: sym(cf, c"CFRunLoopStop")?,
                     k_cf_run_loop_default_mode: *mode_sym,
                     io_service_matching: sym(iokit, c"IOServiceMatching")?,
@@ -967,6 +1669,31 @@ pub mod macos {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
                     std::mem::transmute(self.objc_msg_send);
                 f(obj, (self.sel_register_name)(sel.as_ptr()), a1)
+            }
+        }
+
+        unsafe fn msg1_bool_void(&self, obj: *mut c_void, sel: &CStr, a1: i8) {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                    std::mem::transmute(self.objc_msg_send);
+                f(obj, (self.sel_register_name)(sel.as_ptr()), a1);
+            }
+        }
+
+        unsafe fn msg1_u8_void(&self, obj: *mut c_void, sel: &CStr, a1: u8) {
+            // SAFETY: The caller supplies a live receiver and selector matching this objc_msgSend signature.
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
+                    std::mem::transmute(self.objc_msg_send);
+                f(obj, (self.sel_register_name)(sel.as_ptr()), a1);
+            }
+        }
+
+        unsafe fn pump_run_loop(&self, seconds: f64) {
+            // SAFETY: k_cf_run_loop_default_mode is a loaded CoreFoundation mode constant.
+            unsafe {
+                let _ = (self.cf_run_loop_run_in_mode)(self.k_cf_run_loop_default_mode, seconds, 0);
             }
         }
 
@@ -1165,14 +1892,21 @@ pub mod macos {
         }
 
         unsafe fn device_for_address(&self, address: &str) -> *mut c_void {
-            // SAFETY: The temporary NSString survives the IOBluetoothDevice lookup.
+            // SAFETY: Temporary NSStrings survive the IOBluetoothDevice lookup.
             unsafe {
                 let cls = (self.objc_get_class)(c"IOBluetoothDevice".as_ptr());
                 if cls.is_null() {
                     return ptr::null_mut();
                 }
-                let ns_addr = self.make_ns_string(&normalize_bt_address(address));
-                self.msg1_ptr(cls, c"deviceWithAddressString:", ns_addr)
+                let norm = normalize_bt_address(address);
+                let ns_addr = self.make_ns_string(&norm);
+                let dev = self.msg1_ptr(cls, c"deviceWithAddressString:", ns_addr);
+                if !dev.is_null() {
+                    return dev;
+                }
+                let dashed = norm.replace(':', "-");
+                let ns_dashed = self.make_ns_string(&dashed);
+                self.msg1_ptr(cls, c"deviceWithAddressString:", ns_dashed)
             }
         }
     }
@@ -1297,17 +2031,94 @@ pub mod macos {
         });
     }
 
+    static BT_INQUIRY_CTX_KEY: u8 = 0;
+
+    struct BtInquiryCtx {
+        api: Arc<BtMacApi>,
+        discovered: Arc<Mutex<BTreeMap<String, BtDeviceInfo>>>,
+        subscribers: Arc<Mutex<Vec<mpsc::Sender<BtEvent>>>>,
+        discovering: Arc<AtomicBool>,
+        run_loop: CFRunLoopRef,
+    }
+
+    fn broadcast_bt_event(subscribers: &Mutex<Vec<mpsc::Sender<BtEvent>>>, evt: BtEvent) {
+        let mut subs = subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|tx| tx.send(evt.clone()).is_ok());
+    }
+
+    fn dispatch_bt_inquiry(this: *mut c_void, f: impl FnOnce(&BtInquiryCtx)) {
+        if this.is_null() {
+            return;
+        }
+        // SAFETY: The inquiry delegate stores a live BtInquiryCtx under BT_INQUIRY_CTX_KEY for its run loop lifetime.
+        unsafe {
+            let objc = open_lib(c"/usr/lib/libobjc.A.dylib");
+            if objc.is_null() {
+                return;
+            }
+            let Some(get_assoc): Option<
+                unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
+            > = sym(objc, c"objc_getAssociatedObject")
+            else {
+                return;
+            };
+            let ptr = get_assoc(this, (&raw const BT_INQUIRY_CTX_KEY).cast());
+            if ptr.is_null() {
+                return;
+            }
+            let ctx = &*(ptr as *const BtInquiryCtx);
+            f(ctx);
+        }
+    }
+
     extern "C" fn objc_inquiry_device_found_cb(
         this: *mut c_void,
         _cmd: *mut c_void,
         _sender: *mut c_void,
         device: *mut c_void,
     ) {
-        // SAFETY: The IOBluetooth callback lends the device while its properties are copied.
-        dispatch_bt_observer(this, |ctx| unsafe {
+        // SAFETY: The IOBluetooth inquiry callback lends the device while its properties are copied.
+        dispatch_bt_inquiry(this, |ctx| unsafe {
             let batteries = ctx.api.read_hid_batteries();
-            if let Some(info) = ctx.api.parse_io_bt_device(device, &batteries) {
-                let _ = ctx.tx.send(BtEvent::DeviceAdded(info));
+            if let Some(info) = ctx.api.parse_io_bt_device(device, &batteries)
+                && is_valid_bt_address(&info.address)
+            {
+                let key = normalize_bt_address(&info.address);
+                let existed = ctx
+                    .discovered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, info.clone())
+                    .is_some();
+                let evt = if existed {
+                    BtEvent::DeviceChanged(info)
+                } else {
+                    BtEvent::DeviceAdded(info)
+                };
+                broadcast_bt_event(&ctx.subscribers, evt);
+            }
+        });
+    }
+
+    extern "C" fn objc_inquiry_name_updated_cb(
+        this: *mut c_void,
+        _cmd: *mut c_void,
+        _sender: *mut c_void,
+        device: *mut c_void,
+        _remaining: u32,
+    ) {
+        // SAFETY: The IOBluetooth inquiry callback lends the device while its properties are copied.
+        dispatch_bt_inquiry(this, |ctx| unsafe {
+            let batteries = ctx.api.read_hid_batteries();
+            if let Some(info) = ctx.api.parse_io_bt_device(device, &batteries)
+                && is_valid_bt_address(&info.address)
+            {
+                let key = normalize_bt_address(&info.address);
+                ctx.discovered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, info.clone());
+                broadcast_bt_event(&ctx.subscribers, BtEvent::DeviceChanged(info));
             }
         });
     }
@@ -1319,8 +2130,15 @@ pub mod macos {
         _error: i32,
         _aborted: i8,
     ) {
-        dispatch_bt_observer(this, |ctx| {
-            let _ = ctx.tx.send(BtEvent::DiscoveryChanged(false));
+        dispatch_bt_inquiry(this, |ctx| {
+            ctx.discovering.store(false, Ordering::Release);
+            broadcast_bt_event(&ctx.subscribers, BtEvent::DiscoveryChanged(false));
+            if !ctx.run_loop.is_null() {
+                // SAFETY: The inquiry thread owns this run loop and CFRunLoopStop is thread-safe.
+                unsafe {
+                    (ctx.api.cf_run_loop_stop)(ctx.run_loop);
+                }
+            }
         });
     }
 
@@ -1349,11 +2167,32 @@ pub mod macos {
         }
     }
 
-    /// Native macOS Bluetooth backend (`IOBluetooth` + `CoreBluetooth` + IORegistry battery).
+    fn run_system_profiler_bluetooth() -> Option<BtSnapshot> {
+        let output = Command::new("/usr/sbin/system_profiler")
+            .args(["SPBluetoothDataType", "-json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&output.stdout).ok()?;
+        parse_sp_bluetooth_json(text)
+    }
+
+    const PROFILER_CACHE_TTL: Duration = Duration::from_secs(2);
+    const PENDING_POWER_TTL: Duration = Duration::from_secs(3);
+
+    /// Native macOS Bluetooth backend (`IOBluetooth` + `system_profiler` fallback + IORegistry battery).
     pub struct MacOsBluetoothBackend {
         api: Arc<BtMacApi>,
-        active_inquiry: Mutex<usize>,
-        discovering: AtomicBool,
+        discovering: Arc<AtomicBool>,
+        discovery_rl: Arc<Mutex<usize>>,
+        discovered_devices: Arc<Mutex<BTreeMap<String, BtDeviceInfo>>>,
+        subscribers: Arc<Mutex<Vec<mpsc::Sender<BtEvent>>>>,
+        profiler_cache: Mutex<Option<(Instant, Option<BtSnapshot>)>>,
+        pending_power: Mutex<Option<(bool, Instant)>>,
     }
 
     impl MacOsBluetoothBackend {
@@ -1361,63 +2200,112 @@ pub mod macos {
             let api = BtMacApi::load().ok_or_else(|| {
                 BtError::NotSupported("IOBluetooth / IOKit unavailable".to_string())
             })?;
+            // Warm up IOBluetooth XPC handshake with bluetoothd by touching defaultController
+            // and pumping the CFRunLoop briefly once at startup.
+            // SAFETY: The framework table is loaded and valid for the process lifetime.
+            unsafe {
+                let cls = (api.objc_get_class)(c"IOBluetoothHostController".as_ptr());
+                if !cls.is_null() {
+                    let _ = api.msg0_ptr(cls, c"defaultController");
+                }
+                api.pump_run_loop(0.15);
+            }
             Ok(Self {
                 api: Arc::new(api),
-                active_inquiry: Mutex::new(0),
-                discovering: AtomicBool::new(false),
+                discovering: Arc::new(AtomicBool::new(false)),
+                discovery_rl: Arc::new(Mutex::new(0)),
+                discovered_devices: Arc::new(Mutex::new(BTreeMap::new())),
+                subscribers: Arc::new(Mutex::new(Vec::new())),
+                profiler_cache: Mutex::new(None),
+                pending_power: Mutex::new(None),
             })
         }
 
-        fn read_adapter(&self) -> BtAdapterInfo {
-            // SAFETY: The shared IOBluetooth host controller owns the values returned by these getters.
-            unsafe {
-                let cls = (self.api.objc_get_class)(c"IOBluetoothHostController".as_ptr());
-                if cls.is_null() {
-                    return BtAdapterInfo::default();
-                }
-                let ctrl = self.api.msg0_ptr(cls, c"defaultController");
-                if ctrl.is_null() {
-                    return BtAdapterInfo::default();
-                }
-                let address = self
-                    .api
-                    .ns_string_to_rust(self.api.msg0_ptr(ctrl, c"addressAsString"))
-                    .map(|s| normalize_bt_address(&s))
-                    .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
-                let name = self
-                    .api
-                    .ns_string_to_rust(self.api.msg0_ptr(ctrl, c"nameAsString"))
-                    .unwrap_or_else(|| "MacBook Bluetooth".to_string());
-                let class = self.api.msg0_u32(ctrl, c"classOfDevice");
-                let powered = if let Some(get_pwr) = self.api.pref_get_power {
-                    get_pwr() != 0
-                } else {
-                    self.api.msg0_i32(ctrl, c"powerState") == K_BT_HCI_POWER_STATE_ON
-                };
-                BtAdapterInfo {
-                    address,
-                    name: name.clone(),
-                    alias: name,
-                    class,
-                    powered,
-                    power_control_supported: self.api.pref_set_power.is_some(),
-                    discovering: self.discovering.load(Ordering::Relaxed),
-                    ..BtAdapterInfo::default()
+        fn invalidate_profiler_cache(&self) {
+            *self
+                .profiler_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
+        fn read_profiler_cached(&self) -> Option<BtSnapshot> {
+            {
+                let guard = self
+                    .profiler_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((ts, ref cached)) = *guard
+                    && ts.elapsed() < PROFILER_CACHE_TTL
+                {
+                    return cached.clone();
                 }
             }
+            let fresh = run_system_profiler_bluetooth();
+            *self
+                .profiler_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+            fresh
         }
-    }
 
-    impl BluetoothBackend for MacOsBluetoothBackend {
-        fn snapshot(&self) -> BtSnapshot {
-            let adapter = self.read_adapter();
+        fn effective_pending_power(&self, live_powered: Option<bool>) -> Option<bool> {
+            let mut guard = self
+                .pending_power
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (target, ts) = (*guard)?;
+            if ts.elapsed() >= PENDING_POWER_TTL || live_powered == Some(target) {
+                *guard = None;
+                return None;
+            }
+            Some(target)
+        }
+
+        fn read_iobt_snapshot(&self) -> BtSnapshot {
+            let mut adapter = BtAdapterInfo {
+                powered: false,
+                power_control_supported: self.api.pref_set_power.is_some(),
+                discovering: self.discovering.load(Ordering::Acquire),
+                ..BtAdapterInfo::default()
+            };
             let mut devices = Vec::new();
             // SAFETY: The backend owns the framework table and copies borrowed device properties before returning.
             unsafe {
+                let ctrl_cls = (self.api.objc_get_class)(c"IOBluetoothHostController".as_ptr());
+                if !ctrl_cls.is_null() {
+                    let ctrl = self.api.msg0_ptr(ctrl_cls, c"defaultController");
+                    if !ctrl.is_null() {
+                        if let Some(addr) = self
+                            .api
+                            .ns_string_to_rust(self.api.msg0_ptr(ctrl, c"addressAsString"))
+                            .map(|s| normalize_bt_address(&s))
+                        {
+                            adapter.address = addr;
+                        }
+                        if let Some(name) = self
+                            .api
+                            .ns_string_to_rust(self.api.msg0_ptr(ctrl, c"nameAsString"))
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            adapter.name = name.clone();
+                            adapter.alias = name;
+                        }
+                        let class = self.api.msg0_u32(ctrl, c"classOfDevice");
+                        if class != 0 {
+                            adapter.class = class;
+                        }
+                        adapter.powered = if let Some(get_pwr) = self.api.pref_get_power {
+                            get_pwr() != 0
+                        } else {
+                            self.api.msg0_i32(ctrl, c"powerState") == K_BT_HCI_POWER_STATE_ON
+                        };
+                    }
+                }
+
                 let batteries = self.api.read_hid_batteries();
-                let cls = (self.api.objc_get_class)(c"IOBluetoothDevice".as_ptr());
-                if !cls.is_null() {
-                    let paired = self.api.msg0_ptr(cls, c"pairedDevices");
+                let dev_cls = (self.api.objc_get_class)(c"IOBluetoothDevice".as_ptr());
+                if !dev_cls.is_null() {
+                    let paired = self.api.msg0_ptr(dev_cls, c"pairedDevices");
                     if !paired.is_null() {
                         let count = self.api.msg0_isize(paired, c"count") as usize;
                         for i in 0..count {
@@ -1432,6 +2320,31 @@ pub mod macos {
             BtSnapshot { adapter, devices }
         }
 
+        fn read_adapter(&self) -> BtAdapterInfo {
+            self.snapshot().adapter
+        }
+    }
+
+    impl BluetoothBackend for MacOsBluetoothBackend {
+        fn snapshot(&self) -> BtSnapshot {
+            let io_bt = self.read_iobt_snapshot();
+            let profiler = self.read_profiler_cached();
+            let live_powered = if is_valid_bt_address(&io_bt.adapter.address) {
+                Some(io_bt.adapter.powered)
+            } else {
+                profiler.as_ref().map(|p| p.adapter.powered)
+            };
+            let pending_power = self.effective_pending_power(live_powered);
+            let discovered: Vec<BtDeviceInfo> = self
+                .discovered_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            merge_bt_snapshots(Some(&io_bt), profiler.as_ref(), &discovered, pending_power)
+        }
+
         fn set_powered(&self, powered: bool) -> Result<bool, BtError> {
             let Some(set_pwr) = self.api.pref_set_power else {
                 return Err(BtError::NotSupported(
@@ -1439,74 +2352,242 @@ pub mod macos {
                         .to_string(),
                 ));
             };
+            if !powered && self.discovering.load(Ordering::Acquire) {
+                let _ = self.stop_discovery();
+            }
             // SAFETY: The resolved power setter takes an integer Bluetooth power state.
             unsafe {
                 set_pwr(c_int::from(powered));
             }
-            Ok(self.read_adapter().powered)
+            *self
+                .pending_power
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((powered, Instant::now()));
+            self.invalidate_profiler_cache();
+
+            // Wait briefly while pumping CFRunLoop so bluetoothd can apply the transition.
+            for _ in 0..6 {
+                // SAFETY: CoreFoundation run loop symbol is loaded for the process lifetime.
+                unsafe {
+                    self.api.pump_run_loop(0.05);
+                }
+                if let Some(get_pwr) = self.api.pref_get_power {
+                    // SAFETY: The resolved power getter takes no arguments and returns an integer state.
+                    let current = unsafe { get_pwr() } != 0;
+                    if current == powered {
+                        break;
+                    }
+                }
+            }
+
+            let adapter = self.read_adapter();
+            broadcast_bt_event(&self.subscribers, BtEvent::AdapterChanged(adapter.clone()));
+            Ok(adapter.powered)
         }
 
         fn start_discovery(&self) -> Result<(), BtError> {
             if !self.read_adapter().powered {
                 return Err(BtError::NotReady);
             }
-            let mut guard = self
-                .active_inquiry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if *guard != 0 {
+            if self
+                .discovering
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return Err(BtError::InProgress);
             }
-            // SAFETY: The inquiry is initialized and retained before its delegate is used.
-            unsafe {
-                let cls = (self.api.objc_get_class)(c"IOBluetoothDeviceInquiry".as_ptr());
-                if cls.is_null() {
-                    return Err(BtError::NotSupported(
-                        "IOBluetoothDeviceInquiry unavailable".to_string(),
-                    ));
-                }
-                let inq = self.api.msg1_ptr(cls, c"inquiryWithDelegate:", ptr::null_mut());
-                if inq.is_null() {
-                    return Err(BtError::Failed("inquiryWithDelegate: returned nil".to_string()));
-                }
-                let _ = self.api.msg0_ptr(inq, c"retain");
-                let rc = self.api.msg0_i32(inq, c"start");
-                if rc != 0 {
-                    self.api.msg0_void(inq, c"release");
-                    return Err(BtError::Failed(format!(
-                        "IOBluetoothDeviceInquiry start failed: IOReturn {rc}"
-                    )));
-                }
-                *guard = inq as usize;
-                self.discovering.store(true, Ordering::Relaxed);
-                Ok(())
+
+            let api = Arc::clone(&self.api);
+            let discovered = Arc::clone(&self.discovered_devices);
+            let subscribers = Arc::clone(&self.subscribers);
+            let discovering = Arc::clone(&self.discovering);
+            let discovery_rl = Arc::clone(&self.discovery_rl);
+            let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), BtError>>(1);
+
+            let spawned = thread::Builder::new()
+                .name("wc-bt-inquiry".to_string())
+                // SAFETY: The inquiry thread owns its ObjC delegate, inquiry object, and context for its lifetime.
+                .spawn(move || unsafe {
+                    let rl = (api.cf_run_loop_get_current)();
+                    *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = rl as usize;
+
+                    let del_cls_name = c"WcIOBluetoothInquiryDelegate";
+                    let mut del_cls = (api.objc_get_class)(del_cls_name.as_ptr());
+                    if del_cls.is_null() {
+                        let ns_object = (api.objc_get_class)(c"NSObject".as_ptr());
+                        del_cls =
+                            (api.objc_allocate_class_pair)(ns_object, del_cls_name.as_ptr(), 0);
+                        if !del_cls.is_null() {
+                            (api.class_add_method)(
+                                del_cls,
+                                (api.sel_register_name)(c"deviceInquiryDeviceFound:device:".as_ptr()),
+                                objc_inquiry_device_found_cb as *const c_void,
+                                c"v@:@@".as_ptr(),
+                            );
+                            (api.class_add_method)(
+                                del_cls,
+                                (api.sel_register_name)(
+                                    c"deviceInquiryDeviceNameUpdated:device:devicesRemaining:"
+                                        .as_ptr(),
+                                ),
+                                objc_inquiry_name_updated_cb as *const c_void,
+                                c"v@:@@I".as_ptr(),
+                            );
+                            (api.class_add_method)(
+                                del_cls,
+                                (api.sel_register_name)(
+                                    c"deviceInquiryComplete:error:aborted:".as_ptr(),
+                                ),
+                                objc_inquiry_complete_cb as *const c_void,
+                                c"v@:@ic".as_ptr(),
+                            );
+                            (api.objc_register_class_pair)(del_cls);
+                        }
+                    }
+
+                    let inq_cls = (api.objc_get_class)(c"IOBluetoothDeviceInquiry".as_ptr());
+                    if del_cls.is_null() || inq_cls.is_null() {
+                        discovering.store(false, Ordering::Release);
+                        *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                        let _ = start_tx.send(Err(BtError::NotSupported(
+                            "IOBluetoothDeviceInquiry unavailable".to_string(),
+                        )));
+                        return;
+                    }
+
+                    let ctx = Box::new(BtInquiryCtx {
+                        api: Arc::clone(&api),
+                        discovered: Arc::clone(&discovered),
+                        subscribers: Arc::clone(&subscribers),
+                        discovering: Arc::clone(&discovering),
+                        run_loop: rl,
+                    });
+                    let ctx_ptr = Box::into_raw(ctx);
+
+                    let delegate_obj = api.msg0_ptr(api.msg0_ptr(del_cls, c"alloc"), c"init");
+                    if delegate_obj.is_null() {
+                        discovering.store(false, Ordering::Release);
+                        *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                        drop(Box::from_raw(ctx_ptr));
+                        let _ = start_tx.send(Err(BtError::Failed(
+                            "failed to allocate inquiry delegate".to_string(),
+                        )));
+                        return;
+                    }
+                    (api.objc_set_associated_object)(
+                        delegate_obj,
+                        (&raw const BT_INQUIRY_CTX_KEY).cast(),
+                        ctx_ptr.cast(),
+                        0,
+                    );
+
+                    let inq = api.msg1_ptr(inq_cls, c"inquiryWithDelegate:", delegate_obj);
+                    if inq.is_null() {
+                        api.msg0_void(delegate_obj, c"release");
+                        discovering.store(false, Ordering::Release);
+                        *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                        drop(Box::from_raw(ctx_ptr));
+                        let _ = start_tx.send(Err(BtError::Failed(
+                            "inquiryWithDelegate: returned nil".to_string(),
+                        )));
+                        return;
+                    }
+                    let _ = api.msg0_ptr(inq, c"retain");
+                    api.msg1_bool_void(inq, c"setUpdateNewDeviceNames:", 1);
+                    api.msg1_u8_void(inq, c"setInquiryLength:", 10);
+
+                    let rc = api.msg0_i32(inq, c"start");
+                    if rc != 0 {
+                        let _ = api.msg1_ptr(inq, c"setDelegate:", ptr::null_mut());
+                        api.msg0_void(inq, c"release");
+                        api.msg0_void(delegate_obj, c"release");
+                        discovering.store(false, Ordering::Release);
+                        *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                        drop(Box::from_raw(ctx_ptr));
+                        let _ = start_tx.send(Err(BtError::Failed(format!(
+                            "IOBluetoothDeviceInquiry start failed: IOReturn {rc}"
+                        ))));
+                        return;
+                    }
+
+                    let _ = start_tx.send(Ok(()));
+                    broadcast_bt_event(&subscribers, BtEvent::DiscoveryChanged(true));
+
+                    // Pump CFRunLoop while discovery is active so delegate callbacks fire.
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while discovering.load(Ordering::Acquire) && Instant::now() < deadline {
+                        api.pump_run_loop(0.25);
+                    }
+
+                    // Collect any devices retained in `[inq foundDevices]` before teardown.
+                    let found = api.msg0_ptr(inq, c"foundDevices");
+                    if !found.is_null() {
+                        let batteries = api.read_hid_batteries();
+                        let count = api.msg0_isize(found, c"count") as usize;
+                        for i in 0..count {
+                            let dev = api.msg1_usize_ptr(found, c"objectAtIndex:", i);
+                            if let Some(info) = api.parse_io_bt_device(dev, &batteries)
+                                && is_valid_bt_address(&info.address)
+                            {
+                                let key = normalize_bt_address(&info.address);
+                                let existed = discovered
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key, info.clone())
+                                    .is_some();
+                                if !existed {
+                                    broadcast_bt_event(&subscribers, BtEvent::DeviceAdded(info));
+                                }
+                            }
+                        }
+                    }
+
+                    let _ = api.msg0_i32(inq, c"stop");
+                    let _ = api.msg1_ptr(inq, c"setDelegate:", ptr::null_mut());
+                    api.msg0_void(inq, c"release");
+                    api.msg0_void(delegate_obj, c"release");
+                    *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                    if discovering.swap(false, Ordering::AcqRel) {
+                        broadcast_bt_event(&subscribers, BtEvent::DiscoveryChanged(false));
+                    }
+                    drop(Box::from_raw(ctx_ptr));
+                });
+
+            if let Err(e) = spawned {
+                self.discovering.store(false, Ordering::Release);
+                return Err(BtError::Failed(format!(
+                    "spawn bluetooth inquiry thread: {e}"
+                )));
+            }
+
+            match start_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(res) => res,
+                Err(_) => Ok(()),
             }
         }
 
         fn stop_discovery(&self) -> Result<(), BtError> {
-            let mut guard = self
-                .active_inquiry
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let raw = std::mem::replace(&mut *guard, 0);
-            self.discovering.store(false, Ordering::Relaxed);
-            if raw != 0 {
-                // SAFETY: Taking the inquiry slot transfers its retained object for stop and release.
+            let was_discovering = self.discovering.swap(false, Ordering::AcqRel);
+            let rl = *self.discovery_rl.lock().unwrap_or_else(|e| e.into_inner());
+            if rl != 0 {
+                // SAFETY: The inquiry thread publishes its live CFRunLoopRef and CFRunLoopStop is thread-safe.
                 unsafe {
-                    let inq = raw as *mut c_void;
-                    let _ = self.api.msg0_i32(inq, c"stop");
-                    self.api.msg0_void(inq, c"release");
+                    (self.api.cf_run_loop_stop)(rl as CFRunLoopRef);
                 }
+            }
+            if was_discovering {
+                broadcast_bt_event(&self.subscribers, BtEvent::DiscoveryChanged(false));
             }
             Ok(())
         }
 
         fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+            let norm = normalize_bt_address(address);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
-                let dev = self.api.device_for_address(address);
+                let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
-                    return Err(BtError::DoesNotExist(address.to_string()));
+                    return Err(BtError::DoesNotExist(norm));
                 }
                 let pair_cls = (self.api.objc_get_class)(c"IOBluetoothDevicePair".as_ptr());
                 if pair_cls.is_null() {
@@ -1524,33 +2605,50 @@ pub mod macos {
                         "IOBluetoothDevicePair start failed: IOReturn {rc}"
                     )));
                 }
+                self.api.pump_run_loop(0.05);
+                self.invalidate_profiler_cache();
+                if let Some(found) = self
+                    .snapshot()
+                    .devices
+                    .into_iter()
+                    .find(|d| normalize_bt_address(&d.address) == norm)
+                {
+                    return Ok(found);
+                }
                 let batteries = self.api.read_hid_batteries();
                 self.api
                     .parse_io_bt_device(dev, &batteries)
-                    .ok_or_else(|| BtError::DoesNotExist(address.to_string()))
+                    .ok_or(BtError::DoesNotExist(norm))
             }
         }
 
         fn remove_device(&self, address: &str) -> Result<(), BtError> {
+            let norm = normalize_bt_address(address);
+            self.discovered_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&norm);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
-                let dev = self.api.device_for_address(address);
+                let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
-                    return Err(BtError::DoesNotExist(address.to_string()));
+                    return Err(BtError::DoesNotExist(norm));
                 }
                 let _ = self.api.msg0_i32(dev, c"closeConnection");
                 // Private/legacy unpair selector if present on IOBluetoothDevice.
                 self.api.msg0_void(dev, c"remove");
+                self.invalidate_profiler_cache();
                 Ok(())
             }
         }
 
         fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+            let norm = normalize_bt_address(address);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
-                let dev = self.api.device_for_address(address);
+                let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
-                    return Err(BtError::DoesNotExist(address.to_string()));
+                    return Err(BtError::DoesNotExist(norm));
                 }
                 // `openConnection` hands off A2DP/HFP natively to macOS CoreAudio.
                 let rc = self.api.msg0_i32(dev, c"openConnection");
@@ -1559,19 +2657,34 @@ pub mod macos {
                         "IOBluetoothDevice openConnection failed: IOReturn {rc}"
                     )));
                 }
+                self.api.pump_run_loop(0.05);
+                self.invalidate_profiler_cache();
+                if let Some(mut found) = self
+                    .snapshot()
+                    .devices
+                    .into_iter()
+                    .find(|d| normalize_bt_address(&d.address) == norm)
+                {
+                    found.connected = true;
+                    return Ok(found);
+                }
                 let batteries = self.api.read_hid_batteries();
-                self.api
+                let mut info = self
+                    .api
                     .parse_io_bt_device(dev, &batteries)
-                    .ok_or_else(|| BtError::DoesNotExist(address.to_string()))
+                    .ok_or(BtError::DoesNotExist(norm))?;
+                info.connected = true;
+                Ok(info)
             }
         }
 
         fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+            let norm = normalize_bt_address(address);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
-                let dev = self.api.device_for_address(address);
+                let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
-                    return Err(BtError::DoesNotExist(address.to_string()));
+                    return Err(BtError::DoesNotExist(norm));
                 }
                 let rc = self.api.msg0_i32(dev, c"closeConnection");
                 if rc != 0 {
@@ -1579,33 +2692,67 @@ pub mod macos {
                         "IOBluetoothDevice closeConnection failed: IOReturn {rc}"
                     )));
                 }
+                self.api.pump_run_loop(0.05);
+                self.invalidate_profiler_cache();
+                if let Some(mut found) = self
+                    .snapshot()
+                    .devices
+                    .into_iter()
+                    .find(|d| normalize_bt_address(&d.address) == norm)
+                {
+                    found.connected = false;
+                    return Ok(found);
+                }
                 let batteries = self.api.read_hid_batteries();
-                self.api
+                let mut info = self
+                    .api
                     .parse_io_bt_device(dev, &batteries)
-                    .ok_or_else(|| BtError::DoesNotExist(address.to_string()))
+                    .ok_or(BtError::DoesNotExist(norm))?;
+                info.connected = false;
+                Ok(info)
             }
         }
 
         fn set_trusted(&self, address: &str, trusted: bool) -> Result<BtDeviceInfo, BtError> {
+            let norm = normalize_bt_address(address);
+            if let Some(mut found) = self
+                .snapshot()
+                .devices
+                .into_iter()
+                .find(|d| normalize_bt_address(&d.address) == norm)
+            {
+                found.trusted = trusted;
+                return Ok(found);
+            }
             // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
             let batteries = unsafe { self.api.read_hid_batteries() };
             // SAFETY: The device lookup borrows the address only for this call.
-            let dev = unsafe { self.api.device_for_address(address) };
+            let dev = unsafe { self.api.device_for_address(&norm) };
             // SAFETY: The device remains borrowed from the lookup through property collection.
             let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
-                .ok_or_else(|| BtError::DoesNotExist(address.to_string()))?;
+                .ok_or(BtError::DoesNotExist(norm))?;
             info.trusted = trusted;
             Ok(info)
         }
 
         fn set_alias(&self, address: &str, alias: &str) -> Result<BtDeviceInfo, BtError> {
+            let norm = normalize_bt_address(address);
+            if let Some(mut found) = self
+                .snapshot()
+                .devices
+                .into_iter()
+                .find(|d| normalize_bt_address(&d.address) == norm)
+            {
+                found.alias = alias.to_string();
+                return Ok(found);
+            }
             // SAFETY: The backend owns the loaded IOKit symbols during enumeration.
             let batteries = unsafe { self.api.read_hid_batteries() };
             // SAFETY: The device lookup borrows the address only for this call.
-            let dev = unsafe { self.api.device_for_address(address) };
+            let dev = unsafe { self.api.device_for_address(&norm) };
             // SAFETY: The device remains borrowed from the lookup through property collection.
             let mut info = unsafe { self.api.parse_io_bt_device(dev, &batteries) }
-                .ok_or_else(|| BtError::DoesNotExist(address.to_string()))?;
+                .ok_or(BtError::DoesNotExist(norm))?;
             info.alias = alias.to_string();
             Ok(info)
         }
@@ -1614,6 +2761,10 @@ pub mod macos {
             &self,
             tx: mpsc::Sender<BtEvent>,
         ) -> Result<BtObserverGuard, BtError> {
+            self.subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(tx.clone());
             let api = Arc::clone(&self.api);
             let api_stop = Arc::clone(&self.api);
             let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1662,7 +2813,7 @@ pub mod macos {
                         }
                     }
 
-                    // 2. Register ObjC observer for IOBluetooth connect/disconnect & inquiry events.
+                    // 2. Register ObjC observer for IOBluetooth connect/disconnect events.
                     let obs_cls_name = c"WcIOBluetoothObserver";
                     let mut cls = (api.objc_get_class)(obs_cls_name.as_ptr());
                     if cls.is_null() {
@@ -1680,20 +2831,6 @@ pub mod macos {
                                 (api.sel_register_name)(c"deviceDisconnected:device:".as_ptr()),
                                 objc_device_disconnected_cb as *const c_void,
                                 c"v@:@@".as_ptr(),
-                            );
-                            (api.class_add_method)(
-                                cls,
-                                (api.sel_register_name)(c"deviceInquiryDeviceFound:device:".as_ptr()),
-                                objc_inquiry_device_found_cb as *const c_void,
-                                c"v@:@@".as_ptr(),
-                            );
-                            (api.class_add_method)(
-                                cls,
-                                (api.sel_register_name)(
-                                    c"deviceInquiryComplete:error:aborted:".as_ptr(),
-                                ),
-                                objc_inquiry_complete_cb as *const c_void,
-                                c"v@:@ic".as_ptr(),
                             );
                             (api.objc_register_class_pair)(cls);
                         }
@@ -2578,9 +3715,16 @@ impl<B: BluetoothBackend> BluezService<B> {
             };
         }
 
-        // org.bluez.AgentManager1 on /org/bluez
-        if path == BLUEZ_MANAGER_PATH && (iface == BLUEZ_AGENT_MANAGER_IFACE || iface.is_empty()) {
-            return self.handle_agent_manager(msg, member);
+        // org.bluez.ProfileManager1 and org.bluez.AgentManager1 on /org/bluez
+        if path == BLUEZ_MANAGER_PATH {
+            if iface == BLUEZ_PROFILE_MANAGER_IFACE
+                || (iface.is_empty() && matches!(member, "RegisterProfile" | "UnregisterProfile"))
+            {
+                return self.handle_profile_manager(msg, member);
+            }
+            if iface == BLUEZ_AGENT_MANAGER_IFACE || iface.is_empty() {
+                return self.handle_agent_manager(msg, member);
+            }
         }
 
         // org.bluez.Adapter1 on /org/bluez/hci0
@@ -2614,9 +3758,6 @@ impl<B: BluetoothBackend> BluezService<B> {
                         "expected (agent: o, capability: s)",
                     );
                 };
-                if self.agents.contains_key(&agent_path) {
-                    return self.reply_err(msg, BLUEZ_ERR_ALREADY_EXISTS, &agent_path);
-                }
                 self.agents.insert(
                     agent_path.clone(),
                     RegisteredAgent { sender, capability },
@@ -2630,9 +3771,7 @@ impl<B: BluetoothBackend> BluezService<B> {
                 let Ok(agent_path) = r.get_str() else {
                     return self.reply_err(msg, BLUEZ_ERR_INVALID_ARGS, "expected agent path");
                 };
-                if self.agents.remove(&agent_path).is_none() {
-                    return self.reply_err(msg, BLUEZ_ERR_DOES_NOT_EXIST, &agent_path);
-                }
+                self.agents.remove(&agent_path);
                 if self.default_agent.as_deref() == Some(agent_path.as_str()) {
                     self.default_agent = self.agents.keys().next().cloned();
                 }
@@ -2642,10 +3781,30 @@ impl<B: BluetoothBackend> BluezService<B> {
                 let Ok(agent_path) = r.get_str() else {
                     return self.reply_err(msg, BLUEZ_ERR_INVALID_ARGS, "expected agent path");
                 };
-                if !self.agents.contains_key(&agent_path) {
-                    return self.reply_err(msg, BLUEZ_ERR_DOES_NOT_EXIST, &agent_path);
-                }
                 self.default_agent = Some(agent_path);
+                self.reply_empty(msg)
+            }
+            _ => self.reply_err(msg, ERR_UNKNOWN_METHOD, member),
+        }
+    }
+
+    fn handle_profile_manager(&mut self, msg: &DbusMessage, member: &str) -> Vec<DbusMessage> {
+        let mut r = DbusReader::new(&msg.body, msg.endian);
+        match member {
+            "RegisterProfile" => {
+                let (Ok(_profile_path), Ok(_uuid)) = (r.get_str(), r.get_str()) else {
+                    return self.reply_err(
+                        msg,
+                        BLUEZ_ERR_INVALID_ARGS,
+                        "expected (profile: o, uuid: s, options: a{sv})",
+                    );
+                };
+                self.reply_empty(msg)
+            }
+            "UnregisterProfile" => {
+                let Ok(_profile_path) = r.get_str() else {
+                    return self.reply_err(msg, BLUEZ_ERR_INVALID_ARGS, "expected profile path");
+                };
                 self.reply_empty(msg)
             }
             _ => self.reply_err(msg, ERR_UNKNOWN_METHOD, member),
@@ -2734,6 +3893,14 @@ impl<B: BluetoothBackend> BluezService<B> {
             return self.reply_err(msg, ERR_INVALID_ARGS, "expected (iface, prop)");
         };
         let mut w = DbusWriter::new_le();
+        if path == BLUEZ_MANAGER_PATH
+            && matches!(
+                iface.as_str(),
+                BLUEZ_AGENT_MANAGER_IFACE | BLUEZ_PROFILE_MANAGER_IFACE
+            )
+        {
+            return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, &format!("{iface}.{prop}"));
+        }
         if path == self.adapter.path && iface == BLUEZ_ADAPTER_IFACE {
             match prop.as_str() {
                 "Address" => w.put_variant_str(&self.adapter.address),
@@ -2806,6 +3973,15 @@ impl<B: BluetoothBackend> BluezService<B> {
             return self.reply_err(msg, ERR_INVALID_ARGS, "expected interface");
         };
         let mut w = DbusWriter::new_le();
+        if path == BLUEZ_MANAGER_PATH
+            && matches!(
+                iface.as_str(),
+                BLUEZ_AGENT_MANAGER_IFACE | BLUEZ_PROFILE_MANAGER_IFACE
+            )
+        {
+            w.put_array(8, |_| {});
+            return self.reply_ok(msg, "a{sv}", w.finish());
+        }
         if path == self.adapter.path && iface == BLUEZ_ADAPTER_IFACE {
             self.write_adapter_props(&mut w);
             return self.reply_ok(msg, "a{sv}", w.finish());
@@ -2959,12 +4135,15 @@ impl<B: BluetoothBackend> BluezService<B> {
 
     fn write_managed_objects(&self, w: &mut DbusWriter) {
         w.put_array(8, |w| {
-            // /org/bluez (AgentManager1)
+            // /org/bluez (AgentManager1 + ProfileManager1)
             w.align(8);
             w.put_obj_path(BLUEZ_MANAGER_PATH);
             w.put_array(8, |w| {
                 w.align(8);
                 w.put_str(BLUEZ_AGENT_MANAGER_IFACE);
+                w.put_array(8, |_| {});
+                w.align(8);
+                w.put_str(BLUEZ_PROFILE_MANAGER_IFACE);
                 w.put_array(8, |_| {});
             });
 
@@ -3013,6 +4192,10 @@ impl<B: BluetoothBackend> BluezService<B> {
     <method name="RegisterAgent"><arg name="agent" type="o" direction="in"/><arg name="capability" type="s" direction="in"/></method>
     <method name="UnregisterAgent"><arg name="agent" type="o" direction="in"/></method>
     <method name="RequestDefaultAgent"><arg name="agent" type="o" direction="in"/></method>
+  </interface>
+  <interface name="{BLUEZ_PROFILE_MANAGER_IFACE}">
+    <method name="RegisterProfile"><arg name="profile" type="o" direction="in"/><arg name="UUID" type="s" direction="in"/><arg name="options" type="a{{sv}}" direction="in"/></method>
+    <method name="UnregisterProfile"><arg name="profile" type="o" direction="in"/></method>
   </interface>
   <node name="hci0"/>
 </node>"#
@@ -3286,6 +4469,20 @@ mod tests {
             })
             .unwrap();
 
+        let manager_obj = objects.iter().find(|(p, _)| p == BLUEZ_MANAGER_PATH).unwrap();
+        let (_, agent_mgr_props) = manager_obj
+            .1
+            .iter()
+            .find(|(i, _)| i == BLUEZ_AGENT_MANAGER_IFACE)
+            .unwrap();
+        assert_eq!(agent_mgr_props, &DbusVal::Dict(BTreeMap::new()));
+        let (_, profile_mgr_props) = manager_obj
+            .1
+            .iter()
+            .find(|(i, _)| i == BLUEZ_PROFILE_MANAGER_IFACE)
+            .unwrap();
+        assert_eq!(profile_mgr_props, &DbusVal::Dict(BTreeMap::new()));
+
         let adapter_obj = objects.iter().find(|(p, _)| p == BLUEZ_ADAPTER_PATH).unwrap();
         assert!(adapter_obj.1.iter().any(|(i, _)| i == BLUEZ_ADAPTER_IFACE));
 
@@ -3430,5 +4627,355 @@ mod tests {
         assert_eq!(set_out[0].msg_type, MSG_TYPE_ERROR);
         assert_eq!(set_out[0].error_name.as_deref(), Some(BLUEZ_ERR_NOT_SUPPORTED));
         assert!(svc.adapter().powered);
+    }
+
+    const TSNEO_SP_BLUETOOTH_JSON: &str = r#"{
+  "SPBluetoothDataType" : [
+    {
+      "controller_properties" : {
+        "controller_address" : "7C:D1:AD:55:D2:6A",
+        "controller_chipset" : "MTK_7932",
+        "controller_discoverable" : "attrib_off",
+        "controller_state" : "attrib_on",
+        "controller_transport" : "PCIe"
+      },
+      "device_connected" : [
+        {
+          "WH-1000XM5" : {
+            "device_address" : "AC:80:0A:11:22:33",
+            "device_batteryLevelMain" : "100%",
+            "device_minorType" : "Headset",
+            "device_rssi" : -47,
+            "device_services" : "0x980019 < HFP AVRCP A2DP HID ACL >"
+          }
+        }
+      ],
+      "device_not_connected" : [
+        {
+          "sirati graphene" : {
+            "device_address" : "AA:BB:CC:12:34:56",
+            "device_minorType" : "Mobile Phone"
+          }
+        }
+      ]
+    }
+  ]
+}"#;
+
+    #[test]
+    fn sp_bluetooth_json_parses_tsneo_controller_connected_headset_and_paired_phone() {
+        let snap = parse_sp_bluetooth_json(TSNEO_SP_BLUETOOTH_JSON).unwrap();
+        assert!(snap.adapter.powered);
+        assert_eq!(snap.adapter.address, "7C:D1:AD:55:D2:6A");
+        assert_eq!(snap.adapter.name, "MTK_7932");
+        assert!(!snap.adapter.discoverable);
+        assert_eq!(snap.devices.len(), 2);
+
+        let xm5 = snap
+            .devices
+            .iter()
+            .find(|d| d.name == "WH-1000XM5")
+            .unwrap();
+        assert_eq!(xm5.address, "AC:80:0A:11:22:33");
+        assert!(xm5.connected);
+        assert!(xm5.paired);
+        assert!(xm5.trusted);
+        assert_eq!(xm5.icon, "audio-headset");
+        assert_eq!(xm5.battery_percentage, Some(100));
+        assert_eq!(xm5.rssi, Some(-47));
+        let uuids = xm5.effective_uuids();
+        assert!(uuids.iter().any(|u| u == UUID_A2DP_SINK));
+        assert!(uuids.iter().any(|u| u == UUID_HANDSFREE));
+        assert!(uuids.iter().any(|u| u == UUID_AVRCP_REMOTE));
+        assert!(uuids.iter().any(|u| u == UUID_HID));
+        assert!(uuids.iter().any(|u| u == UUID_BATTERY_SERVICE));
+
+        let phone = snap
+            .devices
+            .iter()
+            .find(|d| d.name == "sirati graphene")
+            .unwrap();
+        assert_eq!(phone.address, "AA:BB:CC:12:34:56");
+        assert!(!phone.connected);
+        assert!(phone.paired);
+        assert!(phone.trusted);
+        assert_eq!(phone.icon, "phone");
+        assert_eq!(phone.battery_percentage, None);
+    }
+
+    #[test]
+    fn merge_bt_snapshots_recovers_from_uninitialized_iobluetooth_and_respects_pending_power() {
+        let profiler = parse_sp_bluetooth_json(TSNEO_SP_BLUETOOTH_JSON).unwrap();
+        // Simulate headless IOBluetooth returning uninitialized controller (Wave 49 symptom).
+        let uninit_iobt = BtSnapshot {
+            adapter: BtAdapterInfo {
+                address: "00:00:00:00:00:00".to_string(),
+                powered: false,
+                power_control_supported: true,
+                ..BtAdapterInfo::default()
+            },
+            devices: Vec::new(),
+        };
+        let mut nearby = BtDeviceInfo::new("DE:AD:BE:EF:00:01", "JBL Flip 6", 0x240414, 0);
+        nearby.rssi = Some(-66);
+
+        let merged = merge_bt_snapshots(Some(&uninit_iobt), Some(&profiler), &[nearby], None);
+        assert!(merged.adapter.powered);
+        assert_eq!(merged.adapter.address, "7C:D1:AD:55:D2:6A");
+        assert_eq!(merged.adapter.name, "MTK_7932");
+        assert_eq!(merged.devices.len(), 3);
+        assert!(merged.devices.iter().any(|d| d.name == "WH-1000XM5" && d.connected));
+        assert!(merged.devices.iter().any(|d| d.name == "sirati graphene" && d.paired));
+        assert!(merged.devices.iter().any(|d| d.name == "JBL Flip 6" && !d.paired));
+
+        // During a user power-off transition, pending_power=Some(false) prevents snapping back to true.
+        let turning_off =
+            merge_bt_snapshots(Some(&uninit_iobt), Some(&profiler), &[], Some(false));
+        assert!(!turning_off.adapter.powered);
+        assert!(turning_off.devices.iter().all(|d| !d.connected));
+    }
+
+    #[test]
+    fn bluez_service_exposes_profiler_devices_and_toggles_power_without_inversion() {
+        let snap = parse_sp_bluetooth_json(TSNEO_SP_BLUETOOTH_JSON).unwrap();
+        let backend = Arc::new(MockBluetoothBackend::new(snap.adapter, snap.devices));
+        let mut svc = BluezService::new(Arc::clone(&backend));
+
+        // 1. GetManagedObjects exposes Powered=true, real MAC, WH-1000XM5 (Device1+Battery1), and sirati graphene.
+        let om_req = DbusMessage::method_call(
+            1,
+            BLUEZ_ROOT_PATH,
+            DBUS_OBJMGR_IFACE,
+            "GetManagedObjects",
+            None,
+            vec![],
+        );
+        let raw_out = svc.handle_raw(&om_req.encode()).unwrap();
+        let reply = DbusMessage::decode(&raw_out[0]).unwrap();
+        let mut r = DbusReader::new(&reply.body, reply.endian);
+        let objects = r
+            .read_array(8, |r| {
+                r.align(8)?;
+                let path = r.get_str()?;
+                let ifaces = r.read_array(8, |r2| {
+                    r2.align(8)?;
+                    let iface = r2.get_str()?;
+                    let props = r2.get_typed("a{sv}")?;
+                    Ok((iface, props))
+                })?;
+                Ok((path, ifaces))
+            })
+            .unwrap();
+
+        let adapter_props = objects
+            .iter()
+            .find(|(p, _)| p == BLUEZ_ADAPTER_PATH)
+            .unwrap()
+            .1
+            .iter()
+            .find(|(i, _)| i == BLUEZ_ADAPTER_IFACE)
+            .unwrap();
+        match &adapter_props.1 {
+            DbusVal::Dict(m) => {
+                assert_eq!(m.get("Powered"), Some(&DbusVal::Bool(true)));
+                assert_eq!(
+                    m.get("Address"),
+                    Some(&DbusVal::Str("7C:D1:AD:55:D2:6A".to_string()))
+                );
+            }
+            other => panic!("expected adapter dict, got {other:?}"),
+        }
+
+        let xm5_path = device_object_path(BLUEZ_ADAPTER_PATH, "AC:80:0A:11:22:33");
+        let xm5_ifaces = &objects.iter().find(|(p, _)| p == &xm5_path).unwrap().1;
+        match &xm5_ifaces.iter().find(|(i, _)| i == BLUEZ_DEVICE_IFACE).unwrap().1 {
+            DbusVal::Dict(m) => {
+                assert_eq!(m.get("Name"), Some(&DbusVal::Str("WH-1000XM5".to_string())));
+                assert_eq!(m.get("Connected"), Some(&DbusVal::Bool(true)));
+                assert_eq!(m.get("Paired"), Some(&DbusVal::Bool(true)));
+                assert_eq!(m.get("Icon"), Some(&DbusVal::Str("audio-headset".to_string())));
+            }
+            other => panic!("expected xm5 device dict, got {other:?}"),
+        }
+        match &xm5_ifaces.iter().find(|(i, _)| i == BLUEZ_BATTERY_IFACE).unwrap().1 {
+            DbusVal::Dict(m) => assert_eq!(m.get("Percentage"), Some(&DbusVal::Byte(100))),
+            other => panic!("expected xm5 battery dict, got {other:?}"),
+        }
+
+        let phone_path = device_object_path(BLUEZ_ADAPTER_PATH, "AA:BB:CC:12:34:56");
+        let phone_ifaces = &objects.iter().find(|(p, _)| p == &phone_path).unwrap().1;
+        match &phone_ifaces.iter().find(|(i, _)| i == BLUEZ_DEVICE_IFACE).unwrap().1 {
+            DbusVal::Dict(m) => {
+                assert_eq!(
+                    m.get("Name"),
+                    Some(&DbusVal::Str("sirati graphene".to_string()))
+                );
+                assert_eq!(m.get("Connected"), Some(&DbusVal::Bool(false)));
+                assert_eq!(m.get("Paired"), Some(&DbusVal::Bool(true)));
+                assert_eq!(m.get("Icon"), Some(&DbusVal::Str("phone".to_string())));
+            }
+            other => panic!("expected phone device dict, got {other:?}"),
+        }
+
+        // 2. Single click OFF toggles Powered -> false immediately (no double-click needed).
+        let mut off_w = DbusWriter::new_le();
+        off_w.put_str(BLUEZ_ADAPTER_IFACE);
+        off_w.put_str("Powered");
+        off_w.put_variant_bool(false);
+        let off_req = DbusMessage::method_call(
+            2,
+            BLUEZ_ADAPTER_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            off_w.finish(),
+        );
+        let off_out = svc.handle_message(&off_req);
+        assert_eq!(off_out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert!(!svc.adapter().powered);
+        assert!(
+            off_out
+                .iter()
+                .any(|m| m.member.as_deref() == Some("PropertiesChanged"))
+        );
+
+        // 3. Single click ON toggles Powered -> true cleanly.
+        let mut on_w = DbusWriter::new_le();
+        on_w.put_str(BLUEZ_ADAPTER_IFACE);
+        on_w.put_str("Powered");
+        on_w.put_variant_bool(true);
+        let on_req = DbusMessage::method_call(
+            3,
+            BLUEZ_ADAPTER_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            on_w.finish(),
+        );
+        let on_out = svc.handle_message(&on_req);
+        assert_eq!(on_out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert!(svc.adapter().powered);
+    }
+
+    #[test]
+    fn profile_manager_and_agent_manager_on_bluez_root_support_bluezqt() {
+        let backend = Arc::new(MockBluetoothBackend::with_sample_devices());
+        let mut svc = BluezService::new(backend);
+
+        // RegisterProfile(o, s, a{sv}) succeeds as a no-op.
+        let mut reg_prof = DbusWriter::new_le();
+        reg_prof.put_obj_path("/org/kde/bluezqt/profile");
+        reg_prof.put_str(UUID_A2DP_SINK);
+        reg_prof.put_array(8, |w| {
+            w.put_dict_entry_sv("Name", |w| w.put_variant_str("BluezQt Profile"));
+        });
+        let reg_prof_req = DbusMessage::method_call(
+            1,
+            BLUEZ_MANAGER_PATH,
+            BLUEZ_PROFILE_MANAGER_IFACE,
+            "RegisterProfile",
+            Some("osa{sv}"),
+            reg_prof.finish(),
+        );
+        assert_eq!(
+            svc.handle_message(&reg_prof_req)[0].msg_type,
+            MSG_TYPE_METHOD_RETURN
+        );
+
+        // UnregisterProfile(o) succeeds as a no-op.
+        let mut unreg_prof = DbusWriter::new_le();
+        unreg_prof.put_obj_path("/org/kde/bluezqt/profile");
+        let unreg_prof_req = DbusMessage::method_call(
+            2,
+            BLUEZ_MANAGER_PATH,
+            BLUEZ_PROFILE_MANAGER_IFACE,
+            "UnregisterProfile",
+            Some("o"),
+            unreg_prof.finish(),
+        );
+        assert_eq!(
+            svc.handle_message(&unreg_prof_req)[0].msg_type,
+            MSG_TYPE_METHOD_RETURN
+        );
+
+        // AgentManager1 RegisterAgent / RequestDefaultAgent / UnregisterAgent succeed cleanly.
+        let mut reg_agent = DbusWriter::new_le();
+        reg_agent.put_obj_path("/modules/bluedevil/Agent");
+        reg_agent.put_str("DisplayYesNo");
+        let reg_agent_req = DbusMessage::method_call(
+            3,
+            BLUEZ_MANAGER_PATH,
+            BLUEZ_AGENT_MANAGER_IFACE,
+            "RegisterAgent",
+            Some("os"),
+            reg_agent.finish(),
+        );
+        assert_eq!(
+            svc.handle_message(&reg_agent_req)[0].msg_type,
+            MSG_TYPE_METHOD_RETURN
+        );
+
+        let mut def_agent = DbusWriter::new_le();
+        def_agent.put_obj_path("/modules/bluedevil/Agent");
+        let def_agent_req = DbusMessage::method_call(
+            4,
+            BLUEZ_MANAGER_PATH,
+            BLUEZ_AGENT_MANAGER_IFACE,
+            "RequestDefaultAgent",
+            Some("o"),
+            def_agent.finish(),
+        );
+        assert_eq!(
+            svc.handle_message(&def_agent_req)[0].msg_type,
+            MSG_TYPE_METHOD_RETURN
+        );
+
+        let mut unreg_agent = DbusWriter::new_le();
+        unreg_agent.put_obj_path("/modules/bluedevil/Agent");
+        let unreg_agent_req = DbusMessage::method_call(
+            5,
+            BLUEZ_MANAGER_PATH,
+            BLUEZ_AGENT_MANAGER_IFACE,
+            "UnregisterAgent",
+            Some("o"),
+            unreg_agent.finish(),
+        );
+        assert_eq!(
+            svc.handle_message(&unreg_agent_req)[0].msg_type,
+            MSG_TYPE_METHOD_RETURN
+        );
+
+        // Properties.GetAll on /org/bluez returns empty dicts for both manager interfaces.
+        for iface in [BLUEZ_AGENT_MANAGER_IFACE, BLUEZ_PROFILE_MANAGER_IFACE] {
+            let mut get_all = DbusWriter::new_le();
+            get_all.put_str(iface);
+            let req = DbusMessage::method_call(
+                6,
+                BLUEZ_MANAGER_PATH,
+                DBUS_PROPS_IFACE,
+                "GetAll",
+                Some("s"),
+                get_all.finish(),
+            );
+            let out = svc.handle_message(&req);
+            assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+            let mut r = DbusReader::new(&out[0].body, out[0].endian);
+            assert_eq!(r.get_typed("a{sv}").unwrap(), DbusVal::Dict(BTreeMap::new()));
+        }
+
+        // Introspect on /org/bluez advertises both AgentManager1 and ProfileManager1.
+        let intro_req = DbusMessage::method_call(
+            7,
+            BLUEZ_MANAGER_PATH,
+            DBUS_INTROSPECT_IFACE,
+            "Introspect",
+            None,
+            vec![],
+        );
+        let intro_out = svc.handle_message(&intro_req);
+        let mut r = DbusReader::new(&intro_out[0].body, intro_out[0].endian);
+        let xml = r.get_str().unwrap();
+        assert!(xml.contains(BLUEZ_AGENT_MANAGER_IFACE));
+        assert!(xml.contains(BLUEZ_PROFILE_MANAGER_IFACE));
     }
 }

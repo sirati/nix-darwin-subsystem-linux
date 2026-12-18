@@ -18,7 +18,7 @@ use dwsl_drm::kms::{
     DRM_MODE_CLOSEFB, DRM_MODE_DESTROY_DUMB, DRM_MODE_RMFB, EventNotifier, GemBacking, GemObject,
     KmsScanoutCommit, MAX_BLOB_SIZE,
 };
-use dwsl_drm::relay_api::{self, Relay};
+use dwsl_drm::relay_api;
 use dwsl_drm::token_wire::Token;
 use wc_hl_container::drm::DrmIoctlReply;
 
@@ -44,8 +44,9 @@ pub struct Callbacks {
     pub token: unsafe extern "C" fn(*mut c_void, i32, *mut u8, u64) -> i32,
     pub relay: unsafe extern "C" fn(*mut c_void, i32, *const u8, u64) -> i32,
 }
-// SAFETY: callbacks are installed only while the owning node's mutex is held,
-// invoked synchronously on that thread, and cleared before releasing the lock.
+// SAFETY: callbacks are only passed by value on the calling thread for the
+// duration of one synchronous `wc_hl_drm_ioctl` call and are never stored
+// across locks or threads.
 unsafe impl Send for Callbacks {}
 
 /// C callback used to export a GEM object (PRIME token or dumb buffer) as a
@@ -418,96 +419,80 @@ fn dup_cloexec(fd: i32) -> Result<OwnedFd, i32> {
     Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
-struct Resolver(Arc<Mutex<Option<Callbacks>>>);
-impl FdResolver for Resolver {
-    fn token(&self, _pid: u32, fd: i32) -> Result<Token, i32> {
-        let cb = self.0.lock().map_err(|_| libc::EIO)?.ok_or(libc::EIO)?;
-        let mut bytes = [0u8; 448];
-        // SAFETY: `cb` is installed synchronously for the active `wc_hl_drm_ioctl`
-        // call, and `bytes` is a 448-byte writable stack buffer.
-        let n = unsafe { (cb.token)(cb.context, fd, bytes.as_mut_ptr(), bytes.len() as u64) };
-        if n < 0 {
-            return Err(-n);
-        }
-        if n as usize > bytes.len() {
-            return Err(libc::EINVAL);
-        }
-        Token::decode(&bytes[..n as usize]).map_err(|_| libc::EINVAL)
-    }
-}
-impl Relay for Resolver {
-    fn connect(&self, _uid: u32, _pid: u32, fd: i32, service: &str) -> Result<(), i32> {
-        let cb = self.0.lock().map_err(|_| libc::EIO)?.ok_or(libc::EIO)?;
-        // SAFETY: `cb` is installed synchronously for the active `wc_hl_drm_ioctl`
-        // call, and `service` is a valid readable UTF-8 byte slice.
-        let r = unsafe { (cb.relay)(cb.context, fd, service.as_ptr(), service.len() as u64) };
-        if r < 0 { Err(-r) } else { Ok(()) }
+struct LocalResolver(Arc<Mutex<Option<Token>>>);
+impl FdResolver for LocalResolver {
+    fn token(&self, _pid: u32, _fd: i32) -> Result<Token, i32> {
+        self.0
+            .lock()
+            .map_err(|_| libc::EIO)?
+            .clone()
+            .ok_or(libc::EBADF)
     }
 }
 
+#[derive(Clone, Copy)]
 struct PrimeExporterSlot {
     func: Option<WcHlDrmPrimeExportFn>,
     context: *mut c_void,
 }
-// SAFETY: `context` outlives `Open` and is invoked synchronously under `Open`'s mutex.
+// SAFETY: `context` outlives `Open` and is only invoked synchronously on the
+// calling thread during `wc_hl_drm_ioctl`.
 unsafe impl Send for PrimeExporterSlot {}
 
-struct CPrimeExporter(Mutex<PrimeExporterSlot>);
+struct PendingLocalExport {
+    pid: u32,
+    gem_id: u64,
+    is_dumb: bool,
+    flags: u32,
+    token_bytes: Vec<u8>,
+    dumb_offset: u64,
+    dumb_size: u64,
+}
+
+struct CPrimeExporter {
+    slot: Mutex<PrimeExporterSlot>,
+    pending: Mutex<Option<PendingLocalExport>>,
+}
 
 impl PrimeExporter for CPrimeExporter {
     fn export_fd(&self, pid: u32, obj: &GemObject, flags: u32) -> Result<i32, i32> {
-        let (func, ctx) = {
-            let slot = self.0.lock().map_err(|_| libc::EIO)?;
-            (slot.func, slot.context)
-        };
-        let Some(f) = func else {
+        let has_func = self.slot.lock().map_err(|_| libc::EIO)?.func.is_some();
+        if !has_func {
             return Err(libc::ENOSYS);
-        };
-        let rc = match &obj.backing {
-            GemBacking::Prime(token) => {
-                let bytes = token.encode();
-                // SAFETY: `f` and `ctx` were registered by the caller for the lifetime
-                // of this `Open` handle, and `bytes` is valid for the synchronous call.
-                unsafe {
-                    f(
-                        ctx,
-                        pid,
-                        obj.gem_id,
-                        0,
-                        flags,
-                        bytes.as_ptr(),
-                        bytes.len() as u64,
-                        0,
-                        token.size,
-                    )
-                }
-            }
-            // SAFETY: `f` and `ctx` were registered by the caller for the lifetime
-            // of this `Open` handle; `token_bytes` is null with `token_len == 0`.
-            GemBacking::Dumb(info) => unsafe {
-                f(
-                    ctx,
-                    pid,
-                    obj.gem_id,
-                    1,
-                    flags,
-                    std::ptr::null(),
-                    0,
-                    info.mmap_offset,
-                    info.size,
-                )
+        }
+        let pending = match &obj.backing {
+            GemBacking::Prime(token) => PendingLocalExport {
+                pid,
+                gem_id: obj.gem_id,
+                is_dumb: false,
+                flags,
+                token_bytes: token.encode(),
+                dumb_offset: 0,
+                dumb_size: token.size,
+            },
+            GemBacking::Dumb(info) => PendingLocalExport {
+                pid,
+                gem_id: obj.gem_id,
+                is_dumb: true,
+                flags,
+                token_bytes: Vec::new(),
+                dumb_offset: info.mmap_offset,
+                dumb_size: info.size,
             },
         };
-        if rc < 0 { Err(-rc) } else { Ok(rc) }
+        *self.pending.lock().map_err(|_| libc::EIO)? = Some(pending);
+        // Sentinel fd 0; `wc_hl_drm_ioctl` invokes the C callback AFTER
+        // releasing `open.0` and patches bytes 8..12 with the real guest fd.
+        Ok(0)
     }
 }
 
 struct LocalState {
     runtime: Arc<DrmRuntime>,
-    node: DrmNode<Resolver>,
+    node: DrmNode<LocalResolver>,
     fh: u64,
     kind: DrmNodeKind,
-    callbacks: Arc<Mutex<Option<Callbacks>>>,
+    pending_token: Arc<Mutex<Option<Token>>>,
     exporter: Arc<CPrimeExporter>,
 }
 
@@ -522,21 +507,28 @@ impl Drop for LocalState {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RemoteTokenFdSlot {
     func: Option<WcHlDrmPrimeTokenFdFn>,
     context: *mut c_void,
 }
-// SAFETY: `context` is owned by the C `drm_open` state and only invoked
-// synchronously under `Open`'s mutex.
+// SAFETY: `context` is owned by the C `drm_open` state and outlives `Open`.
 unsafe impl Send for RemoteTokenFdSlot {}
 
+#[derive(Clone, Copy)]
 struct RemoteAdoptExportSlot {
     func: Option<WcHlDrmPrimeAdoptExportFn>,
     context: *mut c_void,
 }
-// SAFETY: `context` is owned by the C `drm_open` state and only invoked
-// synchronously under `Open`'s mutex.
+// SAFETY: `context` is owned by the C `drm_open` state and outlives `Open`.
 unsafe impl Send for RemoteAdoptExportSlot {}
+
+#[derive(Clone, Copy)]
+struct RemoteIoctlCtx {
+    fh: u64,
+    token_fd_fn: RemoteTokenFdSlot,
+    adopt_export_fn: RemoteAdoptExportSlot,
+}
 
 struct RemoteState {
     fh: u64,
@@ -578,13 +570,19 @@ fn open_in_runtime(
     uid: u32,
     pid: u32,
 ) -> Result<Open, i32> {
-    let callbacks = Arc::new(Mutex::new(None));
-    let exporter = Arc::new(CPrimeExporter(Mutex::new(PrimeExporterSlot {
-        func: None,
-        context: std::ptr::null_mut(),
-    })));
-    let mut node = DrmNode::with_shared(runtime.shared.clone(), kind, Resolver(callbacks.clone()));
-    node.set_relay(Arc::new(Resolver(callbacks.clone())));
+    let pending_token = Arc::new(Mutex::new(None));
+    let exporter = Arc::new(CPrimeExporter {
+        slot: Mutex::new(PrimeExporterSlot {
+            func: None,
+            context: std::ptr::null_mut(),
+        }),
+        pending: Mutex::new(None),
+    });
+    let mut node = DrmNode::with_shared(
+        runtime.shared.clone(),
+        kind,
+        LocalResolver(pending_token.clone()),
+    );
     node.set_prime_exporter(exporter.clone());
     let fh = node.open(&header(uid, pid), &OpenIn::default())?;
     Ok(Open(Mutex::new(OpenInner::Local(LocalState {
@@ -592,7 +590,7 @@ fn open_in_runtime(
         node,
         fh,
         kind,
-        callbacks,
+        pending_token,
         exporter,
     }))))
 }
@@ -825,7 +823,7 @@ pub unsafe extern "C" fn wc_hl_drm_set_prime_exporter(
     errno(|| {
         let guard = open.0.lock().map_err(|_| libc::EIO)?;
         if let OpenInner::Local(state) = &*guard {
-            let mut slot = state.exporter.0.lock().map_err(|_| libc::EIO)?;
+            let mut slot = state.exporter.slot.lock().map_err(|_| libc::EIO)?;
             slot.func = export_fn;
             slot.context = context;
         }
@@ -922,8 +920,31 @@ fn write_guest_iovs(cb: &Callbacks, outputs: &[IoVec], data: &[u8]) -> Result<()
     Ok(())
 }
 
+fn ioctl_svdrm_connect(cmd: u32, arg: u64, cb: &Callbacks) -> Result<i32, i32> {
+    if dwsl_drm::drm::ioc_size(cmd) as usize != relay_api::CONNECT_SIZE {
+        return Err(libc::EINVAL);
+    }
+    let mut buf = [0u8; relay_api::CONNECT_SIZE];
+    // SAFETY: `cb` is valid for this synchronous call and `buf` is writable.
+    let r = unsafe { (cb.read)(cb.context, arg, buf.as_mut_ptr(), buf.len() as u64) };
+    if r < 0 {
+        return Err(-r);
+    }
+    let (guest_fd, service) = relay_api::decode_connect(&buf)?;
+    // SAFETY: `cb` is valid for this synchronous call and `service` is readable.
+    let rc = unsafe {
+        (cb.relay)(
+            cb.context,
+            guest_fd,
+            service.as_ptr(),
+            service.len() as u64,
+        )
+    };
+    if rc < 0 { Err(-rc) } else { Ok(0) }
+}
+
 fn ioctl_remote(
-    remote: &RemoteState,
+    remote: &RemoteIoctlCtx,
     uid: u32,
     pid: u32,
     cmd: u32,
@@ -931,32 +952,6 @@ fn ioctl_remote(
     cb: &Callbacks,
 ) -> Result<i32, i32> {
     let nr = ioc_nr(cmd);
-    // DRM_IOCTL_SVDRM_CONNECT operates on the caller's local Unix socket fd_table
-    // and WC_HL_RELAY; handle locally without RPCing to wc-hl-manager.
-    if dwsl_drm::drm::ioc_type(cmd) == dwsl_drm::drm::DRM_IOCTL_BASE && nr == relay_api::DRM_SVDRM_CONNECT
-    {
-        if dwsl_drm::drm::ioc_size(cmd) as usize != relay_api::CONNECT_SIZE {
-            return Err(libc::EINVAL);
-        }
-        let mut buf = [0u8; relay_api::CONNECT_SIZE];
-        // SAFETY: `cb` is valid for this synchronous call and `buf` is writable.
-        let r = unsafe { (cb.read)(cb.context, arg, buf.as_mut_ptr(), buf.len() as u64) };
-        if r < 0 {
-            return Err(-r);
-        }
-        let (guest_fd, service) = relay_api::decode_connect(&buf)?;
-        // SAFETY: `cb` is valid for this synchronous call and `service` is readable.
-        let rc = unsafe {
-            (cb.relay)(
-                cb.context,
-                guest_fd,
-                service.as_ptr(),
-                service.len() as u64,
-            )
-        };
-        return if rc < 0 { Err(-rc) } else { Ok(0) };
-    }
-
     let mut inputs: Vec<IoVec> = Vec::new();
     let mut outputs: Vec<IoVec> = Vec::new();
     for _ in 0..8 {
@@ -1101,6 +1096,12 @@ fn ioctl_remote(
 
 /// Dispatch a DRM/KMS ioctl on `handle`.
 ///
+/// Lock-ordering invariant: `open.0` (and every other `wc_hyperlinux::drm`
+/// mutex) is NEVER held while invoking ANY `hl` callback (`cb.read`,
+/// `cb.write`, `cb.token`, `cb.relay`, `token_fd_fn`, `adopt_export_fn`, or
+/// `export_fn`). This prevents AB-BA deadlocks with `hl`'s `mmap_lock` /
+/// `fd_lock` when another thread calls `wc_hl_drm_dumb_mmap*` from `sys_mmap`.
+///
 /// # Safety
 /// `handle` is a live open handle. Callbacks must validate every guest range.
 #[unsafe(no_mangle)]
@@ -1118,25 +1119,35 @@ pub unsafe extern "C" fn wc_hl_drm_ioctl(
         Err(e) => return e,
     };
     errno(|| {
-        let mut guard = open.0.lock().map_err(|_| libc::EIO)?;
-        let state = match &mut *guard {
-            OpenInner::Remote(r) => return ioctl_remote(r, uid, pid, cmd, arg, &cb),
-            OpenInner::Local(s) => s,
-        };
-        *state.callbacks.lock().map_err(|_| libc::EIO)? = Some(cb);
-        // Always clear guest context, including if a callback or core panics.
-        struct Clear(Arc<Mutex<Option<Callbacks>>>);
-        impl Drop for Clear {
-            fn drop(&mut self) {
-                if let Ok(mut c) = self.0.lock() {
-                    *c = None;
-                }
-            }
+        let nr = ioc_nr(cmd);
+        let is_drm_base = dwsl_drm::drm::ioc_type(cmd) == dwsl_drm::drm::DRM_IOCTL_BASE;
+        // DRM_IOCTL_SVDRM_CONNECT operates purely on guest callbacks and
+        // WC_HL_RELAY; dispatch with zero DRM mutexes held.
+        if is_drm_base && nr == relay_api::DRM_SVDRM_CONNECT {
+            return ioctl_svdrm_connect(cmd, arg, &cb);
         }
-        let _clear = Clear(state.callbacks.clone());
+
+        // Snapshot remote routing context under a brief lock and release
+        // `open.0` BEFORE touching guest memory or container IPC.
+        let remote_ctx = {
+            let guard = open.0.lock().map_err(|_| libc::EIO)?;
+            match &*guard {
+                OpenInner::Remote(r) => Some(RemoteIoctlCtx {
+                    fh: r.fh,
+                    token_fd_fn: r.token_fd_fn,
+                    adopt_export_fn: r.adopt_export_fn,
+                }),
+                OpenInner::Local(_) => None,
+            }
+        };
+        if let Some(r) = remote_ctx {
+            return ioctl_remote(&r, uid, pid, cmd, arg, &cb);
+        }
+
         let mut inputs: Vec<IoVec> = Vec::new();
         let mut outputs: Vec<IoVec> = Vec::new();
         for _ in 0..8 {
+            // 1. Read guest inputs BEFORE acquiring `open.0`.
             let data = read_guest_iovs(&cb, &inputs)?;
             let out_size = outputs
                 .iter()
@@ -1145,31 +1156,144 @@ pub unsafe extern "C" fn wc_hl_drm_ioctl(
             if out_size as usize > MAX_IOCTL_TOTAL_LEN {
                 return Err(libc::E2BIG);
             }
-            let request = IoctlIn {
-                fh: state.fh,
-                cmd,
-                arg,
-                flags: 0,
-                in_size: data.len() as u32,
-                out_size,
+
+            // 2. Pre-resolve PRIME import token BEFORE acquiring `open.0`.
+            let pre_token = if is_drm_base && nr == DRM_PRIME_FD_TO_HANDLE && data.len() == 12 {
+                let guest_fd =
+                    i32::from_ne_bytes(data[8..12].try_into().map_err(|_| libc::EINVAL)?);
+                let mut bytes = [0u8; 448];
+                // SAFETY: `cb` is valid for this synchronous ioctl call and
+                // `bytes` is a 448-byte writable stack buffer.
+                let n = unsafe {
+                    (cb.token)(cb.context, guest_fd, bytes.as_mut_ptr(), bytes.len() as u64)
+                };
+                if n < 0 {
+                    return Err(-n);
+                }
+                if n as usize > bytes.len() {
+                    return Err(libc::EINVAL);
+                }
+                Some(Token::decode(&bytes[..n as usize]).map_err(|_| libc::EINVAL)?)
+            } else {
+                None
             };
-            match state.node.ioctl(&header(uid, pid), &request, &data) {
+
+            // 3. Acquire `open.0`, execute pure in-memory DRM state transition,
+            //    and release `open.0` BEFORE any C callback or guest write.
+            let (reply, pending_export, exporter_slot) = {
+                let mut guard = open.0.lock().map_err(|_| libc::EIO)?;
+                let OpenInner::Local(state) = &mut *guard else {
+                    return Err(libc::EIO);
+                };
+                *state.pending_token.lock().map_err(|_| libc::EIO)? = pre_token;
+                *state.exporter.pending.lock().map_err(|_| libc::EIO)? = None;
+
+                // Ensure per-call slots are always cleared even on unwind.
+                struct ClearSlots {
+                    token: Arc<Mutex<Option<Token>>>,
+                    exporter: Arc<CPrimeExporter>,
+                }
+                impl Drop for ClearSlots {
+                    fn drop(&mut self) {
+                        if let Ok(mut t) = self.token.lock() {
+                            *t = None;
+                        }
+                        if let Ok(mut p) = self.exporter.pending.lock() {
+                            *p = None;
+                        }
+                    }
+                }
+                let clear = ClearSlots {
+                    token: state.pending_token.clone(),
+                    exporter: state.exporter.clone(),
+                };
+
+                let request = IoctlIn {
+                    fh: state.fh,
+                    cmd,
+                    arg,
+                    flags: 0,
+                    in_size: data.len() as u32,
+                    out_size,
+                };
+                let reply = state.node.ioctl(&header(uid, pid), &request, &data);
+                let pending_export = state
+                    .exporter
+                    .pending
+                    .lock()
+                    .map_err(|_| libc::EIO)?
+                    .take();
+                let exporter_slot = if pending_export.is_some() {
+                    Some(*state.exporter.slot.lock().map_err(|_| libc::EIO)?)
+                } else {
+                    None
+                };
+                drop(clear);
+
+                if matches!(reply, IoctlReply::Done { .. })
+                    && matches!(
+                        nr,
+                        DRM_GEM_CLOSE
+                            | DRM_MODE_DESTROY_DUMB
+                            | DRM_MODE_RMFB
+                            | DRM_MODE_CLOSEFB
+                    )
+                {
+                    state.runtime.prune_dead_dumb_backings();
+                }
+                (reply, pending_export, exporter_slot)
+            };
+
+            // 4. Perform deferred PRIME export callback and guest writes with
+            //    ZERO Rust DRM mutexes held.
+            match reply {
                 IoctlReply::Error(e) => return Err(e),
                 IoctlReply::Retry { input, output } => {
                     inputs = input;
                     outputs = output;
                 }
-                IoctlReply::Done { result, data } => {
+                IoctlReply::Done { result, mut data } => {
                     if data.len() > out_size as usize {
                         return Err(libc::EIO);
                     }
-                    write_guest_iovs(&cb, &outputs, &data)?;
-                    if matches!(
-                        ioc_nr(cmd),
-                        DRM_GEM_CLOSE | DRM_MODE_DESTROY_DUMB | DRM_MODE_RMFB | DRM_MODE_CLOSEFB
-                    ) {
-                        state.runtime.prune_dead_dumb_backings();
+                    if let Some(exp) = pending_export {
+                        if data.len() < 12 {
+                            return Err(libc::EIO);
+                        }
+                        let Some(slot) = exporter_slot else {
+                            return Err(libc::ENOSYS);
+                        };
+                        let Some(f) = slot.func else {
+                            return Err(libc::ENOSYS);
+                        };
+                        let tok_ptr = if exp.token_bytes.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            exp.token_bytes.as_ptr()
+                        };
+                        // SAFETY: `f` and `slot.context` were registered by the caller
+                        // for the lifetime of this `Open` handle; `tok_ptr` is null
+                        // with `token_len == 0` for dumb buffers or valid for
+                        // `exp.token_bytes.len()` bytes for PRIME buffers.
+                        let gfd = unsafe {
+                            f(
+                                slot.context,
+                                exp.pid,
+                                exp.gem_id,
+                                u8::from(exp.is_dumb),
+                                exp.flags,
+                                tok_ptr,
+                                exp.token_bytes.len() as u64,
+                                exp.dumb_offset,
+                                exp.dumb_size,
+                            )
+                        };
+                        if gfd < 0 {
+                            return Err(-gfd);
+                        }
+                        data[8..12].copy_from_slice(&gfd.to_ne_bytes());
                     }
+                    write_guest_iovs(&cb, &outputs, &data)?;
                     return Ok(result);
                 }
             }
@@ -1208,26 +1332,33 @@ pub unsafe extern "C" fn wc_hl_drm_read_events(
         Err(e) => return e,
     };
     errno(|| {
-        let guard = open.0.lock().map_err(|_| libc::EIO)?;
         if out_buf.is_empty() {
             return Ok(0);
         }
         let max_bytes = out_buf.len().min(i32::MAX as usize);
-        let bytes = match &*guard {
-            OpenInner::Local(state) => {
-                if state.kind == DrmNodeKind::Render {
-                    return Err(libc::EINVAL);
+        let remote_fh = {
+            let guard = open.0.lock().map_err(|_| libc::EIO)?;
+            match &*guard {
+                OpenInner::Local(state) => {
+                    if state.kind == DrmNodeKind::Render {
+                        return Err(libc::EINVAL);
+                    }
+                    let bytes = state.node.read_events(state.fh, max_bytes)?;
+                    let n = bytes.len().min(out_buf.len());
+                    out_buf[..n].copy_from_slice(&bytes[..n]);
+                    return Ok(n as i32);
                 }
-                state.node.read_events(state.fh, max_bytes)?
-            }
-            OpenInner::Remote(r) => {
-                if r.kind == DrmNodeKind::Render {
-                    return Err(libc::EINVAL);
+                OpenInner::Remote(r) => {
+                    if r.kind == DrmNodeKind::Render {
+                        return Err(libc::EINVAL);
+                    }
+                    r.fh
                 }
-                crate::container::with_client(|c| c.drm_read_events(r.fh, max_bytes as u32))
-                    .map_err(|e| e.abs())?
             }
         };
+        let bytes =
+            crate::container::with_client(|c| c.drm_read_events(remote_fh, max_bytes as u32))
+                .map_err(|e| e.abs())?;
         let n = bytes.len().min(out_buf.len());
         out_buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n as i32)
@@ -1251,22 +1382,23 @@ pub unsafe extern "C" fn wc_hl_drm_poll_events(handle: *mut Open, wake_fd: i32) 
         return 0;
     };
     catch_unwind(AssertUnwindSafe(|| {
-        let Ok(guard) = open.0.lock() else {
-            return 0;
-        };
-        match &*guard {
-            OpenInner::Local(state) => {
-                if wake_fd >= 0
-                    && let Ok(mut pipes) = state.runtime.wake_pipes.lock()
-                {
-                    pipes.insert(state.fh, wake_fd);
+        let remote_fh = {
+            let Ok(guard) = open.0.lock() else {
+                return 0;
+            };
+            match &*guard {
+                OpenInner::Local(state) => {
+                    if wake_fd >= 0
+                        && let Ok(mut pipes) = state.runtime.wake_pipes.lock()
+                    {
+                        pipes.insert(state.fh, wake_fd);
+                    }
+                    return state.node.poll_events(state.fh);
                 }
-                state.node.poll_events(state.fh)
+                OpenInner::Remote(r) => r.fh,
             }
-            OpenInner::Remote(r) => {
-                crate::container::with_client(|c| c.drm_poll_fd(r.fh)).unwrap_or(0)
-            }
-        }
+        };
+        crate::container::with_client(|c| c.drm_poll_fd(remote_fh)).unwrap_or(0)
     }))
     .unwrap_or(0)
 }
@@ -1311,11 +1443,14 @@ pub unsafe extern "C" fn wc_hl_drm_dumb_mmap(
     };
     *fd_slot = -1;
     errno(|| {
-        let guard = open.0.lock().map_err(|_| libc::EIO)?;
-        let OpenInner::Remote(r) = &*guard else {
-            return Err(libc::ENOTCONN);
+        let fh = {
+            let guard = open.0.lock().map_err(|_| libc::EIO)?;
+            let OpenInner::Remote(r) = &*guard else {
+                return Err(libc::ENOTCONN);
+            };
+            r.fh
         };
-        let info = crate::container::with_client(|c| c.drm_dumb_mmap(r.fh, offset))
+        let info = crate::container::with_client(|c| c.drm_dumb_mmap(fh, offset))
             .map_err(|e| e.abs())?;
         *info_slot = WcHlDrmDumbInfo {
             gem_id: info.gem_id,
@@ -1362,44 +1497,45 @@ pub unsafe extern "C" fn wc_hl_drm_dumb_mmap_info(
         Err(e) => return e,
     };
     errno(|| {
-        let guard = open.0.lock().map_err(|_| libc::EIO)?;
-        match &*guard {
-            OpenInner::Local(state) => {
-                let info = state
-                    .node
-                    .dumb_buffer_by_offset(offset)
-                    .ok_or(libc::ENOENT)?;
-                let has_backing = u32::from(state.runtime.has_dumb_backing(info.gem_id));
-                *out_slot = WcHlDrmDumbInfo {
-                    gem_id: info.gem_id,
-                    width: info.width,
-                    height: info.height,
-                    bpp: info.bpp,
-                    pitch: info.pitch,
-                    size: info.size,
-                    mmap_offset: info.mmap_offset,
-                    has_backing,
-                    _pad: 0,
-                };
-                Ok(0)
+        let remote_fh = {
+            let guard = open.0.lock().map_err(|_| libc::EIO)?;
+            match &*guard {
+                OpenInner::Local(state) => {
+                    let info = state
+                        .node
+                        .dumb_buffer_by_offset(offset)
+                        .ok_or(libc::ENOENT)?;
+                    let has_backing = u32::from(state.runtime.has_dumb_backing(info.gem_id));
+                    *out_slot = WcHlDrmDumbInfo {
+                        gem_id: info.gem_id,
+                        width: info.width,
+                        height: info.height,
+                        bpp: info.bpp,
+                        pitch: info.pitch,
+                        size: info.size,
+                        mmap_offset: info.mmap_offset,
+                        has_backing,
+                        _pad: 0,
+                    };
+                    return Ok(0);
+                }
+                OpenInner::Remote(r) => r.fh,
             }
-            OpenInner::Remote(r) => {
-                let info = crate::container::with_client(|c| c.drm_dumb_mmap(r.fh, offset))
-                    .map_err(|e| e.abs())?;
-                *out_slot = WcHlDrmDumbInfo {
-                    gem_id: info.gem_id,
-                    width: info.width,
-                    height: info.height,
-                    bpp: info.bpp,
-                    pitch: info.pitch,
-                    size: info.size,
-                    mmap_offset: info.mmap_offset,
-                    has_backing: 1,
-                    _pad: 0,
-                };
-                Ok(0)
-            }
-        }
+        };
+        let info = crate::container::with_client(|c| c.drm_dumb_mmap(remote_fh, offset))
+            .map_err(|e| e.abs())?;
+        *out_slot = WcHlDrmDumbInfo {
+            gem_id: info.gem_id,
+            width: info.width,
+            height: info.height,
+            bpp: info.bpp,
+            pitch: info.pitch,
+            size: info.size,
+            mmap_offset: info.mmap_offset,
+            has_backing: 1,
+            _pad: 0,
+        };
+        Ok(0)
     })
 }
 
@@ -2571,6 +2707,502 @@ mod tests {
             libc::close(wake2);
             libc::close(xfer2);
         }
+        assert_eq!(daemon.drm().lock().unwrap().open_count(), 0);
+        drop(daemon);
+    }
+
+    #[derive(Clone, Copy)]
+    struct SendOpenPtr(*mut Open);
+    // SAFETY: `Open` uses internal synchronization (`Mutex<OpenInner>`) and
+    // stays allocated for the full lifetime of the test threads below.
+    unsafe impl Send for SendOpenPtr {}
+
+    #[derive(Clone, Copy)]
+    struct SendGuestMutexPtr(*const Mutex<MockGuest>);
+    // SAFETY: `Mutex<MockGuest>` is `Sync` and outlives the test threads.
+    unsafe impl Send for SendGuestMutexPtr {}
+
+    unsafe extern "C" fn locked_mock_read(
+        ctx: *mut c_void,
+        addr: u64,
+        out: *mut u8,
+        len: u64,
+    ) -> i32 {
+        // SAFETY: `ctx` points to the live `Mutex<MockGuest>` simulating `hl`'s `mmap_lock`.
+        let lock = unsafe { &*(ctx as *const Mutex<MockGuest>) };
+        let g = lock.lock().unwrap();
+        let addr = addr as usize;
+        let len = len as usize;
+        if addr == 0 || addr + len > g.mem.len() {
+            return -libc::EFAULT;
+        }
+        // SAFETY: `addr + len <= g.mem.len()` and `out` has `len` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(g.mem.as_ptr().add(addr), out, len);
+        }
+        0
+    }
+
+    unsafe extern "C" fn locked_mock_write(
+        ctx: *mut c_void,
+        addr: u64,
+        data: *const u8,
+        len: u64,
+    ) -> i32 {
+        // SAFETY: `ctx` points to the live `Mutex<MockGuest>` simulating `hl`'s `mmap_lock`.
+        let lock = unsafe { &*(ctx as *const Mutex<MockGuest>) };
+        let mut g = lock.lock().unwrap();
+        let addr = addr as usize;
+        let len = len as usize;
+        if addr == 0 || addr + len > g.mem.len() {
+            return -libc::EFAULT;
+        }
+        // SAFETY: `addr + len <= g.mem.len()` and `data` has `len` readable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data, g.mem.as_mut_ptr().add(addr), len);
+        }
+        0
+    }
+
+    unsafe extern "C" fn locked_mock_token(
+        ctx: *mut c_void,
+        fd: i32,
+        out: *mut u8,
+        cap: u64,
+    ) -> i32 {
+        // SAFETY: `ctx` points to the live `Mutex<MockGuest>` simulating `hl` locks.
+        let lock = unsafe { &*(ctx as *const Mutex<MockGuest>) };
+        let g = lock.lock().unwrap();
+        let Some(tok) = g.tokens.get(&fd) else {
+            return -libc::EBADF;
+        };
+        if tok.len() > cap as usize {
+            return -libc::EINVAL;
+        }
+        // SAFETY: `tok.len() <= cap` and `out` is a writable stack buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tok.as_ptr(), out, tok.len());
+        }
+        tok.len() as i32
+    }
+
+    unsafe extern "C" fn locked_mock_prime_export(
+        ctx: *mut c_void,
+        _pid: u32,
+        gem_id: u64,
+        is_dumb: u8,
+        flags: u32,
+        _token_bytes: *const u8,
+        _token_len: u64,
+        _dumb_offset: u64,
+        _dumb_size: u64,
+    ) -> i32 {
+        // SAFETY: `ctx` points to the live `Mutex<MockGuest>` simulating `hl` locks.
+        let lock = unsafe { &*(ctx as *const Mutex<MockGuest>) };
+        let mut g = lock.lock().unwrap();
+        let fd = g.next_export_fd;
+        g.next_export_fd += 1;
+        g.exported.push((gem_id, is_dumb, flags));
+        fd
+    }
+
+    fn setup_atomic_dumb_state(
+        card: *mut Open,
+        guest_lock: &Mutex<MockGuest>,
+    ) -> (u32, u64, usize) {
+        let cb = Callbacks {
+            context: (guest_lock as *const Mutex<MockGuest>).cast_mut().cast(),
+            read: locked_mock_read,
+            write: locked_mock_write,
+            token: locked_mock_token,
+            relay: mock_relay,
+        };
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            {
+                let mut g = guest_lock.lock().unwrap();
+                g.put_u64(64, cap);
+                g.put_u64(72, 1);
+            }
+            assert_eq!(
+                // SAFETY: `card` is live and `cb` points to `guest_lock`.
+                unsafe { wc_hl_drm_ioctl(card, 1000, 300, IOCTL_SET_CLIENT_CAP, 64, cb) },
+                0
+            );
+        }
+
+        // Create dumb buffer (64x64 @ 32bpp, cursor-sized) + MAP_DUMB + ADDFB2.
+        {
+            let mut g = guest_lock.lock().unwrap();
+            g.put_u32(64, 64); // height
+            g.put_u32(68, 64); // width
+            g.put_u32(72, 32); // bpp
+            g.put_u32(76, 0); // flags
+        }
+        assert_eq!(
+            // SAFETY: `card` is live and `cb` points to `guest_lock`.
+            unsafe { wc_hl_drm_ioctl(card, 1000, 300, IOCTL_MODE_CREATE_DUMB, 64, cb) },
+            0
+        );
+        let (dumb_handle, dumb_pitch) = {
+            let g = guest_lock.lock().unwrap();
+            (g.get_u32(80), g.get_u32(84))
+        };
+
+        {
+            let mut g = guest_lock.lock().unwrap();
+            g.put_u32(128, dumb_handle);
+            g.put_u32(132, 0);
+            g.put_u64(136, 0);
+        }
+        assert_eq!(
+            // SAFETY: `card` is live and `cb` points to `guest_lock`.
+            unsafe { wc_hl_drm_ioctl(card, 1000, 300, IOCTL_MODE_MAP_DUMB, 128, cb) },
+            0
+        );
+        let mmap_offset = guest_lock.lock().unwrap().get_u64(136);
+
+        let fb_off = 256usize;
+        {
+            let mut g = guest_lock.lock().unwrap();
+            g.mem[fb_off..fb_off + FB_CMD2_SIZE].fill(0);
+            g.put_u32(fb_off + 4, 64);
+            g.put_u32(fb_off + 8, 64);
+            g.put_u32(fb_off + 12, DRM_FORMAT_XRGB8888);
+            g.put_u32(fb_off + 16, 0);
+            g.put_u32(fb_off + 20, dumb_handle);
+            g.put_u32(fb_off + 36, dumb_pitch);
+        }
+        assert_eq!(
+            // SAFETY: `card` is live and `cb` points to `guest_lock`.
+            unsafe { wc_hl_drm_ioctl(card, 1000, 300, IOCTL_MODE_ADDFB2, fb_off as u64, cb) },
+            0
+        );
+        let fb_id = guest_lock.lock().unwrap().get_u32(fb_off);
+
+        let mode_off = 512usize;
+        let blob_off = 640usize;
+        let mode_bytes = DrmModeInfo::new(64, 64, 60, true).to_bytes();
+        {
+            let mut g = guest_lock.lock().unwrap();
+            g.put_bytes(mode_off, &mode_bytes);
+            g.put_u64(blob_off, mode_off as u64);
+            g.put_u32(blob_off + 8, mode_bytes.len() as u32);
+            g.put_u32(blob_off + 12, 0);
+        }
+        assert_eq!(
+            // SAFETY: `card` is live and `cb` points to `guest_lock`.
+            unsafe {
+                wc_hl_drm_ioctl(
+                    card,
+                    1000,
+                    300,
+                    IOCTL_MODE_CREATEPROPBLOB,
+                    blob_off as u64,
+                    cb,
+                )
+            },
+            0
+        );
+        let mode_blob_id = guest_lock.lock().unwrap().get_u32(blob_off + 12);
+
+        // Prepare a 3-round multi-iovec MODE_ATOMIC request in guest memory.
+        let objs = [CONNECTOR_ID, CRTC_ID, PRIMARY_PLANE_ID];
+        let count_props = [1u32, 2u32, 10u32];
+        let props = [
+            PROP_CRTC_ID,
+            PROP_ACTIVE,
+            PROP_MODE_ID,
+            PROP_FB_ID,
+            PROP_CRTC_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+        ];
+        let vals: [u64; 13] = [
+            CRTC_ID as u64,
+            1,
+            mode_blob_id as u64,
+            fb_id as u64,
+            CRTC_ID as u64,
+            0,
+            0,
+            64u64 << 16,
+            64u64 << 16,
+            0,
+            0,
+            64,
+            64,
+        ];
+        let objs_off = 1024usize;
+        let cp_off = 1152usize;
+        let props_off = 1280usize;
+        let vals_off = 1536usize;
+        let atomic_off = 2048usize;
+        {
+            let mut g = guest_lock.lock().unwrap();
+            for (i, &o) in objs.iter().enumerate() {
+                g.put_u32(objs_off + i * 4, o);
+            }
+            for (i, &c) in count_props.iter().enumerate() {
+                g.put_u32(cp_off + i * 4, c);
+            }
+            for (i, &p) in props.iter().enumerate() {
+                g.put_u32(props_off + i * 4, p);
+            }
+            for (i, &v) in vals.iter().enumerate() {
+                g.put_u64(vals_off + i * 8, v);
+            }
+            g.put_u32(atomic_off, DRM_MODE_ATOMIC_ALLOW_MODESET);
+            g.put_u32(atomic_off + 4, objs.len() as u32);
+            g.put_u64(atomic_off + 8, objs_off as u64);
+            g.put_u64(atomic_off + 16, cp_off as u64);
+            g.put_u64(atomic_off + 24, props_off as u64);
+            g.put_u64(atomic_off + 32, vals_off as u64);
+            g.put_u64(atomic_off + 40, 0);
+            g.put_u64(atomic_off + 48, 0);
+        }
+
+        (dumb_handle, mmap_offset, atomic_off)
+    }
+
+    #[test]
+    fn no_abba_deadlock_between_dumb_mmap_and_ioctl_local_mode() {
+        use std::sync::{Barrier, mpsc};
+        use std::time::Duration;
+
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+        let guest_lock = Box::new(Mutex::new(MockGuest::new()));
+        let guest_ptr = SendGuestMutexPtr(&*guest_lock);
+
+        let mut card: *mut Open = std::ptr::null_mut();
+        // SAFETY: `card` is a valid writable out-pointer slot.
+        assert_eq!(unsafe { wc_hl_drm_open_primary(1000, 300, &mut card) }, 0);
+        assert_eq!(
+            // SAFETY: `card` is live and `guest_lock` outlives the test threads.
+            unsafe {
+                wc_hl_drm_set_prime_exporter(
+                    card,
+                    Some(locked_mock_prime_export),
+                    guest_ptr.0.cast_mut().cast(),
+                )
+            },
+            0
+        );
+
+        let (dumb_handle, mmap_offset, atomic_off) = setup_atomic_dumb_state(card, &guest_lock);
+        let export_off = 3072usize;
+        {
+            let mut g = guest_lock.lock().unwrap();
+            g.put_u32(export_off, dumb_handle);
+            g.put_u32(export_off + 4, 0);
+            g.put_u32(export_off + 8, 0);
+        }
+
+        const ITERS: usize = 1000;
+        let barrier = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        let card_send = SendOpenPtr(card);
+
+        // Thread A: simulates `sys_mmap` holding `hl_mem_lock` -> `wc_hl_drm_dumb_mmap*`.
+        let b_a = Arc::clone(&barrier);
+        let tx_a = done_tx.clone();
+        let t_a = std::thread::spawn(move || {
+            let card_handle = card_send;
+            let mem_lock = guest_ptr;
+            b_a.wait();
+            for _ in 0..ITERS {
+                // SAFETY: `mem_lock.0` points to live `guest_lock` for the duration of this thread.
+                let _hl_mem_guard = unsafe { &*mem_lock.0 }.lock().unwrap();
+                let mut dinfo = WcHlDrmDumbInfo::default();
+                let mut backing_fd = -1i32;
+                // SAFETY: `card_handle.0` is live; outputs are disjoint and aligned.
+                let rc_remote = unsafe {
+                    wc_hl_drm_dumb_mmap(card_handle.0, mmap_offset, &mut dinfo, &mut backing_fd)
+                };
+                assert_eq!(rc_remote, -libc::ENOTCONN);
+                // SAFETY: `card_handle.0` is live; `dinfo` is aligned and writable.
+                let rc_local =
+                    unsafe { wc_hl_drm_dumb_mmap_info(card_handle.0, mmap_offset, &mut dinfo) };
+                assert_eq!(rc_local, 0);
+                assert_eq!((dinfo.width, dinfo.height), (64, 64));
+            }
+            let _ = tx_a.send("thread_a");
+        });
+
+        // Thread B: simulates KMS thread calling `wc_hl_drm_ioctl` whose `read_guest` /
+        // `write_guest` / `prime_export` callbacks acquire `hl_mem_lock`.
+        let b_b = Arc::clone(&barrier);
+        let tx_b = done_tx;
+        let t_b = std::thread::spawn(move || {
+            let card_handle = card_send;
+            let mem_lock = guest_ptr;
+            let cb = Callbacks {
+                context: mem_lock.0.cast_mut().cast(),
+                read: locked_mock_read,
+                write: locked_mock_write,
+                token: locked_mock_token,
+                relay: mock_relay,
+            };
+            b_b.wait();
+            for i in 0..ITERS {
+                // SAFETY: `card_handle.0` is live and `cb` points to `guest_lock`.
+                let rc = unsafe {
+                    wc_hl_drm_ioctl(card_handle.0, 1000, 300, IOCTL_MODE_ATOMIC, atomic_off as u64, cb)
+                };
+                assert_eq!(rc, 0);
+                if i % 8 == 0 {
+                    // Also exercise deferred `PRIME_HANDLE_TO_FD` export callback under contention.
+                    // SAFETY: `card_handle.0` is live and `cb` points to `guest_lock`.
+                    let erc = unsafe {
+                        wc_hl_drm_ioctl(
+                            card_handle.0,
+                            1000,
+                            300,
+                            IOCTL_PRIME_HANDLE_TO_FD,
+                            export_off as u64,
+                            cb,
+                        )
+                    };
+                    assert_eq!(erc, 0);
+                }
+            }
+            let _ = tx_b.send("thread_b");
+        });
+
+        let timeout = Duration::from_secs(15);
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(timeout)
+                .expect("AB-BA deadlock detected in local-mode wc_hl_drm_ioctl / wc_hl_drm_dumb_mmap*");
+        }
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+
+        // SAFETY: both worker threads joined; `card` is uniquely owned and released once.
+        unsafe { wc_hl_drm_release(card) };
+    }
+
+    #[test]
+    fn no_abba_deadlock_between_dumb_mmap_and_ioctl_remote_mode() {
+        use std::ffi::CString;
+        use std::sync::{Barrier, mpsc};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use wc_hl_container::daemon::ContainerDaemon;
+
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+
+        struct DisconnectGuard;
+        impl Drop for DisconnectGuard {
+            fn drop(&mut self) {
+                crate::container::wc_hl_container_disconnect();
+            }
+        }
+        let _disc = DisconnectGuard;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_path = std::env::temp_dir().join(format!(
+            "wc-hl-abba-drm-{}-{nanos}.sock",
+            std::process::id()
+        ));
+        let daemon = ContainerDaemon::spawn("abba-drm".into(), sock_path.clone()).unwrap();
+        let c_sock = CString::new(sock_path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_sock` is a valid NUL-terminated CString.
+        assert_eq!(unsafe { crate::container::wc_hl_container_connect(c_sock.as_ptr()) }, 1);
+
+        let guest_lock = Box::new(Mutex::new(MockGuest::new()));
+        let guest_ptr = SendGuestMutexPtr(&*guest_lock);
+
+        let mut card: *mut Open = std::ptr::null_mut();
+        // SAFETY: `card` is a valid writable out-pointer slot.
+        assert_eq!(unsafe { wc_hl_drm_open_primary(0, 300, &mut card) }, 0);
+
+        let (_dumb_handle, mmap_offset, atomic_off) = setup_atomic_dumb_state(card, &guest_lock);
+
+        const ITERS: usize = 1000;
+        let barrier = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        let card_send = SendOpenPtr(card);
+        let sock_a = sock_path.clone();
+        let sock_b = sock_path;
+
+        // Thread A: exact live `gnome-shell` main thread stack:
+        // `sys_mmap` (holds `hl_mem_lock`) -> `hl_wc_drm_mmap` -> `wc_hl_drm_dumb_mmap`.
+        let b_a = Arc::clone(&barrier);
+        let tx_a = done_tx.clone();
+        let t_a = std::thread::spawn(move || {
+            let _t_disc = DisconnectGuard;
+            let cs = CString::new(sock_a.to_str().unwrap()).unwrap();
+            // SAFETY: `cs` is a valid NUL-terminated CString.
+            assert_eq!(unsafe { crate::container::wc_hl_container_connect(cs.as_ptr()) }, 1);
+            let card_handle = card_send;
+            let mem_lock = guest_ptr;
+            b_a.wait();
+            for _ in 0..ITERS {
+                // SAFETY: `mem_lock.0` points to live `guest_lock` for the duration of this thread.
+                let _hl_mem_guard = unsafe { &*mem_lock.0 }.lock().unwrap();
+                let mut dinfo = WcHlDrmDumbInfo::default();
+                let mut backing_fd = -1i32;
+                // SAFETY: `card_handle.0` is live; outputs are disjoint and aligned.
+                let rc = unsafe {
+                    wc_hl_drm_dumb_mmap(card_handle.0, mmap_offset, &mut dinfo, &mut backing_fd)
+                };
+                assert_eq!(rc, 0);
+                assert_eq!((dinfo.width, dinfo.height, dinfo.has_backing), (64, 64, 1));
+                assert!(backing_fd >= 0);
+                // SAFETY: `backing_fd` is caller-owned from `wc_hl_drm_dumb_mmap`.
+                unsafe { libc::close(backing_fd) };
+            }
+            let _ = tx_a.send("thread_a");
+        });
+
+        // Thread B: exact live `gnome-shell` KMS thread stack:
+        // `sys_ioctl` -> `drm_ioctl` -> `wc_hl_drm_ioctl` -> `read_guest`/`write_guest` (`hl_mem_lock`).
+        let b_b = Arc::clone(&barrier);
+        let tx_b = done_tx;
+        let t_b = std::thread::spawn(move || {
+            let _t_disc = DisconnectGuard;
+            let cs = CString::new(sock_b.to_str().unwrap()).unwrap();
+            // SAFETY: `cs` is a valid NUL-terminated CString.
+            assert_eq!(unsafe { crate::container::wc_hl_container_connect(cs.as_ptr()) }, 1);
+            let card_handle = card_send;
+            let mem_lock = guest_ptr;
+            let cb = Callbacks {
+                context: mem_lock.0.cast_mut().cast(),
+                read: locked_mock_read,
+                write: locked_mock_write,
+                token: locked_mock_token,
+                relay: mock_relay,
+            };
+            b_b.wait();
+            for _ in 0..ITERS {
+                // SAFETY: `card_handle.0` is live and `cb` points to `guest_lock`.
+                let rc = unsafe {
+                    wc_hl_drm_ioctl(card_handle.0, 0, 300, IOCTL_MODE_ATOMIC, atomic_off as u64, cb)
+                };
+                assert_eq!(rc, 0);
+            }
+            let _ = tx_b.send("thread_b");
+        });
+
+        let timeout = Duration::from_secs(20);
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(timeout)
+                .expect("AB-BA deadlock detected in remote-mode wc_hl_drm_ioctl / wc_hl_drm_dumb_mmap");
+        }
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+
+        // SAFETY: both worker threads joined; `card` is uniquely owned and released once.
+        unsafe { wc_hl_drm_release(card) };
         assert_eq!(daemon.drm().lock().unwrap().open_count(), 0);
         drop(daemon);
     }

@@ -2,11 +2,11 @@
 //
 // 100% signal-driven (0 timers). Watches Wayland proxy windows belonging to
 // native macOS applications (`macos-<sanitized_bundle_id>` or legacy
-// `macos.<bundle_id>`) and forwards frameGeometry, clientGeometry, occluders
-// (all windows/panels stacked above the proxy in `workspace.stackingOrder`),
-// workspaceVisible, overviewActive, focus, minimize, and close events over
-// D-Bus to `org.waycompose.MacWindowBridge`, while exposing `ActivateWindow`
-// via an event-driven async D-Bus waiter.
+// `macos.<bundle_id>`) and forwards client_rect (derived from KWin 6
+// `clientSize` / `bufferGeometry`), focus, minimize, workspace/overview
+// visibility, and close events over D-Bus to `org.waycompose.MacWindowBridge`
+// via 7-arg `WindowGeometry` (within KWin 6's 9-QJSValue `callDBus` limit),
+// while exposing `ActivateWindow` via an event-driven async D-Bus waiter.
 
 (function () {
     "use strict";
@@ -95,60 +95,34 @@
         return false;
     }
 
-    function intersectRect(a, b) {
-        var x1 = Math.max(a.x, b.x);
-        var y1 = Math.max(a.y, b.y);
-        var x2 = Math.min(a.x + a.width, b.x + b.width);
-        var y2 = Math.min(a.y + a.height, b.y + b.height);
-        var w = Math.round(x2 - x1);
-        var h = Math.round(y2 - y1);
-        if (w <= 0 || h <= 0) {
-            return null;
+    function computeClientRect(win, fg) {
+        var cs = win.clientSize;
+        if (cs && typeof cs.width === "number" && typeof cs.height === "number"
+            && isFinite(cs.width) && isFinite(cs.height)
+            && cs.width > 0 && cs.height > 0) {
+            return {
+                x: fg.x + Math.round((fg.width - cs.width) / 2),
+                y: fg.y + (fg.height - cs.height),
+                width: cs.width,
+                height: cs.height
+            };
         }
-        return [Math.round(x1), Math.round(y1), w, h];
+        var bg = win.bufferGeometry;
+        if (bg && typeof bg.x === "number" && typeof bg.y === "number"
+            && typeof bg.width === "number" && typeof bg.height === "number"
+            && bg.width > 0 && bg.height > 0) {
+            var x1 = Math.max(fg.x, bg.x);
+            var y1 = Math.max(fg.y, bg.y);
+            var x2 = Math.min(fg.x + fg.width, bg.x + bg.width);
+            var y2 = Math.min(fg.y + fg.height, bg.y + bg.height);
+            if (x2 > x1 && y2 > y1) {
+                return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+            }
+        }
+        return fg;
     }
 
-    function computeOccluders(win, clipRect) {
-        var occluders = [];
-        var order = workspace.stackingOrder;
-        if (!order || typeof order.length !== "number") {
-            return occluders;
-        }
-        var foundSelf = false;
-        for (var i = 0; i < order.length; i++) {
-            var other = order[i];
-            if (!other) {
-                continue;
-            }
-            if (other === win || (win.internalId && other.internalId === win.internalId)) {
-                foundSelf = true;
-                continue;
-            }
-            if (!foundSelf) {
-                continue;
-            }
-            if (other.minimized || other.hidden || other.deleted) {
-                continue;
-            }
-            if (other.desktopWindow || other.skipSwitcher && !other.dock && !other.popupWindow && !other.notification && !other.dialog && !other.normalWindow) {
-                continue;
-            }
-            if (!other.dock && !other.notification && !isOnCurrentWorkspace(other)) {
-                continue;
-            }
-            var og = other.frameGeometry;
-            if (!og) {
-                continue;
-            }
-            var hit = intersectRect(clipRect, og);
-            if (hit) {
-                occluders.push(hit);
-            }
-        }
-        return occluders;
-    }
-
-    function sendWindowState(win, appId) {
+    function sendWindowState(win, appId, steppedFrameRect) {
         if (!win || !appId) {
             return;
         }
@@ -156,42 +130,46 @@
         if (!fg) {
             return;
         }
-        var cg = win.clientGeometry || fg;
-        var fx = Math.round(fg.x);
-        var fy = Math.round(fg.y);
-        var fw = Math.max(1, Math.round(fg.width));
-        var fh = Math.max(1, Math.round(fg.height));
-        var cx = Math.round(cg.x);
-        var cy = Math.round(cg.y);
-        var cw = Math.max(1, Math.round(cg.width));
-        var ch = Math.max(1, Math.round(cg.height));
+        var cg = computeClientRect(win, fg);
+        var cx = cg.x;
+        var cy = cg.y;
+        var cw = cg.width;
+        var ch = cg.height;
+        if (steppedFrameRect && typeof steppedFrameRect.x === "number"
+            && typeof steppedFrameRect.y === "number"
+            && typeof steppedFrameRect.width === "number"
+            && typeof steppedFrameRect.height === "number") {
+            var dx = cg.x - fg.x;
+            var dy = cg.y - fg.y;
+            var dw = fg.width - cg.width;
+            var dh = fg.height - cg.height;
+            cx = steppedFrameRect.x + dx;
+            cy = steppedFrameRect.y + dy;
+            cw = Math.max(1, steppedFrameRect.width - dw);
+            ch = Math.max(1, steppedFrameRect.height - dh);
+        }
+        cx = Math.round(cx);
+        cy = Math.round(cy);
+        cw = Math.max(1, Math.round(cw));
+        ch = Math.max(1, Math.round(ch));
         var active = !!win.active;
         var minimized = !!win.minimized;
         var workspaceVisible = !minimized && isOnCurrentWorkspace(win);
         var overviewActive = isOverviewActive();
-        var occluders = workspaceVisible && !overviewActive
-            ? computeOccluders(win, { x: cx, y: cy, width: cw, height: ch })
-            : [];
+        var hidden = minimized || !workspaceVisible || overviewActive;
 
         callDBus(
             DBUS_SERVICE,
             DBUS_PATH,
             DBUS_INTERFACE,
-            "WindowState",
+            "WindowGeometry",
             appId,
-            fx,
-            fy,
-            fw,
-            fh,
             cx,
             cy,
             cw,
             ch,
-            active,
-            minimized,
-            workspaceVisible,
-            overviewActive,
-            JSON.stringify(occluders)
+            active && !hidden,
+            hidden
         );
     }
 
@@ -199,7 +177,7 @@
         for (var key in trackedWindows) {
             if (Object.prototype.hasOwnProperty.call(trackedWindows, key)) {
                 var entry = trackedWindows[key];
-                sendWindowState(entry.win, entry.appId);
+                sendWindowState(entry.win, entry.appId, null);
             }
         }
     }
@@ -236,7 +214,7 @@
                     workspace.currentDesktop = win.desktops[0];
                 }
                 workspace.activeWindow = win;
-                sendWindowState(win, entry.appId);
+                sendWindowState(win, entry.appId, null);
                 return true;
             }
         }
@@ -275,14 +253,43 @@
         trackedWindows[key] = { win: win, appId: appId };
 
         var push = function () {
-            sendWindowState(win, appId);
+            sendWindowState(win, appId, null);
+        };
+        var pushStepped = function (a, b) {
+            var rect = (b && typeof b.x === "number")
+                ? b
+                : (a && typeof a.x === "number")
+                    ? a
+                    : null;
+            sendWindowState(win, appId, rect);
         };
 
         if (win.frameGeometryChanged && win.frameGeometryChanged.connect) {
             win.frameGeometryChanged.connect(push);
         }
-        if (win.clientGeometryChanged && win.clientGeometryChanged.connect) {
-            win.clientGeometryChanged.connect(push);
+        if (win.bufferGeometryChanged && win.bufferGeometryChanged.connect) {
+            win.bufferGeometryChanged.connect(push);
+        }
+        if (win.moveResizedChanged && win.moveResizedChanged.connect) {
+            win.moveResizedChanged.connect(push);
+        }
+        if (win.interactiveMoveResizeStarted && win.interactiveMoveResizeStarted.connect) {
+            win.interactiveMoveResizeStarted.connect(push);
+        }
+        if (win.interactiveMoveResizeStepped && win.interactiveMoveResizeStepped.connect) {
+            win.interactiveMoveResizeStepped.connect(pushStepped);
+        }
+        if (win.interactiveMoveResizeFinished && win.interactiveMoveResizeFinished.connect) {
+            win.interactiveMoveResizeFinished.connect(push);
+        }
+        if (win.maximizedChanged && win.maximizedChanged.connect) {
+            win.maximizedChanged.connect(push);
+        }
+        if (win.fullScreenChanged && win.fullScreenChanged.connect) {
+            win.fullScreenChanged.connect(push);
+        }
+        if (win.tileChanged && win.tileChanged.connect) {
+            win.tileChanged.connect(push);
         }
         if (win.minimizedChanged && win.minimizedChanged.connect) {
             win.minimizedChanged.connect(push);
@@ -293,9 +300,6 @@
         if (win.desktopsChanged && win.desktopsChanged.connect) {
             win.desktopsChanged.connect(push);
         }
-        if (win.interactiveMoveResizeFinished && win.interactiveMoveResizeFinished.connect) {
-            win.interactiveMoveResizeFinished.connect(push);
-        }
         if (win.closed && win.closed.connect) {
             win.closed.connect(function () {
                 delete trackedWindows[key];
@@ -304,15 +308,36 @@
         }
 
         armActivateWaiter();
-        // Push initial placement and occluders immediately so macOS aligns with KWin.
-        sendWindowState(win, appId);
+        // Push initial placement immediately so macOS aligns with KWin.
+        sendWindowState(win, appId, null);
+    }
+
+    function watchLateProxyIdentity(win) {
+        if (!win) {
+            return;
+        }
+        var retry = function () {
+            if (resolveProxyAppId(win)) {
+                attachWindow(win);
+            }
+        };
+        if (win.desktopFileNameChanged && win.desktopFileNameChanged.connect) {
+            win.desktopFileNameChanged.connect(retry);
+        }
+        if (win.windowClassChanged && win.windowClassChanged.connect) {
+            win.windowClassChanged.connect(retry);
+        }
     }
 
     // Attach to any proxy windows already present when the script loads.
     if (typeof workspace.windowList === "function") {
         var existing = workspace.windowList();
         for (var i = 0; i < existing.length; i++) {
-            attachWindow(existing[i]);
+            if (resolveProxyAppId(existing[i])) {
+                attachWindow(existing[i]);
+            } else {
+                watchLateProxyIdentity(existing[i]);
+            }
         }
     }
 
@@ -322,6 +347,7 @@
             if (resolveProxyAppId(win)) {
                 attachWindow(win);
             } else {
+                watchLateProxyIdentity(win);
                 pushAllTracked();
             }
         });
@@ -333,22 +359,22 @@
         });
     }
 
-    // Recompute occluders whenever KWin stacking order changes.
+    // Re-sync visibility/placement when KWin stacking order changes.
     if (workspace.stackingOrderChanged && workspace.stackingOrderChanged.connect) {
         workspace.stackingOrderChanged.connect(pushAllTracked);
     }
 
-    // Update workspaceVisible when switching virtual desktops.
+    // Update workspace visibility when switching virtual desktops.
     if (workspace.currentDesktopChanged && workspace.currentDesktopChanged.connect) {
         workspace.currentDesktopChanged.connect(pushAllTracked);
     }
 
-    // Update overviewActive / showingDesktop transitions.
+    // Update overview / showingDesktop transitions.
     if (workspace.showingDesktopChanged && workspace.showingDesktopChanged.connect) {
         workspace.showingDesktopChanged.connect(pushAllTracked);
     }
 
-    // Also track active window changes for focus synchronization and occluder updates.
+    // Track active window changes for focus synchronization.
     if (workspace.windowActivated && workspace.windowActivated.connect) {
         workspace.windowActivated.connect(function (win) {
             if (win) {

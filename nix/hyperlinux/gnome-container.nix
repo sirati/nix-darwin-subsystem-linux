@@ -20,6 +20,7 @@ let
     guestApps.gnome-text-editor
     guestApps.gnome-console
     guestApps.gnome-control-center
+    guestApps.firefox
     guestApps.gsettings-desktop-schemas
     guestApps.adwaita-icon-theme
     guestApps.adwaita-fonts
@@ -364,7 +365,7 @@ let
     ]
   '';
 
-  gnomeBinPath = lib.makeBinPath (gnomePackages ++ gnomeCliPackages);
+  gnomeBinPath = lib.makeBinPath ((lib.filter (p: p != guestApps.firefox) gnomePackages) ++ gnomeCliPackages);
   gnomePath = "${gnomeBinPath}:/bin:/usr/bin";
 
   gnomeSchemaDirs = lib.concatMapStringsSep ":" (p: "${p}/share/gsettings-schemas/${p.name}") [
@@ -382,7 +383,7 @@ let
   ];
 
   gnomeDataDirs = lib.concatStringsSep ":" (
-    [ "/home/user/.local/share" ]
+    [ "/home/user/.local/share" "/usr/share/waycompose" ]
     ++ map (p: "${p}/share") gnomePackages
     ++ [ gnomeSchemaDirs "/usr/share" ]
   );
@@ -446,13 +447,14 @@ let
       "$out/run/opengl-driver/lib/gbm" \
       "$out/run/opengl-driver/lib/dri" \
       "$out/run/dbus" "$out/run/udev/data" "$out/run/systemd/system" "$out/run/waycompose-host" \
+      "$out/run/current-system/sw/bin" \
       "$out/var/lib/AccountsService/users" "$out/var/lib/AccountsService/icons" \
       "$out/var/lib/upower" "$out/var/lib/polkit-1" \
       "$out/tmp" "$out/var/tmp"
 
     # DRM primary + render nodes and virtual evdev placeholders + by-path links.
     touch "$out/dev/dri/card0" "$out/dev/dri/renderD128" \
-          "$out/dev/input/event0" "$out/dev/input/event1"
+          "$out/dev/input/event0" "$out/dev/input/event1" "$out/dev/rfkill"
     ln -s ../card0 "$out/dev/dri/by-path/pci-0000:00:02.0-card"
     ln -s ../renderD128 "$out/dev/dri/by-path/pci-0000:00:02.0-render"
     ln -s ../event0 "$out/dev/input/by-path/platform-waycompose-event-kbd"
@@ -549,6 +551,7 @@ let
     ln -s ${guestApps.glibc}/lib/ld-linux-aarch64.so.1 "$out/lib/ld-linux-aarch64.so.1"
     ln -s ${guestApps.bashInteractive}/bin/sh "$out/bin/sh"
     ln -s ${guestApps.bashInteractive}/bin/bash "$out/bin/bash"
+    ln -s /bin/bash "$out/run/current-system/sw/bin/bash"
     ln -s ${guestApps.coreutils}/bin/env "$out/usr/bin/env"
     ln -s ${guestApps.coreutils}/bin/echo "$out/bin/echo"
     ln -s ${guestApps.coreutils}/bin/true "$out/bin/true"
@@ -567,8 +570,385 @@ let
     EOF
     cp ${./gnome-bridge-extension/metadata.json} \
       "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org/metadata.json"
-    cp ${./gnome-bridge-extension/extension.js} \
-      "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org/extension.js"
+    cat > "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org/extension.js" <<'EOF'
+    // GNOME Shell 50 ESM extension (`waycompose-macos-bridge@waycompose.org`).
+    //
+    // 100% signal-driven (0 timers). Watches native macOS Wayland proxy windows
+    // (`macos-<sanitized_bundle_id>` or legacy `macos.<bundle_id>`) and speaks the
+    // `org.waycompose.MacWindowBridge` D-Bus protocol (WindowState, WindowClosed,
+    // and ActivateWindow).
+
+    import Gio from 'gi://Gio';
+    import GLib from 'gi://GLib';
+    import Meta from 'gi://Meta';
+    import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+    import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+
+    const DBUS_SERVICE = 'org.waycompose.MacWindowBridge';
+    const DBUS_PATH = '/org/waycompose/MacWindowBridge';
+    const DBUS_INTERFACE = 'org.waycompose.MacWindowBridge';
+
+    const WM_DBUS_NAME = 'org.waycompose.MacWindowBridge.WM';
+    const WM_DBUS_PATH = '/org/waycompose/MacWindowBridge/WM';
+    const WM_DBUS_XML = `
+    <node>
+      <interface name="org.waycompose.MacWindowBridge.WM">
+        <method name="ActivateWindow">
+          <arg type="s" name="app_id" direction="in"/>
+          <arg type="b" name="ok" direction="out"/>
+        </method>
+      </interface>
+    </node>`;
+
+    const PROXY_PREFIXES = ['macos-', 'macos.'];
+
+    function normalizeProxyId(id) {
+        if (typeof id !== 'string')
+            return "";
+        if (id.startsWith('macos.'))
+            return 'macos-' + id.slice('macos.'.length);
+        return id;
+    }
+
+    function resolveProxyAppId(win) {
+        if (!win)
+            return null;
+        const candidates = [
+            win.get_gtk_application_id?.(),
+            win.get_wm_class?.(),
+            win.get_wm_class_instance?.(),
+        ];
+        for (const id of candidates) {
+            if (typeof id !== 'string' || id.length === 0)
+                continue;
+            for (const prefix of PROXY_PREFIXES) {
+                if (id.startsWith(prefix))
+                    return id;
+            }
+        }
+        return null;
+    }
+
+    function intersectRect(a, b) {
+        const x1 = Math.max(a.x, b.x);
+        const y1 = Math.max(a.y, b.y);
+        const x2 = Math.min(a.x + a.width, b.x + b.width);
+        const y2 = Math.min(a.y + a.height, b.y + b.height);
+        const w = Math.round(x2 - x1);
+        const h = Math.round(y2 - y1);
+        if (w <= 0 || h <= 0)
+            return null;
+        return [Math.round(x1), Math.round(y1), w, h];
+    }
+
+    export default class WaycomposeMacWindowBridgeExtension extends Extension {
+        enable() {
+            this._tracked = new Map(); // Meta.Window -> { appId, signalIds: number[] }
+            this._displaySignals = [];
+            this._wsSignals = [];
+            this._overviewSignals = [];
+            this._dbusSubId = 0;
+            this._wmExport = null;
+            this._wmNameId = 0;
+
+            this._displaySignals.push(
+                global.display.connect('window-created', (_display, win) => {
+                    if (resolveProxyAppId(win))
+                        this._attachWindow(win);
+                    else
+                        this._pushAllTracked();
+                }),
+                global.display.connect('restacked', () => this._pushAllTracked()),
+                global.display.connect('grab-op-end', (_display, win) => {
+                    const entry = win ? this._tracked.get(win) : null;
+                    if (entry)
+                        this._sendWindowState(win, entry.appId);
+                    else
+                        this._pushAllTracked();
+                }),
+            );
+
+            this._wsSignals.push(
+                global.workspace_manager.connect('active-workspace-changed', () => {
+                    this._pushAllTracked();
+                }),
+            );
+
+            this._overviewSignals.push(
+                Main.overview.connect('showing', () => this._pushAllTracked()),
+                Main.overview.connect('hiding', () => this._pushAllTracked()),
+                Main.overview.connect('hidden', () => this._pushAllTracked()),
+            );
+
+            this._wmExport = Gio.DBusExportedObject.wrapJSObject(WM_DBUS_XML, {
+                ActivateWindow: appId => this._activateWindow(appId),
+            });
+            this._wmExport.export(Gio.DBus.session, WM_DBUS_PATH);
+            this._wmNameId = Gio.bus_own_name_on_connection(
+                Gio.DBus.session,
+                WM_DBUS_NAME,
+                Gio.BusNameOwnerFlags.NONE,
+                null,
+                null,
+            );
+
+            this._dbusSubId = Gio.DBus.session.signal_subscribe(
+                DBUS_SERVICE,
+                DBUS_INTERFACE,
+                'ActivateWindow',
+                DBUS_PATH,
+                null,
+                Gio.DBusSignalFlags.NONE,
+                (_conn, _sender, _path, _iface, _signal, params) => {
+                    const [appId] = params.deepUnpack();
+                    this._activateWindow(appId);
+                },
+            );
+
+            for (const actor of global.get_window_actors()) {
+                const win = actor.meta_window;
+                if (win)
+                    this._attachWindow(win);
+            }
+        }
+
+        disable() {
+            for (const [win, entry] of this._tracked.entries()) {
+                for (const id of entry.signalIds)
+                    win.disconnect(id);
+            }
+            this._tracked.clear();
+
+            for (const id of this._displaySignals)
+                global.display.disconnect(id);
+            this._displaySignals = [];
+
+            for (const id of this._wsSignals)
+                global.workspace_manager.disconnect(id);
+            this._wsSignals = [];
+
+            for (const id of this._overviewSignals)
+                Main.overview.disconnect(id);
+            this._overviewSignals = [];
+
+            if (this._dbusSubId) {
+                Gio.DBus.session.signal_unsubscribe(this._dbusSubId);
+                this._dbusSubId = 0;
+            }
+            if (this._wmNameId) {
+                Gio.bus_unown_name(this._wmNameId);
+                this._wmNameId = 0;
+            }
+            if (this._wmExport) {
+                this._wmExport.unexport();
+                this._wmExport = null;
+            }
+        }
+
+        _attachWindow(win) {
+            const appId = resolveProxyAppId(win);
+            if (!appId || this._tracked.has(win))
+                return;
+
+            const push = () => this._sendWindowState(win, appId);
+            const signalIds = [
+                win.connect('position-changed', push),
+                win.connect('size-changed', push),
+                win.connect('notify::minimized', push),
+                win.connect('notify::appears-focused', push),
+                win.connect('workspace-changed', push),
+                win.connect('unmanaged', () => {
+                    this._detachWindow(win);
+                    this._sendClosed(appId);
+                }),
+            ];
+
+            this._tracked.set(win, { appId, signalIds });
+            push();
+        }
+
+        _detachWindow(win) {
+            const entry = this._tracked.get(win);
+            if (!entry)
+                return;
+            for (const id of entry.signalIds)
+                win.disconnect(id);
+            this._tracked.delete(win);
+        }
+
+        _isWorkspaceVisible(win) {
+            if (!win || win.minimized)
+                return false;
+            if (win.is_on_all_workspaces())
+                return true;
+            const activeWs = global.workspace_manager.get_active_workspace();
+            return activeWs ? win.located_on_workspace(activeWs) : true;
+        }
+
+        _computeOccluders(win, clipRect) {
+            const occluders = [];
+            const activeWs = global.workspace_manager.get_active_workspace();
+            const allWindows = global.display.list_all_windows();
+            const ordered = global.display.sort_windows_by_stacking(allWindows);
+
+            let foundSelf = false;
+            for (const other of ordered) {
+                if (other === win) {
+                    foundSelf = true;
+                    continue;
+                }
+                if (!foundSelf || other.minimized || other.is_hidden?.())
+                    continue;
+                const wt = other.get_window_type();
+                if (wt === Meta.WindowType.DESKTOP)
+                    continue;
+                if (!other.is_on_all_workspaces() && activeWs && !other.located_on_workspace(activeWs))
+                    continue;
+                const rect = other.get_frame_rect();
+                const hit = intersectRect(clipRect, rect);
+                if (hit)
+                    occluders.push(hit);
+            }
+
+            if (Main.panel?.visible) {
+                const [px, py] = Main.panel.get_transformed_position();
+                const [pw, ph] = Main.panel.get_transformed_size();
+                const hit = intersectRect(clipRect, { x: px, y: py, width: pw, height: ph });
+                if (hit)
+                    occluders.push(hit);
+            }
+
+            return occluders;
+        }
+
+        _sendWindowState(win, appId) {
+            if (!win || !appId)
+                return;
+            const frame = win.get_frame_rect();
+            if (!frame || frame.width <= 0 || frame.height <= 0)
+                return;
+            const client = typeof win.frame_rect_to_client_rect === 'function'
+                ? (win.frame_rect_to_client_rect(frame) || frame)
+                : frame;
+
+            const fx = Math.round(frame.x);
+            const fy = Math.round(frame.y);
+            const fw = Math.max(1, Math.round(frame.width));
+            const fh = Math.max(1, Math.round(frame.height));
+            const cx = Math.round(client.x);
+            const cy = Math.round(client.y);
+            const cw = Math.max(1, Math.round(client.width));
+            const ch = Math.max(1, Math.round(client.height));
+            const active = !!win.appears_focused;
+            const minimized = !!win.minimized;
+            const workspaceVisible = this._isWorkspaceVisible(win);
+            const overviewActive = !!Main.overview.visible;
+            const occluders = workspaceVisible && !overviewActive
+                ? this._computeOccluders(win, { x: cx, y: cy, width: cw, height: ch })
+                : [];
+
+            Gio.DBus.session.call(
+                DBUS_SERVICE,
+                DBUS_PATH,
+                DBUS_INTERFACE,
+                'WindowState',
+                new GLib.Variant('(siiiiiiiibbbbs)', [
+                    appId,
+                    fx, fy, fw, fh,
+                    cx, cy, cw, ch,
+                    active,
+                    minimized,
+                    workspaceVisible,
+                    overviewActive,
+                    JSON.stringify(occluders),
+                ]),
+                null,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                -1,
+                null,
+                null,
+            );
+        }
+
+        _sendClosed(appId) {
+            Gio.DBus.session.call(
+                DBUS_SERVICE,
+                DBUS_PATH,
+                DBUS_INTERFACE,
+                'WindowClosed',
+                new GLib.Variant('(s)', [appId]),
+                null,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                -1,
+                null,
+                null,
+            );
+        }
+
+        _pushAllTracked() {
+            for (const [win, entry] of this._tracked.entries())
+                this._sendWindowState(win, entry.appId);
+        }
+
+        _activateWindow(appId) {
+            if (typeof appId !== 'string' || appId.length === 0)
+                return false;
+            const targetNorm = normalizeProxyId(appId);
+            for (const [win, entry] of this._tracked.entries()) {
+                if (entry.appId === appId || normalizeProxyId(entry.appId) === targetNorm) {
+                    const now = global.get_current_time();
+                    if (win.minimized)
+                        win.unminimize();
+                    const ws = win.get_workspace();
+                    if (ws)
+                        ws.activate(now);
+                    Main.activateWindow(win, now);
+                    this._sendWindowState(win, entry.appId);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    EOF
+
+    # Hardware-WebRender Wayland Firefox wrapper with an isolated GNOME profile
+    # so Firefox inside GNOME, Firefox inside KDE, and standalone Linux Firefox
+    # can all run concurrently without profile lock conflicts.
+    mkdir -p "$out/usr/share/waycompose/applications"
+    cat > "$out/usr/bin/firefox" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    export MOZ_ENABLE_WAYLAND=1
+    export MOZ_DISABLE_WAYLAND_PROXY=1
+    export EGL_PLATFORM=wayland
+    export MESA_GLES_VERSION_OVERRIDE=3.0
+    export MOZ_DISABLE_AUTO_SAFE_MODE=1
+    export MOZ_CRASHREPORTER_NO_DELETE_DUMP=1
+    unset VK_ICD_FILENAMES VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
+      LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
+    has_profile_arg=0
+    for arg in "$@"; do
+      case "$arg" in
+        -P|--profile|-profile|--profile=*|-profile=*|--ProfileManager|-ProfileManager)
+          has_profile_arg=1
+          break
+          ;;
+      esac
+    done
+    if [[ "$has_profile_arg" == "0" ]]; then
+      profile_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox-gnome"
+      mkdir -p "$profile_dir"
+      exec ${guestApps.firefox}/bin/firefox --no-remote --profile "$profile_dir" "$@"
+    fi
+    exec ${guestApps.firefox}/bin/firefox --no-remote "$@"
+    EOF
+    chmod +x "$out/usr/bin/firefox"
+    if [ -f "${guestApps.firefox}/share/applications/firefox.desktop" ]; then
+      sed 's|^Exec=firefox|Exec=/usr/bin/firefox|g' \
+        "${guestApps.firefox}/share/applications/firefox.desktop" \
+        > "$out/usr/share/waycompose/applications/firefox.desktop"
+    fi
 
     # gnome-extensions talks to the separate org.gnome.Shell.Extensions
     # service. Starting Adwaita during bus activation requires a working GTK
@@ -1158,6 +1538,7 @@ let
     cat > "$out/etc/systemd/user.conf" <<'EOF'
     [Manager]
     DefaultEnvironment="PATH=${gnomePath}"
+    DefaultEnvironment="SHELL=/bin/bash"
     DefaultEnvironment="XDG_SEAT=seat0"
     DefaultEnvironment="XDG_VTNR=0"
     DefaultEnvironment="XDG_SESSION_CLASS=user"
@@ -1185,369 +1566,37 @@ let
     EOF
   '';
 
+  # Static configuration consumed by the native Rust `wc-dsl-launch` binary in
+  # `wc-hl-gnome-runner` mode (zero Bash wrapper or PATH collision).
+  gnomeContainerConf = pkgs.writeText "gnome-container.conf" ''
+    hl_bin=${hl}/bin/hl
+    sysroot=${gnomeSysroot}
+    trampoline_bin=${hlContainerTools}/bin/wc-elf-trampoline
+    ca_bundle=${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt
+    guest_path=${gnomePath}
+    gnome_data_dirs=${gnomeDataDirs}
+    gnome_config_dirs=${gnomeConfigDirs}
+    gio_extra_modules=${gnomeGioExtraModules}
+    gi_typelib_path=${gnomeTypelibPath}
+    gsettings_overrides_dir=${gnomeGSettingsOverrides}/share/gsettings-schemas/waycompose-gnome-overrides/glib-2.0/schemas
+    xkb_config_root=${guestApps.xkeyboard_config}/share/X11/xkb
+    spa_plugin_dir=${guestApps.pipewire}/lib/spa-0.2
+    pipewire_module_dir=${guestApps.pipewire}/lib/pipewire-0.3
+    wireplumber_module_dir=${guestApps.wireplumber}/lib/wireplumber-0.5
+    wireplumber_data_dir=${guestApps.wireplumber}/share/wireplumber
+    wireplumber_config_dir=${guestApps.wireplumber}/share/wireplumber
+    native_terminfo_dir=${native.ncurses}/share/terminfo
+  '';
+
   # Container runner for both container-root (HL_VIRTUAL_ROOT=1) and user-UID
-  # processes sharing the same container /run, /tmp, /var/lib, and /dev/shm.
-  gnomeRunner = pkgs.writeTextFile {
-    name = "wc-hl-gnome-runner";
-    executable = true;
-    destination = "/bin/wc-hl-gnome-runner";
-    text = ''
-      #!${native.bashNonInteractive}/bin/bash
-      set -euo pipefail
-      session=''${1:?native session directory}
-      shift
-      uid=$(id -u)
-      gid=$(id -g)
-      user=$(id -un)
-      group=$(id -gn)
-      [[ -d "$session" && -O "$session" ]]
-      gnome_runtime="$session/gnome-runtime"
-      mkdir -p "$gnome_runtime" "$session/tmp" "$session/shm" \
-        "$session/run/user/$uid" "$session/run/dbus" "$session/run/udev/data" \
-        "$session/run/udev/tags/seat" "$session/run/udev/tags/master-of-seat" "$session/run/udev/tags/uaccess" \
-        "$session/run/systemd/system" "$session/run/opengl-driver" "$session/run/waycompose-host" \
-        "$session/var/lib/AccountsService/users" "$session/var/lib/AccountsService/icons" \
-        "$session/var/lib/upower" "$session/var/lib/polkit-1" \
-        "$HOME"/{.config,.local/share,.local/state,.cache}
-      chmod 700 "$gnome_runtime" 2>/dev/null || true
-
-      # Populate cached Linux /sys/devices/system/cpu topology matching host CPU count.
-      sys_cpu="$session/sys-cpu"
-      if [[ ! -f "$sys_cpu/.ncpu" || ! -f "$sys_cpu/possible" || ! -f "$sys_cpu/cpu0/online" ]]; then
-        ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 4)
-        case "$ncpu" in
-          *[!0-9]*|""|0) ncpu=4 ;;
-        esac
-        (( ncpu > 64 )) && ncpu=64
-        sys_cpu_tmp="''${sys_cpu}.tmp.$$"
-        mkdir -p "$sys_cpu_tmp"
-        range="0"
-        if (( ncpu > 1 )); then
-          range="0-$((ncpu - 1))"
-        fi
-        printf '%s\n' "$range" > "$sys_cpu_tmp/present"
-        printf '%s\n' "$range" > "$sys_cpu_tmp/online"
-        printf '%s\n' "$range" > "$sys_cpu_tmp/possible"
-        for (( i = 0; i < ncpu; i++ )); do
-          mkdir -p "$sys_cpu_tmp/cpu$i/topology" "$sys_cpu_tmp/cpu$i/regs/identification"
-          printf '1\n' > "$sys_cpu_tmp/cpu$i/online"
-          printf '0\n' > "$sys_cpu_tmp/cpu$i/topology/physical_package_id"
-          printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/core_id"
-          printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/thread_siblings_list"
-          printf '%s\n' "$range" > "$sys_cpu_tmp/cpu$i/topology/core_siblings_list"
-          if (( i < 32 )); then
-            printf '%x\n' $((1 << i)) > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
-          else
-            printf '%x,%08x\n' $((1 << (i - 32))) 0 > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
-          fi
-          printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
-        done
-        printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
-        if [[ -d "$sys_cpu" ]]; then
-          sys_cpu_old="''${sys_cpu}.old.$$"
-          mv "$sys_cpu" "$sys_cpu_old" 2>/dev/null || true
-          if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
-            find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
-          fi
-          find "$sys_cpu_old" -depth -delete 2>/dev/null || true
-        elif ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
-          find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
-        fi
-      fi
-
-      # Populate minimal /run/udev/data/* database for sd-device / libudev / logind seat0.
-      if [[ ! -f "$session/run/udev/data/c226:0" ]]; then
-        cat > "$session/run/udev/data/c226:0.$$" <<'EOF'
-      S:dri/by-path/pci-0000:00:02.0-card
-      I:1000000
-      E:ID_PATH=pci-0000:00:02.0
-      E:ID_PATH_TAG=pci-0000_00_02_0
-      E:ID_FOR_SEAT=drm-pci-0000_00_02_0
-      E:ID_SEAT=seat0
-      E:TAGS=:seat:master-of-seat:uaccess:
-      E:CURRENT_TAGS=:seat:master-of-seat:uaccess:
-      G:seat
-      G:master-of-seat
-      G:uaccess
-      Q:seat
-      Q:master-of-seat
-      Q:uaccess
-      EOF
-        mv -f "$session/run/udev/data/c226:0.$$" "$session/run/udev/data/c226:0"
-      fi
-      if [[ ! -f "$session/run/udev/data/c226:128" ]]; then
-        cat > "$session/run/udev/data/c226:128.$$" <<'EOF'
-      S:dri/by-path/pci-0000:00:02.0-render
-      I:1000001
-      E:ID_PATH=pci-0000:00:02.0
-      E:ID_PATH_TAG=pci-0000_00_02_0
-      E:ID_SEAT=seat0
-      E:TAGS=:uaccess:
-      E:CURRENT_TAGS=:uaccess:
-      G:uaccess
-      Q:uaccess
-      EOF
-        mv -f "$session/run/udev/data/c226:128.$$" "$session/run/udev/data/c226:128"
-      fi
-      if [[ ! -f "$session/run/udev/data/c13:64" ]]; then
-        cat > "$session/run/udev/data/c13:64.$$" <<'EOF'
-      S:input/by-path/platform-waycompose-event-kbd
-      I:1000002
-      E:ID_INPUT=1
-      E:ID_INPUT_KEYBOARD=1
-      E:ID_PATH=platform-waycompose-input
-      E:ID_PATH_TAG=platform-waycompose-input
-      E:ID_FOR_SEAT=input-platform-waycompose-input
-      E:ID_SEAT=seat0
-      E:LIBINPUT_DEVICE_GROUP=6/1af4/1:waycompose/input0
-      E:TAGS=:seat:uaccess:
-      E:CURRENT_TAGS=:seat:uaccess:
-      G:seat
-      G:uaccess
-      Q:seat
-      Q:uaccess
-      EOF
-        mv -f "$session/run/udev/data/c13:64.$$" "$session/run/udev/data/c13:64"
-      fi
-      if [[ ! -f "$session/run/udev/data/c13:65" ]]; then
-        cat > "$session/run/udev/data/c13:65.$$" <<'EOF'
-      S:input/by-path/platform-waycompose-event-mouse
-      I:1000003
-      E:ID_INPUT=1
-      E:ID_INPUT_MOUSE=1
-      E:ID_PATH=platform-waycompose-input
-      E:ID_PATH_TAG=platform-waycompose-input
-      E:ID_FOR_SEAT=input-platform-waycompose-input
-      E:ID_SEAT=seat0
-      E:LIBINPUT_DEVICE_GROUP=6/1af4/2:waycompose/input1
-      E:TAGS=:seat:uaccess:
-      E:CURRENT_TAGS=:seat:uaccess:
-      G:seat
-      G:uaccess
-      Q:seat
-      Q:uaccess
-      EOF
-        mv -f "$session/run/udev/data/c13:65.$$" "$session/run/udev/data/c13:65"
-      fi
-      if [[ ! -f "$session/run/udev/data/+input:input0" ]]; then
-        cat > "$session/run/udev/data/+input:input0.$$" <<'EOF'
-      I:1000004
-      E:ID_INPUT=1
-      E:ID_INPUT_KEYBOARD=1
-      E:ID_PATH=platform-waycompose-input
-      E:ID_PATH_TAG=platform-waycompose-input
-      E:ID_FOR_SEAT=input-platform-waycompose-input
-      E:ID_SEAT=seat0
-      E:TAGS=:seat:
-      E:CURRENT_TAGS=:seat:
-      G:seat
-      Q:seat
-      EOF
-        mv -f "$session/run/udev/data/+input:input0.$$" "$session/run/udev/data/+input:input0"
-      fi
-      if [[ ! -f "$session/run/udev/data/+input:input1" ]]; then
-        cat > "$session/run/udev/data/+input:input1.$$" <<'EOF'
-      I:1000005
-      E:ID_INPUT=1
-      E:ID_INPUT_MOUSE=1
-      E:ID_PATH=platform-waycompose-input
-      E:ID_PATH_TAG=platform-waycompose-input
-      E:ID_FOR_SEAT=input-platform-waycompose-input
-      E:ID_SEAT=seat0
-      E:TAGS=:seat:
-      E:CURRENT_TAGS=:seat:
-      G:seat
-      Q:seat
-      EOF
-        mv -f "$session/run/udev/data/+input:input1.$$" "$session/run/udev/data/+input:input1"
-      fi
-      touch "$session/run/udev/control" \
-        "$session/run/udev/tags/seat/c226:0" \
-        "$session/run/udev/tags/seat/c13:64" \
-        "$session/run/udev/tags/seat/c13:65" \
-        "$session/run/udev/tags/seat/+input:input0" \
-        "$session/run/udev/tags/seat/+input:input1" \
-        "$session/run/udev/tags/master-of-seat/c226:0" \
-        "$session/run/udev/tags/uaccess/c226:0" \
-        "$session/run/udev/tags/uaccess/c226:128" \
-        "$session/run/udev/tags/uaccess/c13:64" \
-        "$session/run/udev/tags/uaccess/c13:65" 2>/dev/null || true
-
-      passwd_tmp="$session/gnome-passwd.$$"
-      cat "${gnomeSysroot}/etc/passwd" > "$passwd_tmp"
-      if [[ "$uid" != "0" ]]; then
-        printf '%s:x:%s:%s:%s:/home/user:/bin/bash\n' \
-          "$user" "$uid" "$gid" "$user" >> "$passwd_tmp"
-      fi
-      mv -f "$passwd_tmp" "$session/gnome-passwd"
-      group_tmp="$session/gnome-group.$$"
-      cat "${gnomeSysroot}/etc/group" > "$group_tmp"
-      if [[ "$gid" != "0" ]]; then
-        printf '%s:x:%s:%s\n' \
-          "$group" "$gid" "$user" >> "$group_tmp"
-      fi
-      mv -f "$group_tmp" "$session/gnome-group"
-      shadow_tmp="$session/gnome-shadow.$$"
-      cat "${gnomeSysroot}/etc/shadow" > "$shadow_tmp"
-      if [[ "$uid" != "0" ]]; then
-        printf '%s:!:20000:0:99999:7:::\n' "$user" >> "$shadow_tmp"
-      fi
-      mv -f "$shadow_tmp" "$session/gnome-shadow"
-
-      write_host_resolv_conf() {
-        local dest="$1"
-        local tmp="$dest.$$"
-        : > "$tmp"
-        local src=""
-        if [[ -r /private/var/run/resolv.conf ]]; then
-          src=/private/var/run/resolv.conf
-        elif [[ -r /etc/resolv.conf ]]; then
-          src=/etc/resolv.conf
-        fi
-        if [[ -n "$src" ]]; then
-          awk '/^[[:space:]]*(nameserver|search|domain|options)[[:space:]]+/ { print }' "$src" > "$tmp" 2>/dev/null || true
-        fi
-        if ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' "$tmp" 2>/dev/null; then
-          local scutil_bin=""
-          if [[ -x /usr/sbin/scutil ]]; then
-            scutil_bin=/usr/sbin/scutil
-          elif command -v scutil >/dev/null 2>&1; then
-            scutil_bin=$(command -v scutil)
-          fi
-          if [[ -n "$scutil_bin" ]]; then
-            "$scutil_bin" --dns 2>/dev/null | awk '/nameserver\[[0-9]+\][[:space:]]*:[[:space:]]*/ { ns = $NF; if (ns != "" && !seen[ns]++) print "nameserver " ns }' > "$tmp" || true
-          fi
-        fi
-        if ! grep -qE '^[[:space:]]*nameserver[[:space:]]+' "$tmp" 2>/dev/null; then
-          printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$tmp"
-        fi
-        chmod 644 "$tmp" 2>/dev/null || true
-        mv -f "$tmp" "$dest"
-      }
-      write_host_resolv_conf "$session/resolv.conf"
-
-      guest_runtime="/run/user/$uid"
-      export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
-      export XDG_CONFIG_HOME=/home/user/.config
-      export XDG_DATA_HOME=/home/user/.local/share
-      export XDG_STATE_HOME=/home/user/.local/state
-      export XDG_CACHE_HOME=/home/user/.cache
-      export XDG_DATA_DIRS="${gnomeDataDirs}"
-      export XDG_CONFIG_DIRS="${gnomeConfigDirs}"
-      export GIO_EXTRA_MODULES="${gnomeGioExtraModules}"
-      export GI_TYPELIB_PATH="${gnomeTypelibPath}"
-      export NIX_GSETTINGS_OVERRIDES_DIR="${gnomeGSettingsOverrides}/share/gsettings-schemas/waycompose-gnome-overrides/glib-2.0/schemas"
-      export XCURSOR_THEME="''${XCURSOR_THEME:-Adwaita}"
-      export XCURSOR_SIZE="''${XCURSOR_SIZE:-24}"
-      export XKB_CONFIG_ROOT="${guestApps.xkeyboard_config}/share/X11/xkb"
-      export XDG_SEAT="''${XDG_SEAT:-seat0}"
-      export XDG_VTNR="''${XDG_VTNR:-0}"
-      if [[ -n "''${XDG_SESSION_ID:-}" ]]; then
-        export XDG_SESSION_ID
-      elif [[ -f "$session/run/waycompose-session-id" ]]; then
-        export XDG_SESSION_ID="$(tr -d '\r\n' < "$session/run/waycompose-session-id")"
-      else
-        export XDG_SESSION_ID=1
-      fi
-      export XDG_SESSION_CLASS="''${XDG_SESSION_CLASS:-user}"
-      export XDG_SESSION_TYPE=wayland
-      export XDG_SESSION_DESKTOP=gnome
-      export XDG_CURRENT_DESKTOP=GNOME
-      export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
-      # Shell and its CLI must use the guest bus, even from a host D-Bus session.
-      export DBUS_SESSION_BUS_ADDRESS="unix:path=$guest_runtime/bus"
-      export HL_MAX_USER_NAMESPACES="''${HL_MAX_USER_NAMESPACES:-0}"
-      if [[ "''${HL_VIRTUAL_ROOT:-0}" != "1" && "''${WAYLAND_DISPLAY:-}" != "/run/waycompose-host/"* ]]; then
-        if [[ -S "$gnome_runtime/wayland-0" ]]; then
-          export WAYLAND_DISPLAY=wayland-0
-        else
-          unset WAYLAND_DISPLAY
-        fi
-      fi
-      if [[ -z "''${HL_CONTAINER_SOCKET:-}" && -S "$session/wc-hl-gnome.mgr.sock" ]]; then
-        export HL_CONTAINER_SOCKET="$session/wc-hl-gnome.mgr.sock"
-      fi
-      if [[ -z "''${WC_HL_PRIME:-}" && -S "$session/wayland-0.prime" ]]; then
-        export WC_HL_PRIME="$session/wayland-0.prime"
-      fi
-      if [[ -z "''${WC_HL_RELAY:-}" && -S "$session/sv-gpu.relay" ]]; then
-        export WC_HL_RELAY="$session/sv-gpu.relay"
-      fi
-      if [[ -z "''${SV_SOCKET:-}" && -S "$session/sv-gpu" ]]; then
-        export SV_SOCKET="/run/waycompose-host/sv-gpu"
-      fi
-      if [[ -z "''${SV_BELL:-}" && -S "$session/sv-gpu.bell" ]]; then
-        export SV_BELL="/run/waycompose-host/sv-gpu.bell"
-      fi
-      export SYSTEMD_UNIT_PATH="$guest_runtime/systemd/user:/etc/systemd/user:/usr/lib/systemd/user"
-      export MUTTER_DEBUG_DUMMY_MODE_SPECS="''${HL_GNOME_RES:-1280x800}"
-      export PIPEWIRE_CONFIG_DIR=/etc/pipewire
-      export SPA_PLUGIN_DIR="${guestApps.pipewire}/lib/spa-0.2"
-      export PIPEWIRE_MODULE_DIR="${guestApps.pipewire}/lib/pipewire-0.3"
-      export WIREPLUMBER_MODULE_DIR="${guestApps.wireplumber}/lib/wireplumber-0.5"
-      export WIREPLUMBER_DATA_DIR="${guestApps.wireplumber}/share/wireplumber"
-      export WIREPLUMBER_CONFIG_DIR="${guestApps.wireplumber}/share/wireplumber"
-      export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-      export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-      export TERMINFO_DIRS="/usr/share/terminfo:${native.ncurses}/share/terminfo"
-      export TERM="''${TERM:-xterm-256color}"
-      export LANG="''${LANG:-C.UTF-8}" LC_ALL="''${LC_ALL:-C.UTF-8}"
-      # Keep macOS host PATH untouched; pass Linux guest_path only into `hl`
-      # via guest coreutils `env` so host tools never resolve Linux aarch64 ELFs.
-      export HL_BINFMT_MIRROR_ROOT="$session/binfmt"
-      export HL_ELF_TRAMPOLINE="${hlContainerTools}/bin/wc-elf-trampoline"
-      export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
-      guest_path="${gnomePath}"
-
-      unset DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES
-      unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
-        LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
-      export SV_DRM_NODE=/dev/dri/renderD128
-
-      timeout_args=()
-      if [[ -n "''${HL_TIMEOUT:-}" ]]; then
-        timeout_args=(--timeout "$HL_TIMEOUT")
-      fi
-
-      binds=(
-        --bind "${gnomeSysroot}/home:/home:ro"
-        --bind "$HOME:/home/user"
-        --bind "$session/run:/run"
-        --bind "$gnome_runtime:$guest_runtime"
-        --bind "$session:/run/waycompose-host:ro"
-        --bind "$session/shm:/dev/shm"
-        --bind "$session/tmp:/tmp"
-        --bind "$session/tmp:/var/tmp"
-        --bind "$session/var/lib:/var/lib"
-        --bind "${gnomeSysroot}/dev/dri:/dev/dri:ro"
-        --bind "${gnomeSysroot}/dev/input:/dev/input:ro"
-        --bind "${gnomeSysroot}/sys:/sys:ro"
-        --bind "$sys_cpu:/sys/devices/system/cpu:ro"
-        --bind "${gnomeSysroot}/run/opengl-driver:/run/opengl-driver:ro"
-        --bind "${gnomeSysroot}/etc:/etc:ro"
-        --bind "$session/gnome-passwd:/etc/passwd:ro"
-        --bind "$session/gnome-group:/etc/group:ro"
-        --bind "$session/gnome-shadow:/etc/shadow:ro"
-        --bind "$session/resolv.conf:/etc/resolv.conf:ro"
-        --bind "${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro"
-        --bind "${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt:/etc/ssl/certs/ca-bundle.crt:ro"
-        --bind "${gnomeSysroot}/usr:/usr:ro"
-        --bind "${gnomeSysroot}/bin:/bin:ro"
-        --bind "/nix/store:/nix/store:ro"
-      )
-      if [[ -d "$session/pulse" ]]; then
-        mkdir -p "$gnome_runtime/pulse"
-        binds+=(--bind "$session/pulse:$guest_runtime/pulse")
-      fi
-
-      exec ${hl}/bin/hl "''${timeout_args[@]}" \
-        --audio-backend null --fs-mode=rooted --isolated --sysroot ${gnomeSysroot} \
-        --guest-home /home/user --guest-cwd /home/user \
-        "''${binds[@]}" \
-        ${guestApps.coreutils}/bin/env -- PATH="$guest_path" \
-        "$@"
-    '';
-  };
+  # processes sharing the same container /run, /tmp, /var/lib, and /dev/shm via
+  # the native Rust `wc-dsl-launch` binary (preserving Mach-O ad-hoc signature).
+  gnomeRunner = pkgs.runCommand "wc-hl-gnome-runner" { } ''
+    mkdir -p "$out/bin" "$out/share/darwin-subsystem-linux"
+    cp ${hlContainerTools}/bin/wc-dsl-launch "$out/bin/wc-dsl-launch"
+    ln -s wc-dsl-launch "$out/bin/wc-hl-gnome-runner"
+    cp ${gnomeContainerConf} "$out/share/darwin-subsystem-linux/gnome-container.conf"
+  '';
 
   # Product interactive launcher for MacBook Neo ARM64:
   # 1. Container root (HL_VIRTUAL_ROOT=1): systemd-tmpfiles (creates root-owned
@@ -1581,15 +1630,18 @@ let
         chmod 700 "$session" 2>/dev/null || true
       fi
 
-      # Keep GNOME's container XDG_RUNTIME_DIR isolated under $session/gnome-runtime
-      # so systemd --user's dbus.socket and cleanup never unlink or overwrite the
-      # live host $session/bus owned by org.waycompose.session-services.
-      gnome_runtime="$session/gnome-runtime"
-      mgr_sock="$session/wc-hl-gnome.mgr.sock"
-      bridge_sock="$session/gnome-window-bridge.sock"
+      # Keep GNOME's container state isolated under $session/gnome/{run,tmp,shm,runtime,var/lib,binfmt}
+      # so GNOME and KDE can run simultaneously without colliding on D-Bus, X11, PipeWire,
+      # resolv.conf, binfmt, or host $session/bus owned by org.waycompose.session-services.
+      user=$(id -un)
+      gnome_root="$session/gnome"
+      gnome_runtime="$gnome_root/runtime"
+      mgr_sock="$gnome_root/wc-hl-gnome.mgr.sock"
+      bridge_sock="$gnome_root/gnome-window-bridge.sock"
       gnome_res="''${HL_GNOME_RES:-1280x800}"
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
-      mkdir -p "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
+      mkdir -p "$gnome_root"/{run/dbus,tmp,shm,runtime,var/lib,binfmt} \
+               "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
                "$gnome_runtime/systemd/user/org.gnome.Shell@wayland.service.d"
       chmod 700 "$gnome_runtime" 2>/dev/null || true
 
@@ -1619,8 +1671,10 @@ let
 
       rm -f "$mgr_sock" \
             "$bridge_sock" \
-            "$session/run/waycompose-session-id" \
-            "$session/run/dbus/system_bus_socket" \
+            "$gnome_root/run/waycompose-session-id" \
+            "$gnome_root/run/waycompose-systemd1-ready" \
+            "$gnome_root/run/dbus/system_bus_socket" \
+            "$gnome_root/tmp/.X11-unix/X0" "$gnome_root/tmp/.X0-lock" \
             "$gnome_runtime/bus" \
             "$gnome_runtime/wayland-0" "$gnome_runtime/wayland-0.lock" \
             "$gnome_runtime/pipewire-0" "$gnome_runtime/pipewire-0.lock" \
@@ -1629,9 +1683,13 @@ let
       mgr_args=(
         --socket "$mgr_sock"
         --name gnome
-        --sync-macos-apps "$HOME/.local/share"
-        --launcher-bin /usr/bin/wc-macos-app-launch
       )
+      if [[ "''${HL_DISABLE_MACOS_APPS:-0}" != "1" && "''${HL_GNOME_HEADLESS:-0}" != "1" ]]; then
+        mgr_args+=(
+          --sync-macos-apps "$HOME/.local/share"
+          --launcher-bin /usr/bin/wc-macos-app-launch
+        )
+      fi
       if [[ "$kms_mode" == "1" && -S "$session/wayland-0" ]]; then
         mgr_args+=(
           --kms-wayland-socket "$session/wayland-0"
@@ -1642,9 +1700,9 @@ let
       fi
 
       ${hlContainerTools}/bin/wc-hl-manager "''${mgr_args[@]}" \
-        >"$session/hl-gnome-manager.log" 2>&1 &
+        >"$gnome_root/hl-gnome-manager.log" 2>&1 &
       mgr_pid=$!
-      echo "$mgr_pid" > "$session/wc-hl-gnome.mgr.pid"
+      echo "$mgr_pid" > "$gnome_root/wc-hl-gnome.mgr.pid"
 
       bridge_pid= hw_dbus_pid= sysdbus_pid= systemd1_pid= logind_pid= session_leader_pid= accounts_pid= upower_pid= polkit_pid= systemd_pid= session_pid=
       cleanup() {
@@ -1671,13 +1729,13 @@ let
         for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
         done
-        rm -f "$session/wc-hl-gnome.mgr.pid" "$mgr_sock" "$bridge_sock" \
-              "$session/run/waycompose-session-id" \
-              "$session/run/waycompose-systemd1-ready" \
-              "$session/run/dbus/system_bus_socket" \
-              "$gnome_runtime/bus" \
-              "$gnome_runtime/pipewire-0" "$gnome_runtime/pipewire-0.lock" \
-              "$gnome_runtime/pipewire-0-manager" "$gnome_runtime/pipewire-0-manager.lock"
+        # Clean ONLY GNOME's isolated container subdir, leaving host $session and $session/kde intact.
+        chmod -R u+rwx -- "$gnome_root" 2>/dev/null || true
+        rm -rf -- "$gnome_root/run" "$gnome_root/tmp" "$gnome_root/shm" "$gnome_root/runtime" "$gnome_root/binfmt"
+        rm -f "$gnome_root/wc-hl-gnome.mgr.pid" "$mgr_sock" "$bridge_sock"
+        if [[ "$status" == "0" ]]; then
+          rm -rf -- "$gnome_root"
+        fi
         exit "$status"
       }
       trap cleanup EXIT
@@ -1696,8 +1754,14 @@ let
       fi
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
-      export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
-      export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+      export SHELL=/bin/bash
+      export USER="$user" LOGNAME="$user"
+      if [[ -d "$session/pulse" ]]; then
+        export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+        export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+      else
+        unset PULSE_SERVER PULSE_COOKIE
+      fi
       [[ -S "$session/wayland-0.prime" ]] && export WC_HL_PRIME="$session/wayland-0.prime"
       [[ -S "$session/sv-gpu.relay" ]] && export WC_HL_RELAY="$session/sv-gpu.relay"
       [[ -S "$session/sv-gpu" ]] && export SV_SOCKET="/run/waycompose-host/sv-gpu"
@@ -1707,29 +1771,29 @@ let
       #    create root-owned /tmp/.X11-unix (01777) and standard tmpfiles.
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.systemd}/bin/systemd-tmpfiles --create --prefix=/tmp \
-        >"$session/hl-gnome-tmpfiles.log" 2>&1 || true
+        >"$gnome_root/hl-gnome-tmpfiles.log" 2>&1 || true
 
       # 2. Container root system D-Bus daemon (/run/dbus/system_bus_socket).
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.dbus}/bin/dbus-daemon --config-file=/etc/dbus-1/system.conf \
         --nofork --nopidfile \
-        >"$session/hl-gnome-system-dbus.log" 2>&1 &
+        >"$gnome_root/hl-gnome-system-dbus.log" 2>&1 &
       sysdbus_pid=$!
       for _ in $(seq 1 100); do
-        [[ -S "$session/run/dbus/system_bus_socket" ]] && break
+        [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] && break
         kill -0 "$sysdbus_pid" 2>/dev/null || break
         sleep 0.05
       done
-      [[ -S "$session/run/dbus/system_bus_socket" ]] || {
+      [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] || {
         echo "darwin-subsystem-linux-gnome: system dbus-daemon did not create /run/dbus/system_bus_socket" >&2
         exit 1
       }
 
       # Own both names before Shell initializes its NMClient and BlueZ proxies.
-      hw_log="$session/hl-gnome-hw-dbus.log"
+      hw_log="$gnome_root/hl-gnome-hw-dbus.log"
       : > "$hw_log"
       ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$session/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+        --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
       hw_dbus_pid=$!
       for _ in $(seq 1 100); do
         grep -qx ready "$hw_log" && break
@@ -1744,14 +1808,14 @@ let
       #     unmodified systemd-logind's StartUnit / StartTransientUnit calls
       #     (user-runtime-dir@.service, user@.service, session-*.scope)
       #     succeed cleanly without a PID 1 systemd.
-      rm -f "$session/run/waycompose-systemd1-ready"
+      rm -f "$gnome_root/run/waycompose-systemd1-ready"
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
         /run/waycompose-systemd1-ready \
-        >"$session/hl-gnome-systemd1.log" 2>&1 &
+        >"$gnome_root/hl-gnome-systemd1.log" 2>&1 &
       systemd1_pid=$!
       for _ in $(seq 1 80); do
-        [[ -f "$session/run/waycompose-systemd1-ready" ]] && break
+        [[ -f "$gnome_root/run/waycompose-systemd1-ready" ]] && break
         kill -0 "$systemd1_pid" 2>/dev/null || break
         sleep 0.05
       done
@@ -1759,22 +1823,22 @@ let
       # 3. Container root system daemons GNOME talks to on the system bus.
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.systemd}/lib/systemd/systemd-logind \
-        >"$session/hl-gnome-logind.log" 2>&1 &
+        >"$gnome_root/hl-gnome-logind.log" 2>&1 &
       logind_pid=$!
 
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.accountsservice}/libexec/accounts-daemon \
-        >"$session/hl-gnome-accounts.log" 2>&1 &
+        >"$gnome_root/hl-gnome-accounts.log" 2>&1 &
       accounts_pid=$!
 
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.upower}/libexec/upowerd \
-        >"$session/hl-gnome-upower.log" 2>&1 &
+        >"$gnome_root/hl-gnome-upower.log" 2>&1 &
       upower_pid=$!
 
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.polkit.out}/lib/polkit-1/polkitd --no-debug \
-        >"$session/hl-gnome-polkit.log" 2>&1 &
+        >"$gnome_root/hl-gnome-polkit.log" 2>&1 &
       polkit_pid=$!
 
       # 3b. Register an active login1.Session on seat0 (CanGraphical=yes, CanTTY=no)
@@ -1792,15 +1856,15 @@ let
         HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
           ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-logind-session.mjs \
           "$uid" /run/waycompose-session-id \
-          >"$session/hl-gnome-session-leader.log" 2>&1 &
+          >"$gnome_root/hl-gnome-session-leader.log" 2>&1 &
         session_leader_pid=$!
         for _ in $(seq 1 100); do
-          [[ -s "$session/run/waycompose-session-id" ]] && break
+          [[ -s "$gnome_root/run/waycompose-session-id" ]] && break
           kill -0 "$session_leader_pid" 2>/dev/null || break
           sleep 0.05
         done
-        if [[ -s "$session/run/waycompose-session-id" ]]; then
-          export XDG_SESSION_ID="$(tr -d '\r\n' < "$session/run/waycompose-session-id")"
+        if [[ -s "$gnome_root/run/waycompose-session-id" ]]; then
+          export XDG_SESSION_ID="$(tr -d '\r\n' < "$gnome_root/run/waycompose-session-id")"
           export XDG_VTNR=0
           for d in \
             "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
@@ -1818,12 +1882,24 @@ let
       # 4. User session: unmodified systemd --user (PID > 1, since system
       #    daemons already claimed vpid 1) + unmodified gnome-session.
       guest_mgr_sock="/run/waycompose-host/wc-hl-gnome.mgr.sock"
+      systemd_env_args=(
+        "HL_CONTAINER_SOCKET=$guest_mgr_sock"
+        "SHELL=/bin/bash"
+        "USER=$user"
+        "LOGNAME=$user"
+      )
+      if [[ -d "$session/pulse" ]]; then
+        systemd_env_args+=(
+          "PULSE_SERVER=unix:/run/user/$uid/pulse/native"
+          "PULSE_COOKIE=/run/user/$uid/pulse/cookie"
+        )
+      fi
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.coreutils}/bin/env \
-          HL_CONTAINER_SOCKET="$guest_mgr_sock" \
+          "''${systemd_env_args[@]}" \
         ${guestApps.systemd}/lib/systemd/systemd --user \
         --log-level=info --log-target=console \
-        >"$session/hl-gnome-systemd-user.log" 2>&1 &
+        >"$gnome_root/hl-gnome-systemd-user.log" 2>&1 &
       systemd_pid=$!
 
       for _ in $(seq 1 150); do
@@ -1836,20 +1912,31 @@ let
         exit 1
       }
 
+      # Propagate PulseAudio (macOS CoreAudio devices), shell/identity, and KMS seat
+      # variables into systemd --user and D-Bus activation environments so gnome-shell
+      # and gnome-control-center enumerate all attached macOS CoreAudio devices directly.
+      set_env_args=("''${systemd_env_args[@]}")
       if [[ "$kms_mode" == "1" && -n "''${XDG_SESSION_ID:-}" ]]; then
-        for _ in $(seq 1 40); do
-          if ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-              ${guestApps.systemd}/bin/systemctl --user set-environment \
-                "XDG_SESSION_ID=$XDG_SESSION_ID" \
-                XDG_SEAT=seat0 \
-                XDG_VTNR=0 \
-              >/dev/null 2>&1; then
-            break
-          fi
-          kill -0 "$systemd_pid" 2>/dev/null || break
-          sleep 0.05
-        done
+        set_env_args+=(
+          "XDG_SESSION_ID=$XDG_SESSION_ID"
+          "XDG_SEAT=seat0"
+          "XDG_VTNR=0"
+        )
       fi
+      for _ in $(seq 1 40); do
+        if ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
+            ${guestApps.systemd}/bin/systemctl --user set-environment \
+              "''${set_env_args[@]}" \
+            >/dev/null 2>&1; then
+          break
+        fi
+        kill -0 "$systemd_pid" 2>/dev/null || break
+        sleep 0.05
+      done
+      ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
+        ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
+          "''${set_env_args[@]}" \
+        >/dev/null 2>&1 || true
 
       if [[ "$kms_mode" == "1" ]]; then
         echo "Starting GNOME 50.4 session (native Virtual KMS + systemd-logind seat0)..." >&2
@@ -1870,13 +1957,13 @@ let
               --bridge-socket "$bridge_sock" \
               --dbus-socket "$gnome_runtime/bus"
           fi
-        ) >"$session/hl-gnome-window-bridge.log" 2>&1 &
+        ) >"$gnome_root/hl-gnome-window-bridge.log" 2>&1 &
         bridge_pid=$!
       fi
 
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.coreutils}/bin/env \
-          HL_CONTAINER_SOCKET="$guest_mgr_sock" \
+          "''${systemd_env_args[@]}" \
         ${guestApps.gnome-session}/bin/gnome-session --session=gnome "$@" &
       session_pid=$!
       rc=0
@@ -1982,12 +2069,15 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
-      mkdir -p "$T/run/gnome-runtime/systemd/user/org.gnome.Shell@.service.d" \
-               "$T/run/gnome-runtime/systemd/user/org.gnome.Shell@wayland.service.d"
-      chmod 700 "$T/run/gnome-runtime"
+      gnome_root="$T/run/gnome"
+      gnome_runtime="$gnome_root/runtime"
+      mkdir -p "$gnome_root"/{run/dbus,tmp,shm,runtime,var/lib,binfmt} \
+               "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
+               "$gnome_runtime/systemd/user/org.gnome.Shell@wayland.service.d"
+      chmod 700 "$gnome_runtime"
       for d in \
-        "$T/run/gnome-runtime/systemd/user/org.gnome.Shell@.service.d" \
-        "$T/run/gnome-runtime/systemd/user/org.gnome.Shell@wayland.service.d"; do
+        "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
+        "$gnome_runtime/systemd/user/org.gnome.Shell@wayland.service.d"; do
         cat > "$d/20-waycompose-headless.conf" <<'EOF'
       [Service]
       StandardOutput=inherit
@@ -2022,7 +2112,7 @@ let
       [[ -S "$T/run/sv-gpu" && -S "$T/run/sv-gpu.relay" ]] || { echo "sv-guest wayland did not create sv-gpu" >&2; exit 1; }
       ''}
 
-      mgr_sock="$T/run/wc-hl-gnome.mgr.sock"
+      mgr_sock="$gnome_root/wc-hl-gnome.mgr.sock"
       ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name gnome-test >"$T/mgr.log" 2>&1 & mgr=$!
       for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; sleep 0.05; done
       [[ -S "$mgr_sock" ]]
@@ -2042,13 +2132,13 @@ let
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.dbus}/bin/dbus-daemon --config-file=/etc/dbus-1/system.conf \
         --nofork --nopidfile >"$T/sysdbus.log" 2>&1 & sysdbus=$!
-      for _ in $(seq 1 100); do [[ -S "$T/run/run/dbus/system_bus_socket" ]] && break; kill -0 "$sysdbus" 2>/dev/null || break; sleep 0.05; done
-      [[ -S "$T/run/run/dbus/system_bus_socket" ]]
+      for _ in $(seq 1 100); do [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] && break; kill -0 "$sysdbus" 2>/dev/null || break; sleep 0.05; done
+      [[ -S "$gnome_root/run/dbus/system_bus_socket" ]]
 
       # Own NetworkManager / BlueZ / PowerProfiles before Shell initializes proxies.
       : > "$T/hw-dbus.log"
       ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$T/run/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+        --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
       for _ in $(seq 1 100); do
         grep -qx ready "$T/hw-dbus.log" && break
         kill -0 "$hw_dbus" 2>/dev/null || break
@@ -2057,16 +2147,16 @@ let
 
       # Own org.freedesktop.systemd1 on the system bus before systemd-logind starts
       # so D-Bus activation does not fall through to /bin/false (exit status 1).
-      rm -f "$T/run/run/waycompose-systemd1-ready"
+      rm -f "$gnome_root/run/waycompose-systemd1-ready"
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
         /run/waycompose-systemd1-ready >"$T/systemd1.log" 2>&1 & systemd1=$!
       for _ in $(seq 1 80); do
-        [[ -f "$T/run/run/waycompose-systemd1-ready" ]] && break
+        [[ -f "$gnome_root/run/waycompose-systemd1-ready" ]] && break
         kill -0 "$systemd1" 2>/dev/null || break
         sleep 0.05
       done
-      [[ -f "$T/run/run/waycompose-systemd1-ready" ]] || { echo "wc-systemd1-shim did not become ready" >&2; exit 1; }
+      [[ -f "$gnome_root/run/waycompose-systemd1-ready" ]] || { echo "wc-systemd1-shim did not become ready" >&2; exit 1; }
 
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.systemd}/lib/systemd/systemd-logind >"$T/logind.log" 2>&1 & logind=$!
@@ -2083,8 +2173,8 @@ let
           HL_CONTAINER_SOCKET="$guest_mgr_sock" \
         ${guestApps.systemd}/lib/systemd/systemd --user --log-level=info --log-target=console \
         >"$T/systemd-user.log" 2>&1 & systemd_u=$!
-      for _ in $(seq 1 150); do [[ -S "$T/run/gnome-runtime/bus" ]] && break; kill -0 "$systemd_u" 2>/dev/null || break; sleep 0.1; done
-      [[ -S "$T/run/gnome-runtime/bus" ]]
+      for _ in $(seq 1 150); do [[ -S "$gnome_runtime/bus" ]] && break; kill -0 "$systemd_u" 2>/dev/null || break; sleep 0.1; done
+      [[ -S "$gnome_runtime/bus" ]]
 
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.coreutils}/bin/env \

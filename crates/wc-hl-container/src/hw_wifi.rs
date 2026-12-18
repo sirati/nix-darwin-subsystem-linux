@@ -32,10 +32,14 @@ pub const NM_SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 pub const NM_SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
 pub const NM_SETTINGS_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 pub const NM_ACTIVE_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+pub const NM_IP4_CONFIG_IFACE: &str = "org.freedesktop.NetworkManager.IP4Config";
 
 pub const NM_WIFI_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
 pub const NM_ETH_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/2";
 pub const NM_VPN_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/3";
+pub const NM_WIFI_IP4_CONFIG_PATH: &str = "/org/freedesktop/NetworkManager/IP4Config/1";
+
+pub const NM_DEVICE_CAP_NM_SUPPORTED: u32 = 0x0000_0001;
 
 pub const DBUS_PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
 pub const DBUS_INTROSPECT_IFACE: &str = "org.freedesktop.DBus.Introspectable";
@@ -287,6 +291,39 @@ pub const fn channel_to_freq_mhz(channel: i64) -> u32 {
     }
 }
 
+/// Map Wi-Fi channel number with an optional CoreWLAN band hint (`1` = 2.4 GHz, `2` = 5 GHz, `3` = 6 GHz).
+pub const fn channel_to_freq_mhz_with_band(channel: i64, band_hint: Option<u8>) -> u32 {
+    if matches!(band_hint, Some(3)) && channel >= 1 && channel <= 233 {
+        (5950 + channel * 5) as u32
+    } else {
+        channel_to_freq_mhz(channel)
+    }
+}
+
+/// Convert a dotted-quad IPv4 address string to NetworkManager's host-endian `in_addr.s_addr` `u32`.
+pub fn ipv4_to_nm_u32(addr: &str) -> Option<u32> {
+    let ip: std::net::Ipv4Addr = addr.trim().parse().ok()?;
+    Some(u32::from_ne_bytes(ip.octets()))
+}
+
+/// Convert a dotted-quad IPv4 netmask (e.g. `"255.255.255.0"`) to a CIDR prefix length (`24`).
+pub fn netmask_to_prefix(mask: &str) -> u32 {
+    mask.trim()
+        .parse::<std::net::Ipv4Addr>()
+        .map(|ip| u32::from(ip).leading_ones())
+        .unwrap_or(24)
+}
+
+/// Active IPv4 configuration exposed via `org.freedesktop.NetworkManager.IP4Config`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ip4ConfigInfo {
+    pub address: String,
+    pub prefix: u32,
+    pub gateway: String,
+    pub nameservers: Vec<String>,
+    pub domains: Vec<String>,
+}
+
 /// Deterministic UUID string derived from an SSID for stable `Settings.Connection` identities.
 pub fn deterministic_uuid_for_ssid(ssid: &str) -> String {
     // FNV-1a 128-bit hash formatted as RFC 4122 v5-like UUID (no external crates).
@@ -406,6 +443,7 @@ pub struct WifiState {
     pub bitrate_kbps: u32,
     pub active_ssid: Option<String>,
     pub active_bssid: Option<String>,
+    pub ip4_config: Option<Ip4ConfigInfo>,
     pub ethernet_connected: bool,
     pub tailscale_vpn_active: bool,
     pub access_points: Vec<AccessPointInfo>,
@@ -425,6 +463,7 @@ impl Default for WifiState {
             bitrate_kbps: 0,
             active_ssid: None,
             active_bssid: None,
+            ip4_config: None,
             ethernet_connected: false,
             tailscale_vpn_active: false,
             access_points: Vec::new(),
@@ -440,11 +479,13 @@ impl WifiState {
             self.device_state = NmDeviceState::Unavailable;
             self.active_ssid = None;
             self.active_bssid = None;
+            self.ip4_config = None;
             self.bitrate_kbps = 0;
         } else if self.active_ssid.is_some() {
             self.device_state = NmDeviceState::Activated;
         } else {
             self.device_state = NmDeviceState::Disconnected;
+            self.ip4_config = None;
         }
 
         let any_link =
@@ -469,7 +510,7 @@ impl WifiState {
 /// Asynchronous event pushed from the host backend (0 Hz idle polling).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WifiEvent {
-    StateChanged(WifiState),
+    StateChanged(Box<WifiState>),
     ScanCompleted(Vec<AccessPointInfo>),
     PowerChanged(bool),
     SsidChanged(Option<String>),
@@ -633,6 +674,13 @@ impl MockWifiBackend {
             bitrate_kbps: 866_700,
             active_ssid: Some("HomeNet-5G".to_string()),
             active_bssid: Some("AA:BB:CC:11:22:33".to_string()),
+            ip4_config: Some(Ip4ConfigInfo {
+                address: "192.168.1.42".to_string(),
+                prefix: 24,
+                gateway: "192.168.1.1".to_string(),
+                nameservers: vec!["1.1.1.1".to_string()],
+                domains: Vec::new(),
+            }),
             ethernet_connected: false,
             tailscale_vpn_active: false,
             access_points: vec![ap1.clone()],
@@ -759,7 +807,7 @@ impl WifiBackend for MockWifiBackend {
         g.state.recompute_derived_states();
         Self::broadcast(&mut g, WifiEvent::PowerChanged(enabled));
         let snap = g.state.clone();
-        Self::broadcast(&mut g, WifiEvent::StateChanged(snap));
+        Self::broadcast(&mut g, WifiEvent::StateChanged(Box::new(snap)));
         Ok(enabled)
     }
 
@@ -804,13 +852,22 @@ impl WifiBackend for MockWifiBackend {
         g.state.active_ssid = Some(ap.ssid.clone());
         g.state.active_bssid = Some(ap.bssid.clone());
         g.state.bitrate_kbps = ap.max_bitrate_kbps;
+        if g.state.ip4_config.is_none() {
+            g.state.ip4_config = Some(Ip4ConfigInfo {
+                address: "192.168.1.42".to_string(),
+                prefix: 24,
+                gateway: "192.168.1.1".to_string(),
+                nameservers: vec!["1.1.1.1".to_string()],
+                domains: Vec::new(),
+            });
+        }
         g.state.connectivity = NetworkConnectivity::Full;
         g.state.recompute_derived_states();
 
         let snap = g.state.clone();
         Self::broadcast(&mut g, WifiEvent::SsidChanged(Some(ap.ssid)));
         Self::broadcast(&mut g, WifiEvent::BssidChanged(Some(ap.bssid)));
-        Self::broadcast(&mut g, WifiEvent::StateChanged(snap.clone()));
+        Self::broadcast(&mut g, WifiEvent::StateChanged(Box::new(snap.clone())));
         Ok(snap)
     }
 
@@ -818,6 +875,7 @@ impl WifiBackend for MockWifiBackend {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.state.active_ssid = None;
         g.state.active_bssid = None;
+        g.state.ip4_config = None;
         g.state.bitrate_kbps = 0;
         if !g.state.ethernet_connected && !g.state.tailscale_vpn_active {
             g.state.connectivity = NetworkConnectivity::None;
@@ -825,7 +883,7 @@ impl WifiBackend for MockWifiBackend {
         g.state.recompute_derived_states();
         let snap = g.state.clone();
         Self::broadcast(&mut g, WifiEvent::SsidChanged(None));
-        Self::broadcast(&mut g, WifiEvent::StateChanged(snap.clone()));
+        Self::broadcast(&mut g, WifiEvent::StateChanged(Box::new(snap.clone())));
         Ok(snap)
     }
 
@@ -856,6 +914,710 @@ impl WifiBackend for MockWifiBackend {
     }
 }
 
+// ------------------------------ macOS redaction-resilient Wi-Fi parsing ---
+
+/// Returns true when macOS Location Services redacted or omitted an SSID/BSSID value.
+pub fn is_redacted_wifi_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "<redacted>" | "redacted" | "(null)" | "null" | "none" | "00:00:00:00:00:00"
+    )
+}
+
+/// Generate a deterministic, valid, locally-administered unicast MAC address for redacted BSSIDs.
+pub fn synthetic_bssid(tag: &str) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for &b in tag.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    let mut octets = [
+        ((h >> 40) as u8 | 0x02) & 0xfe,
+        (h >> 32) as u8,
+        (h >> 24) as u8,
+        (h >> 16) as u8,
+        (h >> 8) as u8,
+        h as u8,
+    ];
+    if octets == [0, 0, 0, 0, 0, 0] {
+        octets[0] = 0x02;
+        octets[5] = 0x01;
+    }
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    )
+}
+
+/// Format a human-readable label for a scanned AP whose SSID was redacted by macOS Location Services.
+pub fn format_redacted_ap_label(
+    channel: i64,
+    band_hint: Option<u8>,
+    disambiguator: Option<&str>,
+) -> String {
+    let band = if matches!(band_hint, Some(3)) || channel > 177 {
+        "6 GHz"
+    } else if matches!(band_hint, Some(2)) || (32..=177).contains(&channel) {
+        "5 GHz"
+    } else if matches!(band_hint, Some(1)) || (1..=14).contains(&channel) {
+        "2.4 GHz"
+    } else {
+        "Wi-Fi"
+    };
+    let base = if channel > 0 {
+        format!("Hidden/Redacted Wi-Fi (Ch {channel}, {band})")
+    } else {
+        "Hidden/Redacted Wi-Fi".to_string()
+    };
+    match disambiguator {
+        Some(tag) if !tag.is_empty() => format!("{base} #{tag}"),
+        _ => base,
+    }
+}
+
+/// Construct an [`AccessPointInfo`] from raw `CWNetwork` getters without dropping Location-redacted APs.
+#[allow(clippy::too_many_arguments)]
+pub fn make_cw_network_ap(
+    ssid: Option<String>,
+    bssid: Option<String>,
+    rssi_dbm: i32,
+    channel: i64,
+    band_hint: Option<u8>,
+    security: WifiSecurity,
+    max_bitrate_kbps: u32,
+    index: usize,
+) -> AccessPointInfo {
+    let clean_bssid = bssid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !is_redacted_wifi_value(s))
+        .map(|s| s.to_ascii_uppercase());
+    let clean_ssid = ssid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !is_redacted_wifi_value(s))
+        .map(str::to_string);
+
+    let disambig = clean_bssid
+        .as_deref()
+        .and_then(|mac| mac.get(mac.len().saturating_sub(5)..))
+        .map(str::to_string)
+        .unwrap_or_else(|| (index + 1).to_string());
+
+    let final_ssid = clean_ssid.unwrap_or_else(|| {
+        format_redacted_ap_label(channel, band_hint, Some(&disambig))
+    });
+    let final_bssid = clean_bssid.unwrap_or_else(|| {
+        synthetic_bssid(&format!(
+            "scan:{final_ssid}:{channel}:{rssi_dbm}:{index}"
+        ))
+    });
+    let freq_mhz = if channel > 0 {
+        channel_to_freq_mhz_with_band(channel, band_hint)
+    } else {
+        2412
+    };
+    AccessPointInfo::new(
+        final_ssid,
+        final_bssid,
+        if rssi_dbm != 0 { rssi_dbm } else { -70 },
+        freq_mhz,
+        max_bitrate_kbps.max(54_000),
+        security,
+    )
+}
+
+/// Parsed fields from macOS `ipconfig getsummary <bsd_iface>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IpconfigSummary {
+    pub ssid: Option<String>,
+    pub bssid: Option<String>,
+    pub security: Option<WifiSecurity>,
+    pub link_active: bool,
+    pub is_android_hotspot: bool,
+    pub ipv4_address: Option<String>,
+    pub ipv4_prefix: Option<u32>,
+    pub ipv4_gateway: Option<String>,
+    pub nameservers: Vec<String>,
+    pub domains: Vec<String>,
+}
+
+fn parse_wifi_security_str(raw: &str) -> Option<WifiSecurity> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || is_redacted_wifi_value(&lower) {
+        return None;
+    }
+    if lower.contains("enterprise") || lower.contains("8021x") || lower.contains("eap") {
+        Some(WifiSecurity::Enterprise)
+    } else if lower.contains("wpa2") && lower.contains("wpa3") || lower.contains("transition") {
+        Some(WifiSecurity::Wpa2Wpa3Transition)
+    } else if lower.contains("wpa3") || lower.contains("sae") {
+        Some(WifiSecurity::Wpa3Sae)
+    } else if lower.contains("wpa2") || lower.contains("personal") || lower.contains("psk") {
+        Some(WifiSecurity::Wpa2Psk)
+    } else if lower.contains("wpa") {
+        Some(WifiSecurity::WpaPsk)
+    } else if lower.contains("wep") {
+        Some(WifiSecurity::Wep)
+    } else if lower.contains("none") || lower.contains("open") {
+        Some(WifiSecurity::Open)
+    } else {
+        None
+    }
+}
+
+fn extract_ipv4_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        if tok.parse::<std::net::Ipv4Addr>().is_ok() && !out.iter().any(|x| x == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    out
+}
+
+/// Parse macOS `ipconfig getsummary <ifname>` output for Wi-Fi SSID/BSSID, link status, and IPv4/DNS.
+pub fn parse_ipconfig_getsummary(text: &str) -> IpconfigSummary {
+    let mut summary = IpconfigSummary::default();
+    if text.to_ascii_uppercase().contains("ANDROID_METERED") {
+        summary.is_android_hotspot = true;
+    }
+
+    enum Section {
+        None,
+        Addresses,
+        SubnetMasks,
+        Dns,
+    }
+    let mut section = Section::None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line == "}" {
+            section = Section::None;
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("SSID :") {
+            let v = val.trim();
+            if !is_redacted_wifi_value(v) {
+                summary.ssid = Some(v.to_string());
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("BSSID :") {
+            let v = val.trim();
+            if !is_redacted_wifi_value(v) {
+                summary.bssid = Some(v.to_ascii_uppercase());
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("Security :") {
+            if let Some(sec) = parse_wifi_security_str(val) {
+                summary.security = Some(sec);
+            }
+            continue;
+        }
+        if let Some(val) = line
+            .strip_prefix("LinkStatusActive :")
+            .or_else(|| line.strip_prefix("Active :"))
+        {
+            if val.trim().eq_ignore_ascii_case("true") {
+                summary.link_active = true;
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("yiaddr =") {
+            if let Some(ip) = extract_ipv4_tokens(val).into_iter().next() {
+                summary.ipv4_address = Some(ip);
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("subnet_mask (ip):") {
+            if let Some(mask) = extract_ipv4_tokens(val).into_iter().next() {
+                summary.ipv4_prefix = Some(netmask_to_prefix(&mask));
+            }
+            continue;
+        }
+        if let Some(val) = line
+            .strip_prefix("router (ip_mult):")
+            .or_else(|| line.strip_prefix("Router :"))
+        {
+            if let Some(gw) = extract_ipv4_tokens(val).into_iter().next() {
+                summary.ipv4_gateway = Some(gw);
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("domain_name_server (ip_mult):") {
+            for ip in extract_ipv4_tokens(val) {
+                if !summary.nameservers.contains(&ip) {
+                    summary.nameservers.push(ip);
+                }
+            }
+            continue;
+        }
+        if let Some(val) = line.strip_prefix("domain_name (string):") {
+            let d = val.trim();
+            if !d.is_empty() && !summary.domains.iter().any(|x| x == d) {
+                summary.domains.push(d.to_string());
+            }
+            continue;
+        }
+        if line.starts_with("Addresses :") {
+            if let Some(ip) = extract_ipv4_tokens(line).into_iter().next() {
+                summary.ipv4_address.get_or_insert(ip);
+            }
+            if line.contains('{') && !line.contains('}') {
+                section = Section::Addresses;
+            }
+            continue;
+        }
+        if line.starts_with("SubnetMasks :") {
+            if let Some(mask) = extract_ipv4_tokens(line).into_iter().next() {
+                summary.ipv4_prefix.get_or_insert(netmask_to_prefix(&mask));
+            }
+            if line.contains('{') && !line.contains('}') {
+                section = Section::SubnetMasks;
+            }
+            continue;
+        }
+        if line.starts_with("ServerAddresses :") {
+            for ip in extract_ipv4_tokens(line) {
+                if !summary.nameservers.contains(&ip) {
+                    summary.nameservers.push(ip);
+                }
+            }
+            if line.contains('{') && !line.contains('}') {
+                section = Section::Dns;
+            }
+            continue;
+        }
+
+        match section {
+            Section::Addresses => {
+                if let Some(ip) = extract_ipv4_tokens(line).into_iter().next() {
+                    summary.ipv4_address.get_or_insert(ip);
+                }
+            }
+            Section::SubnetMasks => {
+                if let Some(mask) = extract_ipv4_tokens(line).into_iter().next() {
+                    summary.ipv4_prefix.get_or_insert(netmask_to_prefix(&mask));
+                }
+            }
+            Section::Dns => {
+                for ip in extract_ipv4_tokens(line) {
+                    if !summary.nameservers.contains(&ip) {
+                        summary.nameservers.push(ip);
+                    }
+                }
+            }
+            Section::None => {}
+        }
+    }
+
+    summary
+}
+
+/// Parsed fields from `/usr/sbin/system_profiler SPAirPortDataType -json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpAirPortSnapshot {
+    pub interface_name: Option<String>,
+    pub hw_address: Option<String>,
+    pub connected: bool,
+    pub current_ssid: Option<String>,
+    pub current_bssid: Option<String>,
+    pub current_channel: Option<i64>,
+    pub current_band_hint: Option<u8>,
+    pub current_rssi_dbm: Option<i32>,
+    pub current_bitrate_kbps: Option<u32>,
+    pub current_security: Option<WifiSecurity>,
+    pub nearby_networks: Vec<AccessPointInfo>,
+}
+
+fn parse_sp_channel_and_band(val: Option<&crate::hw_bluetooth::mini_json::JsonValue>) -> (Option<i64>, Option<u8>) {
+    let Some(v) = val else {
+        return (None, None);
+    };
+    if let Some(n) = v.as_i64() {
+        return (Some(n), None);
+    }
+    let Some(s) = v.as_str() else {
+        return (None, None);
+    };
+    let lower = s.to_ascii_lowercase();
+    let band = if lower.contains("6ghz") || lower.contains("6 ghz") {
+        Some(3)
+    } else if lower.contains("5ghz") || lower.contains("5 ghz") {
+        Some(2)
+    } else if lower.contains("2ghz") || lower.contains("2.4ghz") || lower.contains("2.4 ghz") {
+        Some(1)
+    } else {
+        None
+    };
+    let ch = s
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|tok| !tok.is_empty())
+        .and_then(|tok| tok.parse::<i64>().ok());
+    (ch, band)
+}
+
+fn parse_sp_signal_dbm(val: Option<&crate::hw_bluetooth::mini_json::JsonValue>) -> Option<i32> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return (n < 0).then_some(n as i32);
+    }
+    let s = v.as_str()?;
+    let first = s.split('/').next()?.trim();
+    let num_tok = first
+        .split_whitespace()
+        .next()?
+        .trim_end_matches("dBm")
+        .trim();
+    num_tok.parse::<i32>().ok()
+}
+
+fn parse_sp_bitrate_kbps(val: Option<&crate::hw_bluetooth::mini_json::JsonValue>) -> Option<u32> {
+    let v = val?;
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f > 0.0
+    {
+        return Some((f * 1000.0).round() as u32);
+    }
+    let s = v.as_str()?;
+    let first = s.split_whitespace().next()?;
+    let mbps: f64 = first.parse().ok()?;
+    (mbps.is_finite() && mbps > 0.0).then_some((mbps * 1000.0).round() as u32)
+}
+
+/// Parse `/usr/sbin/system_profiler SPAirPortDataType -json` output into a [`SpAirPortSnapshot`].
+pub fn parse_sp_airport_json(json: &str) -> Option<SpAirPortSnapshot> {
+    let root = crate::hw_bluetooth::mini_json::parse(json)?;
+    let arr = root.get("SPAirPortDataType")?.as_array()?;
+    let top = arr.first()?;
+    let ifaces = top.get("spairport_airport_interfaces")?.as_array()?;
+    let iface = ifaces.first()?;
+
+    let mut snap = SpAirPortSnapshot {
+        interface_name: iface.get("_name").and_then(|v| v.as_str()).map(str::to_string),
+        hw_address: iface
+            .get("spairport_wireless_mac_address")
+            .and_then(|v| v.as_str())
+            .filter(|s| !is_redacted_wifi_value(s))
+            .map(|s| s.to_ascii_uppercase()),
+        connected: iface
+            .get("spairport_status_information")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("connected")),
+        ..SpAirPortSnapshot::default()
+    };
+
+    if let Some(curr) = iface.get("spairport_current_network_information") {
+        snap.connected = true;
+        snap.current_ssid = curr
+            .get("_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !is_redacted_wifi_value(s))
+            .map(str::to_string);
+        snap.current_bssid = curr
+            .get("spairport_network_bssid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !is_redacted_wifi_value(s))
+            .map(|s| s.to_ascii_uppercase());
+        let (ch, band) = parse_sp_channel_and_band(curr.get("spairport_network_channel"));
+        snap.current_channel = ch;
+        snap.current_band_hint = band;
+        snap.current_rssi_dbm = parse_sp_signal_dbm(curr.get("spairport_signal_noise"));
+        snap.current_bitrate_kbps = parse_sp_bitrate_kbps(curr.get("spairport_network_rate"));
+        snap.current_security = curr
+            .get("spairport_security_mode")
+            .and_then(|v| v.as_str())
+            .and_then(parse_wifi_security_str);
+    }
+
+    if let Some(others) = iface
+        .get("spairport_airport_other_local_wireless_networks")
+        .and_then(|v| v.as_array())
+    {
+        for (idx, net) in others.iter().enumerate() {
+            let raw_ssid = net.get("_name").and_then(|v| v.as_str()).map(str::to_string);
+            let raw_bssid = net
+                .get("spairport_network_bssid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let (ch, band) = parse_sp_channel_and_band(net.get("spairport_network_channel"));
+            let rssi = parse_sp_signal_dbm(net.get("spairport_signal_noise")).unwrap_or(-72);
+            let sec = net
+                .get("spairport_security_mode")
+                .and_then(|v| v.as_str())
+                .and_then(parse_wifi_security_str)
+                .unwrap_or(WifiSecurity::Wpa2Psk);
+            let bitrate =
+                parse_sp_bitrate_kbps(net.get("spairport_network_rate")).unwrap_or(866_700);
+            snap.nearby_networks.push(make_cw_network_ap(
+                raw_ssid,
+                raw_bssid,
+                rssi,
+                ch.unwrap_or(0),
+                band,
+                sec,
+                bitrate,
+                idx,
+            ));
+        }
+    }
+
+    Some(snap)
+}
+
+/// Raw synchronous snapshot from a macOS `CWInterface`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CwInterfaceReading {
+    pub bsd_name: Option<String>,
+    pub hw_address: String,
+    pub power_on: bool,
+    pub service_active: bool,
+    pub interface_mode: isize,
+    pub has_wlan_channel: bool,
+    pub channel: i64,
+    pub channel_band: Option<u8>,
+    pub ssid: Option<String>,
+    pub bssid: Option<String>,
+    pub rssi_dbm: i32,
+    pub bitrate_kbps: u32,
+    pub security: WifiSecurity,
+}
+
+/// Merge CoreWLAN scanned APs with `system_profiler` nearby APs and the active AP.
+pub fn merge_scan_access_points(
+    cw_aps: Vec<AccessPointInfo>,
+    sp_aps: &[AccessPointInfo],
+    active_ap: Option<&AccessPointInfo>,
+) -> Vec<AccessPointInfo> {
+    let cw_has_unredacted = cw_aps
+        .iter()
+        .any(|ap| !ap.ssid.starts_with("Hidden/Redacted Wi-Fi"));
+    let sp_has_unredacted = sp_aps
+        .iter()
+        .any(|ap| !ap.ssid.starts_with("Hidden/Redacted Wi-Fi"));
+
+    let mut merged: Vec<AccessPointInfo> = if !cw_has_unredacted && sp_has_unredacted {
+        let mut list = sp_aps.to_vec();
+        for ap in cw_aps {
+            if !list.iter().any(|existing| {
+                existing.bssid.eq_ignore_ascii_case(&ap.bssid)
+                    || existing.frequency_mhz == ap.frequency_mhz && existing.rssi_dbm == ap.rssi_dbm
+            }) {
+                list.push(ap);
+            }
+        }
+        list
+    } else if !cw_aps.is_empty() {
+        let mut list = cw_aps;
+        for ap in sp_aps {
+            if !ap.ssid.starts_with("Hidden/Redacted Wi-Fi")
+                && !list
+                    .iter()
+                    .any(|e| e.ssid == ap.ssid || e.bssid.eq_ignore_ascii_case(&ap.bssid))
+            {
+                list.push(ap.clone());
+            }
+        }
+        list
+    } else {
+        sp_aps.to_vec()
+    };
+
+    if let Some(active) = active_ap {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|a| a.bssid.eq_ignore_ascii_case(&active.bssid) || a.ssid == active.ssid)
+        {
+            *existing = active.clone();
+        } else {
+            merged.insert(0, active.clone());
+        }
+    }
+
+    merged
+}
+
+/// Build an authoritative [`WifiState`] from CoreWLAN readings + `ipconfig` + `system_profiler`
+/// without dropping active connections when macOS Location Services redacts `ssid()`/`bssid()`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_wifi_snapshot(
+    cw: &CwInterfaceReading,
+    ipconfig: Option<&IpconfigSummary>,
+    sp: Option<&SpAirPortSnapshot>,
+    cached_aps: Vec<AccessPointInfo>,
+    mut saved_profiles: Vec<SavedProfile>,
+    mut connectivity: NetworkConnectivity,
+    ethernet_connected: bool,
+    tailscale_vpn_active: bool,
+) -> WifiState {
+    let cw_clean_ssid = cw
+        .ssid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !is_redacted_wifi_value(s))
+        .map(str::to_string);
+    let cw_clean_bssid = cw
+        .bssid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !is_redacted_wifi_value(s))
+        .map(|s| s.to_ascii_uppercase());
+
+    let is_associated = cw.power_on
+        && (cw_clean_ssid.is_some()
+            || cw.service_active
+            || cw.has_wlan_channel
+            || cw.bitrate_kbps > 0
+            || cw.rssi_dbm != 0
+            || cw.interface_mode != 0
+            || ipconfig.is_some_and(|ic| ic.link_active || ic.ipv4_address.is_some())
+            || sp.is_some_and(|s| s.connected));
+
+    let bsd_label = cw
+        .bsd_name
+        .as_deref()
+        .or_else(|| sp.and_then(|s| s.interface_name.as_deref()))
+        .unwrap_or("en0");
+
+    let hw_address = if !is_redacted_wifi_value(&cw.hw_address) {
+        cw.hw_address.to_ascii_uppercase()
+    } else if let Some(mac) = sp.and_then(|s| s.hw_address.as_ref()) {
+        mac.clone()
+    } else {
+        "00:00:00:00:00:00".to_string()
+    };
+
+    let mut active_ssid = None;
+    let mut active_bssid = None;
+    let mut active_ap = None;
+    let mut ip4_config = None;
+    let mut bitrate_kbps = cw
+        .bitrate_kbps
+        .max(sp.and_then(|s| s.current_bitrate_kbps).unwrap_or(0));
+
+    if is_associated {
+        let resolved_ssid = cw_clean_ssid
+            .or_else(|| sp.and_then(|s| s.current_ssid.clone()))
+            .or_else(|| ipconfig.and_then(|ic| ic.ssid.clone()))
+            .unwrap_or_else(|| {
+                if ipconfig.is_some_and(|ic| ic.is_android_hotspot) {
+                    format!("Android Hotspot ({bsd_label})")
+                } else {
+                    format!("Connected Wi-Fi ({bsd_label})")
+                }
+            });
+        let resolved_bssid = cw_clean_bssid
+            .or_else(|| sp.and_then(|s| s.current_bssid.clone()))
+            .or_else(|| ipconfig.and_then(|ic| ic.bssid.clone()))
+            .unwrap_or_else(|| synthetic_bssid(&format!("active:{bsd_label}:{resolved_ssid}")));
+
+        let rssi = if cw.rssi_dbm != 0 {
+            cw.rssi_dbm
+        } else {
+            sp.and_then(|s| s.current_rssi_dbm).unwrap_or(-55)
+        };
+        let channel = if cw.channel > 0 {
+            cw.channel
+        } else {
+            sp.and_then(|s| s.current_channel).unwrap_or(36)
+        };
+        let band = cw
+            .channel_band
+            .or_else(|| sp.and_then(|s| s.current_band_hint));
+        let freq = channel_to_freq_mhz_with_band(channel, band);
+        let security = if cw.security != WifiSecurity::Open {
+            cw.security
+        } else {
+            sp.and_then(|s| s.current_security)
+                .or_else(|| ipconfig.and_then(|ic| ic.security))
+                .unwrap_or(cw.security)
+        };
+
+        if bitrate_kbps == 0 {
+            bitrate_kbps = 54_000;
+        }
+        let ap = AccessPointInfo::new(
+            resolved_ssid.clone(),
+            resolved_bssid.clone(),
+            rssi,
+            freq,
+            bitrate_kbps,
+            security,
+        );
+        if !saved_profiles.iter().any(|p| p.ssid == resolved_ssid) {
+            saved_profiles.push(SavedProfile::new(resolved_ssid.clone(), security));
+        }
+
+        if let Some(ic) = ipconfig
+            && let Some(ref addr) = ic.ipv4_address
+        {
+            ip4_config = Some(Ip4ConfigInfo {
+                address: addr.clone(),
+                prefix: ic.ipv4_prefix.unwrap_or(24),
+                gateway: ic.ipv4_gateway.clone().unwrap_or_default(),
+                nameservers: ic.nameservers.clone(),
+                domains: ic.domains.clone(),
+            });
+            if matches!(
+                connectivity,
+                NetworkConnectivity::None | NetworkConnectivity::Unknown
+            ) {
+                connectivity = if ic.ipv4_gateway.is_some() {
+                    NetworkConnectivity::Full
+                } else {
+                    NetworkConnectivity::Limited
+                };
+            }
+        }
+
+        active_ssid = Some(resolved_ssid);
+        active_bssid = Some(resolved_bssid);
+        active_ap = Some(ap);
+    } else {
+        bitrate_kbps = 0;
+    }
+
+    let sp_nearby = sp.map_or(&[][..], |s| s.nearby_networks.as_slice());
+    let access_points = if cw.power_on {
+        merge_scan_access_points(cached_aps, sp_nearby, active_ap.as_ref())
+    } else {
+        Vec::new()
+    };
+
+    let mut state = WifiState {
+        interface_name: "wlan0".to_string(),
+        hw_address,
+        wireless_enabled: cw.power_on,
+        wireless_hardware_enabled: true,
+        connectivity,
+        nm_state: NmState::Disconnected,
+        device_state: NmDeviceState::Disconnected,
+        bitrate_kbps,
+        active_ssid,
+        active_bssid,
+        ip4_config,
+        ethernet_connected,
+        tailscale_vpn_active,
+        access_points,
+        saved_profiles,
+    };
+    state.recompute_derived_states();
+    state
+}
+
 // ----------------------------------------- macOS CoreWLAN + SCDynamicStore ---
 
 #[cfg(target_os = "macos")]
@@ -870,8 +1632,10 @@ pub mod macos {
 
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::process::{Command, Stdio};
     use std::ptr;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     const RTLD_LAZY: c_int = 0x1;
     const RTLD_LOCAL: c_int = 0x4;
@@ -1314,28 +2078,28 @@ pub mod macos {
             }
         }
 
-        unsafe fn parse_cw_network(&self, net: *mut c_void) -> Option<AccessPointInfo> {
+        unsafe fn parse_cw_network(&self, net: *mut c_void, index: usize) -> Option<AccessPointInfo> {
             if net.is_null() {
                 return None;
             }
             // SAFETY: The caller lends a CWNetwork and each getter uses its declared return type.
             unsafe {
-                let ssid = self
-                    .ns_string_to_rust(self.msg0_ptr(net, c"ssid"))
-                    .unwrap_or_default();
-                if ssid.is_empty() {
-                    return None;
-                }
-                let bssid = self
-                    .ns_string_to_rust(self.msg0_ptr(net, c"bssid"))
-                    .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
+                let ssid = self.ns_string_to_rust(self.msg0_ptr(net, c"ssid"));
+                let bssid = self.ns_string_to_rust(self.msg0_ptr(net, c"bssid"));
                 let rssi = self.msg0_isize(net, c"rssiValue") as i32;
                 let chan_obj = self.msg0_ptr(net, c"wlanChannel");
-                let freq_mhz = if !chan_obj.is_null() {
-                    let ch_num = self.msg0_isize(chan_obj, c"channelNumber") as i64;
-                    channel_to_freq_mhz(ch_num)
+                let (ch_num, band_hint) = if !chan_obj.is_null() {
+                    let ch = self.msg0_isize(chan_obj, c"channelNumber") as i64;
+                    let band_raw = self.msg0_isize(chan_obj, c"channelBand");
+                    let band = match band_raw {
+                        1 => Some(1u8),
+                        2 => Some(2u8),
+                        3 => Some(3u8),
+                        _ => None,
+                    };
+                    (ch, band)
                 } else {
-                    2412
+                    (0, None)
                 };
 
                 // Probe security from strongest to weakest using `supportsSecurity:`.
@@ -1377,14 +2141,94 @@ pub mod macos {
                     WifiSecurity::Open
                 };
 
-                Some(AccessPointInfo::new(
+                Some(make_cw_network_ap(
                     ssid,
                     bssid,
                     rssi,
-                    freq_mhz,
-                    866_700,
+                    ch_num,
+                    band_hint,
                     security,
+                    866_700,
+                    index,
                 ))
+            }
+        }
+
+        unsafe fn read_cached_scan_results(&self, iface: *mut c_void) -> Vec<AccessPointInfo> {
+            if iface.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: The borrowed CWInterface owns cachedScanResults while objects are read.
+            unsafe {
+                let cached = self.msg0_ptr(iface, c"cachedScanResults");
+                if cached.is_null() {
+                    return Vec::new();
+                }
+                let arr = self.msg0_ptr(cached, c"allObjects");
+                if arr.is_null() {
+                    return Vec::new();
+                }
+                let count = self.msg0_isize(arr, c"count") as usize;
+                let mut aps = Vec::with_capacity(count);
+                for i in 0..count {
+                    let net = self.msg1_usize_ptr(arr, c"objectAtIndex:", i);
+                    if let Some(ap) = self.parse_cw_network(net, i) {
+                        aps.push(ap);
+                    }
+                }
+                aps
+            }
+        }
+
+        unsafe fn read_cw_interface_reading(&self, iface: *mut c_void) -> CwInterfaceReading {
+            // SAFETY: The caller lends a non-null CWInterface whose properties are copied synchronously.
+            unsafe {
+                let bsd_name = self.ns_string_to_rust(self.msg0_ptr(iface, c"interfaceName"));
+                let hw_address = self
+                    .ns_string_to_rust(self.msg0_ptr(iface, c"hardwareAddress"))
+                    .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
+                let power_on = self.msg0_bool(iface, c"powerOn");
+                let service_active = self.msg0_bool(iface, c"serviceActive");
+                let interface_mode = self.msg0_isize(iface, c"interfaceMode");
+                let ssid = self.ns_string_to_rust(self.msg0_ptr(iface, c"ssid"));
+                let bssid = self.ns_string_to_rust(self.msg0_ptr(iface, c"bssid"));
+                let rssi_dbm = self.msg0_isize(iface, c"rssiValue") as i32;
+                let tx_rate = self.msg0_f64(iface, c"transmitRate");
+                let bitrate_kbps = if tx_rate.is_finite() && tx_rate > 0.0 {
+                    (tx_rate * 1000.0).round() as u32
+                } else {
+                    0
+                };
+                let chan_obj = self.msg0_ptr(iface, c"wlanChannel");
+                let (has_wlan_channel, channel, channel_band) = if !chan_obj.is_null() {
+                    let ch = self.msg0_isize(chan_obj, c"channelNumber") as i64;
+                    let band_raw = self.msg0_isize(chan_obj, c"channelBand");
+                    let band = match band_raw {
+                        1 => Some(1u8),
+                        2 => Some(2u8),
+                        3 => Some(3u8),
+                        _ => None,
+                    };
+                    (true, ch, band)
+                } else {
+                    (false, 0, None)
+                };
+                let security = cw_security_to_wifi_security(self.msg0_isize(iface, c"security"));
+                CwInterfaceReading {
+                    bsd_name,
+                    hw_address,
+                    power_on,
+                    service_active,
+                    interface_mode,
+                    has_wlan_channel,
+                    channel,
+                    channel_band,
+                    ssid,
+                    bssid,
+                    rssi_dbm,
+                    bitrate_kbps,
+                    security,
+                }
             }
         }
 
@@ -1536,8 +2380,26 @@ pub mod macos {
         dispatch_cw_event(this, |ctx| unsafe {
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
-                let ssid = ctx.api.ns_string_to_rust(ctx.api.msg0_ptr(iface, c"ssid"));
-                let _ = ctx.tx.send(WifiEvent::SsidChanged(ssid));
+                let cw = ctx.api.read_cw_interface_reading(iface);
+                let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
+                let ipcfg = run_ipconfig_getsummary(bsd);
+                let (conn, eth, vpn) = ctx.api.query_sc_connectivity(cw.bsd_name.as_deref());
+                let aps = ctx
+                    .cached_aps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let st = build_wifi_snapshot(
+                    &cw,
+                    ipcfg.as_ref(),
+                    None,
+                    aps,
+                    Vec::new(),
+                    conn,
+                    eth,
+                    vpn,
+                );
+                let _ = ctx.tx.send(WifiEvent::StateChanged(Box::new(st)));
             }
         });
     }
@@ -1551,8 +2413,13 @@ pub mod macos {
         dispatch_cw_event(this, |ctx| unsafe {
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
-                let bssid = ctx.api.ns_string_to_rust(ctx.api.msg0_ptr(iface, c"bssid"));
-                let _ = ctx.tx.send(WifiEvent::BssidChanged(bssid));
+                let bssid = ctx
+                    .api
+                    .ns_string_to_rust(ctx.api.msg0_ptr(iface, c"bssid"))
+                    .filter(|s| !is_redacted_wifi_value(s));
+                if bssid.is_some() {
+                    let _ = ctx.tx.send(WifiEvent::BssidChanged(bssid));
+                }
             }
         });
     }
@@ -1591,21 +2458,9 @@ pub mod macos {
             if iface.is_null() {
                 return;
             }
-            let cached = ctx.api.msg0_ptr(iface, c"cachedScanResults");
-            if cached.is_null() {
+            let aps = ctx.api.read_cached_scan_results(iface);
+            if aps.is_empty() {
                 return;
-            }
-            let arr = ctx.api.msg0_ptr(cached, c"allObjects");
-            if arr.is_null() {
-                return;
-            }
-            let count = ctx.api.msg0_isize(arr, c"count") as usize;
-            let mut aps = Vec::with_capacity(count);
-            for i in 0..count {
-                let net = ctx.api.msg1_usize_ptr(arr, c"objectAtIndex:", i);
-                if let Some(ap) = ctx.api.parse_cw_network(net) {
-                    aps.push(ap);
-                }
             }
             *ctx.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) = aps.clone();
             let _ = ctx.tx.send(WifiEvent::ScanCompleted(aps));
@@ -1639,10 +2494,42 @@ pub mod macos {
         }
     }
 
-    /// Event-driven native macOS Wi-Fi backend (`CoreWLAN` + `SCDynamicStore` + `NWPathMonitor`).
+    fn run_ipconfig_getsummary(bsd_iface: &str) -> Option<IpconfigSummary> {
+        let output = Command::new("/usr/sbin/ipconfig")
+            .args(["getsummary", bsd_iface])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&output.stdout).ok()?;
+        Some(parse_ipconfig_getsummary(text))
+    }
+
+    fn run_system_profiler_airport() -> Option<SpAirPortSnapshot> {
+        let output = Command::new("/usr/sbin/system_profiler")
+            .args(["SPAirPortDataType", "-json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&output.stdout).ok()?;
+        parse_sp_airport_json(text)
+    }
+
+    const WIFI_CACHE_TTL: Duration = Duration::from_secs(2);
+
+    /// Event-driven native macOS Wi-Fi backend (`CoreWLAN` + `SCDynamicStore` + `ipconfig` + `system_profiler`).
     pub struct MacOsWifiBackend {
         api: Arc<CoreWlanApi>,
         cached_aps: Arc<Mutex<Vec<AccessPointInfo>>>,
+        ipconfig_cache: Mutex<Option<(Instant, Option<IpconfigSummary>)>>,
+        sp_airport_cache: Mutex<Option<(Instant, Option<SpAirPortSnapshot>)>>,
     }
 
     impl MacOsWifiBackend {
@@ -1653,7 +2540,60 @@ pub mod macos {
             Ok(Self {
                 api: Arc::new(api),
                 cached_aps: Arc::new(Mutex::new(Vec::new())),
+                ipconfig_cache: Mutex::new(None),
+                sp_airport_cache: Mutex::new(None),
             })
+        }
+
+        fn invalidate_caches(&self) {
+            *self
+                .ipconfig_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .sp_airport_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
+        fn read_ipconfig_cached(&self, bsd_iface: &str, force: bool) -> Option<IpconfigSummary> {
+            if !force {
+                let guard = self
+                    .ipconfig_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((ts, ref cached)) = *guard
+                    && ts.elapsed() < WIFI_CACHE_TTL
+                {
+                    return cached.clone();
+                }
+            }
+            let fresh = run_ipconfig_getsummary(bsd_iface);
+            *self
+                .ipconfig_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+            fresh
+        }
+
+        fn read_sp_airport_cached(&self, force: bool) -> Option<SpAirPortSnapshot> {
+            if !force {
+                let guard = self
+                    .sp_airport_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((ts, ref cached)) = *guard
+                    && ts.elapsed() < WIFI_CACHE_TTL
+                {
+                    return cached.clone();
+                }
+            }
+            let fresh = run_system_profiler_airport();
+            *self
+                .sp_airport_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+            fresh
         }
 
         fn read_saved_profiles_inner(&self) -> Vec<SavedProfile> {
@@ -1714,73 +2654,46 @@ pub mod macos {
                     return st;
                 }
 
-                let bsd_name = self
-                    .api
-                    .ns_string_to_rust(self.api.msg0_ptr(iface, c"interfaceName"));
-                let hw_address = self
-                    .api
-                    .ns_string_to_rust(self.api.msg0_ptr(iface, c"hardwareAddress"))
-                    .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
-                let power_on = self.api.msg0_bool(iface, c"powerOn");
-                let active_ssid = self.api.ns_string_to_rust(self.api.msg0_ptr(iface, c"ssid"));
-                let active_bssid = self
-                    .api
-                    .ns_string_to_rust(self.api.msg0_ptr(iface, c"bssid"));
-                let rssi = self.api.msg0_isize(iface, c"rssiValue") as i32;
-                let tx_rate = self.api.msg0_f64(iface, c"transmitRate");
-                let bitrate_kbps = if tx_rate.is_finite() && tx_rate > 0.0 {
-                    (tx_rate * 1000.0).round() as u32
-                } else {
-                    0
-                };
+                let cw = self.api.read_cw_interface_reading(iface);
+                let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
                 let (connectivity, ethernet_connected, tailscale_vpn_active) =
-                    self.api.query_sc_connectivity(bsd_name.as_deref());
+                    self.api.query_sc_connectivity(cw.bsd_name.as_deref());
+                let ipconfig = self.read_ipconfig_cached(bsd, false);
 
                 let mut aps = self
                     .cached_aps
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                if let Some(ref ssid) = active_ssid
-                    && !aps.iter().any(|a| &a.ssid == ssid)
-                {
-                    let sec = cw_security_to_wifi_security(self.api.msg0_isize(iface, c"security"));
-                    let chan_obj = self.api.msg0_ptr(iface, c"wlanChannel");
-                    let freq = if !chan_obj.is_null() {
-                        channel_to_freq_mhz(self.api.msg0_isize(chan_obj, c"channelNumber") as i64)
-                    } else {
-                        5180
-                    };
-                    aps.push(AccessPointInfo::new(
-                        ssid.clone(),
-                        active_bssid
-                            .clone()
-                            .unwrap_or_else(|| "00:00:00:00:00:00".to_string()),
-                        rssi,
-                        freq,
-                        bitrate_kbps.max(54_000),
-                        sec,
-                    ));
+                if aps.is_empty() && cw.power_on {
+                    let from_cache = self.api.read_cached_scan_results(iface);
+                    if !from_cache.is_empty() {
+                        *self.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) =
+                            from_cache.clone();
+                        aps = from_cache;
+                    }
                 }
 
-                let mut state = WifiState {
-                    interface_name: "wlan0".to_string(),
-                    hw_address,
-                    wireless_enabled: power_on,
-                    wireless_hardware_enabled: true,
+                let ssid_redacted = cw
+                    .ssid
+                    .as_deref()
+                    .is_none_or(is_redacted_wifi_value);
+                let sp = if cw.power_on && (ssid_redacted || aps.is_empty()) {
+                    self.read_sp_airport_cached(false)
+                } else {
+                    None
+                };
+
+                build_wifi_snapshot(
+                    &cw,
+                    ipconfig.as_ref(),
+                    sp.as_ref(),
+                    aps,
+                    self.read_saved_profiles_inner(),
                     connectivity,
-                    nm_state: NmState::Disconnected,
-                    device_state: NmDeviceState::Disconnected,
-                    bitrate_kbps,
-                    active_ssid,
-                    active_bssid,
                     ethernet_connected,
                     tailscale_vpn_active,
-                    access_points: aps,
-                    saved_profiles: self.read_saved_profiles_inner(),
-                };
-                state.recompute_derived_states();
-                state
+                )
             }
         }
 
@@ -1794,6 +2707,8 @@ pub mod macos {
                 if !self.api.msg0_bool(iface, c"powerOn") {
                     return Err(WifiError::Disabled);
                 }
+                self.invalidate_caches();
+
                 let scan_fn: unsafe extern "C" fn(
                     *mut c_void,
                     *mut c_void,
@@ -1807,22 +2722,51 @@ pub mod macos {
                     ptr::null_mut(),
                     &mut err,
                 );
-                if set.is_null() {
-                    return Err(WifiError::Backend(
-                        "CWInterface scanForNetworksWithName:error: failed".to_string(),
-                    ));
-                }
-                let arr = self.api.msg0_ptr(set, c"allObjects");
-                let count = self.api.msg0_isize(arr, c"count") as usize;
-                let mut aps = Vec::with_capacity(count);
-                for i in 0..count {
-                    let net = self.api.msg1_usize_ptr(arr, c"objectAtIndex:", i);
-                    if let Some(ap) = self.api.parse_cw_network(net) {
-                        aps.push(ap);
+                let mut cw_aps = Vec::new();
+                if !set.is_null() {
+                    let arr = self.api.msg0_ptr(set, c"allObjects");
+                    if !arr.is_null() {
+                        let count = self.api.msg0_isize(arr, c"count") as usize;
+                        cw_aps.reserve(count);
+                        for i in 0..count {
+                            let net = self.api.msg1_usize_ptr(arr, c"objectAtIndex:", i);
+                            if let Some(ap) = self.api.parse_cw_network(net, i) {
+                                cw_aps.push(ap);
+                            }
+                        }
                     }
                 }
-                *self.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) = aps.clone();
-                Ok(aps)
+                if cw_aps.is_empty() {
+                    cw_aps = self.api.read_cached_scan_results(iface);
+                }
+
+                let all_redacted_or_empty = cw_aps
+                    .iter()
+                    .all(|ap| ap.ssid.starts_with("Hidden/Redacted Wi-Fi"));
+                let sp = if all_redacted_or_empty {
+                    self.read_sp_airport_cached(true)
+                } else {
+                    None
+                };
+
+                let cw = self.api.read_cw_interface_reading(iface);
+                let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
+                let ipconfig = self.read_ipconfig_cached(bsd, true);
+                let (connectivity, eth, vpn) =
+                    self.api.query_sc_connectivity(cw.bsd_name.as_deref());
+                let st = build_wifi_snapshot(
+                    &cw,
+                    ipconfig.as_ref(),
+                    sp.as_ref(),
+                    cw_aps,
+                    self.read_saved_profiles_inner(),
+                    connectivity,
+                    eth,
+                    vpn,
+                );
+                *self.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) =
+                    st.access_points.clone();
+                Ok(st.access_points)
             }
         }
 
@@ -1847,6 +2791,13 @@ pub mod macos {
                     &mut err,
                 ) != 0;
                 if ok {
+                    self.invalidate_caches();
+                    if !enabled {
+                        self.cached_aps
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                    }
                     Ok(enabled)
                 } else {
                     Err(WifiError::Backend(
@@ -1911,6 +2862,7 @@ pub mod macos {
                 if !ok {
                     return Err(WifiError::AuthFailed(ssid.to_string()));
                 }
+                self.invalidate_caches();
                 Ok(self.snapshot())
             }
         }
@@ -1923,6 +2875,7 @@ pub mod macos {
                     return Err(WifiError::Unsupported("no default CWInterface".to_string()));
                 }
                 self.api.msg0_void(iface, c"disassociate");
+                self.invalidate_caches();
                 Ok(self.snapshot())
             }
         }
@@ -2273,6 +3226,20 @@ impl DbusEndian {
             Self::Big => v.to_be_bytes(),
         }
     }
+
+    fn i64_from_bytes(self, b: [u8; 8]) -> i64 {
+        match self {
+            Self::Little => i64::from_le_bytes(b),
+            Self::Big => i64::from_be_bytes(b),
+        }
+    }
+
+    fn i64_to_bytes(self, v: i64) -> [u8; 8] {
+        match self {
+            Self::Little => v.to_le_bytes(),
+            Self::Big => v.to_be_bytes(),
+        }
+    }
 }
 
 #[inline]
@@ -2306,6 +3273,11 @@ impl DbusWriter {
     pub fn put_u32(&mut self, v: u32) {
         self.align(4);
         self.buf.extend_from_slice(&self.endian.u32_to_bytes(v));
+    }
+
+    pub fn put_i64(&mut self, v: i64) {
+        self.align(8);
+        self.buf.extend_from_slice(&self.endian.i64_to_bytes(v));
     }
 
     pub fn put_bool(&mut self, v: bool) {
@@ -2381,6 +3353,20 @@ impl DbusWriter {
     pub fn put_variant_u32(&mut self, v: u32) {
         self.put_sig("u");
         self.put_u32(v);
+    }
+
+    pub fn put_variant_i64(&mut self, v: i64) {
+        self.put_sig("x");
+        self.put_i64(v);
+    }
+
+    pub fn put_variant_str_array(&mut self, items: &[String]) {
+        self.put_sig("as");
+        self.put_array(4, |w| {
+            for s in items {
+                w.put_str(s);
+            }
+        });
     }
 
     pub fn put_variant_str(&mut self, s: &str) {
@@ -2553,6 +3539,26 @@ impl<'a> DbusReader<'a> {
             "ay" => Ok(DbusVal::Bytes(self.get_bytes()?)),
             "ao" => Ok(DbusVal::ObjPaths(self.read_array(4, |r| r.get_str())?)),
             "as" => Ok(DbusVal::Strings(self.read_array(4, |r| r.get_str())?)),
+            "au" => {
+                let _ = self.read_array(4, |r| r.get_u32())?;
+                Ok(DbusVal::Ignored)
+            }
+            "aau" => {
+                let _ = self.read_array(4, |r| r.read_array(4, |r2| r2.get_u32()))?;
+                Ok(DbusVal::Ignored)
+            }
+            "aa{sv}" => {
+                let dicts = self.read_array(4, |r| {
+                    let entries = r.read_array(8, |r2| {
+                        r2.align(8)?;
+                        let k = r2.get_str()?;
+                        let v = r2.get_variant()?;
+                        Ok((k, v))
+                    })?;
+                    Ok(entries.into_iter().collect())
+                })?;
+                Ok(DbusVal::DictList(dicts))
+            }
             "a{sv}" => {
                 let entries = self.read_array(8, |r| {
                     r.align(8)?;
@@ -2567,7 +3573,15 @@ impl<'a> DbusReader<'a> {
                 let _ = self.take(2)?;
                 Ok(DbusVal::Ignored)
             }
-            "x" | "t" | "d" => {
+            "x" => {
+                self.align(8)?;
+                let b: [u8; 8] = self
+                    .take(8)?
+                    .try_into()
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                Ok(DbusVal::I64(self.endian.i64_from_bytes(b)))
+            }
+            "t" | "d" => {
                 self.align(8)?;
                 let _ = self.take(8)?;
                 Ok(DbusVal::Ignored)
@@ -2608,12 +3622,14 @@ pub enum DbusVal {
     U32(u32),
     U32Pair(u32, u32),
     I32(i32),
+    I64(i64),
     Str(String),
     ObjPath(String),
     Bytes(Vec<u8>),
     Strings(Vec<String>),
     ObjPaths(Vec<String>),
     Dict(BTreeMap<String, DbusVal>),
+    DictList(Vec<BTreeMap<String, DbusVal>>),
     Ignored,
 }
 
@@ -2806,6 +3822,10 @@ pub struct NetworkManagerService<B: WifiBackend> {
     active_eth_conn_path: Option<String>,
     /// Active Tailscale/VPN connection object path (if connected).
     active_vpn_conn_path: Option<String>,
+    /// Whether `/org/freedesktop/NetworkManager/IP4Config/1` is currently published.
+    ip4_config_published: bool,
+    /// Monotonic scan timestamp exposed as `Device.Wireless.LastScan`.
+    last_scan_ms: i64,
 }
 
 impl<B: WifiBackend> NetworkManagerService<B> {
@@ -2823,6 +3843,8 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             active_wifi_conn_path: None,
             active_eth_conn_path: None,
             active_vpn_conn_path: None,
+            ip4_config_published: false,
+            last_scan_ms: 0,
         };
         let _ = svc.apply_state(state);
         svc
@@ -2906,9 +3928,67 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         "/".to_string()
     }
 
+    fn wifi_ip4_config_path(&self) -> &'static str {
+        if self.state.device_state == NmDeviceState::Activated && self.state.ip4_config.is_some() {
+            NM_WIFI_IP4_CONFIG_PATH
+        } else {
+            "/"
+        }
+    }
+
+    fn wifi_ip4_address_u32(&self) -> u32 {
+        if self.state.device_state == NmDeviceState::Activated
+            && let Some(ref cfg) = self.state.ip4_config
+        {
+            ipv4_to_nm_u32(&cfg.address).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
     /// Synchronize internal object paths against a new [`WifiState`] and emit signals.
     fn apply_state(&mut self, mut new_state: WifiState) -> Vec<DbusMessage> {
         new_state.recompute_derived_states();
+        // Ensure active Wi-Fi always has both an AccessPoint object and a Settings.Connection profile
+        // so plasma-nm and libnm never see ActiveAccessPoint="/" or ActiveConnection.Connection="/".
+        if let Some(ref ssid) = new_state.active_ssid {
+            let has_ap = new_state.access_points.iter().any(|ap| {
+                ap.ssid == *ssid
+                    || new_state
+                        .active_bssid
+                        .as_deref()
+                        .is_some_and(|b| ap.bssid.eq_ignore_ascii_case(b))
+            });
+            if !has_ap {
+                let bssid = new_state
+                    .active_bssid
+                    .clone()
+                    .unwrap_or_else(|| synthetic_bssid(&format!("active:{ssid}")));
+                new_state.active_bssid = Some(bssid.clone());
+                new_state.access_points.insert(
+                    0,
+                    AccessPointInfo::new(
+                        ssid.clone(),
+                        bssid,
+                        -55,
+                        5180,
+                        new_state.bitrate_kbps.max(54_000),
+                        WifiSecurity::Wpa2Psk,
+                    ),
+                );
+            }
+            if !new_state.saved_profiles.iter().any(|p| p.ssid == *ssid) {
+                let sec = new_state
+                    .access_points
+                    .iter()
+                    .find(|ap| ap.ssid == *ssid)
+                    .map_or(WifiSecurity::Wpa2Psk, |ap| ap.security);
+                new_state
+                    .saved_profiles
+                    .push(SavedProfile::new(ssid.clone(), sec));
+            }
+        }
+
         let old = std::mem::replace(&mut self.state, new_state);
         let mut signals = Vec::new();
 
@@ -2945,14 +4025,67 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             signals.push(self.sig_interfaces_removed(old_p, &[NM_AP_IFACE]));
         }
 
-        // Sync Settings paths.
+        // Sync Settings paths and announce newly created Settings.Connection objects.
+        let mut added_settings: Vec<String> = Vec::new();
         for prof in &self.state.saved_profiles {
             if !self.settings_paths.contains_key(&prof.uuid) {
                 let id = self.next_settings_id;
                 self.next_settings_id += 1;
                 let path = format!("/org/freedesktop/NetworkManager/Settings/{id}");
-                self.settings_paths.insert(prof.uuid.clone(), path);
+                self.settings_paths.insert(prof.uuid.clone(), path.clone());
+                added_settings.push(path);
             }
+        }
+        for path in &added_settings {
+            let mut w = DbusWriter::new_le();
+            w.put_obj_path(path);
+            w.put_array(8, |w| {
+                w.align(8);
+                w.put_str(NM_SETTINGS_CONN_IFACE);
+                Self::write_settings_conn_props(w);
+            });
+            signals.push(self.make_signal(
+                "/org/freedesktop",
+                DBUS_OBJMGR_IFACE,
+                "InterfacesAdded",
+                "oa{sa{sv}}",
+                w.finish(),
+            ));
+        }
+
+        // Sync IP4Config object before publishing Device / ActiveConnection updates.
+        let has_ip4 = self.state.device_state == NmDeviceState::Activated
+            && self.state.ip4_config.is_some();
+        if has_ip4 && !self.ip4_config_published {
+            self.ip4_config_published = true;
+            if let Some(ref cfg) = self.state.ip4_config {
+                let mut w = DbusWriter::new_le();
+                Self::write_ip4_config_object(&mut w, cfg);
+                signals.push(self.make_signal(
+                    "/org/freedesktop",
+                    DBUS_OBJMGR_IFACE,
+                    "InterfacesAdded",
+                    "oa{sa{sv}}",
+                    w.finish(),
+                ));
+            }
+        } else if !has_ip4 && self.ip4_config_published {
+            self.ip4_config_published = false;
+            signals.push(self.sig_interfaces_removed(NM_WIFI_IP4_CONFIG_PATH, &[NM_IP4_CONFIG_IFACE]));
+        } else if has_ip4 && old.ip4_config != self.state.ip4_config
+            && let Some(ref cfg) = self.state.ip4_config
+        {
+            let mut w = DbusWriter::new_le();
+            w.put_str(NM_IP4_CONFIG_IFACE);
+            Self::write_ip4_config_props(&mut w, cfg);
+            w.put_array(4, |_| {});
+            signals.push(self.make_signal(
+                NM_WIFI_IP4_CONFIG_PATH,
+                DBUS_PROPS_IFACE,
+                "PropertiesChanged",
+                "sa{sv}as",
+                w.finish(),
+            ));
         }
 
         // Sync ActiveConnection paths.
@@ -3025,7 +4158,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
         }
 
-        if old.device_state != self.state.device_state || old.active_ssid != self.state.active_ssid {
+        if old.device_state != self.state.device_state
+            || old.active_ssid != self.state.active_ssid
+            || old.ip4_config != self.state.ip4_config
+            || !added_settings.is_empty()
+        {
             let mut w = DbusWriter::new_le();
             w.put_str(NM_DEVICE_IFACE);
             self.write_wifi_device_props(&mut w);
@@ -3037,10 +4174,18 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 "sa{sv}as",
                 w.finish(),
             ));
+            if old.device_state != self.state.device_state {
+                signals.push(self.sig_device_state_changed(
+                    NM_WIFI_DEVICE_PATH,
+                    self.state.device_state.as_u32(),
+                    old.device_state.as_u32(),
+                ));
+            }
         }
 
         // Emit wireless device PropertiesChanged if wireless state changed.
         if old.device_state != self.state.device_state
+            || old.active_ssid != self.state.active_ssid
             || old.active_bssid != self.state.active_bssid
             || old.bitrate_kbps != self.state.bitrate_kbps
             || old.access_points != self.state.access_points
@@ -3055,9 +4200,15 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     pub fn handle_raw(&mut self, raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let msg = DbusMessage::decode(raw)?;
         let mut out = match msg.member.as_deref() {
-            Some("GetManagedObjects" | "Get" | "GetAll" | "GetDevices" | "GetAllDevices") => {
-                self.apply_state(self.backend.snapshot())
-            }
+            Some(
+                "GetManagedObjects"
+                | "Get"
+                | "GetAll"
+                | "GetDevices"
+                | "GetAllDevices"
+                | "GetAccessPoints"
+                | "GetAllAccessPoints",
+            ) => self.apply_state(self.backend.snapshot()),
             _ => Vec::new(),
         };
         out.extend(self.handle_message(&msg));
@@ -3068,7 +4219,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     pub fn handle_backend_event(&mut self, event: WifiEvent) -> Vec<DbusMessage> {
         let mut next = self.state.clone();
         match event {
-            WifiEvent::StateChanged(s) => next = s,
+            WifiEvent::StateChanged(s) => next = *s,
             WifiEvent::ScanCompleted(aps) => next.access_points = aps,
             WifiEvent::PowerChanged(on) => next.wireless_enabled = on,
             WifiEvent::SsidChanged(ssid) => next.active_ssid = ssid,
@@ -3214,9 +4365,16 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE | "", "RequestScan") => {
                 match self.backend.request_scan() {
                     Ok(aps) => {
+                        self.last_scan_ms = self.last_scan_ms.saturating_add(1).max(1);
                         let mut next = self.state.clone();
                         next.access_points = aps;
                         let mut sigs = self.apply_state(next);
+                        if !sigs.iter().any(|s| {
+                            s.path.as_deref() == Some(NM_WIFI_DEVICE_PATH)
+                                && s.member.as_deref() == Some("PropertiesChanged")
+                        }) {
+                            sigs.push(self.sig_wireless_props_changed());
+                        }
                         let mut res = self.reply_empty(msg);
                         res.append(&mut sigs);
                         res
@@ -3283,6 +4441,17 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 if let Some(prof) = self.find_profile_by_path(p) {
                     let mut w = DbusWriter::new_le();
                     Self::write_connection_settings(&mut w, prof);
+                    self.reply_ok(msg, "a{sa{sv}}", w.finish())
+                } else {
+                    self.reply_err(msg, ERR_UNKNOWN_OBJECT, p)
+                }
+            }
+            (p, NM_SETTINGS_CONN_IFACE | "", "GetSecrets")
+                if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
+            {
+                if self.find_profile_by_path(p).is_some() {
+                    let mut w = DbusWriter::new_le();
+                    w.put_array(8, |_| {});
                     self.reply_ok(msg, "a{sa{sv}}", w.finish())
                 } else {
                     self.reply_err(msg, ERR_UNKNOWN_OBJECT, p)
@@ -3429,6 +4598,14 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_variant_bool(self.state.wireless_hardware_enabled)
             }
             (NM_PATH, NM_IFACE, "NetworkingEnabled") => w.put_variant_bool(true),
+            (NM_PATH, NM_IFACE, "WwanEnabled" | "WwanHardwareEnabled" | "Startup") => {
+                w.put_variant_bool(false)
+            }
+            (
+                NM_PATH,
+                NM_IFACE,
+                "ConnectivityCheckAvailable" | "ConnectivityCheckEnabled",
+            ) => w.put_variant_bool(true),
             (NM_PATH, NM_IFACE, "State") => w.put_variant_u32(self.state.nm_state.as_u32()),
             (NM_PATH, NM_IFACE, "Connectivity") => {
                 w.put_variant_u32(self.state.connectivity.as_u32())
@@ -3448,8 +4625,16 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_variant_str(self.primary_connection_type());
             }
             (NM_PATH, NM_IFACE, "Version") => w.put_variant_str("1.46.0"),
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Udi") => {
+                w.put_variant_str("/sys/devices/virtual/net/wlan0");
+            }
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Interface" | "IpInterface") => {
                 w.put_variant_str(&self.state.interface_name);
+            }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Driver") => w.put_variant_str("corewlan"),
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "DriverVersion") => w.put_variant_str("1.0"),
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Capabilities") => {
+                w.put_variant_u32(NM_DEVICE_CAP_NM_SUPPORTED);
             }
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "DeviceType") => {
                 w.put_variant_u32(NM_DEVICE_TYPE_WIFI);
@@ -3465,8 +4650,28 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     self.active_wifi_conn_path.as_deref().unwrap_or("/"),
                 );
             }
-            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Managed" | "Autoconnect") => {
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Ip4Config") => {
+                w.put_variant_obj_path(self.wifi_ip4_config_path());
+            }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Ip4Address") => {
+                w.put_variant_u32(self.wifi_ip4_address_u32());
+            }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Dhcp4Config" | "Ip6Config" | "Dhcp6Config") => {
+                w.put_variant_obj_path("/");
+            }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "AvailableConnections") => {
+                let conns: Vec<String> = self.settings_paths.values().cloned().collect();
+                w.put_variant_obj_path_array(&conns);
+            }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Managed" | "Autoconnect" | "Real") => {
                 w.put_variant_bool(true);
+            }
+            (
+                NM_WIFI_DEVICE_PATH,
+                NM_DEVICE_IFACE,
+                "FirmwareMissing" | "NmPluginMissing",
+            ) => {
+                w.put_variant_bool(false);
             }
             (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE, "HwAddress" | "PermHwAddress") => {
                 w.put_variant_str(&self.state.hw_address);
@@ -3483,6 +4688,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
             (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE, "ActiveAccessPoint") => {
                 w.put_variant_obj_path(&self.active_ap_path());
+            }
+            (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE, "LastScan") => {
+                w.put_variant_i64(self.last_scan_ms);
             }
             (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE, "WirelessCapabilities") => {
                 w.put_variant_u32(
@@ -3501,6 +4709,19 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_variant_obj_path_array(&c);
             }
             (NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "CanModify") => w.put_variant_bool(true),
+            (p, NM_SETTINGS_CONN_IFACE, prop)
+                if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
+            {
+                if self.find_profile_by_path(p).is_none() {
+                    return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
+                }
+                match prop {
+                    "Unsaved" => w.put_variant_bool(false),
+                    "Flags" => w.put_variant_u32(0),
+                    "Filename" => w.put_variant_str(""),
+                    _ => return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop),
+                }
+            }
             (p, NM_AP_IFACE, prop) if p.starts_with("/org/freedesktop/NetworkManager/AccessPoint/") => {
                 let Some(ap) = self.find_ap_by_path(p) else {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
@@ -3516,6 +4737,21 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     "RsnFlags" => w.put_variant_u32(ap.rsn_flags),
                     "Mode" => w.put_variant_u32(ap.mode),
                     _ => return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop),
+                }
+            }
+            (p, NM_ACTIVE_CONN_IFACE, prop)
+                if p.starts_with("/org/freedesktop/NetworkManager/ActiveConnection/") =>
+            {
+                if !self.write_active_conn_single_prop(&mut w, p, prop) {
+                    return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
+                }
+            }
+            (NM_WIFI_IP4_CONFIG_PATH, NM_IP4_CONFIG_IFACE, prop) => {
+                let Some(ref cfg) = self.state.ip4_config else {
+                    return self.reply_err(msg, ERR_UNKNOWN_OBJECT, path);
+                };
+                if !Self::write_ip4_config_single_prop(&mut w, cfg, prop) {
+                    return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
                 }
             }
             _ => return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, &format!("{iface}.{prop}")),
@@ -3540,6 +4776,14 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 self.write_virtual_device_props(&mut w, "tailscale0", NM_DEVICE_TYPE_TUN, self.active_vpn_conn_path.as_deref());
             }
             (NM_SETTINGS_PATH, NM_SETTINGS_IFACE) => self.write_settings_props(&mut w),
+            (p, NM_SETTINGS_CONN_IFACE)
+                if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
+            {
+                if self.find_profile_by_path(p).is_none() {
+                    return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
+                }
+                Self::write_settings_conn_props(&mut w);
+            }
             (p, NM_AP_IFACE) if p.starts_with("/org/freedesktop/NetworkManager/AccessPoint/") => {
                 let Some(ap) = self.find_ap_by_path(p) else {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
@@ -3552,6 +4796,12 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 if !self.write_active_conn_props(&mut w, p) {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
                 }
+            }
+            (NM_WIFI_IP4_CONFIG_PATH, NM_IP4_CONFIG_IFACE) => {
+                let Some(ref cfg) = self.state.ip4_config else {
+                    return self.reply_err(msg, ERR_UNKNOWN_OBJECT, path);
+                };
+                Self::write_ip4_config_props(&mut w, cfg);
             }
             _ => return self.reply_err(msg, ERR_UNKNOWN_INTERFACE, &iface),
         }
@@ -3615,6 +4865,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_variant_bool(self.state.wireless_hardware_enabled)
             });
             w.put_dict_entry_sv("NetworkingEnabled", |w| w.put_variant_bool(true));
+            w.put_dict_entry_sv("WwanEnabled", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("WwanHardwareEnabled", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("Startup", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("ConnectivityCheckAvailable", |w| w.put_variant_bool(true));
+            w.put_dict_entry_sv("ConnectivityCheckEnabled", |w| w.put_variant_bool(true));
             w.put_dict_entry_sv("State", |w| w.put_variant_u32(self.state.nm_state.as_u32()));
             w.put_dict_entry_sv("Connectivity", |w| {
                 w.put_variant_u32(self.state.connectivity.as_u32())
@@ -3630,17 +4885,39 @@ impl<B: WifiBackend> NetworkManagerService<B> {
 
     fn write_wifi_device_props(&self, w: &mut DbusWriter) {
         let active = self.active_wifi_conn_path.as_deref().unwrap_or("/");
+        let ip4_path = self.wifi_ip4_config_path();
+        let ip4_addr = self.wifi_ip4_address_u32();
+        let avail_conns: Vec<String> = self.settings_paths.values().cloned().collect();
         w.put_array(8, |w| {
+            w.put_dict_entry_sv("Udi", |w| {
+                w.put_variant_str("/sys/devices/virtual/net/wlan0")
+            });
             w.put_dict_entry_sv("Interface", |w| w.put_variant_str(&self.state.interface_name));
             w.put_dict_entry_sv("IpInterface", |w| w.put_variant_str(&self.state.interface_name));
+            w.put_dict_entry_sv("Driver", |w| w.put_variant_str("corewlan"));
+            w.put_dict_entry_sv("DriverVersion", |w| w.put_variant_str("1.0"));
+            w.put_dict_entry_sv("Capabilities", |w| {
+                w.put_variant_u32(NM_DEVICE_CAP_NM_SUPPORTED)
+            });
             w.put_dict_entry_sv("DeviceType", |w| w.put_variant_u32(NM_DEVICE_TYPE_WIFI));
             w.put_dict_entry_sv("State", |w| {
                 w.put_variant_u32(self.state.device_state.as_u32())
             });
             w.put_dict_entry_sv("StateReason", |w| w.put_state_reason(self.state.device_state));
             w.put_dict_entry_sv("ActiveConnection", |w| w.put_variant_obj_path(active));
+            w.put_dict_entry_sv("Ip4Config", |w| w.put_variant_obj_path(ip4_path));
+            w.put_dict_entry_sv("Ip4Address", |w| w.put_variant_u32(ip4_addr));
+            w.put_dict_entry_sv("Dhcp4Config", |w| w.put_variant_obj_path("/"));
+            w.put_dict_entry_sv("Ip6Config", |w| w.put_variant_obj_path("/"));
+            w.put_dict_entry_sv("Dhcp6Config", |w| w.put_variant_obj_path("/"));
+            w.put_dict_entry_sv("AvailableConnections", |w| {
+                w.put_variant_obj_path_array(&avail_conns)
+            });
             w.put_dict_entry_sv("Managed", |w| w.put_variant_bool(true));
             w.put_dict_entry_sv("Autoconnect", |w| w.put_variant_bool(true));
+            w.put_dict_entry_sv("Real", |w| w.put_variant_bool(true));
+            w.put_dict_entry_sv("FirmwareMissing", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("NmPluginMissing", |w| w.put_variant_bool(false));
         });
     }
 
@@ -3677,6 +4954,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.put_dict_entry_sv("Bitrate", |w| w.put_variant_u32(self.state.bitrate_kbps));
             w.put_dict_entry_sv("AccessPoints", |w| w.put_variant_obj_path_array(&aps));
             w.put_dict_entry_sv("ActiveAccessPoint", |w| w.put_variant_obj_path(&active_ap));
+            w.put_dict_entry_sv("LastScan", |w| w.put_variant_i64(self.last_scan_ms));
             w.put_dict_entry_sv("WirelessCapabilities", |w| {
                 w.put_variant_u32(
                     NM_WIFI_DEVICE_CAP_CIPHER_WEP40
@@ -3714,6 +4992,118 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         });
     }
 
+    fn write_settings_conn_props(w: &mut DbusWriter) {
+        w.put_array(8, |w| {
+            w.put_dict_entry_sv("Unsaved", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("Flags", |w| w.put_variant_u32(0));
+            w.put_dict_entry_sv("Filename", |w| w.put_variant_str(""));
+        });
+    }
+
+    fn write_ip4_config_single_prop(
+        w: &mut DbusWriter,
+        cfg: &Ip4ConfigInfo,
+        prop: &str,
+    ) -> bool {
+        match prop {
+            "AddressData" => {
+                w.put_sig("aa{sv}");
+                w.put_array(4, |w| {
+                    if !cfg.address.is_empty() {
+                        w.put_array(8, |w| {
+                            w.put_dict_entry_sv("address", |w| w.put_variant_str(&cfg.address));
+                            w.put_dict_entry_sv("prefix", |w| w.put_variant_u32(cfg.prefix));
+                        });
+                    }
+                });
+                true
+            }
+            "Addresses" => {
+                w.put_sig("aau");
+                w.put_array(4, |w| {
+                    if let Some(ip) = ipv4_to_nm_u32(&cfg.address) {
+                        let gw = ipv4_to_nm_u32(&cfg.gateway).unwrap_or(0);
+                        w.put_array(4, |w| {
+                            w.put_u32(ip);
+                            w.put_u32(cfg.prefix);
+                            w.put_u32(gw);
+                        });
+                    }
+                });
+                true
+            }
+            "Gateway" => {
+                w.put_variant_str(&cfg.gateway);
+                true
+            }
+            "NameserverData" => {
+                w.put_sig("aa{sv}");
+                w.put_array(4, |w| {
+                    for ns in &cfg.nameservers {
+                        w.put_array(8, |w| {
+                            w.put_dict_entry_sv("address", |w| w.put_variant_str(ns));
+                        });
+                    }
+                });
+                true
+            }
+            "Nameservers" => {
+                w.put_sig("au");
+                w.put_array(4, |w| {
+                    for ns in &cfg.nameservers {
+                        if let Some(ip) = ipv4_to_nm_u32(ns) {
+                            w.put_u32(ip);
+                        }
+                    }
+                });
+                true
+            }
+            "Domains" => {
+                w.put_variant_str_array(&cfg.domains);
+                true
+            }
+            "RouteData" => {
+                w.put_sig("aa{sv}");
+                w.put_array(4, |_| {});
+                true
+            }
+            "Routes" => {
+                w.put_sig("aau");
+                w.put_array(4, |_| {});
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn write_ip4_config_props(w: &mut DbusWriter, cfg: &Ip4ConfigInfo) {
+        w.put_array(8, |w| {
+            for prop in [
+                "AddressData",
+                "Addresses",
+                "Gateway",
+                "NameserverData",
+                "Nameservers",
+                "Domains",
+                "RouteData",
+                "Routes",
+            ] {
+                w.put_dict_entry_sv(prop, |w| {
+                    let _ = Self::write_ip4_config_single_prop(w, cfg, prop);
+                });
+            }
+        });
+    }
+
+    fn write_ip4_config_object(w: &mut DbusWriter, cfg: &Ip4ConfigInfo) {
+        w.put_obj_path(NM_WIFI_IP4_CONFIG_PATH);
+        w.put_array(8, |w| {
+            w.align(8);
+            w.put_str(NM_IP4_CONFIG_IFACE);
+            Self::write_ip4_config_props(w, cfg);
+        });
+    }
+
     fn write_connection_settings(w: &mut DbusWriter, prof: &SavedProfile) {
         w.put_array(8, |w| {
             w.align(8);
@@ -3742,6 +5132,69 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         });
     }
 
+    fn write_active_conn_single_prop(&self, w: &mut DbusWriter, path: &str, prop: &str) -> bool {
+        if self.active_wifi_conn_path.as_deref() == Some(path) {
+            let ssid = self.state.active_ssid.as_deref().unwrap_or("");
+            let uuid = deterministic_uuid_for_ssid(ssid);
+            let conn_path = self
+                .settings_paths
+                .get(&uuid)
+                .map(String::as_str)
+                .unwrap_or("/");
+            let active_ap = self.active_ap_path();
+            let ip4_path = self.wifi_ip4_config_path();
+            let devs = vec![NM_WIFI_DEVICE_PATH.to_string()];
+            match prop {
+                "Connection" => w.put_variant_obj_path(conn_path),
+                "Id" => w.put_variant_str(ssid),
+                "Uuid" => w.put_variant_str(&uuid),
+                "Type" => w.put_variant_str("802-11-wireless"),
+                "State" => w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED),
+                "Default" => w.put_variant_bool(!self.state.ethernet_connected),
+                "Default6" | "Vpn" => w.put_variant_bool(false),
+                "Devices" => w.put_variant_obj_path_array(&devs),
+                "SpecificObject" => w.put_variant_obj_path(&active_ap),
+                "Ip4Config" => w.put_variant_obj_path(ip4_path),
+                "Dhcp4Config" | "Ip6Config" | "Dhcp6Config" => w.put_variant_obj_path("/"),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.active_eth_conn_path.as_deref() == Some(path) {
+            let devs = vec![NM_ETH_DEVICE_PATH.to_string()];
+            match prop {
+                "Connection" | "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config"
+                | "Dhcp6Config" => w.put_variant_obj_path("/"),
+                "Id" => w.put_variant_str("Wired Ethernet"),
+                "Uuid" => w.put_variant_str(&deterministic_uuid_for_ssid("wired-ethernet")),
+                "Type" => w.put_variant_str("802-3-ethernet"),
+                "State" => w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED),
+                "Default" => w.put_variant_bool(true),
+                "Default6" | "Vpn" => w.put_variant_bool(false),
+                "Devices" => w.put_variant_obj_path_array(&devs),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.active_vpn_conn_path.as_deref() == Some(path) {
+            let devs = vec![NM_VPN_DEVICE_PATH.to_string()];
+            match prop {
+                "Connection" | "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config"
+                | "Dhcp6Config" => w.put_variant_obj_path("/"),
+                "Id" => w.put_variant_str("Tailscale"),
+                "Uuid" => w.put_variant_str(&deterministic_uuid_for_ssid("tailscale-vpn")),
+                "Type" => w.put_variant_str("tun"),
+                "State" => w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED),
+                "Default" | "Default6" => w.put_variant_bool(false),
+                "Vpn" => w.put_variant_bool(true),
+                "Devices" => w.put_variant_obj_path_array(&devs),
+                _ => return false,
+            }
+            return true;
+        }
+        false
+    }
+
     fn write_active_conn_props(&self, w: &mut DbusWriter, path: &str) -> bool {
         if self.active_wifi_conn_path.as_deref() == Some(path) {
             let ssid = self.state.active_ssid.as_deref().unwrap_or("");
@@ -3752,6 +5205,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 .map(String::as_str)
                 .unwrap_or("/");
             let active_ap = self.active_ap_path();
+            let ip4_path = self.wifi_ip4_config_path();
             let devs = vec![NM_WIFI_DEVICE_PATH.to_string()];
             w.put_array(8, |w| {
                 w.put_dict_entry_sv("Connection", |w| w.put_variant_obj_path(conn_path));
@@ -3764,8 +5218,14 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_dict_entry_sv("Default", |w| {
                     w.put_variant_bool(!self.state.ethernet_connected)
                 });
+                w.put_dict_entry_sv("Default6", |w| w.put_variant_bool(false));
+                w.put_dict_entry_sv("Vpn", |w| w.put_variant_bool(false));
                 w.put_dict_entry_sv("Devices", |w| w.put_variant_obj_path_array(&devs));
                 w.put_dict_entry_sv("SpecificObject", |w| w.put_variant_obj_path(&active_ap));
+                w.put_dict_entry_sv("Ip4Config", |w| w.put_variant_obj_path(ip4_path));
+                w.put_dict_entry_sv("Dhcp4Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Ip6Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Dhcp6Config", |w| w.put_variant_obj_path("/"));
             });
             return true;
         }
@@ -3782,8 +5242,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
                 });
                 w.put_dict_entry_sv("Default", |w| w.put_variant_bool(true));
+                w.put_dict_entry_sv("Default6", |w| w.put_variant_bool(false));
+                w.put_dict_entry_sv("Vpn", |w| w.put_variant_bool(false));
                 w.put_dict_entry_sv("Devices", |w| w.put_variant_obj_path_array(&devs));
                 w.put_dict_entry_sv("SpecificObject", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Ip4Config", |w| w.put_variant_obj_path("/"));
             });
             return true;
         }
@@ -3800,8 +5263,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
                 });
                 w.put_dict_entry_sv("Default", |w| w.put_variant_bool(false));
+                w.put_dict_entry_sv("Default6", |w| w.put_variant_bool(false));
+                w.put_dict_entry_sv("Vpn", |w| w.put_variant_bool(true));
                 w.put_dict_entry_sv("Devices", |w| w.put_variant_obj_path_array(&devs));
                 w.put_dict_entry_sv("SpecificObject", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Ip4Config", |w| w.put_variant_obj_path("/"));
             });
             return true;
         }
@@ -3891,8 +5357,16 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_array(8, |w| {
                     w.align(8);
                     w.put_str(NM_SETTINGS_CONN_IFACE);
-                    w.put_array(8, |_| {});
+                    Self::write_settings_conn_props(w);
                 });
+            }
+
+            // IP4Config
+            if self.state.device_state == NmDeviceState::Activated
+                && let Some(ref cfg) = self.state.ip4_config
+            {
+                w.align(8);
+                Self::write_ip4_config_object(w, cfg);
             }
 
             // ActiveConnections
@@ -4035,6 +5509,19 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         let mut w = DbusWriter::new_le();
         w.put_u32(state);
         self.make_signal(NM_PATH, NM_IFACE, "StateChanged", "u", w.finish())
+    }
+
+    fn sig_device_state_changed(
+        &mut self,
+        path: &str,
+        new_state: u32,
+        old_state: u32,
+    ) -> DbusMessage {
+        let mut w = DbusWriter::new_le();
+        w.put_u32(new_state);
+        w.put_u32(old_state);
+        w.put_u32(0);
+        self.make_signal(path, NM_DEVICE_IFACE, "StateChanged", "uuu", w.finish())
     }
 
     fn sig_ap_added(&mut self, path: &str) -> DbusMessage {
@@ -4426,5 +5913,292 @@ mod tests {
                 p == path && interfaces.iter().any(|i| i == NM_SETTINGS_CONN_IFACE)
             }));
         }
+    }
+
+    const TSNEO_IPCONFIG_SUMMARY: &str = r#"<dictionary> {
+  Active : TRUE
+  BSSID : <redacted>
+  LinkStatusActive : TRUE
+  SSID : <redacted>
+  Security : WPA2_PSK
+  DHCP : <dictionary> {
+    yiaddr = 172.19.158.50
+    subnet_mask (ip): 255.255.255.0
+    router (ip_mult): {172.19.158.124}
+    domain_name_server (ip_mult): {172.19.158.124}
+    vendor_specific (opaque): ANDROID_METERED
+  }
+}"#;
+
+    #[test]
+    fn redacted_cw_ssid_with_active_link_reports_activated_ap_and_ip4_config() {
+        let ipcfg = parse_ipconfig_getsummary(TSNEO_IPCONFIG_SUMMARY);
+        assert!(ipcfg.link_active);
+        assert!(ipcfg.is_android_hotspot);
+        assert_eq!(ipcfg.ssid, None);
+        assert_eq!(ipcfg.bssid, None);
+        assert_eq!(ipcfg.ipv4_address.as_deref(), Some("172.19.158.50"));
+        assert_eq!(ipcfg.ipv4_prefix, Some(24));
+        assert_eq!(ipcfg.ipv4_gateway.as_deref(), Some("172.19.158.124"));
+        assert_eq!(ipcfg.nameservers, vec!["172.19.158.124"]);
+
+        // Simulate Wave 49 CoreWLAN state: powerOn=true, transmitRate=432 Mbps, ssid=None, bssid=None.
+        let cw = CwInterfaceReading {
+            bsd_name: Some("en0".to_string()),
+            hw_address: "7c:d1:ad:72:b9:0d".to_string(),
+            power_on: true,
+            service_active: true,
+            interface_mode: 1,
+            has_wlan_channel: true,
+            channel: 36,
+            channel_band: Some(2),
+            ssid: None,
+            bssid: None,
+            rssi_dbm: -54,
+            bitrate_kbps: 432_000,
+            security: WifiSecurity::Wpa2Psk,
+        };
+        let state = build_wifi_snapshot(
+            &cw,
+            Some(&ipcfg),
+            None,
+            Vec::new(),
+            Vec::new(),
+            NetworkConnectivity::Full,
+            false,
+            false,
+        );
+        assert_eq!(state.device_state, NmDeviceState::Activated);
+        assert_eq!(state.nm_state, NmState::ConnectedGlobal);
+        assert_eq!(state.connectivity, NetworkConnectivity::Full);
+        assert_eq!(state.active_ssid.as_deref(), Some("Android Hotspot (en0)"));
+        assert!(state.active_bssid.as_deref().is_some_and(|b| b != "00:00:00:00:00:00"));
+        assert_eq!(state.access_points.len(), 1);
+        assert_eq!(state.access_points[0].frequency_mhz, 5180);
+        assert_eq!(state.access_points[0].max_bitrate_kbps, 432_000);
+        assert_eq!(state.access_points[0].strength, rssi_to_strength(-54));
+        assert!(state.ip4_config.is_some());
+
+        let backend = Arc::new(MockWifiBackend::new(state));
+        let mut svc = NetworkManagerService::new(backend);
+
+        // Verify Device.State = 100 (Activated) and Device.Ip4Config = /org/freedesktop/NetworkManager/IP4Config/1.
+        let get_prop = |svc: &mut NetworkManagerService<MockWifiBackend>,
+                        serial: u32,
+                        path: &str,
+                        iface: &str,
+                        prop: &str| {
+            let mut w = DbusWriter::new_le();
+            w.put_str(iface);
+            w.put_str(prop);
+            let req = DbusMessage::method_call(
+                serial,
+                path,
+                DBUS_PROPS_IFACE,
+                "Get",
+                Some("ss"),
+                w.finish(),
+            );
+            let reply = svc.handle_message(&req).remove(0);
+            assert_eq!(reply.msg_type, MSG_TYPE_METHOD_RETURN, "failed {path} {iface}.{prop}");
+            let mut r = DbusReader::new(&reply.body, reply.endian);
+            r.get_variant().unwrap()
+        };
+
+        assert_eq!(
+            get_prop(&mut svc, 1, NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "State"),
+            DbusVal::U32(NmDeviceState::Activated.as_u32())
+        );
+        assert_eq!(
+            get_prop(&mut svc, 2, NM_PATH, NM_IFACE, "State"),
+            DbusVal::U32(NmState::ConnectedGlobal.as_u32())
+        );
+        assert_eq!(
+            get_prop(&mut svc, 3, NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Ip4Config"),
+            DbusVal::ObjPath(NM_WIFI_IP4_CONFIG_PATH.to_string())
+        );
+        let active_ap = get_prop(
+            &mut svc,
+            4,
+            NM_WIFI_DEVICE_PATH,
+            NM_WIRELESS_IFACE,
+            "ActiveAccessPoint",
+        );
+        assert_eq!(
+            active_ap,
+            DbusVal::ObjPath("/org/freedesktop/NetworkManager/AccessPoint/1".to_string())
+        );
+        let active_conns = get_prop(&mut svc, 5, NM_PATH, NM_IFACE, "ActiveConnections");
+        let active_conn_path = match active_conns {
+            DbusVal::ObjPaths(paths) => {
+                assert_eq!(paths.len(), 1);
+                paths[0].clone()
+            }
+            other => panic!("expected ObjPaths, got {other:?}"),
+        };
+        assert_eq!(
+            get_prop(&mut svc, 6, &active_conn_path, NM_ACTIVE_CONN_IFACE, "Id"),
+            DbusVal::Str("Android Hotspot (en0)".to_string())
+        );
+        assert_eq!(
+            get_prop(
+                &mut svc,
+                7,
+                &active_conn_path,
+                NM_ACTIVE_CONN_IFACE,
+                "Ip4Config"
+            ),
+            DbusVal::ObjPath(NM_WIFI_IP4_CONFIG_PATH.to_string())
+        );
+        assert_eq!(
+            get_prop(
+                &mut svc,
+                8,
+                NM_WIFI_IP4_CONFIG_PATH,
+                NM_IP4_CONFIG_IFACE,
+                "Gateway"
+            ),
+            DbusVal::Str("172.19.158.124".to_string())
+        );
+        match get_prop(
+            &mut svc,
+            9,
+            NM_WIFI_IP4_CONFIG_PATH,
+            NM_IP4_CONFIG_IFACE,
+            "AddressData",
+        ) {
+            DbusVal::DictList(list) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(
+                    list[0].get("address"),
+                    Some(&DbusVal::Str("172.19.158.50".to_string()))
+                );
+                assert_eq!(list[0].get("prefix"), Some(&DbusVal::U32(24)));
+            }
+            other => panic!("expected DictList, got {other:?}"),
+        }
+
+        // Verify GetManagedObjects includes IP4Config, ActiveConnection, AccessPoint, and Settings.Connection.
+        let om_req = DbusMessage::method_call(
+            10,
+            "/org/freedesktop",
+            DBUS_OBJMGR_IFACE,
+            "GetManagedObjects",
+            None,
+            vec![],
+        );
+        let om_reply = svc.handle_message(&om_req).remove(0);
+        let mut r = DbusReader::new(&om_reply.body, om_reply.endian);
+        let objects = r
+            .read_array(8, |r| {
+                r.align(8)?;
+                let path = r.get_str()?;
+                let ifaces = r.read_array(8, |r2| {
+                    r2.align(8)?;
+                    let iface = r2.get_str()?;
+                    let _props = r2.get_typed("a{sv}")?;
+                    Ok(iface)
+                })?;
+                Ok((path, ifaces))
+            })
+            .unwrap();
+        assert!(objects.iter().any(|(p, i)| {
+            p == NM_WIFI_IP4_CONFIG_PATH && i.iter().any(|x| x == NM_IP4_CONFIG_IFACE)
+        }));
+        assert!(objects.iter().any(|(p, i)| {
+            p == &active_conn_path && i.iter().any(|x| x == NM_ACTIVE_CONN_IFACE)
+        }));
+        assert!(objects.iter().any(|(p, i)| {
+            p == "/org/freedesktop/NetworkManager/AccessPoint/1"
+                && i.iter().any(|x| x == NM_AP_IFACE)
+        }));
+    }
+
+    #[test]
+    fn wifi_scan_parsing_handles_both_unredacted_and_redacted_networks() {
+        // 1. CoreWLAN redacted CWNetwork must NOT be dropped.
+        let redacted_cw = make_cw_network_ap(
+            None,
+            None,
+            -62,
+            36,
+            Some(2),
+            WifiSecurity::Wpa2Psk,
+            866_700,
+            0,
+        );
+        assert_eq!(redacted_cw.ssid, "Hidden/Redacted Wi-Fi (Ch 36, 5 GHz) #1");
+        assert_ne!(redacted_cw.bssid, "00:00:00:00:00:00");
+        assert_eq!(redacted_cw.frequency_mhz, 5180);
+        assert_eq!(redacted_cw.strength, rssi_to_strength(-62));
+
+        // 2. Unredacted CoreWLAN CWNetwork preserves real SSID and BSSID.
+        let named_cw = make_cw_network_ap(
+            Some("CafeGuest".to_string()),
+            Some("aa:bb:cc:dd:ee:11".to_string()),
+            -70,
+            6,
+            Some(1),
+            WifiSecurity::Open,
+            144_400,
+            1,
+        );
+        assert_eq!(named_cw.ssid, "CafeGuest");
+        assert_eq!(named_cw.bssid, "AA:BB:CC:DD:EE:11");
+        assert_eq!(named_cw.frequency_mhz, 2437);
+
+        // 3. system_profiler SPAirPortDataType JSON with mix of unredacted + redacted nearby networks.
+        let sp_json = r#"{
+  "SPAirPortDataType" : [
+    {
+      "spairport_airport_interfaces" : [
+        {
+          "_name" : "en0",
+          "spairport_wireless_mac_address" : "7c:d1:ad:72:b9:0d",
+          "spairport_status_information" : "spairport_status_connected",
+          "spairport_current_network_information" : {
+            "_name" : "PixelHotspot",
+            "spairport_network_bssid" : "02:1a:11:f0:22:33",
+            "spairport_network_channel" : "36 (5GHz, 80MHz)",
+            "spairport_signal_noise" : "-50 dBm / -92 dBm",
+            "spairport_network_rate" : 432,
+            "spairport_security_mode" : "spairport_security_mode_wpa2_wpa3_personal"
+          },
+          "spairport_airport_other_local_wireless_networks" : [
+            {
+              "_name" : "Neighbor-5G",
+              "spairport_network_channel" : "149 (5GHz, 80MHz)",
+              "spairport_signal_noise" : "-68 dBm / -94 dBm",
+              "spairport_security_mode" : "spairport_security_mode_wpa3_personal"
+            },
+            {
+              "_name" : "<redacted>",
+              "spairport_network_channel" : "11 (2GHz, 20MHz)",
+              "spairport_signal_noise" : "-75 dBm / -95 dBm",
+              "spairport_security_mode" : "spairport_security_mode_wpa2_personal"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+        let sp = parse_sp_airport_json(sp_json).unwrap();
+        assert!(sp.connected);
+        assert_eq!(sp.current_ssid.as_deref(), Some("PixelHotspot"));
+        assert_eq!(sp.current_bssid.as_deref(), Some("02:1A:11:F0:22:33"));
+        assert_eq!(sp.current_channel, Some(36));
+        assert_eq!(sp.current_rssi_dbm, Some(-50));
+        assert_eq!(sp.current_bitrate_kbps, Some(432_000));
+        assert_eq!(sp.current_security, Some(WifiSecurity::Wpa2Wpa3Transition));
+        assert_eq!(sp.nearby_networks.len(), 2);
+        assert_eq!(sp.nearby_networks[0].ssid, "Neighbor-5G");
+        assert_eq!(sp.nearby_networks[0].security, WifiSecurity::Wpa3Sae);
+        assert!(sp.nearby_networks[1].ssid.starts_with("Hidden/Redacted Wi-Fi (Ch 11, 2.4 GHz)"));
+
+        // 4. Merging redacted CW scan with unredacted SP scan prefers SP's named APs and keeps active AP.
+        let merged = merge_scan_access_points(vec![redacted_cw], &sp.nearby_networks, None);
+        assert!(merged.iter().any(|a| a.ssid == "Neighbor-5G"));
+        assert!(merged.iter().any(|a| a.ssid.starts_with("Hidden/Redacted Wi-Fi")));
     }
 }

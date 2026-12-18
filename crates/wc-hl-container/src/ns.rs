@@ -18,6 +18,7 @@ pub const CLONE_FS: u64 = 0x0000_0200;
 pub const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
 pub const CLONE_VFORK: u64 = 0x0000_4000;
+pub const CLONE_PARENT: u64 = 0x0000_8000;
 pub const CLONE_THREAD: u64 = 0x0001_0000;
 pub const CLONE_NEWNS: u64 = 0x0002_0000;
 pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
@@ -469,8 +470,13 @@ impl ContainerState {
                 let p = self.procs.get(&ppid).ok_or(-libc::ESRCH)?.clone();
                 let mut child_ns = p.ns;
                 child_ns.pid = child_ns.pid_for_children;
+                let effective_ppid = if (clone_flags & CLONE_PARENT) != 0 {
+                    p.vppid
+                } else {
+                    ppid
+                };
                 (
-                    ppid,
+                    effective_ppid,
                     p.pgid,
                     p.sid,
                     child_ns,
@@ -819,6 +825,11 @@ impl ContainerState {
         if let Some(tgid) = self.thread_groups.remove(&vpid) {
             return Ok((tgid, Vec::new()));
         }
+        if let Some(existing) = self.procs.get(&vpid)
+            && matches!(existing.state, ProcState::Zombie(_))
+        {
+            return Ok((existing.vppid, Vec::new()));
+        }
         self.thread_groups.retain(|_, group| *group != vpid);
         let reaper = self.find_reaper(vpid);
         let children: Vec<i32> = self
@@ -842,16 +853,30 @@ impl ContainerState {
         Ok((parent_to_notify, events))
     }
 
-    /// Reap a zombie child of `caller_vpid` matching `target` (`-1` = any child,
-    /// `> 0` = specific vpid).
+    /// Reap a zombie child of `caller_vpid` matching POSIX `target`:
+    /// `-1` = any child, `> 0` = specific vpid, `0` = caller's process group,
+    /// `< -1` = process group `-target`.
     pub fn wait_child(&mut self, caller_vpid: i32, target: i32) -> Result<Option<(i32, i32)>, i32> {
+        let caller_pgid = self
+            .procs
+            .get(&caller_vpid)
+            .map_or(caller_vpid, |p| p.pgid);
         let mut has_any_child = false;
         let mut found: Option<(i32, i32)> = None;
         for proc in self.procs.values() {
             if proc.vppid != caller_vpid {
                 continue;
             }
-            if target > 0 && proc.vpid != target {
+            let matches_target = if target == -1 {
+                true
+            } else if target > 0 {
+                proc.vpid == target
+            } else if target == 0 {
+                proc.pgid == caller_pgid
+            } else {
+                proc.pgid == target.saturating_neg()
+            };
+            if !matches_target {
                 continue;
             }
             has_any_child = true;
@@ -1425,6 +1450,136 @@ mod tests {
             .iter()
             .any(|e| e.cgroup_path == "/system.slice/demo.service" && !e.populated));
         assert_eq!(st.wait_child(1, -1).unwrap(), Some((p3, 0x0200)));
+    }
+
+    #[test]
+    fn non_pid1_subreaper_reparents_grandchild_updates_proc_and_reaps() {
+        let mut st = ContainerState::new("c-sr".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(1001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+        assert_eq!(p1, 1);
+
+        // systemd --user (vpid 2, non-PID-1) enables PR_SET_CHILD_SUBREAPER.
+        let (sr, _) = st
+            .register_process(
+                1002,
+                None,
+                "systemd".into(),
+                "/usr/lib/systemd/systemd".into(),
+                vec!["systemd".into(), "--user".into()],
+                0,
+            )
+            .unwrap();
+        assert_eq!(sr, 2);
+        assert!(!st.get_subreaper(sr).unwrap());
+        st.set_subreaper(sr, true).unwrap();
+        assert!(st.get_subreaper(sr).unwrap());
+
+        // subreaper -> intermediate -> grandchild (does not inherit subreaper).
+        let (mid, _) = st
+            .register_process(1003, Some(sr), "wrapper".into(), "/bin/sh".into(), vec![], 0)
+            .unwrap();
+        assert!(!st.get_subreaper(mid).unwrap());
+        let (gc, _) = st
+            .register_process(
+                1004,
+                Some(mid),
+                "kwin_wayland".into(),
+                "/usr/bin/kwin_wayland".into(),
+                vec![],
+                0,
+            )
+            .unwrap();
+        assert_eq!(st.procs.get(&gc).unwrap().vppid, mid);
+        let stat_before =
+            String::from_utf8(st.proc_read(sr, &format!("/proc/{gc}/stat")).unwrap()).unwrap();
+        let ppid_before: i32 = stat_before
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(ppid_before, mid);
+
+        // Intermediate exits; grandchild reparents to non-PID-1 subreaper (NOT PID 1).
+        let (notify_mid, _) = st.process_exit(mid, 0).unwrap();
+        assert_eq!(notify_mid, sr);
+        assert_eq!(st.procs.get(&gc).unwrap().vppid, sr);
+
+        // /proc/<gc>/stat and /proc/<gc>/status immediately show subreaper as PPid.
+        let stat_after =
+            String::from_utf8(st.proc_read(sr, &format!("/proc/{gc}/stat")).unwrap()).unwrap();
+        let ppid_after: i32 = stat_after
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(ppid_after, sr);
+        let status_after =
+            String::from_utf8(st.proc_read(sr, &format!("/proc/{gc}/status")).unwrap()).unwrap();
+        assert!(status_after.contains(&format!("PPid:\t{sr}\n")));
+
+        // Subreaper reaps intermediate; grandchild is still live (None, not ECHILD).
+        assert_eq!(st.wait_child(sr, mid).unwrap(), Some((mid, 0)));
+        assert_eq!(st.wait_child(sr, -1).unwrap(), None);
+        assert_eq!(st.wait_child(sr, gc).unwrap(), None);
+        assert_eq!(st.wait_child(sr, 0).unwrap(), None);
+        assert_eq!(st.wait_child(sr, -sr).unwrap(), None);
+        assert_eq!(st.wait_child(sr, -(sr + 99)), Err(-libc::ECHILD));
+
+        // Grandchild exits; subreaper reaps it via PGID selector and PID 1 sees ECHILD.
+        let (notify_gc, _) = st.process_exit(gc, 0x0700).unwrap();
+        assert_eq!(notify_gc, sr);
+        assert_eq!(st.wait_child(1, gc), Err(-libc::ECHILD));
+        assert_eq!(st.wait_child(sr, -sr).unwrap(), Some((gc, 0x0700)));
+        assert_eq!(st.wait_child(sr, -1), Err(-libc::ECHILD));
+    }
+
+    #[test]
+    fn nested_subreaper_chain_and_double_exit_preserves_status() {
+        let mut st = ContainerState::new("c-nest".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(2001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+        let (outer, _) = st
+            .register_process(2002, Some(p1), "outer".into(), "/bin/outer".into(), vec![], 0)
+            .unwrap();
+        st.set_subreaper(outer, true).unwrap();
+        let (inner, _) = st
+            .register_process(2003, Some(outer), "inner".into(), "/bin/inner".into(), vec![], 0)
+            .unwrap();
+        st.set_subreaper(inner, true).unwrap();
+        let (mid, _) = st
+            .register_process(2004, Some(inner), "mid".into(), "/bin/mid".into(), vec![], 0)
+            .unwrap();
+        let (leaf, _) = st
+            .register_process(2005, Some(mid), "leaf".into(), "/bin/leaf".into(), vec![], 0)
+            .unwrap();
+
+        // mid exits -> leaf reparents to nearest living subreaper (inner).
+        st.process_exit(mid, 0x0300).unwrap();
+        assert_eq!(st.procs.get(&leaf).unwrap().vppid, inner);
+
+        // Double exit on mid must NOT overwrite original wait status 0x0300 with 9.
+        st.process_exit(mid, 9).unwrap();
+        assert_eq!(st.wait_child(inner, mid).unwrap(), Some((mid, 0x0300)));
+
+        // inner exits -> leaf reparents to outer subreaper.
+        st.process_exit(inner, 0).unwrap();
+        assert_eq!(st.procs.get(&leaf).unwrap().vppid, outer);
+
+        // Disable outer subreaper and exit outer -> leaf falls back to PID 1.
+        st.set_subreaper(outer, false).unwrap();
+        st.process_exit(outer, 0).unwrap();
+        assert_eq!(st.procs.get(&leaf).unwrap().vppid, p1);
     }
 
     #[test]

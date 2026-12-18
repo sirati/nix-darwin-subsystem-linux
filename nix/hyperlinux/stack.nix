@@ -6,6 +6,9 @@ let
   pkgs = t.pkgs;
   nativeSource = inputs.nativeNixpkgs or inputs.nixpkgs;
   native = import nativeSource { system = "aarch64-darwin"; config.allowUnfree = true; };
+  # Audited runtime package set for aarch64-darwin (ships prismlauncher 11.1.1
+  # matching guestApps aarch64-linux 11.1.1, plus jdk21 & jdk25).
+  nativeRuntime = import inputs.nixpkgs { system = "aarch64-darwin"; config.allowUnfree = true; };
   guest = import inputs.nixpkgs {
     localSystem = "x86_64-linux";
     crossSystem = "aarch64-linux";
@@ -301,6 +304,165 @@ let
   copyq = mkApp {
     name = "darwin-subsystem-linux-copyq";
     program = guestApps.copyq;
+  };
+  # Pure-text Linux wrapper around guestApps.prismlauncher-unwrapped so the
+  # aarch64-linux closure builds locally on x86_64-linux without needing an
+  # aarch64-linux builder for nixpkgs' preferLocalBuild symlinkJoin wrapper.
+  prismLinuxProgram = pkgs.writeTextFile {
+    name = "prismlauncher-11.1.1-hl-wrap";
+    executable = true;
+    destination = "/bin/prismlauncher";
+    meta.mainProgram = "prismlauncher";
+    text = ''
+      #!${guestApps.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      export QT_PLUGIN_PATH="${pkgs.lib.makeSearchPath "lib/qt-6/plugins" [
+        guestApps.qt6.qtbase
+        guestApps.qt6.qtimageformats
+        guestApps.qt6.qtsvg
+        guestApps.qt6.qtwayland
+      ]}''${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+      export LD_LIBRARY_PATH="/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath [
+        guestApps.stdenv.cc.cc.lib
+        guestApps.glfw3-minecraft
+        guestApps.openal
+        guestApps.alsa-lib
+        guestApps.libpulseaudio
+        guestApps.pipewire
+        guestApps.libglvnd
+        guestApps.libx11
+        guestApps.libxcursor
+        guestApps.libxext
+        guestApps.libxrandr
+        guestApps.libxxf86vm
+        guestApps.wayland
+        guestApps.libdecor
+        guestApps.libxkbcommon
+        guestApps.vulkan-loader
+        guestApps.libusb1
+      ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      export SSL_CERT_FILE="${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt"
+      export NIX_SSL_CERT_FILE="${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt"
+      export SSL_CERT_DIR="/etc/ssl/certs"
+      export PRISM_SYSTEM_GLFW="${guestApps.glfw3-minecraft}/lib/libglfw.so"
+      export PRISMLAUNCHER_JAVA_PATHS="${guestApps.jdk25}/bin/java:${guestApps.jdk21}/bin/java''${PRISMLAUNCHER_JAVA_PATHS:+:$PRISMLAUNCHER_JAVA_PATHS}"
+      export PATH="${guestApps.jdk25}/bin:${guestApps.jdk21}/bin:${guestApps.xwayland}/bin''${PATH:+:$PATH}"
+      exec ${guestApps.prismlauncher-unwrapped}/bin/prismlauncher "$@"
+    '';
+  };
+  prismLinuxInner = mkApp {
+    name = "darwin-subsystem-linux-prism-inner";
+    program = prismLinuxProgram;
+    guestPackages = [
+      guestApps.prismlauncher-unwrapped
+      guestApps.qt6.qtbase
+      guestApps.qt6.qtimageformats
+      guestApps.qt6.qtsvg
+      guestApps.qt6.qtwayland
+      guestApps.jdk21
+      guestApps.jdk25
+      guestApps.glfw3-minecraft
+      guestApps.libdecor
+      guestApps.xwayland
+      guestApps.openal
+      guestApps.alsa-lib
+      guestApps.pipewire
+      guestApps.vulkan-loader
+      guestApps.libglvnd
+      guestApps.libpulseaudio
+      guestApps.libx11
+      guestApps.libxcursor
+      guestApps.libxext
+      guestApps.libxrandr
+      guestApps.libxxf86vm
+      guestApps.wayland
+      guestApps.libxkbcommon
+      guestApps.libusb1
+    ];
+  };
+  prismLinux = pkgs.writeTextFile {
+    name = "darwin-subsystem-linux-prism";
+    executable = true;
+    destination = "/bin/darwin-subsystem-linux-prism";
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      shared_dir="$HOME/Library/Application Support/PrismShared"
+      data_dir="$HOME/Library/Application Support/PrismLauncher-linux"
+      mkdir -p "$shared_dir/instances" "$shared_dir/assets" "$shared_dir/libraries" "$data_dir"
+      [[ -e "$data_dir/assets" || -L "$data_dir/assets" ]] || ln -s "$shared_dir/assets" "$data_dir/assets"
+      [[ -e "$data_dir/libraries" || -L "$data_dir/libraries" ]] || ln -s "$shared_dir/libraries" "$data_dir/libraries"
+      cfg="$data_dir/prismlauncher.cfg"
+      if [[ ! -f "$cfg" ]]; then
+        cat > "$cfg" <<EOF
+      [General]
+      InstanceDir=$shared_dir/instances
+      AssetsDir=$shared_dir/assets
+      LibrariesDir=$shared_dir/libraries
+      JavaPath=${guestApps.jdk25}/bin/java
+      UseNativeGLFW=true
+      CustomGLFWPath=${guestApps.glfw3-minecraft}/lib/libglfw.so
+      EOF
+      fi
+      export PRISM_JDK21="${guestApps.jdk21}"
+      export PRISM_JDK25="${guestApps.jdk25}"
+      export PRISM_SYSTEM_GLFW="${guestApps.glfw3-minecraft}/lib/libglfw.so"
+      export PRISMLAUNCHER_JAVA_PATHS="${guestApps.jdk25}/bin/java:${guestApps.jdk21}/bin/java''${PRISMLAUNCHER_JAVA_PATHS:+:$PRISMLAUNCHER_JAVA_PATHS}"
+      export PATH="$PATH:${guestApps.jdk25}/bin:${guestApps.jdk21}/bin"
+      has_dir_arg=0
+      for arg in "$@"; do
+        case "$arg" in
+          -d|--dir|--dir=*) has_dir_arg=1; break ;;
+        esac
+      done
+      if [[ "$has_dir_arg" == "1" ]]; then
+        exec ${prismLinuxInner.launcher}/bin/darwin-subsystem-linux-prism-inner "$@"
+      fi
+      exec ${prismLinuxInner.launcher}/bin/darwin-subsystem-linux-prism-inner --dir "$data_dir" "$@"
+    '';
+  };
+  darwinPrism = pkgs.writeTextFile {
+    name = "darwin-prism";
+    executable = true;
+    destination = "/bin/darwin-prism";
+    text = ''
+      #!${native.bashNonInteractive}/bin/bash
+      set -euo pipefail
+      shared_dir="$HOME/Library/Application Support/PrismShared"
+      data_dir="$HOME/Library/Application Support/PrismLauncher-macos"
+      mkdir -p "$shared_dir/instances" "$shared_dir/assets" "$shared_dir/libraries" "$data_dir"
+      [[ -e "$data_dir/assets" || -L "$data_dir/assets" ]] || ln -s "$shared_dir/assets" "$data_dir/assets"
+      [[ -e "$data_dir/libraries" || -L "$data_dir/libraries" ]] || ln -s "$shared_dir/libraries" "$data_dir/libraries"
+      cfg="$data_dir/prismlauncher.cfg"
+      if [[ ! -f "$cfg" ]]; then
+        cat > "$cfg" <<EOF
+      [General]
+      InstanceDir=$shared_dir/instances
+      AssetsDir=$shared_dir/assets
+      LibrariesDir=$shared_dir/libraries
+      JavaPath=${nativeRuntime.jdk25}/bin/java
+      EOF
+      fi
+      export PRISM_JDK21="${nativeRuntime.jdk21}"
+      export PRISM_JDK25="${nativeRuntime.jdk25}"
+      export PRISMLAUNCHER_JAVA_PATHS="${nativeRuntime.jdk25}/bin/java:${nativeRuntime.jdk21}/bin/java''${PRISMLAUNCHER_JAVA_PATHS:+:$PRISMLAUNCHER_JAVA_PATHS}"
+      export PATH="${nativeRuntime.jdk25}/bin:${nativeRuntime.jdk21}/bin:$PATH"
+      ${lib.optionalString (kosmickrisp != null) ''
+      export VK_DRIVER_FILES="''${VK_DRIVER_FILES:-${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json}"
+      export VK_ICD_FILENAMES="''${VK_ICD_FILENAMES:-$VK_DRIVER_FILES}"
+      export DYLD_FALLBACK_LIBRARY_PATH="${native.vulkan-loader}/lib:${kosmickrisp}/lib''${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+      ''}
+      has_dir_arg=0
+      for arg in "$@"; do
+        case "$arg" in
+          -d|--dir|--dir=*) has_dir_arg=1; break ;;
+        esac
+      done
+      if [[ "$has_dir_arg" == "1" ]]; then
+        exec ${nativeRuntime.prismlauncher-unwrapped}/Applications/PrismLauncher.app/Contents/MacOS/prismlauncher "$@"
+      fi
+      exec ${nativeRuntime.prismlauncher-unwrapped}/Applications/PrismLauncher.app/Contents/MacOS/prismlauncher --dir "$data_dir" "$@"
+    '';
   };
   # The fixture uses only this sysroot; it starts its own compositor and hl.
   # Stock, unmodified third-party Wayland GPU clients from the same app set.
@@ -833,4 +995,14 @@ in {
   inherit hl backend hostTools kosmickrisp session compositor firefox copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;
   darwin-subsystem-linux-podman-test = podmanContainer.testPodmanNixosDaemon;
+  darwin-subsystem-linux-prism = prismLinux;
+  darwin-subsystem-linux-prism-app = {
+    type = "app";
+    program = "${prismLinux}/bin/darwin-subsystem-linux-prism";
+  };
+  darwin-prism = darwinPrism;
+  darwin-prism-app = {
+    type = "app";
+    program = "${darwinPrism}/bin/darwin-prism";
+  };
 }

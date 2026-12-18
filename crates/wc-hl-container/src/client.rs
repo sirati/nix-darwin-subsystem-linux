@@ -2164,6 +2164,75 @@ mod tests {
         drop(daemon);
     }
 
+    #[test]
+    fn subreaper_ipc_reparent_and_wait_child() {
+        let sock = tmp_sock("subreaper-ipc");
+        let daemon = ContainerDaemon::spawn("desktop".into(), sock.clone()).unwrap();
+
+        // PID 1 (e.g. system dbus-daemon) + PID 2 (systemd --user subreaper).
+        let mut init = ContainerClient::connect(&sock).unwrap();
+        let init_vpid = init
+            .register_process(6001, None, 0, "dbus-daemon", "/bin/dbus-daemon", &[])
+            .unwrap();
+        assert_eq!(init_vpid, 1);
+
+        let mut sr = ContainerClient::connect(&sock).unwrap();
+        let sr_vpid = sr
+            .register_process(
+                6002,
+                None,
+                0,
+                "systemd",
+                "/usr/lib/systemd/systemd",
+                &["systemd".to_string(), "--user".to_string()],
+            )
+            .unwrap();
+        assert_eq!(sr_vpid, 2);
+        assert!(!sr.get_subreaper(sr_vpid).unwrap());
+        sr.set_subreaper(sr_vpid, true).unwrap();
+        assert!(sr.get_subreaper(sr_vpid).unwrap());
+
+        // subreaper -> intermediate -> grandchild.
+        let mut mid = ContainerClient::connect(&sock).unwrap();
+        let mid_vpid = mid
+            .register_process(6003, Some(sr_vpid), 0, "sh", "/bin/sh", &[])
+            .unwrap();
+        let mut gc = ContainerClient::connect(&sock).unwrap();
+        let gc_vpid = gc
+            .register_process(6004, Some(mid_vpid), 0, "pipewire", "/bin/pipewire", &[])
+            .unwrap();
+
+        // Intermediate exits -> grandchild reparents to systemd --user (sr_vpid).
+        assert_eq!(mid.process_exit(mid_vpid, 0).unwrap(), sr_vpid);
+        assert_eq!(sr.wait_child(sr_vpid, mid_vpid).unwrap(), Some((mid_vpid, 0)));
+
+        let stat = String::from_utf8(
+            sr.proc_read(sr_vpid, &format!("/proc/{gc_vpid}/stat")).unwrap(),
+        )
+        .unwrap();
+        let ppid: i32 = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(ppid, sr_vpid);
+        let status = String::from_utf8(
+            sr.proc_read(sr_vpid, &format!("/proc/{gc_vpid}/status")).unwrap(),
+        )
+        .unwrap();
+        assert!(status.contains(&format!("PPid:\t{sr_vpid}\n")));
+
+        // Grandchild exits -> subreaper receives exit status via wait_child.
+        assert_eq!(gc.process_exit(gc_vpid, 0x0500).unwrap(), sr_vpid);
+        assert_eq!(sr.wait_child(sr_vpid, -1).unwrap(), Some((gc_vpid, 0x0500)));
+
+        drop(daemon);
+    }
+
     struct MockGuestMem {
         regions: std::collections::BTreeMap<u64, Vec<u8>>,
         next_addr: u64,

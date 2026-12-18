@@ -683,6 +683,10 @@ void hl_container_init(const char *elf_path) {
         g_active = 1;
         g_vpid = vpid;
         proc_set_identity((int64_t)vpid, vpid == 1 ? 0 : 1);
+        if (vpid == 1) {
+            g_local_subreaper = 1;
+            proc_set_subreaper(1);
+        }
         while (proc_alloc_pid() <= vpid) {}
         hl_container_sync_binds();
         vcred_publish_to_manager();
@@ -801,6 +805,46 @@ int32_t hl_container_resolve_pid(int32_t vpid) {
     return host_pid;
 }
 
+static int hl_container_query_proc_stat(int32_t target_vpid,
+                                        int32_t *out_ppid,
+                                        int32_t *out_pgid) {
+    if (!g_active || g_vpid <= 0 || target_vpid <= 0) return -ESRCH;
+    char path[48];
+    char buf[1024];
+    size_t len = 0;
+    snprintf(path, sizeof(path), "/proc/%d/stat", target_vpid);
+    int32_t rc = wc_hl_proc_read(g_vpid, path, (uint8_t *)buf, sizeof(buf) - 1, &len);
+    if (rc < 0) return (int)rc;
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
+    /* comm may contain spaces and ')'; parse fields starting after the last ')'. */
+    const char *end = strrchr(buf, ')');
+    int ppid = 0, pgid = 0;
+    if (!end || sscanf(end + 1, " %*c %d %d", &ppid, &pgid) != 2) return -EIO;
+    if (out_ppid) *out_ppid = (int32_t)ppid;
+    if (out_pgid) *out_pgid = (int32_t)pgid;
+    return 0;
+}
+
+int32_t hl_container_get_ppid(void) {
+    if (!g_active || g_vpid <= 0) return -1;
+    if (proc_get_pid() != (int64_t)g_vpid) return -1;
+    int32_t ppid = 0;
+    if (hl_container_query_proc_stat(g_vpid, &ppid, NULL) == 0 && ppid > 0) {
+        return ppid;
+    }
+    return -1;
+}
+
+int32_t hl_container_get_pgid(int32_t target_vpid) {
+    if (!g_active || g_vpid <= 0 || target_vpid <= 0) return -1;
+    int32_t pgid = 0;
+    if (hl_container_query_proc_stat(target_vpid, NULL, &pgid) == 0 && pgid > 0) {
+        return pgid;
+    }
+    return -1;
+}
+
 static uint32_t hl_container_sender_uid(void) {
     if (hl_container_vcred_active()) {
         return hl_container_geteuid();
@@ -897,7 +941,7 @@ int hl_container_prctl(guest_t *g, int option, uint64_t a2, int64_t *result) {
         }
         if (*result == 0) {
             g_local_subreaper = en;
-            proc_set_subreaper(en && g_active ? g_vpid : 0);
+            proc_set_subreaper((en || g_vpid == 1) && g_active ? g_vpid : 0);
         }
         return 1;
     }
@@ -7999,7 +8043,8 @@ static int64_t pidfd_ioctl(hl_open_file_t *of, int host_fd, guest_t *g,
         info.pid = (uint32_t)st->target_pid;
         info.tgid = (uint32_t)st->target_pid;
         if (st->target_pid == proc_get_pid()) {
-            info.ppid = (uint32_t)proc_get_ppid();
+            int64_t self_ppid = proc_get_ppid();
+            info.ppid = (self_ppid > 0) ? (uint32_t)self_ppid : 0;
             if (hl_container_vcred_active()) {
                 hl_container_getresuid(&info.ruid, &info.euid, &info.suid);
                 hl_container_getresgid(&info.rgid, &info.egid, &info.sgid);
@@ -8009,18 +8054,39 @@ static int64_t pidfd_ioctl(hl_open_file_t *of, int host_fd, guest_t *g,
             }
             info.fsuid = info.euid;
             info.fsgid = info.egid;
-        } else {
+        } else if (g_active) {
+            if (st->target_pid <= 0 || st->target_pid > INT32_MAX) return -LINUX_ESRCH;
+            int32_t ppid = 0;
+            int qrc = hl_container_query_proc_stat((int32_t)st->target_pid, &ppid, NULL);
+            if (qrc < 0) return -LINUX_ESRCH;
+            info.ppid = (ppid > 0) ? (uint32_t)ppid : 0;
             uint32_t vuid = hl_ns_uid();
             uint32_t vgid = hl_ns_gid();
-            if (g_active && st->target_pid > 0 && st->target_pid <= INT32_MAX) {
-                int32_t hpid = hl_container_resolve_pid((int32_t)st->target_pid);
-                if (hpid > 0) {
-                    int32_t vpid = (int32_t)st->target_pid;
-                    (void)hl_container_get_peer_cred(hpid, &vpid, &vuid, &vgid);
-                }
+            int32_t hpid = hl_container_resolve_pid((int32_t)st->target_pid);
+            if (hpid > 0) {
+                int32_t vpid = (int32_t)st->target_pid;
+                (void)hl_container_get_peer_cred(hpid, &vpid, &vuid, &vgid);
             }
             info.ruid = info.euid = info.suid = info.fsuid = vuid;
             info.rgid = info.egid = info.sgid = info.fsgid = vgid;
+        } else {
+            if (st->target_pid <= 0 || st->target_pid > INT32_MAX) return -LINUX_ESRCH;
+            host_proc_info_t hp;
+            if (!host_query_proc((int32_t)st->target_pid, &hp)) return -LINUX_ESRCH;
+            info.ppid = (hp.ppid > 0) ? (uint32_t)hp.ppid : 0;
+            if (hl_container_vcred_active()) {
+                uint32_t vuid = hl_container_geteuid();
+                uint32_t vgid = hl_container_getegid();
+                info.ruid = info.euid = info.suid = info.fsuid = vuid;
+                info.rgid = info.egid = info.sgid = info.fsgid = vgid;
+            } else {
+                info.ruid = hp.ruid;
+                info.euid = info.fsuid = hp.euid;
+                info.suid = hp.suid;
+                info.rgid = hp.rgid;
+                info.egid = info.fsgid = hp.egid;
+                info.sgid = hp.sgid;
+            }
         }
         if (guest_write(g, arg, &info, sizeof(info)) < 0) return -LINUX_EFAULT;
         return 0;

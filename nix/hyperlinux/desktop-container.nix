@@ -46,6 +46,7 @@ let
     guestApps.kdePackages.kirigami-addons
     guestApps.kdePackages.kdeclarative
     guestApps.kdePackages.kcmutils
+    guestApps.kdePackages.kitemmodels
     guestApps.kdePackages.kquickcharts
     guestApps.kdePackages.kio-extras
     guestApps.kdePackages.kpipewire
@@ -59,10 +60,30 @@ let
     guestApps.kdePackages.milou
     guestApps.kdePackages.libplasma
     guestApps.kdePackages.kactivitymanagerd
+    # Core Qt6 and KF6 QML/plugin providers required by KCMs (kcm_pulseaudio,
+    # kcm_networkmanagement, kcm_bluetooth) and kcmshell6 via plasmaQmlPaths
+    # and plasmaPluginPaths (already in the plasmashell/systemsettings closure).
+    guestApps.kdePackages.qtbase
+    guestApps.kdePackages.qtdeclarative
+    guestApps.kdePackages.qt5compat
+    guestApps.kdePackages.qtsvg
+    guestApps.kdePackages.qtwayland
+    guestApps.kdePackages.kcoreaddons
+    guestApps.kdePackages.kconfig
+    guestApps.kdePackages.kguiaddons
+    guestApps.kdePackages.ki18n
+    guestApps.kdePackages.kiconthemes
+    guestApps.kdePackages.knotifications
+    guestApps.kdePackages.kwindowsystem
+    guestApps.kdePackages.ksvg
+    guestApps.kdePackages.prison
+    guestApps.kdePackages.layer-shell-qt
+    guestApps.kdePackages.knewstuff
     guestApps.shared-mime-info
     guestApps.hicolor-icon-theme
     guestApps.sound-theme-freedesktop
     guestApps.desktop-file-utils
+    guestApps.firefox
   ];
 
   # Use direct store paths rather than symlinkJoin (lndir): KF6 KPackage
@@ -73,7 +94,7 @@ let
   plasmaPluginPaths = lib.concatMapStringsSep ":" (p: "${p}/lib/qt-6/plugins") plasmaDesktopPackages;
   plasmaQmlPaths = lib.concatMapStringsSep ":" (p: "${p}/lib/qt-6/qml") plasmaDesktopPackages;
   plasmaIconDirs = lib.concatMapStringsSep ":" (p: "${p}/share/icons") plasmaDesktopPackages;
-  plasmaBinPath = lib.makeBinPath plasmaDesktopPackages;
+  plasmaBinPath = lib.makeBinPath (lib.filter (p: p != guestApps.firefox) plasmaDesktopPackages);
 
   guestCliPackages = [
     guestApps.coreutils
@@ -270,12 +291,17 @@ let
       "$out/run/opengl-driver/share/vulkan/icd.d" \
       "$out/run/opengl-driver/lib/gbm" \
       "$out/run/opengl-driver/lib/dri" \
+      "$out/run/current-system/sw/bin" \
+      "$out/run/waycompose-host" \
+      "$out/run/dbus" \
       "$out/run/systemd/system" \
+      "$out/var/lib" \
+      "$out/usr/share/waycompose/applications" \
       "$out/tmp" "$out/var/tmp"
 
     # DRM render node + PCI sysfs identity for stock libdrm / Mesa Zink.
     touch "$out/dev/dri/renderD128"
-    touch "$out/dev/binder" "$out/dev/hwbinder" "$out/dev/vndbinder" "$out/dev/ashmem"
+    touch "$out/dev/binder" "$out/dev/hwbinder" "$out/dev/vndbinder" "$out/dev/ashmem" "$out/dev/rfkill"
     touch "$out/dev/binderfs/binder" "$out/dev/binderfs/hwbinder" "$out/dev/binderfs/vndbinder"
     pci="$out/sys/devices/pci0000:00/0000:00:02.0"
     printf '0x1af4\n' > "$pci/vendor"
@@ -299,6 +325,7 @@ let
     ln -s ${guestApps.glibc}/lib/ld-linux-aarch64.so.1 "$out/lib/ld-linux-aarch64.so.1"
     ln -s ${guestApps.bashInteractive}/bin/sh "$out/bin/sh"
     ln -s ${guestApps.bashInteractive}/bin/bash "$out/bin/bash"
+    ln -s /bin/bash "$out/run/current-system/sw/bin/bash"
     ln -s ${guestApps.coreutils}/bin/env "$out/usr/bin/env"
     ln -s ${guestMacosAppLaunch}/bin/wc-macos-app-launch "$out/usr/bin/wc-macos-app-launch"
     ln -s ${guestApps.kdePackages.dolphin}/bin/dolphin "$out/usr/bin/dolphin"
@@ -309,6 +336,43 @@ let
     ln -s ${guestApps.coreutils}/bin/echo "$out/bin/echo"
     ln -s ${guestApps.coreutils}/bin/true "$out/bin/true"
     ln -s ${guestApps.coreutils}/bin/sleep "$out/bin/sleep"
+
+    # Hardware-WebRender Wayland Firefox wrapper with an isolated KDE profile
+    # so Firefox inside KDE, Firefox inside GNOME, and standalone Linux Firefox
+    # can all run concurrently without profile lock conflicts.
+    cat > "$out/usr/bin/firefox" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    export MOZ_ENABLE_WAYLAND=1
+    export MOZ_DISABLE_WAYLAND_PROXY=1
+    export EGL_PLATFORM=wayland
+    export MESA_GLES_VERSION_OVERRIDE=3.0
+    export MOZ_DISABLE_AUTO_SAFE_MODE=1
+    export MOZ_CRASHREPORTER_NO_DELETE_DUMP=1
+    unset VK_ICD_FILENAMES VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
+      LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
+    has_profile_arg=0
+    for arg in "$@"; do
+      case "$arg" in
+        -P|--profile|-profile|--profile=*|-profile=*|--ProfileManager|-ProfileManager)
+          has_profile_arg=1
+          break
+          ;;
+      esac
+    done
+    if [[ "$has_profile_arg" == "0" ]]; then
+      profile_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox-kde"
+      mkdir -p "$profile_dir"
+      exec ${guestApps.firefox}/bin/firefox --no-remote --profile "$profile_dir" "$@"
+    fi
+    exec ${guestApps.firefox}/bin/firefox --no-remote "$@"
+    EOF
+    chmod +x "$out/usr/bin/firefox"
+    if [ -f "${guestApps.firefox}/share/applications/firefox.desktop" ]; then
+      sed 's|^Exec=firefox|Exec=/usr/bin/firefox|g' \
+        "${guestApps.firefox}/share/applications/firefox.desktop" \
+        > "$out/usr/share/waycompose/applications/firefox.desktop"
+    fi
 
     # Graphics driver discovery without environment overrides.
     drivers="$out/run/opengl-driver"
@@ -368,6 +432,7 @@ let
     [Manager]
     DefaultEnvironment="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"
     DefaultEnvironment="PATH=${guestPath}"
+    DefaultEnvironment="SHELL=/bin/bash"
     DefaultEnvironment="XDG_SEAT=seat0"
     DefaultEnvironment="XDG_VTNR=1"
     DefaultEnvironment="XDG_SESSION_ID=1"
@@ -444,21 +509,354 @@ let
     TimeoutStopSec=3s
     EOF
     # Install unmodified-KWin 6 JavaScript proxy-window bridge plugin.
+    # KWin 6's KWin::Script::callDBus accepts at most 9 QJSValue arguments, so
+    # use 7-arg WindowGeometry(appId, cx, cy, cw, ch, active, minimized) rather
+    # than 14-arg WindowState (which QJSEngine silently truncates to 9 args).
     mkdir -p "$out/usr/share/kwin/scripts/waycompose-window-bridge/contents/code"
     cp ${./kwin-bridge-script/metadata.json} "$out/usr/share/kwin/scripts/waycompose-window-bridge/metadata.json"
-    cp ${./kwin-bridge-script/contents/code/main.js} "$out/usr/share/kwin/scripts/waycompose-window-bridge/contents/code/main.js"
+    cat > "$out/usr/share/kwin/scripts/waycompose-window-bridge/contents/code/main.js" <<'EOF'
+    // Unmodified KWin 6 JavaScript bridge plugin (`waycompose-window-bridge`).
+    //
+    // 100% signal-driven (0 timers). Watches Wayland proxy windows belonging to
+    // native macOS applications (`macos-<sanitized_bundle_id>` or legacy
+    // `macos.<bundle_id>`) and forwards clientGeometry (x, y, width, height),
+    // focus, minimize, workspace/overview visibility, and close events over
+    // D-Bus to `org.waycompose.MacWindowBridge` via 7-arg `WindowGeometry`
+    // (within KWin 6's 9-QJSValue `callDBus` limit).
+
+    (function () {
+        "use strict";
+
+        var DBUS_SERVICE = "org.waycompose.MacWindowBridge";
+        var DBUS_PATH = "/org/waycompose/MacWindowBridge";
+        var DBUS_INTERFACE = "org.waycompose.MacWindowBridge";
+        var PROXY_PREFIXES = ["macos-", "macos."];
+
+        var trackedWindows = {}; // key -> { win: KWinWindow, appId: string }
+        var activateWaiterArmed = false;
+
+        function normalizeProxyId(id) {
+            if (typeof id !== "string") {
+                return "";
+            }
+            if (id.indexOf("macos.") === 0) {
+                return "macos-" + id.slice("macos.".length);
+            }
+            return id;
+        }
+
+        function resolveProxyAppId(win) {
+            if (!win) {
+                return null;
+            }
+            var candidates = [];
+            if (typeof win.desktopFileName === "string" && win.desktopFileName.length > 0) {
+                candidates.push(win.desktopFileName);
+            }
+            if (typeof win.resourceClass === "string" && win.resourceClass.length > 0) {
+                candidates.push(win.resourceClass);
+            }
+            if (typeof win.resourceName === "string" && win.resourceName.length > 0) {
+                candidates.push(win.resourceName);
+            }
+            for (var i = 0; i < candidates.length; i++) {
+                var id = candidates[i];
+                for (var p = 0; p < PROXY_PREFIXES.length; p++) {
+                    if (id.indexOf(PROXY_PREFIXES[p]) === 0) {
+                        return id;
+                    }
+                }
+            }
+            return null;
+        }
+
+        function isOnCurrentWorkspace(win) {
+            if (!win) {
+                return false;
+            }
+            if (win.onAllDesktops) {
+                return true;
+            }
+            var cur = workspace.currentDesktop;
+            if (Array.isArray(win.desktops)) {
+                if (win.desktops.length === 0) {
+                    return true;
+                }
+                for (var i = 0; i < win.desktops.length; i++) {
+                    if (win.desktops[i] === cur) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (typeof win.desktop !== "undefined" && typeof cur !== "undefined") {
+                return win.desktop === cur || win.desktop === -1;
+            }
+            return true;
+        }
+
+        function isOverviewActive() {
+            if (workspace.showingDesktop) {
+                return true;
+            }
+            try {
+                if (typeof effects !== "undefined" && effects && typeof effects.isEffectActive === "function") {
+                    if (effects.isEffectActive("overview") || effects.isEffectActive("windowview")) {
+                        return true;
+                    }
+                }
+            } catch (_e) {
+                // Effects API may not be exposed in all KWin scripting contexts.
+            }
+            return false;
+        }
+
+        function sendWindowState(win, appId, steppedFrameRect) {
+            if (!win || !appId) {
+                return;
+            }
+            var fg = win.frameGeometry;
+            var cg = win.clientGeometry || fg;
+            if (!cg) {
+                return;
+            }
+            var cx = cg.x;
+            var cy = cg.y;
+            var cw = cg.width;
+            var ch = cg.height;
+            if (steppedFrameRect && typeof steppedFrameRect.x === "number" && fg) {
+                var dx = cg.x - fg.x;
+                var dy = cg.y - fg.y;
+                var dw = fg.width - cg.width;
+                var dh = fg.height - cg.height;
+                cx = steppedFrameRect.x + dx;
+                cy = steppedFrameRect.y + dy;
+                cw = Math.max(1, steppedFrameRect.width - dw);
+                ch = Math.max(1, steppedFrameRect.height - dh);
+            }
+            cx = Math.round(cx);
+            cy = Math.round(cy);
+            cw = Math.max(1, Math.round(cw));
+            ch = Math.max(1, Math.round(ch));
+            var active = !!win.active;
+            var minimized = !!win.minimized;
+            var workspaceVisible = !minimized && isOnCurrentWorkspace(win);
+            var overviewActive = isOverviewActive();
+            var hidden = minimized || !workspaceVisible || overviewActive;
+
+            callDBus(
+                DBUS_SERVICE,
+                DBUS_PATH,
+                DBUS_INTERFACE,
+                "WindowGeometry",
+                appId,
+                cx,
+                cy,
+                cw,
+                ch,
+                active && !hidden,
+                hidden
+            );
+        }
+
+        function pushAllTracked() {
+            for (var key in trackedWindows) {
+                if (Object.prototype.hasOwnProperty.call(trackedWindows, key)) {
+                    var entry = trackedWindows[key];
+                    sendWindowState(entry.win, entry.appId, null);
+                }
+            }
+        }
+
+        function sendClosed(appId) {
+            if (!appId) {
+                return;
+            }
+            callDBus(
+                DBUS_SERVICE,
+                DBUS_PATH,
+                DBUS_INTERFACE,
+                "WindowClosed",
+                appId
+            );
+        }
+
+        function activateWindow(appId) {
+            if (!appId) {
+                return false;
+            }
+            var targetNorm = normalizeProxyId(appId);
+            for (var key in trackedWindows) {
+                if (!Object.prototype.hasOwnProperty.call(trackedWindows, key)) {
+                    continue;
+                }
+                var entry = trackedWindows[key];
+                if (entry.appId === appId || normalizeProxyId(entry.appId) === targetNorm) {
+                    var win = entry.win;
+                    if (win.minimized) {
+                        win.minimized = false;
+                    }
+                    if (!win.onAllDesktops && Array.isArray(win.desktops) && win.desktops.length > 0) {
+                        workspace.currentDesktop = win.desktops[0];
+                    }
+                    workspace.activeWindow = win;
+                    sendWindowState(win, entry.appId, null);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function armActivateWaiter() {
+            if (activateWaiterArmed) {
+                return;
+            }
+            activateWaiterArmed = true;
+            callDBus(
+                DBUS_SERVICE,
+                DBUS_PATH,
+                DBUS_INTERFACE,
+                "WaitActivateWindow",
+                function (appId) {
+                    activateWaiterArmed = false;
+                    if (typeof appId === "string" && appId.length > 0) {
+                        activateWindow(appId);
+                        armActivateWaiter();
+                    }
+                }
+            );
+        }
+
+        function attachWindow(win) {
+            var appId = resolveProxyAppId(win);
+            if (!appId) {
+                return;
+            }
+            var key = String(win.internalId || appId);
+            if (trackedWindows[key]) {
+                return;
+            }
+            trackedWindows[key] = { win: win, appId: appId };
+
+            var push = function () {
+                sendWindowState(win, appId, null);
+            };
+            var pushStepped = function (rect) {
+                sendWindowState(win, appId, rect && typeof rect.x === "number" ? rect : null);
+            };
+
+            if (win.frameGeometryChanged && win.frameGeometryChanged.connect) {
+                win.frameGeometryChanged.connect(push);
+            }
+            if (win.clientGeometryChanged && win.clientGeometryChanged.connect) {
+                win.clientGeometryChanged.connect(push);
+            }
+            if (win.bufferGeometryChanged && win.bufferGeometryChanged.connect) {
+                win.bufferGeometryChanged.connect(push);
+            }
+            if (win.moveResizedChanged && win.moveResizedChanged.connect) {
+                win.moveResizedChanged.connect(push);
+            }
+            if (win.interactiveMoveResizeStarted && win.interactiveMoveResizeStarted.connect) {
+                win.interactiveMoveResizeStarted.connect(push);
+            }
+            if (win.interactiveMoveResizeStepped && win.interactiveMoveResizeStepped.connect) {
+                win.interactiveMoveResizeStepped.connect(pushStepped);
+            }
+            if (win.interactiveMoveResizeFinished && win.interactiveMoveResizeFinished.connect) {
+                win.interactiveMoveResizeFinished.connect(push);
+            }
+            if (win.maximizedChanged && win.maximizedChanged.connect) {
+                win.maximizedChanged.connect(push);
+            }
+            if (win.fullScreenChanged && win.fullScreenChanged.connect) {
+                win.fullScreenChanged.connect(push);
+            }
+            if (win.tileChanged && win.tileChanged.connect) {
+                win.tileChanged.connect(push);
+            }
+            if (win.minimizedChanged && win.minimizedChanged.connect) {
+                win.minimizedChanged.connect(push);
+            }
+            if (win.activeChanged && win.activeChanged.connect) {
+                win.activeChanged.connect(push);
+            }
+            if (win.desktopsChanged && win.desktopsChanged.connect) {
+                win.desktopsChanged.connect(push);
+            }
+            if (win.closed && win.closed.connect) {
+                win.closed.connect(function () {
+                    delete trackedWindows[key];
+                    sendClosed(appId);
+                });
+            }
+
+            armActivateWaiter();
+            sendWindowState(win, appId, null);
+        }
+
+        if (typeof workspace.windowList === "function") {
+            var existing = workspace.windowList();
+            for (var i = 0; i < existing.length; i++) {
+                attachWindow(existing[i]);
+            }
+        }
+
+        if (workspace.windowAdded && workspace.windowAdded.connect) {
+            workspace.windowAdded.connect(function (win) {
+                if (resolveProxyAppId(win)) {
+                    attachWindow(win);
+                } else {
+                    pushAllTracked();
+                }
+            });
+        }
+
+        if (workspace.windowRemoved && workspace.windowRemoved.connect) {
+            workspace.windowRemoved.connect(function () {
+                pushAllTracked();
+            });
+        }
+
+        if (workspace.stackingOrderChanged && workspace.stackingOrderChanged.connect) {
+            workspace.stackingOrderChanged.connect(pushAllTracked);
+        }
+
+        if (workspace.currentDesktopChanged && workspace.currentDesktopChanged.connect) {
+            workspace.currentDesktopChanged.connect(pushAllTracked);
+        }
+
+        if (workspace.showingDesktopChanged && workspace.showingDesktopChanged.connect) {
+            workspace.showingDesktopChanged.connect(pushAllTracked);
+        }
+
+        if (workspace.windowActivated && workspace.windowActivated.connect) {
+            workspace.windowActivated.connect(function (win) {
+                if (win) {
+                    var appId = resolveProxyAppId(win);
+                    if (appId) {
+                        attachWindow(win);
+                    }
+                }
+                pushAllTracked();
+            });
+        }
+    })();
+    EOF
 
     # Full systemd --user KDE Plasma 6 desktop session units.
     cat > "$out/etc/systemd/user/waycompose-desktop.target" <<'EOF'
     [Unit]
     Description=Waycompose KDE Plasma 6 Desktop Session
     DefaultDependencies=no
-    Wants=basic.target pipewire.service xwayland-satellite.service plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service plasma-plasmashell.service
+    Wants=basic.target dbus.socket dbus.service pipewire.service xwayland-satellite.service plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service plasma-plasmashell.service
     EOF
     cat > "$out/etc/systemd/user/pipewire.service" <<'EOF'
     [Unit]
     Description=PipeWire Multimedia Service (CoreAudio Bridge)
     DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
@@ -499,6 +897,8 @@ let
     [Unit]
     Description=KDE KWin Wayland Compositor
     DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service
     Conflicts=shutdown.target
     Before=shutdown.target
     SuccessAction=exit
@@ -507,14 +907,15 @@ let
     [Service]
     StandardOutput=inherit
     StandardError=inherit
-    Environment=WAYLAND_DISPLAY=wayland-0
+    Environment=WAYLAND_DISPLAY=/run/waycompose-host/wayland-0
+    Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
     Environment=KWIN_RENDER_NODES=/dev/dri/renderD128
     Environment=KWIN_DISABLE_VULKAN=1
     Environment=KWIN_NO_TIMER_QUERY=1
     Environment=XCURSOR_THEME=breeze_cursors
     Environment=XCURSOR_SIZE=24
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.kdePackages.kwin}/bin/kwin_wayland --wayland-display wayland-0 --socket kwin-0 --width 1280 --height 800 --no-lockscreen --no-global-shortcuts 2>"%t/hl-kwin.log"'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.kdePackages.kwin}/bin/kwin_wayland --wayland-display /run/waycompose-host/wayland-0 --socket kwin-0 --width 1280 --height 800 --no-lockscreen --no-global-shortcuts 2>"%t/hl-kwin.log"'
     Restart=no
     TimeoutStopSec=3s
     EOF
@@ -522,7 +923,8 @@ let
     [Unit]
     Description=KDE Activity Manager Daemon
     DefaultDependencies=no
-    After=plasma-kwin_wayland.service
+    Requires=dbus.socket
+    After=dbus.socket dbus.service plasma-kwin_wayland.service
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
@@ -542,7 +944,8 @@ let
     [Unit]
     Description=KDE Daemon 6
     DefaultDependencies=no
-    After=plasma-kwin_wayland.service
+    Requires=dbus.socket
+    After=dbus.socket dbus.service plasma-kwin_wayland.service
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
@@ -562,7 +965,8 @@ let
     [Unit]
     Description=KDE Plasma 6 Desktop Shell
     DefaultDependencies=no
-    After=plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service
+    Requires=dbus.socket
+    After=dbus.socket dbus.service plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
@@ -578,8 +982,9 @@ let
     Environment=XCURSOR_THEME=breeze_cursors
     Environment=XCURSOR_SIZE=24
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
+    Environment=SHELL=/bin/bash
     Environment="PATH=${guestPath}"
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 200 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.systemd}/bin/systemctl --user set-environment WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock PATH=${guestPath} || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock PATH=${guestPath} || true; i=0; while [ $i -lt 100 ]; do out=$(${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.ActivityManager 2>/dev/null || true); case "$out" in *"boolean true"*) break;; esac; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.kdePackages.kservice}/bin/kbuildsycoca6 --noincremental || true'
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 200 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.systemd}/bin/systemctl --user set-environment WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock "PATH=${guestPath}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock "PATH=${guestPath}" || true; if [ -n "$USER" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "USER=$USER" "LOGNAME=$USER" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "USER=$USER" "LOGNAME=$USER" || true; fi; if [ -d "%t/pulse" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; fi; i=0; while [ $i -lt 100 ]; do out=$(${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.ActivityManager 2>/dev/null || true); case "$out" in *"boolean true"*) break;; esac; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.kdePackages.kservice}/bin/kbuildsycoca6 --noincremental || true'
     ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.kdePackages.plasma-workspace}/bin/plasmashell --no-respawn 2>"%t/hl-plasmashell.log"'
     Restart=on-failure
     RestartSec=1s
@@ -622,59 +1027,6 @@ let
       fi
       chmod 644 "$tmp" 2>/dev/null || true
       mv -f "$tmp" "$dest"
-    }
-  '';
-
-  # Populate a cached Linux /sys/devices/system/cpu topology directory matching
-  # the host macOS logical CPU count so Linux tools like htop, lscpu, and nproc
-  # see every Apple Silicon core instead of falling back to 1 core.
-  sysCpuHelper = ''
-    ensure_sys_cpu() {
-      local sys_cpu="$1"
-      if [[ -f "$sys_cpu/.ncpu" && -f "$sys_cpu/possible" && -f "$sys_cpu/cpu0/online" ]]; then
-        return 0
-      fi
-      local ncpu
-      ncpu=$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || echo 4)
-      case "$ncpu" in
-        *[!0-9]*|""|0) ncpu=4 ;;
-      esac
-      (( ncpu > 64 )) && ncpu=64
-      local sys_cpu_tmp="''${sys_cpu}.tmp.$$"
-      mkdir -p "$sys_cpu_tmp"
-      local range="0"
-      if (( ncpu > 1 )); then
-        range="0-$((ncpu - 1))"
-      fi
-      printf '%s\n' "$range" > "$sys_cpu_tmp/present"
-      printf '%s\n' "$range" > "$sys_cpu_tmp/online"
-      printf '%s\n' "$range" > "$sys_cpu_tmp/possible"
-      local i
-      for (( i = 0; i < ncpu; i++ )); do
-        mkdir -p "$sys_cpu_tmp/cpu$i/topology" "$sys_cpu_tmp/cpu$i/regs/identification"
-        printf '1\n' > "$sys_cpu_tmp/cpu$i/online"
-        printf '0\n' > "$sys_cpu_tmp/cpu$i/topology/physical_package_id"
-        printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/core_id"
-        printf '%d\n' "$i" > "$sys_cpu_tmp/cpu$i/topology/thread_siblings_list"
-        printf '%s\n' "$range" > "$sys_cpu_tmp/cpu$i/topology/core_siblings_list"
-        if (( i < 32 )); then
-          printf '%x\n' $((1 << i)) > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
-        else
-          printf '%x,%08x\n' $((1 << (i - 32))) 0 > "$sys_cpu_tmp/cpu$i/topology/thread_siblings"
-        fi
-        printf '0x00000000610f0000\n' > "$sys_cpu_tmp/cpu$i/regs/identification/midr_el1"
-      done
-      printf '%s\n' "$ncpu" > "$sys_cpu_tmp/.ncpu"
-      if [[ -d "$sys_cpu" ]]; then
-        local sys_cpu_old="''${sys_cpu}.old.$$"
-        mv "$sys_cpu" "$sys_cpu_old" 2>/dev/null || true
-        if ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
-          find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
-        fi
-        find "$sys_cpu_old" -depth -delete 2>/dev/null || true
-      elif ! mv "$sys_cpu_tmp" "$sys_cpu" 2>/dev/null; then
-        find "$sys_cpu_tmp" -depth -delete 2>/dev/null || true
-      fi
     }
   '';
 
@@ -792,100 +1144,33 @@ let
     }
   '';
 
+  # Static configuration consumed by the native Rust `wc-dsl-launch` binary in
+  # `wc-hl-container-runner` mode (zero Bash wrapper or PATH collision).
+  kdeContainerConf = pkgs.writeText "kde-container.conf" ''
+    hl_bin=${hl}/bin/hl
+    sysroot=${desktopSysroot}
+    trampoline_bin=${hlContainerTools}/bin/wc-elf-trampoline
+    guest_path=${guestPath}
+    plasma_data_dirs=${plasmaDataDirs}
+    plasma_config_dirs=${plasmaConfigDirs}
+    plasma_plugin_paths=${plasmaPluginPaths}
+    plasma_qml_paths=${plasmaQmlPaths}
+    plasma_icon_dirs=${plasmaIconDirs}
+    xkb_config_root=${guestApps.xkeyboard_config}/share/X11/xkb
+    spa_plugin_dir=${guestApps.pipewire}/lib/spa-0.2
+    pipewire_module_dir=${guestApps.pipewire}/lib/pipewire-0.3
+    native_terminfo_dir=${native.ncurses}/share/terminfo
+  '';
+
   # Reusable container box runner: connects each `hl` process to the container's
-  # `wc-hl-manager` socket and exposes the full desktop + GPU + IPC sysroot.
-  containerRunner = pkgs.writeTextFile {
-    name = "wc-hl-container-runner";
-    executable = true;
-    destination = "/bin/wc-hl-container-runner";
-    text = ''
-      #!${native.bashNonInteractive}/bin/bash
-      set -euo pipefail
-      session=''${1:?native session directory}
-      shift
-      uid=$(id -u)
-      gid=$(id -g)
-      [[ -d "$session" && -O "$session" ]]
-      mkdir -p "$session/tmp" "$session/shm" "$session/x11" \
-        "$session/run/user/$uid" "$session/run/systemd/system" "$session/run/opengl-driver" \
-        "$HOME"/{.config,.local/share,.local/state,.cache}
-      passwd_tmp="$session/container-passwd.$$"
-      printf 'root:x:0:0:root:/root:/bin/sh\nuser:x:%s:%s:user:/home/user:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n' \
-        "$uid" "$gid" > "$passwd_tmp"
-      mv -f "$passwd_tmp" "$session/container-passwd"
-      group_tmp="$session/container-group.$$"
-      printf 'root:x:0:\nuser:x:%s:user\nnogroup:x:65534:\n' \
-        "$gid" > "$group_tmp"
-      mv -f "$group_tmp" "$session/container-group"
-      ${hostResolvConfHelper}
-      ${sysCpuHelper}
-      write_host_resolv_conf "$session/resolv.conf"
-      ensure_sys_cpu "$session/sys-cpu"
-      guest_runtime="/run/user/$uid"
-      export HL_BINFMT_MIRROR_ROOT="$session/binfmt"
-      export HL_ELF_TRAMPOLINE="${hlContainerTools}/bin/wc-elf-trampoline"
-      export HL_HOST_PATH="''${HL_HOST_PATH:-$PATH}"
-      export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
-      export XDG_CONFIG_HOME=/home/user/.config
-      export XDG_DATA_HOME=/home/user/.local/share
-      export XDG_STATE_HOME=/home/user/.local/state
-      export XDG_CACHE_HOME=/home/user/.cache
-      export XDG_DATA_DIRS="/home/user/.local/share:${plasmaDataDirs}:/usr/share"
-      export XDG_CONFIG_DIRS="${plasmaConfigDirs}:/etc/xdg"
-      export QT_PLUGIN_PATH="${plasmaPluginPaths}"
-      export QML_IMPORT_PATH="${plasmaQmlPaths}"
-      export QML2_IMPORT_PATH="${plasmaQmlPaths}"
-      export NIXPKGS_QT6_QML_IMPORT_PATH="${plasmaQmlPaths}"
-      export XCURSOR_PATH="/home/user/.local/share/icons:${plasmaIconDirs}:/usr/share/icons"
-      export XCURSOR_THEME="''${XCURSOR_THEME:-breeze_cursors}"
-      export XCURSOR_SIZE="''${XCURSOR_SIZE:-24}"
-      export XDG_SEAT="''${XDG_SEAT:-seat0}"
-      export XDG_VTNR="''${XDG_VTNR:-1}"
-      export XDG_SESSION_ID="''${XDG_SESSION_ID:-1}"
-      export XDG_SESSION_CLASS="''${XDG_SESSION_CLASS:-user}"
-      export XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=KDE XDG_CURRENT_DESKTOP=KDE
-      export XDG_MENU_PREFIX=plasma-
-      export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 KDE_SESSION_UID="$uid"
-      export QT_WAYLAND_RECONNECT=1
-      export XKB_CONFIG_ROOT="${guestApps.xkeyboard_config}/share/X11/xkb"
-      export SPA_PLUGIN_DIR="${guestApps.pipewire}/lib/spa-0.2"
-      export PIPEWIRE_MODULE_DIR="${guestApps.pipewire}/lib/pipewire-0.3"
-      export TERMINFO_DIRS="/usr/share/terminfo:${native.ncurses}/share/terminfo"
-      export TERM="''${TERM:-xterm-256color}"
-      export LANG=C.UTF-8 LC_ALL=C.UTF-8
-      export PATH="${guestPath}"
-      unset DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES
-      unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
-        LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
-      export SV_DRM_NODE=/dev/dri/renderD128
-      timeout_args=()
-      if [[ -n "''${HL_TIMEOUT:-}" ]]; then
-        timeout_args=(--timeout "$HL_TIMEOUT")
-      fi
-      exec ${hl}/bin/hl "''${timeout_args[@]}" \
-        --audio-backend null --fs-mode=rooted --isolated --sysroot ${desktopSysroot} \
-        --guest-home /home/user --guest-cwd /home/user \
-        --bind "${desktopSysroot}/home:/home:ro" \
-        --bind "$HOME:/home/user" \
-        --bind "$session/run:/run" \
-        --bind "$session:$guest_runtime" \
-        --bind "$session/shm:/dev/shm" \
-        --bind "$session/tmp:/tmp" \
-        --bind "$session/tmp:/var/tmp" \
-        --bind "${desktopSysroot}/dev/dri:/dev/dri:ro" \
-        --bind "${desktopSysroot}/sys:/sys:ro" \
-        --bind "$session/sys-cpu:/sys/devices/system/cpu:ro" \
-        --bind "${desktopSysroot}/run/opengl-driver:/run/opengl-driver:ro" \
-        --bind "${desktopSysroot}/etc:/etc:ro" \
-        --bind "$session/container-passwd:/etc/passwd:ro" \
-        --bind "$session/container-group:/etc/group:ro" \
-        --bind "$session/resolv.conf:/etc/resolv.conf:ro" \
-        --bind "${desktopSysroot}/usr:/usr:ro" \
-        --bind "${desktopSysroot}/bin:/bin:ro" \
-        --bind "/nix/store:/nix/store:ro" \
-        "$@"
-    '';
-  };
+  # `wc-hl-manager` socket and exposes the full desktop + GPU + IPC sysroot via
+  # the native Rust `wc-dsl-launch` binary (preserving Mach-O ad-hoc signature).
+  containerRunner = pkgs.runCommand "wc-hl-container-runner" { } ''
+    mkdir -p "$out/bin" "$out/share/darwin-subsystem-linux"
+    cp ${hlContainerTools}/bin/wc-dsl-launch "$out/bin/wc-dsl-launch"
+    ln -s wc-dsl-launch "$out/bin/wc-hl-container-runner"
+    cp ${kdeContainerConf} "$out/share/darwin-subsystem-linux/kde-container.conf"
+  '';
 
   # Shared live in-session idle-CPU gate helper for desktop/container/app tests.
   # Under wc-neo-testrunner ($WC_IDLE_CPU_REQUEST_FILE set): triggers a live
@@ -1073,8 +1358,8 @@ let
       ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.dbus}/bin/dbus-daemon --nofork --config-file=/etc/dbus-1/session.conf \
         --address="unix:path=/run/user/$uid/bus" >"$T/dbus.log" 2>&1 & dbus=$!
-      for _ in $(seq 1 100); do [[ -S "$T/run/bus" ]] && break; kill -0 "$dbus"; sleep 0.05; done
-      [[ -S "$T/run/bus" ]]
+      for _ in $(seq 1 100); do [[ -S "$T/run/kde/runtime/bus" ]] && break; kill -0 "$dbus"; sleep 0.05; done
+      [[ -S "$T/run/kde/runtime/bus" ]]
       out=$(${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.dbus}/bin/dbus-send --session --print-reply \
         --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames)
@@ -1114,8 +1399,8 @@ let
       export HOME="$T/home" HL_CONTAINER_SOCKET="$T/mgr.sock" HL_TIMEOUT=35
       PIPEWIRE_DEBUG=2 ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.pipewire}/bin/pipewire -c /etc/pipewire/pipewire-test.conf >"$T/pw.log" 2>&1 & pw=$!
-      for _ in $(seq 1 120); do [[ -S "$T/run/pipewire-0" ]] && break; kill -0 "$pw" 2>/dev/null || break; sleep 0.05; done
-      [[ -S "$T/run/pipewire-0" ]] || { echo "pipewire-0 socket never appeared"; exit 1; }
+      for _ in $(seq 1 120); do [[ -S "$T/run/kde/runtime/pipewire-0" ]] && break; kill -0 "$pw" 2>/dev/null || break; sleep 0.05; done
+      [[ -S "$T/run/kde/runtime/pipewire-0" ]] || { echo "pipewire-0 socket never appeared"; exit 1; }
       (
         PIPEWIRE_DEBUG=2 HL_TIMEOUT=10 exec ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
           ${guestApps.pipewire}/bin/pw-dump
@@ -1173,7 +1458,7 @@ let
       # Wait for systemd's private socket and socket-activated user D-Bus.
       ready=0
       for _ in $(seq 1 100); do
-        if [[ -S "$T/run/systemd/private" && -S "$T/run/bus" ]]; then ready=1; break; fi
+        if [[ -S "$T/run/kde/runtime/systemd/private" && -S "$T/run/kde/runtime/bus" ]]; then ready=1; break; fi
         kill -0 "$sd" 2>/dev/null || break
         sleep 0.1
       done
@@ -1229,7 +1514,7 @@ let
         exit $status
       }
       trap cleanup EXIT
-      mkdir -p "$T/run/tmp/.X11-unix"
+      mkdir -p "$T/run/kde/tmp/.X11-unix"
       export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_DATA_HOME="$T/data" XDG_STATE_HOME="$T/state"
       ${gpuFixtureTools}/bin/wc-broker serve --socket "$T/broker.sock" --keys "$T/keys" --no-default-devices >"$T/broker.log" 2>&1 & broker=$!
       for _ in $(seq 1 50); do [[ -S "$T/broker.sock" ]] && break; kill -0 "$broker" 2>/dev/null || break; sleep 0.1; done
@@ -1253,19 +1538,19 @@ let
       for _ in $(seq 1 50); do [[ -S "$T/mgr.sock" ]] && break; sleep 0.05; done
 
       export HL_CONTAINER_SOCKET="$T/mgr.sock" HL_TIMEOUT=45
-      export WAYLAND_DISPLAY=wayland-fx
+      export WAYLAND_DISPLAY="/run/waycompose-host/wayland-fx"
       export WC_HL_PRIME="$T/run/wayland-fx.prime"
       export WC_HL_RELAY="$T/run/gpu.relay"
-      export SV_SOCKET="/run/user/$uid/gpu"
-      export SV_BELL="/run/user/$uid/gpu.bell"
+      export SV_SOCKET="/run/waycompose-host/gpu"
+      export SV_BELL="/run/waycompose-host/gpu.bell"
 
       RUST_LOG=info RUST_BACKTRACE=1 ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.xwayland-satellite}/bin/xwayland-satellite :12 >"$T/xws.log" 2>&1 & xws=$!
       for _ in $(seq 1 150); do
-        [[ -S "$T/run/tmp/.X11-unix/X12" ]] && break
+        [[ -S "$T/run/kde/tmp/.X11-unix/X12" ]] && break
         kill -0 "$xws" 2>/dev/null || break; sleep 0.1
       done
-      [[ -S "$T/run/tmp/.X11-unix/X12" ]] || { echo "xwayland-satellite did not create X12 socket"; exit 1; }
+      [[ -S "$T/run/kde/tmp/.X11-unix/X12" ]] || { echo "xwayland-satellite did not create X12 socket"; exit 1; }
 
       dpy=$(DISPLAY=:12 XAUTHORITY=/dev/null HL_TIMEOUT=15 \
         ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
@@ -1334,34 +1619,34 @@ let
 
       export HL_CONTAINER_SOCKET="$T/mgr.sock" HL_TIMEOUT=55
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
-      export WAYLAND_DISPLAY=wayland-fx
+      export WAYLAND_DISPLAY="/run/waycompose-host/wayland-fx"
       export WC_HL_PRIME="$T/run/wayland-fx.prime"
       export WC_HL_RELAY="$T/run/gpu.relay"
-      export SV_SOCKET="/run/user/$uid/gpu"
-      export SV_BELL="/run/user/$uid/gpu.bell"
+      export SV_SOCKET="/run/waycompose-host/gpu"
+      export SV_BELL="/run/waycompose-host/gpu.bell"
 
       ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.dbus}/bin/dbus-daemon --nofork --config-file=/etc/dbus-1/session.conf \
         --address="unix:path=/run/user/$uid/bus" >"$T/dbus.log" 2>&1 & dbus=$!
-      for _ in $(seq 1 100); do [[ -S "$T/run/bus" ]] && break; kill -0 "$dbus"; sleep 0.05; done
+      for _ in $(seq 1 100); do [[ -S "$T/run/kde/runtime/bus" ]] && break; kill -0 "$dbus"; sleep 0.05; done
 
       ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.pipewire}/bin/pipewire -c /etc/pipewire/pipewire-test.conf >"$T/pw.log" 2>&1 & pw=$!
-      for _ in $(seq 1 100); do [[ -S "$T/run/pipewire-0" ]] && break; kill -0 "$pw"; sleep 0.05; done
+      for _ in $(seq 1 100); do [[ -S "$T/run/kde/runtime/pipewire-0" ]] && break; kill -0 "$pw"; sleep 0.05; done
 
       KWIN_RENDER_NODES=/dev/dri/renderD128 KWIN_DISABLE_VULKAN=1 KWIN_NO_TIMER_QUERY=1 \
       QT_FORCE_STDERR_LOGGING=1 QT_LOGGING_RULES="kwin_*.warning=true" \
       ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.kdePackages.kwin}/bin/kwin_wayland \
-        --wayland-display wayland-fx --socket kwin-0 --width 320 --height 240 \
+        --wayland-display /run/waycompose-host/wayland-fx --socket kwin-0 --width 320 --height 240 \
         --no-lockscreen --no-global-shortcuts >"$T/kwin.log" 2>&1 & kwin=$!
 
       for _ in $(seq 1 200); do
-        [[ -S "$T/run/kwin-0" ]] && break
+        [[ -S "$T/run/kde/runtime/kwin-0" ]] && break
         kill -0 "$kwin" 2>/dev/null || break
         sleep 0.1
       done
-      [[ -S "$T/run/kwin-0" ]] || { echo "kwin_wayland did not create kwin-0"; exit 1; }
+      [[ -S "$T/run/kde/runtime/kwin-0" ]] || { echo "kwin_wayland did not create kwin-0"; exit 1; }
       sleep 0.5
 
       # Launch a nested ARM64 Linux EGL client inside KWin's own Wayland compositor!
@@ -1405,11 +1690,22 @@ let
 
       ${sessionServices}/bin/wc-macos-session-services --ensure
       ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
-      mgr_sock="$session/wc-hl-desktop.mgr.sock"
-      bridge_sock="$session/kwin-window-bridge.sock"
+      user=$(id -un)
+      kde_root="$session/kde"
+      kde_runtime="$kde_root/runtime"
+      mgr_sock="$kde_runtime/wc-hl-desktop.mgr.sock"
+      bridge_sock="$kde_runtime/kwin-window-bridge.sock"
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
-      # Enable the unmodified-KWin waycompose-window-bridge JS script in kwinrc if absent.
-      if [[ ! -f "$HOME/.config/kwinrc" ]] || ! grep -q 'waycompose-window-bridgeEnabled' "$HOME/.config/kwinrc" 2>/dev/null; then
+      mkdir -p "$kde_root"/{run/dbus,tmp,shm,runtime,var/lib,binfmt}
+      chmod 700 "$kde_runtime" 2>/dev/null || true
+      # Enable the unmodified-KWin waycompose-window-bridge JS script in kwinrc.
+      if [[ ! -f "$HOME/.config/kwinrc" ]]; then
+        printf '[Plugins]\nwaycompose-window-bridgeEnabled=true\n' > "$HOME/.config/kwinrc"
+      elif grep -q '^waycompose-window-bridgeEnabled=' "$HOME/.config/kwinrc" 2>/dev/null; then
+        kwinrc_tmp="$HOME/.config/.kwinrc.$$"
+        sed 's/^waycompose-window-bridgeEnabled=.*/waycompose-window-bridgeEnabled=true/' \
+          "$HOME/.config/kwinrc" > "$kwinrc_tmp" && mv -f "$kwinrc_tmp" "$HOME/.config/kwinrc"
+      else
         printf '\n[Plugins]\nwaycompose-window-bridgeEnabled=true\n' >> "$HOME/.config/kwinrc"
       fi
       # Auto-heal broken/stale Plasma layout state so loadDefaultLayout() creates
@@ -1420,15 +1716,23 @@ let
          { [[ -f "$shellrc" ]] && grep -q 'waycompose-plasma6-env' "$shellrc" 2>/dev/null; }; then
         rm -f "$appletsrc" "$shellrc" "$HOME/.cache"/ksycoca6_*
       fi
-      rm -f "$mgr_sock" "$bridge_sock" "$session/kwin-0" "$session/kwin-0.lock" \
-            "$session/pipewire-0" "$session/pipewire-0.lock" \
-            "$session/pipewire-0-manager" "$session/pipewire-0-manager.lock" \
-            "$session/tmp/.X11-unix/X0" "$session/tmp/.X0-lock"
-      ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name desktop \
-        --sync-macos-apps "$HOME/.local/share" \
-        --launcher-bin /usr/bin/wc-macos-app-launch >"$session/hl-manager.log" 2>&1 &
+      rm -f "$mgr_sock" "$bridge_sock" \
+            "$kde_root/run/dbus/system_bus_socket" \
+            "$kde_runtime/bus" \
+            "$kde_runtime/kwin-0" "$kde_runtime/kwin-0.lock" \
+            "$kde_runtime/pipewire-0" "$kde_runtime/pipewire-0.lock" \
+            "$kde_runtime/pipewire-0-manager" "$kde_runtime/pipewire-0-manager.lock" \
+            "$kde_root/tmp/.X11-unix/X0" "$kde_root/tmp/.X0-lock"
+      mgr_args=(--socket "$mgr_sock" --name desktop)
+      if [[ "''${HL_DISABLE_MACOS_APPS:-0}" != "1" ]]; then
+        mgr_args+=(
+          --sync-macos-apps "$HOME/.local/share"
+          --launcher-bin /usr/bin/wc-macos-app-launch
+        )
+      fi
+      ${hlContainerTools}/bin/wc-hl-manager "''${mgr_args[@]}" >"$kde_root/hl-manager.log" 2>&1 &
       mgr_pid=$!
-      echo "$mgr_pid" > "$session/wc-hl-desktop.mgr.pid"
+      echo "$mgr_pid" > "$kde_root/wc-hl-desktop.mgr.pid"
       bridge_pid=
       sysdbus_pid=
       hw_dbus_pid=
@@ -1463,11 +1767,13 @@ let
           kill -KILL "$p" 2>/dev/null
           wait "$p" 2>/dev/null
         done
-        rm -f "$session/run/dbus/system_bus_socket"
-        rm -f "$session/wc-hl-desktop.mgr.pid" "$mgr_sock" "$bridge_sock" \
-              "$session/kwin-0" "$session/kwin-0.lock" \
-              "$session/pipewire-0" "$session/pipewire-0.lock" \
-              "$session/pipewire-0-manager" "$session/pipewire-0-manager.lock"
+        # Clean ONLY KDE's isolated container subdir, leaving host $session and $session/gnome intact.
+        chmod -R u+rwx -- "$kde_root" 2>/dev/null || true
+        rm -rf -- "$kde_root/run" "$kde_root/tmp" "$kde_root/shm" "$kde_root/runtime" "$kde_root/binfmt"
+        rm -f "$kde_root/wc-hl-desktop.mgr.pid" "$mgr_sock" "$bridge_sock"
+        if [[ "$status" == "0" ]]; then
+          rm -rf -- "$kde_root"
+        fi
         exit "$status"
       }
       trap cleanup EXIT
@@ -1478,6 +1784,7 @@ let
       export HL_CONTAINER_SOCKET="$mgr_sock"
       export WC_HL_COMPOSITOR_MODE=kwin
       export SYSTEMD_UNIT_PATH="/etc/systemd/user"
+      export USER="$user" LOGNAME="$user" SHELL=/bin/bash
       export XDG_SEAT=seat0 XDG_VTNR=1 XDG_SESSION_ID=1
       export XDG_SESSION_CLASS=user XDG_SESSION_TYPE=wayland
       export XDG_SESSION_DESKTOP=KDE XDG_CURRENT_DESKTOP=KDE
@@ -1485,38 +1792,42 @@ let
       export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 KDE_SESSION_UID="$uid"
       export QT_WAYLAND_RECONNECT=1
       export XCURSOR_THEME=breeze_cursors XCURSOR_SIZE=24
-      export WAYLAND_DISPLAY=wayland-0
+      export WAYLAND_DISPLAY="/run/waycompose-host/wayland-0"
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
-      export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
-      export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+      if [[ -d "$session/pulse" ]]; then
+        export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+        export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+      else
+        unset PULSE_SERVER PULSE_COOKIE
+      fi
       export WC_HL_PRIME="$session/wayland-0.prime"
       export WC_HL_RELAY="$session/sv-gpu.relay"
-      export SV_SOCKET="/run/user/$uid/sv-gpu"
-      export SV_BELL="/run/user/$uid/sv-gpu.bell"
+      export SV_SOCKET="/run/waycompose-host/sv-gpu"
+      export SV_BELL="/run/waycompose-host/sv-gpu.bell"
 
-      # The runner binds the entire session/run tree at /run in every box.
+      # KDE's container system bus is isolated under $kde_root/run/dbus.
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
-      mkdir -p "$session/run/dbus"
-      rm -f "$session/run/dbus/system_bus_socket"
+      mkdir -p "$kde_root/run/dbus"
+      rm -f "$kde_root/run/dbus/system_bus_socket"
       HL_VIRTUAL_ROOT=1 ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.dbus}/bin/dbus-daemon --config-file=/etc/dbus-1/system.conf \
-        --nofork --nopidfile >"$session/hl-system-dbus.log" 2>&1 &
+        --nofork --nopidfile >"$kde_root/hl-system-dbus.log" 2>&1 &
       sysdbus_pid=$!
       for _ in $(seq 1 100); do
-        [[ -S "$session/run/dbus/system_bus_socket" ]] && break
+        [[ -S "$kde_root/run/dbus/system_bus_socket" ]] && break
         kill -0 "$sysdbus_pid" 2>/dev/null || break
         sleep 0.05
       done
-      [[ -S "$session/run/dbus/system_bus_socket" ]] || {
-        echo "darwin-subsystem-linux-desktop: system bus unavailable, see $session/hl-system-dbus.log" >&2
+      [[ -S "$kde_root/run/dbus/system_bus_socket" ]] || {
+        echo "darwin-subsystem-linux-desktop: system bus unavailable, see $kde_root/hl-system-dbus.log" >&2
         exit 1
       }
 
       # Wait for both bus names before kded6 and the tray initialize their proxies.
-      hw_log="$session/hl-hw-dbus.log"
+      hw_log="$kde_root/hl-hw-dbus.log"
       : > "$hw_log"
       ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$session/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+        --system-bus "$kde_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
       hw_dbus_pid=$!
       for _ in $(seq 1 100); do
         grep -qx ready "$hw_log" && break
@@ -1528,15 +1839,16 @@ let
       fi
 
       # Background macOS window proxy bridge attaches once KWin exposes kwin-0,
-      # and connects to the container session D-Bus for KWin's waycompose-window-bridge JS script.
+      # and connects to KDE's isolated container session D-Bus for KWin's
+      # waycompose-window-bridge JS script.
       (
-        for _ in $(seq 1 200); do [[ -S "$session/kwin-0" ]] && break; sleep 0.1; done
-        if [[ -S "$session/kwin-0" ]]; then
+        for _ in $(seq 1 200); do [[ -S "$kde_runtime/kwin-0" ]] && break; sleep 0.1; done
+        if [[ -S "$kde_runtime/kwin-0" ]]; then
           exec ${hlContainerTools}/bin/wc-macos-window-bridge \
-            --session "$session" --kwin-socket kwin-0 \
-            --bridge-socket "$bridge_sock" --dbus-socket "$session/bus"
+            --session "$kde_runtime" --kwin-socket kwin-0 \
+            --bridge-socket "$bridge_sock" --dbus-socket "$kde_runtime/bus"
         fi
-      ) >"$session/hl-window-bridge.log" 2>&1 &
+      ) >"$kde_root/hl-window-bridge.log" 2>&1 &
       bridge_pid=$!
 
       # Host `hl` and its forked host children read HL_CONTAINER_SOCKET from the
@@ -1544,13 +1856,25 @@ let
       # host side and pass the bind-mounted guest path inside the container via
       # guest `env` when launching systemd --user.
       guest_mgr_sock="/run/user/$uid/wc-hl-desktop.mgr.sock"
+      systemd_env_args=(
+        "HL_CONTAINER_SOCKET=$guest_mgr_sock"
+        "SHELL=/bin/bash"
+        "USER=$user"
+        "LOGNAME=$user"
+      )
+      if [[ -d "$session/pulse" ]]; then
+        systemd_env_args+=(
+          "PULSE_SERVER=unix:/run/user/$uid/pulse/native"
+          "PULSE_COOKIE=/run/user/$uid/pulse/cookie"
+        )
+      fi
       # Reserve vpid 1 so unmodified systemd --user runs with PID > 1.
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.systemd}/bin/systemctl --version >/dev/null
       echo "Starting KDE Plasma 6 + KWin inside systemd --user session (seat0)..." >&2
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
-          HL_CONTAINER_SOCKET="$guest_mgr_sock" \
+          "''${systemd_env_args[@]}" \
         ${guestApps.systemd}/lib/systemd/systemd --user \
         --unit=waycompose-desktop.target --log-level=info --log-target=console "$@" &
       child_pid=$!
@@ -1686,27 +2010,27 @@ let
       for _ in $(seq 1 50); do [[ -S "$T/mgr.sock" ]] && break; sleep 0.05; done
       export HL_CONTAINER_SOCKET="$T/mgr.sock" HL_TIMEOUT=55
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
-      export WAYLAND_DISPLAY=wayland-fx
+      export WAYLAND_DISPLAY="/run/waycompose-host/wayland-fx"
       export WC_HL_PRIME="$T/run/wayland-fx.prime" WC_HL_RELAY="$T/run/gpu.relay"
-      export SV_SOCKET="/run/user/$uid/gpu" SV_BELL="/run/user/$uid/gpu.bell"
+      export SV_SOCKET="/run/waycompose-host/gpu" SV_BELL="/run/waycompose-host/gpu.bell"
       ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.dbus}/bin/dbus-daemon --nofork --config-file=/etc/dbus-1/session.conf \
         --address="unix:path=/run/user/$uid/bus" >"$T/dbus.log" 2>&1 & dbus=$!
-      for _ in $(seq 1 100); do [[ -S "$T/run/bus" ]] && break; sleep 0.05; done
+      for _ in $(seq 1 100); do [[ -S "$T/run/kde/runtime/bus" ]] && break; sleep 0.05; done
       KWIN_RENDER_NODES=/dev/dri/renderD128 KWIN_DISABLE_VULKAN=1 KWIN_NO_TIMER_QUERY=1 \
       ${containerRunner}/bin/wc-hl-container-runner "$T/run" \
         ${guestApps.kdePackages.kwin}/bin/kwin_wayland \
-        --wayland-display wayland-fx --socket kwin-0 --width 800 --height 600 \
+        --wayland-display /run/waycompose-host/wayland-fx --socket kwin-0 --width 800 --height 600 \
         --no-lockscreen --no-global-shortcuts >"$T/kwin.log" 2>&1 & kwin=$!
-      for _ in $(seq 1 200); do [[ -S "$T/run/kwin-0" ]] && break; kill -0 "$kwin" 2>/dev/null || break; sleep 0.1; done
-      [[ -S "$T/run/kwin-0" ]]
+      for _ in $(seq 1 200); do [[ -S "$T/run/kde/runtime/kwin-0" ]] && break; kill -0 "$kwin" 2>/dev/null || break; sleep 0.1; done
+      [[ -S "$T/run/kde/runtime/kwin-0" ]]
       sleep 0.5
 
       # Start wc-macos-window-bridge connected to real KWin Wayland compositor (`kwin-0`)
-      # AND the container session D-Bus (`$T/run/bus`) for KWin's main.js callDBus events.
+      # AND the container session D-Bus (`$T/run/kde/runtime/bus`) for KWin's main.js callDBus events.
       ${hlContainerTools}/bin/wc-macos-window-bridge \
-        --session "$T/run" --kwin-socket kwin-0 --bridge-socket "$T/bridge.sock" \
-        --dbus-socket "$T/run/bus" --kwin-origin 100,120 --scale 1 --test-cocoa-window >"$T/bridge.log" 2>&1 & bridge=$!
+        --session "$T/run/kde/runtime" --kwin-socket kwin-0 --bridge-socket "$T/bridge.sock" \
+        --dbus-socket "$T/run/kde/runtime/bus" --kwin-origin 100,120 --scale 1 --test-cocoa-window >"$T/bridge.log" 2>&1 & bridge=$!
       for _ in $(seq 1 100); do [[ -S "$T/bridge.sock" ]] && break; kill -0 "$bridge" 2>/dev/null || break; sleep 0.05; done
       [[ -S "$T/bridge.sock" ]]
 

@@ -20,6 +20,9 @@ int32_t hl_container_vpid(void);
 int32_t hl_container_vtid(void);
 /* Resolve a container virtual PID to its native host PID (>0), or negative Linux errno. */
 int32_t hl_container_resolve_pid(int32_t vpid);
+/* Query live parent PID / process group ID from wc-hl-manager (>0), or -1 if unavailable. */
+int32_t hl_container_get_ppid(void);
+int32_t hl_container_get_pgid(int32_t target_vpid);
 
 /* Virtual UID/GID tracking (active only when HL_VIRTUAL_ROOT=1 or HL_VIRTUAL_UID/GID is set). */
 int hl_container_vcred_active(void);

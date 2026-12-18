@@ -1089,15 +1089,100 @@ pub fn default_macos_app_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn is_excluded_app_dir(path: &Path) -> bool {
+    let mut prev_is_applications = false;
+    for comp in path.components() {
+        let Some(name) = comp.as_os_str().to_str() else {
+            prev_is_applications = false;
+            continue;
+        };
+        if name.eq_ignore_ascii_case("Waycompose Apps") {
+            return true;
+        }
+        if prev_is_applications && name.eq_ignore_ascii_case("Linux") {
+            return true;
+        }
+        prev_is_applications = name.eq_ignore_ascii_case("Applications");
+    }
+    false
+}
+
+fn is_excluded_bundle_name(name: &str) -> bool {
+    let stem = name
+        .strip_suffix(".app")
+        .or_else(|| name.strip_suffix(".APP"))
+        .unwrap_or(name);
+    stem.eq_ignore_ascii_case("Waycompose")
+        || stem.eq_ignore_ascii_case("wc-ui-agent")
+        || stem.eq_ignore_ascii_case("wc-hl-face")
+        || stem.eq_ignore_ascii_case("wc-hl-face-shim")
+}
+
+fn is_excluded_bundle_path(path: &Path) -> bool {
+    if is_excluded_app_dir(path) {
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_excluded_bundle_name(name)
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `app` is a Waycompose-generated or internal helper
+/// bundle that must never be mirrored back into Linux XDG `.desktop` entries
+/// (preventing Linux -> macOS `.app` -> Linux `.desktop` mirror loops).
+pub fn is_excluded_macos_app(app: &MacAppInfo) -> bool {
+    if !app.app_path.as_os_str().is_empty() && is_excluded_bundle_path(&app.app_path) {
+        return true;
+    }
+    let bid = app.bundle_id.trim().to_ascii_lowercase();
+    if bid == "org.waycompose"
+        || bid.starts_with("org.waycompose.")
+        || bid == "com.waycompose"
+        || bid.starts_with("com.waycompose.")
+    {
+        return true;
+    }
+    if let Some(exec) = app.executable.as_deref() {
+        let base = Path::new(exec)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(exec);
+        if is_excluded_bundle_name(base) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_app_bundle_dir(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some("app") && path.is_dir()
 }
 
 fn load_app_bundle(bundle_path: &Path) -> Option<MacAppInfo> {
+    if is_excluded_bundle_path(bundle_path) {
+        return None;
+    }
     let plist_path = bundle_path.join("Contents").join("Info.plist");
     let bytes = fs::read(&plist_path).ok()?;
-    let mut info = parse_info_plist(&bytes).ok()?;
+    let root = if bytes.len() >= 6 && &bytes[..6] == b"bplist" {
+        parse_bplist(&bytes).ok()?
+    } else {
+        let text = std::str::from_utf8(&bytes).ok()?;
+        parse_xml_plist(text).ok()?
+    };
+    if let Some(dict) = root.as_dict()
+        && dict_get(dict, "WaycomposeManaged").is_some_and(PlistValue::is_truthy)
+    {
+        return None;
+    }
+    let mut info = plist_value_to_app_info(root).ok()?;
     info.app_path = bundle_path.to_path_buf();
+    if is_excluded_macos_app(&info) {
+        return None;
+    }
     Some(info)
 }
 
@@ -1135,8 +1220,8 @@ pub fn scan_app_dirs(dirs: &[PathBuf]) -> Vec<MacAppInfo> {
                 }
                 continue;
             }
-            // Depth 2 (only into non-.app subdirectories)
-            if entry.is_dir() {
+            // Depth 2 (only into non-.app, non-excluded subdirectories)
+            if entry.is_dir() && !is_excluded_app_dir(&entry) {
                 for sub in sorted_dir_entries(&entry) {
                     if is_app_bundle_dir(&sub)
                         && let Some(info) = load_app_bundle(&sub)
@@ -1359,14 +1444,19 @@ pub fn sync_desktop_entries(
     fs::create_dir_all(&apps_dir)?;
     fs::create_dir_all(&icons_dir)?;
 
+    let filtered_apps: Vec<&MacAppInfo> = apps
+        .iter()
+        .filter(|app| !is_excluded_macos_app(app))
+        .collect();
+
     let mut stats = SyncStats {
-        total_apps: apps.len(),
+        total_apps: filtered_apps.len(),
         ..SyncStats::default()
     };
     let mut keep_desktops = BTreeSet::new();
     let mut keep_icons = BTreeSet::new();
 
-    for app in apps {
+    for app in &filtered_apps {
         let stem = format!("macos-{}", sanitize_bundle_id(&app.bundle_id));
         let desktop_file = format!("{stem}.desktop");
         let icon_file = format!("{stem}.png");
@@ -1481,7 +1571,11 @@ fn collect_watched_dirs(roots: &[PathBuf], watch_depth2: bool) -> Vec<PathBuf> {
         }
         if watch_depth2 {
             for entry in sorted_dir_entries(root) {
-                if !is_app_bundle_dir(&entry) && entry.is_dir() && seen.insert(entry.clone()) {
+                if !is_app_bundle_dir(&entry)
+                    && entry.is_dir()
+                    && !is_excluded_app_dir(&entry)
+                    && seen.insert(entry.clone())
+                {
                     dirs.push(entry);
                 }
             }
@@ -1498,7 +1592,7 @@ fn snapshot_dirs(roots: &[PathBuf], watch_depth2: bool) -> Vec<(PathBuf, Option<
         snap.push((root.clone(), if root_is_dir { root_stamp } else { None }));
         if watch_depth2 && root_is_dir {
             for entry in sorted_dir_entries(root) {
-                if !is_app_bundle_dir(&entry) && entry.is_dir() {
+                if !is_app_bundle_dir(&entry) && entry.is_dir() && !is_excluded_app_dir(&entry) {
                     let st = file_stamp(&entry);
                     snap.push((entry, st));
                 }
@@ -1583,12 +1677,14 @@ impl MacAppSyncer {
             }
             for entry in sorted_dir_entries(root) {
                 if is_app_bundle_dir(&entry) {
-                    bundle_paths.push(entry);
+                    if !is_excluded_bundle_path(&entry) {
+                        bundle_paths.push(entry);
+                    }
                     continue;
                 }
-                if entry.is_dir() {
+                if entry.is_dir() && !is_excluded_app_dir(&entry) {
                     for sub in sorted_dir_entries(&entry) {
-                        if is_app_bundle_dir(&sub) {
+                        if is_app_bundle_dir(&sub) && !is_excluded_bundle_path(&sub) {
                             bundle_paths.push(sub);
                         }
                     }
@@ -2763,6 +2859,173 @@ mod tests {
         assert!(!desktop1.exists(), "watcher did not prune removed app");
 
         watcher.stop();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn excludes_waycompose_mirror_loop_bundles_and_prunes_stale_desktops() {
+        let root = tmp_dir("mirror-loop");
+        let user_apps = root.join("home").join("Applications");
+        let sys_apps = root.join("SystemApplications");
+        let xdg = root.join("xdg");
+        fs::create_dir_all(&user_apps).unwrap();
+        fs::create_dir_all(&sys_apps).unwrap();
+
+        let write_bundle = |path: &Path, bundle_id: &str, name: &str, exec: &str, managed: bool| {
+            let contents = path.join("Contents");
+            fs::create_dir_all(&contents).unwrap();
+            let managed_tag = if managed {
+                "<key>WaycomposeManaged</key><true/>"
+            } else {
+                ""
+            };
+            let plist = format!(
+                "<plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
+                 <key>CFBundleName</key><string>{name}</string>\
+                 <key>CFBundleExecutable</key><string>{exec}</string>\
+                 {managed_tag}\
+                 </dict></plist>"
+            );
+            fs::write(contents.join("Info.plist"), plist).unwrap();
+        };
+
+        // Mirrored Linux apps & Waycompose internals that MUST be excluded:
+        write_bundle(
+            &user_apps.join("Waycompose Apps").join("Firefox.app"),
+            "org.mozilla.firefox",
+            "Firefox",
+            "wc-hl-face",
+            true,
+        );
+        write_bundle(
+            &user_apps.join("Linux").join("CopyQ.app"),
+            "com.github.hluk.copyq",
+            "CopyQ",
+            "CopyQ",
+            false,
+        );
+        write_bundle(
+            &user_apps.join("wc-ui-agent.app"),
+            "com.example.UiAgent",
+            "wc-ui-agent",
+            "wc-ui-agent",
+            false,
+        );
+        write_bundle(
+            &user_apps.join("Waycompose.app"),
+            "org.waycompose.app",
+            "Waycompose",
+            "sv-guest",
+            false,
+        );
+        write_bundle(
+            &user_apps.join("CustomHelper.app"),
+            "com.waycompose.helper",
+            "CustomHelper",
+            "CustomHelper",
+            false,
+        );
+        write_bundle(
+            &user_apps.join("FaceProxy.app"),
+            "org.example.face",
+            "FaceProxy",
+            "wc-hl-face",
+            false,
+        );
+        // Real macOS apps that MUST be kept:
+        write_bundle(
+            &sys_apps.join("Safari.app"),
+            "com.apple.Safari",
+            "Safari",
+            "Safari",
+            false,
+        );
+        write_bundle(
+            &sys_apps.join("Notes.app"),
+            "com.apple.Notes",
+            "Notes",
+            "Notes",
+            false,
+        );
+        write_bundle(
+            &sys_apps.join("Calculator.app"),
+            "com.apple.calculator",
+            "Calculator",
+            "Calculator",
+            false,
+        );
+
+        let found = scan_app_dirs(&[user_apps.clone(), sys_apps.clone()]);
+        let ids: Vec<&str> = found.iter().map(|a| a.bundle_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["com.apple.calculator", "com.apple.Notes", "com.apple.Safari"],
+            "only genuine macOS apps must survive scan_app_dirs"
+        );
+
+        // Pre-seed stale macos-org.waycompose.*.desktop + icon files from earlier runs.
+        let apps_dir = xdg.join("applications");
+        let icons_dir = xdg.join("icons/hicolor/256x256/apps");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(&icons_dir).unwrap();
+        fs::write(
+            apps_dir.join("macos-org.waycompose.hl-app.firefox.desktop"),
+            "stale",
+        )
+        .unwrap();
+        fs::write(
+            apps_dir.join("macos-com.waycompose.helper.desktop"),
+            "stale",
+        )
+        .unwrap();
+        fs::write(
+            icons_dir.join("macos-org.waycompose.hl-app.firefox.png"),
+            "stale",
+        )
+        .unwrap();
+
+        let mut syncer = MacAppSyncer::new(
+            vec![user_apps, sys_apps],
+            xdg.clone(),
+            "/usr/bin/wc-macos-app-launch".into(),
+        );
+        let stats = syncer.sync_if_changed().unwrap();
+        assert!(!stats.skipped);
+        assert_eq!(stats.sync.total_apps, 3);
+        assert_eq!(stats.sync.removed_desktop, 2);
+        assert_eq!(stats.sync.removed_icons, 1);
+
+        // Stale waycompose mirror entries are pruned.
+        assert!(!apps_dir.join("macos-org.waycompose.hl-app.firefox.desktop").exists());
+        assert!(!apps_dir.join("macos-com.waycompose.helper.desktop").exists());
+        assert!(!icons_dir.join("macos-org.waycompose.hl-app.firefox.png").exists());
+
+        // Real macOS apps + synthetic Safari entries are present.
+        assert!(apps_dir.join("macos-com.apple.Safari.desktop").exists());
+        assert!(apps_dir.join("macos-com.apple.Notes.desktop").exists());
+        assert!(apps_dir.join("macos-com.apple.calculator.desktop").exists());
+        assert!(apps_dir.join("waycompose-safari-passthrough.desktop").exists());
+        assert!(apps_dir.join("waycompose-safari-webkit.desktop").exists());
+
+        // Direct sync_desktop_entries also rejects org.waycompose.* if passed manually.
+        let bogus = vec![MacAppInfo {
+            bundle_id: "org.waycompose.hl-app.copyq".into(),
+            name: "CopyQ".into(),
+            display_name: None,
+            app_path: PathBuf::from("/Users/test/Applications/Waycompose Apps/CopyQ.app"),
+            executable: Some("wc-hl-face".into()),
+            icon_file: None,
+            categories: vec![],
+            mime_types: vec![],
+            no_display: false,
+        }];
+        let direct_stats =
+            sync_desktop_entries(&bogus, &xdg, "/usr/bin/wc-macos-app-launch").unwrap();
+        assert_eq!(direct_stats.total_apps, 0);
+        assert!(!apps_dir.join("macos-org.waycompose.hl-app.copyq.desktop").exists());
+        assert!(apps_dir.join("waycompose-safari-webkit.desktop").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

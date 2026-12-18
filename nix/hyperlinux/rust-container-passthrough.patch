@@ -2834,7 +2834,7 @@ diff -ruN a/src/futex.c b/src/futex.c
  
  #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
  
-@@ -93,19 +109,30 @@
+@@ -93,19 +109,31 @@
  #define FUTEX_BUCKETS 64
  
  /* Per-waiter node. Allocated on the host stack of the waiting thread
@@ -2859,6 +2859,7 @@ diff -ruN a/src/futex.c b/src/futex.c
 +    _Atomic uint64_t      uaddr;       /* Guest VA being waited on (updated by requeue) */
 +    uint32_t              bitset;      /* For WAIT_BITSET matching */
 +    uint32_t              pi_tid;      /* PI owner TID for direct handoff */
++    int                   is_private;  /* 1 = FUTEX_PRIVATE_FLAG, 0 = shared fallback */
 +    int64_t               guest_tid;   /* Waiting thread's Linux TID (immutable while parked) */
 +    uint64_t              sig_blocked; /* Waiting thread's blocked mask (immutable while parked) */
 +    pthread_mutex_t       wait_lock;   /* Permanently paired with cond */
@@ -2874,7 +2875,7 @@ diff -ruN a/src/futex.c b/src/futex.c
  typedef struct {
      pthread_mutex_t lock;
      futex_waiter_t *head;   /* Linked list of waiters hashing to this bucket */
-@@ -113,11 +140,67 @@
+@@ -113,11 +141,67 @@
  
  static futex_bucket_t buckets[FUTEX_BUCKETS];
  
@@ -2945,7 +2946,7 @@ diff -ruN a/src/futex.c b/src/futex.c
              return 1;
      }
      return 0;
-@@ -136,40 +219,253 @@
+@@ -136,41 +220,255 @@
          pthread_mutex_init(&buckets[i].lock, NULL);
          buckets[i].head = NULL;
      }
@@ -3210,11 +3211,14 @@ diff -ruN a/src/futex.c b/src/futex.c
  static int64_t futex_wait(guest_t *g, uint64_t uaddr, uint32_t expected,
                             uint64_t timeout_gva, uint32_t bitset,
 -                           int is_absolute) {
-+                           int is_absolute, int use_realtime) {
-     if (bitset == 0) return -LINUX_EINVAL;
+-    if (bitset == 0) return -LINUX_EINVAL;
++                           int is_absolute, int use_realtime,
++                           int is_private) {
++    if (bitset == 0 || (uaddr & 3U) != 0) return -LINUX_EINVAL;
  
      unsigned idx = futex_hash(uaddr);
-@@ -179,8 +475,9 @@
+     futex_bucket_t *b = &buckets[idx];
+@@ -179,8 +477,9 @@
      int has_timeout = (timeout_gva != 0);
      struct timespec deadline;
      if (has_timeout) {
@@ -3226,7 +3230,7 @@ diff -ruN a/src/futex.c b/src/futex.c
      }
  
      pthread_mutex_lock(&b->lock);
-@@ -194,106 +491,98 @@
+@@ -194,106 +493,99 @@
      }
  
      uint32_t current;
@@ -3252,6 +3256,7 @@ diff -ruN a/src/futex.c b/src/futex.c
 +    memset(&waiter, 0, sizeof(waiter));
 +    atomic_init(&waiter.uaddr, uaddr);
 +    waiter.bitset = bitset;
++    waiter.is_private = is_private ? 1 : 0;
 +    futex_capture_waiter_sig_state(&waiter.guest_tid, &waiter.sig_blocked);
 +    atomic_init(&waiter.woken, 0);
 +    pthread_mutex_init(&waiter.wait_lock, NULL);
@@ -3396,7 +3401,7 @@ diff -ruN a/src/futex.c b/src/futex.c
              while (*pp) {
                  if (*pp == &waiter) {
                      *pp = waiter.next;
-@@ -302,15 +591,22 @@
+@@ -302,15 +594,22 @@
                  }
                  pp = &(*pp)->next;
              }
@@ -3423,12 +3428,33 @@ diff -ruN a/src/futex.c b/src/futex.c
      return ret;
  }
  
-@@ -329,10 +625,9 @@
+@@ -317,9 +616,12 @@
+ /* FUTEX_WAKE / FUTEX_WAKE_BITSET: wake up to val waiters at uaddr.
+  * Woken waiters are unlinked from the bucket list so subsequent
+- * operations don't count them as still-sleeping entries. */
+-static int64_t futex_wake(uint64_t uaddr, uint32_t val, uint32_t bitset) {
+-    if (bitset == 0) return -LINUX_EINVAL;
+-
++ * operations don't count them as still-sleeping entries.
++ * match_mode: 0 = any waiter, 1 = non-private only (shared fallback drain),
++ *             2 = private only (isolated from shared wait queue on MAP_SHARED). */
++static int64_t futex_wake_ex(uint64_t uaddr, uint32_t val, uint32_t bitset,
++                             int match_mode) {
++    if (bitset == 0 || (uaddr & 3U) != 0) return -LINUX_EINVAL;
++
+     unsigned idx = futex_hash(uaddr);
+     futex_bucket_t *b = &buckets[idx];
+     int woken = 0;
+@@ -329,10 +631,13 @@
      futex_waiter_t **pp = &b->head;
      while (*pp && (uint32_t)woken < val) {
          futex_waiter_t *w = *pp;
 -        if (w->uaddr == uaddr && (w->bitset & bitset) != 0) {
-+        if (atomic_load(&w->uaddr) == uaddr && (w->bitset & bitset) != 0) {
++        int queue_match = (match_mode == 0) ||
++                          (match_mode == 1 && !w->is_private) ||
++                          (match_mode == 2 && w->is_private);
++        if (atomic_load(&w->uaddr) == uaddr && (w->bitset & bitset) != 0 &&
++            queue_match) {
              *pp = w->next;  /* Unlink before signaling */
 -            w->woken = 1;
 -            pthread_cond_signal(&w->cond);
@@ -3436,18 +3462,130 @@ diff -ruN a/src/futex.c b/src/futex.c
              woken++;
          } else {
              pp = &w->next;
-@@ -344,6 +639,400 @@
+@@ -344,6 +649,480 @@
      return woken;
  }
  
++static int64_t futex_wake(uint64_t uaddr, uint32_t val, uint32_t bitset) {
++    return futex_wake_ex(uaddr, val, bitset, 0);
++}
++
++/* Local wake fast path: avoid calling hl_wc_overlaps_non_cow() (which takes
++ * hl_shared's global rwlock) on every FUTEX_WAKE_PRIVATE. Under the bucket
++ * lock, wake waiters directly when the bucket is empty or has no mismatched-
++ * privacy waiter at uaddr; only if a waiter at uaddr has w->is_private !=
++ * want_private do we drop b->lock, check hl_wc_overlaps_non_cow(), and
++ * delegate to futex_wake_ex() with the resolved match_mode. */
++static int64_t futex_wake_local(uint64_t uaddr, uint32_t val, uint32_t bitset,
++                                int is_private, int known_shared) {
++    if (bitset == 0 || (uaddr & 3U) != 0) return -LINUX_EINVAL;
++    if (val == 0) return 0;
++    if (known_shared > 0) {
++        return futex_wake_ex(uaddr, val, bitset, is_private ? 2 : 1);
++    }
++
++    unsigned idx = futex_hash(uaddr);
++    futex_bucket_t *b = &buckets[idx];
++    pthread_mutex_lock(&b->lock);
++    if (!b->head) {
++        pthread_mutex_unlock(&b->lock);
++        return 0;
++    }
++
++    int want_private = is_private ? 1 : 0;
++    int has_mismatch = 0;
++    for (futex_waiter_t *w = b->head; w; w = w->next) {
++        if (atomic_load(&w->uaddr) == uaddr && (w->bitset & bitset) != 0 &&
++            w->is_private != want_private) {
++            has_mismatch = 1;
++            break;
++        }
++    }
++    if (!has_mismatch) {
++        int woken = 0;
++        futex_waiter_t **pp = &b->head;
++        while (*pp && (uint32_t)woken < val) {
++            futex_waiter_t *w = *pp;
++            if (atomic_load(&w->uaddr) == uaddr && (w->bitset & bitset) != 0) {
++                *pp = w->next;
++                futex_signal_waiter_locked(w, 1, 0);
++                woken++;
++            } else {
++                pp = &w->next;
++            }
++        }
++        pthread_mutex_unlock(&b->lock);
++        return woken;
++    }
++    pthread_mutex_unlock(&b->lock);
++
++    int match_mode = 0;
++    if (uaddr <= UINT64_MAX - sizeof(uint32_t) &&
++        hl_wc_overlaps_non_cow(uaddr, sizeof(uint32_t))) {
++        match_mode = want_private ? 2 : 1;
++    }
++    return futex_wake_ex(uaddr, val, bitset, match_mode);
++}
++
 +/* ---------- Cross-process shared futex (MAP_SHARED backing) ----------
 + * Non-private futex operations on host-backed MAP_SHARED memory (such as
-+ * Android's /dev/__properties__ serial words used by WaitForProperty and
-+ * __system_property_wait) must wake waiters across separate hl processes.
++ * Waycompose gpu-*.shared rings and Android's /dev/__properties__ serial words)
++ * must wake waiters across separate processes in the same macOS kernel.
 + * Darwin 14.4+ provides public os_sync_wait_on_address / os_sync_wake_by_address
 + * with *_SHARED flags that match waiters by underlying VM object + offset,
 + * even when processes map the file at different virtual addresses or with
-+ * different protections (RW writer vs RO reader). */
++ * different protections (RW writer vs RO reader).
++ * Set HL_SHARED_FUTEX=0 to disable the Darwin shared path for debugging. */
++
++static _Atomic int futex_shared_enabled_cache = -1;
++
++static inline int futex_shared_enabled(void) {
++    int state = atomic_load_explicit(&futex_shared_enabled_cache,
++                                     memory_order_relaxed);
++    if (state < 0) {
++        const char *v = getenv("HL_SHARED_FUTEX");
++        state = !(v && strcmp(v, "0") == 0);
++        atomic_store_explicit(&futex_shared_enabled_cache, state,
++                              memory_order_relaxed);
++    }
++    return state;
++}
++
++/* True iff uaddr is a 4-byte-aligned address inside an active non-COW
++ * MAP_SHARED host-backed mapping (excludes MAP_PRIVATE lazy-COW views and
++ * anonymous private guest RAM) and HL_SHARED_FUTEX is enabled. */
++static inline int futex_is_shared_uaddr(uint64_t uaddr) {
++    if (!futex_shared_enabled()) return 0;
++    if ((uaddr & 3U) != 0 || uaddr > UINT64_MAX - sizeof(uint32_t)) return 0;
++    return hl_wc_overlaps_non_cow(uaddr, sizeof(uint32_t));
++}
++
++/* Translate and pin a 4-byte-aligned guest VA inside a non-COW MAP_SHARED
++ * hl_shared view under the caller's HL_WC_ACCESS_SCOPE.
++ * Returns:
++ *   0  and writes *out_word on success (owner stays pinned until scope exit),
++ *   1  if uaddr is no longer backed by a non-COW MAP_SHARED view (concurrent
++ *      munmap/remap to private RAM — caller falls back to local futex),
++ *  <0  Linux negative errno (-LINUX_EINVAL / -LINUX_EFAULT). */
++static int futex_resolve_shared_word(const guest_t *g, uint64_t uaddr,
++                                     uint32_t **out_word) {
++    if ((uaddr & 3U) != 0 || uaddr > UINT64_MAX - sizeof(uint32_t))
++        return -LINUX_EINVAL;
++    uint64_t avail = 0;
++    void *p = guest_ptr_avail(g, uaddr, &avail);
++    if (!p || avail < sizeof(uint32_t)) return -LINUX_EFAULT;
++    if (((uintptr_t)p & 3U) != 0) return -LINUX_EINVAL;
++    if (futex_ptr_in_primary(g, p)) return 1;
++    int wc_found = 0;
++    uint64_t wc_avail = 0;
++    void *wc_ptr = hl_wc_resolve(uaddr, &wc_avail, 0, &wc_found);
++    if (!wc_found || wc_ptr != p || wc_avail < sizeof(uint32_t) ||
++        !hl_wc_overlaps_non_cow(uaddr, sizeof(uint32_t))) {
++        return 1;
++    }
++    *out_word = (uint32_t *)p;
++    return 0;
++}
 +
 +static int64_t futex_darwin_errno(int e) {
 +    switch (e) {
@@ -3535,9 +3673,13 @@ diff -ruN a/src/futex.c b/src/futex.c
 +        }
 +    }
 +
-+    uint32_t *word = (uint32_t *)guest_ptr(g, uaddr);
-+    if (!word) return -LINUX_EFAULT;
-+    if (((uintptr_t)word & 3U) != 0) return -LINUX_EINVAL;
++    uint32_t *word = NULL;
++    int res = futex_resolve_shared_word(g, uaddr, &word);
++    if (res < 0) return res;
++    if (res > 0) {
++        return futex_wait(g, uaddr, expected, timeout_gva, bitset,
++                          is_absolute, use_realtime, /*is_private=*/0);
++    }
 +
 +    /* Pre-check and fault the shared page into the host PTE. XNU's
 +     * os_sync_wait_on_address fails with EFAULT if the host page is not
@@ -3758,9 +3900,10 @@ diff -ruN a/src/futex.c b/src/futex.c
 +    if (bitset == 0 || (uaddr & 3U) != 0) return -LINUX_EINVAL;
 +    if (val == 0) return 0;
 +
-+    uint32_t *word = (uint32_t *)guest_ptr(g, uaddr);
-+    if (!word) return -LINUX_EFAULT;
-+    if (((uintptr_t)word & 3U) != 0) return -LINUX_EINVAL;
++    uint32_t *word = NULL;
++    int res = futex_resolve_shared_word(g, uaddr, &word);
++    if (res < 0) return res;
++    if (res > 0) return futex_wake_ex(uaddr, val, bitset, 0);
 +
 +    /* Fault the shared page into the host PTE before waking: guest Stage-2
 +     * stores via HVF may not have populated the host userspace PTE yet. */
@@ -3770,65 +3913,28 @@ diff -ruN a/src/futex.c b/src/futex.c
 +
 +    int woken = 0;
 +    if (__builtin_available(macOS 14.4, *)) {
-+        if (val == 1) {
-+            for (int tries = 0; tries < 4; tries++) {
-+                int rc = os_sync_wake_by_address_any(
-+                    word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
-+                if (rc == 0) {
-+                    woken = 1;
-+                    break;
-+                }
-+                if (errno == ENOENT) break;
-+                if (errno == EFAULT) {
-+                    int rrc = futex_atomic_load_u32(g, word, &dummy);
-+                    if (rrc < 0) return rrc;
-+                    continue;
-+                }
-+                return futex_darwin_errno(errno);
++        for (int tries = 0; tries < 4; tries++) {
++            int rc = (val == 1)
++                ? os_sync_wake_by_address_any(
++                      word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED)
++                : os_sync_wake_by_address_all(
++                      word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++            if (rc == 0) {
++                woken = 1;
++                break;
 +            }
-+        } else if (val >= 256) {
-+            for (int tries = 0; tries < 4; tries++) {
-+                int rc = os_sync_wake_by_address_all(
-+                    word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
-+                if (rc == 0) {
-+                    woken = 1;
-+                    break;
-+                }
-+                if (errno == ENOENT) break;
-+                if (errno == EFAULT) {
-+                    int rrc = futex_atomic_load_u32(g, word, &dummy);
-+                    if (rrc < 0) return rrc;
-+                    continue;
-+                }
-+                return futex_darwin_errno(errno);
++            if (errno == ENOENT) break;
++            if (errno == EFAULT) {
++                int lrc = futex_atomic_load_u32(g, word, &dummy);
++                if (lrc < 0) return lrc;
++                continue;
 +            }
-+        } else {
-+            for (uint32_t i = 0; i < val; i++) {
-+                int rc = -1;
-+                int saved_errno = 0;
-+                for (int tries = 0; tries < 4; tries++) {
-+                    rc = os_sync_wake_by_address_any(
-+                        word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
-+                    if (rc == 0) break;
-+                    saved_errno = errno;
-+                    if (saved_errno != EFAULT) break;
-+                    int rrc = futex_atomic_load_u32(g, word, &dummy);
-+                    if (rrc < 0) return rrc;
-+                }
-+                if (rc == 0) {
-+                    woken++;
-+                } else if (saved_errno == ENOENT) {
-+                    break;
-+                } else {
-+                    if (woken > 0) break;
-+                    return futex_darwin_errno(saved_errno);
-+                }
-+            }
++            return futex_darwin_errno(errno);
 +        }
 +    }
 +
 +    if ((uint32_t)woken < val) {
-+        int64_t local_woken = futex_wake(uaddr, val - (uint32_t)woken, bitset);
++        int64_t local_woken = futex_wake_ex(uaddr, val - (uint32_t)woken, bitset, 1);
 +        if (local_woken > 0) woken += (int)local_woken;
 +    }
 +    return woken;
@@ -3837,7 +3943,7 @@ diff -ruN a/src/futex.c b/src/futex.c
  /* FUTEX_REQUEUE / FUTEX_CMP_REQUEUE: wake val waiters at uaddr, then
   * move up to val2 remaining waiters from uaddr to uaddr2.
   *
-@@ -384,8 +1073,12 @@
+@@ -384,8 +1163,12 @@
              return -LINUX_EFAULT;
          }
          uint32_t current;
@@ -3852,7 +3958,7 @@ diff -ruN a/src/futex.c b/src/futex.c
          if (current != expected) {
              if (idx_src != idx_dst) pthread_mutex_unlock(&b_dst->lock);
              pthread_mutex_unlock(&b_src->lock);
-@@ -400,7 +1093,7 @@
+@@ -400,7 +1183,7 @@
      futex_waiter_t **pp = &b_src->head;
      while (*pp) {
          futex_waiter_t *w = *pp;
@@ -3861,7 +3967,7 @@ diff -ruN a/src/futex.c b/src/futex.c
              pp = &w->next;
              continue;
          }
-@@ -408,17 +1101,27 @@
+@@ -408,17 +1191,27 @@
          if ((uint32_t)woken < wake_count) {
              /* Wake this waiter: unlink from source, then signal */
              *pp = w->next;
@@ -3897,7 +4003,7 @@ diff -ruN a/src/futex.c b/src/futex.c
          } else {
              break;  /* Both limits reached */
          }
-@@ -451,7 +1154,8 @@
+@@ -451,7 +1244,8 @@
   *   bits 12-23: op arg
   *   bits  0-11: cmp arg */
  static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
@@ -3907,7 +4013,7 @@ diff -ruN a/src/futex.c b/src/futex.c
      unsigned idx1 = futex_hash(uaddr);
      unsigned idx2 = futex_hash(uaddr2);
      futex_bucket_t *b1 = &buckets[idx1];
-@@ -502,7 +1206,8 @@
+@@ -502,7 +1296,8 @@
      uint32_t old_val;
      uint32_t new_val;
      do {
@@ -3917,7 +4023,7 @@ diff -ruN a/src/futex.c b/src/futex.c
          switch (wake_op) {
          case 0: new_val = op_arg;             break;  /* SET */
          case 1: new_val = old_val + op_arg;   break;  /* ADD */
-@@ -511,8 +1216,8 @@
+@@ -511,8 +1306,8 @@
          case 4: new_val = old_val ^ op_arg;   break;  /* XOR */
          default: new_val = old_val;           break;
          }
@@ -3928,7 +4034,7 @@ diff -ruN a/src/futex.c b/src/futex.c
      } while (!exchanged);
  
      /* Wake up to val waiters at uaddr (unlink woken entries) */
-@@ -520,10 +1225,9 @@
+@@ -520,10 +1315,9 @@
      futex_waiter_t **pp1 = &b1->head;
      while (*pp1 && (uint32_t)woken < val) {
          futex_waiter_t *w = *pp1;
@@ -3941,7 +4047,7 @@ diff -ruN a/src/futex.c b/src/futex.c
              woken++;
          } else {
              pp1 = &w->next;
-@@ -550,10 +1254,9 @@
+@@ -550,10 +1344,9 @@
          int woken2 = 0;
          while (*pp2 && (uint32_t)woken2 < val2) {
              futex_waiter_t *w2 = *pp2;
@@ -3954,7 +4060,7 @@ diff -ruN a/src/futex.c b/src/futex.c
                  woken2++;
              } else {
                  pp2 = &w2->next;
-@@ -573,6 +1276,15 @@
+@@ -573,6 +1366,15 @@
          pthread_mutex_unlock(&b2->lock);
      }
  
@@ -3970,7 +4076,7 @@ diff -ruN a/src/futex.c b/src/futex.c
      return woken;
  }
  
-@@ -610,7 +1322,7 @@
+@@ -610,7 +1412,7 @@
      int has_timeout = (timeout_gva != 0);
      struct timespec deadline;
      if (has_timeout) {
@@ -3979,7 +4085,7 @@ diff -ruN a/src/futex.c b/src/futex.c
              return -LINUX_EFAULT;
      }
  
-@@ -618,10 +1330,11 @@
+@@ -618,10 +1420,11 @@
      futex_bucket_t *b = &buckets[idx];
  
      int exchanged;
@@ -3992,7 +4098,7 @@ diff -ruN a/src/futex.c b/src/futex.c
          if (exchanged) {
              return 0;  /* Acquired */
          }
-@@ -638,7 +1351,8 @@
+@@ -638,7 +1441,8 @@
          /* Double-check under bucket lock: owner may have released
           * before we entered the queue. */
          uint32_t cur;
@@ -4002,7 +4108,7 @@ diff -ruN a/src/futex.c b/src/futex.c
          if ((cur & FUTEX_TID_MASK) == 0) {
              pthread_mutex_unlock(&b->lock);
              continue;
-@@ -652,15 +1366,16 @@
+@@ -652,15 +1456,16 @@
              uint32_t recovered = tid;
              if (futex_has_pi_waiter_locked(b, uaddr, NULL))
                  recovered |= FUTEX_WAITERS;
@@ -4022,7 +4128,7 @@ diff -ruN a/src/futex.c b/src/futex.c
                  break;
              if ((cur & FUTEX_TID_MASK) == 0)
                  break;
-@@ -670,45 +1385,34 @@
+@@ -670,45 +1475,34 @@
              continue;
          }
  
@@ -4092,7 +4198,7 @@ diff -ruN a/src/futex.c b/src/futex.c
                  }
              } else {
                  /* No timeout: poll every 100ms to check exit_group
-@@ -723,66 +1427,115 @@
+@@ -723,66 +1517,115 @@
                      poll_ts.tv_sec  += 1;
                      poll_ts.tv_nsec -= 1000000000L;
                  }
@@ -4253,7 +4359,7 @@ diff -ruN a/src/futex.c b/src/futex.c
      }
  }
  
-@@ -796,8 +1549,8 @@
+@@ -796,8 +1639,8 @@
                                    : (uint32_t)proc_get_pid();
  
      uint32_t expected = 0;
@@ -4264,7 +4370,7 @@ diff -ruN a/src/futex.c b/src/futex.c
      if (exchanged) {
          return 0;  /* Acquired */
      }
-@@ -826,7 +1579,8 @@
+@@ -826,7 +1669,8 @@
      /* Verify ownership while holding the queue lock. Contended acquisitions
       * publish FUTEX_WAITERS and enqueue under this lock as well. */
      uint32_t cur;
@@ -4274,7 +4380,7 @@ diff -ruN a/src/futex.c b/src/futex.c
      if ((cur & FUTEX_TID_MASK) != tid) {
          pthread_mutex_unlock(&b->lock);
          return -LINUX_EPERM;
-@@ -836,7 +1590,7 @@
+@@ -836,7 +1680,7 @@
      futex_waiter_t **pp = &b->head;
      while (*pp) {
          futex_waiter_t *w = *pp;
@@ -4283,7 +4389,7 @@ diff -ruN a/src/futex.c b/src/futex.c
              selected = w;
              break;
          }
-@@ -844,7 +1598,8 @@
+@@ -844,7 +1688,8 @@
      }
  
      if (!selected) {
@@ -4293,7 +4399,7 @@ diff -ruN a/src/futex.c b/src/futex.c
          pthread_mutex_unlock(&b->lock);
          return 0;
      }
-@@ -852,55 +1607,191 @@
+@@ -852,55 +1697,197 @@
      uint32_t next_owner = selected->pi_tid;
      if (futex_has_pi_waiter_locked(b, uaddr, selected))
          next_owner |= FUTEX_WAITERS;
@@ -4365,7 +4471,7 @@ diff -ruN a/src/futex.c b/src/futex.c
 +}
 +
 +static int64_t trace_wait(guest_t *g, int op, uint64_t addr, uint32_t val, uint64_t timeout,
-+                          uint32_t bits, int absolute, int realtime, int shared) {
++                          uint32_t bits, int absolute, int realtime, int shared, int is_private) {
 +    char name[64];
 +    dispatch_source_t timer = NULL;
 +    int slot = -1;
@@ -4406,7 +4512,7 @@ diff -ruN a/src/futex.c b/src/futex.c
 +        }
 +    }
 +    int64_t result = shared ? futex_wait_shared(g, addr, val, timeout, bits, absolute, realtime)
-+                            : futex_wait(g, addr, val, timeout, bits, absolute, realtime);
++                            : futex_wait(g, addr, val, timeout, bits, absolute, realtime, is_private);
 +    if (slot >= 0) {
 +        uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
 +        uint32_t word = 0;
@@ -4444,7 +4550,7 @@ diff -ruN a/src/futex.c b/src/futex.c
 -    if (hl_wc_atomic_begin(&fault_scope) < 0) return -LINUX_EOPNOTSUPP;
      int cmd = op & FUTEX_CMD_MASK;
 +    int is_private = (op & FUTEX_PRIVATE_FLAG) != 0;
-+    int is_shared = !is_private && hl_wc_contains(uaddr);
++    int is_shared = !is_private && futex_is_shared_uaddr(uaddr);
 +    int use_realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
  
      switch (cmd) {
@@ -4454,19 +4560,25 @@ diff -ruN a/src/futex.c b/src/futex.c
 +    case FUTEX_WAIT_BITSET: {
 +        int absolute = cmd == FUTEX_WAIT_BITSET;
 +        uint32_t bits = absolute ? val3 : FUTEX_BITSET_MATCH_ANY;
++        int use_shared = is_shared && bits == FUTEX_BITSET_MATCH_ANY;
 +        if (trace_futex_enabled())
-+            return trace_wait(g, op, uaddr, val, timeout_gva, bits, absolute, use_realtime, is_shared);
-+        if (is_shared)
-+            return futex_wait_shared(g, uaddr, val, timeout_gva, bits, absolute, use_realtime);
-+        return futex_wait(g, uaddr, val, timeout_gva, bits, absolute, use_realtime);
++            return trace_wait(g, op, uaddr, val, timeout_gva, bits,
++                              absolute, use_realtime, use_shared, is_private);
++        if (use_shared)
++            return futex_wait_shared(g, uaddr, val, timeout_gva, bits,
++                                     absolute, use_realtime);
++        return futex_wait(g, uaddr, val, timeout_gva, bits,
++                          absolute, use_realtime, is_private);
 +    }
  
      case FUTEX_WAKE:
 -        return futex_wake(uaddr, val, FUTEX_BITSET_MATCH_ANY);
 +    case FUTEX_WAKE_BITSET: {
 +        uint32_t bits = cmd == FUTEX_WAKE_BITSET ? val3 : FUTEX_BITSET_MATCH_ANY;
-+        int64_t rc = is_shared ? futex_wake_shared(g, uaddr, val, bits)
-+                               : futex_wake(uaddr, val, bits);
++        int use_shared = is_shared && bits == FUTEX_BITSET_MATCH_ANY;
++        int64_t rc = use_shared
++            ? futex_wake_shared(g, uaddr, val, bits)
++            : futex_wake_local(uaddr, val, bits, is_private, is_shared);
 +        if (trace_futex_enabled()) trace_wake(op, uaddr, 0, val, rc);
 +        return rc;
 +    }
@@ -4506,7 +4618,7 @@ diff -ruN a/src/futex.c b/src/futex.c
 -    case FUTEX_WAKE_BITSET:
 -        return futex_wake(uaddr, val, val3);
 +                              (uint32_t)timeout_gva, val3,
-+                              is_shared, !is_private && hl_wc_contains(uaddr2));
++                              is_shared, !is_private && futex_is_shared_uaddr(uaddr2));
  
      case FUTEX_LOCK_PI:
          return futex_lock_pi(g, uaddr, timeout_gva);
@@ -11624,7 +11736,47 @@ diff -ruN a/src/syscall_fs.c b/src/syscall_fs.c
      if (hl_vfs_mode() != HL_FS_ROOTED)
          return -LINUX_ENOSYS;              /* legacy: caller unchanged */
      if (!guest_path || !guest_path[0])
-@@ -395,6 +934,73 @@
+@@ -387,14 +926,113 @@
+     char rel[HL_VFS_PATH_MAX];
+     int pfd = beneath_parent_dirfd(r.mount, r.host_path, rel, sizeof(rel),
+                                    &leaf);
++    if (pfd < 0 &&
++        strcmp(r.guest_abs, r.mount->guest_prefix) == 0 &&
++        strcmp(r.host_path, r.mount->host_path) == 0 &&
++        r.host_parent[0] == '/' &&
++        r.leaf[0] != '\0' && !strchr(r.leaf, '/') &&
++        strcmp(r.leaf, ".") != 0 && strcmp(r.leaf, "..") != 0) {
++        /* Single-socket bind mount (e.g. --bind $session/sv-gpu:/run/waycompose-host/sv-gpu):
++         * beneath_dirfd() opens mnt->host_path with O_DIRECTORY, which fails with ENOTDIR
++         * on a non-directory bind root. Pin the canonical parent of the bound mount target
++         * and verify the exact leaf is a non-symlink Unix domain socket before returning it. */
++        int dirfd = open(r.host_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++        if (dirfd >= 0) {
++            struct stat lst;
++            if (fstatat(dirfd, r.leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0) {
++                if (S_ISSOCK(lst.st_mode)) {
++                    pfd = dirfd;
++                    leaf = r.leaf;
++                } else {
++                    close(dirfd);
++                    if (!S_ISLNK(lst.st_mode) && !S_ISDIR(lst.st_mode))
++                        return -LINUX_ECONNREFUSED;
++                    return -LINUX_EACCES;
++                }
++            } else {
++                int e = errno;
++                close(dirfd);
++                if (e == ENOENT)
++                    return -LINUX_ENOENT;
++                return -LINUX_EACCES;
++            }
++        }
++    }
+     if (pfd < 0) return -LINUX_EACCES;
+     if ((size_t)snprintf(leaf_out, leaf_sz, "%s", leaf) >= leaf_sz) {
+         close(pfd);
+         return -LINUX_ENAMETOOLONG;
+     }
      return pfd;
  }
 
@@ -27916,3 +28068,849 @@ index d77b4b4..0cf5b69 100644
  /* Consume a file fd and map it MAP_SHARED through the admission guard.
   * Ordinary fork consumes an independent snapshot and owns its fd; shared
   * vfork maps the parent's file until exec and closes the received fd. */
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -2637,7 +2637,9 @@
+     /* Step 9: Enter vCPU run loop */
+     int exit_code = vcpu_run_loop(vcpu, vexit, &g, verbose, timeout_sec, 1 /* forked main */);
+
+-    hl_status_commit(hl_status_current(exit_code));
++    int final_status = hl_status_current(exit_code);
++    hl_status_commit(final_status);
++    hl_container_exit(final_status);
+     hl_tty_cleanup_on_exit(exit_code);
+     posix_timers_shutdown();
+     vdso_publisher_stop();
+diff --git a/src/hl.c b/src/hl.c
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -52,6 +52,7 @@
+ #include "vfs.h"
+ #include "hl_ns.h"
+ #include "hl_container.h"
++#include "hl_status.h"
+ #include "audio.h"
+ #include "hl_script.h"
+ #include "hl_launch.h"
+@@ -1989,6 +1990,7 @@
+     /* ---- Step 8: vCPU execution loop ---- */
+     hl_host_signals_init();
+     int exit_code = vcpu_run_loop(vcpu, vexit, &g, verbose, timeout_sec, 1 /* main */);
++    hl_container_exit(hl_status_current(exit_code));
+     hl_tty_cleanup_on_exit(exit_code);
+
+     /* ---- Cleanup ---- */
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -342,6 +342,8 @@
+ }
+
+ int64_t proc_get_ppid(void) {
++    int32_t c_ppid = hl_container_get_ppid();
++    if (c_ppid > 0) return (int64_t)c_ppid;
+     return parent_pid;
+ }
+
+@@ -458,6 +460,28 @@
+     return pid;
+ }
+
++static int proc_ensure_child_watcher_unlocked(void) {
++    if (child_watcher_started) return 0;
++    child_watch_kq = kqueue();
++    if (child_watch_kq >= 0) {
++        fcntl(child_watch_kq, F_SETFD, FD_CLOEXEC);
++        struct kevent uev;
++        EV_SET(&uev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
++        if (kevent(child_watch_kq, &uev, 1, NULL, 0, NULL) < 0) {
++            close(child_watch_kq);
++            child_watch_kq = -1;
++        }
++    }
++    pthread_t watcher;
++    if (pthread_create(&watcher, NULL, proc_child_watch, NULL)) {
++        if (child_watch_kq >= 0) { close(child_watch_kq); child_watch_kq = -1; }
++        return -1;
++    }
++    (void)pthread_detach(watcher);
++    child_watcher_started = 1;
++    return 0;
++}
++
+ int proc_register_child(pid_t host_pid,int64_t guest_pid_val) {
+     return proc_register_child_status(host_pid,guest_pid_val,-1);
+ }
+@@ -470,29 +494,16 @@
+     }
+     for (int i = 0; i < PROC_TABLE_SIZE; i++) {
+         if (!proc_table[i].active) {
+-            if (!child_watcher_started) {
+-                child_watch_kq = kqueue();
+-                if (child_watch_kq >= 0) {
+-                    fcntl(child_watch_kq, F_SETFD, FD_CLOEXEC);
+-                    struct kevent uev;
+-                    EV_SET(&uev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+-                    if (kevent(child_watch_kq, &uev, 1, NULL, 0, NULL) < 0) {
+-                        close(child_watch_kq);
+-                        child_watch_kq = -1;
+-                    }
+-                }
+-                pthread_t watcher;
+-                if (pthread_create(&watcher, NULL, proc_child_watch, NULL)) {
+-                    if (child_watch_kq >= 0) { close(child_watch_kq); child_watch_kq = -1; }
+-                    pthread_mutex_unlock(&pid_lock); return -1;
+-                }
+-                (void)pthread_detach(watcher);
+-                child_watcher_started = 1;
++            if (proc_ensure_child_watcher_unlocked() < 0) {
++                pthread_mutex_unlock(&pid_lock); return -1;
+             }
++            int32_t cpgid = (guest_pid_val > 0 && guest_pid_val <= INT32_MAX)
++                ? hl_container_get_pgid((int32_t)guest_pid_val) : -1;
+             memset(&proc_table[i], 0, sizeof(proc_table[i]));
+             proc_table[i].active = 1;
+             proc_table[i].host_pid = host_pid;
+             proc_table[i].guest_pid = guest_pid_val;
++            proc_table[i].guest_pgid = (cpgid > 0) ? cpgid : (int32_t)guest_pid;
+             proc_table[i].exited = 0;
+             proc_table[i].exit_status = 0;
+             proc_table[i].status_fd = status_fd;
+@@ -842,10 +853,36 @@
+ }
+
+ static int32_t subreaper_vpid;
++static int32_t pending_retire_vpids[PROC_TABLE_SIZE];
++static int pending_retire_count;
++
++static void proc_pending_retire_add_unlocked(int32_t vpid) {
++    if (vpid <= 0) return;
++    for (int i = 0; i < pending_retire_count; ++i)
++        if (pending_retire_vpids[i] == vpid) return;
++    if (pending_retire_count < PROC_TABLE_SIZE) {
++        pending_retire_vpids[pending_retire_count++] = vpid;
++    } else {
++        memmove(pending_retire_vpids, pending_retire_vpids + 1,
++                (PROC_TABLE_SIZE - 1) * sizeof(pending_retire_vpids[0]));
++        pending_retire_vpids[PROC_TABLE_SIZE - 1] = vpid;
++    }
++}
++
++static int proc_pending_retire_take_unlocked(int32_t vpid) {
++    for (int i = 0; i < pending_retire_count; ++i) {
++        if (pending_retire_vpids[i] == vpid) {
++            pending_retire_vpids[i] = pending_retire_vpids[--pending_retire_count];
++            return 1;
++        }
++    }
++    return 0;
++}
+
+ void proc_set_subreaper(int32_t vpid) {
+     pthread_mutex_lock(&pid_lock);
+     subreaper_vpid = vpid;
++    if (vpid > 0) (void)proc_ensure_child_watcher_unlocked();
+     pthread_cond_broadcast(&pid_cond);
+     proc_wake_child_watch_unlocked();
+     pthread_mutex_unlock(&pid_lock);
+@@ -860,12 +897,27 @@
+     pthread_cond_broadcast(&pid_cond);
+ }
+
++static int proc_matches_wait_target(const proc_entry_t *p, int target) {
++    if (target == -1) return 1;
++    if (target > 0) return p->guest_pid == target;
++    int32_t want_pgid;
++    if (target == 0) {
++        int32_t self_pgid = hl_container_active()
++            ? hl_container_get_pgid(hl_container_vpid()) : -1;
++        want_pgid = (self_pgid > 0) ? self_pgid : (int32_t)guest_pid;
++    } else {
++        want_pgid = -target;
++    }
++    int32_t child_pgid = (p->guest_pgid > 0) ? p->guest_pgid : (int32_t)guest_pid;
++    return child_pgid == want_pgid;
++}
++
+ /* Darwin cannot wait for an orphan adopted by a Linux subreaper. The
+  * manager returns Linux wait words, already encoded. Reserve space before
+  * consuming one. Direct children still use native wait4 and its rusage.
+  * Return true while the manager has a matching live child. */
+ static int proc_adopt_unlocked(int target) {
+-    if (!subreaper_vpid || (target != -1 && target <= 0)) return 0;
++    if (!subreaper_vpid) return 0;
+     for (;;) {
+         proc_entry_t *slot = NULL;
+         for (int i = 0; i < PROC_TABLE_SIZE; ++i)
+@@ -874,6 +926,10 @@
+         int32_t pid, status;
+         int rc = wc_hl_container_wait_child(subreaper_vpid, target, &pid, &status);
+         if (rc != 1) return rc == 0;
++        if (proc_pending_retire_take_unlocked(pid)) {
++            if (target > 0) return 0;
++            continue;
++        }
+         int direct = 0;
+         for (int i = 0; i < PROC_TABLE_SIZE; ++i)
+             if (proc_table[i].active && proc_table[i].guest_pid == pid) {
+@@ -881,8 +937,11 @@
+                 break;
+             }
+         if (!direct) {
+-            *slot = (proc_entry_t){.active = 1, .guest_pid = pid, .exited = 1,
+-                                   .status_fd = -1, .exit_status = status};
++            int32_t pgid = (target < -1) ? -target
++                : hl_container_get_pgid(subreaper_vpid);
++            if (pgid <= 0) pgid = (int32_t)guest_pid;
++            *slot = (proc_entry_t){.active = 1, .guest_pid = pid, .guest_pgid = pgid,
++                                   .exited = 1, .status_fd = -1, .exit_status = status};
+             proc_publish_exit_unlocked(slot);
+         }
+         if (target > 0) return 0;
+@@ -941,11 +1000,14 @@
+         p->status_fd=-1; p->exited=1;
+         if (usage) p->usage=*usage;
+         /* Retire the manager copy before a guest waiter frees this slot.
+-         * Otherwise a later wildcard wait could publish the same PID twice. */
++         * Otherwise a later wildcard wait could publish the same PID twice.
++         * If the manager has not yet processed a SIGKILL'd child's EOF
++         * (rc == 0), remember its vpid so proc_adopt_unlocked discards it. */
+         int32_t caller = hl_container_vpid();
+         if (caller > 0) {
+             int32_t pid, status;
+-            (void)wc_hl_container_wait_child(caller, (int32_t)p->guest_pid, &pid, &status);
++            if (wc_hl_container_wait_child(caller, (int32_t)p->guest_pid, &pid, &status) == 0)
++                proc_pending_retire_add_unlocked((int32_t)p->guest_pid);
+         }
+         proc_publish_exit_unlocked(p);
+     }
+@@ -1135,7 +1197,7 @@
+         int found=proc_adopt_unlocked(pid);
+         for (int i=0;i<PROC_TABLE_SIZE;++i) {
+             proc_entry_t *p=&proc_table[i];
+-            if (!p->active || (pid!=-1 && p->guest_pid!=pid)) continue;
++            if (!p->active || !proc_matches_wait_target(p, pid)) continue;
+             found=1;
+             int64_t gpid=p->guest_pid;
+             int status;
+@@ -1204,14 +1266,20 @@
+     pid_t wait_pid;
+     switch (idtype) {
+     case P_ALL:  wait_pid = -1; break;
+-    case P_PID:  wait_pid = (pid_t)id; break;
++    case P_PID:
++        if (id <= 0) return -LINUX_EINVAL;
++        wait_pid = (pid_t)id;
++        break;
+     case 3: /* LINUX_P_PIDFD */ {
+         int64_t p = hl_container_pidfd_get_pid((int)id);
+         if (p < 0) return p;
+         wait_pid = (pid_t)p;
+         break;
+     }
+-    case P_PGID: return -LINUX_EINVAL; /* Guest process groups are not tracked. */
++    case P_PGID:
++        if (id < 0) return -LINUX_EINVAL;
++        wait_pid = (id == 0) ? 0 : -(pid_t)id;
++        break;
+     default:     return -LINUX_EINVAL;
+     }
+
+@@ -1221,13 +1289,12 @@
+      * caller requested blocking. */
+     pthread_mutex_lock(&pid_lock);
+     for (;;) {
+-        int found_any = 0;
++        int found_any = proc_adopt_unlocked((int)wait_pid);
+
+         for (int i = 0; i < PROC_TABLE_SIZE; i++) {
+             if (!proc_table[i].active) continue;
+
+-            /* Match: P_ALL matches any, P_PID matches guest_pid */
+-            if (idtype == P_PID && proc_table[i].guest_pid != wait_pid)
++            if (!proc_matches_wait_target(&proc_table[i], (int)wait_pid))
+                 continue;
+
+             found_any = 1;
+@@ -1270,7 +1337,8 @@
+                 memcpy(si + SIGINFO_OFF_SIGNO, &signo, 4);
+                 memcpy(si + SIGINFO_OFF_CODE, &si_code, 4);
+                 memcpy(si + SIGINFO_OFF_PID, &gpid32, 4);
+-                uint32_t uid = hl_ns_uid();
++                uint32_t uid = hl_container_vcred_active()
++                    ? hl_container_geteuid() : hl_ns_uid();
+                 memcpy(si + SIGINFO_OFF_UID, &uid, 4);
+                 memcpy(si + SIGINFO_OFF_STATUS, &si_status, 4);
+
+diff --git a/src/syscall_proc.h b/src/syscall_proc.h
+--- a/src/syscall_proc.h
++++ b/src/syscall_proc.h
+@@ -103,6 +103,7 @@
+     int     active;     /* 1 if slot is in use */
+     pid_t   host_pid;   /* macOS process ID of child hl instance */
+     int64_t guest_pid;  /* Guest-visible PID assigned to child */
++    int32_t guest_pgid; /* Guest-visible process group ID of child */
+     int     exited;     /* 1 if child has exited */
+     int     exit_status;/* Linux wait status; host kind is converted explicitly */
+     int     status_fd;  /* Private fork terminal channel, -1 when absent/consumed */
+diff --git a/src/syscall.h b/src/syscall.h
+--- a/src/syscall.h
++++ b/src/syscall.h
+@@ -130,6 +130,7 @@
+ #define SYS_getrusage       165
+ #define SYS_umask           166
+ #define SYS_prctl           167
++#define SYS_getcpu          168
+ #define SYS_gettimeofday    169
+ #define SYS_getpid          172
+ #define SYS_getppid         173
+diff --git a/src/syscall_sys.h b/src/syscall_sys.h
+--- a/src/syscall_sys.h
++++ b/src/syscall_sys.h
+@@ -27,6 +27,8 @@
+ int64_t sys_getcwd(guest_t *g, uint64_t buf_gva, uint64_t size);
+ int64_t sys_sched_getaffinity(guest_t *g, int pid, uint64_t size,
+                               uint64_t mask_gva);
++int64_t sys_getcpu(guest_t *g, uint64_t cpu_ptr, uint64_t node_ptr,
++                   uint64_t tcache_ptr);
+ int64_t sys_getgroups(guest_t *g, int size, uint64_t list_gva);
+ int64_t sys_getrusage(guest_t *g, int who, uint64_t usage_gva);
+ int64_t sys_sysinfo(guest_t *g, uint64_t info_gva);
+diff --git a/src/syscall_sys.c b/src/syscall_sys.c
+--- a/src/syscall_sys.c
++++ b/src/syscall_sys.c
+@@ -118,6 +118,35 @@
+     return 8;  /* Returns size of written mask */
+ }
+
++int64_t sys_getcpu(guest_t *g, uint64_t cpu_ptr, uint64_t node_ptr,
++                   uint64_t tcache_ptr) {
++    (void)tcache_ptr;
++
++    if (cpu_ptr != 0) {
++        uint32_t cpu = 0;
++#if defined(__APPLE__)
++        size_t cpu_num = 0;
++        if (pthread_cpu_number_np(&cpu_num) == 0) {
++            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
++            if (ncpu > 64) ncpu = 64;
++            if (ncpu >= 1 && cpu_num >= (size_t)ncpu)
++                cpu_num %= (size_t)ncpu;
++            cpu = (uint32_t)cpu_num;
++        }
++#endif
++        if (guest_write(g, cpu_ptr, &cpu, sizeof(cpu)) < 0)
++            return -LINUX_EFAULT;
++    }
++
++    if (node_ptr != 0) {
++        uint32_t node = 0;
++        if (guest_write(g, node_ptr, &node, sizeof(node)) < 0)
++            return -LINUX_EFAULT;
++    }
++
++    return 0;
++}
++
+ int64_t sys_getgroups(guest_t *g, int size, uint64_t list_gva) {
+     gid_t groups[64];
+     int ngroups = getgroups(64, groups);
+diff --git a/src/syscall.c b/src/syscall.c
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -2692,6 +2692,9 @@
+     case SYS_sched_getaffinity:
+         result = sys_sched_getaffinity(g, (int)x0, x1, x2);
+         break;
++    case SYS_getcpu:
++        result = sys_getcpu(g, x0, x1, x2);
++        break;
+     case SYS_getpgid:
+         result = proc_get_pid();
+         break;
+diff --git a/src/device.c b/src/device.c
+--- a/src/device.c
++++ b/src/device.c
+@@ -15,6 +15,9 @@
+ #include "thread.h"
+ #include "syscall_io.h"
+ #include "syscall_fs.h"
++#include "syscall_poll.h"
++#include "syscall_proc.h"
++#include "syscall_signal.h"
+
+ #include <errno.h>
+ #include <stdlib.h>
+@@ -22,6 +25,8 @@
+ #include <string.h>
+ #include <fcntl.h>
+ #include <unistd.h>
++#include <poll.h>
++#include <sys/ioctl.h>
+ #include <sys/stat.h>
+ #include <pthread.h>
+
+@@ -317,6 +322,370 @@ int hl_tango32_restore_fd(int gfd, int linux_flags) {
+
+ static const hl_device_ops_t ops_tango32 = { .open = dev_tango32_open };
+
++/* =========================================================================
++ * Virtual /dev/rfkill character device (Linux misc char dev 10:242)
++ *
++ * Exposes two unblocked switches by default (idx=0 WLAN, idx=1 Bluetooth)
++ * backed by a non-blocking host pipe so poll/ppoll/select/epoll/kqueue run
++ * natively in the host kernel at 0% idle CPU once initial RFKILL_OP_ADD
++ * events are drained.
++ * ========================================================================= */
++
++#define HL_RFKILL_NUM_SWITCHES 2
++
++typedef struct hl_rfkill_state {
++    int wr_fd;      /* write end of internal pipe; kept open until destroy */
++    int readable;   /* 1 if opened O_RDONLY or O_RDWR, 0 if O_WRONLY */
++    struct hl_rfkill_state *prev;
++    struct hl_rfkill_state *next;
++} hl_rfkill_state_t;
++
++static pthread_mutex_t g_rfkill_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint8_t g_rfkill_soft[HL_RFKILL_NUM_SWITCHES] = { 0, 0 };
++static hl_rfkill_state_t *g_rfkill_head = NULL;
++
++static const uint8_t g_rfkill_types[HL_RFKILL_NUM_SWITCHES] = {
++    HL_RFKILL_TYPE_WLAN,
++    HL_RFKILL_TYPE_BLUETOOTH,
++};
++
++static int rfkill_should_interrupt(void) {
++    return atomic_load(&exit_group_requested) ||
++           thread_seccomp_terminated() ||
++           signal_wait_interrupt_pending();
++}
++
++static void rfkill_push_events(int wr_fd, const hl_rfkill_event_t *evs,
++                               size_t count) {
++    if (wr_fd < 0 || !evs || count == 0) return;
++    size_t nbytes = count * sizeof(*evs);
++    ssize_t rc;
++    do {
++        rc = write(wr_fd, evs, nbytes);
++    } while (rc < 0 && errno == EINTR);
++    (void)rc;
++}
++
++static int rfkill_create_pipe(int pfd[2]) {
++    if (pipe(pfd) < 0) return -1;
++    if (fcntl(pfd[0], F_SETFD, FD_CLOEXEC) < 0 ||
++        fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0 ||
++        fcntl(pfd[0], F_SETFL, O_NONBLOCK) < 0 ||
++        fcntl(pfd[1], F_SETFL, O_NONBLOCK) < 0) {
++        int saved = errno;
++        close(pfd[0]);
++        close(pfd[1]);
++        errno = saved;
++        return -1;
++    }
++    return 0;
++}
++
++static int64_t rfkill_read(hl_open_file_t *of, int host_fd, guest_t *g,
++                           uint64_t buf_gva, uint64_t count) {
++    if (!of || host_fd < 0 || !g) return -LINUX_EBADF;
++    if ((atomic_load(&of->status_flags) & 3u) == 1u) /* O_WRONLY */
++        return -LINUX_EBADF;
++    if (count < sizeof(hl_rfkill_event_t))
++        return -LINUX_EINVAL;
++
++    /* Always read whole 8-byte V1 events so callers passing sizeof(rfkill_event_ext)
++     * (9 bytes) or larger streaming buffers never split an event across reads. */
++    size_t cap = (count > 256u) ? 256u : (size_t)count;
++    cap -= cap % sizeof(hl_rfkill_event_t);
++    uint8_t kbuf[256];
++
++    for (;;) {
++        ssize_t n = read(host_fd, kbuf, cap);
++        if (n > 0) {
++            if (guest_write(g, buf_gva, kbuf, (size_t)n) < 0)
++                return -LINUX_EFAULT;
++            return (int64_t)n;
++        }
++        if (n == 0)
++            return 0;
++        if (errno == EINTR) {
++            if (rfkill_should_interrupt()) return -LINUX_EINTR;
++            continue;
++        }
++        if (errno != EAGAIN && errno != EWOULDBLOCK)
++            return linux_errno();
++
++        if ((atomic_load(&of->status_flags) & LINUX_O_NONBLOCK) != 0)
++            return -LINUX_EAGAIN;
++
++        struct pollfd pfds[2];
++        nfds_t npfds = 1;
++        pfds[0].fd = host_fd;
++        pfds[0].events = POLLIN;
++        pfds[0].revents = 0;
++        if (wakeup_pipe_rd >= 0) {
++            pfds[1].fd = wakeup_pipe_rd;
++            pfds[1].events = POLLIN;
++            pfds[1].revents = 0;
++            npfds = 2;
++        }
++        thread_guest_leave();
++        int pr = poll(pfds, npfds, (npfds == 2) ? -1 : 100);
++        { int wait_errno = errno; thread_guest_enter(); errno = wait_errno; }
++        if (pr < 0) {
++            if (errno == EINTR) {
++                if (rfkill_should_interrupt()) return -LINUX_EINTR;
++                continue;
++            }
++            return linux_errno();
++        }
++        if (npfds == 2 && (pfds[1].revents & POLLIN)) {
++            if (!atomic_load(&exit_group_requested)) {
++                uint8_t drain;
++                (void)read(wakeup_pipe_rd, &drain, 1);
++            }
++            if (rfkill_should_interrupt()) return -LINUX_EINTR;
++            continue;
++        }
++        if (rfkill_should_interrupt()) return -LINUX_EINTR;
++    }
++}
++
++static int64_t rfkill_write(hl_open_file_t *of, int host_fd, guest_t *g,
++                            uint64_t buf_gva, uint64_t count) {
++    (void)host_fd;
++    if (!of || !g) return -LINUX_EBADF;
++    if ((atomic_load(&of->status_flags) & 3u) == 0u) /* O_RDONLY */
++        return -LINUX_EBADF;
++    if (count < sizeof(hl_rfkill_event_t))
++        return -LINUX_EINVAL;
++
++    hl_rfkill_event_t ev;
++    if (guest_read(g, buf_gva, &ev, sizeof(ev)) < 0)
++        return -LINUX_EFAULT;
++
++    if (ev.op != HL_RFKILL_OP_CHANGE && ev.op != HL_RFKILL_OP_CHANGE_ALL)
++        return -LINUX_EINVAL;
++
++    uint8_t new_soft = ev.soft ? 1u : 0u;
++    hl_rfkill_event_t notify[HL_RFKILL_NUM_SWITCHES];
++    size_t nnotify = 0;
++
++    pthread_mutex_lock(&g_rfkill_lock);
++    for (uint32_t i = 0; i < HL_RFKILL_NUM_SWITCHES; i++) {
++        int match = (ev.op == HL_RFKILL_OP_CHANGE)
++            ? (ev.idx == i)
++            : (ev.type == HL_RFKILL_TYPE_ALL || ev.type == g_rfkill_types[i]);
++        if (match && g_rfkill_soft[i] != new_soft) {
++            g_rfkill_soft[i] = new_soft;
++            notify[nnotify].idx  = i;
++            notify[nnotify].type = g_rfkill_types[i];
++            notify[nnotify].op   = HL_RFKILL_OP_CHANGE;
++            notify[nnotify].soft = new_soft;
++            notify[nnotify].hard = 0;
++            nnotify++;
++        }
++    }
++    if (nnotify > 0) {
++        for (hl_rfkill_state_t *cur = g_rfkill_head; cur; cur = cur->next) {
++            if (cur->readable && cur->wr_fd >= 0)
++                rfkill_push_events(cur->wr_fd, notify, nnotify);
++        }
++    }
++    pthread_mutex_unlock(&g_rfkill_lock);
++
++    return (int64_t)count;
++}
++
++static int64_t rfkill_ioctl(hl_open_file_t *of, int host_fd, guest_t *g,
++                            uint64_t request, uint64_t arg) {
++    if (!of || !g) return -LINUX_EBADF;
++    switch ((uint32_t)request) {
++    case HL_RFKILL_IOCTL_NOINPUT:
++        return 0;
++    case 0x5421u: /* FIONBIO */ {
++        int val = 0;
++        if (guest_read(g, arg, &val, sizeof(val)) < 0)
++            return -LINUX_EFAULT;
++        uint32_t cur = atomic_load(&of->status_flags);
++        uint32_t next = val ? (cur | LINUX_O_NONBLOCK)
++                            : (cur & ~(uint32_t)LINUX_O_NONBLOCK);
++        atomic_store(&of->status_flags, next);
++        return 0;
++    }
++    case 0x541Bu: /* FIONREAD */ {
++        int avail = 0;
++        if (host_fd < 0) return -LINUX_EBADF;
++        if (ioctl(host_fd, FIONREAD, &avail) < 0)
++            return linux_errno();
++        int32_t out = (int32_t)avail;
++        if (guest_write(g, arg, &out, sizeof(out)) < 0)
++            return -LINUX_EFAULT;
++        return 0;
++    }
++    default:
++        return -LINUX_ENOTTY;
++    }
++}
++
++static int64_t rfkill_lseek(hl_open_file_t *of, int host_fd,
++                            int64_t offset, int whence) {
++    (void)of; (void)host_fd; (void)offset; (void)whence;
++    return -LINUX_ESPIPE;
++}
++
++static void rfkill_destroy(hl_open_file_t *of) {
++    if (!of || !of->state) return;
++    hl_rfkill_state_t *st = (hl_rfkill_state_t *)of->state;
++    of->state = NULL;
++
++    pthread_mutex_lock(&g_rfkill_lock);
++    if (st->prev)
++        st->prev->next = st->next;
++    else if (g_rfkill_head == st)
++        g_rfkill_head = st->next;
++    if (st->next)
++        st->next->prev = st->prev;
++    st->prev = NULL;
++    st->next = NULL;
++    pthread_mutex_unlock(&g_rfkill_lock);
++
++    if (st->wr_fd >= 0) {
++        close(st->wr_fd);
++        st->wr_fd = -1;
++    }
++    free(st);
++}
++
++static const hl_fd_ops_t rfkill_fd_ops = {
++    .read    = rfkill_read,
++    .write   = rfkill_write,
++    .ioctl   = rfkill_ioctl,
++    .lseek   = rfkill_lseek,
++    .destroy = rfkill_destroy,
++};
++
++int hl_device_is_rfkill(const hl_open_file_t *of) {
++    return of != NULL && of->ops == &rfkill_fd_ops;
++}
++
++static int64_t dev_rfkill_open(const char *name, int linux_flags, int mode) {
++    (void)mode;
++    if (linux_flags & LINUX_O_DIRECTORY) return -LINUX_ENOTDIR;
++    if ((linux_flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
++        (LINUX_O_CREAT | LINUX_O_EXCL))
++        return -LINUX_EEXIST;
++
++    int pfd[2] = { -1, -1 };
++    if (rfkill_create_pipe(pfd) < 0)
++        return linux_errno();
++
++    hl_rfkill_state_t *st = calloc(1, sizeof(*st));
++    if (!st) {
++        close(pfd[0]);
++        close(pfd[1]);
++        return -LINUX_ENOMEM;
++    }
++    st->wr_fd = pfd[1];
++    st->readable = ((linux_flags & 3) != 1); /* O_RDONLY or O_RDWR */
++
++    hl_open_file_t *of = hl_open_file_create(
++        FD_DEVICE, &rfkill_fd_ops,
++        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), st);
++    if (!of) {
++        close(pfd[0]);
++        close(pfd[1]);
++        free(st);
++        return -LINUX_ENOMEM;
++    }
++
++    pthread_mutex_lock(&g_rfkill_lock);
++    if (st->readable) {
++        hl_rfkill_event_t init_ev[HL_RFKILL_NUM_SWITCHES];
++        for (uint32_t i = 0; i < HL_RFKILL_NUM_SWITCHES; i++) {
++            init_ev[i].idx  = i;
++            init_ev[i].type = g_rfkill_types[i];
++            init_ev[i].op   = HL_RFKILL_OP_ADD;
++            init_ev[i].soft = g_rfkill_soft[i];
++            init_ev[i].hard = 0;
++        }
++        rfkill_push_events(st->wr_fd, init_ev, HL_RFKILL_NUM_SWITCHES);
++    }
++    st->next = g_rfkill_head;
++    if (g_rfkill_head) g_rfkill_head->prev = st;
++    g_rfkill_head = st;
++    pthread_mutex_unlock(&g_rfkill_lock);
++
++    hl_open_file_retain(of);
++    int gfd = hl_fd_install(
++        of, pfd[0], (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
++    if (gfd < 0) {
++        hl_open_file_release(of);
++        return -LINUX_EMFILE;
++    }
++
++    const hl_device_node_t *node = node_by_name(name);
++    pthread_mutex_lock(&fd_lock);
++    if (fd_table[gfd].of == of) {
++        fd_table[gfd].linux_flags = linux_flags;
++        fd_table[gfd].dir = (void *)(uintptr_t)node;
++        if (fd_table[gfd].desc)
++            fd_table[gfd].desc->dir = (void *)(uintptr_t)node;
++    }
++    pthread_mutex_unlock(&fd_lock);
++    hl_open_file_release(of);
++    return gfd;
++}
++
++int hl_rfkill_restore_fd(int gfd, int linux_flags) {
++    if (gfd < 0 || gfd >= FD_TABLE_SIZE)
++        return -1;
++    int pfd[2] = { -1, -1 };
++    if (rfkill_create_pipe(pfd) < 0)
++        return -1;
++    hl_rfkill_state_t *st = calloc(1, sizeof(*st));
++    if (!st) {
++        close(pfd[0]);
++        close(pfd[1]);
++        return -1;
++    }
++    st->wr_fd = pfd[1];
++    st->readable = ((linux_flags & 3) != 1);
++
++    hl_open_file_t *of = hl_open_file_create(
++        FD_DEVICE, &rfkill_fd_ops,
++        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), st);
++    if (!of) {
++        close(pfd[0]);
++        close(pfd[1]);
++        free(st);
++        return -1;
++    }
++
++    pthread_mutex_lock(&g_rfkill_lock);
++    st->next = g_rfkill_head;
++    if (g_rfkill_head) g_rfkill_head->prev = st;
++    g_rfkill_head = st;
++    pthread_mutex_unlock(&g_rfkill_lock);
++
++    hl_open_file_retain(of);
++    if (hl_fd_install_at(gfd, of, pfd[0],
++                         (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0,
++                         true) < 0) {
++        hl_open_file_release(of);
++        return -1;
++    }
++    const hl_device_node_t *node = node_by_name("rfkill");
++    pthread_mutex_lock(&fd_lock);
++    if (fd_table[gfd].of == of) {
++        fd_table[gfd].linux_flags = linux_flags;
++        fd_table[gfd].dir = (void *)(uintptr_t)node;
++        if (fd_table[gfd].desc)
++            fd_table[gfd].desc->dir = (void *)(uintptr_t)node;
++    }
++    pthread_mutex_unlock(&fd_lock);
++    hl_open_file_release(of);
++    return 0;
++}
++
++static const hl_device_ops_t ops_rfkill = { .open = dev_rfkill_open };
++
+ void hl_device_init(void) {
+     pthread_mutex_lock(&dev_lock);
+     if (g_inited) {
+@@ -336,6 +705,7 @@ void hl_device_init(void) {
+         { "full",    &ops_zero,    S_IFCHR | 0666, 1, 7 },
+         { "ptmx",    &ops_ptmx,    S_IFCHR | 0666, 5, 2 },
+         { "tango32", &ops_tango32, S_IFCHR | 0666, 10, 204 },
++        { "rfkill",  &ops_rfkill,  S_IFCHR | 0666, 10, 242 },
+     };
+     for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++)
+         hl_device_register(&builtins[i]);
+diff --git a/src/device.h b/src/device.h
+--- a/src/device.h
++++ b/src/device.h
+@@ -51,4 +51,34 @@ int hl_device_fd_stat(int guest_fd, uint32_t *mode_out, uint64_t *rdev_out);
+ int hl_device_node_index(const void *node_ptr);
+ const void *hl_device_node_by_index(int idx);
+
++/* Virtual /dev/rfkill (Linux <linux/rfkill.h> V1 ABI, char dev 10:242). */
++#define HL_RFKILL_TYPE_ALL        0u
++#define HL_RFKILL_TYPE_WLAN       1u
++#define HL_RFKILL_TYPE_BLUETOOTH  2u
++
++#define HL_RFKILL_OP_ADD          0u
++#define HL_RFKILL_OP_DEL          1u
++#define HL_RFKILL_OP_CHANGE       2u
++#define HL_RFKILL_OP_CHANGE_ALL   3u
++
++#define HL_RFKILL_IOCTL_NOINPUT   0x5201u /* _IO('R', 1) */
++
++typedef struct hl_rfkill_event {
++    uint32_t idx;
++    uint8_t  type;
++    uint8_t  op;
++    uint8_t  soft;
++    uint8_t  hard;
++} hl_rfkill_event_t;
++
++_Static_assert(sizeof(hl_rfkill_event_t) == 8, "hl_rfkill_event_t must be 8 bytes");
++_Static_assert(offsetof(hl_rfkill_event_t, idx)  == 0, "idx offset");
++_Static_assert(offsetof(hl_rfkill_event_t, type) == 4, "type offset");
++_Static_assert(offsetof(hl_rfkill_event_t, op)   == 5, "op offset");
++_Static_assert(offsetof(hl_rfkill_event_t, soft) == 6, "soft offset");
++_Static_assert(offsetof(hl_rfkill_event_t, hard) == 7, "hard offset");
++
++int hl_device_is_rfkill(const hl_open_file_t *of);
++int hl_rfkill_restore_fd(int gfd, int linux_flags);
++
+ #endif /* HL_DEVICE_H */
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -1999,6 +1999,8 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+                         fd_table[gfd].dir = (void *)(uintptr_t)dnode;
+                         if (dnode && dnode->name && strcmp(dnode->name, "tango32") == 0)
+                             (void)hl_tango32_restore_fd(gfd, fd_entries[i].linux_flags);
++                        else if (dnode && dnode->name && strcmp(dnode->name, "rfkill") == 0)
++                            (void)hl_rfkill_restore_fd(gfd, fd_entries[i].linux_flags);
+                     }
+
+                     /* Reconstruct DIR* for directory FDs. The parent's DIR*
+diff --git a/src/syscall_poll.c b/src/syscall_poll.c
+--- a/src/syscall_poll.c
++++ b/src/syscall_poll.c
+@@ -10,6 +10,7 @@
+  */
+ #include "syscall_poll.h"
+ #include "syscall.h"
++#include "device.h"
+ #include "fd_object.h"
+ #include "hl_socket.h"
+ #include "hl_seqpoll.h"
+@@ -167,10 +168,11 @@ static int hl_fd_suppress_pollpri(int guest_fd, const hl_fd_ref_t *ref) {
+     case FD_VIRTUAL_DIR:
+         return 1;
+     case FD_SOCKET:
+-    case FD_DEVICE:
+     case FD_OSS_DSP:
+     case FD_OSS_MIXER:
+         return 0;
++    case FD_DEVICE:
++        return hl_device_is_rfkill(ref->of) ? 1 : 0;
+     default:
+         break;
+     }
+@@ -1125,7 +1127,8 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
+      * pidfds use a pipe internally; ordinary pipes and eventfds keep OUT. */
+     if (new_ref.kind == FD_TIMERFD || new_ref.kind == FD_EPOLL ||
+         new_ref.kind == FD_INOTIFY || new_ref.kind == FD_SIGNALFD ||
+-        (new_ref.kind == FD_PIPE && hl_container_is_pidfd(new_ref.of)))
++        (new_ref.kind == FD_PIPE && hl_container_is_pidfd(new_ref.of)) ||
++        (new_ref.kind == FD_DEVICE && hl_device_is_rfkill(new_ref.of)))
+         ev.events &= ~LINUX_EPOLLOUT;
+     int is_seq = (new_ref.of && hl_wc_socket_seqpacket_of(new_ref.of)) ? 1 : 0;
+     if (is_seq &&

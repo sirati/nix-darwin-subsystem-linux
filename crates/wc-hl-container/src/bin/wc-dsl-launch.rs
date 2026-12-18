@@ -5,7 +5,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-//! Native multi-call launcher for Darwin Subsystem for Linux CLI entry points.
+//! Native multi-call launcher for Darwin Subsystem for Linux CLI and container entry points.
 //!
 //! Replaces the multi-hop Bash + Perl wrapper chain for:
 //! - `darwin-subsystem-linux-bash`
@@ -14,6 +14,8 @@
 //! - `darwin-subsystem-linux-desktop --cmd <program> [args...]`
 //! - `darwin-subsystem-linux-kwin --cmd <program> [args...]`
 //! - `wc-hl-host-runner <session> <program> [args...]`
+//! - `wc-hl-container-runner <session> <cmd> [args...]`
+//! - `wc-hl-gnome-runner <session> <cmd> [args...]`
 //! - `wc-dsl-launch [--config <path>] [--session <dir>] [--cmd | --] <program> [args...]`
 //!
 //! When invoked as `darwin-subsystem-linux-desktop` or `darwin-subsystem-linux-kwin`
@@ -32,7 +34,139 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const DEFAULT_RESOLV_CONF: &str = "nameserver 1.1.1.1\nnameserver 8.8.8.8\n";
 const RESOLV_SOURCES: &[&str] = &["/private/var/run/resolv.conf", "/etc/resolv.conf"];
+const SCUTIL_BIN: &str = "/usr/sbin/scutil";
 const STORE_PREFIX: &str = "/nix/store/";
+
+const KDE_HOST_ENDPOINTS: &[&str] = &[
+    "wayland-0",
+    "wayland-0.prime",
+    "sv-gpu",
+    "sv-gpu.bell",
+    "sv-gpu.relay",
+    "wayland-fx",
+    "wayland-fx.prime",
+    "gpu",
+    "gpu.bell",
+    "gpu.relay",
+];
+
+const GNOME_HOST_ENDPOINTS: &[&str] = &[
+    "wayland-0",
+    "wayland-0.prime",
+    "sv-gpu",
+    "sv-gpu.bell",
+    "sv-gpu.relay",
+];
+
+const GNOME_UDEV_DATA_FILES: &[(&str, &str)] = &[
+    (
+        "c226:0",
+        "S:dri/by-path/pci-0000:00:02.0-card\n\
+         I:1000000\n\
+         E:ID_PATH=pci-0000:00:02.0\n\
+         E:ID_PATH_TAG=pci-0000_00_02_0\n\
+         E:ID_FOR_SEAT=drm-pci-0000_00_02_0\n\
+         E:ID_SEAT=seat0\n\
+         E:TAGS=:seat:master-of-seat:uaccess:\n\
+         E:CURRENT_TAGS=:seat:master-of-seat:uaccess:\n\
+         G:seat\n\
+         G:master-of-seat\n\
+         G:uaccess\n\
+         Q:seat\n\
+         Q:master-of-seat\n\
+         Q:uaccess\n",
+    ),
+    (
+        "c226:128",
+        "S:dri/by-path/pci-0000:00:02.0-render\n\
+         I:1000001\n\
+         E:ID_PATH=pci-0000:00:02.0\n\
+         E:ID_PATH_TAG=pci-0000_00_02_0\n\
+         E:ID_SEAT=seat0\n\
+         E:TAGS=:uaccess:\n\
+         E:CURRENT_TAGS=:uaccess:\n\
+         G:uaccess\n\
+         Q:uaccess\n",
+    ),
+    (
+        "c13:64",
+        "S:input/by-path/platform-waycompose-event-kbd\n\
+         I:1000002\n\
+         E:ID_INPUT=1\n\
+         E:ID_INPUT_KEYBOARD=1\n\
+         E:ID_PATH=platform-waycompose-input\n\
+         E:ID_PATH_TAG=platform-waycompose-input\n\
+         E:ID_FOR_SEAT=input-platform-waycompose-input\n\
+         E:ID_SEAT=seat0\n\
+         E:LIBINPUT_DEVICE_GROUP=6/1af4/1:waycompose/input0\n\
+         E:TAGS=:seat:uaccess:\n\
+         E:CURRENT_TAGS=:seat:uaccess:\n\
+         G:seat\n\
+         G:uaccess\n\
+         Q:seat\n\
+         Q:uaccess\n",
+    ),
+    (
+        "c13:65",
+        "S:input/by-path/platform-waycompose-event-mouse\n\
+         I:1000003\n\
+         E:ID_INPUT=1\n\
+         E:ID_INPUT_MOUSE=1\n\
+         E:ID_PATH=platform-waycompose-input\n\
+         E:ID_PATH_TAG=platform-waycompose-input\n\
+         E:ID_FOR_SEAT=input-platform-waycompose-input\n\
+         E:ID_SEAT=seat0\n\
+         E:LIBINPUT_DEVICE_GROUP=6/1af4/2:waycompose/input1\n\
+         E:TAGS=:seat:uaccess:\n\
+         E:CURRENT_TAGS=:seat:uaccess:\n\
+         G:seat\n\
+         G:uaccess\n\
+         Q:seat\n\
+         Q:uaccess\n",
+    ),
+    (
+        "+input:input0",
+        "I:1000004\n\
+         E:ID_INPUT=1\n\
+         E:ID_INPUT_KEYBOARD=1\n\
+         E:ID_PATH=platform-waycompose-input\n\
+         E:ID_PATH_TAG=platform-waycompose-input\n\
+         E:ID_FOR_SEAT=input-platform-waycompose-input\n\
+         E:ID_SEAT=seat0\n\
+         E:TAGS=:seat:\n\
+         E:CURRENT_TAGS=:seat:\n\
+         G:seat\n\
+         Q:seat\n",
+    ),
+    (
+        "+input:input1",
+        "I:1000005\n\
+         E:ID_INPUT=1\n\
+         E:ID_INPUT_MOUSE=1\n\
+         E:ID_PATH=platform-waycompose-input\n\
+         E:ID_PATH_TAG=platform-waycompose-input\n\
+         E:ID_FOR_SEAT=input-platform-waycompose-input\n\
+         E:ID_SEAT=seat0\n\
+         E:TAGS=:seat:\n\
+         E:CURRENT_TAGS=:seat:\n\
+         G:seat\n\
+         Q:seat\n",
+    ),
+];
+
+const GNOME_UDEV_TOUCH_FILES: &[&str] = &[
+    "run/udev/control",
+    "run/udev/tags/seat/c226:0",
+    "run/udev/tags/seat/c13:64",
+    "run/udev/tags/seat/c13:65",
+    "run/udev/tags/seat/+input:input0",
+    "run/udev/tags/seat/+input:input1",
+    "run/udev/tags/master-of-seat/c226:0",
+    "run/udev/tags/uaccess/c226:0",
+    "run/udev/tags/uaccess/c226:128",
+    "run/udev/tags/uaccess/c13:64",
+    "run/udev/tags/uaccess/c13:65",
+];
 
 const UNSET_ENV_VARS: &[&str] = &[
     "DYLD_LIBRARY_PATH",
@@ -173,6 +307,228 @@ impl LaunchConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct KdeContainerConfig {
+    hl_bin: PathBuf,
+    sysroot: PathBuf,
+    trampoline_bin: PathBuf,
+    guest_path: String,
+    plasma_data_dirs: String,
+    plasma_config_dirs: String,
+    plasma_plugin_paths: String,
+    plasma_qml_paths: String,
+    plasma_icon_dirs: String,
+    xkb_config_root: String,
+    spa_plugin_dir: String,
+    pipewire_module_dir: String,
+    native_terminfo_dir: String,
+}
+
+impl KdeContainerConfig {
+    fn parse(content: &str) -> Result<Self, String> {
+        let mut hl_bin = None;
+        let mut sysroot = None;
+        let mut trampoline_bin = None;
+        let mut guest_path = None;
+        let mut plasma_data_dirs = String::new();
+        let mut plasma_config_dirs = String::new();
+        let mut plasma_plugin_paths = String::new();
+        let mut plasma_qml_paths = String::new();
+        let mut plasma_icon_dirs = String::new();
+        let mut xkb_config_root = String::new();
+        let mut spa_plugin_dir = String::new();
+        let mut pipewire_module_dir = String::new();
+        let mut native_terminfo_dir = String::new();
+
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                return Err(format!(
+                    "kde-container.conf:{}: expected KEY=VALUE",
+                    line_idx + 1
+                ));
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "hl_bin" => hl_bin = Some(PathBuf::from(val)),
+                "sysroot" => sysroot = Some(PathBuf::from(val)),
+                "trampoline_bin" => trampoline_bin = Some(PathBuf::from(val)),
+                "guest_path" => guest_path = Some(val.to_owned()),
+                "plasma_data_dirs" => plasma_data_dirs = val.to_owned(),
+                "plasma_config_dirs" => plasma_config_dirs = val.to_owned(),
+                "plasma_plugin_paths" => plasma_plugin_paths = val.to_owned(),
+                "plasma_qml_paths" => plasma_qml_paths = val.to_owned(),
+                "plasma_icon_dirs" => plasma_icon_dirs = val.to_owned(),
+                "xkb_config_root" => xkb_config_root = val.to_owned(),
+                "spa_plugin_dir" => spa_plugin_dir = val.to_owned(),
+                "pipewire_module_dir" => pipewire_module_dir = val.to_owned(),
+                "native_terminfo_dir" => native_terminfo_dir = val.to_owned(),
+                _ => {}
+            }
+        }
+
+        let req_path = |opt: Option<PathBuf>, name: &str| -> Result<PathBuf, String> {
+            match opt {
+                Some(p) if !p.as_os_str().is_empty() => Ok(p),
+                _ => Err(format!("kde-container.conf: missing required key '{name}'")),
+            }
+        };
+        let req_str = |opt: Option<String>, name: &str| -> Result<String, String> {
+            match opt {
+                Some(s) if !s.is_empty() => Ok(s),
+                _ => Err(format!("kde-container.conf: missing required key '{name}'")),
+            }
+        };
+
+        Ok(Self {
+            hl_bin: req_path(hl_bin, "hl_bin")?,
+            sysroot: req_path(sysroot, "sysroot")?,
+            trampoline_bin: req_path(trampoline_bin, "trampoline_bin")?,
+            guest_path: req_str(guest_path, "guest_path")?,
+            plasma_data_dirs,
+            plasma_config_dirs,
+            plasma_plugin_paths,
+            plasma_qml_paths,
+            plasma_icon_dirs,
+            xkb_config_root,
+            spa_plugin_dir,
+            pipewire_module_dir,
+            native_terminfo_dir,
+        })
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
+        Self::parse(&raw)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GnomeContainerConfig {
+    hl_bin: PathBuf,
+    sysroot: PathBuf,
+    trampoline_bin: PathBuf,
+    ca_bundle: PathBuf,
+    guest_path: String,
+    gnome_data_dirs: String,
+    gnome_config_dirs: String,
+    gio_extra_modules: String,
+    gi_typelib_path: String,
+    gsettings_overrides_dir: String,
+    xkb_config_root: String,
+    spa_plugin_dir: String,
+    pipewire_module_dir: String,
+    wireplumber_module_dir: String,
+    wireplumber_data_dir: String,
+    wireplumber_config_dir: String,
+    native_terminfo_dir: String,
+}
+
+impl GnomeContainerConfig {
+    fn parse(content: &str) -> Result<Self, String> {
+        let mut hl_bin = None;
+        let mut sysroot = None;
+        let mut trampoline_bin = None;
+        let mut ca_bundle = None;
+        let mut guest_path = None;
+        let mut gnome_data_dirs = String::new();
+        let mut gnome_config_dirs = String::new();
+        let mut gio_extra_modules = String::new();
+        let mut gi_typelib_path = String::new();
+        let mut gsettings_overrides_dir = String::new();
+        let mut xkb_config_root = String::new();
+        let mut spa_plugin_dir = String::new();
+        let mut pipewire_module_dir = String::new();
+        let mut wireplumber_module_dir = String::new();
+        let mut wireplumber_data_dir = String::new();
+        let mut wireplumber_config_dir = String::new();
+        let mut native_terminfo_dir = String::new();
+
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                return Err(format!(
+                    "gnome-container.conf:{}: expected KEY=VALUE",
+                    line_idx + 1
+                ));
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "hl_bin" => hl_bin = Some(PathBuf::from(val)),
+                "sysroot" => sysroot = Some(PathBuf::from(val)),
+                "trampoline_bin" => trampoline_bin = Some(PathBuf::from(val)),
+                "ca_bundle" => ca_bundle = Some(PathBuf::from(val)),
+                "guest_path" => guest_path = Some(val.to_owned()),
+                "gnome_data_dirs" => gnome_data_dirs = val.to_owned(),
+                "gnome_config_dirs" => gnome_config_dirs = val.to_owned(),
+                "gio_extra_modules" => gio_extra_modules = val.to_owned(),
+                "gi_typelib_path" => gi_typelib_path = val.to_owned(),
+                "gsettings_overrides_dir" => gsettings_overrides_dir = val.to_owned(),
+                "xkb_config_root" => xkb_config_root = val.to_owned(),
+                "spa_plugin_dir" => spa_plugin_dir = val.to_owned(),
+                "pipewire_module_dir" => pipewire_module_dir = val.to_owned(),
+                "wireplumber_module_dir" => wireplumber_module_dir = val.to_owned(),
+                "wireplumber_data_dir" => wireplumber_data_dir = val.to_owned(),
+                "wireplumber_config_dir" => wireplumber_config_dir = val.to_owned(),
+                "native_terminfo_dir" => native_terminfo_dir = val.to_owned(),
+                _ => {}
+            }
+        }
+
+        let req_path = |opt: Option<PathBuf>, name: &str| -> Result<PathBuf, String> {
+            match opt {
+                Some(p) if !p.as_os_str().is_empty() => Ok(p),
+                _ => Err(format!(
+                    "gnome-container.conf: missing required key '{name}'"
+                )),
+            }
+        };
+        let req_str = |opt: Option<String>, name: &str| -> Result<String, String> {
+            match opt {
+                Some(s) if !s.is_empty() => Ok(s),
+                _ => Err(format!(
+                    "gnome-container.conf: missing required key '{name}'"
+                )),
+            }
+        };
+
+        Ok(Self {
+            hl_bin: req_path(hl_bin, "hl_bin")?,
+            sysroot: req_path(sysroot, "sysroot")?,
+            trampoline_bin: req_path(trampoline_bin, "trampoline_bin")?,
+            ca_bundle: req_path(ca_bundle, "ca_bundle")?,
+            guest_path: req_str(guest_path, "guest_path")?,
+            gnome_data_dirs,
+            gnome_config_dirs,
+            gio_extra_modules,
+            gi_typelib_path,
+            gsettings_overrides_dir,
+            xkb_config_root,
+            spa_plugin_dir,
+            pipewire_module_dir,
+            wireplumber_module_dir,
+            wireplumber_data_dir,
+            wireplumber_config_dir,
+            native_terminfo_dir,
+        })
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
+        Self::parse(&raw)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LaunchTarget {
     Bash(Vec<OsString>),
     Htop(Vec<OsString>),
@@ -191,6 +547,16 @@ enum DispatchAction {
         session_override: Option<PathBuf>,
         target: LaunchTarget,
     },
+    LaunchKdeContainer {
+        config_override: Option<PathBuf>,
+        session: PathBuf,
+        command: Vec<OsString>,
+    },
+    LaunchGnomeContainer {
+        config_override: Option<PathBuf>,
+        session: PathBuf,
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,13 +568,86 @@ struct UserIdentity {
     home: PathBuf,
 }
 
-fn default_config_path(canonical_exe: &Path) -> Option<PathBuf> {
+fn default_config_path_named(exe: &Path, filename: &str) -> Option<PathBuf> {
     Some(
-        canonical_exe
+        exe.parent()?
             .parent()?
-            .parent()?
-            .join("share/darwin-subsystem-linux/host-runner.conf"),
+            .join("share/darwin-subsystem-linux")
+            .join(filename),
     )
+}
+
+fn default_config_path(canonical_exe: &Path) -> Option<PathBuf> {
+    default_config_path_named(canonical_exe, "host-runner.conf")
+}
+
+fn resolve_config_path(
+    config_override: Option<PathBuf>,
+    env_config: Option<OsString>,
+    canonical_exe: &Path,
+    raw_exe: Option<&Path>,
+    filename: &str,
+) -> Option<PathBuf> {
+    if let Some(path) = config_override {
+        return Some(path);
+    }
+    if let Some(env_val) = env_config.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(env_val));
+    }
+    let canonical_candidate = default_config_path_named(canonical_exe, filename);
+    if canonical_candidate.as_deref().is_some_and(Path::is_file) {
+        return canonical_candidate;
+    }
+    if let Some(raw_candidate) = raw_exe.and_then(|p| default_config_path_named(p, filename))
+        && raw_candidate.is_file()
+    {
+        return Some(raw_candidate);
+    }
+    canonical_candidate
+}
+
+struct SessionRunnerArgs {
+    config_override: Option<PathBuf>,
+    session: PathBuf,
+    command: Vec<OsString>,
+}
+
+fn parse_session_runner_args(
+    prog_name: &str,
+    args: &[OsString],
+) -> Result<SessionRunnerArgs, (u8, String)> {
+    let usage = || {
+        (
+            2,
+            format!("Usage: {prog_name} [--config <path>] <session> <program> [args...]"),
+        )
+    };
+    let mut idx = 0usize;
+    let mut config_override = None;
+    if let Some(arg) = args.get(idx) {
+        if arg == "--config" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err(usage());
+            };
+            config_override = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(rest) = arg.as_bytes().strip_prefix(b"--config=") {
+            config_override = Some(PathBuf::from(OsStr::from_bytes(rest)));
+            idx += 1;
+        }
+    }
+    let Some(session_arg) = args.get(idx) else {
+        return Err(usage());
+    };
+    let cmd_args = &args[idx + 1..];
+    if cmd_args.is_empty() {
+        return Err(usage());
+    }
+    Ok(SessionRunnerArgs {
+        config_override,
+        session: PathBuf::from(session_arg),
+        command: cmd_args.to_vec(),
+    })
 }
 
 fn default_desktop_session_path(canonical_exe: &Path) -> Option<PathBuf> {
@@ -263,43 +702,27 @@ fn parse_invocation(argv0: &OsStr, args: &[OsString]) -> Result<DispatchAction, 
             }
         }
         "wc-hl-host-runner" => {
-            let mut idx = 0usize;
-            let mut config_override = None;
-            if let Some(arg) = args.get(idx) {
-                if arg == "--config" {
-                    let Some(val) = args.get(idx + 1) else {
-                        return Err((
-                            2,
-                            "Usage: wc-hl-host-runner [--config <path>] <session> <program> [args...]"
-                                .into(),
-                        ));
-                    };
-                    config_override = Some(PathBuf::from(val));
-                    idx += 2;
-                } else if let Some(rest) = arg.as_bytes().strip_prefix(b"--config=") {
-                    config_override = Some(PathBuf::from(OsStr::from_bytes(rest)));
-                    idx += 1;
-                }
-            }
-            let Some(session_arg) = args.get(idx) else {
-                return Err((
-                    2,
-                    "Usage: wc-hl-host-runner [--config <path>] <session> <program> [args...]"
-                        .into(),
-                ));
-            };
-            let cmd_args = &args[idx + 1..];
-            if cmd_args.is_empty() {
-                return Err((
-                    2,
-                    "Usage: wc-hl-host-runner [--config <path>] <session> <program> [args...]"
-                        .into(),
-                ));
-            }
+            let parsed = parse_session_runner_args("wc-hl-host-runner", args)?;
             Ok(DispatchAction::LaunchHost {
-                config_override,
-                session_override: Some(PathBuf::from(session_arg)),
-                target: LaunchTarget::Command(cmd_args.to_vec()),
+                config_override: parsed.config_override,
+                session_override: Some(parsed.session),
+                target: LaunchTarget::Command(parsed.command),
+            })
+        }
+        "wc-hl-container-runner" => {
+            let parsed = parse_session_runner_args("wc-hl-container-runner", args)?;
+            Ok(DispatchAction::LaunchKdeContainer {
+                config_override: parsed.config_override,
+                session: parsed.session,
+                command: parsed.command,
+            })
+        }
+        "wc-hl-gnome-runner" => {
+            let parsed = parse_session_runner_args("wc-hl-gnome-runner", args)?;
+            Ok(DispatchAction::LaunchGnomeContainer {
+                config_override: parsed.config_override,
+                session: parsed.session,
+                command: parsed.command,
             })
         }
         _ => {
@@ -456,6 +879,74 @@ fn current_user_identity(env_user: Option<String>, env_home: Option<OsString>) -
     }
 }
 
+/// Real OS user/group identity matching `id -u`, `id -g`, `id -un`, `id -gn`, and `$HOME`.
+/// Prefers `getpwuid_r`/`getgrgid_r` over `USER` for container `/etc/passwd` and `/etc/group`.
+fn real_user_identity(env_user: Option<String>, env_home: Option<OsString>) -> UserIdentity {
+    // SAFETY: `geteuid` is thread-safe, always succeeds, and takes no pointers.
+    let uid = unsafe { libc::geteuid() };
+    // SAFETY: `getegid` is thread-safe, always succeeds, and takes no pointers.
+    let gid = unsafe { libc::getegid() };
+    let pw = lookup_passwd(uid);
+
+    let user = pw
+        .as_ref()
+        .map(|(name, _)| name.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_user.filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| uid.to_string());
+    let group = lookup_group(gid)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| user.clone());
+    let home = env_home
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| pw.map(|(_, dir)| dir))
+        .unwrap_or_else(|| PathBuf::from("/"));
+
+    UserIdentity {
+        uid,
+        gid,
+        user,
+        group,
+        home,
+    }
+}
+
+fn validate_existing_session_dir(session: &Path, uid: u32) -> io::Result<()> {
+    let meta = fs::metadata(session)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("session path '{}' is not a directory", session.display()),
+        ));
+    }
+    if meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "session directory '{}' is not owned by uid {uid}",
+                session.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_mountpoint_file(path: &Path) {
+    if fs::symlink_metadata(path).is_ok() {
+        return;
+    }
+    let _ = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path);
+}
+
+fn is_unix_socket(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
 fn default_session_dir(home: &Path, uid: u32) -> PathBuf {
     home.join("Library/Caches/waycompose")
         .join(format!("session-{uid}"))
@@ -566,7 +1057,7 @@ fn ensure_passwd_group(session: &Path, id: &UserIdentity) -> io::Result<()> {
     Ok(())
 }
 
-fn filter_resolv_conf(raw: &str) -> String {
+fn filter_resolv_conf_opt(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut has_nameserver = false;
     for line in raw.lines() {
@@ -585,15 +1076,50 @@ fn filter_resolv_conf(raw: &str) -> String {
             out.push('\n');
         }
     }
-    if has_nameserver {
-        out
-    } else {
-        DEFAULT_RESOLV_CONF.to_owned()
-    }
+    has_nameserver.then_some(out)
 }
 
-fn ensure_resolv_conf(session: &Path, sources: &[&Path]) -> io::Result<()> {
-    let dest = session.join("resolv.conf");
+#[cfg(test)]
+fn filter_resolv_conf(raw: &str) -> String {
+    filter_resolv_conf_opt(raw).unwrap_or_else(|| DEFAULT_RESOLV_CONF.to_owned())
+}
+
+fn parse_scutil_dns(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("nameserver[") else {
+            continue;
+        };
+        let Some((idx_str, rhs)) = rest.split_once(']') else {
+            continue;
+        };
+        if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some(after_colon) = rhs.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        if let Some(ns) = after_colon.split_whitespace().last()
+            && !ns.is_empty()
+            && !seen.contains(&ns)
+        {
+            seen.push(ns);
+            out.push_str("nameserver ");
+            out.push_str(ns);
+            out.push('\n');
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn ensure_resolv_conf_with_scutil(
+    dir: &Path,
+    sources: &[&Path],
+    scutil_bin: Option<&Path>,
+) -> io::Result<()> {
+    let dest = dir.join("resolv.conf");
     let active_src = sources.iter().copied().find(|p| File::open(p).is_ok());
 
     let needs_write = match fs::metadata(&dest) {
@@ -614,11 +1140,25 @@ fn ensure_resolv_conf(session: &Path, sources: &[&Path]) -> io::Result<()> {
         return Ok(());
     }
 
-    let content = match active_src.and_then(|src| fs::read_to_string(src).ok()) {
-        Some(raw) => filter_resolv_conf(&raw),
-        None => DEFAULT_RESOLV_CONF.to_owned(),
+    let from_file = active_src
+        .and_then(|src| fs::read_to_string(src).ok())
+        .and_then(|raw| filter_resolv_conf_opt(&raw));
+
+    let content = match from_file {
+        Some(c) => c,
+        None => scutil_bin
+            .filter(|p| p.is_file())
+            .and_then(|p| Command::new(p).arg("--dns").output().ok())
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|raw| parse_scutil_dns(&raw))
+            .unwrap_or_else(|| DEFAULT_RESOLV_CONF.to_owned()),
     };
     atomic_write_file(&dest, content.as_bytes(), 0o644)
+}
+
+fn ensure_resolv_conf(session: &Path, sources: &[&Path]) -> io::Result<()> {
+    ensure_resolv_conf_with_scutil(session, sources, None)
 }
 
 fn host_cpu_count() -> usize {
@@ -1100,6 +1640,7 @@ where
     for key in UNSET_ENV_VARS {
         cmd.env_remove(key);
     }
+    cmd.env_remove("WC_DSL_CONFIG");
 
     cmd.env("HOME", &req.id.home)
         .env("USER", &req.id.user)
@@ -1140,6 +1681,714 @@ where
     Ok(cmd)
 }
 
+fn ensure_home_xdg_dirs(home: &Path) -> io::Result<()> {
+    for sub in [".config", ".local/share", ".local/state", ".cache"] {
+        let dir = home.join(sub);
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_kde_dirs(kde_root: &Path, kde_runtime: &Path, home: &Path, uid: u32) -> io::Result<()> {
+    let user_run = format!("run/user/{uid}");
+    for sub in [
+        "tmp",
+        "shm",
+        "runtime",
+        "var/lib",
+        "binfmt",
+        user_run.as_str(),
+        "run/dbus",
+        "run/systemd/system",
+        "run/opengl-driver",
+        "run/current-system",
+        "run/waycompose-host",
+    ] {
+        let dir = kde_root.join(sub);
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir)?;
+        }
+    }
+    ensure_home_xdg_dirs(home)?;
+    let _ = fs::set_permissions(kde_runtime, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn ensure_kde_passwd_group(kde_root: &Path, id: &UserIdentity) -> io::Result<()> {
+    let sig_path = kde_root.join(".id.sig");
+    let passwd_path = kde_root.join("passwd");
+    let group_path = kde_root.join("group");
+    let expected_sig = format!("{}:{}:{}:{}:/home/user", id.user, id.group, id.uid, id.gid);
+
+    if passwd_path.is_file()
+        && group_path.is_file()
+        && fs::read_to_string(&sig_path)
+            .map(|s| s.trim_end_matches(['\r', '\n']) == expected_sig)
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    let passwd_content = format!(
+        "root:x:0:0:root:/root:/bin/sh\n{user}:x:{uid}:{gid}:{user}:/home/user:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n",
+        user = id.user,
+        uid = id.uid,
+        gid = id.gid,
+    );
+    let group_content = format!(
+        "root:x:0:\n{group}:x:{gid}:{user}\nnogroup:x:65534:\n",
+        group = id.group,
+        gid = id.gid,
+        user = id.user,
+    );
+    let sig_content = format!("{expected_sig}\n");
+
+    atomic_write_file(&passwd_path, passwd_content.as_bytes(), 0o644)?;
+    atomic_write_file(&group_path, group_content.as_bytes(), 0o644)?;
+    atomic_write_file(&sig_path, sig_content.as_bytes(), 0o644)?;
+    Ok(())
+}
+
+struct KdeLaunchRequest<'a> {
+    cfg: &'a KdeContainerConfig,
+    id: &'a UserIdentity,
+    session: &'a Path,
+    command: &'a [OsString],
+    resolv_sources: &'a [&'a Path],
+    scutil_bin: Option<&'a Path>,
+    ncpu: usize,
+}
+
+fn prepare_kde_container_command<F>(req: &KdeLaunchRequest<'_>, env_get: F) -> Result<Command, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if req.command.is_empty() {
+        return Err("missing command to execute".to_owned());
+    }
+    validate_existing_session_dir(req.session, req.id.uid)
+        .map_err(|e| format!("invalid session directory '{}': {e}", req.session.display()))?;
+
+    let kde_root = req.session.join("kde");
+    let kde_runtime = kde_root.join("runtime");
+
+    ensure_kde_dirs(&kde_root, &kde_runtime, &req.id.home, req.id.uid)
+        .map_err(|e| format!("failed to prepare KDE container dirs: {e}"))?;
+    ensure_kde_passwd_group(&kde_root, req.id)
+        .map_err(|e| format!("failed to generate KDE passwd/group: {e}"))?;
+    ensure_resolv_conf_with_scutil(&kde_root, req.resolv_sources, req.scutil_bin)
+        .map_err(|e| format!("failed to generate KDE resolv.conf: {e}"))?;
+    ensure_sys_cpu(&kde_root.join("sys-cpu"), req.ncpu)
+        .map_err(|e| format!("failed to generate KDE sys-cpu topology: {e}"))?;
+
+    let non_empty = |key: &str| -> Option<OsString> { env_get(key).filter(|v| !v.is_empty()) };
+    let guest_runtime = format!("/run/user/{}", req.id.uid);
+
+    let mut binds = vec![
+        join_bind(&req.cfg.sysroot.join("home"), "/home", true),
+        join_bind(&req.id.home, "/home/user", false),
+        join_bind(&kde_root.join("run"), "/run", false),
+        join_bind(&kde_runtime, &guest_runtime, false),
+        join_bind(&kde_root.join("shm"), "/dev/shm", false),
+        join_bind(&kde_root.join("tmp"), "/tmp", false),
+        join_bind(&kde_root.join("tmp"), "/var/tmp", false),
+        join_bind(&kde_root.join("var/lib"), "/var/lib", false),
+        join_bind(&req.cfg.sysroot.join("dev/dri"), "/dev/dri", true),
+        join_bind(&req.cfg.sysroot.join("sys"), "/sys", true),
+        join_bind(&kde_root.join("sys-cpu"), "/sys/devices/system/cpu", true),
+        join_bind(
+            &req.cfg.sysroot.join("run/opengl-driver"),
+            "/run/opengl-driver",
+            true,
+        ),
+        join_bind(
+            &req.cfg.sysroot.join("run/current-system"),
+            "/run/current-system",
+            true,
+        ),
+        join_bind(&req.cfg.sysroot.join("etc"), "/etc", true),
+        join_bind(&kde_root.join("passwd"), "/etc/passwd", true),
+        join_bind(&kde_root.join("group"), "/etc/group", true),
+        join_bind(&kde_root.join("resolv.conf"), "/etc/resolv.conf", true),
+        join_bind(&req.cfg.sysroot.join("usr"), "/usr", true),
+        join_bind(&req.cfg.sysroot.join("bin"), "/bin", true),
+        OsString::from("/nix/store:/nix/store:ro"),
+    ];
+
+    let waycompose_host_dir = kde_root.join("run/waycompose-host");
+    for ep in KDE_HOST_ENDPOINTS {
+        let ep_src = req.session.join(ep);
+        if fs::metadata(&ep_src).is_ok() {
+            ensure_mountpoint_file(&waycompose_host_dir.join(ep));
+            binds.push(join_bind(&ep_src, &format!("/run/waycompose-host/{ep}"), false));
+        }
+    }
+
+    let pulse_src = req.session.join("pulse");
+    let has_pulse = pulse_src.is_dir();
+    if has_pulse {
+        let pulse_dst = kde_runtime.join("pulse");
+        if !pulse_dst.is_dir() {
+            fs::create_dir_all(&pulse_dst)
+                .map_err(|e| format!("failed to create KDE pulse mountpoint: {e}"))?;
+        }
+        binds.push(join_bind(
+            &pulse_src,
+            &format!("{guest_runtime}/pulse"),
+            false,
+        ));
+    }
+
+    let host_path = non_empty("HL_HOST_PATH")
+        .or_else(|| env_get("PATH"))
+        .unwrap_or_default();
+    let xdg_data_dirs = join_colon_paths(&[
+        "/home/user/.local/share",
+        "/usr/share/waycompose",
+        req.cfg.plasma_data_dirs.as_str(),
+        "/usr/share",
+    ]);
+    let xdg_config_dirs = join_colon_paths(&[req.cfg.plasma_config_dirs.as_str(), "/etc/xdg"]);
+    let xcursor_path = join_colon_paths(&[
+        "/home/user/.local/share/icons",
+        req.cfg.plasma_icon_dirs.as_str(),
+        "/usr/share/icons",
+    ]);
+    let terminfo_dirs =
+        join_colon_paths(&["/usr/share/terminfo", req.cfg.native_terminfo_dir.as_str()]);
+
+    let mut cmd = Command::new(&req.cfg.hl_bin);
+    if let Some(timeout) = non_empty("HL_TIMEOUT") {
+        cmd.arg("--timeout").arg(timeout);
+    }
+
+    cmd.args([
+        "--audio-backend",
+        "null",
+        "--fs-mode=rooted",
+        "--isolated",
+        "--sysroot",
+    ])
+    .arg(&req.cfg.sysroot)
+    .args(["--guest-home", "/home/user", "--guest-cwd", "/home/user"]);
+
+    for bind in binds {
+        cmd.arg("--bind").arg(bind);
+    }
+    cmd.args(req.command);
+
+    for key in UNSET_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("WC_DSL_CONFIG");
+
+    cmd.env("USER", &req.id.user)
+        .env("LOGNAME", &req.id.user)
+        .env("SHELL", "/bin/bash")
+        .env("HL_BINFMT_MIRROR_ROOT", kde_root.join("binfmt"))
+        .env("HL_ELF_TRAMPOLINE", &req.cfg.trampoline_bin)
+        .env("HL_HOST_PATH", host_path)
+        .env("XDG_RUNTIME_DIR", &guest_runtime)
+        .env("TMPDIR", "/tmp")
+        .env("XDG_CONFIG_HOME", "/home/user/.config")
+        .env("XDG_DATA_HOME", "/home/user/.local/share")
+        .env("XDG_STATE_HOME", "/home/user/.local/state")
+        .env("XDG_CACHE_HOME", "/home/user/.cache")
+        .env("XDG_DATA_DIRS", xdg_data_dirs)
+        .env("XDG_CONFIG_DIRS", xdg_config_dirs)
+        .env("QT_PLUGIN_PATH", &req.cfg.plasma_plugin_paths)
+        .env("QML_IMPORT_PATH", &req.cfg.plasma_qml_paths)
+        .env("QML2_IMPORT_PATH", &req.cfg.plasma_qml_paths)
+        .env("NIXPKGS_QT6_QML_IMPORT_PATH", &req.cfg.plasma_qml_paths)
+        .env("XCURSOR_PATH", xcursor_path)
+        .env(
+            "XCURSOR_THEME",
+            non_empty("XCURSOR_THEME").unwrap_or_else(|| OsString::from("breeze_cursors")),
+        )
+        .env(
+            "XCURSOR_SIZE",
+            non_empty("XCURSOR_SIZE").unwrap_or_else(|| OsString::from("24")),
+        )
+        .env(
+            "XDG_SEAT",
+            non_empty("XDG_SEAT").unwrap_or_else(|| OsString::from("seat0")),
+        )
+        .env(
+            "XDG_VTNR",
+            non_empty("XDG_VTNR").unwrap_or_else(|| OsString::from("1")),
+        )
+        .env(
+            "XDG_SESSION_ID",
+            non_empty("XDG_SESSION_ID").unwrap_or_else(|| OsString::from("1")),
+        )
+        .env(
+            "XDG_SESSION_CLASS",
+            non_empty("XDG_SESSION_CLASS").unwrap_or_else(|| OsString::from("user")),
+        )
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_SESSION_DESKTOP", "KDE")
+        .env("XDG_CURRENT_DESKTOP", "KDE")
+        .env("XDG_MENU_PREFIX", "plasma-")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            non_empty("DBUS_SESSION_BUS_ADDRESS")
+                .unwrap_or_else(|| OsString::from(format!("unix:path={guest_runtime}/bus"))),
+        )
+        .env("KDE_FULL_SESSION", "true")
+        .env("KDE_SESSION_VERSION", "6")
+        .env("KDE_SESSION_UID", req.id.uid.to_string())
+        .env("QT_WAYLAND_RECONNECT", "1")
+        .env("XKB_CONFIG_ROOT", &req.cfg.xkb_config_root)
+        .env("SPA_PLUGIN_DIR", &req.cfg.spa_plugin_dir)
+        .env("PIPEWIRE_MODULE_DIR", &req.cfg.pipewire_module_dir)
+        .env("TERMINFO_DIRS", terminfo_dirs)
+        .env(
+            "TERM",
+            non_empty("TERM").unwrap_or_else(|| OsString::from("xterm-256color")),
+        )
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("SV_DRM_NODE", "/dev/dri/renderD128")
+        .env("PATH", &req.cfg.guest_path);
+
+    if has_pulse {
+        cmd.env("PULSE_SERVER", format!("unix:{guest_runtime}/pulse/native"))
+            .env("PULSE_COOKIE", format!("{guest_runtime}/pulse/cookie"));
+    } else {
+        cmd.env_remove("PULSE_SERVER").env_remove("PULSE_COOKIE");
+    }
+
+    Ok(cmd)
+}
+
+fn ensure_gnome_dirs(
+    gnome_root: &Path,
+    gnome_runtime: &Path,
+    home: &Path,
+    uid: u32,
+) -> io::Result<()> {
+    let user_run = format!("run/user/{uid}");
+    for sub in [
+        "runtime",
+        "tmp",
+        "shm",
+        "binfmt",
+        user_run.as_str(),
+        "run/dbus",
+        "run/udev/data",
+        "run/udev/tags/seat",
+        "run/udev/tags/master-of-seat",
+        "run/udev/tags/uaccess",
+        "run/systemd/system",
+        "run/opengl-driver",
+        "run/current-system",
+        "run/waycompose-host",
+        "var/lib/AccountsService/users",
+        "var/lib/AccountsService/icons",
+        "var/lib/upower",
+        "var/lib/polkit-1",
+    ] {
+        let dir = gnome_root.join(sub);
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir)?;
+        }
+    }
+    ensure_home_xdg_dirs(home)?;
+    let _ = fs::set_permissions(gnome_runtime, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn ensure_gnome_udev_db(gnome_root: &Path) -> io::Result<()> {
+    let data_dir = gnome_root.join("run/udev/data");
+    for &(name, body) in GNOME_UDEV_DATA_FILES {
+        let dest = data_dir.join(name);
+        if !dest.is_file() {
+            atomic_write_file(&dest, body.as_bytes(), 0o644)?;
+        }
+    }
+    for rel in GNOME_UDEV_TOUCH_FILES {
+        ensure_mountpoint_file(&gnome_root.join(rel));
+    }
+    Ok(())
+}
+
+fn ensure_gnome_passwd_group_shadow(
+    gnome_root: &Path,
+    sysroot: &Path,
+    id: &UserIdentity,
+) -> io::Result<()> {
+    let sig_path = gnome_root.join(".id.sig");
+    let passwd_path = gnome_root.join("passwd");
+    let group_path = gnome_root.join("group");
+    let shadow_path = gnome_root.join("shadow");
+    let expected_sig = format!(
+        "{}:{}:{}:{}:{}",
+        sysroot.display(),
+        id.user,
+        id.group,
+        id.uid,
+        id.gid
+    );
+
+    if passwd_path.is_file()
+        && group_path.is_file()
+        && shadow_path.is_file()
+        && fs::read_to_string(&sig_path)
+            .map(|s| s.trim_end_matches(['\r', '\n']) == expected_sig)
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    let mut passwd_bytes = fs::read(sysroot.join("etc/passwd"))?;
+    if id.uid != 0 {
+        let line = format!(
+            "{user}:x:{uid}:{gid}:{user}:/home/user:/bin/bash\n",
+            user = id.user,
+            uid = id.uid,
+            gid = id.gid,
+        );
+        passwd_bytes.extend_from_slice(line.as_bytes());
+    }
+
+    let mut group_bytes = fs::read(sysroot.join("etc/group"))?;
+    if id.gid != 0 {
+        let line = format!(
+            "{group}:x:{gid}:{user}\n",
+            group = id.group,
+            gid = id.gid,
+            user = id.user,
+        );
+        group_bytes.extend_from_slice(line.as_bytes());
+    }
+
+    let mut shadow_bytes = fs::read(sysroot.join("etc/shadow"))?;
+    if id.uid != 0 {
+        let line = format!("{user}:!:20000:0:99999:7:::\n", user = id.user);
+        shadow_bytes.extend_from_slice(line.as_bytes());
+    }
+
+    let sig_content = format!("{expected_sig}\n");
+    atomic_write_file(&passwd_path, &passwd_bytes, 0o644)?;
+    atomic_write_file(&group_path, &group_bytes, 0o644)?;
+    atomic_write_file(&shadow_path, &shadow_bytes, 0o644)?;
+    atomic_write_file(&sig_path, sig_content.as_bytes(), 0o644)?;
+    Ok(())
+}
+
+fn resolve_gnome_session_id(gnome_root: &Path, env_session_id: Option<OsString>) -> OsString {
+    if let Some(val) = env_session_id.filter(|v| !v.is_empty()) {
+        return val;
+    }
+    let session_id_file = gnome_root.join("run/waycompose-session-id");
+    if session_id_file.is_file()
+        && let Ok(raw) = fs::read_to_string(&session_id_file)
+    {
+        let stripped: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if !stripped.is_empty() {
+            return OsString::from(stripped);
+        }
+    }
+    OsString::from("1")
+}
+
+struct GnomeLaunchRequest<'a> {
+    cfg: &'a GnomeContainerConfig,
+    id: &'a UserIdentity,
+    session: &'a Path,
+    command: &'a [OsString],
+    resolv_sources: &'a [&'a Path],
+    scutil_bin: Option<&'a Path>,
+    ncpu: usize,
+}
+
+fn prepare_gnome_container_command<F>(
+    req: &GnomeLaunchRequest<'_>,
+    env_get: F,
+) -> Result<Command, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if req.command.is_empty() {
+        return Err("missing command to execute".to_owned());
+    }
+    validate_existing_session_dir(req.session, req.id.uid)
+        .map_err(|e| format!("invalid session directory '{}': {e}", req.session.display()))?;
+
+    let gnome_root = req.session.join("gnome");
+    let gnome_runtime = gnome_root.join("runtime");
+
+    ensure_gnome_dirs(&gnome_root, &gnome_runtime, &req.id.home, req.id.uid)
+        .map_err(|e| format!("failed to prepare GNOME container dirs: {e}"))?;
+    ensure_sys_cpu(&gnome_root.join("sys-cpu"), req.ncpu)
+        .map_err(|e| format!("failed to generate GNOME sys-cpu topology: {e}"))?;
+    ensure_gnome_udev_db(&gnome_root)
+        .map_err(|e| format!("failed to populate GNOME udev database: {e}"))?;
+    ensure_gnome_passwd_group_shadow(&gnome_root, &req.cfg.sysroot, req.id)
+        .map_err(|e| format!("failed to generate GNOME passwd/group/shadow: {e}"))?;
+    ensure_resolv_conf_with_scutil(&gnome_root, req.resolv_sources, req.scutil_bin)
+        .map_err(|e| format!("failed to generate GNOME resolv.conf: {e}"))?;
+
+    let non_empty = |key: &str| -> Option<OsString> { env_get(key).filter(|v| !v.is_empty()) };
+    let guest_runtime = format!("/run/user/{}", req.id.uid);
+
+    let mut binds = vec![
+        join_bind(&req.cfg.sysroot.join("home"), "/home", true),
+        join_bind(&req.id.home, "/home/user", false),
+        join_bind(&gnome_root.join("run"), "/run", false),
+        join_bind(&gnome_runtime, &guest_runtime, false),
+        join_bind(&gnome_root.join("shm"), "/dev/shm", false),
+        join_bind(&gnome_root.join("tmp"), "/tmp", false),
+        join_bind(&gnome_root.join("tmp"), "/var/tmp", false),
+        join_bind(&gnome_root.join("var/lib"), "/var/lib", false),
+        join_bind(&req.cfg.sysroot.join("dev/dri"), "/dev/dri", true),
+        join_bind(&req.cfg.sysroot.join("dev/input"), "/dev/input", true),
+        join_bind(&req.cfg.sysroot.join("sys"), "/sys", true),
+        join_bind(&gnome_root.join("sys-cpu"), "/sys/devices/system/cpu", true),
+        join_bind(
+            &req.cfg.sysroot.join("run/opengl-driver"),
+            "/run/opengl-driver",
+            true,
+        ),
+        join_bind(
+            &req.cfg.sysroot.join("run/current-system"),
+            "/run/current-system",
+            true,
+        ),
+        join_bind(&req.cfg.sysroot.join("etc"), "/etc", true),
+        join_bind(&gnome_root.join("passwd"), "/etc/passwd", true),
+        join_bind(&gnome_root.join("group"), "/etc/group", true),
+        join_bind(&gnome_root.join("shadow"), "/etc/shadow", true),
+        join_bind(&gnome_root.join("resolv.conf"), "/etc/resolv.conf", true),
+        join_bind(
+            &req.cfg.ca_bundle,
+            "/etc/ssl/certs/ca-certificates.crt",
+            true,
+        ),
+        join_bind(&req.cfg.ca_bundle, "/etc/ssl/certs/ca-bundle.crt", true),
+        join_bind(&req.cfg.sysroot.join("usr"), "/usr", true),
+        join_bind(&req.cfg.sysroot.join("bin"), "/bin", true),
+        OsString::from("/nix/store:/nix/store:ro"),
+    ];
+
+    let waycompose_host_dir = gnome_root.join("run/waycompose-host");
+    for ep in GNOME_HOST_ENDPOINTS {
+        let ep_src = req.session.join(ep);
+        if fs::metadata(&ep_src).is_ok() {
+            ensure_mountpoint_file(&waycompose_host_dir.join(ep));
+            binds.push(join_bind(&ep_src, &format!("/run/waycompose-host/{ep}"), false));
+        }
+    }
+
+    let mgr_sock = gnome_root.join("wc-hl-gnome.mgr.sock");
+    let has_mgr_sock = is_unix_socket(&mgr_sock);
+    if has_mgr_sock {
+        ensure_mountpoint_file(&waycompose_host_dir.join("wc-hl-gnome.mgr.sock"));
+        binds.push(join_bind(
+            &mgr_sock,
+            "/run/waycompose-host/wc-hl-gnome.mgr.sock",
+            false,
+        ));
+    }
+
+    let pulse_src = req.session.join("pulse");
+    let has_pulse = pulse_src.is_dir();
+    if has_pulse {
+        let pulse_dst = gnome_runtime.join("pulse");
+        if !pulse_dst.is_dir() {
+            fs::create_dir_all(&pulse_dst)
+                .map_err(|e| format!("failed to create GNOME pulse mountpoint: {e}"))?;
+        }
+        binds.push(join_bind(
+            &pulse_src,
+            &format!("{guest_runtime}/pulse"),
+            false,
+        ));
+    }
+
+    let host_path = non_empty("HL_HOST_PATH")
+        .or_else(|| env_get("PATH"))
+        .unwrap_or_default();
+    let terminfo_dirs =
+        join_colon_paths(&["/usr/share/terminfo", req.cfg.native_terminfo_dir.as_str()]);
+    let xdg_session_id = resolve_gnome_session_id(&gnome_root, env_get("XDG_SESSION_ID"));
+    let systemd_unit_path = format!("{guest_runtime}/systemd/user:/etc/systemd/user:/usr/lib/systemd/user");
+
+    let mut cmd = Command::new(&req.cfg.hl_bin);
+    if let Some(timeout) = non_empty("HL_TIMEOUT") {
+        cmd.arg("--timeout").arg(timeout);
+    }
+
+    cmd.args([
+        "--audio-backend",
+        "null",
+        "--fs-mode=rooted",
+        "--isolated",
+        "--sysroot",
+    ])
+    .arg(&req.cfg.sysroot)
+    .args(["--guest-home", "/home/user", "--guest-cwd", "/home/user"]);
+
+    for bind in binds {
+        cmd.arg("--bind").arg(bind);
+    }
+    cmd.args(req.command);
+
+    for key in UNSET_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("WC_DSL_CONFIG");
+
+    cmd.env("USER", &req.id.user)
+        .env("LOGNAME", &req.id.user)
+        .env("SHELL", "/bin/bash")
+        .env("XDG_RUNTIME_DIR", &guest_runtime)
+        .env("TMPDIR", "/tmp")
+        .env("XDG_CONFIG_HOME", "/home/user/.config")
+        .env("XDG_DATA_HOME", "/home/user/.local/share")
+        .env("XDG_STATE_HOME", "/home/user/.local/state")
+        .env("XDG_CACHE_HOME", "/home/user/.cache")
+        .env("XDG_DATA_DIRS", &req.cfg.gnome_data_dirs)
+        .env("XDG_CONFIG_DIRS", &req.cfg.gnome_config_dirs)
+        .env("GIO_EXTRA_MODULES", &req.cfg.gio_extra_modules)
+        .env("GI_TYPELIB_PATH", &req.cfg.gi_typelib_path)
+        .env(
+            "NIX_GSETTINGS_OVERRIDES_DIR",
+            &req.cfg.gsettings_overrides_dir,
+        )
+        .env(
+            "XCURSOR_THEME",
+            non_empty("XCURSOR_THEME").unwrap_or_else(|| OsString::from("Adwaita")),
+        )
+        .env(
+            "XCURSOR_SIZE",
+            non_empty("XCURSOR_SIZE").unwrap_or_else(|| OsString::from("24")),
+        )
+        .env("XKB_CONFIG_ROOT", &req.cfg.xkb_config_root)
+        .env(
+            "XDG_SEAT",
+            non_empty("XDG_SEAT").unwrap_or_else(|| OsString::from("seat0")),
+        )
+        .env(
+            "XDG_VTNR",
+            non_empty("XDG_VTNR").unwrap_or_else(|| OsString::from("0")),
+        )
+        .env("XDG_SESSION_ID", xdg_session_id)
+        .env(
+            "XDG_SESSION_CLASS",
+            non_empty("XDG_SESSION_CLASS").unwrap_or_else(|| OsString::from("user")),
+        )
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_SESSION_DESKTOP", "gnome")
+        .env("XDG_CURRENT_DESKTOP", "GNOME")
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "unix:path=/run/dbus/system_bus_socket",
+        )
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={guest_runtime}/bus"),
+        )
+        .env(
+            "HL_MAX_USER_NAMESPACES",
+            non_empty("HL_MAX_USER_NAMESPACES").unwrap_or_else(|| OsString::from("0")),
+        )
+        .env("SYSTEMD_UNIT_PATH", systemd_unit_path)
+        .env(
+            "MUTTER_DEBUG_DUMMY_MODE_SPECS",
+            non_empty("HL_GNOME_RES").unwrap_or_else(|| OsString::from("1280x800")),
+        )
+        .env("PIPEWIRE_CONFIG_DIR", "/etc/pipewire")
+        .env("SPA_PLUGIN_DIR", &req.cfg.spa_plugin_dir)
+        .env("PIPEWIRE_MODULE_DIR", &req.cfg.pipewire_module_dir)
+        .env("WIREPLUMBER_MODULE_DIR", &req.cfg.wireplumber_module_dir)
+        .env("WIREPLUMBER_DATA_DIR", &req.cfg.wireplumber_data_dir)
+        .env("WIREPLUMBER_CONFIG_DIR", &req.cfg.wireplumber_config_dir)
+        .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("TERMINFO_DIRS", terminfo_dirs)
+        .env(
+            "TERM",
+            non_empty("TERM").unwrap_or_else(|| OsString::from("xterm-256color")),
+        )
+        .env(
+            "LANG",
+            non_empty("LANG").unwrap_or_else(|| OsString::from("C.UTF-8")),
+        )
+        .env(
+            "LC_ALL",
+            non_empty("LC_ALL").unwrap_or_else(|| OsString::from("C.UTF-8")),
+        )
+        .env("HL_BINFMT_MIRROR_ROOT", gnome_root.join("binfmt"))
+        .env("HL_ELF_TRAMPOLINE", &req.cfg.trampoline_bin)
+        .env("HL_HOST_PATH", host_path)
+        .env("SV_DRM_NODE", "/dev/dri/renderD128")
+        .env("PATH", &req.cfg.guest_path);
+
+    let is_virtual_root = env_get("HL_VIRTUAL_ROOT").is_some_and(|v| v == "1");
+    if is_virtual_root {
+        cmd.env("HL_VIRTUAL_ROOT", "1");
+    }
+    let existing_wayland = env_get("WAYLAND_DISPLAY");
+    let is_host_wayland = existing_wayland
+        .as_deref()
+        .is_some_and(|v| v.as_bytes().starts_with(b"/run/waycompose-host/"));
+    if !is_virtual_root && !is_host_wayland {
+        if is_unix_socket(&gnome_runtime.join("wayland-0")) {
+            cmd.env("WAYLAND_DISPLAY", "wayland-0");
+        } else {
+            cmd.env_remove("WAYLAND_DISPLAY");
+        }
+    } else if let Some(wd) = existing_wayland {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    } else {
+        cmd.env_remove("WAYLAND_DISPLAY");
+    }
+
+    if let Some(sock) = non_empty("HL_CONTAINER_SOCKET") {
+        cmd.env("HL_CONTAINER_SOCKET", sock);
+    } else if has_mgr_sock {
+        cmd.env("HL_CONTAINER_SOCKET", &mgr_sock);
+    }
+
+    let prime_path = req.session.join("wayland-0.prime");
+    if let Some(val) = non_empty("WC_HL_PRIME") {
+        cmd.env("WC_HL_PRIME", val);
+    } else if is_unix_socket(&prime_path) {
+        cmd.env("WC_HL_PRIME", prime_path);
+    }
+
+    let relay_path = req.session.join("sv-gpu.relay");
+    if let Some(val) = non_empty("WC_HL_RELAY") {
+        cmd.env("WC_HL_RELAY", val);
+    } else if is_unix_socket(&relay_path) {
+        cmd.env("WC_HL_RELAY", relay_path);
+    }
+
+    if let Some(val) = non_empty("SV_SOCKET") {
+        cmd.env("SV_SOCKET", val);
+    } else if is_unix_socket(&req.session.join("sv-gpu")) {
+        cmd.env("SV_SOCKET", "/run/waycompose-host/sv-gpu");
+    }
+
+    if let Some(val) = non_empty("SV_BELL") {
+        cmd.env("SV_BELL", val);
+    } else if is_unix_socket(&req.session.join("sv-gpu.bell")) {
+        cmd.env("SV_BELL", "/run/waycompose-host/sv-gpu.bell");
+    }
+
+    if has_pulse {
+        cmd.env("PULSE_SERVER", format!("unix:{guest_runtime}/pulse/native"))
+            .env("PULSE_COOKIE", format!("{guest_runtime}/pulse/cookie"));
+    } else {
+        cmd.env_remove("PULSE_SERVER").env_remove("PULSE_COOKIE");
+    }
+
+    Ok(cmd)
+}
+
 fn prepare_desktop_session_command(
     canonical_exe: &Path,
     config_override: Option<&Path>,
@@ -1159,8 +2408,21 @@ fn prepare_desktop_session_command(
         .ok_or_else(|| "unable to resolve desktop session launcher path".to_owned())?;
 
     let mut cmd = Command::new(session_bin);
+    // Avoid leaking a host-runner `WC_DSL_CONFIG` override into the desktop
+    // session script's nested `wc-hl-container-runner` / `wc-hl-host-runner` calls.
+    cmd.env_remove("WC_DSL_CONFIG");
     cmd.args(args);
     Ok(cmd)
+}
+
+fn exec_or_err(mut cmd: Command, label: &str) -> Result<(), (u8, String)> {
+    let err = cmd.exec();
+    let code = if err.kind() == io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    };
+    Err((code, format!("failed to exec {label}: {err}")))
 }
 
 fn run() -> Result<(), (u8, String)> {
@@ -1171,34 +2433,34 @@ fn run() -> Result<(), (u8, String)> {
     let args: Vec<OsString> = raw_args.collect();
 
     let action = parse_invocation(&argv0, &args)?;
-    let exe_path = std::env::current_exe()
-        .and_then(fs::canonicalize)
+    let raw_exe = std::env::current_exe()
         .map_err(|e| (1u8, format!("failed to resolve launcher binary path: {e}")))?;
+    let exe_path = fs::canonicalize(&raw_exe).unwrap_or_else(|_| raw_exe.clone());
+    let env_config = std::env::var_os("WC_DSL_CONFIG");
 
     match action {
         DispatchAction::DesktopSession {
             config_override,
             args,
         } => {
-            let mut cmd =
-                prepare_desktop_session_command(&exe_path, config_override.as_deref(), &args)
-                    .map_err(|e| (1u8, e))?;
-            let err = cmd.exec();
-            let code = if err.kind() == io::ErrorKind::NotFound {
-                127
-            } else {
-                126
-            };
-            Err((code, format!("failed to exec desktop session: {err}")))
+            let cfg_override = config_override.or_else(|| env_config.filter(|v| !v.is_empty()).map(PathBuf::from));
+            let cmd = prepare_desktop_session_command(&exe_path, cfg_override.as_deref(), &args)
+                .map_err(|e| (1u8, e))?;
+            exec_or_err(cmd, "desktop session")
         }
         DispatchAction::LaunchHost {
             config_override,
             session_override,
             target,
         } => {
-            let cfg_path = config_override
-                .or_else(|| default_config_path(&exe_path))
-                .ok_or_else(|| (1u8, "unable to locate host-runner.conf".to_owned()))?;
+            let cfg_path = resolve_config_path(
+                config_override,
+                env_config,
+                &exe_path,
+                Some(&raw_exe),
+                "host-runner.conf",
+            )
+            .ok_or_else(|| (1u8, "unable to locate host-runner.conf".to_owned()))?;
             let cfg = LaunchConfig::load(&cfg_path).map_err(|e| (1u8, e))?;
 
             let env_user = std::env::var("USER").ok();
@@ -1218,18 +2480,74 @@ fn run() -> Result<(), (u8, String)> {
                 ncpu: host_cpu_count(),
                 store_prefix: STORE_PREFIX,
             };
-            let mut cmd =
-                prepare_host_command(&req, |k| std::env::var_os(k)).map_err(|e| (1u8, e))?;
-            let err = cmd.exec();
-            let code = if err.kind() == io::ErrorKind::NotFound {
-                127
-            } else {
-                126
+            let cmd = prepare_host_command(&req, |k| std::env::var_os(k)).map_err(|e| (1u8, e))?;
+            exec_or_err(cmd, &format!("'{}'", cfg.hl_bin.display()))
+        }
+        DispatchAction::LaunchKdeContainer {
+            config_override,
+            session,
+            command,
+        } => {
+            let cfg_path = resolve_config_path(
+                config_override,
+                env_config,
+                &exe_path,
+                Some(&raw_exe),
+                "kde-container.conf",
+            )
+            .ok_or_else(|| (1u8, "unable to locate kde-container.conf".to_owned()))?;
+            let cfg = KdeContainerConfig::load(&cfg_path).map_err(|e| (1u8, e))?;
+
+            let env_user = std::env::var("USER").ok();
+            let env_home = std::env::var_os("HOME");
+            let id = real_user_identity(env_user, env_home);
+            let resolv_sources: Vec<&Path> = RESOLV_SOURCES.iter().map(Path::new).collect();
+
+            let req = KdeLaunchRequest {
+                cfg: &cfg,
+                id: &id,
+                session: &session,
+                command: &command,
+                resolv_sources: &resolv_sources,
+                scutil_bin: Some(Path::new(SCUTIL_BIN)),
+                ncpu: host_cpu_count(),
             };
-            Err((
-                code,
-                format!("failed to exec '{}': {err}", cfg.hl_bin.display()),
-            ))
+            let cmd = prepare_kde_container_command(&req, |k| std::env::var_os(k))
+                .map_err(|e| (1u8, e))?;
+            exec_or_err(cmd, &format!("'{}'", cfg.hl_bin.display()))
+        }
+        DispatchAction::LaunchGnomeContainer {
+            config_override,
+            session,
+            command,
+        } => {
+            let cfg_path = resolve_config_path(
+                config_override,
+                env_config,
+                &exe_path,
+                Some(&raw_exe),
+                "gnome-container.conf",
+            )
+            .ok_or_else(|| (1u8, "unable to locate gnome-container.conf".to_owned()))?;
+            let cfg = GnomeContainerConfig::load(&cfg_path).map_err(|e| (1u8, e))?;
+
+            let env_user = std::env::var("USER").ok();
+            let env_home = std::env::var_os("HOME");
+            let id = real_user_identity(env_user, env_home);
+            let resolv_sources: Vec<&Path> = RESOLV_SOURCES.iter().map(Path::new).collect();
+
+            let req = GnomeLaunchRequest {
+                cfg: &cfg,
+                id: &id,
+                session: &session,
+                command: &command,
+                resolv_sources: &resolv_sources,
+                scutil_bin: Some(Path::new(SCUTIL_BIN)),
+                ncpu: host_cpu_count(),
+            };
+            let cmd = prepare_gnome_container_command(&req, |k| std::env::var_os(k))
+                .map_err(|e| (1u8, e))?;
+            exec_or_err(cmd, &format!("'{}'", cfg.hl_bin.display()))
         }
     }
 }
@@ -1846,6 +3164,997 @@ native_terminfo_dir=/nix/store/nc/share/terminfo
         assert_eq!(
             String::from_utf8(sess_out.stdout).unwrap(),
             "SESSION:--flag val\n"
+        );
+    }
+
+    fn sample_kde_config_text(hl_bin: &Path, sysroot: &Path) -> String {
+        format!(
+            "\
+# kde-container.conf test fixture
+hl_bin={}
+sysroot={}
+trampoline_bin=/nix/store/aaaa-tools/bin/wc-elf-trampoline
+guest_path=/nix/store/kde/bin:/bin:/usr/bin
+plasma_data_dirs=/nix/store/p1/share:/nix/store/p2/share
+plasma_config_dirs=/nix/store/p1/etc/xdg
+plasma_plugin_paths=/nix/store/p1/lib/qt-6/plugins
+plasma_qml_paths=/nix/store/p1/lib/qt-6/qml
+plasma_icon_dirs=/nix/store/p1/share/icons
+xkb_config_root=/nix/store/xkb/share/X11/xkb
+spa_plugin_dir=/nix/store/pw/lib/spa-0.2
+pipewire_module_dir=/nix/store/pw/lib/pipewire-0.3
+native_terminfo_dir=/nix/store/nc/share/terminfo
+",
+            hl_bin.display(),
+            sysroot.display(),
+        )
+    }
+
+    fn sample_gnome_config_text(hl_bin: &Path, sysroot: &Path, ca_bundle: &Path) -> String {
+        format!(
+            "\
+# gnome-container.conf test fixture
+hl_bin={}
+sysroot={}
+trampoline_bin=/nix/store/aaaa-tools/bin/wc-elf-trampoline
+ca_bundle={}
+guest_path=/nix/store/gnome/bin:/bin:/usr/bin
+gnome_data_dirs=/home/user/.local/share:/usr/share/waycompose:/nix/store/g1/share:/usr/share
+gnome_config_dirs=/nix/store/gsd/etc/xdg:/etc/xdg
+gio_extra_modules=/nix/store/dconf/lib/gio/modules
+gi_typelib_path=/nix/store/mutter/lib/mutter-18:/nix/store/gs/lib/gnome-shell
+gsettings_overrides_dir=/nix/store/ov/share/gsettings-schemas/waycompose-gnome-overrides/glib-2.0/schemas
+xkb_config_root=/nix/store/xkb/share/X11/xkb
+spa_plugin_dir=/nix/store/pw/lib/spa-0.2
+pipewire_module_dir=/nix/store/pw/lib/pipewire-0.3
+wireplumber_module_dir=/nix/store/wp/lib/wireplumber-0.5
+wireplumber_data_dir=/nix/store/wp/share/wireplumber
+wireplumber_config_dir=/nix/store/wp/share/wireplumber
+native_terminfo_dir=/nix/store/nc/share/terminfo
+",
+            hl_bin.display(),
+            sysroot.display(),
+            ca_bundle.display(),
+        )
+    }
+
+    #[test]
+    fn dispatches_kde_and_gnome_container_runner_argv0_and_configs() {
+        let os = |s: &str| OsString::from(s);
+
+        assert_eq!(
+            parse_invocation(
+                OsStr::new("/nix/store/abc-wc-hl-container-runner/bin/wc-hl-container-runner"),
+                &[os("/tmp/sess"), os("/bin/true"), os("--flag")],
+            ),
+            Ok(DispatchAction::LaunchKdeContainer {
+                config_override: None,
+                session: PathBuf::from("/tmp/sess"),
+                command: vec![os("/bin/true"), os("--flag")],
+            })
+        );
+        assert_eq!(
+            parse_invocation(
+                OsStr::new("wc-hl-container-runner"),
+                &[
+                    os("--config=/etc/kde.conf"),
+                    os("/tmp/sess"),
+                    os("/bin/sh"),
+                ],
+            ),
+            Ok(DispatchAction::LaunchKdeContainer {
+                config_override: Some(PathBuf::from("/etc/kde.conf")),
+                session: PathBuf::from("/tmp/sess"),
+                command: vec![os("/bin/sh")],
+            })
+        );
+        let (code, msg) =
+            parse_invocation(OsStr::new("wc-hl-container-runner"), &[os("/tmp/sess")]).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(msg.contains("wc-hl-container-runner"), "{msg}");
+
+        assert_eq!(
+            parse_invocation(
+                OsStr::new("/nix/store/xyz-wc-hl-gnome-runner/bin/wc-hl-gnome-runner"),
+                &[os("/tmp/sess"), os("/usr/bin/gnome-session"), os("--session=gnome")],
+            ),
+            Ok(DispatchAction::LaunchGnomeContainer {
+                config_override: None,
+                session: PathBuf::from("/tmp/sess"),
+                command: vec![os("/usr/bin/gnome-session"), os("--session=gnome")],
+            })
+        );
+        assert_eq!(
+            parse_invocation(
+                OsStr::new("wc-hl-gnome-runner"),
+                &[
+                    os("--config"),
+                    os("/etc/gnome.conf"),
+                    os("/tmp/sess"),
+                    os("/bin/true"),
+                ],
+            ),
+            Ok(DispatchAction::LaunchGnomeContainer {
+                config_override: Some(PathBuf::from("/etc/gnome.conf")),
+                session: PathBuf::from("/tmp/sess"),
+                command: vec![os("/bin/true")],
+            })
+        );
+        let (code, msg) = parse_invocation(OsStr::new("wc-hl-gnome-runner"), &[]).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(msg.contains("wc-hl-gnome-runner"), "{msg}");
+
+        // Config parsing + missing-key validation.
+        let kde_cfg = KdeContainerConfig::parse(&sample_kde_config_text(
+            Path::new("/nix/store/hl/bin/hl"),
+            Path::new("/nix/store/kde-sysroot"),
+        ))
+        .unwrap();
+        assert_eq!(kde_cfg.hl_bin, Path::new("/nix/store/hl/bin/hl"));
+        assert_eq!(kde_cfg.sysroot, Path::new("/nix/store/kde-sysroot"));
+        assert_eq!(kde_cfg.guest_path, "/nix/store/kde/bin:/bin:/usr/bin");
+        assert!(
+            KdeContainerConfig::parse("hl_bin=/bin/hl\n")
+                .unwrap_err()
+                .contains("sysroot")
+        );
+
+        let gnome_cfg = GnomeContainerConfig::parse(&sample_gnome_config_text(
+            Path::new("/nix/store/hl/bin/hl"),
+            Path::new("/nix/store/gnome-sysroot"),
+            Path::new("/nix/store/ca/ca-bundle.crt"),
+        ))
+        .unwrap();
+        assert_eq!(gnome_cfg.hl_bin, Path::new("/nix/store/hl/bin/hl"));
+        assert_eq!(gnome_cfg.sysroot, Path::new("/nix/store/gnome-sysroot"));
+        assert_eq!(
+            gnome_cfg.ca_bundle,
+            Path::new("/nix/store/ca/ca-bundle.crt")
+        );
+        assert!(
+            GnomeContainerConfig::parse("hl_bin=/bin/hl\nsysroot=/s\ntrampoline_bin=/t\nguest_path=/bin\n")
+                .unwrap_err()
+                .contains("ca_bundle")
+        );
+
+        // Config path precedence: --config > WC_DSL_CONFIG > binary-relative path.
+        let dir = TempDir::new("cfg-resolve");
+        let exe = dir.path().join("bin/wc-dsl-launch");
+        let share_cfg = dir
+            .path()
+            .join("share/darwin-subsystem-linux/kde-container.conf");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(share_cfg.parent().unwrap()).unwrap();
+        fs::write(&share_cfg, b"").unwrap();
+
+        assert_eq!(
+            resolve_config_path(
+                Some(PathBuf::from("/cli/override.conf")),
+                Some(OsString::from("/env/override.conf")),
+                &exe,
+                None,
+                "kde-container.conf",
+            ),
+            Some(PathBuf::from("/cli/override.conf"))
+        );
+        assert_eq!(
+            resolve_config_path(
+                None,
+                Some(OsString::from("/env/override.conf")),
+                &exe,
+                None,
+                "kde-container.conf",
+            ),
+            Some(PathBuf::from("/env/override.conf"))
+        );
+        assert_eq!(
+            resolve_config_path(None, None, &exe, None, "kde-container.conf"),
+            Some(share_cfg)
+        );
+
+        // scutil --dns fallback parser.
+        let scutil_sample = "\
+DNS configuration
+resolver #1
+  nameserver[0] : 10.0.0.1
+  nameserver[1] : 10.0.0.2
+  nameserver[2] : 10.0.0.1
+  flags    : Request A records
+";
+        assert_eq!(
+            parse_scutil_dns(scutil_sample),
+            Some("nameserver 10.0.0.1\nnameserver 10.0.0.2\n".to_owned())
+        );
+        assert_eq!(parse_scutil_dns("no dns here\n"), None);
+    }
+
+    #[test]
+    fn kde_container_runner_prepares_files_mounts_pulse_and_exec_args() {
+        let dir = TempDir::new("kde-e2e");
+        let home = dir.path().join("home");
+        let session = dir.path().join("session");
+        let sysroot = dir.path().join("sysroot");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(&sysroot).unwrap();
+
+        let fake_hl = dir.path().join("fake-hl");
+        fs::write(
+            &fake_hl,
+            "#!/bin/sh\n\
+             printf 'USER=%s\\n' \"$USER\"\n\
+             printf 'XDG_RUNTIME_DIR=%s\\n' \"$XDG_RUNTIME_DIR\"\n\
+             printf 'XDG_DATA_DIRS=%s\\n' \"$XDG_DATA_DIRS\"\n\
+             printf 'XDG_CURRENT_DESKTOP=%s\\n' \"$XDG_CURRENT_DESKTOP\"\n\
+             printf 'KDE_SESSION_VERSION=%s\\n' \"$KDE_SESSION_VERSION\"\n\
+             printf 'KDE_SESSION_UID=%s\\n' \"$KDE_SESSION_UID\"\n\
+             printf 'QT_WAYLAND_RECONNECT=%s\\n' \"$QT_WAYLAND_RECONNECT\"\n\
+             printf 'HL_HOST_PATH=%s\\n' \"$HL_HOST_PATH\"\n\
+             printf 'HL_BINFMT_MIRROR_ROOT=%s\\n' \"$HL_BINFMT_MIRROR_ROOT\"\n\
+             printf 'SV_DRM_NODE=%s\\n' \"$SV_DRM_NODE\"\n\
+             printf 'PATH=%s\\n' \"$PATH\"\n\
+             printf 'PULSE_SERVER=%s\\n' \"${PULSE_SERVER:-UNSET}\"\n\
+             printf 'PULSE_COOKIE=%s\\n' \"${PULSE_COOKIE:-UNSET}\"\n\
+             printf 'DBUS_SESSION_BUS_ADDRESS=%s\\n' \"${DBUS_SESSION_BUS_ADDRESS:-UNSET}\"\n\
+             printf 'LD_LIBRARY_PATH=%s\\n' \"${LD_LIBRARY_PATH:-UNSET}\"\n\
+             printf 'ARGS:'\n\
+             for a in \"$@\"; do printf ' [%s]' \"$a\"; done\n\
+             printf '\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_hl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = KdeContainerConfig::parse(&sample_kde_config_text(&fake_hl, &sysroot)).unwrap();
+        let id = UserIdentity {
+            // SAFETY: `geteuid` is thread-safe and always succeeds.
+            uid: unsafe { libc::geteuid() },
+            // SAFETY: `getegid` is thread-safe and always succeeds.
+            gid: unsafe { libc::getegid() },
+            user: "kdetest".to_owned(),
+            group: "staff".to_owned(),
+            home: home.clone(),
+        };
+
+        // Create two shared Waycompose endpoints + host session bus + unrelated file
+        // that must NOT be bound into KDE's isolated container.
+        let _wayland = UnixListener::bind(session.join("wayland-0")).unwrap();
+        let _gpu = UnixListener::bind(session.join("sv-gpu")).unwrap();
+        let _host_bus = UnixListener::bind(session.join("bus")).unwrap();
+        fs::write(session.join("unrelated-secret"), b"nope").unwrap();
+
+        // First run: WITH PulseAudio directory.
+        fs::create_dir_all(session.join("pulse")).unwrap();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH", OsString::from("/opt/mac/bin:/usr/bin"));
+        env_map.insert("HL_TIMEOUT", OsString::from("15"));
+        env_map.insert("LD_LIBRARY_PATH", OsString::from("/bad/lib"));
+
+        let cmd_args = vec![
+            OsString::from("/nix/store/sd/bin/systemctl"),
+            OsString::from("--version"),
+        ];
+        let req = KdeLaunchRequest {
+            cfg: &cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            scutil_bin: None,
+            ncpu: 6,
+        };
+        let mut cmd = prepare_kde_container_command(&req, |k| env_map.get(k).cloned()).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+
+        let kde_root = session.join("kde");
+        let kde_runtime = kde_root.join("runtime");
+        assert!(kde_root.join("tmp").is_dir());
+        assert!(kde_root.join("shm").is_dir());
+        assert!(kde_root.join("var/lib").is_dir());
+        assert!(kde_root.join("binfmt").is_dir());
+        assert!(kde_root.join(format!("run/user/{}", id.uid)).is_dir());
+        assert!(kde_root.join("run/dbus").is_dir());
+        assert!(kde_root.join("run/systemd/system").is_dir());
+        assert!(kde_root.join("run/opengl-driver").is_dir());
+        assert!(kde_root.join("run/current-system").is_dir());
+        assert!(kde_root.join("run/waycompose-host").is_dir());
+        assert!(home.join(".config").is_dir());
+        assert!(home.join(".local/share").is_dir());
+        assert!(home.join(".local/state").is_dir());
+        assert!(home.join(".cache").is_dir());
+        assert_eq!(
+            fs::metadata(&kde_runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(kde_root.join("run/waycompose-host/wayland-0").is_file());
+        assert!(kde_root.join("run/waycompose-host/sv-gpu").is_file());
+        assert!(!kde_root.join("run/waycompose-host/bus").exists());
+        assert!(!kde_root.join("run/waycompose-host/unrelated-secret").exists());
+        assert!(kde_runtime.join("pulse").is_dir());
+
+        let passwd = fs::read_to_string(kde_root.join("passwd")).unwrap();
+        let group = fs::read_to_string(kde_root.join("group")).unwrap();
+        assert!(passwd.contains("root:x:0:0:root:/root:/bin/sh\n"));
+        assert!(passwd.contains(&format!(
+            "kdetest:x:{}:{}:kdetest:/home/user:/bin/bash\n",
+            id.uid, id.gid
+        )));
+        assert!(group.contains(&format!("staff:x:{}:kdetest\n", id.gid)));
+        assert_eq!(
+            fs::read_to_string(kde_root.join("resolv.conf")).unwrap(),
+            DEFAULT_RESOLV_CONF
+        );
+        assert_eq!(
+            fs::read_to_string(kde_root.join("sys-cpu/online")).unwrap(),
+            "0-5\n"
+        );
+
+        let guest_runtime = format!("/run/user/{}", id.uid);
+        assert!(stdout.contains("USER=kdetest\n"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("XDG_RUNTIME_DIR={guest_runtime}\n")),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "XDG_DATA_DIRS=/home/user/.local/share:/usr/share/waycompose:/nix/store/p1/share:/nix/store/p2/share:/usr/share\n"
+            ),
+            "{stdout}"
+        );
+        assert!(stdout.contains("XDG_CURRENT_DESKTOP=KDE\n"), "{stdout}");
+        assert!(stdout.contains("KDE_SESSION_VERSION=6\n"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("KDE_SESSION_UID={}\n", id.uid)),
+            "{stdout}"
+        );
+        assert!(stdout.contains("QT_WAYLAND_RECONNECT=1\n"), "{stdout}");
+        assert!(
+            stdout.contains("HL_HOST_PATH=/opt/mac/bin:/usr/bin\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "HL_BINFMT_MIRROR_ROOT={}\n",
+                kde_root.join("binfmt").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("SV_DRM_NODE=/dev/dri/renderD128\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("PATH=/nix/store/kde/bin:/bin:/usr/bin\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("PULSE_SERVER=unix:{guest_runtime}/pulse/native\n")),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("PULSE_COOKIE={guest_runtime}/pulse/cookie\n")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("LD_LIBRARY_PATH=UNSET\n"), "{stdout}");
+        assert!(stdout.contains("[--timeout] [15]"), "{stdout}");
+        assert!(
+            stdout.contains("[--guest-home] [/home/user] [--guest-cwd] [/home/user]"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:/run/waycompose-host/wayland-0]",
+                session.join("wayland-0").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:/run/waycompose-host/sv-gpu]",
+                session.join("sv-gpu").display()
+            )),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("unrelated-secret"), "{stdout}");
+        assert!(
+            !stdout.contains(&format!(
+                "[--bind] [{}:",
+                session.join("bus").display()
+            )),
+            "host session bus must not be bound into isolated KDE container:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "DBUS_SESSION_BUS_ADDRESS=unix:path={guest_runtime}/bus\n"
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:{guest_runtime}/pulse]",
+                session.join("pulse").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("[/nix/store/sd/bin/systemctl] [--version]"),
+            "{stdout}"
+        );
+
+        // Second run: WITHOUT PulseAudio directory -> PULSE_SERVER / PULSE_COOKIE unset.
+        fs::remove_dir_all(session.join("pulse")).unwrap();
+        env_map.insert("PULSE_SERVER", OsString::from("unix:/stale"));
+        env_map.insert("PULSE_COOKIE", OsString::from("/stale/cookie"));
+        let mut cmd2 = prepare_kde_container_command(&req, |k| env_map.get(k).cloned()).unwrap();
+        let out2 = cmd2.output().unwrap();
+        assert!(out2.status.success(), "{out2:?}");
+        let stdout2 = String::from_utf8(out2.stdout).unwrap();
+        assert!(stdout2.contains("PULSE_SERVER=UNSET\n"), "{stdout2}");
+        assert!(stdout2.contains("PULSE_COOKIE=UNSET\n"), "{stdout2}");
+    }
+
+    #[test]
+    fn kde_container_runner_exact_parity_for_plasma_kwin_wayland() {
+        let dir = TempDir::new("kde-kwin-parity");
+        let home = dir.path().join("home");
+        let session = dir.path().join("session");
+        let sysroot = dir.path().join("sysroot");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(&sysroot).unwrap();
+
+        let fake_hl = dir.path().join("fake-hl");
+        fs::write(
+            &fake_hl,
+            "#!/bin/sh\n\
+             for k in \
+               USER LOGNAME SHELL HL_BINFMT_MIRROR_ROOT HL_ELF_TRAMPOLINE HL_HOST_PATH \
+               XDG_RUNTIME_DIR TMPDIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME \
+               XDG_DATA_DIRS XDG_CONFIG_DIRS QT_PLUGIN_PATH QML_IMPORT_PATH QML2_IMPORT_PATH \
+               NIXPKGS_QT6_QML_IMPORT_PATH XCURSOR_PATH XCURSOR_THEME XCURSOR_SIZE \
+               XDG_SEAT XDG_VTNR XDG_SESSION_ID XDG_SESSION_CLASS XDG_SESSION_TYPE \
+               XDG_SESSION_DESKTOP XDG_CURRENT_DESKTOP XDG_MENU_PREFIX \
+               KDE_FULL_SESSION KDE_SESSION_VERSION KDE_SESSION_UID QT_WAYLAND_RECONNECT \
+               XKB_CONFIG_ROOT SPA_PLUGIN_DIR PIPEWIRE_MODULE_DIR TERMINFO_DIRS TERM LANG LC_ALL \
+               SV_DRM_NODE PATH PULSE_SERVER PULSE_COOKIE \
+               WAYLAND_DISPLAY SV_SOCKET SV_BELL WC_HL_PRIME WC_HL_RELAY HL_CONTAINER_SOCKET \
+               DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS SYSTEMD_UNIT_PATH \
+               WC_HL_COMPOSITOR_MODE KWIN_RENDER_NODES KWIN_DISABLE_VULKAN KWIN_NO_TIMER_QUERY \
+               DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES VK_DRIVER_FILES VK_ICD_FILENAMES \
+               MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER LIBGL_DRIVERS_PATH \
+               __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH; \
+             do\n\
+               eval \"v=\\${$k-__UNSET__}\"\n\
+               printf 'ENV:%s=%s\\n' \"$k\" \"$v\"\n\
+             done\n\
+             for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\"; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_hl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = KdeContainerConfig::parse(&sample_kde_config_text(&fake_hl, &sysroot)).unwrap();
+        let id = UserIdentity {
+            // SAFETY: `geteuid` is thread-safe and always succeeds.
+            uid: unsafe { libc::geteuid() },
+            // SAFETY: `getegid` is thread-safe and always succeeds.
+            gid: unsafe { libc::getegid() },
+            user: "kdetest".to_owned(),
+            group: "staff".to_owned(),
+            home: home.clone(),
+        };
+
+        let _wl = UnixListener::bind(session.join("wayland-0")).unwrap();
+        let _prime = UnixListener::bind(session.join("wayland-0.prime")).unwrap();
+        let _gpu = UnixListener::bind(session.join("sv-gpu")).unwrap();
+        let _bell = UnixListener::bind(session.join("sv-gpu.bell")).unwrap();
+        let _relay = UnixListener::bind(session.join("sv-gpu.relay")).unwrap();
+        fs::create_dir_all(session.join("pulse")).unwrap();
+
+        let kde_root = session.join("kde");
+        let kde_runtime = kde_root.join("runtime");
+        let guest_runtime = format!("/run/user/{}", id.uid);
+        let host_mgr = kde_runtime.join("wc-hl-desktop.mgr.sock");
+        let host_prime = session.join("wayland-0.prime");
+        let host_relay = session.join("sv-gpu.relay");
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH", OsString::from("/opt/mac/bin:/usr/bin"));
+        env_map.insert("WAYLAND_DISPLAY", OsString::from("/run/waycompose-host/wayland-0"));
+        env_map.insert("SV_SOCKET", OsString::from("/run/waycompose-host/sv-gpu"));
+        env_map.insert("SV_BELL", OsString::from("/run/waycompose-host/sv-gpu.bell"));
+        env_map.insert("WC_HL_PRIME", host_prime.clone().into_os_string());
+        env_map.insert("WC_HL_RELAY", host_relay.clone().into_os_string());
+        env_map.insert("HL_CONTAINER_SOCKET", host_mgr.clone().into_os_string());
+        env_map.insert(
+            "DBUS_SESSION_BUS_ADDRESS",
+            OsString::from(format!("unix:path={guest_runtime}/bus")),
+        );
+        env_map.insert(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            OsString::from("unix:path=/run/dbus/system_bus_socket"),
+        );
+        env_map.insert("SYSTEMD_UNIT_PATH", OsString::from("/etc/systemd/user"));
+        env_map.insert("WC_HL_COMPOSITOR_MODE", OsString::from("kwin"));
+        env_map.insert("KWIN_RENDER_NODES", OsString::from("/dev/dri/renderD128"));
+        env_map.insert("KWIN_DISABLE_VULKAN", OsString::from("1"));
+        env_map.insert("KWIN_NO_TIMER_QUERY", OsString::from("1"));
+
+        let cmd_args = vec![
+            OsString::from("/nix/store/cu/bin/env"),
+            OsString::from(format!("HL_CONTAINER_SOCKET={guest_runtime}/wc-hl-desktop.mgr.sock")),
+            OsString::from("/nix/store/sd/lib/systemd/systemd"),
+            OsString::from("--user"),
+            OsString::from("--unit=waycompose-desktop.target"),
+        ];
+        let req = KdeLaunchRequest {
+            cfg: &cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            scutil_bin: None,
+            ncpu: 6,
+        };
+        let mut cmd = prepare_kde_container_command(&req, |k| env_map.get(k).cloned()).unwrap();
+        // Inject caller-exported env (matching `desktopLauncherScript`) and host pollution
+        // that `UNSET_ENV_VARS` must clear before execing `hl`.
+        for (k, v) in &env_map {
+            if *k != "PATH" {
+                cmd.env(k, v);
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+
+        let mut env_out = BTreeMap::new();
+        let mut args_out = Vec::new();
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("ENV:") {
+                let (k, v) = rest.split_once('=').unwrap();
+                env_out.insert(k.to_owned(), v.to_owned());
+            } else if let Some(arg) = line.strip_prefix("ARG:") {
+                args_out.push(arg.to_owned());
+            }
+        }
+
+        // Exact argument order and all 20 static + 5 endpoint + 1 pulse binds.
+        let expected_args = vec![
+            "--audio-backend".to_owned(),
+            "null".to_owned(),
+            "--fs-mode=rooted".to_owned(),
+            "--isolated".to_owned(),
+            "--sysroot".to_owned(),
+            sysroot.display().to_string(),
+            "--guest-home".to_owned(),
+            "/home/user".to_owned(),
+            "--guest-cwd".to_owned(),
+            "/home/user".to_owned(),
+            "--bind".to_owned(),
+            format!("{}:/home:ro", sysroot.join("home").display()),
+            "--bind".to_owned(),
+            format!("{}:/home/user", home.display()),
+            "--bind".to_owned(),
+            format!("{}:/run", kde_root.join("run").display()),
+            "--bind".to_owned(),
+            format!("{}:{guest_runtime}", kde_runtime.display()),
+            "--bind".to_owned(),
+            format!("{}:/dev/shm", kde_root.join("shm").display()),
+            "--bind".to_owned(),
+            format!("{}:/tmp", kde_root.join("tmp").display()),
+            "--bind".to_owned(),
+            format!("{}:/var/tmp", kde_root.join("tmp").display()),
+            "--bind".to_owned(),
+            format!("{}:/var/lib", kde_root.join("var/lib").display()),
+            "--bind".to_owned(),
+            format!("{}:/dev/dri:ro", sysroot.join("dev/dri").display()),
+            "--bind".to_owned(),
+            format!("{}:/sys:ro", sysroot.join("sys").display()),
+            "--bind".to_owned(),
+            format!("{}:/sys/devices/system/cpu:ro", kde_root.join("sys-cpu").display()),
+            "--bind".to_owned(),
+            format!("{}:/run/opengl-driver:ro", sysroot.join("run/opengl-driver").display()),
+            "--bind".to_owned(),
+            format!("{}:/run/current-system:ro", sysroot.join("run/current-system").display()),
+            "--bind".to_owned(),
+            format!("{}:/etc:ro", sysroot.join("etc").display()),
+            "--bind".to_owned(),
+            format!("{}:/etc/passwd:ro", kde_root.join("passwd").display()),
+            "--bind".to_owned(),
+            format!("{}:/etc/group:ro", kde_root.join("group").display()),
+            "--bind".to_owned(),
+            format!("{}:/etc/resolv.conf:ro", kde_root.join("resolv.conf").display()),
+            "--bind".to_owned(),
+            format!("{}:/usr:ro", sysroot.join("usr").display()),
+            "--bind".to_owned(),
+            format!("{}:/bin:ro", sysroot.join("bin").display()),
+            "--bind".to_owned(),
+            "/nix/store:/nix/store:ro".to_owned(),
+            "--bind".to_owned(),
+            format!("{}:/run/waycompose-host/wayland-0", session.join("wayland-0").display()),
+            "--bind".to_owned(),
+            format!("{}:/run/waycompose-host/wayland-0.prime", session.join("wayland-0.prime").display()),
+            "--bind".to_owned(),
+            format!("{}:/run/waycompose-host/sv-gpu", session.join("sv-gpu").display()),
+            "--bind".to_owned(),
+            format!("{}:/run/waycompose-host/sv-gpu.bell", session.join("sv-gpu.bell").display()),
+            "--bind".to_owned(),
+            format!("{}:/run/waycompose-host/sv-gpu.relay", session.join("sv-gpu.relay").display()),
+            "--bind".to_owned(),
+            format!("{}:{guest_runtime}/pulse", session.join("pulse").display()),
+            "/nix/store/cu/bin/env".to_owned(),
+            format!("HL_CONTAINER_SOCKET={guest_runtime}/wc-hl-desktop.mgr.sock"),
+            "/nix/store/sd/lib/systemd/systemd".to_owned(),
+            "--user".to_owned(),
+            "--unit=waycompose-desktop.target".to_owned(),
+        ];
+        assert_eq!(args_out, expected_args);
+
+        // Exact env parity with `60314d53` Bash `containerRunner` and `plasma-kwin_wayland.service`.
+        assert_eq!(env_out["USER"], "kdetest");
+        assert_eq!(env_out["LOGNAME"], "kdetest");
+        assert_eq!(env_out["SHELL"], "/bin/bash");
+        assert_eq!(env_out["HL_BINFMT_MIRROR_ROOT"], kde_root.join("binfmt").display().to_string());
+        assert_eq!(env_out["HL_ELF_TRAMPOLINE"], "/nix/store/aaaa-tools/bin/wc-elf-trampoline");
+        assert_eq!(env_out["HL_HOST_PATH"], "/opt/mac/bin:/usr/bin");
+        assert_eq!(env_out["XDG_RUNTIME_DIR"], guest_runtime);
+        assert_eq!(env_out["TMPDIR"], "/tmp");
+        assert_eq!(env_out["XDG_CONFIG_HOME"], "/home/user/.config");
+        assert_eq!(env_out["XDG_DATA_HOME"], "/home/user/.local/share");
+        assert_eq!(env_out["XDG_STATE_HOME"], "/home/user/.local/state");
+        assert_eq!(env_out["XDG_CACHE_HOME"], "/home/user/.cache");
+        assert_eq!(
+            env_out["XDG_DATA_DIRS"],
+            "/home/user/.local/share:/usr/share/waycompose:/nix/store/p1/share:/nix/store/p2/share:/usr/share"
+        );
+        assert_eq!(env_out["XDG_CONFIG_DIRS"], "/nix/store/p1/etc/xdg:/etc/xdg");
+        assert_eq!(env_out["QT_PLUGIN_PATH"], "/nix/store/p1/lib/qt-6/plugins");
+        assert_eq!(env_out["QML_IMPORT_PATH"], "/nix/store/p1/lib/qt-6/qml");
+        assert_eq!(env_out["QML2_IMPORT_PATH"], "/nix/store/p1/lib/qt-6/qml");
+        assert_eq!(env_out["NIXPKGS_QT6_QML_IMPORT_PATH"], "/nix/store/p1/lib/qt-6/qml");
+        assert_eq!(
+            env_out["XCURSOR_PATH"],
+            "/home/user/.local/share/icons:/nix/store/p1/share/icons:/usr/share/icons"
+        );
+        assert_eq!(env_out["XCURSOR_THEME"], "breeze_cursors");
+        assert_eq!(env_out["XCURSOR_SIZE"], "24");
+        assert_eq!(env_out["XDG_SEAT"], "seat0");
+        assert_eq!(env_out["XDG_VTNR"], "1");
+        assert_eq!(env_out["XDG_SESSION_ID"], "1");
+        assert_eq!(env_out["XDG_SESSION_CLASS"], "user");
+        assert_eq!(env_out["XDG_SESSION_TYPE"], "wayland");
+        assert_eq!(env_out["XDG_SESSION_DESKTOP"], "KDE");
+        assert_eq!(env_out["XDG_CURRENT_DESKTOP"], "KDE");
+        assert_eq!(env_out["XDG_MENU_PREFIX"], "plasma-");
+        assert_eq!(env_out["KDE_FULL_SESSION"], "true");
+        assert_eq!(env_out["KDE_SESSION_VERSION"], "6");
+        assert_eq!(env_out["KDE_SESSION_UID"], id.uid.to_string());
+        assert_eq!(env_out["QT_WAYLAND_RECONNECT"], "1");
+        assert_eq!(env_out["XKB_CONFIG_ROOT"], "/nix/store/xkb/share/X11/xkb");
+        assert_eq!(env_out["SPA_PLUGIN_DIR"], "/nix/store/pw/lib/spa-0.2");
+        assert_eq!(env_out["PIPEWIRE_MODULE_DIR"], "/nix/store/pw/lib/pipewire-0.3");
+        assert_eq!(env_out["TERMINFO_DIRS"], "/usr/share/terminfo:/nix/store/nc/share/terminfo");
+        assert_eq!(env_out["TERM"], "xterm-256color");
+        assert_eq!(env_out["LANG"], "C.UTF-8");
+        assert_eq!(env_out["LC_ALL"], "C.UTF-8");
+        assert_eq!(env_out["SV_DRM_NODE"], "/dev/dri/renderD128");
+        assert_eq!(env_out["PATH"], "/nix/store/kde/bin:/bin:/usr/bin");
+        assert_eq!(env_out["PULSE_SERVER"], format!("unix:{guest_runtime}/pulse/native"));
+        assert_eq!(env_out["PULSE_COOKIE"], format!("{guest_runtime}/pulse/cookie"));
+
+        // Caller-exported Wayland / GPU / D-Bus / systemd env must be preserved untouched.
+        assert_eq!(env_out["WAYLAND_DISPLAY"], "/run/waycompose-host/wayland-0");
+        assert_eq!(env_out["SV_SOCKET"], "/run/waycompose-host/sv-gpu");
+        assert_eq!(env_out["SV_BELL"], "/run/waycompose-host/sv-gpu.bell");
+        assert_eq!(env_out["WC_HL_PRIME"], host_prime.display().to_string());
+        assert_eq!(env_out["WC_HL_RELAY"], host_relay.display().to_string());
+        assert_eq!(env_out["HL_CONTAINER_SOCKET"], host_mgr.display().to_string());
+        assert_eq!(env_out["DBUS_SESSION_BUS_ADDRESS"], format!("unix:path={guest_runtime}/bus"));
+        assert_eq!(env_out["DBUS_SYSTEM_BUS_ADDRESS"], "unix:path=/run/dbus/system_bus_socket");
+        assert_eq!(env_out["SYSTEMD_UNIT_PATH"], "/etc/systemd/user");
+        assert_eq!(env_out["WC_HL_COMPOSITOR_MODE"], "kwin");
+        assert_eq!(env_out["KWIN_RENDER_NODES"], "/dev/dri/renderD128");
+        assert_eq!(env_out["KWIN_DISABLE_VULKAN"], "1");
+        assert_eq!(env_out["KWIN_NO_TIMER_QUERY"], "1");
+
+        // All 11 host graphics/linker overrides plus WC_DSL_CONFIG must be explicitly removed.
+        let cmd_envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        for key in UNSET_ENV_VARS {
+            assert_eq!(
+                cmd_envs.get(OsStr::new(key)),
+                Some(&None),
+                "expected {key} explicitly removed on Command"
+            );
+            assert_eq!(env_out[*key], "__UNSET__", "expected {key} unset");
+        }
+        assert_eq!(
+            cmd_envs.get(OsStr::new("WC_DSL_CONFIG")),
+            Some(&None),
+            "expected WC_DSL_CONFIG explicitly removed on KDE Command"
+        );
+
+        // Desktop session handoff must strip WC_DSL_CONFIG so nested container runners
+        // always load their own `kde-container.conf`.
+        let fake_exe = dir.path().join("pkg/bin/wc-dsl-launch");
+        let fake_sess = dir.path().join("pkg/libexec/darwin-subsystem-linux-desktop-session");
+        fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(fake_sess.parent().unwrap()).unwrap();
+        fs::write(&fake_sess, "#!/bin/sh\nprintf 'CFG=%s\\n' \"${WC_DSL_CONFIG-__UNSET__}\"\n").unwrap();
+        fs::set_permissions(&fake_sess, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sess_cmd = prepare_desktop_session_command(&fake_exe, None, &[]).unwrap();
+        let sess_envs: BTreeMap<&OsStr, Option<&OsStr>> = sess_cmd.get_envs().collect();
+        assert_eq!(
+            sess_envs.get(OsStr::new("WC_DSL_CONFIG")),
+            Some(&None),
+            "expected WC_DSL_CONFIG explicitly removed on desktop session Command"
+        );
+        let sess_out = sess_cmd.output().unwrap();
+        assert!(sess_out.status.success(), "{sess_out:?}");
+        assert_eq!(String::from_utf8(sess_out.stdout).unwrap(), "CFG=__UNSET__\n");
+    }
+
+    #[test]
+    fn gnome_container_runner_prepares_udev_passwd_session_id_virtual_root_and_exec_args() {
+        let dir = TempDir::new("gnome-e2e");
+        let home = dir.path().join("home");
+        let session = dir.path().join("session");
+        let sysroot = dir.path().join("sysroot");
+        let ca_bundle = dir.path().join("ca-bundle.crt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(sysroot.join("etc")).unwrap();
+        fs::write(&ca_bundle, b"FAKE CERT\n").unwrap();
+        fs::write(
+            sysroot.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\ndbus:x:81:81:dbus:/:/sbin/nologin\n",
+        )
+        .unwrap();
+        fs::write(sysroot.join("etc/group"), "root:x:0:\ndbus:x:81:\n").unwrap();
+        fs::write(
+            sysroot.join("etc/shadow"),
+            "root:!:20000:0:99999:7:::\ndbus:!:20000:0:99999:7:::\n",
+        )
+        .unwrap();
+
+        let fake_hl = dir.path().join("fake-hl");
+        fs::write(
+            &fake_hl,
+            "#!/bin/sh\n\
+             printf 'XDG_SESSION_ID=%s\\n' \"$XDG_SESSION_ID\"\n\
+             printf 'XDG_VTNR=%s\\n' \"$XDG_VTNR\"\n\
+             printf 'XDG_CURRENT_DESKTOP=%s\\n' \"$XDG_CURRENT_DESKTOP\"\n\
+             printf 'WAYLAND_DISPLAY=%s\\n' \"${WAYLAND_DISPLAY:-UNSET}\"\n\
+             printf 'HL_VIRTUAL_ROOT=%s\\n' \"${HL_VIRTUAL_ROOT:-UNSET}\"\n\
+             printf 'HL_CONTAINER_SOCKET=%s\\n' \"${HL_CONTAINER_SOCKET:-UNSET}\"\n\
+             printf 'WC_HL_PRIME=%s\\n' \"${WC_HL_PRIME:-UNSET}\"\n\
+             printf 'WC_HL_RELAY=%s\\n' \"${WC_HL_RELAY:-UNSET}\"\n\
+             printf 'SV_SOCKET=%s\\n' \"${SV_SOCKET:-UNSET}\"\n\
+             printf 'SV_BELL=%s\\n' \"${SV_BELL:-UNSET}\"\n\
+             printf 'MUTTER_DEBUG_DUMMY_MODE_SPECS=%s\\n' \"$MUTTER_DEBUG_DUMMY_MODE_SPECS\"\n\
+             printf 'HL_MAX_USER_NAMESPACES=%s\\n' \"$HL_MAX_USER_NAMESPACES\"\n\
+             printf 'PATH=%s\\n' \"$PATH\"\n\
+             printf 'HL_HOST_PATH=%s\\n' \"$HL_HOST_PATH\"\n\
+             printf 'PULSE_SERVER=%s\\n' \"${PULSE_SERVER:-UNSET}\"\n\
+             printf 'ARGS:'\n\
+             for a in \"$@\"; do printf ' [%s]' \"$a\"; done\n\
+             printf '\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_hl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg =
+            GnomeContainerConfig::parse(&sample_gnome_config_text(&fake_hl, &sysroot, &ca_bundle))
+                .unwrap();
+        let id = UserIdentity {
+            // SAFETY: `geteuid` is thread-safe and always succeeds.
+            uid: unsafe { libc::geteuid() },
+            // SAFETY: `getegid` is thread-safe and always succeeds.
+            gid: unsafe { libc::getegid() },
+            user: "gnometest".to_owned(),
+            group: "staff".to_owned(),
+            home: home.clone(),
+        };
+
+        let gnome_root = session.join("gnome");
+        let gnome_runtime = gnome_root.join("runtime");
+        fs::create_dir_all(gnome_root.join("run")).unwrap();
+        fs::create_dir_all(&gnome_runtime).unwrap();
+        fs::write(gnome_root.join("run/waycompose-session-id"), "c7\r\n").unwrap();
+
+        // Bind host & GNOME container sockets.
+        let _host_wl = UnixListener::bind(session.join("wayland-0")).unwrap();
+        let _host_prime = UnixListener::bind(session.join("wayland-0.prime")).unwrap();
+        let _host_gpu = UnixListener::bind(session.join("sv-gpu")).unwrap();
+        let _host_bell = UnixListener::bind(session.join("sv-gpu.bell")).unwrap();
+        let _host_relay = UnixListener::bind(session.join("sv-gpu.relay")).unwrap();
+        let _gnome_mgr = UnixListener::bind(gnome_root.join("wc-hl-gnome.mgr.sock")).unwrap();
+        let _gnome_wl = UnixListener::bind(gnome_runtime.join("wayland-0")).unwrap();
+
+        let cmd_args = vec![
+            OsString::from("/nix/store/gs/bin/gnome-session"),
+            OsString::from("--session=gnome"),
+        ];
+        let req = GnomeLaunchRequest {
+            cfg: &cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            scutil_bin: None,
+            ncpu: 4,
+        };
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("PATH", OsString::from("/usr/bin:/bin"));
+        env_map.insert("HL_GNOME_RES", OsString::from("1920x1080"));
+        env_map.insert("HL_TIMEOUT", OsString::from("30"));
+
+        let mut cmd = prepare_gnome_container_command(&req, |k| env_map.get(k).cloned()).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+
+        // Verify directory layout & permissions.
+        assert_eq!(
+            fs::metadata(&gnome_runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(gnome_root.join("var/lib/AccountsService/users").is_dir());
+        assert!(gnome_root.join("var/lib/AccountsService/icons").is_dir());
+        assert!(gnome_root.join("var/lib/upower").is_dir());
+        assert!(gnome_root.join("var/lib/polkit-1").is_dir());
+        assert!(home.join(".config").is_dir());
+
+        // Verify udev database & tag files.
+        for &(name, expected) in GNOME_UDEV_DATA_FILES {
+            let actual = fs::read_to_string(gnome_root.join("run/udev/data").join(name)).unwrap();
+            assert_eq!(actual, expected, "udev data mismatch for {name}");
+        }
+        for rel in GNOME_UDEV_TOUCH_FILES {
+            assert!(gnome_root.join(rel).is_file(), "missing udev file {rel}");
+        }
+
+        // Verify passwd / group / shadow merge (non-root user appended).
+        let passwd = fs::read_to_string(gnome_root.join("passwd")).unwrap();
+        let group = fs::read_to_string(gnome_root.join("group")).unwrap();
+        let shadow = fs::read_to_string(gnome_root.join("shadow")).unwrap();
+        assert!(passwd.contains("dbus:x:81:81:dbus:/:/sbin/nologin\n"));
+        assert!(passwd.contains(&format!(
+            "gnometest:x:{}:{}:gnometest:/home/user:/bin/bash\n",
+            id.uid, id.gid
+        )));
+        assert!(group.contains(&format!("staff:x:{}:gnometest\n", id.gid)));
+        assert!(shadow.contains("gnometest:!:20000:0:99999:7:::\n"));
+
+        // Verify uid == 0 / gid == 0 does NOT append duplicate entries.
+        let root_dir = TempDir::new("gnome-root-id");
+        let root_id = UserIdentity {
+            uid: 0,
+            gid: 0,
+            user: "root".to_owned(),
+            group: "root".to_owned(),
+            home: home.clone(),
+        };
+        ensure_gnome_passwd_group_shadow(root_dir.path(), &sysroot, &root_id).unwrap();
+        assert_eq!(
+            fs::read_to_string(root_dir.path().join("passwd")).unwrap(),
+            "root:x:0:0:root:/root:/bin/sh\ndbus:x:81:81:dbus:/:/sbin/nologin\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root_dir.path().join("group")).unwrap(),
+            "root:x:0:\ndbus:x:81:\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root_dir.path().join("shadow")).unwrap(),
+            "root:!:20000:0:99999:7:::\ndbus:!:20000:0:99999:7:::\n"
+        );
+
+        // Verify GNOME runtime environment & direct hl invocation (no `env -- PATH=` wrapper).
+        assert!(stdout.contains("XDG_SESSION_ID=c7\n"), "{stdout}");
+        assert!(stdout.contains("XDG_VTNR=0\n"), "{stdout}");
+        assert!(stdout.contains("XDG_CURRENT_DESKTOP=GNOME\n"), "{stdout}");
+        assert!(stdout.contains("WAYLAND_DISPLAY=wayland-0\n"), "{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "HL_CONTAINER_SOCKET={}\n",
+                gnome_root.join("wc-hl-gnome.mgr.sock").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "WC_HL_PRIME={}\n",
+                session.join("wayland-0.prime").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "WC_HL_RELAY={}\n",
+                session.join("sv-gpu.relay").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("SV_SOCKET=/run/waycompose-host/sv-gpu\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("SV_BELL=/run/waycompose-host/sv-gpu.bell\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("MUTTER_DEBUG_DUMMY_MODE_SPECS=1920x1080\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("HL_MAX_USER_NAMESPACES=0\n"), "{stdout}");
+        assert!(
+            stdout.contains("PATH=/nix/store/gnome/bin:/bin:/usr/bin\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("HL_HOST_PATH=/usr/bin:/bin\n"), "{stdout}");
+        assert!(stdout.contains("PULSE_SERVER=UNSET\n"), "{stdout}");
+        assert!(stdout.contains("[--timeout] [30]"), "{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:/etc/ssl/certs/ca-certificates.crt:ro]",
+                ca_bundle.display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:/run/waycompose-host/wc-hl-gnome.mgr.sock]",
+                gnome_root.join("wc-hl-gnome.mgr.sock").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("[/nix/store/gs/bin/gnome-session] [--session=gnome]"),
+            "{stdout}"
+        );
+
+        // Test HL_VIRTUAL_ROOT=1 preserves WAYLAND_DISPLAY instead of rewriting to wayland-0,
+        // and explicit XDG_SESSION_ID overrides the file.
+        let mut vr_env = BTreeMap::new();
+        vr_env.insert("HL_VIRTUAL_ROOT", OsString::from("1"));
+        vr_env.insert("WAYLAND_DISPLAY", OsString::from("custom-vr"));
+        vr_env.insert("XDG_SESSION_ID", OsString::from("99"));
+        let mut vr_cmd = prepare_gnome_container_command(&req, |k| vr_env.get(k).cloned()).unwrap();
+        let vr_out = vr_cmd.output().unwrap();
+        assert!(vr_out.status.success(), "{vr_out:?}");
+        let vr_stdout = String::from_utf8(vr_out.stdout).unwrap();
+        assert!(vr_stdout.contains("HL_VIRTUAL_ROOT=1\n"), "{vr_stdout}");
+        assert!(vr_stdout.contains("WAYLAND_DISPLAY=custom-vr\n"), "{vr_stdout}");
+        assert!(vr_stdout.contains("XDG_SESSION_ID=99\n"), "{vr_stdout}");
+
+        // Test WAYLAND_DISPLAY=/run/waycompose-host/wayland-0 is preserved without HL_VIRTUAL_ROOT,
+        // and missing gnome_runtime/wayland-0 unsets non-host WAYLAND_DISPLAY.
+        let mut host_wl_env = BTreeMap::new();
+        host_wl_env.insert(
+            "WAYLAND_DISPLAY",
+            OsString::from("/run/waycompose-host/wayland-0"),
+        );
+        let mut host_wl_cmd =
+            prepare_gnome_container_command(&req, |k| host_wl_env.get(k).cloned()).unwrap();
+        let host_wl_stdout = String::from_utf8(host_wl_cmd.output().unwrap().stdout).unwrap();
+        assert!(
+            host_wl_stdout.contains("WAYLAND_DISPLAY=/run/waycompose-host/wayland-0\n"),
+            "{host_wl_stdout}"
+        );
+
+        drop(_gnome_wl);
+        fs::remove_file(gnome_runtime.join("wayland-0")).unwrap();
+        let mut no_wl_env = BTreeMap::new();
+        no_wl_env.insert("WAYLAND_DISPLAY", OsString::from("stale-display"));
+        let mut no_wl_cmd =
+            prepare_gnome_container_command(&req, |k| no_wl_env.get(k).cloned()).unwrap();
+        let no_wl_stdout = String::from_utf8(no_wl_cmd.output().unwrap().stdout).unwrap();
+        assert!(
+            no_wl_stdout.contains("WAYLAND_DISPLAY=UNSET\n"),
+            "{no_wl_stdout}"
         );
     }
 }

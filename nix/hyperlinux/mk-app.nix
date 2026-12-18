@@ -14,7 +14,7 @@ assert pkgs.lib.assertMsg (guestPkgs.stdenv.hostPlatform.system == "aarch64-linu
 let
   lib = pkgs.lib;
   closure = pkgs.closureInfo {
-    rootPaths = [ program guestIcd guestMesa guestPkgs.glibc guestPkgs.cacert guestPkgs.iana-etc ] ++ guestPackages;
+    rootPaths = [ program guestIcd guestMesa guestPkgs.glibc guestPkgs.cacert guestPkgs.cacert.hashed guestPkgs.iana-etc ] ++ guestPackages;
   };
   root = pkgs.runCommand "${name}-hl-sysroot" { } (''
     mkdir -p "$out/lib" "$out/Users" "$out/Applications" "$out/Volumes" "$out/dev/dri" "$out/sys/dev/char" "$out/sys/class/drm" \
@@ -92,9 +92,11 @@ let
     group: files
     hosts: files dns
     EOF
-    mkdir -p "$out/etc/ssl/certs"
+    mkdir -p "$out/etc/ssl/certs" "$out/etc/pki/tls/certs"
+    ln -s ${guestPkgs.cacert.hashed}/etc/ssl/certs/* "$out/etc/ssl/certs/"
     ln -s ${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-certificates.crt"
     ln -s ${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-bundle.crt"
+    ln -s ${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/pki/tls/certs/ca-bundle.crt"
     ln -s ${guestPkgs.iana-etc}/etc/services "$out/etc/services"
     ln -s ${guestPkgs.iana-etc}/etc/protocols "$out/etc/protocols"
     touch "$out/etc/passwd" "$out/etc/group" "$out/etc/resolv.conf"
@@ -457,7 +459,9 @@ let
       export WC_HL_RELAY="$session/${gpuSocket}.relay"
       export SV_SOCKET="$guest_runtime/${gpuSocket}"
       export SV_BELL="$guest_runtime/${gpuSocket}.bell"
-      export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+      export SSL_CERT_FILE="${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+      export NIX_SSL_CERT_FILE="${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+      export SSL_CERT_DIR="/etc/ssl/certs"
       resolv_host=""
       if [[ -r /private/var/run/resolv.conf && -s /private/var/run/resolv.conf ]]; then
         resolv_host="/private/var/run/resolv.conf"
@@ -492,6 +496,8 @@ let
         --bind "${root}/etc/hosts:/etc/hosts:ro"
         --bind "${root}/etc/nsswitch.conf:/etc/nsswitch.conf:ro"
         --bind "$resolv_host:/etc/resolv.conf:ro"
+        --bind "${root}/etc/ssl:/etc/ssl:ro"
+        --bind "${root}/etc/pki:/etc/pki:ro"
         --bind "${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro"
         --bind "${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt:/etc/ssl/certs/ca-bundle.crt:ro"
         --bind "${guestPkgs.iana-etc}/etc/services:/etc/services:ro"
