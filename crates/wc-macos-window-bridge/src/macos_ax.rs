@@ -1658,23 +1658,19 @@ mod macos_impl {
         }
 
         fn raise_and_focus(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
-            // Hole-punch-safe focus: activate the macOS app with empty options
-            // (0usize, NOT NSApplicationActivateAllWindows or IgnoringOtherApps)
-            // and do NOT invoke `AXRaise`, so level-0 native windows stay strictly
-            // beneath Waycompose's level-3 floating desktop overlay.
-            if let Some(app) =
-                NSRunningApplication::runningApplicationWithProcessIdentifier(host_pid)
-            {
-                // SAFETY: NSRunningApplication takes an NSUInteger options mask and returns BOOL.
-                let _: bool = unsafe { msg_send![&*app, activateWithOptions: 0usize] };
-            }
-            // Keep relative window ordering within level 0 by marking the target
-            // window as AXMain (best-effort; never raises above level-3 overlay).
+            // Raise the target window to the top of its level-0 stack (`AXMain` +
+            // `AXRaise`) WITHOUT calling `activateWithOptions:` on the external app.
+            // KWin/GNOME MUST stay the active/focused macOS window so Safari never
+            // steals macOS focus while mouse/keyboard input is routed via
+            // `CGEventPostToPid`.
             let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
                 let k_main = cf_str("AXMain")?;
-                // SAFETY: The window is borrowed by with_ax_window and the key and boolean are live.
-                let _ =
-                    unsafe { AXUIElementSetAttributeValue(win, k_main.as_ptr(), kCFBooleanTrue) };
+                let k_raise = cf_str("AXRaise")?;
+                // SAFETY: The window is borrowed by with_ax_window and keys/boolean are live.
+                unsafe {
+                    let _ = AXUIElementSetAttributeValue(win, k_main.as_ptr(), kCFBooleanTrue);
+                    let _ = AXUIElementPerformAction(win, k_raise.as_ptr());
+                }
                 Ok(())
             });
             Ok(())

@@ -137,8 +137,11 @@ pub struct WaylandProxyClient {
     conn: WaylandConnection,
     globals: BoundGlobals,
     sentinel_backing: SentinelPixelBacking,
-    #[cfg(target_os = "macos")]
-    native: native_input::Input,
+    input_targets: HashMap<u32, input_map::InputTarget>,
+    keyboard_id: Option<u32>,
+    keyboard_focus: Option<u32>,
+    modifiers: input_map::ModifierTracker,
+    mouse_state: input_map::MouseStateTracker,
     #[cfg(target_os = "macos")]
     leases: HashMap<u32, crate::screencapture::FrameLease>,
     pointer_id: Option<u32>,
@@ -155,27 +158,72 @@ pub struct WaylandProxyClient {
 }
 
 impl WaylandProxyClient {
-    #[cfg(target_os = "macos")]
     pub(crate) fn set_input_target(
         &mut self,
         id: u32,
         pid: i32,
         rect: crate::geometry::MacRect,
+        csd_inset_y: i32,
         scale: f64,
     ) {
         if pid > 0 {
-            self.native.targets.insert(id, (pid, rect, scale));
+            self.input_targets.insert(
+                id,
+                input_map::InputTarget {
+                    host_pid: pid,
+                    quartz_rect: rect,
+                    csd_inset_y: csd_inset_y.max(0),
+                    scale,
+                },
+            );
         } else {
-            self.native.targets.remove(&id);
+            self.input_targets.remove(&id);
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn native_target(&self, surface: Option<u32>) -> Option<u32> {
+    /// Return the target `CGWindowID` when keyboard input on `surface` should be
+    /// routed to the underlying macOS app (applies to BOTH `ZeroCopyScreenCapture`
+    /// and opt-in DRM `HolePunchDirect` windows while KWin/GNOME keeps focus).
+    pub(crate) fn native_keyboard_target(&self, surface: Option<u32>) -> Option<u32> {
         let id = *self.wl_surface_to_cg.get(&surface?)?;
-        (self.render_mode(id) == Some(RenderMode::ZeroCopyScreenRecord)
-            && self.native.targets.contains_key(&id))
-        .then_some(id)
+        self.input_targets.contains_key(&id).then_some(id)
+    }
+
+    /// Return the target `CGWindowID` when pointer input at surface-local `(sx, sy)`
+    /// should be routed to the macOS app (preserving GNOME CSD headerbar/button/resize
+    /// interaction when `DecorationMode::ClientSide` is active).
+    pub(crate) fn native_pointer_target(
+        &self,
+        surface: Option<u32>,
+        sx: f64,
+        sy: f64,
+    ) -> Option<u32> {
+        let id = *self.wl_surface_to_cg.get(&surface?)?;
+        if !self.input_targets.contains_key(&id) {
+            return None;
+        }
+        // Keep active drag routed to the native app even if pointer crosses chrome.
+        if self.mouse_state.dragging_window() == Some(id) {
+            return Some(id);
+        }
+        let surf = self.surfaces.get(&id)?;
+        if surf.decoration_mode == DecorationMode::ClientSide {
+            if surf.pressed_button.is_some() {
+                return None;
+            }
+            if hit_test_csd(
+                surf.width,
+                surf.height,
+                sx,
+                sy,
+                surf.maximized,
+                surf.fullscreen,
+            ) != CsdHitZone::Content
+            {
+                return None;
+            }
+        }
+        Some(id)
     }
 
     /// Connect to the Linux compositor Wayland socket (e.g. `$session/kwin-0`
@@ -313,8 +361,11 @@ impl WaylandProxyClient {
             conn,
             globals,
             sentinel_backing,
-            #[cfg(target_os = "macos")]
-            native: Default::default(),
+            input_targets: HashMap::new(),
+            keyboard_id: None,
+            keyboard_focus: None,
+            modifiers: input_map::ModifierTracker::default(),
+            mouse_state: input_map::MouseStateTracker::default(),
             #[cfg(target_os = "macos")]
             leases: Default::default(),
             pointer_id: None,
@@ -853,14 +904,20 @@ impl WaylandProxyClient {
             }
         };
 
+        let (dest_w, dest_h) = match self.surfaces.get(&frame.cg_window_id) {
+            Some(s) if viewport_id.is_some() && s.configured && s.width > 0 && s.height > 0 => {
+                (s.width, s.height)
+            }
+            _ => (w, h),
+        };
         if let Some(vp) = viewport_id {
-            self.conn.viewport_set_destination(vp, w, h)?;
+            self.conn.viewport_set_destination(vp, dest_w, dest_h)?;
         }
         self.conn
-            .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, w, h)?;
+            .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, dest_w, dest_h)?;
         self.conn
             .surface_attach(wl_surface_id, live_buf.buffer_id, 0, 0)?;
-        self.conn.surface_damage(wl_surface_id, 0, 0, w, h)?;
+        self.conn.surface_damage(wl_surface_id, 0, 0, dest_w, dest_h)?;
         self.conn.surface_commit(wl_surface_id)?;
 
         let surface = self
@@ -868,8 +925,8 @@ impl WaylandProxyClient {
             .get_mut(&frame.cg_window_id)
             .ok_or(io::ErrorKind::NotFound)?;
         surface.render_mode = RenderMode::ZeroCopyScreenRecord;
-        surface.width = w;
-        surface.height = h;
+        surface.width = dest_w;
+        surface.height = dest_h;
         surface.attached_capture_frames += 1;
         if let Some(prev) = surface.active_capture_buffer.replace(live_buf) {
             self.retired_buffers.insert(prev.buffer_id, prev);
@@ -927,8 +984,8 @@ impl WaylandProxyClient {
         if let Some(buf) = surface.active_capture_buffer {
             self.retire_capture(buf);
         }
-        #[cfg(target_os = "macos")]
-        self.native.targets.remove(&cg_window_id);
+        self.input_targets.remove(&cg_window_id);
+        self.mouse_state.clear_window(cg_window_id);
         let _ = self.conn.xdg_toplevel_destroy(surface.xdg_toplevel_id);
         let _ = self.conn.xdg_surface_destroy(surface.xdg_surface_id);
         if let Some(vp) = surface.viewport_id {
@@ -1152,11 +1209,10 @@ impl WaylandProxyClient {
             {
                 let mut r = WireReader::new(&msg.payload);
                 let caps = r.get_u32()?;
-                #[cfg(target_os = "macos")]
-                if caps & 2 != 0 && self.native.keyboard.is_none() {
+                if (caps & 2) != 0 && self.keyboard_id.is_none() {
                     let id = self.conn.alloc_id();
                     self.conn.send(msg.object_id, 1, &id.to_ne_bytes())?; // wl_seat.get_keyboard
-                    self.native.keyboard = Some(id);
+                    self.keyboard_id = Some(id);
                 }
                 if (caps & opcodes::WL_SEAT_CAPABILITY_POINTER) != 0
                     && self.pointer_id.is_none()
@@ -1167,29 +1223,49 @@ impl WaylandProxyClient {
                 continue;
             }
 
-            #[cfg(target_os = "macos")]
-            if Some(msg.object_id) == self.native.keyboard {
+            if Some(msg.object_id) == self.keyboard_id {
                 let mut r = WireReader::new(&msg.payload);
                 match msg.opcode {
                     0 => {
                         drop(self.conn.take_rx_fd());
-                    } // keymap
+                    } // wl_keyboard.keymap
                     1 => {
-                        r.get_u32()?;
-                        self.native.focus = Some(r.get_u32()?);
-                    }
+                        let _serial = r.get_u32()?;
+                        self.keyboard_focus = Some(r.get_u32()?);
+                    } // wl_keyboard.enter
                     2 => {
-                        self.native.focus = None;
-                    }
+                        self.keyboard_focus = None;
+                        self.modifiers.clear_depressed();
+                    } // wl_keyboard.leave
                     3 => {
-                        r.get_u32()?;
-                        r.get_u32()?;
+                        let _serial = r.get_u32()?;
+                        let _time = r.get_u32()?;
                         let key = r.get_u32()?;
                         let pressed = r.get_u32()? != 0;
-                        if let Some(id) = self.native_target(self.native.focus) {
-                            self.native.key(id, key, pressed);
+                        self.modifiers.on_evdev_key(key, pressed);
+                        #[cfg(target_os = "macos")]
+                        if let Some(id) = self.native_keyboard_target(self.keyboard_focus)
+                            && let Some(&target) = self.input_targets.get(&id)
+                        {
+                            native_input::post_key(
+                                target.host_pid,
+                                key,
+                                pressed,
+                                self.modifiers.cg_flags(),
+                            );
                         }
-                    }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = self.native_keyboard_target(self.keyboard_focus);
+                    } // wl_keyboard.key
+                    4 => {
+                        let _serial = r.get_u32()?;
+                        let mods_depressed = r.get_u32()?;
+                        let _mods_latched = r.get_u32()?;
+                        let mods_locked = r.get_u32()?;
+                        let _group = r.get_u32()?;
+                        self.modifiers
+                            .on_wayland_modifiers(mods_depressed, mods_locked);
+                    } // wl_keyboard.modifiers
                     _ => {}
                 }
                 continue;
@@ -1206,9 +1282,26 @@ impl WaylandProxyClient {
                         self.pointer_surface_id = Some(surf_id);
                         self.pointer_x = sx;
                         self.pointer_y = sy;
-                        #[cfg(target_os = "macos")]
-                        if let Some(id) = self.native_target(self.pointer_surface_id) {
-                            self.native.mouse(id, sx, sy, None);
+                        if let Some(id) = self.native_pointer_target(self.pointer_surface_id, sx, sy)
+                        {
+                            if let Some(&cg_id) = self.wl_surface_to_cg.get(&surf_id) {
+                                self.update_csd_hover(cg_id, sx, sy)?;
+                            }
+                            #[cfg(target_os = "macos")]
+                            if let Some(&target) = self.input_targets.get(&id) {
+                                let flags = self.modifiers.cg_flags();
+                                native_input::post_mouse(
+                                    &mut self.mouse_state,
+                                    id,
+                                    target,
+                                    sx,
+                                    sy,
+                                    None,
+                                    flags,
+                                );
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = id;
                             continue;
                         }
                         if let Some(&cg_id) = self.wl_surface_to_cg.get(&surf_id) {
@@ -1244,9 +1337,28 @@ impl WaylandProxyClient {
                         let sy = r.get_fixed()?;
                         self.pointer_x = sx;
                         self.pointer_y = sy;
-                        #[cfg(target_os = "macos")]
-                        if let Some(id) = self.native_target(self.pointer_surface_id) {
-                            self.native.mouse(id, sx, sy, None);
+                        if let Some(id) = self.native_pointer_target(self.pointer_surface_id, sx, sy)
+                        {
+                            if let Some(surf_id) = self.pointer_surface_id
+                                && let Some(&cg_id) = self.wl_surface_to_cg.get(&surf_id)
+                            {
+                                self.update_csd_hover(cg_id, sx, sy)?;
+                            }
+                            #[cfg(target_os = "macos")]
+                            if let Some(&target) = self.input_targets.get(&id) {
+                                let flags = self.modifiers.cg_flags();
+                                native_input::post_mouse(
+                                    &mut self.mouse_state,
+                                    id,
+                                    target,
+                                    sx,
+                                    sy,
+                                    None,
+                                    flags,
+                                );
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = id;
                             continue;
                         }
                         if let Some(surf_id) = self.pointer_surface_id
@@ -1261,26 +1373,54 @@ impl WaylandProxyClient {
                         let _time = r.get_u32()?;
                         let button = r.get_u32()?;
                         let state = r.get_u32()?;
-                        #[cfg(target_os = "macos")]
-                        if let Some(id) = self.native_target(self.pointer_surface_id) {
-                            self.native.mouse(
-                                id,
-                                self.pointer_x,
-                                self.pointer_y,
-                                Some((button, state != 0)),
-                            );
+                        if let Some(id) = self.native_pointer_target(
+                            self.pointer_surface_id,
+                            self.pointer_x,
+                            self.pointer_y,
+                        ) {
+                            #[cfg(target_os = "macos")]
+                            if let Some(&target) = self.input_targets.get(&id) {
+                                let flags = self.modifiers.cg_flags();
+                                native_input::post_mouse(
+                                    &mut self.mouse_state,
+                                    id,
+                                    target,
+                                    self.pointer_x,
+                                    self.pointer_y,
+                                    Some((button, state != 0)),
+                                    flags,
+                                );
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = (id, button, state);
                             continue;
                         }
                         self.handle_pointer_button(serial, button, state, &mut out)?;
                     }
-                    #[cfg(target_os = "macos")]
                     4 => {
                         let mut r = WireReader::new(&msg.payload);
-                        r.get_u32()?;
+                        let _time = r.get_u32()?;
                         let axis = r.get_u32()?;
                         let value = r.get_fixed()?;
-                        if let Some(id) = self.native_target(self.pointer_surface_id) {
-                            self.native.scroll(id, axis, value);
+                        if let Some(id) = self.native_pointer_target(
+                            self.pointer_surface_id,
+                            self.pointer_x,
+                            self.pointer_y,
+                        ) {
+                            #[cfg(target_os = "macos")]
+                            if let Some(&target) = self.input_targets.get(&id) {
+                                let flags = self.modifiers.cg_flags();
+                                native_input::post_scroll(
+                                    target,
+                                    self.pointer_x,
+                                    self.pointer_y,
+                                    axis,
+                                    value,
+                                    flags,
+                                );
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = (id, axis, value);
                         }
                     }
                     _ => {}
@@ -1565,12 +1705,301 @@ fn create_sentinel_backing(
     })
 }
 
+/// Pure cross-platform translation from Wayland surface-local pointer, scroll,
+/// and Linux evdev keyboard/modifier events to macOS Quartz `CGEvent` values.
+pub mod input_map {
+    use crate::geometry::MacRect;
+    use std::time::{Duration, Instant};
+
+    pub const CG_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
+    pub const CG_FLAG_SHIFT: u64 = 0x0002_0000;
+    pub const CG_FLAG_CONTROL: u64 = 0x0004_0000;
+    pub const CG_FLAG_ALTERNATE: u64 = 0x0008_0000;
+    pub const CG_FLAG_COMMAND: u64 = 0x0010_0000;
+
+    pub const CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    pub const CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    pub const CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    pub const CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    pub const CG_EVENT_MOUSE_MOVED: u32 = 5;
+    pub const CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    pub const CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    pub const CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    pub const CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    pub const CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct InputTarget {
+        pub host_pid: i32,
+        pub quartz_rect: MacRect,
+        pub csd_inset_y: i32,
+        pub scale: f64,
+    }
+
+    /// Translate Wayland surface-local logical coordinates `(sx, sy)` into macOS
+    /// Quartz top-left screen coordinates, subtracting any GNOME CSD headerbar
+    /// inset so clicks inside the content area hit the exact target pixel.
+    pub fn surface_to_quartz_point(target: InputTarget, sx: f64, sy: f64) -> (f64, f64) {
+        let s = if target.scale.is_finite() && target.scale > 0.0 {
+            target.scale
+        } else {
+            1.0
+        };
+        let content_y = sy - f64::from(target.csd_inset_y.max(0));
+        (
+            target.quartz_rect.x + sx / s,
+            target.quartz_rect.y + content_y / s,
+        )
+    }
+
+    /// Convert a Wayland `wl_pointer.axis` event (`axis`: 0=vertical, 1=horizontal)
+    /// into Quartz pixel scroll wheel deltas `(vertical, horizontal)`.
+    pub fn scroll_axis_to_quartz_pixels(axis: u32, value: f64) -> (i32, i32) {
+        if !value.is_finite() || value == 0.0 {
+            return (0, 0);
+        }
+        let mut delta = -value.round() as i32;
+        if delta == 0 {
+            delta = if value > 0.0 { -1 } else { 1 };
+        }
+        if axis == 0 { (delta, 0) } else { (0, delta) }
+    }
+
+    /// Translate a Linux evdev keycode (from `wl_keyboard.key`, without XKB +8)
+    /// into a macOS virtual key code (`CGKeyCode`).
+    pub fn evdev_to_macos_keycode(code: u32) -> Option<u16> {
+        const ANSI: [u16; 59] = [
+            65535, 53, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24, 51, 48, 12, 13, 14, 15,
+            17, 16, 32, 34, 31, 35, 33, 30, 36, 59, 0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39, 50,
+            56, 42, 6, 7, 8, 9, 11, 45, 46, 43, 47, 44, 60, 67, 58, 49, 57,
+        ];
+        match code {
+            1..=58 => Some(ANSI[code as usize]),
+            59..=68 => Some([122, 120, 99, 118, 96, 97, 98, 100, 101, 109][code as usize - 59]),
+            87 => Some(103), // F11
+            88 => Some(111), // F12
+            96 => Some(76),  // Keypad Enter
+            97 => Some(62),  // Right Ctrl
+            100 => Some(61), // Right Alt / Option
+            102 => Some(115), // Home
+            103 => Some(126), // Up
+            104 => Some(116), // PageUp
+            105 => Some(123), // Left
+            106 => Some(124), // Right
+            107 => Some(119), // End
+            108 => Some(125), // Down
+            109 => Some(121), // PageDown
+            110 => Some(114), // Insert / Help
+            111 => Some(117), // Forward Delete
+            125 => Some(55),  // Left Super / Command
+            126 => Some(54),  // Right Super / Command
+            _ => None,
+        }
+    }
+
+    /// Tracks active keyboard modifiers from both physical evdev keys and
+    /// `wl_keyboard.modifiers` so `CGEventSetFlags` stays accurate for Shift,
+    /// Ctrl, Option/Alt, Command/Super, and Caps Lock.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct ModifierTracker {
+        shift_l: bool,
+        shift_r: bool,
+        ctrl_l: bool,
+        ctrl_r: bool,
+        alt_l: bool,
+        alt_r: bool,
+        cmd_l: bool,
+        cmd_r: bool,
+        wl_depressed: u32,
+        wl_locked: u32,
+    }
+
+    impl ModifierTracker {
+        pub fn on_evdev_key(&mut self, code: u32, pressed: bool) {
+            match code {
+                42 => self.shift_l = pressed,
+                54 => self.shift_r = pressed,
+                29 => self.ctrl_l = pressed,
+                97 => self.ctrl_r = pressed,
+                56 => self.alt_l = pressed,
+                100 => self.alt_r = pressed,
+                125 => self.cmd_l = pressed,
+                126 => self.cmd_r = pressed,
+                _ => {}
+            }
+        }
+
+        pub fn on_wayland_modifiers(&mut self, mods_depressed: u32, mods_locked: u32) {
+            self.wl_depressed = mods_depressed;
+            self.wl_locked = mods_locked;
+        }
+
+        pub fn clear_depressed(&mut self) {
+            self.shift_l = false;
+            self.shift_r = false;
+            self.ctrl_l = false;
+            self.ctrl_r = false;
+            self.alt_l = false;
+            self.alt_r = false;
+            self.cmd_l = false;
+            self.cmd_r = false;
+            self.wl_depressed = 0;
+        }
+
+        pub fn cg_flags(&self) -> u64 {
+            let mut flags = 0u64;
+            if self.wl_locked & 2 != 0 {
+                flags |= CG_FLAG_ALPHA_SHIFT;
+            }
+            if self.shift_l || self.shift_r || (self.wl_depressed & 1 != 0) {
+                flags |= CG_FLAG_SHIFT;
+            }
+            if self.ctrl_l || self.ctrl_r || (self.wl_depressed & 4 != 0) {
+                flags |= CG_FLAG_CONTROL;
+            }
+            if self.alt_l || self.alt_r || (self.wl_depressed & 8 != 0) {
+                flags |= CG_FLAG_ALTERNATE;
+            }
+            if self.cmd_l || self.cmd_r || (self.wl_depressed & 64 != 0) {
+                flags |= CG_FLAG_COMMAND;
+            }
+            flags
+        }
+    }
+
+    /// Resolved Quartz mouse event ready for `CGEventCreateMouseEvent`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ResolvedMouseEvent {
+        pub kind: u32,
+        pub button: u32,
+        pub click_count: i64,
+    }
+
+    /// Tracks pressed mouse buttons (bitmask) and multi-click state per window
+    /// for accurate click, double/triple-click, drag, and release routing.
+    #[derive(Debug, Default)]
+    pub struct MouseStateTracker {
+        active_window: Option<u32>,
+        pressed_mask: u8,
+        last_click: Option<(u32, u32, f64, f64, Instant, i64)>,
+    }
+
+    impl MouseStateTracker {
+        pub fn dragging_window(&self) -> Option<u32> {
+            (self.pressed_mask != 0).then_some(self.active_window?)
+        }
+
+        pub fn clear_window(&mut self, window_id: u32) {
+            if self.active_window == Some(window_id) {
+                self.active_window = None;
+                self.pressed_mask = 0;
+            }
+            if self
+                .last_click
+                .is_some_and(|(wid, _, _, _, _, _)| wid == window_id)
+            {
+                self.last_click = None;
+            }
+        }
+
+        pub fn resolve(
+            &mut self,
+            window_id: u32,
+            qx: f64,
+            qy: f64,
+            button: Option<(u32, bool)>,
+            now: Instant,
+        ) -> Option<ResolvedMouseEvent> {
+            match button {
+                Some((code, down)) => {
+                    let (btn, bit, down_kind, up_kind) = match code {
+                        0x110 => (0u32, 1u8, CG_EVENT_LEFT_MOUSE_DOWN, CG_EVENT_LEFT_MOUSE_UP),
+                        0x111 => (1u32, 2u8, CG_EVENT_RIGHT_MOUSE_DOWN, CG_EVENT_RIGHT_MOUSE_UP),
+                        0x112 => (2u32, 4u8, CG_EVENT_OTHER_MOUSE_DOWN, CG_EVENT_OTHER_MOUSE_UP),
+                        _ => return None,
+                    };
+                    if down {
+                        if self.active_window != Some(window_id) {
+                            self.active_window = Some(window_id);
+                            self.pressed_mask = 0;
+                        }
+                        self.pressed_mask |= bit;
+                        let click_count = match self.last_click {
+                            Some((lw, lb, lx, ly, lt, lc))
+                                if lw == window_id
+                                    && lb == btn
+                                    && now.saturating_duration_since(lt)
+                                        <= Duration::from_millis(500)
+                                    && (qx - lx).abs() <= 4.0
+                                    && (qy - ly).abs() <= 4.0 =>
+                            {
+                                (lc % 3) + 1
+                            }
+                            _ => 1,
+                        };
+                        self.last_click = Some((window_id, btn, qx, qy, now, click_count));
+                        Some(ResolvedMouseEvent {
+                            kind: down_kind,
+                            button: btn,
+                            click_count,
+                        })
+                    } else {
+                        if self.active_window == Some(window_id) {
+                            self.pressed_mask &= !bit;
+                            if self.pressed_mask == 0 {
+                                self.active_window = None;
+                            }
+                        }
+                        let click_count = self
+                            .last_click
+                            .filter(|(lw, lb, _, _, _, _)| *lw == window_id && *lb == btn)
+                            .map_or(1, |(_, _, _, _, _, lc)| lc);
+                        Some(ResolvedMouseEvent {
+                            kind: up_kind,
+                            button: btn,
+                            click_count,
+                        })
+                    }
+                }
+                None => {
+                    if self.active_window == Some(window_id) && self.pressed_mask != 0 {
+                        let (kind, btn) = if self.pressed_mask & 1 != 0 {
+                            (CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
+                        } else if self.pressed_mask & 2 != 0 {
+                            (CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+                        } else {
+                            (CG_EVENT_OTHER_MOUSE_DRAGGED, 2)
+                        };
+                        Some(ResolvedMouseEvent {
+                            kind,
+                            button: btn,
+                            click_count: 1,
+                        })
+                    } else {
+                        Some(ResolvedMouseEvent {
+                            kind: CG_EVENT_MOUSE_MOVED,
+                            button: 0,
+                            click_count: 0,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod native_input {
-    use crate::geometry::MacRect;
-    use std::{collections::HashMap, ffi::c_void, ptr::null_mut};
+    use super::input_map::{
+        InputTarget, MouseStateTracker, evdev_to_macos_keycode, scroll_axis_to_quartz_pixels,
+        surface_to_quartz_point,
+    };
+    use std::{ffi::c_void, ptr::null_mut, time::Instant};
     type Event = *mut c_void;
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Point {
         x: f64,
         y: f64,
@@ -1586,99 +2015,87 @@ mod native_input {
             first: i32,
             ...
         ) -> Event;
+        fn CGEventSetFlags(event: Event, flags: u64);
+        fn CGEventSetIntegerValueField(event: Event, field: u32, value: i64);
+        fn CGEventSetLocation(event: Event, point: Point);
         fn CGEventPostToPid(pid: i32, event: Event);
     }
-    #[derive(Default)]
-    pub(super) struct Input {
-        pub keyboard: Option<u32>,
-        pub focus: Option<u32>,
-        pub targets: HashMap<u32, (i32, MacRect, f64)>,
-        drag: Option<(u32, u32)>,
-    }
-    fn post(pid: i32, event: Event) {
+
+    fn post_with_flags(pid: i32, event: Event, flags: u64) {
         // SAFETY: each caller transfers one CGEventCreate result, possibly null.
         if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(event) } {
-            // SAFETY: the retained event lives through this synchronous post.
-            unsafe { CGEventPostToPid(pid, event.as_ptr()) };
+            // SAFETY: the retained event lives through flags update and synchronous post.
+            unsafe {
+                CGEventSetFlags(event.as_ptr(), flags);
+                CGEventPostToPid(pid, event.as_ptr());
+            }
         }
     }
-    impl Input {
-        pub fn mouse(&mut self, id: u32, x: f64, y: f64, button: Option<(u32, bool)>) {
-            let Some(&(pid, rect, scale)) = self.targets.get(&id) else {
-                return;
-            };
-            let point = Point {
-                x: rect.x + x / scale,
-                y: rect.y + y / scale,
-            };
-            let (kind, button) = match button {
-                Some((code, down)) => {
-                    let (button, kind) = match code {
-                        0x110 => (0, 1),
-                        0x111 => (1, 3),
-                        0x112 => (2, 25),
-                        _ => return,
-                    };
-                    self.drag = down.then_some((id, button));
-                    (kind + u32::from(!down), button)
+
+    pub(super) fn post_mouse(
+        mouse_state: &mut MouseStateTracker,
+        window_id: u32,
+        target: InputTarget,
+        sx: f64,
+        sy: f64,
+        button: Option<(u32, bool)>,
+        flags: u64,
+    ) {
+        let (qx, qy) = surface_to_quartz_point(target, sx, sy);
+        let Some(resolved) = mouse_state.resolve(window_id, qx, qy, button, Instant::now()) else {
+            return;
+        };
+        let point = Point { x: qx, y: qy };
+        // SAFETY: CoreGraphics accepts a null default source and valid event kind/point/button.
+        let raw = unsafe {
+            CGEventCreateMouseEvent(null_mut(), resolved.kind, point, resolved.button)
+        };
+        if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(raw) } {
+            // SAFETY: retained CGEvent lives through field updates and CGEventPostToPid.
+            unsafe {
+                if resolved.click_count > 0 {
+                    CGEventSetIntegerValueField(
+                        event.as_ptr(),
+                        K_CG_MOUSE_EVENT_CLICK_STATE,
+                        resolved.click_count,
+                    );
                 }
-                None => match self.drag.filter(|(target, _)| *target == id) {
-                    Some((_, b)) => ([6, 7, 27][b as usize], b),
-                    None => (5, 0),
-                },
-            };
-            // SAFETY: CoreGraphics accepts a null default source and the selected mouse event and button.
-            post(pid, unsafe {
-                CGEventCreateMouseEvent(null_mut(), kind, point, button)
-            });
+                CGEventSetFlags(event.as_ptr(), flags);
+                CGEventPostToPid(target.host_pid, event.as_ptr());
+            }
         }
-        pub fn scroll(&self, id: u32, axis: u32, value: f64) {
-            let delta = -value.round() as i32;
-            let (v, h) = if axis == 0 { (delta, 0) } else { (0, delta) };
-            let Some(&(pid, _, _)) = self.targets.get(&id) else {
-                return;
-            };
-            // SAFETY: The wheel count matches the supplied signed 32-bit deltas.
-            post(pid, unsafe {
-                CGEventCreateScrollWheelEvent(null_mut(), 0, 2, v, h)
-            });
+    }
+
+    pub(super) fn post_scroll(
+        target: InputTarget,
+        sx: f64,
+        sy: f64,
+        axis: u32,
+        value: f64,
+        flags: u64,
+    ) {
+        let (v, h) = scroll_axis_to_quartz_pixels(axis, value);
+        if v == 0 && h == 0 {
+            return;
         }
-        pub fn key(&self, id: u32, code: u32, down: bool) {
-            // wl_keyboard uses Linux evdev physical codes, without the XKB +8.
-            const ANSI: [u16; 59] = [
-                65535, 53, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24, 51, 48, 12, 13, 14, 15,
-                17, 16, 32, 34, 31, 35, 33, 30, 36, 59, 0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39, 50,
-                56, 42, 6, 7, 8, 9, 11, 45, 46, 43, 47, 44, 60, 67, 58, 49, 57,
-            ];
-            let key = match code {
-                1..=58 => ANSI[code as usize],
-                59..=68 => [122, 120, 99, 118, 96, 97, 98, 100, 101, 109][code as usize - 59],
-                87 => 103,
-                88 => 111,
-                96 => 76,
-                97 => 62,
-                100 => 61,
-                102 => 115,
-                103 => 126,
-                104 => 116,
-                105 => 123,
-                106 => 124,
-                107 => 119,
-                108 => 125,
-                109 => 121,
-                110 => 114,
-                111 => 117,
-                125 => 55,
-                126 => 54,
-                _ => return,
-            };
-            let Some(&(pid, _, _)) = self.targets.get(&id) else {
-                return;
-            };
-            // SAFETY: CoreGraphics accepts a null source, a virtual key code and a key-down flag.
-            post(pid, unsafe {
-                CGEventCreateKeyboardEvent(null_mut(), key, down)
-            });
+        let (qx, qy) = surface_to_quartz_point(target, sx, sy);
+        // SAFETY: The wheel count matches the supplied signed 32-bit pixel deltas.
+        let raw = unsafe { CGEventCreateScrollWheelEvent(null_mut(), 0, 2, v, h) };
+        if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(raw) } {
+            // SAFETY: retained CGEvent lives through location/flags updates and post.
+            unsafe {
+                CGEventSetLocation(event.as_ptr(), Point { x: qx, y: qy });
+                CGEventSetFlags(event.as_ptr(), flags);
+                CGEventPostToPid(target.host_pid, event.as_ptr());
+            }
         }
+    }
+
+    pub(super) fn post_key(pid: i32, code: u32, down: bool, flags: u64) {
+        let Some(key) = evdev_to_macos_keycode(code) else {
+            return;
+        };
+        // SAFETY: CoreGraphics accepts a null source, virtual key code, and key-down flag.
+        post_with_flags(pid, unsafe { CGEventCreateKeyboardEvent(null_mut(), key, down) }, flags);
     }
 }

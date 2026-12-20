@@ -49,6 +49,8 @@ pub const HW_HELPER_BUNDLE_ID: &str = "org.waycompose.hardware-helper";
 pub const HW_HELPER_SOCKET_ENV: &str = "WC_HW_HELPER_SOCKET";
 pub const HW_HELPER_APP_ENV: &str = "WC_HW_HELPER_APP";
 pub const DEFAULT_SIDECAR_SOCKET_NAME: &str = "hw-sidecar.sock";
+pub const CAPTURE_RING_SLOTS: u32 = 3;
+pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
 const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
@@ -476,6 +478,367 @@ fn encode_err_json(msg: &str) -> String {
     format!("{{\"ok\":false,\"error\":{}}}", json_escape(msg))
 }
 
+fn encode_capture_err_json(err: &CaptureStartError) -> String {
+    format!(
+        "{{\"ok\":false,\"status\":{},\"error\":{}}}",
+        json_escape(err.status),
+        json_escape(&err.message),
+    )
+}
+
+/// Metadata for one frame written into a sidecar shared-memory capture ring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureFrameNotice {
+    pub window_id: u32,
+    pub seq: u64,
+    pub shm_path: String,
+    pub offset: u32,
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+    pub format: u32,
+}
+
+/// Asynchronous event streamed from `wc-macos-hw-helper` during `capture_start`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureStreamEvent {
+    Frame(CaptureFrameNotice),
+    Stopped { window_id: u32, reason: String },
+}
+
+/// Ack metadata returned when `capture_start` succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureSessionInfo {
+    pub window_id: u32,
+    pub shm_path: String,
+    pub slots: u32,
+    pub slot_bytes: u64,
+}
+
+/// Structured error returned when `capture_start` cannot begin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureStartError {
+    pub status: &'static str,
+    pub message: String,
+}
+
+impl CaptureStartError {
+    pub fn permission_denied(msg: impl Into<String>) -> Self {
+        Self {
+            status: "permission_denied",
+            message: msg.into(),
+        }
+    }
+
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            status: "unavailable",
+            message: msg.into(),
+        }
+    }
+
+    pub fn failed(msg: impl Into<String>) -> Self {
+        Self {
+            status: "failed",
+            message: msg.into(),
+        }
+    }
+}
+
+pub fn encode_capture_frame_event_json(frame: &CaptureFrameNotice) -> String {
+    format!(
+        "{{\"event\":\"capture_frame\",\"window_id\":{},\"seq\":{},\"shm_path\":{},\"offset\":{},\"width\":{},\"height\":{},\"stride\":{},\"format\":{}}}",
+        frame.window_id,
+        frame.seq,
+        json_escape(&frame.shm_path),
+        frame.offset,
+        frame.width,
+        frame.height,
+        frame.stride,
+        frame.format,
+    )
+}
+
+pub fn encode_capture_stopped_event_json(window_id: u32, reason: &str) -> String {
+    format!(
+        "{{\"event\":\"capture_stopped\",\"window_id\":{},\"reason\":{}}}",
+        window_id,
+        json_escape(reason),
+    )
+}
+
+pub fn decode_capture_event_json(val: &JsonValue) -> Option<CaptureStreamEvent> {
+    match val.get("event").and_then(JsonValue::as_str)? {
+        "capture_frame" => {
+            let window_id = val
+                .get("window_id")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u32::try_from(v).ok())?;
+            let seq = val
+                .get("seq")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u64::try_from(v).ok())?;
+            let shm_path = val.get("shm_path").and_then(JsonValue::as_str)?.to_string();
+            let offset = val
+                .get("offset")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u32::try_from(v).ok())?;
+            let width = val
+                .get("width")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| i32::try_from(v).ok())?;
+            let height = val
+                .get("height")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| i32::try_from(v).ok())?;
+            let stride = val
+                .get("stride")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| i32::try_from(v).ok())?;
+            let format = val
+                .get("format")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(WL_SHM_FORMAT_ARGB8888);
+            Some(CaptureStreamEvent::Frame(CaptureFrameNotice {
+                window_id,
+                seq,
+                shm_path,
+                offset,
+                width,
+                height,
+                stride,
+                format,
+            }))
+        }
+        "capture_stopped" => {
+            let window_id = val
+                .get("window_id")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u32::try_from(v).ok())?;
+            let reason = val
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("stopped")
+                .to_string();
+            Some(CaptureStreamEvent::Stopped { window_id, reason })
+        }
+        _ => None,
+    }
+}
+
+/// Triple-buffered `0600` shared-memory ring file written by the sidecar helper
+/// and mapped zero-copy by `wc-macos-window-bridge` -> KWin/GNOME `wl_shm`.
+pub struct CaptureShmRing {
+    window_id: u32,
+    path: PathBuf,
+    ptr: *mut u8,
+    total_bytes: usize,
+    slot_bytes: usize,
+    slots: u32,
+    next_seq: u64,
+}
+
+// SAFETY: `CaptureShmRing` owns an exclusive writable mapping of its private
+// `0600` shared-memory file and is only mutated through `&mut self`.
+unsafe impl Send for CaptureShmRing {}
+
+impl CaptureShmRing {
+    pub fn create(window_id: u32, width: i32, height: i32) -> io::Result<Self> {
+        static RING_SEQ: AtomicU64 = AtomicU64::new(1);
+        let w = width.max(1) as usize;
+        let h = height.max(1) as usize;
+        let raw_slot = w
+            .checked_mul(4)
+            .and_then(|s| s.checked_mul(h))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "capture size overflow"))?;
+        let slot_bytes = (raw_slot.max(4096) + 4095) & !4095;
+        let slots = CAPTURE_RING_SLOTS;
+        let total_bytes = slot_bytes
+            .checked_mul(slots as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ring size overflow"))?;
+        if total_bytes > i32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ring size exceeds wl_shm i32 limit",
+            ));
+        }
+
+        let seq = RING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wc-sck-{}-{}-{seq}.shm",
+            std::process::id(),
+            window_id
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        if let Err(err) = file.set_len(total_bytes as u64) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        // SAFETY: `file` is a freshly truncated regular file of `total_bytes` bytes.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let err = io::Error::last_os_error();
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(Self {
+            window_id,
+            path,
+            ptr: ptr.cast::<u8>(),
+            total_bytes,
+            slot_bytes,
+            slots,
+            next_seq: 1,
+        })
+    }
+
+    pub fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
+    pub fn slots(&self) -> u32 {
+        self.slots
+    }
+
+    pub fn slot_bytes(&self) -> u64 {
+        self.slot_bytes as u64
+    }
+
+    /// Write one BGRA8888 (`WL_SHM_FORMAT_ARGB8888`) frame from a safe byte slice
+    /// into the next ring slot, growing automatically if the window resized larger.
+    pub fn write_bgra_slice(
+        &mut self,
+        width: i32,
+        height: i32,
+        src_stride: usize,
+        src: &[u8],
+    ) -> io::Result<CaptureFrameNotice> {
+        if width <= 0 || height <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid capture frame dimensions",
+            ));
+        }
+        let needed_src = src_stride
+            .checked_mul(height as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source size overflow"))?;
+        if src.len() < needed_src {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source slice shorter than stride * height",
+            ));
+        }
+        // SAFETY: `src` is valid for at least `src_stride * height` readable bytes.
+        unsafe { self.write_bgra_frame(width, height, src_stride, src.as_ptr()) }
+    }
+
+    /// Write one BGRA8888 (`WL_SHM_FORMAT_ARGB8888`) frame into the next ring
+    /// slot, growing to a new ring file automatically if the window resized larger.
+    ///
+    /// # Safety
+    /// `src_ptr` must be non-null and valid for reading `src_stride * height` bytes
+    /// (for example, a read-locked `IOSurface` base address).
+    pub unsafe fn write_bgra_frame(
+        &mut self,
+        width: i32,
+        height: i32,
+        src_stride: usize,
+        src_ptr: *const u8,
+    ) -> io::Result<CaptureFrameNotice> {
+        if width <= 0 || height <= 0 || src_ptr.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid capture frame dimensions",
+            ));
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let dst_stride = w
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "stride overflow"))?;
+        if src_stride < dst_stride {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source stride smaller than row width",
+            ));
+        }
+        let needed = dst_stride
+            .checked_mul(h)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame size overflow"))?;
+        if needed > self.slot_bytes {
+            let mut grown = Self::create(self.window_id, width, height)?;
+            grown.next_seq = self.next_seq;
+            *self = grown;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let slot = ((seq - 1) % u64::from(self.slots)) as usize;
+        let offset = slot
+            .checked_mul(self.slot_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "slot offset overflow"))?;
+        let offset_u32 = u32::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "slot offset exceeds u32"))?;
+
+        // SAFETY: `offset + needed <= self.total_bytes` because `slot < self.slots`
+        // and `needed <= self.slot_bytes`; caller guarantees `src_ptr` is readable
+        // for `src_stride * h` bytes (locked IOSurface or valid slice).
+        unsafe {
+            let dst = self.ptr.add(offset);
+            if src_stride == dst_stride {
+                std::ptr::copy_nonoverlapping(src_ptr, dst, needed);
+            } else {
+                for row in 0..h {
+                    std::ptr::copy_nonoverlapping(
+                        src_ptr.add(row * src_stride),
+                        dst.add(row * dst_stride),
+                        dst_stride,
+                    );
+                }
+            }
+        }
+
+        Ok(CaptureFrameNotice {
+            window_id: self.window_id,
+            seq,
+            shm_path: self.path_str(),
+            offset: offset_u32,
+            width,
+            height,
+            stride: dst_stride as i32,
+            format: WL_SHM_FORMAT_ARGB8888,
+        })
+    }
+}
+
+impl Drop for CaptureShmRing {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.total_bytes > 0 {
+            // SAFETY: `ptr` and `total_bytes` came from a successful `mmap` in `create`.
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.total_bytes);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn verify_peer_same_uid(stream: &UnixStream) -> io::Result<()> {
     let peer = peer_uid(stream.as_raw_fd())?;
     // SAFETY: geteuid() is always safe and side-effect free.
@@ -503,6 +866,21 @@ pub trait SidecarProvider: Send + Sync + 'static {
     fn cached_location(&self) -> Option<LocationFix> {
         None
     }
+    fn capture_permission(&self, _request: bool) -> bool {
+        false
+    }
+    fn start_capture(
+        &self,
+        _window_id: u32,
+        _width: i32,
+        _height: i32,
+        _tx: mpsc::Sender<CaptureStreamEvent>,
+    ) -> Result<CaptureSessionInfo, CaptureStartError> {
+        Err(CaptureStartError::unavailable(
+            "screen capture unavailable on this sidecar",
+        ))
+    }
+    fn stop_capture(&self, _window_id: u32) {}
 }
 
 /// Bind a `0600` Unix domain socket for the TCC sidecar helper.
@@ -634,6 +1012,7 @@ fn handle_sidecar_connection<P: SidecarProvider>(
     let writer = Arc::new(Mutex::new(write_stream));
     let mut reader = BufReader::new(stream);
     let mut loc_sub_id: Option<u64> = None;
+    let mut active_captures: Vec<u32> = Vec::new();
 
     let mut line = String::new();
     loop {
@@ -729,6 +1108,105 @@ fn handle_sidecar_connection<P: SidecarProvider>(
                     break;
                 }
             }
+            "capture_permission" => {
+                let request = req
+                    .get("request")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let granted = provider.capture_permission(request);
+                let resp = format!("{{\"ok\":true,\"granted\":{granted}}}");
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "capture_start" => {
+                let window_id = req
+                    .get("window_id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let width = req
+                    .get("width")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let height = req
+                    .get("height")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let Some(window_id) = window_id else {
+                    if write_json_line(&writer, &encode_err_json("capture_start missing window_id"))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                if active_captures.contains(&window_id) {
+                    provider.stop_capture(window_id);
+                    active_captures.retain(|&id| id != window_id);
+                }
+                let (tx, rx) = mpsc::channel::<CaptureStreamEvent>();
+                match provider.start_capture(window_id, width, height, tx) {
+                    Ok(info) => {
+                        active_captures.push(window_id);
+                        let ack = format!(
+                            "{{\"ok\":true,\"status\":\"active\",\"window_id\":{},\"shm_path\":{},\"slots\":{},\"slot_bytes\":{}}}",
+                            info.window_id,
+                            json_escape(&info.shm_path),
+                            info.slots,
+                            info.slot_bytes,
+                        );
+                        if write_json_line(&writer, &ack).is_err() {
+                            break;
+                        }
+                        let fanout_writer = Arc::clone(&writer);
+                        let fanout_provider = Arc::clone(&provider);
+                        let _ = thread::Builder::new()
+                            .name(format!("wc-hw-cap-{window_id}"))
+                            .spawn(move || {
+                                while let Ok(ev) = rx.recv() {
+                                    let encoded = match ev {
+                                        CaptureStreamEvent::Frame(notice) => {
+                                            encode_capture_frame_event_json(&notice)
+                                        }
+                                        CaptureStreamEvent::Stopped { window_id, reason } => {
+                                            encode_capture_stopped_event_json(window_id, &reason)
+                                        }
+                                    };
+                                    if write_json_line(&fanout_writer, &encoded).is_err() {
+                                        fanout_provider.stop_capture(window_id);
+                                        break;
+                                    }
+                                }
+                            });
+                    }
+                    Err(err) => {
+                        if write_json_line(&writer, &encode_capture_err_json(&err)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            "capture_stop" => {
+                if let Some(window_id) = req
+                    .get("window_id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                {
+                    provider.stop_capture(window_id);
+                    active_captures.retain(|&id| id != window_id);
+                } else {
+                    for id in active_captures.drain(..) {
+                        provider.stop_capture(id);
+                    }
+                }
+                if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                    break;
+                }
+            }
             "shutdown" => {
                 let _ = write_json_line(&writer, "{\"ok\":true}");
                 if let Some(ref sd) = shutdown {
@@ -748,6 +1226,9 @@ fn handle_sidecar_connection<P: SidecarProvider>(
 
     if let Some(id) = loc_sub_id.take() {
         loc_hub.unsubscribe(id);
+    }
+    for wid in active_captures.drain(..) {
+        provider.stop_capture(wid);
     }
 }
 
@@ -1063,6 +1544,26 @@ pub struct SidecarPingReply {
     pub location_auth: String,
 }
 
+/// Active streaming subscription to sidecar `capture_start` frame events.
+pub struct CaptureSubscriptionGuard {
+    window_id: u32,
+    stream: Option<UnixStream>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for CaptureSubscriptionGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.stream.take() {
+            let stop = format!("{{\"op\":\"capture_stop\",\"window_id\":{}}}\n", self.window_id);
+            let _ = s.write_all(stop.as_bytes());
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Active streaming subscription to sidecar `location_start` events.
 pub struct LocationSubscriptionGuard {
     stream: Option<UnixStream>,
@@ -1292,6 +1793,139 @@ impl HwSidecarClient {
     pub fn shutdown_server(&self) -> io::Result<()> {
         let _ = self.rpc("shutdown", RPC_TIMEOUT)?;
         Ok(())
+    }
+
+    pub fn capture_permission(&self, request: bool) -> io::Result<bool> {
+        let mut stream = self.connect_authenticated(Some(RPC_TIMEOUT))?;
+        let req = format!("{{\"op\":\"capture_permission\",\"request\":{request}}}\n");
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sidecar closed connection",
+            ));
+        }
+        let val = mini_json::parse(line.trim()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid json from sidecar")
+        })?;
+        if val.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            let msg = val
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("capture_permission failed");
+            return Err(io::Error::other(msg.to_string()));
+        }
+        Ok(val
+            .get("granted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false))
+    }
+
+    pub fn subscribe_capture(
+        &self,
+        window_id: u32,
+        width: i32,
+        height: i32,
+        tx: mpsc::Sender<CaptureStreamEvent>,
+    ) -> io::Result<(CaptureSessionInfo, CaptureSubscriptionGuard)> {
+        let mut stream = self.connect_authenticated(Some(RPC_TIMEOUT))?;
+        let req = format!(
+            "{{\"op\":\"capture_start\",\"window_id\":{window_id},\"width\":{},\"height\":{}}}\n",
+            width.max(1),
+            height.max(1),
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+
+        let read_stream = stream.try_clone()?;
+        let mut reader = BufReader::new(read_stream);
+        let mut ack_line = String::new();
+        let n = reader.read_line(&mut ack_line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sidecar closed before capture_start ack",
+            ));
+        }
+        let ack = mini_json::parse(ack_line.trim()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid capture_start ack")
+        })?;
+        if ack.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            let status = ack
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("failed");
+            let msg = ack
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("capture_start rejected");
+            let kind = if status == "permission_denied" {
+                io::ErrorKind::PermissionDenied
+            } else {
+                io::ErrorKind::Other
+            };
+            return Err(io::Error::new(kind, msg.to_string()));
+        }
+
+        let info = CaptureSessionInfo {
+            window_id: ack
+                .get("window_id")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(window_id),
+            shm_path: ack
+                .get("shm_path")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            slots: ack
+                .get("slots")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(CAPTURE_RING_SLOTS),
+            slot_bytes: ack
+                .get("slot_bytes")
+                .and_then(JsonValue::as_i64)
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0),
+        };
+
+        reader.get_ref().set_read_timeout(None)?;
+        stream.set_write_timeout(Some(RPC_TIMEOUT))?;
+
+        let handle = thread::Builder::new()
+            .name(format!("wc-sidecar-cap-rx-{window_id}"))
+            .spawn(move || {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some(val) = mini_json::parse(line.trim())
+                                && let Some(ev) = decode_capture_event_json(&val)
+                                && tx.send(ev).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        Ok((
+            info,
+            CaptureSubscriptionGuard {
+                window_id,
+                stream: Some(stream),
+                thread: Some(handle),
+            },
+        ))
     }
 
     pub fn subscribe_location(
@@ -1945,6 +2579,145 @@ mod tests {
         client.shutdown_server().unwrap();
         join.join().unwrap().unwrap();
         assert!(!loc_mock.is_updating());
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_capture_protocol_roundtrip_publishes_shm_frames_and_cleans_up_on_stop() {
+        struct CaptureTestProvider {
+            inner: TestProvider,
+            granted: AtomicBool,
+            active: Mutex<BTreeMap<u32, (CaptureShmRing, mpsc::Sender<CaptureStreamEvent>)>>,
+            stopped_ids: Mutex<Vec<u32>>,
+        }
+
+        impl SidecarProvider for CaptureTestProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_snapshot()
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_scan()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location();
+            }
+            fn capture_permission(&self, _request: bool) -> bool {
+                self.granted.load(Ordering::Acquire)
+            }
+            fn start_capture(
+                &self,
+                window_id: u32,
+                width: i32,
+                height: i32,
+                tx: mpsc::Sender<CaptureStreamEvent>,
+            ) -> Result<CaptureSessionInfo, CaptureStartError> {
+                if !self.granted.load(Ordering::Acquire) {
+                    return Err(CaptureStartError::permission_denied(
+                        "screen recording permission denied",
+                    ));
+                }
+                let mut ring = CaptureShmRing::create(window_id, width, height)
+                    .map_err(|e| CaptureStartError::failed(e.to_string()))?;
+                let info = CaptureSessionInfo {
+                    window_id,
+                    shm_path: ring.path_str(),
+                    slots: ring.slots(),
+                    slot_bytes: ring.slot_bytes(),
+                };
+                // Publish an initial 4x2 BGRA frame immediately.
+                let mut pixels = vec![0u8; (width.max(1) * height.max(1) * 4) as usize];
+                for px in pixels.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+                }
+                let notice = ring
+                    .write_bgra_slice(width, height, (width as usize) * 4, &pixels)
+                    .map_err(|e| CaptureStartError::failed(e.to_string()))?;
+                let _ = tx.send(CaptureStreamEvent::Frame(notice));
+                self.active
+                    .lock()
+                    .unwrap()
+                    .insert(window_id, (ring, tx));
+                Ok(info)
+            }
+            fn stop_capture(&self, window_id: u32) {
+                if self.active.lock().unwrap().remove(&window_id).is_some() {
+                    self.stopped_ids.lock().unwrap().push(window_id);
+                }
+            }
+        }
+
+        let sock_path = temp_sock_path("capture-roundtrip");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let provider = Arc::new(CaptureTestProvider {
+            inner: TestProvider { loc: loc_mock },
+            granted: AtomicBool::new(false),
+            active: Mutex::new(BTreeMap::new()),
+            stopped_ids: Mutex::new(Vec::new()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        assert!(!client.capture_permission(false).unwrap());
+        let (tx_denied, _rx_denied) = mpsc::channel();
+        let err = client
+            .subscribe_capture(77, 16, 8, tx_denied)
+            .err()
+            .expect("denied permission must fail capture_start");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Grant permission -> capture_start succeeds and publishes a real BGRA frame.
+        provider.granted.store(true, Ordering::Release);
+        assert!(client.capture_permission(false).unwrap());
+
+        let (tx, rx) = mpsc::channel();
+        let (info, guard) = client.subscribe_capture(77, 16, 8, tx).unwrap();
+        assert_eq!(info.window_id, 77);
+        assert_eq!(info.slots, CAPTURE_RING_SLOTS);
+        assert!(Path::new(&info.shm_path).exists());
+
+        let CaptureStreamEvent::Frame(frame) = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected initial capture_frame event");
+        };
+        assert_eq!(frame.window_id, 77);
+        assert_eq!(frame.seq, 1);
+        assert_eq!(frame.width, 16);
+        assert_eq!(frame.height, 8);
+        assert_eq!(frame.stride, 64);
+        assert_eq!(frame.format, WL_SHM_FORMAT_ARGB8888);
+
+        // Verify the pixels directly from the shared memory ring file.
+        let bytes = std::fs::read(&frame.shm_path).unwrap();
+        let off = frame.offset as usize;
+        assert_eq!(&bytes[off..off + 4], &[0x11, 0x22, 0x33, 0xFF]);
+
+        // Dropping the guard sends capture_stop and unlinks the temporary shm file.
+        let shm_path = PathBuf::from(&info.shm_path);
+        drop(guard);
+        for _ in 0..40 {
+            if provider.stopped_ids.lock().unwrap().contains(&77) && !shm_path.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(provider.stopped_ids.lock().unwrap().contains(&77));
+        assert!(!shm_path.exists(), "capture_stop must unlink shm ring file");
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
         let _ = std::fs::remove_file(&sock_path);
     }
 }

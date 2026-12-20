@@ -97,6 +97,31 @@ fn bridge_request(socket: &Path, cmd: &str, key: &str, value: &str) -> io::Resul
     Ok(reply)
 }
 
+fn bridge_watch_bundle(socket: &Path, bundle_id: &str, drm_hole_punch: bool) -> io::Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    if bundle_id.chars().any(char::is_control) || bundle_id.len() > 16384 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let escaped = bundle_id.replace('\\', "\\\\").replace('"', "\\\"");
+    let flag = if drm_hole_punch { "true" } else { "false" };
+    for payload in [
+        format!("{{\"cmd\":\"set_drm_hole_punch\",\"bundle_id\":\"{escaped}\",\"enabled\":{flag}}}"),
+        format!("{{\"cmd\":\"watch_bundle\",\"bundle_id\":\"{escaped}\",\"drm_hole_punch\":{flag}}}"),
+    ] {
+        let mut stream = UnixStream::connect(socket)?;
+        let limit = Some(std::time::Duration::from_secs(5));
+        stream.set_write_timeout(limit)?;
+        stream.set_read_timeout(limit)?;
+        writeln!(stream, "{payload}")?;
+        let mut reply = String::new();
+        BufReader::new(stream.take(4096)).read_line(&mut reply)?;
+        if !reply.starts_with("{\"ok\":true,") && reply.trim() != "{\"ok\":true}" {
+            return Err(io::Error::other(format!("bridge rejected {payload}: {reply}")));
+        }
+    }
+    Ok(())
+}
+
 struct DaemonInner {
     bridge_sock: PathBuf,
     state: ContainerState,
@@ -132,6 +157,10 @@ impl DaemonInner {
         wayland_display: String,
         args: Vec<String>,
     ) -> Result<(i32, i32), i32> {
+        let (drm_hole_punch, bundle_id) = match bundle_id.strip_prefix("drm-hole-punch:") {
+            Some(stripped) => (true, stripped.to_owned()),
+            None => (false, bundle_id),
+        };
         let norm_app_path = validate_absolute_host_path(&app_path)?;
         if !norm_app_path.ends_with(".app") {
             return Err(-libc::EINVAL);
@@ -166,7 +195,7 @@ impl DaemonInner {
             let _ = thread::Builder::new()
                 .name("wc-macos-watch".into())
                 .spawn(move || {
-                    if let Err(e) = bridge_request(&socket, "watch_bundle", "bundle_id", &id) {
+                    if let Err(e) = bridge_watch_bundle(&socket, &id, drm_hole_punch) {
                         eprintln!("wc-hl-manager: cannot watch {id}: {e}");
                     }
                 });

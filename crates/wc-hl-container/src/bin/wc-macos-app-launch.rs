@@ -148,13 +148,17 @@ fn parse_launch(mut args: impl Iterator<Item = String>) -> Result<Launch, &'stat
         eprintln!("wc-macos-app-launch: missing required --app-path");
         usage();
     };
-    let bundle_id = bundle_id.unwrap_or_default();
+    let mut bundle_id = bundle_id.unwrap_or_default();
 
     // The existing protocol already carries both fields. Keep legacy
     // arguments opaque, including anything after the -- separator.
     match mode.as_deref() {
         None => (),
-        Some("passthrough") if app_path.ends_with(".app") => (),
+        Some("passthrough") if app_path.ends_with(".app") => {
+            if !bundle_id.is_empty() && !bundle_id.starts_with("drm-hole-punch:") {
+                bundle_id = format!("drm-hole-punch:{bundle_id}");
+            }
+        }
         Some("webkit")
             if app_path == "waycompose://webkit"
                 && bundle_id == "org.waycompose.safari-webkit"
@@ -290,7 +294,8 @@ mod tests {
             parse("webkit", "waycompose://webkit").unwrap().app_args,
             ["https://example.org"]
         );
-        assert!(parse("passthrough", "/Applications/Safari.app").is_ok());
+        let passthrough = parse("passthrough", "/Applications/Safari.app").unwrap();
+        assert_eq!(passthrough.bundle_id, "drm-hole-punch:com.apple.Safari");
         assert!(parse("webkit", "/Applications/Safari.app").is_err());
         assert!(parse("unknown", "waycompose://webkit").is_err());
         let legacy = parse_launch(

@@ -92,7 +92,10 @@ let
     group: files
     hosts: files dns
     EOF
-    mkdir -p "$out/etc/ssl/certs" "$out/etc/pki/tls/certs"
+    mkdir -p "$out/etc/ssl/certs" "$out/etc/pki/tls/certs" "$out/etc/cups" "$out/run/cups"
+    cat > "$out/etc/cups/client.conf" <<'EOF'
+    ServerName /run/cups/cups.sock
+    EOF
     ln -s ${guestPkgs.cacert.hashed}/etc/ssl/certs/* "$out/etc/ssl/certs/"
     ln -s ${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-certificates.crt"
     ln -s ${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-bundle.crt"
@@ -144,27 +147,8 @@ let
       export XDG_RUNTIME_DIR="$guest_runtime" TMPDIR=/tmp
       export WAYLAND_DISPLAY=${lib.escapeShellArg waylandSocket}
       export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=waycompose
-      export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_WAYLAND_PROXY=1
-      # libglvnd's eglGetDisplay(wl_display) (used by Firefox's gfxtest glx -w)
-      # probes native display pointers via mincore(2) before calling dladdr() to
-      # recognize wl_display_interface; hl currently stubs SYS_mincore with
-      # -ENOSYS, so without EGL_PLATFORM=wayland eglGetDisplay() returns
-      # EGL_NO_DISPLAY before ever invoking Mesa's Wayland EGL platform backend.
+      export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1
       export EGL_PLATFORM=wayland
-      # KosmicKrisp 26.2.4 does not advertise VK_EXT_transform_feedback, so Mesa
-      # Zink caps OpenGL ES at 2.0 and Firefox GfxInfo blocks hardware WebRender
-      # with FEATURE_FAILURE_OPENGL_LESS_THAN_3. WebRender does not use
-      # transform feedback, so overriding GLES to 3.0 unblocks hardware WebRender.
-      export MESA_GLES_VERSION_OVERRIDE=3.0
-      # A terminated Hyper Linux session is not a Firefox startup crash; without
-      # this (and toolkit.startup.max_resumed_crashes=-1 below), 3+ killed runs
-      # self-restart into the SSD-decorated "Open Firefox in Troubleshoot Mode?"
-      # modal dialog (Value(Server), geometry inset 0,0) instead of the browser
-      # window. Matches scripts/wc-session.
-      export MOZ_DISABLE_AUTO_SAFE_MODE=1
-      # §95: a crash reporter that is dismissed deletes its minidump.
-      # Keep minidumps in the profile's minidumps/ directory (matches scripts/wc-session).
-      export MOZ_CRASHREPORTER_NO_DELETE_DUMP=1
       export MOZ_GTK_TITLEBAR_DECORATION="''${MOZ_GTK_TITLEBAR_DECORATION:-client}"
       fold_buttons="''${WC_MAC_FOLD_BUTTONS:-}"
       fold_buttons="''${fold_buttons#"''${fold_buttons%%[![:space:]]*}"}"
@@ -188,11 +172,14 @@ let
           firefox|firefox-*|.firefox-wrapped) is_firefox=1 ;;
         esac
       fi
+      xdg_dir_binds=()
+      xdg_dir_bind_count=0
       if [[ "$mac_tabs_active" == "1" ]]; then
-        # Session-private XDG_CONFIG_HOME overlay (§91.8 / §103.8): symlink the
-        # user's real config entries so themes, dconf, fontconfig, bookmarks,
-        # and ~/.config/mozilla remain persistent, while overriding only
-        # gtk-{3,4}.0's settings.ini (gtk-decoration-layout=:) and gtk.css
+        # Session-private XDG_CONFIG_HOME overlay (§91.8 / §103.8): bind-mount
+        # real config subdirectories (especially ~/.config/mozilla) directly
+        # into $guest_runtime/xdg-config/<dir> so SQLite / mozStorage never
+        # traverse cross-mount symlinks (SQLITE_OK_SYMLINK / O_RESOLVE_BENEATH),
+        # while overriding only gtk-{3,4}.0's settings.ini and gtk.css
         # (80 pt left reservation for macOS AppKit folded traffic lights).
         xdg_overlay="$session/xdg-config"
         mkdir -p "$xdg_overlay/gtk-3.0" "$xdg_overlay/gtk-4.0"
@@ -204,13 +191,36 @@ let
           mkdir -p "$real_xdg_config/mozilla" 2>/dev/null || true
         fi
         if [[ -d "$real_xdg_config" ]]; then
+          if [[ -d "$real_xdg_config/mozilla" && ! -L "$real_xdg_config/mozilla" ]]; then
+            [[ -L "$xdg_overlay/mozilla" ]] && rm -f "$xdg_overlay/mozilla"
+            mkdir -p "$xdg_overlay/mozilla"
+            xdg_dir_binds+=(--bind "$real_xdg_config/mozilla:$guest_runtime/xdg-config/mozilla")
+            xdg_dir_bind_count=$((xdg_dir_bind_count + 1))
+          fi
           for entry in "$real_xdg_config"/* "$real_xdg_config"/.[!.]* "$real_xdg_config"/..?*; do
             [[ -e "$entry" || -L "$entry" ]] || continue
             base="''${entry##*/}"
             case "$base" in
               gtk-3.0|gtk-4.0) continue ;;
+              mozilla)
+                if [[ -d "$real_xdg_config/mozilla" && ! -L "$real_xdg_config/mozilla" ]]; then
+                  continue
+                fi
+                ;;
             esac
-            ln -sfn "$guest_real_xdg_config/$base" "$xdg_overlay/$base"
+            if [[ -d "$entry" && ! -L "$entry" && "$xdg_dir_bind_count" -lt 32 ]]; then
+              [[ -L "$xdg_overlay/$base" ]] && rm -f "$xdg_overlay/$base"
+              mkdir -p "$xdg_overlay/$base"
+              xdg_dir_binds+=(--bind "$entry:$guest_runtime/xdg-config/$base")
+              xdg_dir_bind_count=$((xdg_dir_bind_count + 1))
+            else
+              if [[ -d "$xdg_overlay/$base" && ! -L "$xdg_overlay/$base" ]]; then
+                rmdir "$xdg_overlay/$base" 2>/dev/null || true
+              fi
+              if [[ ! -d "$xdg_overlay/$base" || -L "$xdg_overlay/$base" ]]; then
+                ln -sfn "$guest_real_xdg_config/$base" "$xdg_overlay/$base"
+              fi
+            fi
           done
         fi
         for gtk_ver in gtk-3.0 gtk-4.0; do
@@ -277,7 +287,7 @@ let
         [[ -d "$prof" && -w "$prof" ]] || return 0
         local stage=""
         local need_userjs=0
-        if [[ "$enable" == "1" || "$pulse_ok" == "0" ]]; then
+        if [[ "$enable" == "1" ]]; then
           need_userjs=1
         fi
         if [[ "$need_userjs" == "1" ]] || { [[ -f "$prof/user.js" ]] && grep -qF '// BEGIN waycompose mac-tabs managed preferences' "$prof/user.js"; }; then
@@ -308,15 +318,11 @@ let
               printf '%s\n' '// BEGIN waycompose mac-tabs managed preferences'
               if [[ "$enable" == "1" ]]; then
                 printf '%s\n' \
-                  'user_pref("toolkit.startup.max_resumed_crashes", -1);' \
                   'user_pref("browser.tabs.inTitlebar", 1);' \
                   'user_pref("ui.GtkCSDMinimizeButton", 0);' \
                   'user_pref("ui.GtkCSDMaximizeButton", 0);' \
                   'user_pref("ui.GtkCSDCloseButton", 0);' \
                   'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);'
-              fi
-              if [[ "$pulse_ok" == "0" ]]; then
-                printf '%s\n' 'user_pref("media.cubeb.force_null_context", true);'
               fi
               printf '%s\n' '// END waycompose mac-tabs managed preferences'
             } >> "$stage"
@@ -498,6 +504,7 @@ let
         --bind "$resolv_host:/etc/resolv.conf:ro"
         --bind "${root}/etc/ssl:/etc/ssl:ro"
         --bind "${root}/etc/pki:/etc/pki:ro"
+        --bind "${root}/etc/cups:/etc/cups:ro"
         --bind "${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro"
         --bind "${guestPkgs.cacert}/etc/ssl/certs/ca-bundle.crt:/etc/ssl/certs/ca-bundle.crt:ro"
         --bind "${guestPkgs.iana-etc}/etc/services:/etc/services:ro"
@@ -509,8 +516,11 @@ let
       [[ -d /Users ]] && binds+=(--bind "/Users:/Users")
       [[ -d /Applications ]] && binds+=(--bind "/Applications:/Applications:ro")
       [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
-      if [[ -d "$HOME" && "$HOME" != /Users/* && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
+      if [[ -d "$HOME" && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
         binds+=(--bind "$HOME:$HOME")
+      fi
+      if [[ ''${#xdg_dir_binds[@]} -gt 0 ]]; then
+        binds+=("''${xdg_dir_binds[@]}")
       fi
       exec ${hl}/bin/hl ${lib.optionalString (timeout != null) "--timeout ${toString timeout}"} \
         --audio-backend null --fs-mode=rooted --isolated --sysroot ${root} \

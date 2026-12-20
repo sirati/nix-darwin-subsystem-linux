@@ -834,11 +834,18 @@ mod tests {
         bridge.step(t0).unwrap();
         comp.lock().unwrap().pump_once().unwrap();
 
-        // Verify: started strictly in NoRenderPlane with ZERO ScreenCaptureKit starts!
-        assert_eq!(bridge.window(77).unwrap().render_mode, RenderMode::NoRenderPlane);
-        assert_eq!(bridge.capture_backend().start_calls, 0);
-        assert_eq!(bridge.capture_backend().active_capture_count(), 0);
-        assert!(!bridge.proxy().unwrap().has_live_capture_buffer(77));
+        // Verify: non-DRM Calculator starts immediately in ZeroCopyScreenCapture
+        // (ZERO hole-punching by default, NOT gated on Linux screen recording!).
+        assert_eq!(
+            bridge.window(77).unwrap().render_mode,
+            RenderMode::ZeroCopyScreenRecord
+        );
+        assert_eq!(bridge.capture_backend().start_calls, 1);
+        assert_eq!(bridge.capture_backend().active_capture_count(), 1);
+        assert_eq!(bridge.capture_backend().status(77), CaptureStatus::Active);
+        assert!(bridge.proxy().unwrap().has_live_capture_buffer(77));
+        assert_eq!(bridge.proxy().unwrap().attached_capture_frames(77), 1);
+        assert!(bridge.current_holes().iter().all(|h| !h.visible));
 
         {
             let st = state.lock().unwrap();
@@ -848,38 +855,18 @@ mod tests {
                 st.decoration_modes_requested,
                 vec![opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE]
             );
-            assert!(st.dmabuf_buffers.is_empty());
+            assert_eq!(st.dmabuf_buffers.len(), 1);
+            assert_eq!(st.dmabuf_buffers[0].1, 400);
+            assert_eq!(st.dmabuf_buffers[0].2, 300);
             assert!(st.app_ids.values().any(|v| v == "macos-com.apple.Calculator"));
             assert!(st.titles.values().any(|v| v == "Calculator"));
             assert!(!st.acked_serials.is_empty());
             assert!(st.viewport_destinations.iter().any(|&(_, w, h)| w == 400 && h == 300));
         }
 
-        // Toggle Linux screen recording ON -> starts capture and attaches zero-copy dmabuf frame!
-        bridge.set_recording_active(true).unwrap();
-        assert_eq!(
-            bridge.window(77).unwrap().render_mode,
-            RenderMode::ZeroCopyScreenRecord
-        );
-        assert_eq!(bridge.capture_backend().start_calls, 1);
-        assert_eq!(bridge.capture_backend().active_capture_count(), 1);
-        assert_eq!(bridge.capture_backend().status(77), CaptureStatus::Active);
-
-        bridge.step(t0 + Duration::from_millis(16)).unwrap();
-        comp.lock().unwrap().pump_once().unwrap();
-
-        assert!(bridge.proxy().unwrap().has_live_capture_buffer(77));
-        assert_eq!(bridge.proxy().unwrap().attached_capture_frames(77), 1);
-        {
-            let st = state.lock().unwrap();
-            assert_eq!(st.dmabuf_buffers.len(), 1);
-            assert_eq!(st.dmabuf_buffers[0].1, 400);
-            assert_eq!(st.dmabuf_buffers[0].2, 300);
-        }
-
-        // Toggle Linux screen recording OFF -> immediately stops capture, destroys dmabuf buffer,
-        // and reverts to NoRenderPlane!
-        bridge.set_recording_active(false).unwrap();
+        // Shutdown teardown (`stop_all_captures`) immediately stops capture,
+        // destroys the dmabuf buffer, and reverts to NoRenderPlane.
+        bridge.stop_all_captures().unwrap();
         comp.lock().unwrap().pump_once().unwrap();
 
         assert_eq!(bridge.window(77).unwrap().render_mode, RenderMode::NoRenderPlane);
@@ -890,7 +877,7 @@ mod tests {
             let st = state.lock().unwrap();
             let dmabuf_id = st.dmabuf_buffers[0].0;
             assert!(st.destroyed_buffers.contains(&dmabuf_id));
-            // Last attach reverted back to the single-pixel transparent buffer!
+            // Last attach reverted back to the single-pixel sentinel buffer!
             let sp_id = st.single_pixel_buffers[0];
             assert_eq!(st.attached_buffers.last().unwrap().1, sp_id);
         }
@@ -1073,7 +1060,9 @@ mod tests {
         assert!(r3.contains("\"active_captures\":1"));
         assert!(r4.contains("\"render_mode\":\"zero_copy_screen_record\""));
         assert!(r5.contains("\"recording\":false"));
-        assert!(r5.contains("\"active_captures\":0"));
+        // ZeroCopyScreenCapture stays active for general macOS apps even when Linux
+        // screen recording is toggled off.
+        assert!(r5.contains("\"active_captures\":1"));
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1436,6 +1425,8 @@ mod tests {
             MockMacWindowBackend::new(),
             MockCaptureBackend::new(),
         );
+        // Opt window 501 into DRM hole-cutout mode to exercise CSD sentinel pixels + hit-testing.
+        bridge.set_drm_hole_punch_window(501, true).unwrap();
         let t0 = Instant::now();
         bridge
             .register_window(
@@ -1592,6 +1583,8 @@ mod tests {
         bridge.set_hole_callback(move |update| {
             captured_holes_cb.lock().unwrap().push(update);
         });
+        // Opt window 808 into explicit DRM hole-cutout mode to test hole geometry + crop_top.
+        bridge.set_drm_hole_punch_window(808, true).unwrap();
 
         let t0 = Instant::now();
         bridge
@@ -1621,10 +1614,11 @@ mod tests {
             )
             .unwrap();
 
-        // Native macOS window received crop_top-shifted Quartz rect (y = 100 - 28 = 72, h = 450 + 28 = 478).
+        // Native macOS window aligns to client_rect (120, 128, 700, 422) shifted up by
+        // crop_top=28 -> Quartz (120, 100, 700, 450).
         assert_eq!(
             bridge.mac_backend().window(808).unwrap().quartz_rect,
-            MacRect::new(120.0, 72.0, 700.0, 478.0)
+            MacRect::new(120.0, 100.0, 700.0, 450.0)
         );
 
         let holes = bridge.current_holes();
@@ -1770,5 +1764,157 @@ mod tests {
         );
         // Must not echo back to Wayland since last_host_change_count was updated.
         assert!(!proxy.sync_host_clipboard_to_wayland().unwrap());
+    }
+
+    #[test]
+    fn drm_safari_input_coordinate_conversion_modifiers_drag_and_scroll() {
+        use crate::wayland_proxy::input_map::{
+            CG_EVENT_LEFT_MOUSE_DOWN, CG_EVENT_LEFT_MOUSE_DRAGGED, CG_EVENT_LEFT_MOUSE_UP,
+            CG_EVENT_MOUSE_MOVED, CG_EVENT_RIGHT_MOUSE_DOWN, CG_EVENT_RIGHT_MOUSE_UP,
+            CG_FLAG_ALPHA_SHIFT, CG_FLAG_ALTERNATE, CG_FLAG_COMMAND, CG_FLAG_CONTROL,
+            CG_FLAG_SHIFT, InputTarget, ModifierTracker, MouseStateTracker,
+            evdev_to_macos_keycode, scroll_axis_to_quartz_pixels, surface_to_quartz_point,
+        };
+
+        // KWin SSD target (csd_inset_y == 0): host at (200, 60), Safari content at (120, 110) -> Quartz (320, 170).
+        let kwin_target = InputTarget {
+            host_pid: 4321,
+            quartz_rect: MacRect::new(320.0, 170.0, 900.0, 600.0),
+            csd_inset_y: 0,
+            scale: 1.0,
+        };
+        assert_eq!(
+            surface_to_quartz_point(kwin_target, 50.0, 40.0),
+            (370.0, 210.0)
+        );
+
+        // GNOME CSD target (csd_inset_y == 38): pointer at y=78 (40px below headerbar) maps to y=170+40=210.
+        let gnome_target = InputTarget {
+            host_pid: 4321,
+            quartz_rect: MacRect::new(320.0, 170.0, 900.0, 600.0),
+            csd_inset_y: CSD_HEADER_HEIGHT,
+            scale: 1.0,
+        };
+        assert_eq!(
+            surface_to_quartz_point(gnome_target, 50.0, 78.0),
+            (370.0, 210.0)
+        );
+
+        // HiDPI 2.0 scale divides surface coordinates cleanly into 1x Quartz points.
+        let scaled_target = InputTarget {
+            host_pid: 4321,
+            quartz_rect: MacRect::new(100.0, 50.0, 640.0, 480.0),
+            csd_inset_y: 0,
+            scale: 2.0,
+        };
+        assert_eq!(
+            surface_to_quartz_point(scaled_target, 200.0, 100.0),
+            (200.0, 100.0)
+        );
+
+        // Scroll deltas invert sign and preserve sub-pixel trackpad increments.
+        assert_eq!(scroll_axis_to_quartz_pixels(0, 15.0), (-15, 0));
+        assert_eq!(scroll_axis_to_quartz_pixels(0, -15.0), (15, 0));
+        assert_eq!(scroll_axis_to_quartz_pixels(1, 0.3), (0, -1));
+        assert_eq!(scroll_axis_to_quartz_pixels(0, 0.0), (0, 0));
+
+        // Evdev keycodes & modifier tracking (Shift, Ctrl, Option, Command, CapsLock).
+        assert_eq!(evdev_to_macos_keycode(30), Some(0)); // KEY_A -> kVK_ANSI_A (0)
+        assert_eq!(evdev_to_macos_keycode(28), Some(36)); // KEY_ENTER -> kVK_Return (36)
+        assert_eq!(evdev_to_macos_keycode(125), Some(55)); // KEY_LEFTMETA -> kVK_Command (55)
+        let mut mods = ModifierTracker::default();
+        mods.on_evdev_key(42, true); // Left Shift
+        mods.on_evdev_key(125, true); // Left Command
+        assert_eq!(mods.cg_flags(), CG_FLAG_SHIFT | CG_FLAG_COMMAND);
+        mods.on_evdev_key(29, true); // Left Ctrl
+        mods.on_evdev_key(56, true); // Left Alt/Option
+        mods.on_wayland_modifiers(0, 2); // CapsLock locked
+        assert_eq!(
+            mods.cg_flags(),
+            CG_FLAG_SHIFT | CG_FLAG_COMMAND | CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_ALPHA_SHIFT
+        );
+        mods.clear_depressed();
+        assert_eq!(mods.cg_flags(), CG_FLAG_ALPHA_SHIFT);
+
+        // Mouse drag, multi-button press/release, and double-click tracking.
+        let mut mouse = MouseStateTracker::default();
+        let t0 = Instant::now();
+        let m0 = mouse.resolve(99, 370.0, 210.0, None, t0).unwrap();
+        assert_eq!(m0.kind, CG_EVENT_MOUSE_MOVED);
+
+        let down1 = mouse
+            .resolve(99, 370.0, 210.0, Some((0x110, true)), t0)
+            .unwrap();
+        assert_eq!((down1.kind, down1.click_count), (CG_EVENT_LEFT_MOUSE_DOWN, 1));
+        assert_eq!(mouse.dragging_window(), Some(99));
+
+        // Dragging while left button held produces LeftMouseDragged even after right click/release.
+        let rdown = mouse
+            .resolve(99, 380.0, 215.0, Some((0x111, true)), t0 + Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(rdown.kind, CG_EVENT_RIGHT_MOUSE_DOWN);
+        let rup = mouse
+            .resolve(99, 380.0, 215.0, Some((0x111, false)), t0 + Duration::from_millis(30))
+            .unwrap();
+        assert_eq!(rup.kind, CG_EVENT_RIGHT_MOUSE_UP);
+        let drag = mouse
+            .resolve(99, 390.0, 220.0, None, t0 + Duration::from_millis(40))
+            .unwrap();
+        assert_eq!(drag.kind, CG_EVENT_LEFT_MOUSE_DRAGGED);
+
+        let up1 = mouse
+            .resolve(99, 371.0, 211.0, Some((0x110, false)), t0 + Duration::from_millis(50))
+            .unwrap();
+        assert_eq!((up1.kind, up1.click_count), (CG_EVENT_LEFT_MOUSE_UP, 1));
+        assert_eq!(mouse.dragging_window(), None);
+
+        // Two rapid consecutive left-clicks within 500ms and 4pt increment click_count to 2.
+        let click1 = mouse
+            .resolve(99, 410.0, 220.0, Some((0x110, true)), t0 + Duration::from_millis(200))
+            .unwrap();
+        assert_eq!((click1.kind, click1.click_count), (CG_EVENT_LEFT_MOUSE_DOWN, 1));
+        let _ = mouse
+            .resolve(99, 410.0, 220.0, Some((0x110, false)), t0 + Duration::from_millis(220))
+            .unwrap();
+        let click2 = mouse
+            .resolve(99, 411.0, 221.0, Some((0x110, true)), t0 + Duration::from_millis(320))
+            .unwrap();
+        assert_eq!((click2.kind, click2.click_count), (CG_EVENT_LEFT_MOUSE_DOWN, 2));
+    }
+
+    #[test]
+    fn drm_safari_hole_punch_routes_content_input_while_preserving_gnome_csd_chrome() {
+        // GNOME CSD compositor (no xdg_decoration).
+        let (mut proxy, comp, state) = spawn_mock_proxy_with(true, true, false, true);
+        proxy
+            .create_window(99, "macos-com.apple.Safari", "Safari DRM", 800, 600)
+            .unwrap();
+        comp.lock().unwrap().pump_once().unwrap();
+        let xdg_surf = state.lock().unwrap().xdg_surface_ids[0];
+        let xdg_top = state.lock().unwrap().xdg_toplevel_ids[0];
+        let wl_surf = state.lock().unwrap().wl_surface_ids[0];
+        comp.lock()
+            .unwrap()
+            .send_toplevel_configure(xdg_top, xdg_surf, 800, 600, true)
+            .unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump_once().unwrap();
+
+        // Even in NoRenderPlane (DRM Safari HolePunchDirect mode), setting an input
+        // target routes content clicks + keyboard to Safari while keeping CSD headerbar
+        // clicks in GNOME CSD.
+        assert_eq!(proxy.render_mode(99), Some(RenderMode::NoRenderPlane));
+        proxy.set_input_target(
+            99,
+            4321,
+            MacRect::new(200.0, 100.0, 800.0, 562.0),
+            CSD_HEADER_HEIGHT,
+            1.0,
+        );
+        assert_eq!(proxy.native_keyboard_target(Some(wl_surf)), Some(99));
+        // Headerbar drag region (y=15) MUST stay in GNOME CSD, not route to Safari.
+        assert_eq!(proxy.native_pointer_target(Some(wl_surf), 300.0, 15.0), None);
+        // Content region below 38px headerbar (y=120) MUST route to Safari.
+        assert_eq!(proxy.native_pointer_target(Some(wl_surf), 300.0, 120.0), Some(99));
     }
 }

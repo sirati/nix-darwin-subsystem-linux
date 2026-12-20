@@ -107,6 +107,7 @@ let
       <description>Hyper Linux guest fontconfig</description>
 
       <dir>${pkgs.dejavu_fonts}/share/fonts</dir>
+      <dir>${guestApps.noto-fonts-cjk-sans}/share/fonts</dir>
       <dir prefix="xdg">fonts</dir>
 
       <cachedir prefix="xdg">fontconfig</cachedir>
@@ -249,31 +250,73 @@ let
       <!-- Generic family preferences (expanded after alias/fallback assignment) -->
       <alias>
         <family>sans-serif</family>
-        <prefer><family>DejaVu Sans</family></prefer>
+        <prefer>
+          <family>DejaVu Sans</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
+        </prefer>
       </alias>
       <alias>
         <family>system-ui</family>
-        <prefer><family>DejaVu Sans</family></prefer>
+        <prefer>
+          <family>DejaVu Sans</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
+        </prefer>
       </alias>
       <alias>
         <family>ui-sans-serif</family>
-        <prefer><family>DejaVu Sans</family></prefer>
+        <prefer>
+          <family>DejaVu Sans</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
+        </prefer>
       </alias>
       <alias>
         <family>serif</family>
-        <prefer><family>DejaVu Serif</family></prefer>
+        <prefer>
+          <family>DejaVu Serif</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
+        </prefer>
       </alias>
       <alias>
         <family>ui-serif</family>
-        <prefer><family>DejaVu Serif</family></prefer>
+        <prefer>
+          <family>DejaVu Serif</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
+        </prefer>
       </alias>
       <alias>
         <family>monospace</family>
-        <prefer><family>DejaVu Sans Mono</family></prefer>
+        <prefer>
+          <family>DejaVu Sans Mono</family>
+          <family>Noto Sans Mono CJK SC</family>
+          <family>Noto Sans Mono CJK JP</family>
+          <family>Noto Sans Mono CJK KR</family>
+          <family>Noto Sans Mono CJK TC</family>
+        </prefer>
       </alias>
       <alias>
         <family>ui-monospace</family>
-        <prefer><family>DejaVu Sans Mono</family></prefer>
+        <prefer>
+          <family>DejaVu Sans Mono</family>
+          <family>Noto Sans Mono CJK SC</family>
+          <family>Noto Sans Mono CJK JP</family>
+          <family>Noto Sans Mono CJK KR</family>
+          <family>Noto Sans Mono CJK TC</family>
+        </prefer>
       </alias>
 
       <match target="font">

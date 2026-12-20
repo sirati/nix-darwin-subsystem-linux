@@ -28914,3 +28914,536 @@ diff --git a/src/syscall_poll.c b/src/syscall_poll.c
          ev.events &= ~LINUX_EPOLLOUT;
      int is_seq = (new_ref.of && hl_wc_socket_seqpacket_of(new_ref.of)) ? 1 : 0;
      if (is_seq &&
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -1091,16 +1091,20 @@
+
+ /* stat() for a synthetic directory: a read-only, execute-searchable dir
+  * with no host inode behind it. */
++static void vdir_init_stat(const char *guest_path, struct stat *st) {
++    memset(st, 0, sizeof(*st));
++    st->st_mode  = S_IFDIR | 0555;
++    st->st_nlink = 2;
++    st->st_uid   = getuid();
++    st->st_gid   = getgid();
++    st->st_size  = 512;
++    st->st_dev   = (dev_t)1;
++    st->st_ino   = (ino_t)vdir_ino(guest_path);
++}
++
+ static int64_t vdir_fill_stat(guest_t *g, const void *vdir, uint64_t stat_gva) {
+     struct stat mac_st;
+-    memset(&mac_st, 0, sizeof(mac_st));
+-    mac_st.st_mode  = S_IFDIR | 0555;
+-    mac_st.st_nlink = 2;
+-    mac_st.st_uid   = getuid();
+-    mac_st.st_gid   = getgid();
+-    mac_st.st_size  = 512;
+-    mac_st.st_dev   = (dev_t)1;
+-    mac_st.st_ino   = (ino_t)vdir_ino(hl_vdir_path(vdir));
++    vdir_init_stat(hl_vdir_path(vdir), &mac_st);
+     linux_stat_t lin_st;
+     translate_stat(&mac_st, &lin_st);
+     if (guest_write(g, stat_gva, &lin_st, sizeof(lin_st)) < 0)
+@@ -1770,26 +1774,33 @@
+                 int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf,
+                                              sizeof(hostbuf), &stat_path, &stat_mnt);
+                 if (rr < 0) return rr;
+-                int use_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
+-                    ? host_dirfd_for_resolved() : host_dirfd;
+-                int mac_flags = translate_at_flags(flags);
+-                if (fstatat(use_dirfd, stat_path, &mac_st, mac_flags) < 0)
+-                    return linux_errno();
+-                chrdev_stat_at(use_dirfd, stat_path, mac_flags, &mac_st);
+-                if (hl_container_vcred_active() &&
+-                    !(stat_mnt && (stat_mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) &&
+-                    vowner_stat_eligible(&mac_st)) {
+-                    if (vowner_cache_lookup(&mac_st, &vowner_cached_uid, &vowner_cached_gid)) {
+-                        vowner_cached = 1;
+-                    } else {
+-                        const char *full = vowner_make_host_path(
+-                            use_dirfd, stat_path, vowner_path_buf, sizeof(vowner_path_buf));
+-                        if (full && !vowner_path_skip(full)) {
+-                            if (full != vowner_path_buf) {
+-                                snprintf(vowner_path_buf, sizeof(vowner_path_buf), "%s", full);
+-                                vowner_path = vowner_path_buf;
+-                            } else {
+-                                vowner_path = full;
++                if (stat_mnt && (stat_mnt->flags & HL_MOUNT_VIRTUAL) &&
++                    hl_vfs_is_synthetic_dir(stat_path)) {
++                    /* Mount-ancestor directories ("/", "/run", "/run/user") exist
++                     * only in the mount table and have no host directory to stat. */
++                    vdir_init_stat(stat_path, &mac_st);
++                } else {
++                    int use_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
++                        ? host_dirfd_for_resolved() : host_dirfd;
++                    int mac_flags = translate_at_flags(flags);
++                    if (fstatat(use_dirfd, stat_path, &mac_st, mac_flags) < 0)
++                        return linux_errno();
++                    chrdev_stat_at(use_dirfd, stat_path, mac_flags, &mac_st);
++                    if (hl_container_vcred_active() &&
++                        !(stat_mnt && (stat_mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) &&
++                        vowner_stat_eligible(&mac_st)) {
++                        if (vowner_cache_lookup(&mac_st, &vowner_cached_uid, &vowner_cached_gid)) {
++                            vowner_cached = 1;
++                        } else {
++                            const char *full = vowner_make_host_path(
++                                use_dirfd, stat_path, vowner_path_buf, sizeof(vowner_path_buf));
++                            if (full && !vowner_path_skip(full)) {
++                                if (full != vowner_path_buf) {
++                                    snprintf(vowner_path_buf, sizeof(vowner_path_buf), "%s", full);
++                                    vowner_path = vowner_path_buf;
++                                } else {
++                                    vowner_path = full;
++                                }
+                             }
+                         }
+                     }
+@@ -1823,8 +1834,21 @@
+
+     char hostbuf[LINUX_PATH_MAX];
+     const char *fs_path = NULL;
++    const hl_mount_t *fs_mnt = NULL;
+     int rr = resolve_path_for_op(LINUX_AT_FDCWD, path, 0, hostbuf,
+-                                 sizeof(hostbuf), &fs_path, NULL);
++                                 sizeof(hostbuf), &fs_path, &fs_mnt);
++    if (rr == 0 && fs_mnt && (fs_mnt->flags & HL_MOUNT_VIRTUAL) &&
++        hl_vfs_is_synthetic_dir(fs_path)) {
++        linux_statfs_t lin_st;
++        memset(&lin_st, 0, sizeof(lin_st));
++        lin_st.f_type = has_ct_fstype ? (int64_t)ct_fstype : 0x01021994 /* TMPFS_MAGIC */;
++        lin_st.f_bsize = 4096;
++        lin_st.f_frsize = 4096;
++        lin_st.f_namelen = 255;
++        if (guest_write(g, buf_gva, &lin_st, sizeof(lin_st)) < 0)
++            return -LINUX_EFAULT;
++        return 0;
++    }
+     struct statfs mac_st;
+     if (rr == 0 && fs_path && statfs(fs_path, &mac_st) == 0) {
+         linux_statfs_t lin_st;
+@@ -2068,6 +2092,11 @@
+         int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf, sizeof(hostbuf),
+                                      &statx_path, &stat_mnt);
+         if (rr < 0) return rr;
++        if (stat_mnt && (stat_mnt->flags & HL_MOUNT_VIRTUAL) &&
++            hl_vfs_is_synthetic_dir(statx_path)) {
++            vdir_init_stat(statx_path, &mac_st);
++            goto statx_have_stat;
++        }
+         if (hl_vfs_mode() == HL_FS_ROOTED)
+             host_dirfd = host_dirfd_for_resolved();
+         int mac_flags = translate_at_flags(flags);
+@@ -2892,6 +2921,9 @@
+     int rr = resolve_path_for_op_ex(dirfd, path, 0, 0, hostbuf, sizeof(hostbuf),
+                                  &read_path, &rl_mnt);
+     if (rr < 0) return rr;
++    if (rl_mnt && (rl_mnt->flags & HL_MOUNT_VIRTUAL) &&
++        hl_vfs_is_synthetic_dir(read_path))
++        return -LINUX_EINVAL;
+     int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
+         ? host_dirfd_for_resolved()
+         : ((dirfd == LINUX_AT_FDCWD) ? AT_FDCWD : fs_fd_pin(&fd_scope, dirfd));
+@@ -3326,6 +3358,9 @@
+     int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf, sizeof(hostbuf),
+                                  &check_path, &acc_mnt);
+     if (rr < 0) return rr;
++    if (acc_mnt && (acc_mnt->flags & HL_MOUNT_VIRTUAL) &&
++        hl_vfs_is_synthetic_dir(check_path))
++        return (mode & W_OK) ? -LINUX_EACCES : 0;
+
+     int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
+         ? host_dirfd_for_resolved()
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -73,6 +73,52 @@
+ #include <sys/file.h>   /* flock */
+ #include <stddef.h>
+
++/* Darwin IPv4/IPv6 socket option and cmsg constants (macOS SDK <netinet/in.h>
++ * and <netinet6/in6.h>, RFC 3542 ABI). Using explicit values avoids RFC 2292
++ * fallback macros when __APPLE_USE_RFC_3542 is not defined. */
++#define HL_DARWIN_IP_TOS            3
++#define HL_DARWIN_IP_TTL            4
++#define HL_DARWIN_IP_RECVTTL        24
++#define HL_DARWIN_IP_PKTINFO        26
++#define HL_DARWIN_IP_RECVTOS        27
++#define HL_DARWIN_IP_DONTFRAG       28
++
++#define HL_DARWIN_IPV6_UNICAST_HOPS 4
++#define HL_DARWIN_IPV6_2292PKTINFO  19
++#define HL_DARWIN_IPV6_2292HOPLIMIT 20
++#define HL_DARWIN_IPV6_V6ONLY       27
++#define HL_DARWIN_IPV6_RECVTCLASS   35
++#define HL_DARWIN_IPV6_TCLASS       36
++#define HL_DARWIN_IPV6_RECVHOPLIMIT 37
++#define HL_DARWIN_IPV6_3542PKTINFO  46
++#define HL_DARWIN_IPV6_3542HOPLIMIT 47
++#define HL_DARWIN_IPV6_RECVPKTINFO  61
++#define HL_DARWIN_IPV6_DONTFRAG     62
++
++/* Linux IPv4/IPv6 socket option and cmsg constants */
++#define HL_LINUX_IP_TOS             1
++#define HL_LINUX_IP_TTL             2
++#define HL_LINUX_IP_PKTINFO         8
++#define HL_LINUX_IP_RECVTTL         12
++#define HL_LINUX_IP_RECVTOS         13
++#define HL_LINUX_IPV6_RECVPKTINFO   49
++#define HL_LINUX_IPV6_PKTINFO       50
++#define HL_LINUX_IPV6_RECVHOPLIMIT  51
++#define HL_LINUX_IPV6_HOPLIMIT      52
++#define HL_LINUX_IPV6_DONTFRAG      62
++#define HL_LINUX_IPV6_RECVTCLASS    66
++#define HL_LINUX_IPV6_TCLASS        67
++#define HL_LINUX_MSG_WAITFORONE     0x10000
++
++static int host_sock_is_ipv6(int host_fd) {
++    struct sockaddr_storage ss;
++    socklen_t sl = sizeof(ss);
++    if (getsockname(host_fd, (struct sockaddr *)&ss, &sl) == 0 &&
++        ss.ss_family == AF_INET6)
++        return 1;
++    return 0;
++}
++
+ /* ---------- Address family translation ---------- */
+
+ static int translate_af_to_mac(int linux_af) {
+@@ -1843,29 +1889,45 @@
+     } else if (level == LINUX_IPPROTO_IP) {
+         mac_level = IPPROTO_IP;
+         switch (optname) {
+-        case LINUX_IP_TOS:          mac_optname = IP_TOS; break;
+-        case 2 /* IP_TTL */:        mac_optname = IP_TTL; break;
+-        case 8 /* IP_PKTINFO */:    mac_optname = IP_PKTINFO; break;
+-        case LINUX_IP_MTU_DISCOVER:
++        case LINUX_IP_TOS:          mac_optname = HL_DARWIN_IP_TOS; break;
++        case HL_LINUX_IP_TTL:       mac_optname = HL_DARWIN_IP_TTL; break;
++        case HL_LINUX_IP_PKTINFO:   mac_optname = HL_DARWIN_IP_PKTINFO; break;
++        case HL_LINUX_IP_RECVTTL:   mac_optname = HL_DARWIN_IP_RECVTTL; break;
++        case HL_LINUX_IP_RECVTOS:   mac_optname = HL_DARWIN_IP_RECVTOS; break;
++        case LINUX_IP_MTU_DISCOVER: {
++            int pmtu = 0;
++            if (optlen >= sizeof(int) && guest_read(g, optval_gva, &pmtu, sizeof(pmtu)) < 0)
++                return -LINUX_EFAULT;
++            int df = (pmtu == 2 || pmtu == 3) ? 1 : 0; /* IP_PMTUDISC_DO / PROBE */
++            (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_DONTFRAG, &df, sizeof(df));
++            return 0;
++        }
+         case 11 /* IP_RECVERR */:   /* Never collide with Darwin IP_MULTICAST_LOOP (11) */
+         case 19 /* IP_TRANSPARENT */:
+             return 0;
+-        case 13 /* IP_RECVTOS */:   /* Never collide with Darwin IP_DROP_MEMBERSHIP (13) */
+-            return -LINUX_ENOPROTOOPT;
+         default: break;
+         }
+     } else if (level == LINUX_IPPROTO_IPV6) {
+         mac_level = IPPROTO_IPV6;
+         switch (optname) {
+-        case LINUX_IPV6_V6ONLY:          mac_optname = IPV6_V6ONLY; break;
+-        case 16 /* IPV6_UNICAST_HOPS */: mac_optname = IPV6_UNICAST_HOPS; break;
+-        case 49 /* IPV6_RECVPKTINFO */:  mac_optname = IPV6_RECVPKTINFO; break;
+-        case 67 /* IPV6_TCLASS */:       mac_optname = IPV6_TCLASS; break;
+-        case 23 /* IPV6_MTU_DISCOVER */: /* Never collide with Darwin IPV6_2292DSTOPTS (23 -> EPERM) */
++        case LINUX_IPV6_V6ONLY:          mac_optname = HL_DARWIN_IPV6_V6ONLY; break;
++        case 16 /* IPV6_UNICAST_HOPS */: mac_optname = HL_DARWIN_IPV6_UNICAST_HOPS; break;
++        case HL_LINUX_IPV6_RECVPKTINFO:  mac_optname = HL_DARWIN_IPV6_RECVPKTINFO; break;
++        case HL_LINUX_IPV6_RECVHOPLIMIT: mac_optname = HL_DARWIN_IPV6_RECVHOPLIMIT; break;
++        case HL_LINUX_IPV6_DONTFRAG:     mac_optname = HL_DARWIN_IPV6_DONTFRAG; break;
++        case HL_LINUX_IPV6_RECVTCLASS:   mac_optname = HL_DARWIN_IPV6_RECVTCLASS; break;
++        case HL_LINUX_IPV6_TCLASS:       mac_optname = HL_DARWIN_IPV6_TCLASS; break;
++        case 23 /* IPV6_MTU_DISCOVER */: {
++            /* Never collide with Darwin IPV6_2292DSTOPTS (23 -> EPERM) */
++            int pmtu = 0;
++            if (optlen >= sizeof(int) && guest_read(g, optval_gva, &pmtu, sizeof(pmtu)) < 0)
++                return -LINUX_EFAULT;
++            int df = (pmtu == 2 || pmtu == 3) ? 1 : 0;
++            (void)setsockopt(host_fd, IPPROTO_IPV6, HL_DARWIN_IPV6_DONTFRAG, &df, sizeof(df));
++            return 0;
++        }
+         case 25 /* IPV6_RECVERR */:      /* Never collide with Darwin IPV6_DONTFRAG */
+             return 0;
+-        case 66 /* IPV6_RECVTCLASS */:
+-            return -LINUX_ENOPROTOOPT;
+         default: break;
+         }
+     } else if (level == LINUX_IPPROTO_UDP) {
+@@ -1885,6 +1947,17 @@
+
+     if (setsockopt(host_fd, mac_level, mac_optname, optval,
+                    (socklen_t)optlen) < 0) {
++        /* Linux QUIC stacks (quinn_udp / neqo_glue) set IPPROTO_IP options
++         * (IP_RECVTOS / IP_PKTINFO / IP_RECVTTL) on dual-stack AF_INET6
++         * sockets. XNU may reject IPPROTO_IP on AF_INET6 with EINVAL or
++         * ENOPROTOOPT; treat as best-effort so dual-stack init succeeds. */
++        if (level == LINUX_IPPROTO_IP &&
++            (optname == HL_LINUX_IP_RECVTOS || optname == HL_LINUX_IP_PKTINFO ||
++             optname == HL_LINUX_IP_RECVTTL) &&
++            (errno == EINVAL || errno == ENOPROTOOPT) &&
++            host_sock_is_ipv6(host_fd)) {
++            return 0;
++        }
+         if (hl_verbose)
+             fprintf(stderr, "hl: setsockopt(fd=%d, level=%d/%d, opt=%d/%d, len=%u): %s\n",
+                     fd, level, mac_level, optname, mac_optname, optlen, strerror(errno));
+@@ -2084,16 +2157,26 @@
+     } else if (level == LINUX_IPPROTO_IP) {
+         mac_level = IPPROTO_IP;
+         switch (optname) {
+-        case LINUX_IP_TOS:       mac_optname = IP_TOS; break;
+-        case 2 /* IP_TTL */:     mac_optname = IP_TTL; break;
+-        case 8 /* IP_PKTINFO */: mac_optname = IP_PKTINFO; break;
++        case LINUX_IP_TOS:        mac_optname = HL_DARWIN_IP_TOS; break;
++        case HL_LINUX_IP_TTL:     mac_optname = HL_DARWIN_IP_TTL; break;
++        case HL_LINUX_IP_PKTINFO: mac_optname = HL_DARWIN_IP_PKTINFO; break;
++        case HL_LINUX_IP_RECVTTL: mac_optname = HL_DARWIN_IP_RECVTTL; break;
++        case HL_LINUX_IP_RECVTOS: mac_optname = HL_DARWIN_IP_RECVTOS; break;
+         case LINUX_IP_MTU_DISCOVER:
+         case 11 /* IP_RECVERR */:
+         case 19 /* IP_TRANSPARENT */: {
+             uint32_t guest_optlen_val;
+             if (guest_read(g, optlen_gva, &guest_optlen_val, 4) < 0)
+                 return -LINUX_EFAULT;
+-            int val = (optname == LINUX_IP_MTU_DISCOVER) ? 1 : 0;
++            int val = 0;
++            if (optname == LINUX_IP_MTU_DISCOVER) {
++                int df = 0;
++                socklen_t dfl = sizeof(df);
++                if (getsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_DONTFRAG, &df, &dfl) == 0 && df)
++                    val = 2; /* IP_PMTUDISC_DO */
++                else
++                    val = 1; /* IP_PMTUDISC_WANT */
++            }
+             uint32_t actual = sizeof(val);
+             uint32_t write_len = guest_optlen_val < actual ? guest_optlen_val : actual;
+             if (write_len > 0 && guest_write(g, optval_gva, &val, write_len) < 0)
+@@ -2102,23 +2185,32 @@
+                 return -LINUX_EFAULT;
+             return 0;
+         }
+-        case 13 /* IP_RECVTOS */:
+-            return -LINUX_ENOPROTOOPT;
+         default: break;
+         }
+     } else if (level == LINUX_IPPROTO_IPV6) {
+         mac_level = IPPROTO_IPV6;
+         switch (optname) {
+-        case LINUX_IPV6_V6ONLY:          mac_optname = IPV6_V6ONLY; break;
+-        case 16 /* IPV6_UNICAST_HOPS */: mac_optname = IPV6_UNICAST_HOPS; break;
+-        case 49 /* IPV6_RECVPKTINFO */:  mac_optname = IPV6_RECVPKTINFO; break;
+-        case 67 /* IPV6_TCLASS */:       mac_optname = IPV6_TCLASS; break;
++        case LINUX_IPV6_V6ONLY:          mac_optname = HL_DARWIN_IPV6_V6ONLY; break;
++        case 16 /* IPV6_UNICAST_HOPS */: mac_optname = HL_DARWIN_IPV6_UNICAST_HOPS; break;
++        case HL_LINUX_IPV6_RECVPKTINFO:  mac_optname = HL_DARWIN_IPV6_RECVPKTINFO; break;
++        case HL_LINUX_IPV6_RECVHOPLIMIT: mac_optname = HL_DARWIN_IPV6_RECVHOPLIMIT; break;
++        case HL_LINUX_IPV6_DONTFRAG:     mac_optname = HL_DARWIN_IPV6_DONTFRAG; break;
++        case HL_LINUX_IPV6_RECVTCLASS:   mac_optname = HL_DARWIN_IPV6_RECVTCLASS; break;
++        case HL_LINUX_IPV6_TCLASS:       mac_optname = HL_DARWIN_IPV6_TCLASS; break;
+         case 23 /* IPV6_MTU_DISCOVER */:
+         case 25 /* IPV6_RECVERR */: {
+             uint32_t guest_optlen_val;
+             if (guest_read(g, optlen_gva, &guest_optlen_val, 4) < 0)
+                 return -LINUX_EFAULT;
+-            int val = (optname == 23) ? 1 : 0;
++            int val = 0;
++            if (optname == 23) {
++                int df = 0;
++                socklen_t dfl = sizeof(df);
++                if (getsockopt(host_fd, IPPROTO_IPV6, HL_DARWIN_IPV6_DONTFRAG, &df, &dfl) == 0 && df)
++                    val = 2; /* IPV6_PMTUDISC_DO */
++                else
++                    val = 1; /* IPV6_PMTUDISC_WANT */
++            }
+             uint32_t actual = sizeof(val);
+             uint32_t write_len = guest_optlen_val < actual ? guest_optlen_val : actual;
+             if (write_len > 0 && guest_write(g, optval_gva, &val, write_len) < 0)
+@@ -2127,8 +2219,6 @@
+                 return -LINUX_EFAULT;
+             return 0;
+         }
+-        case 66 /* IPV6_RECVTCLASS */:
+-            return -LINUX_ENOPROTOOPT;
+         default: break;
+         }
+     } else if (level == LINUX_IPPROTO_UDP) {
+@@ -2372,13 +2462,72 @@
+                 lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
+                 continue;
+             }
+-            /* Translate SOL_SOCKET (Linux=1 → macOS=0xFFFF) */
++            /* Translate cmsg level/type from Linux to Darwin. */
+             int mac_level = (lcmsg_level == 1) ? SOL_SOCKET : lcmsg_level;
+             int mac_type = lcmsg_type;
++            int32_t widen_int = 0;
+
+             int native_fds[HL_WC_SCM_NATIVE_MAX]; unsigned native_count = 0;
+             const void *data_src = linux_ctrl + lpos + 16;
+             size_t native_data_len = ldata_len;
++            if (lcmsg_level == LINUX_IPPROTO_IP) {
++                mac_level = IPPROTO_IP;
++                if (lcmsg_type == HL_LINUX_IP_TOS) {
++                    /* XNU ip_setpktopts rejects IP_TOS as a sendmsg cmsg;
++                     * apply via setsockopt(IP_TOS) best-effort and omit cmsg. */
++                    int tos = 0;
++                    if (ldata_len >= sizeof(int32_t)) {
++                        int32_t v = 0;
++                        memcpy(&v, data_src, sizeof(v));
++                        tos = (int)v;
++                    } else if (ldata_len >= 1) {
++                        tos = (int)(*(const uint8_t *)data_src);
++                    }
++                    (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_TOS, &tos, sizeof(tos));
++                    lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
++                    continue;
++                } else if (lcmsg_type == HL_LINUX_IP_TTL) {
++                    int ttl = 0;
++                    if (ldata_len >= sizeof(int32_t)) {
++                        int32_t v = 0;
++                        memcpy(&v, data_src, sizeof(v));
++                        ttl = (int)v;
++                    } else if (ldata_len >= 1) {
++                        ttl = (int)(*(const uint8_t *)data_src);
++                    }
++                    (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_TTL, &ttl, sizeof(ttl));
++                    lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
++                    continue;
++                } else if (lcmsg_type == HL_LINUX_IP_PKTINFO) {
++                    mac_type = HL_DARWIN_IP_PKTINFO;
++                }
++            } else if (lcmsg_level == LINUX_IPPROTO_IPV6) {
++                mac_level = IPPROTO_IPV6;
++                if (lcmsg_type == HL_LINUX_IPV6_PKTINFO) {
++                    mac_type = HL_DARWIN_IPV6_3542PKTINFO;
++                } else if (lcmsg_type == HL_LINUX_IPV6_HOPLIMIT) {
++                    mac_type = HL_DARWIN_IPV6_3542HOPLIMIT;
++                    if (ldata_len == 1) {
++                        widen_int = (int32_t)(*(const uint8_t *)data_src);
++                        data_src = &widen_int;
++                        native_data_len = sizeof(widen_int);
++                    }
++                } else if (lcmsg_type == HL_LINUX_IPV6_TCLASS) {
++                    mac_type = HL_DARWIN_IPV6_TCLASS;
++                    if (ldata_len == 1) {
++                        widen_int = (int32_t)(*(const uint8_t *)data_src);
++                        data_src = &widen_int;
++                        native_data_len = sizeof(widen_int);
++                    }
++                } else if (lcmsg_type == HL_LINUX_IPV6_DONTFRAG) {
++                    mac_type = HL_DARWIN_IPV6_DONTFRAG;
++                    if (ldata_len == 1) {
++                        widen_int = (int32_t)(*(const uint8_t *)data_src);
++                        data_src = &widen_int;
++                        native_data_len = sizeof(widen_int);
++                    }
++                }
++            }
+             if (mac_level == SOL_SOCKET && mac_type == SCM_RIGHTS) {
+                 if (ldata_len % sizeof(int)) return -LINUX_EINVAL;
+                 if (hl_wc_socket_transfer(host_fd, description, data_src, (unsigned)(ldata_len / sizeof(int)),
+@@ -2717,6 +2866,11 @@
+             int received_fds[HL_WC_SCM_NATIVE_MAX]; unsigned received_count = 0;
+             int rights = cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS;
+             const void *data_src = CMSG_DATA(cmsg);
++            int32_t llevel = (cmsg->cmsg_level == SOL_SOCKET) ? 1 : cmsg->cmsg_level;
++            int32_t ltype = cmsg->cmsg_type;
++            uint8_t tos_byte = 0;
++            int32_t widen_int = 0;
++
+             if (rights) {
+                 if (data_len % sizeof(int) || data_len / sizeof(int) > HL_WC_SCM_NATIVE_MAX) return -LINUX_EIO;
+                 if (hl_wc_socket_receive(host_fd, (int *)CMSG_DATA(cmsg), (unsigned)(data_len / sizeof(int)),
+@@ -2724,6 +2878,60 @@
+                     seqpacket || hl_wc_socket_is_same_runtime_of(description), &received) < 0) return linux_errno();
+                 data_len = received_count * sizeof(int);
+                 data_src = received_fds;
++            } else if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
++                /* Darwin timestamp type 2 is never Linux credentials type 2. */
++                ltype = 29; /* Linux SCM_TIMESTAMP */
++            } else if (cmsg->cmsg_level == IPPROTO_IP) {
++                llevel = LINUX_IPPROTO_IP;
++                if (cmsg->cmsg_type == HL_DARWIN_IP_RECVTOS ||
++                    cmsg->cmsg_type == HL_DARWIN_IP_TOS) {
++                    /* Linux delivers IP_TOS (1) as a 1-byte u8. */
++                    ltype = HL_LINUX_IP_TOS;
++                    if (data_len >= sizeof(int32_t)) {
++                        int32_t v = 0;
++                        memcpy(&v, data_src, sizeof(v));
++                        tos_byte = (uint8_t)v;
++                        data_src = &tos_byte;
++                        data_len = 1;
++                    } else if (data_len >= 1) {
++                        tos_byte = *(const uint8_t *)data_src;
++                        data_src = &tos_byte;
++                        data_len = 1;
++                    }
++                } else if (cmsg->cmsg_type == HL_DARWIN_IP_PKTINFO) {
++                    ltype = HL_LINUX_IP_PKTINFO;
++                } else if (cmsg->cmsg_type == HL_DARWIN_IP_RECVTTL ||
++                           cmsg->cmsg_type == HL_DARWIN_IP_TTL) {
++                    ltype = HL_LINUX_IP_TTL;
++                    if (data_len == 1) {
++                        widen_int = (int32_t)(*(const uint8_t *)data_src);
++                        data_src = &widen_int;
++                        data_len = sizeof(widen_int);
++                    }
++                }
++            } else if (cmsg->cmsg_level == IPPROTO_IPV6) {
++                llevel = LINUX_IPPROTO_IPV6;
++                if (cmsg->cmsg_type == HL_DARWIN_IPV6_3542PKTINFO ||
++                    cmsg->cmsg_type == HL_DARWIN_IPV6_2292PKTINFO) {
++                    ltype = HL_LINUX_IPV6_PKTINFO;
++                } else if (cmsg->cmsg_type == HL_DARWIN_IPV6_3542HOPLIMIT ||
++                           cmsg->cmsg_type == HL_DARWIN_IPV6_2292HOPLIMIT) {
++                    ltype = HL_LINUX_IPV6_HOPLIMIT;
++                    if (data_len == 1) {
++                        widen_int = (int32_t)(*(const uint8_t *)data_src);
++                        data_src = &widen_int;
++                        data_len = sizeof(widen_int);
++                    }
++                } else if (cmsg->cmsg_type == HL_DARWIN_IPV6_TCLASS ||
++                           cmsg->cmsg_type == HL_DARWIN_IPV6_RECVTCLASS) {
++                    /* Linux delivers IPV6_TCLASS (67) as a 4-byte int. */
++                    ltype = HL_LINUX_IPV6_TCLASS;
++                    if (data_len == 1) {
++                        widen_int = (int32_t)(*(const uint8_t *)data_src);
++                        data_src = &widen_int;
++                        data_len = sizeof(widen_int);
++                    }
++                }
+             }
+             if (data_len > sizeof(linux_ctrl) - 16) return -LINUX_EIO;
+             if (rights) {
+@@ -2756,14 +2964,6 @@
+                 continue;
+             }
+
+-            /* Translate SOL_SOCKET (macOS=0xFFFF → Linux=1) */
+-            int32_t llevel = (cmsg->cmsg_level == SOL_SOCKET) ? 1
+-                             : cmsg->cmsg_level;
+-            int32_t ltype = cmsg->cmsg_type;
+-            /* Darwin timestamp type2 is never Linux credentials type2. */
+-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP)
+-                ltype = 29; /* Linux SCM_TIMESTAMP */
+-
+             /* Build Linux cmsghdr */
+             memset(linux_ctrl + lpos, 0, lcmsg_space);
+             memcpy(linux_ctrl + lpos, &lcmsg_len, 8);
+@@ -2845,10 +3045,15 @@
+     if (vlen == 0) return 0;
+     if (vlen > 1024) vlen = 1024;
+
++    int waitforone = (flags & HL_LINUX_MSG_WAITFORONE) != 0;
++    int base_flags = flags & ~HL_LINUX_MSG_WAITFORONE;
+     unsigned int received = 0;
+     for (unsigned int i = 0; i < vlen; i++) {
+         uint64_t hdr_gva = mmsg_gva + (uint64_t)i * LINUX_MMSGHDR_SIZE;
+-        int64_t ret = sys_recvmsg(g, fd, hdr_gva, flags);
++        int call_flags = (waitforone && received > 0)
++            ? (base_flags | 0x40 /* LINUX_MSG_DONTWAIT */)
++            : base_flags;
++        int64_t ret = sys_recvmsg(g, fd, hdr_gva, call_flags);
+         if (ret < 0) {
+             return received > 0 ? (int64_t)received : ret;
+         }

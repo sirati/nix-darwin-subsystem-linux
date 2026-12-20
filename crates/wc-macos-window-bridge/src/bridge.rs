@@ -3,7 +3,7 @@
 //! `AXObserver`/`NSWorkspace` native macOS observation, Mode A `HoleGeometryUpdate`
 //! emission, and on-demand zero-copy ScreenCaptureKit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::RawFd;
 use std::time::Instant;
@@ -29,16 +29,15 @@ pub enum RenderMode {
 }
 
 impl RenderMode {
-    pub fn route(bundle: &str, granted: bool, blank: bool) -> Self {
-        const DIRECT: [&str; 4] = [
-            "com.apple.Safari",
-            "com.apple.TV",
-            "com.apple.Music",
-            "com.apple.QuickTimePlayerX",
-        ];
+    /// Route a macOS bundle ID to its presentation mode.
+    ///
+    /// ZERO hole-punching by default: ALL macOS apps (including normal Safari)
+    /// default to [`Self::ZeroCopyScreenCapture`]. Only explicitly opted-in DRM
+    /// sessions (`drm_opt_in == true`) enter [`Self::HolePunchDirect`].
+    pub fn route(bundle: &str, drm_opt_in: bool) -> Self {
         if bundle == "org.waycompose.EmbeddedWebView" || bundle == crate::macos_ax::WEBKIT_ID {
             Self::EmbeddedWebView
-        } else if blank || !granted || DIRECT.iter().any(|id| id.eq_ignore_ascii_case(bundle)) {
+        } else if drm_opt_in {
             Self::HolePunchDirect
         } else {
             Self::ZeroCopyScreenCapture
@@ -57,8 +56,11 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     reconciler: WindowReconciler,
     windows: HashMap<u32, TrackedMacWindow>,
     app_id_index: HashMap<String, u32>,
-    launched: std::collections::HashSet<String>,
-    fallback: std::collections::HashSet<u32>,
+    launched: HashSet<String>,
+    drm_hole_punch_bundles: HashSet<String>,
+    drm_hole_punch_windows: HashSet<u32>,
+    drm_hole_punch_pids: HashSet<i32>,
+    capture_paused_errors: HashSet<u32>,
     capturing: HashMap<u32, (i32, i32)>,
     recording_active: bool,
     overview_active: bool,
@@ -85,7 +87,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             windows: HashMap::new(),
             app_id_index: HashMap::new(),
             launched: Default::default(),
-            fallback: Default::default(),
+            drm_hole_punch_bundles: Default::default(),
+            drm_hole_punch_windows: Default::default(),
+            drm_hole_punch_pids: Default::default(),
+            capture_paused_errors: Default::default(),
             capturing: Default::default(),
             recording_active: false,
             overview_active: false,
@@ -191,10 +196,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             .filter_map(|id| {
                 let win = self.windows.get(&id)?;
                 let csd_h = self.csd_header_height_for(id);
-                Some(win.hole_geometry_update(
-                    self.overview_active || self.capturing.contains_key(&id),
-                    csd_h,
-                ))
+                let hide_hole = self.overview_active || !self.window_uses_hole(id);
+                Some(win.hole_geometry_update(hide_hole, csd_h))
             })
             .collect()
     }
@@ -248,14 +251,12 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     }
 
     fn emit_hole_update_if_changed(&mut self, cg_window_id: u32) {
+        let csd_h = self.csd_header_height_for(cg_window_id);
+        let hide_hole = self.overview_active || !self.window_uses_hole(cg_window_id);
         let Some(win) = self.windows.get(&cg_window_id) else {
             return;
         };
-        let csd_h = self.csd_header_height_for(cg_window_id);
-        let update = win.hole_geometry_update(
-            self.overview_active || self.capturing.contains_key(&cg_window_id),
-            csd_h,
-        );
+        let update = win.hole_geometry_update(hide_hole, csd_h);
         if self.last_emitted_holes.get(&cg_window_id) == Some(&update) {
             return;
         }
@@ -342,7 +343,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
         }
         self.last_emitted_holes.remove(&cg_window_id);
-        self.fallback.remove(&cg_window_id);
+        self.drm_hole_punch_windows.remove(&cg_window_id);
+        self.capture_paused_errors.remove(&cg_window_id);
         self.capturing.remove(&cg_window_id);
 
         // Emit a final hidden hole update so `wc-compositor` immediately punches
@@ -374,24 +376,103 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         Ok(())
     }
 
-    pub fn render_mode(&self, id: u32) -> Option<RenderMode> {
-        let w = self.windows.get(&id)?;
-        let mode = RenderMode::route(&w.bundle_id, true, self.fallback.contains(&id));
-        if mode == RenderMode::ZeroCopyScreenCapture {
-            // The owned Cocoa fixture is explicitly toggled by set_recording.
-            // Its backend can supply a test frame without screen recording access.
-            let enabled = if self.mac_backend.is_in_process_window(id) {
-                self.recording_active
-            } else {
-                self.capture_backend
-                    .permission()
-                    .unwrap_or(self.recording_active)
-            };
-            if !enabled {
-                return Some(RenderMode::HolePunchDirect);
+    /// Explicitly opt a bundle ID (e.g. `"com.apple.Safari"` for DRM playback)
+    /// into or out of hole-punch cutout mode.
+    pub fn set_drm_hole_punch_bundle(&mut self, bundle_id: &str, enabled: bool) -> io::Result<()> {
+        let key = bundle_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        if enabled {
+            self.drm_hole_punch_bundles.insert(key);
+        } else {
+            self.drm_hole_punch_bundles.remove(&key);
+        }
+        self.reapply_presentation_for_all()
+    }
+
+    /// Explicitly opt a single `CGWindowID` into or out of DRM hole-punch mode.
+    pub fn set_drm_hole_punch_window(&mut self, cg_window_id: u32, enabled: bool) -> io::Result<()> {
+        if enabled {
+            self.drm_hole_punch_windows.insert(cg_window_id);
+        } else {
+            self.drm_hole_punch_windows.remove(&cg_window_id);
+        }
+        self.capture_paused_errors.remove(&cg_window_id);
+        if self.windows.contains_key(&cg_window_id) {
+            self.refresh_capture(cg_window_id)?;
+            self.emit_hole_update_if_changed(cg_window_id);
+        }
+        Ok(())
+    }
+
+    /// Explicitly opt all windows of a native macOS PID into or out of DRM hole-punch mode.
+    pub fn set_drm_hole_punch_pid(&mut self, host_pid: i32, enabled: bool) -> io::Result<()> {
+        if host_pid <= 0 {
+            return Ok(());
+        }
+        if enabled {
+            self.drm_hole_punch_pids.insert(host_pid);
+        } else {
+            self.drm_hole_punch_pids.remove(&host_pid);
+        }
+        self.reapply_presentation_for_all()
+    }
+
+    /// True iff `cg_window_id` has been explicitly opted into DRM hole-punch cutout mode.
+    pub fn is_drm_hole_punch(&self, cg_window_id: u32) -> bool {
+        let Some(w) = self.windows.get(&cg_window_id) else {
+            return false;
+        };
+        self.drm_hole_punch_windows.contains(&cg_window_id)
+            || (w.host_pid > 0 && self.drm_hole_punch_pids.contains(&w.host_pid))
+            || self
+                .drm_hole_punch_bundles
+                .contains(&w.bundle_id.to_ascii_lowercase())
+    }
+
+    fn window_uses_hole(&self, id: u32) -> bool {
+        matches!(
+            self.render_mode(id),
+            Some(RenderMode::HolePunchDirect | RenderMode::EmbeddedWebView)
+        )
+    }
+
+    fn reapply_presentation_for_all(&mut self) -> io::Result<()> {
+        self.capture_paused_errors.clear();
+        for id in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.refresh_capture(id)?;
+            self.emit_hole_update_if_changed(id);
+        }
+        Ok(())
+    }
+
+    /// Stop all active ScreenCaptureKit streams (used during daemon shutdown).
+    pub fn stop_all_captures(&mut self) -> io::Result<()> {
+        self.capture_backend.stop_all()?;
+        let ids: Vec<u32> = self.capturing.drain().map(|(id, _)| id).collect();
+        for id in ids {
+            if let Some(w) = self.windows.get_mut(&id) {
+                w.render_mode = ProxyMode::NoRenderPlane;
+            }
+            if let Some(proxy) = self.proxy.as_mut() {
+                let _ = proxy.revert_to_no_render_plane(id);
             }
         }
-        Some(mode)
+        Ok(())
+    }
+
+    pub fn render_mode(&self, id: u32) -> Option<RenderMode> {
+        let w = self.windows.get(&id)?;
+        Some(RenderMode::route(&w.bundle_id, self.is_drm_hole_punch(id)))
+    }
+
+    fn effective_mode_label(&self, id: u32) -> Option<&'static str> {
+        match self.render_mode(id)? {
+            RenderMode::EmbeddedWebView => Some("embedded_webview"),
+            RenderMode::HolePunchDirect => Some("hole_punch_drm"),
+            RenderMode::ZeroCopyScreenCapture => None,
+        }
     }
 
     fn refresh_capture(&mut self, id: u32) -> io::Result<()> {
@@ -399,12 +480,16 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             return Ok(());
         };
         let size = (w.kwin_rect.width.max(1), w.kwin_rect.height.max(1));
-        let wanted = self.render_mode(id) == Some(RenderMode::ZeroCopyScreenCapture)
-            && !w.minimized
-            && w.workspace_visible;
-        #[cfg(target_os = "macos")]
+        let host_pid = w.host_pid;
+        let macos_rect = w.macos_rect;
+        let visible_for_capture = !w.minimized && w.workspace_visible;
+        let mode = self.render_mode(id);
+        let csd_h = self.csd_header_height_for(id);
+        let wanted = mode == Some(RenderMode::ZeroCopyScreenCapture)
+            && visible_for_capture
+            && !self.capture_paused_errors.contains(&id);
         if let Some(proxy) = self.proxy.as_mut() {
-            proxy.set_input_target(id, w.host_pid, w.macos_rect, self.display.scale);
+            proxy.set_input_target(id, host_pid, macos_rect, csd_h, self.display.scale);
         }
         if self
             .capturing
@@ -430,8 +515,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         .ok_or(io::ErrorKind::NotFound)?
                         .render_mode = ProxyMode::ZeroCopyScreenRecord;
                 }
-                _ => {
-                    self.fallback.insert(id);
+                Ok(CaptureStatus::PermissionDenied | CaptureStatus::Unavailable | CaptureStatus::Idle)
+                | Err(_) => {
+                    // NEVER silently fall back to HolePunchDirect: keep the window
+                    // in ZeroCopyScreenCapture with permission/unavailable status
+                    // until Screen Recording permission is granted.
                 }
             }
         }
@@ -440,6 +528,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     pub fn set_recording_active(&mut self, active: bool) -> io::Result<()> {
         self.recording_active = active;
+        self.capture_paused_errors.clear();
         for id in self.windows.keys().copied().collect::<Vec<_>>() {
             self.refresh_capture(id)?;
             self.emit_hole_update_if_changed(id);
@@ -491,6 +580,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             self.emit_all_hole_updates_if_changed();
         }
 
+        let csd_h = self.csd_header_height_for(cg_window_id);
+        let uses_hole = self.window_uses_hole(cg_window_id);
         let (host_pid, crop_top, action, focus_changed) = {
             let Some(win) = self.windows.get_mut(&cg_window_id) else {
                 return Err(io::Error::new(
@@ -512,14 +603,26 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
             let host_pid = win.host_pid;
             let crop_top = win.crop_top;
+            // Align hole-punched / embedded WebKit windows directly to the
+            // inner cutout rect below KWin's Breeze SSD titlebar or GNOME's
+            // Adwaita CSD headerbar.
+            let target_rect = if uses_hole {
+                win.hole_geometry_update(false, csd_h).content_rect
+            } else {
+                kwin_rect
+            };
             let action = self.reconciler.on_kwin_update(
                 win,
-                kwin_rect,
+                target_rect,
                 active,
                 minimized,
                 &self.display,
                 now,
             );
+            // Keep outer frame coordinates tracked alongside inner client_rect.
+            if matches!(action, ReconcileAction::ApplyToMacOs { .. }) {
+                win.kwin_rect = kwin_rect.clamped_min_size(1, 1);
+            }
             (host_pid, crop_top, action, prev_active != active)
         };
 
@@ -532,7 +635,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         } = action
         {
             if geometry_changed {
-                let target_quartz = apply_crop_top_to_quartz(quartz, crop_top);
+                let target_quartz = if uses_hole {
+                    apply_crop_top_to_quartz(quartz, crop_top)
+                } else {
+                    quartz
+                };
                 self.mac_backend
                     .set_geometry(cg_window_id, host_pid, target_quartz)?;
             }
@@ -548,6 +655,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         // Zero-polling clipboard check on focus transition.
         if focus_changed && let Some(proxy) = self.proxy.as_mut() {
             let _ = proxy.sync_host_clipboard_to_wayland();
+        }
+
+        // Clear any prior transient capture pause on resize/unminimize/focus.
+        if !minimized {
+            self.capture_paused_errors.remove(&cg_window_id);
         }
 
         self.refresh_capture(cg_window_id)?;
@@ -606,13 +718,42 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             Err(e) => return format_err_reply(&e),
         };
         match msg {
-            IpcMessage::WatchBundle { bundle_id } => {
+            IpcMessage::WatchBundle {
+                bundle_id,
+                drm_hole_punch,
+            } => {
+                if drm_hole_punch {
+                    let _ = self.set_drm_hole_punch_bundle(&bundle_id, true);
+                }
                 self.launched.insert(bundle_id.clone());
                 self.mac_backend.watch_bundle(&bundle_id);
                 match self.discover_bundle(&bundle_id, now) {
                     Ok(()) => format_ok_reply(""),
                     Err(e) => format_err_reply(&e.to_string()),
                 }
+            }
+            IpcMessage::SetDrmHolePunch {
+                bundle_id,
+                cg_window_id,
+                host_pid,
+                enabled,
+            } => {
+                if let Some(bundle) = bundle_id.as_deref()
+                    && let Err(e) = self.set_drm_hole_punch_bundle(bundle, enabled)
+                {
+                    return format_err_reply(&e.to_string());
+                }
+                if let Some(wid) = cg_window_id
+                    && let Err(e) = self.set_drm_hole_punch_window(wid, enabled)
+                {
+                    return format_err_reply(&e.to_string());
+                }
+                if let Some(pid) = host_pid
+                    && let Err(e) = self.set_drm_hole_punch_pid(pid, enabled)
+                {
+                    return format_err_reply(&e.to_string());
+                }
+                format_ok_reply(&format!("\"enabled\":{enabled}"))
             }
             IpcMessage::OpenWebKit { url } => match self.open_webkit(&url) {
                 Ok((id, pid)) => {
@@ -648,24 +789,31 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 title,
                 app_id,
                 rect,
-            } => match self.register_window(
-                cg_window_id,
-                host_pid,
-                bundle_id,
-                title,
-                app_id.as_deref(),
-                rect,
-            ) {
-                Ok(()) => {
-                    let st = self.capture_backend.status(cg_window_id).as_str();
-                    let Some(window) = self.windows.get(&cg_window_id) else {
-                        return format_err_reply("window not found");
-                    };
-                    let wjson = format_window_json(window, st);
-                    format_ok_reply(&format!("\"window\":{wjson}"))
+                drm_hole_punch,
+            } => {
+                if drm_hole_punch {
+                    self.drm_hole_punch_windows.insert(cg_window_id);
                 }
-                Err(e) => format_err_reply(&e.to_string()),
-            },
+                match self.register_window(
+                    cg_window_id,
+                    host_pid,
+                    bundle_id,
+                    title,
+                    app_id.as_deref(),
+                    rect,
+                ) {
+                    Ok(()) => {
+                        let st = self.capture_backend.status(cg_window_id).as_str();
+                        let mode_label = self.effective_mode_label(cg_window_id);
+                        let Some(window) = self.windows.get(&cg_window_id) else {
+                            return format_err_reply("window not found");
+                        };
+                        let wjson = format_window_json(window, mode_label, st);
+                        format_ok_reply(&format!("\"window\":{wjson}"))
+                    }
+                    Err(e) => format_err_reply(&e.to_string()),
+                }
+            }
             IpcMessage::UnregisterWindow { cg_window_id } => {
                 match self.unregister_window(cg_window_id) {
                     Ok(()) => format_ok_reply(""),
@@ -761,7 +909,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     .into_iter()
                     .filter_map(|id| {
                         let st = self.capture_backend.status(id).as_str();
-                        Some(format_window_json(self.windows.get(&id)?, st))
+                        let mode_label = self.effective_mode_label(id);
+                        Some(format_window_json(self.windows.get(&id)?, mode_label, st))
                     })
                     .collect();
                 format_ok_reply(&format!(
@@ -778,10 +927,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     return format_err_reply("window not found");
                 };
                 let st = self.capture_backend.status(id).as_str();
+                let mode_label = self.effective_mode_label(id);
                 let Some(window) = self.windows.get(&id) else {
                     return format_err_reply("window not found");
                 };
-                let wjson = format_window_json(window, st);
+                let wjson = format_window_json(window, mode_label, st);
                 format_ok_reply(&format!("\"window\":{wjson}"))
             }
         }
@@ -855,7 +1005,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 }
             };
             if fail {
-                self.fallback.insert(id);
+                // Stop the broken capture stream cleanly without ever turning on
+                // hole-punching for a ZeroCopyScreenCapture window.
+                self.capture_paused_errors.insert(id);
                 self.refresh_capture(id)?;
                 self.emit_hole_update_if_changed(id);
             }
@@ -895,10 +1047,15 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 quartz_rect,
                 ..
             } => {
+                let uses_hole = self.window_uses_hole(cg_window_id);
                 let Some(win) = self.windows.get_mut(&cg_window_id) else {
                     return Ok(None);
                 };
-                let content_quartz = strip_crop_top_from_quartz(quartz_rect, win.crop_top);
+                let content_quartz = if uses_hole {
+                    strip_crop_top_from_quartz(quartz_rect, win.crop_top)
+                } else {
+                    quartz_rect
+                };
                 let active = win.active;
                 let minimized = win.minimized;
                 let action = self.reconciler.on_macos_observed(
@@ -923,13 +1080,18 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 crop_top,
                 ..
             } => {
+                let uses_hole = self.window_uses_hole(cg_window_id);
                 let Some(win) = self.windows.get_mut(&cg_window_id) else {
                     return Ok(None);
                 };
                 if crop_top > 0.0 {
                     win.crop_top = crop_top;
                 }
-                let content_quartz = strip_crop_top_from_quartz(quartz_rect, win.crop_top);
+                let content_quartz = if uses_hole {
+                    strip_crop_top_from_quartz(quartz_rect, win.crop_top)
+                } else {
+                    quartz_rect
+                };
                 let active = win.active;
                 let minimized = win.minimized;
                 let action = self.reconciler.on_macos_observed(
@@ -1226,7 +1388,7 @@ mod policy_tests {
     }
 
     #[test]
-    fn watch_bundle_discovers_existing_and_late_safari_windows() {
+    fn watch_bundle_discovers_existing_and_late_safari_windows_zero_copy_by_default() {
         let now = Instant::now();
         let mut b = bridge(true);
         let mut info = crate::macos_ax::NativeWindowInfo {
@@ -1246,99 +1408,96 @@ mod policy_tests {
             now,
         );
         assert!(reply.contains("\"ok\":true"));
-        assert_eq!(b.render_mode(43), Some(RenderMode::HolePunchDirect));
+        // Normal Safari MUST default to ZeroCopyScreenCapture, NEVER HolePunchDirect!
+        assert_eq!(b.render_mode(43), Some(RenderMode::ZeroCopyScreenCapture));
+        assert!(b.capture_backend().is_capturing(43));
+        assert!(b.current_holes().iter().all(|h| !h.visible));
+
         b.handle_kwin_close(43).unwrap();
         info.cg_window_id = 44;
         b.handle_macos_event(MacOsEvent::WindowCreated { info }, &[], &[], now)
             .unwrap();
         assert_eq!(b.window(44).unwrap().app_id, "macos-com.apple.Safari");
+        assert_eq!(b.render_mode(44), Some(RenderMode::ZeroCopyScreenCapture));
     }
 
     #[test]
-    fn test_cocoa_window_follows_kwin_recording_rpcs() {
-        const APP: &str = "macos-org.waycompose.test-cocoa-window";
-        for granted in [false, true] {
-            let mut mac = MockMacWindowBackend::new();
-            mac.mark_in_process(7);
-            let mut capture = MockCaptureBackend::new();
-            capture.permission = Some(granted);
-            let mut b = WindowBridge::new(
-                DisplayGeometry {
-                    kwin_origin_x: 100.0,
-                    kwin_origin_y: 120.0,
-                    ..Default::default()
-                },
-                WindowReconciler::default(),
-                None,
-                mac,
-                capture,
-            );
-            b.register_window(
-                7,
-                42,
-                "org.waycompose.test-cocoa-window",
-                "Waycompose Test Window",
-                Some(APP),
-                Rect::new(80, 80, 480, 320),
-            )
-            .unwrap();
-            let mut rpc = |line: &str| {
-                let reply = b.handle_ipc(IpcMessage::parse_line(line), Instant::now());
-                assert!(reply.contains(r#""ok":true"#), "{reply}");
-                b.step(Instant::now()).unwrap();
-                reply
-            };
-            rpc(r#"{"cmd":"ping"}"#);
-            let list = rpc(r#"{"cmd":"list_windows"}"#);
-            assert!(list.contains(r#""render_mode":"no_render_plane""#));
-            rpc(&format!(
-                r#"{{"event":"geometry","app_id":"{APP}","x":140,"y":90,"w":640,"h":420,"active":true,"minimized":false}}"#
-            ));
-            let state = format!(r#"{{"cmd":"get_window_state","app_id":"{APP}"}}"#);
-            let moved = rpc(&state);
-            assert!(moved.contains(r#""render_mode":"no_render_plane""#));
-            assert!(
-                moved.contains(r#""macos_rect":{"x":240.00,"y":210.00"#),
-                "{moved}"
-            );
-            rpc(r#"{"cmd":"set_recording","active":true}"#);
-            let on = rpc(&state);
-            assert!(
-                on.contains(r#""render_mode":"zero_copy_screen_record""#),
-                "{on}"
-            );
-            assert!(on.contains(r#""capture_status":"active""#));
-            rpc(r#"{"cmd":"set_recording","active":false}"#);
-            let off = rpc(&state);
-            assert!(off.contains(r#""render_mode":"no_render_plane""#));
-            assert!(off.contains(r#""capture_status":"idle""#));
-            assert!(!b.is_recording_active());
-            assert_eq!(b.capture_backend().active_capture_count(), 0);
-            assert!(b.capturing.is_empty());
-            assert_eq!(b.capture_backend().stop_calls, 1);
-        }
-    }
-
-    #[test]
-    fn protected_apps_never_start_capture() {
+    fn all_macos_apps_including_safari_default_to_zero_copy_never_hole_punch() {
         for bundle in [
             "com.apple.Safari",
+            "com.apple.calculator",
+            "com.apple.TextEdit",
+            "com.apple.finder",
             "com.apple.TV",
             "com.apple.Music",
             "com.apple.QuickTimePlayerX",
         ] {
             assert_eq!(
-                RenderMode::route(bundle, true, false),
-                RenderMode::HolePunchDirect
+                RenderMode::route(bundle, false),
+                RenderMode::ZeroCopyScreenCapture,
+                "{bundle} must default to ZeroCopyScreenCapture"
+            );
+            assert_eq!(
+                RenderMode::route(bundle, true),
+                RenderMode::HolePunchDirect,
+                "{bundle} enters HolePunchDirect only when explicitly opted in"
             );
         }
         assert_eq!(
-            RenderMode::route("org.waycompose.EmbeddedWebView", false, false),
+            RenderMode::route("org.waycompose.EmbeddedWebView", false),
             RenderMode::EmbeddedWebView
         );
     }
+
     #[test]
-    fn protected_and_ordinary_windows_coexist() {
+    fn denied_permission_never_falls_back_to_hole_punch() {
+        let mut b = bridge(false);
+        b.register_window(
+            8,
+            43,
+            "com.apple.Safari",
+            "Safari",
+            None,
+            Rect::new(0, 0, 800, 600),
+        )
+        .unwrap();
+        assert_eq!(b.render_mode(7), Some(RenderMode::ZeroCopyScreenCapture));
+        assert_eq!(b.render_mode(8), Some(RenderMode::ZeroCopyScreenCapture));
+        assert_eq!(b.capture_backend().active_capture_count(), 0);
+        assert_eq!(b.capture_backend().status(8), CaptureStatus::PermissionDenied);
+        assert!(
+            b.current_holes().iter().all(|h| !h.visible),
+            "denied Screen Recording permission must NEVER punch a hole"
+        );
+        let state = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"get_window_state","cg_window_id":8}"#),
+            Instant::now(),
+        );
+        assert!(state.contains(r#""capture_status":"permission_denied""#), "{state}");
+        assert!(!state.contains("hole_punch_drm"), "{state}");
+    }
+
+    #[test]
+    fn blank_capture_error_never_falls_back_to_hole_punch() {
+        let mut b = bridge(true);
+        assert_eq!(b.render_mode(7), Some(RenderMode::ZeroCopyScreenCapture));
+        assert!(b.capture_backend().is_capturing(7));
+        assert!(!b.current_holes()[0].visible);
+
+        b.capture_backend_mut().blank = true;
+        b.step(Instant::now()).unwrap();
+        assert_eq!(
+            b.render_mode(7),
+            Some(RenderMode::ZeroCopyScreenCapture),
+            "capture errors must NEVER silently enable hole-punching"
+        );
+        assert_eq!(b.capture_backend().active_capture_count(), 0);
+        assert!(!b.current_holes()[0].visible);
+    }
+
+    #[test]
+    fn explicit_opt_in_drm_safari_enables_hole_punch_and_coexists_with_zero_copy_apps() {
+        let now = Instant::now();
         let mut b = bridge(true);
         b.register_window(
             8,
@@ -1346,37 +1505,58 @@ mod policy_tests {
             "com.apple.Safari",
             "Safari",
             None,
-            Rect::new(0, 0, 500, 300),
+            Rect::new(50, 60, 800, 600),
         )
         .unwrap();
-        b.set_recording_active(true).unwrap();
-        assert_eq!(b.capture_backend().start_calls, 1);
+        // Before opt-in: both Notes (7) and Safari (8) use ZeroCopyScreenCapture!
+        assert_eq!(b.render_mode(7), Some(RenderMode::ZeroCopyScreenCapture));
+        assert_eq!(b.render_mode(8), Some(RenderMode::ZeroCopyScreenCapture));
+        assert!(b.capture_backend().is_capturing(7));
+        assert!(b.capture_backend().is_capturing(8));
+        assert!(b.current_holes().iter().all(|h| !h.visible));
+
+        // Explicit IPC opt-in for DRM Safari hole-cutout mode.
+        let reply = b.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"set_drm_hole_punch","bundle_id":"com.apple.Safari","enabled":true}"#,
+            ),
+            now,
+        );
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        assert_eq!(b.render_mode(7), Some(RenderMode::ZeroCopyScreenCapture));
+        assert_eq!(b.render_mode(8), Some(RenderMode::HolePunchDirect));
         assert!(b.capture_backend().is_capturing(7));
         assert!(!b.capture_backend().is_capturing(8));
-        assert!(b.current_holes()[1].visible);
-        b.unregister_window(7).unwrap();
-        assert_eq!(b.capture_backend().active_capture_count(), 0);
+
+        let holes = b.current_holes();
+        assert!(!holes[0].visible, "Notes must remain non-hole-punched");
+        assert!(holes[1].visible, "DRM Safari must emit visible hole cutout");
+        assert_eq!(holes[1].content_rect, Rect::new(50, 60, 800, 600));
+
+        let state = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"get_window_state","cg_window_id":8}"#),
+            now,
+        );
+        assert!(state.contains(r#""render_mode":"hole_punch_drm""#), "{state}");
+
+        // Opt back out -> Safari seamlessly returns to ZeroCopyScreenCapture and heals hole.
+        let reply_off = b.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"set_drm_hole_punch","bundle_id":"com.apple.Safari","enabled":false}"#,
+            ),
+            now,
+        );
+        assert!(reply_off.contains("\"ok\":true"), "{reply_off}");
+        assert_eq!(b.render_mode(8), Some(RenderMode::ZeroCopyScreenCapture));
+        assert!(b.capture_backend().is_capturing(8));
+        assert!(b.current_holes().iter().all(|h| !h.visible));
     }
+
     #[test]
-    fn denied_permission_keeps_hole() {
-        let b = bridge(false);
-        assert!(b.current_holes()[0].visible);
-        assert_eq!(b.capture_backend().start_calls, 0);
-    }
-    #[test]
-    fn blank_latches_until_unregistered() {
+    fn overview_hides_and_restores_opt_in_drm_hole() {
         let mut b = bridge(true);
-        assert!(!b.current_holes()[0].visible);
-        b.capture_backend_mut().blank = true;
-        b.step(Instant::now()).unwrap();
-        b.set_recording_active(true).unwrap();
-        assert_eq!(b.render_mode(7), Some(RenderMode::HolePunchDirect));
-        assert_eq!(b.capture_backend().active_capture_count(), 0);
+        b.set_drm_hole_punch_window(7, true).unwrap();
         assert!(b.current_holes()[0].visible);
-    }
-    #[test]
-    fn overview_hides_and_restores_direct_hole() {
-        let mut b = bridge(false);
         for overview in [true, false] {
             b.apply_wm_window_state(
                 7,
@@ -1393,6 +1573,7 @@ mod policy_tests {
             assert_eq!(b.current_holes()[0].visible, !overview);
         }
     }
+
     #[test]
     fn pause_off_workspace_or_minimized() {
         let mut b = bridge(true);
@@ -1411,5 +1592,63 @@ mod policy_tests {
             .unwrap();
             assert_eq!(b.capture_backend().is_capturing(7), visible && !minimized);
         }
+    }
+    #[test]
+    fn drm_safari_alignment_applies_crop_top_and_host_origin_and_occluders() {
+        let mut mac = MockMacWindowBackend::new();
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 99,
+            host_pid: 4321,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari DRM".into(),
+            quartz_rect: crate::geometry::MacRect::new(0.0, 0.0, 900.0, 628.0),
+            crop_top: 28.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        let mut capture = MockCaptureBackend::new();
+        capture.permission = Some(true);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(200.0, 60.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            capture,
+        );
+        b.set_drm_hole_punch_bundle("com.apple.Safari", true).unwrap();
+        b.register_window(
+            99,
+            4321,
+            "com.apple.Safari",
+            "Safari DRM",
+            None,
+            Rect::new(100, 100, 900, 600),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        b.apply_wm_window_state(
+            99,
+            Rect::new(120, 80, 900, 630),
+            Some(Rect::new(120, 110, 900, 600)),
+            Some(vec![Rect::new(500, 300, 200, 150)]),
+            Some(true),
+            Some(false),
+            true,
+            false,
+            t0 + std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+        // Content cutout is (120, 110, 900, 600) inside host at (200, 60) ->
+        // content Quartz = (320, 170, 900, 600), shifted up by crop_top=28 -> (320, 142, 900, 628).
+        assert_eq!(
+            b.mac_backend().window(99).unwrap().quartz_rect,
+            crate::geometry::MacRect::new(320.0, 142.0, 900.0, 628.0)
+        );
+        let holes = b.current_holes();
+        assert_eq!(holes.len(), 1);
+        assert!(holes[0].visible);
+        assert_eq!(holes[0].content_rect, Rect::new(120, 110, 900, 600));
+        assert_eq!(holes[0].occluders, vec![Rect::new(500, 300, 200, 150)]);
     }
 }

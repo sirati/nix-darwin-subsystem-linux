@@ -172,7 +172,7 @@ impl WindowCaptureBackend for MockCaptureBackend {
         height: i32,
     ) -> io::Result<CaptureStatus> {
         self.start_calls += 1;
-        if self.permission_denied {
+        if self.permission_denied || self.permission == Some(false) {
             return Ok(CaptureStatus::PermissionDenied);
         }
         self.active.insert(
@@ -237,7 +237,7 @@ impl WindowCaptureBackend for MockCaptureBackend {
     fn status(&self, cg_window_id: u32) -> CaptureStatus {
         if self.active.contains_key(&cg_window_id) {
             CaptureStatus::Active
-        } else if self.permission_denied {
+        } else if self.permission_denied || self.permission == Some(false) {
             CaptureStatus::PermissionDenied
         } else {
             CaptureStatus::Idle
@@ -287,13 +287,11 @@ fn complete_sample(status: isize) -> Result<bool, &'static str> {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
 struct Mailbox {
     latest: std::sync::Mutex<Result<Option<CapturedFrame>, &'static str>>,
     wake: std::sync::Arc<wc_unix_ipc::WakePipe>,
 }
 
-#[cfg(any(test, target_os = "macos"))]
 impl Mailbox {
     fn send(&self, result: Result<Option<CapturedFrame>, &'static str>) {
         if let Ok(mut slot) = self.latest.lock()
@@ -310,6 +308,441 @@ impl Mailbox {
         if let Ok(mut slot) = self.latest.lock() {
             *slot = Err("capture cancelled");
         }
+    }
+}
+
+// -------------------------------------------------- Sidecar capture client ---
+
+/// Environment variable overriding the `WaycomposeHardwareHelper.app` capture
+/// sidecar Unix socket path (checked before `WC_HW_HELPER_SOCKET`).
+pub const HW_SIDECAR_SOCKET_ENV: &str = "WC_HW_SIDECAR_SOCKET";
+/// Standard hardware helper socket env var shared with `wc-macos-hw-dbus`.
+pub const HW_HELPER_SOCKET_ENV: &str = "WC_HW_HELPER_SOCKET";
+
+/// Build an ordered, deduplicated list of candidate `hw-sidecar.sock` paths
+/// for `WaycomposeHardwareHelper.app`.
+pub fn resolve_sidecar_socket_candidates(
+    session: Option<&std::path::Path>,
+    bridge_socket: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut out: Vec<PathBuf> = Vec::new();
+    for env_key in [HW_SIDECAR_SOCKET_ENV, HW_HELPER_SOCKET_ENV] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            out.push(PathBuf::from(val));
+        }
+    }
+    let mut push_from_runtime = |rt: &std::path::Path| {
+        if let Some(root) = rt.parent() {
+            out.push(root.join("run").join("hw-sidecar.sock"));
+            out.push(root.join("hw-sidecar.sock"));
+            if let Some(outer) = root.parent() {
+                out.push(outer.join("run").join("hw-sidecar.sock"));
+                out.push(outer.join("hw-sidecar.sock"));
+            }
+        }
+        out.push(rt.join("hw-sidecar.sock"));
+    };
+    if let Some(rt) = session {
+        push_from_runtime(rt);
+    }
+    if let Some(bs) = bridge_socket
+        && let Some(parent) = bs.parent()
+    {
+        push_from_runtime(parent);
+    }
+    let mut dedup = Vec::with_capacity(out.len());
+    for p in out {
+        if !dedup.contains(&p) {
+            dedup.push(p);
+        }
+    }
+    dedup
+}
+
+struct SidecarSession {
+    window_id: u32,
+    mailbox: std::sync::Arc<Mailbox>,
+    stream: std::os::unix::net::UnixStream,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SidecarSession {
+    fn stop(mut self) {
+        use std::io::Write;
+        self.mailbox.cancel();
+        let stop_cmd = format!("{{\"op\":\"capture_stop\",\"window_id\":{}}}\n", self.window_id);
+        let _ = self.stream.write_all(stop_cmd.as_bytes());
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Zero-copy ScreenCaptureKit client delegating capture streams to the single
+/// signed `WaycomposeHardwareHelper.app` companion over peer-UID-verified
+/// `hw-sidecar.sock`.
+pub struct SidecarCaptureBackend {
+    candidates: Vec<std::path::PathBuf>,
+    wake: Option<std::sync::Arc<wc_unix_ipc::WakePipe>>,
+    sessions: HashMap<u32, SidecarSession>,
+    last_status: HashMap<u32, CaptureStatus>,
+}
+
+impl SidecarCaptureBackend {
+    pub fn new(candidates: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            candidates,
+            wake: wc_unix_ipc::WakePipe::new().ok().map(std::sync::Arc::new),
+            sessions: HashMap::new(),
+            last_status: HashMap::new(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn with_wake(
+        candidates: Vec<std::path::PathBuf>,
+        wake: Option<std::sync::Arc<wc_unix_ipc::WakePipe>>,
+    ) -> Self {
+        Self {
+            candidates,
+            wake,
+            sessions: HashMap::new(),
+            last_status: HashMap::new(),
+        }
+    }
+
+    pub fn resolve_socket(&self) -> Option<&std::path::Path> {
+        self.candidates.iter().find(|p| p.exists()).map(std::path::PathBuf::as_path)
+    }
+
+    pub fn has_live_socket(&self) -> bool {
+        self.resolve_socket().is_some()
+    }
+
+    fn connect_verified(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<std::os::unix::net::UnixStream> {
+        use std::os::fd::AsFd;
+        let path = self
+            .resolve_socket()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hw-sidecar.sock not found"))?;
+        let stream = std::os::unix::net::UnixStream::connect(path)?;
+        wc_unix_ipc::verify_same_uid(stream.as_fd())
+            .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "sidecar peer UID mismatch"))?;
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        Ok(stream)
+    }
+
+    pub fn query_permission(&self, request: bool) -> io::Result<bool> {
+        use std::io::{BufRead, BufReader, Write};
+        let mut stream = self.connect_verified(Some(std::time::Duration::from_secs(2)))?;
+        let req = format!("{{\"op\":\"capture_permission\",\"request\":{request}}}\n");
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sidecar closed connection",
+            ));
+        }
+        let val = crate::kwin_ipc::parse_json(line.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid sidecar reply"))?;
+        if obj.get("ok").and_then(crate::kwin_ipc::JsonValue::as_bool) != Some(true) {
+            return Err(io::Error::other("capture_permission rejected"));
+        }
+        Ok(obj
+            .get("granted")
+            .and_then(crate::kwin_ipc::JsonValue::as_bool)
+            .unwrap_or(false))
+    }
+
+    fn open_verified_shm(path: &str) -> io::Result<std::fs::File> {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        // SAFETY: geteuid() is always safe and side-effect free.
+        let self_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != self_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sidecar capture shm file owner mismatch",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+impl Drop for SidecarCaptureBackend {
+    fn drop(&mut self) {
+        let _ = self.stop_all();
+    }
+}
+
+impl WindowCaptureBackend for SidecarCaptureBackend {
+    fn permission(&self) -> Option<bool> {
+        self.query_permission(false).ok()
+    }
+
+    fn event_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        if self.sessions.is_empty() {
+            return None;
+        }
+        self.wake.as_ref().map(|w| w.read_fd().as_raw_fd())
+    }
+
+    fn drain_wake(&self) {
+        if !self.sessions.is_empty()
+            && let Some(w) = &self.wake
+        {
+            let _ = w.drain();
+        }
+    }
+
+    fn start_capture(
+        &mut self,
+        cg_window_id: u32,
+        width: i32,
+        height: i32,
+    ) -> io::Result<CaptureStatus> {
+        use std::io::{BufRead, BufReader, Write};
+        if self.sessions.contains_key(&cg_window_id) {
+            return Ok(CaptureStatus::Active);
+        }
+        let Some(wake) = self.wake.clone() else {
+            self.last_status.insert(cg_window_id, CaptureStatus::Unavailable);
+            return Ok(CaptureStatus::Unavailable);
+        };
+        let mut stream = match self.connect_verified(Some(std::time::Duration::from_secs(2))) {
+            Ok(s) => s,
+            Err(_) => {
+                self.last_status.insert(cg_window_id, CaptureStatus::Unavailable);
+                return Ok(CaptureStatus::Unavailable);
+            }
+        };
+        let req = format!(
+            "{{\"op\":\"capture_start\",\"window_id\":{cg_window_id},\"width\":{},\"height\":{}}}\n",
+            width.max(1),
+            height.max(1),
+        );
+        if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
+            self.last_status.insert(cg_window_id, CaptureStatus::Unavailable);
+            return Ok(CaptureStatus::Unavailable);
+        }
+
+        let read_stream = stream.try_clone()?;
+        let mut reader = BufReader::new(read_stream);
+        let mut ack_line = String::new();
+        if reader.read_line(&mut ack_line).unwrap_or(0) == 0 {
+            self.last_status.insert(cg_window_id, CaptureStatus::Unavailable);
+            return Ok(CaptureStatus::Unavailable);
+        }
+        let Ok(ack_val) = crate::kwin_ipc::parse_json(ack_line.trim()) else {
+            self.last_status.insert(cg_window_id, CaptureStatus::Unavailable);
+            return Ok(CaptureStatus::Unavailable);
+        };
+        let Some(ack) = ack_val.as_object() else {
+            self.last_status.insert(cg_window_id, CaptureStatus::Unavailable);
+            return Ok(CaptureStatus::Unavailable);
+        };
+        if ack.get("ok").and_then(crate::kwin_ipc::JsonValue::as_bool) != Some(true) {
+            let status = match ack.get("status").and_then(crate::kwin_ipc::JsonValue::as_str) {
+                Some("permission_denied") => CaptureStatus::PermissionDenied,
+                _ => CaptureStatus::Unavailable,
+            };
+            self.last_status.insert(cg_window_id, status);
+            return Ok(status);
+        }
+
+        // Streaming idle wait: 0% CPU while waiting for changed frames.
+        let _ = reader.get_ref().set_read_timeout(None);
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+
+        let mailbox = std::sync::Arc::new(Mailbox {
+            latest: std::sync::Mutex::new(Ok(None)),
+            wake,
+        });
+        let rx_mailbox = std::sync::Arc::clone(&mailbox);
+        let reader_handle = std::thread::Builder::new()
+            .name(format!("wc-bridge-sidecar-cap-{cg_window_id}"))
+            .spawn(move || {
+                let mut cached_shm: Option<(String, std::fs::File)> = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => {
+                            rx_mailbox.send(Err("sidecar capture closed"));
+                            break;
+                        }
+                        Ok(_) => {
+                            let Ok(val) = crate::kwin_ipc::parse_json(line.trim()) else {
+                                continue;
+                            };
+                            let Some(obj) = val.as_object() else {
+                                continue;
+                            };
+                            match obj.get("event").and_then(crate::kwin_ipc::JsonValue::as_str) {
+                                Some("capture_frame") => {
+                                    let Some(shm_path) = obj
+                                        .get("shm_path")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_str)
+                                    else {
+                                        continue;
+                                    };
+                                    let seq = obj
+                                        .get("seq")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_f64)
+                                        .map(|v| v.max(0.0).round() as u64)
+                                        .unwrap_or(1);
+                                    let offset = obj
+                                        .get("offset")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_i32)
+                                        .unwrap_or(0)
+                                        .max(0);
+                                    let fw = obj
+                                        .get("width")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_i32)
+                                        .unwrap_or(0);
+                                    let fh = obj
+                                        .get("height")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_i32)
+                                        .unwrap_or(0);
+                                    let stride = obj
+                                        .get("stride")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_i32)
+                                        .unwrap_or(0);
+                                    let format = obj
+                                        .get("format")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_u32)
+                                        .unwrap_or(WL_SHM_FORMAT_ARGB8888);
+                                    if fw <= 0 || fh <= 0 || stride < fw.saturating_mul(4) {
+                                        continue;
+                                    }
+                                    let needs_open = cached_shm
+                                        .as_ref()
+                                        .is_none_or(|(p, _)| p != shm_path);
+                                    if needs_open {
+                                        match Self::open_verified_shm(shm_path) {
+                                            Ok(file) => {
+                                                cached_shm = Some((shm_path.to_string(), file));
+                                            }
+                                            Err(_) => continue,
+                                        }
+                                    }
+                                    if let Some((_, ref file)) = cached_shm
+                                        && let Ok(dup) = file.try_clone()
+                                    {
+                                        rx_mailbox.send(Ok(Some(CapturedFrame {
+                                            cg_window_id,
+                                            sequence: seq,
+                                            buffer: CaptureBuffer::ShmFd {
+                                                fd: dup.into(),
+                                                offset,
+                                                width: fw,
+                                                height: fh,
+                                                stride,
+                                                format,
+                                            },
+                                        })));
+                                    }
+                                }
+                                Some("capture_stopped") => {
+                                    let reason = obj
+                                        .get("reason")
+                                        .and_then(crate::kwin_ipc::JsonValue::as_str);
+                                    let msg = match reason {
+                                        Some("SCFrameStatusBlank") => "SCFrameStatusBlank",
+                                        Some("SCFrameStatusStopped") => "SCFrameStatusStopped",
+                                        _ => "sidecar capture stopped",
+                                    };
+                                    rx_mailbox.send(Err(msg));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        self.sessions.insert(
+            cg_window_id,
+            SidecarSession {
+                window_id: cg_window_id,
+                mailbox,
+                stream,
+                reader: Some(reader_handle),
+            },
+        );
+        self.last_status.insert(cg_window_id, CaptureStatus::Active);
+        Ok(CaptureStatus::Active)
+    }
+
+    fn stop_capture(&mut self, cg_window_id: u32) -> io::Result<()> {
+        if let Some(session) = self.sessions.remove(&cg_window_id) {
+            session.stop();
+        }
+        if self.sessions.is_empty()
+            && let Some(wake) = &self.wake
+        {
+            let _ = wake.drain();
+        }
+        self.last_status.remove(&cg_window_id);
+        Ok(())
+    }
+
+    fn stop_all(&mut self) -> io::Result<()> {
+        for (_, session) in self.sessions.drain() {
+            session.stop();
+        }
+        if let Some(wake) = &self.wake {
+            let _ = wake.drain();
+        }
+        self.last_status.clear();
+        Ok(())
+    }
+
+    fn poll_frame(&mut self, cg_window_id: u32) -> io::Result<Option<CapturedFrame>> {
+        let Some(session) = self.sessions.get(&cg_window_id) else {
+            return Ok(None);
+        };
+        let mut slot = session
+            .mailbox
+            .latest
+            .lock()
+            .map_err(|_| io::Error::other("sidecar capture mailbox"))?;
+        match &mut *slot {
+            Ok(frame) => Ok(frame.take()),
+            Err(e) => Err(io::Error::other(*e)),
+        }
+    }
+
+    fn status(&self, cg_window_id: u32) -> CaptureStatus {
+        if self.sessions.contains_key(&cg_window_id) {
+            CaptureStatus::Active
+        } else {
+            self.last_status
+                .get(&cg_window_id)
+                .copied()
+                .unwrap_or(CaptureStatus::Idle)
+        }
+    }
+
+    fn active_capture_count(&self) -> usize {
+        self.sessions.len()
     }
 }
 
@@ -371,6 +804,120 @@ mod capture_tests {
         assert!(bytes[56..].iter().all(|&b| b == 0));
         assert!(prime_request("ios...bad", [0; 16], 1).is_err());
     }
+
+    #[test]
+    fn sidecar_capture_backend_roundtrip_permission_frames_and_stop() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        use wc_unix_ipc::{PollEntry, poll_fds};
+
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "wc-sc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("hw-sidecar.sock");
+        let shm_file = dir.join("frame.shm");
+        // Write 8x4 BGRA pixels into shm file.
+        let mut pixels = vec![0u8; 8 * 4 * 4];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF]);
+        }
+        std::fs::write(&shm_file, &pixels).unwrap();
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let granted = Arc::new(AtomicBool::new(false));
+        let stop_seen = Arc::new(AtomicBool::new(false));
+        let granted_srv = Arc::clone(&granted);
+        let stop_srv = Arc::clone(&stop_seen);
+        let shm_srv = shm_file.to_string_lossy().into_owned();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    continue;
+                }
+                if line.contains("\"capture_permission\"") {
+                    let g = granted_srv.load(Ordering::Acquire);
+                    writeln!(stream, "{{\"ok\":true,\"granted\":{g}}}").unwrap();
+                    stream.flush().unwrap();
+                } else if line.contains("\"capture_start\"") {
+                    writeln!(
+                        stream,
+                        "{{\"ok\":true,\"status\":\"active\",\"window_id\":42,\"shm_path\":{},\"slots\":3,\"slot_bytes\":4096}}",
+                        crate::kwin_ipc::json_escape(&shm_srv),
+                    )
+                    .unwrap();
+                    writeln!(
+                        stream,
+                        "{{\"event\":\"capture_frame\",\"window_id\":42,\"seq\":1,\"shm_path\":{},\"offset\":0,\"width\":8,\"height\":4,\"stride\":32,\"format\":0}}",
+                        crate::kwin_ipc::json_escape(&shm_srv),
+                    )
+                    .unwrap();
+                    stream.flush().unwrap();
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) > 0
+                        && line.contains("\"capture_stop\"")
+                    {
+                        stop_srv.store(true, Ordering::Release);
+                        let _ = writeln!(stream, "{{\"ok\":true}}");
+                    }
+                }
+            }
+        });
+
+        let mut backend = SidecarCaptureBackend::new(vec![sock.clone()]);
+        assert_eq!(backend.permission(), Some(false));
+        granted.store(true, Ordering::Release);
+        assert_eq!(backend.permission(), Some(true));
+
+        assert_eq!(
+            backend.start_capture(42, 8, 4).unwrap(),
+            CaptureStatus::Active
+        );
+        let fd = backend.event_fd().expect("active sidecar capture exposes wake fd");
+        // SAFETY: `fd` is owned by `backend` for the duration of this poll.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let mut pfds = [PollEntry::new(borrowed, libc::POLLIN)];
+        assert_eq!(poll_fds(&mut pfds, 2000).unwrap(), 1);
+        backend.drain_wake();
+
+        let frame = backend.poll_frame(42).unwrap().expect("captured frame");
+        assert_eq!(frame.cg_window_id, 42);
+        assert_eq!(frame.sequence, 1);
+        match frame.buffer {
+            CaptureBuffer::ShmFd {
+                fd,
+                offset,
+                width,
+                height,
+                stride,
+                format,
+            } => {
+                assert_eq!((offset, width, height, stride, format), (0, 8, 4, 32, WL_SHM_FORMAT_ARGB8888));
+                let mut f = std::fs::File::from(fd);
+                let mut buf = [0u8; 4];
+                f.read_exact(&mut buf).unwrap();
+                assert_eq!(buf, [0xAA, 0xBB, 0xCC, 0xFF]);
+            }
+            other => panic!("expected ShmFd, got {other:?}"),
+        }
+
+        backend.stop_capture(42).unwrap();
+        assert_eq!(backend.active_capture_count(), 0);
+        assert!(backend.event_fd().is_none());
+        server.join().unwrap();
+        assert!(stop_seen.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // --------------------------------------------------------- macOS backend ---
@@ -419,6 +966,9 @@ mod macos_sck {
         fn IOSurfaceGetHeight(buffer: IOSurfaceRef) -> usize;
         fn IOSurfaceGetBytesPerRow(buffer: IOSurfaceRef) -> usize;
         fn IOSurfaceGetPixelFormat(buffer: IOSurfaceRef) -> u32;
+        fn IOSurfaceLock(buffer: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceUnlock(buffer: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceGetBaseAddress(buffer: IOSurfaceRef) -> *mut c_void;
         static kIOSurfaceWidth: CFTypeRef;
         static kIOSurfaceHeight: CFTypeRef;
         static kIOSurfaceBytesPerElement: CFTypeRef;
@@ -768,35 +1318,81 @@ mod macos_sck {
                 .pool
                 .lock()
                 .map_err(|_| io::Error::other("stream pool"))?;
-            if !pool.contains_key(&surface.id()) {
-                if pool.len() >= 6 {
-                    pool.retain(|_, r| Arc::strong_count(r) > 1);
+            if std::env::var_os("WC_GPU_SECTIONS").is_some() {
+                if !pool.contains_key(&surface.id()) {
+                    if pool.len() >= 6 {
+                        pool.retain(|_, r| Arc::strong_count(r) > 1);
+                    }
+                    if let Ok(reg) = Registration::new(&surface) {
+                        pool.insert(surface.id(), Arc::new(reg));
+                    }
                 }
-                pool.insert(surface.id(), Arc::new(Registration::new(&surface)?));
+                if let Some(registration) = pool.get(&surface.id()).cloned()
+                    && let Ok(fd) = registration.fd.try_clone()
+                {
+                    // SAFETY: the sample lends this CVPixelBuffer until the callback returns.
+                    let pixel = pixel.and_then(|p| unsafe { CfRef::from_borrowed(p.as_ptr()) });
+                    self.mailbox.send(Ok(Some(CapturedFrame {
+                        cg_window_id: self.id,
+                        sequence: self
+                            .sequence
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        buffer: CaptureBuffer::Iosurface {
+                            iosurface_id: surface.id(),
+                            width,
+                            height,
+                            stride,
+                            pixel_format: BGRA_FOURCC,
+                            prime_fd: Some(fd),
+                            lease: FrameLease {
+                                _registration: registration,
+                                _pixel: pixel,
+                            },
+                        },
+                    })));
+                    return Ok(());
+                }
             }
-            let registration = pool
-                .get(&surface.id())
-                .ok_or(io::ErrorKind::NotFound)?
-                .clone();
-            let fd = registration.fd.try_clone()?;
-            // SAFETY: the sample lends this CVPixelBuffer until the callback returns.
-            let pixel = pixel.and_then(|p| unsafe { CfRef::from_borrowed(p.as_ptr()) });
+            drop(pool);
+            // Fallback for standalone KWin/GNOME without native PRIME sections:
+            // read-lock the UMA IOSurface and publish BGRA pixels via wl_shm.
+            let dst_stride = width.checked_mul(4).ok_or(io::ErrorKind::InvalidInput)?;
+            let byte_size = (dst_stride as usize)
+                .checked_mul(height as usize)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let mut bytes = vec![0u8; byte_size];
+            // SAFETY: `surface` is retained for the duration of this lock/copy/unlock.
+            unsafe {
+                if IOSurfaceLock(surface.0.as_ptr(), 1, null_mut()) != 0 {
+                    return Err(io::Error::other("IOSurfaceLock failed"));
+                }
+                let src = IOSurfaceGetBaseAddress(surface.0.as_ptr()).cast::<u8>();
+                if !src.is_null() {
+                    let src_stride = stride as usize;
+                    let row_bytes = dst_stride as usize;
+                    for row in 0..(height as usize) {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(row * src_stride),
+                            bytes.as_mut_ptr().add(row * row_bytes),
+                            row_bytes,
+                        );
+                    }
+                }
+                let _ = IOSurfaceUnlock(surface.0.as_ptr(), 1, null_mut());
+            }
+            let fd = crate::wayland_wire::create_shm_fd_with_bytes(&bytes)?;
             self.mailbox.send(Ok(Some(CapturedFrame {
                 cg_window_id: self.id,
                 sequence: self
                     .sequence
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                buffer: CaptureBuffer::Iosurface {
-                    iosurface_id: surface.id(),
+                buffer: CaptureBuffer::ShmFd {
+                    fd,
+                    offset: 0,
                     width,
                     height,
-                    stride,
-                    pixel_format: BGRA_FOURCC,
-                    prime_fd: Some(fd),
-                    lease: FrameLease {
-                        _registration: registration,
-                        _pixel: pixel,
-                    },
+                    stride: dst_stride,
+                    format: WL_SHM_FORMAT_ARGB8888,
                 },
             })));
             Ok(())
@@ -970,18 +1566,31 @@ mod macos_sck {
         }
     }
 
-    #[derive(Default)]
     pub struct MacOsScreenCaptureBackend {
         sessions: HashMap<u32, Arc<Session>>,
+        sidecar: SidecarCaptureBackend,
         wake: Option<Arc<wc_unix_ipc::WakePipe>>,
         last_status: HashMap<u32, CaptureStatus>,
         test_windows: std::collections::HashSet<u32>,
     }
+    impl Default for MacOsScreenCaptureBackend {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
     impl MacOsScreenCaptureBackend {
         pub fn new() -> Self {
+            Self::with_sidecar_candidates(resolve_sidecar_socket_candidates(None, None))
+        }
+        pub fn with_sidecar_candidates(candidates: Vec<std::path::PathBuf>) -> Self {
+            let wake = wc_unix_ipc::WakePipe::new().ok().map(Arc::new);
+            let sidecar = SidecarCaptureBackend::with_wake(candidates, wake.clone());
             Self {
-                wake: wc_unix_ipc::WakePipe::new().ok().map(Arc::new),
-                ..Default::default()
+                sessions: HashMap::new(),
+                sidecar,
+                wake,
+                last_status: HashMap::new(),
+                test_windows: std::collections::HashSet::new(),
             }
         }
         pub fn register_in_process_test_window(&mut self, id: u32) {
@@ -1023,24 +1632,37 @@ mod macos_sck {
 
     impl WindowCaptureBackend for MacOsScreenCaptureBackend {
         fn event_fd(&self) -> Option<RawFd> {
-            if self.sessions.is_empty() {
+            if self.sessions.is_empty() && self.sidecar.active_capture_count() == 0 {
                 return None;
             }
             self.wake.as_ref().map(|w| w.read_fd().as_raw_fd())
         }
         fn drain_wake(&self) {
-            if !self.sessions.is_empty()
+            if (!self.sessions.is_empty() || self.sidecar.active_capture_count() > 0)
                 && let Some(w) = &self.wake
             {
                 let _ = w.drain();
             }
         }
         fn permission(&self) -> Option<bool> {
+            if self.sidecar.has_live_socket()
+                && let Ok(granted) = self.sidecar.query_permission(false)
+            {
+                return Some(granted);
+            }
             Some(Self::has_screen_recording_permission())
         }
         fn start_capture(&mut self, id: u32, width: i32, height: i32) -> io::Result<CaptureStatus> {
-            if self.sessions.contains_key(&id) {
+            if self.sessions.contains_key(&id) || self.sidecar.is_capturing(id) {
                 return Ok(CaptureStatus::Active);
+            }
+            // Prefer the single signed WaycomposeHardwareHelper.app companion
+            // over hw-sidecar.sock for all real macOS windows so macOS asks
+            // Screen Recording TCC permission ONCE for the companion .app.
+            if !self.test_windows.contains(&id) && self.sidecar.has_live_socket() {
+                let status = self.sidecar.start_capture(id, width, height)?;
+                self.last_status.insert(id, status);
+                return Ok(status);
             }
             let Some(wake) = self.wake.clone() else {
                 return Ok(CaptureStatus::Unavailable);
@@ -1083,10 +1705,12 @@ mod macos_sck {
             Ok(CaptureStatus::Active)
         }
         fn stop_capture(&mut self, id: u32) -> io::Result<()> {
+            self.sidecar.stop_capture(id)?;
             if let Some(session) = self.sessions.remove(&id) {
                 session.mailbox.cancel();
             }
             if self.sessions.is_empty()
+                && self.sidecar.active_capture_count() == 0
                 && let Some(wake) = &self.wake
             {
                 wake.drain()?;
@@ -1095,6 +1719,7 @@ mod macos_sck {
             Ok(())
         }
         fn stop_all(&mut self) -> io::Result<()> {
+            self.sidecar.stop_all()?;
             for (_, session) in self.sessions.drain() {
                 session.mailbox.cancel();
             }
@@ -1105,6 +1730,9 @@ mod macos_sck {
             Ok(())
         }
         fn poll_frame(&mut self, id: u32) -> io::Result<Option<CapturedFrame>> {
+            if self.sidecar.is_capturing(id) {
+                return self.sidecar.poll_frame(id);
+            }
             let Some(session) = self.sessions.get(&id) else {
                 return Ok(None);
             };
@@ -1119,17 +1747,17 @@ mod macos_sck {
             }
         }
         fn status(&self, id: u32) -> CaptureStatus {
-            if self.sessions.contains_key(&id) {
+            if self.sessions.contains_key(&id) || self.sidecar.is_capturing(id) {
                 CaptureStatus::Active
             } else {
                 self.last_status
                     .get(&id)
                     .copied()
-                    .unwrap_or(CaptureStatus::Idle)
+                    .unwrap_or_else(|| self.sidecar.status(id))
             }
         }
         fn active_capture_count(&self) -> usize {
-            self.sessions.len()
+            self.sessions.len() + self.sidecar.active_capture_count()
         }
     }
 }

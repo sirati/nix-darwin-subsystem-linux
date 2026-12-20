@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use wc_hl_container::{
-    hw_bluetooth as bt, hw_fingerprint as fp, hw_location as loc, hw_sidecar as sidecar,
-    hw_wifi as nm,
+    hw_bluetooth as bt, hw_fingerprint as fp, hw_location as loc, hw_print as print,
+    hw_sidecar as sidecar, hw_wifi as nm,
 };
 use wc_unix_ipc::{PollEntry, poll_fds};
 
@@ -473,10 +473,25 @@ fn serve<
     }
 }
 
-fn parse_args() -> io::Result<(PathBuf, Option<PathBuf>)> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+#[derive(Debug, PartialEq, Eq)]
+enum CliMode {
+    Serve {
+        system_bus: PathBuf,
+        helper_socket: Option<PathBuf>,
+        cups_socket: Option<PathBuf>,
+    },
+    PrintDialog {
+        path: PathBuf,
+    },
+}
+
+const USAGE: &str = "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH] [--cups-socket PATH]\n       wc-macos-hw-dbus --print-dialog PATH";
+
+fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let mut system_bus: Option<PathBuf> = None;
     let mut helper_socket: Option<PathBuf> = None;
+    let mut cups_socket: Option<PathBuf> = None;
+    let mut print_dialog: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--system-bus" && i + 1 < args.len() {
@@ -485,22 +500,59 @@ fn parse_args() -> io::Result<(PathBuf, Option<PathBuf>)> {
         } else if args[i] == "--hw-helper-socket" && i + 1 < args.len() {
             helper_socket = Some(PathBuf::from(&args[i + 1]));
             i += 2;
+        } else if args[i] == "--cups-socket" && i + 1 < args.len() {
+            cups_socket = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--print-dialog" && i + 1 < args.len() {
+            print_dialog = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
         } else {
-            return Err(io::Error::other(
-                "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH]",
-            ));
+            return Err(io::Error::other(USAGE));
         }
     }
-    let Some(bus) = system_bus else {
-        return Err(io::Error::other(
-            "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH]",
-        ));
+    if let Some(path) = print_dialog {
+        if system_bus.is_some() || helper_socket.is_some() || cups_socket.is_some() {
+            return Err(io::Error::other(USAGE));
+        }
+        return Ok(CliMode::PrintDialog { path });
+    }
+    let Some(system_bus) = system_bus else {
+        return Err(io::Error::other(USAGE));
     };
-    Ok((bus, helper_socket))
+    Ok(CliMode::Serve {
+        system_bus,
+        helper_socket,
+        cups_socket,
+    })
+}
+
+fn parse_args() -> io::Result<CliMode> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    parse_args_from(&args)
 }
 
 fn main() -> io::Result<()> {
-    let (bus_path, helper_override) = parse_args()?;
+    let (bus_path, helper_override, cups_socket) = match parse_args()? {
+        CliMode::PrintDialog { path } => {
+            #[cfg(target_os = "macos")]
+            {
+                return print::run_macos_print_dialog(&path);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = path;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "wc-macos-hw-dbus: --print-dialog is only supported on macOS",
+                ));
+            }
+        }
+        CliMode::Serve {
+            system_bus,
+            helper_socket,
+            cups_socket,
+        } => (system_bus, helper_socket, cups_socket),
+    };
     // Background jobs can inherit SIG_IGN for SIGINT. Both default actions
     // terminate immediately and close the bus connections even mid-request.
     // SAFETY: restore standard dispositions before starting framework work.
@@ -508,6 +560,27 @@ fn main() -> io::Result<()> {
         libc::signal(libc::SIGINT, libc::SIG_DFL);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
+
+    let _print_server = if let Some(cups_path) = cups_socket {
+        let spool_dir = cups_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .join("print-jobs");
+        let backend = Arc::new(print::SpoolAndMacOsPrintBackend::new(spool_dir));
+        match print::PrintBridgeServer::start(cups_path.clone(), backend) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to bind CUPS print bridge at {}: {err}",
+                    cups_path.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let path = bus_path.as_path();
     let helper_sock =
         helper_override.unwrap_or_else(|| sidecar::default_socket_path_for_bus(path));
@@ -1118,5 +1191,43 @@ mod tests {
 
         drop(blue);
         worker.join().unwrap()
+    }
+
+    #[test]
+    fn parse_args_supports_cups_socket_and_print_dialog() {
+        use std::ffi::OsString;
+        let to_os = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--cups-socket",
+                "/run/cups/cups.sock",
+            ]))
+            .unwrap(),
+            CliMode::Serve {
+                system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
+                helper_socket: None,
+                cups_socket: Some(PathBuf::from("/run/cups/cups.sock")),
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(&to_os(&["--print-dialog", "/tmp/job-1.pdf"])).unwrap(),
+            CliMode::PrintDialog {
+                path: PathBuf::from("/tmp/job-1.pdf"),
+            }
+        );
+
+        assert!(
+            parse_args_from(&to_os(&[
+                "--print-dialog",
+                "/tmp/job-1.pdf",
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+            ]))
+            .is_err()
+        );
     }
 }

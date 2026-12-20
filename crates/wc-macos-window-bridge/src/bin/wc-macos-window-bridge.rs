@@ -37,12 +37,15 @@ struct CliArgs {
     kwin_socket: PathBuf,
     bridge_socket: PathBuf,
     dbus_socket: PathBuf,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    sidecar_socket: Option<PathBuf>,
     kwin_origin_x: f64,
     kwin_origin_y: f64,
     scale: f64,
     screen_height: Option<f64>,
     watch_bundles: Vec<String>,
     watch_pids: Vec<i32>,
+    drm_bundles: Vec<String>,
     test_cocoa_window: bool,
     no_wayland: bool,
 }
@@ -56,11 +59,14 @@ fn print_usage() {
            --kwin-socket <path>     KWin Wayland socket name or path (default: <session>/kwin-0)\n\
            --bridge-socket <path>   Bridge JSON-lines Unix socket (default: <session>/kwin-window-bridge.sock)\n\
            --dbus-socket <path>     Session D-Bus Unix socket (default: <session>/bus; retries in background)\n\
+           --sidecar-socket <path>  WaycomposeHardwareHelper.app hw-sidecar.sock override\n\
            --kwin-origin <x,y>      KWin outer window origin in macOS Quartz points (default: 0,0)\n\
            --scale <f64>            KWin units per macOS point (default: 1.0)\n\
            --screen-height <f64>    Primary macOS display height in points\n\
            --watch-bundle <id>      Track windows of macOS bundle ID (repeatable)\n\
            --watch-pid <pid>        Track windows of macOS host PID (repeatable)\n\
+           --drm-safari             Opt com.apple.Safari into DRM hole-cutout mode\n\
+           --drm-bundle <id>        Opt macOS bundle ID into DRM hole-cutout mode (repeatable)\n\
            --test-cocoa-window      (macOS) Open a self-owned native NSWindow controlled by KWin\n\
            --no-wayland             Run IPC bridge without connecting to KWin Wayland socket\n\
            -h, --help               Show this help text"
@@ -76,12 +82,14 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut kwin_socket_arg: Option<PathBuf> = None;
     let mut bridge_socket_arg: Option<PathBuf> = None;
     let mut dbus_socket_arg: Option<PathBuf> = None;
+    let mut sidecar_socket_arg: Option<PathBuf> = None;
     let mut kwin_origin_x = 0.0f64;
     let mut kwin_origin_y = 0.0f64;
     let mut scale = 1.0f64;
     let mut screen_height: Option<f64> = None;
     let mut watch_bundles = Vec::new();
     let mut watch_pids = Vec::new();
+    let mut drm_bundles = Vec::new();
     let mut test_cocoa_window = false;
     let mut no_wayland = false;
 
@@ -108,6 +116,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = it.next().ok_or("--dbus-socket requires a path")?;
                 dbus_socket_arg = Some(PathBuf::from(v));
             }
+            "--sidecar-socket" => {
+                let v = it.next().ok_or("--sidecar-socket requires a path")?;
+                sidecar_socket_arg = Some(PathBuf::from(v));
+            }
             "--kwin-origin" => {
                 let v = it.next().ok_or("--kwin-origin requires x,y")?;
                 let (xs, ys) = v
@@ -132,6 +144,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = it.next().ok_or("--watch-pid requires a PID")?;
                 let pid: i32 = v.parse().map_err(|_| "invalid --watch-pid value")?;
                 watch_pids.push(pid);
+            }
+            "--drm-safari" => {
+                drm_bundles.push("com.apple.Safari".to_string());
+            }
+            "--drm-bundle" => {
+                let v = it.next().ok_or("--drm-bundle requires a bundle ID")?;
+                drm_bundles.push(v);
             }
             "--test-cocoa-window" => test_cocoa_window = true,
             "--no-wayland" => no_wayland = true,
@@ -160,12 +179,14 @@ fn parse_args() -> Result<CliArgs, String> {
         kwin_socket,
         bridge_socket,
         dbus_socket,
+        sidecar_socket: sidecar_socket_arg,
         kwin_origin_x,
         kwin_origin_y,
         scale,
         screen_height,
         watch_bundles,
         watch_pids,
+        drm_bundles,
         test_cocoa_window,
         no_wayland,
     })
@@ -402,7 +423,15 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         ax_status.trusted, ax_status.detail
     );
 
-    let mut capture_backend = MacOsScreenCaptureBackend::new();
+    let mut sidecar_candidates = wc_macos_window_bridge::screencapture::resolve_sidecar_socket_candidates(
+        Some(&args.session),
+        Some(&args.bridge_socket),
+    );
+    if let Some(explicit_sidecar) = &args.sidecar_socket {
+        sidecar_candidates.insert(0, explicit_sidecar.clone());
+    }
+    let mut capture_backend =
+        MacOsScreenCaptureBackend::with_sidecar_candidates(sidecar_candidates);
     if let Some((wid, _)) = initial_test_info {
         capture_backend.register_in_process_test_window(wid);
     }
@@ -447,6 +476,9 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     for &pid in &args.watch_pids {
         let _ = bridge.mac_backend_mut().watch_pid(pid);
     }
+    for bundle in &args.drm_bundles {
+        let _ = bridge.set_drm_hole_punch_bundle(bundle, true);
+    }
 
     let watch_pids = args.watch_pids.clone();
     let watch_bundles = args.watch_bundles.clone();
@@ -485,7 +517,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                 break;
             }
         }
-        let _ = bridge.set_recording_active(false);
+        let _ = bridge.stop_all_captures();
         worker_finished.store(true, Ordering::Release);
         macos_app_stop::request_stop_on_main();
     });
@@ -554,6 +586,10 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         MockCaptureBackend::new(),
     );
 
+    for bundle in &args.drm_bundles {
+        let _ = bridge.set_drm_hole_punch_bundle(bundle, true);
+    }
+
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
     let _keep_arc = Arc::new(());
     while !STOP_FLAG.load(Ordering::Relaxed) {
@@ -583,7 +619,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
             break;
         }
     }
-    let _ = bridge.set_recording_active(false);
+    let _ = bridge.stop_all_captures();
     Ok(())
 }
 

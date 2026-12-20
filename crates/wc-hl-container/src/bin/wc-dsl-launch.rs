@@ -420,6 +420,7 @@ struct GnomeContainerConfig {
     gnome_icon_dirs: String,
     gio_extra_modules: String,
     gi_typelib_path: String,
+    gst_plugin_system_path: String,
     gsettings_overrides_dir: String,
     xkb_config_root: String,
     spa_plugin_dir: String,
@@ -442,6 +443,7 @@ impl GnomeContainerConfig {
         let mut gnome_icon_dirs = String::new();
         let mut gio_extra_modules = String::new();
         let mut gi_typelib_path = String::new();
+        let mut gst_plugin_system_path = String::new();
         let mut gsettings_overrides_dir = String::new();
         let mut xkb_config_root = String::new();
         let mut spa_plugin_dir = String::new();
@@ -475,6 +477,7 @@ impl GnomeContainerConfig {
                 "gnome_icon_dirs" => gnome_icon_dirs = val.to_owned(),
                 "gio_extra_modules" => gio_extra_modules = val.to_owned(),
                 "gi_typelib_path" => gi_typelib_path = val.to_owned(),
+                "gst_plugin_system_path" => gst_plugin_system_path = val.to_owned(),
                 "gsettings_overrides_dir" => gsettings_overrides_dir = val.to_owned(),
                 "xkb_config_root" => xkb_config_root = val.to_owned(),
                 "spa_plugin_dir" => spa_plugin_dir = val.to_owned(),
@@ -515,6 +518,7 @@ impl GnomeContainerConfig {
             gnome_icon_dirs,
             gio_extra_modules,
             gi_typelib_path,
+            gst_plugin_system_path,
             gsettings_overrides_dir,
             xkb_config_root,
             spa_plugin_dir,
@@ -1757,9 +1761,12 @@ fn ensure_kde_dirs(kde_root: &Path, kde_runtime: &Path, home: &Path, uid: u32) -
         "shm",
         "runtime",
         "var/lib",
+        "var/log",
         "binfmt",
         user_run.as_str(),
         "run/dbus",
+        "run/cups",
+        "run/log/journal",
         "run/systemd/system",
         "run/opengl-driver",
         "run/current-system",
@@ -1856,6 +1863,7 @@ where
         join_bind(&kde_root.join("tmp"), "/tmp", false),
         join_bind(&kde_root.join("tmp"), "/var/tmp", false),
         join_bind(&kde_root.join("var/lib"), "/var/lib", false),
+        join_bind(&kde_root.join("var/log"), "/var/log", false),
         join_bind(&req.cfg.sysroot.join("dev/dri"), "/dev/dri", true),
         join_bind(&req.cfg.sysroot.join("sys"), "/sys", true),
         join_bind(&kde_root.join("sys-cpu"), "/sys/devices/system/cpu", true),
@@ -2003,6 +2011,10 @@ where
             non_empty("DBUS_SESSION_BUS_ADDRESS")
                 .unwrap_or_else(|| OsString::from(format!("unix:path={guest_runtime}/bus"))),
         )
+        .env(
+            "CUPS_SERVER",
+            non_empty("CUPS_SERVER").unwrap_or_else(|| OsString::from("/run/cups/cups.sock")),
+        )
         .env("KDE_FULL_SESSION", "true")
         .env("KDE_SESSION_VERSION", "6")
         .env("KDE_SESSION_UID", req.id.uid.to_string())
@@ -2054,6 +2066,8 @@ fn ensure_gnome_dirs(
         "binfmt",
         user_run.as_str(),
         "run/dbus",
+        "run/cups",
+        "run/log/journal",
         "run/udev/data",
         "run/udev/tags/seat",
         "run/udev/tags/master-of-seat",
@@ -2067,6 +2081,7 @@ fn ensure_gnome_dirs(
         "var/lib/AccountsService/icons",
         "var/lib/upower",
         "var/lib/polkit-1",
+        "var/log",
     ] {
         let dir = gnome_root.join(sub);
         if !dir.is_dir() {
@@ -2222,6 +2237,7 @@ where
         join_bind(&gnome_root.join("tmp"), "/tmp", false),
         join_bind(&gnome_root.join("tmp"), "/var/tmp", false),
         join_bind(&gnome_root.join("var/lib"), "/var/lib", false),
+        join_bind(&gnome_root.join("var/log"), "/var/log", false),
         join_bind(&req.cfg.sysroot.join("dev/dri"), "/dev/dri", true),
         join_bind(&req.cfg.sysroot.join("dev/input"), "/dev/input", true),
         join_bind(&req.cfg.sysroot.join("sys"), "/sys", true),
@@ -2383,8 +2399,8 @@ where
             format!("unix:path={guest_runtime}/bus"),
         )
         .env(
-            "HL_MAX_USER_NAMESPACES",
-            non_empty("HL_MAX_USER_NAMESPACES").unwrap_or_else(|| OsString::from("0")),
+            "CUPS_SERVER",
+            non_empty("CUPS_SERVER").unwrap_or_else(|| OsString::from("/run/cups/cups.sock")),
         )
         .env("SYSTEMD_UNIT_PATH", systemd_unit_path)
         .env(
@@ -2418,6 +2434,12 @@ where
         .env("HL_HOST_PATH", host_path)
         .env("SV_DRM_NODE", "/dev/dri/renderD128")
         .env("PATH", &req.cfg.guest_path);
+
+    if let Some(gst_path) = non_empty("GST_PLUGIN_SYSTEM_PATH_1_0") {
+        cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", gst_path);
+    } else if !req.cfg.gst_plugin_system_path.is_empty() {
+        cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", &req.cfg.gst_plugin_system_path);
+    }
 
     let is_virtual_root = env_get("HL_VIRTUAL_ROOT").is_some_and(|v| v == "1");
     if is_virtual_root {
@@ -3307,6 +3329,7 @@ gnome_data_dirs=/home/user/.local/share:/usr/share/waycompose:/nix/store/g1/shar
 gnome_config_dirs=/nix/store/gsd/etc/xdg:/etc/xdg
 gio_extra_modules=/nix/store/dconf/lib/gio/modules
 gi_typelib_path=/nix/store/mutter/lib/mutter-18:/nix/store/gs/lib/gnome-shell
+gst_plugin_system_path=/nix/store/gst/lib/gstreamer-1.0:/nix/store/gst-rs/lib/gstreamer-1.0
 gsettings_overrides_dir=/nix/store/ov/share/gsettings-schemas/waycompose-gnome-overrides/glib-2.0/schemas
 xkb_config_root=/nix/store/xkb/share/X11/xkb
 spa_plugin_dir=/nix/store/pw/lib/spa-0.2
@@ -3498,6 +3521,7 @@ resolver #1
              printf 'SV_DRM_NODE=%s\\n' \"$SV_DRM_NODE\"\n\
              printf 'PATH=%s\\n' \"$PATH\"\n\
              printf 'PULSE_SERVER=%s\\n' \"${PULSE_SERVER:-UNSET}\"\n\
+             printf 'CUPS_SERVER=%s\\n' \"${CUPS_SERVER:-UNSET}\"\n\
              printf 'PULSE_COOKIE=%s\\n' \"${PULSE_COOKIE:-UNSET}\"\n\
              printf 'DBUS_SESSION_BUS_ADDRESS=%s\\n' \"${DBUS_SESSION_BUS_ADDRESS:-UNSET}\"\n\
              printf 'LD_LIBRARY_PATH=%s\\n' \"${LD_LIBRARY_PATH:-UNSET}\"\n\
@@ -3726,7 +3750,7 @@ resolver #1
                XKB_CONFIG_ROOT SPA_PLUGIN_DIR PIPEWIRE_MODULE_DIR TERMINFO_DIRS TERM LANG LC_ALL \
                SV_DRM_NODE PATH PULSE_SERVER PULSE_COOKIE \
                WAYLAND_DISPLAY SV_SOCKET SV_BELL WC_HL_PRIME WC_HL_RELAY HL_CONTAINER_SOCKET \
-               DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS SYSTEMD_UNIT_PATH \
+               DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS CUPS_SERVER SYSTEMD_UNIT_PATH \
                WC_HL_COMPOSITOR_MODE KWIN_RENDER_NODES KWIN_DISABLE_VULKAN KWIN_NO_TIMER_QUERY \
                DYLD_LIBRARY_PATH DYLD_INSERT_LIBRARIES VK_DRIVER_FILES VK_ICD_FILENAMES \
                MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER LIBGL_DRIVERS_PATH \
@@ -3828,7 +3852,7 @@ resolver #1
             }
         }
 
-        // Exact argument order and all 20 static + 5 endpoint + 1 pulse binds.
+        // Exact argument order and all 21 static + 5 endpoint + 1 pulse binds.
         let expected_args = vec![
             "--audio-backend".to_owned(),
             "null".to_owned(),
@@ -3856,6 +3880,8 @@ resolver #1
             format!("{}:/var/tmp", kde_root.join("tmp").display()),
             "--bind".to_owned(),
             format!("{}:/var/lib", kde_root.join("var/lib").display()),
+            "--bind".to_owned(),
+            format!("{}:/var/log", kde_root.join("var/log").display()),
             "--bind".to_owned(),
             format!("{}:/dev/dri:ro", sysroot.join("dev/dri").display()),
             "--bind".to_owned(),
@@ -3963,6 +3989,10 @@ resolver #1
         assert_eq!(env_out["HL_CONTAINER_SOCKET"], host_mgr.display().to_string());
         assert_eq!(env_out["DBUS_SESSION_BUS_ADDRESS"], format!("unix:path={guest_runtime}/bus"));
         assert_eq!(env_out["DBUS_SYSTEM_BUS_ADDRESS"], "unix:path=/run/dbus/system_bus_socket");
+        assert_eq!(env_out["CUPS_SERVER"], "/run/cups/cups.sock");
+        assert!(kde_root.join("run/cups").is_dir());
+        assert!(kde_root.join("run/log/journal").is_dir());
+        assert!(kde_root.join("var/log").is_dir());
         assert_eq!(env_out["SYSTEMD_UNIT_PATH"], "/etc/systemd/user");
         assert_eq!(env_out["WC_HL_COMPOSITOR_MODE"], "kwin");
         assert_eq!(env_out["KWIN_RENDER_NODES"], "/dev/dri/renderD128");
@@ -4043,10 +4073,12 @@ resolver #1
              printf 'SV_SOCKET=%s\\n' \"${SV_SOCKET:-UNSET}\"\n\
              printf 'SV_BELL=%s\\n' \"${SV_BELL:-UNSET}\"\n\
              printf 'MUTTER_DEBUG_DUMMY_MODE_SPECS=%s\\n' \"$MUTTER_DEBUG_DUMMY_MODE_SPECS\"\n\
-             printf 'HL_MAX_USER_NAMESPACES=%s\\n' \"$HL_MAX_USER_NAMESPACES\"\n\
+             printf 'HL_MAX_USER_NAMESPACES=%s\\n' \"${HL_MAX_USER_NAMESPACES:-UNSET}\"\n\
+             printf 'GST_PLUGIN_SYSTEM_PATH_1_0=%s\\n' \"${GST_PLUGIN_SYSTEM_PATH_1_0:-UNSET}\"\n\
              printf 'PATH=%s\\n' \"$PATH\"\n\
              printf 'HL_HOST_PATH=%s\\n' \"$HL_HOST_PATH\"\n\
              printf 'PULSE_SERVER=%s\\n' \"${PULSE_SERVER:-UNSET}\"\n\
+             printf 'CUPS_SERVER=%s\\n' \"${CUPS_SERVER:-UNSET}\"\n\
              printf 'ARGS:'\n\
              for a in \"$@\"; do printf ' [%s]' \"$a\"; done\n\
              printf '\\n'\n",
@@ -4117,6 +4149,9 @@ resolver #1
         assert!(gnome_root.join("var/lib/AccountsService/icons").is_dir());
         assert!(gnome_root.join("var/lib/upower").is_dir());
         assert!(gnome_root.join("var/lib/polkit-1").is_dir());
+        assert!(gnome_root.join("var/log").is_dir());
+        assert!(gnome_root.join("run/cups").is_dir());
+        assert!(gnome_root.join("run/log/journal").is_dir());
         assert!(home.join(".config").is_dir());
 
         // Verify udev database & tag files.
@@ -4201,13 +4236,30 @@ resolver #1
             stdout.contains("MUTTER_DEBUG_DUMMY_MODE_SPECS=1920x1080\n"),
             "{stdout}"
         );
-        assert!(stdout.contains("HL_MAX_USER_NAMESPACES=0\n"), "{stdout}");
+        assert!(stdout.contains("HL_MAX_USER_NAMESPACES=UNSET\n"), "{stdout}");
+        assert!(
+            stdout.contains(
+                "GST_PLUGIN_SYSTEM_PATH_1_0=/nix/store/gst/lib/gstreamer-1.0:/nix/store/gst-rs/lib/gstreamer-1.0\n"
+            ),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:/var/log]",
+                gnome_root.join("var/log").display()
+            )),
+            "{stdout}"
+        );
         assert!(
             stdout.contains("PATH=/nix/store/gnome/bin:/bin:/usr/bin\n"),
             "{stdout}"
         );
         assert!(stdout.contains("HL_HOST_PATH=/usr/bin:/bin\n"), "{stdout}");
         assert!(stdout.contains("PULSE_SERVER=UNSET\n"), "{stdout}");
+        assert!(
+            stdout.contains("CUPS_SERVER=/run/cups/cups.sock\n"),
+            "{stdout}"
+        );
         assert!(stdout.contains("[--timeout] [30]"), "{stdout}");
         assert!(
             stdout.contains(&format!(

@@ -21,6 +21,43 @@ let
     guestApps.gnome-console
     guestApps.gnome-control-center
     guestApps.firefox
+    # Full unmodified GNOME 50 Core application suite
+    guestApps.gnome-calculator
+    guestApps.gnome-calendar
+    guestApps.gnome-clocks
+    guestApps.gnome-weather
+    guestApps.gnome-maps
+    guestApps.gnome-contacts
+    guestApps.gnome-system-monitor
+    guestApps.gnome-logs
+    guestApps.gnome-characters
+    guestApps.gnome-font-viewer
+    guestApps.loupe
+    guestApps.papers
+    guestApps.showtime
+    guestApps.decibels
+    guestApps.baobab
+    guestApps.epiphany
+    guestApps.seahorse
+    guestApps.file-roller
+    # Runtime providers for Calendar/Contacts, Weather/Maps, GJS/GTK4 apps, CJK fonts, and GStreamer
+    guestApps.evolution-data-server
+    guestApps.gnome-online-accounts
+    guestApps.geoclue2
+    guestApps.libgweather
+    guestApps.libshumate
+    guestApps.geocode-glib_2
+    guestApps.libadwaita
+    guestApps.gtksourceview5
+    guestApps.noto-fonts-cjk-sans
+    guestApps.gst_all_1.gstreamer
+    guestApps.gst_all_1.gstreamer.out
+    guestApps.gst_all_1.gst-plugins-base
+    guestApps.gst_all_1.gst-plugins-good
+    guestApps.gst_all_1.gst-plugins-bad
+    guestApps.gst_all_1.gst-plugins-ugly
+    guestApps.gst_all_1.gst-plugins-rs
+    guestApps.gst_all_1.gst-libav
     guestApps.gsettings-desktop-schemas
     guestApps.adwaita-icon-theme
     guestApps.adwaita-fonts
@@ -72,12 +109,22 @@ let
     guestApps.findutils
     guestApps.procps
     guestApps.which
+    guestApps.curl
+    guestApps.gnutar
+    guestApps.gzip
+    guestApps.xz
+    guestApps.bzip2
+    guestApps.zstd
+    guestApps.zip
+    guestApps.unzip
+    guestApps.p7zip
     guestApps.libinput.bin
     guestApps.pulseaudio
     guestApps.cacert
     guestApps.cacert.hashed
     guestApps.iana-etc
     guestApps.linux-pam
+    guestApps.cups
   ];
 
   upstreamPackages = gnomePackages ++ gnomeCliPackages;
@@ -106,12 +153,14 @@ let
     guestApps.xdg-desktop-portal-gnome
     guestApps.xdg-desktop-portal-gtk
     guestApps.dconf
+    guestApps.glib-networking
     guestApps.gvfs
     guestApps.gnome-keyring
     guestApps.gcr_4
     guestApps.at-spi2-core
     guestApps.tinysparql
     guestApps.xdg-user-dirs
+    guestApps.evolution-data-server
   ];
 
   # Packages that ship session D-Bus activation services.
@@ -129,6 +178,26 @@ let
     guestApps.gnome-text-editor
     guestApps.gnome-console
     guestApps.gnome-control-center
+    guestApps.gnome-calculator
+    guestApps.gnome-calendar
+    guestApps.gnome-clocks
+    guestApps.gnome-weather
+    guestApps.gnome-maps
+    guestApps.gnome-contacts
+    guestApps.gnome-system-monitor
+    guestApps.gnome-logs
+    guestApps.gnome-characters
+    guestApps.gnome-font-viewer
+    guestApps.loupe
+    guestApps.showtime
+    guestApps.decibels
+    guestApps.baobab
+    guestApps.epiphany
+    guestApps.seahorse
+    guestApps.file-roller
+    guestApps.evolution-data-server
+    guestApps.gnome-online-accounts
+    guestApps.glib-networking
     guestApps.gnome-keyring
     guestApps.gcr_4
     guestApps.at-spi2-core
@@ -186,6 +255,7 @@ let
 
       <dir>${guestApps.adwaita-fonts}/share/fonts</dir>
       <dir>${pkgs.dejavu_fonts}/share/fonts</dir>
+      <dir>${guestApps.noto-fonts-cjk-sans}/share/fonts</dir>
       <dir prefix="xdg">fonts</dir>
 
       <cachedir prefix="xdg">fontconfig</cachedir>
@@ -196,6 +266,10 @@ let
         <prefer>
           <family>Adwaita Sans</family>
           <family>DejaVu Sans</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
         </prefer>
       </alias>
       <alias>
@@ -203,6 +277,10 @@ let
         <prefer>
           <family>Adwaita Sans</family>
           <family>DejaVu Sans</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
         </prefer>
       </alias>
       <alias>
@@ -213,6 +291,10 @@ let
         <family>serif</family>
         <prefer>
           <family>DejaVu Serif</family>
+          <family>Noto Sans CJK SC</family>
+          <family>Noto Sans CJK JP</family>
+          <family>Noto Sans CJK KR</family>
+          <family>Noto Sans CJK TC</family>
         </prefer>
       </alias>
       <alias>
@@ -220,6 +302,10 @@ let
         <prefer>
           <family>Adwaita Mono</family>
           <family>DejaVu Sans Mono</family>
+          <family>Noto Sans Mono CJK SC</family>
+          <family>Noto Sans Mono CJK JP</family>
+          <family>Noto Sans Mono CJK KR</family>
+          <family>Noto Sans Mono CJK TC</family>
         </prefer>
       </alias>
 
@@ -376,8 +462,21 @@ let
   gnomeBinPath = lib.makeBinPath ((lib.filter (p: p != guestApps.firefox) gnomePackages) ++ gnomeCliPackages);
   gnomePath = "${gnomeBinPath}:/bin:/usr/bin";
 
+  gnomeGstPluginPath = lib.concatMapStringsSep ":" (p: "${p}/lib/gstreamer-1.0") [
+    guestApps.gst_all_1.gstreamer.out
+    guestApps.gst_all_1.gst-plugins-base
+    guestApps.gst_all_1.gst-plugins-good
+    guestApps.gst_all_1.gst-plugins-bad
+    guestApps.gst_all_1.gst-plugins-ugly
+    guestApps.gst_all_1.gst-plugins-rs
+    guestApps.gst_all_1.gst-libav
+    guestApps.pipewire
+  ];
+
   gnomeSchemaDirs = lib.concatMapStringsSep ":" (p: "${p}/share/gsettings-schemas/${p.name}") [
     guestApps.gsettings-desktop-schemas
+    guestApps.gtk4
+    guestApps.gtk3
     guestApps.gnome-shell
     guestApps.mutter
     guestApps.gnome-session
@@ -386,6 +485,28 @@ let
     guestApps.gnome-text-editor
     guestApps.gnome-console
     guestApps.gnome-control-center
+    guestApps.gnome-calculator
+    guestApps.gnome-calendar
+    guestApps.gnome-clocks
+    guestApps.gnome-weather
+    guestApps.gnome-maps
+    guestApps.gnome-contacts
+    guestApps.gnome-system-monitor
+    guestApps.gnome-logs
+    guestApps.gnome-characters
+    guestApps.loupe
+    guestApps.papers
+    guestApps.showtime
+    guestApps.baobab
+    guestApps.epiphany
+    guestApps.seahorse
+    guestApps.file-roller
+    guestApps.evolution-data-server
+    guestApps.folks
+    guestApps.libgweather
+    guestApps.gvfs
+    guestApps.gnome-keyring
+    guestApps.pipewire
     guestApps.xdg-desktop-portal-gnome
     guestApps.xdg-desktop-portal-gtk
   ];
@@ -413,6 +534,14 @@ let
   gnomeTypelibPath = lib.concatStringsSep ":" [
     "${guestApps.mutter}/lib/mutter-18"
     "${guestApps.gnome-shell}/lib/gnome-shell"
+    "${guestApps.glib.out}/lib/girepository-1.0"
+    "${guestApps.gobject-introspection}/lib/girepository-1.0"
+    "${guestApps.gtk4}/lib/girepository-1.0"
+    "${guestApps.gdk-pixbuf}/lib/girepository-1.0"
+    "${guestApps.graphene}/lib/girepository-1.0"
+    "${guestApps.pango.out}/lib/girepository-1.0"
+    "${guestApps.harfbuzz}/lib/girepository-1.0"
+    "${guestApps.librsvg}/lib/girepository-1.0"
     "${guestApps.gsettings-desktop-schemas}/lib/girepository-1.0"
     "${guestApps.dconf.lib}/lib/girepository-1.0"
     "${guestApps.at-spi2-core}/lib/girepository-1.0"
@@ -423,6 +552,30 @@ let
     "${guestApps.networkmanager}/lib/girepository-1.0"
     "${guestApps.gnome-bluetooth}/lib/girepository-1.0"
     "${guestApps.polkit.out}/lib/girepository-1.0"
+    "${guestApps.evolution-data-server}/lib/girepository-1.0"
+    "${guestApps.gnome-online-accounts}/lib/girepository-1.0"
+    "${guestApps.folks}/lib/girepository-1.0"
+    "${guestApps.geoclue2}/lib/girepository-1.0"
+    "${guestApps.libgweather}/lib/girepository-1.0"
+    "${guestApps.libshumate}/lib/girepository-1.0"
+    "${guestApps.geocode-glib_2}/lib/girepository-1.0"
+    "${guestApps.librest}/lib/girepository-1.0"
+    "${guestApps.libsoup_3}/lib/girepository-1.0"
+    "${guestApps.json-glib}/lib/girepository-1.0"
+    "${guestApps.libsecret}/lib/girepository-1.0"
+    "${guestApps.libportal-gtk4}/lib/girepository-1.0"
+    "${guestApps.gnome-desktop}/lib/girepository-1.0"
+    "${guestApps.libadwaita}/lib/girepository-1.0"
+    "${guestApps.gtksourceview5}/lib/girepository-1.0"
+    "${guestApps.libglycin}/lib/girepository-1.0"
+    "${guestApps.libglycin-gtk4}/lib/girepository-1.0"
+    "${guestApps.gst_all_1.gstreamer.out}/lib/girepository-1.0"
+    "${guestApps.gst_all_1.gst-plugins-base}/lib/girepository-1.0"
+    "${guestApps.gst_all_1.gst-plugins-bad}/lib/girepository-1.0"
+    "${guestApps.nautilus}/lib/girepository-1.0"
+    "${guestApps.wireplumber}/lib/girepository-1.0"
+    "${guestApps.gnome-calculator}/lib/girepository-1.0"
+    "${guestApps.papers}/lib/girepository-1.0"
   ];
 
   gnomeSysroot = pkgs.runCommand "waycompose-hl-gnome-sysroot" { } ''
@@ -444,7 +597,7 @@ let
       "$out/sys/devices/platform/waycompose-input/input/input1/id" \
       "$out/sys/devices/platform/waycompose-input/input/input1/capabilities" \
       "$out/sys/devices/platform/waycompose-input/input/input1/event1" \
-      "$out/etc/fonts" "$out/etc/dbus-1/system.d" "$out/etc/pipewire" "$out/etc/ssl/certs" "$out/etc/pki/tls/certs" \
+      "$out/etc/fonts" "$out/etc/dbus-1/system.d" "$out/etc/cups" "$out/etc/pipewire" "$out/etc/ssl/certs" "$out/etc/pki/tls/certs" \
       "$out/etc/xdg/xdg-desktop-portal" \
       "$out/etc/systemd/user/sockets.target.wants" \
       "$out/etc/systemd/user/default.target.wants" \
@@ -458,10 +611,10 @@ let
       "$out/run/opengl-driver/share/vulkan/icd.d" \
       "$out/run/opengl-driver/lib/gbm" \
       "$out/run/opengl-driver/lib/dri" \
-      "$out/run/dbus" "$out/run/udev/data" "$out/run/systemd/system" "$out/run/waycompose-host" \
+      "$out/run/dbus" "$out/run/cups" "$out/run/log/journal" "$out/run/udev/data" "$out/run/systemd/system" "$out/run/waycompose-host" \
       "$out/run/current-system/sw/bin" "$out/run/wrappers/bin" \
       "$out/var/lib/AccountsService/users" "$out/var/lib/AccountsService/icons" \
-      "$out/var/lib/upower" "$out/var/lib/polkit-1" \
+      "$out/var/lib/upower" "$out/var/lib/polkit-1" "$out/var/log" \
       "$out/tmp" "$out/var/tmp"
 
     # DRM primary + render nodes and virtual evdev placeholders + by-path links.
@@ -944,28 +1097,31 @@ let
     #!${guestApps.bashInteractive}/bin/bash
     set -euo pipefail
     export MOZ_ENABLE_WAYLAND=1
-    export MOZ_DISABLE_WAYLAND_PROXY=1
     export EGL_PLATFORM=wayland
-    export MESA_GLES_VERSION_OVERRIDE=3.0
-    export MOZ_DISABLE_AUTO_SAFE_MODE=1
-    export MOZ_CRASHREPORTER_NO_DELETE_DUMP=1
     unset VK_ICD_FILENAMES VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
       LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
     has_profile_arg=0
+    has_no_remote=0
     for arg in "$@"; do
       case "$arg" in
         -P|--profile|-profile|--profile=*|-profile=*|--ProfileManager|-ProfileManager)
           has_profile_arg=1
-          break
+          ;;
+        --no-remote|-no-remote)
+          has_no_remote=1
           ;;
       esac
     done
+    extra_args=()
+    if [[ "$has_no_remote" == "0" ]]; then
+      extra_args+=(--no-remote)
+    fi
     if [[ "$has_profile_arg" == "0" ]]; then
       profile_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox-gnome"
       mkdir -p "$profile_dir"
-      exec ${guestApps.firefox}/bin/firefox --no-remote --profile "$profile_dir" "$@"
+      exec ${guestApps.firefox}/bin/firefox "''${extra_args[@]}" --profile "$profile_dir" "$@"
     fi
-    exec ${guestApps.firefox}/bin/firefox --no-remote "$@"
+    exec ${guestApps.firefox}/bin/firefox "''${extra_args[@]}" "$@"
     EOF
     chmod +x "$out/usr/bin/firefox"
     if [ -f "${guestApps.firefox}/share/applications/firefox.desktop" ]; then
@@ -1314,6 +1470,7 @@ let
     NotifyAccess=main
     StandardOutput=inherit
     StandardError=inherit
+    Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
     ExecStart=${guestApps.dbus}/bin/dbus-daemon --address=systemd: --nofork --nopidfile --systemd-activation --config-file=/etc/dbus-1/session.conf
     TimeoutStopSec=3s
     EOF
@@ -1624,6 +1781,9 @@ let
     EOF
 
     # Restore PATH and session variables for all systemd --user units.
+    cat > "$out/etc/cups/client.conf" <<'EOF'
+    ServerName /run/cups/cups.sock
+    EOF
     cat > "$out/etc/systemd/user.conf" <<'EOF'
     [Manager]
     DefaultEnvironment="PATH=${gnomePath}"
@@ -1635,6 +1795,7 @@ let
     DefaultEnvironment="XDG_SESSION_DESKTOP=gnome"
     DefaultEnvironment="XDG_CURRENT_DESKTOP=GNOME"
     DefaultEnvironment="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"
+    DefaultEnvironment="CUPS_SERVER=/run/cups/cups.sock"
     DefaultEnvironment="XDG_DATA_DIRS=${gnomeDataDirs}"
     DefaultEnvironment="XDG_CONFIG_DIRS=${gnomeConfigDirs}"
     DefaultEnvironment="GIO_EXTRA_MODULES=${gnomeGioExtraModules}"
@@ -1654,7 +1815,7 @@ let
     DefaultEnvironment="NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="SSL_CERT_DIR=/etc/ssl/certs"
     DefaultEnvironment="TZDIR=/usr/share/zoneinfo"
-    DefaultEnvironment="HL_MAX_USER_NAMESPACES=0"
+    DefaultEnvironment="GST_PLUGIN_SYSTEM_PATH_1_0=${gnomeGstPluginPath}"
     EOF
   '';
 
@@ -1671,6 +1832,7 @@ let
     gnome_icon_dirs=${guestApps.adwaita-icon-theme}/share/icons
     gio_extra_modules=${gnomeGioExtraModules}
     gi_typelib_path=${gnomeTypelibPath}
+    gst_plugin_system_path=${gnomeGstPluginPath}
     gsettings_overrides_dir=${gnomeGSettingsOverrides}/share/gsettings-schemas/waycompose-gnome-overrides/glib-2.0/schemas
     xkb_config_root=${guestApps.xkeyboard_config}/share/X11/xkb
     spa_plugin_dir=${guestApps.pipewire}/lib/spa-0.2
@@ -1733,7 +1895,7 @@ let
       bridge_sock="$gnome_root/gnome-window-bridge.sock"
       gnome_res="''${HL_GNOME_RES:-1280x800}"
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
-      mkdir -p "$gnome_root"/{run/dbus,tmp,shm,runtime,var/lib,binfmt} \
+      mkdir -p "$gnome_root"/{run/dbus,run/cups,run/log/journal,tmp,shm,runtime,var/lib,var/log,binfmt} \
                "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
                "$gnome_runtime/systemd/user/org.gnome.Shell@wayland.service.d"
       chmod 700 "$gnome_runtime" 2>/dev/null || true
@@ -1767,6 +1929,7 @@ let
             "$gnome_root/run/waycompose-session-id" \
             "$gnome_root/run/waycompose-systemd1-ready" \
             "$gnome_root/run/dbus/system_bus_socket" \
+            "$gnome_root/run/cups/cups.sock" \
             "$gnome_root/tmp/.X11-unix/X0" "$gnome_root/tmp/.X0-lock" \
             "$gnome_runtime/bus" \
             "$gnome_runtime/wayland-0" "$gnome_runtime/wayland-0.lock" \
@@ -1850,8 +2013,10 @@ let
       fi
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
+      export CUPS_SERVER="/run/cups/cups.sock"
       export SHELL=/bin/bash
       export USER="$user" LOGNAME="$user"
+      export GST_PLUGIN_SYSTEM_PATH_1_0="${gnomeGstPluginPath}"
       if [[ -d "$session/pulse" ]]; then
         export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
         export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
@@ -1887,14 +2052,19 @@ let
 
       # Own bus names before Shell initializes its NMClient, BlueZ, and GeoClue2 proxies.
       # Sync the lightweight TCC sidecar .app into a stable Application Support
-      # path on macOS so Location & Bluetooth grants persist across rebuilds.
+      # path on macOS keyed on a semantic revision (never a Nix store path) so
+      # Location & Bluetooth grants persist across rebuilds.
       hw_dbus_env=()
       hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
       if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
         hw_helper_dir="$HOME/Library/Application Support/Waycompose"
         hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
-        hw_helper_marker="$hw_helper_dir/.WaycomposeHardwareHelper.store-path"
-        if [[ ! -d "$hw_helper_app" || ! -f "$hw_helper_marker" || "$(cat "$hw_helper_marker" 2>/dev/null || true)" != "$hw_helper_src" ]]; then
+        hw_helper_rev="hw-helper-v2"
+        hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
+        if [[ -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" && ! -f "$hw_helper_rev_file" ]]; then
+          mkdir -p "$hw_helper_dir"
+          printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+        elif [[ ! -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" || "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
           mkdir -p "$hw_helper_dir"
           if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
             chmod -R u+w "$hw_helper_app" 2>/dev/null || true
@@ -1902,7 +2072,7 @@ let
           fi
           cp -R "$hw_helper_src" "$hw_helper_app"
           chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-          printf '%s\n' "$hw_helper_src" > "$hw_helper_marker"
+          printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
         fi
         hw_dbus_env=(
           "WC_HW_HELPER_APP=$hw_helper_app"
@@ -1914,10 +2084,12 @@ let
       if [[ ''${#hw_dbus_env[@]} -gt 0 ]]; then
         env "''${hw_dbus_env[@]}" \
           ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" \
+          --cups-socket "$gnome_root/run/cups/cups.sock" >"$hw_log" 2>&1 &
       else
         ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" \
+          --cups-socket "$gnome_root/run/cups/cups.sock" >"$hw_log" 2>&1 &
       fi
       hw_dbus_pid=$!
       for _ in $(seq 1 100); do
@@ -2009,9 +2181,12 @@ let
       guest_mgr_sock="/run/waycompose-host/wc-hl-gnome.mgr.sock"
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
+        "CUPS_SERVER=/run/cups/cups.sock"
         "SHELL=/bin/bash"
         "USER=$user"
         "LOGNAME=$user"
+        "GST_PLUGIN_SYSTEM_PATH_1_0=${gnomeGstPluginPath}"
       )
       if [[ -d "$session/pulse" ]]; then
         systemd_env_args+=(
@@ -2084,7 +2259,8 @@ let
         (
           for _ in $(seq 1 200); do [[ -S "$gnome_runtime/wayland-0" ]] && break; sleep 0.1; done
           if [[ -S "$gnome_runtime/wayland-0" ]]; then
-            exec ${hlContainerTools}/bin/wc-macos-window-bridge \
+            exec env "WC_HW_SIDECAR_SOCKET=$gnome_root/run/hw-sidecar.sock" \
+              ${hlContainerTools}/bin/wc-macos-window-bridge \
               --session "$gnome_runtime" \
               --kwin-socket "$gnome_runtime/wayland-0" \
               --bridge-socket "$bridge_sock" \
@@ -2218,7 +2394,7 @@ let
 
       gnome_root="$T/run/gnome"
       gnome_runtime="$gnome_root/runtime"
-      mkdir -p "$gnome_root"/{run/dbus,tmp,shm,runtime,var/lib,binfmt} \
+      mkdir -p "$gnome_root"/{run/dbus,run/cups,run/log/journal,tmp,shm,runtime,var/lib,var/log,binfmt} \
                "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
                "$gnome_runtime/systemd/user/org.gnome.Shell@wayland.service.d"
       chmod 700 "$gnome_runtime"
@@ -2265,9 +2441,12 @@ let
       [[ -S "$mgr_sock" ]]
 
       unset DISPLAY XAUTHORITY WAYLAND_DISPLAY
+      real_home="$HOME"
       export HOME="$T/home" HL_CONTAINER_SOCKET="$mgr_sock" HL_TIMEOUT=110
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
+      export CUPS_SERVER="/run/cups/cups.sock"
+      export GST_PLUGIN_SYSTEM_PATH_1_0="${gnomeGstPluginPath}"
       [[ -S "$T/run/wayland-0.prime" ]] && export WC_HL_PRIME="$T/run/wayland-0.prime"
       [[ -S "$T/run/sv-gpu.relay" ]] && export WC_HL_RELAY="$T/run/sv-gpu.relay"
       [[ -S "$T/run/sv-gpu" ]] && export SV_SOCKET="/run/waycompose-host/sv-gpu"
@@ -2283,35 +2462,28 @@ let
       [[ -S "$gnome_root/run/dbus/system_bus_socket" ]]
 
       # Own NetworkManager / BlueZ / PowerProfiles / GeoClue2 before Shell initializes proxies.
+      # Reuse the already-installed Application Support TCC sidecar .app if
+      # present; never install or copy an untrusted .app into $T/home during temp tests.
       hw_dbus_env=()
-      hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
-      if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
-        hw_helper_dir="$HOME/Library/Application Support/Waycompose"
-        hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
-        hw_helper_marker="$hw_helper_dir/.WaycomposeHardwareHelper.store-path"
-        if [[ ! -d "$hw_helper_app" || ! -f "$hw_helper_marker" || "$(cat "$hw_helper_marker" 2>/dev/null || true)" != "$hw_helper_src" ]]; then
-          mkdir -p "$hw_helper_dir"
-          if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
-            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-            find "$hw_helper_app" -depth -delete
-          fi
-          cp -R "$hw_helper_src" "$hw_helper_app"
-          chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-          printf '%s\n' "$hw_helper_src" > "$hw_helper_marker"
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        hw_helper_app="$real_home/Library/Application Support/Waycompose/WaycomposeHardwareHelper.app"
+        if [[ -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" ]]; then
+          hw_dbus_env=(
+            "WC_HW_HELPER_APP=$hw_helper_app"
+            "WC_HW_HELPER_SOCKET=$T/run/hw-sidecar.sock"
+          )
         fi
-        hw_dbus_env=(
-          "WC_HW_HELPER_APP=$hw_helper_app"
-          "WC_HW_HELPER_SOCKET=$T/run/hw-sidecar.sock"
-        )
       fi
       : > "$T/hw-dbus.log"
       if [[ ''${#hw_dbus_env[@]} -gt 0 ]]; then
         env "''${hw_dbus_env[@]}" \
           ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" \
+          --cups-socket "$gnome_root/run/cups/cups.sock" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
       else
         ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" \
+          --cups-socket "$gnome_root/run/cups/cups.sock" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
       fi
       for _ in $(seq 1 100); do
         grep -qx ready "$T/hw-dbus.log" && break

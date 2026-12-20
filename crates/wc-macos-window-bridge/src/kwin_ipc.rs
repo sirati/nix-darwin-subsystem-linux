@@ -311,6 +311,7 @@ pub enum IpcMessage {
         title: String,
         app_id: Option<String>,
         rect: Rect,
+        drm_hole_punch: bool,
     },
     UnregisterWindow {
         cg_window_id: u32,
@@ -324,6 +325,12 @@ pub enum IpcMessage {
     SetRecording {
         active: bool,
     },
+    SetDrmHolePunch {
+        bundle_id: Option<String>,
+        cg_window_id: Option<u32>,
+        host_pid: Option<i32>,
+        enabled: bool,
+    },
     ListWindows,
     GetWindowState {
         cg_window_id: Option<u32>,
@@ -331,6 +338,7 @@ pub enum IpcMessage {
     },
     WatchBundle {
         bundle_id: String,
+        drm_hole_punch: bool,
     },
     OpenWebKit {
         url: String,
@@ -457,6 +465,10 @@ impl IpcMessage {
                     let y = obj.get("y").and_then(JsonValue::as_i32).unwrap_or(0);
                     let w = obj.get("w").and_then(JsonValue::as_i32).unwrap_or(640);
                     let h = obj.get("h").and_then(JsonValue::as_i32).unwrap_or(480);
+                    let drm_hole_punch = obj
+                        .get("drm_hole_punch")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
                     Ok(Self::RegisterWindow {
                         cg_window_id,
                         host_pid,
@@ -464,6 +476,7 @@ impl IpcMessage {
                         title,
                         app_id,
                         rect: Rect::new(x, y, w, h),
+                        drm_hole_punch,
                     })
                 }
                 "unregister_window" => {
@@ -491,6 +504,34 @@ impl IpcMessage {
                         .and_then(JsonValue::as_bool)
                         .ok_or("set_recording missing boolean 'active'")?;
                     Ok(Self::SetRecording { active })
+                }
+                "set_drm_hole_punch" => {
+                    let enabled = obj
+                        .get("enabled")
+                        .and_then(JsonValue::as_bool)
+                        .ok_or("set_drm_hole_punch missing boolean 'enabled'")?;
+                    let bundle_id = obj
+                        .get("bundle_id")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= 512)
+                        .map(str::to_string);
+                    let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32);
+                    let host_pid = obj
+                        .get("host_pid")
+                        .and_then(JsonValue::as_i32)
+                        .filter(|&p| p > 0);
+                    if bundle_id.is_none() && cg_window_id.is_none() && host_pid.is_none() {
+                        return Err(
+                            "set_drm_hole_punch requires at least one of bundle_id, cg_window_id, or host_pid"
+                                .into(),
+                        );
+                    }
+                    Ok(Self::SetDrmHolePunch {
+                        bundle_id,
+                        cg_window_id,
+                        host_pid,
+                        enabled,
+                    })
                 }
                 "list_windows" => Ok(Self::ListWindows),
                 "get_window_state" => {
@@ -521,8 +562,13 @@ impl IpcMessage {
                         .and_then(JsonValue::as_str)
                         .filter(|s| !s.is_empty() && s.len() <= 512)
                         .ok_or("watch_bundle requires a bundle_id")?;
+                    let drm_hole_punch = obj
+                        .get("drm_hole_punch")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
                     Ok(Self::WatchBundle {
                         bundle_id: bundle_id.into(),
+                        drm_hole_punch,
                     })
                 }
                 "open_webkit" => {
@@ -593,7 +639,15 @@ pub fn parse_occluders_json(input: &str) -> Result<Vec<Rect>, String> {
 }
 
 /// Format a [`TrackedMacWindow`] as a JSON object string.
-pub fn format_window_json(win: &TrackedMacWindow, capture_status: &str) -> String {
+pub fn format_window_json(
+    win: &TrackedMacWindow,
+    effective_mode: Option<&str>,
+    capture_status: &str,
+) -> String {
+    let mode_label = effective_mode.unwrap_or(match win.bundle_id.as_str() {
+        crate::macos_ax::WEBKIT_ID => "embedded_webview",
+        _ => win.render_mode.as_str(),
+    });
     format!(
         concat!(
             "{{\"cg_window_id\":{},\"host_pid\":{},\"bundle_id\":{},\"title\":{},\"app_id\":{},",
@@ -616,11 +670,7 @@ pub fn format_window_json(win: &TrackedMacWindow, capture_status: &str) -> Strin
         win.macos_rect.height,
         win.active,
         win.minimized,
-        json_escape(match win.bundle_id.as_str() {
-            crate::macos_ax::WEBKIT_ID => "embedded_webview",
-            "com.apple.Safari" => "hole_punch_drm",
-            _ => win.render_mode.as_str(),
-        }),
+        json_escape(mode_label),
         json_escape(capture_status),
     )
 }
