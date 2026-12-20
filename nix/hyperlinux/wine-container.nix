@@ -250,6 +250,7 @@ let
     ln -s ${guestFontsConf} "$out/etc/fonts/fonts.conf"
     ln -s ${guestApps.xkeyboard_config}/share/X11/xkb "$out/usr/share/X11/xkb"
     ln -s ${guestApps.tzdata}/share/zoneinfo/UTC "$out/etc/localtime"
+    ln -s ${guestApps.tzdata}/share/zoneinfo "$out/usr/share/zoneinfo"
 
     cat > "$out/etc/hosts" <<'EOF'
     127.0.0.1 localhost
@@ -418,6 +419,7 @@ let
       fi
       if [[ -n "$host_localtime" && -f "$host_localtime" ]]; then
         binds+=(--bind "$host_localtime:/etc/localtime:ro")
+        export TZDIR=/usr/share/zoneinfo
         if [[ -z "''${TZ:-}" ]]; then
           if [[ "$host_localtime_link" == *zoneinfo/* ]]; then
             export TZ="''${host_localtime_link##*zoneinfo/}"

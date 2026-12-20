@@ -336,8 +336,11 @@ pub mod macos {
     const CL_AUTH_AUTHORIZED_ALWAYS: i32 = 3;
     const CL_AUTH_AUTHORIZED_WHEN_IN_USE: i32 = 4;
 
-    // kCLLocationAccuracyBest
-    const K_CL_LOCATION_ACCURACY_BEST: f64 = -1.0;
+    // kCLLocationAccuracyHundredMeters (fast Wi-Fi positioning on macOS)
+    const K_CL_LOCATION_ACCURACY_HUNDRED_METERS: f64 = 100.0;
+
+    // NSApplicationActivationPolicyAccessory = 1 (UIElement helper, no Dock icon)
+    const NS_APP_ACTIVATION_POLICY_ACCESSORY: isize = 1;
 
     // OBJC_ASSOCIATION_ASSIGN
     const OBJC_ASSOCIATION_ASSIGN: usize = 0;
@@ -393,6 +396,7 @@ pub mod macos {
         _foundation: *mut c_void,
         _corelocation: *mut c_void,
         _cf: *mut c_void,
+        _appkit: *mut c_void,
         objc_get_class: unsafe extern "C" fn(*const c_char) -> *mut c_void,
         objc_allocate_class_pair:
             unsafe extern "C" fn(*mut c_void, *const c_char, usize) -> *mut c_void,
@@ -408,7 +412,10 @@ pub mod macos {
         // CoreFoundation
         cf_release: unsafe extern "C" fn(*const c_void),
         cf_run_loop_get_current: unsafe extern "C" fn() -> CFRunLoopRef,
+        cf_run_loop_get_main: unsafe extern "C" fn() -> CFRunLoopRef,
         cf_run_loop_add_source:
+            unsafe extern "C" fn(CFRunLoopRef, CFRunLoopSourceRef, CFStringRef),
+        cf_run_loop_remove_source:
             unsafe extern "C" fn(CFRunLoopRef, CFRunLoopSourceRef, CFStringRef),
         cf_run_loop_run: unsafe extern "C" fn(),
         cf_run_loop_stop: unsafe extern "C" fn(CFRunLoopRef),
@@ -420,6 +427,7 @@ pub mod macos {
         ) -> CFRunLoopSourceRef,
         cf_run_loop_source_signal: unsafe extern "C" fn(CFRunLoopSourceRef),
         k_cf_run_loop_default_mode: CFStringRef,
+        k_cf_run_loop_common_modes: CFStringRef,
     }
 
     // SAFETY: Function pointers and framework handles are immutable for process lifetime.
@@ -451,6 +459,7 @@ pub mod macos {
                 let cf = open_lib(
                     c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
                 );
+                let appkit = open_lib(c"/System/Library/Frameworks/AppKit.framework/AppKit");
                 if objc.is_null() || foundation.is_null() || corelocation.is_null() || cf.is_null() {
                     return None;
                 }
@@ -460,7 +469,9 @@ pub mod macos {
                 }
                 let mode_sym: *const CFStringRef =
                     dlsym(cf, c"kCFRunLoopDefaultMode".as_ptr()).cast();
-                if mode_sym.is_null() {
+                let common_sym: *const CFStringRef =
+                    dlsym(cf, c"kCFRunLoopCommonModes".as_ptr()).cast();
+                if mode_sym.is_null() || common_sym.is_null() {
                     return None;
                 }
                 Some(Self {
@@ -468,6 +479,7 @@ pub mod macos {
                     _foundation: foundation,
                     _corelocation: corelocation,
                     _cf: cf,
+                    _appkit: appkit,
                     objc_get_class: sym(objc, c"objc_getClass")?,
                     objc_allocate_class_pair: sym(objc, c"objc_allocateClassPair")?,
                     objc_register_class_pair: sym(objc, c"objc_registerClassPair")?,
@@ -478,13 +490,16 @@ pub mod macos {
                     objc_msg_send,
                     cf_release: sym(cf, c"CFRelease")?,
                     cf_run_loop_get_current: sym(cf, c"CFRunLoopGetCurrent")?,
+                    cf_run_loop_get_main: sym(cf, c"CFRunLoopGetMain")?,
                     cf_run_loop_add_source: sym(cf, c"CFRunLoopAddSource")?,
+                    cf_run_loop_remove_source: sym(cf, c"CFRunLoopRemoveSource")?,
                     cf_run_loop_run: sym(cf, c"CFRunLoopRun")?,
                     cf_run_loop_stop: sym(cf, c"CFRunLoopStop")?,
                     cf_run_loop_wake_up: sym(cf, c"CFRunLoopWakeUp")?,
                     cf_run_loop_source_create: sym(cf, c"CFRunLoopSourceCreate")?,
                     cf_run_loop_source_signal: sym(cf, c"CFRunLoopSourceSignal")?,
                     k_cf_run_loop_default_mode: *mode_sym,
+                    k_cf_run_loop_common_modes: *common_sym,
                 })
             }
         }
@@ -513,6 +528,46 @@ pub mod macos {
                 let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
                     std::mem::transmute(self.objc_msg_send);
                 f(obj, (self.sel_register_name)(sel.as_ptr()))
+            }
+        }
+
+        unsafe fn msg0_isize(&self, obj: *mut c_void, sel: &CStr) -> isize {
+            // SAFETY: Caller supplies a live ObjC receiver and zero-arg selector returning NSInteger.
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+                    std::mem::transmute(self.objc_msg_send);
+                f(obj, (self.sel_register_name)(sel.as_ptr()))
+            }
+        }
+
+        unsafe fn msg0_bool(&self, obj: *mut c_void, sel: &CStr) -> bool {
+            // SAFETY: Caller supplies a live ObjC receiver and zero-arg selector returning BOOL.
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+                    std::mem::transmute(self.objc_msg_send);
+                f(obj, (self.sel_register_name)(sel.as_ptr())) != 0
+            }
+        }
+
+        unsafe fn msg1_isize_bool(&self, obj: *mut c_void, sel: &CStr, arg: isize) -> bool {
+            // SAFETY: Caller supplies a live ObjC receiver and 1-NSInteger-arg BOOL selector.
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
+                    std::mem::transmute(self.objc_msg_send);
+                f(obj, (self.sel_register_name)(sel.as_ptr()), arg) != 0
+            }
+        }
+
+        unsafe fn responds_to_selector(&self, obj: *mut c_void, target_sel: &CStr) -> bool {
+            // SAFETY: Caller supplies a live ObjC receiver and static selector name.
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8 =
+                    std::mem::transmute(self.objc_msg_send);
+                f(
+                    obj,
+                    (self.sel_register_name)(c"respondsToSelector:".as_ptr()),
+                    (self.sel_register_name)(target_sel.as_ptr()),
+                ) != 0
             }
         }
 
@@ -648,6 +703,52 @@ pub mod macos {
         })
     }
 
+    /// Initialize `NSApplication.sharedApplication` in accessory (LSUIElement) mode on the main thread.
+    pub fn init_macos_accessory_app() {
+        let Some(api) = CoreLocationApi::shared() else {
+            return;
+        };
+        // SAFETY: Called on the main thread of the macOS helper `.app`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let cls = (api.objc_get_class)(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return;
+            }
+            let app = api.msg0_ptr(cls, c"sharedApplication");
+            if !app.is_null() {
+                let _ = api.msg1_isize_bool(
+                    app,
+                    c"setActivationPolicy:",
+                    NS_APP_ACTIVATION_POLICY_ACCESSORY,
+                );
+            }
+        });
+    }
+
+    /// Run `CFRunLoopGetMain()` on the main thread at 0% idle CPU until [`stop_main_runloop`] is called.
+    pub fn run_main_runloop() {
+        if let Some(api) = CoreLocationApi::shared() {
+            // SAFETY: Invoked on the main thread after attaching the CoreLocation runloop source.
+            unsafe {
+                (api.cf_run_loop_run)();
+            }
+        }
+    }
+
+    /// Stop `CFRunLoopGetMain()` from any thread so `wc-macos-hw-helper` exits cleanly.
+    pub fn stop_main_runloop() {
+        if let Some(api) = CoreLocationApi::shared() {
+            // SAFETY: `CFRunLoopGetMain`, `CFRunLoopStop`, and `CFRunLoopWakeUp` are thread-safe.
+            unsafe {
+                let main_rl = (api.cf_run_loop_get_main)();
+                if !main_rl.is_null() {
+                    (api.cf_run_loop_stop)(main_rl);
+                    (api.cf_run_loop_wake_up)(main_rl);
+                }
+            }
+        }
+    }
+
     fn auth_status_to_label(status: i32) -> &'static str {
         match status {
             CL_AUTH_NOT_DETERMINED => "not_determined",
@@ -672,6 +773,9 @@ pub mod macos {
         updates_active: bool,
         auth_status: i32,
         commands: VecDeque<LocationCmd>,
+        first_fix_logged: bool,
+        last_error_logged: Option<(String, isize)>,
+        last_auth_logged: Option<i32>,
     }
 
     struct RunLoopCtx {
@@ -679,6 +783,27 @@ pub mod macos {
         shared: Arc<Mutex<SharedLocationState>>,
         manager: *mut c_void,
         runloop: CFRunLoopRef,
+    }
+
+    fn emit_fix(shared: &Arc<Mutex<SharedLocationState>>, fix: LocationFix, source_tag: &str) {
+        let (tx, log_first) = {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.cached_fix = Some(fix.clone());
+            let first = !g.first_fix_logged;
+            if first {
+                g.first_fix_logged = true;
+            }
+            (g.tx.clone(), first)
+        };
+        if log_first {
+            eprintln!(
+                "wc-corelocation: first fix ({source_tag}) lat={:.2} lon={:.2} acc={:.1}m",
+                fix.latitude, fix.longitude, fix.accuracy_m
+            );
+        }
+        if let Some(tx) = tx {
+            let _ = tx.send(LocationEvent::FixUpdated(fix));
+        }
     }
 
     extern "C" fn cl_did_update_locations(
@@ -690,34 +815,96 @@ pub mod macos {
         let Some(api) = CoreLocationApi::shared() else {
             return;
         };
-        // SAFETY: `this` carries an associated pointer to `RunLoopCtx` owned by the runloop thread.
-        unsafe {
-            let raw = (api.objc_get_associated_object)(this, (&raw const DELEGATE_CTX_KEY).cast());
-            if raw.is_null() || locations.is_null() {
-                return;
-            }
-            let ctx = &*(raw as *const RunLoopCtx);
-            let last = ctx.api.msg0_ptr(locations, c"lastObject");
-            if let Some(fix) = ctx.api.parse_cl_location(last) {
-                let tx = {
-                    let mut g = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    g.cached_fix = Some(fix.clone());
-                    g.tx.clone()
-                };
-                if let Some(tx) = tx {
-                    let _ = tx.send(LocationEvent::FixUpdated(fix));
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `this` carries an associated pointer to `RunLoopCtx` owned by the live backend.
+            unsafe {
+                let raw =
+                    (api.objc_get_associated_object)(this, (&raw const DELEGATE_CTX_KEY).cast());
+                if raw.is_null() || locations.is_null() {
+                    return;
+                }
+                let ctx = &*(raw as *const RunLoopCtx);
+                let last = ctx.api.msg0_ptr(locations, c"lastObject");
+                if let Some(fix) = ctx.api.parse_cl_location(last) {
+                    emit_fix(&ctx.shared, fix, "didUpdateLocations");
                 }
             }
-        }
+        });
     }
 
     extern "C" fn cl_did_fail_with_error(
-        _this: *mut c_void,
+        this: *mut c_void,
         _cmd: *mut c_void,
         _manager: *mut c_void,
-        _error: *mut c_void,
+        error: *mut c_void,
     ) {
-        // Ignore transient CoreLocation errors; updates resume once authorized / signal returns.
+        let Some(api) = CoreLocationApi::shared() else {
+            return;
+        };
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `this` carries `RunLoopCtx` and `error` is an `NSError *` (nullable).
+            unsafe {
+                let raw =
+                    (api.objc_get_associated_object)(this, (&raw const DELEGATE_CTX_KEY).cast());
+                if raw.is_null() || error.is_null() {
+                    return;
+                }
+                let ctx = &*(raw as *const RunLoopCtx);
+                let domain = ctx
+                    .api
+                    .ns_string_to_rust(ctx.api.msg0_ptr(error, c"domain"))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let code = ctx.api.msg0_isize(error, c"code");
+                let desc = ctx
+                    .api
+                    .ns_string_to_rust(ctx.api.msg0_ptr(error, c"localizedDescription"))
+                    .unwrap_or_default();
+                let should_log = {
+                    let mut g = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let key = (domain.clone(), code);
+                    if g.last_error_logged.as_ref() != Some(&key) {
+                        g.last_error_logged = Some(key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_log {
+                    eprintln!(
+                        "wc-corelocation: didFailWithError domain={domain} code={code} desc={desc}"
+                    );
+                }
+            }
+        });
+    }
+
+    fn handle_auth_change(ctx: &RunLoopCtx, manager: *mut c_void, status: i32) {
+        let (should_start, should_log) = {
+            let mut g = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.auth_status = status;
+            let log = g.last_auth_logged != Some(status);
+            if log {
+                g.last_auth_logged = Some(status);
+            }
+            let start = g.updates_active
+                && matches!(
+                    status,
+                    CL_AUTH_AUTHORIZED_ALWAYS | CL_AUTH_AUTHORIZED_WHEN_IN_USE
+                );
+            (start, log)
+        };
+        if should_log {
+            eprintln!(
+                "wc-corelocation: authorizationStatus -> {} ({status})",
+                auth_status_to_label(status)
+            );
+        }
+        if should_start && !manager.is_null() {
+            // SAFETY: `manager` is a live `CLLocationManager` on its owning runloop thread.
+            unsafe {
+                ctx.api.msg0_void(manager, c"startUpdatingLocation");
+            }
+        }
     }
 
     extern "C" fn cl_did_change_authorization(
@@ -728,89 +915,116 @@ pub mod macos {
         let Some(api) = CoreLocationApi::shared() else {
             return;
         };
-        // SAFETY: `this` carries `RunLoopCtx` and `manager` is a live CLLocationManager.
-        unsafe {
-            let raw = (api.objc_get_associated_object)(this, (&raw const DELEGATE_CTX_KEY).cast());
-            if raw.is_null() || manager.is_null() {
-                return;
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `this` carries `RunLoopCtx` and `manager` is a live CLLocationManager.
+            unsafe {
+                let raw =
+                    (api.objc_get_associated_object)(this, (&raw const DELEGATE_CTX_KEY).cast());
+                if raw.is_null() || manager.is_null() {
+                    return;
+                }
+                let ctx = &*(raw as *const RunLoopCtx);
+                let status = ctx.api.msg0_i32(manager, c"authorizationStatus");
+                handle_auth_change(ctx, manager, status);
             }
-            let ctx = &*(raw as *const RunLoopCtx);
-            let status = ctx.api.msg0_i32(manager, c"authorizationStatus");
-            let should_start = {
-                let mut g = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-                g.auth_status = status;
-                g.updates_active
-                    && matches!(
-                        status,
-                        CL_AUTH_AUTHORIZED_ALWAYS | CL_AUTH_AUTHORIZED_WHEN_IN_USE
-                    )
-            };
-            if should_start {
-                ctx.api.msg0_void(manager, c"startUpdatingLocation");
+        });
+    }
+
+    extern "C" fn cl_did_change_authorization_legacy(
+        this: *mut c_void,
+        _cmd: *mut c_void,
+        manager: *mut c_void,
+        status: i32,
+    ) {
+        let Some(api) = CoreLocationApi::shared() else {
+            return;
+        };
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `this` carries `RunLoopCtx` and `manager` is a live CLLocationManager.
+            unsafe {
+                let raw =
+                    (api.objc_get_associated_object)(this, (&raw const DELEGATE_CTX_KEY).cast());
+                if raw.is_null() || manager.is_null() {
+                    return;
+                }
+                let ctx = &*(raw as *const RunLoopCtx);
+                handle_auth_change(ctx, manager, status);
             }
-        }
+        });
     }
 
     extern "C" fn runloop_command_perform(info: *mut c_void) {
         if info.is_null() {
             return;
         }
-        // SAFETY: `info` points to `RunLoopCtx` owned by the live runloop thread.
-        unsafe {
-            let ctx = &*(info as *const RunLoopCtx);
-            loop {
-                let cmd = ctx
-                    .shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .commands
-                    .pop_front();
-                let Some(cmd) = cmd else {
-                    break;
-                };
-                match cmd {
-                    LocationCmd::RequestAuth => {
-                        if !ctx.manager.is_null() {
-                            ctx.api.msg0_void(ctx.manager, c"requestWhenInUseAuthorization");
-                            let status = ctx.api.msg0_i32(ctx.manager, c"authorizationStatus");
-                            ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).auth_status =
-                                status;
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `info` points to `RunLoopCtx` owned by the live runloop thread / backend.
+            unsafe {
+                let ctx = &*(info as *const RunLoopCtx);
+                loop {
+                    let cmd = ctx
+                        .shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .commands
+                        .pop_front();
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    match cmd {
+                        LocationCmd::RequestAuth => {
+                            if !ctx.manager.is_null() {
+                                let status = ctx.api.msg0_i32(ctx.manager, c"authorizationStatus");
+                                if status == CL_AUTH_NOT_DETERMINED {
+                                    ctx.api
+                                        .msg0_void(ctx.manager, c"requestWhenInUseAuthorization");
+                                }
+                                let status = ctx.api.msg0_i32(ctx.manager, c"authorizationStatus");
+                                ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).auth_status =
+                                    status;
+                            }
                         }
-                    }
-                    LocationCmd::StartUpdates => {
-                        if !ctx.manager.is_null() {
-                            ctx.api.msg0_void(ctx.manager, c"requestWhenInUseAuthorization");
-                            ctx.api.msg0_void(ctx.manager, c"startUpdatingLocation");
-                            let loc = ctx.api.msg0_ptr(ctx.manager, c"location");
-                            if let Some(fix) = ctx.api.parse_cl_location(loc) {
-                                let tx = {
-                                    let mut g =
-                                        ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-                                    g.cached_fix = Some(fix.clone());
-                                    g.tx.clone()
-                                };
-                                if let Some(tx) = tx {
-                                    let _ = tx.send(LocationEvent::FixUpdated(fix));
+                        LocationCmd::StartUpdates => {
+                            if !ctx.manager.is_null() {
+                                let status = ctx.api.msg0_i32(ctx.manager, c"authorizationStatus");
+                                ctx.shared.lock().unwrap_or_else(|e| e.into_inner()).auth_status =
+                                    status;
+                                // 1) Emit macOS's cached last known CLLocation immediately if valid.
+                                let loc = ctx.api.msg0_ptr(ctx.manager, c"location");
+                                if let Some(fix) = ctx.api.parse_cl_location(loc) {
+                                    emit_fix(&ctx.shared, fix, "cached-location");
+                                }
+                                // 2) Request authorization if undetermined, then start updates (+ one-shot requestLocation).
+                                if status == CL_AUTH_NOT_DETERMINED {
+                                    ctx.api
+                                        .msg0_void(ctx.manager, c"requestWhenInUseAuthorization");
+                                }
+                                ctx.api.msg0_void(ctx.manager, c"startUpdatingLocation");
+                                if ctx
+                                    .api
+                                    .responds_to_selector(ctx.manager, c"requestLocation")
+                                {
+                                    ctx.api.msg0_void(ctx.manager, c"requestLocation");
                                 }
                             }
                         }
-                    }
-                    LocationCmd::StopUpdates => {
-                        if !ctx.manager.is_null() {
-                            ctx.api.msg0_void(ctx.manager, c"stopUpdatingLocation");
+                        LocationCmd::StopUpdates => {
+                            if !ctx.manager.is_null() {
+                                ctx.api.msg0_void(ctx.manager, c"stopUpdatingLocation");
+                            }
                         }
-                    }
-                    LocationCmd::Shutdown => {
-                        if !ctx.manager.is_null() {
-                            ctx.api.msg0_void(ctx.manager, c"stopUpdatingLocation");
-                        }
-                        if !ctx.runloop.is_null() {
-                            (ctx.api.cf_run_loop_stop)(ctx.runloop);
+                        LocationCmd::Shutdown => {
+                            if !ctx.manager.is_null() {
+                                ctx.api.msg0_void(ctx.manager, c"stopUpdatingLocation");
+                            }
+                            if !ctx.runloop.is_null() {
+                                (ctx.api.cf_run_loop_stop)(ctx.runloop);
+                            }
                         }
                     }
                 }
             }
-        }
+        });
     }
 
     fn ensure_delegate_class(api: &CoreLocationApi) -> *mut c_void {
@@ -848,6 +1062,14 @@ pub mod macos {
                     cl_did_change_authorization as *const c_void,
                     c"v@:@".as_ptr(),
                 );
+                let _ = (api.class_add_method)(
+                    cls,
+                    (api.sel_register_name)(
+                        c"locationManager:didChangeAuthorizationStatus:".as_ptr(),
+                    ),
+                    cl_did_change_authorization_legacy as *const c_void,
+                    c"v@:@i".as_ptr(),
+                );
                 (api.objc_register_class_pair)(cls);
                 cls as usize
             }
@@ -855,13 +1077,20 @@ pub mod macos {
         addr as *mut c_void
     }
 
+    struct MainThreadResources {
+        manager: usize,
+        delegate: usize,
+        ctx_ptr: usize,
+    }
+
     struct WorkerHandle {
         runloop: usize,
         source: usize,
         thread: Option<thread::JoinHandle<()>>,
+        main_resources: Option<MainThreadResources>,
     }
 
-    /// Host macOS `CoreLocation` backend with lazy `CFRunLoop` worker and 0% idle CPU.
+    /// Host macOS `CoreLocation` backend with main-thread or lazy `CFRunLoop` worker at 0% idle CPU.
     pub struct MacOsLocationBackend {
         api: Option<Arc<CoreLocationApi>>,
         shared: Arc<Mutex<SharedLocationState>>,
@@ -884,9 +1113,141 @@ pub mod macos {
                     updates_active: false,
                     auth_status: CL_AUTH_NOT_DETERMINED,
                     commands: VecDeque::new(),
+                    first_fix_logged: false,
+                    last_error_logged: None,
+                    last_auth_logged: None,
                 })),
                 worker: Mutex::new(None),
             }
+        }
+
+        /// Construct and bind `CLLocationManager` directly to `CFRunLoopGetMain()`.
+        ///
+        /// Must be called on the process's main thread (before calling [`run_main_runloop`]),
+        /// so `locationd` XPC callbacks deliver reliably on macOS Sequoia/Tahoe.
+        pub fn new_on_main_runloop() -> Self {
+            init_macos_accessory_app();
+            let backend = Self::new();
+            let Some(ref api) = backend.api else {
+                return backend;
+            };
+            let shared_bg = Arc::clone(&backend.shared);
+            objc2::rc::autoreleasepool(|_| {
+                // SAFETY: Invoked on the main thread; all ObjC/CF objects stay bound to CFRunLoopGetMain().
+                unsafe {
+                    let mgr_cls = (api.objc_get_class)(c"CLLocationManager".as_ptr());
+                    if mgr_cls.is_null() {
+                        eprintln!("wc-corelocation: CLLocationManager class unavailable");
+                        return;
+                    }
+                    let enabled = api.msg0_bool(mgr_cls, c"locationServicesEnabled");
+                    let mgr_alloc = api.msg0_ptr(mgr_cls, c"alloc");
+                    let manager = api.msg0_ptr(mgr_alloc, c"init");
+                    if manager.is_null() {
+                        eprintln!("wc-corelocation: CLLocationManager init returned nil");
+                        return;
+                    }
+                    api.msg1_f64_void(
+                        manager,
+                        c"setDesiredAccuracy:",
+                        K_CL_LOCATION_ACCURACY_HUNDRED_METERS,
+                    );
+
+                    let del_cls = ensure_delegate_class(api);
+                    let delegate = if !del_cls.is_null() {
+                        let d_alloc = api.msg0_ptr(del_cls, c"alloc");
+                        api.msg0_ptr(d_alloc, c"init")
+                    } else {
+                        ptr::null_mut()
+                    };
+
+                    let rl = (api.cf_run_loop_get_main)();
+                    let status = api.msg0_i32(manager, c"authorizationStatus");
+                    {
+                        let mut g = shared_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        g.auth_status = status;
+                        g.last_auth_logged = Some(status);
+                    }
+                    eprintln!(
+                        "wc-corelocation: main-runloop init enabled={enabled} auth={} ({status})",
+                        auth_status_to_label(status)
+                    );
+
+                    let ctx_box = Box::new(RunLoopCtx {
+                        api: Arc::clone(api),
+                        shared: Arc::clone(&shared_bg),
+                        manager,
+                        runloop: rl,
+                    });
+                    let ctx_ptr = Box::into_raw(ctx_box);
+
+                    if !delegate.is_null() {
+                        (api.objc_set_associated_object)(
+                            delegate,
+                            (&raw const DELEGATE_CTX_KEY).cast(),
+                            ctx_ptr.cast(),
+                            OBJC_ASSOCIATION_ASSIGN,
+                        );
+                        api.msg1_ptr_void(manager, c"setDelegate:", delegate);
+                    }
+
+                    let mut src_ctx = CFRunLoopSourceContext {
+                        version: 0,
+                        info: ctx_ptr.cast(),
+                        retain: None,
+                        release: None,
+                        copy_description: None,
+                        equal: None,
+                        hash: None,
+                        schedule: None,
+                        cancel: None,
+                        perform: Some(runloop_command_perform),
+                    };
+                    let source = (api.cf_run_loop_source_create)(ptr::null(), 0, &mut src_ctx);
+                    if source.is_null() {
+                        api.msg1_ptr_void(manager, c"setDelegate:", ptr::null_mut());
+                        if !delegate.is_null() {
+                            (api.objc_set_associated_object)(
+                                delegate,
+                                (&raw const DELEGATE_CTX_KEY).cast(),
+                                ptr::null_mut(),
+                                OBJC_ASSOCIATION_ASSIGN,
+                            );
+                            api.msg0_void(delegate, c"release");
+                        }
+                        api.msg0_void(manager, c"release");
+                        drop(Box::from_raw(ctx_ptr));
+                        eprintln!("wc-corelocation: CFRunLoopSourceCreate failed on main runloop");
+                        return;
+                    }
+                    (api.cf_run_loop_add_source)(rl, source, api.k_cf_run_loop_common_modes);
+
+                    // Seed cached fix if macOS already has a valid last known location.
+                    let loc = api.msg0_ptr(manager, c"location");
+                    if let Some(fix) = api.parse_cl_location(loc) {
+                        shared_bg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .cached_fix = Some(fix);
+                    }
+                    if status == CL_AUTH_NOT_DETERMINED {
+                        api.msg0_void(manager, c"requestWhenInUseAuthorization");
+                    }
+
+                    *backend.worker.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(WorkerHandle {
+                            runloop: rl as usize,
+                            source: source as usize,
+                            thread: None,
+                            main_resources: Some(MainThreadResources {
+                                manager: manager as usize,
+                                delegate: delegate as usize,
+                                ctx_ptr: ctx_ptr as usize,
+                            }),
+                        });
+                }
+            });
+            backend
         }
 
         fn ensure_worker_started(&self) -> Result<(usize, usize), LocationError> {
@@ -925,7 +1286,7 @@ pub mod macos {
                             api_bg.msg1_f64_void(
                                 manager,
                                 c"setDesiredAccuracy:",
-                                K_CL_LOCATION_ACCURACY_BEST,
+                                K_CL_LOCATION_ACCURACY_HUNDRED_METERS,
                             );
 
                             let del_cls = ensure_delegate_class(&api_bg);
@@ -1023,6 +1384,7 @@ pub mod macos {
                         runloop: rl,
                         source: src,
                         thread: Some(join),
+                        main_resources: None,
                     });
                     Ok((rl, src))
                 }
@@ -1070,11 +1432,65 @@ pub mod macos {
 
     impl Drop for MacOsLocationBackend {
         fn drop(&mut self) {
-            let _ = self.send_cmd(LocationCmd::Shutdown, false);
-            if let Some(mut handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
-                && let Some(join) = handle.thread.take()
-            {
+            let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let Some(mut handle) = handle else {
+                return;
+            };
+            if let Some(join) = handle.thread.take() {
+                if let Some(ref api) = self.api {
+                    self.shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .commands
+                        .push_back(LocationCmd::Shutdown);
+                    // SAFETY: Worker thread is still alive until `join` completes.
+                    unsafe {
+                        (api.cf_run_loop_source_signal)(handle.source as CFRunLoopSourceRef);
+                        (api.cf_run_loop_wake_up)(handle.runloop as CFRunLoopRef);
+                    }
+                }
                 let _ = join.join();
+            } else if let Some(res) = handle.main_resources.take()
+                && let Some(ref api) = self.api
+            {
+                objc2::rc::autoreleasepool(|_| {
+                    // SAFETY: `main_resources` are released on teardown after `run_main_runloop()` stops.
+                    unsafe {
+                        let manager = res.manager as *mut c_void;
+                        let delegate = res.delegate as *mut c_void;
+                        let source = handle.source as CFRunLoopSourceRef;
+                        let rl = handle.runloop as CFRunLoopRef;
+                        if !source.is_null() && !rl.is_null() {
+                            (api.cf_run_loop_remove_source)(
+                                rl,
+                                source,
+                                api.k_cf_run_loop_common_modes,
+                            );
+                        }
+                        if !manager.is_null() {
+                            api.msg0_void(manager, c"stopUpdatingLocation");
+                            api.msg1_ptr_void(manager, c"setDelegate:", ptr::null_mut());
+                        }
+                        if !delegate.is_null() {
+                            (api.objc_set_associated_object)(
+                                delegate,
+                                (&raw const DELEGATE_CTX_KEY).cast(),
+                                ptr::null_mut(),
+                                OBJC_ASSOCIATION_ASSIGN,
+                            );
+                            api.msg0_void(delegate, c"release");
+                        }
+                        if !manager.is_null() {
+                            api.msg0_void(manager, c"release");
+                        }
+                        if !source.is_null() {
+                            (api.cf_release)(source.cast());
+                        }
+                        if res.ctx_ptr != 0 {
+                            drop(Box::from_raw(res.ctx_ptr as *mut RunLoopCtx));
+                        }
+                    }
+                });
             }
         }
     }

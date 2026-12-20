@@ -1138,6 +1138,7 @@ let
     ln -s ${dbusSessionConf} "$out/etc/dbus-1/session.conf"
     ln -s ${pipewireGnomeConf} "$out/etc/pipewire/pipewire.conf"
     ln -s ${guestApps.tzdata}/share/zoneinfo/UTC "$out/etc/localtime"
+    ln -s ${guestApps.tzdata}/share/zoneinfo "$out/usr/share/zoneinfo"
     if [ -f "${guestApps.upower}/etc/UPower/UPower.conf" ]; then
       ln -s "${guestApps.upower}/etc/UPower/UPower.conf" "$out/etc/UPower/UPower.conf"
     fi
@@ -1652,6 +1653,7 @@ let
     DefaultEnvironment="SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="SSL_CERT_DIR=/etc/ssl/certs"
+    DefaultEnvironment="TZDIR=/usr/share/zoneinfo"
     DefaultEnvironment="HL_MAX_USER_NAMESPACES=0"
     EOF
   '';
@@ -1800,6 +1802,9 @@ let
         local status=$?
         set +e
         trap - EXIT INT TERM
+        # Unlink the session-scoped TCC helper socket early so wc-macos-hw-helper
+        # exits immediately via kqueue EVFILT_VNODE.
+        unlink "$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
         for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
@@ -1901,7 +1906,7 @@ let
         fi
         hw_dbus_env=(
           "WC_HW_HELPER_APP=$hw_helper_app"
-          "WC_HW_HELPER_SOCKET=$session/hw-sidecar.sock"
+          "WC_HW_HELPER_SOCKET=$gnome_root/run/hw-sidecar.sock"
         )
       fi
       hw_log="$gnome_root/hl-gnome-hw-dbus.log"
@@ -2172,6 +2177,9 @@ let
         local status=$?
         set +e
         trap - EXIT INT TERM
+        # Unlink the test's TCC helper socket early so wc-macos-hw-helper exits
+        # immediately via kqueue EVFILT_VNODE before temp directory teardown.
+        unlink "$T/run/hw-sidecar.sock" 2>/dev/null || true
         for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$systemd1" "$hw_dbus" "$sysdbus" "$mgr" "$comp" "$broker"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
@@ -2182,6 +2190,17 @@ let
         for p in "$gsess" "$systemd_u" "$polkit" "$upower" "$accounts" "$logind" "$systemd1" "$hw_dbus" "$sysdbus" "$mgr" "$comp" "$broker"; do
           [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
         done
+        # Verify no wc-macos-hw-helper for $T/run/hw-sidecar.sock lingers after unlink.
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+          for _ in $(seq 1 20); do
+            pgrep -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" >/dev/null 2>&1 || break
+            sleep 0.05
+          done
+          if pgrep -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" >/dev/null 2>&1; then
+            echo "WARNING: lingering wc-macos-hw-helper for $T/run/hw-sidecar.sock" >&2
+            pkill -TERM -f "wc-macos-hw-helper.*$T/run/hw-sidecar.sock" 2>/dev/null || true
+          fi
+        fi
         if [[ $status -ne 0 ]]; then
           for f in broker comp mgr tmpfiles sysdbus hw-dbus systemd1 logind systemd-user gsess; do
             [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log"; }

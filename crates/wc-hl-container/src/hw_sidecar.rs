@@ -24,10 +24,18 @@ use crate::hw_wifi::{
 };
 use crate::protocol::peer_uid;
 use std::collections::BTreeMap;
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+#[cfg(target_os = "macos")]
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::fd::{AsFd, AsRawFd};
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -568,6 +576,16 @@ impl<P: SidecarProvider> LocationHub<P> {
         }
     }
 
+    fn stop_all(&self) {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if self.active.swap(false, Ordering::SeqCst) {
+            self.provider.stop_location();
+        }
+    }
+
     fn broadcast_fix(&self, fix: &LocationFix) {
         let line = format!("{}\n", encode_location_event_json(fix));
         let targets: Vec<(u64, Arc<Mutex<UnixStream>>)> = self
@@ -605,6 +623,7 @@ fn handle_sidecar_connection<P: SidecarProvider>(
     stream: UnixStream,
     provider: Arc<P>,
     loc_hub: Arc<LocationHub<P>>,
+    shutdown: Option<SidecarShutdownHandle>,
 ) {
     if verify_peer_same_uid(&stream).is_err() {
         return;
@@ -710,6 +729,13 @@ fn handle_sidecar_connection<P: SidecarProvider>(
                     break;
                 }
             }
+            "shutdown" => {
+                let _ = write_json_line(&writer, "{\"ok\":true}");
+                if let Some(ref sd) = shutdown {
+                    sd.shutdown();
+                }
+                break;
+            }
             other => {
                 if write_json_line(&writer, &encode_err_json(&format!("unknown op: {other}")))
                     .is_err()
@@ -726,17 +752,242 @@ fn handle_sidecar_connection<P: SidecarProvider>(
 }
 
 /// Handle to stop a running [`serve_with_shutdown`] sidecar server cleanly.
+#[derive(Clone)]
 pub struct SidecarShutdownHandle {
     flag: Arc<AtomicBool>,
-    wake_tx: UnixStream,
+    wake_tx: Arc<UnixStream>,
 }
 
 impl SidecarShutdownHandle {
     pub fn shutdown(&self) {
         self.flag.store(true, Ordering::SeqCst);
-        let mut s = &self.wake_tx;
+        let mut s: &UnixStream = &self.wake_tx;
         let _ = s.write(&[1u8]);
     }
+}
+
+#[cfg(target_os = "macos")]
+struct SocketVnodeWatcher {
+    kq_fd: OwnedFd,
+    _dir_fd: OwnedFd,
+    socket_path: PathBuf,
+    sock_dev: u64,
+    sock_ino: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl SocketVnodeWatcher {
+    fn new(socket_path: &Path) -> io::Result<Self> {
+        let initial_meta = std::fs::symlink_metadata(socket_path)?;
+        let sock_dev = initial_meta.dev();
+        let sock_ino = initial_meta.ino();
+
+        // XNU returns EOPNOTSUPP on open(O_EVTONLY) for a Unix socket vnode directly,
+        // so watch the socket's parent directory via EVFILT_VNODE (NOTE_WRITE | NOTE_DELETE
+        // | NOTE_RENAME | NOTE_REVOKE) and re-stat our socket's (dev, ino) on wakeup.
+        let parent_dir = match socket_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let c_parent = CString::new(parent_dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket parent contains NUL"))?;
+        // SAFETY: `c_parent` is NUL-terminated; `O_EVTONLY` opens directories on macOS for kqueue.
+        let dir_raw = unsafe { libc::open(c_parent.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+        if dir_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dir_raw` is a freshly opened valid file descriptor.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `kq_raw` is valid; set FD_CLOEXEC so children never inherit it.
+        unsafe {
+            let _ = libc::fcntl(kq_raw, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        // SAFETY: `kq_raw` is a freshly opened valid kqueue descriptor.
+        let kq_fd = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+
+        let changelist = libc::kevent {
+            ident: dir_fd.as_raw_fd() as libc::uintptr_t,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `kq_fd` is valid and `changelist` points to 1 valid `kevent`.
+        let rc = unsafe {
+            libc::kevent(
+                kq_fd.as_raw_fd(),
+                &changelist,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let watcher = Self {
+            kq_fd,
+            _dir_fd: dir_fd,
+            socket_path: socket_path.to_path_buf(),
+            sock_dev,
+            sock_ino,
+        };
+        // Close TOCTOU race if socket was unlinked/replaced before kevent attached.
+        if !watcher.socket_still_matches() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "socket unlinked or replaced before vnode watch attached",
+            ));
+        }
+        Ok(watcher)
+    }
+
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.kq_fd.as_fd()
+    }
+
+    fn socket_still_matches(&self) -> bool {
+        matches!(
+            std::fs::symlink_metadata(&self.socket_path),
+            Ok(meta) if meta.dev() == self.sock_dev && meta.ino() == self.sock_ino
+        )
+    }
+
+    fn socket_unlinked(&self) -> bool {
+        let mut ev = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let zero_timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // Drain pending kqueue events (EV_CLEAR resets edge state).
+        loop {
+            // SAFETY: `kq_fd` is valid, `ev` and `zero_timeout` are valid stack structs.
+            let n = unsafe {
+                libc::kevent(
+                    self.kq_fd.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut ev,
+                    1,
+                    &zero_timeout,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            if ev.filter == libc::EVFILT_VNODE
+                && (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE)) != 0
+            {
+                return true;
+            }
+        }
+        !self.socket_still_matches()
+    }
+}
+
+fn run_accept_loop<P: SidecarProvider>(
+    listener: UnixListener,
+    socket_path: Option<&Path>,
+    provider: Arc<P>,
+    flag: Arc<AtomicBool>,
+    wake_rx: UnixStream,
+    shutdown_handle: SidecarShutdownHandle,
+) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let loc_hub = Arc::new(LocationHub::new(Arc::clone(&provider)));
+
+    #[cfg(target_os = "macos")]
+    let vnode_watcher = match socket_path {
+        Some(path) => match SocketVnodeWatcher::new(path) {
+            Ok(w) => Some(w),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                loc_hub.stop_all();
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!(
+                    "wc-macos-hw-helper: unable to attach kqueue vnode watch on {}: {e}",
+                    path.display()
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = socket_path;
+
+    let mut wake_buf = [0u8; 32];
+    loop {
+        if flag.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut entries = Vec::with_capacity(3);
+        entries.push(PollEntry::new(listener.as_fd(), libc::POLLIN));
+        entries.push(PollEntry::new(wake_rx.as_fd(), libc::POLLIN));
+        #[cfg(target_os = "macos")]
+        if let Some(ref watcher) = vnode_watcher {
+            entries.push(PollEntry::new(watcher.as_fd(), libc::POLLIN));
+        }
+
+        poll_fds(&mut entries, -1)?;
+
+        if entries[1].revents & libc::POLLIN != 0 {
+            let mut rx = &wake_rx;
+            let _ = rx.read(&mut wake_buf);
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref watcher) = vnode_watcher
+            && entries
+                .get(2)
+                .is_some_and(|e| (e.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+            && watcher.socket_unlinked()
+        {
+            flag.store(true, Ordering::SeqCst);
+            break;
+        }
+        if entries[0].revents & libc::POLLIN != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let prov = Arc::clone(&provider);
+                        let hub = Arc::clone(&loc_hub);
+                        let sd = shutdown_handle.clone();
+                        let _ = thread::Builder::new()
+                            .name("wc-hw-helper-conn".to_string())
+                            .spawn(move || handle_sidecar_connection(stream, prov, hub, Some(sd)));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        loc_hub.stop_all();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    loc_hub.stop_all();
+    Ok(())
 }
 
 /// Run the peer-UID-authenticated JSON-lines sidecar server at 0% idle CPU.
@@ -750,64 +1001,58 @@ pub fn serve_with_shutdown<P: SidecarProvider>(
     listener.set_nonblocking(true)?;
 
     let flag = Arc::new(AtomicBool::new(false));
-    let flag_bg = Arc::clone(&flag);
-    let loc_hub = Arc::new(LocationHub::new(Arc::clone(&provider)));
+    let shutdown = SidecarShutdownHandle {
+        flag: Arc::clone(&flag),
+        wake_tx: Arc::new(wake_tx),
+    };
+    let shutdown_bg = shutdown.clone();
 
     let handle = thread::Builder::new()
         .name("wc-hw-helper-accept".to_string())
-        .spawn(move || {
-            let mut wake_buf = [0u8; 32];
-            loop {
-                if flag_bg.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut entries = [
-                    PollEntry::new(listener.as_fd(), libc::POLLIN),
-                    PollEntry::new(wake_rx.as_fd(), libc::POLLIN),
-                ];
-                poll_fds(&mut entries, -1)?;
-                if entries[1].revents & libc::POLLIN != 0 {
-                    let mut rx = &wake_rx;
-                    let _ = rx.read(&mut wake_buf);
-                    if flag_bg.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
-                if entries[0].revents & libc::POLLIN != 0 {
-                    loop {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                let _ = stream.set_nonblocking(false);
-                                let prov = Arc::clone(&provider);
-                                let hub = Arc::clone(&loc_hub);
-                                let _ = thread::Builder::new()
-                                    .name("wc-hw-helper-conn".to_string())
-                                    .spawn(move || handle_sidecar_connection(stream, prov, hub));
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
+        .spawn(move || run_accept_loop(listener, None, provider, flag, wake_rx, shutdown_bg))?;
 
-    Ok((SidecarShutdownHandle { flag, wake_tx }, handle))
+    Ok((shutdown, handle))
 }
 
-/// Blocking foreground sidecar server loop (used by `wc-macos-hw-helper` main).
-pub fn serve_blocking<P: SidecarProvider>(listener: UnixListener, provider: Arc<P>) -> io::Result<()> {
-    let loc_hub = Arc::new(LocationHub::new(Arc::clone(&provider)));
-    for incoming in listener.incoming() {
-        let stream = incoming?;
-        let prov = Arc::clone(&provider);
-        let hub = Arc::clone(&loc_hub);
-        let _ = thread::Builder::new()
-            .name("wc-hw-helper-conn".to_string())
-            .spawn(move || handle_sidecar_connection(stream, prov, hub));
-    }
-    Ok(())
+/// Blocking foreground sidecar server loop (supports `{"op":"shutdown"}`).
+pub fn serve_blocking<P: SidecarProvider>(
+    listener: UnixListener,
+    provider: Arc<P>,
+) -> io::Result<()> {
+    let (wake_rx, wake_tx) = UnixStream::pair()?;
+    wake_rx.set_nonblocking(true)?;
+    wake_tx.set_nonblocking(true)?;
+    let flag = Arc::new(AtomicBool::new(false));
+    let shutdown = SidecarShutdownHandle {
+        flag: Arc::clone(&flag),
+        wake_tx: Arc::new(wake_tx),
+    };
+    run_accept_loop(listener, None, provider, flag, wake_rx, shutdown)
+}
+
+/// Blocking sidecar server loop that also exits immediately on macOS (`kqueue` `EVFILT_VNODE`)
+/// if `socket_path` is unlinked, renamed, or revoked, preventing leaked orphan helper processes.
+pub fn serve_blocking_watching_socket<P: SidecarProvider>(
+    listener: UnixListener,
+    socket_path: &Path,
+    provider: Arc<P>,
+) -> io::Result<()> {
+    let (wake_rx, wake_tx) = UnixStream::pair()?;
+    wake_rx.set_nonblocking(true)?;
+    wake_tx.set_nonblocking(true)?;
+    let flag = Arc::new(AtomicBool::new(false));
+    let shutdown = SidecarShutdownHandle {
+        flag: Arc::clone(&flag),
+        wake_tx: Arc::new(wake_tx),
+    };
+    run_accept_loop(
+        listener,
+        Some(socket_path),
+        provider,
+        flag,
+        wake_rx,
+        shutdown,
+    )
 }
 
 // -------------------------------------------------- Sidecar client ---
@@ -1042,6 +1287,11 @@ impl HwSidecarClient {
         let val = self.rpc("bt_snapshot", RPC_TIMEOUT)?;
         decode_bt_snapshot_json(&val)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing bt snapshot"))
+    }
+
+    pub fn shutdown_server(&self) -> io::Result<()> {
+        let _ = self.rpc("shutdown", RPC_TIMEOUT)?;
+        Ok(())
     }
 
     pub fn subscribe_location(
@@ -1673,5 +1923,28 @@ mod tests {
         assert!(loc_inner.is_updating());
         loc.stop_updates();
         assert!(!loc_inner.is_updating());
+    }
+
+    #[test]
+    fn sidecar_shutdown_op_stops_server_and_location_updates_cleanly() {
+        let sock_path = temp_sock_path("shutdown-op");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let provider = Arc::new(TestProvider {
+            loc: Arc::clone(&loc_mock),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let sock_bg = sock_path.clone();
+        let join = thread::spawn(move || serve_blocking_watching_socket(listener, &sock_bg, provider));
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        let (tx, rx) = mpsc::channel();
+        let _sub = client.subscribe_location(tx).unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(loc_mock.is_updating());
+
+        client.shutdown_server().unwrap();
+        join.join().unwrap().unwrap();
+        assert!(!loc_mock.is_updating());
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

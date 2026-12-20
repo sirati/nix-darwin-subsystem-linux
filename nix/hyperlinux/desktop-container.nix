@@ -446,6 +446,7 @@ let
     ln -s ${pipewireTestConf} "$out/etc/pipewire/pipewire-test.conf"
     ln -s ${pipewireDesktopConf} "$out/etc/pipewire/pipewire.conf"
     ln -s ${guestApps.tzdata}/share/zoneinfo/UTC "$out/etc/localtime"
+    ln -s ${guestApps.tzdata}/share/zoneinfo "$out/usr/share/zoneinfo"
 
     printf '0123456789abcdef0123456789abcdef\n' > "$out/etc/machine-id"
     cat > "$out/etc/os-release" <<'EOF'
@@ -486,6 +487,7 @@ let
     DefaultEnvironment="SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="SSL_CERT_DIR=/etc/ssl/certs"
+    DefaultEnvironment="TZDIR=/usr/share/zoneinfo"
     EOF
     cat > "$out/etc/systemd/user/basic.target" <<'EOF'
     [Unit]
@@ -1474,6 +1476,9 @@ let
         local status=$?
         set +e
         trap - EXIT INT TERM
+        # Unlink the session-scoped TCC helper socket early so wc-macos-hw-helper
+        # exits immediately via kqueue EVFILT_VNODE.
+        unlink "$kde_root/run/hw-sidecar.sock" 2>/dev/null || true
         if [[ -n "$child_pid" ]]; then
           kill -TERM "$child_pid" 2>/dev/null || true
           for _ in $(seq 1 15); do
@@ -1577,7 +1582,7 @@ let
         fi
         hw_dbus_env=(
           "WC_HW_HELPER_APP=$hw_helper_app"
-          "WC_HW_HELPER_SOCKET=$session/hw-sidecar.sock"
+          "WC_HW_HELPER_SOCKET=$kde_root/run/hw-sidecar.sock"
         )
       fi
       hw_log="$kde_root/hl-hw-dbus.log"

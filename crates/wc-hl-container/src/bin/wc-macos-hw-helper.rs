@@ -9,7 +9,7 @@
 //! remains a plain CLI binary. Listens on a `0600` peer-UID-authenticated Unix domain socket
 //! and serves JSON-lines requests at 0% idle CPU.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use wc_hl_container::hw_bluetooth as bt;
@@ -24,11 +24,8 @@ struct MacOsHelperProvider {
 
 #[cfg(target_os = "macos")]
 impl MacOsHelperProvider {
-    fn new() -> Self {
-        let location = Arc::new(loc::macos::MacOsLocationBackend::new());
-        // Request Location Services authorization once on startup (non-blocking) so
-        // both CoreLocation (GeoClue2) and CoreWLAN real Wi-Fi SSIDs are authorized.
-        let _ = location.request_authorization();
+    fn new_on_main_thread() -> Self {
+        let location = Arc::new(loc::macos::MacOsLocationBackend::new_on_main_runloop());
         Self { location }
     }
 }
@@ -167,10 +164,40 @@ fn main() -> io::Result<()> {
 
     let listener = hw_sidecar::bind_socket(&socket_path)?;
     #[cfg(target_os = "macos")]
-    let provider = Arc::new(MacOsHelperProvider::new());
-    #[cfg(not(target_os = "macos"))]
-    let provider = Arc::new(MockHelperProvider::new());
+    {
+        let provider = Arc::new(MacOsHelperProvider::new_on_main_thread());
+        let ipc_provider = Arc::clone(&provider);
+        let ipc_socket_path = socket_path.clone();
+        let ipc_thread = std::thread::Builder::new()
+            .name("wc-hw-sidecar-ipc".to_string())
+            .spawn(move || {
+                let res = hw_sidecar::serve_blocking_watching_socket(
+                    listener,
+                    &ipc_socket_path,
+                    ipc_provider,
+                );
+                loc::macos::stop_main_runloop();
+                res
+            })?;
 
-    println!("ready");
-    hw_sidecar::serve_blocking(listener, provider)
+        println!("ready");
+        let _ = io::stdout().flush();
+
+        // Keep the main thread parked inside CFRunLoopGetMain() at 0% idle CPU so
+        // macOS CoreLocation XPC callbacks deliver reliably.
+        loc::macos::run_main_runloop();
+
+        let res = ipc_thread
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("sidecar IPC thread panicked")));
+        drop(provider);
+        res
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let provider = Arc::new(MockHelperProvider::new());
+        println!("ready");
+        let _ = io::stdout().flush();
+        hw_sidecar::serve_blocking_watching_socket(listener, &socket_path, provider)
+    }
 }

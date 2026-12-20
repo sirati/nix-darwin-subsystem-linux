@@ -142,7 +142,7 @@ let
   '';
 
   podmanSysroot = pkgs.runCommand "waycompose-hl-podman-sysroot" { } ''
-    mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/libexec/podman" \
+    mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share" "$out/usr/libexec/podman" \
       "$out/root" "$out/home/user" "$out/Users" "$out/Applications" "$out/Volumes" \
       "$out/dev/shm" "$out/proc" "$out/sys/fs/cgroup" \
       "$out/etc/containers" "$out/etc/ssl/certs" \
@@ -175,6 +175,7 @@ let
 
     # Standard Linux identity, networking, TLS, and NSS files.
     ln -s ${guestApps.tzdata}/share/zoneinfo/UTC "$out/etc/localtime"
+    ln -s ${guestApps.tzdata}/share/zoneinfo "$out/usr/share/zoneinfo"
     ln -s /proc/self/mounts "$out/etc/mtab"
     printf '0123456789abcdef0123456789abcdef\n' > "$out/etc/machine-id"
     cat > "$out/etc/os-release" <<'EOF'
@@ -646,6 +647,7 @@ let
       fi
       if [[ -n "$host_localtime" && -f "$host_localtime" ]]; then
         binds+=(--bind "$host_localtime:/etc/localtime:ro")
+        export TZDIR=/usr/share/zoneinfo
         if [[ -z "''${TZ:-}" ]]; then
           if [[ "$host_localtime_link" == *zoneinfo/* ]]; then
             export TZ="''${host_localtime_link##*zoneinfo/}"

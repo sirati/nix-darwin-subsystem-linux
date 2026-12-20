@@ -1723,6 +1723,7 @@ where
         .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .env("SSL_CERT_DIR", "/etc/ssl/certs")
+        .env("TZDIR", "/usr/share/zoneinfo")
         .env("SV_DRM_NODE", "/dev/dri/renderD128")
         .env("PATH", &req.cfg.guest_path);
 
@@ -2019,6 +2020,7 @@ where
         .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .env("SSL_CERT_DIR", "/etc/ssl/certs")
+        .env("TZDIR", "/usr/share/zoneinfo")
         .env("SV_DRM_NODE", "/dev/dri/renderD128")
         .env("PATH", &req.cfg.guest_path);
 
@@ -2476,6 +2478,7 @@ where
         cmd.env_remove("PULSE_SERVER").env_remove("PULSE_COOKIE");
     }
 
+    cmd.env("TZDIR", "/usr/share/zoneinfo");
     if non_empty("TZ").is_none()
         && let Some((_, Some(iana_tz))) = host_tz
     {
@@ -4366,6 +4369,7 @@ resolver #1
              printf 'SSL_CERT_DIR=%s\\n' \"${SSL_CERT_DIR:-UNSET}\"\n\
              printf 'XCURSOR_PATH=%s\\n' \"${XCURSOR_PATH:-UNSET}\"\n\
              printf 'TZ=%s\\n' \"${TZ:-UNSET}\"\n\
+             printf 'TZDIR=%s\\n' \"${TZDIR:-UNSET}\"\n\
              for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\"; done\n",
         )
         .unwrap();
@@ -4408,6 +4412,7 @@ resolver #1
         );
         assert!(kde_out.contains("SSL_CERT_DIR=/etc/ssl/certs\n"), "{kde_out}");
         assert!(kde_out.contains("TZ=Asia/Taipei\n"), "{kde_out}");
+        assert!(kde_out.contains("TZDIR=/usr/share/zoneinfo\n"), "{kde_out}");
         assert!(kde_out.contains(&expected_tz_bind), "{kde_out}");
 
         // Explicit TZ in caller env is preserved, while /etc/localtime is still bound.
@@ -4418,6 +4423,7 @@ resolver #1
         kde_cmd_override.env("TZ", "America/Los_Angeles");
         let kde_ov_out = String::from_utf8(kde_cmd_override.output().unwrap().stdout).unwrap();
         assert!(kde_ov_out.contains("TZ=America/Los_Angeles\n"), "{kde_ov_out}");
+        assert!(kde_ov_out.contains("TZDIR=/usr/share/zoneinfo\n"), "{kde_ov_out}");
         assert!(kde_ov_out.contains(&expected_tz_bind), "{kde_ov_out}");
 
         // 2. GNOME container: XCURSOR_PATH with gnome_icon_dirs + SSL_CERT_DIR + TZ + bind.
@@ -4450,6 +4456,7 @@ resolver #1
             "{gnome_out}"
         );
         assert!(gnome_out.contains("TZ=Asia/Taipei\n"), "{gnome_out}");
+        assert!(gnome_out.contains("TZDIR=/usr/share/zoneinfo\n"), "{gnome_out}");
         assert!(gnome_out.contains(&expected_tz_bind), "{gnome_out}");
 
         // Omitting gnome_icon_dirs still defaults cleanly without leading/double colons.
@@ -4491,6 +4498,7 @@ resolver #1
         let mut host_cmd = prepare_host_command(&host_req, |_| None).unwrap();
         let host_out = String::from_utf8(host_cmd.output().unwrap().stdout).unwrap();
         assert!(host_out.contains("TZ=Asia/Taipei\n"), "{host_out}");
+        assert!(host_out.contains("TZDIR=/usr/share/zoneinfo\n"), "{host_out}");
         assert!(host_out.contains(&expected_tz_bind), "{host_out}");
         assert!(
             host_out.contains("SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"),

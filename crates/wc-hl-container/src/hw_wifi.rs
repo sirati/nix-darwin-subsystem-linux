@@ -19,6 +19,9 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+const RETIRED_AP_GRACE_TTL: Duration = Duration::from_secs(30);
 
 // ------------------------------------------------ NetworkManager constants ---
 
@@ -4410,6 +4413,12 @@ pub fn error_reply_for_raw_call(raw: &[u8], err_name: &str, text: &str) -> Optio
 
 // ----------------------------------------- NetworkManager D-Bus service ---
 
+enum SettingsConnKind<'a> {
+    Wifi(&'a SavedProfile),
+    Ethernet { id: &'static str, uuid: String },
+    TailscaleVpn { id: &'static str, uuid: String },
+}
+
 /// Pure-Rust `org.freedesktop.NetworkManager` D-Bus service backed by any [`WifiBackend`].
 pub struct NetworkManagerService<B: WifiBackend> {
     backend: Arc<B>,
@@ -4420,8 +4429,15 @@ pub struct NetworkManagerService<B: WifiBackend> {
     next_active_id: u32,
     /// Map BSSID (or SSID fallback) -> `/org/freedesktop/NetworkManager/AccessPoint/<N>`.
     ap_paths: BTreeMap<String, String>,
-    /// Map saved profile UUID -> `/org/freedesktop/NetworkManager/Settings/<N>`.
+    /// Short-lived tombstones for recently removed AccessPoint paths so concurrent
+    /// `Properties.Get`/`GetAll` enumeration never fails with `UnknownObject`.
+    retired_aps: BTreeMap<String, (AccessPointInfo, Instant)>,
+    /// Map saved Wi-Fi profile UUID -> `/org/freedesktop/NetworkManager/Settings/<N>`.
     settings_paths: BTreeMap<String, String>,
+    /// Settings.Connection object path for active Wired Ethernet (if connected).
+    eth_settings_path: Option<String>,
+    /// Settings.Connection object path for active Tailscale/VPN (if connected).
+    vpn_settings_path: Option<String>,
     /// Active Wi-Fi connection object path (if connected).
     active_wifi_conn_path: Option<String>,
     /// Active Ethernet connection object path (if connected).
@@ -4445,7 +4461,10 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             next_settings_id: 1,
             next_active_id: 1,
             ap_paths: BTreeMap::new(),
+            retired_aps: BTreeMap::new(),
             settings_paths: BTreeMap::new(),
+            eth_settings_path: None,
+            vpn_settings_path: None,
             active_wifi_conn_path: None,
             active_eth_conn_path: None,
             active_vpn_conn_path: None,
@@ -4468,10 +4487,54 @@ impl<B: WifiBackend> NetworkManagerService<B> {
 
     fn ap_key(ap: &AccessPointInfo) -> String {
         if !ap.bssid.is_empty() && ap.bssid != "00:00:00:00:00:00" {
-            ap.bssid.clone()
+            ap.bssid.to_ascii_uppercase()
         } else {
             format!("ssid:{}", ap.ssid)
         }
+    }
+
+    fn all_settings_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.settings_paths.values().cloned().collect();
+        if let Some(ref p) = self.eth_settings_path {
+            paths.push(p.clone());
+        }
+        if let Some(ref p) = self.vpn_settings_path {
+            paths.push(p.clone());
+        }
+        paths
+    }
+
+    fn find_settings_path_by_uuid(&self, uuid: &str) -> Option<&str> {
+        if let Some(p) = self.settings_paths.get(uuid) {
+            return Some(p.as_str());
+        }
+        if let Some(ref p) = self.eth_settings_path
+            && uuid == deterministic_uuid_for_ssid("wired-ethernet")
+        {
+            return Some(p.as_str());
+        }
+        if let Some(ref p) = self.vpn_settings_path
+            && uuid == deterministic_uuid_for_ssid("tailscale-vpn")
+        {
+            return Some(p.as_str());
+        }
+        None
+    }
+
+    fn find_settings_conn_by_path(&self, path: &str) -> Option<SettingsConnKind<'_>> {
+        if self.eth_settings_path.as_deref() == Some(path) {
+            return Some(SettingsConnKind::Ethernet {
+                id: "Wired Ethernet",
+                uuid: deterministic_uuid_for_ssid("wired-ethernet"),
+            });
+        }
+        if self.vpn_settings_path.as_deref() == Some(path) {
+            return Some(SettingsConnKind::TailscaleVpn {
+                id: "Tailscale",
+                uuid: deterministic_uuid_for_ssid("tailscale-vpn"),
+            });
+        }
+        self.find_profile_by_path(path).map(SettingsConnKind::Wifi)
     }
 
     fn device_paths(&self) -> Vec<String> {
@@ -4620,10 +4683,16 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         let old_active_ap = self.active_ap_path();
         let old_wifi_ip4 = self.wifi_ip4_config_path();
         let old_wifi_conn_path = self.active_wifi_conn_path.clone();
+        let old_vpn_conn_path = self.active_vpn_conn_path.clone();
         let old_wifi_default = self.wifi_is_default_active();
         let old_wifi_flags = self.wifi_active_state_flags();
         let old = std::mem::replace(&mut self.state, new_state);
         let mut signals = Vec::new();
+        let now = Instant::now();
+
+        // Opportunistically prune expired AP tombstones (zero timers / zero polling).
+        self.retired_aps
+            .retain(|_, (_, retired_at)| now.saturating_duration_since(*retired_at) < RETIRED_AP_GRACE_TTL);
 
         // Sync AccessPoint paths and emit PropertiesChanged for retained APs whose properties changed.
         let mut new_keys = BTreeMap::new();
@@ -4631,6 +4700,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         let mut updated_aps: Vec<(String, AccessPointInfo)> = Vec::new();
         for ap in &self.state.access_points {
             let key = Self::ap_key(ap);
+            if new_keys.contains_key(&key) {
+                continue;
+            }
             let path = if let Some(existing) = self.ap_paths.get(&key) {
                 if let Some(old_ap) = old.access_points.iter().find(|a| Self::ap_key(a) == key)
                     && (old_ap.strength != ap.strength
@@ -4641,6 +4713,14 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     updated_aps.push((existing.clone(), ap.clone()));
                 }
                 existing.clone()
+            } else if let Some(reused_path) = self
+                .retired_aps
+                .iter()
+                .find_map(|(p, (ret_ap, _))| (Self::ap_key(ret_ap) == key).then(|| p.clone()))
+            {
+                self.retired_aps.remove(&reused_path);
+                added_aps.push((reused_path.clone(), ap.clone()));
+                reused_path
             } else {
                 let id = self.next_ap_id;
                 self.next_ap_id += 1;
@@ -4648,14 +4728,19 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 added_aps.push((path.clone(), ap.clone()));
                 path
             };
+            self.retired_aps.remove(&path);
             new_keys.insert(key, path);
         }
-        let removed_paths: Vec<String> = self
-            .ap_paths
-            .iter()
-            .filter(|&(old_k, _old_p)| !new_keys.contains_key(old_k))
-            .map(|(_old_k, old_p)| old_p.clone())
-            .collect();
+        let mut removed_paths: Vec<String> = Vec::new();
+        for (old_k, old_p) in &self.ap_paths {
+            if !new_keys.contains_key(old_k) {
+                removed_paths.push(old_p.clone());
+                if let Some(old_ap) = old.access_points.iter().find(|a| Self::ap_key(a) == *old_k) {
+                    self.retired_aps
+                        .insert(old_p.clone(), (old_ap.clone(), now));
+                }
+            }
+        }
         self.ap_paths = new_keys;
 
         for (path, ap) in &added_aps {
@@ -4680,8 +4765,10 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             signals.push(self.sig_interfaces_removed(old_p, &[NM_AP_IFACE]));
         }
 
-        // Sync Settings paths and announce newly created Settings.Connection objects.
+        // Sync Settings paths (Wi-Fi + active Ethernet + active Tailscale/VPN) and announce
+        // newly created Settings.Connection objects BEFORE publishing ActiveConnections.
         let mut added_settings: Vec<String> = Vec::new();
+        let mut removed_settings: Vec<String> = Vec::new();
         for prof in &self.state.saved_profiles {
             if !self.settings_paths.contains_key(&prof.uuid) {
                 let id = self.next_settings_id;
@@ -4690,6 +4777,28 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 self.settings_paths.insert(prof.uuid.clone(), path.clone());
                 added_settings.push(path);
             }
+        }
+        if self.state.ethernet_connected {
+            if self.eth_settings_path.is_none() {
+                let id = self.next_settings_id;
+                self.next_settings_id += 1;
+                let path = format!("/org/freedesktop/NetworkManager/Settings/{id}");
+                self.eth_settings_path = Some(path.clone());
+                added_settings.push(path);
+            }
+        } else if let Some(old_p) = self.eth_settings_path.take() {
+            removed_settings.push(old_p);
+        }
+        if self.state.tailscale_vpn_active {
+            if self.vpn_settings_path.is_none() {
+                let id = self.next_settings_id;
+                self.next_settings_id += 1;
+                let path = format!("/org/freedesktop/NetworkManager/Settings/{id}");
+                self.vpn_settings_path = Some(path.clone());
+                added_settings.push(path);
+            }
+        } else if let Some(old_p) = self.vpn_settings_path.take() {
+            removed_settings.push(old_p);
         }
         for path in &added_settings {
             let mut w = DbusWriter::new_le();
@@ -4704,6 +4813,19 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 DBUS_OBJMGR_IFACE,
                 "InterfacesAdded",
                 "oa{sa{sv}}",
+                w.finish(),
+            ));
+        }
+        if !added_settings.is_empty() {
+            let mut w = DbusWriter::new_le();
+            w.put_str(NM_SETTINGS_IFACE);
+            self.write_settings_props(&mut w);
+            w.put_array(4, |_| {});
+            signals.push(self.make_signal(
+                NM_SETTINGS_PATH,
+                DBUS_PROPS_IFACE,
+                "PropertiesChanged",
+                "sa{sv}as",
                 w.finish(),
             ));
         }
@@ -4795,8 +4917,30 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         }
         for path in previous_active {
             if !active.contains(&path) {
-                signals.push(self.sig_interfaces_removed(&path, &[NM_ACTIVE_CONN_IFACE]));
+                if old_vpn_conn_path.as_deref() == Some(path.as_str()) {
+                    signals.push(
+                        self.sig_interfaces_removed(&path, &[NM_ACTIVE_CONN_IFACE, NM_VPN_CONN_IFACE]),
+                    );
+                } else {
+                    signals.push(self.sig_interfaces_removed(&path, &[NM_ACTIVE_CONN_IFACE]));
+                }
             }
+        }
+        for path in &removed_settings {
+            signals.push(self.sig_interfaces_removed(path, &[NM_SETTINGS_CONN_IFACE]));
+        }
+        if !removed_settings.is_empty() {
+            let mut w = DbusWriter::new_le();
+            w.put_str(NM_SETTINGS_IFACE);
+            self.write_settings_props(&mut w);
+            w.put_array(4, |_| {});
+            signals.push(self.make_signal(
+                NM_SETTINGS_PATH,
+                DBUS_PROPS_IFACE,
+                "PropertiesChanged",
+                "sa{sv}as",
+                w.finish(),
+            ));
         }
 
         // Emit ActiveConnection PropertiesChanged when SpecificObject, Ip4Config, Default, or StateFlags changed.
@@ -5128,7 +5272,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 let mut next = self.state.clone();
                 next.saved_profiles = profiles;
                 let _ = self.apply_state(next);
-                let paths: Vec<String> = self.settings_paths.values().cloned().collect();
+                let paths = self.all_settings_paths();
                 let mut w = DbusWriter::new_le();
                 w.put_array(4, |w| {
                     for p in &paths {
@@ -5142,7 +5286,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 let Ok(uuid) = r.get_str() else {
                     return self.reply_err(msg, ERR_INVALID_ARGS, "expected uuid string");
                 };
-                match self.settings_paths.get(&uuid) {
+                match self.find_settings_path_by_uuid(&uuid) {
                     Some(p) => {
                         let mut w = DbusWriter::new_le();
                         w.put_obj_path(p);
@@ -5160,18 +5304,29 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (p, NM_SETTINGS_CONN_IFACE | "", "GetSettings")
                 if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
             {
-                if let Some(prof) = self.find_profile_by_path(p) {
-                    let mut w = DbusWriter::new_le();
-                    Self::write_connection_settings(&mut w, prof);
-                    self.reply_ok(msg, "a{sa{sv}}", w.finish())
-                } else {
-                    self.reply_err(msg, ERR_UNKNOWN_OBJECT, p)
+                match self.find_settings_conn_by_path(p) {
+                    Some(SettingsConnKind::Wifi(prof)) => {
+                        let mut w = DbusWriter::new_le();
+                        Self::write_connection_settings(&mut w, prof);
+                        self.reply_ok(msg, "a{sa{sv}}", w.finish())
+                    }
+                    Some(SettingsConnKind::Ethernet { id, uuid }) => {
+                        let mut w = DbusWriter::new_le();
+                        Self::write_ethernet_connection_settings(&mut w, id, &uuid);
+                        self.reply_ok(msg, "a{sa{sv}}", w.finish())
+                    }
+                    Some(SettingsConnKind::TailscaleVpn { id, uuid }) => {
+                        let mut w = DbusWriter::new_le();
+                        Self::write_tun_connection_settings(&mut w, id, &uuid);
+                        self.reply_ok(msg, "a{sa{sv}}", w.finish())
+                    }
+                    None => self.reply_err(msg, ERR_UNKNOWN_OBJECT, p),
                 }
             }
             (p, NM_SETTINGS_CONN_IFACE | "", "GetSecrets")
                 if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
             {
-                if self.find_profile_by_path(p).is_some() {
+                if self.find_settings_conn_by_path(p).is_some() {
                     let mut w = DbusWriter::new_le();
                     w.put_array(8, |_| {});
                     self.reply_ok(msg, "a{sa{sv}}", w.finish())
@@ -5184,7 +5339,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 NM_SETTINGS_CONN_IFACE | "",
                 "ClearSecrets" | "Update" | "UpdateUnsaved" | "Save" | "Delete",
             ) if p.starts_with("/org/freedesktop/NetworkManager/Settings/") => {
-                if self.find_profile_by_path(p).is_some() {
+                if self.find_settings_conn_by_path(p).is_some() {
                     self.reply_empty(msg)
                 } else {
                     self.reply_err(msg, ERR_UNKNOWN_OBJECT, p)
@@ -5434,6 +5589,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     "macos-bridge",
                     NM_DEVICE_TYPE_ETHERNET,
                     self.active_eth_conn_path.as_deref(),
+                    self.eth_settings_path.as_deref(),
                     prop,
                 ) {
                     return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
@@ -5451,6 +5607,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     "utun",
                     NM_DEVICE_TYPE_TUN,
                     self.active_vpn_conn_path.as_deref(),
+                    self.vpn_settings_path.as_deref(),
                     prop,
                 ) {
                     return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
@@ -5493,7 +5650,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 );
             }
             (NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "Connections") => {
-                let c: Vec<String> = self.settings_paths.values().cloned().collect();
+                let c = self.all_settings_paths();
                 w.put_variant_obj_path_array(&c);
             }
             (NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "Hostname") => w.put_variant_str("localhost"),
@@ -5506,7 +5663,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (p, NM_SETTINGS_CONN_IFACE, prop)
                 if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
             {
-                if self.find_profile_by_path(p).is_none() {
+                if self.find_settings_conn_by_path(p).is_none() {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
                 }
                 match prop {
@@ -5579,6 +5736,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     "macos-bridge",
                     NM_DEVICE_TYPE_ETHERNET,
                     self.active_eth_conn_path.as_deref(),
+                    self.eth_settings_path.as_deref(),
                 );
             }
             (NM_ETH_DEVICE_PATH, NM_WIRED_IFACE) if self.state.ethernet_connected => {
@@ -5591,6 +5749,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     "utun",
                     NM_DEVICE_TYPE_TUN,
                     self.active_vpn_conn_path.as_deref(),
+                    self.vpn_settings_path.as_deref(),
                 );
             }
             (NM_VPN_DEVICE_PATH, NM_TUN_IFACE) if self.state.tailscale_vpn_active => {
@@ -5601,7 +5760,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (p, NM_SETTINGS_CONN_IFACE)
                 if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
             {
-                if self.find_profile_by_path(p).is_none() {
+                if self.find_settings_conn_by_path(p).is_none() {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
                 }
                 Self::write_settings_conn_props(&mut w);
@@ -5659,14 +5818,21 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     }
 
     fn find_ap_by_path(&self, path: &str) -> Option<&AccessPointInfo> {
-        let key = self
+        if let Some(key) = self
             .ap_paths
             .iter()
-            .find_map(|(k, v)| (v == path).then_some(k))?;
-        self.state
-            .access_points
-            .iter()
-            .find(|ap| Self::ap_key(ap) == *key)
+            .find_map(|(k, v)| (v == path).then_some(k))
+            && let Some(ap) = self
+                .state
+                .access_points
+                .iter()
+                .find(|ap| Self::ap_key(ap) == *key)
+        {
+            return Some(ap);
+        }
+        self.retired_aps
+            .get(path)
+            .and_then(|(ap, retired_at)| (retired_at.elapsed() < RETIRED_AP_GRACE_TTL).then_some(ap))
     }
 
     fn find_profile_by_path(&self, path: &str) -> Option<&SavedProfile> {
@@ -5756,6 +5922,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_virtual_device_single_prop(
         &self,
         w: &mut DbusWriter,
@@ -5763,6 +5930,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         driver: &str,
         dev_type: u32,
         active: Option<&str>,
+        avail_conn: Option<&str>,
         prop: &str,
     ) -> bool {
         match prop {
@@ -5780,7 +5948,10 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
             "Ip4Address" | "Metered" => w.put_variant_u32(0),
             "Mtu" => w.put_variant_u32(1500),
-            "AvailableConnections" => w.put_variant_obj_path_array(&[]),
+            "AvailableConnections" => {
+                let conns: Vec<String> = avail_conn.map(str::to_string).into_iter().collect();
+                w.put_variant_obj_path_array(&conns);
+            }
             "Managed" | "Autoconnect" | "Real" => w.put_variant_bool(true),
             "FirmwareMissing" | "NmPluginMissing" => w.put_variant_bool(false),
             _ => return false,
@@ -5795,6 +5966,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         driver: &str,
         dev_type: u32,
         active: Option<&str>,
+        avail_conn: Option<&str>,
     ) {
         w.put_array(8, |w| {
             for prop in [
@@ -5824,7 +5996,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             ] {
                 w.put_dict_entry_sv(prop, |w| {
                     let _ = self.write_virtual_device_single_prop(
-                        w, ifname, driver, dev_type, active, prop,
+                        w, ifname, driver, dev_type, active, avail_conn, prop,
                     );
                 });
             }
@@ -5954,7 +6126,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     }
 
     fn write_settings_props(&self, w: &mut DbusWriter) {
-        let conns: Vec<String> = self.settings_paths.values().cloned().collect();
+        let conns = self.all_settings_paths();
         w.put_array(8, |w| {
             w.put_dict_entry_sv("Connections", |w| w.put_variant_obj_path_array(&conns));
             w.put_dict_entry_sv("Hostname", |w| w.put_variant_str("localhost"));
@@ -6131,6 +6303,68 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         });
     }
 
+    fn write_ethernet_connection_settings(w: &mut DbusWriter, id: &str, uuid: &str) {
+        w.put_array(8, |w| {
+            w.align(8);
+            w.put_str("connection");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("id", |w| w.put_variant_str(id));
+                w.put_dict_entry_sv("uuid", |w| w.put_variant_str(uuid));
+                w.put_dict_entry_sv("type", |w| w.put_variant_str("802-3-ethernet"));
+                w.put_dict_entry_sv("autoconnect", |w| w.put_variant_bool(true));
+            });
+
+            w.align(8);
+            w.put_str("802-3-ethernet");
+            w.put_array(8, |_| {});
+
+            w.align(8);
+            w.put_str("ipv4");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("method", |w| w.put_variant_str("auto"));
+            });
+
+            w.align(8);
+            w.put_str("ipv6");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("method", |w| w.put_variant_str("auto"));
+            });
+        });
+    }
+
+    fn write_tun_connection_settings(w: &mut DbusWriter, id: &str, uuid: &str) {
+        w.put_array(8, |w| {
+            w.align(8);
+            w.put_str("connection");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("id", |w| w.put_variant_str(id));
+                w.put_dict_entry_sv("uuid", |w| w.put_variant_str(uuid));
+                w.put_dict_entry_sv("type", |w| w.put_variant_str("tun"));
+                w.put_dict_entry_sv("autoconnect", |w| w.put_variant_bool(true));
+                w.put_dict_entry_sv("interface-name", |w| w.put_variant_str("tailscale0"));
+            });
+
+            w.align(8);
+            w.put_str("tun");
+            w.put_array(8, |w| {
+                // NM_SETTING_TUN_MODE_TUN = 1
+                w.put_dict_entry_sv("mode", |w| w.put_variant_u32(1));
+            });
+
+            w.align(8);
+            w.put_str("ipv4");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("method", |w| w.put_variant_str("auto"));
+            });
+
+            w.align(8);
+            w.put_str("ipv6");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("method", |w| w.put_variant_str("auto"));
+            });
+        });
+    }
+
     fn write_active_conn_single_prop(&self, w: &mut DbusWriter, path: &str, prop: &str) -> bool {
         if self.active_wifi_conn_path.as_deref() == Some(path) {
             let ssid = self.state.active_ssid.as_deref().unwrap_or("");
@@ -6165,9 +6399,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         if self.active_eth_conn_path.as_deref() == Some(path) {
             let devs = vec![NM_ETH_DEVICE_PATH.to_string()];
             let eth_default = !(self.state.wifi_is_primary && self.active_wifi_conn_path.is_some());
+            let conn_path = self.eth_settings_path.as_deref().unwrap_or("/");
             match prop {
-                "Connection" | "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config"
-                | "Dhcp6Config" | "Master" => w.put_variant_obj_path("/"),
+                "Connection" => w.put_variant_obj_path(conn_path),
+                "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config" | "Dhcp6Config"
+                | "Master" => w.put_variant_obj_path("/"),
                 "Id" => w.put_variant_str("Wired Ethernet"),
                 "Uuid" => w.put_variant_str(&deterministic_uuid_for_ssid("wired-ethernet")),
                 "Type" => w.put_variant_str("802-3-ethernet"),
@@ -6184,9 +6420,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         }
         if self.active_vpn_conn_path.as_deref() == Some(path) {
             let devs = vec![NM_VPN_DEVICE_PATH.to_string()];
+            let conn_path = self.vpn_settings_path.as_deref().unwrap_or("/");
             match prop {
-                "Connection" | "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config"
-                | "Dhcp6Config" | "Master" => w.put_variant_obj_path("/"),
+                "Connection" => w.put_variant_obj_path(conn_path),
+                "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config" | "Dhcp6Config"
+                | "Master" => w.put_variant_obj_path("/"),
                 "Id" => w.put_variant_str("Tailscale"),
                 "Uuid" => w.put_variant_str(&deterministic_uuid_for_ssid("tailscale-vpn")),
                 "Type" => w.put_variant_str("tun"),
@@ -6243,8 +6481,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         if self.active_eth_conn_path.as_deref() == Some(path) {
             let devs = vec![NM_ETH_DEVICE_PATH.to_string()];
             let eth_default = !(self.state.wifi_is_primary && self.active_wifi_conn_path.is_some());
+            let conn_path = self.eth_settings_path.as_deref().unwrap_or("/");
             w.put_array(8, |w| {
-                w.put_dict_entry_sv("Connection", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Connection", |w| w.put_variant_obj_path(conn_path));
                 w.put_dict_entry_sv("Id", |w| w.put_variant_str("Wired Ethernet"));
                 w.put_dict_entry_sv("Uuid", |w| {
                     w.put_variant_str(&deterministic_uuid_for_ssid("wired-ethernet"))
@@ -6273,8 +6512,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         }
         if self.active_vpn_conn_path.as_deref() == Some(path) {
             let devs = vec![NM_VPN_DEVICE_PATH.to_string()];
+            let conn_path = self.vpn_settings_path.as_deref().unwrap_or("/");
             w.put_array(8, |w| {
-                w.put_dict_entry_sv("Connection", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Connection", |w| w.put_variant_obj_path(conn_path));
                 w.put_dict_entry_sv("Id", |w| w.put_variant_str("Tailscale"));
                 w.put_dict_entry_sv("Uuid", |w| {
                     w.put_variant_str(&deterministic_uuid_for_ssid("tailscale-vpn"))
@@ -6335,6 +6575,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                         "macos-bridge",
                         NM_DEVICE_TYPE_ETHERNET,
                         self.active_eth_conn_path.as_deref(),
+                        self.eth_settings_path.as_deref(),
                     );
                     w.align(8);
                     w.put_str(NM_WIRED_IFACE);
@@ -6354,6 +6595,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                         "utun",
                         NM_DEVICE_TYPE_TUN,
                         self.active_vpn_conn_path.as_deref(),
+                        self.vpn_settings_path.as_deref(),
                     );
                     w.align(8);
                     w.put_str(NM_TUN_IFACE);
@@ -6403,9 +6645,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
 
             // libnm waits for every referenced Settings.Connection before
             // completing NMClient initialization.
-            for path in self.settings_paths.values() {
+            for path in self.all_settings_paths() {
                 w.align(8);
-                w.put_obj_path(path);
+                w.put_obj_path(&path);
                 w.put_array(8, |w| {
                     w.align(8);
                     w.put_str(NM_SETTINGS_CONN_IFACE);
@@ -6578,7 +6820,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             ),
             NM_SETTINGS_PATH => {
                 let mut children = String::new();
-                for p in self.settings_paths.values() {
+                for p in self.all_settings_paths() {
                     if let Some(id) = p.rsplit('/').next() {
                         children.push_str(&format!("  <node name=\"{id}\"/>\n"));
                     }
@@ -6633,7 +6875,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
 </node>"#
             ),
             p if p.starts_with("/org/freedesktop/NetworkManager/Settings/")
-                && self.find_profile_by_path(p).is_some() =>
+                && self.find_settings_conn_by_path(p).is_some() =>
             {
                 format!(
                     r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
@@ -8097,5 +8339,246 @@ Preferred networks on en0:
         let merged = merge_scan_access_points(redacted, &[], Some(&active));
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].ssid, "Connected Wi-Fi (en0)");
+    }
+
+    #[test]
+    fn all_active_connections_have_valid_settings_connections_in_managed_objects() {
+        let mut st = MockWifiBackend::with_sample_environment().snapshot();
+        st.ethernet_connected = true;
+        st.tailscale_vpn_active = true;
+        let backend = Arc::new(MockWifiBackend::new(st));
+        let mut svc = NetworkManagerService::new(Arc::clone(&backend));
+
+        // Fetch Settings.Connections property and Settings.ListConnections.
+        let mut gp_w = DbusWriter::new_le();
+        gp_w.put_str(NM_SETTINGS_IFACE);
+        gp_w.put_str("Connections");
+        let gp_rep = &svc.handle_message(&DbusMessage::method_call(
+            901,
+            NM_SETTINGS_PATH,
+            DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            gp_w.finish(),
+        ))[0];
+        assert_eq!(gp_rep.msg_type, MSG_TYPE_METHOD_RETURN);
+        let settings_prop_conns = match DbusReader::new(&gp_rep.body, gp_rep.endian)
+            .get_variant()
+            .unwrap()
+        {
+            DbusVal::ObjPaths(items) => items,
+            other => panic!("expected ObjPaths, got {other:?}"),
+        };
+
+        let list_rep = &svc.handle_message(&DbusMessage::method_call(
+            902,
+            NM_SETTINGS_PATH,
+            NM_SETTINGS_IFACE,
+            "ListConnections",
+            None,
+            vec![],
+        ))[0];
+        assert_eq!(list_rep.msg_type, MSG_TYPE_METHOD_RETURN);
+        let list_conns = DbusReader::new(&list_rep.body, list_rep.endian)
+            .read_array(4, |r| r.get_str())
+            .unwrap();
+        assert_eq!(settings_prop_conns, list_conns);
+
+        // Fetch GetManagedObjects and inspect every ActiveConnection.
+        let om_rep = &svc.handle_message(&DbusMessage::method_call(
+            903,
+            "/org/freedesktop",
+            DBUS_OBJMGR_IFACE,
+            "GetManagedObjects",
+            None,
+            vec![],
+        ))[0];
+        assert_eq!(om_rep.msg_type, MSG_TYPE_METHOD_RETURN);
+        let mut r = DbusReader::new(&om_rep.body, om_rep.endian);
+        let objects = r
+            .read_array(8, |r| {
+                r.align(8)?;
+                let path = r.get_str()?;
+                let ifaces = r.read_array(8, |r2| {
+                    r2.align(8)?;
+                    let iface = r2.get_str()?;
+                    let props = r2.get_typed("a{sv}")?;
+                    Ok((iface, props))
+                })?;
+                Ok((path, ifaces))
+            })
+            .unwrap();
+
+        let mut active_count = 0usize;
+        let mut saw_types = Vec::new();
+        for (path, ifaces) in &objects {
+            if !path.starts_with("/org/freedesktop/NetworkManager/ActiveConnection/") {
+                continue;
+            }
+            active_count += 1;
+            let (_, props) = ifaces
+                .iter()
+                .find(|(iface, _)| iface == NM_ACTIVE_CONN_IFACE)
+                .expect("ActiveConnection interface missing");
+            let DbusVal::Dict(entries) = props else {
+                panic!("expected Dict for ActiveConnection props");
+            };
+            let conn_path = match entries.get("Connection") {
+                Some(DbusVal::ObjPath(p)) => p.clone(),
+                other => panic!("ActiveConnection.Connection missing or wrong type: {other:?}"),
+            };
+            assert_ne!(conn_path, "/", "ActiveConnection {path} must not have Connection='/'");
+            assert!(
+                conn_path.starts_with("/org/freedesktop/NetworkManager/Settings/"),
+                "unexpected Connection path {conn_path}"
+            );
+            assert!(
+                settings_prop_conns.contains(&conn_path),
+                "{conn_path} missing from Settings.Connections"
+            );
+            assert!(
+                objects.iter().any(|(op, oif)| {
+                    op == &conn_path && oif.iter().any(|(i, _)| i == NM_SETTINGS_CONN_IFACE)
+                }),
+                "{conn_path} missing from GetManagedObjects"
+            );
+
+            // Verify GetSettings() succeeds and returns valid connection + type-specific section.
+            let gs_rep = &svc.handle_message(&DbusMessage::method_call(
+                910 + active_count as u32,
+                &conn_path,
+                NM_SETTINGS_CONN_IFACE,
+                "GetSettings",
+                None,
+                vec![],
+            ))[0];
+            assert_eq!(
+                gs_rep.msg_type, MSG_TYPE_METHOD_RETURN,
+                "GetSettings failed for {conn_path}"
+            );
+            let settings = DbusReader::new(&gs_rep.body, gs_rep.endian)
+                .get_nested_settings()
+                .unwrap();
+            let conn_sec = settings.get("connection").expect("missing connection section");
+            let Some(DbusVal::Str(conn_type)) = conn_sec.get("type") else {
+                panic!("missing connection.type for {conn_path}");
+            };
+            assert!(matches!(conn_sec.get("id"), Some(DbusVal::Str(s)) if !s.is_empty()));
+            assert!(matches!(conn_sec.get("uuid"), Some(DbusVal::Str(s)) if !s.is_empty()));
+            match conn_type.as_str() {
+                "802-11-wireless" => assert!(settings.contains_key("802-11-wireless")),
+                "802-3-ethernet" => assert!(settings.contains_key("802-3-ethernet")),
+                "tun" => {
+                    let tun_sec = settings.get("tun").expect("missing tun section");
+                    assert_eq!(tun_sec.get("mode"), Some(&DbusVal::U32(1)));
+                }
+                other => panic!("unexpected connection type {other}"),
+            }
+            saw_types.push(conn_type.clone());
+        }
+        assert_eq!(active_count, 3, "expected Wi-Fi + Ethernet + Tailscale");
+        assert!(saw_types.iter().any(|t| t == "802-11-wireless"));
+        assert!(saw_types.iter().any(|t| t == "802-3-ethernet"));
+        assert!(saw_types.iter().any(|t| t == "tun"));
+
+        // Verify dynamic activation announces Settings.Connection BEFORE ActiveConnection.
+        let mut off = MockWifiBackend::with_sample_environment().snapshot();
+        off.ethernet_connected = false;
+        off.tailscale_vpn_active = false;
+        let dyn_backend = Arc::new(MockWifiBackend::new(off.clone()));
+        let mut dyn_svc = NetworkManagerService::new(dyn_backend);
+        let mut on = off;
+        on.ethernet_connected = true;
+        on.tailscale_vpn_active = true;
+        let sigs = dyn_svc.handle_backend_event(WifiEvent::StateChanged(Box::new(on)));
+        let iface_added_paths: Vec<String> = sigs
+            .iter()
+            .filter(|s| s.member.as_deref() == Some("InterfacesAdded"))
+            .map(|s| DbusReader::new(&s.body, s.endian).get_str().unwrap())
+            .collect();
+        let last_settings_idx = iface_added_paths
+            .iter()
+            .rposition(|p| p.starts_with("/org/freedesktop/NetworkManager/Settings/"))
+            .expect("expected Settings InterfacesAdded");
+        let first_active_idx = iface_added_paths
+            .iter()
+            .position(|p| p.starts_with("/org/freedesktop/NetworkManager/ActiveConnection/"))
+            .expect("expected ActiveConnection InterfacesAdded");
+        assert!(
+            last_settings_idx < first_active_idx,
+            "Settings.Connection must be announced before ActiveConnection: {iface_added_paths:?}"
+        );
+    }
+
+    #[test]
+    fn retired_ap_path_survives_grace_window_and_keeps_stable_ids() {
+        let mut initial = MockWifiBackend::with_sample_environment().snapshot();
+        initial.access_points.push(AccessPointInfo::new(
+            "TransientNeighbor5G",
+            "CC:DD:EE:11:22:33",
+            -74,
+            5220,
+            433_000,
+            WifiSecurity::Wpa2Psk,
+        ));
+        assert!(initial.access_points.len() >= 2);
+        let backend = Arc::new(MockWifiBackend::new(initial.clone()));
+        let mut svc = NetworkManagerService::new(Arc::clone(&backend));
+
+        // Record the path of the second (non-active) AP.
+        let victim = initial.access_points[1].clone();
+        let victim_key = NetworkManagerService::<MockWifiBackend>::ap_key(&victim);
+        let victim_path = svc.ap_paths.get(&victim_key).cloned().unwrap();
+        let kept = initial.access_points[0].clone();
+        let kept_key = NetworkManagerService::<MockWifiBackend>::ap_key(&kept);
+        let kept_path = svc.ap_paths.get(&kept_key).cloned().unwrap();
+
+        // Remove the second AP in a background scan update.
+        let mut trimmed = initial.clone();
+        trimmed.access_points.retain(|ap| {
+            NetworkManagerService::<MockWifiBackend>::ap_key(ap) != victim_key
+        });
+        let _ = svc.handle_backend_event(WifiEvent::StateChanged(Box::new(trimmed)));
+
+        // Kept AP keeps the exact same path ID, while removed AP is no longer in ap_paths.
+        assert_eq!(svc.ap_paths.get(&kept_key), Some(&kept_path));
+        assert!(!svc.ap_paths.contains_key(&victim_key));
+
+        // Properties.GetAll on the recently removed AP path still succeeds cleanly during the grace window.
+        let mut ga_w = DbusWriter::new_le();
+        ga_w.put_str(NM_AP_IFACE);
+        let ga_rep = &svc.handle_message(&DbusMessage::method_call(
+            950,
+            &victim_path,
+            DBUS_PROPS_IFACE,
+            "GetAll",
+            Some("s"),
+            ga_w.finish(),
+        ))[0];
+        assert_eq!(
+            ga_rep.msg_type, MSG_TYPE_METHOD_RETURN,
+            "GetAll on recently retired AP must not return UnknownObject"
+        );
+        let mut g_w = DbusWriter::new_le();
+        g_w.put_str(NM_AP_IFACE);
+        g_w.put_str("HwAddress");
+        let g_rep = &svc.handle_message(&DbusMessage::method_call(
+            951,
+            &victim_path,
+            DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            g_w.finish(),
+        ))[0];
+        assert_eq!(g_rep.msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(
+            DbusReader::new(&g_rep.body, g_rep.endian).get_variant().unwrap(),
+            DbusVal::Str(victim.bssid.clone())
+        );
+
+        // If the same AP reappears during the grace window, it reuses the exact same path ID.
+        let _ = svc.handle_backend_event(WifiEvent::StateChanged(Box::new(initial)));
+        assert_eq!(svc.ap_paths.get(&victim_key), Some(&victim_path));
+        assert_eq!(svc.ap_paths.get(&kept_key), Some(&kept_path));
     }
 }
