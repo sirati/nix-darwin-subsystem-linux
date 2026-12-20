@@ -321,6 +321,7 @@ pub enum BtEvent {
         percentage: Option<u8>,
     },
     DiscoveryChanged(bool),
+    SnapshotRefreshed(Box<BtSnapshot>),
 }
 
 /// Structured Bluetooth errors mapped to `org.bluez.Error.*`.
@@ -1277,8 +1278,11 @@ pub fn merge_bt_snapshots(
     } else if io_bt_healthy {
         let io_pwr = io_bt.is_some_and(|s| s.adapter.powered);
         if !io_pwr
-            && io_bt.is_some_and(|s| s.devices.is_empty())
-            && profiler.is_some_and(|p| p.adapter.powered)
+            && profiler.is_some_and(|p| {
+                p.adapter.powered
+                    && (io_bt.is_some_and(|s| s.devices.is_empty())
+                        || p.devices.iter().any(|d| d.connected))
+            })
         {
             true
         } else {
@@ -1916,6 +1920,7 @@ pub mod macos {
     struct BtObserverCtx {
         api: Arc<BtMacApi>,
         tx: mpsc::Sender<BtEvent>,
+        profiler_cache: Arc<Mutex<Option<(Instant, Option<BtSnapshot>)>>>,
         notify_port: IONotificationPortRef,
         interest_handles: Mutex<Vec<IoObjectT>>,
     }
@@ -2002,7 +2007,9 @@ pub mod macos {
         // SAFETY: The IOBluetooth callback lends the device while its properties are copied.
         dispatch_bt_observer(this, |ctx| unsafe {
             let batteries = ctx.api.read_hid_batteries();
-            if let Some(info) = ctx.api.parse_io_bt_device(device, &batteries) {
+            if let Some(mut info) = ctx.api.parse_io_bt_device(device, &batteries) {
+                info.connected = true;
+                update_profiler_cache_connected(&ctx.profiler_cache, &info.address, true);
                 let _ = ctx.tx.send(BtEvent::DeviceChanged(info));
             }
             // Also subscribe to disconnect notifications for this newly connected device.
@@ -2026,6 +2033,7 @@ pub mod macos {
             let batteries = ctx.api.read_hid_batteries();
             if let Some(mut info) = ctx.api.parse_io_bt_device(device, &batteries) {
                 info.connected = false;
+                update_profiler_cache_connected(&ctx.profiler_cache, &info.address, false);
                 let _ = ctx.tx.send(BtEvent::DeviceChanged(info));
             }
         });
@@ -2181,18 +2189,43 @@ pub mod macos {
         parse_sp_bluetooth_json(text)
     }
 
-    const PROFILER_CACHE_TTL: Duration = Duration::from_secs(2);
+    fn update_profiler_cache_connected(
+        cache: &Mutex<Option<(Instant, Option<BtSnapshot>)>>,
+        address: &str,
+        connected: bool,
+    ) {
+        let norm = normalize_bt_address(address);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, Some(snap))) = guard.as_mut() {
+            for dev in &mut snap.devices {
+                if normalize_bt_address(&dev.address) == norm {
+                    dev.connected = connected;
+                }
+            }
+        }
+    }
+
+    struct FlagGuard(Arc<AtomicBool>);
+
+    impl Drop for FlagGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    const PROFILER_CACHE_TTL: Duration = Duration::from_secs(30);
     const PENDING_POWER_TTL: Duration = Duration::from_secs(3);
 
-    /// Native macOS Bluetooth backend (`IOBluetooth` + `system_profiler` fallback + IORegistry battery).
+    /// Native macOS Bluetooth backend (`IOBluetooth` + non-blocking `system_profiler` fallback + IORegistry battery).
     pub struct MacOsBluetoothBackend {
         api: Arc<BtMacApi>,
         discovering: Arc<AtomicBool>,
         discovery_rl: Arc<Mutex<usize>>,
         discovered_devices: Arc<Mutex<BTreeMap<String, BtDeviceInfo>>>,
         subscribers: Arc<Mutex<Vec<mpsc::Sender<BtEvent>>>>,
-        profiler_cache: Mutex<Option<(Instant, Option<BtSnapshot>)>>,
-        pending_power: Mutex<Option<(bool, Instant)>>,
+        profiler_cache: Arc<Mutex<Option<(Instant, Option<BtSnapshot>)>>>,
+        profiler_refresh_in_flight: Arc<AtomicBool>,
+        pending_power: Arc<Mutex<Option<(bool, Instant)>>>,
     }
 
     impl MacOsBluetoothBackend {
@@ -2210,49 +2243,62 @@ pub mod macos {
                 }
                 api.pump_run_loop(0.15);
             }
-            Ok(Self {
+            let backend = Self {
                 api: Arc::new(api),
                 discovering: Arc::new(AtomicBool::new(false)),
                 discovery_rl: Arc::new(Mutex::new(0)),
                 discovered_devices: Arc::new(Mutex::new(BTreeMap::new())),
                 subscribers: Arc::new(Mutex::new(Vec::new())),
-                profiler_cache: Mutex::new(None),
-                pending_power: Mutex::new(None),
-            })
+                profiler_cache: Arc::new(Mutex::new(None)),
+                profiler_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+                pending_power: Arc::new(Mutex::new(None)),
+            };
+            backend.spawn_profiler_refresh();
+            Ok(backend)
         }
 
-        fn invalidate_profiler_cache(&self) {
-            *self
-                .profiler_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-        }
-
-        fn read_profiler_cached(&self) -> Option<BtSnapshot> {
-            {
-                let guard = self
-                    .profiler_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some((ts, ref cached)) = *guard
-                    && ts.elapsed() < PROFILER_CACHE_TTL
-                {
-                    return cached.clone();
-                }
-            }
-            let fresh = run_system_profiler_bluetooth();
-            *self
-                .profiler_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
-            fresh
-        }
-
-        fn effective_pending_power(&self, live_powered: Option<bool>) -> Option<bool> {
+        fn mark_profiler_stale(&self) {
             let mut guard = self
-                .pending_power
+                .profiler_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, _)) = guard.as_mut() {
+                if let Some(expired) = Instant::now().checked_sub(PROFILER_CACHE_TTL) {
+                    *ts = expired;
+                } else {
+                    *guard = None;
+                }
+            }
+        }
+
+        fn remove_cached_profiler_device(&self, address: &str) {
+            let norm = normalize_bt_address(address);
+            let mut guard = self
+                .profiler_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((_, Some(snap))) = guard.as_mut() {
+                snap.devices
+                    .retain(|d| normalize_bt_address(&d.address) != norm);
+            }
+        }
+
+        fn read_profiler_cached_nonblocking(&self) -> (Option<BtSnapshot>, bool) {
+            let guard = self
+                .profiler_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some((ts, ref cached)) => (cached.clone(), ts.elapsed() >= PROFILER_CACHE_TTL),
+                None => (None, true),
+            }
+        }
+
+        fn effective_pending_power_slot(
+            slot: &Mutex<Option<(bool, Instant)>>,
+            live_powered: Option<bool>,
+        ) -> Option<bool> {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             let (target, ts) = (*guard)?;
             if ts.elapsed() >= PENDING_POWER_TTL || live_powered == Some(target) {
                 *guard = None;
@@ -2261,56 +2307,112 @@ pub mod macos {
             Some(target)
         }
 
-        fn read_iobt_snapshot(&self) -> BtSnapshot {
+        fn effective_pending_power(&self, live_powered: Option<bool>) -> Option<bool> {
+            Self::effective_pending_power_slot(&self.pending_power, live_powered)
+        }
+
+        /// Spawn a coalesced one-shot background refresh of `system_profiler SPBluetoothDataType`
+        /// so `snapshot()` never blocks the single-threaded `wc-macos-hw-dbus` loop (0% idle CPU).
+        fn spawn_profiler_refresh(&self) {
+            if self.profiler_refresh_in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let api = Arc::clone(&self.api);
+            let discovering = Arc::clone(&self.discovering);
+            let discovered_devices = Arc::clone(&self.discovered_devices);
+            let subscribers = Arc::clone(&self.subscribers);
+            let profiler_cache = Arc::clone(&self.profiler_cache);
+            let pending_power = Arc::clone(&self.pending_power);
+            let in_flight = Arc::clone(&self.profiler_refresh_in_flight);
+
+            let spawned = thread::Builder::new()
+                .name("wc-bt-sp-refresh".to_string())
+                .spawn(move || {
+                    let _guard = FlagGuard(in_flight);
+                    objc2::rc::autoreleasepool(|_| {
+                        let fresh = run_system_profiler_bluetooth();
+                        *profiler_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((Instant::now(), fresh.clone()));
+
+                        let io_bt = Self::read_iobt_snapshot_with_api(&api, &discovering);
+                        let live_powered = if is_valid_bt_address(&io_bt.adapter.address) {
+                            Some(io_bt.adapter.powered)
+                        } else {
+                            fresh.as_ref().map(|p| p.adapter.powered)
+                        };
+                        let pending = Self::effective_pending_power_slot(&pending_power, live_powered);
+                        let discovered: Vec<BtDeviceInfo> = discovered_devices
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .values()
+                            .cloned()
+                            .collect();
+                        let merged = merge_bt_snapshots(
+                            Some(&io_bt),
+                            fresh.as_ref(),
+                            &discovered,
+                            pending,
+                        );
+                        broadcast_bt_event(
+                            &subscribers,
+                            BtEvent::SnapshotRefreshed(Box::new(merged)),
+                        );
+                    });
+                });
+            if spawned.is_err() {
+                self.profiler_refresh_in_flight
+                    .store(false, Ordering::Release);
+            }
+        }
+
+        fn read_iobt_snapshot_with_api(api: &BtMacApi, discovering: &AtomicBool) -> BtSnapshot {
             let mut adapter = BtAdapterInfo {
                 powered: false,
-                power_control_supported: self.api.pref_set_power.is_some(),
-                discovering: self.discovering.load(Ordering::Acquire),
+                power_control_supported: api.pref_set_power.is_some(),
+                discovering: discovering.load(Ordering::Acquire),
                 ..BtAdapterInfo::default()
             };
             let mut devices = Vec::new();
             // SAFETY: The backend owns the framework table and copies borrowed device properties before returning.
             unsafe {
-                let ctrl_cls = (self.api.objc_get_class)(c"IOBluetoothHostController".as_ptr());
+                let ctrl_cls = (api.objc_get_class)(c"IOBluetoothHostController".as_ptr());
                 if !ctrl_cls.is_null() {
-                    let ctrl = self.api.msg0_ptr(ctrl_cls, c"defaultController");
+                    let ctrl = api.msg0_ptr(ctrl_cls, c"defaultController");
                     if !ctrl.is_null() {
-                        if let Some(addr) = self
-                            .api
-                            .ns_string_to_rust(self.api.msg0_ptr(ctrl, c"addressAsString"))
+                        if let Some(addr) = api
+                            .ns_string_to_rust(api.msg0_ptr(ctrl, c"addressAsString"))
                             .map(|s| normalize_bt_address(&s))
                         {
                             adapter.address = addr;
                         }
-                        if let Some(name) = self
-                            .api
-                            .ns_string_to_rust(self.api.msg0_ptr(ctrl, c"nameAsString"))
+                        if let Some(name) = api
+                            .ns_string_to_rust(api.msg0_ptr(ctrl, c"nameAsString"))
                             .filter(|s| !s.trim().is_empty())
                         {
                             adapter.name = name.clone();
                             adapter.alias = name;
                         }
-                        let class = self.api.msg0_u32(ctrl, c"classOfDevice");
+                        let class = api.msg0_u32(ctrl, c"classOfDevice");
                         if class != 0 {
                             adapter.class = class;
                         }
-                        adapter.powered = if let Some(get_pwr) = self.api.pref_get_power {
+                        adapter.powered = if let Some(get_pwr) = api.pref_get_power {
                             get_pwr() != 0
                         } else {
-                            self.api.msg0_i32(ctrl, c"powerState") == K_BT_HCI_POWER_STATE_ON
+                            api.msg0_i32(ctrl, c"powerState") == K_BT_HCI_POWER_STATE_ON
                         };
                     }
                 }
 
-                let batteries = self.api.read_hid_batteries();
-                let dev_cls = (self.api.objc_get_class)(c"IOBluetoothDevice".as_ptr());
+                let batteries = api.read_hid_batteries();
+                let dev_cls = (api.objc_get_class)(c"IOBluetoothDevice".as_ptr());
                 if !dev_cls.is_null() {
-                    let paired = self.api.msg0_ptr(dev_cls, c"pairedDevices");
+                    let paired = api.msg0_ptr(dev_cls, c"pairedDevices");
                     if !paired.is_null() {
-                        let count = self.api.msg0_isize(paired, c"count") as usize;
+                        let count = api.msg0_isize(paired, c"count") as usize;
                         for i in 0..count {
-                            let dev = self.api.msg1_usize_ptr(paired, c"objectAtIndex:", i);
-                            if let Some(info) = self.api.parse_io_bt_device(dev, &batteries) {
+                            let dev = api.msg1_usize_ptr(paired, c"objectAtIndex:", i);
+                            if let Some(info) = api.parse_io_bt_device(dev, &batteries) {
                                 devices.push(info);
                             }
                         }
@@ -2318,6 +2420,10 @@ pub mod macos {
                 }
             }
             BtSnapshot { adapter, devices }
+        }
+
+        fn read_iobt_snapshot(&self) -> BtSnapshot {
+            Self::read_iobt_snapshot_with_api(&self.api, &self.discovering)
         }
 
         fn read_adapter(&self) -> BtAdapterInfo {
@@ -2328,7 +2434,10 @@ pub mod macos {
     impl BluetoothBackend for MacOsBluetoothBackend {
         fn snapshot(&self) -> BtSnapshot {
             let io_bt = self.read_iobt_snapshot();
-            let profiler = self.read_profiler_cached();
+            let (profiler, needs_refresh) = self.read_profiler_cached_nonblocking();
+            if needs_refresh {
+                self.spawn_profiler_refresh();
+            }
             let live_powered = if is_valid_bt_address(&io_bt.adapter.address) {
                 Some(io_bt.adapter.powered)
             } else {
@@ -2363,7 +2472,7 @@ pub mod macos {
                 .pending_power
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some((powered, Instant::now()));
-            self.invalidate_profiler_cache();
+            self.mark_profiler_stale();
 
             // Wait briefly while pumping CFRunLoop so bluetoothd can apply the transition.
             for _ in 0..6 {
@@ -2606,7 +2715,7 @@ pub mod macos {
                     )));
                 }
                 self.api.pump_run_loop(0.05);
-                self.invalidate_profiler_cache();
+                self.mark_profiler_stale();
                 if let Some(found) = self
                     .snapshot()
                     .devices
@@ -2637,7 +2746,9 @@ pub mod macos {
                 let _ = self.api.msg0_i32(dev, c"closeConnection");
                 // Private/legacy unpair selector if present on IOBluetoothDevice.
                 self.api.msg0_void(dev, c"remove");
-                self.invalidate_profiler_cache();
+                self.remove_cached_profiler_device(&norm);
+                self.mark_profiler_stale();
+                self.spawn_profiler_refresh();
                 Ok(())
             }
         }
@@ -2658,7 +2769,8 @@ pub mod macos {
                     )));
                 }
                 self.api.pump_run_loop(0.05);
-                self.invalidate_profiler_cache();
+                update_profiler_cache_connected(&self.profiler_cache, &norm, true);
+                self.mark_profiler_stale();
                 if let Some(mut found) = self
                     .snapshot()
                     .devices
@@ -2693,7 +2805,8 @@ pub mod macos {
                     )));
                 }
                 self.api.pump_run_loop(0.05);
-                self.invalidate_profiler_cache();
+                update_profiler_cache_connected(&self.profiler_cache, &norm, false);
+                self.mark_profiler_stale();
                 if let Some(mut found) = self
                     .snapshot()
                     .devices
@@ -2765,8 +2878,18 @@ pub mod macos {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(tx.clone());
+            // Push any already-cached profiler snapshot (or trigger a background refresh)
+            // so BluezService never misses a warm-up refresh completed before observing started.
+            let (cached_profiler, needs_refresh) = self.read_profiler_cached_nonblocking();
+            if cached_profiler.is_some() {
+                let _ = tx.send(BtEvent::SnapshotRefreshed(Box::new(self.snapshot())));
+            }
+            if needs_refresh {
+                self.spawn_profiler_refresh();
+            }
             let api = Arc::clone(&self.api);
             let api_stop = Arc::clone(&self.api);
+            let profiler_cache = Arc::clone(&self.profiler_cache);
             let stop_flag = Arc::new(AtomicBool::new(false));
             let rl_slot: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
             let rl_slot_bg = Arc::clone(&rl_slot);
@@ -2779,6 +2902,7 @@ pub mod macos {
                     let ctx = Box::new(BtObserverCtx {
                         api: Arc::clone(&api),
                         tx,
+                        profiler_cache,
                         notify_port,
                         interest_handles: Mutex::new(Vec::new()),
                     });
@@ -3519,8 +3643,7 @@ impl<B: BluetoothBackend> BluezService<B> {
         s
     }
 
-    fn refresh_from_backend(&mut self) -> Vec<DbusMessage> {
-        let snap = self.backend.snapshot();
+    fn apply_snapshot(&mut self, snap: BtSnapshot) -> Vec<DbusMessage> {
         let mut sigs = Vec::new();
         if snap.adapter != self.adapter {
             self.adapter = snap.adapter;
@@ -3575,6 +3698,11 @@ impl<B: BluetoothBackend> BluezService<B> {
         }
 
         sigs
+    }
+
+    fn refresh_from_backend(&mut self) -> Vec<DbusMessage> {
+        let snap = self.backend.snapshot();
+        self.apply_snapshot(snap)
     }
 
     /// Process a raw D-Bus wire frame and return encoded reply + signal frames.
@@ -3668,6 +3796,9 @@ impl<B: BluetoothBackend> BluezService<B> {
                         _ => {}
                     }
                 }
+            }
+            BtEvent::SnapshotRefreshed(snap) => {
+                sigs.extend(self.apply_snapshot(*snap));
             }
         }
         sigs
@@ -4977,5 +5108,101 @@ mod tests {
         let xml = r.get_str().unwrap();
         assert!(xml.contains(BLUEZ_AGENT_MANAGER_IFACE));
         assert!(xml.contains(BLUEZ_PROFILE_MANAGER_IFACE));
+    }
+
+    #[test]
+    fn merge_bt_snapshots_preserves_profiler_connected_when_iobluetooth_reports_false() {
+        let profiler = parse_sp_bluetooth_json(TSNEO_SP_BLUETOOTH_JSON).unwrap();
+
+        // Case 1: IOBluetooth is healthy (powered=true) and lists WH-1000XM5 from pairedDevices(),
+        // but reports isConnected()==false while SPBluetoothDataType lists it under device_connected.
+        let mut io_xm5 = BtDeviceInfo::new("AC:80:0A:11:22:33", "WH-1000XM5", 0x240404, 0);
+        io_xm5.paired = true;
+        io_xm5.bonded = true;
+        io_xm5.trusted = true;
+        io_xm5.connected = false;
+        let io_healthy = BtSnapshot {
+            adapter: BtAdapterInfo {
+                address: "7C:D1:AD:55:D2:6A".to_string(),
+                powered: true,
+                power_control_supported: true,
+                ..BtAdapterInfo::default()
+            },
+            devices: vec![io_xm5.clone()],
+        };
+
+        let merged = merge_bt_snapshots(Some(&io_healthy), Some(&profiler), &[], None);
+        assert!(merged.adapter.powered);
+        let xm5 = merged
+            .devices
+            .iter()
+            .find(|d| d.address == "AC:80:0A:11:22:33")
+            .unwrap();
+        assert!(xm5.connected);
+        assert!(xm5.paired);
+        assert_eq!(xm5.battery_percentage, Some(100));
+
+        // Case 2: IOBluetooth has cached pairedDevices() (non-empty) but reports powered=false
+        // while SPBluetoothDataType reports controller_state=attrib_on with a connected device.
+        let io_stale_power = BtSnapshot {
+            adapter: BtAdapterInfo {
+                address: "7C:D1:AD:55:D2:6A".to_string(),
+                powered: false,
+                power_control_supported: true,
+                ..BtAdapterInfo::default()
+            },
+            devices: vec![io_xm5],
+        };
+        let merged_recovered =
+            merge_bt_snapshots(Some(&io_stale_power), Some(&profiler), &[], None);
+        assert!(merged_recovered.adapter.powered);
+        let xm5_rec = merged_recovered
+            .devices
+            .iter()
+            .find(|d| d.address == "AC:80:0A:11:22:33")
+            .unwrap();
+        assert!(xm5_rec.connected);
+    }
+
+    #[test]
+    fn bluez_service_applies_async_snapshot_refresh_event_and_emits_signals() {
+        let initial_adapter = BtAdapterInfo {
+            address: "7C:D1:AD:55:D2:6A".to_string(),
+            powered: true,
+            ..BtAdapterInfo::default()
+        };
+        let backend = Arc::new(MockBluetoothBackend::new(initial_adapter, Vec::new()));
+        let mut svc = BluezService::new(backend);
+        assert!(svc.devices().is_empty());
+
+        // Background system_profiler refresh arrives asynchronously via BtEvent::SnapshotRefreshed.
+        let profiler = parse_sp_bluetooth_json(TSNEO_SP_BLUETOOTH_JSON).unwrap();
+        let sigs = svc.handle_backend_event(BtEvent::SnapshotRefreshed(Box::new(profiler.clone())));
+        assert!(
+            sigs.iter()
+                .any(|m| m.member.as_deref() == Some("InterfacesAdded")),
+            "expected InterfacesAdded for newly discovered profiler devices"
+        );
+        let xm5 = svc.devices().get("AC:80:0A:11:22:33").unwrap();
+        assert!(xm5.connected);
+        assert_eq!(xm5.battery_percentage, Some(100));
+
+        // Subsequent background refresh disconnects WH-1000XM5 and updates battery -> PropertiesChanged.
+        let mut updated = profiler;
+        for dev in &mut updated.devices {
+            if dev.address == "AC:80:0A:11:22:33" {
+                dev.connected = false;
+                dev.battery_percentage = Some(80);
+            }
+        }
+        let sigs2 = svc.handle_backend_event(BtEvent::SnapshotRefreshed(Box::new(updated)));
+        assert!(
+            sigs2
+                .iter()
+                .any(|m| m.member.as_deref() == Some("PropertiesChanged"))
+        );
+        let xm5_after = svc.devices().get("AC:80:0A:11:22:33").unwrap();
+        assert!(!xm5_after.connected);
+        assert_eq!(xm5_after.battery_percentage, Some(80));
     }
 }

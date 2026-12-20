@@ -113,6 +113,7 @@ let
     guestApps.iproute2
     guestApps.htop
     guestApps.btop
+    guestApps.pulseaudio
   ];
   guestCliBinPath = lib.makeBinPath guestCliPackages;
   guestPath = "${plasmaBinPath}:${guestCliBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin";
@@ -514,342 +515,28 @@ let
     # than 14-arg WindowState (which QJSEngine silently truncates to 9 args).
     mkdir -p "$out/usr/share/kwin/scripts/waycompose-window-bridge/contents/code"
     cp ${./kwin-bridge-script/metadata.json} "$out/usr/share/kwin/scripts/waycompose-window-bridge/metadata.json"
-    cat > "$out/usr/share/kwin/scripts/waycompose-window-bridge/contents/code/main.js" <<'EOF'
-    // Unmodified KWin 6 JavaScript bridge plugin (`waycompose-window-bridge`).
-    //
-    // 100% signal-driven (0 timers). Watches Wayland proxy windows belonging to
-    // native macOS applications (`macos-<sanitized_bundle_id>` or legacy
-    // `macos.<bundle_id>`) and forwards clientGeometry (x, y, width, height),
-    // focus, minimize, workspace/overview visibility, and close events over
-    // D-Bus to `org.waycompose.MacWindowBridge` via 7-arg `WindowGeometry`
-    // (within KWin 6's 9-QJSValue `callDBus` limit).
-
-    (function () {
-        "use strict";
-
-        var DBUS_SERVICE = "org.waycompose.MacWindowBridge";
-        var DBUS_PATH = "/org/waycompose/MacWindowBridge";
-        var DBUS_INTERFACE = "org.waycompose.MacWindowBridge";
-        var PROXY_PREFIXES = ["macos-", "macos."];
-
-        var trackedWindows = {}; // key -> { win: KWinWindow, appId: string }
-        var activateWaiterArmed = false;
-
-        function normalizeProxyId(id) {
-            if (typeof id !== "string") {
-                return "";
-            }
-            if (id.indexOf("macos.") === 0) {
-                return "macos-" + id.slice("macos.".length);
-            }
-            return id;
-        }
-
-        function resolveProxyAppId(win) {
-            if (!win) {
-                return null;
-            }
-            var candidates = [];
-            if (typeof win.desktopFileName === "string" && win.desktopFileName.length > 0) {
-                candidates.push(win.desktopFileName);
-            }
-            if (typeof win.resourceClass === "string" && win.resourceClass.length > 0) {
-                candidates.push(win.resourceClass);
-            }
-            if (typeof win.resourceName === "string" && win.resourceName.length > 0) {
-                candidates.push(win.resourceName);
-            }
-            for (var i = 0; i < candidates.length; i++) {
-                var id = candidates[i];
-                for (var p = 0; p < PROXY_PREFIXES.length; p++) {
-                    if (id.indexOf(PROXY_PREFIXES[p]) === 0) {
-                        return id;
-                    }
-                }
-            }
-            return null;
-        }
-
-        function isOnCurrentWorkspace(win) {
-            if (!win) {
-                return false;
-            }
-            if (win.onAllDesktops) {
-                return true;
-            }
-            var cur = workspace.currentDesktop;
-            if (Array.isArray(win.desktops)) {
-                if (win.desktops.length === 0) {
-                    return true;
-                }
-                for (var i = 0; i < win.desktops.length; i++) {
-                    if (win.desktops[i] === cur) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            if (typeof win.desktop !== "undefined" && typeof cur !== "undefined") {
-                return win.desktop === cur || win.desktop === -1;
-            }
-            return true;
-        }
-
-        function isOverviewActive() {
-            if (workspace.showingDesktop) {
-                return true;
-            }
-            try {
-                if (typeof effects !== "undefined" && effects && typeof effects.isEffectActive === "function") {
-                    if (effects.isEffectActive("overview") || effects.isEffectActive("windowview")) {
-                        return true;
-                    }
-                }
-            } catch (_e) {
-                // Effects API may not be exposed in all KWin scripting contexts.
-            }
-            return false;
-        }
-
-        function sendWindowState(win, appId, steppedFrameRect) {
-            if (!win || !appId) {
-                return;
-            }
-            var fg = win.frameGeometry;
-            var cg = win.clientGeometry || fg;
-            if (!cg) {
-                return;
-            }
-            var cx = cg.x;
-            var cy = cg.y;
-            var cw = cg.width;
-            var ch = cg.height;
-            if (steppedFrameRect && typeof steppedFrameRect.x === "number" && fg) {
-                var dx = cg.x - fg.x;
-                var dy = cg.y - fg.y;
-                var dw = fg.width - cg.width;
-                var dh = fg.height - cg.height;
-                cx = steppedFrameRect.x + dx;
-                cy = steppedFrameRect.y + dy;
-                cw = Math.max(1, steppedFrameRect.width - dw);
-                ch = Math.max(1, steppedFrameRect.height - dh);
-            }
-            cx = Math.round(cx);
-            cy = Math.round(cy);
-            cw = Math.max(1, Math.round(cw));
-            ch = Math.max(1, Math.round(ch));
-            var active = !!win.active;
-            var minimized = !!win.minimized;
-            var workspaceVisible = !minimized && isOnCurrentWorkspace(win);
-            var overviewActive = isOverviewActive();
-            var hidden = minimized || !workspaceVisible || overviewActive;
-
-            callDBus(
-                DBUS_SERVICE,
-                DBUS_PATH,
-                DBUS_INTERFACE,
-                "WindowGeometry",
-                appId,
-                cx,
-                cy,
-                cw,
-                ch,
-                active && !hidden,
-                hidden
-            );
-        }
-
-        function pushAllTracked() {
-            for (var key in trackedWindows) {
-                if (Object.prototype.hasOwnProperty.call(trackedWindows, key)) {
-                    var entry = trackedWindows[key];
-                    sendWindowState(entry.win, entry.appId, null);
-                }
-            }
-        }
-
-        function sendClosed(appId) {
-            if (!appId) {
-                return;
-            }
-            callDBus(
-                DBUS_SERVICE,
-                DBUS_PATH,
-                DBUS_INTERFACE,
-                "WindowClosed",
-                appId
-            );
-        }
-
-        function activateWindow(appId) {
-            if (!appId) {
-                return false;
-            }
-            var targetNorm = normalizeProxyId(appId);
-            for (var key in trackedWindows) {
-                if (!Object.prototype.hasOwnProperty.call(trackedWindows, key)) {
-                    continue;
-                }
-                var entry = trackedWindows[key];
-                if (entry.appId === appId || normalizeProxyId(entry.appId) === targetNorm) {
-                    var win = entry.win;
-                    if (win.minimized) {
-                        win.minimized = false;
-                    }
-                    if (!win.onAllDesktops && Array.isArray(win.desktops) && win.desktops.length > 0) {
-                        workspace.currentDesktop = win.desktops[0];
-                    }
-                    workspace.activeWindow = win;
-                    sendWindowState(win, entry.appId, null);
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        function armActivateWaiter() {
-            if (activateWaiterArmed) {
-                return;
-            }
-            activateWaiterArmed = true;
-            callDBus(
-                DBUS_SERVICE,
-                DBUS_PATH,
-                DBUS_INTERFACE,
-                "WaitActivateWindow",
-                function (appId) {
-                    activateWaiterArmed = false;
-                    if (typeof appId === "string" && appId.length > 0) {
-                        activateWindow(appId);
-                        armActivateWaiter();
-                    }
-                }
-            );
-        }
-
-        function attachWindow(win) {
-            var appId = resolveProxyAppId(win);
-            if (!appId) {
-                return;
-            }
-            var key = String(win.internalId || appId);
-            if (trackedWindows[key]) {
-                return;
-            }
-            trackedWindows[key] = { win: win, appId: appId };
-
-            var push = function () {
-                sendWindowState(win, appId, null);
-            };
-            var pushStepped = function (rect) {
-                sendWindowState(win, appId, rect && typeof rect.x === "number" ? rect : null);
-            };
-
-            if (win.frameGeometryChanged && win.frameGeometryChanged.connect) {
-                win.frameGeometryChanged.connect(push);
-            }
-            if (win.clientGeometryChanged && win.clientGeometryChanged.connect) {
-                win.clientGeometryChanged.connect(push);
-            }
-            if (win.bufferGeometryChanged && win.bufferGeometryChanged.connect) {
-                win.bufferGeometryChanged.connect(push);
-            }
-            if (win.moveResizedChanged && win.moveResizedChanged.connect) {
-                win.moveResizedChanged.connect(push);
-            }
-            if (win.interactiveMoveResizeStarted && win.interactiveMoveResizeStarted.connect) {
-                win.interactiveMoveResizeStarted.connect(push);
-            }
-            if (win.interactiveMoveResizeStepped && win.interactiveMoveResizeStepped.connect) {
-                win.interactiveMoveResizeStepped.connect(pushStepped);
-            }
-            if (win.interactiveMoveResizeFinished && win.interactiveMoveResizeFinished.connect) {
-                win.interactiveMoveResizeFinished.connect(push);
-            }
-            if (win.maximizedChanged && win.maximizedChanged.connect) {
-                win.maximizedChanged.connect(push);
-            }
-            if (win.fullScreenChanged && win.fullScreenChanged.connect) {
-                win.fullScreenChanged.connect(push);
-            }
-            if (win.tileChanged && win.tileChanged.connect) {
-                win.tileChanged.connect(push);
-            }
-            if (win.minimizedChanged && win.minimizedChanged.connect) {
-                win.minimizedChanged.connect(push);
-            }
-            if (win.activeChanged && win.activeChanged.connect) {
-                win.activeChanged.connect(push);
-            }
-            if (win.desktopsChanged && win.desktopsChanged.connect) {
-                win.desktopsChanged.connect(push);
-            }
-            if (win.closed && win.closed.connect) {
-                win.closed.connect(function () {
-                    delete trackedWindows[key];
-                    sendClosed(appId);
-                });
-            }
-
-            armActivateWaiter();
-            sendWindowState(win, appId, null);
-        }
-
-        if (typeof workspace.windowList === "function") {
-            var existing = workspace.windowList();
-            for (var i = 0; i < existing.length; i++) {
-                attachWindow(existing[i]);
-            }
-        }
-
-        if (workspace.windowAdded && workspace.windowAdded.connect) {
-            workspace.windowAdded.connect(function (win) {
-                if (resolveProxyAppId(win)) {
-                    attachWindow(win);
-                } else {
-                    pushAllTracked();
-                }
-            });
-        }
-
-        if (workspace.windowRemoved && workspace.windowRemoved.connect) {
-            workspace.windowRemoved.connect(function () {
-                pushAllTracked();
-            });
-        }
-
-        if (workspace.stackingOrderChanged && workspace.stackingOrderChanged.connect) {
-            workspace.stackingOrderChanged.connect(pushAllTracked);
-        }
-
-        if (workspace.currentDesktopChanged && workspace.currentDesktopChanged.connect) {
-            workspace.currentDesktopChanged.connect(pushAllTracked);
-        }
-
-        if (workspace.showingDesktopChanged && workspace.showingDesktopChanged.connect) {
-            workspace.showingDesktopChanged.connect(pushAllTracked);
-        }
-
-        if (workspace.windowActivated && workspace.windowActivated.connect) {
-            workspace.windowActivated.connect(function (win) {
-                if (win) {
-                    var appId = resolveProxyAppId(win);
-                    if (appId) {
-                        attachWindow(win);
-                    }
-                }
-                pushAllTracked();
-            });
-        }
-    })();
-    EOF
+    cp ${./kwin-bridge-script/contents/code/main.js} "$out/usr/share/kwin/scripts/waycompose-window-bridge/contents/code/main.js"
 
     # Full systemd --user KDE Plasma 6 desktop session units.
     cat > "$out/etc/systemd/user/waycompose-desktop.target" <<'EOF'
     [Unit]
     Description=Waycompose KDE Plasma 6 Desktop Session
     DefaultDependencies=no
-    Wants=basic.target dbus.socket dbus.service pipewire.service xwayland-satellite.service plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service plasma-plasmashell.service
+    Wants=basic.target dbus.socket dbus.service waycompose-pulse-env.service pipewire.service xwayland-satellite.service plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service plasma-plasmashell.service
+    EOF
+    cat > "$out/etc/systemd/user/waycompose-pulse-env.service" <<'EOF'
+    [Unit]
+    Description=Propagate macOS PulseAudio Environment to systemd and D-Bus
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service
+    Before=pipewire.service plasma-kwin_wayland.service plasma-kded6.service plasma-plasmashell.service
+    ConditionPathExists=%t/pulse/native
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c '${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true'
     EOF
     cat > "$out/etc/systemd/user/pipewire.service" <<'EOF'
     [Unit]
@@ -2674,6 +2361,20 @@ EOF
         fi
       fi
 
+      # Non-interactive shells set SIGINT=SIG_IGN on backgrounded commands, which
+      # causes POSIX bash to ignore `trap ... INT`. Restore default SIGINT once
+      # before launching daemons so both SIGINT and SIGTERM reliably tear down.
+      trap 'exit 130' INT
+      if [[ -z "''${_WC_LEPTON_SIGINT_RESET:-}" && "$(trap -p INT)" != *"exit 130"* ]]; then
+        perl_bin=/usr/bin/perl
+        [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
+        if [[ -n "$perl_bin" ]]; then
+          export _WC_LEPTON_SIGINT_RESET=1
+          exec "$perl_bin" -e '$SIG{INT} = "DEFAULT"; exec @ARGV or exit 127;' -- "$0" "$@"
+        fi
+      fi
+      trap - INT
+
       ${sessionServices}/bin/wc-macos-session-services --ensure
       ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
 
@@ -2804,36 +2505,61 @@ EOF
         >"$work/mgr.log" 2>&1 &
       mgr_pid=$!
       init_pid=
+      cleaned=0
+
+      stop_pids() {
+        local sig attempt pid
+        local -a remaining
+        for sig in TERM KILL; do
+          kill -"$sig" -- "$@" 2>/dev/null || true
+          for ((attempt=0; attempt<20; attempt++)); do
+            remaining=()
+            for pid in "$@"; do
+              local probe="''${pid#-}"
+              if [[ -n "$probe" ]] && kill -0 -- "$pid" 2>/dev/null; then
+                remaining+=("$pid")
+              fi
+            done
+            (( ''${#remaining[@]} )) || return 0
+            set -- "''${remaining[@]}"
+            sleep 0.1
+          done
+        done
+      }
 
       cleanup() {
-        local status=$?
+        local status="''${1:-$?}"
+        (( cleaned )) && exit "$status"
+        cleaned=1
         set +e
         trap - EXIT INT TERM
         if [[ -n "$init_pid" ]]; then
-          kill -TERM "$init_pid" 2>/dev/null || true
-          for _ in $(seq 1 10); do
-            kill -0 "$init_pid" 2>/dev/null || break
-            sleep 0.1
-          done
-          kill -KILL "$init_pid" 2>/dev/null || true
+          stop_pids "-$init_pid" "$init_pid"
         fi
-        [[ -n "$mgr_pid" ]] && kill -TERM "$mgr_pid" 2>/dev/null || true
         if [[ -n "$mgr_pid" ]]; then
-          for _ in $(seq 1 15); do
-            kill -0 "$mgr_pid" 2>/dev/null || break
-            sleep 0.1
-          done
-          kill -KILL "$mgr_pid" 2>/dev/null || true
+          stop_pids "$mgr_pid"
         fi
-        pkill -9 -f "$rootfs/system/bin/init|/system_ext/bin/|/system/bin/|/vendor/bin/|/apex/com\.android\." 2>/dev/null || true
-        for p in "$init_pid" "$mgr_pid"; do
-          [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+        local -a leftovers=()
+        local pid
+        while IFS= read -r pid; do
+          [[ -n "$pid" && "$pid" != "$$" ]] && leftovers+=("$pid")
+        done < <(pgrep -f "^/[^ ]*/bin/hl .*''${work}/" 2>/dev/null || true)
+        while IFS= read -r pid; do
+          [[ -n "$pid" && "$pid" != "$$" ]] && leftovers+=("$pid")
+        done < <(pgrep -f "wc-hl-manager.*''${mgr_sock}" 2>/dev/null || true)
+        if (( ''${#leftovers[@]} )); then
+          stop_pids "''${leftovers[@]}"
+        fi
+        for pid in "$init_pid" "$mgr_pid"; do
+          if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null || true
+          fi
         done
         exit "$status"
       }
       trap cleanup EXIT
-      trap 'exit 130' INT
-      trap 'exit 143' TERM
+      trap 'cleanup 130' INT
+      trap 'cleanup 143' TERM
 
       for _ in $(seq 1 50); do
         [[ -S "$mgr_sock" && -S "$work/dev/socket/logdw" && -S "$work/dev/socket/logdr" && -S "$work/dev/socket/lmkd" ]] && break
@@ -2845,6 +2571,9 @@ EOF
       echo "  Logs: $work/android.log" >&2
       echo "  Init log: $work/init.log (set HL_ANDROID_KMSG=1 for live kmsg on stderr)" >&2
       echo "  Shell: darwin-subsystem-linux-lepton shell" >&2
+      # Give Android init and all forked hl descendants a private process group
+      # so cleanup() can tear down every guest process even after argv[0] renames.
+      set -m
       if [[ "$kmsg" != "0" && -n "$kmsg" ]]; then
         env \
           HL_CONTAINER_SOCKET="$mgr_sock" \
@@ -2866,9 +2595,9 @@ EOF
           >"$work/init.log" 2>&1 &
       fi
       init_pid=$!
+      set +m
       rc=0
       wait "$init_pid" || rc=$?
-      init_pid=
       exit "$rc"
     '';
   };

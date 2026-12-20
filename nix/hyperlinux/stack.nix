@@ -324,7 +324,6 @@ let
       ]}''${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
       export LD_LIBRARY_PATH="/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath [
         guestApps.stdenv.cc.cc.lib
-        guestApps.glfw3-minecraft
         guestApps.openal
         guestApps.alsa-lib
         guestApps.libpulseaudio
@@ -400,8 +399,7 @@ let
       AssetsDir=$shared_dir/assets
       LibrariesDir=$shared_dir/libraries
       JavaPath=${guestApps.jdk25}/bin/java
-      UseNativeGLFW=true
-      CustomGLFWPath=${guestApps.glfw3-minecraft}/lib/libglfw.so
+      JvmArgs=-DMC_DEBUG_ENABLED=true -DMC_DEBUG_PREFER_WAYLAND=true
       EOF
       fi
       export PRISM_JDK21="${guestApps.jdk21}"

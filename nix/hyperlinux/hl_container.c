@@ -39,6 +39,7 @@
 #include <net/if.h>
 #include <net/if_dl.h>
 #ifdef __APPLE__
+#include <net/if_mib.h>
 #include <net/route.h>
 #endif
 #include <netinet/in.h>
@@ -5998,9 +5999,45 @@ static void hl_net_collect(hl_net_snapshot_t *net, const struct ifaddrs *list) {
 }
 
 #ifdef __APPLE__
-/* AF_LINK if_data counters wrap every 4 GiB. Prefer the wider routing
- * records when available, retaining the getifaddrs values on failure. */
+static void darwin_net_apply_stats64(hl_net_iface_t *f, const struct if_data64 *d,
+                                     uint32_t snd_drops) {
+    f->speed = (uint32_t)(d->ifi_baudrate / 1000000U);
+    f->stats = (hl_net_stats_t){
+        .rx_bytes = d->ifi_ibytes, .rx_packets = d->ifi_ipackets,
+        .rx_errors = d->ifi_ierrors, .rx_dropped = d->ifi_iqdrops,
+        .multicast = d->ifi_imcasts, .collisions = d->ifi_collisions,
+        .tx_bytes = d->ifi_obytes, .tx_packets = d->ifi_opackets,
+        .tx_errors = d->ifi_oerrors, .tx_dropped = snd_drops
+    };
+}
+
+/* AF_LINK if_data counters wrap every 4 GiB, and NET_RT_IFLIST2 truncates and
+ * quantizes byte counters to 1 KiB for non-Apple-signed binaries (rdar://106029568).
+ * Query per-interface IFMIB_IFDATA first for true 64-bit counters, falling back
+ * to NET_RT_IFLIST2 only for interfaces whose IFMIB_IFDATA query failed. */
 static void darwin_net_stats64(hl_net_snapshot_t *net) {
+    uint8_t filled[HL_NET_MAX_IFACES] = {0};
+    int missing = 0;
+
+    for (size_t i = 0; i < net->count; i++) {
+        hl_net_iface_t *f = &net->ifaces[i];
+        int mib[6] = {
+            CTL_NET, PF_LINK, NETLINK_GENERIC,
+            IFMIB_IFDATA, f->ifindex, IFDATA_GENERAL
+        };
+        struct ifmibdata ifmd = {0};
+        size_t len = sizeof(ifmd);
+        if (sysctl(mib, 6, &ifmd, &len, NULL, 0) == 0 &&
+            len >= offsetof(struct ifmibdata, ifmd_data) + sizeof(struct if_data64)) {
+            darwin_net_apply_stats64(f, &ifmd.ifmd_data, (uint32_t)ifmd.ifmd_snd_drops);
+            filled[i] = 1;
+        } else {
+            missing = 1;
+        }
+    }
+
+    if (!missing) return;
+
     int mib[] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
     size_t size = 0;
     uint8_t *buf = NULL;
@@ -6034,17 +6071,10 @@ static void darwin_net_stats64(hl_net_snapshot_t *net) {
             struct if_msghdr2 msg;
             memcpy(&msg, record, sizeof(msg));
             for (size_t i = 0; i < net->count; i++) {
+                if (filled[i]) continue;
                 hl_net_iface_t *f = &net->ifaces[i];
                 if (f->ifindex != msg.ifm_index) continue;
-                const struct if_data64 *d = &msg.ifm_data;
-                f->speed = (uint32_t)(d->ifi_baudrate / 1000000U);
-                f->stats = (hl_net_stats_t){
-                    .rx_bytes = d->ifi_ibytes, .rx_packets = d->ifi_ipackets,
-                    .rx_errors = d->ifi_ierrors, .rx_dropped = d->ifi_iqdrops,
-                    .multicast = d->ifi_imcasts, .collisions = d->ifi_collisions,
-                    .tx_bytes = d->ifi_obytes, .tx_packets = d->ifi_opackets,
-                    .tx_errors = d->ifi_oerrors, .tx_dropped = (uint32_t)msg.ifm_snd_drops
-                };
+                darwin_net_apply_stats64(f, &msg.ifm_data, (uint32_t)msg.ifm_snd_drops);
                 break;
             }
         }

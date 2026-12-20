@@ -72,6 +72,7 @@ let
     guestApps.procps
     guestApps.which
     guestApps.libinput.bin
+    guestApps.pulseaudio
     guestApps.cacert
     guestApps.iana-etc
   ];
@@ -436,9 +437,12 @@ let
       "$out/sys/devices/platform/waycompose-input/input/input1/capabilities" \
       "$out/sys/devices/platform/waycompose-input/input/input1/event1" \
       "$out/etc/fonts" "$out/etc/dbus-1/system.d" "$out/etc/pipewire" "$out/etc/ssl/certs" \
+      "$out/etc/xdg/xdg-desktop-portal" \
       "$out/etc/systemd/user/sockets.target.wants" \
       "$out/etc/systemd/user/default.target.wants" \
       "$out/etc/systemd/user/pipewire.service.wants" \
+      "$out/etc/systemd/user/pipewire-pulse.socket.d" \
+      "$out/etc/systemd/user/pipewire-pulse.service.d" \
       "$out/etc/systemd/user/org.gnome.Shell@.service.d" \
       "$out/etc/systemd/user/org.gnome.Shell@wayland.service.d" \
       "$out/etc/polkit-1/rules.d" "$out/etc/UPower" \
@@ -984,6 +988,27 @@ let
     ExecStart=$helper
     EOF
 
+    # Nixpkgs' gnome-keyring D-Bus service files hardcode the NixOS wrapper path
+    # `/run/wrappers/bin/gnome-keyring-daemon`, which does not exist in this
+    # rootless container. Override them in the higher-priority Waycompose
+    # session service dir so xdg-desktop-portal Secret and keyring activation
+    # succeed immediately instead of failing with ENOENT.
+    for svc in org.freedesktop.impl.portal.Secret org.freedesktop.secrets org.gnome.keyring; do
+      cat > "$out$services/$svc.service" <<EOF
+    [D-BUS Service]
+    Name=$svc
+    Exec=${guestApps.gnome-keyring}/bin/gnome-keyring-daemon --start --foreground --components=secrets
+    EOF
+    done
+
+    # Upstream GNOME portal routing config so xdg-desktop-portal selects
+    # gnome-portal first with gtk fallback and gnome-keyring for Secret.
+    cat > "$out/etc/xdg/xdg-desktop-portal/gnome-portals.conf" <<'EOF'
+    [preferred]
+    default=gnome;gtk;
+    org.freedesktop.impl.portal.Secret=gnome-keyring;
+    EOF
+
     # Install guest macOS app launcher CLI (`/usr/bin/wc-macos-app-launch`).
     ${if guestMacosAppLaunch != null then ''
     ln -s ${guestMacosAppLaunch}/bin/wc-macos-app-launch "$out/usr/bin/wc-macos-app-launch"
@@ -1256,9 +1281,28 @@ let
     TimeoutStopSec=3s
     EOF
 
-    # Enable core user session sockets and WirePlumber session manager.
+    # Propagate host macOS PulseAudio socket/cookie to systemd --user and D-Bus
+    # activation environments before PipeWire, GNOME Shell, gsd-sound, and
+    # gnome-control-center start.
+    cat > "$out/usr/lib/systemd/user/waycompose-pulse-env.service" <<'EOF'
+    [Unit]
+    Description=Propagate macOS PulseAudio Environment to systemd and D-Bus
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service
+    Before=pipewire.service wireplumber.service gnome-session-pre.target graphical-session-pre.target
+    ConditionPathExists=%t/pulse/native
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c '${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true'
+    EOF
+
+    # Enable core user session sockets, PulseAudio env propagation, and WirePlumber.
     ln -sf /usr/lib/systemd/user/dbus.socket "$out/etc/systemd/user/sockets.target.wants/dbus.socket"
     ln -sf /usr/lib/systemd/user/dbus.service "$out/etc/systemd/user/default.target.wants/dbus.service"
+    ln -sf /usr/lib/systemd/user/waycompose-pulse-env.service "$out/etc/systemd/user/default.target.wants/waycompose-pulse-env.service"
     if [ -e "$out/usr/lib/systemd/user/pipewire.socket" ]; then
       ln -sf /usr/lib/systemd/user/pipewire.socket "$out/etc/systemd/user/sockets.target.wants/pipewire.socket"
     fi
@@ -1270,12 +1314,23 @@ let
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/default.target.wants/wireplumber.service"
     fi
 
-    # Standard upstream Linux gating: skip xdg-document-portal when /dev/fuse
-    # is absent so it does not stall/SIGKILL and trigger xdg-desktop-portal ABRT.
+    # Prevent pipewire-pulse from ever binding over host macOS PulseAudio at %t/pulse/native.
+    for unit in pipewire-pulse.socket pipewire-pulse.service; do
+      cat > "$out/etc/systemd/user/$unit.d/10-host-pulse-guard.conf" <<'EOF'
+    [Unit]
+    ConditionPathExists=!%t/pulse/native
+    EOF
+    done
+
+    # Fail xdg-document-portal immediately when /dev/fuse is absent using AssertPathExists
+    # (not ConditionPathExists!). With dbus-daemon --systemd-activation, a failed
+    # Condition* completes the job as "done" without sending ActivationFailure,
+    # stalling xdg-desktop-portal and GTK4 apps (gnome-control-center) for 25-60s!
+    # AssertPathExists fails the job immediately so dbus-daemon replies in <1ms.
     mkdir -p "$out/etc/systemd/user/xdg-document-portal.service.d"
     cat > "$out/etc/systemd/user/xdg-document-portal.service.d/10-fuse-condition.conf" <<'EOF'
     [Unit]
-    ConditionPathExists=/dev/fuse
+    AssertPathExists=/dev/fuse
     EOF
 
     # Select the bridge mode for the user session only. The runtime drop-ins
@@ -1912,10 +1967,15 @@ let
         exit 1
       }
 
-      # Propagate PulseAudio (macOS CoreAudio devices), shell/identity, and KMS seat
-      # variables into systemd --user and D-Bus activation environments so gnome-shell
-      # and gnome-control-center enumerate all attached macOS CoreAudio devices directly.
-      set_env_args=("''${systemd_env_args[@]}")
+      # Propagate PulseAudio (macOS CoreAudio devices), desktop identity, and KMS seat
+      # variables into systemd --user and D-Bus activation environments so gnome-shell,
+      # xdg-desktop-portal, and gnome-control-center see consistent session state.
+      set_env_args=(
+        "''${systemd_env_args[@]}"
+        "XDG_CURRENT_DESKTOP=GNOME"
+        "XDG_SESSION_DESKTOP=gnome"
+        "XDG_SESSION_TYPE=wayland"
+      )
       if [[ "$kms_mode" == "1" && -n "''${XDG_SESSION_ID:-}" ]]; then
         set_env_args+=(
           "XDG_SESSION_ID=$XDG_SESSION_ID"
