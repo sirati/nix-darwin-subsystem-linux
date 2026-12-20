@@ -114,6 +114,9 @@ let
     guestApps.htop
     guestApps.btop
     guestApps.pulseaudio
+    guestApps.fprintd
+    guestApps.linux-pam
+    guestApps.gnome-keyring
   ];
   guestCliBinPath = lib.makeBinPath guestCliPackages;
   guestPath = "${plasmaBinPath}:${guestCliBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin";
@@ -249,6 +252,7 @@ let
         <allow send_destination="org.freedesktop.NetworkManager"/>
         <allow send_destination="org.bluez"/>
         <allow send_destination="org.freedesktop.UPower"/>
+        <allow send_destination="net.reactivated.Fprint"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -258,6 +262,7 @@ let
         <allow own="org.freedesktop.NetworkManager"/>
         <allow own="org.bluez"/>
         <allow own="org.freedesktop.UPower"/>
+        <allow own="net.reactivated.Fprint"/>
         <allow send_type="method_call"/>
       </policy>
     </busconfig>
@@ -287,12 +292,13 @@ let
       "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/fs/cgroup" \
       "$out/sys/bus/pci/devices" "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
       "$out/sys/devices/system/cpu" \
-      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/systemd/user" "$out/etc/profiles" "$out/etc/static" \
+      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/systemd/user" "$out/etc/profiles" "$out/etc/static" "$out/etc/pam.d" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
       "$out/run/opengl-driver/share/vulkan/icd.d" \
       "$out/run/opengl-driver/lib/gbm" \
       "$out/run/opengl-driver/lib/dri" \
       "$out/run/current-system/sw/bin" \
+      "$out/run/wrappers/bin" \
       "$out/run/waycompose-host" \
       "$out/run/dbus" \
       "$out/run/systemd/system" \
@@ -334,6 +340,16 @@ let
     ln -s ${guestApps.kdePackages.konsole}/bin/konsole "$out/usr/bin/konsole"
     ln -s ${guestApps.htop}/bin/htop "$out/usr/bin/htop"
     ln -s ${guestApps.btop}/bin/btop "$out/usr/bin/btop"
+    ln -s ${guestApps.gnome-keyring}/bin/gnome-keyring-daemon "$out/run/wrappers/bin/gnome-keyring-daemon"
+    ln -s ${guestApps.fprintd}/bin/fprintd-list "$out/usr/bin/fprintd-list"
+    ln -s ${guestApps.fprintd}/bin/fprintd-verify "$out/usr/bin/fprintd-verify"
+    ln -s ${hlContainerTools}/bin/wc-touchid-keyring "$out/usr/bin/wc-touchid-keyring"
+    cat > "$out/usr/bin/wc-gnome-keyring-unlock-touchid" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    ${hlContainerTools}/bin/wc-touchid-keyring unlock "$@" | /run/wrappers/bin/gnome-keyring-daemon --unlock --components=secrets,pkcs11,ssh
+    EOF
+    chmod +x "$out/usr/bin/wc-gnome-keyring-unlock-touchid"
     ln -s ${guestApps.coreutils}/bin/echo "$out/bin/echo"
     ln -s ${guestApps.coreutils}/bin/true "$out/bin/true"
     ln -s ${guestApps.coreutils}/bin/sleep "$out/bin/sleep"
@@ -405,6 +421,24 @@ let
     )
     ln -s ${dbusSystemConf} "$out/etc/dbus-1/system.conf"
     ln -s ${dbusSessionConf} "$out/etc/dbus-1/session.conf"
+
+    # Standard PAM stacks wiring unmodified pam_fprintd.so to host Touch ID
+    # via the net.reactivated.Fprint bridge in wc-macos-hw-dbus.
+    cat > "$out/etc/pam.d/system-auth" <<'EOF'
+    auth       sufficient   ${guestApps.fprintd}/lib/security/pam_fprintd.so
+    auth       required     ${guestApps.linux-pam}/lib/security/pam_unix.so try_first_pass nullok
+    account    required     ${guestApps.linux-pam}/lib/security/pam_unix.so
+    password   required     ${guestApps.linux-pam}/lib/security/pam_unix.so
+    session    required     ${guestApps.linux-pam}/lib/security/pam_unix.so
+    EOF
+    for pam_svc in sudo polkit-1; do
+      cat > "$out/etc/pam.d/$pam_svc" <<'EOF'
+    auth       include      system-auth
+    account    include      system-auth
+    password   include      system-auth
+    session    include      system-auth
+    EOF
+    done
     ln -s ${pipewireTestConf} "$out/etc/pipewire/pipewire-test.conf"
     ln -s ${pipewireDesktopConf} "$out/etc/pipewire/pipewire.conf"
     ln -s ${guestApps.tzdata}/share/zoneinfo/UTC "$out/etc/localtime"

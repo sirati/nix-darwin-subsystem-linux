@@ -759,7 +759,7 @@ let
     src = project; cargoLock.lockFile = ../../Cargo.lock;
     cargoBuildFlags = [
       "-p" "wc-hl-container" "--bin" "wc-hl-manager" "--bin" "wc-macos-hw-dbus"
-      "--bin" "wc-elf-trampoline" "--bin" "wc-dsl-launch"
+      "--bin" "wc-elf-trampoline" "--bin" "wc-dsl-launch" "--bin" "wc-touchid-keyring"
       "-p" "wc-macos-window-bridge" "--bin" "wc-macos-window-bridge"
       "-p" "wc-net-broker" "--bin" "wc-net-broker" "--bin" "wc-net-iface"
       "-p" "wc-neo-testrunner" "--bin" "wc-neo-testrunner"
@@ -768,7 +768,7 @@ let
     installPhase = ''
       mkdir -p "$out/bin"
       release=target/aarch64-apple-darwin/release
-      cp "$release/wc-hl-manager" "$release/wc-elf-trampoline" "$release/wc-dsl-launch" "$release/wc-macos-hw-dbus" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
+      cp "$release/wc-hl-manager" "$release/wc-elf-trampoline" "$release/wc-dsl-launch" "$release/wc-macos-hw-dbus" "$release/wc-touchid-keyring" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
         "$release/wc-net-broker" "$release/wc-net-iface" "$out/bin/"
       for program in "$out"/bin/*; do
         ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$program"

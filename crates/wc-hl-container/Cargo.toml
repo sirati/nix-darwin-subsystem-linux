@@ -51,3 +51,7 @@ harness = false
 [[bin]]
 name = "wc-dsl-launch"
 path = "src/bin/wc-dsl-launch.rs"
+
+[[bin]]
+name = "wc-touchid-keyring"
+path = "src/bin/wc-touchid-keyring.rs"

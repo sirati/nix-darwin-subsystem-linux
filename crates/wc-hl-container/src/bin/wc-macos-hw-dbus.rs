@@ -3,7 +3,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 //! Serve the guest system bus from the host. Separate connections let clients
-//! address either service by its unique owner, including ObjectManager calls.
+//! address each service by its unique owner, including ObjectManager calls and
+//! `net.reactivated.Fprint` `NameOwnerChanged` disconnect tracking.
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -11,7 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use wc_hl_container::{hw_bluetooth as bt, hw_wifi as nm};
+use wc_hl_container::{hw_bluetooth as bt, hw_fingerprint as fp, hw_wifi as nm};
 use wc_unix_ipc::{PollEntry, poll_fds};
 
 fn frame(mut socket: &UnixStream) -> io::Result<Vec<u8>> {
@@ -55,7 +56,11 @@ fn auth_line(socket: &mut UnixStream) -> io::Result<Vec<u8>> {
     Err(io::ErrorKind::InvalidData.into())
 }
 
-fn register(path: &Path, name: &str) -> io::Result<UnixStream> {
+fn register_with_match(
+    path: &Path,
+    name: &str,
+    match_rule: Option<&str>,
+) -> io::Result<UnixStream> {
     let mut socket = UnixStream::connect(path)?;
     // Empty authorization identity selects the UID from SO_PEERCRED.
     // Hyper Linux maps a native peer to virtual root on the system bus.
@@ -69,13 +74,21 @@ fn register(path: &Path, name: &str) -> io::Result<UnixStream> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     socket.write_all(b"BEGIN\r\n")?;
-    let mut args = nm::DbusWriter::new_le();
-    args.put_str(name);
-    args.put_u32(4); // DO_NOT_QUEUE
-    for (serial, member, signature, body) in [
+    let mut req_name_args = nm::DbusWriter::new_le();
+    req_name_args.put_str(name);
+    req_name_args.put_u32(4); // DO_NOT_QUEUE
+
+    let mut calls: Vec<(u32, &str, Option<&str>, Vec<u8>)> = vec![
         (1, "Hello", None, vec![]),
-        (2, "RequestName", Some("su"), args.finish()),
-    ] {
+        (2, "RequestName", Some("su"), req_name_args.finish()),
+    ];
+    if let Some(rule) = match_rule {
+        let mut match_args = nm::DbusWriter::new_le();
+        match_args.put_str(rule);
+        calls.push((3, "AddMatch", Some("s"), match_args.finish()));
+    }
+
+    for (serial, member, signature, body) in calls {
         const BUS: &str = "org.freedesktop.DBus";
         let mut call = nm::DbusMessage::method_call(
             serial,
@@ -110,6 +123,10 @@ fn register(path: &Path, name: &str) -> io::Result<UnixStream> {
     Ok(socket)
 }
 
+fn register(path: &Path, name: &str) -> io::Result<UnixStream> {
+    register_with_match(path, name, None)
+}
+
 fn spawn_event_bridge<T: Send + 'static>(
     rx: mpsc::Receiver<T>,
     queue: Arc<Mutex<VecDeque<T>>>,
@@ -140,104 +157,197 @@ fn drain_wake_pipe(mut wake_rx: &UnixStream) {
     }
 }
 
-fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend>(
-    sockets: [UnixStream; 2],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceSlot {
+    Wifi,
+    Bluetooth,
+    Fingerprint,
+}
+
+fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>(
+    wifi_sock: Option<UnixStream>,
+    bt_sock: Option<UnixStream>,
+    fp_sock: Option<UnixStream>,
     wifi: Arc<W>,
     bluetooth: Arc<B>,
+    fingerprint: Arc<F>,
 ) -> io::Result<()> {
-    let init_services = || {
-        (
-            nm::NetworkManagerService::new(wifi.clone()),
-            bt::BluezService::new(bluetooth.clone()),
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let (mut network, mut bluez) = objc2::rc::autoreleasepool(|_| init_services());
-    #[cfg(not(target_os = "macos"))]
-    let (mut network, mut bluez) = init_services();
-
-    let (wake_rx, wake_tx_wifi) = UnixStream::pair()?;
+    let (wake_rx, wake_tx_base) = UnixStream::pair()?;
     wake_rx.set_nonblocking(true)?;
-    wake_tx_wifi.set_nonblocking(true)?;
-    let wake_tx_bt = wake_tx_wifi.try_clone()?;
+    wake_tx_base.set_nonblocking(true)?;
 
     let wifi_events: Arc<Mutex<VecDeque<nm::WifiEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
     let bt_events: Arc<Mutex<VecDeque<bt::BtEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let fp_events: Arc<Mutex<VecDeque<fp::FingerprintEvent>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
 
-    let (wifi_tx, wifi_rx) = mpsc::channel();
-    let _wifi_guard = wifi.start_observing(wifi_tx).ok();
-    spawn_event_bridge(
-        wifi_rx,
-        Arc::clone(&wifi_events),
-        wake_tx_wifi,
-        "wc-wifi-ev-bridge",
-    );
+    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(3);
+    let mut network: Option<nm::NetworkManagerService<W>> = None;
+    let mut bluez: Option<bt::BluezService<B>> = None;
+    let mut fprintd: Option<fp::FprintdService<F>> = None;
 
-    let (bt_tx, bt_rx) = mpsc::channel();
-    let _bt_guard = bluetooth.start_observing(bt_tx).ok();
-    spawn_event_bridge(
-        bt_rx,
-        Arc::clone(&bt_events),
-        wake_tx_bt,
-        "wc-bt-ev-bridge",
-    );
+    let mut _wifi_guard = None;
+    let mut _bt_guard = None;
 
-    let mut entries = [
-        PollEntry::new(sockets[0].as_fd(), libc::POLLIN),
-        PollEntry::new(sockets[1].as_fd(), libc::POLLIN),
-        PollEntry::new(wake_rx.as_fd(), libc::POLLIN),
-    ];
+    if let Some(sock) = wifi_sock {
+        let init_nm = || nm::NetworkManagerService::new(wifi.clone());
+        #[cfg(target_os = "macos")]
+        let svc = objc2::rc::autoreleasepool(|_| init_nm());
+        #[cfg(not(target_os = "macos"))]
+        let svc = init_nm();
+        network = Some(svc);
+
+        let (wifi_tx, wifi_rx) = mpsc::channel();
+        _wifi_guard = wifi.start_observing(wifi_tx).ok();
+        spawn_event_bridge(
+            wifi_rx,
+            Arc::clone(&wifi_events),
+            wake_tx_base.try_clone()?,
+            "wc-wifi-ev-bridge",
+        );
+        active_sockets.push((ServiceSlot::Wifi, sock));
+    }
+
+    if let Some(sock) = bt_sock {
+        let init_bt = || bt::BluezService::new(bluetooth.clone());
+        #[cfg(target_os = "macos")]
+        let svc = objc2::rc::autoreleasepool(|_| init_bt());
+        #[cfg(not(target_os = "macos"))]
+        let svc = init_bt();
+        bluez = Some(svc);
+
+        let (bt_tx, bt_rx) = mpsc::channel();
+        _bt_guard = bluetooth.start_observing(bt_tx).ok();
+        spawn_event_bridge(
+            bt_rx,
+            Arc::clone(&bt_events),
+            wake_tx_base.try_clone()?,
+            "wc-bt-ev-bridge",
+        );
+        active_sockets.push((ServiceSlot::Bluetooth, sock));
+    }
+
+    if let Some(sock) = fp_sock {
+        let (fp_tx, fp_rx) = mpsc::channel();
+        let init_fp = || fp::FprintdService::with_event_sender(fingerprint.clone(), fp_tx);
+        #[cfg(target_os = "macos")]
+        let svc = objc2::rc::autoreleasepool(|_| init_fp());
+        #[cfg(not(target_os = "macos"))]
+        let svc = init_fp();
+        fprintd = Some(svc);
+
+        spawn_event_bridge(
+            fp_rx,
+            Arc::clone(&fp_events),
+            wake_tx_base.try_clone()?,
+            "wc-fprint-ev-bridge",
+        );
+        active_sockets.push((ServiceSlot::Fingerprint, sock));
+    }
+
+    drop(wake_tx_base);
+
+    if active_sockets.is_empty() {
+        return Ok(());
+    }
+
+    let wake_idx = active_sockets.len();
     loop {
+        let mut entries: Vec<PollEntry<'_>> = Vec::with_capacity(active_sockets.len() + 1);
+        for (_, sock) in &active_sockets {
+            entries.push(PollEntry::new(sock.as_fd(), libc::POLLIN));
+        }
+        entries.push(PollEntry::new(wake_rx.as_fd(), libc::POLLIN));
+
         poll_fds(&mut entries, -1)?;
 
-        if entries[2].revents & libc::POLLIN != 0 {
+        if entries[wake_idx].revents & libc::POLLIN != 0 {
             drain_wake_pipe(&wake_rx);
-            loop {
-                let next_wifi = wifi_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pop_front();
-                let Some(evt) = next_wifi else {
-                    break;
-                };
-                let emit_wifi = || network.handle_backend_event(evt);
-                #[cfg(target_os = "macos")]
-                let signals = objc2::rc::autoreleasepool(|_| emit_wifi());
-                #[cfg(not(target_os = "macos"))]
-                let signals = emit_wifi();
-                let mut sock = &sockets[0];
-                for sig in signals {
-                    sock.write_all(&sig.encode())?;
+
+            if let Some(ref mut net_svc) = network
+                && let Some((_, mut sock)) = active_sockets
+                    .iter()
+                    .find(|(slot, _)| *slot == ServiceSlot::Wifi)
+                    .map(|(slot, s)| (*slot, s))
+            {
+                loop {
+                    let next_wifi = wifi_events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    let Some(evt) = next_wifi else {
+                        break;
+                    };
+                    let emit_wifi = || net_svc.handle_backend_event(evt);
+                    #[cfg(target_os = "macos")]
+                    let signals = objc2::rc::autoreleasepool(|_| emit_wifi());
+                    #[cfg(not(target_os = "macos"))]
+                    let signals = emit_wifi();
+                    for sig in signals {
+                        sock.write_all(&sig.encode())?;
+                    }
                 }
             }
-            loop {
-                let next_bt = bt_events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pop_front();
-                let Some(evt) = next_bt else {
-                    break;
-                };
-                let emit_bt = || bluez.handle_backend_event(evt);
-                #[cfg(target_os = "macos")]
-                let signals = objc2::rc::autoreleasepool(|_| emit_bt());
-                #[cfg(not(target_os = "macos"))]
-                let signals = emit_bt();
-                let mut sock = &sockets[1];
-                for sig in signals {
-                    sock.write_all(&sig.encode())?;
+
+            if let Some(ref mut bt_svc) = bluez
+                && let Some((_, mut sock)) = active_sockets
+                    .iter()
+                    .find(|(slot, _)| *slot == ServiceSlot::Bluetooth)
+                    .map(|(slot, s)| (*slot, s))
+            {
+                loop {
+                    let next_bt = bt_events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    let Some(evt) = next_bt else {
+                        break;
+                    };
+                    let emit_bt = || bt_svc.handle_backend_event(evt);
+                    #[cfg(target_os = "macos")]
+                    let signals = objc2::rc::autoreleasepool(|_| emit_bt());
+                    #[cfg(not(target_os = "macos"))]
+                    let signals = emit_bt();
+                    for sig in signals {
+                        sock.write_all(&sig.encode())?;
+                    }
+                }
+            }
+
+            if let Some(ref mut fp_svc) = fprintd
+                && let Some((_, mut sock)) = active_sockets
+                    .iter()
+                    .find(|(slot, _)| *slot == ServiceSlot::Fingerprint)
+                    .map(|(slot, s)| (*slot, s))
+            {
+                loop {
+                    let next_fp = fp_events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    let Some(evt) = next_fp else {
+                        break;
+                    };
+                    let mut emit_fp = || fp_svc.handle_backend_event(evt);
+                    #[cfg(target_os = "macos")]
+                    let signals = objc2::rc::autoreleasepool(|_| emit_fp());
+                    #[cfg(not(target_os = "macos"))]
+                    let signals = emit_fp();
+                    for sig in signals {
+                        sock.write_all(&sig.encode())?;
+                    }
                 }
             }
         }
 
-        for (i, entry) in entries.iter().take(2).enumerate() {
+        for (i, entry) in entries.iter().take(wake_idx).enumerate() {
             if entry.revents == 0 {
                 continue;
             }
             if entry.revents & libc::POLLIN == 0 {
                 return Ok(());
             }
-            let mut socket = &sockets[i];
+            let (slot, mut socket) = (active_sockets[i].0, &active_sockets[i].1);
             let raw = match frame(socket) {
                 Err(e)
                     if matches!(
@@ -249,15 +359,25 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend>(
                 }
                 result => result?,
             };
-            if raw[1] != nm::MSG_TYPE_METHOD_CALL {
+            let is_signal = raw[1] == nm::MSG_TYPE_SIGNAL;
+            if raw[1] != nm::MSG_TYPE_METHOD_CALL
+                && !(slot == ServiceSlot::Fingerprint && is_signal)
+            {
                 continue;
             }
-            let mut dispatch = || {
-                if i == 0 {
-                    network.handle_raw(&raw)
-                } else {
-                    bluez.handle_raw(&raw)
-                }
+            let mut dispatch = || match slot {
+                ServiceSlot::Wifi => match network.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Bluetooth => match bluez.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Fingerprint => match fprintd.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
             };
             #[cfg(target_os = "macos")]
             let dispatch_res = objc2::rc::autoreleasepool(|_| dispatch());
@@ -266,15 +386,19 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend>(
             let replies = match dispatch_res {
                 Ok(replies) => replies,
                 Err(err) => {
-                    // Never drop a method call or terminate the system-bus hardware daemon on a
-                    // malformed frame; synthesize an immediate D-Bus Error reply if expected.
-                    nm::error_reply_for_raw_call(
-                        &raw,
-                        "org.freedesktop.DBus.Error.InvalidArgs",
-                        &err.to_string(),
-                    )
-                    .into_iter()
-                    .collect()
+                    if is_signal {
+                        Vec::new()
+                    } else {
+                        // Never drop a method call or terminate the system-bus hardware daemon on a
+                        // malformed frame; synthesize an immediate D-Bus Error reply if expected.
+                        nm::error_reply_for_raw_call(
+                            &raw,
+                            "org.freedesktop.DBus.Error.InvalidArgs",
+                            &err.to_string(),
+                        )
+                        .into_iter()
+                        .collect()
+                    }
                 }
             };
             for reply in replies {
@@ -302,21 +426,68 @@ fn main() -> io::Result<()> {
     }
     let path = Path::new(&args[1]);
     #[cfg(target_os = "macos")]
-    let (wifi, bluetooth) = (
+    let (wifi, bluetooth, fingerprint) = (
         nm::macos::MacOsWifiBackend::new().map_err(|e| io::Error::other(format!("{e:?}")))?,
         bt::macos::MacOsBluetoothBackend::new().map_err(|e| io::Error::other(format!("{e:?}")))?,
+        fp::macos::MacOsFingerprintBackend::new(),
     );
     #[cfg(not(target_os = "macos"))]
-    let (wifi, bluetooth) = (
+    let (wifi, bluetooth, fingerprint) = (
         nm::MockWifiBackend::with_sample_environment(),
         bt::MockBluetoothBackend::with_sample_devices(),
+        fp::MockFingerprintBackend::new_touch_id(),
     );
-    let sockets = [
-        register(path, nm::NM_SERVICE)?,
-        register(path, bt::BLUEZ_SERVICE)?,
-    ];
+
+    let wifi_sock = match register(path, nm::NM_SERVICE) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                nm::NM_SERVICE
+            );
+            None
+        }
+    };
+    let bt_sock = match register(path, bt::BLUEZ_SERVICE) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                bt::BLUEZ_SERVICE
+            );
+            None
+        }
+    };
+    let fp_sock = match register_with_match(
+        path,
+        fp::FPRINT_SERVICE,
+        Some(fp::DBUS_NAME_OWNER_CHANGED_MATCH),
+    ) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                fp::FPRINT_SERVICE
+            );
+            None
+        }
+    };
+
+    if wifi_sock.is_none() && bt_sock.is_none() && fp_sock.is_none() {
+        return Err(io::Error::other(
+            "wc-macos-hw-dbus: failed to acquire any system D-Bus name",
+        ));
+    }
+
     println!("ready");
-    serve(sockets, Arc::new(wifi), Arc::new(bluetooth))
+    serve(
+        wifi_sock,
+        bt_sock,
+        fp_sock,
+        Arc::new(wifi),
+        Arc::new(bluetooth),
+        Arc::new(fingerprint),
+    )
 }
 
 #[cfg(test)]
@@ -324,11 +495,38 @@ mod tests {
     use super::*;
     use std::{thread, time::Duration};
 
+    fn fp_call(
+        serial: u32,
+        sender: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        signature: Option<&str>,
+        body: Vec<u8>,
+    ) -> fp::DbusMessage {
+        fp::DbusMessage {
+            endian: fp::DbusEndian::Little,
+            msg_type: fp::MSG_TYPE_METHOD_CALL,
+            flags: 0,
+            serial,
+            path: Some(path.to_string()),
+            interface: Some(iface.to_string()),
+            member: Some(member.to_string()),
+            error_name: None,
+            reply_serial: None,
+            destination: Some(fp::FPRINT_SERVICE.to_string()),
+            sender: Some(sender.to_string()),
+            signature: signature.map(str::to_string),
+            body,
+        }
+    }
+
     #[test]
-    fn both_services_sleep_between_requests_and_exit_on_disconnect() -> io::Result<()> {
+    fn all_three_services_sleep_between_requests_and_exit_on_disconnect() -> io::Result<()> {
         let (mut client, network) = UnixStream::pair()?;
         let (mut blue, bluetooth) = UnixStream::pair()?;
-        for socket in [&client, &blue] {
+        let (mut fprint_client, fprint_server) = UnixStream::pair()?;
+        for socket in [&client, &blue, &fprint_client] {
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         }
         #[cfg(target_os = "linux")]
@@ -338,9 +536,12 @@ mod tests {
             tx.send(std::fs::canonicalize("/proc/thread-self/status")?)
                 .unwrap();
             serve(
-                [network, bluetooth],
+                Some(network),
+                Some(bluetooth),
+                Some(fprint_server),
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
             )
         });
         for (path, iface, member, expected) in [
@@ -395,6 +596,25 @@ mod tests {
                     .any(|bytes| bytes == value.as_bytes())
             );
         }
+
+        // Exercise net.reactivated.Fprint alongside NM and BlueZ.
+        let fp_get_devs = fp_call(
+            9,
+            ":1.99",
+            fp::FPRINT_MANAGER_PATH,
+            fp::FPRINT_MANAGER_IFACE,
+            "GetDevices",
+            None,
+            vec![],
+        );
+        fprint_client.write_all(&fp_get_devs.encode())?;
+        let fp_reply = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(fp_reply.reply_serial, Some(9));
+        assert_eq!(fp_reply.signature.as_deref(), Some("ao"));
+        let fp_paths =
+            fp::DbusReader::new(&fp_reply.body, fp_reply.endian).read_array(4, |r| r.get_str())?;
+        assert_eq!(fp_paths, vec![fp::FPRINT_DEVICE_PATH.to_string()]);
+
         #[cfg(target_os = "linux")]
         {
             // An idle poll timeout would cause another voluntary context switch.
@@ -420,14 +640,26 @@ mod tests {
     fn async_backend_events_wake_serve_and_emit_dbus_signals() -> io::Result<()> {
         let (client, network) = UnixStream::pair()?;
         let (blue, bluetooth) = UnixStream::pair()?;
-        for socket in [&client, &blue] {
+        let (mut fprint_client, fprint_server) = UnixStream::pair()?;
+        for socket in [&client, &blue, &fprint_client] {
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         }
         let wifi_backend = Arc::new(nm::MockWifiBackend::with_sample_environment());
         let bt_backend = Arc::new(bt::MockBluetoothBackend::with_sample_devices());
+        let fp_backend = Arc::new(fp::MockFingerprintBackend::new_touch_id());
         let wifi_bg = Arc::clone(&wifi_backend);
         let bt_bg = Arc::clone(&bt_backend);
-        let worker = thread::spawn(move || serve([network, bluetooth], wifi_bg, bt_bg));
+        let fp_bg = Arc::clone(&fp_backend);
+        let worker = thread::spawn(move || {
+            serve(
+                Some(network),
+                Some(bluetooth),
+                Some(fprint_server),
+                wifi_bg,
+                bt_bg,
+                fp_bg,
+            )
+        });
 
         // Allow serve() to register observers before injecting events.
         thread::sleep(Duration::from_millis(30));
@@ -443,6 +675,131 @@ mod tests {
         let nm_sig = nm::DbusMessage::decode(&frame(&client)?)?;
         assert_eq!(nm_sig.msg_type, nm::MSG_TYPE_SIGNAL);
 
+        // Claim + VerifyStart on fprintd, then complete asynchronously and verify VerifyStatus signal.
+        let mut user_w = fp::DbusWriter::new_le();
+        user_w.put_str("sirati");
+        fprint_client.write_all(
+            &fp_call(
+                10,
+                ":1.77",
+                fp::FPRINT_DEVICE_PATH,
+                fp::FPRINT_DEVICE_IFACE,
+                "Claim",
+                Some("s"),
+                user_w.finish(),
+            )
+            .encode(),
+        )?;
+        let claim_reply = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(claim_reply.msg_type, fp::MSG_TYPE_METHOD_RETURN);
+
+        let mut finger_w = fp::DbusWriter::new_le();
+        finger_w.put_str("any");
+        fprint_client.write_all(
+            &fp_call(
+                11,
+                ":1.77",
+                fp::FPRINT_DEVICE_PATH,
+                fp::FPRINT_DEVICE_IFACE,
+                "VerifyStart",
+                Some("s"),
+                finger_w.finish(),
+            )
+            .encode(),
+        )?;
+        let start_reply = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(start_reply.msg_type, fp::MSG_TYPE_METHOD_RETURN);
+        let selected_sig = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(selected_sig.member.as_deref(), Some("VerifyFingerSelected"));
+        let needed_sig = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(needed_sig.member.as_deref(), Some("PropertiesChanged"));
+
+        assert!(fp_backend.complete_next(fp::VerifyOutcome::Match));
+        let status_sig = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(status_sig.msg_type, fp::MSG_TYPE_SIGNAL);
+        assert_eq!(status_sig.member.as_deref(), Some("VerifyStatus"));
+        let mut r = fp::DbusReader::new(&status_sig.body, status_sig.endian);
+        assert_eq!(r.get_str()?, "verify-match");
+        assert!(r.get_bool()?);
+        let done_props = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(done_props.member.as_deref(), Some("PropertiesChanged"));
+
+        // Start a second verification and deliver NameOwnerChanged signal to verify disconnect cleanup.
+        let mut finger_w2 = fp::DbusWriter::new_le();
+        finger_w2.put_str("any");
+        fprint_client.write_all(
+            &fp_call(
+                12,
+                ":1.77",
+                fp::FPRINT_DEVICE_PATH,
+                fp::FPRINT_DEVICE_IFACE,
+                "VerifyStart",
+                Some("s"),
+                finger_w2.finish(),
+            )
+            .encode(),
+        )?;
+        let _ = frame(&fprint_client)?; // MethodReturn
+        let _ = frame(&fprint_client)?; // VerifyFingerSelected
+        let _ = frame(&fprint_client)?; // PropertiesChanged(true)
+
+        let mut noc_w = fp::DbusWriter::new_le();
+        noc_w.put_str(":1.77");
+        noc_w.put_str(":1.77");
+        noc_w.put_str("");
+        let noc_sig = fp::DbusMessage {
+            endian: fp::DbusEndian::Little,
+            msg_type: fp::MSG_TYPE_SIGNAL,
+            flags: 0,
+            serial: 99,
+            path: Some("/org/freedesktop/DBus".to_string()),
+            interface: Some(fp::DBUS_IFACE.to_string()),
+            member: Some("NameOwnerChanged".to_string()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: Some(fp::DBUS_IFACE.to_string()),
+            signature: Some("sss".to_string()),
+            body: noc_w.finish(),
+        };
+        fprint_client.write_all(&noc_sig.encode())?;
+        let cancel_props = fp::DbusMessage::decode(&frame(&fprint_client)?)?;
+        assert_eq!(cancel_props.member.as_deref(), Some("PropertiesChanged"));
+        assert_eq!(fp_backend.cancel_count(), 1);
+
+        drop(blue);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn degraded_mode_continues_serving_remaining_services() -> io::Result<()> {
+        let (mut client, network) = UnixStream::pair()?;
+        let (blue, bluetooth) = UnixStream::pair()?;
+        for socket in [&client, &blue] {
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        }
+        // fprintd socket omitted (simulating failed name acquisition).
+        let worker = thread::spawn(move || {
+            serve(
+                Some(network),
+                Some(bluetooth),
+                None,
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+            )
+        });
+        let ping = nm::DbusMessage::method_call(
+            1,
+            nm::NM_PATH,
+            nm::DBUS_PEER_IFACE,
+            "Ping",
+            None,
+            vec![],
+        );
+        client.write_all(&ping.encode())?;
+        let reply = nm::DbusMessage::decode(&frame(&client)?)?;
+        assert_eq!(reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
         drop(blue);
         worker.join().unwrap()
     }
@@ -451,14 +808,18 @@ mod tests {
     fn malformed_method_call_replies_with_error_without_killing_serve() -> io::Result<()> {
         let (mut client, network) = UnixStream::pair()?;
         let (blue, bluetooth) = UnixStream::pair()?;
-        for socket in [&client, &blue] {
+        let (fprint_client, fprint_server) = UnixStream::pair()?;
+        for socket in [&client, &blue, &fprint_client] {
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         }
         let worker = thread::spawn(move || {
             serve(
-                [network, bluetooth],
+                Some(network),
+                Some(bluetooth),
+                Some(fprint_server),
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
             )
         });
 

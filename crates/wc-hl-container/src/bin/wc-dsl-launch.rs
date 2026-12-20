@@ -1704,6 +1704,7 @@ fn ensure_kde_dirs(kde_root: &Path, kde_runtime: &Path, home: &Path, uid: u32) -
         "run/systemd/system",
         "run/opengl-driver",
         "run/current-system",
+        "run/wrappers",
         "run/waycompose-host",
     ] {
         let dir = kde_root.join(sub);
@@ -1808,6 +1809,7 @@ where
             "/run/current-system",
             true,
         ),
+        join_bind(&req.cfg.sysroot.join("run/wrappers"), "/run/wrappers", true),
         join_bind(&req.cfg.sysroot.join("etc"), "/etc", true),
         join_bind(&kde_root.join("passwd"), "/etc/passwd", true),
         join_bind(&kde_root.join("group"), "/etc/group", true),
@@ -1984,6 +1986,7 @@ fn ensure_gnome_dirs(
         "run/systemd/system",
         "run/opengl-driver",
         "run/current-system",
+        "run/wrappers",
         "run/waycompose-host",
         "var/lib/AccountsService/users",
         "var/lib/AccountsService/icons",
@@ -2157,6 +2160,7 @@ where
             "/run/current-system",
             true,
         ),
+        join_bind(&req.cfg.sysroot.join("run/wrappers"), "/run/wrappers", true),
         join_bind(&req.cfg.sysroot.join("etc"), "/etc", true),
         join_bind(&gnome_root.join("passwd"), "/etc/passwd", true),
         join_bind(&gnome_root.join("group"), "/etc/group", true),
@@ -3759,6 +3763,8 @@ resolver #1
             "--bind".to_owned(),
             format!("{}:/run/current-system:ro", sysroot.join("run/current-system").display()),
             "--bind".to_owned(),
+            format!("{}:/run/wrappers:ro", sysroot.join("run/wrappers").display()),
+            "--bind".to_owned(),
             format!("{}:/etc:ro", sysroot.join("etc").display()),
             "--bind".to_owned(),
             format!("{}:/etc/passwd:ro", kde_root.join("passwd").display()),
@@ -4097,6 +4103,13 @@ resolver #1
         assert!(stdout.contains("HL_HOST_PATH=/usr/bin:/bin\n"), "{stdout}");
         assert!(stdout.contains("PULSE_SERVER=UNSET\n"), "{stdout}");
         assert!(stdout.contains("[--timeout] [30]"), "{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:/run/wrappers:ro]",
+                sysroot.join("run/wrappers").display()
+            )),
+            "{stdout}"
+        );
         assert!(
             stdout.contains(&format!(
                 "[--bind] [{}:/etc/ssl/certs/ca-certificates.crt:ro]",

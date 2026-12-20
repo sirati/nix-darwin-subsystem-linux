@@ -47,6 +47,7 @@ let
     guestApps.upower
     guestApps.networkmanager
     guestApps.gnome-bluetooth
+    guestApps.fprintd
     guestApps.polkit.out
     guestApps.polkit.bin
     guestApps.xwayland
@@ -75,6 +76,7 @@ let
     guestApps.pulseaudio
     guestApps.cacert
     guestApps.iana-etc
+    guestApps.linux-pam
   ];
 
   upstreamPackages = gnomePackages ++ gnomeCliPackages;
@@ -445,13 +447,13 @@ let
       "$out/etc/systemd/user/pipewire-pulse.service.d" \
       "$out/etc/systemd/user/org.gnome.Shell@.service.d" \
       "$out/etc/systemd/user/org.gnome.Shell@wayland.service.d" \
-      "$out/etc/polkit-1/rules.d" "$out/etc/UPower" \
+      "$out/etc/polkit-1/rules.d" "$out/etc/UPower" "$out/etc/pam.d" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
       "$out/run/opengl-driver/share/vulkan/icd.d" \
       "$out/run/opengl-driver/lib/gbm" \
       "$out/run/opengl-driver/lib/dri" \
       "$out/run/dbus" "$out/run/udev/data" "$out/run/systemd/system" "$out/run/waycompose-host" \
-      "$out/run/current-system/sw/bin" \
+      "$out/run/current-system/sw/bin" "$out/run/wrappers/bin" \
       "$out/var/lib/AccountsService/users" "$out/var/lib/AccountsService/icons" \
       "$out/var/lib/upower" "$out/var/lib/polkit-1" \
       "$out/tmp" "$out/var/tmp"
@@ -556,6 +558,18 @@ let
     ln -s ${guestApps.bashInteractive}/bin/sh "$out/bin/sh"
     ln -s ${guestApps.bashInteractive}/bin/bash "$out/bin/bash"
     ln -s /bin/bash "$out/run/current-system/sw/bin/bash"
+    # Standard NixOS wrapper path so unmodified upstream gnome-keyring D-Bus
+    # service files activate cleanly without overriding any service files.
+    ln -s ${guestApps.gnome-keyring}/bin/gnome-keyring-daemon "$out/run/wrappers/bin/gnome-keyring-daemon"
+    ln -s ${guestApps.fprintd}/bin/fprintd-list "$out/usr/bin/fprintd-list"
+    ln -s ${guestApps.fprintd}/bin/fprintd-verify "$out/usr/bin/fprintd-verify"
+    ln -s ${hlContainerTools}/bin/wc-touchid-keyring "$out/usr/bin/wc-touchid-keyring"
+    cat > "$out/usr/bin/wc-gnome-keyring-unlock-touchid" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    ${hlContainerTools}/bin/wc-touchid-keyring unlock "$@" | /run/wrappers/bin/gnome-keyring-daemon --unlock --components=secrets,pkcs11,ssh
+    EOF
+    chmod +x "$out/usr/bin/wc-gnome-keyring-unlock-touchid"
     ln -s ${guestApps.coreutils}/bin/env "$out/usr/bin/env"
     ln -s ${guestApps.coreutils}/bin/echo "$out/bin/echo"
     ln -s ${guestApps.coreutils}/bin/true "$out/bin/true"
@@ -988,27 +1002,6 @@ let
     ExecStart=$helper
     EOF
 
-    # Nixpkgs' gnome-keyring D-Bus service files hardcode the NixOS wrapper path
-    # `/run/wrappers/bin/gnome-keyring-daemon`, which does not exist in this
-    # rootless container. Override them in the higher-priority Waycompose
-    # session service dir so xdg-desktop-portal Secret and keyring activation
-    # succeed immediately instead of failing with ENOENT.
-    for svc in org.freedesktop.impl.portal.Secret org.freedesktop.secrets org.gnome.keyring; do
-      cat > "$out$services/$svc.service" <<EOF
-    [D-BUS Service]
-    Name=$svc
-    Exec=${guestApps.gnome-keyring}/bin/gnome-keyring-daemon --start --foreground --components=secrets
-    EOF
-    done
-
-    # Upstream GNOME portal routing config so xdg-desktop-portal selects
-    # gnome-portal first with gtk fallback and gnome-keyring for Secret.
-    cat > "$out/etc/xdg/xdg-desktop-portal/gnome-portals.conf" <<'EOF'
-    [preferred]
-    default=gnome;gtk;
-    org.freedesktop.impl.portal.Secret=gnome-keyring;
-    EOF
-
     # Install guest macOS app launcher CLI (`/usr/bin/wc-macos-app-launch`).
     ${if guestMacosAppLaunch != null then ''
     ln -s ${guestMacosAppLaunch}/bin/wc-macos-app-launch "$out/usr/bin/wc-macos-app-launch"
@@ -1140,6 +1133,27 @@ let
       if [ -d "$pkg/share/polkit-1/actions" ]; then
         cp -rs --no-preserve=mode "$pkg/share/polkit-1/actions/." "$out/usr/share/polkit-1/actions/"
       fi
+    done
+    if [ -d "${guestApps.fprintd}/share/polkit-1/actions" ]; then
+      cp -rs --no-preserve=mode "${guestApps.fprintd}/share/polkit-1/actions/." "$out/usr/share/polkit-1/actions/"
+    fi
+
+    # Standard PAM stacks wiring unmodified pam_fprintd.so to host Touch ID
+    # via the net.reactivated.Fprint bridge in wc-macos-hw-dbus.
+    cat > "$out/etc/pam.d/system-auth" <<'EOF'
+    auth       sufficient   ${guestApps.fprintd}/lib/security/pam_fprintd.so
+    auth       required     ${guestApps.linux-pam}/lib/security/pam_unix.so try_first_pass nullok
+    account    required     ${guestApps.linux-pam}/lib/security/pam_unix.so
+    password   required     ${guestApps.linux-pam}/lib/security/pam_unix.so
+    session    required     ${guestApps.linux-pam}/lib/security/pam_unix.so
+    EOF
+    for pam_svc in sudo polkit-1; do
+      cat > "$out/etc/pam.d/$pam_svc" <<'EOF'
+    auth       include      system-auth
+    account    include      system-auth
+    password   include      system-auth
+    session    include      system-auth
+    EOF
     done
 
     # Upstream systemd tmpfiles.d (including x11.conf for root-owned /tmp/.X11-unix 01777).
@@ -1322,15 +1336,12 @@ let
     EOF
     done
 
-    # Fail xdg-document-portal immediately when /dev/fuse is absent using AssertPathExists
-    # (not ConditionPathExists!). With dbus-daemon --systemd-activation, a failed
-    # Condition* completes the job as "done" without sending ActivationFailure,
-    # stalling xdg-desktop-portal and GTK4 apps (gnome-control-center) for 25-60s!
-    # AssertPathExists fails the job immediately so dbus-daemon replies in <1ms.
+    # Standard upstream Linux gating: skip xdg-document-portal when /dev/fuse
+    # is absent so it does not stall/SIGKILL and trigger xdg-desktop-portal ABRT.
     mkdir -p "$out/etc/systemd/user/xdg-document-portal.service.d"
     cat > "$out/etc/systemd/user/xdg-document-portal.service.d/10-fuse-condition.conf" <<'EOF'
     [Unit]
-    AssertPathExists=/dev/fuse
+    ConditionPathExists=/dev/fuse
     EOF
 
     # Select the bridge mode for the user session only. The runtime drop-ins
