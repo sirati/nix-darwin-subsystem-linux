@@ -27,17 +27,26 @@ pub const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 pub const NM_IFACE: &str = "org.freedesktop.NetworkManager";
 pub const NM_DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
 pub const NM_WIRELESS_IFACE: &str = "org.freedesktop.NetworkManager.Device.Wireless";
+pub const NM_WIRED_IFACE: &str = "org.freedesktop.NetworkManager.Device.Wired";
+pub const NM_TUN_IFACE: &str = "org.freedesktop.NetworkManager.Device.Tun";
 pub const NM_AP_IFACE: &str = "org.freedesktop.NetworkManager.AccessPoint";
 pub const NM_SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 pub const NM_SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
 pub const NM_SETTINGS_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 pub const NM_ACTIVE_CONN_IFACE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+pub const NM_VPN_CONN_IFACE: &str = "org.freedesktop.NetworkManager.VPN.Connection";
 pub const NM_IP4_CONFIG_IFACE: &str = "org.freedesktop.NetworkManager.IP4Config";
+pub const NM_AGENT_MGR_PATH: &str = "/org/freedesktop/NetworkManager/AgentManager";
+pub const NM_AGENT_MGR_IFACE: &str = "org.freedesktop.NetworkManager.AgentManager";
+pub const NM_DNS_MGR_PATH: &str = "/org/freedesktop/NetworkManager/DnsManager";
+pub const NM_DNS_MGR_IFACE: &str = "org.freedesktop.NetworkManager.DnsManager";
 
 pub const NM_WIFI_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/1";
 pub const NM_ETH_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/2";
 pub const NM_VPN_DEVICE_PATH: &str = "/org/freedesktop/NetworkManager/Devices/3";
 pub const NM_WIFI_IP4_CONFIG_PATH: &str = "/org/freedesktop/NetworkManager/IP4Config/1";
+
+pub const NM_VPN_CONNECTION_STATE_ACTIVATED: u32 = 5;
 
 pub const NM_DEVICE_CAP_NM_SUPPORTED: u32 = 0x0000_0001;
 
@@ -598,6 +607,14 @@ impl Drop for WifiObserverGuard {
 pub trait WifiBackend: Send + Sync {
     fn snapshot(&self) -> WifiState;
     fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError>;
+    /// Initiate a Wi-Fi scan without blocking the D-Bus event loop.
+    ///
+    /// Returns `Ok(Some(aps))` when scan results are ready immediately (in-memory mocks),
+    /// or `Ok(None)` when the scan is dispatched onto a background worker that will emit
+    /// [`WifiEvent::ScanCompleted`] / [`WifiEvent::StateChanged`] upon completion.
+    fn request_scan_async(&self) -> Result<Option<Vec<AccessPointInfo>>, WifiError> {
+        self.request_scan().map(Some)
+    }
     fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError>;
     fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError>;
     fn disassociate(&self) -> Result<WifiState, WifiError>;
@@ -2332,6 +2349,25 @@ pub mod macos {
         tx: mpsc::Sender<WifiEvent>,
         wifi_bsd_name: Option<String>,
         cached_aps: Arc<Mutex<Vec<AccessPointInfo>>>,
+        snapshot_cache: Arc<Mutex<Option<(Instant, WifiState)>>>,
+    }
+
+    fn broadcast_wifi_event(
+        subscribers: &Mutex<Vec<mpsc::Sender<WifiEvent>>>,
+        evt: WifiEvent,
+    ) {
+        subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|tx| tx.send(evt.clone()).is_ok());
+    }
+
+    struct FlagGuard(Arc<AtomicBool>);
+
+    impl Drop for FlagGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
 
     extern "C" fn sc_store_callback(
@@ -2344,6 +2380,9 @@ pub mod macos {
         }
         // SAFETY: `info` is an `ObserverCtx` owned by the observer thread while the run loop runs.
         let ctx = unsafe { &*(info as *const ObserverCtx) };
+        *ctx.snapshot_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         // SAFETY: SystemConfiguration supplies the live store registered with this context.
         let (connectivity, ethernet_connected, tailscale_vpn_active) = unsafe {
             ctx.api
@@ -2363,6 +2402,9 @@ pub mod macos {
     ) {
         // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
+            *ctx.snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
                 let on = ctx.api.msg0_bool(iface, c"powerOn");
@@ -2378,6 +2420,9 @@ pub mod macos {
     ) {
         // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
+            *ctx.snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
                 let cw = ctx.api.read_cw_interface_reading(iface);
@@ -2411,6 +2456,9 @@ pub mod macos {
     ) {
         // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
+            *ctx.snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
                 let bssid = ctx
@@ -2432,6 +2480,9 @@ pub mod macos {
         transmit_rate: f64,
     ) {
         dispatch_cw_event(this, |ctx| {
+            *ctx.snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             let rssi_dbm = rssi as i32;
             let strength = rssi_to_strength(rssi_dbm);
             let bitrate_kbps = if transmit_rate.is_finite() && transmit_rate > 0.0 {
@@ -2454,6 +2505,9 @@ pub mod macos {
     ) {
         // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
+            *ctx.snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             let iface = ctx.api.default_interface();
             if iface.is_null() {
                 return;
@@ -2522,14 +2576,20 @@ pub mod macos {
         parse_sp_airport_json(text)
     }
 
-    const WIFI_CACHE_TTL: Duration = Duration::from_secs(2);
+    const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(1);
+    const IPCONFIG_CACHE_TTL: Duration = Duration::from_secs(5);
+    const SP_AIRPORT_CACHE_TTL: Duration = Duration::from_secs(30);
 
     /// Event-driven native macOS Wi-Fi backend (`CoreWLAN` + `SCDynamicStore` + `ipconfig` + `system_profiler`).
     pub struct MacOsWifiBackend {
         api: Arc<CoreWlanApi>,
         cached_aps: Arc<Mutex<Vec<AccessPointInfo>>>,
-        ipconfig_cache: Mutex<Option<(Instant, Option<IpconfigSummary>)>>,
-        sp_airport_cache: Mutex<Option<(Instant, Option<SpAirPortSnapshot>)>>,
+        ipconfig_cache: Arc<Mutex<Option<(Instant, Option<IpconfigSummary>)>>>,
+        sp_airport_cache: Arc<Mutex<Option<(Instant, Option<SpAirPortSnapshot>)>>>,
+        snapshot_cache: Arc<Mutex<Option<(Instant, WifiState)>>>,
+        subscribers: Arc<Mutex<Vec<mpsc::Sender<WifiEvent>>>>,
+        scan_in_flight: Arc<AtomicBool>,
+        sp_refresh_in_flight: Arc<AtomicBool>,
     }
 
     impl MacOsWifiBackend {
@@ -2540,8 +2600,12 @@ pub mod macos {
             Ok(Self {
                 api: Arc::new(api),
                 cached_aps: Arc::new(Mutex::new(Vec::new())),
-                ipconfig_cache: Mutex::new(None),
-                sp_airport_cache: Mutex::new(None),
+                ipconfig_cache: Arc::new(Mutex::new(None)),
+                sp_airport_cache: Arc::new(Mutex::new(None)),
+                snapshot_cache: Arc::new(Mutex::new(None)),
+                subscribers: Arc::new(Mutex::new(Vec::new())),
+                scan_in_flight: Arc::new(AtomicBool::new(false)),
+                sp_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -2554,6 +2618,10 @@ pub mod macos {
                 .sp_airport_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            *self
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
 
         fn read_ipconfig_cached(&self, bsd_iface: &str, force: bool) -> Option<IpconfigSummary> {
@@ -2563,7 +2631,7 @@ pub mod macos {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some((ts, ref cached)) = *guard
-                    && ts.elapsed() < WIFI_CACHE_TTL
+                    && ts.elapsed() < IPCONFIG_CACHE_TTL
                 {
                     return cached.clone();
                 }
@@ -2576,69 +2644,223 @@ pub mod macos {
             fresh
         }
 
-        fn read_sp_airport_cached(&self, force: bool) -> Option<SpAirPortSnapshot> {
-            if !force {
-                let guard = self
-                    .sp_airport_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some((ts, ref cached)) = *guard
-                    && ts.elapsed() < WIFI_CACHE_TTL
-                {
-                    return cached.clone();
-                }
-            }
-            let fresh = run_system_profiler_airport();
-            *self
+        fn read_sp_airport_cached_nonblocking(&self) -> (Option<SpAirPortSnapshot>, bool) {
+            let guard = self
                 .sp_airport_cache
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
-            fresh
+                .unwrap_or_else(|e| e.into_inner());
+            match *guard {
+                Some((ts, ref cached)) => (cached.clone(), ts.elapsed() >= SP_AIRPORT_CACHE_TTL),
+                None => (None, true),
+            }
         }
 
-        fn read_saved_profiles_inner(&self) -> Vec<SavedProfile> {
+        fn read_saved_profiles_with_api(api: &CoreWlanApi) -> Vec<SavedProfile> {
             // SAFETY: The interface owns its configuration while the profile collection is enumerated.
             unsafe {
-                let iface = self.api.default_interface();
+                let iface = api.default_interface();
                 if iface.is_null() {
                     return Vec::new();
                 }
-                let cfg = self.api.msg0_ptr(iface, c"configuration");
+                let cfg = api.msg0_ptr(iface, c"configuration");
                 if cfg.is_null() {
                     return Vec::new();
                 }
-                let profiles_set = self.api.msg0_ptr(cfg, c"networkProfiles");
+                let profiles_set = api.msg0_ptr(cfg, c"networkProfiles");
                 if profiles_set.is_null() {
                     return Vec::new();
                 }
-                let arr = self.api.msg0_ptr(profiles_set, c"array");
+                let arr = api.msg0_ptr(profiles_set, c"array");
                 if arr.is_null() {
                     return Vec::new();
                 }
-                let count = self.api.msg0_isize(arr, c"count") as usize;
+                let count = api.msg0_isize(arr, c"count") as usize;
                 let mut out = Vec::with_capacity(count);
                 for i in 0..count {
-                    let p = self.api.msg1_usize_ptr(arr, c"objectAtIndex:", i);
+                    let p = api.msg1_usize_ptr(arr, c"objectAtIndex:", i);
                     if p.is_null() {
                         continue;
                     }
-                    if let Some(ssid) = self
-                        .api
-                        .ns_string_to_rust(self.api.msg0_ptr(p, c"ssid"))
-                    {
-                        let sec = cw_security_to_wifi_security(self.api.msg0_isize(p, c"security"));
+                    if let Some(ssid) = api.ns_string_to_rust(api.msg0_ptr(p, c"ssid")) {
+                        let sec = cw_security_to_wifi_security(api.msg0_isize(p, c"security"));
                         out.push(SavedProfile::new(ssid, sec));
                     }
                 }
                 out
             }
         }
+
+        fn read_saved_profiles_inner(&self) -> Vec<SavedProfile> {
+            Self::read_saved_profiles_with_api(&self.api)
+        }
+
+        /// Spawn a coalesced one-shot background refresh of `system_profiler SPAirPortDataType`
+        /// so `snapshot()` never blocks the D-Bus poll loop for 3-6 seconds on macOS.
+        fn spawn_sp_refresh(&self) {
+            if self.sp_refresh_in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let api = Arc::clone(&self.api);
+            let cached_aps = Arc::clone(&self.cached_aps);
+            let ipconfig_cache = Arc::clone(&self.ipconfig_cache);
+            let sp_airport_cache = Arc::clone(&self.sp_airport_cache);
+            let snapshot_cache = Arc::clone(&self.snapshot_cache);
+            let subscribers = Arc::clone(&self.subscribers);
+            let in_flight = Arc::clone(&self.sp_refresh_in_flight);
+
+            let spawned = thread::Builder::new()
+                .name("wc-wifi-sp-refresh".to_string())
+                .spawn(move || {
+                    let _guard = FlagGuard(in_flight);
+                    objc2::rc::autoreleasepool(|_| {
+                        let sp = run_system_profiler_airport();
+                        *sp_airport_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), sp.clone()));
+
+                        // SAFETY: Framework handles remain live for process lifetime and borrowed objects stay within this autorelease pool.
+                        let fresh_state = unsafe {
+                            let iface = api.default_interface();
+                            if iface.is_null() {
+                                return;
+                            }
+                            let cw = api.read_cw_interface_reading(iface);
+                            let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
+                            let ipconfig = run_ipconfig_getsummary(bsd);
+                            *ipconfig_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((Instant::now(), ipconfig.clone()));
+                            let (connectivity, eth, vpn) =
+                                api.query_sc_connectivity(cw.bsd_name.as_deref());
+                            let aps = cached_aps
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            build_wifi_snapshot(
+                                &cw,
+                                ipconfig.as_ref(),
+                                sp.as_ref(),
+                                aps,
+                                Self::read_saved_profiles_with_api(&api),
+                                connectivity,
+                                eth,
+                                vpn,
+                            )
+                        };
+                        *cached_aps.lock().unwrap_or_else(|e| e.into_inner()) =
+                            fresh_state.access_points.clone();
+                        *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((Instant::now(), fresh_state.clone()));
+                        broadcast_wifi_event(
+                            &subscribers,
+                            WifiEvent::StateChanged(Box::new(fresh_state)),
+                        );
+                    });
+                });
+            if spawned.is_err() {
+                self.sp_refresh_in_flight.store(false, Ordering::Release);
+            }
+        }
+
+        fn run_blocking_scan(
+            api: &CoreWlanApi,
+            cached_aps: &Mutex<Vec<AccessPointInfo>>,
+            ipconfig_cache: &Mutex<Option<(Instant, Option<IpconfigSummary>)>>,
+            sp_airport_cache: &Mutex<Option<(Instant, Option<SpAirPortSnapshot>)>>,
+            snapshot_cache: &Mutex<Option<(Instant, WifiState)>>,
+        ) -> Result<WifiState, WifiError> {
+            // SAFETY: The live CoreWLAN interface receives a nullable SSID and writable NSError slot.
+            unsafe {
+                let iface = api.default_interface();
+                if iface.is_null() {
+                    return Err(WifiError::Unsupported("no default CWInterface".to_string()));
+                }
+                if !api.msg0_bool(iface, c"powerOn") {
+                    return Err(WifiError::Disabled);
+                }
+
+                let scan_fn: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> *mut c_void = std::mem::transmute(api.objc_msg_send);
+                let mut err: *mut c_void = ptr::null_mut();
+                let set = scan_fn(
+                    iface,
+                    (api.sel_register_name)(c"scanForNetworksWithName:error:".as_ptr()),
+                    ptr::null_mut(),
+                    &mut err,
+                );
+                let mut cw_aps = Vec::new();
+                if !set.is_null() {
+                    let arr = api.msg0_ptr(set, c"allObjects");
+                    if !arr.is_null() {
+                        let count = api.msg0_isize(arr, c"count") as usize;
+                        cw_aps.reserve(count);
+                        for i in 0..count {
+                            let net = api.msg1_usize_ptr(arr, c"objectAtIndex:", i);
+                            if let Some(ap) = api.parse_cw_network(net, i) {
+                                cw_aps.push(ap);
+                            }
+                        }
+                    }
+                }
+                if cw_aps.is_empty() {
+                    cw_aps = api.read_cached_scan_results(iface);
+                }
+
+                let all_redacted_or_empty = cw_aps
+                    .iter()
+                    .all(|ap| ap.ssid.starts_with("Hidden/Redacted Wi-Fi"));
+                let sp = if all_redacted_or_empty {
+                    let fresh = run_system_profiler_airport();
+                    *sp_airport_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((Instant::now(), fresh.clone()));
+                    fresh
+                } else {
+                    None
+                };
+
+                let cw = api.read_cw_interface_reading(iface);
+                let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
+                let ipconfig = run_ipconfig_getsummary(bsd);
+                *ipconfig_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((Instant::now(), ipconfig.clone()));
+                let (connectivity, eth, vpn) = api.query_sc_connectivity(cw.bsd_name.as_deref());
+                let st = build_wifi_snapshot(
+                    &cw,
+                    ipconfig.as_ref(),
+                    sp.as_ref(),
+                    cw_aps,
+                    Self::read_saved_profiles_with_api(api),
+                    connectivity,
+                    eth,
+                    vpn,
+                );
+                *cached_aps.lock().unwrap_or_else(|e| e.into_inner()) = st.access_points.clone();
+                *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((Instant::now(), st.clone()));
+                Ok(st)
+            }
+        }
     }
 
     impl WifiBackend for MacOsWifiBackend {
         fn snapshot(&self) -> WifiState {
+            {
+                let guard = self
+                    .snapshot_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((ts, ref cached)) = *guard
+                    && ts.elapsed() < SNAPSHOT_CACHE_TTL
+                {
+                    return cached.clone();
+                }
+            }
+
             // SAFETY: The backend owns the framework table and copies borrowed device properties before returning.
-            unsafe {
+            let state = unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
                     let (connectivity, eth, vpn) = self.api.query_sc_connectivity(None);
@@ -2651,54 +2873,76 @@ pub mod macos {
                         ..WifiState::default()
                     };
                     st.recompute_derived_states();
-                    return st;
-                }
-
-                let cw = self.api.read_cw_interface_reading(iface);
-                let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
-                let (connectivity, ethernet_connected, tailscale_vpn_active) =
-                    self.api.query_sc_connectivity(cw.bsd_name.as_deref());
-                let ipconfig = self.read_ipconfig_cached(bsd, false);
-
-                let mut aps = self
-                    .cached_aps
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if aps.is_empty() && cw.power_on {
-                    let from_cache = self.api.read_cached_scan_results(iface);
-                    if !from_cache.is_empty() {
-                        *self.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) =
-                            from_cache.clone();
-                        aps = from_cache;
-                    }
-                }
-
-                let ssid_redacted = cw
-                    .ssid
-                    .as_deref()
-                    .is_none_or(is_redacted_wifi_value);
-                let sp = if cw.power_on && (ssid_redacted || aps.is_empty()) {
-                    self.read_sp_airport_cached(false)
+                    st
                 } else {
-                    None
-                };
+                    let cw = self.api.read_cw_interface_reading(iface);
+                    let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
+                    let (connectivity, ethernet_connected, tailscale_vpn_active) =
+                        self.api.query_sc_connectivity(cw.bsd_name.as_deref());
+                    let ipconfig = self.read_ipconfig_cached(bsd, false);
 
-                build_wifi_snapshot(
-                    &cw,
-                    ipconfig.as_ref(),
-                    sp.as_ref(),
-                    aps,
-                    self.read_saved_profiles_inner(),
-                    connectivity,
-                    ethernet_connected,
-                    tailscale_vpn_active,
-                )
-            }
+                    let mut aps = self
+                        .cached_aps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if aps.is_empty() && cw.power_on {
+                        let from_cache = self.api.read_cached_scan_results(iface);
+                        if !from_cache.is_empty() {
+                            *self.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) =
+                                from_cache.clone();
+                            aps = from_cache;
+                        }
+                    }
+
+                    let ssid_redacted = cw
+                        .ssid
+                        .as_deref()
+                        .is_none_or(is_redacted_wifi_value);
+                    let sp = if cw.power_on && (ssid_redacted || aps.is_empty()) {
+                        let (cached_sp, needs_refresh) = self.read_sp_airport_cached_nonblocking();
+                        if needs_refresh {
+                            self.spawn_sp_refresh();
+                        }
+                        cached_sp
+                    } else {
+                        None
+                    };
+
+                    build_wifi_snapshot(
+                        &cw,
+                        ipconfig.as_ref(),
+                        sp.as_ref(),
+                        aps,
+                        self.read_saved_profiles_inner(),
+                        connectivity,
+                        ethernet_connected,
+                        tailscale_vpn_active,
+                    )
+                }
+            };
+            *self
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), state.clone()));
+            state
         }
 
         fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
-            // SAFETY: The live CoreWLAN interface receives a nullable SSID and writable NSError slot.
+            self.invalidate_caches();
+            Self::run_blocking_scan(
+                &self.api,
+                &self.cached_aps,
+                &self.ipconfig_cache,
+                &self.sp_airport_cache,
+                &self.snapshot_cache,
+            )
+            .map(|st| st.access_points)
+        }
+
+        fn request_scan_async(&self) -> Result<Option<Vec<AccessPointInfo>>, WifiError> {
+            // Fast power check only; never block the D-Bus poll loop on a 4-12s Wi-Fi hardware scan.
+            // SAFETY: The shared CoreWLAN interface is queried for powerOn synchronously.
             unsafe {
                 let iface = self.api.default_interface();
                 if iface.is_null() {
@@ -2707,67 +2951,41 @@ pub mod macos {
                 if !self.api.msg0_bool(iface, c"powerOn") {
                     return Err(WifiError::Disabled);
                 }
-                self.invalidate_caches();
-
-                let scan_fn: unsafe extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    *mut c_void,
-                    *mut *mut c_void,
-                ) -> *mut c_void = std::mem::transmute(self.api.objc_msg_send);
-                let mut err: *mut c_void = ptr::null_mut();
-                let set = scan_fn(
-                    iface,
-                    (self.api.sel_register_name)(c"scanForNetworksWithName:error:".as_ptr()),
-                    ptr::null_mut(),
-                    &mut err,
-                );
-                let mut cw_aps = Vec::new();
-                if !set.is_null() {
-                    let arr = self.api.msg0_ptr(set, c"allObjects");
-                    if !arr.is_null() {
-                        let count = self.api.msg0_isize(arr, c"count") as usize;
-                        cw_aps.reserve(count);
-                        for i in 0..count {
-                            let net = self.api.msg1_usize_ptr(arr, c"objectAtIndex:", i);
-                            if let Some(ap) = self.api.parse_cw_network(net, i) {
-                                cw_aps.push(ap);
-                            }
-                        }
-                    }
-                }
-                if cw_aps.is_empty() {
-                    cw_aps = self.api.read_cached_scan_results(iface);
-                }
-
-                let all_redacted_or_empty = cw_aps
-                    .iter()
-                    .all(|ap| ap.ssid.starts_with("Hidden/Redacted Wi-Fi"));
-                let sp = if all_redacted_or_empty {
-                    self.read_sp_airport_cached(true)
-                } else {
-                    None
-                };
-
-                let cw = self.api.read_cw_interface_reading(iface);
-                let bsd = cw.bsd_name.as_deref().unwrap_or("en0");
-                let ipconfig = self.read_ipconfig_cached(bsd, true);
-                let (connectivity, eth, vpn) =
-                    self.api.query_sc_connectivity(cw.bsd_name.as_deref());
-                let st = build_wifi_snapshot(
-                    &cw,
-                    ipconfig.as_ref(),
-                    sp.as_ref(),
-                    cw_aps,
-                    self.read_saved_profiles_inner(),
-                    connectivity,
-                    eth,
-                    vpn,
-                );
-                *self.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) =
-                    st.access_points.clone();
-                Ok(st.access_points)
             }
+            if self.scan_in_flight.swap(true, Ordering::AcqRel) {
+                return Ok(None);
+            }
+            let api = Arc::clone(&self.api);
+            let cached_aps = Arc::clone(&self.cached_aps);
+            let ipconfig_cache = Arc::clone(&self.ipconfig_cache);
+            let sp_airport_cache = Arc::clone(&self.sp_airport_cache);
+            let snapshot_cache = Arc::clone(&self.snapshot_cache);
+            let subscribers = Arc::clone(&self.subscribers);
+            let in_flight = Arc::clone(&self.scan_in_flight);
+
+            let spawned = thread::Builder::new()
+                .name("wc-wifi-scan".to_string())
+                .spawn(move || {
+                    let _guard = FlagGuard(in_flight);
+                    objc2::rc::autoreleasepool(|_| {
+                        if let Ok(st) = Self::run_blocking_scan(
+                            &api,
+                            &cached_aps,
+                            &ipconfig_cache,
+                            &sp_airport_cache,
+                            &snapshot_cache,
+                        ) {
+                            let aps = st.access_points.clone();
+                            broadcast_wifi_event(&subscribers, WifiEvent::StateChanged(Box::new(st)));
+                            broadcast_wifi_event(&subscribers, WifiEvent::ScanCompleted(aps));
+                        }
+                    });
+                });
+            if let Err(e) = spawned {
+                self.scan_in_flight.store(false, Ordering::Release);
+                return Err(WifiError::Backend(format!("spawn wifi scan thread: {e}")));
+            }
+            Ok(None)
         }
 
         fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
@@ -2902,8 +3120,13 @@ pub mod macos {
             &self,
             tx: mpsc::Sender<WifiEvent>,
         ) -> Result<WifiObserverGuard, WifiError> {
+            self.subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(tx.clone());
             let api = Arc::clone(&self.api);
             let cached_aps = Arc::clone(&self.cached_aps);
+            let snapshot_cache = Arc::clone(&self.snapshot_cache);
             let stop_flag = Arc::new(AtomicBool::new(false));
             let rl_slot: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
             let rl_slot_bg = Arc::clone(&rl_slot);
@@ -2925,6 +3148,7 @@ pub mod macos {
                         tx,
                         wifi_bsd_name,
                         cached_aps,
+                        snapshot_cache,
                     });
                     let ctx_ptr = Box::into_raw(ctx);
 
@@ -3355,9 +3579,28 @@ impl DbusWriter {
         self.put_u32(v);
     }
 
+    pub fn put_variant_i32(&mut self, v: i32) {
+        self.put_sig("i");
+        self.put_u32(v as u32);
+    }
+
     pub fn put_variant_i64(&mut self, v: i64) {
         self.put_sig("x");
         self.put_i64(v);
+    }
+
+    pub fn put_variant_u32_array(&mut self, items: &[u32]) {
+        self.put_sig("au");
+        self.put_array(4, |w| {
+            for &v in items {
+                w.put_u32(v);
+            }
+        });
+    }
+
+    pub fn put_variant_empty_dict(&mut self) {
+        self.put_sig("a{sv}");
+        self.put_array(8, |_| {});
     }
 
     pub fn put_variant_str_array(&mut self, items: &[String]) {
@@ -3528,7 +3771,7 @@ impl<'a> DbusReader<'a> {
         match sig {
             "y" => Ok(DbusVal::Byte(self.get_u8()?)),
             "b" => Ok(DbusVal::Bool(self.get_bool()?)),
-            "u" => Ok(DbusVal::U32(self.get_u32()?)),
+            "u" | "h" => Ok(DbusVal::U32(self.get_u32()?)),
             "(uu)" => {
                 self.align(8)?;
                 Ok(DbusVal::U32Pair(self.get_u32()?, self.get_u32()?))
@@ -3800,6 +4043,57 @@ impl DbusMessage {
             body: raw[body_start..total].to_vec(),
         })
     }
+}
+
+/// Synthesize a D-Bus `ERROR` wire frame for a raw `METHOD_CALL` frame whose full decode failed,
+/// ensuring the caller receives an immediate error instead of hanging for the 25-second D-Bus timeout.
+pub fn error_reply_for_raw_call(raw: &[u8], err_name: &str, text: &str) -> Option<Vec<u8>> {
+    if raw.len() < 16 || raw[1] != MSG_TYPE_METHOD_CALL || (raw[2] & FLAG_NO_REPLY_EXPECTED) != 0 {
+        return None;
+    }
+    let endian = DbusEndian::from_byte(raw[0]).ok()?;
+    let serial = endian.u32_from_bytes(raw[8..12].try_into().ok()?);
+    let fields_len = endian.u32_from_bytes(raw[12..16].try_into().ok()?) as usize;
+    let mut destination = None;
+    if let Some(fields_slice) = raw.get(16..16 + fields_len) {
+        let mut r = DbusReader::new(fields_slice, endian);
+        while r.pos < fields_slice.len() {
+            if r.align(8).is_err() || r.pos >= fields_slice.len() {
+                break;
+            }
+            let Ok(code) = r.get_u8() else {
+                break;
+            };
+            let Ok(sig) = r.get_sig() else {
+                break;
+            };
+            if code == FIELD_SENDER {
+                destination = r.get_str().ok();
+                break;
+            }
+            if r.get_typed(&sig).is_err() {
+                break;
+            }
+        }
+    }
+    let mut w = DbusWriter::new_le();
+    w.put_str(text);
+    let reply = DbusMessage {
+        endian: DbusEndian::Little,
+        msg_type: MSG_TYPE_ERROR,
+        flags: 0,
+        serial: serial.wrapping_add(1).max(1),
+        path: None,
+        interface: None,
+        member: None,
+        error_name: Some(err_name.to_string()),
+        reply_serial: Some(serial),
+        destination,
+        sender: None,
+        signature: Some("s".to_string()),
+        body: w.finish(),
+    };
+    Some(reply.encode())
 }
 
 // ----------------------------------------- NetworkManager D-Bus service ---
@@ -4218,9 +4512,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     /// Process an asynchronous backend event and return D-Bus signals to emit.
     pub fn handle_backend_event(&mut self, event: WifiEvent) -> Vec<DbusMessage> {
         let mut next = self.state.clone();
+        let is_scan_completed = matches!(event, WifiEvent::ScanCompleted(_));
         match event {
             WifiEvent::StateChanged(s) => next = *s,
-            WifiEvent::ScanCompleted(aps) => next.access_points = aps,
+            WifiEvent::ScanCompleted(aps) => {
+                self.last_scan_ms = self.last_scan_ms.saturating_add(1).max(1);
+                next.access_points = aps;
+            }
             WifiEvent::PowerChanged(on) => next.wireless_enabled = on,
             WifiEvent::SsidChanged(ssid) => next.active_ssid = ssid,
             WifiEvent::BssidChanged(bssid) => next.active_bssid = bssid,
@@ -4249,7 +4547,16 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 next.tailscale_vpn_active = tailscale_vpn_active;
             }
         }
-        self.apply_state(next)
+        let mut sigs = self.apply_state(next);
+        if is_scan_completed
+            && !sigs.iter().any(|s| {
+                s.path.as_deref() == Some(NM_WIFI_DEVICE_PATH)
+                    && s.member.as_deref() == Some("PropertiesChanged")
+            })
+        {
+            sigs.push(self.sig_wireless_props_changed());
+        }
+        sigs
     }
 
     /// Handle one decoded D-Bus method call and return reply + any emitted signals.
@@ -4357,14 +4664,26 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 self.handle_activate_connection(msg)
             }
             (NM_PATH, NM_IFACE | "", "AddAndActivateConnection") => {
-                self.handle_add_and_activate_connection(msg)
+                self.handle_add_and_activate_connection_inner(msg, false)
+            }
+            (NM_PATH, NM_IFACE | "", "AddAndActivateConnection2") => {
+                self.handle_add_and_activate_connection_inner(msg, true)
             }
             (NM_PATH, NM_IFACE | "", "DeactivateConnection") => {
                 self.handle_deactivate_connection(msg)
             }
+            (NM_PATH, NM_IFACE | "", "Enable" | "Sleep" | "Reload" | "SetLogging") => {
+                self.reply_empty(msg)
+            }
+            (NM_PATH, NM_IFACE | "", "GetLogging") => {
+                let mut w = DbusWriter::new_le();
+                w.put_str("INFO");
+                w.put_str("DEFAULT");
+                self.reply_ok(msg, "ss", w.finish())
+            }
             (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE | "", "RequestScan") => {
-                match self.backend.request_scan() {
-                    Ok(aps) => {
+                match self.backend.request_scan_async() {
+                    Ok(Some(aps)) => {
                         self.last_scan_ms = self.last_scan_ms.saturating_add(1).max(1);
                         let mut next = self.state.clone();
                         next.access_points = aps;
@@ -4379,6 +4698,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                         res.append(&mut sigs);
                         res
                     }
+                    Ok(None) => self.reply_empty(msg),
                     Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
                 }
             }
@@ -4396,7 +4716,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 });
                 self.reply_ok(msg, "ao", w.finish())
             }
-            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Disconnect") => {
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE | "", "Disconnect") => {
                 match self.backend.disassociate() {
                     Ok(st) => {
                         let mut sigs = self.apply_state(st);
@@ -4406,6 +4726,16 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     }
                     Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
                 }
+            }
+            (NM_ETH_DEVICE_PATH, NM_DEVICE_IFACE | "", "Disconnect")
+                if self.state.ethernet_connected =>
+            {
+                self.reply_err(msg, ERR_FAILED, "Ethernet interface is managed by macOS")
+            }
+            (NM_VPN_DEVICE_PATH, NM_DEVICE_IFACE | "", "Disconnect")
+                if self.state.tailscale_vpn_active =>
+            {
+                self.reply_err(msg, ERR_FAILED, "VPN interface is managed by macOS")
             }
             (NM_SETTINGS_PATH, NM_SETTINGS_IFACE | "", "ListConnections") => {
                 let profiles = self.backend.saved_profiles();
@@ -4435,6 +4765,12 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     None => self.reply_err(msg, ERR_UNKNOWN_OBJECT, &uuid),
                 }
             }
+            (NM_SETTINGS_PATH, NM_SETTINGS_IFACE | "", "SaveHostname") => self.reply_empty(msg),
+            (
+                NM_AGENT_MGR_PATH,
+                NM_AGENT_MGR_IFACE | "",
+                "Register" | "RegisterWithCapabilities" | "Unregister",
+            ) => self.reply_empty(msg),
             (p, NM_SETTINGS_CONN_IFACE | "", "GetSettings")
                 if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
             {
@@ -4453,6 +4789,17 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     let mut w = DbusWriter::new_le();
                     w.put_array(8, |_| {});
                     self.reply_ok(msg, "a{sa{sv}}", w.finish())
+                } else {
+                    self.reply_err(msg, ERR_UNKNOWN_OBJECT, p)
+                }
+            }
+            (
+                p,
+                NM_SETTINGS_CONN_IFACE | "",
+                "ClearSecrets" | "Update" | "UpdateUnsaved" | "Save" | "Delete",
+            ) if p.starts_with("/org/freedesktop/NetworkManager/Settings/") => {
+                if self.find_profile_by_path(p).is_some() {
+                    self.reply_empty(msg)
                 } else {
                     self.reply_err(msg, ERR_UNKNOWN_OBJECT, p)
                 }
@@ -4501,7 +4848,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         }
     }
 
-    fn handle_add_and_activate_connection(&mut self, msg: &DbusMessage) -> Vec<DbusMessage> {
+    fn handle_add_and_activate_connection_inner(
+        &mut self,
+        msg: &DbusMessage,
+        include_result_dict: bool,
+    ) -> Vec<DbusMessage> {
         let mut r = DbusReader::new(&msg.body, msg.endian);
         let Ok(settings) = r.get_nested_settings() else {
             return self.reply_err(msg, ERR_INVALID_ARGS, "invalid connection settings dict");
@@ -4556,7 +4907,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 let mut w = DbusWriter::new_le();
                 w.put_obj_path(&settings_path);
                 w.put_obj_path(&active_path);
-                let mut res = self.reply_ok(msg, "oo", w.finish());
+                let sig = if include_result_dict {
+                    w.put_array(8, |_| {});
+                    "ooa{sv}"
+                } else {
+                    "oo"
+                };
+                let mut res = self.reply_ok(msg, sig, w.finish());
                 res.append(&mut sigs);
                 res
             }
@@ -4601,6 +4958,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_PATH, NM_IFACE, "WwanEnabled" | "WwanHardwareEnabled" | "Startup") => {
                 w.put_variant_bool(false)
             }
+            (NM_PATH, NM_IFACE, "WimaxEnabled" | "WimaxHardwareEnabled") => {
+                w.put_variant_bool(false)
+            }
             (
                 NM_PATH,
                 NM_IFACE,
@@ -4610,6 +4970,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_PATH, NM_IFACE, "Connectivity") => {
                 w.put_variant_u32(self.state.connectivity.as_u32())
             }
+            (NM_PATH, NM_IFACE, "Metered") => w.put_variant_u32(0),
             (NM_PATH, NM_IFACE, "Devices" | "AllDevices") => {
                 let d = self.device_paths();
                 w.put_variant_obj_path_array(&d);
@@ -4624,6 +4985,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_PATH, NM_IFACE, "PrimaryConnectionType") => {
                 w.put_variant_str(self.primary_connection_type());
             }
+            (NM_PATH, NM_IFACE, "ActivatingConnection") => w.put_variant_obj_path("/"),
+            (NM_PATH, NM_IFACE, "Checkpoints") => w.put_variant_obj_path_array(&[]),
+            (NM_PATH, NM_IFACE, "Capabilities") => w.put_variant_u32_array(&[]),
+            (NM_PATH, NM_IFACE, "ConnectivityCheckUri") => w.put_variant_str(""),
+            (NM_PATH, NM_IFACE, "GlobalDnsConfiguration") => w.put_variant_empty_dict(),
             (NM_PATH, NM_IFACE, "Version") => w.put_variant_str("1.46.0"),
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Udi") => {
                 w.put_variant_str("/sys/devices/virtual/net/wlan0");
@@ -4673,6 +5039,42 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             ) => {
                 w.put_variant_bool(false);
             }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Metered") => w.put_variant_u32(0),
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Mtu") => w.put_variant_u32(1500),
+            (NM_ETH_DEVICE_PATH, NM_DEVICE_IFACE, prop) if self.state.ethernet_connected => {
+                if !self.write_virtual_device_single_prop(
+                    &mut w,
+                    "eth0",
+                    "macos-bridge",
+                    NM_DEVICE_TYPE_ETHERNET,
+                    self.active_eth_conn_path.as_deref(),
+                    prop,
+                ) {
+                    return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
+                }
+            }
+            (NM_ETH_DEVICE_PATH, NM_WIRED_IFACE, prop) if self.state.ethernet_connected => {
+                if !Self::write_wired_single_prop(&mut w, prop) {
+                    return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
+                }
+            }
+            (NM_VPN_DEVICE_PATH, NM_DEVICE_IFACE, prop) if self.state.tailscale_vpn_active => {
+                if !self.write_virtual_device_single_prop(
+                    &mut w,
+                    "tailscale0",
+                    "utun",
+                    NM_DEVICE_TYPE_TUN,
+                    self.active_vpn_conn_path.as_deref(),
+                    prop,
+                ) {
+                    return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
+                }
+            }
+            (NM_VPN_DEVICE_PATH, NM_TUN_IFACE, prop) if self.state.tailscale_vpn_active => {
+                if !Self::write_tun_single_prop(&mut w, prop) {
+                    return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
+                }
+            }
             (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE, "HwAddress" | "PermHwAddress") => {
                 w.put_variant_str(&self.state.hw_address);
             }
@@ -4708,7 +5110,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 let c: Vec<String> = self.settings_paths.values().cloned().collect();
                 w.put_variant_obj_path_array(&c);
             }
+            (NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "Hostname") => w.put_variant_str("localhost"),
             (NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "CanModify") => w.put_variant_bool(true),
+            (NM_DNS_MGR_PATH, NM_DNS_MGR_IFACE, prop) => {
+                if !Self::write_dns_mgr_single_prop(&mut w, prop) {
+                    return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
+                }
+            }
             (p, NM_SETTINGS_CONN_IFACE, prop)
                 if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
             {
@@ -4746,6 +5154,15 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop);
                 }
             }
+            (p, NM_VPN_CONN_IFACE, prop)
+                if self.active_vpn_conn_path.as_deref() == Some(p) =>
+            {
+                match prop {
+                    "VpnState" => w.put_variant_u32(NM_VPN_CONNECTION_STATE_ACTIVATED),
+                    "Banner" => w.put_variant_str(""),
+                    _ => return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop),
+                }
+            }
             (NM_WIFI_IP4_CONFIG_PATH, NM_IP4_CONFIG_IFACE, prop) => {
                 let Some(ref cfg) = self.state.ip4_config else {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, path);
@@ -4770,12 +5187,31 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE) => self.write_wifi_device_props(&mut w),
             (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE) => self.write_wireless_props(&mut w),
             (NM_ETH_DEVICE_PATH, NM_DEVICE_IFACE) if self.state.ethernet_connected => {
-                self.write_virtual_device_props(&mut w, "eth0", NM_DEVICE_TYPE_ETHERNET, self.active_eth_conn_path.as_deref());
+                self.write_virtual_device_props(
+                    &mut w,
+                    "eth0",
+                    "macos-bridge",
+                    NM_DEVICE_TYPE_ETHERNET,
+                    self.active_eth_conn_path.as_deref(),
+                );
+            }
+            (NM_ETH_DEVICE_PATH, NM_WIRED_IFACE) if self.state.ethernet_connected => {
+                Self::write_wired_props(&mut w);
             }
             (NM_VPN_DEVICE_PATH, NM_DEVICE_IFACE) if self.state.tailscale_vpn_active => {
-                self.write_virtual_device_props(&mut w, "tailscale0", NM_DEVICE_TYPE_TUN, self.active_vpn_conn_path.as_deref());
+                self.write_virtual_device_props(
+                    &mut w,
+                    "tailscale0",
+                    "utun",
+                    NM_DEVICE_TYPE_TUN,
+                    self.active_vpn_conn_path.as_deref(),
+                );
+            }
+            (NM_VPN_DEVICE_PATH, NM_TUN_IFACE) if self.state.tailscale_vpn_active => {
+                Self::write_tun_props(&mut w);
             }
             (NM_SETTINGS_PATH, NM_SETTINGS_IFACE) => self.write_settings_props(&mut w),
+            (NM_DNS_MGR_PATH, NM_DNS_MGR_IFACE) => Self::write_dns_mgr_props(&mut w),
             (p, NM_SETTINGS_CONN_IFACE)
                 if p.starts_with("/org/freedesktop/NetworkManager/Settings/") =>
             {
@@ -4796,6 +5232,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 if !self.write_active_conn_props(&mut w, p) {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
                 }
+            }
+            (p, NM_VPN_CONN_IFACE) if self.active_vpn_conn_path.as_deref() == Some(p) => {
+                Self::write_vpn_conn_props(&mut w);
             }
             (NM_WIFI_IP4_CONFIG_PATH, NM_IP4_CONFIG_IFACE) => {
                 let Some(ref cfg) = self.state.ip4_config else {
@@ -4867,18 +5306,26 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.put_dict_entry_sv("NetworkingEnabled", |w| w.put_variant_bool(true));
             w.put_dict_entry_sv("WwanEnabled", |w| w.put_variant_bool(false));
             w.put_dict_entry_sv("WwanHardwareEnabled", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("WimaxEnabled", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("WimaxHardwareEnabled", |w| w.put_variant_bool(false));
             w.put_dict_entry_sv("Startup", |w| w.put_variant_bool(false));
             w.put_dict_entry_sv("ConnectivityCheckAvailable", |w| w.put_variant_bool(true));
             w.put_dict_entry_sv("ConnectivityCheckEnabled", |w| w.put_variant_bool(true));
+            w.put_dict_entry_sv("ConnectivityCheckUri", |w| w.put_variant_str(""));
             w.put_dict_entry_sv("State", |w| w.put_variant_u32(self.state.nm_state.as_u32()));
             w.put_dict_entry_sv("Connectivity", |w| {
                 w.put_variant_u32(self.state.connectivity.as_u32())
             });
+            w.put_dict_entry_sv("Metered", |w| w.put_variant_u32(0));
             w.put_dict_entry_sv("Devices", |w| w.put_variant_obj_path_array(&devices));
             w.put_dict_entry_sv("AllDevices", |w| w.put_variant_obj_path_array(&devices));
             w.put_dict_entry_sv("ActiveConnections", |w| w.put_variant_obj_path_array(&active));
             w.put_dict_entry_sv("PrimaryConnection", |w| w.put_variant_obj_path(&primary));
             w.put_dict_entry_sv("PrimaryConnectionType", |w| w.put_variant_str(primary_type));
+            w.put_dict_entry_sv("ActivatingConnection", |w| w.put_variant_obj_path("/"));
+            w.put_dict_entry_sv("Checkpoints", |w| w.put_variant_obj_path_array(&[]));
+            w.put_dict_entry_sv("Capabilities", |w| w.put_variant_u32_array(&[]));
+            w.put_dict_entry_sv("GlobalDnsConfiguration", |w| w.put_variant_empty_dict());
             w.put_dict_entry_sv("Version", |w| w.put_variant_str("1.46.0"));
         });
     }
@@ -4918,29 +5365,165 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.put_dict_entry_sv("Real", |w| w.put_variant_bool(true));
             w.put_dict_entry_sv("FirmwareMissing", |w| w.put_variant_bool(false));
             w.put_dict_entry_sv("NmPluginMissing", |w| w.put_variant_bool(false));
+            w.put_dict_entry_sv("Metered", |w| w.put_variant_u32(0));
+            w.put_dict_entry_sv("Mtu", |w| w.put_variant_u32(1500));
         });
+    }
+
+    fn write_virtual_device_single_prop(
+        &self,
+        w: &mut DbusWriter,
+        ifname: &str,
+        driver: &str,
+        dev_type: u32,
+        active: Option<&str>,
+        prop: &str,
+    ) -> bool {
+        match prop {
+            "Udi" => w.put_variant_str(&format!("/sys/devices/virtual/net/{ifname}")),
+            "Interface" | "IpInterface" => w.put_variant_str(ifname),
+            "Driver" => w.put_variant_str(driver),
+            "DriverVersion" => w.put_variant_str("1.0"),
+            "Capabilities" => w.put_variant_u32(NM_DEVICE_CAP_NM_SUPPORTED),
+            "DeviceType" => w.put_variant_u32(dev_type),
+            "State" => w.put_variant_u32(NmDeviceState::Activated.as_u32()),
+            "StateReason" => w.put_state_reason(NmDeviceState::Activated),
+            "ActiveConnection" => w.put_variant_obj_path(active.unwrap_or("/")),
+            "Ip4Config" | "Dhcp4Config" | "Ip6Config" | "Dhcp6Config" => {
+                w.put_variant_obj_path("/")
+            }
+            "Ip4Address" | "Metered" => w.put_variant_u32(0),
+            "Mtu" => w.put_variant_u32(1500),
+            "AvailableConnections" => w.put_variant_obj_path_array(&[]),
+            "Managed" | "Autoconnect" | "Real" => w.put_variant_bool(true),
+            "FirmwareMissing" | "NmPluginMissing" => w.put_variant_bool(false),
+            _ => return false,
+        }
+        true
     }
 
     fn write_virtual_device_props(
         &self,
         w: &mut DbusWriter,
         ifname: &str,
+        driver: &str,
         dev_type: u32,
         active: Option<&str>,
     ) {
         w.put_array(8, |w| {
-            w.put_dict_entry_sv("Interface", |w| w.put_variant_str(ifname));
-            w.put_dict_entry_sv("IpInterface", |w| w.put_variant_str(ifname));
-            w.put_dict_entry_sv("DeviceType", |w| w.put_variant_u32(dev_type));
-            w.put_dict_entry_sv("State", |w| {
-                w.put_variant_u32(NmDeviceState::Activated.as_u32())
+            for prop in [
+                "Udi",
+                "Interface",
+                "IpInterface",
+                "Driver",
+                "DriverVersion",
+                "Capabilities",
+                "DeviceType",
+                "State",
+                "StateReason",
+                "ActiveConnection",
+                "Ip4Config",
+                "Ip4Address",
+                "Dhcp4Config",
+                "Ip6Config",
+                "Dhcp6Config",
+                "AvailableConnections",
+                "Managed",
+                "Autoconnect",
+                "Real",
+                "FirmwareMissing",
+                "NmPluginMissing",
+                "Metered",
+                "Mtu",
+            ] {
+                w.put_dict_entry_sv(prop, |w| {
+                    let _ = self.write_virtual_device_single_prop(
+                        w, ifname, driver, dev_type, active, prop,
+                    );
+                });
+            }
+        });
+    }
+
+    fn write_wired_single_prop(w: &mut DbusWriter, prop: &str) -> bool {
+        match prop {
+            "HwAddress" | "PermHwAddress" => w.put_variant_str("02:00:00:00:00:02"),
+            "Speed" => w.put_variant_u32(1000),
+            "Carrier" => w.put_variant_bool(true),
+            "S390Subchannels" => w.put_variant_str_array(&[]),
+            _ => return false,
+        }
+        true
+    }
+
+    fn write_wired_props(w: &mut DbusWriter) {
+        w.put_array(8, |w| {
+            for prop in ["HwAddress", "PermHwAddress", "Speed", "Carrier", "S390Subchannels"] {
+                w.put_dict_entry_sv(prop, |w| {
+                    let _ = Self::write_wired_single_prop(w, prop);
+                });
+            }
+        });
+    }
+
+    fn write_tun_single_prop(w: &mut DbusWriter, prop: &str) -> bool {
+        match prop {
+            "Owner" | "Group" => w.put_variant_i64(-1),
+            "Mode" => w.put_variant_str("tun"),
+            "NoPi" | "VnetHdr" | "MultiQueue" => w.put_variant_bool(false),
+            "HwAddress" => w.put_variant_str(""),
+            _ => return false,
+        }
+        true
+    }
+
+    fn write_tun_props(w: &mut DbusWriter) {
+        w.put_array(8, |w| {
+            for prop in [
+                "Owner",
+                "Group",
+                "Mode",
+                "NoPi",
+                "VnetHdr",
+                "MultiQueue",
+                "HwAddress",
+            ] {
+                w.put_dict_entry_sv(prop, |w| {
+                    let _ = Self::write_tun_single_prop(w, prop);
+                });
+            }
+        });
+    }
+
+    fn write_vpn_conn_props(w: &mut DbusWriter) {
+        w.put_array(8, |w| {
+            w.put_dict_entry_sv("VpnState", |w| {
+                w.put_variant_u32(NM_VPN_CONNECTION_STATE_ACTIVATED)
             });
-            w.put_dict_entry_sv("StateReason", |w| w.put_state_reason(NmDeviceState::Activated));
-            w.put_dict_entry_sv("ActiveConnection", |w| {
-                w.put_variant_obj_path(active.unwrap_or("/"))
-            });
-            w.put_dict_entry_sv("Managed", |w| w.put_variant_bool(true));
-            w.put_dict_entry_sv("Autoconnect", |w| w.put_variant_bool(true));
+            w.put_dict_entry_sv("Banner", |w| w.put_variant_str(""));
+        });
+    }
+
+    fn write_dns_mgr_single_prop(w: &mut DbusWriter, prop: &str) -> bool {
+        match prop {
+            "Mode" => w.put_variant_str("default"),
+            "RcManager" => w.put_variant_str("unmanaged"),
+            "Configuration" => {
+                w.put_sig("aa{sv}");
+                w.put_array(4, |_| {});
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn write_dns_mgr_props(w: &mut DbusWriter) {
+        w.put_array(8, |w| {
+            for prop in ["Mode", "RcManager", "Configuration"] {
+                w.put_dict_entry_sv(prop, |w| {
+                    let _ = Self::write_dns_mgr_single_prop(w, prop);
+                });
+            }
         });
     }
 
@@ -4988,6 +5571,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         let conns: Vec<String> = self.settings_paths.values().cloned().collect();
         w.put_array(8, |w| {
             w.put_dict_entry_sv("Connections", |w| w.put_variant_obj_path_array(&conns));
+            w.put_dict_entry_sv("Hostname", |w| w.put_variant_str("localhost"));
             w.put_dict_entry_sv("CanModify", |w| w.put_variant_bool(true));
         });
     }
@@ -5062,6 +5646,18 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_variant_str_array(&cfg.domains);
                 true
             }
+            "Searches" | "DnsOptions" | "WinsServerData" => {
+                w.put_variant_str_array(&[]);
+                true
+            }
+            "DnsPriority" => {
+                w.put_variant_i32(0);
+                true
+            }
+            "WinsServers" => {
+                w.put_variant_u32_array(&[]);
+                true
+            }
             "RouteData" => {
                 w.put_sig("aa{sv}");
                 w.put_array(4, |_| {});
@@ -5085,6 +5681,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 "NameserverData",
                 "Nameservers",
                 "Domains",
+                "Searches",
+                "DnsOptions",
+                "DnsPriority",
+                "WinsServerData",
+                "WinsServers",
                 "RouteData",
                 "Routes",
             ] {
@@ -5129,6 +5730,18 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     w.put_dict_entry_sv("key-mgmt", |w| w.put_variant_str(km));
                 });
             }
+
+            w.align(8);
+            w.put_str("ipv4");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("method", |w| w.put_variant_str("auto"));
+            });
+
+            w.align(8);
+            w.put_str("ipv6");
+            w.put_array(8, |w| {
+                w.put_dict_entry_sv("method", |w| w.put_variant_str("auto"));
+            });
         });
     }
 
@@ -5155,7 +5768,10 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 "Devices" => w.put_variant_obj_path_array(&devs),
                 "SpecificObject" => w.put_variant_obj_path(&active_ap),
                 "Ip4Config" => w.put_variant_obj_path(ip4_path),
-                "Dhcp4Config" | "Ip6Config" | "Dhcp6Config" => w.put_variant_obj_path("/"),
+                "Dhcp4Config" | "Ip6Config" | "Dhcp6Config" | "Master" => {
+                    w.put_variant_obj_path("/")
+                }
+                "StateFlags" => w.put_variant_u32(0),
                 _ => return false,
             }
             return true;
@@ -5164,11 +5780,12 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             let devs = vec![NM_ETH_DEVICE_PATH.to_string()];
             match prop {
                 "Connection" | "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config"
-                | "Dhcp6Config" => w.put_variant_obj_path("/"),
+                | "Dhcp6Config" | "Master" => w.put_variant_obj_path("/"),
                 "Id" => w.put_variant_str("Wired Ethernet"),
                 "Uuid" => w.put_variant_str(&deterministic_uuid_for_ssid("wired-ethernet")),
                 "Type" => w.put_variant_str("802-3-ethernet"),
                 "State" => w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED),
+                "StateFlags" => w.put_variant_u32(0),
                 "Default" => w.put_variant_bool(true),
                 "Default6" | "Vpn" => w.put_variant_bool(false),
                 "Devices" => w.put_variant_obj_path_array(&devs),
@@ -5180,11 +5797,12 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             let devs = vec![NM_VPN_DEVICE_PATH.to_string()];
             match prop {
                 "Connection" | "SpecificObject" | "Ip4Config" | "Dhcp4Config" | "Ip6Config"
-                | "Dhcp6Config" => w.put_variant_obj_path("/"),
+                | "Dhcp6Config" | "Master" => w.put_variant_obj_path("/"),
                 "Id" => w.put_variant_str("Tailscale"),
                 "Uuid" => w.put_variant_str(&deterministic_uuid_for_ssid("tailscale-vpn")),
                 "Type" => w.put_variant_str("tun"),
                 "State" => w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED),
+                "StateFlags" => w.put_variant_u32(0),
                 "Default" | "Default6" => w.put_variant_bool(false),
                 "Vpn" => w.put_variant_bool(true),
                 "Devices" => w.put_variant_obj_path_array(&devs),
@@ -5215,6 +5833,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_dict_entry_sv("State", |w| {
                     w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
                 });
+                w.put_dict_entry_sv("StateFlags", |w| w.put_variant_u32(0));
                 w.put_dict_entry_sv("Default", |w| {
                     w.put_variant_bool(!self.state.ethernet_connected)
                 });
@@ -5226,6 +5845,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_dict_entry_sv("Dhcp4Config", |w| w.put_variant_obj_path("/"));
                 w.put_dict_entry_sv("Ip6Config", |w| w.put_variant_obj_path("/"));
                 w.put_dict_entry_sv("Dhcp6Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Master", |w| w.put_variant_obj_path("/"));
             });
             return true;
         }
@@ -5241,12 +5861,17 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_dict_entry_sv("State", |w| {
                     w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
                 });
+                w.put_dict_entry_sv("StateFlags", |w| w.put_variant_u32(0));
                 w.put_dict_entry_sv("Default", |w| w.put_variant_bool(true));
                 w.put_dict_entry_sv("Default6", |w| w.put_variant_bool(false));
                 w.put_dict_entry_sv("Vpn", |w| w.put_variant_bool(false));
                 w.put_dict_entry_sv("Devices", |w| w.put_variant_obj_path_array(&devs));
                 w.put_dict_entry_sv("SpecificObject", |w| w.put_variant_obj_path("/"));
                 w.put_dict_entry_sv("Ip4Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Dhcp4Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Ip6Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Dhcp6Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Master", |w| w.put_variant_obj_path("/"));
             });
             return true;
         }
@@ -5262,12 +5887,17 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_dict_entry_sv("State", |w| {
                     w.put_variant_u32(NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
                 });
+                w.put_dict_entry_sv("StateFlags", |w| w.put_variant_u32(0));
                 w.put_dict_entry_sv("Default", |w| w.put_variant_bool(false));
                 w.put_dict_entry_sv("Default6", |w| w.put_variant_bool(false));
                 w.put_dict_entry_sv("Vpn", |w| w.put_variant_bool(true));
                 w.put_dict_entry_sv("Devices", |w| w.put_variant_obj_path_array(&devs));
                 w.put_dict_entry_sv("SpecificObject", |w| w.put_variant_obj_path("/"));
                 w.put_dict_entry_sv("Ip4Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Dhcp4Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Ip6Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Dhcp6Config", |w| w.put_variant_obj_path("/"));
+                w.put_dict_entry_sv("Master", |w| w.put_variant_obj_path("/"));
             });
             return true;
         }
@@ -5306,9 +5936,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     self.write_virtual_device_props(
                         w,
                         "eth0",
+                        "macos-bridge",
                         NM_DEVICE_TYPE_ETHERNET,
                         self.active_eth_conn_path.as_deref(),
                     );
+                    w.align(8);
+                    w.put_str(NM_WIRED_IFACE);
+                    Self::write_wired_props(w);
                 });
             }
 
@@ -5321,9 +5955,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     self.write_virtual_device_props(
                         w,
                         "tailscale0",
+                        "utun",
                         NM_DEVICE_TYPE_TUN,
                         self.active_vpn_conn_path.as_deref(),
                     );
+                    w.align(8);
+                    w.put_str(NM_TUN_IFACE);
+                    Self::write_tun_props(w);
                 });
             }
 
@@ -5347,6 +5985,24 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.align(8);
                 w.put_str(NM_SETTINGS_IFACE);
                 self.write_settings_props(w);
+            });
+
+            // DnsManager
+            w.align(8);
+            w.put_obj_path(NM_DNS_MGR_PATH);
+            w.put_array(8, |w| {
+                w.align(8);
+                w.put_str(NM_DNS_MGR_IFACE);
+                Self::write_dns_mgr_props(w);
+            });
+
+            // AgentManager
+            w.align(8);
+            w.put_obj_path(NM_AGENT_MGR_PATH);
+            w.put_array(8, |w| {
+                w.align(8);
+                w.put_str(NM_AGENT_MGR_IFACE);
+                w.put_array(8, |_| {});
             });
 
             // libnm waits for every referenced Settings.Connection before
@@ -5383,11 +6039,35 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.align(8);
             w.put_str(NM_ACTIVE_CONN_IFACE);
             self.write_active_conn_props(w, path);
+            if self.active_vpn_conn_path.as_deref() == Some(path) {
+                w.align(8);
+                w.put_str(NM_VPN_CONN_IFACE);
+                Self::write_vpn_conn_props(w);
+            }
         });
     }
 
     fn introspect_xml(&self, path: &str) -> String {
         match path {
+            "/" => r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <node name="org"/>
+</node>"#
+                .to_string(),
+            "/org" => r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <node name="freedesktop"/>
+</node>"#
+                .to_string(),
+            "/org/freedesktop" => format!(
+                r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{DBUS_OBJMGR_IFACE}">
+    <method name="GetManagedObjects"><arg name="objects" type="a{{oa{{sa{{sv}}}}}}" direction="out"/></method>
+  </interface>
+  <node name="NetworkManager"/>
+</node>"#
+            ),
             NM_PATH => format!(
                 r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>
@@ -5398,6 +6078,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     <method name="GetPermissions"><arg name="permissions" type="a{{ss}}" direction="out"/></method>
     <method name="GetDevices"><arg name="devices" type="ao" direction="out"/></method>
     <method name="GetAllDevices"><arg name="devices" type="ao" direction="out"/></method>
+    <method name="GetDeviceByIpIface"><arg name="iface" type="s" direction="in"/><arg name="device" type="o" direction="out"/></method>
     <method name="ActivateConnection">
       <arg name="connection" type="o" direction="in"/>
       <arg name="device" type="o" direction="in"/>
@@ -5411,29 +6092,49 @@ impl<B: WifiBackend> NetworkManagerService<B> {
       <arg name="path" type="o" direction="out"/>
       <arg name="active_connection" type="o" direction="out"/>
     </method>
+    <method name="AddAndActivateConnection2">
+      <arg name="connection" type="a{{sa{{sv}}}}" direction="in"/>
+      <arg name="device" type="o" direction="in"/>
+      <arg name="specific_object" type="o" direction="in"/>
+      <arg name="options" type="a{{sv}}" direction="in"/>
+      <arg name="path" type="o" direction="out"/>
+      <arg name="active_connection" type="o" direction="out"/>
+      <arg name="result" type="a{{sv}}" direction="out"/>
+    </method>
     <method name="DeactivateConnection"><arg name="active_connection" type="o" direction="in"/></method>
     <method name="CheckConnectivity"><arg name="connectivity" type="u" direction="out"/></method>
+    <method name="state"><arg name="state" type="u" direction="out"/></method>
     <property name="WirelessEnabled" type="b" access="readwrite"/>
     <property name="WirelessHardwareEnabled" type="b" access="read"/>
+    <property name="NetworkingEnabled" type="b" access="read"/>
     <property name="State" type="u" access="read"/>
     <property name="Connectivity" type="u" access="read"/>
     <property name="Devices" type="ao" access="read"/>
+    <property name="AllDevices" type="ao" access="read"/>
     <property name="ActiveConnections" type="ao" access="read"/>
     <property name="PrimaryConnection" type="o" access="read"/>
+    <property name="PrimaryConnectionType" type="s" access="read"/>
+    <property name="Version" type="s" access="read"/>
   </interface>
   <node name="Devices"/>
   <node name="Settings"/>
   <node name="AccessPoint"/>
   <node name="ActiveConnection"/>
+  <node name="IP4Config"/>
+  <node name="AgentManager"/>
+  <node name="DnsManager"/>
 </node>"#
             ),
             NM_WIFI_DEVICE_PATH => format!(
-                r#"<node>
+                r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
   <interface name="{NM_DEVICE_IFACE}">
     <method name="Disconnect"/>
     <property name="Interface" type="s" access="read"/>
     <property name="DeviceType" type="u" access="read"/>
     <property name="State" type="u" access="read"/>
+    <property name="Ip4Config" type="o" access="read"/>
+    <property name="ActiveConnection" type="o" access="read"/>
   </interface>
   <interface name="{NM_WIRELESS_IFACE}">
     <method name="RequestScan"><arg name="options" type="a{{sv}}" direction="in"/></method>
@@ -5443,9 +6144,169 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     <property name="Bitrate" type="u" access="read"/>
     <property name="AccessPoints" type="ao" access="read"/>
     <property name="ActiveAccessPoint" type="o" access="read"/>
+    <property name="LastScan" type="x" access="read"/>
   </interface>
 </node>"#
             ),
+            NM_ETH_DEVICE_PATH if self.state.ethernet_connected => format!(
+                r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_DEVICE_IFACE}">
+    <method name="Disconnect"/>
+    <property name="Interface" type="s" access="read"/>
+    <property name="DeviceType" type="u" access="read"/>
+    <property name="State" type="u" access="read"/>
+  </interface>
+  <interface name="{NM_WIRED_IFACE}">
+    <property name="HwAddress" type="s" access="read"/>
+    <property name="Speed" type="u" access="read"/>
+    <property name="Carrier" type="b" access="read"/>
+  </interface>
+</node>"#
+            ),
+            NM_VPN_DEVICE_PATH if self.state.tailscale_vpn_active => format!(
+                r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_DEVICE_IFACE}">
+    <method name="Disconnect"/>
+    <property name="Interface" type="s" access="read"/>
+    <property name="DeviceType" type="u" access="read"/>
+    <property name="State" type="u" access="read"/>
+  </interface>
+  <interface name="{NM_TUN_IFACE}">
+    <property name="Mode" type="s" access="read"/>
+    <property name="Owner" type="x" access="read"/>
+    <property name="Group" type="x" access="read"/>
+  </interface>
+</node>"#
+            ),
+            NM_SETTINGS_PATH => {
+                let mut children = String::new();
+                for p in self.settings_paths.values() {
+                    if let Some(id) = p.rsplit('/').next() {
+                        children.push_str(&format!("  <node name=\"{id}\"/>\n"));
+                    }
+                }
+                format!(
+                    r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_SETTINGS_IFACE}">
+    <method name="ListConnections"><arg name="connections" type="ao" direction="out"/></method>
+    <method name="GetConnectionByUuid"><arg name="uuid" type="s" direction="in"/><arg name="connection" type="o" direction="out"/></method>
+    <method name="SaveHostname"><arg name="hostname" type="s" direction="in"/></method>
+    <property name="Connections" type="ao" access="read"/>
+    <property name="Hostname" type="s" access="read"/>
+    <property name="CanModify" type="b" access="read"/>
+  </interface>
+{children}</node>"#
+                )
+            }
+            NM_AGENT_MGR_PATH => format!(
+                r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_AGENT_MGR_IFACE}">
+    <method name="Register"><arg name="identifier" type="s" direction="in"/></method>
+    <method name="RegisterWithCapabilities"><arg name="identifier" type="s" direction="in"/><arg name="capabilities" type="u" direction="in"/></method>
+    <method name="Unregister"/>
+  </interface>
+</node>"#
+            ),
+            NM_DNS_MGR_PATH => format!(
+                r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_DNS_MGR_IFACE}">
+    <property name="Mode" type="s" access="read"/>
+    <property name="RcManager" type="s" access="read"/>
+    <property name="Configuration" type="aa{{sv}}" access="read"/>
+  </interface>
+</node>"#
+            ),
+            NM_WIFI_IP4_CONFIG_PATH => format!(
+                r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_IP4_CONFIG_IFACE}">
+    <property name="AddressData" type="aa{{sv}}" access="read"/>
+    <property name="Addresses" type="aau" access="read"/>
+    <property name="Gateway" type="s" access="read"/>
+    <property name="Nameservers" type="au" access="read"/>
+    <property name="Domains" type="as" access="read"/>
+    <property name="Searches" type="as" access="read"/>
+    <property name="DnsOptions" type="as" access="read"/>
+    <property name="Routes" type="aau" access="read"/>
+  </interface>
+</node>"#
+            ),
+            p if p.starts_with("/org/freedesktop/NetworkManager/Settings/")
+                && self.find_profile_by_path(p).is_some() =>
+            {
+                format!(
+                    r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_SETTINGS_CONN_IFACE}">
+    <method name="GetSettings"><arg name="settings" type="a{{sa{{sv}}}}" direction="out"/></method>
+    <method name="GetSecrets"><arg name="setting_name" type="s" direction="in"/><arg name="secrets" type="a{{sa{{sv}}}}" direction="out"/></method>
+    <method name="ClearSecrets"/>
+    <method name="Save"/>
+    <method name="Delete"/>
+    <property name="Unsaved" type="b" access="read"/>
+    <property name="Flags" type="u" access="read"/>
+    <property name="Filename" type="s" access="read"/>
+  </interface>
+</node>"#
+                )
+            }
+            p if p.starts_with("/org/freedesktop/NetworkManager/AccessPoint/")
+                && self.find_ap_by_path(p).is_some() =>
+            {
+                format!(
+                    r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_AP_IFACE}">
+    <property name="Ssid" type="ay" access="read"/>
+    <property name="HwAddress" type="s" access="read"/>
+    <property name="Strength" type="y" access="read"/>
+    <property name="Frequency" type="u" access="read"/>
+    <property name="MaxBitrate" type="u" access="read"/>
+    <property name="Flags" type="u" access="read"/>
+    <property name="WpaFlags" type="u" access="read"/>
+    <property name="RsnFlags" type="u" access="read"/>
+    <property name="Mode" type="u" access="read"/>
+  </interface>
+</node>"#
+                )
+            }
+            p if p.starts_with("/org/freedesktop/NetworkManager/ActiveConnection/")
+                && self.active_connection_paths().iter().any(|a| a == p) =>
+            {
+                let vpn_iface = if self.active_vpn_conn_path.as_deref() == Some(p) {
+                    format!(
+                        r#"  <interface name="{NM_VPN_CONN_IFACE}">
+    <property name="VpnState" type="u" access="read"/>
+    <property name="Banner" type="s" access="read"/>
+  </interface>
+"#
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="{NM_ACTIVE_CONN_IFACE}">
+    <property name="Connection" type="o" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Uuid" type="s" access="read"/>
+    <property name="Type" type="s" access="read"/>
+    <property name="State" type="u" access="read"/>
+    <property name="Default" type="b" access="read"/>
+    <property name="Vpn" type="b" access="read"/>
+    <property name="Devices" type="ao" access="read"/>
+    <property name="SpecificObject" type="o" access="read"/>
+    <property name="Ip4Config" type="o" access="read"/>
+  </interface>
+{vpn_iface}</node>"#
+                )
+            }
             _ => "<node/>".to_string(),
         }
     }
@@ -6200,5 +7061,480 @@ mod tests {
         let merged = merge_scan_access_points(vec![redacted_cw], &sp.nearby_networks, None);
         assert!(merged.iter().any(|a| a.ssid == "Neighbor-5G"));
         assert!(merged.iter().any(|a| a.ssid.starts_with("Hidden/Redacted Wi-Fi")));
+    }
+
+    #[test]
+    fn networkmanager_qt_and_kcm_startup_calls_complete_with_zero_errors() {
+        let backend = Arc::new(MockWifiBackend::with_sample_environment());
+        backend.inject_connectivity(NetworkConnectivity::Full, true, true);
+        let mut svc = NetworkManagerService::new(Arc::clone(&backend));
+        let mut serial = 100u32;
+        let mut next_serial = || {
+            serial += 1;
+            serial
+        };
+
+        let call_ok = |svc: &mut NetworkManagerService<MockWifiBackend>,
+                       s: u32,
+                       path: &str,
+                       iface: &str,
+                       member: &str,
+                       sig: Option<&str>,
+                       body: Vec<u8>| {
+            let req = DbusMessage::method_call(s, path, iface, member, sig, body);
+            let replies = svc.handle_message(&req);
+            assert!(
+                !replies.is_empty(),
+                "dropped reply for {path} {iface}.{member}"
+            );
+            assert_eq!(
+                replies[0].msg_type, MSG_TYPE_METHOD_RETURN,
+                "unexpected error for {path} {iface}.{member}: {:?}",
+                replies[0].error_name
+            );
+            assert_eq!(replies[0].reply_serial, Some(s));
+            replies.into_iter().next().unwrap()
+        };
+
+        // 1. Manager init: Version, GetAll, Devices, GetPermissions, CheckConnectivity, GetManagedObjects.
+        let get_all = |svc: &mut NetworkManagerService<MockWifiBackend>,
+                       s: u32,
+                       path: &str,
+                       iface: &str| {
+            let mut w = DbusWriter::new_le();
+            w.put_str(iface);
+            let r = call_ok(svc, s, path, DBUS_PROPS_IFACE, "GetAll", Some("s"), w.finish());
+            let mut dr = DbusReader::new(&r.body, r.endian);
+            match dr.get_typed("a{sv}").unwrap() {
+                DbusVal::Dict(map) => map,
+                other => panic!("expected a{{sv}} for {path} {iface}, got {other:?}"),
+            }
+        };
+
+        let get_one = |svc: &mut NetworkManagerService<MockWifiBackend>,
+                       s: u32,
+                       path: &str,
+                       iface: &str,
+                       prop: &str| {
+            let mut w = DbusWriter::new_le();
+            w.put_str(iface);
+            w.put_str(prop);
+            let r = call_ok(svc, s, path, DBUS_PROPS_IFACE, "Get", Some("ss"), w.finish());
+            let mut dr = DbusReader::new(&r.body, r.endian);
+            dr.get_variant().unwrap()
+        };
+
+        assert_eq!(
+            get_one(&mut svc, next_serial(), NM_PATH, NM_IFACE, "Version"),
+            DbusVal::Str("1.46.0".to_string())
+        );
+        let mgr_props = get_all(&mut svc, next_serial(), NM_PATH, NM_IFACE);
+        assert!(mgr_props.contains_key("ActiveConnections"));
+        assert!(mgr_props.contains_key("ActivatingConnection"));
+        assert!(mgr_props.contains_key("GlobalDnsConfiguration"));
+
+        let perms = call_ok(
+            &mut svc,
+            next_serial(),
+            NM_PATH,
+            NM_IFACE,
+            "GetPermissions",
+            None,
+            vec![],
+        );
+        assert_eq!(perms.signature.as_deref(), Some("a{ss}"));
+
+        let om = call_ok(
+            &mut svc,
+            next_serial(),
+            "/org/freedesktop",
+            DBUS_OBJMGR_IFACE,
+            "GetManagedObjects",
+            None,
+            vec![],
+        );
+        assert_eq!(om.signature.as_deref(), Some("a{oa{sa{sv}}}"));
+
+        // 2. All 3 devices (Wi-Fi, Ethernet, Tailscale TUN): DeviceType, Device GetAll, type-specific GetAll.
+        for (dev_path, expected_type, sub_iface) in [
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_TYPE_WIFI, NM_WIRELESS_IFACE),
+            (NM_ETH_DEVICE_PATH, NM_DEVICE_TYPE_ETHERNET, NM_WIRED_IFACE),
+            (NM_VPN_DEVICE_PATH, NM_DEVICE_TYPE_TUN, NM_TUN_IFACE),
+        ] {
+            assert_eq!(
+                get_one(&mut svc, next_serial(), dev_path, NM_DEVICE_IFACE, "DeviceType"),
+                DbusVal::U32(expected_type)
+            );
+            let _ = get_one(&mut svc, next_serial(), dev_path, NM_DEVICE_IFACE, "Ip4Config");
+            let _ = get_one(&mut svc, next_serial(), dev_path, NM_DEVICE_IFACE, "Ip6Config");
+            let dev_props = get_all(&mut svc, next_serial(), dev_path, NM_DEVICE_IFACE);
+            assert!(dev_props.contains_key("Interface"));
+            assert!(dev_props.contains_key("StateReason"));
+            let sub_props = get_all(&mut svc, next_serial(), dev_path, sub_iface);
+            assert!(!sub_props.is_empty(), "empty GetAll for {dev_path} {sub_iface}");
+        }
+
+        // 3. AccessPoint, ActiveConnections (including VPN.Connection), and IP4Config (including Searches/DnsOptions).
+        let ap_props = get_all(
+            &mut svc,
+            next_serial(),
+            "/org/freedesktop/NetworkManager/AccessPoint/1",
+            NM_AP_IFACE,
+        );
+        assert!(ap_props.contains_key("Ssid"));
+
+        let active_paths = match get_one(&mut svc, next_serial(), NM_PATH, NM_IFACE, "ActiveConnections")
+        {
+            DbusVal::ObjPaths(p) => p,
+            other => panic!("expected ObjPaths, got {other:?}"),
+        };
+        assert_eq!(active_paths.len(), 3);
+        for ac in &active_paths {
+            let ac_props = get_all(&mut svc, next_serial(), ac, NM_ACTIVE_CONN_IFACE);
+            assert!(ac_props.contains_key("Connection"));
+            assert!(ac_props.contains_key("Ip4Config"));
+            if ac_props.get("Vpn") == Some(&DbusVal::Bool(true)) {
+                let vpn_props = get_all(&mut svc, next_serial(), ac, NM_VPN_CONN_IFACE);
+                assert_eq!(
+                    vpn_props.get("VpnState"),
+                    Some(&DbusVal::U32(NM_VPN_CONNECTION_STATE_ACTIVATED))
+                );
+            }
+        }
+
+        for ip4_prop in [
+            "Addresses",
+            "AddressData",
+            "Gateway",
+            "Nameservers",
+            "NameserverData",
+            "Domains",
+            "Searches",
+            "DnsOptions",
+            "DnsPriority",
+            "Routes",
+            "RouteData",
+            "WinsServers",
+            "WinsServerData",
+        ] {
+            let _ = get_one(
+                &mut svc,
+                next_serial(),
+                NM_WIFI_IP4_CONFIG_PATH,
+                NM_IP4_CONFIG_IFACE,
+                ip4_prop,
+            );
+        }
+        let ip4_all = get_all(
+            &mut svc,
+            next_serial(),
+            NM_WIFI_IP4_CONFIG_PATH,
+            NM_IP4_CONFIG_IFACE,
+        );
+        assert!(ip4_all.contains_key("Searches"));
+        assert!(ip4_all.contains_key("DnsOptions"));
+
+        // 4. Settings, Settings.Connection (GetSettings with connection + 802-11-wireless + ipv4 + ipv6, GetSecrets).
+        let settings_props = get_all(&mut svc, next_serial(), NM_SETTINGS_PATH, NM_SETTINGS_IFACE);
+        assert_eq!(
+            settings_props.get("Hostname"),
+            Some(&DbusVal::Str("localhost".to_string()))
+        );
+        let list_reply = call_ok(
+            &mut svc,
+            next_serial(),
+            NM_SETTINGS_PATH,
+            NM_SETTINGS_IFACE,
+            "ListConnections",
+            None,
+            vec![],
+        );
+        let mut lr = DbusReader::new(&list_reply.body, list_reply.endian);
+        let conn_paths = lr.read_array(4, |r| r.get_str()).unwrap();
+        assert!(!conn_paths.is_empty());
+
+        let conn_path = &conn_paths[0];
+        let _ = get_all(&mut svc, next_serial(), conn_path, NM_SETTINGS_CONN_IFACE);
+        let _ = get_one(&mut svc, next_serial(), conn_path, NM_SETTINGS_CONN_IFACE, "Unsaved");
+        let gs = call_ok(
+            &mut svc,
+            next_serial(),
+            conn_path,
+            NM_SETTINGS_CONN_IFACE,
+            "GetSettings",
+            None,
+            vec![],
+        );
+        let mut gsr = DbusReader::new(&gs.body, gs.endian);
+        let nested = gsr.get_nested_settings().unwrap();
+        assert!(nested.contains_key("connection"));
+        assert!(nested.contains_key("802-11-wireless"));
+        assert!(nested.contains_key("ipv4"));
+        assert!(nested.contains_key("ipv6"));
+
+        let mut sec_w = DbusWriter::new_le();
+        sec_w.put_str("802-11-wireless-security");
+        let _ = call_ok(
+            &mut svc,
+            next_serial(),
+            conn_path,
+            NM_SETTINGS_CONN_IFACE,
+            "GetSecrets",
+            Some("s"),
+            sec_w.finish(),
+        );
+
+        // 5. DnsManager & AgentManager (used by kded6 networkmanagement module).
+        let dns_all = get_all(&mut svc, next_serial(), NM_DNS_MGR_PATH, NM_DNS_MGR_IFACE);
+        assert_eq!(
+            dns_all.get("Mode"),
+            Some(&DbusVal::Str("default".to_string()))
+        );
+        let mut reg_w = DbusWriter::new_le();
+        reg_w.put_str("org.kde.plasma.networkmanagement");
+        reg_w.put_u32(1);
+        let _ = call_ok(
+            &mut svc,
+            next_serial(),
+            NM_AGENT_MGR_PATH,
+            NM_AGENT_MGR_IFACE,
+            "RegisterWithCapabilities",
+            Some("su"),
+            reg_w.finish(),
+        );
+        let _ = call_ok(
+            &mut svc,
+            next_serial(),
+            NM_AGENT_MGR_PATH,
+            NM_AGENT_MGR_IFACE,
+            "Unregister",
+            None,
+            vec![],
+        );
+
+        // 6. Introspect across hierarchy returns valid XML with expected interfaces.
+        for (path, needle) in [
+            ("/", "name=\"org\""),
+            ("/org", "name=\"freedesktop\""),
+            ("/org/freedesktop", DBUS_OBJMGR_IFACE),
+            (NM_PATH, NM_IFACE),
+            (NM_WIFI_DEVICE_PATH, NM_WIRELESS_IFACE),
+            (NM_ETH_DEVICE_PATH, NM_WIRED_IFACE),
+            (NM_VPN_DEVICE_PATH, NM_TUN_IFACE),
+            (NM_SETTINGS_PATH, NM_SETTINGS_IFACE),
+            (conn_path.as_str(), NM_SETTINGS_CONN_IFACE),
+            ("/org/freedesktop/NetworkManager/AccessPoint/1", NM_AP_IFACE),
+            (active_paths[0].as_str(), NM_ACTIVE_CONN_IFACE),
+            (NM_WIFI_IP4_CONFIG_PATH, NM_IP4_CONFIG_IFACE),
+            (NM_AGENT_MGR_PATH, NM_AGENT_MGR_IFACE),
+            (NM_DNS_MGR_PATH, NM_DNS_MGR_IFACE),
+        ] {
+            let reply = call_ok(
+                &mut svc,
+                next_serial(),
+                path,
+                DBUS_INTROSPECT_IFACE,
+                "Introspect",
+                None,
+                vec![],
+            );
+            let mut r = DbusReader::new(&reply.body, reply.endian);
+            let xml = r.get_str().unwrap();
+            assert!(
+                xml.contains(needle),
+                "Introspect({path}) missing '{needle}': {xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_methods_paths_interfaces_and_malformed_frames_always_reply_error() {
+        let backend = Arc::new(MockWifiBackend::with_sample_environment());
+        let mut svc = NetworkManagerService::new(backend);
+
+        let cases = [
+            (NM_PATH, NM_IFACE, "NonExistentMethod", None, vec![]),
+            ("/org/freedesktop/NetworkManager/NoSuchPath", NM_IFACE, "GetDevices", None, vec![]),
+            (NM_PATH, "org.freedesktop.NetworkManager.NoSuchIface", "Foo", None, vec![]),
+            (NM_PATH, DBUS_PEER_IFACE, "UnknownPeerMethod", None, vec![]),
+            (NM_PATH, DBUS_PROPS_IFACE, "UnknownPropsMethod", None, vec![]),
+            (NM_PATH, DBUS_PROPS_IFACE, "Get", Some("ss"), vec![]),
+            (NM_PATH, DBUS_PROPS_IFACE, "GetAll", Some("s"), vec![]),
+            (NM_PATH, DBUS_PROPS_IFACE, "Set", Some("ssv"), vec![]),
+            ("/org/freedesktop/NetworkManager/Settings/999", NM_SETTINGS_CONN_IFACE, "GetSettings", None, vec![]),
+            ("/org/freedesktop/NetworkManager/Settings/999", NM_SETTINGS_CONN_IFACE, "GetSecrets", None, vec![]),
+            (NM_PATH, NM_IFACE, "ActivateConnection", Some("ooo"), vec![]),
+            (NM_PATH, NM_IFACE, "AddAndActivateConnection", Some("a{sa{sv}}oo"), vec![]),
+            (NM_PATH, NM_IFACE, "DeactivateConnection", Some("o"), vec![]),
+        ];
+
+        for (idx, (path, iface, member, sig, body)) in cases.into_iter().enumerate() {
+            let serial = 500 + idx as u32;
+            let req = DbusMessage::method_call(serial, path, iface, member, sig, body);
+            let replies = svc.handle_message(&req);
+            assert_eq!(
+                replies.len(),
+                1,
+                "method call {path} {iface}.{member} must produce exactly one reply"
+            );
+            assert_eq!(replies[0].msg_type, MSG_TYPE_ERROR);
+            assert_eq!(replies[0].reply_serial, Some(serial));
+            assert!(replies[0].error_name.is_some());
+        }
+
+        // Unknown property on valid object/interface returns Error.
+        let mut pw = DbusWriter::new_le();
+        pw.put_str(NM_IFACE);
+        pw.put_str("NoSuchProperty");
+        let prop_req = DbusMessage::method_call(600, NM_PATH, DBUS_PROPS_IFACE, "Get", Some("ss"), pw.finish());
+        let prop_rep = svc.handle_message(&prop_req);
+        assert_eq!(prop_rep.len(), 1);
+        assert_eq!(prop_rep[0].msg_type, MSG_TYPE_ERROR);
+        assert_eq!(prop_rep[0].error_name.as_deref(), Some(ERR_UNKNOWN_PROPERTY));
+
+        // FLAG_NO_REPLY_EXPECTED suppresses error/return frames.
+        let mut noreply = DbusMessage::method_call(601, NM_PATH, NM_IFACE, "NoSuchMethod", None, vec![]);
+        noreply.flags = FLAG_NO_REPLY_EXPECTED;
+        assert!(svc.handle_message(&noreply).is_empty());
+
+        // Malformed wire frame with valid fixed header still produces an Error reply frame.
+        let mut raw = DbusMessage::method_call(602, NM_PATH, NM_IFACE, "GetDevices", None, vec![]).encode();
+        // Corrupt header fields byte length to force decode failure while keeping fixed header intact.
+        raw[12..16].copy_from_slice(&0xffff_u32.to_le_bytes());
+        assert!(DbusMessage::decode(&raw).is_err());
+        let err_raw = error_reply_for_raw_call(&raw, ERR_INVALID_ARGS, "corrupt").unwrap();
+        let err_msg = DbusMessage::decode(&err_raw).unwrap();
+        assert_eq!(err_msg.msg_type, MSG_TYPE_ERROR);
+        assert_eq!(err_msg.reply_serial, Some(602));
+        assert_eq!(err_msg.error_name.as_deref(), Some(ERR_INVALID_ARGS));
+    }
+
+    struct AsyncScanMockBackend {
+        inner: MockWifiBackend,
+        scan_delay: std::time::Duration,
+        subscribers: Arc<Mutex<Vec<mpsc::Sender<WifiEvent>>>>,
+    }
+
+    impl AsyncScanMockBackend {
+        fn new(scan_delay: std::time::Duration) -> Self {
+            Self {
+                inner: MockWifiBackend::with_sample_environment(),
+                scan_delay,
+                subscribers: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl WifiBackend for AsyncScanMockBackend {
+        fn snapshot(&self) -> WifiState {
+            self.inner.snapshot()
+        }
+
+        fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
+            std::thread::sleep(self.scan_delay);
+            self.inner.request_scan()
+        }
+
+        fn request_scan_async(&self) -> Result<Option<Vec<AccessPointInfo>>, WifiError> {
+            let delay = self.scan_delay;
+            let subs = Arc::clone(&self.subscribers);
+            let mut aps = self.inner.snapshot().access_points;
+            aps.push(AccessPointInfo::new(
+                "AsyncFound-6G",
+                "AA:BB:CC:DD:EE:FF",
+                -58,
+                5955,
+                1_201_000,
+                WifiSecurity::Wpa3Sae,
+            ));
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                subs.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|tx| tx.send(WifiEvent::ScanCompleted(aps.clone())).is_ok());
+            });
+            Ok(None)
+        }
+
+        fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
+            self.inner.set_wireless_enabled(enabled)
+        }
+
+        fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError> {
+            self.inner.associate(ssid, password)
+        }
+
+        fn disassociate(&self) -> Result<WifiState, WifiError> {
+            self.inner.disassociate()
+        }
+
+        fn saved_profiles(&self) -> Vec<SavedProfile> {
+            self.inner.saved_profiles()
+        }
+
+        fn check_connectivity(&self) -> NetworkConnectivity {
+            self.inner.check_connectivity()
+        }
+
+        fn start_observing(&self, tx: mpsc::Sender<WifiEvent>) -> Result<WifiObserverGuard, WifiError> {
+            self.subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(tx);
+            Ok(WifiObserverGuard::noop())
+        }
+    }
+
+    #[test]
+    fn async_request_scan_returns_immediately_without_blocking_subsequent_calls() {
+        let backend = Arc::new(AsyncScanMockBackend::new(std::time::Duration::from_millis(200)));
+        let (tx, rx) = mpsc::channel();
+        let _guard = backend.start_observing(tx).unwrap();
+        let mut svc = NetworkManagerService::new(Arc::clone(&backend));
+
+        let mut scan_body = DbusWriter::new_le();
+        scan_body.put_array(8, |_| {});
+        let scan_req = DbusMessage::method_call(
+            700,
+            NM_WIFI_DEVICE_PATH,
+            NM_WIRELESS_IFACE,
+            "RequestScan",
+            Some("a{sv}"),
+            scan_body.finish(),
+        );
+        let t0 = std::time::Instant::now();
+        let replies = svc.handle_message(&scan_req);
+        let elapsed = t0.elapsed();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "RequestScan must return immediately, took {elapsed:?}"
+        );
+
+        // Synchronous Settings.Connections Get immediately after RequestScan must not wait.
+        let mut pw = DbusWriter::new_le();
+        pw.put_str(NM_SETTINGS_IFACE);
+        pw.put_str("Connections");
+        let get_req = DbusMessage::method_call(
+            701,
+            NM_SETTINGS_PATH,
+            DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            pw.finish(),
+        );
+        let get_rep = svc.handle_message(&get_req);
+        assert_eq!(get_rep[0].msg_type, MSG_TYPE_METHOD_RETURN);
+
+        // Background scan completes and emits AccessPointAdded + PropertiesChanged (LastScan bumped).
+        let evt = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let sigs = svc.handle_backend_event(evt);
+        assert!(sigs.iter().any(|s| s.member.as_deref() == Some("AccessPointAdded")));
+        assert!(sigs.iter().any(|s| {
+            s.path.as_deref() == Some(NM_WIFI_DEVICE_PATH)
+                && s.member.as_deref() == Some("PropertiesChanged")
+        }));
+        assert!(svc.last_scan_ms >= 1);
     }
 }

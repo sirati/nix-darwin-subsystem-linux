@@ -260,9 +260,23 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend>(
                 }
             };
             #[cfg(target_os = "macos")]
-            let replies = objc2::rc::autoreleasepool(|_| dispatch())?;
+            let dispatch_res = objc2::rc::autoreleasepool(|_| dispatch());
             #[cfg(not(target_os = "macos"))]
-            let replies = dispatch()?;
+            let dispatch_res = dispatch();
+            let replies = match dispatch_res {
+                Ok(replies) => replies,
+                Err(err) => {
+                    // Never drop a method call or terminate the system-bus hardware daemon on a
+                    // malformed frame; synthesize an immediate D-Bus Error reply if expected.
+                    nm::error_reply_for_raw_call(
+                        &raw,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &err.to_string(),
+                    )
+                    .into_iter()
+                    .collect()
+                }
+            };
             for reply in replies {
                 if raw[2] & 1 == 0 || reply[1] == nm::MSG_TYPE_SIGNAL {
                     socket.write_all(&reply)?;
@@ -428,6 +442,65 @@ mod tests {
         wifi_backend.inject_connectivity(nm::NetworkConnectivity::Full, true, false);
         let nm_sig = nm::DbusMessage::decode(&frame(&client)?)?;
         assert_eq!(nm_sig.msg_type, nm::MSG_TYPE_SIGNAL);
+
+        drop(blue);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn malformed_method_call_replies_with_error_without_killing_serve() -> io::Result<()> {
+        let (mut client, network) = UnixStream::pair()?;
+        let (blue, bluetooth) = UnixStream::pair()?;
+        for socket in [&client, &blue] {
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        }
+        let worker = thread::spawn(move || {
+            serve(
+                [network, bluetooth],
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+            )
+        });
+
+        // Build a framed MethodCall with an unsupported header field signature so decode() fails
+        // while frame() succeeds, verifying serve() returns an Error reply and stays alive.
+        let mut bad_fields = nm::DbusWriter::new_le();
+        bad_fields.put_u8(99); // unknown header field code
+        bad_fields.put_sig("(yy)"); // unsupported tuple signature for DbusReader::get_typed
+        bad_fields.put_u8(1);
+        bad_fields.put_u8(2);
+        let fields_bytes = bad_fields.finish();
+        let padded_fields_len = fields_bytes.len().next_multiple_of(8);
+        let mut bad_raw = Vec::new();
+        bad_raw.extend_from_slice(&[b'l', nm::MSG_TYPE_METHOD_CALL, 0, 1]);
+        bad_raw.extend_from_slice(&0u32.to_le_bytes()); // body len = 0
+        bad_raw.extend_from_slice(&42u32.to_le_bytes()); // serial = 42
+        bad_raw.extend_from_slice(&(fields_bytes.len() as u32).to_le_bytes());
+        bad_raw.extend_from_slice(&fields_bytes);
+        bad_raw.resize(16 + padded_fields_len, 0);
+
+        client.write_all(&bad_raw)?;
+        let err_reply = nm::DbusMessage::decode(&frame(&client)?)?;
+        assert_eq!(err_reply.msg_type, nm::MSG_TYPE_ERROR);
+        assert_eq!(err_reply.reply_serial, Some(42));
+        assert_eq!(
+            err_reply.error_name.as_deref(),
+            Some("org.freedesktop.DBus.Error.InvalidArgs")
+        );
+
+        // Verify serve() is still alive and serves subsequent normal calls cleanly.
+        let ping = nm::DbusMessage::method_call(
+            43,
+            nm::NM_PATH,
+            nm::DBUS_PEER_IFACE,
+            "Ping",
+            None,
+            vec![],
+        );
+        client.write_all(&ping.encode())?;
+        let ok_reply = nm::DbusMessage::decode(&frame(&client)?)?;
+        assert_eq!(ok_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(ok_reply.reply_serial, Some(43));
 
         drop(blue);
         worker.join().unwrap()
