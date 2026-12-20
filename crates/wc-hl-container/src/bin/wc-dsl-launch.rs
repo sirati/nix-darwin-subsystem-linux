@@ -33,6 +33,7 @@ use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const DEFAULT_RESOLV_CONF: &str = "nameserver 1.1.1.1\nnameserver 8.8.8.8\n";
+const DEFAULT_LOCALTIME_PATH: &str = "/etc/localtime";
 const RESOLV_SOURCES: &[&str] = &["/private/var/run/resolv.conf", "/etc/resolv.conf"];
 const SCUTIL_BIN: &str = "/usr/sbin/scutil";
 const STORE_PREFIX: &str = "/nix/store/";
@@ -416,6 +417,7 @@ struct GnomeContainerConfig {
     guest_path: String,
     gnome_data_dirs: String,
     gnome_config_dirs: String,
+    gnome_icon_dirs: String,
     gio_extra_modules: String,
     gi_typelib_path: String,
     gsettings_overrides_dir: String,
@@ -437,6 +439,7 @@ impl GnomeContainerConfig {
         let mut guest_path = None;
         let mut gnome_data_dirs = String::new();
         let mut gnome_config_dirs = String::new();
+        let mut gnome_icon_dirs = String::new();
         let mut gio_extra_modules = String::new();
         let mut gi_typelib_path = String::new();
         let mut gsettings_overrides_dir = String::new();
@@ -469,6 +472,7 @@ impl GnomeContainerConfig {
                 "guest_path" => guest_path = Some(val.to_owned()),
                 "gnome_data_dirs" => gnome_data_dirs = val.to_owned(),
                 "gnome_config_dirs" => gnome_config_dirs = val.to_owned(),
+                "gnome_icon_dirs" => gnome_icon_dirs = val.to_owned(),
                 "gio_extra_modules" => gio_extra_modules = val.to_owned(),
                 "gi_typelib_path" => gi_typelib_path = val.to_owned(),
                 "gsettings_overrides_dir" => gsettings_overrides_dir = val.to_owned(),
@@ -508,6 +512,7 @@ impl GnomeContainerConfig {
             guest_path: req_str(guest_path, "guest_path")?,
             gnome_data_dirs,
             gnome_config_dirs,
+            gnome_icon_dirs,
             gio_extra_modules,
             gi_typelib_path,
             gsettings_overrides_dir,
@@ -1401,6 +1406,45 @@ fn map_guest_cwd(cwd: &Path, home: &Path, session: &Path) -> PathBuf {
     if allowed { mapped } else { home.to_path_buf() }
 }
 
+fn extract_iana_timezone(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let (_, after) = raw.rsplit_once("zoneinfo/")?;
+    let trimmed = after.trim_start_matches('/');
+    let zone = trimmed
+        .strip_prefix("posix/")
+        .or_else(|| trimmed.strip_prefix("right/"))
+        .unwrap_or(trimmed);
+    if zone.is_empty()
+        || zone.starts_with('/')
+        || zone.ends_with('/')
+        || zone.contains("..")
+        || zone.contains("//")
+    {
+        return None;
+    }
+    if !zone
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
+    {
+        return None;
+    }
+    Some(zone.to_owned())
+}
+
+/// Resolves the host's `/etc/localtime` file and extracts an IANA timezone name
+/// (e.g. `"Asia/Taipei"` from `/var/db/timezone/zoneinfo/Asia/Taipei`) when present.
+fn detect_host_timezone(localtime_path: &Path) -> Option<(PathBuf, Option<String>)> {
+    let resolved = fs::canonicalize(localtime_path).ok()?;
+    if !fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let iana = fs::read_link(localtime_path)
+        .ok()
+        .and_then(|target| extract_iana_timezone(&target))
+        .or_else(|| extract_iana_timezone(&resolved));
+    Some((resolved, iana))
+}
+
 fn join_bind(host: &Path, guest: &str, ro: bool) -> OsString {
     let mut spec = OsString::from(host.as_os_str());
     spec.push(":");
@@ -1553,6 +1597,7 @@ struct LaunchRequest<'a> {
     cwd: &'a Path,
     target: &'a LaunchTarget,
     resolv_sources: &'a [&'a Path],
+    localtime_path: &'a Path,
     ncpu: usize,
     store_prefix: &'a str,
 }
@@ -1574,7 +1619,11 @@ where
 
     let guest_runtime = format!("/run/user/{}", req.id.uid);
     let guest_cwd = map_guest_cwd(req.cwd, &req.id.home, req.session);
-    let binds = build_binds(&req.cfg.sysroot, req.session, &req.id.home, req.id.uid);
+    let mut binds = build_binds(&req.cfg.sysroot, req.session, &req.id.home, req.id.uid);
+    let host_tz = detect_host_timezone(req.localtime_path);
+    if let Some((ref localtime_src, _)) = host_tz {
+        binds.push(join_bind(localtime_src, "/etc/localtime", true));
+    }
     let guest_cmd = resolve_guest_command(req.target, req.cfg, &req.id.home, req.store_prefix)?;
     let socket_updates = probe_session_sockets(req.session, req.id.uid, &env_get);
 
@@ -1671,8 +1720,17 @@ where
         .env("HL_BINFMT_MIRROR_ROOT", req.session.join("binfmt"))
         .env("HL_ELF_TRAMPOLINE", &req.cfg.trampoline_bin)
         .env("HL_HOST_PATH", host_path)
+        .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("SSL_CERT_DIR", "/etc/ssl/certs")
         .env("SV_DRM_NODE", "/dev/dri/renderD128")
         .env("PATH", &req.cfg.guest_path);
+
+    if non_empty("TZ").is_none()
+        && let Some((_, Some(iana_tz))) = host_tz
+    {
+        cmd.env("TZ", iana_tz);
+    }
 
     for (key, val) in socket_updates {
         cmd.env(key, val);
@@ -1758,6 +1816,7 @@ struct KdeLaunchRequest<'a> {
     session: &'a Path,
     command: &'a [OsString],
     resolv_sources: &'a [&'a Path],
+    localtime_path: &'a Path,
     scutil_bin: Option<&'a Path>,
     ncpu: usize,
 }
@@ -1818,6 +1877,11 @@ where
         join_bind(&req.cfg.sysroot.join("bin"), "/bin", true),
         OsString::from("/nix/store:/nix/store:ro"),
     ];
+
+    let host_tz = detect_host_timezone(req.localtime_path);
+    if let Some((ref localtime_src, _)) = host_tz {
+        binds.push(join_bind(localtime_src, "/etc/localtime", true));
+    }
 
     let waycompose_host_dir = kde_root.join("run/waycompose-host");
     for ep in KDE_HOST_ENDPOINTS {
@@ -1952,8 +2016,17 @@ where
         )
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
+        .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("SSL_CERT_DIR", "/etc/ssl/certs")
         .env("SV_DRM_NODE", "/dev/dri/renderD128")
         .env("PATH", &req.cfg.guest_path);
+
+    if non_empty("TZ").is_none()
+        && let Some((_, Some(iana_tz))) = host_tz
+    {
+        cmd.env("TZ", iana_tz);
+    }
 
     if has_pulse {
         cmd.env("PULSE_SERVER", format!("unix:{guest_runtime}/pulse/native"))
@@ -2103,6 +2176,7 @@ struct GnomeLaunchRequest<'a> {
     session: &'a Path,
     command: &'a [OsString],
     resolv_sources: &'a [&'a Path],
+    localtime_path: &'a Path,
     scutil_bin: Option<&'a Path>,
     ncpu: usize,
 }
@@ -2177,6 +2251,11 @@ where
         OsString::from("/nix/store:/nix/store:ro"),
     ];
 
+    let host_tz = detect_host_timezone(req.localtime_path);
+    if let Some((ref localtime_src, _)) = host_tz {
+        binds.push(join_bind(localtime_src, "/etc/localtime", true));
+    }
+
     let waycompose_host_dir = gnome_root.join("run/waycompose-host");
     for ep in GNOME_HOST_ENDPOINTS {
         let ep_src = req.session.join(ep);
@@ -2217,6 +2296,11 @@ where
         .unwrap_or_default();
     let terminfo_dirs =
         join_colon_paths(&["/usr/share/terminfo", req.cfg.native_terminfo_dir.as_str()]);
+    let xcursor_path = join_colon_paths(&[
+        "/home/user/.local/share/icons",
+        req.cfg.gnome_icon_dirs.as_str(),
+        "/usr/share/icons",
+    ]);
     let xdg_session_id = resolve_gnome_session_id(&gnome_root, env_get("XDG_SESSION_ID"));
     let systemd_unit_path = format!("{guest_runtime}/systemd/user:/etc/systemd/user:/usr/lib/systemd/user");
 
@@ -2262,6 +2346,7 @@ where
             "NIX_GSETTINGS_OVERRIDES_DIR",
             &req.cfg.gsettings_overrides_dir,
         )
+        .env("XCURSOR_PATH", xcursor_path)
         .env(
             "XCURSOR_THEME",
             non_empty("XCURSOR_THEME").unwrap_or_else(|| OsString::from("Adwaita")),
@@ -2312,6 +2397,7 @@ where
         .env("WIREPLUMBER_CONFIG_DIR", &req.cfg.wireplumber_config_dir)
         .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
         .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("SSL_CERT_DIR", "/etc/ssl/certs")
         .env("TERMINFO_DIRS", terminfo_dirs)
         .env(
             "TERM",
@@ -2388,6 +2474,12 @@ where
             .env("PULSE_COOKIE", format!("{guest_runtime}/pulse/cookie"));
     } else {
         cmd.env_remove("PULSE_SERVER").env_remove("PULSE_COOKIE");
+    }
+
+    if non_empty("TZ").is_none()
+        && let Some((_, Some(iana_tz))) = host_tz
+    {
+        cmd.env("TZ", iana_tz);
     }
 
     Ok(cmd)
@@ -2481,6 +2573,7 @@ fn run() -> Result<(), (u8, String)> {
                 cwd: &cwd,
                 target: &target,
                 resolv_sources: &resolv_sources,
+                localtime_path: Path::new(DEFAULT_LOCALTIME_PATH),
                 ncpu: host_cpu_count(),
                 store_prefix: STORE_PREFIX,
             };
@@ -2513,6 +2606,7 @@ fn run() -> Result<(), (u8, String)> {
                 session: &session,
                 command: &command,
                 resolv_sources: &resolv_sources,
+                localtime_path: Path::new(DEFAULT_LOCALTIME_PATH),
                 scutil_bin: Some(Path::new(SCUTIL_BIN)),
                 ncpu: host_cpu_count(),
             };
@@ -2546,6 +2640,7 @@ fn run() -> Result<(), (u8, String)> {
                 session: &session,
                 command: &command,
                 resolv_sources: &resolv_sources,
+                localtime_path: Path::new(DEFAULT_LOCALTIME_PATH),
                 scutil_bin: Some(Path::new(SCUTIL_BIN)),
                 ncpu: host_cpu_count(),
             };
@@ -3094,6 +3189,7 @@ native_terminfo_dir=/nix/store/nc/share/terminfo
 
         let target = LaunchTarget::Command(vec![OsString::from("uname"), OsString::from("-a")]);
         let store_prefix = format!("{}/", store_bin.parent().unwrap().display());
+        let missing_localtime = dir.path().join("no-localtime");
         let req = LaunchRequest {
             cfg: &cfg,
             id: &id,
@@ -3101,6 +3197,7 @@ native_terminfo_dir=/nix/store/nc/share/terminfo
             cwd: Path::new("/private/tmp/work"),
             target: &target,
             resolv_sources: &[],
+            localtime_path: &missing_localtime,
             ncpu: 6,
             store_prefix: &store_prefix,
         };
@@ -3438,12 +3535,14 @@ resolver #1
             OsString::from("/nix/store/sd/bin/systemctl"),
             OsString::from("--version"),
         ];
+        let missing_localtime = dir.path().join("no-localtime");
         let req = KdeLaunchRequest {
             cfg: &cfg,
             id: &id,
             session: &session,
             command: &cmd_args,
             resolv_sources: &[],
+            localtime_path: &missing_localtime,
             scutil_bin: None,
             ncpu: 6,
         };
@@ -3692,12 +3791,14 @@ resolver #1
             OsString::from("--user"),
             OsString::from("--unit=waycompose-desktop.target"),
         ];
+        let missing_localtime = dir.path().join("no-localtime");
         let req = KdeLaunchRequest {
             cfg: &cfg,
             id: &id,
             session: &session,
             command: &cmd_args,
             resolv_sources: &[],
+            localtime_path: &missing_localtime,
             scutil_bin: None,
             ncpu: 6,
         };
@@ -3982,12 +4083,14 @@ resolver #1
             OsString::from("/nix/store/gs/bin/gnome-session"),
             OsString::from("--session=gnome"),
         ];
+        let missing_localtime = dir.path().join("no-localtime");
         let req = GnomeLaunchRequest {
             cfg: &cfg,
             id: &id,
             session: &session,
             command: &cmd_args,
             resolv_sources: &[],
+            localtime_path: &missing_localtime,
             scutil_bin: None,
             ncpu: 4,
         };
@@ -4168,6 +4271,234 @@ resolver #1
         assert!(
             no_wl_stdout.contains("WAYLAND_DISPLAY=UNSET\n"),
             "{no_wl_stdout}"
+        );
+    }
+
+    #[test]
+    fn detect_host_timezone_resolves_symlinks_and_extracts_iana_names() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("tz-detect");
+        let taipei = dir.path().join("var/db/timezone/zoneinfo/Asia/Taipei");
+        let berlin = dir.path().join("nix/store/tz/share/zoneinfo/Europe/Berlin");
+        let buenos_aires = dir
+            .path()
+            .join("usr/share/zoneinfo/America/Argentina/Buenos_Aires");
+        let posix_ny = dir.path().join("usr/share/zoneinfo/posix/America/New_York");
+        let plain = dir.path().join("plain-localtime");
+        for f in [&taipei, &berlin, &buenos_aires, &posix_ny, &plain] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b"TZif2").unwrap();
+        }
+
+        // macOS-style /etc/localtime -> /var/db/timezone/zoneinfo/Asia/Taipei.
+        let mac_link = dir.path().join("mac-localtime");
+        symlink(&taipei, &mac_link).unwrap();
+        let (resolved, iana) = detect_host_timezone(&mac_link).unwrap();
+        assert_eq!(resolved, fs::canonicalize(&taipei).unwrap());
+        assert_eq!(iana.as_deref(), Some("Asia/Taipei"));
+
+        // Chained NixOS-style symlink: localtime -> static-localtime -> .../zoneinfo/Europe/Berlin.
+        let static_link = dir.path().join("static-localtime");
+        let nix_link = dir.path().join("nix-localtime");
+        symlink(&berlin, &static_link).unwrap();
+        symlink(&static_link, &nix_link).unwrap();
+        let (resolved, iana) = detect_host_timezone(&nix_link).unwrap();
+        assert_eq!(resolved, fs::canonicalize(&berlin).unwrap());
+        assert_eq!(iana.as_deref(), Some("Europe/Berlin"));
+
+        // Three-component IANA zone and posix/ prefix stripping.
+        let ba_link = dir.path().join("ba-localtime");
+        symlink(&buenos_aires, &ba_link).unwrap();
+        assert_eq!(
+            detect_host_timezone(&ba_link).unwrap().1.as_deref(),
+            Some("America/Argentina/Buenos_Aires")
+        );
+
+        let posix_link = dir.path().join("posix-localtime");
+        symlink(&posix_ny, &posix_link).unwrap();
+        assert_eq!(
+            detect_host_timezone(&posix_link).unwrap().1.as_deref(),
+            Some("America/New_York")
+        );
+
+        // Regular file without zoneinfo/ still returns resolved path with iana = None.
+        let (resolved, iana) = detect_host_timezone(&plain).unwrap();
+        assert_eq!(resolved, fs::canonicalize(&plain).unwrap());
+        assert_eq!(iana, None);
+
+        // Missing path, dangling symlink, and directory all return None.
+        assert_eq!(detect_host_timezone(&dir.path().join("missing")), None);
+        let dangling = dir.path().join("dangling-localtime");
+        symlink(dir.path().join("zoneinfo/Asia/Taipei"), &dangling).unwrap();
+        assert_eq!(detect_host_timezone(&dangling), None);
+        assert_eq!(detect_host_timezone(dir.path()), None);
+    }
+
+    #[test]
+    fn kde_ssl_env_gnome_xcursor_path_and_timezone_passthrough() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("ssl-tz-cursor");
+        let home = dir.path().join("home");
+        let session = dir.path().join("session");
+        let sysroot = dir.path().join("sysroot");
+        let ca_bundle = dir.path().join("ca-bundle.crt");
+        let taipei = dir.path().join("var/db/timezone/zoneinfo/Asia/Taipei");
+        let localtime = dir.path().join("etc-localtime");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(sysroot.join("etc")).unwrap();
+        fs::create_dir_all(taipei.parent().unwrap()).unwrap();
+        fs::write(&ca_bundle, b"FAKE CERT\n").unwrap();
+        fs::write(&taipei, b"TZif2").unwrap();
+        symlink(&taipei, &localtime).unwrap();
+        fs::write(sysroot.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        fs::write(sysroot.join("etc/group"), "root:x:0:\n").unwrap();
+        fs::write(sysroot.join("etc/shadow"), "root:!:20000:0:99999:7:::\n").unwrap();
+
+        let fake_hl = dir.path().join("fake-hl");
+        fs::write(
+            &fake_hl,
+            "#!/bin/sh\n\
+             printf 'SSL_CERT_FILE=%s\\n' \"${SSL_CERT_FILE:-UNSET}\"\n\
+             printf 'NIX_SSL_CERT_FILE=%s\\n' \"${NIX_SSL_CERT_FILE:-UNSET}\"\n\
+             printf 'SSL_CERT_DIR=%s\\n' \"${SSL_CERT_DIR:-UNSET}\"\n\
+             printf 'XCURSOR_PATH=%s\\n' \"${XCURSOR_PATH:-UNSET}\"\n\
+             printf 'TZ=%s\\n' \"${TZ:-UNSET}\"\n\
+             for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\"; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_hl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let id = UserIdentity {
+            // SAFETY: `geteuid` is thread-safe and always succeeds.
+            uid: unsafe { libc::geteuid() },
+            // SAFETY: `getegid` is thread-safe and always succeeds.
+            gid: unsafe { libc::getegid() },
+            user: "tester".to_owned(),
+            group: "staff".to_owned(),
+            home: home.clone(),
+        };
+        let resolved_taipei = fs::canonicalize(&taipei).unwrap();
+        let expected_tz_bind = format!("ARG:{}:/etc/localtime:ro\n", resolved_taipei.display());
+
+        // 1. KDE container: SSL env vars + /etc/localtime bind + TZ auto-detected.
+        let kde_cfg = KdeContainerConfig::parse(&sample_kde_config_text(&fake_hl, &sysroot)).unwrap();
+        let cmd_args = vec![OsString::from("/bin/true")];
+        let kde_req = KdeLaunchRequest {
+            cfg: &kde_cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            localtime_path: &localtime,
+            scutil_bin: None,
+            ncpu: 4,
+        };
+        let mut kde_cmd_auto = prepare_kde_container_command(&kde_req, |_| None).unwrap();
+        let kde_out = String::from_utf8(kde_cmd_auto.output().unwrap().stdout).unwrap();
+        assert!(
+            kde_out.contains("SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"),
+            "{kde_out}"
+        );
+        assert!(
+            kde_out.contains("NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"),
+            "{kde_out}"
+        );
+        assert!(kde_out.contains("SSL_CERT_DIR=/etc/ssl/certs\n"), "{kde_out}");
+        assert!(kde_out.contains("TZ=Asia/Taipei\n"), "{kde_out}");
+        assert!(kde_out.contains(&expected_tz_bind), "{kde_out}");
+
+        // Explicit TZ in caller env is preserved, while /etc/localtime is still bound.
+        let mut kde_cmd_override = prepare_kde_container_command(&kde_req, |k| {
+            (k == "TZ").then(|| OsString::from("America/Los_Angeles"))
+        })
+        .unwrap();
+        kde_cmd_override.env("TZ", "America/Los_Angeles");
+        let kde_ov_out = String::from_utf8(kde_cmd_override.output().unwrap().stdout).unwrap();
+        assert!(kde_ov_out.contains("TZ=America/Los_Angeles\n"), "{kde_ov_out}");
+        assert!(kde_ov_out.contains(&expected_tz_bind), "{kde_ov_out}");
+
+        // 2. GNOME container: XCURSOR_PATH with gnome_icon_dirs + SSL_CERT_DIR + TZ + bind.
+        let gnome_text = format!(
+            "{}gnome_icon_dirs=/nix/store/adwaita/share/icons\n",
+            sample_gnome_config_text(&fake_hl, &sysroot, &ca_bundle)
+        );
+        let gnome_cfg = GnomeContainerConfig::parse(&gnome_text).unwrap();
+        assert_eq!(gnome_cfg.gnome_icon_dirs, "/nix/store/adwaita/share/icons");
+        let gnome_req = GnomeLaunchRequest {
+            cfg: &gnome_cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            localtime_path: &localtime,
+            scutil_bin: None,
+            ncpu: 4,
+        };
+        let mut gnome_cmd = prepare_gnome_container_command(&gnome_req, |_| None).unwrap();
+        let gnome_out = String::from_utf8(gnome_cmd.output().unwrap().stdout).unwrap();
+        assert!(
+            gnome_out.contains(
+                "XCURSOR_PATH=/home/user/.local/share/icons:/nix/store/adwaita/share/icons:/usr/share/icons\n"
+            ),
+            "{gnome_out}"
+        );
+        assert!(
+            gnome_out.contains("SSL_CERT_DIR=/etc/ssl/certs\n"),
+            "{gnome_out}"
+        );
+        assert!(gnome_out.contains("TZ=Asia/Taipei\n"), "{gnome_out}");
+        assert!(gnome_out.contains(&expected_tz_bind), "{gnome_out}");
+
+        // Omitting gnome_icon_dirs still defaults cleanly without leading/double colons.
+        let gnome_cfg_default =
+            GnomeContainerConfig::parse(&sample_gnome_config_text(&fake_hl, &sysroot, &ca_bundle))
+                .unwrap();
+        assert_eq!(gnome_cfg_default.gnome_icon_dirs, "");
+        let gnome_req_default = GnomeLaunchRequest {
+            cfg: &gnome_cfg_default,
+            ..gnome_req
+        };
+        let mut gnome_cmd_default =
+            prepare_gnome_container_command(&gnome_req_default, |_| None).unwrap();
+        let gnome_default_out =
+            String::from_utf8(gnome_cmd_default.output().unwrap().stdout).unwrap();
+        assert!(
+            gnome_default_out
+                .contains("XCURSOR_PATH=/home/user/.local/share/icons:/usr/share/icons\n"),
+            "{gnome_default_out}"
+        );
+
+        // 3. Host runner: timezone bind + TZ + SSL env.
+        let store_bin = dir.path().join("store/bin");
+        fs::create_dir_all(&store_bin).unwrap();
+        let host_cfg =
+            LaunchConfig::parse(&sample_config_text(&fake_hl, &sysroot, &store_bin)).unwrap();
+        let target = LaunchTarget::Command(vec![OsString::from("/bin/true")]);
+        let host_req = LaunchRequest {
+            cfg: &host_cfg,
+            id: &id,
+            session: &session,
+            cwd: &home,
+            target: &target,
+            resolv_sources: &[],
+            localtime_path: &localtime,
+            ncpu: 4,
+            store_prefix: STORE_PREFIX,
+        };
+        let mut host_cmd = prepare_host_command(&host_req, |_| None).unwrap();
+        let host_out = String::from_utf8(host_cmd.output().unwrap().stdout).unwrap();
+        assert!(host_out.contains("TZ=Asia/Taipei\n"), "{host_out}");
+        assert!(host_out.contains(&expected_tz_bind), "{host_out}");
+        assert!(
+            host_out.contains("SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n"),
+            "{host_out}"
+        );
+        assert!(
+            host_out.contains("SSL_CERT_DIR=/etc/ssl/certs\n"),
+            "{host_out}"
         );
     }
 }

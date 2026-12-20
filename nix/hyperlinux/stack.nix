@@ -758,7 +758,7 @@ let
     pname = "wc-hl-container-tools"; version = "0.1.0";
     src = project; cargoLock.lockFile = ../../Cargo.lock;
     cargoBuildFlags = [
-      "-p" "wc-hl-container" "--bin" "wc-hl-manager" "--bin" "wc-macos-hw-dbus"
+      "-p" "wc-hl-container" "--bin" "wc-hl-manager" "--bin" "wc-macos-hw-dbus" "--bin" "wc-macos-hw-helper"
       "--bin" "wc-elf-trampoline" "--bin" "wc-dsl-launch" "--bin" "wc-touchid-keyring"
       "-p" "wc-macos-window-bridge" "--bin" "wc-macos-window-bridge"
       "-p" "wc-net-broker" "--bin" "wc-net-broker" "--bin" "wc-net-iface"
@@ -766,14 +766,45 @@ let
     ];
     env = rustEnv; doCheck = false; dontStrip = true;
     installPhase = ''
-      mkdir -p "$out/bin"
+      mkdir -p "$out/bin" "$out/Applications/WaycomposeHardwareHelper.app/Contents/MacOS"
       release=target/aarch64-apple-darwin/release
-      cp "$release/wc-hl-manager" "$release/wc-elf-trampoline" "$release/wc-dsl-launch" "$release/wc-macos-hw-dbus" "$release/wc-touchid-keyring" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
+      cp "$release/wc-hl-manager" "$release/wc-elf-trampoline" "$release/wc-dsl-launch" "$release/wc-macos-hw-dbus" "$release/wc-macos-hw-helper" "$release/wc-touchid-keyring" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
         "$release/wc-net-broker" "$release/wc-net-iface" "$out/bin/"
+      cp "$release/wc-macos-hw-helper" "$out/Applications/WaycomposeHardwareHelper.app/Contents/MacOS/wc-macos-hw-helper"
+      ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$out/Applications/WaycomposeHardwareHelper.app/Contents/MacOS/wc-macos-hw-helper"
+      cat > "$out/Applications/WaycomposeHardwareHelper.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>wc-macos-hw-helper</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.waycompose.hardware-helper</string>
+  <key>CFBundleName</key>
+  <string>Waycompose Hardware Helper</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSLocationUsageDescription</key>
+  <string>Waycompose Hardware Helper provides macOS Location Services to Linux apps (GeoClue2) and reads Wi-Fi network names.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Waycompose Hardware Helper provides macOS Location Services to Linux apps (GeoClue2) and reads Wi-Fi network names.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Waycompose Hardware Helper shares macOS Bluetooth devices with Linux apps (BlueZ).</string>
+</dict>
+</plist>
+PLIST
       for program in "$out"/bin/*; do
         ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$program"
         ${pkgs.rcodesign}/bin/rcodesign sign "$program"
       done
+      ${pkgs.rcodesign}/bin/rcodesign sign "$out/Applications/WaycomposeHardwareHelper.app"
     '';
   };
   neoTestRunnerUi = t.stdenv.mkDerivation {

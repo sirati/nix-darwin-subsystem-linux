@@ -466,6 +466,7 @@ fn main() {
             initial_height: parsed.kms_size.1,
             title: parsed.kms_title.clone(),
             app_id: parsed.kms_app_id.clone(),
+            ..KmsPresenterConfig::default()
         };
         match KmsPresenter::spawn(wl_sock, cfg, daemon.drm(), daemon.evdev(), daemon.uevent()) {
             Ok(p) => p,

@@ -124,6 +124,8 @@ let
   guestCorePackages = [
     guestApps.glibc
     guestApps.ncurses
+    guestApps.cacert
+    guestApps.cacert.hashed
     guestApps.systemd
     guestApps.dbus
     guestApps.pipewire
@@ -253,6 +255,7 @@ let
         <allow send_destination="org.bluez"/>
         <allow send_destination="org.freedesktop.UPower"/>
         <allow send_destination="net.reactivated.Fprint"/>
+        <allow send_destination="org.freedesktop.GeoClue2"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -263,6 +266,7 @@ let
         <allow own="org.bluez"/>
         <allow own="org.freedesktop.UPower"/>
         <allow own="net.reactivated.Fprint"/>
+        <allow own="org.freedesktop.GeoClue2"/>
         <allow send_type="method_call"/>
       </policy>
     </busconfig>
@@ -292,7 +296,7 @@ let
       "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/fs/cgroup" \
       "$out/sys/bus/pci/devices" "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
       "$out/sys/devices/system/cpu" \
-      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/systemd/user" "$out/etc/profiles" "$out/etc/static" "$out/etc/pam.d" \
+      "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/pipewire" "$out/etc/ssl/certs" "$out/etc/pki/tls/certs" "$out/etc/systemd/user" "$out/etc/profiles" "$out/etc/static" "$out/etc/pam.d" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
       "$out/run/opengl-driver/share/vulkan/icd.d" \
       "$out/run/opengl-driver/lib/gbm" \
@@ -458,6 +462,11 @@ let
     group: files
     hosts: files dns
     EOF
+    ln -s ${guestApps.cacert.hashed}/etc/ssl/certs/* "$out/etc/ssl/certs/"
+    ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-certificates.crt"
+    ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-bundle.crt"
+    ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/cert.pem"
+    ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/pki/tls/certs/ca-bundle.crt"
     touch "$out/etc/passwd" "$out/etc/group" "$out/etc/resolv.conf"
     # systemd --user's manager_default_environment() unconditionally overwrites
     # PATH with Nixpkgs' defaultPathNormal (only systemd/bin) and unsets
@@ -474,6 +483,9 @@ let
     DefaultEnvironment="XDG_SESSION_CLASS=user"
     DefaultEnvironment="XDG_SESSION_TYPE=wayland"
     DefaultEnvironment="XDG_SESSION_DESKTOP=KDE"
+    DefaultEnvironment="SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+    DefaultEnvironment="NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+    DefaultEnvironment="SSL_CERT_DIR=/etc/ssl/certs"
     EOF
     cat > "$out/etc/systemd/user/basic.target" <<'EOF'
     [Unit]
@@ -705,7 +717,7 @@ let
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
     Environment=SHELL=/bin/bash
     Environment="PATH=${guestPath}"
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 200 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.systemd}/bin/systemctl --user set-environment WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock "PATH=${guestPath}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock "PATH=${guestPath}" || true; if [ -n "$USER" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "USER=$USER" "LOGNAME=$USER" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "USER=$USER" "LOGNAME=$USER" || true; fi; if [ -d "%t/pulse" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; fi; i=0; while [ $i -lt 100 ]; do out=$(${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.ActivityManager 2>/dev/null || true); case "$out" in *"boolean true"*) break;; esac; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.kdePackages.kservice}/bin/kbuildsycoca6 --noincremental || true'
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 200 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.systemd}/bin/systemctl --user set-environment WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock "PATH=${guestPath}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock "PATH=${guestPath}" || true; if [ -n "$USER" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "USER=$USER" "LOGNAME=$USER" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "USER=$USER" "LOGNAME=$USER" || true; fi; if [ -n "$TZ" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "TZ=$TZ" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "TZ=$TZ" || true; fi; if [ -d "%t/pulse" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; fi; i=0; while [ $i -lt 100 ]; do out=$(${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.ActivityManager 2>/dev/null || true); case "$out" in *"boolean true"*) break;; esac; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.kdePackages.kservice}/bin/kbuildsycoca6 --noincremental || true'
     ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.kdePackages.plasma-workspace}/bin/plasmashell --no-respawn 2>"%t/hl-plasmashell.log"'
     Restart=on-failure
     RestartSec=1s
@@ -1544,11 +1556,40 @@ let
         exit 1
       }
 
-      # Wait for both bus names before kded6 and the tray initialize their proxies.
+      # Wait for bus names before kded6 and the tray initialize their proxies.
+      # Sync the lightweight TCC sidecar .app into a stable Application Support
+      # path on macOS so Location & Bluetooth grants persist across rebuilds.
+      hw_dbus_env=()
+      hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
+      if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
+        hw_helper_dir="$HOME/Library/Application Support/Waycompose"
+        hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
+        hw_helper_marker="$hw_helper_dir/.WaycomposeHardwareHelper.store-path"
+        if [[ ! -d "$hw_helper_app" || ! -f "$hw_helper_marker" || "$(cat "$hw_helper_marker" 2>/dev/null || true)" != "$hw_helper_src" ]]; then
+          mkdir -p "$hw_helper_dir"
+          if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
+            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+            find "$hw_helper_app" -depth -delete
+          fi
+          cp -R "$hw_helper_src" "$hw_helper_app"
+          chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+          printf '%s\n' "$hw_helper_src" > "$hw_helper_marker"
+        fi
+        hw_dbus_env=(
+          "WC_HW_HELPER_APP=$hw_helper_app"
+          "WC_HW_HELPER_SOCKET=$session/hw-sidecar.sock"
+        )
+      fi
       hw_log="$kde_root/hl-hw-dbus.log"
       : > "$hw_log"
-      ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$kde_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      if [[ ''${#hw_dbus_env[@]} -gt 0 ]]; then
+        env "''${hw_dbus_env[@]}" \
+          ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$kde_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      else
+        ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$kde_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      fi
       hw_dbus_pid=$!
       for _ in $(seq 1 100); do
         grep -qx ready "$hw_log" && break

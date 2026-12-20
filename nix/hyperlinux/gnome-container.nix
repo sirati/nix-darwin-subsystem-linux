@@ -75,6 +75,7 @@ let
     guestApps.libinput.bin
     guestApps.pulseaudio
     guestApps.cacert
+    guestApps.cacert.hashed
     guestApps.iana-etc
     guestApps.linux-pam
   ];
@@ -114,11 +115,13 @@ let
   ];
 
   # Packages that ship session D-Bus activation services.
+  # Note: xdg-desktop-portal's Desktop and PermissionStore services are linked
+  # individually into /usr/share/waycompose/dbus-1/services below, omitting
+  # org.freedesktop.portal.Documents.service (which requires /dev/fuse).
   dbusSessionServicePackages = [
     guestApps.dconf
     guestApps.gnome-shell
     guestApps.gnome-session
-    guestApps.xdg-desktop-portal
     guestApps.xdg-desktop-portal-gnome
     guestApps.xdg-desktop-portal-gtk
     guestApps.gvfs
@@ -255,6 +258,7 @@ let
         <allow send_destination="org.freedesktop.UPower.PowerProfiles"/>
         <allow send_destination="net.hadess.PowerProfiles"/>
         <allow send_destination="net.reactivated.Fprint"/>
+        <allow send_destination="org.freedesktop.GeoClue2"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -269,6 +273,7 @@ let
       </policy>
       <policy user="root">
         <allow own="*"/>
+        <allow own="org.freedesktop.GeoClue2"/>
         <allow send_type="method_call"/>
       </policy>
       ${lib.concatMapStringsSep "\n      " (p: "<includedir>${p}/share/dbus-1/system.d</includedir>") dbusSystemServicePackages}
@@ -387,7 +392,7 @@ let
 
   gnomeDataDirs = lib.concatStringsSep ":" (
     [ "/home/user/.local/share" "/usr/share/waycompose" ]
-    ++ map (p: "${p}/share") gnomePackages
+    ++ map (p: "${p}/share") (lib.filter (p: p != guestApps.xdg-desktop-portal) gnomePackages)
     ++ [ gnomeSchemaDirs "/usr/share" ]
   );
 
@@ -422,6 +427,7 @@ let
 
   gnomeSysroot = pkgs.runCommand "waycompose-hl-gnome-sysroot" { } ''
     mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" "$out/usr/share/terminfo" \
+      "$out/usr/share/icons" \
       "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org" \
       "$out/usr/share/polkit-1/actions" "$out/usr/share/polkit-1/rules.d" \
       "$out/usr/lib/systemd/user" "$out/usr/lib/tmpfiles.d" \
@@ -438,7 +444,7 @@ let
       "$out/sys/devices/platform/waycompose-input/input/input1/id" \
       "$out/sys/devices/platform/waycompose-input/input/input1/capabilities" \
       "$out/sys/devices/platform/waycompose-input/input/input1/event1" \
-      "$out/etc/fonts" "$out/etc/dbus-1/system.d" "$out/etc/pipewire" "$out/etc/ssl/certs" \
+      "$out/etc/fonts" "$out/etc/dbus-1/system.d" "$out/etc/pipewire" "$out/etc/ssl/certs" "$out/etc/pki/tls/certs" \
       "$out/etc/xdg/xdg-desktop-portal" \
       "$out/etc/systemd/user/sockets.target.wants" \
       "$out/etc/systemd/user/default.target.wants" \
@@ -1001,6 +1007,15 @@ let
     Environment=G_RESOURCE_OVERLAYS=$resource=$overlay
     ExecStart=$helper
     EOF
+    # Expose unmodified upstream xdg-desktop-portal Desktop and PermissionStore
+    # D-Bus activation files while omitting org.freedesktop.portal.Documents
+    # (which requires /dev/fuse). When Documents returns ServiceUnknown instead
+    # of timing out or failing activation, xdg-desktop-portal starts cleanly and
+    # registers all 29 portals without exiting 1.
+    ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.portal.Desktop.service" \
+      "$out$services/org.freedesktop.portal.Desktop.service"
+    ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service" \
+      "$out$services/org.freedesktop.impl.portal.PermissionStore.service"
 
     # Install guest macOS app launcher CLI (`/usr/bin/wc-macos-app-launch`).
     ${if guestMacosAppLaunch != null then ''
@@ -1106,9 +1121,13 @@ let
     </driconf>
     EOF
 
-    # Fonts, XKB, terminfo, D-Bus (system + session), PipeWire, tmpfiles.d, and distro identity.
+    # Fonts, XKB, icons, terminfo, D-Bus (system + session), PipeWire, tmpfiles.d, and distro identity.
     ln -s ${gnomeFontsConf} "$out/etc/fonts/fonts.conf"
     ln -s ${guestApps.xkeyboard_config}/share/X11/xkb "$out/usr/share/X11/xkb"
+    ln -s "${guestApps.adwaita-icon-theme}/share/icons/Adwaita" "$out/usr/share/icons/Adwaita"
+    if [ -d "${guestApps.hicolor-icon-theme}/share/icons/hicolor" ]; then
+      ln -s "${guestApps.hicolor-icon-theme}/share/icons/hicolor" "$out/usr/share/icons/hicolor"
+    fi
     (
       export LC_ALL=C
       for d in "${guestApps.ncurses}/share/terminfo"/[a-z0-9]; do
@@ -1177,8 +1196,11 @@ let
     shadow: files
     hosts: files dns
     EOF
+    ln -s ${guestApps.cacert.hashed}/etc/ssl/certs/* "$out/etc/ssl/certs/"
     ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-certificates.crt"
     ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/certs/ca-bundle.crt"
+    ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/ssl/cert.pem"
+    ln -s ${guestApps.cacert}/etc/ssl/certs/ca-bundle.crt "$out/etc/pki/tls/certs/ca-bundle.crt"
     ln -s ${guestApps.iana-etc}/etc/services "$out/etc/services"
     ln -s ${guestApps.iana-etc}/etc/protocols "$out/etc/protocols"
     touch "$out/etc/resolv.conf"
@@ -1617,6 +1639,7 @@ let
     DefaultEnvironment="GIO_EXTRA_MODULES=${gnomeGioExtraModules}"
     DefaultEnvironment="GI_TYPELIB_PATH=${gnomeTypelibPath}"
     DefaultEnvironment="NIX_GSETTINGS_OVERRIDES_DIR=${gnomeGSettingsOverrides}/share/gsettings-schemas/waycompose-gnome-overrides/glib-2.0/schemas"
+    DefaultEnvironment="XCURSOR_PATH=/home/user/.local/share/icons:${guestApps.adwaita-icon-theme}/share/icons:/usr/share/icons"
     DefaultEnvironment="XCURSOR_THEME=Adwaita"
     DefaultEnvironment="XCURSOR_SIZE=24"
     DefaultEnvironment="XKB_CONFIG_ROOT=${guestApps.xkeyboard_config}/share/X11/xkb"
@@ -1628,6 +1651,7 @@ let
     DefaultEnvironment="WIREPLUMBER_CONFIG_DIR=${guestApps.wireplumber}/share/wireplumber"
     DefaultEnvironment="SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+    DefaultEnvironment="SSL_CERT_DIR=/etc/ssl/certs"
     DefaultEnvironment="HL_MAX_USER_NAMESPACES=0"
     EOF
   '';
@@ -1642,6 +1666,7 @@ let
     guest_path=${gnomePath}
     gnome_data_dirs=${gnomeDataDirs}
     gnome_config_dirs=${gnomeConfigDirs}
+    gnome_icon_dirs=${guestApps.adwaita-icon-theme}/share/icons
     gio_extra_modules=${gnomeGioExtraModules}
     gi_typelib_path=${gnomeTypelibPath}
     gsettings_overrides_dir=${gnomeGSettingsOverrides}/share/gsettings-schemas/waycompose-gnome-overrides/glib-2.0/schemas
@@ -1855,11 +1880,40 @@ let
         exit 1
       }
 
-      # Own both names before Shell initializes its NMClient and BlueZ proxies.
+      # Own bus names before Shell initializes its NMClient, BlueZ, and GeoClue2 proxies.
+      # Sync the lightweight TCC sidecar .app into a stable Application Support
+      # path on macOS so Location & Bluetooth grants persist across rebuilds.
+      hw_dbus_env=()
+      hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
+      if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
+        hw_helper_dir="$HOME/Library/Application Support/Waycompose"
+        hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
+        hw_helper_marker="$hw_helper_dir/.WaycomposeHardwareHelper.store-path"
+        if [[ ! -d "$hw_helper_app" || ! -f "$hw_helper_marker" || "$(cat "$hw_helper_marker" 2>/dev/null || true)" != "$hw_helper_src" ]]; then
+          mkdir -p "$hw_helper_dir"
+          if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
+            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+            find "$hw_helper_app" -depth -delete
+          fi
+          cp -R "$hw_helper_src" "$hw_helper_app"
+          chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+          printf '%s\n' "$hw_helper_src" > "$hw_helper_marker"
+        fi
+        hw_dbus_env=(
+          "WC_HW_HELPER_APP=$hw_helper_app"
+          "WC_HW_HELPER_SOCKET=$session/hw-sidecar.sock"
+        )
+      fi
       hw_log="$gnome_root/hl-gnome-hw-dbus.log"
       : > "$hw_log"
-      ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      if [[ ''${#hw_dbus_env[@]} -gt 0 ]]; then
+        env "''${hw_dbus_env[@]}" \
+          ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      else
+        ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$hw_log" 2>&1 &
+      fi
       hw_dbus_pid=$!
       for _ in $(seq 1 100); do
         grep -qx ready "$hw_log" && break
@@ -2005,8 +2059,11 @@ let
         sleep 0.05
       done
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
+        ${guestApps.systemd}/bin/systemctl --user import-environment TZ \
+        >/dev/null 2>&1 || true
+      ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
-          "''${set_env_args[@]}" \
+          "''${set_env_args[@]}" TZ \
         >/dev/null 2>&1 || true
 
       if [[ "$kms_mode" == "1" ]]; then
@@ -2206,10 +2263,37 @@ let
       for _ in $(seq 1 100); do [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] && break; kill -0 "$sysdbus" 2>/dev/null || break; sleep 0.05; done
       [[ -S "$gnome_root/run/dbus/system_bus_socket" ]]
 
-      # Own NetworkManager / BlueZ / PowerProfiles before Shell initializes proxies.
+      # Own NetworkManager / BlueZ / PowerProfiles / GeoClue2 before Shell initializes proxies.
+      hw_dbus_env=()
+      hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
+      if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
+        hw_helper_dir="$HOME/Library/Application Support/Waycompose"
+        hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
+        hw_helper_marker="$hw_helper_dir/.WaycomposeHardwareHelper.store-path"
+        if [[ ! -d "$hw_helper_app" || ! -f "$hw_helper_marker" || "$(cat "$hw_helper_marker" 2>/dev/null || true)" != "$hw_helper_src" ]]; then
+          mkdir -p "$hw_helper_dir"
+          if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
+            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+            find "$hw_helper_app" -depth -delete
+          fi
+          cp -R "$hw_helper_src" "$hw_helper_app"
+          chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+          printf '%s\n' "$hw_helper_src" > "$hw_helper_marker"
+        fi
+        hw_dbus_env=(
+          "WC_HW_HELPER_APP=$hw_helper_app"
+          "WC_HW_HELPER_SOCKET=$T/run/hw-sidecar.sock"
+        )
+      fi
       : > "$T/hw-dbus.log"
-      ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+      if [[ ''${#hw_dbus_env[@]} -gt 0 ]]; then
+        env "''${hw_dbus_env[@]}" \
+          ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+      else
+        ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+      fi
       for _ in $(seq 1 100); do
         grep -qx ready "$T/hw-dbus.log" && break
         kill -0 "$hw_dbus" 2>/dev/null || break

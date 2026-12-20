@@ -4,15 +4,19 @@
 )]
 //! Serve the guest system bus from the host. Separate connections let clients
 //! address each service by its unique owner, including ObjectManager calls and
-//! `net.reactivated.Fprint` `NameOwnerChanged` disconnect tracking.
+//! `NameOwnerChanged` disconnect tracking for `net.reactivated.Fprint` and
+//! `org.freedesktop.GeoClue2`.
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use wc_hl_container::{hw_bluetooth as bt, hw_fingerprint as fp, hw_wifi as nm};
+use wc_hl_container::{
+    hw_bluetooth as bt, hw_fingerprint as fp, hw_location as loc, hw_sidecar as sidecar,
+    hw_wifi as nm,
+};
 use wc_unix_ipc::{PollEntry, poll_fds};
 
 fn frame(mut socket: &UnixStream) -> io::Result<Vec<u8>> {
@@ -162,15 +166,24 @@ enum ServiceSlot {
     Wifi,
     Bluetooth,
     Fingerprint,
+    Location,
 }
 
-fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>(
+#[allow(clippy::too_many_arguments)]
+fn serve<
+    W: nm::WifiBackend,
+    B: bt::BluetoothBackend,
+    F: fp::FingerprintBackend,
+    L: loc::LocationBackend,
+>(
     wifi_sock: Option<UnixStream>,
     bt_sock: Option<UnixStream>,
     fp_sock: Option<UnixStream>,
+    loc_sock: Option<UnixStream>,
     wifi: Arc<W>,
     bluetooth: Arc<B>,
     fingerprint: Arc<F>,
+    location: Arc<L>,
 ) -> io::Result<()> {
     let (wake_rx, wake_tx_base) = UnixStream::pair()?;
     wake_rx.set_nonblocking(true)?;
@@ -180,11 +193,14 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>
     let bt_events: Arc<Mutex<VecDeque<bt::BtEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
     let fp_events: Arc<Mutex<VecDeque<fp::FingerprintEvent>>> =
         Arc::new(Mutex::new(VecDeque::new()));
+    let loc_events: Arc<Mutex<VecDeque<loc::LocationEvent>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
 
-    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(3);
+    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(4);
     let mut network: Option<nm::NetworkManagerService<W>> = None;
     let mut bluez: Option<bt::BluezService<B>> = None;
     let mut fprintd: Option<fp::FprintdService<F>> = None;
+    let mut geoclue: Option<loc::GeoClue2Service<L>> = None;
 
     let mut _wifi_guard = None;
     let mut _bt_guard = None;
@@ -243,6 +259,24 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>
             "wc-fprint-ev-bridge",
         );
         active_sockets.push((ServiceSlot::Fingerprint, sock));
+    }
+
+    if let Some(sock) = loc_sock {
+        let (loc_tx, loc_rx) = mpsc::channel();
+        let init_loc = || loc::GeoClue2Service::with_event_sender(location.clone(), loc_tx);
+        #[cfg(target_os = "macos")]
+        let svc = objc2::rc::autoreleasepool(|_| init_loc());
+        #[cfg(not(target_os = "macos"))]
+        let svc = init_loc();
+        geoclue = Some(svc);
+
+        spawn_event_bridge(
+            loc_rx,
+            Arc::clone(&loc_events),
+            wake_tx_base.try_clone()?,
+            "wc-loc-ev-bridge",
+        );
+        active_sockets.push((ServiceSlot::Location, sock));
     }
 
     drop(wake_tx_base);
@@ -338,6 +372,31 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>
                     }
                 }
             }
+
+            if let Some(ref mut loc_svc) = geoclue
+                && let Some((_, mut sock)) = active_sockets
+                    .iter()
+                    .find(|(slot, _)| *slot == ServiceSlot::Location)
+                    .map(|(slot, s)| (*slot, s))
+            {
+                loop {
+                    let next_loc = loc_events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    let Some(evt) = next_loc else {
+                        break;
+                    };
+                    let emit_loc = || loc_svc.handle_backend_event(evt);
+                    #[cfg(target_os = "macos")]
+                    let signals = objc2::rc::autoreleasepool(|_| emit_loc());
+                    #[cfg(not(target_os = "macos"))]
+                    let signals = emit_loc();
+                    for sig in signals {
+                        sock.write_all(&sig.encode())?;
+                    }
+                }
+            }
         }
 
         for (i, entry) in entries.iter().take(wake_idx).enumerate() {
@@ -361,7 +420,7 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>
             };
             let is_signal = raw[1] == nm::MSG_TYPE_SIGNAL;
             if raw[1] != nm::MSG_TYPE_METHOD_CALL
-                && !(slot == ServiceSlot::Fingerprint && is_signal)
+                && !(matches!(slot, ServiceSlot::Fingerprint | ServiceSlot::Location) && is_signal)
             {
                 continue;
             }
@@ -375,6 +434,10 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>
                     None => Ok(Vec::new()),
                 },
                 ServiceSlot::Fingerprint => match fprintd.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Location => match geoclue.as_mut() {
                     Some(svc) => svc.handle_raw(&raw),
                     None => Ok(Vec::new()),
                 },
@@ -410,13 +473,34 @@ fn serve<W: nm::WifiBackend, B: bt::BluetoothBackend, F: fp::FingerprintBackend>
     }
 }
 
-fn main() -> io::Result<()> {
+fn parse_args() -> io::Result<(PathBuf, Option<PathBuf>)> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 2 || args[0] != "--system-bus" {
-        return Err(io::Error::other(
-            "usage: wc-macos-hw-dbus --system-bus PATH",
-        ));
+    let mut system_bus: Option<PathBuf> = None;
+    let mut helper_socket: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--system-bus" && i + 1 < args.len() {
+            system_bus = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--hw-helper-socket" && i + 1 < args.len() {
+            helper_socket = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else {
+            return Err(io::Error::other(
+                "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH]",
+            ));
+        }
     }
+    let Some(bus) = system_bus else {
+        return Err(io::Error::other(
+            "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH]",
+        ));
+    };
+    Ok((bus, helper_socket))
+}
+
+fn main() -> io::Result<()> {
+    let (bus_path, helper_override) = parse_args()?;
     // Background jobs can inherit SIG_IGN for SIGINT. Both default actions
     // terminate immediately and close the bus connections even mid-request.
     // SAFETY: restore standard dispositions before starting framework work.
@@ -424,19 +508,46 @@ fn main() -> io::Result<()> {
         libc::signal(libc::SIGINT, libc::SIG_DFL);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
     }
-    let path = Path::new(&args[1]);
+    let path = bus_path.as_path();
+    let helper_sock =
+        helper_override.unwrap_or_else(|| sidecar::default_socket_path_for_bus(path));
+    let sidecar_client = Arc::new(sidecar::HwSidecarClient::with_auto_launch(
+        helper_sock,
+        cfg!(target_os = "macos"),
+    ));
+
     #[cfg(target_os = "macos")]
-    let (wifi, bluetooth, fingerprint) = (
-        nm::macos::MacOsWifiBackend::new().map_err(|e| io::Error::other(format!("{e:?}")))?,
-        bt::macos::MacOsBluetoothBackend::new().map_err(|e| io::Error::other(format!("{e:?}")))?,
-        fp::macos::MacOsFingerprintBackend::new(),
+    let (wifi_base, bt_base, fingerprint, loc_base) = (
+        Arc::new(
+            nm::macos::MacOsWifiBackend::new().map_err(|e| io::Error::other(format!("{e:?}")))?,
+        ),
+        Arc::new(
+            bt::macos::MacOsBluetoothBackend::new()
+                .map_err(|e| io::Error::other(format!("{e:?}")))?,
+        ),
+        Arc::new(fp::macos::MacOsFingerprintBackend::new()),
+        Arc::new(loc::macos::MacOsLocationBackend::new()),
     );
     #[cfg(not(target_os = "macos"))]
-    let (wifi, bluetooth, fingerprint) = (
-        nm::MockWifiBackend::with_sample_environment(),
-        bt::MockBluetoothBackend::with_sample_devices(),
-        fp::MockFingerprintBackend::new_touch_id(),
+    let (wifi_base, bt_base, fingerprint, loc_base) = (
+        Arc::new(nm::MockWifiBackend::with_sample_environment()),
+        Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+        Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+        Arc::new(loc::MockLocationBackend::with_sample_fix()),
     );
+
+    let wifi = Arc::new(sidecar::SidecarWifiBackend::new(
+        wifi_base,
+        Arc::clone(&sidecar_client),
+    ));
+    let bluetooth = Arc::new(sidecar::SidecarBluetoothBackend::new(
+        bt_base,
+        Arc::clone(&sidecar_client),
+    ));
+    let location = Arc::new(sidecar::SidecarLocationBackend::new(
+        loc_base,
+        sidecar_client,
+    ));
 
     let wifi_sock = match register(path, nm::NM_SERVICE) {
         Ok(s) => Some(s),
@@ -472,8 +583,22 @@ fn main() -> io::Result<()> {
             None
         }
     };
+    let loc_sock = match register_with_match(
+        path,
+        loc::GEOCLUE_SERVICE,
+        Some(loc::DBUS_NAME_OWNER_CHANGED_MATCH),
+    ) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                loc::GEOCLUE_SERVICE
+            );
+            None
+        }
+    };
 
-    if wifi_sock.is_none() && bt_sock.is_none() && fp_sock.is_none() {
+    if wifi_sock.is_none() && bt_sock.is_none() && fp_sock.is_none() && loc_sock.is_none() {
         return Err(io::Error::other(
             "wc-macos-hw-dbus: failed to acquire any system D-Bus name",
         ));
@@ -484,9 +609,11 @@ fn main() -> io::Result<()> {
         wifi_sock,
         bt_sock,
         fp_sock,
-        Arc::new(wifi),
-        Arc::new(bluetooth),
-        Arc::new(fingerprint),
+        loc_sock,
+        wifi,
+        bluetooth,
+        fingerprint,
+        location,
     )
 }
 
@@ -521,12 +648,39 @@ mod tests {
         }
     }
 
+    fn loc_call(
+        serial: u32,
+        sender: &str,
+        path: &str,
+        iface: &str,
+        member: &str,
+        signature: Option<&str>,
+        body: Vec<u8>,
+    ) -> loc::DbusMessage {
+        loc::DbusMessage {
+            endian: loc::DbusEndian::Little,
+            msg_type: loc::MSG_TYPE_METHOD_CALL,
+            flags: 0,
+            serial,
+            path: Some(path.to_string()),
+            interface: Some(iface.to_string()),
+            member: Some(member.to_string()),
+            error_name: None,
+            reply_serial: None,
+            destination: Some(loc::GEOCLUE_SERVICE.to_string()),
+            sender: Some(sender.to_string()),
+            signature: signature.map(str::to_string),
+            body,
+        }
+    }
+
     #[test]
-    fn all_three_services_sleep_between_requests_and_exit_on_disconnect() -> io::Result<()> {
+    fn all_four_services_sleep_between_requests_and_exit_on_disconnect() -> io::Result<()> {
         let (mut client, network) = UnixStream::pair()?;
         let (mut blue, bluetooth) = UnixStream::pair()?;
         let (mut fprint_client, fprint_server) = UnixStream::pair()?;
-        for socket in [&client, &blue, &fprint_client] {
+        let (mut loc_client, loc_server) = UnixStream::pair()?;
+        for socket in [&client, &blue, &fprint_client, &loc_client] {
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         }
         #[cfg(target_os = "linux")]
@@ -539,9 +693,11 @@ mod tests {
                 Some(network),
                 Some(bluetooth),
                 Some(fprint_server),
+                Some(loc_server),
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
             )
         });
         for (path, iface, member, expected) in [
@@ -615,6 +771,22 @@ mod tests {
             fp::DbusReader::new(&fp_reply.body, fp_reply.endian).read_array(4, |r| r.get_str())?;
         assert_eq!(fp_paths, vec![fp::FPRINT_DEVICE_PATH.to_string()]);
 
+        // Exercise org.freedesktop.GeoClue2 alongside NM, BlueZ, and Fprintd.
+        let gc_get_client = loc_call(
+            10,
+            ":1.99",
+            loc::GEOCLUE_MANAGER_PATH,
+            loc::GEOCLUE_MANAGER_IFACE,
+            "GetClient",
+            None,
+            vec![],
+        );
+        loc_client.write_all(&gc_get_client.encode())?;
+        let gc_reply = loc::DbusMessage::decode(&frame(&loc_client)?)?;
+        assert_eq!(gc_reply.reply_serial, Some(10));
+        let gc_client_path = loc::DbusReader::new(&gc_reply.body, gc_reply.endian).get_str()?;
+        assert_eq!(gc_client_path, "/org/freedesktop/GeoClue2/Client/1");
+
         #[cfg(target_os = "linux")]
         {
             // An idle poll timeout would cause another voluntary context switch.
@@ -641,23 +813,28 @@ mod tests {
         let (client, network) = UnixStream::pair()?;
         let (blue, bluetooth) = UnixStream::pair()?;
         let (mut fprint_client, fprint_server) = UnixStream::pair()?;
-        for socket in [&client, &blue, &fprint_client] {
+        let (mut loc_client, loc_server) = UnixStream::pair()?;
+        for socket in [&client, &blue, &fprint_client, &loc_client] {
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         }
         let wifi_backend = Arc::new(nm::MockWifiBackend::with_sample_environment());
         let bt_backend = Arc::new(bt::MockBluetoothBackend::with_sample_devices());
         let fp_backend = Arc::new(fp::MockFingerprintBackend::new_touch_id());
+        let loc_backend = Arc::new(loc::MockLocationBackend::new());
         let wifi_bg = Arc::clone(&wifi_backend);
         let bt_bg = Arc::clone(&bt_backend);
         let fp_bg = Arc::clone(&fp_backend);
+        let loc_bg = Arc::clone(&loc_backend);
         let worker = thread::spawn(move || {
             serve(
                 Some(network),
                 Some(bluetooth),
                 Some(fprint_server),
+                Some(loc_server),
                 wifi_bg,
                 bt_bg,
                 fp_bg,
+                loc_bg,
             )
         });
 
@@ -767,6 +944,78 @@ mod tests {
         assert_eq!(cancel_props.member.as_deref(), Some("PropertiesChanged"));
         assert_eq!(fp_backend.cancel_count(), 1);
 
+        // Exercise GeoClue2 Start -> async FixUpdated wake -> NameOwnerChanged auto-stop.
+        loc_client.write_all(
+            &loc_call(
+                20,
+                ":1.88",
+                loc::GEOCLUE_MANAGER_PATH,
+                loc::GEOCLUE_MANAGER_IFACE,
+                "GetClient",
+                None,
+                vec![],
+            )
+            .encode(),
+        )?;
+        let c_rep = loc::DbusMessage::decode(&frame(&loc_client)?)?;
+        let c_path = loc::DbusReader::new(&c_rep.body, c_rep.endian).get_str()?;
+        loc_client.write_all(
+            &loc_call(
+                21,
+                ":1.88",
+                &c_path,
+                loc::GEOCLUE_CLIENT_IFACE,
+                "Start",
+                None,
+                vec![],
+            )
+            .encode(),
+        )?;
+        let _ = frame(&loc_client)?; // MethodReturn
+        let _ = frame(&loc_client)?; // Client PropertiesChanged(Active=true)
+        let _ = frame(&loc_client)?; // Manager PropertiesChanged(InUse=true)
+        assert!(loc_backend.is_updating());
+
+        loc_backend.inject_fix(loc::LocationFix {
+            latitude: 51.5074,
+            longitude: -0.1278,
+            accuracy_m: 10.0,
+            altitude_m: 11.0,
+            speed_mps: 0.0,
+            heading_deg: -1.0,
+            description: "London".to_string(),
+            timestamp_sec: 1_700_003_000,
+            timestamp_usec: 0,
+        });
+        let _ = frame(&loc_client)?; // Client PropertiesChanged(Location)
+        let loc_upd = loc::DbusMessage::decode(&frame(&loc_client)?)?;
+        assert_eq!(loc_upd.msg_type, loc::MSG_TYPE_SIGNAL);
+        assert_eq!(loc_upd.member.as_deref(), Some("LocationUpdated"));
+
+        let mut loc_noc_w = loc::DbusWriter::new_le();
+        loc_noc_w.put_str(":1.88");
+        loc_noc_w.put_str(":1.88");
+        loc_noc_w.put_str("");
+        let loc_noc_sig = loc::DbusMessage {
+            endian: loc::DbusEndian::Little,
+            msg_type: loc::MSG_TYPE_SIGNAL,
+            flags: 0,
+            serial: 101,
+            path: Some("/org/freedesktop/DBus".to_string()),
+            interface: Some(loc::DBUS_IFACE.to_string()),
+            member: Some("NameOwnerChanged".to_string()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: Some(loc::DBUS_IFACE.to_string()),
+            signature: Some("sss".to_string()),
+            body: loc_noc_w.finish(),
+        };
+        loc_client.write_all(&loc_noc_sig.encode())?;
+        let in_use_off = loc::DbusMessage::decode(&frame(&loc_client)?)?;
+        assert_eq!(in_use_off.member.as_deref(), Some("PropertiesChanged"));
+        assert!(!loc_backend.is_updating());
+
         drop(blue);
         worker.join().unwrap()
     }
@@ -778,15 +1027,17 @@ mod tests {
         for socket in [&client, &blue] {
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         }
-        // fprintd socket omitted (simulating failed name acquisition).
+        // fprintd and geoclue sockets omitted (simulating failed name acquisition).
         let worker = thread::spawn(move || {
             serve(
                 Some(network),
                 Some(bluetooth),
                 None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
             )
         });
         let ping = nm::DbusMessage::method_call(
@@ -817,9 +1068,11 @@ mod tests {
                 Some(network),
                 Some(bluetooth),
                 Some(fprint_server),
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
             )
         });
 

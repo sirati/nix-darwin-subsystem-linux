@@ -403,6 +403,29 @@ let
         "$HOME"|"$HOME"/*|/Users/*|/tmp|/tmp/*|/Volumes/*) ;;
         *) binds+=(--bind "$wine_prefix:$wine_prefix") ;;
       esac
+      host_localtime=""
+      host_localtime_link=""
+      if [[ -L /etc/localtime ]]; then
+        host_localtime_link=$(readlink /etc/localtime 2>/dev/null || true)
+      fi
+      if [[ -e /etc/localtime ]]; then
+        if command -v realpath >/dev/null 2>&1; then
+          host_localtime=$(realpath /etc/localtime 2>/dev/null || true)
+        fi
+        if [[ -z "$host_localtime" ]]; then
+          host_localtime=$(readlink -f /etc/localtime 2>/dev/null || echo /etc/localtime)
+        fi
+      fi
+      if [[ -n "$host_localtime" && -f "$host_localtime" ]]; then
+        binds+=(--bind "$host_localtime:/etc/localtime:ro")
+        if [[ -z "''${TZ:-}" ]]; then
+          if [[ "$host_localtime_link" == *zoneinfo/* ]]; then
+            export TZ="''${host_localtime_link##*zoneinfo/}"
+          elif [[ "$host_localtime" == *zoneinfo/* ]]; then
+            export TZ="''${host_localtime##*zoneinfo/}"
+          fi
+        fi
+      fi
 
       xws_pid=
       child_pid=

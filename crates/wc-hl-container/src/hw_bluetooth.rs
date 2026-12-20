@@ -1363,6 +1363,10 @@ pub fn merge_bt_snapshots(
         }
     }
 
+    if pending_power != Some(false) && devices.values().any(|d| d.connected) {
+        adapter.powered = true;
+    }
+
     if !adapter.powered {
         adapter.discovering = false;
         for dev in devices.values_mut() {
@@ -2396,11 +2400,15 @@ pub mod macos {
                         if class != 0 {
                             adapter.class = class;
                         }
-                        adapter.powered = if let Some(get_pwr) = api.pref_get_power {
-                            get_pwr() != 0
-                        } else {
-                            api.msg0_i32(ctrl, c"powerState") == K_BT_HCI_POWER_STATE_ON
-                        };
+                        if is_valid_bt_address(&adapter.address) {
+                            adapter.powered = if let Some(get_pwr) = api.pref_get_power {
+                                get_pwr() != 0
+                            } else {
+                                api.msg0_i32(ctrl, c"powerState") == K_BT_HCI_POWER_STATE_ON
+                            };
+                        } else if let Some(get_pwr) = api.pref_get_power {
+                            adapter.powered = get_pwr() != 0;
+                        }
                     }
                 }
 
@@ -2429,6 +2437,21 @@ pub mod macos {
         fn read_adapter(&self) -> BtAdapterInfo {
             self.snapshot().adapter
         }
+    }
+
+    static SHARED_BT_API: std::sync::OnceLock<Option<BtMacApi>> = std::sync::OnceLock::new();
+
+    /// Read a live `IOBluetooth` snapshot directly in the current process
+    /// (used by the `.app` TCC sidecar `wc-macos-hw-helper` where Bluetooth TCC is granted).
+    pub fn helper_bt_snapshot() -> Result<BtSnapshot, BtError> {
+        let api = SHARED_BT_API
+            .get_or_init(BtMacApi::load)
+            .as_ref()
+            .ok_or_else(|| BtError::NotSupported("IOBluetooth unavailable".to_string()))?;
+        let discovering = AtomicBool::new(false);
+        Ok(objc2::rc::autoreleasepool(|_| {
+            MacOsBluetoothBackend::read_iobt_snapshot_with_api(api, &discovering)
+        }))
     }
 
     impl BluetoothBackend for MacOsBluetoothBackend {
@@ -4040,6 +4063,9 @@ impl<B: BluetoothBackend> BluezService<B> {
                 "Alias" => w.put_variant_str(&self.adapter.alias),
                 "Class" => w.put_variant_u32(self.adapter.class),
                 "Powered" => w.put_variant_bool(self.adapter.powered),
+                "PowerState" => {
+                    w.put_variant_str(if self.adapter.powered { "on" } else { "off" });
+                }
                 "Discoverable" => w.put_variant_bool(self.adapter.discoverable),
                 "DiscoverableTimeout" => w.put_variant_u32(self.adapter.discoverable_timeout),
                 "Pairable" => w.put_variant_bool(self.adapter.pairable),
@@ -4217,6 +4243,9 @@ impl<B: BluetoothBackend> BluezService<B> {
             w.put_dict_entry_sv("Alias", |w| w.put_variant_str(&self.adapter.alias));
             w.put_dict_entry_sv("Class", |w| w.put_variant_u32(self.adapter.class));
             w.put_dict_entry_sv("Powered", |w| w.put_variant_bool(self.adapter.powered));
+            w.put_dict_entry_sv("PowerState", |w| {
+                w.put_variant_str(if self.adapter.powered { "on" } else { "off" })
+            });
             w.put_dict_entry_sv("Discoverable", |w| w.put_variant_bool(self.adapter.discoverable));
             w.put_dict_entry_sv("DiscoverableTimeout", |w| {
                 w.put_variant_u32(self.adapter.discoverable_timeout)
@@ -4339,6 +4368,7 @@ impl<B: BluetoothBackend> BluezService<B> {
     <method name="RemoveDevice"><arg name="device" type="o" direction="in"/></method>
     <property name="Address" type="s" access="read"/>
     <property name="Powered" type="b" access="readwrite"/>
+    <property name="PowerState" type="s" access="read"/>
     <property name="Discovering" type="b" access="read"/>
   </interface>
 </node>"#
@@ -5204,5 +5234,98 @@ mod tests {
         let xm5_after = svc.devices().get("AC:80:0A:11:22:33").unwrap();
         assert!(!xm5_after.connected);
         assert_eq!(xm5_after.battery_percentage, Some(80));
+    }
+
+    #[test]
+    fn connected_device_or_invalid_iobt_address_forces_adapter_powered_and_power_state_on() {
+        // Case 1: invalid/empty IOBluetooth address (no BT TCC) with powered=false, while profiler has powered=true.
+        let invalid_io = BtSnapshot {
+            adapter: BtAdapterInfo {
+                address: String::new(),
+                powered: false,
+                ..BtAdapterInfo::default()
+            },
+            devices: Vec::new(),
+        };
+        let profiler_only_power = BtSnapshot {
+            adapter: BtAdapterInfo {
+                address: "7C:D1:AD:55:D2:6A".to_string(),
+                powered: true,
+                ..BtAdapterInfo::default()
+            },
+            devices: Vec::new(),
+        };
+        let merged_invalid = merge_bt_snapshots(
+            Some(&invalid_io),
+            Some(&profiler_only_power),
+            &[],
+            None,
+        );
+        assert!(merged_invalid.adapter.powered);
+
+        // Case 2: connected device (WH-1000XM5) forces powered=true even when both adapter flags say false.
+        let mut xm5 = BtDeviceInfo::new("AC:80:0A:11:22:33", "WH-1000XM5", 0x240404, 0);
+        xm5.paired = true;
+        xm5.connected = true;
+        let io_false_with_conn = BtSnapshot {
+            adapter: BtAdapterInfo {
+                address: "7C:D1:AD:55:D2:6A".to_string(),
+                powered: false,
+                ..BtAdapterInfo::default()
+            },
+            devices: vec![xm5],
+        };
+        let merged_conn = merge_bt_snapshots(Some(&io_false_with_conn), None, &[], None);
+        assert!(merged_conn.adapter.powered);
+        assert!(merged_conn.devices[0].connected);
+
+        // Case 3: Adapter1 exposes PowerState ("on" when powered, "off" when off).
+        let backend = Arc::new(MockBluetoothBackend::new(
+            merged_conn.adapter,
+            merged_conn.devices,
+        ));
+        let mut svc = BluezService::new(backend);
+        let get_prop = |svc: &mut BluezService<MockBluetoothBackend>, serial: u32, prop: &str| {
+            let mut w = DbusWriter::new_le();
+            w.put_str(BLUEZ_ADAPTER_IFACE);
+            w.put_str(prop);
+            let req = DbusMessage::method_call(
+                serial,
+                BLUEZ_ADAPTER_PATH,
+                DBUS_PROPS_IFACE,
+                "Get",
+                Some("ss"),
+                w.finish(),
+            );
+            let rep = &svc.handle_message(&req)[0];
+            assert_eq!(rep.msg_type, MSG_TYPE_METHOD_RETURN);
+            let mut r = DbusReader::new(&rep.body, rep.endian);
+            r.get_variant().unwrap()
+        };
+
+        assert_eq!(get_prop(&mut svc, 1, "Powered"), DbusVal::Bool(true));
+        assert_eq!(
+            get_prop(&mut svc, 2, "PowerState"),
+            DbusVal::Str("on".to_string())
+        );
+
+        let mut off_w = DbusWriter::new_le();
+        off_w.put_str(BLUEZ_ADAPTER_IFACE);
+        off_w.put_str("Powered");
+        off_w.put_variant_bool(false);
+        let off_req = DbusMessage::method_call(
+            3,
+            BLUEZ_ADAPTER_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            off_w.finish(),
+        );
+        assert_eq!(svc.handle_message(&off_req)[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(get_prop(&mut svc, 4, "Powered"), DbusVal::Bool(false));
+        assert_eq!(
+            get_prop(&mut svc, 5, "PowerState"),
+            DbusVal::Str("off".to_string())
+        );
     }
 }

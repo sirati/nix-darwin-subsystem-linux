@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use dwsl_drm::kms::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
@@ -118,6 +119,7 @@ pub const DEFAULT_KMS_WIDTH: u32 = 1280;
 pub const DEFAULT_KMS_HEIGHT: u32 = 800;
 pub const DEFAULT_KMS_TITLE: &str = "Waycompose Hyper Linux";
 pub const DEFAULT_KMS_APP_ID: &str = "org.waycompose.kms";
+pub const DEFAULT_KMS_RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Configuration for [`KmsPresenter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +129,7 @@ pub struct KmsPresenterConfig {
     pub initial_height: u32,
     pub title: String,
     pub app_id: String,
+    pub resize_debounce: Duration,
 }
 
 impl Default for KmsPresenterConfig {
@@ -137,6 +140,7 @@ impl Default for KmsPresenterConfig {
             initial_height: DEFAULT_KMS_HEIGHT,
             title: DEFAULT_KMS_TITLE.to_string(),
             app_id: DEFAULT_KMS_APP_ID.to_string(),
+            resize_debounce: DEFAULT_KMS_RESIZE_DEBOUNCE,
         }
     }
 }
@@ -428,6 +432,14 @@ struct CursorApplied {
     applied_serial: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorLogSignature {
+    kind: &'static str,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+}
+
 #[derive(Default)]
 struct RegistryGlobals {
     compositor: Option<(u32, u32)>,
@@ -469,6 +481,7 @@ struct PresenterState {
     configured: bool,
 
     current_mode: (u32, u32),
+    pending_resize: Option<(u32, u32, Instant)>,
     frame_cb_id: Option<u32>,
     pending_commit: Option<KmsScanoutCommit>,
     last_presented_commit: Option<KmsScanoutCommit>,
@@ -482,6 +495,7 @@ struct PresenterState {
 
     last_pointer_enter_serial: Option<u32>,
     applied_cursor: Option<CursorApplied>,
+    last_logged_cursor: Option<CursorLogSignature>,
     pending_abs: Option<(i32, i32)>,
     pending_v120: i32,
     pending_h120: i32,
@@ -538,6 +552,7 @@ impl PresenterState {
             seat_version: 0,
             configured: false,
             current_mode,
+            pending_resize: None,
             frame_cb_id: None,
             pending_commit: None,
             last_presented_commit: None,
@@ -549,6 +564,7 @@ impl PresenterState {
             attached_cursor_buf: None,
             last_pointer_enter_serial: None,
             applied_cursor: None,
+            last_logged_cursor: None,
             pending_abs: None,
             pending_v120: 0,
             pending_h120: 0,
@@ -784,26 +800,17 @@ impl PresenterState {
                         && h > 0
                     {
                         let new_mode = (w as u32, h as u32);
-                        if new_mode != self.current_mode {
-                            let old_mode = self.current_mode;
-                            self.current_mode = new_mode;
-                            let modes = build_mode_list(new_mode.0, new_mode.1);
-                            {
-                                self.drm
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .set_modes(modes);
-                            }
-                            let delivered = {
-                                self.uevent
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .broadcast_drm_hotplug()
-                            };
-                            eprintln!(
-                                "wc-kms-presenter: resize {}x{} -> {}x{} (hotplug_delivered={delivered})",
-                                old_mode.0, old_mode.1, new_mode.0, new_mode.1,
-                            );
+                        if new_mode == self.current_mode {
+                            self.pending_resize = None;
+                        } else if self.config.resize_debounce.is_zero() {
+                            self.pending_resize = None;
+                            self.apply_resize_mode(new_mode);
+                        } else {
+                            self.pending_resize = Some((
+                                new_mode.0,
+                                new_mode.1,
+                                Instant::now() + self.config.resize_debounce,
+                            ));
                         }
                     }
                 }
@@ -825,11 +832,16 @@ impl PresenterState {
                     );
                     self.try_present_pending()?;
                 } else if !self.try_present_pending()?
+                    && self.frame_cb_id.is_none()
+                    && self.pending_resize.is_none()
                     && let Some(surface_id) = self.surface_id
                 {
                     // xdg-shell requires a wl_surface.commit after ack_configure
                     // for post-initial configures so the acknowledged serial
                     // takes effect even when no new KMS frame is presented now.
+                    // Skip the bare commit while a frame callback is already in
+                    // flight or a resize is still debouncing to avoid redundant
+                    // commits carrying a stale pre-resize buffer.
                     let commit = wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]);
                     self.conn.send(&commit, &[])?;
                 }
@@ -966,6 +978,53 @@ impl PresenterState {
             // Buffer release is handled lazily via GEM refcount + attached tracking.
         }
         Ok(())
+    }
+
+    fn apply_resize_mode(&mut self, new_mode: (u32, u32)) {
+        if new_mode == self.current_mode {
+            return;
+        }
+        let old_mode = self.current_mode;
+        self.current_mode = new_mode;
+        let modes = build_mode_list(new_mode.0, new_mode.1);
+        {
+            self.drm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_modes(modes);
+        }
+        let delivered = {
+            self.uevent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .broadcast_drm_hotplug()
+        };
+        eprintln!(
+            "wc-kms-presenter: resize {}x{} -> {}x{} (hotplug_delivered={delivered})",
+            old_mode.0, old_mode.1, new_mode.0, new_mode.1,
+        );
+    }
+
+    fn flush_pending_resize(&mut self, now: Instant) -> bool {
+        if let Some((w, h, deadline)) = self.pending_resize
+            && now >= deadline
+        {
+            self.pending_resize = None;
+            self.apply_resize_mode((w, h));
+            return true;
+        }
+        false
+    }
+
+    fn poll_timeout_ms(&self, now: Instant) -> i32 {
+        match self.pending_resize {
+            None => -1,
+            Some((_, _, deadline)) => {
+                let rem = deadline.saturating_duration_since(now);
+                let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+                ms.max(1)
+            }
+        }
     }
 
     fn scale_pointer_fixed(&self, sx_fixed: i32, sy_fixed: i32) -> (i32, i32) {
@@ -1322,9 +1381,14 @@ impl PresenterState {
             applied_serial: self.last_pointer_enter_serial,
         };
 
+        let mut cursor_diag: Option<(CursorLogSignature, u32, u32)> = None;
         let next_applied = if cur.enabled {
             if let Some(ref fb) = cur.fb {
                 let fourcc = cursor_plane_fourcc(fb.fourcc);
+                let kind = match fb.backing {
+                    GemBacking::Prime(_) => "prime",
+                    GemBacking::Dumb(_) => "dumb",
+                };
                 if let Some(buf_id) = self.ensure_buffer_for_backing(BufferDesc {
                     gem_id: fb.gem_id,
                     backing: &fb.backing,
@@ -1335,6 +1399,16 @@ impl PresenterState {
                     fourcc,
                     modifier: fb.modifier,
                 })? {
+                    cursor_diag = Some((
+                        CursorLogSignature {
+                            kind,
+                            width: fb.width,
+                            height: fb.height,
+                            fourcc,
+                        },
+                        fb.fb_id,
+                        fb.stride,
+                    ));
                     CursorApplied {
                         enabled: true,
                         fb_id: fb.fb_id,
@@ -1360,8 +1434,9 @@ impl PresenterState {
                         .gem_object(cur.gem_id)
                 };
                 if let Some(obj) = gem_obj {
-                    let (w, h, stride) = match &obj.backing {
+                    let (kind, w, h, stride) = match &obj.backing {
                         GemBacking::Dumb(info) => (
+                            "dumb",
                             if cur.width > 0 { cur.width } else { info.width },
                             if cur.height > 0 {
                                 cur.height
@@ -1370,9 +1445,12 @@ impl PresenterState {
                             },
                             info.pitch,
                         ),
-                        GemBacking::Prime(_) => {
-                            (cur.width, cur.height, cur.width.saturating_mul(4))
-                        }
+                        GemBacking::Prime(_) => (
+                            "prime",
+                            cur.width,
+                            cur.height,
+                            cur.width.saturating_mul(4),
+                        ),
                     };
                     if let Some(buf_id) = self.ensure_buffer_for_backing(BufferDesc {
                         gem_id: obj.gem_id,
@@ -1384,6 +1462,16 @@ impl PresenterState {
                         fourcc: DRM_FORMAT_ARGB8888,
                         modifier: 0,
                     })? {
+                        cursor_diag = Some((
+                            CursorLogSignature {
+                                kind,
+                                width: w,
+                                height: h,
+                                fourcc: DRM_FORMAT_ARGB8888,
+                            },
+                            0,
+                            stride,
+                        ));
                         CursorApplied {
                             enabled: true,
                             fb_id: 0,
@@ -1407,6 +1495,21 @@ impl PresenterState {
         } else {
             disabled
         };
+
+        if let Some((sig, fb_id, stride)) = cursor_diag
+            && self.last_logged_cursor != Some(sig)
+        {
+            self.last_logged_cursor = Some(sig);
+            eprintln!(
+                "wc-kms-presenter: cursor commit (kind={}, fb={fb_id}, {}x{}, stride={stride}, fourcc={:#010x}, hot={},{})",
+                sig.kind,
+                sig.width,
+                sig.height,
+                sig.fourcc,
+                next_applied.hot_x,
+                next_applied.hot_y,
+            );
+        }
 
         // Re-commit on cursor-only commits (primary fb unchanged) even when the
         // compositor rewrote pixels in-place inside the same cursor BO/FB.
@@ -1666,12 +1769,15 @@ fn run_presenter_loop(
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) && !state.closed {
+        let now = Instant::now();
+        state.flush_pending_resize(now);
+        let timeout_ms = state.poll_timeout_ms(now);
         let mut pfds = [
             wc_unix_ipc::PollEntry::new(state.conn.stream.as_fd(), libc::POLLIN),
             wc_unix_ipc::PollEntry::new(commit_rfd.as_fd(), libc::POLLIN),
             wc_unix_ipc::PollEntry::new(stop_rfd.as_fd(), libc::POLLIN),
         ];
-        if wc_unix_ipc::poll_fds(&mut pfds, -1).is_err() {
+        if wc_unix_ipc::poll_fds(&mut pfds, timeout_ms).is_err() {
             break;
         }
         let [socket, commit, shutdown] = pfds.map(|p| p.revents);
@@ -1723,7 +1829,6 @@ fn run_presenter_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     use dwsl_drm::drm::{
         DRM_PRIME_FD_TO_HANDLE, DRM_SET_CLIENT_CAP, DrmNodeKind, drm_ioc,
@@ -3797,5 +3902,201 @@ mod tests {
         assert!(set_idx < commit_idx);
 
         presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_debounces_rapid_resizes_into_single_hotplug() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                resize_debounce: Duration::from_millis(80),
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let toplevel_id = server.toplevel_id.unwrap();
+        let xdg_surface_id = server.xdg_surface_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+
+        // Send 5 rapid toplevel+xdg_surface configures inside the debounce window.
+        let steps: [(u32, u32, u32); 5] = [
+            (1281, 801, 50),
+            (1453, 879, 51),
+            (1540, 920, 52),
+            (1633, 961, 53),
+            (1637, 962, 54),
+        ];
+        let mut ack_msgs = Vec::new();
+        for (i, &(w, h, serial)) in steps.iter().enumerate() {
+            let mut resize = wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[w, h, 0]);
+            resize.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[serial]));
+            server.send(&resize);
+            let batch = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+                obj == xdg_surface_id
+                    && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == serial
+            });
+            ack_msgs.extend(batch);
+            if i + 1 < steps.len() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        // All 5 configures must be acknowledged without emitting redundant bare
+        // wl_surface.commit calls while the resize is still debouncing.
+        assert!(
+            !ack_msgs
+                .iter()
+                .any(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_COMMIT),
+            "debouncing resize configures must not emit redundant stale commits: {ack_msgs:?}"
+        );
+
+        // Exactly 1 hotplug uevent must arrive once the debounce window settles.
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
+        let mut buf = [0u8; 2048];
+        // SAFETY: The receive buffer is writable for the supplied length.
+        let n = unsafe { libc::recv(udev_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert!(n as usize > UDEV_MONITOR_HEADER_SIZE);
+        let props = String::from_utf8_lossy(&buf[UDEV_MONITOR_HEADER_SIZE..n as usize]);
+        assert!(props.contains("HOTPLUG=1\0"));
+        assert!(props.contains("SUBSYSTEM=drm\0"));
+
+        // Confirm no second hotplug uevent was queued for intermediate sizes.
+        let mut pfd2 = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(
+            wc_unix_ipc::poll_fds(&mut pfd2, 120).unwrap(),
+            0,
+            "5 rapid configures must coalesce into exactly 1 DRM hotplug uevent"
+        );
+
+        // Verify SharedDrm preferred mode is the final settled size 1637x962.
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 60).unwrap();
+        let mut mem = LocalMem::new();
+        let modes_ptr = mem.alloc(vec![0u8; MODEINFO_SIZE * 4]);
+        let mut req = [0u8; GET_CONNECTOR_SIZE];
+        req[8..16].copy_from_slice(&modes_ptr.to_ne_bytes());
+        req[32..36].copy_from_slice(&4u32.to_ne_bytes());
+        req[48..52].copy_from_slice(&CONNECTOR_ID.to_ne_bytes());
+        let req_addr = mem.alloc(req.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_GETCONNECTOR, GET_CONNECTOR_SIZE as u32),
+            req_addr,
+            &[],
+            None,
+        );
+        let count_modes = u32::from_ne_bytes(mem.read(req_addr + 32, 4).try_into().unwrap());
+        assert_eq!(count_modes, 1);
+        let first_mode = DrmModeInfo::from_bytes(&mem.read(modes_ptr, MODEINFO_SIZE)).unwrap();
+        assert_eq!((first_mode.hdisplay, first_mode.vdisplay), (1637, 962));
+        assert_ne!(first_mode.type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_resize_debounce_zero_applies_immediately_and_revert_cancels() {
+        // Part 1: Reverting back to current_mode before the debounce window expires
+        // cancels the pending resize and emits zero hotplugs.
+        {
+            let drm = Arc::new(Mutex::new(DrmBroker::new()));
+            let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+            let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+            let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+            let mut server = MockWlServer::new(server_stream);
+
+            let presenter = KmsPresenter::spawn_on_stream(
+                client_stream,
+                KmsPresenterConfig {
+                    resize_debounce: Duration::from_millis(80),
+                    ..KmsPresenterConfig::default()
+                },
+                Arc::clone(&drm),
+                Arc::clone(&evdev),
+                Arc::clone(&uevent),
+            )
+            .unwrap();
+            let _ = server.advertise_globals_and_handshake();
+            let toplevel_id = server.toplevel_id.unwrap();
+            let xdg_surface_id = server.xdg_surface_id.unwrap();
+
+            let mut burst = wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1500, 900, 0]);
+            burst.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[60]));
+            burst.extend_from_slice(&wl_msg(
+                toplevel_id,
+                EVT_TOPLEVEL_CONFIGURE,
+                &[DEFAULT_KMS_WIDTH, DEFAULT_KMS_HEIGHT, 0],
+            ));
+            burst.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[61]));
+            server.send(&burst);
+            let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+                obj == xdg_surface_id
+                    && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 61
+            });
+
+            let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+            assert_eq!(
+                wc_unix_ipc::poll_fds(&mut pfd, 140).unwrap(),
+                0,
+                "reverting to current_mode before deadline must cancel pending hotplug"
+            );
+            presenter.stop();
+        }
+
+        // Part 2: Zero debounce applies resize immediately.
+        {
+            let drm = Arc::new(Mutex::new(DrmBroker::new()));
+            let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+            let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+            let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+            let mut server = MockWlServer::new(server_stream);
+
+            let presenter = KmsPresenter::spawn_on_stream(
+                client_stream,
+                KmsPresenterConfig {
+                    resize_debounce: Duration::ZERO,
+                    ..KmsPresenterConfig::default()
+                },
+                Arc::clone(&drm),
+                Arc::clone(&evdev),
+                Arc::clone(&uevent),
+            )
+            .unwrap();
+            let _ = server.advertise_globals_and_handshake();
+            let toplevel_id = server.toplevel_id.unwrap();
+            let xdg_surface_id = server.xdg_surface_id.unwrap();
+
+            let mut resize = wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1440, 900, 0]);
+            resize.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[70]));
+            server.send(&resize);
+            let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+                obj == xdg_surface_id
+                    && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 70
+            });
+
+            let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+            assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 50).unwrap(), 1);
+            presenter.stop();
+        }
     }
 }

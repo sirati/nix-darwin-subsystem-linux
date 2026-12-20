@@ -23,6 +23,10 @@ name = "wc-macos-hw-dbus"
 path = "src/bin/wc-macos-hw-dbus.rs"
 
 [[bin]]
+name = "wc-macos-hw-helper"
+path = "src/bin/wc-macos-hw-helper.rs"
+
+[[bin]]
 name = "wc-linux-hw-bridge"
 path = "src/bin/wc-linux-hw-bridge.rs"
 

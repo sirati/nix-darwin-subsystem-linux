@@ -27,6 +27,8 @@ pub mod hw_bluetooth;
 pub mod hw_bridge;
 pub mod hw_fingerprint;
 pub mod hw_keyring;
+pub mod hw_location;
+pub mod hw_sidecar;
 pub mod hw_wifi;
 pub mod kms_presenter;
 pub mod linux_to_mac_apps;
