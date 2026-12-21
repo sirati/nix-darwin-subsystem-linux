@@ -847,10 +847,10 @@ let
       if [[ -n "$bridge_sock" && -S "$bridge_sock" ]]; then
         if [[ -n "''${WC_SESSION_ID:-}" ]]; then
           printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID" \
-            | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+            | ${guestApps.socat}/bin/socat -T 1 -t 1 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
         else
           printf '{"cmd":"session_logout"}\n' \
-            | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+            | ${guestApps.socat}/bin/socat -T 1 -t 1 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
         fi
         break
       fi
@@ -1435,7 +1435,7 @@ let
     StandardError=inherit
     Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
     ExecStart=${guestApps.dbus}/bin/dbus-daemon --address=systemd: --nofork --nopidfile --systemd-activation --config-file=/etc/dbus-1/session.conf
-    TimeoutStopSec=3s
+    TimeoutStopSec=2s
     EOF
 
     # Propagate host macOS audio, dictation, and session variables to systemd --user
@@ -1470,7 +1470,7 @@ let
     StandardError=append:%t/hl-cosmic.log
     ExecStart=${guestApps.cosmic-session}/bin/cosmic-session
     ExecStopPost=-/usr/bin/waycompose-cosmic-logout
-    TimeoutStopSec=5s
+    TimeoutStopSec=2s
     EOF
 
     # Enable core user session sockets, PulseAudio env propagation, and WirePlumber.
@@ -1533,7 +1533,7 @@ let
     SuccessExitStatus=SIGTERM
     Restart=on-failure
     RestartSec=1s
-    TimeoutStopSec=5s
+    TimeoutStopSec=2s
     EOF
 
     cat > "$out/etc/systemd/user/org.freedesktop.impl.portal.desktop.cosmic.service.d/waycompose.conf" <<'EOF'
@@ -1552,7 +1552,7 @@ let
     ExecStart=${guestApps.bashInteractive}/bin/bash -c 'for _ in $(${guestApps.coreutils}/bin/seq 1 500); do wd=$(${guestApps.systemd}/bin/systemctl --user show-environment 2>/dev/null | ${guestApps.gnused}/bin/sed -n "s/^WAYLAND_DISPLAY=//p" | ${guestApps.coreutils}/bin/head -n 1); case "$wd" in wayland-[0-9]*) [ -S "%t/$wd" ] && export WAYLAND_DISPLAY="$wd" && break ;; esac; if [ -S "%t/wayland-1" ]; then export WAYLAND_DISPLAY=wayland-1; break; elif [ -S "%t/wayland-0" ]; then export WAYLAND_DISPLAY=wayland-0; break; fi; /bin/sleep 0.02; done; exec ${guestApps.xdg-desktop-portal-cosmic}/libexec/xdg-desktop-portal-cosmic'
     Restart=on-failure
     RestartSec=1s
-    TimeoutStopSec=5s
+    TimeoutStopSec=2s
     EOF
 
     cat > "$out/usr/bin/wc-logind-session.mjs" <<'EOF'
@@ -1806,7 +1806,7 @@ let
     EOF
     cat > "$out/etc/systemd/user.conf" <<'EOF'
     [Manager]
-    DefaultTimeoutStopSec=5s
+    DefaultTimeoutStopSec=2s
     DefaultEnvironment="PATH=${cosmicPath}"
     DefaultEnvironment="SHELL=/bin/bash"
     DefaultEnvironment="XDG_SEAT=seat0"
@@ -1981,6 +1981,11 @@ let
             "$session_dropin_dir/10-waycompose-winit.conf" \
             "$session_dropin_dir/10-waycompose-drm.conf"
       if [[ "$kms_mode" == "0" ]]; then
+        # Upstream cosmic-comp's nested winit backend unconditionally re-pings
+        # its event + render sources on every loop turn (`src/backend/winit.rs`),
+        # so nested winit mode renders continuously; the default Virtual KMS
+        # launcher (`darwin-subsystem-linux-cosmic`, HL_COSMIC_KMS=1) is
+        # damage-driven and idles near 0% CPU.
         cat > "$session_dropin_dir/10-waycompose-winit.conf" <<'EOF'
       [Service]
       UnsetEnvironment=DISPLAY
@@ -2045,11 +2050,11 @@ let
         trap - EXIT INT TERM
         # Notify wc-macos-window-bridge of session logout so session-launched
         # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
-        if [[ -S "$bridge_sock" ]]; then
+        if [[ -n "$bridge_pid" ]] && kill -0 "$bridge_pid" 2>/dev/null && [[ -S "$bridge_sock" ]]; then
           /usr/bin/perl -MIO::Socket::UNIX -e '
             my ($sock, $sid) = @ARGV;
-            alarm 2;
-            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock, Timeout => 2) or exit 0;
+            alarm 1;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock, Timeout => 1) or exit 0;
             print $s qq({"cmd":"session_logout","session_id":"$sid"}\n);
             my $_reply = <$s>;
             close $s;
@@ -2064,7 +2069,7 @@ let
         for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
-        for _ in $(seq 1 20); do
+        for _ in $(seq 1 10); do
           alive=0
           for p in "$session_pid" "$bridge_pid" "$systemd_pid" "$session_leader_pid" "$polkit_pid" "$upower_pid" "$accounts_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid"; do
             if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
@@ -2103,7 +2108,7 @@ let
           kill -KILL "''${leftovers[@]}" 2>/dev/null || true
         fi
         if [[ "$(uname -s)" == "Darwin" ]]; then
-          for _ in $(seq 1 20); do
+          for _ in $(seq 1 10); do
             pgrep -f "wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock" >/dev/null 2>&1 || break
             sleep 0.05
           done

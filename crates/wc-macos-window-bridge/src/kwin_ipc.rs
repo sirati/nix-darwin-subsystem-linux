@@ -376,6 +376,19 @@ pub enum IpcMessage {
         mode: String,
     },
     GetMacosDecorations,
+    /// Push a live Linux compositor background snapshot (either per-window or
+    /// full-desktop) so macOS Liquid Glass chrome behind staged windows refracts
+    /// the real Linux desktop behind them.
+    UpdateBackdrop {
+        cg_window_id: Option<u32>,
+        app_id: Option<String>,
+        shm_path: Option<String>,
+        iosurface_id: u32,
+        pw: i32,
+        ph: i32,
+        stride: i32,
+        clear: bool,
+    },
     Ping,
 }
 
@@ -498,6 +511,7 @@ impl IpcMessage {
                         .ok_or("host_focus event missing boolean 'active'")?;
                     Ok(Self::HostFocus { active })
                 }
+                "update_backdrop" => parse_update_backdrop_obj(obj),
                 other => Err(format!("unknown IPC event {other:?}")),
             };
         }
@@ -769,6 +783,7 @@ impl IpcMessage {
                 "set_macos_decorations_off" => Ok(Self::SetMacosDecorations {
                     mode: "off".to_string(),
                 }),
+                "update_backdrop" => parse_update_backdrop_obj(obj),
                 other => Err(format!("unknown IPC cmd {other:?}")),
             };
         }
@@ -1205,5 +1220,128 @@ impl CompositorHolesClient {
         let payload = format_set_holes_request(&self.target, &[], &[]);
         self.last_sent_holes = None;
         let _ = self.send_rpc(&payload);
+    }
+}
+
+fn parse_update_backdrop_obj(obj: &BTreeMap<String, JsonValue>) -> Result<IpcMessage, String> {
+    let cg_window_id = obj
+        .get("cg_window_id")
+        .or_else(|| obj.get("window_id"))
+        .and_then(JsonValue::as_u32)
+        .filter(|&id| id > 0);
+    let app_id = obj
+        .get("app_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clear = obj
+        .get("clear")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let shm_path = obj
+        .get("shm_path")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let iosurface_id = obj
+        .get("iosurface_id")
+        .and_then(JsonValue::as_u32)
+        .unwrap_or(0);
+    let pw = obj
+        .get("pw")
+        .or_else(|| obj.get("width"))
+        .or_else(|| obj.get("w"))
+        .and_then(JsonValue::as_i32)
+        .unwrap_or(0);
+    let ph = obj
+        .get("ph")
+        .or_else(|| obj.get("height"))
+        .or_else(|| obj.get("h"))
+        .and_then(JsonValue::as_i32)
+        .unwrap_or(0);
+    let stride = obj
+        .get("stride")
+        .and_then(JsonValue::as_i32)
+        .unwrap_or_else(|| pw.saturating_mul(4));
+    if !clear {
+        if shm_path.is_none() && iosurface_id == 0 {
+            return Err("update_backdrop requires 'shm_path' or positive 'iosurface_id'".into());
+        }
+        if pw <= 0 || ph <= 0 || stride < pw.saturating_mul(4) {
+            return Err(
+                "update_backdrop requires positive 'pw', 'ph', and 'stride' >= pw * 4".into(),
+            );
+        }
+    }
+    Ok(IpcMessage::UpdateBackdrop {
+        cg_window_id,
+        app_id,
+        shm_path,
+        iosurface_id,
+        pw,
+        ph,
+        stride,
+        clear,
+    })
+}
+
+#[cfg(test)]
+mod backdrop_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn parses_update_backdrop_cmd_and_event() {
+        let cmd = IpcMessage::parse_line(
+            r#"{"cmd":"update_backdrop","cg_window_id":42,"shm_path":"/tmp/bg.bgra","pw":320,"ph":240,"stride":1280}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cmd,
+            IpcMessage::UpdateBackdrop {
+                cg_window_id: Some(42),
+                app_id: None,
+                shm_path: Some("/tmp/bg.bgra".to_string()),
+                iosurface_id: 0,
+                pw: 320,
+                ph: 240,
+                stride: 1280,
+                clear: false,
+            }
+        );
+
+        let ev = IpcMessage::parse_line(
+            r#"{"event":"update_backdrop","shm_path":"/tmp/desktop.bgra","width":1920,"height":1080}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ev,
+            IpcMessage::UpdateBackdrop {
+                cg_window_id: None,
+                app_id: None,
+                shm_path: Some("/tmp/desktop.bgra".to_string()),
+                iosurface_id: 0,
+                pw: 1920,
+                ph: 1080,
+                stride: 7680,
+                clear: false,
+            }
+        );
+
+        let clear = IpcMessage::parse_line(r#"{"cmd":"update_backdrop","cg_window_id":42,"clear":true}"#).unwrap();
+        assert_eq!(
+            clear,
+            IpcMessage::UpdateBackdrop {
+                cg_window_id: Some(42),
+                app_id: None,
+                shm_path: None,
+                iosurface_id: 0,
+                pw: 0,
+                ph: 0,
+                stride: 0,
+                clear: true,
+            }
+        );
+
+        assert!(IpcMessage::parse_line(r#"{"cmd":"update_backdrop","cg_window_id":42}"#).is_err());
     }
 }

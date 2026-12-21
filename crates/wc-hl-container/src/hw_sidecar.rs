@@ -944,16 +944,195 @@ pub fn select_virtual_display_excluded_windows(
     target_pid: i32,
     windows: &[CaptureWindowCandidate],
 ) -> Vec<u32> {
+    select_virtual_display_excluded_windows_with_backdrop(
+        target_window_id,
+        target_pid,
+        None,
+        0,
+        windows,
+    )
+}
+
+/// Select `SCWindow` IDs to pass to `exceptingWindows:` when capturing a staged
+/// window (plus its optional Liquid Glass backdrop window owned by `helper_pid`)
+/// via `SCContentFilter::initWithDisplay:includingApplications:exceptingWindows:`.
+///
+/// - For `target_pid`: keeps `target_window_id` plus every auxiliary popup /
+///   menu / popover / tooltip / sheet (`window_layer != 0`), while excluding
+///   unrelated sibling standard windows (`window_layer == 0`).
+/// - For `helper_pid` (when `backdrop_window_id` is `Some(bg_wid)` and
+///   `helper_pid > 0`): keeps ONLY `bg_wid` and excludes every other helper
+///   window (such as backdrops for other staged windows).
+pub fn select_virtual_display_excluded_windows_with_backdrop(
+    target_window_id: u32,
+    target_pid: i32,
+    backdrop_window_id: Option<u32>,
+    helper_pid: i32,
+    windows: &[CaptureWindowCandidate],
+) -> Vec<u32> {
     if target_pid <= 0 {
         return Vec::new();
     }
     windows
         .iter()
         .filter(|w| {
-            w.owner_pid == target_pid && w.window_id != target_window_id && w.window_layer == 0
+            let excluded_target_sibling = w.owner_pid == target_pid
+                && w.window_id != target_window_id
+                && w.window_layer == 0;
+            let excluded_other_helper_window = backdrop_window_id.is_some_and(|bg_wid| {
+                helper_pid > 0
+                    && helper_pid != target_pid
+                    && w.owner_pid == helper_pid
+                    && w.window_id != bg_wid
+            });
+            excluded_target_sibling || excluded_other_helper_window
         })
         .map(|w| w.window_id)
         .collect()
+}
+
+/// Per-staged-window macOS Liquid Glass live compositor backdrop specification
+/// sent over `hw-sidecar.sock` (`update_glass_backdrop`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlassBackdropUpdate {
+    /// Staged macOS target `CGWindowID` behind which the backdrop window sits.
+    pub window_id: u32,
+    /// Quartz top-left display coordinates on `"Waycompose Stage"`.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// Optional same-UID-owned shared-memory BGRA/ARGB8888 pixel file path.
+    pub shm_path: String,
+    /// Optional macOS `IOSurfaceID` (`0` when using `shm_path`).
+    pub iosurface_id: u32,
+    /// Backing pixel width, height, and byte stride (`stride >= pw * 4`).
+    pub pw: i32,
+    pub ph: i32,
+    pub stride: i32,
+    /// Whether the backdrop window should be visible behind `window_id`.
+    pub visible: bool,
+}
+
+/// Convert a Quartz top-left global rect `(x, y, width, height)` into an AppKit
+/// Cocoa bottom-left global rect given the primary display's point height.
+pub fn quartz_rect_to_cocoa_rect(
+    primary_height: f64,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> (f64, f64, f64, f64) {
+    let w = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        1.0
+    };
+    let h = if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        1.0
+    };
+    let qx = if x.is_finite() { x } else { 0.0 };
+    let qy = if y.is_finite() { y } else { 0.0 };
+    let ph = if primary_height.is_finite() && primary_height > 0.0 {
+        primary_height
+    } else {
+        0.0
+    };
+    (qx, ph - (qy + h), w, h)
+}
+
+pub fn encode_update_glass_backdrop_request_json(req: &GlassBackdropUpdate) -> String {
+    format!(
+        "{{\"op\":\"update_glass_backdrop\",\"window_id\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"shm_path\":{},\"iosurface_id\":{},\"pw\":{},\"ph\":{},\"stride\":{},\"visible\":{}}}",
+        req.window_id,
+        json_f64(req.x, 0.0),
+        json_f64(req.y, 0.0),
+        json_f64(req.width, 1.0),
+        json_f64(req.height, 1.0),
+        json_escape(&req.shm_path),
+        req.iosurface_id,
+        req.pw,
+        req.ph,
+        req.stride,
+        req.visible,
+    )
+}
+
+pub fn decode_update_glass_backdrop_request_json(val: &JsonValue) -> Option<GlassBackdropUpdate> {
+    let window_id = val
+        .get("window_id")
+        .or_else(|| val.get("cg_window_id"))
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&id| id > 0)?;
+    let x = val.get("x").and_then(JsonValue::as_f64)?;
+    let y = val.get("y").and_then(JsonValue::as_f64)?;
+    let width = val.get("width").and_then(JsonValue::as_f64)?;
+    let height = val.get("height").and_then(JsonValue::as_f64)?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    let shm_path = val
+        .get("shm_path")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let iosurface_id = val
+        .get("iosurface_id")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let pw = val
+        .get("pw")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let ph = val
+        .get("ph")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let stride = val
+        .get("stride")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or_else(|| pw.saturating_mul(4));
+    let visible = val
+        .get("visible")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    Some(GlassBackdropUpdate {
+        window_id,
+        x,
+        y,
+        width,
+        height,
+        shm_path,
+        iosurface_id,
+        pw,
+        ph,
+        stride,
+        visible,
+    })
+}
+
+pub fn encode_clear_glass_backdrop_request_json(window_id: u32) -> String {
+    format!("{{\"op\":\"clear_glass_backdrop\",\"window_id\":{window_id}}}")
+}
+
+pub fn decode_clear_glass_backdrop_request_json(val: &JsonValue) -> Option<u32> {
+    val.get("window_id")
+        .or_else(|| val.get("cg_window_id"))
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
 }
 
 /// Frontmost macOS application reported by `NSWorkspace.sharedWorkspace.frontmostApplication`.
@@ -2036,6 +2215,16 @@ pub trait SidecarProvider: Send + Sync + 'static {
 
     fn virtual_display_release(&self) {}
 
+    /// Update or show the Liquid Glass compositor backdrop window positioned
+    /// immediately behind a staged macOS window on `"Waycompose Stage"`.
+    fn update_glass_backdrop(&self, _update: &GlassBackdropUpdate) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Hide and destroy the Liquid Glass backdrop window for `window_id`
+    /// (`0` clears all active backdrops).
+    fn clear_glass_backdrop(&self, _window_id: u32) {}
+
     fn frontmost_app(&self) -> Option<FrontmostAppInfo> {
         None
     }
@@ -2876,6 +3065,25 @@ fn handle_sidecar_connection<P: SidecarProvider>(
             }
             "virtual_display_release" => {
                 provider.virtual_display_release();
+                if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                    break;
+                }
+            }
+            "update_glass_backdrop" => {
+                let resp = match decode_update_glass_backdrop_request_json(&req) {
+                    Some(update) => match provider.update_glass_backdrop(&update) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    None => encode_err_json("update_glass_backdrop missing or invalid fields"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "clear_glass_backdrop" => {
+                let wid = decode_clear_glass_backdrop_request_json(&req).unwrap_or(0);
+                provider.clear_glass_backdrop(wid);
                 if write_json_line(&writer, "{\"ok\":true}").is_err() {
                     break;
                 }
@@ -4533,6 +4741,18 @@ impl HwSidecarClient {
 
     pub fn virtual_display_release(&self) -> io::Result<()> {
         let _ = self.rpc("virtual_display_release", RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn update_glass_backdrop(&self, update: &GlassBackdropUpdate) -> io::Result<()> {
+        let req = format!("{}\n", encode_update_glass_backdrop_request_json(update));
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn clear_glass_backdrop(&self, window_id: u32) -> io::Result<()> {
+        let req = format!("{}\n", encode_clear_glass_backdrop_request_json(window_id));
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
         Ok(())
     }
 
@@ -7379,6 +7599,162 @@ mod tests {
             }
             other => panic!("expected merged SnapshotRefreshed, got {other:?}"),
         }
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn glass_backdrop_json_roundtrip_and_cocoa_conversion() {
+        let update = GlassBackdropUpdate {
+            window_id: 777,
+            x: 1637.0,
+            y: 48.0,
+            width: 320.0,
+            height: 480.0,
+            shm_path: "/tmp/wc-glass-777.bgra".to_string(),
+            iosurface_id: 42,
+            pw: 640,
+            ph: 960,
+            stride: 2560,
+            visible: true,
+        };
+        let encoded = encode_update_glass_backdrop_request_json(&update);
+        let parsed = mini_json::parse(&encoded).expect("valid json");
+        assert_eq!(
+            decode_update_glass_backdrop_request_json(&parsed),
+            Some(update.clone())
+        );
+
+        // Missing optional visible defaults to true; invalid dimensions rejected.
+        let minimal = mini_json::parse(
+            "{\"op\":\"update_glass_backdrop\",\"window_id\":55,\"x\":10,\"y\":20,\"width\":100,\"height\":80,\"shm_path\":\"/tmp/x\"}",
+        )
+        .unwrap();
+        let decoded_min = decode_update_glass_backdrop_request_json(&minimal).unwrap();
+        assert!(decoded_min.visible);
+        assert_eq!(decoded_min.iosurface_id, 0);
+
+        let bad = mini_json::parse(
+            "{\"op\":\"update_glass_backdrop\",\"window_id\":55,\"x\":10,\"y\":20,\"width\":0,\"height\":80}",
+        )
+        .unwrap();
+        assert!(decode_update_glass_backdrop_request_json(&bad).is_none());
+
+        let clear_json = encode_clear_glass_backdrop_request_json(777);
+        let clear_parsed = mini_json::parse(&clear_json).unwrap();
+        assert_eq!(
+            decode_clear_glass_backdrop_request_json(&clear_parsed),
+            Some(777)
+        );
+
+        let (cx, cy, cw, ch) = quartz_rect_to_cocoa_rect(1080.0, 1637.0, 48.0, 320.0, 480.0);
+        assert_eq!((cx, cy, cw, ch), (1637.0, 552.0, 320.0, 480.0));
+    }
+
+    #[test]
+    fn virtual_display_filter_keeps_target_popups_and_matching_backdrop_only() {
+        let candidates = vec![
+            CaptureWindowCandidate {
+                window_id: 100,
+                owner_pid: 500,
+                window_layer: 0,
+            },
+            CaptureWindowCandidate {
+                window_id: 101,
+                owner_pid: 500,
+                window_layer: 0, // sibling window of target app -> exclude
+            },
+            CaptureWindowCandidate {
+                window_id: 102,
+                owner_pid: 500,
+                window_layer: 101, // popup menu of target app -> keep
+            },
+            CaptureWindowCandidate {
+                window_id: 900,
+                owner_pid: 999, // helper backdrop for window 100 -> keep
+                window_layer: 0,
+            },
+            CaptureWindowCandidate {
+                window_id: 901,
+                owner_pid: 999, // helper backdrop for another window -> exclude
+                window_layer: 0,
+            },
+        ];
+        let excluded = select_virtual_display_excluded_windows_with_backdrop(
+            100,
+            500,
+            Some(900),
+            999,
+            &candidates,
+        );
+        assert_eq!(excluded, vec![101, 901]);
+    }
+
+    #[test]
+    fn sidecar_socket_roundtrips_glass_backdrop_ops() {
+        struct BackdropProvider {
+            updates: Mutex<Vec<GlassBackdropUpdate>>,
+            clears: Mutex<Vec<u32>>,
+        }
+
+        impl SidecarProvider for BackdropProvider {
+            fn bundle_id(&self) -> String {
+                HW_HELPER_BUNDLE_ID.to_string()
+            }
+            fn location_auth(&self) -> String {
+                "authorized".to_string()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".to_string())
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".to_string())
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                Err("unused".to_string())
+            }
+            fn start_location(&self, _tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_location(&self) {}
+            fn update_glass_backdrop(&self, update: &GlassBackdropUpdate) -> Result<(), String> {
+                self.updates.lock().unwrap().push(update.clone());
+                Ok(())
+            }
+            fn clear_glass_backdrop(&self, window_id: u32) {
+                self.clears.lock().unwrap().push(window_id);
+            }
+        }
+
+        let sock_path = temp_sock_path("glass-backdrop-rpc");
+        let provider = Arc::new(BackdropProvider {
+            updates: Mutex::new(Vec::new()),
+            clears: Mutex::new(Vec::new()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+        let client = HwSidecarClient::new(sock_path.clone());
+
+        let upd = GlassBackdropUpdate {
+            window_id: 303,
+            x: 1660.0,
+            y: 24.0,
+            width: 240.0,
+            height: 360.0,
+            shm_path: "/tmp/wc-backdrop-303.bgra".to_string(),
+            iosurface_id: 0,
+            pw: 240,
+            ph: 360,
+            stride: 960,
+            visible: true,
+        };
+        client.update_glass_backdrop(&upd).unwrap();
+        client.clear_glass_backdrop(303).unwrap();
+
+        assert_eq!(provider.updates.lock().unwrap().as_slice(), &[upd]);
+        assert_eq!(provider.clears.lock().unwrap().as_slice(), &[303]);
 
         shutdown.shutdown();
         join.join().unwrap().unwrap();

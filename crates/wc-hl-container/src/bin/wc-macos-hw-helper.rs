@@ -25,8 +25,8 @@ use wc_hl_container::hw_location::{self as loc, LocationBackend, LocationEvent, 
 use wc_hl_container::hw_sidecar::AxStreamEvent;
 use wc_hl_container::hw_sidecar::{
     self, AxStatusInfo, AxWindowInfo, CaptureSessionInfo, CaptureShmRing, CaptureStartError,
-    CaptureStreamEvent, FrontmostAppInfo, HW_HELPER_SOCKET_ENV, MenuNode, RunningAppInfo,
-    SidecarProvider, TccPermissionState, TccPermissionsStatus, VirtualDisplayInfo,
+    CaptureStreamEvent, FrontmostAppInfo, GlassBackdropUpdate, HW_HELPER_SOCKET_ENV, MenuNode,
+    RunningAppInfo, SidecarProvider, TccPermissionState, TccPermissionsStatus, VirtualDisplayInfo,
     is_valid_tcc_permission,
 };
 use wc_hl_container::hw_wifi as nm;
@@ -46,7 +46,7 @@ mod macos_capture {
     use std::sync::atomic::{AtomicBool, Ordering};
     use wc_hl_container::hw_sidecar::{
         CaptureRect, CaptureWindowCandidate, compute_virtual_display_source_rect,
-        select_virtual_display_excluded_windows,
+        select_virtual_display_excluded_windows_with_backdrop,
     };
     use wc_macos_abi::cf::CfRef;
 
@@ -306,6 +306,7 @@ mod macos_capture {
             width: i32,
             height: i32,
             virtual_display: Option<VirtualDisplayInfo>,
+            backdrop_window_id: Option<u32>,
         ) {
             let weak = Arc::downgrade(self);
             let ready = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
@@ -317,7 +318,14 @@ mod macos_capture {
                 }
                 if !error.is_null()
                     || content.is_null()
-                    || !session.configure(content, window_id, width, height, virtual_display)
+                    || !session.configure(
+                        content,
+                        window_id,
+                        width,
+                        height,
+                        virtual_display,
+                        backdrop_window_id,
+                    )
                 {
                     if let Ok(tx) = session.tx.lock() {
                         let _ = tx.send(CaptureStreamEvent::Stopped {
@@ -338,10 +346,86 @@ mod macos_capture {
             }
         }
 
+        fn refresh_filter(
+            self: &Arc<Self>,
+            window_id: u32,
+            virtual_display: Option<VirtualDisplayInfo>,
+            backdrop_window_id: Option<u32>,
+        ) {
+            let weak = Arc::downgrade(self);
+            let ready = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.cancelled.load(Ordering::Acquire) || !error.is_null() || content.is_null()
+                {
+                    return;
+                }
+                // SAFETY: Borrowed SCShareableContent is valid inside the completion callback.
+                unsafe {
+                    let windows: *mut AnyObject = msg_send![content, windows];
+                    if windows.is_null() {
+                        return;
+                    }
+                    let count: usize = msg_send![windows, count];
+                    let mut target_window: *mut AnyObject = null_mut();
+                    for i in 0..count {
+                        let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+                        if w.is_null() {
+                            continue;
+                        }
+                        let wid: u32 = msg_send![w, windowID];
+                        if wid == window_id {
+                            target_window = w;
+                            break;
+                        }
+                    }
+                    if target_window.is_null() {
+                        return;
+                    }
+                    let filter = if let Some(vdisp) = virtual_display
+                        && let Some((vd_filter, _sr)) = Self::build_virtual_display_filter(
+                            content,
+                            windows,
+                            count,
+                            target_window,
+                            window_id,
+                            vdisp,
+                            backdrop_window_id,
+                        ) {
+                        vd_filter
+                    } else {
+                        let filter: Allocated<AnyObject> =
+                            msg_send![objc2::class!(SCContentFilter), alloc];
+                        msg_send![filter, initWithDesktopIndependentWindow: target_window]
+                    };
+                    if let Ok(guard) = session.running.lock()
+                        && let Some(running) = guard.as_ref()
+                    {
+                        let _: () = msg_send![
+                            &*running.stream,
+                            updateContentFilter: &*filter,
+                            completionHandler: None::<&block2::DynBlock<dyn Fn(*mut AnyObject)>>
+                        ];
+                    }
+                }
+            });
+            // SAFETY: Completion handler signature matches SCShareableContent API.
+            unsafe {
+                let _: () = msg_send![
+                    objc2::class!(SCShareableContent),
+                    getShareableContentExcludingDesktopWindows: true,
+                    onScreenWindowsOnly: false,
+                    completionHandler: &*ready
+                ];
+            }
+        }
+
         /// Build a virtual-display `SCContentFilter` (`initWithDisplay:includingApplications:exceptingWindows:`)
         /// and display-local `sourceRect` when `target_window` is staged on our active hidden
         /// `CGVirtualDisplay`, so child `NSMenu`, `<select>`, `NSPopover`, and tooltip windows
-        /// owned by the same app are captured zero-copy alongside the proxied window.
+        /// owned by the same app AND the helper's per-window Liquid Glass backdrop window
+        /// are captured zero-copy alongside the proxied window.
         ///
         /// # Safety
         /// `content`, `windows`, and `target_window` must be valid borrowed ScreenCaptureKit
@@ -353,6 +437,7 @@ mod macos_capture {
             target_window: *mut AnyObject,
             window_id: u32,
             vdisp: VirtualDisplayInfo,
+            backdrop_window_id: Option<u32>,
         ) -> Option<(Retained<AnyObject>, CaptureRect)> {
             if vdisp.display_id == 0 {
                 return None;
@@ -414,6 +499,8 @@ mod macos_capture {
                 let mut candidates = Vec::with_capacity(window_count);
                 let mut win_ptrs: HashMap<u32, *mut AnyObject> =
                     HashMap::with_capacity(window_count);
+                let mut backdrop_app: *mut AnyObject = null_mut();
+                let mut helper_pid: i32 = 0;
                 for j in 0..window_count {
                     let w_obj: *mut AnyObject = msg_send![windows, objectAtIndex: j];
                     if w_obj.is_null() {
@@ -426,6 +513,10 @@ mod macos_capture {
                     } else {
                         msg_send![w_app, processID]
                     };
+                    if backdrop_window_id == Some(w_id) && !w_app.is_null() && w_pid > 0 {
+                        backdrop_app = w_app;
+                        helper_pid = w_pid;
+                    }
                     let w_layer: isize = msg_send![w_obj, windowLayer];
                     candidates.push(CaptureWindowCandidate {
                         window_id: w_id,
@@ -435,11 +526,24 @@ mod macos_capture {
                     win_ptrs.insert(w_id, w_obj);
                 }
 
-                let excluded_ids =
-                    select_virtual_display_excluded_windows(window_id, target_pid, &candidates);
+                let effective_backdrop = if !backdrop_app.is_null() && helper_pid > 0 {
+                    backdrop_window_id
+                } else {
+                    None
+                };
+                let excluded_ids = select_virtual_display_excluded_windows_with_backdrop(
+                    window_id,
+                    target_pid,
+                    effective_backdrop,
+                    helper_pid,
+                    &candidates,
+                );
                 let included_apps: Retained<AnyObject> =
                     msg_send![objc2::class!(NSMutableArray), new];
                 let _: () = msg_send![&*included_apps, addObject: owning_app];
+                if !backdrop_app.is_null() && helper_pid != target_pid {
+                    let _: () = msg_send![&*included_apps, addObject: backdrop_app];
+                }
                 let excepting_windows: Retained<AnyObject> =
                     msg_send![objc2::class!(NSMutableArray), new];
                 for excl_id in excluded_ids {
@@ -467,6 +571,7 @@ mod macos_capture {
             width: i32,
             height: i32,
             virtual_display: Option<VirtualDisplayInfo>,
+            backdrop_window_id: Option<u32>,
         ) -> bool {
             if self.cancelled.load(Ordering::Acquire) {
                 return false;
@@ -495,7 +600,13 @@ mod macos_capture {
                     }
                     let (filter, source_rect) = if let Some(vdisp) = virtual_display
                         && let Some((vd_filter, sr)) = Self::build_virtual_display_filter(
-                            content, windows, count, window, window_id, vdisp,
+                            content,
+                            windows,
+                            count,
+                            window,
+                            window_id,
+                            vdisp,
+                            backdrop_window_id,
                         ) {
                         (vd_filter, Some(sr))
                     } else {
@@ -614,6 +725,7 @@ mod macos_capture {
             width: i32,
             height: i32,
             virtual_display: Option<VirtualDisplayInfo>,
+            backdrop_window_id: Option<u32>,
             tx: mpsc::Sender<CaptureStreamEvent>,
         ) -> Result<CaptureSessionInfo, CaptureStartError> {
             if !self.permission(true) {
@@ -639,8 +751,24 @@ mod macos_capture {
             if let Ok(mut map) = self.sessions.lock() {
                 map.insert(window_id, Arc::clone(&session));
             }
-            session.start(window_id, width, height, virtual_display);
+            session.start(window_id, width, height, virtual_display, backdrop_window_id);
             Ok(info)
+        }
+
+        pub fn refresh_backdrop_filter(
+            &self,
+            window_id: u32,
+            virtual_display: Option<VirtualDisplayInfo>,
+            backdrop_window_id: Option<u32>,
+        ) {
+            let session = self
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&window_id).cloned());
+            if let Some(session) = session {
+                session.refresh_filter(window_id, virtual_display, backdrop_window_id);
+            }
         }
 
         pub fn stop_capture(&self, window_id: u32) {
@@ -2029,7 +2157,11 @@ mod macos_ax {
                 };
                 let k_pos = cf_str("AXPosition")?;
                 let k_size = cf_str("AXSize")?;
-                let size_settable = ax_is_size_settable(win).unwrap_or(true);
+                let size_settable = ax_is_size_settable(win);
+                let size_unchanged = ax_copy_rect(win).is_some_and(|(_, _, cur_w, cur_h)| {
+                    (cur_w - sz.width).abs() <= 1.0 && (cur_h - sz.height).abs() <= 1.0
+                });
+                let should_set_size = size_settable.unwrap_or(true) && !size_unchanged;
                 // SAFETY: Type tags match input structs; `AXValueCreate` copies values into +1 CF objects.
                 let (e1, e2, e3) = unsafe {
                     let pos = CfRef::<()>::from_owned(AXValueCreate(
@@ -2038,7 +2170,7 @@ mod macos_ax {
                     ))
                     .ok_or_else(|| "AXValueCreate(CGPoint) failed".to_string())?;
                     let r1 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
-                    let r2 = if size_settable {
+                    let r2 = if should_set_size {
                         let size = CfRef::<()>::from_owned(AXValueCreate(
                             K_AX_VALUE_TYPE_CGSIZE,
                             (&raw const sz).cast(),
@@ -2048,12 +2180,20 @@ mod macos_ax {
                     } else {
                         K_AX_ERROR_SUCCESS
                     };
-                    let r3 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
+                    let r3 = if should_set_size || r1 != K_AX_ERROR_SUCCESS {
+                        AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr())
+                    } else {
+                        r1
+                    };
                     (r1, r2, r3)
                 };
-                if (e1 != K_AX_ERROR_SUCCESS && e3 != K_AX_ERROR_SUCCESS)
-                    || e2 != K_AX_ERROR_SUCCESS
-                {
+                let pos_ok = e1 == K_AX_ERROR_SUCCESS || e3 == K_AX_ERROR_SUCCESS;
+                // Fixed-size / SwiftUI windows (such as Calculator) may report AXSize as
+                // settable or unknown yet reject AXSize mutations. Never fail a position-only
+                // staging move when AXPosition succeeded.
+                let size_ok = e2 == K_AX_ERROR_SUCCESS
+                    || (pos_ok && (size_settable != Some(true) || matches!(e2, -25201 | -25205 | -25206 | -25208 | -25204)));
+                if !pos_ok || !size_ok {
                     return Err(format!(
                         "AX set_geometry failed (pos1_err={e1}, size_err={e2}, pos2_err={e3})"
                     ));
@@ -4202,12 +4342,552 @@ mod macos_focus_tap {
 }
 
 #[cfg(target_os = "macos")]
+mod macos_glass_backdrop {
+    use super::*;
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use std::ffi::c_void;
+    use std::os::unix::fs::MetadataExt;
+    use std::ptr::null_mut;
+    use wc_hl_container::hw_sidecar::quartz_rect_to_cocoa_rect;
+    use wc_macos_abi::cf::CfRef;
+
+    type IOSurfaceRef = *mut c_void;
+    type CFDictionaryRef = *const c_void;
+
+    const BGRA_FOURCC: u32 = u32::from_be_bytes(*b"BGRA");
+    const NS_WINDOW_STYLE_BORDERLESS: usize = 0;
+    const NS_BACKING_STORE_BUFFERED: usize = 2;
+    const NS_WINDOW_BELOW: isize = -1;
+    // NSWindowCollectionBehaviorStationary (1<<4) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+    const BACKDROP_COLLECTION_BEHAVIOR: usize = (1 << 4) | (1 << 6) | (1 << 8);
+
+    #[repr(C)]
+    struct DispatchQueue {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+    }
+
+    #[link(name = "IOSurface", kind = "framework")]
+    unsafe extern "C" {
+        fn IOSurfaceCreate(properties: CFDictionaryRef) -> IOSurfaceRef;
+        fn IOSurfaceLookup(csid: u32) -> IOSurfaceRef;
+        fn IOSurfaceLock(buffer: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceUnlock(buffer: IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceGetBaseAddress(buffer: IOSurfaceRef) -> *mut c_void;
+        fn IOSurfaceGetBytesPerRow(buffer: IOSurfaceRef) -> usize;
+    }
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        static _dispatch_main_q: DispatchQueue;
+        fn dispatch_sync_f(
+            queue: *const DispatchQueue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    fn glass_backdrop_disabled_by_env() -> bool {
+        std::env::var("WC_DISABLE_GLASS_BACKDROP")
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    }
+
+    fn run_on_main<F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        // SAFETY: `pthread_main_np` is thread-safe on Darwin.
+        let is_main = unsafe { libc::pthread_main_np() != 0 };
+        if is_main {
+            return f();
+        }
+        struct Ctx<F, R> {
+            func: Option<F>,
+            out: Option<R>,
+        }
+        extern "C" fn trampoline<F: FnOnce() -> R, R>(ptr: *mut c_void) {
+            // SAFETY: `ctx` lives on the caller's stack for the entire `dispatch_sync_f` call.
+            let ctx = unsafe { &mut *(ptr as *mut Ctx<F, R>) };
+            if let Some(func) = ctx.func.take() {
+                ctx.out = Some(func());
+            }
+        }
+        let mut ctx = Ctx {
+            func: Some(f),
+            out: None,
+        };
+        // SAFETY: `_dispatch_main_q` is Darwin's global main queue; `ctx` outlives `dispatch_sync_f`.
+        unsafe {
+            dispatch_sync_f(
+                &raw const _dispatch_main_q,
+                (&raw mut ctx).cast::<c_void>(),
+                trampoline::<F, R>,
+            );
+        }
+        match ctx.out {
+            Some(v) => v,
+            None => unreachable!("dispatch_sync_f always executes trampoline"),
+        }
+    }
+
+    struct BackdropEntry {
+        window: Retained<AnyObject>,
+        backdrop_cg_window_id: u32,
+        reusable_surface: Option<(i32, i32, CfRef<()>)>,
+    }
+
+    // SAFETY: `BackdropEntry` is only mutated inside `run_on_main` closures under `MacOsGlassBackdropManager`.
+    unsafe impl Send for BackdropEntry {}
+
+    struct BackdropStore {
+        entries: HashMap<u32, BackdropEntry>,
+    }
+
+    impl BackdropStore {
+        fn new() -> Self {
+            Self {
+                entries: HashMap::new(),
+            }
+        }
+    }
+
+    fn ensure_ns_application_on_main() {
+        // SAFETY: Called strictly on macOS main thread.
+        unsafe {
+            let _: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        }
+    }
+
+    fn primary_display_height() -> f64 {
+        // SAFETY: Standard CoreGraphics primary display bounds query.
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        if bounds.size.height.is_finite() && bounds.size.height > 0.0 {
+            bounds.size.height
+        } else {
+            900.0
+        }
+    }
+
+    fn create_bgra_iosurface(pw: i32, ph: i32) -> Option<CfRef<()>> {
+        if pw <= 0 || ph <= 0 {
+            return None;
+        }
+        let bpr = (pw as usize).saturating_mul(4);
+        let aligned_bpr = (bpr + 63) & !63;
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: Standard NSMutableDictionary/NSNumber/IOSurfaceCreate calls.
+            unsafe {
+                let dict: Retained<AnyObject> = msg_send![class!(NSMutableDictionary), new];
+                let set_u64 = |key: &str, val: usize| {
+                    let k = NSString::from_str(key);
+                    let n: *mut AnyObject =
+                        msg_send![class!(NSNumber), numberWithUnsignedLongLong: val as u64];
+                    if !n.is_null() {
+                        let _: () = msg_send![&*dict, setObject: n, forKey: &*k];
+                    }
+                };
+                set_u64("IOSurfaceWidth", pw as usize);
+                set_u64("IOSurfaceHeight", ph as usize);
+                set_u64("IOSurfaceBytesPerElement", 4);
+                set_u64("IOSurfaceBytesPerRow", aligned_bpr);
+                set_u64("IOSurfacePixelFormat", BGRA_FOURCC as usize);
+                let surf = IOSurfaceCreate(Retained::as_ptr(&dict).cast::<c_void>());
+                CfRef::<()>::from_owned(surf)
+            }
+        })
+    }
+
+    fn read_verified_shm_bytes(path: &str, pw: i32, ph: i32, stride: i32) -> Result<Vec<u8>, String> {
+        if pw <= 0 || ph <= 0 || stride < pw.saturating_mul(4) {
+            return Err("invalid backdrop pixel geometry".to_string());
+        }
+        let needed = (stride as usize)
+            .checked_mul(ph as usize)
+            .ok_or_else(|| "backdrop buffer size overflow".to_string())?;
+        let file = std::fs::File::open(path).map_err(|e| format!("open backdrop shm: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat backdrop shm: {e}"))?;
+        // SAFETY: `geteuid()` is always safe.
+        let self_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != self_uid {
+            return Err("backdrop shm file owner mismatch".to_string());
+        }
+        if (meta.len() as usize) < needed {
+            return Err("backdrop shm file shorter than stride*ph".to_string());
+        }
+        let mut buf = vec![0u8; needed];
+        use std::io::Read as _;
+        let mut reader = file;
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("read backdrop shm: {e}"))?;
+        Ok(buf)
+    }
+
+    fn upload_pixels_to_iosurface(
+        surf: &CfRef<()>,
+        pw: i32,
+        ph: i32,
+        src_stride: usize,
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        let row_bytes = (pw as usize).saturating_mul(4);
+        // SAFETY: `surf` is a valid retained IOSurfaceRef; row copies stay strictly within bounds.
+        unsafe {
+            if IOSurfaceLock(surf.as_ptr(), 0, null_mut()) != 0 {
+                return Err("IOSurfaceLock failed".to_string());
+            }
+            let dst_bpr = IOSurfaceGetBytesPerRow(surf.as_ptr());
+            let dst_base = IOSurfaceGetBaseAddress(surf.as_ptr()).cast::<u8>();
+            let ok = if !dst_base.is_null() && dst_bpr >= row_bytes {
+                for row in 0..(ph as usize) {
+                    let src_off = row.saturating_mul(src_stride);
+                    let dst_off = row.saturating_mul(dst_bpr);
+                    if src_off.saturating_add(row_bytes) <= pixels.len() {
+                        std::ptr::copy_nonoverlapping(
+                            pixels.as_ptr().add(src_off),
+                            dst_base.add(dst_off),
+                            row_bytes,
+                        );
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            let _ = IOSurfaceUnlock(surf.as_ptr(), 0, null_mut());
+            if ok {
+                Ok(())
+            } else {
+                Err("IOSurface base address invalid".to_string())
+            }
+        }
+    }
+
+    fn create_backdrop_window_on_main(frame: NSRect) -> Option<(Retained<AnyObject>, u32)> {
+        ensure_ns_application_on_main();
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: Executed on macOS main thread with valid AppKit selectors.
+            unsafe {
+                let alloc: Allocated<AnyObject> = msg_send![class!(NSWindow), alloc];
+                let window: Retained<AnyObject> = msg_send![
+                    alloc,
+                    initWithContentRect: frame,
+                    styleMask: NS_WINDOW_STYLE_BORDERLESS,
+                    backing: NS_BACKING_STORE_BUFFERED,
+                    defer: false
+                ];
+                let _: () = msg_send![&*window, setOpaque: true];
+                let _: () = msg_send![&*window, setHasShadow: false];
+                let _: () = msg_send![&*window, setIgnoresMouseEvents: true];
+                let _: () = msg_send![&*window, setReleasedWhenClosed: false];
+                let _: () = msg_send![&*window, setCanHide: false];
+                let _: () = msg_send![&*window, setHidesOnDeactivate: false];
+                let _: () = msg_send![&*window, setExcludedFromWindowsMenu: true];
+                let _: () = msg_send![
+                    &*window,
+                    setCollectionBehavior: BACKDROP_COLLECTION_BEHAVIOR
+                ];
+                let _: () = msg_send![&*window, setLevel: 0isize];
+                let content_view: *mut AnyObject = msg_send![&*window, contentView];
+                if !content_view.is_null() {
+                    let _: () = msg_send![content_view, setWantsLayer: true];
+                }
+                let win_num: isize = msg_send![&*window, windowNumber];
+                let wid = u32::try_from(win_num).unwrap_or(0);
+                Some((window, wid))
+            }
+        })
+    }
+
+    fn apply_layer_surface_on_main(window: &AnyObject, surf_ptr: *mut c_void, scale: f64) {
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: Executed strictly on macOS main thread; `surf_ptr` is a live `IOSurfaceRef`.
+            unsafe {
+                let content_view: *mut AnyObject = msg_send![window, contentView];
+                if content_view.is_null() {
+                    return;
+                }
+                let _: () = msg_send![content_view, setWantsLayer: true];
+                let layer: *mut AnyObject = msg_send![content_view, layer];
+                if layer.is_null() {
+                    return;
+                }
+                let _: () = msg_send![class!(CATransaction), begin];
+                let _: () = msg_send![class!(CATransaction), setDisableActions: true];
+                let _: () = msg_send![layer, setContentsScale: scale.max(1.0)];
+                // Toggle nil -> surface so CoreAnimation immediately re-composites a mutated reusable IOSurface.
+                let _: () = msg_send![layer, setContents: null_mut::<AnyObject>()];
+                let _: () = msg_send![layer, setContents: surf_ptr.cast::<AnyObject>()];
+                let _: () = msg_send![class!(CATransaction), commit];
+            }
+        });
+    }
+
+    pub struct MacOsGlassBackdropManager {
+        store: Mutex<BackdropStore>,
+        backdrop_ids: Mutex<HashMap<u32, u32>>,
+    }
+
+    impl MacOsGlassBackdropManager {
+        pub fn new() -> Self {
+            Self {
+                store: Mutex::new(BackdropStore::new()),
+                backdrop_ids: Mutex::new(HashMap::new()),
+            }
+        }
+
+        pub fn backdrop_window_id(&self, target_window_id: u32) -> Option<u32> {
+            self.backdrop_ids
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&target_window_id).copied())
+                .filter(|&id| id > 0)
+        }
+
+        /// Update or create the backdrop `NSWindow` behind `update.window_id`.
+        /// Returns `Ok(true)` if the backdrop window ID changed (created or hidden)
+        /// so an active `SCStream` can refresh its `SCContentFilter`.
+        pub fn update(
+            &self,
+            update: &GlassBackdropUpdate,
+            stage_scale: f64,
+        ) -> Result<bool, String> {
+            if glass_backdrop_disabled_by_env() {
+                self.clear_all();
+                return Ok(false);
+            }
+            if update.window_id == 0 {
+                return Err("update_glass_backdrop requires positive window_id".to_string());
+            }
+
+            // Read shm bytes off the main thread so disk/shm I/O never stalls AppKit.
+            let shm_pixels = if update.visible
+                && update.iosurface_id == 0
+                && !update.shm_path.is_empty()
+                && update.pw > 0
+                && update.ph > 0
+            {
+                Some(read_verified_shm_bytes(
+                    &update.shm_path,
+                    update.pw,
+                    update.ph,
+                    update.stride,
+                )?)
+            } else {
+                None
+            };
+
+            let target_wid = update.window_id;
+            let primary_h = primary_display_height();
+            let (cx, cy, cw, ch) =
+                quartz_rect_to_cocoa_rect(primary_h, update.x, update.y, update.width, update.height);
+            let frame = NSRect::new(NSPoint::new(cx, cy), NSSize::new(cw, ch));
+            let iosurface_id = update.iosurface_id;
+            let pw = update.pw;
+            let ph = update.ph;
+            let stride = update.stride;
+            let visible = update.visible;
+
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| "glass backdrop store poisoned".to_string())?;
+
+            let prev_bg_id = store
+                .entries
+                .get(&target_wid)
+                .map(|e| e.backdrop_cg_window_id);
+
+            let res: Result<Option<u32>, String> = run_on_main(|| {
+                if !visible {
+                    if let Some(entry) = store.entries.get(&target_wid) {
+                        // SAFETY: Executed on main thread on retained NSWindow.
+                        unsafe {
+                            let _: () = msg_send![&*entry.window, orderOut: null_mut::<AnyObject>()];
+                        }
+                    }
+                    return Ok(None);
+                }
+
+                let entry = match store.entries.entry(target_wid) {
+                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let (win, bg_wid) = create_backdrop_window_on_main(frame)
+                            .ok_or_else(|| "create backdrop NSWindow failed".to_string())?;
+                        v.insert(BackdropEntry {
+                            window: win,
+                            backdrop_cg_window_id: bg_wid,
+                            reusable_surface: None,
+                        })
+                    }
+                };
+
+                // Update reusable IOSurface or lookup shared IOSurfaceRef.
+                if iosurface_id != 0 {
+                    // SAFETY: `IOSurfaceLookup` returns a +1 retained IOSurfaceRef or null.
+                    let looked_up = unsafe { CfRef::<()>::from_owned(IOSurfaceLookup(iosurface_id)) };
+                    if let Some(surf) = looked_up {
+                        apply_layer_surface_on_main(&entry.window, surf.as_ptr(), stage_scale);
+                    }
+                } else if let Some(ref bytes) = shm_pixels {
+                    let needs_alloc = entry
+                        .reusable_surface
+                        .as_ref()
+                        .is_none_or(|(ew, eh, _)| *ew != pw || *eh != ph);
+                    if needs_alloc {
+                        let surf = create_bgra_iosurface(pw, ph)
+                            .ok_or_else(|| "IOSurfaceCreate failed for backdrop".to_string())?;
+                        entry.reusable_surface = Some((pw, ph, surf));
+                    }
+                    if let Some((_, _, ref surf)) = entry.reusable_surface {
+                        upload_pixels_to_iosurface(surf, pw, ph, stride as usize, bytes)?;
+                        apply_layer_surface_on_main(&entry.window, surf.as_ptr(), stage_scale);
+                    }
+                }
+
+                // SAFETY: Position and order behind `target_wid` WITHOUT activating or stealing focus.
+                unsafe {
+                    let _: () = msg_send![&*entry.window, setFrame: frame, display: true];
+                    let _: () = msg_send![
+                        &*entry.window,
+                        orderWindow: NS_WINDOW_BELOW,
+                        relativeTo: target_wid as isize
+                    ];
+                    let win_num: isize = msg_send![&*entry.window, windowNumber];
+                    if let Ok(wid) = u32::try_from(win_num)
+                        && wid > 0
+                    {
+                        entry.backdrop_cg_window_id = wid;
+                    }
+                }
+                Ok(Some(entry.backdrop_cg_window_id))
+            });
+
+            let new_bg_id = res?;
+            if let Ok(mut ids) = self.backdrop_ids.lock() {
+                match new_bg_id {
+                    Some(bg_id) if bg_id > 0 => {
+                        ids.insert(target_wid, bg_id);
+                    }
+                    _ => {
+                        ids.remove(&target_wid);
+                    }
+                }
+            }
+            Ok(prev_bg_id != new_bg_id)
+        }
+
+        pub fn clear(&self, window_id: u32) -> bool {
+            if window_id == 0 {
+                return self.clear_all();
+            }
+            let removed = self
+                .store
+                .lock()
+                .ok()
+                .and_then(|mut s| s.entries.remove(&window_id));
+            if let Ok(mut ids) = self.backdrop_ids.lock() {
+                ids.remove(&window_id);
+            }
+            if let Some(entry) = removed {
+                run_on_main(move || {
+                    // SAFETY: Hide and close backdrop NSWindow on main thread.
+                    unsafe {
+                        let _: () = msg_send![&*entry.window, orderOut: null_mut::<AnyObject>()];
+                        let _: () = msg_send![&*entry.window, close];
+                    }
+                    drop(entry);
+                });
+                true
+            } else {
+                false
+            }
+        }
+
+        pub fn clear_all(&self) -> bool {
+            let drained: Vec<BackdropEntry> = self
+                .store
+                .lock()
+                .ok()
+                .map(|mut s| s.entries.drain().map(|(_, e)| e).collect())
+                .unwrap_or_default();
+            if let Ok(mut ids) = self.backdrop_ids.lock() {
+                ids.clear();
+            }
+            let had_any = !drained.is_empty();
+            if had_any {
+                run_on_main(move || {
+                    for entry in drained {
+                        // SAFETY: Hide and close backdrop NSWindow on main thread.
+                        unsafe {
+                            let _: () = msg_send![&*entry.window, orderOut: null_mut::<AnyObject>()];
+                            let _: () = msg_send![&*entry.window, close];
+                        }
+                    }
+                });
+            }
+            had_any
+        }
+    }
+
+    impl Drop for MacOsGlassBackdropManager {
+        fn drop(&mut self) {
+            self.clear_all();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 struct MacOsHelperProvider {
     location: Arc<loc::macos::MacOsLocationBackend>,
     capture: macos_capture::MacOsCaptureManager,
     ax: macos_ax::MacOsAxManager,
     camera: macos_camera::MacOsCameraManager,
     virtual_display: macos_virtual_display::MacOsVirtualDisplayManager,
+    glass_backdrop: macos_glass_backdrop::MacOsGlassBackdropManager,
     focus_tap: macos_focus_tap::MacOsWmChordTap,
     restart_requested: Arc<AtomicBool>,
 }
@@ -4220,6 +4900,7 @@ impl MacOsHelperProvider {
         let ax = macos_ax::MacOsAxManager::new();
         let camera = macos_camera::MacOsCameraManager::new();
         let virtual_display = macos_virtual_display::MacOsVirtualDisplayManager::new();
+        let glass_backdrop = macos_glass_backdrop::MacOsGlassBackdropManager::new();
         let focus_tap = macos_focus_tap::MacOsWmChordTap::new();
         Self {
             location,
@@ -4227,6 +4908,7 @@ impl MacOsHelperProvider {
             ax,
             camera,
             virtual_display,
+            glass_backdrop,
             focus_tap,
             restart_requested,
         }
@@ -4234,6 +4916,7 @@ impl MacOsHelperProvider {
 
     fn prepare_for_restart(&self) {
         self.capture.stop_all();
+        self.glass_backdrop.clear_all();
         self.camera.stop_all();
         self.virtual_display.release();
         self.focus_tap.set_hosted_pid(0, None);
@@ -4286,12 +4969,20 @@ impl SidecarProvider for MacOsHelperProvider {
         tx: mpsc::Sender<CaptureStreamEvent>,
     ) -> Result<CaptureSessionInfo, CaptureStartError> {
         let virtual_display = self.virtual_display.current_info();
-        self.capture
-            .start_capture(window_id, width, height, virtual_display, tx)
+        let backdrop_window_id = self.glass_backdrop.backdrop_window_id(window_id);
+        self.capture.start_capture(
+            window_id,
+            width,
+            height,
+            virtual_display,
+            backdrop_window_id,
+            tx,
+        )
     }
 
     fn stop_capture(&self, window_id: u32) {
         self.capture.stop_capture(window_id);
+        self.glass_backdrop.clear(window_id);
     }
 
     fn ax_status(&self) -> AxStatusInfo {
@@ -4471,7 +5162,29 @@ impl SidecarProvider for MacOsHelperProvider {
     }
 
     fn virtual_display_release(&self) {
+        self.glass_backdrop.clear_all();
         self.virtual_display.release();
+    }
+
+    fn update_glass_backdrop(&self, update: &GlassBackdropUpdate) -> Result<(), String> {
+        let stage = self.virtual_display.current_info();
+        let scale = stage.map_or(2.0, |s| s.scale);
+        let filter_changed = self.glass_backdrop.update(update, scale)?;
+        if filter_changed {
+            let bg_wid = self.glass_backdrop.backdrop_window_id(update.window_id);
+            self.capture
+                .refresh_backdrop_filter(update.window_id, stage, bg_wid);
+        }
+        Ok(())
+    }
+
+    fn clear_glass_backdrop(&self, window_id: u32) {
+        let changed = self.glass_backdrop.clear(window_id);
+        if changed && window_id > 0 {
+            let stage = self.virtual_display.current_info();
+            self.capture
+                .refresh_backdrop_filter(window_id, stage, None);
+        }
     }
 
     fn frontmost_app(&self) -> Option<FrontmostAppInfo> {
@@ -4751,6 +5464,12 @@ impl SidecarProvider for MockHelperProvider {
     }
 
     fn virtual_display_release(&self) {}
+
+    fn update_glass_backdrop(&self, _update: &GlassBackdropUpdate) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn clear_glass_backdrop(&self, _window_id: u32) {}
 
     fn frontmost_app(&self) -> Option<FrontmostAppInfo> {
         Some(FrontmostAppInfo {

@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::cuse::{Device, InHeader, IoVec, IoctlIn, IoctlReply, OpenIn, PollIn, ReadIn};
 use crate::kms::{
-    self, ATOMIC_SIZE, CARD_RES_SIZE, CLOSEFB_SIZE, CONNECTOR_ID, CONNECTOR_SET_PROPERTY_SIZE,
-    CREATE_BLOB_SIZE, CREATE_DUMB_SIZE, CRTC_GET_SEQ_SIZE, CRTC_ID, CRTC_QUEUE_SEQ_SIZE,
-    CRTC_SIZE, CURSOR_FORMATS, CURSOR_HEIGHT, CURSOR_PLANE_ID, CURSOR_SIZE, CURSOR_WIDTH,
+    self, ATOMIC_SIZE, CARD_RES_SIZE, CLOSEFB_SIZE, CONNECTOR_SET_PROPERTY_SIZE,
+    CREATE_BLOB_SIZE, CREATE_DUMB_SIZE, CRTC_GET_SEQ_SIZE, CRTC_QUEUE_SEQ_SIZE,
+    CRTC_SIZE, CURSOR_FORMATS, CURSOR_HEIGHT, CURSOR_SIZE, CURSOR_WIDTH,
     CURSOR2_SIZE, DESTROY_BLOB_SIZE, DESTROY_DUMB_SIZE, DIRTYFB_SIZE, DRM_CAP_ASYNC_PAGE_FLIP,
     DRM_CAP_CRTC_IN_VBLANK_EVENT, DRM_CAP_CURSOR_HEIGHT, DRM_CAP_CURSOR_WIDTH,
     DRM_CAP_DUMB_PREFER_SHADOW, DRM_CAP_DUMB_PREFERRED_DEPTH, DRM_CAP_PAGE_FLIP_TARGET,
@@ -34,23 +34,24 @@ use crate::kms::{
     DRM_MODE_ATOMIC_FLAGS, DRM_MODE_ATOMIC_TEST_ONLY, DRM_MODE_CLOSEFB, DRM_MODE_CONNECTED,
     DRM_MODE_CREATE_DUMB, DRM_MODE_CREATEPROPBLOB, DRM_MODE_CURSOR,
     DRM_MODE_CURSOR_BO, DRM_MODE_CURSOR_FLAGS, DRM_MODE_CURSOR_MOVE, DRM_MODE_CURSOR2,
-    DRM_MODE_DESTROY_DUMB, DRM_MODE_DESTROYPROPBLOB, DRM_MODE_DIRTYFB, DRM_MODE_ENCODER_VIRTUAL,
-    DRM_MODE_GETCONNECTOR, DRM_MODE_GETCRTC, DRM_MODE_GETENCODER, DRM_MODE_GETFB, DRM_MODE_GETFB2,
-    DRM_MODE_GETPLANE, DRM_MODE_GETPLANERESOURCES, DRM_MODE_GETPROPBLOB, DRM_MODE_GETPROPERTY,
-    DRM_MODE_GETRESOURCES, DRM_MODE_LIST_LESSEES, DRM_MODE_MAP_DUMB, DRM_MODE_OBJ_GETPROPERTIES,
-    DRM_MODE_OBJ_SETPROPERTY,
+    DRM_MODE_DESTROY_DUMB, DRM_MODE_DESTROYPROPBLOB, DRM_MODE_DIRTYFB, DRM_MODE_DISCONNECTED,
+    DRM_MODE_ENCODER_VIRTUAL, DRM_MODE_GETCONNECTOR, DRM_MODE_GETCRTC, DRM_MODE_GETENCODER,
+    DRM_MODE_GETFB, DRM_MODE_GETFB2, DRM_MODE_GETPLANE, DRM_MODE_GETPLANERESOURCES,
+    DRM_MODE_GETPROPBLOB, DRM_MODE_GETPROPERTY, DRM_MODE_GETRESOURCES, DRM_MODE_LIST_LESSEES,
+    DRM_MODE_MAP_DUMB, DRM_MODE_OBJ_GETPROPERTIES, DRM_MODE_OBJ_SETPROPERTY,
     DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_PAGE_FLIP, DRM_MODE_PAGE_FLIP_EVENT,
     DRM_MODE_PAGE_FLIP_FLAGS, DRM_MODE_RMFB, DRM_MODE_SETCRTC, DRM_MODE_SETPLANE,
     DRM_MODE_SETPROPERTY, DRM_MODE_SUBPIXEL_UNKNOWN, DRM_SET_CLIENT_NAME, DRM_SET_MASTER,
     DRM_VBLANK_EVENT, DRM_VBLANK_HIGH_CRTC_MASK, DRM_VBLANK_HIGH_CRTC_SHIFT,
     DRM_VBLANK_NEXTONMISS, DRM_VBLANK_RELATIVE, DRM_VBLANK_SECONDARY, DRM_VBLANK_SIGNAL,
     DRM_VBLANK_TYPES_MASK, DRM_WAIT_VBLANK, DrmCore, DrmEventCrtcSequence, DrmEventVblank,
-    DrmModeInfo, DumbBufferInfo, ENCODER_ID, EventNotifier, FB_CMD_SIZE, FB_CMD2_SIZE,
+    DrmModeInfo, DumbBufferInfo, EventNotifier, FB_CMD_SIZE, FB_CMD2_SIZE,
     GET_BLOB_SIZE, GET_CONNECTOR_SIZE, GET_ENCODER_SIZE, GET_PLANE_RES_SIZE, GET_PLANE_SIZE,
-    GET_PROPERTY_SIZE, GemBacking, GemObject, KmsCommitSink, KmsConfig, KmsScanoutCommit,
-    LIST_LESSEES_SIZE, MAP_DUMB_SIZE, MAX_BLOB_SIZE, MAX_HEIGHT, MAX_WIDTH, MODEINFO_SIZE, OBJ_GET_PROPERTIES_SIZE,
-    OBJ_SET_PROPERTY_SIZE, PAGE_FLIP_SIZE, PRIMARY_FORMATS, PRIMARY_PLANE_ID, PROPERTY_ENUM_SIZE,
-    RMFB_SIZE, SET_CLIENT_NAME_SIZE, SET_PLANE_SIZE,
+    GET_PROPERTY_SIZE, GemBacking, GemObject, KmsCommitSink, KmsConfig, KmsHotplugNotifier,
+    KmsModesetRequest, KmsModesetSink, KmsOutputDesc, KmsOutputSnapshot, KmsScanoutCommit,
+    LIST_LESSEES_SIZE, MAP_DUMB_SIZE, MAX_BLOB_SIZE, MAX_HEIGHT, MAX_WIDTH, MODEINFO_SIZE,
+    OBJ_GET_PROPERTIES_SIZE, OBJ_SET_PROPERTY_SIZE, PAGE_FLIP_SIZE, PRIMARY_FORMATS,
+    PROPERTY_ENUM_SIZE, RMFB_SIZE, SET_CLIENT_NAME_SIZE, SET_PLANE_SIZE,
 };
 use crate::relay_api::{self as relay, Relay};
 use crate::token_wire::Token;
@@ -490,13 +491,84 @@ impl SharedDrm {
         }
     }
 
+    /// Install or clear the hotplug notifier invoked when [`Self::update_outputs`]
+    /// changes connector state, mode lists, or origins.
+    pub fn set_hotplug_notifier(&self, notifier: Option<Arc<dyn KmsHotplugNotifier>>) {
+        if let Ok(mut c) = self.0.lock() {
+            c.hotplug_notifier = notifier;
+        }
+    }
+
+    /// Install or clear the callback invoked when a Linux compositor commits a
+    /// CRTC modeset change.
+    pub fn set_modeset_sink(&self, sink: Option<Arc<dyn KmsModesetSink>>) {
+        if let Ok(mut c) = self.0.lock() {
+            c.modeset_sink = sink;
+        }
+    }
+
+    /// Synchronize physical host displays into the multi-output virtual KMS
+    /// topology (`eDP-1` + `DP-1..DP-7`). Returns `true` if any connector
+    /// changed and fires any registered [`KmsHotplugNotifier`] outside the lock.
+    pub fn update_outputs(&self, outputs: &[KmsOutputDesc]) -> bool {
+        let (changed, notifier) = match self.0.lock() {
+            Ok(mut c) => {
+                let changed = c.update_outputs(outputs);
+                let notifier = if changed { c.hotplug_notifier.clone() } else { None };
+                (changed, notifier)
+            }
+            Err(_) => (false, None),
+        };
+        if let Some(n) = notifier {
+            n.on_hotplug();
+        }
+        changed
+    }
+
+    /// Snapshot of all configured virtual KMS output slots.
+    pub fn outputs_snapshot(&self) -> Vec<KmsOutputSnapshot> {
+        self.0.lock().map(|c| c.outputs_snapshot()).unwrap_or_default()
+    }
+
+    /// Look up one virtual KMS output snapshot by CRTC ID.
+    pub fn output_by_crtc(&self, crtc_id: u32) -> Option<KmsOutputSnapshot> {
+        let c = self.0.lock().ok()?;
+        let idx = c.output_index_by_crtc(crtc_id)?;
+        Some(c.outputs[idx].snapshot())
+    }
+
+    /// Look up one virtual KMS output snapshot by host `display_id`.
+    pub fn output_by_display_id(&self, display_id: u32) -> Option<KmsOutputSnapshot> {
+        let c = self.0.lock().ok()?;
+        c.outputs
+            .iter()
+            .find(|o| o.display_id == display_id)
+            .map(|o| o.snapshot())
+    }
+
+    /// Monotonic count of hotplug topology/mode updates applied to this device.
+    pub fn hotplug_seq(&self) -> u64 {
+        self.0.lock().map(|c| c.hotplug_seq).unwrap_or(0)
+    }
+
+    /// Drain queued modeset requests committed by the Linux compositor.
+    pub fn drain_modeset_requests(&self) -> Vec<KmsModesetRequest> {
+        self.0
+            .lock()
+            .map(|mut c| c.modeset_requests.drain(..).collect())
+            .unwrap_or_default()
+    }
+
     /// Replace the advertised virtual connector display modes (e.g. when a
     /// Waycompose macOS window resizes) and refresh the synthesized EDID blob.
     pub fn set_modes(&self, modes: Vec<DrmModeInfo>) {
         if !modes.is_empty()
             && let Ok(mut c) = self.0.lock()
         {
-            c.config.modes = modes;
+            c.config.modes = modes.clone();
+            if let Some(slot0) = c.outputs.first_mut() {
+                slot0.modes = modes;
+            }
             c.refresh_edid_blob();
         }
     }
@@ -507,6 +579,10 @@ impl SharedDrm {
         if let Ok(mut c) = self.0.lock() {
             c.config.mm_width = mm_width;
             c.config.mm_height = mm_height;
+            if let Some(slot0) = c.outputs.first_mut() {
+                slot0.phys_width_mm = mm_width;
+                slot0.phys_height_mm = mm_height;
+            }
             c.refresh_edid_blob();
         }
     }
@@ -516,6 +592,9 @@ impl SharedDrm {
     pub fn set_connector_type(&self, connector_type: u32) {
         if let Ok(mut c) = self.0.lock() {
             c.config.connector_type = connector_type;
+            if let Some(slot0) = c.outputs.first_mut() {
+                slot0.connector_type = connector_type;
+            }
         }
     }
 
@@ -709,6 +788,31 @@ impl<R: FdResolver> DrmNode<R> {
             n.on_events_ready(fh);
         }
     }
+
+    /// Fire multi-CRTC commits, modeset notifications, and event readiness
+    /// notifications outside the `DrmCore` mutex.
+    fn deliver_post_batch(
+        commit_sink: Option<Arc<dyn KmsCommitSink>>,
+        commits: Vec<KmsScanoutCommit>,
+        modeset_sink: Option<Arc<dyn KmsModesetSink>>,
+        modesets: Vec<KmsModesetRequest>,
+        notifier: Option<Arc<dyn EventNotifier>>,
+        notify_fh: Option<u64>,
+    ) {
+        if let Some(sink) = modeset_sink {
+            for req in &modesets {
+                sink.on_modeset(req);
+            }
+        }
+        if let Some(sink) = commit_sink {
+            for c in &commits {
+                sink.on_commit(c);
+            }
+        }
+        if let (Some(n), Some(fh)) = (notifier, notify_fh) {
+            n.on_events_ready(fh);
+        }
+    }
 }
 
 /// Helper for output-pointer KMS ioctls (two-pass CUSE retry): reads the
@@ -891,17 +995,19 @@ impl<R: FdResolver> DrmNode<R> {
                         return Err(libc::EINVAL);
                     }
                     let crtc_idx = if req_type & DRM_VBLANK_HIGH_CRTC_MASK != 0 {
-                        (req_type & DRM_VBLANK_HIGH_CRTC_MASK) >> DRM_VBLANK_HIGH_CRTC_SHIFT
+                        ((req_type & DRM_VBLANK_HIGH_CRTC_MASK) >> DRM_VBLANK_HIGH_CRTC_SHIFT)
+                            as usize
                     } else if req_type & DRM_VBLANK_SECONDARY != 0 {
                         1
                     } else {
                         0
                     };
-                    if crtc_idx != 0 {
+                    let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
+                    if crtc_idx >= core.outputs.len() {
                         return Err(libc::EINVAL);
                     }
-                    let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
-                    let (cur_seq, sec, usec, _) = core.vblank_now(false);
+                    let crtc_id = core.outputs[crtc_idx].crtc_id;
+                    let (cur_seq, sec, usec, _) = core.vblank_now_for(crtc_idx, false);
                     let target = if req_type & DRM_VBLANK_TYPES_MASK == DRM_VBLANK_RELATIVE {
                         cur_seq.wrapping_add(req_seq)
                     } else if req_type & DRM_VBLANK_NEXTONMISS != 0 && req_seq <= cur_seq {
@@ -919,7 +1025,7 @@ impl<R: FdResolver> DrmNode<R> {
                             tv_sec: sec,
                             tv_usec: usec,
                             sequence: target,
-                            crtc_id: CRTC_ID,
+                            crtc_id,
                         };
                         core.enqueue_event(fh, ev.to_bytes().to_vec());
                         notifier_out = core.event_notifier.clone();
@@ -941,14 +1047,12 @@ impl<R: FdResolver> DrmNode<R> {
                 let shared = &self.shared;
                 fixed(a, data, CRTC_GET_SEQ_SIZE, true, |d| {
                     let crtc_id = read_u32(d, 0);
-                    if crtc_id != CRTC_ID {
-                        return Err(libc::ENOENT);
-                    }
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
-                    let (seq, _, _, now_ns) = core.vblank_now(false);
-                    let active = u32::from(core.display.crtc.active);
+                    let idx = core.output_index_by_crtc(crtc_id).ok_or(libc::ENOENT)?;
+                    let (seq, _, _, now_ns) = core.vblank_now_for(idx, false);
+                    let active = u32::from(core.outputs[idx].crtc.active);
                     let mut out = vec![0u8; CRTC_GET_SEQ_SIZE];
-                    write_u32(&mut out, 0, CRTC_ID);
+                    write_u32(&mut out, 0, crtc_id);
                     write_u32(&mut out, 4, active);
                     write_u64(&mut out, 8, seq as u64);
                     write_u64(&mut out, 16, now_ns);
@@ -964,14 +1068,12 @@ impl<R: FdResolver> DrmNode<R> {
                     let flags = read_u32(d, 4);
                     let req_seq = read_u64(d, 8);
                     let user_data = read_u64(d, 16);
-                    if crtc_id != CRTC_ID {
-                        return Err(libc::ENOENT);
-                    }
                     if flags & !(DRM_CRTC_SEQUENCE_RELATIVE | DRM_CRTC_SEQUENCE_NEXT_ON_MISS) != 0 {
                         return Err(libc::EINVAL);
                     }
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
-                    let (cur_seq, _, _, now_ns) = core.vblank_now(false);
+                    let idx = core.output_index_by_crtc(crtc_id).ok_or(libc::ENOENT)?;
+                    let (cur_seq, _, _, now_ns) = core.vblank_now_for(idx, false);
                     let cur = cur_seq as u64;
                     let target = if flags & DRM_CRTC_SEQUENCE_RELATIVE != 0 {
                         cur.wrapping_add(req_seq)
@@ -1016,9 +1118,9 @@ impl<R: FdResolver> DrmNode<R> {
                         .iter()
                         .filter_map(|(&id, fb)| (fb.owner_fh == fh && !fb.closed).then_some(id))
                         .collect();
-                    let crtcs = [CRTC_ID];
-                    let conns = [CONNECTOR_ID];
-                    let encs = [ENCODER_ID];
+                    let crtcs: Vec<u32> = core.outputs.iter().map(|o| o.crtc_id).collect();
+                    let conns: Vec<u32> = core.outputs.iter().map(|o| o.connector_id).collect();
+                    let encs: Vec<u32> = core.outputs.iter().map(|o| o.encoder_id).collect();
 
                     let mut out = d.to_vec();
                     write_u32(&mut out, 32, fbs.len() as u32);
@@ -1035,15 +1137,15 @@ impl<R: FdResolver> DrmNode<R> {
                         let bytes = pack_u32s(&fbs);
                         extras.push((IoVec { base: fb_ptr, len: bytes.len() as u64 }, bytes));
                     }
-                    if in_crtcs >= crtcs.len() {
+                    if in_crtcs >= crtcs.len() && !crtcs.is_empty() {
                         let bytes = pack_u32s(&crtcs);
                         extras.push((IoVec { base: crtc_ptr, len: bytes.len() as u64 }, bytes));
                     }
-                    if in_conns >= conns.len() {
+                    if in_conns >= conns.len() && !conns.is_empty() {
                         let bytes = pack_u32s(&conns);
                         extras.push((IoVec { base: conn_ptr, len: bytes.len() as u64 }, bytes));
                     }
-                    if in_encs >= encs.len() {
+                    if in_encs >= encs.len() && !encs.is_empty() {
                         let bytes = pack_u32s(&encs);
                         extras.push((IoVec { base: enc_ptr, len: bytes.len() as u64 }, bytes));
                     }
@@ -1055,18 +1157,17 @@ impl<R: FdResolver> DrmNode<R> {
                 let shared = &self.shared;
                 fixed(a, data, CRTC_SIZE, true, |d| {
                     let crtc_id = read_u32(d, 12);
-                    if crtc_id != CRTC_ID {
-                        return Err(libc::ENOENT);
-                    }
                     let core = shared.0.lock().map_err(|_| libc::EIO)?;
+                    let idx = core.output_index_by_crtc(crtc_id).ok_or(libc::ENOENT)?;
+                    let output = &core.outputs[idx];
                     let mut out = vec![0u8; CRTC_SIZE];
-                    write_u32(&mut out, 12, CRTC_ID);
-                    write_u32(&mut out, 16, core.display.primary.fb_id);
-                    write_u32(&mut out, 20, core.display.primary.src_x >> 16);
-                    write_u32(&mut out, 24, core.display.primary.src_y >> 16);
+                    write_u32(&mut out, 12, output.crtc_id);
+                    write_u32(&mut out, 16, output.primary.fb_id);
+                    write_u32(&mut out, 20, output.primary.src_x >> 16);
+                    write_u32(&mut out, 24, output.primary.src_y >> 16);
                     write_u32(&mut out, 28, 0); // gamma_size
-                    if let Some(ref mode) = core.display.crtc.mode
-                        && core.display.crtc.active
+                    if let Some(ref mode) = output.crtc.mode
+                        && output.crtc.active
                     {
                         write_u32(&mut out, 32, 1);
                         out[36..104].copy_from_slice(&mode.to_bytes());
@@ -1081,16 +1182,16 @@ impl<R: FdResolver> DrmNode<R> {
                 let shared = &self.shared;
                 fixed(a, data, GET_ENCODER_SIZE, true, |d| {
                     let enc_id = read_u32(d, 0);
-                    if enc_id != ENCODER_ID {
-                        return Err(libc::ENOENT);
-                    }
                     let core = shared.0.lock().map_err(|_| libc::EIO)?;
+                    let idx = core.output_index_by_encoder(enc_id).ok_or(libc::ENOENT)?;
+                    let output = &core.outputs[idx];
+                    let crtc_mask = 1u32 << idx;
                     let mut out = vec![0u8; GET_ENCODER_SIZE];
-                    write_u32(&mut out, 0, ENCODER_ID);
+                    write_u32(&mut out, 0, output.encoder_id);
                     write_u32(&mut out, 4, DRM_MODE_ENCODER_VIRTUAL);
-                    write_u32(&mut out, 8, core.display.connector.crtc_id);
-                    write_u32(&mut out, 12, 1); // possible_crtcs (bit 0)
-                    write_u32(&mut out, 16, 1); // possible_clones
+                    write_u32(&mut out, 8, output.connector.crtc_id);
+                    write_u32(&mut out, 12, crtc_mask); // possible_crtcs
+                    write_u32(&mut out, 16, crtc_mask); // possible_clones
                     Ok(out)
                 })
             }
@@ -1100,10 +1201,9 @@ impl<R: FdResolver> DrmNode<R> {
                 let shared = &self.shared;
                 with_out_ptrs(a, data, GET_CONNECTOR_SIZE, |d| {
                     let conn_id = read_u32(d, 48);
-                    if conn_id != CONNECTOR_ID {
-                        return Err(libc::ENOENT);
-                    }
                     let core = shared.0.lock().map_err(|_| libc::EIO)?;
+                    let idx = core.output_index_by_connector(conn_id).ok_or(libc::ENOENT)?;
+                    let output = &core.outputs[idx];
                     let encoders_ptr = read_u64(d, 0);
                     let modes_ptr = read_u64(d, 8);
                     let props_ptr = read_u64(d, 16);
@@ -1112,9 +1212,9 @@ impl<R: FdResolver> DrmNode<R> {
                     let in_props = read_u32(d, 36) as usize;
                     let in_encs = read_u32(d, 40) as usize;
 
-                    let encs = [ENCODER_ID];
-                    let modes = &core.config.modes;
-                    let props = core.obj_properties(CONNECTOR_ID, DRM_MODE_OBJECT_CONNECTOR, atomic)?;
+                    let encs = [output.encoder_id];
+                    let modes: &[DrmModeInfo] = if output.connected { &output.modes } else { &[] };
+                    let props = core.obj_properties(conn_id, DRM_MODE_OBJECT_CONNECTOR, atomic)?;
 
                     let mut out = d.to_vec();
                     write_u32(&mut out, 32, modes.len() as u32);
@@ -1123,14 +1223,18 @@ impl<R: FdResolver> DrmNode<R> {
                     write_u32(
                         &mut out,
                         44,
-                        if core.display.connector.crtc_id != 0 { ENCODER_ID } else { 0 },
+                        if output.connector.crtc_id != 0 { output.encoder_id } else { 0 },
                     );
-                    write_u32(&mut out, 48, CONNECTOR_ID);
-                    write_u32(&mut out, 52, core.config.connector_type);
-                    write_u32(&mut out, 56, 1); // connector_type_id
-                    write_u32(&mut out, 60, DRM_MODE_CONNECTED);
-                    write_u32(&mut out, 64, core.config.mm_width);
-                    write_u32(&mut out, 68, core.config.mm_height);
+                    write_u32(&mut out, 48, output.connector_id);
+                    write_u32(&mut out, 52, output.connector_type);
+                    write_u32(&mut out, 56, output.connector_type_id);
+                    write_u32(
+                        &mut out,
+                        60,
+                        if output.connected { DRM_MODE_CONNECTED } else { DRM_MODE_DISCONNECTED },
+                    );
+                    write_u32(&mut out, 64, if output.connected { output.phys_width_mm } else { 0 });
+                    write_u32(&mut out, 68, if output.connected { output.phys_height_mm } else { 0 });
                     write_u32(&mut out, 72, DRM_MODE_SUBPIXEL_UNKNOWN);
                     write_u32(&mut out, 76, 0);
 
@@ -1160,19 +1264,24 @@ impl<R: FdResolver> DrmNode<R> {
 
             DRM_MODE_GETPLANERESOURCES => {
                 let universal = self.files[&fh].universal_planes;
+                let shared = &self.shared;
                 with_out_ptrs(a, data, GET_PLANE_RES_SIZE, |d| {
                     let ptr = read_u64(d, 0);
                     let in_count = read_u32(d, 8) as usize;
-                    let planes: &[u32] = if universal {
-                        &[PRIMARY_PLANE_ID, CURSOR_PLANE_ID]
+                    let planes: Vec<u32> = if universal {
+                        let core = shared.0.lock().map_err(|_| libc::EIO)?;
+                        core.outputs
+                            .iter()
+                            .flat_map(|o| [o.primary.id, o.cursor.id])
+                            .collect()
                     } else {
-                        &[]
+                        Vec::new()
                     };
                     let mut out = d.to_vec();
                     write_u32(&mut out, 8, planes.len() as u32);
                     let mut extras = Vec::new();
                     if in_count >= planes.len() && !planes.is_empty() {
-                        let bytes = pack_u32s(planes);
+                        let bytes = pack_u32s(&planes);
                         extras.push((IoVec { base: ptr, len: bytes.len() as u64 }, bytes));
                     }
                     Ok((out, extras))
@@ -1186,16 +1295,19 @@ impl<R: FdResolver> DrmNode<R> {
                     let in_formats = read_u32(d, 20) as usize;
                     let formats_ptr = read_u64(d, 24);
                     let core = shared.0.lock().map_err(|_| libc::EIO)?;
-                    let (plane, formats) = match plane_id {
-                        PRIMARY_PLANE_ID => (&core.display.primary, PRIMARY_FORMATS),
-                        CURSOR_PLANE_ID => (&core.display.cursor, CURSOR_FORMATS),
-                        _ => return Err(libc::ENOENT),
+                    let (idx, is_primary) =
+                        core.output_index_by_plane(plane_id).ok_or(libc::ENOENT)?;
+                    let output = &core.outputs[idx];
+                    let (plane, formats) = if is_primary {
+                        (&output.primary, PRIMARY_FORMATS)
+                    } else {
+                        (&output.cursor, CURSOR_FORMATS)
                     };
                     let mut out = d.to_vec();
                     write_u32(&mut out, 0, plane.id);
                     write_u32(&mut out, 4, plane.crtc_id);
                     write_u32(&mut out, 8, plane.fb_id);
-                    write_u32(&mut out, 12, 1); // possible_crtcs
+                    write_u32(&mut out, 12, 1u32 << idx); // possible_crtcs
                     write_u32(&mut out, 16, 0); // gamma_size
                     write_u32(&mut out, 20, formats.len() as u32);
                     let mut extras = Vec::new();
@@ -1287,11 +1399,11 @@ impl<R: FdResolver> DrmNode<R> {
                     if !core.is_master(fh) {
                         return Err(libc::EACCES);
                     }
-                    let mut cand = core.display.clone();
-                    core.apply_prop(&mut cand, conn_id, prop_id, value)?;
-                    core.display = cand;
-                    let (vseq, _, _, _) = core.vblank_now(false);
-                    let commit = core.record_commit(vseq, false);
+                    let mut cand = core.outputs.clone();
+                    let idx = core.apply_prop(&mut cand, conn_id, prop_id, value)?;
+                    core.outputs = cand;
+                    let (vseq, _, _, _) = core.vblank_now_for(idx, false);
+                    let commit = core.record_commit_for(idx, vseq, false);
                     post = Some((core.commit_sink.clone(), commit));
                     Ok(vec![])
                 });
@@ -1312,13 +1424,15 @@ impl<R: FdResolver> DrmNode<R> {
                     if !core.is_master(fh) {
                         return Err(libc::EACCES);
                     }
-                    let old_mode_id = core.display.crtc.mode_id;
-                    let mut cand = core.display.clone();
-                    core.apply_prop(&mut cand, obj_id, prop_id, value)?;
-                    core.display = cand;
-                    core.cleanup_detached_blob(old_mode_id);
-                    let (vseq, _, _, _) = core.vblank_now(false);
-                    let commit = core.record_commit(vseq, false);
+                    let old_mode_ids: Vec<u32> = core.outputs.iter().map(|o| o.crtc.mode_id).collect();
+                    let mut cand = core.outputs.clone();
+                    let idx = core.apply_prop(&mut cand, obj_id, prop_id, value)?;
+                    core.outputs = cand;
+                    for old_id in old_mode_ids {
+                        core.cleanup_detached_blob(old_id);
+                    }
+                    let (vseq, _, _, _) = core.vblank_now_for(idx, false);
+                    let commit = core.record_commit_for(idx, vseq, false);
                     post = Some((core.commit_sink.clone(), commit));
                     Ok(vec![])
                 });
@@ -1609,15 +1723,26 @@ impl<R: FdResolver> DrmNode<R> {
                     if !core.fbs.contains_key(&fb_id) {
                         return Err(libc::ENOENT);
                     }
-                    if core.display.primary.fb_id == fb_id && core.display.crtc.active {
-                        let (vseq, _, _, _) = core.vblank_now(false);
-                        let commit = core.record_commit(vseq, false);
-                        post = Some((core.commit_sink.clone(), commit));
+                    let active_idxs: Vec<usize> = core
+                        .outputs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, o)| {
+                            (o.primary.fb_id == fb_id && o.crtc.active).then_some(i)
+                        })
+                        .collect();
+                    if !active_idxs.is_empty() {
+                        let mut commits = Vec::with_capacity(active_idxs.len());
+                        for idx in active_idxs {
+                            let (vseq, _, _, _) = core.vblank_now_for(idx, false);
+                            commits.push(core.record_commit_for(idx, vseq, false));
+                        }
+                        post = Some((core.commit_sink.clone(), commits));
                     }
                     Ok(d.to_vec())
                 });
-                if let Some((sink, commit)) = post {
-                    Self::deliver_post_commit(sink, Some(commit), None, None);
+                if let Some((sink, commits)) = post {
+                    Self::deliver_post_batch(sink, commits, None, Vec::new(), None, None);
                 }
                 reply
             }
@@ -1642,19 +1767,19 @@ impl<R: FdResolver> DrmNode<R> {
                     if !core.is_master(fh) {
                         return Err(libc::EACCES);
                     }
-                    if plane_id != PRIMARY_PLANE_ID && plane_id != CURSOR_PLANE_ID {
-                        return Err(libc::ENOENT);
-                    }
-                    if crtc_id != 0 && crtc_id != CRTC_ID {
+                    let (idx, is_primary) =
+                        core.output_index_by_plane(plane_id).ok_or(libc::ENOENT)?;
+                    let expected_crtc = core.outputs[idx].crtc_id;
+                    if crtc_id != 0 && crtc_id != expected_crtc {
                         return Err(libc::ENOENT);
                     }
                     if fb_id != 0 && !core.fbs.contains_key(&fb_id) {
                         return Err(libc::ENOENT);
                     }
-                    let plane = if plane_id == PRIMARY_PLANE_ID {
-                        &mut core.display.primary
+                    let plane = if is_primary {
+                        &mut core.outputs[idx].primary
                     } else {
-                        &mut core.display.cursor
+                        &mut core.outputs[idx].cursor
                     };
                     if fb_id == 0 {
                         plane.fb_id = 0;
@@ -1671,8 +1796,8 @@ impl<R: FdResolver> DrmNode<R> {
                         plane.src_w = src_w;
                         plane.src_h = src_h;
                     }
-                    let (vseq, _, _, _) = core.vblank_now(false);
-                    let commit = core.record_commit(vseq, false);
+                    let (vseq, _, _, _) = core.vblank_now_for(idx, false);
+                    let commit = core.record_commit_for(idx, vseq, false);
                     post = Some((core.commit_sink.clone(), commit));
                     Ok(d.to_vec())
                 });
@@ -1700,40 +1825,39 @@ impl<R: FdResolver> DrmNode<R> {
                     if flags == 0 || (flags & !DRM_MODE_CURSOR_FLAGS) != 0 {
                         return Err(libc::EINVAL);
                     }
-                    if crtc_id != CRTC_ID {
-                        return Err(libc::ENOENT);
-                    }
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
                     if !core.is_master(fh) {
                         return Err(libc::EACCES);
                     }
+                    let idx = core.output_index_by_crtc(crtc_id).ok_or(libc::ENOENT)?;
+                    let output = &mut core.outputs[idx];
                     if flags & DRM_MODE_CURSOR_MOVE != 0 {
-                        core.display.cursor.crtc_x = x;
-                        core.display.cursor.crtc_y = y;
+                        output.cursor.crtc_x = x;
+                        output.cursor.crtc_y = y;
                     }
                     if flags & DRM_MODE_CURSOR_BO != 0 {
                         if handle == 0 {
-                            core.display.legacy_cursor_gem_id = 0;
-                            core.display.legacy_cursor_w = 0;
-                            core.display.legacy_cursor_h = 0;
-                            core.display.cursor.fb_id = 0;
-                            core.display.cursor.crtc_id = 0;
+                            output.legacy_cursor_gem_id = 0;
+                            output.legacy_cursor_w = 0;
+                            output.legacy_cursor_h = 0;
+                            output.cursor.fb_id = 0;
+                            output.cursor.crtc_id = 0;
                         } else {
                             let gem_id = *file.gem_handles.get(&handle).ok_or(libc::ENOENT)?;
-                            core.display.legacy_cursor_gem_id = gem_id;
-                            core.display.legacy_cursor_w = width;
-                            core.display.legacy_cursor_h = height;
-                            core.display.cursor.crtc_id = CRTC_ID;
-                            core.display.cursor.crtc_w = width;
-                            core.display.cursor.crtc_h = height;
+                            output.legacy_cursor_gem_id = gem_id;
+                            output.legacy_cursor_w = width;
+                            output.legacy_cursor_h = height;
+                            output.cursor.crtc_id = crtc_id;
+                            output.cursor.crtc_w = width;
+                            output.cursor.crtc_h = height;
                         }
                         if nr == DRM_MODE_CURSOR2 {
-                            core.display.cursor_hot_x = read_i32(d, 28);
-                            core.display.cursor_hot_y = read_i32(d, 32);
+                            output.cursor_hot_x = read_i32(d, 28);
+                            output.cursor_hot_y = read_i32(d, 32);
                         }
                     }
-                    let (vseq, _, _, _) = core.vblank_now(false);
-                    let commit = core.record_commit(vseq, false);
+                    let (vseq, _, _, _) = core.vblank_now_for(idx, false);
+                    let commit = core.record_commit_for(idx, vseq, false);
                     post = Some((core.commit_sink.clone(), commit));
                     Ok(d.to_vec())
                 });
@@ -1755,23 +1879,21 @@ impl<R: FdResolver> DrmNode<R> {
                     if flags & !DRM_MODE_PAGE_FLIP_FLAGS != 0 {
                         return Err(libc::EINVAL);
                     }
-                    if crtc_id != CRTC_ID {
-                        return Err(libc::ENOENT);
-                    }
                     let mut core = shared.0.lock().map_err(|_| libc::EIO)?;
                     if !core.is_master(fh) {
                         return Err(libc::EACCES);
                     }
-                    if !core.display.crtc.active {
+                    let idx = core.output_index_by_crtc(crtc_id).ok_or(libc::ENOENT)?;
+                    if !core.outputs[idx].crtc.active {
                         return Err(libc::EINVAL);
                     }
                     if !core.fbs.contains_key(&fb_id) {
                         return Err(libc::ENOENT);
                     }
-                    core.display.primary.fb_id = fb_id;
-                    core.display.primary.crtc_id = CRTC_ID;
-                    let (vseq, sec, usec, _) = core.vblank_now(true);
-                    let commit = core.record_commit(vseq, false);
+                    core.outputs[idx].primary.fb_id = fb_id;
+                    core.outputs[idx].primary.crtc_id = crtc_id;
+                    let (vseq, sec, usec, _) = core.vblank_now_for(idx, true);
+                    let commit = core.record_commit_for(idx, vseq, false);
                     let mut notify_fh = None;
                     if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
                         let ev = DrmEventVblank {
@@ -1780,7 +1902,7 @@ impl<R: FdResolver> DrmNode<R> {
                             tv_sec: sec,
                             tv_usec: usec,
                             sequence: vseq,
-                            crtc_id: CRTC_ID,
+                            crtc_id,
                         };
                         core.enqueue_event(fh, ev.to_bytes().to_vec());
                         notify_fh = Some(fh);
@@ -1892,7 +2014,7 @@ impl<R: FdResolver> DrmNode<R> {
             conns.push(read_u32(data, CRTC_SIZE + i * 4));
         }
 
-        let (sink, commit) = {
+        let (sink, commit, modeset_sink, modesets) = {
             let mut core = match self.shared.0.lock() {
                 Ok(c) => c,
                 Err(_) => return IoctlReply::Error(libc::EIO),
@@ -1900,19 +2022,21 @@ impl<R: FdResolver> DrmNode<R> {
             if !core.is_master(fh) {
                 return IoctlReply::Error(libc::EACCES);
             }
-            if crtc_id != CRTC_ID {
+            let Some(idx) = core.output_index_by_crtc(crtc_id) else {
                 return IoctlReply::Error(libc::ENOENT);
-            }
-            let old_mode_id = core.display.crtc.mode_id;
+            };
+            let expected_conn = core.outputs[idx].connector_id;
+            let old_mode_id = core.outputs[idx].crtc.mode_id;
             if fb_id == 0 && count_conns == 0 {
-                core.display.crtc.active = false;
-                core.display.crtc.mode_id = 0;
-                core.display.crtc.mode = None;
-                core.display.connector.crtc_id = 0;
-                core.display.primary.fb_id = 0;
-                core.display.primary.crtc_id = 0;
+                let output = &mut core.outputs[idx];
+                output.crtc.active = false;
+                output.crtc.mode_id = 0;
+                output.crtc.mode = None;
+                output.connector.crtc_id = 0;
+                output.primary.fb_id = 0;
+                output.primary.crtc_id = 0;
             } else {
-                if count_conns != 1 || conns[0] != CONNECTOR_ID {
+                if count_conns != 1 || conns[0] != expected_conn {
                     return IoctlReply::Error(libc::ENOENT);
                 }
                 if fb_id == 0 || !core.fbs.contains_key(&fb_id) {
@@ -1934,27 +2058,29 @@ impl<R: FdResolver> DrmNode<R> {
                 );
                 let w = mode.hdisplay as u32;
                 let h = mode.vdisplay as u32;
-                core.display.crtc.active = true;
-                core.display.crtc.mode_id = blob_id;
-                core.display.crtc.mode = Some(mode);
-                core.display.connector.crtc_id = CRTC_ID;
-                core.display.primary.crtc_id = CRTC_ID;
-                core.display.primary.fb_id = fb_id;
-                core.display.primary.src_x = x << 16;
-                core.display.primary.src_y = y << 16;
-                core.display.primary.src_w = w << 16;
-                core.display.primary.src_h = h << 16;
-                core.display.primary.crtc_x = 0;
-                core.display.primary.crtc_y = 0;
-                core.display.primary.crtc_w = w;
-                core.display.primary.crtc_h = h;
+                let output = &mut core.outputs[idx];
+                output.crtc.active = true;
+                output.crtc.mode_id = blob_id;
+                output.crtc.mode = Some(mode);
+                output.connector.crtc_id = crtc_id;
+                output.primary.crtc_id = crtc_id;
+                output.primary.fb_id = fb_id;
+                output.primary.src_x = x << 16;
+                output.primary.src_y = y << 16;
+                output.primary.src_w = w << 16;
+                output.primary.src_h = h << 16;
+                output.primary.crtc_x = 0;
+                output.primary.crtc_y = 0;
+                output.primary.crtc_w = w;
+                output.primary.crtc_h = h;
             }
             core.cleanup_detached_blob(old_mode_id);
-            let (vseq, _, _, _) = core.vblank_now(true);
-            let commit = core.record_commit(vseq, true);
-            (core.commit_sink.clone(), commit)
+            let modesets = core.record_modeset_request(idx).into_iter().collect();
+            let (vseq, _, _, _) = core.vblank_now_for(idx, true);
+            let commit = core.record_commit_for(idx, vseq, true);
+            (core.commit_sink.clone(), commit, core.modeset_sink.clone(), modesets)
         };
-        Self::deliver_post_commit(sink, Some(commit), None, None);
+        Self::deliver_post_batch(sink, vec![commit], modeset_sink, modesets, None, None);
         IoctlReply::Done { result: 0, data: data[..CRTC_SIZE].to_vec() }
     }
 
@@ -2048,10 +2174,13 @@ impl<R: FdResolver> DrmNode<R> {
                 return IoctlReply::Error(libc::EACCES);
             }
 
-            let was_active = core.display.crtc.active;
-            let old_mode_id = core.display.crtc.mode_id;
-            let old_conn_crtc = core.display.connector.crtc_id;
-            let mut cand = core.display.clone();
+            let n_outputs = core.outputs.len();
+            let was_active: Vec<bool> = core.outputs.iter().map(|o| o.crtc.active).collect();
+            let old_mode_id: Vec<u32> = core.outputs.iter().map(|o| o.crtc.mode_id).collect();
+            let old_conn_crtc: Vec<u32> =
+                core.outputs.iter().map(|o| o.connector.crtc_id).collect();
+            let mut touched = vec![false; n_outputs];
+            let mut cand = core.outputs.clone();
 
             let mut idx = 0usize;
             for (obj_i, &obj_id) in objs.iter().enumerate() {
@@ -2059,29 +2188,49 @@ impl<R: FdResolver> DrmNode<R> {
                     let prop_id = read_u32(data, props_off + idx * 4);
                     let val = read_u64(data, vals_off + idx * 8);
                     idx += 1;
-                    if let Err(e) = core.apply_prop(&mut cand, obj_id, prop_id, val) {
-                        return IoctlReply::Error(e);
+                    match core.apply_prop(&mut cand, obj_id, prop_id, val) {
+                        Ok(out_idx) => touched[out_idx] = true,
+                        Err(e) => return IoctlReply::Error(e),
                     }
                 }
             }
 
-            // Atomic consistency checks.
-            if cand.crtc.active && cand.crtc.mode_id == 0 {
-                return IoctlReply::Error(libc::EINVAL);
-            }
-            for plane in [&cand.primary, &cand.cursor] {
-                if (plane.fb_id == 0) != (plane.crtc_id == 0) {
+            // Atomic consistency checks across all outputs.
+            let mut modeset_per_out = vec![false; n_outputs];
+            let mut any_modeset = false;
+            for i in 0..n_outputs {
+                if cand[i].crtc.active && cand[i].crtc.mode_id == 0 {
                     return IoctlReply::Error(libc::EINVAL);
                 }
+                for plane in [&cand[i].primary, &cand[i].cursor] {
+                    if (plane.fb_id == 0) != (plane.crtc_id == 0) {
+                        return IoctlReply::Error(libc::EINVAL);
+                    }
+                }
+                let is_ms = cand[i].crtc.active != was_active[i]
+                    || cand[i].crtc.mode_id != old_mode_id[i]
+                    || cand[i].connector.crtc_id != old_conn_crtc[i];
+                modeset_per_out[i] = is_ms;
+                if is_ms {
+                    any_modeset = true;
+                }
             }
-            let is_modeset = cand.crtc.active != was_active
-                || cand.crtc.mode_id != old_mode_id
-                || cand.connector.crtc_id != old_conn_crtc;
-            if is_modeset && (flags & DRM_MODE_ATOMIC_ALLOW_MODESET == 0) {
+            if any_modeset && (flags & DRM_MODE_ATOMIC_ALLOW_MODESET == 0) {
                 return IoctlReply::Error(libc::EINVAL);
             }
-            if (flags & DRM_MODE_PAGE_FLIP_EVENT != 0) && !was_active && !cand.crtc.active {
-                return IoctlReply::Error(libc::EINVAL);
+
+            let mut commit_indices: Vec<usize> = (0..n_outputs).filter(|&i| touched[i]).collect();
+            if commit_indices.is_empty() && n_outputs > 0 {
+                commit_indices.push(0);
+            }
+
+            if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
+                let any_active = commit_indices
+                    .iter()
+                    .any(|&i| was_active[i] || cand[i].crtc.active);
+                if !any_active {
+                    return IoctlReply::Error(libc::EINVAL);
+                }
             }
 
             if flags & DRM_MODE_ATOMIC_TEST_ONLY != 0 {
@@ -2089,27 +2238,50 @@ impl<R: FdResolver> DrmNode<R> {
             }
 
             // Commit candidate state atomically.
-            core.display = cand;
-            core.cleanup_detached_blob(old_mode_id);
-            let (vseq, sec, usec, _) = core.vblank_now(true);
-            let commit = core.record_commit(vseq, is_modeset);
-            let mut notify_fh = None;
-            if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
-                let ev = DrmEventVblank {
-                    event_type: DRM_EVENT_FLIP_COMPLETE,
-                    user_data,
-                    tv_sec: sec,
-                    tv_usec: usec,
-                    sequence: vseq,
-                    crtc_id: CRTC_ID,
-                };
-                core.enqueue_event(fh, ev.to_bytes().to_vec());
-                notify_fh = Some(fh);
+            core.outputs = cand;
+            for old_id in old_mode_id {
+                core.cleanup_detached_blob(old_id);
             }
-            (core.commit_sink.clone(), commit, core.event_notifier.clone(), notify_fh)
+
+            let mut commits = Vec::with_capacity(commit_indices.len());
+            let mut modesets = Vec::new();
+            let mut notify_fh = None;
+            for i in commit_indices {
+                let is_ms = modeset_per_out[i];
+                if is_ms
+                    && let Some(req) = core.record_modeset_request(i)
+                {
+                    modesets.push(req);
+                }
+                let (vseq, sec, usec, _) = core.vblank_now_for(i, true);
+                let commit = core.record_commit_for(i, vseq, is_ms);
+                if flags & DRM_MODE_PAGE_FLIP_EVENT != 0
+                    && (was_active[i] || core.outputs[i].crtc.active)
+                {
+                    let ev = DrmEventVblank {
+                        event_type: DRM_EVENT_FLIP_COMPLETE,
+                        user_data,
+                        tv_sec: sec,
+                        tv_usec: usec,
+                        sequence: vseq,
+                        crtc_id: core.outputs[i].crtc_id,
+                    };
+                    core.enqueue_event(fh, ev.to_bytes().to_vec());
+                    notify_fh = Some(fh);
+                }
+                commits.push(commit);
+            }
+            (
+                core.commit_sink.clone(),
+                commits,
+                core.modeset_sink.clone(),
+                modesets,
+                core.event_notifier.clone(),
+                notify_fh,
+            )
         };
 
-        Self::deliver_post_commit(post.0, Some(post.1), post.2, post.3);
+        Self::deliver_post_batch(post.0, post.1, post.2, post.3, post.4, post.5);
         IoctlReply::Done { result: 0, data: data[..ATOMIC_SIZE].to_vec() }
     }
 }
@@ -2883,11 +3055,15 @@ mod tests {
 
     use crate::cuse::{FUSE_POLL, FUSE_READ, PollOut};
     use crate::kms::{
-        DRM_EVENT_VBLANK_SIZE, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
-        DRM_FORMAT_XRGB8888, DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_FB_MODIFIERS, DRM_MODE_OBJECT_CRTC,
-        DRM_MODE_OBJECT_PLANE, DRM_MODE_TYPE_PREFERRED, PROP_ACTIVE, PROP_CRTC_H, PROP_CRTC_ID,
-        PROP_CRTC_W, PROP_CRTC_X, PROP_CRTC_Y, PROP_DPMS, PROP_FB_ID, PROP_HOTSPOT_X,
-        PROP_HOTSPOT_Y, PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y,
+        CONNECTOR_ID, CRTC_ID, CURSOR_PLANE_ID, DRM_EVENT_VBLANK_SIZE, DRM_FORMAT_ARGB8888,
+        DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888,
+        DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_CONNECTOR_DisplayPort, DRM_MODE_CONNECTOR_eDP,
+        DRM_MODE_FB_MODIFIERS, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_PLANE,
+        DRM_MODE_TYPE_PREFERRED, ENCODER_ID, PRIMARY_PLANE_ID, PROP_ACTIVE, PROP_CRTC_H,
+        PROP_CRTC_ID, PROP_CRTC_W, PROP_CRTC_X, PROP_CRTC_Y, PROP_DPMS, PROP_FB_ID,
+        PROP_HOTSPOT_X, PROP_HOTSPOT_Y, PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X,
+        PROP_SRC_Y, connector_id_for, crtc_id_for, cursor_plane_id_for, encoder_id_for,
+        primary_plane_id_for,
     };
 
     const IOCTL_SET_MASTER: u32 = drm_ioc(0, DRM_SET_MASTER, 0);
@@ -4036,5 +4212,208 @@ mod tests {
             })
             .expect("PROP_MAX_BPC");
         assert_eq!(max_bpc_val, 10);
+    }
+
+    #[test]
+    fn multi_connector_hotplug_modes_and_dual_crtc_atomic_modeset() {
+        let (mut s, fh) = opened_primary(Table(HashMap::new()), 100);
+        assert_eq!(set_client_cap(&mut s, 100, fh, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1), 0);
+        assert_eq!(set_client_cap(&mut s, 100, fh, DRM_CLIENT_CAP_ATOMIC, 1), 0);
+
+        let hotplug_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hp_ref = hotplug_count.clone();
+        s.dev.shared().set_hotplug_notifier(Some(Arc::new(move || {
+            hp_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        let modesets: Arc<Mutex<Vec<KmsModesetRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let ms_ref = modesets.clone();
+        s.dev.shared().set_modeset_sink(Some(Arc::new(move |req: &KmsModesetRequest| {
+            ms_ref.lock().unwrap().push(req.clone());
+        })));
+
+        let edp = KmsOutputDesc {
+            display_id: 1,
+            connected: true,
+            connector_type: DRM_MODE_CONNECTOR_eDP,
+            phys_width_mm: 286,
+            phys_height_mm: 179,
+            origin: (0, 0),
+            modes: vec![
+                DrmModeInfo::new(2560, 1600, 60, true),
+                DrmModeInfo::new(1920, 1200, 60, false),
+            ],
+            current_mode: Some(DrmModeInfo::new(2560, 1600, 60, true)),
+            scale: 2,
+            name: String::from("MacBook Retina"),
+        };
+        let dp1 = KmsOutputDesc {
+            display_id: 2,
+            connected: true,
+            connector_type: DRM_MODE_CONNECTOR_DisplayPort,
+            phys_width_mm: 597,
+            phys_height_mm: 336,
+            origin: (1280, 0),
+            modes: vec![
+                DrmModeInfo::new(3840, 2160, 60, true),
+                DrmModeInfo::new(2560, 1440, 120, false),
+                DrmModeInfo::new(1920, 1080, 60, false),
+            ],
+            current_mode: Some(DrmModeInfo::new(3840, 2160, 60, true)),
+            scale: 2,
+            name: String::from("Pro Display"),
+        };
+
+        // Hotplug both outputs -> triggers notifier once.
+        assert!(s.dev.shared().update_outputs(&[edp.clone(), dp1.clone()]));
+        assert_eq!(hotplug_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 1) GETRESOURCES reports 2 CRTCs, 2 connectors, 2 encoders.
+        let mut st = vec![0u8; CARD_RES_SIZE];
+        write_u64(&mut st, 8, 0x9000);
+        write_u64(&mut st, 16, 0xa000);
+        write_u64(&mut st, 24, 0xb000);
+        write_u32(&mut st, 36, 2);
+        write_u32(&mut st, 40, 2);
+        write_u32(&mut st, 44, 2);
+        let mut m = UserMem::new(0x8000, st);
+        m.add(0x9000, 8);
+        m.add(0xa000, 8);
+        m.add(0xb000, 8);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETRESOURCES, 0, &mut m).0, 0);
+        assert_eq!((u32_at(m.st(), 36), u32_at(m.st(), 40), u32_at(m.st(), 44)), (2, 2, 2));
+        assert_eq!((u32_at(m.region(1), 0), u32_at(m.region(1), 4)), (crtc_id_for(0), crtc_id_for(1)));
+        assert_eq!(
+            (u32_at(m.region(2), 0), u32_at(m.region(2), 4)),
+            (connector_id_for(0), connector_id_for(1))
+        );
+        assert_eq!(
+            (u32_at(m.region(3), 0), u32_at(m.region(3), 4)),
+            (encoder_id_for(0), encoder_id_for(1))
+        );
+
+        // 2) GETPLANERESOURCES reports 4 planes (primary+cursor for CRTC 0 and CRTC 1) with distinct possible_crtcs masks.
+        let mut pr = vec![0u8; GET_PLANE_RES_SIZE];
+        write_u64(&mut pr, 0, 0x9000);
+        write_u32(&mut pr, 8, 4);
+        let mut mpr = UserMem::new(0x8000, pr);
+        mpr.add(0x9000, 16);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETPLANERESOURCES, 0, &mut mpr).0, 0);
+        assert_eq!(u32_at(mpr.st(), 8), 4);
+        assert_eq!(
+            [
+                u32_at(mpr.region(1), 0),
+                u32_at(mpr.region(1), 4),
+                u32_at(mpr.region(1), 8),
+                u32_at(mpr.region(1), 12),
+            ],
+            [
+                primary_plane_id_for(0),
+                cursor_plane_id_for(0),
+                primary_plane_id_for(1),
+                cursor_plane_id_for(1),
+            ]
+        );
+        let mut gp1 = vec![0u8; GET_PLANE_SIZE];
+        write_u32(&mut gp1, 0, primary_plane_id_for(1));
+        let mut mgp1 = UserMem::new(0x8000, gp1);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETPLANE, 0, &mut mgp1).0, 0);
+        assert_eq!(u32_at(mgp1.st(), 12), 1 << 1); // possible_crtcs bit 1
+
+        // 3) GETCONNECTOR for DP-1 returns DisplayPort type, connector_type_id=1, CONNECTED, 3 modes, 597x336mm.
+        let mut gc = vec![0u8; GET_CONNECTOR_SIZE];
+        write_u32(&mut gc, 48, connector_id_for(1));
+        let mut mgc = UserMem::new(0x8000, gc);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETCONNECTOR, 0, &mut mgc).0, 0);
+        assert_eq!(u32_at(mgc.st(), 32), 3); // 3 modes
+        assert_eq!(u32_at(mgc.st(), 52), DRM_MODE_CONNECTOR_DisplayPort);
+        assert_eq!(u32_at(mgc.st(), 56), 1); // DP-1
+        assert_eq!(u32_at(mgc.st(), 60), DRM_MODE_CONNECTED);
+        assert_eq!(u32_at(mgc.st(), 64), 597);
+        assert_eq!(u32_at(mgc.st(), 68), 336);
+
+        // 4) Dual-CRTC atomic modeset on CRTC 0 (2560x1600@60) + CRTC 1 (2560x1440@120) with PAGE_FLIP_EVENT.
+        let create_mode_blob = |s: &mut Server<DrmNode<Table>>, mode: &DrmModeInfo| -> u32 {
+            let mut cb = vec![0u8; CREATE_BLOB_SIZE];
+            write_u64(&mut cb, 0, 0x9000);
+            write_u32(&mut cb, 8, MODEINFO_SIZE as u32);
+            let mut mcb = UserMem::new(0x8000, cb);
+            mcb.regions.push((0x9000, mode.to_bytes().to_vec()));
+            assert_eq!(drive(s, 100, fh, IOCTL_MODE_CREATEPROPBLOB, 0, &mut mcb).0, 0);
+            u32_at(mcb.st(), 12)
+        };
+        let blob0 = create_mode_blob(&mut s, &edp.modes[0]);
+        let blob1 = create_mode_blob(&mut s, &dp1.modes[1]); // 2560x1440@120
+        let (h0, p0, _) = create_dumb(&mut s, 100, fh, 2560, 1600, 32);
+        let fb0 = add_linear_fb2(&mut s, 100, fh, (2560, 1600), DRM_FORMAT_XRGB8888, h0, p0);
+        let (h1, p1, _) = create_dumb(&mut s, 100, fh, 2560, 1440, 32);
+        let fb1 = add_linear_fb2(&mut s, 100, fh, (2560, 1440), DRM_FORMAT_XRGB8888, h1, p1);
+
+        let rc = run_atomic(
+            &mut s,
+            100,
+            fh,
+            DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+            0xfeed_face,
+            &[
+                (connector_id_for(0), &[(PROP_CRTC_ID, crtc_id_for(0) as u64)]),
+                (crtc_id_for(0), &[(PROP_ACTIVE, 1), (PROP_MODE_ID, blob0 as u64)]),
+                (
+                    primary_plane_id_for(0),
+                    &[
+                        (PROP_FB_ID, fb0 as u64),
+                        (PROP_CRTC_ID, crtc_id_for(0) as u64),
+                        (PROP_SRC_W, 2560u64 << 16),
+                        (PROP_SRC_H, 1600u64 << 16),
+                        (PROP_CRTC_W, 2560),
+                        (PROP_CRTC_H, 1600),
+                    ],
+                ),
+                (connector_id_for(1), &[(PROP_CRTC_ID, crtc_id_for(1) as u64)]),
+                (crtc_id_for(1), &[(PROP_ACTIVE, 1), (PROP_MODE_ID, blob1 as u64)]),
+                (
+                    primary_plane_id_for(1),
+                    &[
+                        (PROP_FB_ID, fb1 as u64),
+                        (PROP_CRTC_ID, crtc_id_for(1) as u64),
+                        (PROP_SRC_W, 2560u64 << 16),
+                        (PROP_SRC_H, 1440u64 << 16),
+                        (PROP_CRTC_W, 2560),
+                        (PROP_CRTC_H, 1440),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(rc, 0);
+
+        // Two scanout commits + two modeset requests + two DRM_EVENT_FLIP_COMPLETE events (one per CRTC).
+        let commits = s.dev.drain_commits();
+        assert_eq!(commits.len(), 2);
+        assert_eq!((commits[0].crtc_id, commits[0].display_id, commits[0].fb_id), (crtc_id_for(0), 1, fb0));
+        assert_eq!((commits[1].crtc_id, commits[1].display_id, commits[1].fb_id), (crtc_id_for(1), 2, fb1));
+
+        let ms = modesets.lock().unwrap();
+        assert_eq!(ms.len(), 2);
+        assert_eq!(ms[0].display_id, 1);
+        assert_eq!(ms[0].mode.as_ref().unwrap().hdisplay, 2560);
+        assert_eq!(ms[1].display_id, 2);
+        assert_eq!(ms[1].mode.as_ref().unwrap().vrefresh, 120);
+        drop(ms);
+
+        let ev_bytes = read_fh(&mut s, 60, 100, fh, 128).unwrap();
+        assert_eq!(ev_bytes.len(), DRM_EVENT_VBLANK_SIZE * 2);
+        let ev0 = DrmEventVblank::from_bytes(&ev_bytes[..DRM_EVENT_VBLANK_SIZE]).unwrap();
+        let ev1 = DrmEventVblank::from_bytes(&ev_bytes[DRM_EVENT_VBLANK_SIZE..]).unwrap();
+        assert_eq!((ev0.event_type, ev0.crtc_id, ev0.user_data), (DRM_EVENT_FLIP_COMPLETE, crtc_id_for(0), 0xfeed_face));
+        assert_eq!((ev1.event_type, ev1.crtc_id, ev1.user_data), (DRM_EVENT_FLIP_COMPLETE, crtc_id_for(1), 0xfeed_face));
+
+        // 5) Hotplug disconnect DP-1 -> GETCONNECTOR reports DRM_MODE_DISCONNECTED & 0 modes.
+        assert!(s.dev.shared().update_outputs(&[edp]));
+        assert_eq!(hotplug_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let mut gc_disc = vec![0u8; GET_CONNECTOR_SIZE];
+        write_u32(&mut gc_disc, 48, connector_id_for(1));
+        let mut mgc_disc = UserMem::new(0x8000, gc_disc);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETCONNECTOR, 0, &mut mgc_disc).0, 0);
+        assert_eq!(u32_at(mgc_disc.st(), 60), DRM_MODE_DISCONNECTED);
+        assert_eq!(u32_at(mgc_disc.st(), 32), 0);
     }
 }

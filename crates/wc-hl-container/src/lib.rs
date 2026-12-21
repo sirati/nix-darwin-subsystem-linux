@@ -28,6 +28,7 @@ pub mod hw_bridge;
 pub mod hw_brightness;
 pub mod hw_camera;
 pub mod hw_dictation;
+pub mod hw_display;
 pub mod hw_fingerprint;
 pub mod hw_keyring;
 pub mod hw_location;

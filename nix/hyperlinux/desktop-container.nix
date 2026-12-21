@@ -4129,6 +4129,14 @@ EOF
         --bind "${iptablesRestoreStub}/bin/iptables-restore-stub:/system/bin/ip6tables-restore:ro"
         --bind "${arm32Qemu}/bin/qemu-arm:/system/bin/qemu-arm:ro"
       )
+      # Mask non-applicable container background daemons (no physical MMC,
+      # Wi-Fi nl80211 radio, Android camera HAL, incident bugreports, or
+      # Perfetto tracing needed).
+      for masked_rc in storaged.rc wificond.rc incidentd.rc traced_perf.rc cameraserver.rc; do
+        if [[ -f "$rootfs/system/etc/init/$masked_rc" ]]; then
+          common_binds+=(--bind "$work/masked.rc:/system/etc/init/$masked_rc:ro")
+        fi
+      done
       if [[ -d "$apks" ]]; then
         common_binds+=(--bind "$apks:/apks:ro")
       fi
@@ -4166,9 +4174,15 @@ EOF
           exit 1
         }
         [[ -f "$work/resolv.conf" ]] || write_host_resolv_conf "$work/resolv.conf"
+        [[ -f "$work/masked.rc" ]] || : > "$work/masked.rc"
         export HL_CONTAINER_SOCKET="$mgr_sock"
         export HL_VIRTUAL_ROOT=1
         export HL_BINFMT_ARM32="''${HL_BINFMT_ARM32-qemu:${arm32Qemu}/bin/qemu-arm}"
+        export ANDROID_ROOT=/system
+        export ANDROID_DATA=/data
+        export ANDROID_I18N_ROOT=/apex/com.android.i18n
+        export ANDROID_TZDATA_ROOT=/apex/com.android.tzdata
+        export ANDROID_ART_ROOT=/apex/com.android.art
         export PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin
       }
 
@@ -4458,9 +4472,19 @@ EOF
         fi
         cat <<EOF
           setprop logd.ready true
+          setprop persist.traced.enable 0
           setprop persist.sys.waydroid.dns1 $ANDROID_DNS1
           setprop net.dns1 $ANDROID_DNS1
           setprop net.dns2 $ANDROID_DNS2
+      EOF
+        if [[ "''${LEPTON_ENABLE_ADB:-0}" != "1" ]]; then
+          cat <<'EOF'
+          setprop persist.sys.usb.config none
+          setprop sys.usb.config none
+          setprop service.adb.root 0
+      EOF
+        fi
+        cat <<EOF
 
       # Re-apply persist.waydroid.* right after load_persist_props (before
       # zygote-start / class_start hal / surfaceflinger) so switching modes or
@@ -4470,7 +4494,15 @@ EOF
           setprop persist.waydroid.height $android_height
           setprop persist.waydroid.multi_windows $multi_windows_prop
           setprop waydroid.blacklist_apps "$blacklist_prop"
+          setprop persist.traced.enable 0
       EOF
+        if [[ "''${LEPTON_ENABLE_ADB:-0}" != "1" ]]; then
+          cat <<'EOF'
+          setprop persist.sys.usb.config none
+          setprop sys.usb.config none
+          stop adbd
+      EOF
+        fi
         if [[ "$multi_windows" == "0" ]]; then
           cat <<EOF
           setprop waydroid.active_apps Waydroid
@@ -4488,7 +4520,15 @@ EOF
       on property:sys.boot_completed=1
           setprop net.dns1 $ANDROID_DNS1
           setprop net.dns2 $ANDROID_DNS2
+          setprop persist.traced.enable 0
+          stop traced
+          stop traced_probes
       EOF
+        if [[ "''${LEPTON_ENABLE_ADB:-0}" != "1" ]]; then
+          cat <<'EOF'
+          stop adbd
+      EOF
+        fi
         if [[ "$multi_windows" == "1" ]]; then
           if [[ "$show_launcher" == "1" ]]; then
             cat <<'EOF'
@@ -4507,6 +4547,10 @@ EOF
       EOF
           boot_settings_cmd="/system/bin/settings put global enable_freeform_support 0"
         fi
+        # Disable periodic container-incompatible radio/NTP polling: the guest
+        # already shares the host macOS wall clock and has no Wi-Fi/BLE radio
+        # (prevents SntpClient EINVAL retries and background scan wakeups).
+        boot_settings_cmd="$boot_settings_cmd; /system/bin/settings put global auto_time 0; /system/bin/settings put global auto_time_zone 0; /system/bin/settings put global wifi_scan_always_enabled 0; /system/bin/settings put global ble_scan_always_enabled 0"
         if [[ -n "$init_rotation" ]]; then
           boot_settings_cmd="$boot_settings_cmd; /system/bin/settings put system accelerometer_rotation 0; /system/bin/settings put system user_rotation $init_rotation; /system/bin/wm user-rotation lock $init_rotation 2>/dev/null || true"
         elif [[ "$auto_rotate" == "1" ]]; then
@@ -4518,6 +4562,13 @@ EOF
       on load_bpf_programs
           setprop bpf.progs_loaded 1
       EOF
+        if [[ "''${LEPTON_ENABLE_ADB:-0}" != "1" ]]; then
+          cat <<'EOF'
+
+      on property:init.svc.adbd=running
+          stop adbd
+      EOF
+        fi
       } > "$work/bpfloader.rc"
 
       # Strip dead 32-bit android.hardware.media.omx HIDL HAL from VINTF manifest
@@ -4546,6 +4597,11 @@ EOF
       # Defining `service lmkd` with `disabled` still allows `init.rc`'s explicit
       # `start lmkd` to launch it without its control socket; masking the unit
       # makes that trigger a harmless no-op.
+      EOF
+
+      cat > "$work/masked.rc" <<'EOF'
+      # Masked non-applicable container background daemon (no physical MMC,
+      # Wi-Fi nl80211 radio, incident bugreports, or Perfetto tracing needed).
       EOF
 
       cat > "$work/adb_root.rc" <<'EOF'
@@ -4724,7 +4780,9 @@ EOF
         (
           trap 'kill 0 2>/dev/null || true; exit 0' TERM INT EXIT
           last_deg=""
-          tail -n 0 -F "$work/android.log" 2>/dev/null | while IFS= read -r line; do
+          tail -n 0 -f "$work/android.log" 2>/dev/null \
+            | grep --line-buffered -E 'DisplayRotation|WindowManager|Screen frozen for|Setting rotation|setRotation' 2>/dev/null \
+            | while IFS= read -r line; do
             case "$line" in
               *"DisplayRotation"*|*"WindowManager"*|*"Screen frozen for"*|*"Setting rotation"*|*"setRotation"*)
                 rot=""

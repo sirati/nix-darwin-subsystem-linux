@@ -652,6 +652,88 @@ pub struct VirtualStageBounds {
     pub scale: f64,
 }
 
+/// Parameters for updating a per-staged-window macOS Liquid Glass live
+/// compositor backdrop positioned behind `cg_window_id` on `"Waycompose Stage"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlassBackdropParams {
+    pub cg_window_id: u32,
+    pub quartz_rect: MacRect,
+    pub shm_path: String,
+    pub iosurface_id: u32,
+    pub pw: i32,
+    pub ph: i32,
+    pub stride: i32,
+    pub visible: bool,
+}
+
+/// Captured BGRA8888 host compositor backdrop pixel buffer returned on demand
+/// (on stage / move / resize events, never polled at idle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostBackdropPixels {
+    pub pw: i32,
+    pub ph: i32,
+    pub stride: i32,
+    pub bgra: Vec<u8>,
+}
+
+/// Bilinearly reconstruct the interior of a padded BGRA8888 backdrop buffer
+/// from its 1-pixel outer border ring so live host-compositor sampling never
+/// recursively feeds a mapped proxy window back into its own Liquid Glass blur.
+pub fn fill_backdrop_interior_from_border(bgra: &mut [u8], width: usize, height: usize, stride: usize) {
+    if width < 3 || height < 3 || stride < width.saturating_mul(4) {
+        return;
+    }
+    let needed = stride.saturating_mul(height);
+    if bgra.len() < needed {
+        return;
+    }
+    let top_row: Vec<[u8; 4]> = (0..width)
+        .map(|x| {
+            let off = x * 4;
+            [bgra[off], bgra[off + 1], bgra[off + 2], 0xFF]
+        })
+        .collect();
+    let bot_row: Vec<[u8; 4]> = (0..width)
+        .map(|x| {
+            let off = (height - 1) * stride + x * 4;
+            [bgra[off], bgra[off + 1], bgra[off + 2], 0xFF]
+        })
+        .collect();
+    let left_col: Vec<[u8; 4]> = (0..height)
+        .map(|y| {
+            let off = y * stride;
+            [bgra[off], bgra[off + 1], bgra[off + 2], 0xFF]
+        })
+        .collect();
+    let right_col: Vec<[u8; 4]> = (0..height)
+        .map(|y| {
+            let off = y * stride + (width - 1) * 4;
+            [bgra[off], bgra[off + 1], bgra[off + 2], 0xFF]
+        })
+        .collect();
+
+    let denom_x = (width - 1) as f32;
+    let denom_y = (height - 1) as f32;
+    for y in 1..(height - 1) {
+        let ty = (y as f32) / denom_y;
+        let row_off = y * stride;
+        let l = left_col[y];
+        let r = right_col[y];
+        for x in 1..(width - 1) {
+            let tx = (x as f32) / denom_x;
+            let t = top_row[x];
+            let b = bot_row[x];
+            let off = row_off + x * 4;
+            for c in 0..3 {
+                let horiz = f32::from(l[c]) * (1.0 - tx) + f32::from(r[c]) * tx;
+                let vert = f32::from(t[c]) * (1.0 - ty) + f32::from(b[c]) * ty;
+                bgra[off + c] = ((horiz + vert) * 0.5).round().clamp(0.0, 255.0) as u8;
+            }
+            bgra[off + 3] = 0xFF;
+        }
+    }
+}
+
 /// Classify whether a CoreGraphics window `(owner, title)` is a Waycompose host
 /// desktop candidate and whether it is an exact match for `target`
 /// (`"kwin"`, `"gnome"`, `"cosmic"`, or `"auto"`).
@@ -1023,6 +1105,29 @@ pub trait MacWindowBackend: Send {
     /// Release the hidden Retina `CGVirtualDisplay` stage when no longer needed.
     fn release_virtual_stage(&self) {}
 
+    /// Update or show the macOS Liquid Glass live compositor backdrop window
+    /// behind a staged macOS window on `"Waycompose Stage"`.
+    fn update_glass_backdrop(&mut self, _params: &GlassBackdropParams) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Hide and destroy the macOS Liquid Glass backdrop window behind
+    /// `cg_window_id` (`0` clears all active backdrops).
+    fn clear_glass_backdrop(&mut self, _cg_window_id: u32) {}
+
+    /// On-demand snapshot of the host Linux compositor window behind a staged
+    /// macOS window at `quartz_rect` (rate-limited to stage/move/resize events,
+    /// NEVER polled at idle). When `sample_ring_only` is true, samples the border
+    /// around `quartz_rect` to avoid self-capturing the already-mapped proxy window.
+    fn capture_host_backdrop_region(
+        &self,
+        _target: &str,
+        _quartz_rect: MacRect,
+        _sample_ring_only: bool,
+    ) -> Option<HostBackdropPixels> {
+        None
+    }
+
     /// Return the PID of macOS's currently frontmost application.
     fn frontmost_app_pid(&self) -> Option<i32> {
         None
@@ -1154,6 +1259,16 @@ pub struct MockMacWindowBackend {
     pub pending_reconnect_ready: bool,
     /// Optional mock hit-tester for [`MacWindowBackend::is_draggable_titlebar_point`].
     pub draggable_titlebar_checker: Option<DraggableTitlebarChecker>,
+    /// Recorded Liquid Glass backdrop updates (for Linux integration tests).
+    pub glass_backdrop_updates: Vec<GlassBackdropParams>,
+    /// Recorded Liquid Glass backdrop clears (for Linux integration tests).
+    pub glass_backdrop_clears: Vec<u32>,
+    /// Optional canned host compositor backdrop snapshot returned by
+    /// [`MacWindowBackend::capture_host_backdrop_region`].
+    pub mock_host_backdrop: Option<HostBackdropPixels>,
+    /// Optional countdown of transient `set_geometry` failures to simulate
+    /// initial AX race conditions during staging.
+    pub fail_set_geometry_remaining: usize,
 }
 
 impl Default for MockMacWindowBackend {
@@ -1194,6 +1309,10 @@ impl MockMacWindowBackend {
             sidecar_connected: true,
             pending_reconnect_ready: false,
             draggable_titlebar_checker: None,
+            glass_backdrop_updates: Vec::new(),
+            glass_backdrop_clears: Vec::new(),
+            mock_host_backdrop: None,
+            fail_set_geometry_remaining: 0,
         }
     }
 
@@ -1333,6 +1452,10 @@ impl MacWindowBackend for MockMacWindowBackend {
         host_pid: i32,
         quartz_rect: MacRect,
     ) -> io::Result<()> {
+        if self.fail_set_geometry_remaining > 0 {
+            self.fail_set_geometry_remaining -= 1;
+            return Err(io::Error::other("simulated transient AX set_geometry failure"));
+        }
         self.commands.push(MockMacCommand::SetGeometry {
             cg_window_id,
             host_pid,
@@ -1574,6 +1697,24 @@ impl MacWindowBackend for MockMacWindowBackend {
 
     fn release_virtual_stage(&self) {
         self.virtual_stage_released.store(true, Ordering::Release);
+    }
+
+    fn update_glass_backdrop(&mut self, params: &GlassBackdropParams) -> io::Result<()> {
+        self.glass_backdrop_updates.push(params.clone());
+        Ok(())
+    }
+
+    fn clear_glass_backdrop(&mut self, cg_window_id: u32) {
+        self.glass_backdrop_clears.push(cg_window_id);
+    }
+
+    fn capture_host_backdrop_region(
+        &self,
+        _target: &str,
+        _quartz_rect: MacRect,
+        _sample_ring_only: bool,
+    ) -> Option<HostBackdropPixels> {
+        self.mock_host_backdrop.clone()
     }
 
     fn frontmost_app_pid(&self) -> Option<i32> {
@@ -2454,6 +2595,31 @@ impl SidecarAxClient {
         Ok(())
     }
 
+    pub fn update_glass_backdrop(&self, params: &GlassBackdropParams) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"update_glass_backdrop\",\"window_id\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"shm_path\":{},\"iosurface_id\":{},\"pw\":{},\"ph\":{},\"stride\":{},\"visible\":{}}}\n",
+            params.cg_window_id,
+            ax_json_f64(params.quartz_rect.x, 0.0),
+            ax_json_f64(params.quartz_rect.y, 0.0),
+            ax_json_f64(params.quartz_rect.width, 1.0),
+            ax_json_f64(params.quartz_rect.height, 1.0),
+            ax_json_escape(&params.shm_path),
+            params.iosurface_id,
+            params.pw,
+            params.ph,
+            params.stride,
+            params.visible,
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn clear_glass_backdrop(&self, cg_window_id: u32) -> io::Result<()> {
+        let req = format!("{{\"op\":\"clear_glass_backdrop\",\"window_id\":{cg_window_id}}}\n");
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
     pub fn frontmost_app_pid(&self) -> io::Result<Option<i32>> {
         let obj = self.rpc_line("{\"op\":\"frontmost_app\"}\n")?;
         Ok(obj
@@ -2817,9 +2983,33 @@ impl<F: MacWindowBackend> MacWindowBackend for SidecarMacWindowBackend<F> {
     }
 
     fn release_virtual_stage(&self) {
-        if self.sidecar.virtual_display_release().is_err() {
-            self.fallback.release_virtual_stage();
+        let _ = self.sidecar.virtual_display_release();
+        self.fallback.release_virtual_stage();
+    }
+
+    fn update_glass_backdrop(&mut self, params: &GlassBackdropParams) -> io::Result<()> {
+        match self.sidecar.update_glass_backdrop(params) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.update_glass_backdrop(params)
+            }
+            Err(_) => self.fallback.update_glass_backdrop(params),
         }
+    }
+
+    fn clear_glass_backdrop(&mut self, cg_window_id: u32) {
+        let _ = self.sidecar.clear_glass_backdrop(cg_window_id);
+        self.fallback.clear_glass_backdrop(cg_window_id);
+    }
+
+    fn capture_host_backdrop_region(
+        &self,
+        target: &str,
+        quartz_rect: MacRect,
+        sample_ring_only: bool,
+    ) -> Option<HostBackdropPixels> {
+        self.fallback
+            .capture_host_backdrop_region(target, quartz_rect, sample_ring_only)
     }
 
     fn frontmost_app_pid(&self) -> Option<i32> {
@@ -2888,9 +3078,9 @@ mod macos_impl {
     };
 
     use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send};
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send, sel};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSRunningApplication,
         NSScreen, NSWindow, NSWindowStyleMask,
@@ -2992,13 +3182,44 @@ mod macos_impl {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGWindowListCreateImage(
+            screen_bounds: CGRect,
+            list_option: u32,
+            window_id: u32,
+            image_option: u32,
+        ) -> *mut c_void;
+        fn CGImageGetWidth(image: *mut c_void) -> usize;
+        fn CGImageGetHeight(image: *mut c_void) -> usize;
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *mut c_void);
         fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
         -> bool;
         fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+        fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeRelease(mode: *mut c_void);
         fn CGPreflightScreenCaptureAccess() -> bool;
         #[cfg(not(test))]
         fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
         static kCGWindowBounds: CFStringRef;
+    }
+
+    unsafe extern "C" {
+        fn dispatch_queue_create(
+            label: *const libc::c_char,
+            attr: *const c_void,
+        ) -> *mut AnyObject;
+        fn dispatch_release(queue: *mut AnyObject);
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -3894,6 +4115,235 @@ mod macos_impl {
         DisplayGeometry::new(kwin_origin_x, kwin_origin_y, 1.0, height)
     }
 
+    struct ActiveLocalVirtualDisplay {
+        display: Option<Retained<AnyObject>>,
+        queue: *mut AnyObject,
+        bounds: VirtualStageBounds,
+    }
+
+    // SAFETY: Protected by `LocalVirtualDisplayManager`'s `Mutex` and released once on drop.
+    unsafe impl Send for ActiveLocalVirtualDisplay {}
+
+    impl Drop for ActiveLocalVirtualDisplay {
+        fn drop(&mut self) {
+            self.display = None;
+            if !self.queue.is_null() {
+                // SAFETY: Matches `dispatch_queue_create` in `LocalVirtualDisplayManager::create_stage`.
+                unsafe { dispatch_release(self.queue) };
+                self.queue = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// In-process Retina 2x `"Waycompose Stage"` `CGVirtualDisplay` fallback used
+    /// whenever `WaycomposeHardwareHelper.app` is unreachable or predates the
+    /// `virtual_display_ensure` sidecar op (`CGVirtualDisplay` requires no TCC grant).
+    struct LocalVirtualDisplayManager {
+        active: Mutex<Option<ActiveLocalVirtualDisplay>>,
+    }
+
+    impl LocalVirtualDisplayManager {
+        const STAGE_LOGICAL_W: u32 = 1920;
+        const STAGE_LOGICAL_H: u32 = 1200;
+        const STAGE_PHYSICAL_W: u32 = 3840;
+        const STAGE_PHYSICAL_H: u32 = 2400;
+        const STAGE_REFRESH_HZ: f64 = 60.0;
+        const STAGE_MM_W: f64 = 443.3;
+        const STAGE_MM_H: f64 = 277.1;
+
+        fn new() -> Self {
+            Self {
+                active: Mutex::new(None),
+            }
+        }
+
+        fn query_display_bounds(display_id: u32) -> Option<VirtualStageBounds> {
+            if display_id == 0 {
+                return None;
+            }
+            // SAFETY: Standard CoreGraphics display bounds & mode queries.
+            let bounds = unsafe { CGDisplayBounds(display_id) };
+            if !bounds.size.width.is_finite()
+                || !bounds.size.height.is_finite()
+                || bounds.size.width <= 0.0
+                || bounds.size.height <= 0.0
+            {
+                return None;
+            }
+            // SAFETY: `CGDisplayCopyDisplayMode` returns a +1 mode ref or null.
+            let scale = unsafe {
+                let mode = CGDisplayCopyDisplayMode(display_id);
+                if mode.is_null() {
+                    2.0
+                } else {
+                    let logical_w = CGDisplayModeGetWidth(mode);
+                    let pixel_w = CGDisplayModeGetPixelWidth(mode);
+                    CGDisplayModeRelease(mode);
+                    if logical_w > 0 && pixel_w >= logical_w {
+                        (pixel_w as f64) / (logical_w as f64)
+                    } else {
+                        2.0
+                    }
+                }
+            };
+            Some(VirtualStageBounds {
+                display_id,
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                w: bounds.size.width,
+                h: bounds.size.height,
+                scale,
+            })
+        }
+
+        fn create_stage() -> Option<ActiveLocalVirtualDisplay> {
+            objc2::rc::autoreleasepool(|_| {
+                let cls_display = AnyClass::get(c"CGVirtualDisplay")?;
+                let cls_desc = AnyClass::get(c"CGVirtualDisplayDescriptor")?;
+                let cls_settings = AnyClass::get(c"CGVirtualDisplaySettings")?;
+                let cls_mode = AnyClass::get(c"CGVirtualDisplayMode")?;
+                let cls_array = AnyClass::get(c"NSArray")?;
+
+                // SAFETY: All four CoreGraphics classes are resolved via `AnyClass::get`
+                // and checked for non-null before sending ObjC messages.
+                unsafe {
+                    let queue = dispatch_queue_create(
+                        c"org.waycompose.bridge.vdisplay".as_ptr(),
+                        std::ptr::null(),
+                    );
+                    if queue.is_null() {
+                        return None;
+                    }
+
+                    let desc_alloc: Allocated<AnyObject> = msg_send![cls_desc, alloc];
+                    let Some(desc): Option<Retained<AnyObject>> = msg_send![desc_alloc, init]
+                    else {
+                        dispatch_release(queue);
+                        return None;
+                    };
+
+                    let name = NSString::from_str("Waycompose Stage");
+                    let _: () = msg_send![&*desc, setName: &*name];
+                    let _: () = msg_send![&*desc, setMaxPixelsWide: Self::STAGE_PHYSICAL_W];
+                    let _: () = msg_send![&*desc, setMaxPixelsHigh: Self::STAGE_PHYSICAL_H];
+                    let _: () = msg_send![
+                        &*desc,
+                        setSizeInMillimeters: NSSize::new(Self::STAGE_MM_W, Self::STAGE_MM_H)
+                    ];
+                    let _: () = msg_send![&*desc, setProductID: 0x5743u32];
+                    let _: () = msg_send![&*desc, setVendorID: 0x1E6Du32];
+                    let _: () = msg_send![&*desc, setSerialNum: 1u32];
+                    let _: () = msg_send![&*desc, setQueue: queue];
+
+                    let disp_alloc: Allocated<AnyObject> = msg_send![cls_display, alloc];
+                    let Some(display): Option<Retained<AnyObject>> =
+                        msg_send![disp_alloc, initWithDescriptor: &*desc]
+                    else {
+                        dispatch_release(queue);
+                        return None;
+                    };
+
+                    let mode_alloc: Allocated<AnyObject> = msg_send![cls_mode, alloc];
+                    let Some(mode): Option<Retained<AnyObject>> = msg_send![
+                        mode_alloc,
+                        initWithWidth: Self::STAGE_LOGICAL_W,
+                        height: Self::STAGE_LOGICAL_H,
+                        refreshRate: Self::STAGE_REFRESH_HZ
+                    ] else {
+                        drop(display);
+                        dispatch_release(queue);
+                        return None;
+                    };
+
+                    let modes_arr: *mut AnyObject = msg_send![cls_array, arrayWithObject: &*mode];
+                    if modes_arr.is_null() {
+                        drop(display);
+                        dispatch_release(queue);
+                        return None;
+                    }
+
+                    let settings_alloc: Allocated<AnyObject> = msg_send![cls_settings, alloc];
+                    let Some(settings): Option<Retained<AnyObject>> =
+                        msg_send![settings_alloc, init]
+                    else {
+                        drop(display);
+                        dispatch_release(queue);
+                        return None;
+                    };
+
+                    let has_hidpi: bool =
+                        msg_send![&*settings, respondsToSelector: sel!(setHiDPI:)];
+                    if has_hidpi {
+                        let _: () = msg_send![&*settings, setHiDPI: 1u32];
+                    }
+                    let _: () = msg_send![&*settings, setModes: modes_arr];
+
+                    let applied: bool = msg_send![&*display, applySettings: &*settings];
+                    if !applied {
+                        drop(display);
+                        dispatch_release(queue);
+                        return None;
+                    }
+
+                    let display_id: u32 = msg_send![&*display, displayID];
+                    if display_id == 0 {
+                        drop(display);
+                        dispatch_release(queue);
+                        return None;
+                    }
+
+                    let mut bounds = None;
+                    for _ in 0..10 {
+                        if let Some(live) = Self::query_display_bounds(display_id) {
+                            bounds = Some(live);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let Some(bounds) = bounds else {
+                        drop(display);
+                        dispatch_release(queue);
+                        return None;
+                    };
+
+                    Some(ActiveLocalVirtualDisplay {
+                        display: Some(display),
+                        queue,
+                        bounds,
+                    })
+                }
+            })
+        }
+
+        fn ensure(&self) -> Option<VirtualStageBounds> {
+            let Ok(mut guard) = self.active.lock() else {
+                return None;
+            };
+            if let Some(existing) = guard.as_mut() {
+                if let Some(live) = Self::query_display_bounds(existing.bounds.display_id) {
+                    existing.bounds = live;
+                    return Some(live);
+                }
+                *guard = None;
+            }
+            let created = Self::create_stage()?;
+            let bounds = created.bounds;
+            *guard = Some(created);
+            Some(bounds)
+        }
+
+        fn release(&self) {
+            let dropped = self.active.lock().ok().and_then(|mut g| g.take());
+            drop(dropped);
+        }
+    }
+
+    impl Drop for LocalVirtualDisplayManager {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
     /// Real macOS CoreGraphics + Accessibility API backend with zero-polling
     /// `AXObserver` + `NSWorkspace` event delivery.
     ///
@@ -3906,6 +4356,7 @@ mod macos_impl {
         events: Option<MacEventChannel>,
         sidecar: Option<SidecarAxClient>,
         observer: Option<MacOsAxObserver>,
+        local_virtual_display: LocalVirtualDisplayManager,
     }
 
     impl MacOsAxBackend {
@@ -3950,6 +4401,7 @@ mod macos_impl {
                 events,
                 sidecar,
                 observer,
+                local_virtual_display: LocalVirtualDisplayManager::new(),
             }
         }
 
@@ -4209,13 +4661,18 @@ mod macos_impl {
                 };
                 let k_pos = cf_str("AXPosition")?;
                 let k_size = cf_str("AXSize")?;
-                let size_settable = ax_is_size_settable(win).unwrap_or(true);
+                let size_settable = ax_is_size_settable(win);
+                let size_unchanged = ax_copy_rect(win).is_some_and(|cur| {
+                    (cur.width - sz.width).abs() <= 1.0 && (cur.height - sz.height).abs() <= 1.0
+                });
+                let should_set_size = size_settable.unwrap_or(true) && !size_unchanged;
                 // Apply position -> size -> position: many macOS apps clamp or
                 // nudge their window origin while resizing (for example near a
                 // display edge), so a second AXPosition write guarantees the
                 // final (x, y) lands accurately on every drag/resize. Skip AXSize
-                // on non-resizable windows so moving them onto the virtual stage
-                // never fails with an AXSize error.
+                // on non-resizable windows or position-only staging moves so
+                // moving fixed-size windows (like Calculator) onto "Waycompose
+                // Stage" never fails with an AXSize error.
                 // SAFETY: each type tag matches its input struct. AXValueCreate
                 // copies the value and returns a +1 CF object.
                 let (e1, e2, e3) = unsafe {
@@ -4225,7 +4682,7 @@ mod macos_impl {
                     ))
                     .ok_or(io::ErrorKind::OutOfMemory)?;
                     let r1 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
-                    let r2 = if size_settable {
+                    let r2 = if should_set_size {
                         let size = CfRef::<()>::from_owned(AXValueCreate(
                             K_AX_VALUE_TYPE_CGSIZE,
                             (&raw const sz).cast(),
@@ -4235,12 +4692,19 @@ mod macos_impl {
                     } else {
                         K_AX_ERROR_SUCCESS
                     };
-                    let r3 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
+                    let r3 = if should_set_size || r1 != K_AX_ERROR_SUCCESS {
+                        AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr())
+                    } else {
+                        r1
+                    };
                     (r1, r2, r3)
                 };
-                if (e1 != K_AX_ERROR_SUCCESS && e3 != K_AX_ERROR_SUCCESS)
-                    || e2 != K_AX_ERROR_SUCCESS
-                {
+                let pos_ok = e1 == K_AX_ERROR_SUCCESS || e3 == K_AX_ERROR_SUCCESS;
+                let size_ok = e2 == K_AX_ERROR_SUCCESS
+                    || (pos_ok
+                        && (size_settable != Some(true)
+                            || matches!(e2, -25201 | -25205 | -25206 | -25208 | -25204)));
+                if !pos_ok || !size_ok {
                     return Err(io::Error::other(format!(
                         "AX set_geometry failed (pos1_err={e1}, size_err={e2}, pos2_err={e3})"
                     )));
@@ -4745,12 +5209,162 @@ mod macos_impl {
             if disabled {
                 return None;
             }
-            self.sidecar.as_ref()?.virtual_display_ensure().ok().flatten()
+            if let Some(sidecar) = &self.sidecar
+                && let Ok(Some(stage)) = sidecar.virtual_display_ensure()
+            {
+                // Sidecar owns "Waycompose Stage"; release any local fallback.
+                self.local_virtual_display.release();
+                return Some(stage);
+            }
+            // Fallback: create "Waycompose Stage" directly in-process via
+            // CGVirtualDisplay (requires no TCC grant) when the sidecar is
+            // absent, disconnected, or predates `virtual_display_ensure`.
+            self.local_virtual_display.ensure()
         }
 
         fn release_virtual_stage(&self) {
             if let Some(sidecar) = &self.sidecar {
                 let _ = sidecar.virtual_display_release();
+            }
+            self.local_virtual_display.release();
+        }
+
+        fn update_glass_backdrop(&mut self, params: &GlassBackdropParams) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                let _ = sidecar.update_glass_backdrop(params);
+            }
+            Ok(())
+        }
+
+        fn clear_glass_backdrop(&mut self, cg_window_id: u32) {
+            if let Some(sidecar) = &self.sidecar {
+                let _ = sidecar.clear_glass_backdrop(cg_window_id);
+            }
+        }
+
+        fn capture_host_backdrop_region(
+            &self,
+            target: &str,
+            quartz_rect: MacRect,
+            sample_ring_only: bool,
+        ) -> Option<HostBackdropPixels> {
+            const K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
+            const K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST: u32 = 2;
+            const K_CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
+            const MAX_BACKDROP_DIM: usize = 192;
+
+            if !quartz_rect.width.is_finite()
+                || !quartz_rect.height.is_finite()
+                || quartz_rect.width < 1.0
+                || quartz_rect.height < 1.0
+            {
+                return None;
+            }
+            // Locate the host Waycompose compositor NSWindow CGWindowID.
+            let mut best_wid: Option<(bool, f64, u32)> = None;
+            for dict in window_dictionaries(
+                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            ) {
+                let owner = dict.string("kCGWindowOwnerName").unwrap_or_default();
+                let title = dict.string("kCGWindowName").unwrap_or_default();
+                let (is_candidate, exact_match) =
+                    classify_host_desktop_window(target, &owner, &title);
+                if !is_candidate {
+                    continue;
+                }
+                let Some(wid) = dict_i32(&dict, "kCGWindowNumber").and_then(|v| u32::try_from(v).ok()) else {
+                    continue;
+                };
+                if !dict.boolean("kCGWindowIsOnscreen").unwrap_or(false) {
+                    continue;
+                }
+                // SAFETY: Borrowed bounds dictionary stays valid for `dict`'s lifetime.
+                let bounds_dict = unsafe { CFDictionaryGetValue(dict.as_ptr(), kCGWindowBounds) };
+                let mut r = CGRect::default();
+                if bounds_dict.is_null()
+                    // SAFETY: `bounds_dict` is non-null and `r` is writable.
+                    || !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut r) }
+                {
+                    continue;
+                }
+                let area = r.size.width * r.size.height;
+                if area < 10_000.0 {
+                    continue;
+                }
+                let replace = match best_wid {
+                    None => true,
+                    Some((prev_exact, prev_area, _)) => {
+                        (exact_match && !prev_exact) || (exact_match == prev_exact && area > prev_area)
+                    }
+                };
+                if replace {
+                    best_wid = Some((exact_match, area, wid));
+                }
+            }
+            let (_, _, host_wid) = best_wid?;
+
+            let pad = if sample_ring_only { 16.0 } else { 0.0 };
+            let cap_rect = CGRect {
+                origin: CGPoint {
+                    x: (quartz_rect.x - pad).max(0.0),
+                    y: (quartz_rect.y - pad).max(0.0),
+                },
+                size: CGSize {
+                    width: (quartz_rect.width + pad * 2.0).max(1.0),
+                    height: (quartz_rect.height + pad * 2.0).max(1.0),
+                },
+            };
+
+            // SAFETY: Standard CoreGraphics single-window image capture and BGRA8888 bitmap draw.
+            unsafe {
+                let img = CfRef::<()>::from_owned(CGWindowListCreateImage(
+                    cap_rect,
+                    K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+                    host_wid,
+                    K_CG_WINDOW_IMAGE_BOUNDS_IGNORE_FRAMING,
+                ))?;
+                let src_w = CGImageGetWidth(img.as_ptr());
+                let src_h = CGImageGetHeight(img.as_ptr());
+                if src_w == 0 || src_h == 0 {
+                    return None;
+                }
+                let scale_down =
+                    (MAX_BACKDROP_DIM as f64 / (src_w.max(src_h) as f64)).min(1.0);
+                let dst_w = ((src_w as f64 * scale_down).round() as usize).clamp(4, MAX_BACKDROP_DIM);
+                let dst_h = ((src_h as f64 * scale_down).round() as usize).clamp(4, MAX_BACKDROP_DIM);
+                let stride = dst_w.saturating_mul(4);
+                let mut bgra = vec![0u8; stride.saturating_mul(dst_h)];
+                let cs = CfRef::<()>::from_owned(CGColorSpaceCreateDeviceRGB())?;
+                let ctx = CfRef::<()>::from_owned(CGBitmapContextCreate(
+                    bgra.as_mut_ptr().cast::<c_void>(),
+                    dst_w,
+                    dst_h,
+                    8,
+                    stride,
+                    cs.as_ptr(),
+                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_FIRST | K_CG_BITMAP_BYTE_ORDER_32_LITTLE,
+                ))?;
+                CGContextDrawImage(
+                    ctx.as_ptr(),
+                    CGRect {
+                        origin: CGPoint { x: 0.0, y: 0.0 },
+                        size: CGSize {
+                            width: dst_w as f64,
+                            height: dst_h as f64,
+                        },
+                    },
+                    img.as_ptr(),
+                );
+                if sample_ring_only && dst_w >= 6 && dst_h >= 6 {
+                    fill_backdrop_interior_from_border(&mut bgra, dst_w, dst_h, stride);
+                }
+                Some(HostBackdropPixels {
+                    pw: dst_w as i32,
+                    ph: dst_h as i32,
+                    stride: stride as i32,
+                    bgra,
+                })
             }
         }
 
@@ -5563,6 +6177,24 @@ mod macos_impl {
             self.ax.release_virtual_stage()
         }
 
+        fn update_glass_backdrop(&mut self, params: &GlassBackdropParams) -> io::Result<()> {
+            self.ax.update_glass_backdrop(params)
+        }
+
+        fn clear_glass_backdrop(&mut self, cg_window_id: u32) {
+            self.ax.clear_glass_backdrop(cg_window_id)
+        }
+
+        fn capture_host_backdrop_region(
+            &self,
+            target: &str,
+            quartz_rect: MacRect,
+            sample_ring_only: bool,
+        ) -> Option<HostBackdropPixels> {
+            self.ax
+                .capture_host_backdrop_region(target, quartz_rect, sample_ring_only)
+        }
+
         fn frontmost_app_pid(&self) -> Option<i32> {
             self.ax.frontmost_app_pid()
         }
@@ -6092,5 +6724,29 @@ mod sidecar_ax_tests {
         assert!(!mock.is_draggable_titlebar_point(10, 42, 20.0, 14.0));
         assert!(mock.is_draggable_titlebar_point(10, 42, 200.0, 14.0));
         assert!(!mock.is_draggable_titlebar_point(10, 42, 200.0, 70.0));
+    }
+
+    #[test]
+    fn border_ring_interpolation_replaces_interior_without_touching_edges() {
+        let w = 6usize;
+        let h = 6usize;
+        let stride = w * 4;
+        // Fill entire buffer with red (0, 0, 255, 255), then paint blue border (200, 100, 40, 255).
+        let mut buf = vec![0u8; stride * h];
+        for px in buf.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 255, 255]);
+        }
+        for y in 0..h {
+            for x in 0..w {
+                if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                    let off = y * stride + x * 4;
+                    buf[off..off + 4].copy_from_slice(&[200, 100, 40, 255]);
+                }
+            }
+        }
+        fill_backdrop_interior_from_border(&mut buf, w, h, stride);
+        // Center pixel must now be reconstructed from the blue border, NOT the old red interior.
+        let center = (3 * stride) + (3 * 4);
+        assert_eq!(&buf[center..center + 4], &[200, 100, 40, 255]);
     }
 }

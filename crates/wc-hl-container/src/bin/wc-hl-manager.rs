@@ -21,6 +21,7 @@ use wc_hl_container::android_lmkd::AndroidLmkdListener;
 use wc_hl_container::android_logdw::AndroidLogdwListener;
 use wc_hl_container::daemon::ContainerDaemon;
 use wc_hl_container::host_exec::{HostExecConfig, HostExecPolicy};
+use wc_hl_container::hw_display::{full_shell_mode_from_env, sole_wm_mode_from_env};
 use wc_hl_container::kms_presenter::{
     DEFAULT_KMS_APP_ID, DEFAULT_KMS_HEIGHT, DEFAULT_KMS_TITLE, DEFAULT_KMS_WIDTH, KmsPresenter,
     KmsPresenterConfig, parse_kms_size,
@@ -43,7 +44,8 @@ const USAGE: &str = "usage: wc-hl-manager --socket <path> [--name <container-id>
     [--android-logdw <sock_path> <log_path>] [--android-lmkd <sock_path>] \
     [--android-media-stub] \
     [--kms-wayland-socket <path>] [--kms-prime-socket <path>] \
-    [--kms-size <WxH>] [--kms-title <title>] [--kms-app-id <app_id>]";
+    [--kms-size <WxH>] [--kms-title <title>] [--kms-app-id <app_id>] \
+    [--kms-full-shell] [--kms-sole-wm]";
 
 #[derive(Debug, PartialEq, Eq)]
 struct ManagerArgs {
@@ -67,6 +69,8 @@ struct ManagerArgs {
     kms_size: (u32, u32),
     kms_title: String,
     kms_app_id: String,
+    kms_full_shell: bool,
+    kms_sole_wm: bool,
 }
 
 fn parse_host_exec_policy(raw: &str) -> Result<HostExecPolicy, String> {
@@ -130,6 +134,8 @@ where
     let mut kms_size: (u32, u32) = (DEFAULT_KMS_WIDTH, DEFAULT_KMS_HEIGHT);
     let mut kms_title = String::from(DEFAULT_KMS_TITLE);
     let mut kms_app_id = String::from(DEFAULT_KMS_APP_ID);
+    let mut kms_full_shell = false;
+    let mut kms_sole_wm = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -257,6 +263,13 @@ where
                 };
                 kms_app_id = app_id;
             }
+            "--kms-full-shell" => {
+                kms_full_shell = true;
+            }
+            "--kms-sole-wm" => {
+                kms_sole_wm = true;
+                kms_full_shell = true;
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -288,6 +301,8 @@ where
         kms_size,
         kms_title,
         kms_app_id,
+        kms_full_shell,
+        kms_sole_wm,
     })
 }
 
@@ -468,12 +483,16 @@ fn main() {
     });
 
     let kms_presenter = parsed.kms_wayland_socket.as_ref().map(|wl_sock| {
+        let sole_wm_mode = parsed.kms_sole_wm || sole_wm_mode_from_env();
+        let full_shell_mode = parsed.kms_full_shell || sole_wm_mode || full_shell_mode_from_env();
         let cfg = KmsPresenterConfig {
             prime_socket: parsed.kms_prime_socket.clone(),
             initial_width: parsed.kms_size.0,
             initial_height: parsed.kms_size.1,
             title: parsed.kms_title.clone(),
             app_id: parsed.kms_app_id.clone(),
+            full_shell_mode,
+            sole_wm_mode,
             ..KmsPresenterConfig::default()
         };
         match KmsPresenter::spawn(wl_sock, cfg, daemon.drm(), daemon.evdev(), daemon.uevent()) {
@@ -930,6 +949,26 @@ mod tests {
         assert_eq!(parsed.kms_size, (1600, 900));
         assert_eq!(parsed.kms_title, "GNOME Virtual KMS");
         assert_eq!(parsed.kms_app_id, "org.waycompose.gnome");
+        assert!(!parsed.kms_full_shell);
+        assert!(!parsed.kms_sole_wm);
+
+        let full_shell = parse_args(
+            ["--socket", "/tmp/hl.sock", "--kms-full-shell"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(full_shell.kms_full_shell);
+        assert!(!full_shell.kms_sole_wm);
+
+        let sole_wm = parse_args(
+            ["--socket", "/tmp/hl.sock", "--kms-sole-wm"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(sole_wm.kms_full_shell);
+        assert!(sole_wm.kms_sole_wm);
 
         for bad in [
             vec!["--socket", "/tmp/hl.sock", "--kms-wayland-socket"],

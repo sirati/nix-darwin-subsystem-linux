@@ -38,9 +38,9 @@ use crate::kwin_ipc::{
     parse_json,
 };
 use crate::macos_ax::{
-    MacOsEvent, MacWindowBackend, MenuNode, TccPermissionState, TccPermissionsStatus,
-    VirtualStageBounds, WindowSizeConstraints, current_wc_session_id, is_valid_tcc_permission,
-    sanitize_session_id,
+    GlassBackdropParams, HostBackdropPixels, MacOsEvent, MacWindowBackend, MenuNode,
+    TccPermissionState, TccPermissionsStatus, VirtualStageBounds, WindowSizeConstraints,
+    current_wc_session_id, is_valid_tcc_permission, sanitize_session_id,
 };
 use crate::screencapture::{CaptureStatus, WindowCaptureBackend};
 use crate::wayland_proxy::{ProxyEvent, ProxySizeConstraints, WaylandProxyClient};
@@ -88,6 +88,27 @@ struct PendingWindowDiscovery {
 const DISCOVERY_GRACE_DELAYS_MS: &[u64] = &[75, 150, 250, 400];
 const WAYLAND_RECONNECT_BASE_MS: u64 = 200;
 const WAYLAND_RECONNECT_MAX_MS: u64 = 2000;
+const GLASS_BACKDROP_MIN_INTERVAL_MS: u64 = 33;
+const MAX_RESTAGE_ATTEMPTS: u8 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackdropSource {
+    shm_path: Option<String>,
+    iosurface_id: u32,
+    pw: i32,
+    ph: i32,
+    stride: i32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WindowBackdropState {
+    active: bool,
+    last_stage_rect: Option<MacRect>,
+    last_kwin_rect: Option<Rect>,
+    last_pushed_at: Option<Instant>,
+    explicit_source: Option<BackdropSource>,
+    owned_shm_path: Option<PathBuf>,
+}
 
 /// Environment variable overriding the `wc-webkit-browser` binary path when no
 /// sibling binary sits next to `std::env::current_exe()`.
@@ -208,6 +229,10 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     virtual_stage_probed: bool,
     staged_windows: HashMap<u32, MacRect>,
     pre_stage_origins: HashMap<u32, (f64, f64)>,
+    restage_attempts: HashMap<u32, u8>,
+    glass_backdrop_disabled: bool,
+    glass_backdrops: HashMap<u32, WindowBackdropState>,
+    desktop_backdrop: Option<BackdropSource>,
     last_focused_hosted_pid: Option<i32>,
     last_focused_hosted_wid: Option<u32>,
     pending_helper_reconnect: Option<Instant>,
@@ -313,6 +338,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             virtual_stage_probed: false,
             staged_windows: HashMap::new(),
             pre_stage_origins: HashMap::new(),
+            restage_attempts: HashMap::new(),
+            glass_backdrop_disabled: env_flag_enabled("WC_DISABLE_GLASS_BACKDROP"),
+            glass_backdrops: HashMap::new(),
+            desktop_backdrop: None,
             last_focused_hosted_pid: None,
             last_focused_hosted_wid: None,
             pending_helper_reconnect: None,
@@ -441,6 +470,269 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     pub fn is_window_staged(&self, cg_window_id: u32) -> bool {
         self.staged_windows.contains_key(&cg_window_id)
+    }
+
+    pub fn is_glass_backdrop_disabled(&self) -> bool {
+        self.glass_backdrop_disabled || env_flag_enabled("WC_DISABLE_GLASS_BACKDROP")
+    }
+
+    /// Enable or disable the macOS Liquid Glass backdrop pipeline at runtime
+    /// (mirrors `WC_DISABLE_GLASS_BACKDROP=1`).
+    pub fn set_glass_backdrop_disabled(&mut self, disabled: bool) {
+        self.glass_backdrop_disabled = disabled;
+        if disabled {
+            let ids: Vec<u32> = self.glass_backdrops.keys().copied().collect();
+            for id in ids {
+                self.clear_glass_backdrop_for(id);
+            }
+        }
+    }
+
+    pub fn has_active_glass_backdrop(&self, cg_window_id: u32) -> bool {
+        self.glass_backdrops
+            .get(&cg_window_id)
+            .is_some_and(|s| s.active)
+    }
+
+    fn write_backdrop_shm_file(
+        existing: Option<&Path>,
+        cg_window_id: u32,
+        bgra: &[u8],
+    ) -> io::Result<PathBuf> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = match existing {
+            Some(p) => p.to_path_buf(),
+            None => std::env::temp_dir().join(format!(
+                "wc-glass-backdrop-{}-{cg_window_id}.bgra",
+                std::process::id()
+            )),
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(bgra)?;
+        file.flush()?;
+        Ok(path)
+    }
+
+    fn crop_desktop_backdrop_region(
+        src: &BackdropSource,
+        kwin_rect: Rect,
+        scale: f64,
+    ) -> Option<HostBackdropPixels> {
+        use std::io::Read as _;
+        use std::os::unix::fs::MetadataExt;
+        let path = src.shm_path.as_deref()?;
+        if src.pw <= 0 || src.ph <= 0 || src.stride < src.pw.saturating_mul(4) {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        // SAFETY: `geteuid()` is always safe and side-effect free.
+        let self_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != self_uid {
+            return None;
+        }
+        let needed = (src.stride as usize).checked_mul(src.ph as usize)?;
+        if (meta.len() as usize) < needed {
+            return None;
+        }
+        let mut full = vec![0u8; needed];
+        let mut reader = file;
+        reader.read_exact(&mut full).ok()?;
+
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let x0 = ((f64::from(kwin_rect.x) * s).round() as i32).clamp(0, src.pw - 1);
+        let y0 = ((f64::from(kwin_rect.y) * s).round() as i32).clamp(0, src.ph - 1);
+        let rw = ((f64::from(kwin_rect.width.max(1)) * s).round() as i32).max(1);
+        let rh = ((f64::from(kwin_rect.height.max(1)) * s).round() as i32).max(1);
+        let x1 = x0.saturating_add(rw).clamp(x0 + 1, src.pw);
+        let y1 = y0.saturating_add(rh).clamp(y0 + 1, src.ph);
+        let crop_w = (x1 - x0) as usize;
+        let crop_h = (y1 - y0) as usize;
+        // Downsample large crops cleanly (<=192px) so Liquid Glass blur upload is tiny & fast.
+        let max_dim = 192usize;
+        let scale_down = (max_dim as f64 / (crop_w.max(crop_h) as f64)).min(1.0);
+        let dst_w = ((crop_w as f64 * scale_down).round() as usize).clamp(1, max_dim);
+        let dst_h = ((crop_h as f64 * scale_down).round() as usize).clamp(1, max_dim);
+        let dst_stride = dst_w.saturating_mul(4);
+        let mut out = vec![0u8; dst_stride.saturating_mul(dst_h)];
+        let src_stride = src.stride as usize;
+        for dy in 0..dst_h {
+            let sy = (y0 as usize) + (dy * crop_h) / dst_h;
+            let src_row = sy * src_stride;
+            let dst_row = dy * dst_stride;
+            for dx in 0..dst_w {
+                let sx = (x0 as usize) + (dx * crop_w) / dst_w;
+                let soff = src_row + sx * 4;
+                let doff = dst_row + dx * 4;
+                if soff + 4 <= full.len() && doff + 4 <= out.len() {
+                    out[doff..doff + 4].copy_from_slice(&full[soff..soff + 4]);
+                }
+            }
+        }
+        Some(HostBackdropPixels {
+            pw: dst_w as i32,
+            ph: dst_h as i32,
+            stride: dst_stride as i32,
+            bgra: out,
+        })
+    }
+
+    fn clear_glass_backdrop_for(&mut self, cg_window_id: u32) {
+        let should_notify = self
+            .glass_backdrops
+            .get(&cg_window_id)
+            .is_some_and(|s| s.active);
+        if let Some(state) = self.glass_backdrops.remove(&cg_window_id)
+            && let Some(path) = state.owned_shm_path
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        if should_notify {
+            self.mac_backend.clear_glass_backdrop(cg_window_id);
+        }
+    }
+
+    fn refresh_glass_backdrop(&mut self, id: u32, now: Instant, force: bool) {
+        if self.is_glass_backdrop_disabled() || self.virtual_stage.is_none() {
+            self.clear_glass_backdrop_for(id);
+            return;
+        }
+        if self.render_mode(id) != Some(RenderMode::ZeroCopyScreenCapture) {
+            self.clear_glass_backdrop_for(id);
+            return;
+        }
+        let Some(&stage_rect) = self.staged_windows.get(&id) else {
+            self.clear_glass_backdrop_for(id);
+            return;
+        };
+        let Some((kwin_rect, minimized, workspace_visible)) = self
+            .windows
+            .get(&id)
+            .map(|w| (w.kwin_rect, w.minimized, w.workspace_visible))
+        else {
+            self.clear_glass_backdrop_for(id);
+            return;
+        };
+        if minimized || !workspace_visible {
+            self.clear_glass_backdrop_for(id);
+            return;
+        }
+
+        // Event-driven rate limiting: only push when staged geometry or Linux
+        // desktop position changed (or explicit backdrop damage arrived).
+        if !force
+            && let Some(st) = self.glass_backdrops.get(&id)
+        {
+            let same_stage = st.last_stage_rect.is_some_and(|r| {
+                r.approx_eq(
+                    &stage_rect,
+                    self.reconciler.config.position_epsilon_pts,
+                    self.reconciler.config.size_epsilon_pts,
+                )
+            });
+            let same_kwin = st.last_kwin_rect == Some(kwin_rect);
+            if st.active && same_stage && same_kwin {
+                return;
+            }
+            if st.active
+                && st.last_pushed_at.is_some_and(|prev| {
+                    now.saturating_duration_since(prev)
+                        < Duration::from_millis(GLASS_BACKDROP_MIN_INTERVAL_MS)
+                })
+                && same_stage
+            {
+                return;
+            }
+        }
+
+        let explicit_source = self
+            .glass_backdrops
+            .get(&id)
+            .and_then(|s| s.explicit_source.clone());
+        let existing_owned = self
+            .glass_backdrops
+            .get(&id)
+            .and_then(|s| s.owned_shm_path.clone());
+        let already_capturing = self.capturing.contains_key(&id);
+
+        let (shm_path, iosurface_id, pw, ph, stride, owned_shm_path) =
+            if let Some(src) = explicit_source {
+                (
+                    src.shm_path.unwrap_or_default(),
+                    src.iosurface_id,
+                    src.pw,
+                    src.ph,
+                    src.stride,
+                    existing_owned,
+                )
+            } else if let Some(ref desk) = self.desktop_backdrop
+                && let Some(cropped) =
+                    Self::crop_desktop_backdrop_region(desk, kwin_rect, self.display.scale)
+            {
+                match Self::write_backdrop_shm_file(existing_owned.as_deref(), id, &cropped.bgra) {
+                    Ok(path) => (
+                        path.to_string_lossy().into_owned(),
+                        0,
+                        cropped.pw,
+                        cropped.ph,
+                        cropped.stride,
+                        Some(path),
+                    ),
+                    Err(_) => (String::new(), 0, 0, 0, 0, existing_owned),
+                }
+            } else {
+                let host_quartz = self.display.kwin_to_quartz(kwin_rect);
+                if let Some(captured) = self.mac_backend.capture_host_backdrop_region(
+                    &self.desktop_target,
+                    host_quartz,
+                    already_capturing,
+                ) {
+                    match Self::write_backdrop_shm_file(
+                        existing_owned.as_deref(),
+                        id,
+                        &captured.bgra,
+                    ) {
+                        Ok(path) => (
+                            path.to_string_lossy().into_owned(),
+                            0,
+                            captured.pw,
+                            captured.ph,
+                            captured.stride,
+                            Some(path),
+                        ),
+                        Err(_) => (String::new(), 0, 0, 0, 0, existing_owned),
+                    }
+                } else {
+                    (String::new(), 0, 0, 0, 0, existing_owned)
+                }
+            };
+
+        let params = GlassBackdropParams {
+            cg_window_id: id,
+            quartz_rect: stage_rect,
+            shm_path,
+            iosurface_id,
+            pw,
+            ph,
+            stride,
+            visible: true,
+        };
+        let _ = self.mac_backend.update_glass_backdrop(&params);
+        let entry = self.glass_backdrops.entry(id).or_default();
+        entry.active = true;
+        entry.last_stage_rect = Some(stage_rect);
+        entry.last_kwin_rect = Some(kwin_rect);
+        entry.last_pushed_at = Some(now);
+        entry.owned_shm_path = owned_shm_path;
     }
 
     fn ensure_virtual_stage_cached(&mut self) -> Option<VirtualStageBounds> {
@@ -586,6 +878,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         host_pid: i32,
         staged_rect: MacRect,
     ) {
+        self.clear_glass_backdrop_for(cg_window_id);
+        self.restage_attempts.remove(&cg_window_id);
         if host_pid <= 0 {
             return;
         }
@@ -742,6 +1036,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             self.mac_backend
                 .set_focus_sync_hosted_pid(0, &self.desktop_target);
         }
+        let backdrop_ids: Vec<u32> = self.glass_backdrops.keys().copied().collect();
+        for wid in backdrop_ids {
+            self.clear_glass_backdrop_for(wid);
+        }
         let mut staged_ids: Vec<(u32, MacRect)> = self.staged_windows.drain().collect();
         staged_ids.sort_by_key(|(id, _)| *id);
         for (wid, rect) in staged_ids {
@@ -750,6 +1048,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
         }
         self.pre_stage_origins.clear();
+        self.restage_attempts.clear();
         if self.virtual_stage.take().is_some() {
             self.mac_backend.release_virtual_stage();
             self.virtual_stage_probed = false;
@@ -775,24 +1074,34 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             if let Some(stage) = self.ensure_virtual_stage_cached() {
                 let stage_rect =
                     self.compute_stage_rect(stage, id, kwin_rect.width, kwin_rect.height);
-                let prev = self.staged_windows.insert(id, stage_rect);
-                if let Some(win) = self.windows.get_mut(&id) {
-                    win.macos_rect = stage_rect;
-                }
-                if !minimized
+                let prev = self.staged_windows.get(&id).copied();
+                let needs_move = !minimized
                     && prev.is_none_or(|p| {
                         !p.approx_eq(
                             &stage_rect,
                             self.reconciler.config.position_epsilon_pts,
                             self.reconciler.config.size_epsilon_pts,
                         )
-                    })
+                    });
+                if needs_move
+                    && let Err(err) = self.mac_backend.set_geometry(id, host_pid, stage_rect)
                 {
-                    let _ = self.mac_backend.set_geometry(id, host_pid, stage_rect);
+                    eprintln!(
+                        "wc-macos-window-bridge: staging window {id} (pid={host_pid}) onto Waycompose Stage failed: {err}"
+                    );
+                    return;
                 }
+                self.staged_windows.insert(id, stage_rect);
+                self.restage_attempts.remove(&id);
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.macos_rect = stage_rect;
+                }
+                self.refresh_glass_backdrop(id, Instant::now(), false);
             }
         } else if self.staged_windows.remove(&id).is_some() {
+            self.clear_glass_backdrop_for(id);
             self.pre_stage_origins.remove(&id);
+            self.restage_attempts.remove(&id);
             // Window transitioned from zero-copy stage to DRM hole-punch cutout:
             // move it onto its exact physical cutout coordinates on the primary display.
             let csd_h = self.csd_header_height_for(id);
@@ -2500,6 +2809,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         let Some(removed) = self.windows.remove(&cg_window_id) else {
             return Ok(());
         };
+        self.clear_glass_backdrop_for(cg_window_id);
+        self.restage_attempts.remove(&cg_window_id);
         if let Some(staged_rect) = self.staged_windows.remove(&cg_window_id) {
             if restore_staged_if_alive {
                 self.restore_staged_window_geometry(cg_window_id, removed.host_pid, staged_rect);
@@ -2816,7 +3127,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 effective_kwin_rect.height,
             )
         });
-        let (host_pid, crop_top, action, focus_changed) = {
+        let (host_pid, crop_top, action, focus_changed, prev_macos_rect) = {
             let Some(win) = self.windows.get_mut(&cg_window_id) else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -2824,6 +3135,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 ));
             };
             let prev_active = win.active;
+            let prev_macos_rect = win.macos_rect;
             if let Some(cr) = effective_client_rect {
                 win.client_rect = cr.clamped_min_size(1, 1);
             } else {
@@ -2839,11 +3151,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             let crop_top = win.crop_top;
             let action = if let Some(stage_rect) = stage_target_rect {
                 let new_kwin = effective_kwin_rect.clamped_min_size(1, 1);
-                let geometry_changed = !stage_rect.approx_eq(
-                    &win.macos_rect,
-                    self.reconciler.config.position_epsilon_pts,
-                    self.reconciler.config.size_epsilon_pts,
-                );
+                let already_staged = self.staged_windows.contains_key(&cg_window_id);
+                let geometry_changed = !already_staged
+                    || !stage_rect.approx_eq(
+                        &win.macos_rect,
+                        self.reconciler.config.position_epsilon_pts,
+                        self.reconciler.config.size_epsilon_pts,
+                    );
                 let minimized_changed = minimized != win.minimized;
                 let raise_focus = active && !win.active && !minimized;
                 win.kwin_rect = new_kwin;
@@ -2898,16 +3212,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 }
                 act
             };
-            (host_pid, crop_top, action, prev_active != active)
+            (host_pid, crop_top, action, prev_active != active, prev_macos_rect)
         };
 
-        if let Some(stage_rect) = stage_target_rect {
-            self.staged_windows.insert(cg_window_id, stage_rect);
-        } else if uses_hole {
-            self.staged_windows.remove(&cg_window_id);
-        }
-
-        let focus_sync_eligible = self.window_eligible_for_focus_sync(cg_window_id);
         if let ReconcileAction::ApplyToMacOs {
             quartz,
             geometry_changed,
@@ -2922,16 +3229,46 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 } else {
                     quartz
                 };
-                self.mac_backend
-                    .set_geometry(cg_window_id, host_pid, target_quartz)?;
+                if let Err(err) = self
+                    .mac_backend
+                    .set_geometry(cg_window_id, host_pid, target_quartz)
+                {
+                    if stage_target_rect.is_some()
+                        && let Some(win) = self.windows.get_mut(&cg_window_id)
+                    {
+                        win.macos_rect = prev_macos_rect;
+                    }
+                    return Err(err);
+                }
             }
             if minimized_changed {
                 self.mac_backend
                     .set_minimized(cg_window_id, host_pid, minimized)?;
             }
+            if let Some(stage_rect) = stage_target_rect {
+                self.staged_windows.insert(cg_window_id, stage_rect);
+                self.restage_attempts.remove(&cg_window_id);
+            } else if uses_hole {
+                self.staged_windows.remove(&cg_window_id);
+                self.clear_glass_backdrop_for(cg_window_id);
+            }
+            let focus_sync_eligible = self.window_eligible_for_focus_sync(cg_window_id);
             if raise_focus && !focus_sync_eligible {
                 self.mac_backend.raise_and_focus(cg_window_id, host_pid)?;
             }
+        } else if let Some(stage_rect) = stage_target_rect {
+            self.staged_windows.insert(cg_window_id, stage_rect);
+        } else if uses_hole {
+            self.staged_windows.remove(&cg_window_id);
+            self.clear_glass_backdrop_for(cg_window_id);
+        }
+
+        let focus_sync_eligible = self.window_eligible_for_focus_sync(cg_window_id);
+
+        // Update or hide Liquid Glass compositor backdrop whenever a staged
+        // window moves, resizes, minimizes, or changes workspace visibility.
+        if stage_target_rect.is_some() {
+            self.refresh_glass_backdrop(cg_window_id, now, false);
         }
 
         // Focus-synced macOS app activation (both DRM cutouts and staged zero-copy windows).
@@ -3373,6 +3710,63 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 };
                 let enabled = self.set_macos_decorations(next);
                 format_ok_reply(&format!("\"decorations_enabled\":{enabled}"))
+            }
+            IpcMessage::UpdateBackdrop {
+                cg_window_id,
+                app_id,
+                shm_path,
+                iosurface_id,
+                pw,
+                ph,
+                stride,
+                clear,
+            } => {
+                let target_id = if cg_window_id.is_some() || app_id.is_some() {
+                    match self.resolve_id(cg_window_id, app_id.as_deref()) {
+                        Some(id) => Some(id),
+                        None => return format_err_reply("window not tracked"),
+                    }
+                } else {
+                    None
+                };
+                if clear {
+                    if let Some(id) = target_id {
+                        if let Some(st) = self.glass_backdrops.get_mut(&id) {
+                            st.explicit_source = None;
+                        }
+                        self.clear_glass_backdrop_for(id);
+                    } else {
+                        self.desktop_backdrop = None;
+                        let ids: Vec<u32> = self.staged_windows.keys().copied().collect();
+                        for id in ids {
+                            self.clear_glass_backdrop_for(id);
+                        }
+                    }
+                    return format_ok_reply("\"cleared\":true");
+                }
+                let src = BackdropSource {
+                    shm_path,
+                    iosurface_id,
+                    pw,
+                    ph,
+                    stride,
+                };
+                if let Some(id) = target_id {
+                    self.glass_backdrops
+                        .entry(id)
+                        .or_default()
+                        .explicit_source = Some(src);
+                    self.refresh_glass_backdrop(id, now, true);
+                    format_ok_reply(&format!("\"cg_window_id\":{id},\"updated\":true"))
+                } else {
+                    self.desktop_backdrop = Some(src);
+                    let mut ids: Vec<u32> = self.staged_windows.keys().copied().collect();
+                    ids.sort_unstable();
+                    for id in &ids {
+                        self.refresh_glass_backdrop(*id, now, true);
+                    }
+                    format_ok_reply(&format!("\"updated_windows\":{}", ids.len()))
+                }
             }
             IpcMessage::Ping => format_ok_reply("\"pong\":true"),
             IpcMessage::SetKwinOrigin {
@@ -3907,10 +4301,45 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     self.host_origin_dirty = true;
                     return Ok(None);
                 }
-                if let Some(slot) = self.staged_windows.get_mut(&cg_window_id) {
-                    *slot = quartz_rect;
-                    if let Some(win) = self.windows.get_mut(&cg_window_id) {
-                        win.macos_rect = quartz_rect;
+                if self.staged_windows.contains_key(&cg_window_id)
+                    || (self.virtual_stage.is_some()
+                        && self.render_mode(cg_window_id)
+                            == Some(RenderMode::ZeroCopyScreenCapture)
+                        && !self.mac_backend.is_in_process_window(cg_window_id))
+                {
+                    if self.point_on_virtual_stage(quartz_rect.x, quartz_rect.y) {
+                        self.staged_windows.insert(cg_window_id, quartz_rect);
+                        self.restage_attempts.remove(&cg_window_id);
+                        if let Some(win) = self.windows.get_mut(&cg_window_id) {
+                            win.macos_rect = quartz_rect;
+                        }
+                        self.refresh_glass_backdrop(cg_window_id, now, false);
+                    } else if let Some(stage) = self.virtual_stage {
+                        let minimized = self
+                            .windows
+                            .get(&cg_window_id)
+                            .is_some_and(|w| w.minimized);
+                        let attempts = self.restage_attempts.entry(cg_window_id).or_insert(0);
+                        if !minimized && *attempts < MAX_RESTAGE_ATTEMPTS && host_pid > 0 {
+                            *attempts += 1;
+                            let slot = f64::from(cg_window_id % 8);
+                            let w = quartz_rect.width.clamp(1.0, stage.w.max(1.0));
+                            let h = quartz_rect.height.clamp(1.0, stage.h.max(1.0));
+                            let dx = (slot * 24.0).min((stage.w.max(1.0) - w).max(0.0));
+                            let dy = (slot * 24.0).min((stage.h.max(1.0) - h).max(0.0));
+                            let restaged = MacRect::new(stage.x + dx, stage.y + dy, w, h);
+                            if self
+                                .mac_backend
+                                .set_geometry(cg_window_id, host_pid, restaged)
+                                .is_ok()
+                            {
+                                self.staged_windows.insert(cg_window_id, restaged);
+                                if let Some(win) = self.windows.get_mut(&cg_window_id) {
+                                    win.macos_rect = restaged;
+                                }
+                                self.refresh_glass_backdrop(cg_window_id, now, false);
+                            }
+                        }
                     }
                     self.refresh_capture(cg_window_id)?;
                     return Ok(None);
@@ -3954,10 +4383,45 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     self.host_origin_dirty = true;
                     return Ok(None);
                 }
-                if let Some(slot) = self.staged_windows.get_mut(&cg_window_id) {
-                    *slot = quartz_rect;
-                    if let Some(win) = self.windows.get_mut(&cg_window_id) {
-                        win.macos_rect = quartz_rect;
+                if self.staged_windows.contains_key(&cg_window_id)
+                    || (self.virtual_stage.is_some()
+                        && self.render_mode(cg_window_id)
+                            == Some(RenderMode::ZeroCopyScreenCapture)
+                        && !self.mac_backend.is_in_process_window(cg_window_id))
+                {
+                    if self.point_on_virtual_stage(quartz_rect.x, quartz_rect.y) {
+                        self.staged_windows.insert(cg_window_id, quartz_rect);
+                        self.restage_attempts.remove(&cg_window_id);
+                        if let Some(win) = self.windows.get_mut(&cg_window_id) {
+                            win.macos_rect = quartz_rect;
+                        }
+                        self.refresh_glass_backdrop(cg_window_id, now, false);
+                    } else if let Some(stage) = self.virtual_stage {
+                        let minimized = self
+                            .windows
+                            .get(&cg_window_id)
+                            .is_some_and(|w| w.minimized);
+                        let attempts = self.restage_attempts.entry(cg_window_id).or_insert(0);
+                        if !minimized && *attempts < MAX_RESTAGE_ATTEMPTS && host_pid > 0 {
+                            *attempts += 1;
+                            let slot = f64::from(cg_window_id % 8);
+                            let w = quartz_rect.width.clamp(1.0, stage.w.max(1.0));
+                            let h = quartz_rect.height.clamp(1.0, stage.h.max(1.0));
+                            let dx = (slot * 24.0).min((stage.w.max(1.0) - w).max(0.0));
+                            let dy = (slot * 24.0).min((stage.h.max(1.0) - h).max(0.0));
+                            let restaged = MacRect::new(stage.x + dx, stage.y + dy, w, h);
+                            if self
+                                .mac_backend
+                                .set_geometry(cg_window_id, host_pid, restaged)
+                                .is_ok()
+                            {
+                                self.staged_windows.insert(cg_window_id, restaged);
+                                if let Some(win) = self.windows.get_mut(&cg_window_id) {
+                                    win.macos_rect = restaged;
+                                }
+                                self.refresh_glass_backdrop(cg_window_id, now, false);
+                            }
+                        }
                     }
                     self.refresh_capture(cg_window_id)?;
                     return Ok(None);
@@ -7981,5 +8445,286 @@ mod policy_tests {
         assert_eq!(l.window_geometries.last().copied(), Some((0, 0, 232, 322)));
         assert_eq!(l.min_sizes.last().copied(), Some((232, 322)));
         assert_eq!(l.max_sizes.last().copied(), Some((232, 322)));
+    }
+
+    #[test]
+    fn non_resizable_calculator_stages_recovers_from_bounce_and_restores_before_close() {
+        let mut mac = MockMacWindowBackend::new();
+        let stage = VirtualStageBounds {
+            display_id: 3,
+            x: 1637.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        mac.virtual_stage = Some(stage);
+        // Simulate transient AX failure on the very first staging attempt during WindowCreated.
+        mac.fail_set_geometry_remaining = 1;
+        let calc = crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 707,
+            host_pid: 9707,
+            bundle_id: "com.apple.calculator".to_string(),
+            title: "Calculator".to_string(),
+            quartz_rect: MacRect::new(1075.0, 335.0, 232.0, 322.0),
+            on_screen: true,
+            resizable: false,
+            min_size: Some((232.0, 322.0)),
+            max_size: Some((232.0, 322.0)),
+            ..crate::macos_ax::NativeWindowInfo::default()
+        };
+        mac.insert_window(calc.clone());
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 1080.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        let t0 = Instant::now();
+        bridge
+            .handle_macos_event(MacOsEvent::WindowCreated { info: calc }, &[9707], &[], t0)
+            .unwrap();
+
+        // First set_geometry failed transiently: window MUST NOT be falsely marked staged!
+        assert!(!bridge.is_window_staged(707));
+
+        // Next KWin/GNOME configure retries staging and succeeds onto "Waycompose Stage".
+        bridge
+            .apply_wm_window_state(
+                707,
+                Rect::new(120, 90, 232, 322),
+                None,
+                None,
+                Some(true),
+                None,
+                true,
+                false,
+                t0 + Duration::from_millis(50),
+            )
+            .unwrap();
+        assert!(bridge.is_window_staged(707));
+        let staged_pos = bridge.window(707).unwrap().macos_rect;
+        assert!(staged_pos.x >= stage.x && staged_pos.x < stage.x + stage.w);
+        assert_eq!((staged_pos.width, staged_pos.height), (232.0, 322.0));
+
+        // Simulate a stale/AppKit AXMoved reporting primary display (1075, 335):
+        // bridge MUST push Calculator right back onto "Waycompose Stage".
+        bridge
+            .handle_macos_event(
+                MacOsEvent::WindowMoved {
+                    cg_window_id: 707,
+                    host_pid: 9707,
+                    quartz_rect: MacRect::new(1075.0, 335.0, 232.0, 322.0),
+                },
+                &[9707],
+                &[],
+                t0 + Duration::from_millis(100),
+            )
+            .unwrap();
+        let after_bounce = bridge.window(707).unwrap().macos_rect;
+        assert!(after_bounce.x >= stage.x && after_bounce.x < stage.x + stage.w);
+
+        // Close window: MUST clear backdrop and restore to original primary origin (1075, 335)
+        // BEFORE sending AXClose so zero-flash restore works cleanly.
+        bridge.handle_kwin_close(707).unwrap();
+        let cmds = &bridge.mac_backend().commands;
+        let restore_idx = cmds
+            .iter()
+            .rposition(|c| {
+                matches!(
+                    c,
+                    crate::macos_ax::MockMacCommand::SetGeometry {
+                        cg_window_id: 707,
+                        quartz_rect,
+                        ..
+                    } if (quartz_rect.x - 1075.0).abs() < 1.0 && (quartz_rect.y - 335.0).abs() < 1.0
+                )
+            })
+            .expect("restore SetGeometry before close");
+        let close_idx = cmds
+            .iter()
+            .rposition(|c| {
+                matches!(
+                    c,
+                    crate::macos_ax::MockMacCommand::CloseWindow {
+                        cg_window_id: 707,
+                        ..
+                    }
+                )
+            })
+            .expect("CloseWindow command");
+        assert!(restore_idx < close_idx);
+        assert!(bridge.mac_backend().glass_backdrop_clears.contains(&707));
+    }
+
+    #[test]
+    fn liquid_glass_backdrop_lifecycle_updates_crops_clears_and_honors_disable() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let stage = VirtualStageBounds {
+            display_id: 9,
+            x: 1637.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        mac.mock_host_backdrop = Some(crate::macos_ax::HostBackdropPixels {
+            pw: 8,
+            ph: 8,
+            stride: 32,
+            bgra: vec![0x44; 8 * 32],
+        });
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 1080.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        let t0 = Instant::now();
+        bridge
+            .register_window(
+                501,
+                8501,
+                "com.apple.TextEdit",
+                "Notes.txt",
+                None,
+                Rect::new(40, 50, 400, 300),
+            )
+            .unwrap();
+
+        // Created when staged onto "Waycompose Stage".
+        assert!(bridge.is_window_staged(501));
+        assert!(bridge.has_active_glass_backdrop(501));
+        assert_eq!(bridge.mac_backend().glass_backdrop_updates.len(), 1);
+        let first = bridge.mac_backend().glass_backdrop_updates[0].clone();
+        assert_eq!(first.cg_window_id, 501);
+        assert!(first.quartz_rect.x >= stage.x);
+        assert!(first.visible);
+        assert!(!first.shm_path.is_empty());
+
+        // Move & resize on Linux desktop updates backdrop geometry and pixels.
+        bridge
+            .apply_wm_window_state(
+                501,
+                Rect::new(200, 160, 520, 380),
+                None,
+                None,
+                Some(true),
+                None,
+                true,
+                false,
+                t0 + Duration::from_millis(80),
+            )
+            .unwrap();
+        assert!(bridge.mac_backend().glass_backdrop_updates.len() >= 2);
+        let moved = bridge.mac_backend().glass_backdrop_updates.last().unwrap();
+        assert_eq!(
+            (moved.quartz_rect.width, moved.quartz_rect.height),
+            (520.0, 380.0)
+        );
+
+        // Desktop-wide IPC update_backdrop crops the exact region behind window 501.
+        let desk_path = std::env::temp_dir().join(format!(
+            "wc-test-desktop-bg-{}.bgra",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&desk_path)
+                .unwrap();
+            let mut pixels = vec![0u8; 800 * 600 * 4];
+            // Paint a distinct BGRA tint inside (200..720, 160..540).
+            for y in 160..540 {
+                for x in 200..720 {
+                    let off = (y * 800 + x) * 4;
+                    pixels[off] = 0xAA;
+                    pixels[off + 1] = 0x55;
+                    pixels[off + 2] = 0x11;
+                    pixels[off + 3] = 0xFF;
+                }
+            }
+            f.write_all(&pixels).unwrap();
+        }
+        let ipc_reply = bridge.handle_ipc_line(
+            &format!(
+                r#"{{"cmd":"update_backdrop","shm_path":{},"pw":800,"ph":600,"stride":3200}}"#,
+                json_escape(&desk_path.to_string_lossy())
+            ),
+            t0 + Duration::from_millis(140),
+        );
+        assert!(ipc_reply.contains("\"ok\":true"));
+        assert!(ipc_reply.contains("\"updated_windows\":1"));
+        let cropped_upd = bridge.mac_backend().glass_backdrop_updates.last().unwrap();
+        let cropped_bytes = std::fs::read(&cropped_upd.shm_path).unwrap();
+        assert_eq!(&cropped_bytes[..4], &[0xAA, 0x55, 0x11, 0xFF]);
+        let _ = std::fs::remove_file(&desk_path);
+
+        // Transitioning to DRM hole-punch cutout clears the backdrop immediately.
+        bridge.set_drm_hole_punch_window(501, true).unwrap();
+        assert!(!bridge.has_active_glass_backdrop(501));
+        assert!(bridge.mac_backend().glass_backdrop_clears.contains(&501));
+
+        // Transitioning back to zero-copy re-creates it; disabling clears and blocks new ones.
+        bridge.set_drm_hole_punch_window(501, false).unwrap();
+        assert!(bridge.has_active_glass_backdrop(501));
+
+        let updates_before_disable = bridge.mac_backend().glass_backdrop_updates.len();
+        bridge.set_glass_backdrop_disabled(true);
+        assert!(!bridge.has_active_glass_backdrop(501));
+        bridge
+            .apply_wm_window_state(
+                501,
+                Rect::new(240, 180, 520, 380),
+                None,
+                None,
+                Some(true),
+                None,
+                true,
+                false,
+                t0 + Duration::from_millis(220),
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.mac_backend().glass_backdrop_updates.len(),
+            updates_before_disable
+        );
+
+        // Re-enable for session_logout clear verification.
+        bridge.set_glass_backdrop_disabled(false);
+        bridge.set_session_id(Some("sess-glass-test".to_string()));
+        bridge
+            .mac_backend_mut()
+            .session_tagged_pids
+            .insert(8501, "sess-glass-test".to_string());
+        bridge.mac_backend_mut().alive_pids.insert(8501);
+        bridge
+            .apply_wm_window_state(
+                501,
+                Rect::new(260, 190, 520, 380),
+                None,
+                None,
+                Some(true),
+                None,
+                true,
+                false,
+                t0 + Duration::from_millis(300),
+            )
+            .unwrap();
+        assert!(bridge.has_active_glass_backdrop(501));
+        let clears_before_logout = bridge.mac_backend().glass_backdrop_clears.len();
+        let _ = bridge.session_logout(false);
+        assert!(!bridge.has_active_glass_backdrop(501));
+        assert!(bridge.mac_backend().glass_backdrop_clears.len() > clears_before_logout);
     }
 }

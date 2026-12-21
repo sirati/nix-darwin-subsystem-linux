@@ -84,6 +84,8 @@ pub const DRM_MODE_DPMS_OFF: u64 = 3;
 
 pub const DRM_MODE_ENCODER_VIRTUAL: u32 = 5;
 #[allow(non_upper_case_globals)]
+pub const DRM_MODE_CONNECTOR_DisplayPort: u32 = 10;
+#[allow(non_upper_case_globals)]
 pub const DRM_MODE_CONNECTOR_eDP: u32 = 14;
 pub const DRM_MODE_CONNECTOR_VIRTUAL: u32 = 15;
 
@@ -195,11 +197,40 @@ pub const CURSOR_FORMATS: &[u32] = &[
 
 // ---- Fixed Virtual KMS Topology Object IDs ----
 
+/// Maximum simultaneous virtual KMS outputs (`eDP-1` + `DP-1..DP-7`).
+pub const MAX_KMS_OUTPUTS: usize = 8;
+
+/// Object ID stride between consecutive KMS outputs.
+///
+/// Output 0 keeps the exact legacy IDs (`31..=35`); outputs `1..=7` occupy
+/// `36..=70`, staying strictly below dynamic blob/FB object IDs (`>= 100`).
+pub const OUTPUT_ID_STRIDE: u32 = 5;
+
 pub const CONNECTOR_ID: u32 = 31;
 pub const ENCODER_ID: u32 = 32;
 pub const CRTC_ID: u32 = 33;
 pub const PRIMARY_PLANE_ID: u32 = 34;
 pub const CURSOR_PLANE_ID: u32 = 35;
+
+pub const fn connector_id_for(index: usize) -> u32 {
+    CONNECTOR_ID + (index as u32) * OUTPUT_ID_STRIDE
+}
+
+pub const fn encoder_id_for(index: usize) -> u32 {
+    ENCODER_ID + (index as u32) * OUTPUT_ID_STRIDE
+}
+
+pub const fn crtc_id_for(index: usize) -> u32 {
+    CRTC_ID + (index as u32) * OUTPUT_ID_STRIDE
+}
+
+pub const fn primary_plane_id_for(index: usize) -> u32 {
+    PRIMARY_PLANE_ID + (index as u32) * OUTPUT_ID_STRIDE
+}
+
+pub const fn cursor_plane_id_for(index: usize) -> u32 {
+    CURSOR_PLANE_ID + (index as u32) * OUTPUT_ID_STRIDE
+}
 
 // ---- Property IDs ----
 
@@ -280,10 +311,14 @@ pub const CURSOR_WIDTH: u64 = 64;
 pub const CURSOR_HEIGHT: u64 = 64;
 pub const MAX_BLOB_SIZE: usize = 65536;
 const MAX_QUEUED_COMMITS: usize = 64;
+const MAX_QUEUED_MODESET_REQUESTS: usize = 64;
 const MAX_QUEUED_EVENTS_PER_FILE: usize = 256;
 const DEFAULT_REFRESH_HZ: u64 = 60;
 
 // ---- Public Data Types ----
+
+/// Alias matching kernel `drm_mode_modeinfo` naming.
+pub type DrmModeModeInfo = DrmModeInfo;
 
 /// Display mode matching `struct drm_mode_modeinfo` (68 bytes).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,16 +427,153 @@ impl DrmModeInfo {
     }
 }
 
-/// Configuration for the virtual KMS connector & modes.
+/// Description of one physical or virtual KMS display output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KmsOutputDesc {
+    /// Host display identifier (`CGDirectDisplayID` on macOS; `0` if synthetic).
+    pub display_id: u32,
+    /// Whether a display is currently connected on this connector.
+    pub connected: bool,
+    /// DRM connector type (`DRM_MODE_CONNECTOR_eDP`, `DRM_MODE_CONNECTOR_DisplayPort`, or `DRM_MODE_CONNECTOR_VIRTUAL`).
+    pub connector_type: u32,
+    /// Physical panel width in millimeters.
+    pub phys_width_mm: u32,
+    /// Physical panel height in millimeters.
+    pub phys_height_mm: u32,
+    /// Global desktop origin `(x, y)` in logical coordinates.
+    pub origin: (i32, i32),
+    /// Advertised display modes (real host modes when synchronized from macOS).
+    pub modes: Vec<DrmModeInfo>,
+    /// Currently active host mode, if known.
+    pub current_mode: Option<DrmModeInfo>,
+    /// Display backing scale factor (1 for standard DPI, 2 for Retina HiDPI).
+    pub scale: u32,
+    /// Optional human-readable display name embedded in the EDID product descriptor.
+    pub name: String,
+}
+
+impl KmsOutputDesc {
+    /// Default single-output built-in eDP display descriptor.
+    pub fn default_edp() -> Self {
+        let modes = vec![
+            DrmModeInfo::new(1280, 800, 60, true),
+            DrmModeInfo::new(1600, 1000, 60, false),
+            DrmModeInfo::new(1920, 1080, 60, false),
+        ];
+        Self {
+            display_id: 0,
+            connected: true,
+            connector_type: KmsConfig::connector_type_from_env(),
+            phys_width_mm: DEFAULT_MM_WIDTH,
+            phys_height_mm: DEFAULT_MM_HEIGHT,
+            origin: (0, 0),
+            current_mode: modes.first().cloned(),
+            modes,
+            scale: 1,
+            name: String::from("Waycompose"),
+        }
+    }
+}
+
+/// Read-only snapshot of a virtual KMS output slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KmsOutputSnapshot {
+    pub output_index: usize,
+    pub connector_id: u32,
+    pub encoder_id: u32,
+    pub crtc_id: u32,
+    pub primary_plane_id: u32,
+    pub cursor_plane_id: u32,
+    pub display_id: u32,
+    pub connected: bool,
+    pub connector_type: u32,
+    pub connector_type_id: u32,
+    pub phys_width_mm: u32,
+    pub phys_height_mm: u32,
+    pub origin: (i32, i32),
+    pub modes: Vec<DrmModeInfo>,
+    pub current_mode: Option<DrmModeInfo>,
+    pub scale: u32,
+    pub active: bool,
+    pub active_mode: Option<DrmModeInfo>,
+    pub edid_blob_id: u32,
+    pub name: String,
+}
+
+/// Mode or activation change requested by a Linux DRM/KMS compositor
+/// (KWin, GNOME Mutter, or COSMIC) via atomic commit or `SETCRTC`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KmsModesetRequest {
+    pub output_index: usize,
+    pub connector_id: u32,
+    pub crtc_id: u32,
+    pub display_id: u32,
+    pub active: bool,
+    pub mode: Option<DrmModeInfo>,
+    pub origin: (i32, i32),
+}
+
+/// Optional notification sink invoked when `update_outputs` changes topology,
+/// connectivity, modes, or origins.
+pub trait KmsHotplugNotifier: Send + Sync {
+    fn on_hotplug(&self);
+}
+
+impl<F: Fn() + Send + Sync> KmsHotplugNotifier for F {
+    fn on_hotplug(&self) {
+        self();
+    }
+}
+
+/// Optional callback sink invoked when a Linux compositor commits a modeset
+/// change on a CRTC so `kms_presenter` can apply it natively on the host.
+pub trait KmsModesetSink: Send + Sync {
+    fn on_modeset(&self, req: &KmsModesetRequest);
+}
+
+impl<F: Fn(&KmsModesetRequest) + Send + Sync> KmsModesetSink for F {
+    fn on_modeset(&self, req: &KmsModesetRequest) {
+        self(req);
+    }
+}
+
+/// Configuration for the virtual KMS connector(s) & modes.
 #[derive(Clone, Debug)]
 pub struct KmsConfig {
     pub modes: Vec<DrmModeInfo>,
     pub mm_width: u32,
     pub mm_height: u32,
     pub connector_type: u32,
+    /// Optional explicit multi-output configuration (`1..=MAX_KMS_OUTPUTS`).
+    /// When empty, a single built-in output is constructed from `modes`,
+    /// `mm_width`, `mm_height`, and `connector_type`.
+    pub outputs: Vec<KmsOutputDesc>,
 }
 
 impl KmsConfig {
+    /// Construct a `KmsConfig` from an explicit list of outputs (`1..=MAX_KMS_OUTPUTS`).
+    ///
+    /// Passing a single output preserves default single-connector `eDP`
+    /// behavior (`GETRESOURCES` reports 1 connector/CRTC/encoder).
+    pub fn new(mut outputs: Vec<KmsOutputDesc>) -> Self {
+        if outputs.is_empty() {
+            return Self::default();
+        }
+        outputs.truncate(MAX_KMS_OUTPUTS);
+        let first = &outputs[0];
+        Self {
+            modes: if first.modes.is_empty() {
+                vec![DrmModeInfo::new(1280, 800, 60, true)]
+            } else {
+                first.modes.clone()
+            },
+            mm_width: first.phys_width_mm,
+            mm_height: first.phys_height_mm,
+            connector_type: first.connector_type,
+            outputs,
+        }
+    }
+
     /// Resolve connector type from `WC_DRM_CONNECTOR_TYPE` (`virtual` forces
     /// `DRM_MODE_CONNECTOR_VIRTUAL = 15`). Defaults to an internal eDP panel
     /// (`DRM_MODE_CONNECTOR_eDP = 14`) so Mutter 50 (`meta_output_info_is_builtin`),
@@ -419,13 +591,50 @@ impl KmsConfig {
 
     pub fn with_connector_type(mut self, connector_type: u32) -> Self {
         self.connector_type = connector_type;
+        if let Some(first) = self.outputs.first_mut() {
+            first.connector_type = connector_type;
+        }
         self
     }
 
     pub fn with_physical_mm(mut self, mm_width: u32, mm_height: u32) -> Self {
         self.mm_width = mm_width;
         self.mm_height = mm_height;
+        if let Some(first) = self.outputs.first_mut() {
+            first.phys_width_mm = mm_width;
+            first.phys_height_mm = mm_height;
+        }
         self
+    }
+
+    pub(crate) fn resolved_outputs(&self) -> Vec<KmsOutputDesc> {
+        if !self.outputs.is_empty() {
+            let mut out = self.outputs.clone();
+            out.truncate(MAX_KMS_OUTPUTS);
+            return out;
+        }
+        let modes = if self.modes.is_empty() {
+            vec![DrmModeInfo::new(1280, 800, 60, true)]
+        } else {
+            self.modes.clone()
+        };
+        let current_mode = modes
+            .iter()
+            .find(|m| m.type_flags & DRM_MODE_TYPE_PREFERRED != 0)
+            .or_else(|| modes.first())
+            .cloned();
+        vec![KmsOutputDesc {
+            display_id: 0,
+            connected: true,
+            connector_type: self.connector_type,
+            phys_width_mm: self.mm_width,
+            phys_height_mm: self.mm_height,
+            origin: (0, 0),
+            modes,
+            current_mode,
+            scale: 1,
+            name: String::from("Waycompose"),
+        }]
     }
 }
 
@@ -440,6 +649,7 @@ impl Default for KmsConfig {
             mm_width: DEFAULT_MM_WIDTH,
             mm_height: DEFAULT_MM_HEIGHT,
             connector_type: Self::connector_type_from_env(),
+            outputs: Vec::new(),
         }
     }
 }
@@ -448,6 +658,20 @@ impl Default for KmsConfig {
 /// physical panel size `(mm_width, mm_height)` (defaulting to MacBook 13"
 /// `286x179mm` when either dimension is 0).
 pub fn build_edid_v1_4(mode: &DrmModeInfo, mm_width: u32, mm_height: u32) -> [u8; EDID_LENGTH] {
+    build_edid_v1_4_for_output(mode, mm_width, mm_height, 1, 1, "Waycompose")
+}
+
+/// Synthesize a valid 128-byte VESA EDID v1.4 block for a specific output with
+/// distinct serial number, product code, and product name so compositors
+/// (KWin, GNOME Mutter, COSMIC) distinguish multiple connected displays.
+pub fn build_edid_v1_4_for_output(
+    mode: &DrmModeInfo,
+    mm_width: u32,
+    mm_height: u32,
+    serial: u32,
+    product_code: u16,
+    product_name: &str,
+) -> [u8; EDID_LENGTH] {
     let mm_w = if mm_width > 0 { mm_width } else { DEFAULT_MM_WIDTH };
     let mm_h = if mm_height > 0 { mm_height } else { DEFAULT_MM_HEIGHT };
 
@@ -461,8 +685,10 @@ pub fn build_edid_v1_4(mode: &DrmModeInfo, mm_width: u32, mm_height: u32) -> [u8
     edid[8] = 0x5C;
     edid[9] = 0x70;
     // Product code (LE) + serial number (LE).
-    edid[10..12].copy_from_slice(&0x0001u16.to_le_bytes());
-    edid[12..16].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    let pc = if product_code > 0 { product_code } else { 1 };
+    let sn = if serial > 0 { serial } else { 1 };
+    edid[10..12].copy_from_slice(&pc.to_le_bytes());
+    edid[12..16].copy_from_slice(&sn.to_le_bytes());
     // Week 1, Year 2026 (2026 - 1990 = 36).
     edid[16] = 1;
     edid[17] = 36;
@@ -530,14 +756,28 @@ pub fn build_edid_v1_4(mode: &DrmModeInfo, mm_width: u32, mm_height: u32) -> [u8
 
     // Bytes 72..90: Display Product Name descriptor (tag 0xFC).
     edid[72..77].copy_from_slice(&[0x00, 0x00, 0x00, 0xFC, 0x00]);
-    edid[77..90].copy_from_slice(b"Waycompose\n  ");
+    let mut name_buf = [b' '; 13];
+    let sanitized: Vec<u8> = product_name
+        .bytes()
+        .filter(|b| (0x20..=0x7E).contains(b))
+        .take(13)
+        .collect();
+    let label = if sanitized.is_empty() { b"Waycompose".as_slice() } else { &sanitized };
+    let n = label.len().min(13);
+    name_buf[..n].copy_from_slice(&label[..n]);
+    if n < 13 {
+        name_buf[n] = b'\n';
+    }
+    edid[77..90].copy_from_slice(&name_buf);
 
     // Bytes 90..108: Display Range Limits descriptor (tag 0xFD).
+    let max_v_rate = mode.vrefresh.clamp(120, 240) as u8;
+    let max_pclk_10mhz = (mode.clock / 10_000).saturating_add(1).clamp(60, 255) as u8;
     edid[90..108].copy_from_slice(&[
         0x00, 0x00, 0x00, 0xFD, 0x00,
-        48, 120, // Min/Max V rate (Hz)
-        30, 200, // Min/Max H rate (kHz)
-        60,      // Max pixel clock (600 MHz, in 10 MHz units)
+        48, max_v_rate, // Min/Max V rate (Hz)
+        30, 200,        // Min/Max H rate (kHz)
+        max_pclk_10mhz, // Max pixel clock (in 10 MHz units)
         0x00, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
     ]);
 
@@ -627,6 +867,12 @@ pub struct KmsScanoutCommit {
     pub commit_seq: u64,
     /// Vblank sequence number associated with this commit.
     pub vblank_seq: u32,
+    /// Zero-based output slot index (`0..MAX_KMS_OUTPUTS`).
+    pub output_index: usize,
+    /// Connector ID associated with this CRTC.
+    pub connector_id: u32,
+    /// Host display identifier (`CGDirectDisplayID` on macOS; `0` if synthetic).
+    pub display_id: u32,
     pub crtc_id: u32,
     pub active: bool,
     pub mode: Option<DrmModeInfo>,
@@ -1129,8 +1375,24 @@ pub(crate) struct FbEntry {
     pub closed: bool,
 }
 
+/// Per-output display state (one connector + encoder + CRTC + primary plane + cursor plane).
 #[derive(Clone, Debug)]
-pub(crate) struct KmsDisplayState {
+pub(crate) struct KmsOutputState {
+    pub index: usize,
+    pub connector_id: u32,
+    pub encoder_id: u32,
+    pub crtc_id: u32,
+    pub display_id: u32,
+    pub connected: bool,
+    pub connector_type: u32,
+    pub connector_type_id: u32,
+    pub phys_width_mm: u32,
+    pub phys_height_mm: u32,
+    pub origin: (i32, i32),
+    pub modes: Vec<DrmModeInfo>,
+    pub current_mode: Option<DrmModeInfo>,
+    pub scale: u32,
+    pub name: String,
     pub connector: ConnectorState,
     pub crtc: CrtcState,
     pub primary: PlaneState,
@@ -1141,6 +1403,118 @@ pub(crate) struct KmsDisplayState {
     pub legacy_cursor_h: u32,
     pub cursor_hot_x: i32,
     pub cursor_hot_y: i32,
+}
+
+impl KmsOutputState {
+    fn new(
+        index: usize,
+        desc: &KmsOutputDesc,
+        connector_type_id: u32,
+        primary_in_formats_id: u32,
+        cursor_in_formats_id: u32,
+        edid_blob_id: u32,
+    ) -> Self {
+        Self {
+            index,
+            connector_id: connector_id_for(index),
+            encoder_id: encoder_id_for(index),
+            crtc_id: crtc_id_for(index),
+            display_id: desc.display_id,
+            connected: desc.connected,
+            connector_type: desc.connector_type,
+            connector_type_id,
+            phys_width_mm: desc.phys_width_mm,
+            phys_height_mm: desc.phys_height_mm,
+            origin: desc.origin,
+            modes: desc.modes.clone(),
+            current_mode: desc.current_mode.clone(),
+            scale: desc.scale.max(1),
+            name: desc.name.clone(),
+            connector: ConnectorState {
+                crtc_id: 0,
+                dpms: DRM_MODE_DPMS_ON,
+                link_status: 0,
+                edid_blob_id,
+                panel_orientation: DRM_MODE_PANEL_ORIENTATION_NORMAL,
+                max_bpc: DEFAULT_MAX_BPC,
+            },
+            crtc: CrtcState {
+                active: false,
+                mode_id: 0,
+                mode: None,
+            },
+            primary: PlaneState {
+                id: primary_plane_id_for(index),
+                plane_type: DRM_PLANE_TYPE_PRIMARY,
+                crtc_id: 0,
+                fb_id: 0,
+                src_x: 0,
+                src_y: 0,
+                src_w: 0,
+                src_h: 0,
+                crtc_x: 0,
+                crtc_y: 0,
+                crtc_w: 0,
+                crtc_h: 0,
+                in_formats_blob_id: primary_in_formats_id,
+            },
+            cursor: PlaneState {
+                id: cursor_plane_id_for(index),
+                plane_type: DRM_PLANE_TYPE_CURSOR,
+                crtc_id: 0,
+                fb_id: 0,
+                src_x: 0,
+                src_y: 0,
+                src_w: 0,
+                src_h: 0,
+                crtc_x: 0,
+                crtc_y: 0,
+                crtc_w: 0,
+                crtc_h: 0,
+                in_formats_blob_id: cursor_in_formats_id,
+            },
+            legacy_cursor_gem_id: 0,
+            legacy_cursor_w: 0,
+            legacy_cursor_h: 0,
+            cursor_hot_x: 0,
+            cursor_hot_y: 0,
+        }
+    }
+
+    pub fn snapshot(&self) -> KmsOutputSnapshot {
+        KmsOutputSnapshot {
+            output_index: self.index,
+            connector_id: self.connector_id,
+            encoder_id: self.encoder_id,
+            crtc_id: self.crtc_id,
+            primary_plane_id: self.primary.id,
+            cursor_plane_id: self.cursor.id,
+            display_id: self.display_id,
+            connected: self.connected,
+            connector_type: self.connector_type,
+            connector_type_id: self.connector_type_id,
+            phys_width_mm: self.phys_width_mm,
+            phys_height_mm: self.phys_height_mm,
+            origin: self.origin,
+            modes: self.modes.clone(),
+            current_mode: self.current_mode.clone(),
+            scale: self.scale,
+            active: self.crtc.active,
+            active_mode: self.crtc.mode.clone(),
+            edid_blob_id: self.connector.edid_blob_id,
+            name: self.name.clone(),
+        }
+    }
+
+    fn preferred_mode(&self) -> DrmModeInfo {
+        self.modes
+            .iter()
+            .find(|m| m.type_flags & DRM_MODE_TYPE_PREFERRED != 0)
+            .or(self.current_mode.as_ref())
+            .or_else(|| self.modes.first())
+            .cloned()
+            .unwrap_or_else(|| DrmModeInfo::new(1280, 800, 60, true))
+    }
 }
 
 /// Complete shared device state for a virtual DRM device (shared across
@@ -1157,17 +1531,21 @@ pub(crate) struct DrmCore {
     pub authenticated_fhs: HashMap<u64, bool>,
     /// Shared GEM/PRIME/Dumb object store.
     pub gems: GemStore,
-    /// Virtual KMS config (modes, physical dimensions).
+    /// Virtual KMS config (modes, physical dimensions, initial outputs).
     pub config: KmsConfig,
     /// Static property table.
     pub props: BTreeMap<u32, PropDef>,
     /// Property blobs (kernel immutable + user blobs).
     pub blobs: HashMap<u32, BlobEntry>,
+    pub primary_in_formats_id: u32,
+    pub cursor_in_formats_id: u32,
     /// Active framebuffers.
     pub fbs: BTreeMap<u32, FbEntry>,
-    /// Active display state (connector, CRTC, primary plane, cursor plane).
-    pub display: KmsDisplayState,
-    /// Monotonic clock epoch (nanoseconds) for 60 Hz vblank sequence calculation.
+    /// Multi-output display state (`1..=MAX_KMS_OUTPUTS`).
+    pub outputs: Vec<KmsOutputState>,
+    /// Monotonic counter incremented on every topology/mode hotplug change.
+    pub hotplug_seq: u64,
+    /// Monotonic clock epoch (nanoseconds) for vblank sequence calculation.
     pub epoch_mono_ns: u64,
     pub last_vblank_seq: u32,
     pub commit_seq: u64,
@@ -1177,9 +1555,41 @@ pub(crate) struct DrmCore {
     pub commit_sink: Option<Arc<dyn KmsCommitSink>>,
     /// Optional event readiness notifier (e.g. pipe wakeup in `hl_drm.c`).
     pub event_notifier: Option<Arc<dyn EventNotifier>>,
+    /// Optional hotplug notifier fired when `update_outputs` changes topology/modes.
+    pub hotplug_notifier: Option<Arc<dyn KmsHotplugNotifier>>,
+    /// Optional modeset sink fired when a Linux compositor changes CRTC mode/active state.
+    pub modeset_sink: Option<Arc<dyn KmsModesetSink>>,
+    /// Queue of modeset requests committed by the Linux compositor.
+    pub modeset_requests: VecDeque<KmsModesetRequest>,
     /// Ring buffer of recent commits for polling consumers / tests.
     pub commits: VecDeque<KmsScanoutCommit>,
     pub latest_commit: Option<KmsScanoutCommit>,
+}
+
+/// Public standalone handle to the virtual KMS state machine (primarily for
+/// direct unit testing and non-CUSE callers; `SharedDrm` embeds the same core).
+pub struct KmsState(pub(crate) DrmCore);
+
+impl KmsState {
+    pub fn new(config: KmsConfig) -> Self {
+        Self(DrmCore::new(config))
+    }
+
+    pub fn update_outputs(&mut self, outputs: &[KmsOutputDesc]) -> bool {
+        self.0.update_outputs(outputs)
+    }
+
+    pub fn outputs(&self) -> Vec<KmsOutputSnapshot> {
+        self.0.outputs_snapshot()
+    }
+
+    pub fn hotplug_seq(&self) -> u64 {
+        self.0.hotplug_seq
+    }
+
+    pub fn drain_modeset_requests(&mut self) -> Vec<KmsModesetRequest> {
+        self.0.modeset_requests.drain(..).collect()
+    }
 }
 
 /// Current monotonic timestamp in nanoseconds.
@@ -1243,14 +1653,6 @@ impl DrmCore {
         let mut blobs = HashMap::new();
         let primary_in_formats_id = 100u32;
         let cursor_in_formats_id = 101u32;
-        let edid_blob_id = 102u32;
-        let preferred_mode = config
-            .modes
-            .iter()
-            .find(|m| m.type_flags & DRM_MODE_TYPE_PREFERRED != 0)
-            .or_else(|| config.modes.first())
-            .cloned()
-            .unwrap_or_else(|| DrmModeInfo::new(1280, 800, 60, true));
         blobs.insert(
             primary_in_formats_id,
             BlobEntry {
@@ -1267,67 +1669,64 @@ impl DrmCore {
                 owner_fh: None,
             },
         );
-        blobs.insert(
-            edid_blob_id,
-            BlobEntry {
-                data: build_edid_v1_4(&preferred_mode, config.mm_width, config.mm_height).to_vec(),
-                immutable: true,
-                owner_fh: None,
-            },
-        );
-        let display = KmsDisplayState {
-            connector: ConnectorState {
-                crtc_id: 0,
-                dpms: DRM_MODE_DPMS_ON,
-                link_status: 0,
+
+        let initial_descs = config.resolved_outputs();
+        let mut next_obj_id = 102u32;
+        let mut type_counts: HashMap<u32, u32> = HashMap::new();
+        let mut outputs = Vec::with_capacity(initial_descs.len());
+        for (idx, desc) in initial_descs.iter().enumerate().take(MAX_KMS_OUTPUTS) {
+            let type_id = {
+                let c = type_counts.entry(desc.connector_type).or_insert(0);
+                *c += 1;
+                *c
+            };
+            let edid_blob_id = if desc.connected {
+                let mode = desc
+                    .modes
+                    .iter()
+                    .find(|m| m.type_flags & DRM_MODE_TYPE_PREFERRED != 0)
+                    .or(desc.current_mode.as_ref())
+                    .or_else(|| desc.modes.first())
+                    .cloned()
+                    .unwrap_or_else(|| DrmModeInfo::new(1280, 800, 60, true));
+                let serial = if desc.display_id != 0 {
+                    desc.display_id
+                } else {
+                    (idx as u32) + 1
+                };
+                let product_code = (idx as u16) + 1;
+                let edid = build_edid_v1_4_for_output(
+                    &mode,
+                    desc.phys_width_mm,
+                    desc.phys_height_mm,
+                    serial,
+                    product_code,
+                    &desc.name,
+                )
+                .to_vec();
+                let id = next_obj_id;
+                next_obj_id += 1;
+                blobs.insert(
+                    id,
+                    BlobEntry { data: edid, immutable: true, owner_fh: None },
+                );
+                id
+            } else {
+                0
+            };
+            outputs.push(KmsOutputState::new(
+                idx,
+                desc,
+                type_id,
+                primary_in_formats_id,
+                cursor_in_formats_id,
                 edid_blob_id,
-                panel_orientation: DRM_MODE_PANEL_ORIENTATION_NORMAL,
-                max_bpc: DEFAULT_MAX_BPC,
-            },
-            crtc: CrtcState {
-                active: false,
-                mode_id: 0,
-                mode: None,
-            },
-            primary: PlaneState {
-                id: PRIMARY_PLANE_ID,
-                plane_type: DRM_PLANE_TYPE_PRIMARY,
-                crtc_id: 0,
-                fb_id: 0,
-                src_x: 0,
-                src_y: 0,
-                src_w: 0,
-                src_h: 0,
-                crtc_x: 0,
-                crtc_y: 0,
-                crtc_w: 0,
-                crtc_h: 0,
-                in_formats_blob_id: primary_in_formats_id,
-            },
-            cursor: PlaneState {
-                id: CURSOR_PLANE_ID,
-                plane_type: DRM_PLANE_TYPE_CURSOR,
-                crtc_id: 0,
-                fb_id: 0,
-                src_x: 0,
-                src_y: 0,
-                src_w: 0,
-                src_h: 0,
-                crtc_x: 0,
-                crtc_y: 0,
-                crtc_w: 0,
-                crtc_h: 0,
-                in_formats_blob_id: cursor_in_formats_id,
-            },
-            legacy_cursor_gem_id: 0,
-            legacy_cursor_w: 0,
-            legacy_cursor_h: 0,
-            cursor_hot_x: 0,
-            cursor_hot_y: 0,
-        };
+            ));
+        }
+
         Self {
             next_fh: 0,
-            next_obj_id: 103,
+            next_obj_id,
             next_magic: 1,
             active_master: None,
             magic_to_fh: HashMap::new(),
@@ -1336,14 +1735,20 @@ impl DrmCore {
             config,
             props: build_properties(),
             blobs,
+            primary_in_formats_id,
+            cursor_in_formats_id,
             fbs: BTreeMap::new(),
-            display,
+            outputs,
+            hotplug_seq: 0,
             epoch_mono_ns: monotonic_ns(),
             last_vblank_seq: 0,
             commit_seq: 0,
             event_queues: HashMap::new(),
             commit_sink: None,
             event_notifier: None,
+            hotplug_notifier: None,
+            modeset_sink: None,
+            modeset_requests: VecDeque::new(),
             commits: VecDeque::new(),
             latest_commit: None,
         }
@@ -1364,6 +1769,191 @@ impl DrmCore {
         }
     }
 
+    pub fn output_index_by_connector(&self, conn_id: u32) -> Option<usize> {
+        self.outputs.iter().position(|o| o.connector_id == conn_id)
+    }
+
+    pub fn output_index_by_encoder(&self, enc_id: u32) -> Option<usize> {
+        self.outputs.iter().position(|o| o.encoder_id == enc_id)
+    }
+
+    pub fn output_index_by_crtc(&self, crtc_id: u32) -> Option<usize> {
+        self.outputs.iter().position(|o| o.crtc_id == crtc_id)
+    }
+
+    /// Resolve a plane ID to `(output_index, is_primary)`.
+    pub fn output_index_by_plane(&self, plane_id: u32) -> Option<(usize, bool)> {
+        for (i, o) in self.outputs.iter().enumerate() {
+            if o.primary.id == plane_id {
+                return Some((i, true));
+            }
+            if o.cursor.id == plane_id {
+                return Some((i, false));
+            }
+        }
+        None
+    }
+
+    pub fn outputs_snapshot(&self) -> Vec<KmsOutputSnapshot> {
+        self.outputs.iter().map(KmsOutputState::snapshot).collect()
+    }
+
+    fn recompute_connector_type_ids(&mut self) {
+        let mut counts: HashMap<u32, u32> = HashMap::new();
+        for out in &mut self.outputs {
+            let c = counts.entry(out.connector_type).or_insert(0);
+            *c += 1;
+            out.connector_type_id = *c;
+        }
+    }
+
+    /// Apply a live hotplug update from host display enumeration.
+    ///
+    /// Matches incoming displays to stable connector slots (by `display_id`
+    /// first, then built-in `eDP-1` -> slot 0, then lowest available external
+    /// `DP-1..DP-7` slot up to `MAX_KMS_OUTPUTS`), marks unplugged connectors
+    /// `DRM_MODE_DISCONNECTED`, refreshes EDID blobs on changes, and returns
+    /// `true` if any connector's connectivity, type, physical size, modes,
+    /// current mode, scale, or origin changed.
+    pub fn update_outputs(&mut self, incoming: &[KmsOutputDesc]) -> bool {
+        let incoming = &incoming[..incoming.len().min(MAX_KMS_OUTPUTS)];
+        let mut claimed: Vec<Option<&KmsOutputDesc>> = vec![None; self.outputs.len()];
+        let mut unassigned: Vec<&KmsOutputDesc> = Vec::new();
+
+        // Pass 1: match by stable non-zero display_id.
+        for desc in incoming {
+            if desc.display_id != 0
+                && let Some(idx) = self
+                    .outputs
+                    .iter()
+                    .position(|o| o.display_id == desc.display_id)
+                && claimed[idx].is_none()
+            {
+                claimed[idx] = Some(desc);
+                continue;
+            }
+            unassigned.push(desc);
+        }
+
+        // Pass 2: place built-in eDP (or first display if slot 0 is synthetic/unassigned)
+        // into slot 0, and remaining displays into lowest free slot or newly grown slot.
+        let mut pending_new: Vec<&KmsOutputDesc> = Vec::new();
+        for desc in unassigned {
+            let want_slot0 = claimed.first().is_some_and(|c| c.is_none())
+                && (desc.connector_type == DRM_MODE_CONNECTOR_eDP
+                    || self.outputs[0].display_id == 0
+                    || !self.outputs[0].connected);
+            if want_slot0 {
+                claimed[0] = Some(desc);
+                continue;
+            }
+            // Prefer an existing unclaimed disconnected external slot (>= 1).
+            if let Some(slot_idx) = (1..self.outputs.len())
+                .find(|&i| claimed[i].is_none() && !self.outputs[i].connected)
+            {
+                claimed[slot_idx] = Some(desc);
+                continue;
+            }
+            // Otherwise any unclaimed slot (e.g. replacement monitor on same slot).
+            if let Some(slot_idx) = (0..self.outputs.len()).find(|&i| claimed[i].is_none()) {
+                claimed[slot_idx] = Some(desc);
+                continue;
+            }
+            pending_new.push(desc);
+        }
+
+        let mut changed = false;
+
+        // Update existing slots.
+        for (idx, assigned) in claimed.into_iter().enumerate() {
+            match assigned {
+                Some(desc) => {
+                    let scale = desc.scale.max(1);
+                    let out = &mut self.outputs[idx];
+                    let slot_changed = out.display_id != desc.display_id
+                        || out.connected != desc.connected
+                        || out.connector_type != desc.connector_type
+                        || out.phys_width_mm != desc.phys_width_mm
+                        || out.phys_height_mm != desc.phys_height_mm
+                        || out.origin != desc.origin
+                        || out.modes != desc.modes
+                        || out.current_mode != desc.current_mode
+                        || out.scale != scale
+                        || out.name != desc.name;
+                    if slot_changed {
+                        out.display_id = desc.display_id;
+                        out.connected = desc.connected;
+                        out.connector_type = desc.connector_type;
+                        out.phys_width_mm = desc.phys_width_mm;
+                        out.phys_height_mm = desc.phys_height_mm;
+                        out.origin = desc.origin;
+                        out.modes = desc.modes.clone();
+                        out.current_mode = desc.current_mode.clone();
+                        out.scale = scale;
+                        out.name = desc.name.clone();
+                        changed = true;
+                        self.refresh_edid_blob_for(idx);
+                    }
+                }
+                None => {
+                    let out = &mut self.outputs[idx];
+                    if out.connected || !out.modes.is_empty() {
+                        out.connected = false;
+                        out.modes.clear();
+                        out.current_mode = None;
+                        out.display_id = 0;
+                        let old_edid = out.connector.edid_blob_id;
+                        out.connector.edid_blob_id = 0;
+                        if old_edid != 0 {
+                            self.blobs.remove(&old_edid);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Grow new output slots up to MAX_KMS_OUTPUTS.
+        for desc in pending_new {
+            if self.outputs.len() >= MAX_KMS_OUTPUTS {
+                break;
+            }
+            let idx = self.outputs.len();
+            let mut state = KmsOutputState::new(
+                idx,
+                desc,
+                1,
+                self.primary_in_formats_id,
+                self.cursor_in_formats_id,
+                0,
+            );
+            // Secondary outputs default to DisplayPort if caller left connector_type 0.
+            if state.connector_type == 0 {
+                state.connector_type = DRM_MODE_CONNECTOR_DisplayPort;
+            }
+            self.outputs.push(state);
+            self.refresh_edid_blob_for(idx);
+            changed = true;
+        }
+
+        self.recompute_connector_type_ids();
+
+        // Keep legacy `config` mirror synchronized with slot 0.
+        if let Some(slot0) = self.outputs.first() {
+            if !slot0.modes.is_empty() {
+                self.config.modes = slot0.modes.clone();
+            }
+            self.config.mm_width = slot0.phys_width_mm;
+            self.config.mm_height = slot0.phys_height_mm;
+            self.config.connector_type = slot0.connector_type;
+        }
+
+        if changed {
+            self.hotplug_seq = self.hotplug_seq.wrapping_add(1);
+        }
+        changed
+    }
+
     pub fn is_master(&self, fh: u64) -> bool {
         self.active_master == Some(fh)
     }
@@ -1382,8 +1972,8 @@ impl DrmCore {
         self.event_queues.insert(fh, VecDeque::new());
     }
 
-    /// Cleanly release an open file, releasing master if held and preserving an
-    /// active CRTC mode blob until the CRTC changes mode.
+    /// Cleanly release an open file, releasing master if held and preserving any
+    /// active CRTC mode blobs until their CRTC changes mode.
     pub fn release_file(&mut self, fh: u64) {
         if self.active_master == Some(fh) {
             self.active_master = None;
@@ -1392,9 +1982,13 @@ impl DrmCore {
         self.magic_to_fh.retain(|_, v| *v != fh);
         self.event_queues.remove(&fh);
 
-        let active_mode_id = self.display.crtc.mode_id;
+        let active_mode_ids: Vec<u32> = self
+            .outputs
+            .iter()
+            .filter_map(|o| (o.crtc.mode_id != 0).then_some(o.crtc.mode_id))
+            .collect();
         for (&id, b) in self.blobs.iter_mut() {
-            if b.owner_fh == Some(fh) && id == active_mode_id {
+            if b.owner_fh == Some(fh) && active_mode_ids.contains(&id) {
                 b.owner_fh = None;
             }
         }
@@ -1462,15 +2056,14 @@ impl DrmCore {
         }
     }
 
-    /// Return `(vblank_sequence, mono_sec, mono_usec, mono_ns)` for current time at
-    /// active mode's refresh rate (default 60 Hz).
-    pub fn vblank_now(&mut self, advance: bool) -> (u32, u32, u32, u64) {
+    /// Return `(vblank_sequence, mono_sec, mono_usec, mono_ns)` for output slot
+    /// `output_idx` at its active mode's refresh rate (default 60 Hz).
+    pub fn vblank_now_for(&mut self, output_idx: usize, advance: bool) -> (u32, u32, u32, u64) {
         let now = monotonic_ns();
         let refresh = self
-            .display
-            .crtc
-            .mode
-            .as_ref()
+            .outputs
+            .get(output_idx)
+            .and_then(|o| o.crtc.mode.as_ref())
             .map(|m| m.vrefresh as u64)
             .filter(|&r| r > 0)
             .unwrap_or(DEFAULT_REFRESH_HZ);
@@ -1486,6 +2079,12 @@ impl DrmCore {
         let sec = (now / 1_000_000_000) as u32;
         let usec = ((now % 1_000_000_000) / 1000) as u32;
         (seq, sec, usec, now)
+    }
+
+    /// Convenience wrapper for slot 0 vblank timing.
+    #[allow(dead_code)]
+    pub fn vblank_now(&mut self, advance: bool) -> (u32, u32, u32, u64) {
+        self.vblank_now_for(0, advance)
     }
 
     pub fn enqueue_event(&mut self, fh: u64, bytes: Vec<u8>) -> bool {
@@ -1533,11 +2132,12 @@ impl DrmCore {
     }
 
     pub fn destroy_blob(&mut self, fh: u64, blob_id: u32) -> Result<(), i32> {
+        let in_use = self.outputs.iter().any(|o| o.crtc.mode_id == blob_id);
         let entry = self.blobs.get_mut(&blob_id).ok_or(libc::ENOENT)?;
         if entry.immutable || entry.owner_fh != Some(fh) {
             return Err(libc::EPERM);
         }
-        if self.display.crtc.mode_id == blob_id {
+        if in_use {
             // Keep pinned for active CRTC until mode changes; user no longer owns it.
             entry.owner_fh = None;
         } else {
@@ -1620,20 +2220,25 @@ impl DrmCore {
 
     pub fn remove_fb(&mut self, fb_id: u32) -> Result<(), i32> {
         let entry = self.fbs.remove(&fb_id).ok_or(libc::ENOENT)?;
-        if self.display.primary.fb_id == fb_id {
-            self.display.primary.fb_id = 0;
-            self.display.primary.crtc_id = 0;
-        }
-        if self.display.cursor.fb_id == fb_id {
-            self.display.cursor.fb_id = 0;
-            self.display.cursor.crtc_id = 0;
+        for out in &mut self.outputs {
+            if out.primary.fb_id == fb_id {
+                out.primary.fb_id = 0;
+                out.primary.crtc_id = 0;
+            }
+            if out.cursor.fb_id == fb_id {
+                out.cursor.fb_id = 0;
+                out.cursor.crtc_id = 0;
+            }
         }
         self.release_fb_gems(&entry.info.plane_gem_ids);
         Ok(())
     }
 
     pub fn close_fb(&mut self, fb_id: u32) -> Result<(), i32> {
-        let in_use = self.display.primary.fb_id == fb_id || self.display.cursor.fb_id == fb_id;
+        let in_use = self
+            .outputs
+            .iter()
+            .any(|o| o.primary.fb_id == fb_id || o.cursor.fb_id == fb_id);
         if in_use {
             let entry = self.fbs.get_mut(&fb_id).ok_or(libc::ENOENT)?;
             entry.closed = true;
@@ -1644,12 +2249,16 @@ impl DrmCore {
     }
 
     fn reap_closed_fbs(&mut self) {
-        let primary_fb = self.display.primary.fb_id;
-        let cursor_fb = self.display.cursor.fb_id;
+        let in_use: Vec<u32> = self
+            .outputs
+            .iter()
+            .flat_map(|o| [o.primary.fb_id, o.cursor.fb_id])
+            .filter(|&id| id != 0)
+            .collect();
         let to_drop: Vec<u32> = self
             .fbs
             .iter()
-            .filter_map(|(&id, fb)| (fb.closed && id != primary_fb && id != cursor_fb).then_some(id))
+            .filter_map(|(&id, fb)| (fb.closed && !in_use.contains(&id)).then_some(id))
             .collect();
         for id in to_drop {
             if let Some(e) = self.fbs.remove(&id) {
@@ -1668,57 +2277,99 @@ impl DrmCore {
         }
     }
 
-    /// Rebuild the connector's immutable EDID v1.4 blob from the preferred (or
-    /// first) mode and configured physical dimensions, assigning a fresh blob ID
-    /// so compositors observing a hotplug re-read the updated EDID.
-    pub fn refresh_edid_blob(&mut self) {
-        let mode = self
-            .config
-            .modes
-            .iter()
-            .find(|m| m.type_flags & DRM_MODE_TYPE_PREFERRED != 0)
-            .or_else(|| self.config.modes.first())
-            .cloned()
-            .unwrap_or_else(|| DrmModeInfo::new(1280, 800, 60, true));
-        let edid = build_edid_v1_4(&mode, self.config.mm_width, self.config.mm_height).to_vec();
-        let old_id = self.display.connector.edid_blob_id;
+    /// Rebuild connector `output_idx`'s immutable EDID v1.4 blob from its
+    /// preferred mode and physical dimensions, assigning a fresh blob ID so
+    /// compositors observing a hotplug re-read the updated EDID.
+    pub fn refresh_edid_blob_for(&mut self, output_idx: usize) {
+        let Some(out) = self.outputs.get(output_idx) else {
+            return;
+        };
+        let old_id = out.connector.edid_blob_id;
+        if !out.connected {
+            self.outputs[output_idx].connector.edid_blob_id = 0;
+            if old_id != 0 {
+                self.blobs.remove(&old_id);
+            }
+            return;
+        }
+        let mode = out.preferred_mode();
+        let serial = if out.display_id != 0 {
+            out.display_id
+        } else {
+            (output_idx as u32) + 1
+        };
+        let product_code = (output_idx as u16) + 1;
+        let edid = build_edid_v1_4_for_output(
+            &mode,
+            out.phys_width_mm,
+            out.phys_height_mm,
+            serial,
+            product_code,
+            &out.name,
+        )
+        .to_vec();
         let new_id = self.alloc_obj_id();
         self.blobs.insert(
             new_id,
             BlobEntry { data: edid, immutable: true, owner_fh: None },
         );
-        self.display.connector.edid_blob_id = new_id;
+        self.outputs[output_idx].connector.edid_blob_id = new_id;
         if old_id != 0 && old_id != new_id {
             self.blobs.remove(&old_id);
         }
     }
 
+    /// Rebuild slot 0's immutable EDID v1.4 blob (syncing from `self.config`
+    /// for backward compatibility with single-output callers).
+    pub fn refresh_edid_blob(&mut self) {
+        if let Some(slot0) = self.outputs.first_mut() {
+            if !self.config.modes.is_empty() {
+                slot0.modes = self.config.modes.clone();
+            }
+            slot0.phys_width_mm = self.config.mm_width;
+            slot0.phys_height_mm = self.config.mm_height;
+            slot0.connector_type = self.config.connector_type;
+        }
+        self.refresh_edid_blob_for(0);
+    }
+
     pub fn obj_properties(&self, obj_id: u32, obj_type: u32, atomic: bool) -> Result<Vec<(u32, u64)>, i32> {
-        let all: Vec<(u32, u64)> = match obj_id {
-            CONNECTOR_ID if obj_type == DRM_MODE_OBJECT_ANY || obj_type == DRM_MODE_OBJECT_CONNECTOR => vec![
-                (PROP_DPMS, self.display.connector.dpms),
-                (PROP_CRTC_ID, self.display.connector.crtc_id as u64),
-                (PROP_LINK_STATUS, self.display.connector.link_status),
+        let all: Vec<(u32, u64)> = if let Some(idx) = self.output_index_by_connector(obj_id) {
+            if obj_type != DRM_MODE_OBJECT_ANY && obj_type != DRM_MODE_OBJECT_CONNECTOR {
+                return Err(libc::ENOENT);
+            }
+            let c = &self.outputs[idx].connector;
+            vec![
+                (PROP_DPMS, c.dpms),
+                (PROP_CRTC_ID, c.crtc_id as u64),
+                (PROP_LINK_STATUS, c.link_status),
                 (PROP_NON_DESKTOP, 0),
-                (PROP_EDID, self.display.connector.edid_blob_id as u64),
+                (PROP_EDID, c.edid_blob_id as u64),
                 (PROP_HOTPLUG_MODE_UPDATE, 1),
-                (PROP_PANEL_ORIENTATION, self.display.connector.panel_orientation),
-                (PROP_MAX_BPC, self.display.connector.max_bpc),
-            ],
-            CRTC_ID if obj_type == DRM_MODE_OBJECT_ANY || obj_type == DRM_MODE_OBJECT_CRTC => vec![
-                (PROP_ACTIVE, u64::from(self.display.crtc.active)),
-                (PROP_MODE_ID, self.display.crtc.mode_id as u64),
-            ],
-            PRIMARY_PLANE_ID if obj_type == DRM_MODE_OBJECT_ANY || obj_type == DRM_MODE_OBJECT_PLANE => {
-                Self::plane_props(&self.display.primary, None)
+                (PROP_PANEL_ORIENTATION, c.panel_orientation),
+                (PROP_MAX_BPC, c.max_bpc),
+            ]
+        } else if let Some(idx) = self.output_index_by_crtc(obj_id) {
+            if obj_type != DRM_MODE_OBJECT_ANY && obj_type != DRM_MODE_OBJECT_CRTC {
+                return Err(libc::ENOENT);
             }
-            CURSOR_PLANE_ID if obj_type == DRM_MODE_OBJECT_ANY || obj_type == DRM_MODE_OBJECT_PLANE => {
-                Self::plane_props(
-                    &self.display.cursor,
-                    Some((self.display.cursor_hot_x, self.display.cursor_hot_y)),
-                )
+            let crtc = &self.outputs[idx].crtc;
+            vec![
+                (PROP_ACTIVE, u64::from(crtc.active)),
+                (PROP_MODE_ID, crtc.mode_id as u64),
+            ]
+        } else if let Some((idx, is_primary)) = self.output_index_by_plane(obj_id) {
+            if obj_type != DRM_MODE_OBJECT_ANY && obj_type != DRM_MODE_OBJECT_PLANE {
+                return Err(libc::ENOENT);
             }
-            _ => return Err(libc::ENOENT),
+            let out = &self.outputs[idx];
+            if is_primary {
+                Self::plane_props(&out.primary, None)
+            } else {
+                Self::plane_props(&out.cursor, Some((out.cursor_hot_x, out.cursor_hot_y)))
+            }
+        } else {
+            return Err(libc::ENOENT);
         };
         Ok(all
             .into_iter()
@@ -1748,57 +2399,63 @@ impl DrmCore {
         props
     }
 
-    /// Apply a single property change onto a candidate `KmsDisplayState`.
+    /// Apply a single property change onto a candidate outputs vector and return
+    /// the index of the modified output slot.
     pub fn apply_prop(
         &self,
-        cand: &mut KmsDisplayState,
+        cand: &mut [KmsOutputState],
         obj_id: u32,
         prop_id: u32,
         value: u64,
-    ) -> Result<(), i32> {
+    ) -> Result<usize, i32> {
         let def = self.props.get(&prop_id).ok_or(libc::EINVAL)?;
         if def.is_immutable() {
             return Err(libc::EINVAL);
         }
-        match obj_id {
-            CONNECTOR_ID => match prop_id {
+        if let Some(idx) = cand.iter().position(|o| o.connector_id == obj_id) {
+            let out = &mut cand[idx];
+            match prop_id {
                 PROP_DPMS => {
                     if value > DRM_MODE_DPMS_OFF {
                         return Err(libc::EINVAL);
                     }
-                    cand.connector.dpms = value;
+                    out.connector.dpms = value;
                 }
                 PROP_CRTC_ID => {
-                    if value != 0 && value != CRTC_ID as u64 {
+                    if value != 0 && value != out.crtc_id as u64 {
                         return Err(libc::EINVAL);
                     }
-                    cand.connector.crtc_id = value as u32;
+                    out.connector.crtc_id = value as u32;
                 }
                 PROP_LINK_STATUS => {
                     if value > 1 {
                         return Err(libc::EINVAL);
                     }
-                    cand.connector.link_status = value;
+                    out.connector.link_status = value;
                 }
                 PROP_MAX_BPC => {
                     if !(MAX_BPC_RANGE_MIN..=MAX_BPC_RANGE_MAX).contains(&value) {
                         return Err(libc::EINVAL);
                     }
-                    cand.connector.max_bpc = value;
+                    out.connector.max_bpc = value;
                 }
                 _ => return Err(libc::EINVAL),
-            },
-            CRTC_ID => match prop_id {
+            }
+            return Ok(idx);
+        }
+        if let Some(idx) = cand.iter().position(|o| o.crtc_id == obj_id) {
+            let out = &mut cand[idx];
+            match prop_id {
                 PROP_ACTIVE => {
                     if value > 1 {
                         return Err(libc::EINVAL);
                     }
-                    cand.crtc.active = value != 0;
+                    out.crtc.active = value != 0;
                 }
                 PROP_MODE_ID => {
                     if value == 0 {
-                        cand.crtc.mode_id = 0;
-                        cand.crtc.mode = None;
+                        out.crtc.mode_id = 0;
+                        out.crtc.mode = None;
                     } else {
                         let bid = u32::try_from(value).map_err(|_| libc::EINVAL)?;
                         let blob = self.blobs.get(&bid).ok_or(libc::ENOENT)?;
@@ -1806,147 +2463,185 @@ impl DrmCore {
                         if mode.hdisplay == 0 || mode.vdisplay == 0 {
                             return Err(libc::EINVAL);
                         }
-                        cand.crtc.mode_id = bid;
-                        cand.crtc.mode = Some(mode);
+                        out.crtc.mode_id = bid;
+                        out.crtc.mode = Some(mode);
                     }
                 }
                 _ => return Err(libc::EINVAL),
-            },
-            PRIMARY_PLANE_ID | CURSOR_PLANE_ID => {
-                let plane = if obj_id == PRIMARY_PLANE_ID {
-                    &mut cand.primary
-                } else {
-                    &mut cand.cursor
-                };
-                match prop_id {
-                    PROP_FB_ID => {
-                        if value != 0 {
-                            let fid = u32::try_from(value).map_err(|_| libc::EINVAL)?;
-                            if !self.fbs.contains_key(&fid) {
-                                return Err(libc::ENOENT);
-                            }
-                            plane.fb_id = fid;
-                        } else {
-                            plane.fb_id = 0;
-                        }
-                    }
-                    PROP_CRTC_ID => {
-                        if value != 0 && value != CRTC_ID as u64 {
-                            return Err(libc::EINVAL);
-                        }
-                        plane.crtc_id = value as u32;
-                    }
-                    PROP_SRC_X => plane.src_x = u32::try_from(value).map_err(|_| libc::EINVAL)?,
-                    PROP_SRC_Y => plane.src_y = u32::try_from(value).map_err(|_| libc::EINVAL)?,
-                    PROP_SRC_W => plane.src_w = u32::try_from(value).map_err(|_| libc::EINVAL)?,
-                    PROP_SRC_H => plane.src_h = u32::try_from(value).map_err(|_| libc::EINVAL)?,
-                    PROP_CRTC_X => {
-                        let signed = value as i64;
-                        if signed < i32::MIN as i64 || signed > i32::MAX as i64 {
-                            // Also tolerate unsigned 32-bit sign-extended-from-u32 callers.
-                            if value <= u32::MAX as u64 {
-                                plane.crtc_x = value as u32 as i32;
-                            } else {
-                                return Err(libc::EINVAL);
-                            }
-                        } else {
-                            plane.crtc_x = signed as i32;
-                        }
-                    }
-                    PROP_CRTC_Y => {
-                        let signed = value as i64;
-                        if signed < i32::MIN as i64 || signed > i32::MAX as i64 {
-                            if value <= u32::MAX as u64 {
-                                plane.crtc_y = value as u32 as i32;
-                            } else {
-                                return Err(libc::EINVAL);
-                            }
-                        } else {
-                            plane.crtc_y = signed as i32;
-                        }
-                    }
-                    PROP_CRTC_W => {
-                        if value > i32::MAX as u64 {
-                            return Err(libc::EINVAL);
-                        }
-                        plane.crtc_w = value as u32;
-                    }
-                    PROP_CRTC_H => {
-                        if value > i32::MAX as u64 {
-                            return Err(libc::EINVAL);
-                        }
-                        plane.crtc_h = value as u32;
-                    }
-                    PROP_HOTSPOT_X | PROP_HOTSPOT_Y if obj_id == CURSOR_PLANE_ID => {
-                        let signed = value as i64;
-                        let hot = if signed < i32::MIN as i64 || signed > i32::MAX as i64 {
-                            if value <= u32::MAX as u64 {
-                                value as u32 as i32
-                            } else {
-                                return Err(libc::EINVAL);
-                            }
-                        } else {
-                            signed as i32
-                        };
-                        if prop_id == PROP_HOTSPOT_X {
-                            cand.cursor_hot_x = hot;
-                        } else {
-                            cand.cursor_hot_y = hot;
-                        }
-                    }
-                    _ => return Err(libc::EINVAL),
-                }
             }
-            _ => return Err(libc::ENOENT),
+            return Ok(idx);
         }
-        Ok(())
+        if let Some((idx, is_primary)) = cand.iter().enumerate().find_map(|(i, o)| {
+            if o.primary.id == obj_id {
+                Some((i, true))
+            } else if o.cursor.id == obj_id {
+                Some((i, false))
+            } else {
+                None
+            }
+        }) {
+            let out = &mut cand[idx];
+            let expected_crtc = out.crtc_id as u64;
+            let plane = if is_primary {
+                &mut out.primary
+            } else {
+                &mut out.cursor
+            };
+            match prop_id {
+                PROP_FB_ID => {
+                    if value != 0 {
+                        let fid = u32::try_from(value).map_err(|_| libc::EINVAL)?;
+                        if !self.fbs.contains_key(&fid) {
+                            return Err(libc::ENOENT);
+                        }
+                        plane.fb_id = fid;
+                    } else {
+                        plane.fb_id = 0;
+                    }
+                }
+                PROP_CRTC_ID => {
+                    if value != 0 && value != expected_crtc {
+                        return Err(libc::EINVAL);
+                    }
+                    plane.crtc_id = value as u32;
+                }
+                PROP_SRC_X => plane.src_x = u32::try_from(value).map_err(|_| libc::EINVAL)?,
+                PROP_SRC_Y => plane.src_y = u32::try_from(value).map_err(|_| libc::EINVAL)?,
+                PROP_SRC_W => plane.src_w = u32::try_from(value).map_err(|_| libc::EINVAL)?,
+                PROP_SRC_H => plane.src_h = u32::try_from(value).map_err(|_| libc::EINVAL)?,
+                PROP_CRTC_X => {
+                    let signed = value as i64;
+                    if signed < i32::MIN as i64 || signed > i32::MAX as i64 {
+                        // Also tolerate unsigned 32-bit sign-extended-from-u32 callers.
+                        if value <= u32::MAX as u64 {
+                            plane.crtc_x = value as u32 as i32;
+                        } else {
+                            return Err(libc::EINVAL);
+                        }
+                    } else {
+                        plane.crtc_x = signed as i32;
+                    }
+                }
+                PROP_CRTC_Y => {
+                    let signed = value as i64;
+                    if signed < i32::MIN as i64 || signed > i32::MAX as i64 {
+                        if value <= u32::MAX as u64 {
+                            plane.crtc_y = value as u32 as i32;
+                        } else {
+                            return Err(libc::EINVAL);
+                        }
+                    } else {
+                        plane.crtc_y = signed as i32;
+                    }
+                }
+                PROP_CRTC_W => {
+                    if value > i32::MAX as u64 {
+                        return Err(libc::EINVAL);
+                    }
+                    plane.crtc_w = value as u32;
+                }
+                PROP_CRTC_H => {
+                    if value > i32::MAX as u64 {
+                        return Err(libc::EINVAL);
+                    }
+                    plane.crtc_h = value as u32;
+                }
+                PROP_HOTSPOT_X | PROP_HOTSPOT_Y if !is_primary => {
+                    let signed = value as i64;
+                    let hot = if signed < i32::MIN as i64 || signed > i32::MAX as i64 {
+                        if value <= u32::MAX as u64 {
+                            value as u32 as i32
+                        } else {
+                            return Err(libc::EINVAL);
+                        }
+                    } else {
+                        signed as i32
+                    };
+                    if prop_id == PROP_HOTSPOT_X {
+                        out.cursor_hot_x = hot;
+                    } else {
+                        out.cursor_hot_y = hot;
+                    }
+                }
+                _ => return Err(libc::EINVAL),
+            }
+            return Ok(idx);
+        }
+        Err(libc::ENOENT)
     }
 
-    /// Build a [`KmsScanoutCommit`] snapshot from the current display state,
-    /// record it in `commits`/`latest_commit`, and return it for sink delivery.
-    pub fn record_commit(&mut self, vblank_seq: u32, is_modeset: bool) -> KmsScanoutCommit {
+    /// Record a modeset request for `output_idx` in `self.modeset_requests` and
+    /// return it for optional sink delivery outside the mutex.
+    pub fn record_modeset_request(&mut self, output_idx: usize) -> Option<KmsModesetRequest> {
+        let out = self.outputs.get(output_idx)?;
+        let req = KmsModesetRequest {
+            output_index: out.index,
+            connector_id: out.connector_id,
+            crtc_id: out.crtc_id,
+            display_id: out.display_id,
+            active: out.crtc.active,
+            mode: out.crtc.mode.clone(),
+            origin: out.origin,
+        };
+        if self.modeset_requests.len() >= MAX_QUEUED_MODESET_REQUESTS {
+            self.modeset_requests.pop_front();
+        }
+        self.modeset_requests.push_back(req.clone());
+        Some(req)
+    }
+
+    /// Build a [`KmsScanoutCommit`] snapshot from output `output_idx`'s current
+    /// state, record it in `commits`/`latest_commit`, and return it for sink
+    /// delivery.
+    pub fn record_commit_for(
+        &mut self,
+        output_idx: usize,
+        vblank_seq: u32,
+        is_modeset: bool,
+    ) -> KmsScanoutCommit {
         self.commit_seq += 1;
-        let primary_fb = if self.display.primary.fb_id != 0 {
-            self.fbs.get(&self.display.primary.fb_id).map(|e| e.info.clone())
+        let out = &self.outputs[output_idx];
+        let primary_fb = if out.primary.fb_id != 0 {
+            self.fbs.get(&out.primary.fb_id).map(|e| e.info.clone())
         } else {
             None
         };
-        let cursor_fb = if self.display.cursor.fb_id != 0 {
-            self.fbs.get(&self.display.cursor.fb_id).map(|e| e.info.clone())
+        let cursor_fb = if out.cursor.fb_id != 0 {
+            self.fbs.get(&out.cursor.fb_id).map(|e| e.info.clone())
         } else {
             None
         };
         let cursor = if let Some(ref cfb) = cursor_fb {
             KmsCursorState {
-                enabled: self.display.cursor.crtc_id != 0,
+                enabled: out.cursor.crtc_id != 0,
                 fb: Some(cfb.clone()),
                 gem_id: cfb.gem_id,
-                x: self.display.cursor.crtc_x,
-                y: self.display.cursor.crtc_y,
-                width: if self.display.cursor.crtc_w > 0 {
-                    self.display.cursor.crtc_w
+                x: out.cursor.crtc_x,
+                y: out.cursor.crtc_y,
+                width: if out.cursor.crtc_w > 0 {
+                    out.cursor.crtc_w
                 } else {
                     cfb.width
                 },
-                height: if self.display.cursor.crtc_h > 0 {
-                    self.display.cursor.crtc_h
+                height: if out.cursor.crtc_h > 0 {
+                    out.cursor.crtc_h
                 } else {
                     cfb.height
                 },
-                hot_x: self.display.cursor_hot_x,
-                hot_y: self.display.cursor_hot_y,
+                hot_x: out.cursor_hot_x,
+                hot_y: out.cursor_hot_y,
             }
-        } else if self.display.legacy_cursor_gem_id != 0 {
+        } else if out.legacy_cursor_gem_id != 0 {
             KmsCursorState {
                 enabled: true,
                 fb: None,
-                gem_id: self.display.legacy_cursor_gem_id,
-                x: self.display.cursor.crtc_x,
-                y: self.display.cursor.crtc_y,
-                width: self.display.legacy_cursor_w,
-                height: self.display.legacy_cursor_h,
-                hot_x: self.display.cursor_hot_x,
-                hot_y: self.display.cursor_hot_y,
+                gem_id: out.legacy_cursor_gem_id,
+                x: out.cursor.crtc_x,
+                y: out.cursor.crtc_y,
+                width: out.legacy_cursor_w,
+                height: out.legacy_cursor_h,
+                hot_x: out.cursor_hot_x,
+                hot_y: out.cursor_hot_y,
             }
         } else {
             KmsCursorState::default()
@@ -1972,9 +2667,12 @@ impl DrmCore {
         let commit = KmsScanoutCommit {
             commit_seq: self.commit_seq,
             vblank_seq,
-            crtc_id: CRTC_ID,
-            active: self.display.crtc.active,
-            mode: self.display.crtc.mode.clone(),
+            output_index: out.index,
+            connector_id: out.connector_id,
+            display_id: out.display_id,
+            crtc_id: out.crtc_id,
+            active: out.crtc.active,
+            mode: out.crtc.mode.clone(),
             fb_id,
             gem_id,
             gem_handle,
@@ -1984,14 +2682,14 @@ impl DrmCore {
             stride,
             fourcc,
             modifier,
-            src_x: self.display.primary.src_x,
-            src_y: self.display.primary.src_y,
-            src_w: self.display.primary.src_w,
-            src_h: self.display.primary.src_h,
-            crtc_x: self.display.primary.crtc_x,
-            crtc_y: self.display.primary.crtc_y,
-            crtc_w: self.display.primary.crtc_w,
-            crtc_h: self.display.primary.crtc_h,
+            src_x: out.primary.src_x,
+            src_y: out.primary.src_y,
+            src_w: out.primary.src_w,
+            src_h: out.primary.src_h,
+            crtc_x: out.primary.crtc_x,
+            crtc_y: out.primary.crtc_y,
+            crtc_w: out.primary.crtc_w,
+            crtc_h: out.primary.crtc_h,
             primary_fb,
             cursor,
             is_modeset,
@@ -2005,10 +2703,11 @@ impl DrmCore {
         commit
     }
 
-    /// Clean up detached old mode blob when `MODE_ID` changes.
+    /// Clean up detached old mode blob when `MODE_ID` changes and no CRTC references it.
     pub fn cleanup_detached_blob(&mut self, old_blob_id: u32) {
+        let still_used = self.outputs.iter().any(|o| o.crtc.mode_id == old_blob_id);
         if old_blob_id != 0
-            && old_blob_id != self.display.crtc.mode_id
+            && !still_used
             && let Some(b) = self.blobs.get(&old_blob_id)
             && !b.immutable
             && b.owner_fh.is_none()
@@ -2045,7 +2744,7 @@ mod tests {
             );
         }
 
-        let mut cand = core.display.clone();
+        let mut cand = core.outputs.clone();
         assert_eq!(
             core.apply_prop(&mut cand, CONNECTOR_ID, PROP_HOTPLUG_MODE_UPDATE, 0),
             Err(libc::EINVAL)
@@ -2108,15 +2807,15 @@ mod tests {
         assert!(props.contains(&(PROP_MAX_BPC, 8)));
 
         // Panel orientation rejects writes (immutable), while max bpc accepts 8..=10 and rejects out-of-range.
-        let mut cand = core.display.clone();
+        let mut cand = core.outputs.clone();
         assert_eq!(
             core.apply_prop(&mut cand, CONNECTOR_ID, PROP_PANEL_ORIENTATION, 1),
             Err(libc::EINVAL)
         );
-        assert_eq!(core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 10), Ok(()));
-        assert_eq!(cand.connector.max_bpc, 10);
-        assert_eq!(core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 8), Ok(()));
-        assert_eq!(cand.connector.max_bpc, 8);
+        assert_eq!(core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 10), Ok(0));
+        assert_eq!(cand[0].connector.max_bpc, 10);
+        assert_eq!(core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 8), Ok(0));
+        assert_eq!(cand[0].connector.max_bpc, 8);
         assert_eq!(
             core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 6),
             Err(libc::EINVAL)
@@ -2129,7 +2828,7 @@ mod tests {
         // Refreshing modes updates the EDID blob with a fresh ID & updated resolution
         core.config.modes = vec![DrmModeInfo::new(2560, 1600, 60, true)];
         core.refresh_edid_blob();
-        let new_id = core.display.connector.edid_blob_id;
+        let new_id = core.outputs[0].connector.edid_blob_id;
         assert_ne!(new_id, edid_id);
         let new_blob = core.blobs.get(&new_id).expect("updated EDID blob");
         let h_active = (new_blob.data[56] as u16) | (((new_blob.data[58] as u16) & 0xF0) << 4);
@@ -2156,5 +2855,107 @@ mod tests {
         );
         let virt = cfg.with_connector_type(DRM_MODE_CONNECTOR_VIRTUAL);
         assert_eq!(virt.connector_type, DRM_MODE_CONNECTOR_VIRTUAL);
+    }
+
+    #[test]
+    fn kms_state_multi_output_hotplug_connect_disconnect_and_edid_uniqueness() {
+        let edp = KmsOutputDesc {
+            display_id: 101,
+            connected: true,
+            connector_type: DRM_MODE_CONNECTOR_eDP,
+            phys_width_mm: 286,
+            phys_height_mm: 179,
+            origin: (0, 0),
+            modes: vec![
+                DrmModeInfo::new(2560, 1600, 60, true),
+                DrmModeInfo::new(1920, 1200, 60, false),
+            ],
+            current_mode: Some(DrmModeInfo::new(2560, 1600, 60, true)),
+            scale: 2,
+            name: String::from("Built-in Retina"),
+        };
+        let mut state = KmsState::new(KmsConfig::new(vec![edp.clone()]));
+        assert_eq!(state.outputs().len(), 1);
+        assert_eq!(state.outputs()[0].connector_id, CONNECTOR_ID);
+        assert_eq!(state.outputs()[0].connector_type, DRM_MODE_CONNECTOR_eDP);
+        assert_eq!(state.outputs()[0].connector_type_id, 1);
+        assert_eq!(state.outputs()[0].modes.len(), 2);
+
+        // Idempotent update returns false.
+        assert!(!state.update_outputs(std::slice::from_ref(&edp)));
+        assert_eq!(state.hotplug_seq(), 0);
+
+        // Hotplug an external 4K DisplayPort monitor.
+        let dp1 = KmsOutputDesc {
+            display_id: 202,
+            connected: true,
+            connector_type: DRM_MODE_CONNECTOR_DisplayPort,
+            phys_width_mm: 597,
+            phys_height_mm: 336,
+            origin: (1280, 0),
+            modes: vec![
+                DrmModeInfo::new(3840, 2160, 60, true),
+                DrmModeInfo::new(2560, 1440, 120, false),
+                DrmModeInfo::new(1920, 1080, 60, false),
+            ],
+            current_mode: Some(DrmModeInfo::new(3840, 2160, 60, true)),
+            scale: 2,
+            name: String::from("Studio Display"),
+        };
+        assert!(state.update_outputs(&[edp.clone(), dp1.clone()]));
+        assert_eq!(state.hotplug_seq(), 1);
+        let outs = state.outputs();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].connector_id, connector_id_for(0));
+        assert_eq!(outs[0].connector_type_id, 1);
+        assert_eq!(outs[1].connector_id, connector_id_for(1));
+        assert_eq!(outs[1].crtc_id, crtc_id_for(1));
+        assert_eq!(outs[1].connector_type, DRM_MODE_CONNECTOR_DisplayPort);
+        assert_eq!(outs[1].connector_type_id, 1);
+        assert_eq!(outs[1].origin, (1280, 0));
+        assert_eq!(outs[1].modes.len(), 3);
+        assert_ne!(outs[0].edid_blob_id, outs[1].edid_blob_id);
+
+        // Distinct EDID serials between eDP-1 and DP-1.
+        let edid0 = &state.0.blobs[&outs[0].edid_blob_id].data;
+        let edid1 = &state.0.blobs[&outs[1].edid_blob_id].data;
+        assert_ne!(&edid0[12..16], &edid1[12..16]);
+
+        // Unplug DP-1 -> slot 1 stays present as disconnected so compositors observe teardown.
+        assert!(state.update_outputs(std::slice::from_ref(&edp)));
+        assert_eq!(state.hotplug_seq(), 2);
+        let outs = state.outputs();
+        assert_eq!(outs.len(), 2);
+        assert!(outs[0].connected);
+        assert!(!outs[1].connected);
+        assert!(outs[1].modes.is_empty());
+        assert_eq!(outs[1].edid_blob_id, 0);
+
+        // Plugging up to MAX_KMS_OUTPUTS caps cleanly at 8 (eDP-1 + DP-1..DP-7).
+        let mut many = vec![edp];
+        for i in 1..=10u32 {
+            many.push(KmsOutputDesc {
+                display_id: 300 + i,
+                connected: true,
+                connector_type: DRM_MODE_CONNECTOR_DisplayPort,
+                phys_width_mm: 527,
+                phys_height_mm: 296,
+                origin: ((i as i32) * 1920, 0),
+                modes: vec![DrmModeInfo::new(1920, 1080, 60, true)],
+                current_mode: Some(DrmModeInfo::new(1920, 1080, 60, true)),
+                scale: 1,
+                name: format!("DP-{i}"),
+            });
+        }
+        assert!(state.update_outputs(&many));
+        let outs = state.outputs();
+        assert_eq!(outs.len(), MAX_KMS_OUTPUTS);
+        assert_eq!(outs[0].connector_type, DRM_MODE_CONNECTOR_eDP);
+        assert_eq!(outs[0].connector_type_id, 1);
+        for (slot, out) in outs.iter().enumerate().take(MAX_KMS_OUTPUTS).skip(1) {
+            assert_eq!(out.connector_type, DRM_MODE_CONNECTOR_DisplayPort);
+            assert_eq!(out.connector_type_id, slot as u32);
+            assert!(out.connected);
+        }
     }
 }

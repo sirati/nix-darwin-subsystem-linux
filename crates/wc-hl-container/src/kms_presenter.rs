@@ -17,7 +17,7 @@
 //! Blocks on a single `libc::poll` over `[wayland_fd, commit_wake_rfd,
 //! stop_wake_rfd]` with timeout `-1` for 0.0% idle CPU usage.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -28,8 +28,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dwsl_drm::kms::{
-    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
-    DrmModeInfo, GemBacking, KmsCommitSink, KmsScanoutCommit,
+    CRTC_ID, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    DrmModeInfo, GemBacking, KmsCommitSink, KmsOutputDesc, KmsScanoutCommit,
 };
 
 use crate::drm::{
@@ -37,6 +37,10 @@ use crate::drm::{
 };
 use crate::evdev::{
     EvdevBroker, MtContact, TOUCHPAD_ABS_X_MAX, TOUCHPAD_ABS_Y_MAX, TOUCHPAD_MAX_SLOTS,
+};
+use crate::hw_display::{
+    DisplayHotplugWatch, DisplayModeChange, HostDisplayBackend, HostDisplayInfo,
+    default_host_display_backend,
 };
 use crate::uevent::UeventBroker;
 
@@ -68,6 +72,7 @@ pub const REQ_SHM_POOL_DESTROY: u16 = 1;
 pub const REQ_BUFFER_DESTROY: u16 = 0;
 pub const EVT_BUFFER_RELEASE: u16 = 0;
 
+pub const REQ_SURFACE_DESTROY: u16 = 0;
 pub const REQ_SURFACE_ATTACH: u16 = 1;
 pub const REQ_SURFACE_DAMAGE: u16 = 2;
 pub const REQ_SURFACE_FRAME: u16 = 3;
@@ -85,12 +90,15 @@ pub const REQ_WM_BASE_GET_XDG_SURFACE: u16 = 2;
 pub const REQ_WM_BASE_PONG: u16 = 3;
 pub const EVT_WM_BASE_PING: u16 = 0;
 
+pub const REQ_XDG_SURFACE_DESTROY: u16 = 0;
 pub const REQ_XDG_SURFACE_GET_TOPLEVEL: u16 = 1;
 pub const REQ_XDG_SURFACE_ACK_CONFIGURE: u16 = 4;
 pub const EVT_XDG_SURFACE_CONFIGURE: u16 = 0;
 
+pub const REQ_TOPLEVEL_DESTROY: u16 = 0;
 pub const REQ_TOPLEVEL_SET_TITLE: u16 = 2;
 pub const REQ_TOPLEVEL_SET_APP_ID: u16 = 3;
+pub const REQ_TOPLEVEL_SET_FULLSCREEN: u16 = 11;
 pub const EVT_TOPLEVEL_CONFIGURE: u16 = 0;
 pub const EVT_TOPLEVEL_CLOSE: u16 = 1;
 
@@ -151,6 +159,14 @@ pub struct KmsPresenterConfig {
     pub title: String,
     pub app_id: String,
     pub resize_debounce: Duration,
+    /// Enable Full-Shell multi-monitor physical display sync, hotplug
+    /// monitoring, secondary borderless display surfaces, and native host
+    /// modeset forwarding.
+    pub full_shell_mode: bool,
+    /// When `true` (main sole-WM shell), display mode/origin changes committed
+    /// by Linux use `kCGConfigurePermanently` (`2`); when `false`, changes use
+    /// `kCGConfigureForSession` (`1`) so macOS restores the original layout on exit.
+    pub sole_wm_mode: bool,
 }
 
 impl Default for KmsPresenterConfig {
@@ -162,6 +178,8 @@ impl Default for KmsPresenterConfig {
             title: DEFAULT_KMS_TITLE.to_string(),
             app_id: DEFAULT_KMS_APP_ID.to_string(),
             resize_debounce: DEFAULT_KMS_RESIZE_DEBOUNCE,
+            full_shell_mode: false,
+            sole_wm_mode: false,
         }
     }
 }
@@ -386,14 +404,14 @@ impl WaylandConn {
 }
 
 struct WakeCommitSink {
-    latest: Arc<Mutex<Option<KmsScanoutCommit>>>,
+    latest_by_crtc: Arc<Mutex<BTreeMap<u32, KmsScanoutCommit>>>,
     wake_wfd: Arc<Mutex<Option<OwnedFd>>>,
 }
 
 impl KmsCommitSink for WakeCommitSink {
     fn on_commit(&self, commit: &KmsScanoutCommit) {
-        if let Ok(mut slot) = self.latest.lock() {
-            *slot = Some(commit.clone());
+        if let Ok(mut map) = self.latest_by_crtc.lock() {
+            map.insert(commit.crtc_id, commit.clone());
         }
         if let Ok(guard) = self.wake_wfd.lock()
             && let Some(ref wfd) = *guard
@@ -401,6 +419,23 @@ impl KmsCommitSink for WakeCommitSink {
             signal_wake_pipe(wfd.as_raw_fd());
         }
     }
+}
+
+/// Dedicated borderless Wayland surface + xdg toplevel presenting one
+/// secondary physical CRTC (`output_index >= 1`) in Full-Shell mode.
+struct SecondaryOutputSurface {
+    crtc_id: u32,
+    display_id: u32,
+    surface_id: u32,
+    xdg_surface_id: u32,
+    toplevel_id: u32,
+    configured: bool,
+    output_scale: u32,
+    logical_size: (u32, u32),
+    current_mode: (u32, u32),
+    frame_cb_id: Option<u32>,
+    pending_commit: Option<KmsScanoutCommit>,
+    attached_primary_buf: Option<u32>,
 }
 
 /// Normalize opaque 32-bit cursor plane formats to their alpha-bearing
@@ -571,6 +606,9 @@ struct PresenterState {
     drm: Arc<Mutex<DrmBroker>>,
     evdev: Arc<Mutex<EvdevBroker>>,
     uevent: Arc<Mutex<UeventBroker>>,
+    display_backend: Option<Arc<dyn HostDisplayBackend>>,
+    host_displays: HashMap<u32, HostDisplayInfo>,
+    secondary_surfaces: BTreeMap<u32, SecondaryOutputSurface>,
 
     next_id: u32,
     free_ids: VecDeque<u32>,
@@ -651,6 +689,7 @@ impl PresenterState {
         drm: Arc<Mutex<DrmBroker>>,
         evdev: Arc<Mutex<EvdevBroker>>,
         uevent: Arc<Mutex<UeventBroker>>,
+        display_backend: Option<Arc<dyn HostDisplayBackend>>,
     ) -> Self {
         let initial_size = (config.initial_width, config.initial_height);
         Self {
@@ -659,6 +698,9 @@ impl PresenterState {
             drm,
             evdev,
             uevent,
+            display_backend,
+            host_displays: HashMap::new(),
+            secondary_surfaces: BTreeMap::new(),
             next_id: FIRST_CLIENT_ID,
             free_ids: VecDeque::new(),
             live_ids: HashSet::new(),
@@ -885,7 +927,7 @@ impl PresenterState {
         // Initial bufferless commit to request the initial xdg_surface.configure.
         out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]));
         eprintln!(
-            "wc-kms-presenter: globals bound (compositor v{}, has_dmabuf={}, seat v{}, has_output={}, has_gestures={}, mode={}x{})",
+            "wc-kms-presenter: globals bound (compositor v{}, has_dmabuf={}, seat v{}, has_output={}, has_gestures={}, mode={}x{}, full_shell={})",
             self.compositor_version,
             self.dmabuf_id.is_some(),
             self.seat_version,
@@ -893,8 +935,13 @@ impl PresenterState {
             self.pointer_gestures_id.is_some(),
             self.current_mode.0,
             self.current_mode.1,
+            self.config.full_shell_mode,
         );
-        self.conn.send(&out, &[])
+        self.conn.send(&out, &[])?;
+        if self.config.full_shell_mode {
+            self.sync_secondary_surfaces()?;
+        }
+        Ok(())
     }
 
     fn process_wayland_events(&mut self) -> io::Result<()> {
@@ -929,11 +976,25 @@ impl PresenterState {
                         if cleared_frame_cb {
                             self.frame_cb_id = None;
                         }
+                        let cleared_sec_crtc = self
+                            .secondary_surfaces
+                            .iter_mut()
+                            .find_map(|(&crtc_id, sec)| {
+                                if sec.frame_cb_id == Some(id) {
+                                    sec.frame_cb_id = None;
+                                    Some(crtc_id)
+                                } else {
+                                    None
+                                }
+                            });
                         if self.live_ids.remove(&id) {
                             self.free_ids.push_back(id);
                         }
                         if cleared_frame_cb {
                             self.try_present_pending()?;
+                        }
+                        if let Some(crtc_id) = cleared_sec_crtc {
+                            self.try_present_pending_secondary(crtc_id)?;
                         }
                     }
                 }
@@ -1265,10 +1326,88 @@ impl PresenterState {
         } else if Some(obj) == self.frame_cb_id && opcode == EVT_CALLBACK_DONE {
             self.frame_cb_id = None;
             self.try_present_pending()?;
+        } else if self.dispatch_secondary_event(obj, opcode, r)? {
+            // Handled by a secondary Full-Shell output surface.
         } else if opcode == EVT_BUFFER_RELEASE {
             // Buffer release is handled lazily via GEM refcount + attached tracking.
         }
         Ok(())
+    }
+
+    fn dispatch_secondary_event(
+        &mut self,
+        obj: u32,
+        opcode: u16,
+        mut r: WlReader<'_>,
+    ) -> io::Result<bool> {
+        if self.secondary_surfaces.is_empty() {
+            return Ok(false);
+        }
+        if opcode == EVT_CALLBACK_DONE {
+            let matched = self.secondary_surfaces.iter_mut().find_map(|(&crtc_id, sec)| {
+                if sec.frame_cb_id == Some(obj) {
+                    sec.frame_cb_id = None;
+                    Some(crtc_id)
+                } else {
+                    None
+                }
+            });
+            if let Some(crtc_id) = matched {
+                self.try_present_pending_secondary(crtc_id)?;
+                return Ok(true);
+            }
+        }
+        if opcode == EVT_SURFACE_PREFERRED_BUFFER_SCALE
+            && let Some(sec) = self
+                .secondary_surfaces
+                .values_mut()
+                .find(|s| s.surface_id == obj)
+            && let Some(scale) = r.i32()
+            && scale >= 1
+        {
+            sec.output_scale = (scale as u32).clamp(1, 8);
+            return Ok(true);
+        }
+        if let Some(sec) = self
+            .secondary_surfaces
+            .values_mut()
+            .find(|s| s.toplevel_id == obj)
+        {
+            if opcode == EVT_TOPLEVEL_CONFIGURE
+                && let (Some(w), Some(h)) = (r.i32(), r.i32())
+                && w > 0
+                && h > 0
+            {
+                sec.logical_size = (w as u32, h as u32);
+            }
+            return Ok(true);
+        }
+        if opcode == EVT_XDG_SURFACE_CONFIGURE
+            && let Some((crtc_id, surface_id, was_configured, has_frame_cb)) = self
+                .secondary_surfaces
+                .iter_mut()
+                .find_map(|(&crtc_id, sec)| {
+                    if sec.xdg_surface_id == obj {
+                        let was = sec.configured;
+                        sec.configured = true;
+                        Some((crtc_id, sec.surface_id, was, sec.frame_cb_id.is_some()))
+                    } else {
+                        None
+                    }
+                })
+            && let Some(serial) = r.u32()
+        {
+            let ack = wl_msg(obj, REQ_XDG_SURFACE_ACK_CONFIGURE, &[serial]);
+            self.conn.send(&ack, &[])?;
+            if !was_configured {
+                self.try_present_pending_secondary(crtc_id)?;
+            } else if !self.try_present_pending_secondary(crtc_id)? && !has_frame_cb {
+                let commit = wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]);
+                self.conn.send(&commit, &[])?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn append_pointer_gesture_bindings(
@@ -1434,6 +1573,11 @@ impl PresenterState {
     }
 
     fn schedule_mode_update(&mut self) {
+        if self.config.full_shell_mode && self.display_backend.is_some() {
+            // In Full-Shell multi-monitor mode, physical modes come directly
+            // from HostDisplayBackend rather than clamping to one window resize.
+            return;
+        }
         let new_mode = self.desired_physical_mode();
         if new_mode == self.current_mode {
             self.pending_resize = None;
@@ -1577,9 +1721,374 @@ impl PresenterState {
     }
 
     fn on_new_commit(&mut self, commit: KmsScanoutCommit) -> io::Result<()> {
-        self.pending_commit = Some(commit);
-        self.try_present_pending()?;
+        if self.config.full_shell_mode && self.display_backend.is_some() {
+            self.forward_modeset_requests();
+        }
+        if commit.crtc_id == CRTC_ID {
+            self.pending_commit = Some(commit);
+            self.try_present_pending()?;
+        } else {
+            let crtc_id = commit.crtc_id;
+            if let Some(sec) = self.secondary_surfaces.get_mut(&crtc_id) {
+                sec.pending_commit = Some(commit);
+                self.try_present_pending_secondary(crtc_id)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Synchronize physical host displays (excluding `"Waycompose Stage"`) into
+    /// `sv-drm`'s multi-output KMS state, broadcast `HOTPLUG=1` when changed,
+    /// and spawn/tear down secondary borderless Wayland surfaces.
+    fn sync_host_displays(&mut self, broadcast_hotplug: bool) -> io::Result<bool> {
+        if !self.config.full_shell_mode {
+            return Ok(false);
+        }
+        let Some(ref backend) = self.display_backend else {
+            return Ok(false);
+        };
+        let displays = match backend.enumerate_displays() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("wc-kms-presenter: host display enumeration failed: {e}");
+                return Ok(false);
+            }
+        };
+        if displays.is_empty() {
+            return Ok(false);
+        }
+
+        let descs: Vec<KmsOutputDesc> = displays
+            .iter()
+            .map(HostDisplayInfo::to_kms_output_desc)
+            .collect();
+        self.host_displays = displays.iter().map(|d| (d.display_id, d.clone())).collect();
+        if let Some(primary) = displays.first() {
+            self.logical_size = (primary.logical_width.max(1), primary.logical_height.max(1));
+            self.current_mode = (
+                primary.current_mode.pixel_width.max(1),
+                primary.current_mode.pixel_height.max(1),
+            );
+            self.output_scale = primary.scale_factor().clamp(1, 8);
+        }
+
+        let changed = {
+            let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+            drm.shared().update_outputs(&descs)
+        };
+        if changed && broadcast_hotplug {
+            let delivered = self
+                .uevent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .broadcast_drm_hotplug();
+            eprintln!(
+                "wc-kms-presenter: host display hotplug synced {} physical display(s) (hotplug_delivered={delivered})",
+                descs.len(),
+            );
+        }
+        if self.bound {
+            self.sync_secondary_surfaces()?;
+        }
+        Ok(changed)
+    }
+
+    /// Create dedicated borderless fullscreen Wayland surfaces for newly
+    /// connected secondary physical displays (`output_index >= 1`) and destroy
+    /// surfaces for unplugged secondary displays.
+    fn sync_secondary_surfaces(&mut self) -> io::Result<()> {
+        if !self.bound || !self.config.full_shell_mode {
+            return Ok(());
+        }
+        let (Some(compositor_id), Some(wm_base_id)) = (self.compositor_id, self.wm_base_id) else {
+            return Ok(());
+        };
+        let outputs = {
+            let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+            drm.shared().outputs_snapshot()
+        };
+
+        let mut desired_crtcs: HashSet<u32> = HashSet::new();
+        for out in &outputs {
+            if out.output_index >= 1 && out.connected {
+                desired_crtcs.insert(out.crtc_id);
+            }
+        }
+
+        // Tear down secondary surfaces whose physical display was unplugged.
+        let stale: Vec<u32> = self
+            .secondary_surfaces
+            .keys()
+            .copied()
+            .filter(|crtc_id| !desired_crtcs.contains(crtc_id))
+            .collect();
+        let mut out_msgs = Vec::new();
+        for crtc_id in stale {
+            if let Some(sec) = self.secondary_surfaces.remove(&crtc_id) {
+                out_msgs.extend_from_slice(&wl_msg(sec.toplevel_id, REQ_TOPLEVEL_DESTROY, &[]));
+                out_msgs.extend_from_slice(&wl_msg(
+                    sec.xdg_surface_id,
+                    REQ_XDG_SURFACE_DESTROY,
+                    &[],
+                ));
+                out_msgs.extend_from_slice(&wl_msg(sec.surface_id, REQ_SURFACE_DESTROY, &[]));
+                eprintln!(
+                    "wc-kms-presenter: tore down secondary surface for unplugged CRTC {} (display_id={})",
+                    sec.crtc_id, sec.display_id,
+                );
+            }
+        }
+
+        // Create surfaces for newly connected secondary displays and refresh existing ones.
+        for out in &outputs {
+            if out.output_index < 1 || !out.connected {
+                continue;
+            }
+            let mode_dims = out
+                .current_mode
+                .as_ref()
+                .or_else(|| out.modes.first())
+                .map_or((1920, 1080), |m| (u32::from(m.hdisplay), u32::from(m.vdisplay)));
+            let scale = out.scale.clamp(1, 8);
+            let logical = (mode_dims.0.div_ceil(scale), mode_dims.1.div_ceil(scale));
+
+            if let Some(sec) = self.secondary_surfaces.get_mut(&out.crtc_id) {
+                sec.display_id = out.display_id;
+                sec.output_scale = scale;
+                sec.current_mode = mode_dims;
+                sec.logical_size = logical;
+                continue;
+            }
+
+            let surface_id = self.alloc_id()?;
+            let xdg_surface_id = self.alloc_id()?;
+            let toplevel_id = self.alloc_id()?;
+
+            out_msgs.extend_from_slice(&wl_msg(
+                compositor_id,
+                REQ_COMPOSITOR_CREATE_SURFACE,
+                &[surface_id],
+            ));
+            out_msgs.extend_from_slice(&wl_msg(
+                wm_base_id,
+                REQ_WM_BASE_GET_XDG_SURFACE,
+                &[xdg_surface_id, surface_id],
+            ));
+            out_msgs.extend_from_slice(&wl_msg(
+                xdg_surface_id,
+                REQ_XDG_SURFACE_GET_TOPLEVEL,
+                &[toplevel_id],
+            ));
+
+            let title = format!("{} [{}]", self.config.title, out.name);
+            let mut title_body = Vec::new();
+            wl_push_string(&mut title_body, &title);
+            out_msgs.extend_from_slice(&wl_finish(toplevel_id, REQ_TOPLEVEL_SET_TITLE, &title_body));
+
+            let app_id = format!("{}.output.{}", self.config.app_id, out.display_id);
+            let mut app_id_body = Vec::new();
+            wl_push_string(&mut app_id_body, &app_id);
+            out_msgs.extend_from_slice(&wl_finish(
+                toplevel_id,
+                REQ_TOPLEVEL_SET_APP_ID,
+                &app_id_body,
+            ));
+            out_msgs.extend_from_slice(&wl_msg(toplevel_id, REQ_TOPLEVEL_SET_FULLSCREEN, &[0]));
+            out_msgs.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]));
+
+            self.secondary_surfaces.insert(
+                out.crtc_id,
+                SecondaryOutputSurface {
+                    crtc_id: out.crtc_id,
+                    display_id: out.display_id,
+                    surface_id,
+                    xdg_surface_id,
+                    toplevel_id,
+                    configured: false,
+                    output_scale: scale,
+                    logical_size: logical,
+                    current_mode: mode_dims,
+                    frame_cb_id: None,
+                    pending_commit: None,
+                    attached_primary_buf: None,
+                },
+            );
+            eprintln!(
+                "wc-kms-presenter: spawned borderless secondary surface for CRTC {} (slot={}, display_id={}, {}x{}, scale={scale})",
+                out.crtc_id, out.output_index, out.display_id, mode_dims.0, mode_dims.1,
+            );
+        }
+
+        if !out_msgs.is_empty() {
+            self.conn.send(&out_msgs, &[])?;
+            self.prune_dead_buffers()?;
+        }
+        Ok(())
+    }
+
+    /// Forward mode/origin changes committed by Linux KWin/GNOME/COSMIC onto
+    /// physical host displays via [`HostDisplayBackend::apply_display_layout`].
+    fn forward_modeset_requests(&mut self) {
+        let Some(ref backend) = self.display_backend else {
+            return;
+        };
+        let reqs = {
+            let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+            drm.shared().drain_modeset_requests()
+        };
+        if reqs.is_empty() {
+            return;
+        }
+        let mut changes = Vec::new();
+        for req in reqs {
+            if !req.active || req.display_id == 0 {
+                continue;
+            }
+            let Some(mode) = req.mode else {
+                continue;
+            };
+            let want_w = u32::from(mode.hdisplay);
+            let want_h = u32::from(mode.vdisplay);
+            let want_hz = if mode.vrefresh == 0 { 60 } else { mode.vrefresh };
+
+            let (mode_changed, origin_changed) = match self.host_displays.get(&req.display_id) {
+                Some(cached) => {
+                    let cur = &cached.current_mode;
+                    let cur_hz = if cur.refresh_hz == 0 { 60 } else { cur.refresh_hz };
+                    let dims_match = (cur.pixel_width == want_w && cur.pixel_height == want_h)
+                        || (cur.logical_width == want_w
+                            && cur.logical_height == want_h
+                            && !cur.is_hidpi);
+                    let m_chg = !(dims_match && cur_hz == want_hz);
+                    let o_chg = req.origin != (cached.origin_x, cached.origin_y);
+                    (m_chg, o_chg)
+                }
+                None => (true, false),
+            };
+            if mode_changed || origin_changed {
+                changes.push(DisplayModeChange {
+                    display_id: req.display_id,
+                    width: mode_changed.then_some(want_w),
+                    height: mode_changed.then_some(want_h),
+                    refresh_hz: mode_changed.then_some(want_hz),
+                    origin: origin_changed.then_some(req.origin),
+                });
+            }
+        }
+        if changes.is_empty() {
+            return;
+        }
+        match backend.apply_display_layout(&changes, self.config.sole_wm_mode) {
+            Ok(scope) => {
+                eprintln!(
+                    "wc-kms-presenter: applied {} host display mode change(s) (scope={}, sole_wm={})",
+                    changes.len(),
+                    scope.as_str(),
+                    self.config.sole_wm_mode,
+                );
+                if let Ok(refreshed) = backend.enumerate_displays() {
+                    self.host_displays = refreshed.into_iter().map(|d| (d.display_id, d)).collect();
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "wc-kms-presenter: failed to apply host display layout ({} change(s)): {e}",
+                    changes.len(),
+                );
+            }
+        }
+    }
+
+    fn try_present_pending_secondary(&mut self, crtc_id: u32) -> io::Result<bool> {
+        let can_present = self
+            .secondary_surfaces
+            .get(&crtc_id)
+            .is_some_and(|s| s.configured && s.frame_cb_id.is_none());
+        if !can_present {
+            return Ok(false);
+        }
+        let commit = self
+            .secondary_surfaces
+            .get_mut(&crtc_id)
+            .and_then(|s| s.pending_commit.take());
+        let Some(commit) = commit else {
+            return Ok(false);
+        };
+        self.present_secondary_commit(crtc_id, &commit)
+    }
+
+    fn present_secondary_commit(
+        &mut self,
+        crtc_id: u32,
+        commit: &KmsScanoutCommit,
+    ) -> io::Result<bool> {
+        let Some((surface_id, output_scale, current_mode, logical_size)) = self
+            .secondary_surfaces
+            .get(&crtc_id)
+            .map(|s| (s.surface_id, s.output_scale, s.current_mode, s.logical_size))
+        else {
+            return Ok(false);
+        };
+
+        let primary_buf = if commit.active
+            && let Some(ref backing) = commit.backing
+        {
+            let primary_offset = commit.primary_fb.as_ref().map_or(0, |fb| fb.offset);
+            self.ensure_buffer_for_backing(BufferDesc {
+                gem_id: commit.gem_id,
+                backing,
+                width: commit.width,
+                height: commit.height,
+                stride: commit.stride,
+                offset: primary_offset,
+                fourcc: commit.fourcc,
+                modifier: commit.modifier,
+            })?
+        } else {
+            None
+        };
+
+        let mut committed = false;
+        if let Some(buf_id) = primary_buf {
+            let cb_id = self.alloc_id()?;
+            let scale = output_scale.max(1);
+            let buf_scale = if scale > 1
+                && commit.width.is_multiple_of(scale)
+                && commit.height.is_multiple_of(scale)
+                && ((commit.width, commit.height) == current_mode
+                    || commit.width > logical_size.0
+                    || commit.height > logical_size.1)
+            {
+                scale
+            } else {
+                1
+            };
+            let mut out = Vec::new();
+            if self.compositor_version >= 3 {
+                out.extend_from_slice(&wl_msg(
+                    surface_id,
+                    REQ_SURFACE_SET_BUFFER_SCALE,
+                    &[buf_scale],
+                ));
+            }
+            out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_ATTACH, &[buf_id, 0, 0]));
+            out.extend_from_slice(&self.damage_request(
+                surface_id,
+                commit.width,
+                commit.height,
+                buf_scale,
+            ));
+            out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_FRAME, &[cb_id]));
+            out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]));
+            self.conn.send(&out, &[])?;
+            if let Some(sec) = self.secondary_surfaces.get_mut(&crtc_id) {
+                sec.attached_primary_buf = Some(buf_id);
+                sec.frame_cb_id = Some(cb_id);
+            }
+            committed = true;
+        }
+        self.prune_dead_buffers()?;
+        Ok(committed)
     }
 
     fn try_present_pending(&mut self) -> io::Result<bool> {
@@ -2191,11 +2700,17 @@ impl PresenterState {
         };
         let attached_primary = self.attached_primary_buf;
         let attached_cursor = self.attached_cursor_buf;
+        let attached_secondary: HashSet<u32> = self
+            .secondary_surfaces
+            .values()
+            .filter_map(|s| s.attached_primary_buf)
+            .collect();
         let mut destroy_msgs = Vec::new();
 
         self.dmabuf_cache.retain(|k, &mut buf_id| {
             let keep = attached_primary == Some(buf_id)
                 || attached_cursor == Some(buf_id)
+                || attached_secondary.contains(&buf_id)
                 || shared.gem_object(k.gem_id).is_some();
             if !keep {
                 destroy_msgs.extend_from_slice(&wl_msg(buf_id, REQ_BUFFER_DESTROY, &[]));
@@ -2206,6 +2721,7 @@ impl PresenterState {
         self.shm_cache.retain(|k, entry| {
             let keep = attached_primary == Some(entry.buf_id)
                 || attached_cursor == Some(entry.buf_id)
+                || attached_secondary.contains(&entry.buf_id)
                 || shared.gem_object(k.gem_id).is_some();
             if !keep {
                 destroy_msgs.extend_from_slice(&wl_msg(entry.buf_id, REQ_BUFFER_DESTROY, &[]));
@@ -2245,16 +2761,41 @@ impl KmsPresenter {
     /// Connect to `wayland_socket` and start the `wc-kms-presenter` thread.
     pub fn spawn(
         wayland_socket: &Path,
+        config: KmsPresenterConfig,
+        drm: Arc<Mutex<DrmBroker>>,
+        evdev: Arc<Mutex<EvdevBroker>>,
+        uevent: Arc<Mutex<UeventBroker>>,
+    ) -> io::Result<Self> {
+        let display_backend = if config.full_shell_mode {
+            default_host_display_backend()
+        } else {
+            None
+        };
+        Self::spawn_with_display_backend(wayland_socket, config, drm, evdev, uevent, display_backend)
+    }
+
+    /// Connect to `wayland_socket` and start `wc-kms-presenter` with an
+    /// explicit [`HostDisplayBackend`].
+    pub fn spawn_with_display_backend(
+        wayland_socket: &Path,
         mut config: KmsPresenterConfig,
         drm: Arc<Mutex<DrmBroker>>,
         evdev: Arc<Mutex<EvdevBroker>>,
         uevent: Arc<Mutex<UeventBroker>>,
+        display_backend: Option<Arc<dyn HostDisplayBackend>>,
     ) -> io::Result<Self> {
         if config.prime_socket.is_none() {
             config.prime_socket = Some(default_prime_socket_for(wayland_socket));
         }
         let stream = UnixStream::connect(wayland_socket)?;
-        Self::spawn_on_stream(stream, config, drm, evdev, uevent)
+        Self::spawn_on_stream_with_display_backend(
+            stream,
+            config,
+            drm,
+            evdev,
+            uevent,
+            display_backend,
+        )
     }
 
     /// Start the `wc-kms-presenter` thread on an already-connected
@@ -2266,39 +2807,85 @@ impl KmsPresenter {
         evdev: Arc<Mutex<EvdevBroker>>,
         uevent: Arc<Mutex<UeventBroker>>,
     ) -> io::Result<Self> {
+        Self::spawn_on_stream_with_display_backend(stream, config, drm, evdev, uevent, None)
+    }
+
+    /// Start the `wc-kms-presenter` thread on an already-connected
+    /// `UnixStream` with an explicit [`HostDisplayBackend`] (used by Full-Shell
+    /// launches and deterministic multi-monitor unit tests).
+    pub fn spawn_on_stream_with_display_backend(
+        stream: UnixStream,
+        config: KmsPresenterConfig,
+        drm: Arc<Mutex<DrmBroker>>,
+        evdev: Arc<Mutex<EvdevBroker>>,
+        uevent: Arc<Mutex<UeventBroker>>,
+        display_backend: Option<Arc<dyn HostDisplayBackend>>,
+    ) -> io::Result<Self> {
         let conn = WaylandConn::new(stream)?;
         let (commit_rfd, commit_wfd) = create_nonblock_pipe()?;
         let (stop_rfd, stop_wfd) = create_nonblock_pipe()?;
 
-        let latest_commit: Arc<Mutex<Option<KmsScanoutCommit>>> = Arc::new(Mutex::new(None));
+        let latest_commits: Arc<Mutex<BTreeMap<u32, KmsScanoutCommit>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let commit_wake_wfd = Arc::new(Mutex::new(Some(commit_wfd)));
         let sink = Arc::new(WakeCommitSink {
-            latest: Arc::clone(&latest_commit),
+            latest_by_crtc: Arc::clone(&latest_commits),
             wake_wfd: Arc::clone(&commit_wake_wfd),
         });
 
-        // Apply initial preferred mode + physical mm and install the commit sink on SharedDrm.
-        {
-            let initial_modes = build_mode_list(config.initial_width, config.initial_height);
-            let (mm_w, mm_h) =
-                physical_mm_for_logical_size(config.initial_width, config.initial_height);
-            let guard = drm.lock().unwrap_or_else(|e| e.into_inner());
-            guard.shared().set_physical_mm(mm_w, mm_h);
-            guard.set_modes(initial_modes);
-            guard.set_commit_sink(Some(sink));
-        }
+        let hotplug_watch = if config.full_shell_mode {
+            display_backend
+                .as_ref()
+                .and_then(|b| match b.watch_hotplug() {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        eprintln!("wc-kms-presenter: display hotplug watcher unavailable: {e}");
+                        None
+                    }
+                })
+        } else {
+            None
+        };
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let drm_bg = Arc::clone(&drm);
 
-        let mut state = PresenterState::new(conn, config, drm_bg, evdev, uevent);
+        let mut state = PresenterState::new(
+            conn,
+            config.clone(),
+            drm_bg,
+            evdev,
+            uevent,
+            display_backend,
+        );
+
+        let synced_physical = state.sync_host_displays(false)?;
+        {
+            let guard = drm.lock().unwrap_or_else(|e| e.into_inner());
+            if !synced_physical {
+                let initial_modes = build_mode_list(config.initial_width, config.initial_height);
+                let (mm_w, mm_h) =
+                    physical_mm_for_logical_size(config.initial_width, config.initial_height);
+                guard.shared().set_physical_mm(mm_w, mm_h);
+                guard.set_modes(initial_modes);
+            }
+            guard.set_commit_sink(Some(sink));
+        }
+
         state.send_hello()?;
 
         let join = thread::Builder::new()
             .name("wc-kms-presenter".into())
             .spawn(move || {
-                run_presenter_loop(state, commit_rfd, stop_rfd, latest_commit, stop_bg);
+                run_presenter_loop(
+                    state,
+                    commit_rfd,
+                    stop_rfd,
+                    hotplug_watch,
+                    latest_commits,
+                    stop_bg,
+                );
             })?;
 
         Ok(Self {
@@ -2345,22 +2932,38 @@ fn run_presenter_loop(
     mut state: PresenterState,
     commit_rfd: OwnedFd,
     stop_rfd: OwnedFd,
-    latest_commit: Arc<Mutex<Option<KmsScanoutCommit>>>,
+    hotplug_watch: Option<DisplayHotplugWatch>,
+    latest_commits: Arc<Mutex<BTreeMap<u32, KmsScanoutCommit>>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) && !state.closed {
         let now = Instant::now();
         state.flush_pending_resize(now);
         let timeout_ms = state.poll_timeout_ms(now);
-        let mut pfds = [
-            wc_unix_ipc::PollEntry::new(state.conn.stream.as_fd(), libc::POLLIN),
-            wc_unix_ipc::PollEntry::new(commit_rfd.as_fd(), libc::POLLIN),
-            wc_unix_ipc::PollEntry::new(stop_rfd.as_fd(), libc::POLLIN),
-        ];
-        if wc_unix_ipc::poll_fds(&mut pfds, timeout_ms).is_err() {
-            break;
-        }
-        let [socket, commit, shutdown] = pfds.map(|p| p.revents);
+        let (socket, commit, shutdown, hotplug) = if let Some(ref watch) = hotplug_watch {
+            let mut pfds = [
+                wc_unix_ipc::PollEntry::new(state.conn.stream.as_fd(), libc::POLLIN),
+                wc_unix_ipc::PollEntry::new(commit_rfd.as_fd(), libc::POLLIN),
+                wc_unix_ipc::PollEntry::new(stop_rfd.as_fd(), libc::POLLIN),
+                wc_unix_ipc::PollEntry::new(watch.read_fd(), libc::POLLIN),
+            ];
+            if wc_unix_ipc::poll_fds(&mut pfds, timeout_ms).is_err() {
+                break;
+            }
+            let [s, c, st, h] = pfds.map(|p| p.revents);
+            (s, c, st, h)
+        } else {
+            let mut pfds = [
+                wc_unix_ipc::PollEntry::new(state.conn.stream.as_fd(), libc::POLLIN),
+                wc_unix_ipc::PollEntry::new(commit_rfd.as_fd(), libc::POLLIN),
+                wc_unix_ipc::PollEntry::new(stop_rfd.as_fd(), libc::POLLIN),
+            ];
+            if wc_unix_ipc::poll_fds(&mut pfds, timeout_ms).is_err() {
+                break;
+            }
+            let [s, c, st] = pfds.map(|p| p.revents);
+            (s, c, st, 0)
+        };
 
         if (shutdown & (libc::POLLIN | libc::POLLHUP)) != 0 || stop.load(Ordering::Acquire) {
             drain_wake_pipe(stop_rfd.as_raw_fd());
@@ -2393,13 +2996,31 @@ fn run_presenter_loop(
             }
         }
 
+        if (hotplug & libc::POLLIN) != 0
+            && let Some(ref watch) = hotplug_watch
+        {
+            watch.drain();
+            if let Err(e) = state.sync_host_displays(true) {
+                eprintln!("wc-kms-presenter: hotplug sync error: {e}");
+                break;
+            }
+        }
+
         if (commit & libc::POLLIN) != 0 {
             drain_wake_pipe(commit_rfd.as_raw_fd());
-            let maybe_commit = latest_commit.lock().ok().and_then(|mut slot| slot.take());
-            if let Some(commit) = maybe_commit
-                && let Err(e) = state.on_new_commit(commit)
-            {
-                eprintln!("wc-kms-presenter: commit presentation error: {e}");
+            let batch: Vec<KmsScanoutCommit> = latest_commits
+                .lock()
+                .map(|mut map| std::mem::take(&mut *map).into_values().collect())
+                .unwrap_or_default();
+            let mut err_hit = false;
+            for commit in batch {
+                if let Err(e) = state.on_new_commit(commit) {
+                    eprintln!("wc-kms-presenter: commit presentation error: {e}");
+                    err_hit = true;
+                    break;
+                }
+            }
+            if err_hit {
                 break;
             }
         }
@@ -2615,12 +3236,16 @@ mod tests {
                 (WlObjKind::WmBase, REQ_WM_BASE_GET_XDG_SURFACE) => {
                     let id = r.u32().unwrap();
                     self.register_new_id(id, WlObjKind::XdgSurface);
-                    self.xdg_surface_id = Some(id);
+                    if self.xdg_surface_id.is_none() {
+                        self.xdg_surface_id = Some(id);
+                    }
                 }
                 (WlObjKind::XdgSurface, REQ_XDG_SURFACE_GET_TOPLEVEL) => {
                     let id = r.u32().unwrap();
                     self.register_new_id(id, WlObjKind::Toplevel);
-                    self.toplevel_id = Some(id);
+                    if self.toplevel_id.is_none() {
+                        self.toplevel_id = Some(id);
+                    }
                 }
                 (WlObjKind::Seat, REQ_SEAT_GET_KEYBOARD) => {
                     let id = r.u32().unwrap();
@@ -5446,5 +6071,505 @@ mod tests {
         );
 
         presenter.stop();
+    }
+
+    fn make_mock_builtin(id: u32) -> HostDisplayInfo {
+        let cur = crate::hw_display::HostDisplayMode::new(2560, 1600, 1280, 800, 60, true);
+        HostDisplayInfo {
+            display_id: id,
+            is_builtin: true,
+            is_main: true,
+            vendor_number: 0x0610,
+            model_number: 0xA042,
+            serial_number: 0,
+            name: String::from("Built-in Retina"),
+            origin_x: 0,
+            origin_y: 0,
+            logical_width: 1280,
+            logical_height: 800,
+            phys_width_mm: 286,
+            phys_height_mm: 179,
+            current_mode: cur.clone(),
+            modes: vec![
+                cur,
+                crate::hw_display::HostDisplayMode::new(1920, 1200, 960, 600, 60, false),
+            ],
+        }
+    }
+
+    fn make_mock_external(id: u32, origin_x: i32) -> HostDisplayInfo {
+        let cur = crate::hw_display::HostDisplayMode::new(3840, 2160, 1920, 1080, 60, true);
+        HostDisplayInfo {
+            display_id: id,
+            is_builtin: false,
+            is_main: false,
+            vendor_number: 0x10AC,
+            model_number: 0xD0F1,
+            serial_number: 777,
+            name: String::from("External 4K"),
+            origin_x,
+            origin_y: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            phys_width_mm: 597,
+            phys_height_mm: 336,
+            current_mode: cur.clone(),
+            modes: vec![
+                cur,
+                crate::hw_display::HostDisplayMode::new(2560, 1440, 1280, 720, 120, false),
+            ],
+        }
+    }
+
+    fn make_mock_stage(id: u32) -> HostDisplayInfo {
+        let cur = crate::hw_display::HostDisplayMode::new(3840, 2400, 1920, 1200, 60, true);
+        HostDisplayInfo {
+            display_id: id,
+            is_builtin: false,
+            is_main: false,
+            vendor_number: crate::hw_display::VIRTUAL_STAGE_VENDOR_ID,
+            model_number: crate::hw_display::VIRTUAL_STAGE_MODEL_ID,
+            serial_number: crate::hw_display::VIRTUAL_STAGE_SERIAL_NUM,
+            name: String::from(crate::hw_display::VIRTUAL_STAGE_DISPLAY_NAME),
+            origin_x: 16384,
+            origin_y: 0,
+            logical_width: 1920,
+            logical_height: 1200,
+            phys_width_mm: 600,
+            phys_height_mm: 375,
+            current_mode: cur.clone(),
+            modes: vec![cur],
+        }
+    }
+
+    fn commit_dumb_frame_on_output(
+        drm: &Arc<Mutex<DrmBroker>>,
+        fh: u64,
+        output_idx: usize,
+        w: u32,
+        h: u32,
+        refresh_hz: u32,
+    ) {
+        use dwsl_drm::kms::{connector_id_for, crtc_id_for, primary_plane_id_for};
+        let mut broker = drm.lock().unwrap();
+        let mut cd = vec![0u8; CREATE_DUMB_SIZE];
+        cd[0..4].copy_from_slice(&h.to_ne_bytes());
+        cd[4..8].copy_from_slice(&w.to_ne_bytes());
+        cd[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        let reply = broker
+            .ioctl(
+                fh,
+                1000,
+                500,
+                drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+                0x1000,
+                CREATE_DUMB_SIZE as u32,
+                &cd,
+                &[],
+                None,
+            )
+            .unwrap();
+        let cd_out = match reply {
+            crate::drm::DrmIoctlReply::Done { out_data, .. } => out_data,
+            other => panic!("unexpected create_dumb reply: {other:?}"),
+        };
+        let handle = u32::from_ne_bytes(cd_out[16..20].try_into().unwrap());
+        let pitch = u32::from_ne_bytes(cd_out[20..24].try_into().unwrap());
+
+        let mut md = vec![0u8; MAP_DUMB_SIZE];
+        md[0..4].copy_from_slice(&handle.to_ne_bytes());
+        let reply = broker
+            .ioctl(
+                fh,
+                1000,
+                500,
+                drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+                0x1000,
+                MAP_DUMB_SIZE as u32,
+                &md,
+                &[],
+                None,
+            )
+            .unwrap();
+        let md_out = match reply {
+            crate::drm::DrmIoctlReply::Done { out_data, .. } => out_data,
+            other => panic!("unexpected map_dumb reply: {other:?}"),
+        };
+        let mmap_off = u64::from_ne_bytes(md_out[8..16].try_into().unwrap());
+        let _ = broker.dumb_mmap(fh, mmap_off).unwrap();
+
+        let mut af = vec![0u8; FB_CMD2_SIZE];
+        af[4..8].copy_from_slice(&w.to_ne_bytes());
+        af[8..12].copy_from_slice(&h.to_ne_bytes());
+        af[12..16].copy_from_slice(&DRM_FORMAT_XRGB8888.to_ne_bytes());
+        af[20..24].copy_from_slice(&handle.to_ne_bytes());
+        af[36..40].copy_from_slice(&pitch.to_ne_bytes());
+        let reply = broker
+            .ioctl(
+                fh,
+                1000,
+                500,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                0x1000,
+                FB_CMD2_SIZE as u32,
+                &af,
+                &[],
+                None,
+            )
+            .unwrap();
+        let af_out = match reply {
+            crate::drm::DrmIoctlReply::Done { out_data, .. } => out_data,
+            other => panic!("unexpected addfb2 reply: {other:?}"),
+        };
+        let fb_id = u32::from_ne_bytes(af_out[0..4].try_into().unwrap());
+
+        let mode = DrmModeInfo::new(w as u16, h as u16, refresh_hz, true);
+        let mut cb = vec![0u8; CREATE_BLOB_SIZE + MODEINFO_SIZE];
+        cb[0..8].copy_from_slice(&0x2000u64.to_ne_bytes());
+        cb[8..12].copy_from_slice(&(MODEINFO_SIZE as u32).to_ne_bytes());
+        cb[CREATE_BLOB_SIZE..].copy_from_slice(&mode.to_bytes());
+        let reply = broker
+            .ioctl(
+                fh,
+                1000,
+                500,
+                drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+                0x1000,
+                CREATE_BLOB_SIZE as u32,
+                &cb,
+                &[],
+                None,
+            )
+            .unwrap();
+        let cb_out = match reply {
+            crate::drm::DrmIoctlReply::Done { out_data, .. } => out_data,
+            other => panic!("unexpected createpropblob reply: {other:?}"),
+        };
+        let mode_blob = u32::from_ne_bytes(cb_out[12..16].try_into().unwrap());
+
+        let conn = connector_id_for(output_idx);
+        let crtc = crtc_id_for(output_idx);
+        let plane = primary_plane_id_for(output_idx);
+        let objs: [u32; 3] = [conn, crtc, plane];
+        let counts: [u32; 3] = [1, 2, 10];
+        let props: [u32; 13] = [
+            PROP_CRTC_ID,
+            PROP_ACTIVE,
+            PROP_MODE_ID,
+            PROP_FB_ID,
+            PROP_CRTC_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+        ];
+        let vals: [u64; 13] = [
+            u64::from(crtc),
+            1,
+            u64::from(mode_blob),
+            u64::from(fb_id),
+            u64::from(crtc),
+            0,
+            0,
+            u64::from(w) << 16,
+            u64::from(h) << 16,
+            0,
+            0,
+            u64::from(w),
+            u64::from(h),
+        ];
+        let mut atom = vec![0u8; ATOMIC_SIZE];
+        atom[0..4].copy_from_slice(&DRM_MODE_ATOMIC_ALLOW_MODESET.to_ne_bytes());
+        atom[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
+        atom[8..16].copy_from_slice(&0x2000u64.to_ne_bytes());
+        atom[16..24].copy_from_slice(&0x3000u64.to_ne_bytes());
+        atom[24..32].copy_from_slice(&0x4000u64.to_ne_bytes());
+        atom[32..40].copy_from_slice(&0x5000u64.to_ne_bytes());
+        for o in objs {
+            atom.extend_from_slice(&o.to_ne_bytes());
+        }
+        for c in counts {
+            atom.extend_from_slice(&c.to_ne_bytes());
+        }
+        for p in props {
+            atom.extend_from_slice(&p.to_ne_bytes());
+        }
+        for v in vals {
+            atom.extend_from_slice(&v.to_ne_bytes());
+        }
+        let reply = broker
+            .ioctl(
+                fh,
+                1000,
+                500,
+                drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+                0x1000,
+                ATOMIC_SIZE as u32,
+                &atom,
+                &[],
+                None,
+            )
+            .unwrap();
+        match reply {
+            crate::drm::DrmIoctlReply::Done { result: 0, .. } => {}
+            other => panic!("unexpected atomic commit reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn full_shell_multi_monitor_excludes_stage_routes_crtcs_hotplugs_and_forwards_modesets() {
+        use crate::hw_display::{
+            DisplayConfigScope, K_CG_CONFIGURE_FOR_SESSION, K_CG_CONFIGURE_PERMANENTLY,
+            MockHostDisplayBackend,
+        };
+
+        let mock = Arc::new(MockHostDisplayBackend::new(vec![
+            make_mock_stage(99),
+            make_mock_builtin(1),
+            make_mock_external(2, 1280),
+        ]));
+
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let udev_rx = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_sock);
+
+        let presenter = KmsPresenter::spawn_on_stream_with_display_backend(
+            client_sock,
+            KmsPresenterConfig {
+                full_shell_mode: true,
+                sole_wm_mode: true,
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+            Some(mock.clone()),
+        )
+        .unwrap();
+
+        // 1) Startup synced only physical displays (2 outputs; "Waycompose Stage" excluded!).
+        let snaps = drm.lock().unwrap().shared().outputs_snapshot();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].display_id, 1);
+        assert_eq!(snaps[0].modes.len(), 2);
+        assert_eq!(snaps[1].display_id, 2);
+        assert_eq!(snaps[1].modes.len(), 2);
+
+        // Complete Wayland handshake; expect primary surface + secondary fullscreen surface!
+        let setup = server.advertise_globals_and_handshake_opts(6, false, None, None, None);
+
+        // Secondary surface creation messages arrive during bind_globals_and_create_window
+        // (captured in `setup` before primary ack_configure(42)).
+        let comp_id = server.compositor_id;
+        let wm_id = server.wm_base_id;
+        let primary_surf = server.surface_id.unwrap();
+        let cursor_surf = server.cursor_surface_id.unwrap();
+        let primary_xdg = server.xdg_surface_id.unwrap();
+        let mut sec_surface_id = None;
+        let mut sec_xdg_id = None;
+        let mut sec_toplevel_id = None;
+        let mut saw_fullscreen = false;
+        let mut observe = |obj: u32, op: u16, body: &[u8]| -> bool {
+            if Some(obj) == comp_id && op == REQ_COMPOSITOR_CREATE_SURFACE {
+                let id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+                if id != primary_surf && id != cursor_surf {
+                    sec_surface_id = Some(id);
+                }
+            } else if Some(obj) == wm_id && op == REQ_WM_BASE_GET_XDG_SURFACE {
+                let id = u32::from_ne_bytes(body[0..4].try_into().unwrap());
+                if id != primary_xdg {
+                    sec_xdg_id = Some(id);
+                }
+            } else if sec_xdg_id == Some(obj) && op == REQ_XDG_SURFACE_GET_TOPLEVEL {
+                sec_toplevel_id = Some(u32::from_ne_bytes(body[0..4].try_into().unwrap()));
+            } else if sec_toplevel_id == Some(obj) && op == REQ_TOPLEVEL_SET_FULLSCREEN {
+                saw_fullscreen = true;
+            } else if sec_surface_id == Some(obj) && op == REQ_SURFACE_COMMIT {
+                return true;
+            }
+            false
+        };
+        let mut saw_sec_commit = false;
+        for (obj, op, body, _) in &setup {
+            if observe(*obj, *op, body) {
+                saw_sec_commit = true;
+            }
+        }
+        if !saw_sec_commit {
+            let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+                observe(obj, op, body)
+            });
+        }
+        let sec_surf = sec_surface_id.expect("secondary wl_surface created");
+        let sec_xdg = sec_xdg_id.expect("secondary xdg_surface created");
+        let sec_top = sec_toplevel_id.expect("secondary xdg_toplevel created");
+        assert!(saw_fullscreen, "secondary surface must request borderless fullscreen");
+
+        // Configure secondary surface so it can accept frames.
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&wl_msg(sec_top, EVT_TOPLEVEL_CONFIGURE, &[1920, 1080, 0]));
+        cfg.extend_from_slice(&wl_msg(sec_xdg, EVT_XDG_SURFACE_CONFIGURE, &[77]));
+        server.send(&cfg);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == sec_xdg && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+        });
+
+        // Open DRM primary and enable ATOMIC.
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 1000, 500).unwrap();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut cap_buf = vec![0u8; 16];
+            cap_buf[0..8].copy_from_slice(&cap.to_ne_bytes());
+            cap_buf[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let _ = drm
+                .lock()
+                .unwrap()
+                .ioctl(
+                    fh,
+                    1000,
+                    500,
+                    drm_ioc(1, DRM_SET_CLIENT_CAP, 16),
+                    0x1000,
+                    0,
+                    &cap_buf,
+                    &[],
+                    None,
+                )
+                .unwrap();
+        }
+
+        // 2) Initial atomic modesets matching current host modes (2560x1600@60 & 3840x2160@60)
+        // must route frames to primary & secondary surfaces WITHOUT triggering redundant host reconfig!
+        commit_dumb_frame_on_output(&drm, fh, 0, 2560, 1600, 60);
+        let primary_surf = server.surface_id.unwrap();
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == primary_surf && op == REQ_SURFACE_COMMIT
+        });
+
+        commit_dumb_frame_on_output(&drm, fh, 1, 3840, 2160, 60);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == sec_surf && op == REQ_SURFACE_COMMIT
+        });
+        assert!(
+            mock.applied_layouts().is_empty(),
+            "matching boot modes must not redundantly reconfigure macOS displays"
+        );
+
+        // 3) Linux user changes DP-1 resolution/refresh to 2560x1440@120 -> forwarded to macOS
+        // with kCGConfigurePermanently (2) because sole_wm_mode == true!
+        commit_dumb_frame_on_output(&drm, fh, 1, 2560, 1440, 120);
+        let wm_base_id = server.wm_base_id.unwrap();
+        server.send(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[1234]));
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 1234
+        });
+
+        let applied = mock.applied_layouts();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].sole_wm_mode);
+        assert_eq!(applied[0].scope, DisplayConfigScope::Permanently);
+        assert_eq!(applied[0].cg_configure_option, K_CG_CONFIGURE_PERMANENTLY);
+        assert_eq!(applied[0].changes[0].display_id, 2);
+        assert_eq!(applied[0].changes[0].width, Some(2560));
+        assert_eq!(applied[0].changes[0].height, Some(1440));
+        assert_eq!(applied[0].changes[0].refresh_hz, Some(120));
+
+        // 4) Hotplug unplug DP-1 -> WakePipe fires, HOTPLUG=1 uevent sent, secondary surface destroyed!
+        assert!(mock.hotplug_disconnect(2));
+        let teardown = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == sec_surf && op == REQ_SURFACE_DESTROY
+        });
+        assert!(
+            teardown
+                .iter()
+                .any(|(obj, op, _, _)| *obj == sec_top && *op == REQ_TOPLEVEL_DESTROY),
+            "unplug must destroy secondary xdg_toplevel"
+        );
+        assert!(
+            teardown
+                .iter()
+                .any(|(obj, op, _, _)| *obj == sec_xdg && *op == REQ_XDG_SURFACE_DESTROY),
+            "unplug must destroy secondary xdg_surface"
+        );
+
+        let mut ubuf = [0u8; 4096];
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_rx.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
+        let (n, _) = wc_unix_ipc::recv_with_fds(udev_rx.as_fd(), &mut ubuf, 0).unwrap();
+        assert!(n > UDEV_MONITOR_HEADER_SIZE);
+        assert!(String::from_utf8_lossy(&ubuf[UDEV_MONITOR_HEADER_SIZE..n]).contains("HOTPLUG=1"));
+
+        let snaps_after = drm.lock().unwrap().shared().outputs_snapshot();
+        assert!(snaps_after[0].connected);
+        assert!(!snaps_after[1].connected);
+
+        presenter.stop();
+
+        // 5) Verify sole_wm_mode == false uses kCGConfigureForSession (1).
+        let mock_sess = Arc::new(MockHostDisplayBackend::new(vec![make_mock_builtin(10)]));
+        let drm2 = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev2 = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent2 = Arc::new(Mutex::new(UeventBroker::new()));
+        let (c2, s2) = UnixStream::pair().unwrap();
+        let mut srv2 = MockWlServer::new(s2);
+        let p2 = KmsPresenter::spawn_on_stream_with_display_backend(
+            c2,
+            KmsPresenterConfig {
+                full_shell_mode: true,
+                sole_wm_mode: false,
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm2),
+            evdev2,
+            uevent2,
+            Some(mock_sess.clone()),
+        )
+        .unwrap();
+        let _ = srv2.advertise_globals_and_handshake_opts(6, false, None, None, None);
+        let (fh2, _, _) = drm2.lock().unwrap().open(DrmNodeKind::Primary, 1000, 501).unwrap();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut cap_buf = vec![0u8; 16];
+            cap_buf[0..8].copy_from_slice(&cap.to_ne_bytes());
+            cap_buf[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let _ = drm2
+                .lock()
+                .unwrap()
+                .ioctl(
+                    fh2,
+                    1000,
+                    501,
+                    drm_ioc(1, DRM_SET_CLIENT_CAP, 16),
+                    0x1000,
+                    0,
+                    &cap_buf,
+                    &[],
+                    None,
+                )
+                .unwrap();
+        }
+        commit_dumb_frame_on_output(&drm2, fh2, 0, 1920, 1200, 60);
+        let wm2 = srv2.wm_base_id.unwrap();
+        srv2.send(&wl_msg(wm2, EVT_WM_BASE_PING, &[5555]));
+        let _ = srv2.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm2
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 5555
+        });
+
+        let applied2 = mock_sess.applied_layouts();
+        assert_eq!(applied2.len(), 1);
+        assert!(!applied2[0].sole_wm_mode);
+        assert_eq!(applied2[0].scope, DisplayConfigScope::ForSession);
+        assert_eq!(applied2[0].cg_configure_option, K_CG_CONFIGURE_FOR_SESSION);
+        p2.stop();
     }
 }
