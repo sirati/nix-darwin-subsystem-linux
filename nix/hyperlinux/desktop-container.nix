@@ -4325,7 +4325,9 @@ EOF
             exit 2
             ;;
         esac
+        host_path="$PATH"
         prepare_running_container_env
+        rot_rc=0
         rot_out="$(${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
           req="$1"
           mw=$(getprop persist.waydroid.multi_windows 2>/dev/null | tr -d "\r\n")
@@ -4368,8 +4370,8 @@ EOF
           wm user-rotation lock "$target" >/dev/null 2>&1 || true
           echo "Lepton rotation: locked to user_rotation=$target (base ''${w:-?}x''${h:-?})"
           echo "__WC_ROT_META__=$mw:$target"
-        ' _ "$rot_req")"
-        rot_rc=$?
+        ' _ "$rot_req")" || rot_rc=$?
+        export PATH="$host_path"
         printf '%s\n' "$rot_out" | grep -v '^__WC_ROT_META__=' || true
         rot_meta="$(printf '%s\n' "$rot_out" | sed -n 's/^__WC_ROT_META__=//p' | tail -n 1)"
         rot_mw="''${rot_meta%%:*}"
