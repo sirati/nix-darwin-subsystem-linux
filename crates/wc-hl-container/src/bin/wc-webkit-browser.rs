@@ -1594,14 +1594,18 @@ mod wayland {
         pub const WL_REGISTRY_BIND: u16 = 0;
         pub const WL_REGISTRY_EVT_GLOBAL: u16 = 0;
 
-        // wl_compositor
+        // wl_compositor / wl_region
         pub const WL_COMPOSITOR_CREATE_SURFACE: u16 = 0;
+        pub const WL_COMPOSITOR_CREATE_REGION: u16 = 1;
+        pub const WL_REGION_DESTROY: u16 = 0;
+        pub const WL_REGION_ADD: u16 = 1;
 
         // wl_surface
         pub const WL_SURFACE_DESTROY: u16 = 0;
         pub const WL_SURFACE_ATTACH: u16 = 1;
         pub const WL_SURFACE_DAMAGE: u16 = 2;
         pub const WL_SURFACE_FRAME: u16 = 3;
+        pub const WL_SURFACE_SET_OPAQUE_REGION: u16 = 4;
         pub const WL_SURFACE_COMMIT: u16 = 6;
         pub const WL_SURFACE_SET_BUFFER_SCALE: u16 = 8;
         pub const WL_SURFACE_DAMAGE_BUFFER: u16 = 9;
@@ -1630,19 +1634,31 @@ mod wayland {
 
         pub const XDG_SURFACE_DESTROY: u16 = 0;
         pub const XDG_SURFACE_GET_TOPLEVEL: u16 = 1;
+        pub const XDG_SURFACE_SET_WINDOW_GEOMETRY: u16 = 3;
         pub const XDG_SURFACE_ACK_CONFIGURE: u16 = 4;
         pub const XDG_SURFACE_EVT_CONFIGURE: u16 = 0;
 
         pub const XDG_TOPLEVEL_DESTROY: u16 = 0;
         pub const XDG_TOPLEVEL_SET_TITLE: u16 = 2;
         pub const XDG_TOPLEVEL_SET_APP_ID: u16 = 3;
+        pub const XDG_TOPLEVEL_RESIZE: u16 = 6;
+        pub const XDG_TOPLEVEL_SET_MIN_SIZE: u16 = 8;
         pub const XDG_TOPLEVEL_EVT_CONFIGURE: u16 = 0;
         pub const XDG_TOPLEVEL_EVT_CLOSE: u16 = 1;
 
+        pub const XDG_TOPLEVEL_RESIZE_EDGE_TOP: u32 = 1;
+        pub const XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM: u32 = 2;
+        pub const XDG_TOPLEVEL_RESIZE_EDGE_LEFT: u32 = 4;
+        pub const XDG_TOPLEVEL_RESIZE_EDGE_RIGHT: u32 = 8;
+
         // zxdg_decoration_manager_v1 / zxdg_toplevel_decoration_v1
         pub const ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION: u16 = 1;
+        pub const ZXDG_TOPLEVEL_DECORATION_DESTROY: u16 = 0;
         pub const ZXDG_TOPLEVEL_DECORATION_SET_MODE: u16 = 1;
+        pub const ZXDG_TOPLEVEL_DECORATION_EVT_CONFIGURE: u16 = 0;
         pub const ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE: u32 = 2;
+
+        pub const BTN_LEFT: u32 = 0x110;
 
         // wl_seat / wl_pointer / wl_keyboard
         pub const WL_SEAT_GET_POINTER: u16 = 0;
@@ -1949,6 +1965,8 @@ mod wayland {
         pending_width: u32,
         pending_height: u32,
         configured: bool,
+        needs_configure_commit: bool,
+        server_decorations: bool,
 
         slots: Vec<ShmSlot>,
         slot_width: u32,
@@ -2009,6 +2027,8 @@ mod wayland {
                 pending_width: initial_width.max(320),
                 pending_height: initial_height.max(240),
                 configured: false,
+                needs_configure_commit: false,
+                server_decorations: false,
                 slots: Vec::new(),
                 slot_width: 0,
                 slot_height: 0,
@@ -2054,6 +2074,15 @@ mod wayland {
             self.configured
         }
 
+        pub fn needs_configure_commit(&self) -> bool {
+            self.needs_configure_commit
+        }
+
+        #[cfg(test)]
+        pub fn has_server_decorations(&self) -> bool {
+            self.server_decorations
+        }
+
         #[cfg(test)]
         pub fn has_dmabuf(&self) -> bool {
             self.dmabuf_id.is_some()
@@ -2073,15 +2102,32 @@ mod wayland {
             let mut rest = data;
             let mut attached = fds;
             while !rest.is_empty() {
-                let n = wc_unix_ipc::send_with_fds(self.stream.as_fd(), rest, attached)?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "short write to wayland socket",
-                    ));
+                match wc_unix_ipc::send_with_fds(self.stream.as_fd(), rest, attached) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "short write to wayland socket",
+                        ));
+                    }
+                    Ok(n) => {
+                        rest = &rest[n..];
+                        attached = &[];
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let mut entries = [wc_unix_ipc::PollEntry::new(
+                            self.stream.as_fd(),
+                            libc::POLLOUT,
+                        )];
+                        let ready = wc_unix_ipc::poll_fds(&mut entries, 500)?;
+                        if ready == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out writing to wayland socket",
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
-                rest = &rest[n..];
-                attached = &[];
             }
             Ok(())
         }
@@ -2202,6 +2248,7 @@ mod wayland {
 
             self.set_app_id(APP_ID)?;
             self.set_title("WebKit Browser")?;
+            self.set_min_size(320, 240)?;
 
             if let Some(dec_mgr) = self.decoration_mgr_id {
                 let dec_id = self.alloc_id();
@@ -2216,6 +2263,9 @@ mod wayland {
                     &[opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE],
                 )?;
                 self.decoration_id = Some(dec_id);
+                self.server_decorations = true;
+            } else {
+                self.server_decorations = false;
             }
 
             if self.compositor_version >= 3 && self.buffer_scale > 1 {
@@ -2243,6 +2293,46 @@ mod wayland {
             w.put_string(app_id);
             let frame = w.finish(self.xdg_toplevel_id, opcodes::XDG_TOPLEVEL_SET_APP_ID)?;
             self.send_bytes(&frame, &[])
+        }
+
+        pub fn set_min_size(&self, width: i32, height: i32) -> io::Result<()> {
+            let mut w = WireWriter::new();
+            w.put_i32(width.max(0));
+            w.put_i32(height.max(0));
+            let frame = w.finish(self.xdg_toplevel_id, opcodes::XDG_TOPLEVEL_SET_MIN_SIZE)?;
+            self.send_bytes(&frame, &[])
+        }
+
+        fn set_window_geometry(&self, x: i32, y: i32, width: i32, height: i32) -> io::Result<()> {
+            let mut w = WireWriter::new();
+            w.put_i32(x);
+            w.put_i32(y);
+            w.put_i32(width.max(1));
+            w.put_i32(height.max(1));
+            let frame = w.finish(self.xdg_surface_id, opcodes::XDG_SURFACE_SET_WINDOW_GEOMETRY)?;
+            self.send_bytes(&frame, &[])
+        }
+
+        fn set_opaque_region(&mut self, width: i32, height: i32) -> io::Result<()> {
+            let region_id = self.alloc_id();
+            self.send_simple(
+                self.compositor_id,
+                opcodes::WL_COMPOSITOR_CREATE_REGION,
+                &[region_id],
+            )?;
+            let mut rw = WireWriter::new();
+            rw.put_i32(0);
+            rw.put_i32(0);
+            rw.put_i32(width.max(1));
+            rw.put_i32(height.max(1));
+            let add_frame = rw.finish(region_id, opcodes::WL_REGION_ADD)?;
+            self.send_bytes(&add_frame, &[])?;
+            self.send_simple(
+                self.surface_id,
+                opcodes::WL_SURFACE_SET_OPAQUE_REGION,
+                &[region_id],
+            )?;
+            self.send_simple(region_id, opcodes::WL_REGION_DESTROY, &[])
         }
 
         /// Optional zero-copy DMA-BUF / IOSurface buffer import when the compositor
@@ -2340,6 +2430,8 @@ mod wayland {
             let buffer_id = self.slots[slot_idx].buffer_id;
             self.slots[slot_idx].busy = true;
 
+            self.set_window_geometry(0, 0, logical_w as i32, logical_h as i32)?;
+            self.set_opaque_region(logical_w as i32, logical_h as i32)?;
             if self.compositor_version >= 3 {
                 self.send_simple(
                     self.surface_id,
@@ -2371,6 +2463,7 @@ mod wayland {
                 self.frame_cb_id = Some(cb_id);
             }
             self.send_simple(self.surface_id, opcodes::WL_SURFACE_COMMIT, &[])?;
+            self.needs_configure_commit = false;
             Ok(true)
         }
 
@@ -2523,11 +2616,22 @@ mod wayland {
                 self.logical_width = self.pending_width;
                 self.logical_height = self.pending_height;
                 self.configured = true;
+                self.needs_configure_commit = true;
                 out.push(WaylandEvent::Configured {
                     width: self.logical_width,
                     height: self.logical_height,
                     scale: self.buffer_scale,
                 });
+                return Ok(());
+            }
+
+            if Some(raw.object_id) == self.decoration_id
+                && raw.opcode == opcodes::ZXDG_TOPLEVEL_DECORATION_EVT_CONFIGURE
+            {
+                let mut r = WireReader::new(&raw.payload);
+                let mode = r.get_u32()?;
+                self.server_decorations =
+                    mode == opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE;
                 return Ok(());
             }
 
@@ -2642,13 +2746,42 @@ mod wayland {
                     }
                     opcodes::WL_POINTER_EVT_BUTTON => {
                         let mut r = WireReader::new(&raw.payload);
-                        let _serial = r.get_u32()?;
+                        let serial = r.get_u32()?;
                         let _time = r.get_u32()?;
                         let button = r.get_u32()?;
                         let state = r.get_u32()?;
+                        let pressed = state == 1;
+                        if pressed
+                            && button == opcodes::BTN_LEFT
+                            && !self.server_decorations
+                            && let Some(seat_id) = self.seat_id
+                        {
+                            let border = 5.0;
+                            let w = f64::from(self.logical_width);
+                            let h = f64::from(self.logical_height);
+                            let mut edges = 0u32;
+                            if self.pointer_x < border {
+                                edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
+                            } else if self.pointer_x >= (w - border).max(0.0) {
+                                edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
+                            }
+                            if self.pointer_y < border {
+                                edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_TOP;
+                            } else if self.pointer_y >= (h - border).max(0.0) {
+                                edges |= opcodes::XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
+                            }
+                            if edges != 0 {
+                                self.send_simple(
+                                    self.xdg_toplevel_id,
+                                    opcodes::XDG_TOPLEVEL_RESIZE,
+                                    &[seat_id, serial, edges],
+                                )?;
+                                return Ok(());
+                            }
+                        }
                         out.push(WaylandEvent::PointerButton {
                             button,
-                            pressed: state == 1,
+                            pressed,
                             x: self.pointer_x,
                             y: self.pointer_y,
                         });
@@ -2745,6 +2878,9 @@ mod wayland {
             for slot in std::mem::take(&mut self.slots) {
                 let _ = self.send_simple(slot.buffer_id, opcodes::WL_BUFFER_DESTROY, &[]);
                 let _ = self.send_simple(slot.pool_id, opcodes::WL_SHM_POOL_DESTROY, &[]);
+            }
+            if let Some(dec_id) = self.decoration_id.take() {
+                let _ = self.send_simple(dec_id, opcodes::ZXDG_TOPLEVEL_DECORATION_DESTROY, &[]);
             }
             if self.xdg_toplevel_id != 0 {
                 let _ = self.send_simple(self.xdg_toplevel_id, opcodes::XDG_TOPLEVEL_DESTROY, &[]);
@@ -3517,6 +3653,7 @@ mod macos_webkit {
                     let _: () = msg_send![&*tab.view, setFrame: content_rect];
                 }
             }
+            *self.composite_dirty.borrow_mut() = true;
             self.mark_both_dirty();
         }
 
@@ -4320,7 +4457,11 @@ fn maybe_present(
     controller: &BrowserController,
     engine: &mut dyn BrowserEngine,
 ) -> io::Result<()> {
-    if !wl.is_configured() || !engine.is_dirty() || wl.frame_pending() {
+    if !wl.is_configured() {
+        return Ok(());
+    }
+    let must_commit_configure = wl.needs_configure_commit();
+    if !must_commit_configure && (!engine.is_dirty() || wl.frame_pending()) {
         return Ok(());
     }
     let chrome_h = controller.chrome_height;
@@ -4328,6 +4469,36 @@ fn maybe_present(
         engine.composite_argb(buf, pw, ph, chrome_h, scale)
     })?;
     Ok(())
+}
+
+fn connect_wayland_with_retry(
+    socket_path: &Path,
+    width: u32,
+    height: u32,
+    scale: u32,
+) -> io::Result<wayland::WaylandClient> {
+    let mut last_err = None;
+    for attempt in 0..10u32 {
+        match wayland::WaylandClient::connect(socket_path, width, height, scale) {
+            Ok(client) => return Ok(client),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && attempt < 9 =>
+            {
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            "failed to connect to wayland compositor",
+        )
+    }))
 }
 
 fn run(cfg: CliConfig) -> io::Result<()> {
@@ -4339,7 +4510,7 @@ fn run(cfg: CliConfig) -> io::Result<()> {
         xdg_runtime.as_deref(),
     );
 
-    let mut wl = wayland::WaylandClient::connect(&socket_path, cfg.width, cfg.height, cfg.scale)?;
+    let mut wl = connect_wayland_with_retry(&socket_path, cfg.width, cfg.height, cfg.scale)?;
     wl.set_nonblocking(true)?;
 
     let store = PersistenceStore::new(cfg.data_dir.clone());
@@ -5220,6 +5391,310 @@ mod tests {
         assert!(saw_scroll, "expected PointerScroll event");
         assert!(saw_pinch, "expected PinchScale event");
         assert!(saw_ctrl_t, "expected Ctrl+T Key event");
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn gnome_no_decoration_manager_acks_configure_sets_geometry_and_commits_rw_shm_even_when_clean()
+    {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut rx = Vec::new();
+            let mut buf = [0u8; 4096];
+            while rx.len() < 24 {
+                let (n, _) =
+                    wc_unix_ipc::recv_with_fds(server_sock.as_fd(), &mut buf, 8).unwrap();
+                rx.extend_from_slice(&buf[..n]);
+            }
+            let reg_id = u32::from_le_bytes(rx[8..12].try_into().unwrap());
+            let sync_id = u32::from_le_bytes(rx[20..24].try_into().unwrap());
+
+            // GNOME Mutter style: NO zxdg_decoration_manager_v1 advertised!
+            server_send_global(&server_sock, reg_id, 1, "wl_compositor", 4);
+            server_send_global(&server_sock, reg_id, 2, "wl_shm", 1);
+            server_send_global(&server_sock, reg_id, 3, "xdg_wm_base", 2);
+            server_send_global(&server_sock, reg_id, 4, "wl_seat", 5);
+            server_send_msg(
+                &server_sock,
+                sync_id,
+                wayland::opcodes::WL_CALLBACK_EVT_DONE,
+                &0u32.to_le_bytes(),
+            );
+
+            let mut seat_id = 0u32;
+            let mut surface_id = 0u32;
+            let mut xdg_surface_id = 0u32;
+            let mut xdg_toplevel_id = 0u32;
+            let mut saw_min_size = None;
+            let mut saw_initial_commit = false;
+            let mut stream_buf = Vec::new();
+            while !saw_initial_commit {
+                let (n, _) =
+                    wc_unix_ipc::recv_with_fds(server_sock.as_fd(), &mut buf, 16).unwrap();
+                stream_buf.extend_from_slice(&buf[..n]);
+                while stream_buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(stream_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(stream_buf[4..8].try_into().unwrap());
+                    let sz = (w1 >> 16) as usize;
+                    let op = (w1 & 0xFFFF) as u16;
+                    if stream_buf.len() < sz {
+                        break;
+                    }
+                    let payload = stream_buf[8..sz].to_vec();
+                    stream_buf.drain(..sz);
+
+                    if obj == reg_id && op == wayland::opcodes::WL_REGISTRY_BIND {
+                        let mut r = wayland::WireReader::new(&payload);
+                        let _name = r.get_u32().unwrap();
+                        let iface = r.get_string().unwrap();
+                        let _ver = r.get_u32().unwrap();
+                        let new_id = r.get_u32().unwrap();
+                        if iface == "wl_seat" {
+                            seat_id = new_id;
+                        }
+                    } else if op == wayland::opcodes::WL_COMPOSITOR_CREATE_SURFACE
+                        && surface_id == 0
+                    {
+                        surface_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    } else if op == wayland::opcodes::XDG_WM_BASE_GET_XDG_SURFACE
+                        && xdg_surface_id == 0
+                    {
+                        xdg_surface_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    } else if obj == xdg_surface_id
+                        && op == wayland::opcodes::XDG_SURFACE_GET_TOPLEVEL
+                    {
+                        xdg_toplevel_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    } else if obj == xdg_toplevel_id
+                        && op == wayland::opcodes::XDG_TOPLEVEL_SET_MIN_SIZE
+                    {
+                        let mut r = wayland::WireReader::new(&payload);
+                        saw_min_size = Some((r.get_i32().unwrap(), r.get_i32().unwrap()));
+                    } else if obj == surface_id && op == wayland::opcodes::WL_SURFACE_COMMIT {
+                        saw_initial_commit = true;
+                    }
+                }
+            }
+            assert_eq!(saw_min_size, Some((320, 240)));
+
+            // Advertise pointer capability + send GNOME's typical initial 0x0 configure!
+            server_send_msg(
+                &server_sock,
+                seat_id,
+                wayland::opcodes::WL_SEAT_EVT_CAPABILITIES,
+                &wayland::opcodes::WL_SEAT_CAP_POINTER.to_le_bytes(),
+            );
+            let mut cw = wayland::WireWriter::new();
+            cw.put_i32(0);
+            cw.put_i32(0);
+            cw.put_u32(0);
+            let cframe = cw
+                .finish(xdg_toplevel_id, wayland::opcodes::XDG_TOPLEVEL_EVT_CONFIGURE)
+                .unwrap();
+            let _ = wc_unix_ipc::send_with_fds(server_sock.as_fd(), &cframe, &[]).unwrap();
+            server_send_msg(
+                &server_sock,
+                xdg_surface_id,
+                wayland::opcodes::XDG_SURFACE_EVT_CONFIGURE,
+                &7u32.to_le_bytes(),
+            );
+
+            // Expect ack_configure(7), RW-mappable shm pools, set_window_geometry(0,0,1280,800),
+            // opaque region, attach, and commit!
+            let mut pointer_id = 0u32;
+            let mut saw_ack = false;
+            let mut saw_geometry = None;
+            let mut saw_opaque = false;
+            let mut saw_attach = false;
+            let mut saw_commit = false;
+            let mut shm_fds = Vec::new();
+            while !(saw_ack
+                && saw_geometry.is_some()
+                && saw_opaque
+                && saw_attach
+                && saw_commit
+                && shm_fds.len() >= 2
+                && pointer_id != 0)
+            {
+                let (n, rfds) =
+                    wc_unix_ipc::recv_with_fds(server_sock.as_fd(), &mut buf, 16).unwrap();
+                stream_buf.extend_from_slice(&buf[..n]);
+                shm_fds.extend(rfds);
+                while stream_buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(stream_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(stream_buf[4..8].try_into().unwrap());
+                    let sz = (w1 >> 16) as usize;
+                    let op = (w1 & 0xFFFF) as u16;
+                    if stream_buf.len() < sz {
+                        break;
+                    }
+                    let payload = stream_buf[8..sz].to_vec();
+                    stream_buf.drain(..sz);
+
+                    if obj == seat_id && op == wayland::opcodes::WL_SEAT_GET_POINTER {
+                        pointer_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    } else if obj == xdg_surface_id
+                        && op == wayland::opcodes::XDG_SURFACE_ACK_CONFIGURE
+                        && u32::from_le_bytes(payload[0..4].try_into().unwrap()) == 7
+                    {
+                        saw_ack = true;
+                    } else if obj == xdg_surface_id
+                        && op == wayland::opcodes::XDG_SURFACE_SET_WINDOW_GEOMETRY
+                    {
+                        let mut r = wayland::WireReader::new(&payload);
+                        saw_geometry = Some((
+                            r.get_i32().unwrap(),
+                            r.get_i32().unwrap(),
+                            r.get_i32().unwrap(),
+                            r.get_i32().unwrap(),
+                        ));
+                    } else if obj == surface_id
+                        && op == wayland::opcodes::WL_SURFACE_SET_OPAQUE_REGION
+                    {
+                        saw_opaque = true;
+                    } else if obj == surface_id && op == wayland::opcodes::WL_SURFACE_ATTACH {
+                        saw_attach = true;
+                    } else if obj == surface_id
+                        && op == wayland::opcodes::WL_SURFACE_COMMIT
+                        && saw_attach
+                    {
+                        saw_commit = true;
+                    }
+                }
+            }
+            assert_eq!(saw_geometry, Some((0, 0, 1280, 800)));
+
+            // Verify EVERY wl_shm fd can be mmap'd PROT_READ | PROT_WRITE, MAP_SHARED
+            // (matching libwayland-server's wl_shm.create_pool validation).
+            for fd in &shm_fds {
+                // SAFETY: Valid received SHM file descriptor; mapping one page to verify RW access.
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        4096,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        fd.as_raw_fd(),
+                        0,
+                    )
+                };
+                assert_ne!(
+                    ptr,
+                    libc::MAP_FAILED,
+                    "wl_shm.create_pool fd must be RW-mappable: {}",
+                    io::Error::last_os_error()
+                );
+                // SAFETY: `ptr` was mapped with length 4096 above.
+                unsafe {
+                    libc::munmap(ptr, 4096);
+                }
+            }
+
+            // Send pointer enter + left click on outer left border (x=2.0, y=200.0) ->
+            // under GNOME CSD mode (!server_decorations), client emits xdg_toplevel.resize(LEFT)!
+            let mut pe = wayland::WireWriter::new();
+            pe.put_u32(1);
+            pe.put_u32(surface_id);
+            pe.put_i32(2 * 256);
+            pe.put_i32(200 * 256);
+            let pe_frame = pe
+                .finish(pointer_id, wayland::opcodes::WL_POINTER_EVT_ENTER)
+                .unwrap();
+            let _ = wc_unix_ipc::send_with_fds(server_sock.as_fd(), &pe_frame, &[]).unwrap();
+
+            let mut pb = wayland::WireWriter::new();
+            pb.put_u32(99); // serial
+            pb.put_u32(10); // time
+            pb.put_u32(wayland::opcodes::BTN_LEFT);
+            pb.put_u32(1); // pressed
+            let pb_frame = pb
+                .finish(pointer_id, wayland::opcodes::WL_POINTER_EVT_BUTTON)
+                .unwrap();
+            let _ = wc_unix_ipc::send_with_fds(server_sock.as_fd(), &pb_frame, &[]).unwrap();
+
+            let mut saw_resize = None;
+            while saw_resize.is_none() {
+                let (n, _) =
+                    wc_unix_ipc::recv_with_fds(server_sock.as_fd(), &mut buf, 8).unwrap();
+                stream_buf.extend_from_slice(&buf[..n]);
+                while stream_buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(stream_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(stream_buf[4..8].try_into().unwrap());
+                    let sz = (w1 >> 16) as usize;
+                    let op = (w1 & 0xFFFF) as u16;
+                    if stream_buf.len() < sz {
+                        break;
+                    }
+                    let payload = stream_buf[8..sz].to_vec();
+                    stream_buf.drain(..sz);
+                    if obj == xdg_toplevel_id && op == wayland::opcodes::XDG_TOPLEVEL_RESIZE {
+                        let mut r = wayland::WireReader::new(&payload);
+                        saw_resize = Some((
+                            r.get_u32().unwrap(),
+                            r.get_u32().unwrap(),
+                            r.get_u32().unwrap(),
+                        ));
+                    }
+                }
+            }
+            assert_eq!(
+                saw_resize,
+                Some((seat_id, 99, wayland::opcodes::XDG_TOPLEVEL_RESIZE_EDGE_LEFT))
+            );
+        });
+
+        let mut wl = wayland::WaylandClient::from_stream(client_sock, 1280, 800, 1).unwrap();
+        assert!(!wl.has_server_decorations());
+        wl.set_nonblocking(true).unwrap();
+
+        let (controller, _) = BrowserController::new(
+            "about:blank".to_string(),
+            SearchEngine::DuckDuckGo,
+            None,
+        );
+        let mut engine = mock_engine::MockBrowserEngine::new(1280, 800, DEFAULT_CHROME_HEIGHT, 1);
+        // Clear engine dirty bit to prove maybe_present STILL commits after configure!
+        let mut scratch = vec![0u8; 1280 * 800 * 4];
+        assert!(engine.composite_argb(&mut scratch, 1280, 800, DEFAULT_CHROME_HEIGHT, 1));
+        assert!(!engine.is_dirty());
+
+        let mut configured = false;
+        for _ in 0..10 {
+            let mut entries = [wc_unix_ipc::PollEntry::new(wl.as_fd(), libc::POLLIN)];
+            if wc_unix_ipc::poll_fds(&mut entries, 500).unwrap() == 0 {
+                break;
+            }
+            let evs = wl.dispatch_nonblocking().unwrap();
+            if evs
+                .iter()
+                .any(|e| matches!(e, wayland::WaylandEvent::Configured { .. }))
+            {
+                configured = true;
+                break;
+            }
+        }
+        assert!(configured);
+        assert_eq!(wl.width(), 1280);
+        assert_eq!(wl.height(), 800);
+        assert!(wl.needs_configure_commit());
+
+        maybe_present(&mut wl, &controller, &mut engine).unwrap();
+        assert!(!wl.needs_configure_commit());
+
+        // Pump pointer border click so client emits xdg_toplevel.resize;
+        // once the server verifies resize it closes the test socket cleanly.
+        for _ in 0..10 {
+            let mut entries = [wc_unix_ipc::PollEntry::new(wl.as_fd(), libc::POLLIN)];
+            if wc_unix_ipc::poll_fds(&mut entries, 200).unwrap() == 0 {
+                break;
+            }
+            match wl.dispatch_nonblocking() {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("unexpected wayland dispatch error: {e}"),
+            }
+        }
 
         server.join().unwrap();
     }

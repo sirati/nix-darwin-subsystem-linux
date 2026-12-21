@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "常に維持",
   "notify.perms.summary": "WaycomposeにmacOSの権限が必要です",
   "notify.perms.body": "{helper} に次のmacOS権限が不足しています: {perms}。下のボタンからmacOSシステム設定を開いてください。",
-  "notify.perms.open_manager": "macOSアプリマネージャーを開く"
+  "notify.perms.open_manager": "macOSアプリマネージャーを開く",
+  "manager.tab.apps": "アプリ",
+  "manager.tab.permissions": "権限",
+  "perm.checklist_title": "macOS 権限チェックリスト",
+  "perm.checklist_missing_count": "不足: {count}件",
+  "perm.badge.granted": "[OK] 許可済み",
+  "perm.badge.missing": "[!] 未許可",
+  "perm.btn.open_settings": "設定を開く",
+  "perm.restart_hint": "一部の権限（画面収録やカメラなど）は、許可後にハードウェアヘルパーの再起動が必要な場合があります。",
+  "perm.btn.restart_helper": "ハードウェアヘルパーを再起動",
+  "perm.restart_confirm_title": "ハードウェアヘルパーを再起動しますか？",
+  "perm.restart_confirm_msg": "Waycompose ハードウェアヘルパーを再起動しますか？アクティブな macOS ウィンドウキャプチャとカメラストリームは一時的に再接続されます。",
+  "perm.btn.confirm_restart": "再起動を確認",
+  "perm.btn.cancel": "キャンセル",
+  "perm.restarting_status": "ハードウェアヘルパーを再起動中...",
+  "perm.restarted_status": "ハードウェアヘルパーが再接続され、権限が更新されました。",
+  "perm.restart_failed_status": "ハードウェアヘルパーを再起動できませんでした"
 }

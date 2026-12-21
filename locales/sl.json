@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Vedno ohrani",
   "notify.perms.summary": "Waycompose potrebuje dovoljenja macOS",
   "notify.perms.body": "Manjkajo dovoljenja macOS za {helper}: {perms}. Kliknite spodaj, da odprete Sistemske nastavitve macOS.",
-  "notify.perms.open_manager": "Odpri upravitelj aplikacij macOS"
+  "notify.perms.open_manager": "Odpri upravitelj aplikacij macOS",
+  "manager.tab.apps": "Aplikacije",
+  "manager.tab.permissions": "Dovoljenja",
+  "perm.checklist_title": "Seznam dovoljenj macOS",
+  "perm.checklist_missing_count": "Manjka: {count}",
+  "perm.badge.granted": "[OK] Odobreno",
+  "perm.badge.missing": "[!] Manjka",
+  "perm.btn.open_settings": "Odpri nastavitve",
+  "perm.restart_hint": "Nekatera dovoljenja (npr. Snemanje zaslona ali Kamera) lahko po odobritvi zahtevajo ponovni zagon pomočnika strojne opreme.",
+  "perm.btn.restart_helper": "Znova zaženi pomočnika",
+  "perm.restart_confirm_title": "Znova zagnati pomočnika strojne opreme?",
+  "perm.restart_confirm_msg": "Znova zagnati Waycompose Hardware Helper? Aktivni zajemi oken macOS in pretoki kamere se bodo na kratko znova povezali.",
+  "perm.btn.confirm_restart": "Potrdi ponovni zagon",
+  "perm.btn.cancel": "Prekliči",
+  "perm.restarting_status": "Ponovni zagon pomočnika strojne opreme...",
+  "perm.restarted_status": "Pomočnik strojne opreme znova povezan. Dovoljenja osvežena.",
+  "perm.restart_failed_status": "Pomočnika strojne opreme ni bilo mogoče znova zagnati"
 }

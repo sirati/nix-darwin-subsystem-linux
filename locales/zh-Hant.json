@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "一律保留",
   "notify.perms.summary": "Waycompose 需要 macOS 權限",
   "notify.perms.body": "{helper} 缺少 macOS 權限：{perms}。請點選下方動作以開啟 macOS 系統設定。",
-  "notify.perms.open_manager": "開啟 macOS 應用程式管理員"
+  "notify.perms.open_manager": "開啟 macOS 應用程式管理員",
+  "manager.tab.apps": "應用程式",
+  "manager.tab.permissions": "權限",
+  "perm.checklist_title": "macOS 權限檢查清單",
+  "perm.checklist_missing_count": "缺少 {count} 項",
+  "perm.badge.granted": "[OK] 已授權",
+  "perm.badge.missing": "[!] 未授權",
+  "perm.btn.open_settings": "開啟設定",
+  "perm.restart_hint": "部分權限（例如螢幕錄製或相機）在授權後可能需要重新啟動硬體助手才會生效。",
+  "perm.btn.restart_helper": "重新啟動硬體助手",
+  "perm.restart_confirm_title": "重新啟動硬體助手？",
+  "perm.restart_confirm_msg": "確定要重新啟動 Waycompose 硬體助手嗎？使用中的 macOS 視窗擷取與相機串流將短暫重新連線。",
+  "perm.btn.confirm_restart": "確認重新啟動",
+  "perm.btn.cancel": "取消",
+  "perm.restarting_status": "正在重新啟動硬體助手...",
+  "perm.restarted_status": "硬體助手已重新連線，權限已更新。",
+  "perm.restart_failed_status": "無法重新啟動硬體助手"
 }

@@ -2048,6 +2048,11 @@ pub trait SidecarProvider: Send + Sync + 'static {
     fn set_focus_sync_hosted_pid(&self, _pid: i32, _target: Option<&str>) -> Result<(), String> {
         Ok(())
     }
+
+    /// Request a graceful self-restart of `WaycomposeHardwareHelper.app`.
+    fn restart_helper(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Bind a `0600` Unix domain socket for the TCC sidecar helper.
@@ -2932,6 +2937,22 @@ fn handle_sidecar_connection<P: SidecarProvider>(
                     break;
                 }
             }
+            "restart_helper" => {
+                match provider.restart_helper() {
+                    Ok(()) => {
+                        let _ = write_json_line(&writer, "{\"ok\":true,\"restarting\":true}");
+                        if let Some(ref sd) = shutdown {
+                            sd.shutdown();
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        if write_json_line(&writer, &encode_err_json(&e)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             "shutdown" => {
                 let _ = write_json_line(&writer, "{\"ok\":true}");
                 if let Some(ref sd) = shutdown {
@@ -3124,6 +3145,9 @@ fn run_accept_loop<P: SidecarProvider>(
     listener.set_nonblocking(true)?;
     let loc_hub = Arc::new(LocationHub::new(Arc::clone(&provider)));
     let ax_hub = Arc::new(AxEventHub::new(Arc::clone(&provider)));
+    let active_clients: Arc<Mutex<BTreeMap<u64, UnixStream>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let next_client_id = AtomicU64::new(1);
 
     #[cfg(target_os = "macos")]
     let vnode_watcher = match socket_path {
@@ -3184,16 +3208,38 @@ fn run_accept_loop<P: SidecarProvider>(
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
+                        let cid = next_client_id.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(closer) = stream.try_clone() {
+                            active_clients
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(cid, closer);
+                        }
+                        let clients_ref = Arc::clone(&active_clients);
                         let prov = Arc::clone(&provider);
                         let hub = Arc::clone(&loc_hub);
                         let axh = Arc::clone(&ax_hub);
                         let sd = shutdown_handle.clone();
                         let _ = thread::Builder::new()
                             .name("wc-hw-helper-conn".to_string())
-                            .spawn(move || handle_sidecar_connection(stream, prov, hub, axh, Some(sd)));
+                            .spawn(move || {
+                                handle_sidecar_connection(stream, prov, hub, axh, Some(sd));
+                                clients_ref
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&cid);
+                            });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
+                        let remaining: Vec<UnixStream> = std::mem::take(
+                            &mut *active_clients.lock().unwrap_or_else(|e| e.into_inner()),
+                        )
+                        .into_values()
+                        .collect();
+                        for s in remaining {
+                            let _ = s.shutdown(Shutdown::Both);
+                        }
                         loc_hub.stop_all();
                         ax_hub.stop_all();
                         return Err(e);
@@ -3201,6 +3247,14 @@ fn run_accept_loop<P: SidecarProvider>(
                 }
             }
         }
+    }
+    let remaining: Vec<UnixStream> = std::mem::take(
+        &mut *active_clients.lock().unwrap_or_else(|e| e.into_inner()),
+    )
+    .into_values()
+    .collect();
+    for s in remaining {
+        let _ = s.shutdown(Shutdown::Both);
     }
     loc_hub.stop_all();
     ax_hub.stop_all();
@@ -3392,6 +3446,318 @@ pub fn default_socket_path_for_bus(system_bus_path: &Path) -> PathBuf {
     }
 }
 
+/// Exclusive non-blocking `flock` guard preventing duplicate launches of
+/// `WaycomposeHardwareHelper.app` for the same sidecar socket.
+pub struct HelperLaunchLock {
+    _file: std::fs::File,
+}
+
+/// Path to the sidecar launch lockfile paired with `socket_path`.
+pub fn helper_launch_lock_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".launch.lock");
+    PathBuf::from(os)
+}
+
+/// Path to the sidecar PID file paired with `socket_path`.
+pub fn helper_pid_file_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".pid");
+    PathBuf::from(os)
+}
+
+/// Try to acquire an exclusive non-blocking `flock` on `<socket_path>.launch.lock`.
+/// Returns `Ok(None)` when another supervisor or launcher already holds the lock.
+pub fn try_acquire_helper_launch_lock(socket_path: &Path) -> io::Result<Option<HelperLaunchLock>> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = helper_launch_lock_path(socket_path);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+    // SAFETY: `file` is a valid open file descriptor; `LOCK_EX | LOCK_NB` is non-blocking.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(Some(HelperLaunchLock { _file: file }))
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// Record the current helper PID alongside `socket_path` (`0600`).
+pub fn write_helper_pid_file(socket_path: &Path) {
+    let pid_path = helper_pid_file_path(socket_path);
+    if std::fs::write(&pid_path, format!("{}\n", std::process::id())).is_ok() {
+        let _ = std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Remove `<socket_path>.pid` only if it still points to the current process.
+pub fn remove_helper_pid_file_if_owned(socket_path: &Path) {
+    let pid_path = helper_pid_file_path(socket_path);
+    if let Ok(raw) = std::fs::read_to_string(&pid_path)
+        && raw.trim().parse::<u32>().ok() == Some(std::process::id())
+    {
+        let _ = std::fs::remove_file(&pid_path);
+    }
+}
+
+/// Check whether the PID recorded in `<socket_path>.pid` is still alive.
+pub fn is_helper_pid_alive(socket_path: &Path) -> bool {
+    let pid_path = helper_pid_file_path(socket_path);
+    let Ok(raw) = std::fs::read_to_string(&pid_path) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<i32>() else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks process existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+/// Probe whether a same-UID sidecar helper is currently listening and answering `ping`.
+pub fn is_sidecar_socket_responsive(socket_path: &Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    if verify_peer_same_uid(&stream).is_err() {
+        return false;
+    }
+    let timeout = Some(Duration::from_millis(500));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if stream.write_all(b"{\"op\":\"ping\"}\n").is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(n) if n > 0 => mini_json::parse(line.trim())
+            .and_then(|v| v.get("ok").and_then(JsonValue::as_bool))
+            == Some(true),
+        _ => false,
+    }
+}
+
+/// Resolve the macOS `WaycomposeHardwareHelper.app` bundle path from env or default location.
+pub fn resolve_helper_app_path() -> Option<PathBuf> {
+    std::env::var(HW_HELPER_APP_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join("Library/Application Support/Waycompose/WaycomposeHardwareHelper.app")
+            })
+        })
+}
+
+/// Spawn `WaycomposeHardwareHelper.app` via `/usr/bin/open` on macOS.
+#[cfg(target_os = "macos")]
+pub fn launch_macos_helper_app(socket_path: &Path) -> bool {
+    let Some(app_path) = resolve_helper_app_path() else {
+        return false;
+    };
+    if !app_path.exists() {
+        return false;
+    }
+    std::process::Command::new("/usr/bin/open")
+        .arg("-g")
+        .arg("-n")
+        .arg(&app_path)
+        .arg("--args")
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// No-op launcher on non-macOS hosts.
+#[cfg(not(target_os = "macos"))]
+pub fn launch_macos_helper_app(_socket_path: &Path) -> bool {
+    false
+}
+
+/// Guard owning the 0%-idle-CPU background auto-relaunch supervisor thread for
+/// `WaycomposeHardwareHelper.app`.
+pub struct HelperSupervisorGuard {
+    stop: Arc<AtomicBool>,
+    active_watch_stream: Arc<Mutex<Option<UnixStream>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl HelperSupervisorGuard {
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(stream) = self
+            .active_watch_stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for HelperSupervisorGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = (deadline - now).min(Duration::from_millis(25));
+        thread::sleep(step);
+    }
+    false
+}
+
+/// Start a 0%-idle-CPU supervisor that watches `hw-sidecar.sock` for helper exit
+/// or disconnect (such as macOS "Quit & Reopen" after a TCC grant or a clean
+/// self-restart) and relaunches the helper with `flock`/PID duplicate protection
+/// and bounded exponential backoff when it does not return within `grace_delay`.
+pub fn start_helper_supervisor<F>(
+    client: Arc<HwSidecarClient>,
+    grace_delay: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    launch_fn: F,
+) -> io::Result<HelperSupervisorGuard>
+where
+    F: Fn(&Path) -> bool + Send + 'static,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let active_watch_stream: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+    let watch_bg = Arc::clone(&active_watch_stream);
+    let min_backoff = initial_backoff.max(Duration::from_millis(20));
+    let cap_backoff = max_backoff.max(min_backoff);
+
+    let handle = thread::Builder::new()
+        .name("wc-hw-helper-supervisor".to_string())
+        .spawn(move || {
+            let mut backoff = min_backoff;
+            while !stop_bg.load(Ordering::Acquire) {
+                let sock_path = client.socket_path().to_path_buf();
+                let connected = (|| -> io::Result<UnixStream> {
+                    let mut stream = UnixStream::connect(&sock_path)?;
+                    verify_peer_same_uid(&stream)?;
+                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+                    stream.write_all(b"{\"op\":\"ping\"}\n")?;
+                    stream.flush()?;
+                    let mut reader = BufReader::new(stream.try_clone()?);
+                    let mut ack = String::new();
+                    let n = reader.read_line(&mut ack)?;
+                    if n == 0
+                        || mini_json::parse(ack.trim())
+                            .and_then(|v| v.get("ok").and_then(JsonValue::as_bool))
+                            != Some(true)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "sidecar ping failed",
+                        ));
+                    }
+                    stream.set_read_timeout(None)?;
+                    Ok(stream)
+                })();
+
+                match connected {
+                    Ok(stream) => {
+                        backoff = min_backoff;
+                        client.clear_connect_cooldown();
+                        if let Ok(closer) = stream.try_clone() {
+                            *watch_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(closer);
+                        }
+                        // Block at 0% idle CPU until the helper closes the connection or exits.
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if stop_bg.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        *watch_bg.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        client.clear_connect_cooldown();
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // Give a self-restarting helper or macOS "Quit & Reopen" a short grace
+                        // window to rebind the socket on its own before relaunching.
+                        if !sleep_interruptible(grace_delay, &stop_bg) {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Ok(Some(_lock)) = try_acquire_helper_launch_lock(&sock_path)
+                            && !is_sidecar_socket_responsive(&sock_path)
+                            && !is_helper_pid_alive(&sock_path)
+                        {
+                            let _ = launch_fn(&sock_path);
+                        }
+                        if !sleep_interruptible(backoff, &stop_bg) {
+                            break;
+                        }
+                        backoff = backoff.saturating_mul(2).min(cap_backoff);
+                    }
+                }
+            }
+        })?;
+
+    Ok(HelperSupervisorGuard {
+        stop,
+        active_watch_stream,
+        thread: Some(handle),
+    })
+}
+
 /// Client talking JSON-lines over a peer-UID-authenticated Unix socket to `wc-macos-hw-helper`.
 pub struct HwSidecarClient {
     socket_path: PathBuf,
@@ -3423,6 +3789,15 @@ impl HwSidecarClient {
         &self.socket_path
     }
 
+    /// Clear any transient connect failure cooldown so the next RPC immediately
+    /// attempts to reconnect after a helper restart.
+    pub fn clear_connect_cooldown(&self) {
+        *self
+            .last_failed_connect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     #[cfg(target_os = "macos")]
     fn maybe_launch_helper_app(&self) {
         if !self.auto_launch_app {
@@ -3440,33 +3815,15 @@ impl HwSidecarClient {
             }
             *guard = Some(Instant::now());
         }
-        let app_path = std::env::var(HW_HELPER_APP_ENV)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| {
-                    PathBuf::from(home)
-                        .join("Library/Application Support/Waycompose/WaycomposeHardwareHelper.app")
-                })
-            });
-        let Some(app_path) = app_path else {
+        let Ok(Some(_lock)) = try_acquire_helper_launch_lock(&self.socket_path) else {
             return;
         };
-        if !app_path.exists() {
+        if is_sidecar_socket_responsive(&self.socket_path)
+            || is_helper_pid_alive(&self.socket_path)
+        {
             return;
         }
-        let _ = std::process::Command::new("/usr/bin/open")
-            .arg("-g")
-            .arg("-n")
-            .arg(&app_path)
-            .arg("--args")
-            .arg("--socket")
-            .arg(&self.socket_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let _ = launch_macos_helper_app(&self.socket_path);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -3596,6 +3953,19 @@ impl HwSidecarClient {
 
     pub fn shutdown_server(&self) -> io::Result<()> {
         let _ = self.rpc("shutdown", RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Ask `WaycomposeHardwareHelper.app` to perform a clean self-restart.
+    pub fn restart_helper(&self) -> Result<(), String> {
+        self.clear_connect_cooldown();
+        let val = self
+            .rpc_line("{\"cmd\":\"restart_helper\"}\n", RPC_TIMEOUT)
+            .map_err(|e| e.to_string())?;
+        if val.get("restarting").and_then(JsonValue::as_bool) != Some(true) {
+            return Err("sidecar did not confirm helper restart".to_string());
+        }
+        self.clear_connect_cooldown();
         Ok(())
     }
 
@@ -4747,7 +5117,8 @@ pub struct SidecarLocationBackend<F: LocationBackend> {
     fallback: Arc<F>,
     client: Arc<HwSidecarClient>,
     cached_fix: Arc<Mutex<Option<LocationFix>>>,
-    subscription: Mutex<Option<LocationSubscriptionGuard>>,
+    subscription: Arc<Mutex<Option<LocationSubscriptionGuard>>>,
+    updates_active: Arc<AtomicBool>,
     using_fallback: AtomicBool,
 }
 
@@ -4757,7 +5128,8 @@ impl<F: LocationBackend> SidecarLocationBackend<F> {
             fallback,
             client,
             cached_fix: Arc::new(Mutex::new(None)),
-            subscription: Mutex::new(None),
+            subscription: Arc::new(Mutex::new(None)),
+            updates_active: Arc::new(AtomicBool::new(false)),
             using_fallback: AtomicBool::new(false),
         }
     }
@@ -4789,23 +5161,60 @@ impl<F: LocationBackend> LocationBackend for SidecarLocationBackend<F> {
     }
 
     fn start_updates(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), LocationError> {
+        self.updates_active.store(true, Ordering::SeqCst);
         let (tap_tx, tap_rx) = mpsc::channel::<LocationEvent>();
         match self.client.subscribe_location(tap_tx) {
             Ok(guard) => {
+                *self.subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+                self.using_fallback.store(false, Ordering::SeqCst);
                 let cache = Arc::clone(&self.cached_fix);
+                let client = Arc::clone(&self.client);
+                let sub_slot = Arc::clone(&self.subscription);
+                let active = Arc::clone(&self.updates_active);
                 let _ = thread::Builder::new()
                     .name("wc-sidecar-loc-cache".to_string())
                     .spawn(move || {
-                        while let Ok(evt) = tap_rx.recv() {
-                            let LocationEvent::FixUpdated(ref fix) = evt;
-                            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(fix.clone());
-                            if tx.send(evt).is_err() {
-                                break;
+                        let mut rx = tap_rx;
+                        loop {
+                            while let Ok(evt) = rx.recv() {
+                                let LocationEvent::FixUpdated(ref fix) = evt;
+                                *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(fix.clone());
+                                if tx.send(evt).is_err() {
+                                    active.store(false, Ordering::SeqCst);
+                                    return;
+                                }
+                            }
+                            if !active.load(Ordering::Acquire) {
+                                return;
+                            }
+                            // Sidecar disconnected (e.g. helper restart): attempt bounded reconnect.
+                            let mut backoff = Duration::from_millis(250);
+                            let mut reconnected = None;
+                            for _ in 0..20 {
+                                if !active.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                thread::sleep(backoff);
+                                if !active.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                client.clear_connect_cooldown();
+                                let (new_tx, new_rx) = mpsc::channel::<LocationEvent>();
+                                if let Ok(new_guard) = client.subscribe_location(new_tx) {
+                                    *sub_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(new_guard);
+                                    reconnected = Some(new_rx);
+                                    break;
+                                }
+                                backoff = (backoff * 2).min(Duration::from_secs(2));
+                            }
+                            match reconnected {
+                                Some(next_rx) => rx = next_rx,
+                                None => return,
                             }
                         }
                     });
-                *self.subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
-                self.using_fallback.store(false, Ordering::SeqCst);
                 Ok(())
             }
             Err(_) => {
@@ -4816,6 +5225,7 @@ impl<F: LocationBackend> LocationBackend for SidecarLocationBackend<F> {
     }
 
     fn stop_updates(&self) {
+        self.updates_active.store(false, Ordering::SeqCst);
         *self.subscription.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if self.using_fallback.swap(false, Ordering::SeqCst) {
             self.fallback.stop_updates();
@@ -6472,5 +6882,166 @@ mod tests {
         );
         assert!(select_virtual_display_excluded_windows(100, 0, &windows).is_empty());
         assert!(select_virtual_display_excluded_windows(100, -1, &windows).is_empty());
+    }
+
+    #[test]
+    fn restart_helper_protocol_request_reply_roundtrip_and_shutdown() {
+        struct RestartProvider {
+            restarts: AtomicU64,
+            fail: AtomicBool,
+        }
+        impl SidecarProvider for RestartProvider {
+            fn bundle_id(&self) -> String {
+                HW_HELPER_BUNDLE_ID.to_string()
+            }
+            fn location_auth(&self) -> String {
+                "authorized_always".to_string()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".into())
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".into())
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                Err("unused".into())
+            }
+            fn start_location(&self, _tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_location(&self) {}
+            fn restart_helper(&self) -> Result<(), String> {
+                if self.fail.load(Ordering::Acquire) {
+                    return Err("helper busy".to_string());
+                }
+                self.restarts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "wc-sidecar-restart-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let listener = bind_socket(&sock_path).unwrap();
+        let provider = Arc::new(RestartProvider {
+            restarts: AtomicU64::new(0),
+            fail: AtomicBool::new(true),
+        });
+        let (_shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+        let client = HwSidecarClient::new(sock_path.clone());
+
+        // When provider rejects restart, error propagates and server keeps running.
+        let err = client.restart_helper().unwrap_err();
+        assert!(err.contains("helper busy"), "unexpected err: {err}");
+        assert_eq!(provider.restarts.load(Ordering::SeqCst), 0);
+        assert!(client.ping().is_ok());
+
+        // When provider accepts restart, client receives ok+restarting and accept loop exits cleanly.
+        provider.fail.store(false, Ordering::Release);
+        client.restart_helper().unwrap();
+        assert_eq!(provider.restarts.load(Ordering::SeqCst), 1);
+        join.join().unwrap().unwrap();
+
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn helper_supervisor_auto_relaunches_and_prevents_duplicates_with_flock() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "wc-sidecar-sup-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+
+        // 1. flock prevents concurrent duplicate launchers.
+        let lock1 = try_acquire_helper_launch_lock(&sock_path).unwrap();
+        assert!(lock1.is_some());
+        let lock2 = try_acquire_helper_launch_lock(&sock_path).unwrap();
+        assert!(lock2.is_none(), "second flock acquisition must return None while held");
+        drop(lock1);
+        let lock3 = try_acquire_helper_launch_lock(&sock_path).unwrap();
+        assert!(lock3.is_some(), "lock must be re-acquirable after drop");
+        drop(lock3);
+
+        // 2. Start an initial helper server, attach supervisor, then shut it down unexpectedly.
+        let loc = Arc::new(MockLocationBackend::with_sample_fix());
+        let prov1 = Arc::new(TestProvider {
+            loc: Arc::clone(&loc),
+        });
+        let listener1 = bind_socket(&sock_path).unwrap();
+        let (sd1, join1) = serve_with_shutdown(listener1, prov1).unwrap();
+
+        type ServerHandlePair = (SidecarShutdownHandle, thread::JoinHandle<io::Result<()>>);
+        let relaunch_count = Arc::new(AtomicU64::new(0));
+        let relaunch_bg = Arc::clone(&relaunch_count);
+        let relaunched_handles: Arc<Mutex<Vec<ServerHandlePair>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let handles_bg = Arc::clone(&relaunched_handles);
+        let loc_bg = Arc::clone(&loc);
+
+        let client = Arc::new(HwSidecarClient::new(sock_path.clone()));
+        let mut supervisor = start_helper_supervisor(
+            Arc::clone(&client),
+            Duration::from_millis(60),
+            Duration::from_millis(40),
+            Duration::from_millis(120),
+            move |path| {
+                relaunch_bg.fetch_add(1, Ordering::SeqCst);
+                let Ok(l) = bind_socket(path) else {
+                    return false;
+                };
+                let p = Arc::new(TestProvider {
+                    loc: Arc::clone(&loc_bg),
+                });
+                if let Ok(pair) = serve_with_shutdown(l, p) {
+                    handles_bg.lock().unwrap().push(pair);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        .unwrap();
+
+        // Give supervisor a moment to attach its passive watch stream.
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(relaunch_count.load(Ordering::SeqCst), 0);
+
+        // Unexpected exit of helper 1: unlink stale socket and stop server 1.
+        sd1.shutdown();
+        join1.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+
+        // Wait for supervisor to detect EOF, wait grace_delay, and relaunch helper 2.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if relaunch_count.load(Ordering::SeqCst) >= 1 && client.ping().is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            relaunch_count.load(Ordering::SeqCst),
+            1,
+            "supervisor must relaunch helper exactly once after unexpected exit"
+        );
+        assert!(client.ping().is_ok(), "relaunched helper must answer ping");
+
+        supervisor.stop();
+        for (sd, jh) in relaunched_handles.lock().unwrap().drain(..) {
+            sd.shutdown();
+            let _ = jh.join();
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(helper_launch_lock_path(&sock_path));
+        let _ = std::fs::remove_file(helper_pid_file_path(&sock_path));
     }
 }

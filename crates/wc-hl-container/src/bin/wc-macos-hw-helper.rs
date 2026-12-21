@@ -11,8 +11,11 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 use wc_hl_container::hw_bluetooth as bt;
 #[cfg(not(target_os = "macos"))]
 use wc_hl_container::hw_camera as cam;
@@ -647,6 +650,14 @@ mod macos_capture {
                 session.cancel();
             }
         }
+
+        pub fn stop_all(&self) {
+            if let Ok(mut map) = self.sessions.lock() {
+                for (_, session) in map.drain() {
+                    session.cancel();
+                }
+            }
+        }
     }
 
     impl Drop for MacOsCaptureManager {
@@ -827,6 +838,11 @@ mod macos_ax {
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementIsAttributeSettable(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            settable: *mut u8,
         ) -> AXError;
         fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
         fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
@@ -1160,6 +1176,59 @@ mod macos_ax {
         let pos = ax_copy_point(elem, "AXPosition")?;
         let sz = ax_copy_size(elem, "AXSize")?;
         Some((pos.x, pos.y, sz.width, sz.height))
+    }
+
+    fn ax_is_size_settable(elem: AXUIElementRef) -> Option<bool> {
+        let key = cf_str("AXSize").ok()?;
+        let mut settable: u8 = 0;
+        // SAFETY: `elem` is live through the call, `key` is a CFString, and `settable` is writable.
+        let err = unsafe { AXUIElementIsAttributeSettable(elem, key.as_ptr(), &mut settable) };
+        (err == K_AX_ERROR_SUCCESS).then_some(settable != 0)
+    }
+
+    fn emit_existing_ax_windows(pid: i32, app_elem: AXUIElementRef, tx: &mpsc::Sender<AxStreamEvent>) {
+        let Some(windows) = ax_copy_attr(app_elem, "AXWindows") else {
+            return;
+        };
+        let bundle_id = bundle_id_for_pid(pid).unwrap_or_default();
+        // SAFETY: `AXWindows` is a retained CFArray of AXUIElement references.
+        let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
+        for i in 0..count {
+            // SAFETY: `i` is in bounds and element stays borrowed for this iteration.
+            let win = unsafe { CFArrayGetValueAtIndex(windows.as_ptr(), i) as AXUIElementRef };
+            if win.is_null() {
+                continue;
+            }
+            let (Some(cg_window_id), Some((x, y, width, height))) =
+                (ax_window_id(win), ax_copy_rect(win))
+            else {
+                continue;
+            };
+            if width < 1.0 || height < 1.0 {
+                continue;
+            }
+            let title = ax_copy_string(win, "AXTitle")
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| bundle_id.clone());
+            let minimized = ax_copy_bool(win, "AXMinimized").unwrap_or(false);
+            let crop_top = compute_ax_crop_top(win);
+            let _ = tx.send(AxStreamEvent::WindowCreated {
+                info: AxWindowInfo {
+                    cg_window_id,
+                    host_pid: pid,
+                    bundle_id: bundle_id.clone(),
+                    title,
+                    x,
+                    y,
+                    width,
+                    height,
+                    crop_top,
+                    on_screen: !minimized,
+                    minimized,
+                    active: false,
+                },
+            });
+        }
     }
 
     fn compute_crop_top_from_rects(
@@ -1549,6 +1618,9 @@ mod macos_ax {
                         // SAFETY: Source and runloop are live and default mode is a CF constant.
                         unsafe { CFRunLoopAddSource(current_rl, src, kCFRunLoopDefaultMode) };
                     }
+                    // Immediately enumerate existing AXWindows so windows created
+                    // right before AXObserver attached are never missed.
+                    emit_existing_ax_windows(pid, app_elem.as_ptr(), &ctrl.tx);
                     map.insert(
                         pid,
                         ObservedApp {
@@ -1844,15 +1916,11 @@ mod macos_ax {
                     continue;
                 }
 
-                let bundle_id = if filter_bundles.is_empty() {
-                    dict.string("kCGWindowOwnerName").unwrap_or_default()
-                } else {
-                    bundle_cache
-                        .entry(pid)
-                        .or_insert_with(|| bundle_id_for_pid(pid))
-                        .clone()
-                        .unwrap_or_else(|| dict.string("kCGWindowOwnerName").unwrap_or_default())
-                };
+                let bundle_id = bundle_cache
+                    .entry(pid)
+                    .or_insert_with(|| bundle_id_for_pid(pid))
+                    .clone()
+                    .unwrap_or_else(|| dict.string("kCGWindowOwnerName").unwrap_or_default());
 
                 let bundle_match =
                     !filter_bundles.is_empty() && filter_bundles.iter().any(|b| b == &bundle_id);
@@ -1961,6 +2029,7 @@ mod macos_ax {
                 };
                 let k_pos = cf_str("AXPosition")?;
                 let k_size = cf_str("AXSize")?;
+                let size_settable = ax_is_size_settable(win).unwrap_or(true);
                 // SAFETY: Type tags match input structs; `AXValueCreate` copies values into +1 CF objects.
                 let (e1, e2, e3) = unsafe {
                     let pos = CfRef::<()>::from_owned(AXValueCreate(
@@ -1968,13 +2037,17 @@ mod macos_ax {
                         (&raw const pt).cast(),
                     ))
                     .ok_or_else(|| "AXValueCreate(CGPoint) failed".to_string())?;
-                    let size = CfRef::<()>::from_owned(AXValueCreate(
-                        K_AX_VALUE_TYPE_CGSIZE,
-                        (&raw const sz).cast(),
-                    ))
-                    .ok_or_else(|| "AXValueCreate(CGSize) failed".to_string())?;
                     let r1 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
-                    let r2 = AXUIElementSetAttributeValue(win, k_size.as_ptr(), size.as_ptr());
+                    let r2 = if size_settable {
+                        let size = CfRef::<()>::from_owned(AXValueCreate(
+                            K_AX_VALUE_TYPE_CGSIZE,
+                            (&raw const sz).cast(),
+                        ))
+                        .ok_or_else(|| "AXValueCreate(CGSize) failed".to_string())?;
+                        AXUIElementSetAttributeValue(win, k_size.as_ptr(), size.as_ptr())
+                    } else {
+                        K_AX_ERROR_SUCCESS
+                    };
                     let r3 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
                     (r1, r2, r3)
                 };
@@ -3504,6 +3577,18 @@ mod macos_camera {
             // Drop outside mutex so `stopRunning` never blocks other IPC operations.
             drop(to_drop);
         }
+
+        pub fn stop_all(&self) {
+            if let Ok(mut sess_map) = self.sessions.lock() {
+                sess_map.clear();
+            }
+            let drained: Vec<ActiveCameraStream> = self
+                .streams
+                .lock()
+                .map(|mut map| map.drain().map(|(_, s)| s).collect())
+                .unwrap_or_default();
+            drop(drained);
+        }
     }
 
     impl Drop for MacOsCameraManager {
@@ -4124,11 +4209,12 @@ struct MacOsHelperProvider {
     camera: macos_camera::MacOsCameraManager,
     virtual_display: macos_virtual_display::MacOsVirtualDisplayManager,
     focus_tap: macos_focus_tap::MacOsWmChordTap,
+    restart_requested: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "macos")]
 impl MacOsHelperProvider {
-    fn new_on_main_thread() -> Self {
+    fn new_on_main_thread(restart_requested: Arc<AtomicBool>) -> Self {
         let location = Arc::new(loc::macos::MacOsLocationBackend::new_on_main_runloop());
         let capture = macos_capture::MacOsCaptureManager::new();
         let ax = macos_ax::MacOsAxManager::new();
@@ -4142,7 +4228,15 @@ impl MacOsHelperProvider {
             camera,
             virtual_display,
             focus_tap,
+            restart_requested,
         }
+    }
+
+    fn prepare_for_restart(&self) {
+        self.capture.stop_all();
+        self.camera.stop_all();
+        self.virtual_display.release();
+        self.focus_tap.set_hosted_pid(0, None);
     }
 }
 
@@ -4396,6 +4490,11 @@ impl SidecarProvider for MacOsHelperProvider {
         self.focus_tap.set_hosted_pid(pid, target);
         Ok(())
     }
+
+    fn restart_helper(&self) -> Result<(), String> {
+        self.restart_requested.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -4405,17 +4504,25 @@ struct MockHelperProvider {
     location: loc::MockLocationBackend,
     camera: cam::MockCameraBackend,
     captures: Mutex<HashMap<u32, CaptureShmRing>>,
+    restart_requested: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl MockHelperProvider {
-    fn new() -> Self {
+    fn new(restart_requested: Arc<AtomicBool>) -> Self {
         Self {
             wifi: nm::MockWifiBackend::with_sample_environment(),
             bluetooth: bt::MockBluetoothBackend::with_sample_devices(),
             location: loc::MockLocationBackend::with_sample_fix(),
             camera: cam::MockCameraBackend::with_sample_camera(),
             captures: Mutex::new(HashMap::new()),
+            restart_requested,
+        }
+    }
+
+    fn prepare_for_restart(&self) {
+        if let Ok(mut map) = self.captures.lock() {
+            map.clear();
         }
     }
 }
@@ -4663,6 +4770,40 @@ impl SidecarProvider for MockHelperProvider {
     fn set_focus_sync_hosted_pid(&self, _pid: i32, _target: Option<&str>) -> Result<(), String> {
         Ok(())
     }
+
+    fn restart_helper(&self) -> Result<(), String> {
+        self.restart_requested.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn spawn_detached_replacement(socket_path: &Path) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.is_empty() {
+        args.push(std::ffi::OsString::from("--socket"));
+        args.push(socket_path.as_os_str().to_os_string());
+    }
+    // Unlink old socket and own PID file before handoff so the replacement binds
+    // cleanly with zero EADDRINUSE race.
+    let _ = std::fs::remove_file(socket_path);
+    hw_sidecar::remove_helper_pid_file_if_owned(socket_path);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and detaches the replacement helper
+    // from our process group so it cleanly outlives this process exiting `0`.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().map(|_| ())
 }
 
 fn parse_socket_arg() -> io::Result<PathBuf> {
@@ -4688,9 +4829,13 @@ fn main() -> io::Result<()> {
     }
 
     let listener = hw_sidecar::bind_socket(&socket_path)?;
+    hw_sidecar::write_helper_pid_file(&socket_path);
+    let restart_requested = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "macos")]
     {
-        let provider = Arc::new(MacOsHelperProvider::new_on_main_thread());
+        let provider = Arc::new(MacOsHelperProvider::new_on_main_thread(Arc::clone(
+            &restart_requested,
+        )));
         let ipc_provider = Arc::clone(&provider);
         let ipc_socket_path = socket_path.clone();
         let ipc_thread = std::thread::Builder::new()
@@ -4715,14 +4860,32 @@ fn main() -> io::Result<()> {
         let res = ipc_thread
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("sidecar IPC thread panicked")));
+        if restart_requested.load(Ordering::Acquire) {
+            provider.prepare_for_restart();
+            drop(provider);
+            return spawn_detached_replacement(&socket_path);
+        }
         drop(provider);
+        hw_sidecar::remove_helper_pid_file_if_owned(&socket_path);
         res
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let provider = Arc::new(MockHelperProvider::new());
+        let provider = Arc::new(MockHelperProvider::new(Arc::clone(&restart_requested)));
         println!("ready");
         let _ = io::stdout().flush();
-        hw_sidecar::serve_blocking_watching_socket(listener, &socket_path, provider)
+        let res = hw_sidecar::serve_blocking_watching_socket(
+            listener,
+            &socket_path,
+            Arc::clone(&provider),
+        );
+        if restart_requested.load(Ordering::Acquire) {
+            provider.prepare_for_restart();
+            drop(provider);
+            return spawn_detached_replacement(&socket_path);
+        }
+        drop(provider);
+        hw_sidecar::remove_helper_pid_file_if_owned(&socket_path);
+        res
     }
 }

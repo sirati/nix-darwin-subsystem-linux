@@ -9914,7 +9914,7 @@ diff -ruN a/src/syscall_exec.c b/src/syscall_exec.c
 +        if (*key) continue;
 +        if (hl_vfs_mode() == HL_FS_ROOTED &&
 +            (strncmp(e, "HOME=/", 6) == 0 || strncmp(e, "PWD=/", 5) == 0 ||
-+             strncmp(e, "TMPDIR=/", 8) == 0)) {
++             strncmp(e, "TMPDIR=/", 8) == 0 || strncmp(e, "XDG_RUNTIME_DIR=/", 17) == 0)) {
 +            const char *eq = strchr(e, '=');
 +            if (eq && eq[1] == '/') {
 +                hl_vfs_resolve_t er;
@@ -30501,3 +30501,591 @@ index 0e80b2e..e2519ec 100644
 +            }
          }
      }
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 1833f44..7e20119 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -2335,8 +2335,11 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+         guest_destroy(&g);
+         return 1;
+     }
+-    if (sysroot_ipc[0] != '\0')
++    if (sysroot_ipc[0] != '\0') {
+         proc_set_sysroot(sysroot_ipc);
++        if (!hl_vfs_sysroot())
++            hl_vfs_set_sysroot(sysroot_ipc);
++    }
+
+     /* Step 6a2: Read ELF path (/proc/self/exe) and hl path (rosettad) */
+     char elf_path_ipc[LINUX_PATH_MAX];
+diff --git a/src/hl.c b/src/hl.c
+index 883828a..78c5a28 100644
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -859,6 +859,37 @@ int main(int argc, char **argv) {
+         }
+     }
+
++    /* Resolve initial guest program through VFS mounts or --sysroot before
++     * probing scripts/ELFs, so `hl --sysroot $SYSROOT -- /bin/bash` loads
++     * the guest ELF instead of opening macOS host /bin/bash (Mach-O).
++     * Keep guest_argv[0] as the guest-visible path. */
++    if (elf_path[0] == '/') {
++        char resolved_init[LINUX_PATH_MAX];
++        resolved_init[0] = '\0';
++        if (hl_vfs_mode() == HL_FS_ROOTED) {
++            hl_vfs_resolve_t ir;
++            int irc = hl_vfs_resolve_at(LINUX_AT_FDCWD, elf_path, 1, 0, &ir);
++            if (irc == 0 && !ir.is_virtual && ir.host_path[0]) {
++                snprintf(resolved_init, sizeof(resolved_init), "%s", ir.host_path);
++            } else if (irc < 0 && ir.phase == 1 && ir.guest_abs[0] == '/') {
++                (void)hl_vfs_resolve_sysroot(ir.guest_abs, 1, 0,
++                                             resolved_init, sizeof(resolved_init));
++            }
++        } else if (sysroot && sysroot[0]) {
++            (void)hl_vfs_resolve_sysroot(elf_path, 1, 0,
++                                         resolved_init, sizeof(resolved_init));
++        }
++        if (resolved_init[0]) {
++            char *dup = strdup(resolved_init);
++            if (!dup) {
++                fprintf(stderr, "hl: out of memory\n");
++                return 1;
++            }
++            free((void *)elf_path);
++            elf_path = dup;
++        }
++    }
++
+     if (hl_initial_script(&elf_path, &guest_argc, &guest_argv) < 0) {
+         fprintf(stderr, "hl: failed to resolve initial program: %s\n", strerror(errno));
+         return 1;
+diff --git a/src/syscall.c b/src/syscall.c
+index 8772f53..727ff93 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -3312,7 +3312,10 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+             hl_vfs_resolve_t r;
+             int follow = !(flags & 0x100 /* AT_SYMLINK_NOFOLLOW */);
+             int rrc = hl_vfs_resolve_at(dirfd, pathname, follow, 0, &r);
+-            if (rrc < 0) { result = rrc; break; }
++            if (rrc < 0 && !(r.phase == 1 && r.guest_abs[0] == '/')) {
++                result = rrc;
++                break;
++            }
+             uint64_t tmp_gva = g->stack_top + 0x1000;
+             size_t pathlen = strlen(r.guest_abs) + 1;
+             if (guest_write(g, tmp_gva, r.guest_abs, pathlen) < 0) {
+diff --git a/src/syscall.h b/src/syscall.h
+index ab6ff51..cfb3102 100644
+--- a/src/syscall.h
++++ b/src/syscall.h
+@@ -335,11 +335,15 @@ typedef struct {
+ #define LINUX_TCSETS      0x5402  /* → macOS TIOCSETA (tcsetattr TCSANOW) */
+ #define LINUX_TCSETSW     0x5403  /* → macOS TIOCSETAW (tcsetattr TCSADRAIN) */
+ #define LINUX_TCSETSF     0x5404  /* → macOS TIOCSETAF (tcsetattr TCSAFLUSH) */
++#define LINUX_TCSBRK      0x5409  /* → macOS tcdrain / tcsendbreak */
++#define LINUX_TCFLSH      0x540B  /* → macOS tcflush */
+ #define LINUX_TIOCGPGRP   0x540F  /* → macOS TIOCGPGRP (same semantics) */
+ #define LINUX_TIOCSPGRP   0x5410  /* → macOS TIOCSPGRP (same semantics) */
+ #define LINUX_TIOCSCTTY   0x540E  /* → macOS TIOCSCTTY (same semantics) */
+ #define LINUX_TIOCGWINSZ  0x5413  /* → macOS TIOCGWINSZ (same struct) */
++#define LINUX_TIOCSWINSZ  0x5414  /* → macOS TIOCSWINSZ (same struct) */
+ #define LINUX_FIONREAD    0x541B  /* → macOS FIONREAD (same semantics) */
++#define LINUX_TIOCPKT     0x5420  /* → macOS TIOCPKT (same packet-mode bits) */
+ #define LINUX_TIOCNOTTY   0x5422  /* → macOS TIOCNOTTY (same semantics) */
+ #define LINUX_TIOCGSID    0x5429  /* → macOS TIOCGSID (same semantics) */
+
+diff --git a/src/syscall_exec.c b/src/syscall_exec.c
+index 21d29b8..06d2114 100644
+--- a/src/syscall_exec.c
++++ b/src/syscall_exec.c
+@@ -485,11 +485,23 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+         }
+         hl_vfs_resolve_t r;
+         int rc = hl_vfs_resolve_at(LINUX_AT_FDCWD, guest_path, 1, 0, &r);
+-        if (rc < 0) return rc;
+-        if (r.is_virtual) return -LINUX_EACCES;   /* nothing to exec there */
+-        snprintf(path, sizeof(path), "%s", r.host_path);
++        if (rc < 0) {
++            if (r.phase == 1 && r.guest_abs[0] == '/' &&
++                hl_vfs_resolve_sysroot(r.guest_abs, 1, 0, path, sizeof(path)) == 0) {
++                /* Resolved via --sysroot fallback (e.g. /bin/bash -> /nix/store/...) */
++            } else {
++                return rc;
++            }
++        } else if (r.is_virtual) {
++            return -LINUX_EACCES;   /* nothing to exec there */
++        } else {
++            snprintf(path, sizeof(path), "%s", r.host_path);
++        }
+     } else {
+-        snprintf(path, sizeof(path), "%s", guest_path);
++        if (guest_path[0] != '/' ||
++            hl_vfs_resolve_sysroot(guest_path, 1, 0, path, sizeof(path)) < 0) {
++            snprintf(path, sizeof(path), "%s", guest_path);
++        }
+     }
+
+     if (verbose)
+@@ -694,14 +706,24 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+         snprintf(orig_host_path, sizeof(orig_host_path), "%s", path);
+         if (hl_vfs_mode() == HL_FS_ROOTED) {
+             hl_vfs_resolve_t ir;
+-            if (hl_vfs_resolve_at(LINUX_AT_FDCWD, interp_start, 1, 0, &ir) < 0 ||
+-                ir.is_virtual) {
++            int irc = hl_vfs_resolve_at(LINUX_AT_FDCWD, interp_start, 1, 0, &ir);
++            if (irc < 0) {
++                if (!(ir.phase == 1 && ir.guest_abs[0] == '/' &&
++                      hl_vfs_resolve_sysroot(ir.guest_abs, 1, 0, path, sizeof(path)) == 0)) {
++                    free(argv_buf); free(envp_buf);
++                    return -LINUX_ENOENT;
++                }
++            } else if (ir.is_virtual) {
+                 free(argv_buf); free(envp_buf);
+                 return -LINUX_ENOENT;
++            } else {
++                snprintf(path, sizeof(path), "%s", ir.host_path);
+             }
+-            snprintf(path, sizeof(path), "%s", ir.host_path);
+         } else {
+-            strncpy(path, interp_start, sizeof(path) - 1);
++            if (interp_start[0] != '/' ||
++                hl_vfs_resolve_sysroot(interp_start, 1, 0, path, sizeof(path)) < 0) {
++                strncpy(path, interp_start, sizeof(path) - 1);
++            }
+         }
+         path[sizeof(path) - 1] = '\0';
+         snprintf(effective_guest_path, sizeof(effective_guest_path), "%s", interp_start);
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index e2519ec..7781fe9 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -498,34 +498,14 @@ static int emulate_at(int dirfd, const char *path) {
+
+ /* ---------- sysroot path resolution ---------- */
+
+-/* Resolve an absolute path through the sysroot: tries sysroot+path first,
+- * then sysroot/lib/basename as fallback for nix store library paths.
+- * Returns the resolved path (may point into buf) or the original path
++/* Resolve an absolute path through the sysroot using guest-semantic symlink
++ * walking, then <sysroot>/lib/<basename> as fallback for nix store library
++ * paths. Returns the resolved path (pointing into buf) or the original path
+  * if no sysroot is set or no match is found. */
+-static const char *resolve_sysroot_path(const char *path, char *buf, size_t bufsz) {
+-    /* After chroot(2) no absolute path may leave the new root. */
+-    if (!hl_vfs_emulates(path)) return path;
+-    const char *sr = proc_get_sysroot();
+-    if (!sr || !sr[0])
+-        sr = hl_vfs_sysroot();
+-    if (!sr || !sr[0] || !path || path[0] != '/') return path;
+-
+-    /* Never rewrite bare "/": sysroot+"/" is a directory and would match
+-     * every root open via existence check. */
+-    if (path[1] == '\0')
+-        return path;
+-
+-    snprintf(buf, bufsz, "%s%s", sr, path);
+-    if (access(buf, F_OK) == 0) return buf;
+-
+-    /* Fallback: sysroot/lib/basename — handles nix store library paths
+-     * (absolute RUNPATH entries outside rooted binds). */
+-    const char *base = strrchr(path, '/');
+-    if (base && base[1] && strchr(base + 1, '/') == NULL) {
+-        /* Only bare sonames / basenames, not multi-component leftovers. */
+-        snprintf(buf, bufsz, "%s/lib/%s", sr, base + 1);
+-        if (access(buf, F_OK) == 0) return buf;
+-    }
++static const char *resolve_sysroot_path_ex(const char *path, int follow_final,
++                                           char *buf, size_t bufsz) {
++    if (hl_vfs_resolve_sysroot(path, follow_final, 1, buf, bufsz) == 0)
++        return buf;
+     return path;
+ }
+
+@@ -571,8 +551,8 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
+              * (phase == 1), never on ENOENT/ENOTDIR inside a real bind mount. */
+             if (r.phase == 1 && guest_path[0] == '/' && !create_mode) {
+                 char tmp[LINUX_PATH_MAX];
+-                const char *sr = resolve_sysroot_path(guest_path, tmp,
+-                                                      sizeof(tmp));
++                const char *sr = resolve_sysroot_path_ex(guest_path, follow,
++                                                         tmp, sizeof(tmp));
+                 if (sr != guest_path) {
+                     snprintf(out_buf, out_sz, "%s", sr);
+                     *out_path = out_buf;
+@@ -609,7 +589,7 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
+     }
+
+     /* Legacy */
+-    const char *p = resolve_sysroot_path(guest_path, out_buf, out_sz);
++    const char *p = resolve_sysroot_path_ex(guest_path, follow, out_buf, out_sz);
+     if (p != out_buf)
+         snprintf(out_buf, out_sz, "%s", p);
+     *out_path = out_buf;
+@@ -1412,8 +1392,9 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+              * Fall back to --sysroot basename resolution only on mount-select
+              * miss (phase == 1), never on ENOENT/ENOTDIR inside a real bind. */
+             if (r.phase == 1 && path[0] == '/' && !create_mode) {
+-                const char *sr = resolve_sysroot_path(path, sysroot_buf,
+-                                                      sizeof(sysroot_buf));
++                const char *sr = resolve_sysroot_path_ex(path, follow_final,
++                                                         sysroot_buf,
++                                                         sizeof(sysroot_buf));
+                 if (sr != path) {
+                     open_path = sr;
+                     host_dirfd = AT_FDCWD;
+@@ -1484,7 +1465,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+             hl_trace(HL_TRACE_FS, "openat guest=%s host=%s flags=0x%x beneath=%d",
+                      r.guest_abs, open_path, linux_flags, beneath_rootfd);
+     } else {
+-        open_path = resolve_sysroot_path(path, sysroot_buf, sizeof(sysroot_buf));
++        open_path = resolve_sysroot_path_ex(path, follow_final,
++                                            sysroot_buf, sizeof(sysroot_buf));
+         if (dirfd == LINUX_AT_FDCWD) {
+             host_dirfd = AT_FDCWD;
+         } else {
+@@ -1551,8 +1533,8 @@ do_open:
+     if (beneath_rootfd >= 0) { close(beneath_rootfd); beneath_rootfd = -1; }
+     /* Rooted miss that looked like a host path: try sysroot basename. */
+     if (host_fd < 0 && !proc_rel && path[0] == '/' && !create_mode) {
+-        const char *sr = resolve_sysroot_path(path, sysroot_buf,
+-                                              sizeof(sysroot_buf));
++        const char *sr = resolve_sysroot_path_ex(path, follow_final, sysroot_buf,
++                                                 sizeof(sysroot_buf));
+         if (sr != path) {
+             if (hl_trace_on(HL_TRACE_FS))
+                 hl_trace(HL_TRACE_FS, "openat sysroot-retry path=%s → %s",
+diff --git a/src/syscall_io.c b/src/syscall_io.c
+index efd0a02..2c035d5 100644
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -1488,6 +1488,59 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+         return 0;
+     }
+
++    case LINUX_TIOCSWINSZ: {
++        /* Set terminal window size (used by VTE/kgx, KPty/konsole, openpty) */
++        linux_winsize_t lws;
++        if (guest_read(g, arg, &lws, sizeof(lws)) < 0)
++            return -LINUX_EFAULT;
++        struct winsize ws = {
++            .ws_row = lws.ws_row,
++            .ws_col = lws.ws_col,
++            .ws_xpixel = lws.ws_xpixel,
++            .ws_ypixel = lws.ws_ypixel,
++        };
++        if (ioctl(host_fd, TIOCSWINSZ, &ws) < 0)
++            return linux_errno();
++        return 0;
++    }
++
++    case LINUX_TIOCPKT: {
++        /* PTY master packet mode (required by libvte / GNOME Console kgx).
++         * Darwin TIOCPKT uses identical TIOCPKT_* status-byte bit values. */
++        int32_t on = 0;
++        if (guest_read(g, arg, &on, sizeof(on)) < 0)
++            return -LINUX_EFAULT;
++        int val = on ? 1 : 0;
++        if (ioctl(host_fd, TIOCPKT, &val) < 0)
++            return linux_errno();
++        return 0;
++    }
++
++    case LINUX_TCFLSH: {
++        /* Linux TCIFLUSH=0, TCOFLUSH=1, TCIOFLUSH=2 -> Darwin termios.h values */
++        int queue;
++        switch ((int)arg) {
++        case 0:  queue = TCIFLUSH;  break;
++        case 1:  queue = TCOFLUSH;  break;
++        case 2:  queue = TCIOFLUSH; break;
++        default: return -LINUX_EINVAL;
++        }
++        if (tcflush(host_fd, queue) < 0)
++            return linux_errno();
++        return 0;
++    }
++
++    case LINUX_TCSBRK: {
++        if (arg != 0) {
++            if (tcdrain(host_fd) < 0)
++                return linux_errno();
++        } else {
++            if (tcsendbreak(host_fd, 0) < 0)
++                return linux_errno();
++        }
++        return 0;
++    }
++
+     case 0x40045431 /* LINUX_TIOCSPTLCK */:
+     case 0x5441     /* LINUX_TIOCGPTPEER */:
+     case 0x80045430 /* LINUX_TIOCGPTN */: {
+@@ -1688,10 +1741,13 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+          * treat every POLLIN as EOF and never read from the PTY. Probe with
+          * non-blocking poll(POLLIN) so buffered PTY data reports 4096 bytes
+          * while pure POLLHUP (EOF) still reports 0. */
+-        if (avail == 0 && isatty(host_fd) == 1) {
+-            struct pollfd pfd = { .fd = host_fd, .events = POLLIN, .revents = 0 };
+-            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+-                avail = 4096;
++        if (avail == 0) {
++            char ptyname[128] = {0};
++            if (isatty(host_fd) == 1 || ioctl(host_fd, TIOCPTYGNAME, ptyname) == 0) {
++                struct pollfd pfd = { .fd = host_fd, .events = POLLIN, .revents = 0 };
++                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
++                    avail = 4096;
++            }
+         }
+         int32_t val = (int32_t)avail;
+         if (guest_write(g, arg, &val, sizeof(val)) < 0)
+@@ -1726,8 +1782,11 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+         if (fcntl(host_fd, F_SETFD, FD_CLOEXEC) < 0)
+             return linux_errno();
+         pthread_mutex_lock(&fd_lock);
+-        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type != FD_CLOSED)
++        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type != FD_CLOSED) {
+             fd_table[fd].linux_flags |= LINUX_O_CLOEXEC;
++            if (fd_table[fd].desc)
++                atomic_fetch_or(&fd_table[fd].desc->fd_flags, LINUX_O_CLOEXEC);
++        }
+         pthread_mutex_unlock(&fd_lock);
+         return 0;
+     }
+@@ -1736,8 +1795,11 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+         if (fcntl(host_fd, F_SETFD, 0) < 0)
+             return linux_errno();
+         pthread_mutex_lock(&fd_lock);
+-        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type != FD_CLOSED)
++        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type != FD_CLOSED) {
+             fd_table[fd].linux_flags &= ~LINUX_O_CLOEXEC;
++            if (fd_table[fd].desc)
++                atomic_fetch_and(&fd_table[fd].desc->fd_flags, ~(uint32_t)LINUX_O_CLOEXEC);
++        }
+         pthread_mutex_unlock(&fd_lock);
+         return 0;
+     }
+diff --git a/src/vfs.h b/src/vfs.h
+index af9a390..49d8864 100644
+--- a/src/vfs.h
++++ b/src/vfs.h
+@@ -111,6 +111,14 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+                       int follow_final_symlink, int create_mode,
+                       hl_vfs_resolve_t *out);
+
++/* Resolve an absolute guest path against --sysroot with guest-semantic symlink
++ * walking (absolute symlink targets re-enter VFS mounts / sysroot instead of
++ * escaping onto the macOS host). When allow_lib_fallback != 0, falls back to
++ * <sysroot>/lib/<basename> for Nix RUNPATH shared-library probes.
++ * Returns 0 and writes host path into out on match, -1 otherwise. */
++int hl_vfs_resolve_sysroot(const char *guest_path, int follow_final_symlink,
++                           int allow_lib_fallback, char *out, size_t out_sz);
++
+ /* Reverse map host absolute path -> guest path. 0 on success. */
+ int hl_vfs_host_to_guest(const char *host_path, char *guest_out, size_t out_sz);
+
+diff --git a/src/vfs.c b/src/vfs.c
+index d884fd4..a78c579 100644
+--- a/src/vfs.c
++++ b/src/vfs.c
+@@ -6,6 +6,7 @@
+ #include "vfs.h"
+ #include "syscall.h"
+ #include "syscall_internal.h"
++#include "syscall_proc.h"
+ #include "trace.h"
+ #include "fd_object.h"
+ #include "hl_fd_lifecycle.h"
+@@ -1260,6 +1261,193 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+     return 0;
+ }
+
++static int vfs_resolve_sysroot_walk(const char *sr_clean, const char *start_guest,
++                                    int follow_final_symlink,
++                                    char *out, size_t out_sz) {
++    char cur[HL_VFS_PATH_MAX];
++    if ((size_t)snprintf(cur, sizeof(cur), "%s", start_guest) >= sizeof(cur))
++        return -1;
++    if (normalize_guest(cur) < 0)
++        return -1;
++
++    for (int links = 0; links < HL_VFS_MAX_SYMLINKS; links++) {
++        /* After following a symlink inside --sysroot, re-check the VFS mount
++         * table first so symlinks like /bin/bash -> /nix/store/.../bin/bash
++         * or /run/current-system/sw/bin/bash -> /bin/bash land on their
++         * authoritative bind mount when one exists. */
++        if (links > 0 && hl_vfs_mode() == HL_FS_ROOTED) {
++            hl_vfs_resolve_t vr;
++            int vrc = hl_vfs_resolve_at(LINUX_AT_FDCWD, cur,
++                                        follow_final_symlink, 0, &vr);
++            if (vrc == 0) {
++                if (vr.is_virtual || !vr.host_path[0]) return -1;
++                return ((size_t)snprintf(out, out_sz, "%s", vr.host_path) < out_sz)
++                    ? 0 : -1;
++            }
++            if (vr.phase != 1)
++                return -1;
++        }
++
++        /* Walk interior components under sr_clean so guest-absolute interior
++         * symlinks (e.g. /usr/bin -> /bin) stay inside the guest namespace
++         * instead of being followed onto the macOS host by lstat()/open(). */
++        int interior_restarted = 0;
++        int interior_missing = 0;
++        if (cur[0] == '/') {
++            const char *p = cur + 1;
++            while (*p) {
++                const char *sl = strchr(p, '/');
++                if (!sl) break;
++                size_t plen = (size_t)(sl - cur);
++                char prefix[HL_VFS_PATH_MAX];
++                if (plen >= sizeof(prefix)) return -1;
++                memcpy(prefix, cur, plen);
++                prefix[plen] = '\0';
++
++                char phost[HL_VFS_PATH_MAX];
++                int pn = snprintf(phost, sizeof(phost), "%s%s", sr_clean, prefix);
++                if (pn <= 0 || (size_t)pn >= sizeof(phost)) return -1;
++
++                struct stat pst;
++                if (lstat(phost, &pst) == 0) {
++                    if (S_ISLNK(pst.st_mode)) {
++                        char linkbuf[HL_VFS_PATH_MAX];
++                        ssize_t nr = readlink(phost, linkbuf, sizeof(linkbuf) - 1);
++                        if (nr < 0) return -1;
++                        linkbuf[nr] = '\0';
++                        char rest[HL_VFS_PATH_MAX];
++                        snprintf(rest, sizeof(rest), "%s", sl);
++                        char resolved_prefix[HL_VFS_PATH_MAX];
++                        if (linkbuf[0] == '/') {
++                            snprintf(resolved_prefix, sizeof(resolved_prefix), "%s", linkbuf);
++                        } else {
++                            char gparent[HL_VFS_PATH_MAX];
++                            snprintf(gparent, sizeof(gparent), "%s", prefix);
++                            char *gs = strrchr(gparent, '/');
++                            if (gs && gs != gparent) *gs = '\0';
++                            else snprintf(gparent, sizeof(gparent), "/");
++                            join_path(resolved_prefix, sizeof(resolved_prefix), gparent, linkbuf);
++                        }
++                        if ((size_t)snprintf(cur, sizeof(cur), "%s%s",
++                                             resolved_prefix, rest) >= sizeof(cur))
++                            return -1;
++                        if (normalize_guest(cur) < 0) return -1;
++                        interior_restarted = 1;
++                        break;
++                    }
++                    if (!S_ISDIR(pst.st_mode))
++                        return -1;
++                } else {
++                    interior_missing = 1;
++                    break;
++                }
++                p = sl + 1;
++            }
++        }
++        if (interior_restarted) continue;
++
++        if (!interior_missing) {
++            char cand[HL_VFS_PATH_MAX];
++            int cn = snprintf(cand, sizeof(cand), "%s%s", sr_clean, cur);
++            if (cn <= 0 || (size_t)cn >= sizeof(cand)) return -1;
++
++            struct stat st;
++            if (lstat(cand, &st) == 0) {
++                if (S_ISLNK(st.st_mode) && follow_final_symlink) {
++                    char linkbuf[HL_VFS_PATH_MAX];
++                    ssize_t nr = readlink(cand, linkbuf, sizeof(linkbuf) - 1);
++                    if (nr < 0) return -1;
++                    linkbuf[nr] = '\0';
++                    if (linkbuf[0] == '/') {
++                        snprintf(cur, sizeof(cur), "%s", linkbuf);
++                    } else {
++                        char gparent[HL_VFS_PATH_MAX];
++                        snprintf(gparent, sizeof(gparent), "%s", cur);
++                        char *gs = strrchr(gparent, '/');
++                        if (gs && gs != gparent) *gs = '\0';
++                        else snprintf(gparent, sizeof(gparent), "/");
++                        join_path(cur, sizeof(cur), gparent, linkbuf);
++                    }
++                    if (normalize_guest(cur) < 0) return -1;
++                    continue;
++                }
++                return ((size_t)snprintf(out, out_sz, "%s", cand) < out_sz) ? 0 : -1;
++            }
++        }
++
++        /* A trusted symlink inside --sysroot pointing into /nix/store/...
++         * (e.g. $SYSROOT/bin/bash -> /nix/store/.../bin/bash) when /nix/store
++         * is not explicitly bound (such as --isolated --sysroot). */
++        if (links > 0 && strncmp(cur, "/nix/store/", 11) == 0) {
++            struct stat st;
++            if (lstat(cur, &st) == 0) {
++                if (S_ISLNK(st.st_mode) && follow_final_symlink) {
++                    char linkbuf[HL_VFS_PATH_MAX];
++                    ssize_t nr = readlink(cur, linkbuf, sizeof(linkbuf) - 1);
++                    if (nr < 0) return -1;
++                    linkbuf[nr] = '\0';
++                    if (linkbuf[0] == '/') {
++                        snprintf(cur, sizeof(cur), "%s", linkbuf);
++                    } else {
++                        char gparent[HL_VFS_PATH_MAX];
++                        snprintf(gparent, sizeof(gparent), "%s", cur);
++                        char *gs = strrchr(gparent, '/');
++                        if (gs && gs != gparent) *gs = '\0';
++                        else snprintf(gparent, sizeof(gparent), "/");
++                        join_path(cur, sizeof(cur), gparent, linkbuf);
++                    }
++                    if (normalize_guest(cur) < 0) return -1;
++                    continue;
++                }
++                return ((size_t)snprintf(out, out_sz, "%s", cur) < out_sz) ? 0 : -1;
++            }
++        }
++
++        return -1;
++    }
++    return -1;
++}
++
++int hl_vfs_resolve_sysroot(const char *guest_path, int follow_final_symlink,
++                           int allow_lib_fallback, char *out, size_t out_sz) {
++    if (!guest_path || guest_path[0] != '/' || guest_path[1] == '\0' ||
++        !out || out_sz == 0)
++        return -1;
++    /* After chroot(2) or pivot_root no absolute path may leave the new root. */
++    if (!hl_vfs_emulates(guest_path))
++        return -1;
++
++    const char *sr = proc_get_sysroot();
++    if (!sr || !sr[0])
++        sr = hl_vfs_sysroot();
++    if (!sr || !sr[0])
++        return -1;
++
++    char sr_clean[HL_VFS_PATH_MAX];
++    if ((size_t)snprintf(sr_clean, sizeof(sr_clean), "%s", sr) >= sizeof(sr_clean))
++        return -1;
++    strip_trailing_slash(sr_clean);
++
++    if (vfs_resolve_sysroot_walk(sr_clean, guest_path, follow_final_symlink,
++                                 out, out_sz) == 0)
++        return 0;
++
++    if (allow_lib_fallback) {
++        const char *base = strrchr(guest_path, '/');
++        if (base && base[1] && strchr(base + 1, '/') == NULL) {
++            char lib_guest[HL_VFS_PATH_MAX];
++            if ((size_t)snprintf(lib_guest, sizeof(lib_guest), "/lib/%s",
++                                 base + 1) < sizeof(lib_guest) &&
++                vfs_resolve_sysroot_walk(sr_clean, lib_guest,
++                                         follow_final_symlink,
++                                         out, out_sz) == 0)
++                return 0;
++        }
++    }
++
++    return -1;
++}
++
+ int hl_vfs_host_to_guest(const char *host_path, char *guest_out, size_t out_sz) {
+     if (!host_path || !guest_out || out_sz == 0) return -1;
+     hl_vfs_t *v = hl_vfs_get();

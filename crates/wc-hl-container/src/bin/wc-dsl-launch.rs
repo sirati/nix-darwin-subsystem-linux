@@ -154,6 +154,18 @@ const SEAT_UDEV_DATA_FILES: &[(&str, &str)] = &[
          G:seat\n\
          Q:seat\n",
     ),
+    (
+        "+backlight:apple-panel-bl",
+        "I:1000006\n\
+         E:ID_PATH=platform-apple-panel-bl\n\
+         E:ID_PATH_TAG=platform-apple-panel-bl\n\
+         E:ID_FOR_SEAT=backlight-platform-apple-panel-bl\n\
+         E:ID_SEAT=seat0\n\
+         E:TAGS=:seat:\n\
+         E:CURRENT_TAGS=:seat:\n\
+         G:seat\n\
+         Q:seat\n",
+    ),
 ];
 
 const SEAT_UDEV_TOUCH_FILES: &[&str] = &[
@@ -163,6 +175,7 @@ const SEAT_UDEV_TOUCH_FILES: &[&str] = &[
     "run/udev/tags/seat/c13:65",
     "run/udev/tags/seat/+input:input0",
     "run/udev/tags/seat/+input:input1",
+    "run/udev/tags/seat/+backlight:apple-panel-bl",
     "run/udev/tags/master-of-seat/c226:0",
     "run/udev/tags/uaccess/c226:0",
     "run/udev/tags/uaccess/c226:128",
@@ -2556,6 +2569,16 @@ where
         ));
     }
 
+    let bridge_sock = gnome_root.join("gnome-window-bridge.sock");
+    if is_unix_socket(&bridge_sock) {
+        ensure_mountpoint_file(&waycompose_host_dir.join("gnome-window-bridge.sock"));
+        binds.push(join_bind(
+            &bridge_sock,
+            "/run/waycompose-host/gnome-window-bridge.sock",
+            false,
+        ));
+    }
+
     let pulse_src = req.session.join("pulse");
     let has_pulse = pulse_src.is_dir();
     if has_pulse {
@@ -4882,6 +4905,7 @@ resolver #1
         let _host_bell = UnixListener::bind(session.join("sv-gpu.bell")).unwrap();
         let _host_relay = UnixListener::bind(session.join("sv-gpu.relay")).unwrap();
         let _gnome_mgr = UnixListener::bind(gnome_root.join("wc-hl-gnome.mgr.sock")).unwrap();
+        let _gnome_bridge = UnixListener::bind(gnome_root.join("gnome-window-bridge.sock")).unwrap();
         let _gnome_wl = UnixListener::bind(gnome_runtime.join("wayland-0")).unwrap();
 
         let cmd_args = vec![
@@ -5049,6 +5073,13 @@ resolver #1
             stdout.contains(&format!(
                 "[--bind] [{}:/run/waycompose-host/wc-hl-gnome.mgr.sock]",
                 gnome_root.join("wc-hl-gnome.mgr.sock").display()
+            )),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "[--bind] [{}:/run/waycompose-host/gnome-window-bridge.sock]",
+                gnome_root.join("gnome-window-bridge.sock").display()
             )),
             "{stdout}"
         );

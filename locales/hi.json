@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "हमेशा रखें",
   "notify.perms.summary": "Waycompose को macOS अनुमतियों की आवश्यकता है",
   "notify.perms.body": "{helper} के लिए macOS अनुमतियाँ अनुपलब्ध हैं: {perms}। macOS सिस्टम सेटिंग्स खोलने के लिए नीचे क्लिक करें।",
-  "notify.perms.open_manager": "macOS ऐप प्रबंधक खोलें"
+  "notify.perms.open_manager": "macOS ऐप प्रबंधक खोलें",
+  "manager.tab.apps": "ऐप्स",
+  "manager.tab.permissions": "अनुमतियाँ",
+  "perm.checklist_title": "macOS अनुमति जाँच सूची",
+  "perm.checklist_missing_count": "{count} अनुपलब्ध",
+  "perm.badge.granted": "[OK] स्वीकृत",
+  "perm.badge.missing": "[!] अनुपलब्ध",
+  "perm.btn.open_settings": "सेटिंग्स खोलें",
+  "perm.restart_hint": "कुछ अनुमतियाँ (जैसे स्क्रीन रिकॉर्डिंग या कैमरा) देने के बाद हार्डवेयर हेल्पर को पुनः प्रारंभ करने की आवश्यकता हो सकती है।",
+  "perm.btn.restart_helper": "हार्डवेयर हेल्पर पुनः प्रारंभ करें",
+  "perm.restart_confirm_title": "हार्डवेयर हेल्पर पुनः प्रारंभ करें?",
+  "perm.restart_confirm_msg": "Waycompose हार्डवेयर हेल्पर पुनः प्रारंभ करें? सक्रिय macOS विंडो कैप्चर और कैमरा स्ट्रीम थोड़ी देर के लिए पुनः कनेक्ट होंगे।",
+  "perm.btn.confirm_restart": "पुनः प्रारंभ की पुष्टि करें",
+  "perm.btn.cancel": "रद्द करें",
+  "perm.restarting_status": "हार्डवेयर हेल्पर पुनः प्रारंभ हो रहा है...",
+  "perm.restarted_status": "हार्डवेयर हेल्पर पुनः कनेक्ट हो गया। अनुमतियाँ ताज़ा की गईं।",
+  "perm.restart_failed_status": "हार्डवेयर हेल्पर पुनः प्रारंभ नहीं किया जा सका"
 }

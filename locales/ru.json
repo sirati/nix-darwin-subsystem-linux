@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Всегда оставлять",
   "notify.perms.summary": "Waycompose требуются разрешения macOS",
   "notify.perms.body": "Отсутствуют разрешения macOS для {helper}: {perms}. Нажмите ниже, чтобы открыть Системные настройки macOS.",
-  "notify.perms.open_manager": "Открыть диспетчер приложений macOS"
+  "notify.perms.open_manager": "Открыть диспетчер приложений macOS",
+  "manager.tab.apps": "Приложения",
+  "manager.tab.permissions": "Разрешения",
+  "perm.checklist_title": "Проверка разрешений macOS",
+  "perm.checklist_missing_count": "Не хватает: {count}",
+  "perm.badge.granted": "[OK] Выдано",
+  "perm.badge.missing": "[!] Нет",
+  "perm.btn.open_settings": "Открыть настройки",
+  "perm.restart_hint": "Для некоторых разрешений (например, запись экрана или камера) может потребоваться перезапуск помощника оборудования.",
+  "perm.btn.restart_helper": "Перезапустить помощник",
+  "perm.restart_confirm_title": "Перезапустить помощник оборудования?",
+  "perm.restart_confirm_msg": "Перезапустить Waycompose Hardware Helper? Активный захват окон macOS и потоки камеры ненадолго переподключатся.",
+  "perm.btn.confirm_restart": "Подтвердить перезапуск",
+  "perm.btn.cancel": "Отмена",
+  "perm.restarting_status": "Перезапуск помощника оборудования...",
+  "perm.restarted_status": "Помощник оборудования переподключен. Разрешения обновлены.",
+  "perm.restart_failed_status": "Не удалось перезапустить помощник оборудования"
 }

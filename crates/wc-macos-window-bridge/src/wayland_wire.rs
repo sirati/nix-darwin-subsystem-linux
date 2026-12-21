@@ -280,6 +280,8 @@ pub mod opcodes {
     pub const XDG_TOPLEVEL_SET_APP_ID: u16 = 3;
     pub const XDG_TOPLEVEL_MOVE: u16 = 5;
     pub const XDG_TOPLEVEL_RESIZE: u16 = 6;
+    pub const XDG_TOPLEVEL_SET_MAX_SIZE: u16 = 7;
+    pub const XDG_TOPLEVEL_SET_MIN_SIZE: u16 = 8;
     pub const XDG_TOPLEVEL_SET_MAXIMIZED: u16 = 9;
     pub const XDG_TOPLEVEL_UNSET_MAXIMIZED: u16 = 10;
     pub const XDG_TOPLEVEL_SET_MINIMIZED: u16 = 13;
@@ -749,6 +751,38 @@ impl WaylandConnection {
         let mut w = WireWriter::new();
         w.put_string(app_id);
         self.send(toplevel_id, opcodes::XDG_TOPLEVEL_SET_APP_ID, &w.into_bytes())
+    }
+
+    pub fn xdg_toplevel_set_max_size(
+        &mut self,
+        toplevel_id: u32,
+        width: i32,
+        height: i32,
+    ) -> io::Result<()> {
+        let mut w = WireWriter::new();
+        w.put_i32(width.max(0));
+        w.put_i32(height.max(0));
+        self.send(
+            toplevel_id,
+            opcodes::XDG_TOPLEVEL_SET_MAX_SIZE,
+            &w.into_bytes(),
+        )
+    }
+
+    pub fn xdg_toplevel_set_min_size(
+        &mut self,
+        toplevel_id: u32,
+        width: i32,
+        height: i32,
+    ) -> io::Result<()> {
+        let mut w = WireWriter::new();
+        w.put_i32(width.max(0));
+        w.put_i32(height.max(0));
+        self.send(
+            toplevel_id,
+            opcodes::XDG_TOPLEVEL_SET_MIN_SIZE,
+            &w.into_bytes(),
+        )
     }
 
     pub fn xdg_toplevel_set_minimized(&mut self, toplevel_id: u32) -> io::Result<()> {

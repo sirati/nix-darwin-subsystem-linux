@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "હંમેશા રાખો",
   "notify.perms.summary": "Waycompose ને macOS પરવાનગીઓની જરૂર છે",
   "notify.perms.body": "{helper} માટે macOS પરવાનગીઓ ખૂટે છે: {perms}. macOS સિસ્ટમ સેટિંગ્સ ખોલવા માટે નીચે ક્લિક કરો.",
-  "notify.perms.open_manager": "macOS એપ મેનેજર ખોલો"
+  "notify.perms.open_manager": "macOS એપ મેનેજર ખોલો",
+  "manager.tab.apps": "એપ્સ",
+  "manager.tab.permissions": "પરવાનગીઓ",
+  "perm.checklist_title": "macOS પરવાનગી તપાસ સૂચિ",
+  "perm.checklist_missing_count": "{count} ખૂટે છે",
+  "perm.badge.granted": "[OK] મંજૂર",
+  "perm.badge.missing": "[!] ખૂટે છે",
+  "perm.btn.open_settings": "સેટિંગ્સ ખોલો",
+  "perm.restart_hint": "કેટલીક પરવાનગીઓ (જેમ કે સ્ક્રીન રેકોર્ડિંગ અથવા કૅમેરા) આપ્યા પછી હાર્ડવેર હેલ્પરને ફરી શરૂ કરવાની જરૂર પડી શકે છે.",
+  "perm.btn.restart_helper": "હાર્ડવેર હેલ્પર ફરી શરૂ કરો",
+  "perm.restart_confirm_title": "હાર્ડવેર હેલ્પર ફરી શરૂ કરવું?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper ફરી શરૂ કરવું? સક્રિય macOS વિન્ડો કૅપ્ચર અને કૅમેરા સ્ટ્રીમ થોડી વાર માટે ફરી કનેક્ટ થશે.",
+  "perm.btn.confirm_restart": "ફરી શરૂ કરવાની પુષ્ટિ કરો",
+  "perm.btn.cancel": "રદ કરો",
+  "perm.restarting_status": "હાર્ડવેર હેલ્પર ફરી શરૂ થઈ રહ્યું છે...",
+  "perm.restarted_status": "હાર્ડવેર હેલ્પર ફરી કનેક્ટ થયું. પરવાનગીઓ તાજી થઈ.",
+  "perm.restart_failed_status": "હાર્ડવેર હેલ્પર ફરી શરૂ કરી શકાયું નહીં"
 }

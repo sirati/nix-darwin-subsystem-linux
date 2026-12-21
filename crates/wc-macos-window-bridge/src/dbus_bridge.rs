@@ -110,6 +110,8 @@ const INTROSPECT_XML: &str = concat!(
     "      <arg name=\"menu_json\" type=\"s\" direction=\"out\"/>\n",
     "    </method>\n",
     "    <method name=\"ShowAppsManager\"/>\n",
+    "    <method name=\"OpenPermissionsChecklist\"/>\n",
+    "    <method name=\"RestartHardwareHelper\"/>\n",
     "    <method name=\"GetPermissionsStatus\">\n",
     "      <arg name=\"status_json\" type=\"s\" direction=\"out\"/>\n",
     "    </method>\n",
@@ -128,6 +130,33 @@ const INTROSPECT_XML: &str = concat!(
     "    </method>\n",
     "    <method name=\"GetMacosDecorations\">\n",
     "      <arg name=\"enabled\" type=\"b\" direction=\"out\"/>\n",
+    "    </method>\n",
+    "    <method name=\"LaunchWebKitBrowser\">\n",
+    "      <arg name=\"url\" type=\"s\" direction=\"in\"/>\n",
+    "    </method>\n",
+    "    <method name=\"ListRunningApps\">\n",
+    "      <arg name=\"apps_json\" type=\"s\" direction=\"out\"/>\n",
+    "    </method>\n",
+    "    <method name=\"ActivateApp\">\n",
+    "      <arg name=\"pid\" type=\"i\" direction=\"in\"/>\n",
+    "    </method>\n",
+    "    <method name=\"ReopenApp\">\n",
+    "      <arg name=\"bundle_id\" type=\"s\" direction=\"in\"/>\n",
+    "    </method>\n",
+    "    <method name=\"CycleClosePolicy\">\n",
+    "      <arg name=\"bundle_id\" type=\"s\" direction=\"in\"/>\n",
+    "      <arg name=\"policy\" type=\"s\" direction=\"out\"/>\n",
+    "    </method>\n",
+    "    <method name=\"PressMenuItem\">\n",
+    "      <arg name=\"pid\" type=\"u\" direction=\"in\"/>\n",
+    "      <arg name=\"path\" type=\"au\" direction=\"in\"/>\n",
+    "    </method>\n",
+    "    <method name=\"GetSoleWmMode\">\n",
+    "      <arg name=\"enabled\" type=\"b\" direction=\"out\"/>\n",
+    "    </method>\n",
+    "    <method name=\"SetSoleWmMode\">\n",
+    "      <arg name=\"enabled\" type=\"b\" direction=\"in\"/>\n",
+    "      <arg name=\"effective\" type=\"b\" direction=\"out\"/>\n",
     "    </method>\n",
     "    <signal name=\"ActivateWindow\">\n",
     "      <arg name=\"app_id\" type=\"s\"/>\n",
@@ -3057,6 +3086,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         mac_backend.mark_in_process(1);
         let mut bridge = WindowBridge::new(
@@ -3240,5 +3270,28 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn introspect_xml_exposes_launch_webkit_browser_method() {
+        assert!(
+            INTROSPECT_XML.contains("<method name=\"LaunchWebKitBrowser\">"),
+            "D-Bus introspection XML must advertise LaunchWebKitBrowser"
+        );
+        let mut w = DbusWriter::new_le();
+        w.put_string("https://example.org");
+        let msg = make_method_call(
+            Endian::Little,
+            55,
+            0,
+            Some(":1.42"),
+            "LaunchWebKitBrowser",
+            Some("s"),
+            w.into_bytes(),
+        );
+        let (dec, _) = DbusMessage::try_decode(&msg.encode()).unwrap().unwrap();
+        assert_eq!(dec.member.as_deref(), Some("LaunchWebKitBrowser"));
+        let mut r = DbusReader::new(&dec.body, dec.endian);
+        assert_eq!(r.get_string().unwrap(), "https://example.org");
     }
 }

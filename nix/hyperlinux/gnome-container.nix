@@ -48,6 +48,7 @@ let
     guestApps.libshumate
     guestApps.geocode-glib_2
     guestApps.libadwaita
+    (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
     guestApps.gtksourceview5
     guestApps.noto-fonts-cjk-sans
     guestApps.gst_all_1.gstreamer
@@ -595,6 +596,7 @@ let
       "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/class/input" "$out/sys/class/backlight" "$out/sys/class/misc" "$out/sys/class/rfkill" "$out/sys/fs/cgroup" \
       "$out/sys/bus/pci/devices" "$out/sys/bus/platform/devices" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
+      "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-eDP-1" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-Virtual-1" \
       "$out/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl" \
       "$out/sys/devices/virtual/misc/rfkill" \
@@ -651,9 +653,19 @@ let
     printf 'DRIVER=svdrm\nPCI_ID=106B:0064\nPCI_SUBSYS_ID=106B:0064\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
     printf '226:0\n' > "$pci/drm/card0/dev"
     printf 'MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n' > "$pci/drm/card0/uevent"
+    printf 'connected\n' > "$pci/drm/card0/card0-eDP-1/status"
+    printf 'enabled\n' > "$pci/drm/card0/card0-eDP-1/enabled"
+    printf 'On\n' > "$pci/drm/card0/card0-eDP-1/dpms"
+    printf 'DEVTYPE=drm_connector\n' > "$pci/drm/card0/card0-eDP-1/uevent"
+    ln -s .. "$pci/drm/card0/card0-eDP-1/device"
+    ln -s ../../../../../../class/drm "$pci/drm/card0/card0-eDP-1/subsystem"
+    ln -s ../../devices/pci0000:00/0000:00:02.0/drm/card0/card0-eDP-1 "$out/sys/class/drm/card0-eDP-1"
     printf 'connected\n' > "$pci/drm/card0/card0-Virtual-1/status"
     printf 'enabled\n' > "$pci/drm/card0/card0-Virtual-1/enabled"
     printf 'On\n' > "$pci/drm/card0/card0-Virtual-1/dpms"
+    printf 'DEVTYPE=drm_connector\n' > "$pci/drm/card0/card0-Virtual-1/uevent"
+    ln -s .. "$pci/drm/card0/card0-Virtual-1/device"
+    ln -s ../../../../../../class/drm "$pci/drm/card0/card0-Virtual-1/subsystem"
     printf '226:128\n' > "$pci/drm/renderD128/dev"
     printf 'MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n' > "$pci/drm/renderD128/uevent"
     ln -s ../../../bus/pci "$pci/subsystem"
@@ -735,7 +747,7 @@ let
     printf '750\n' > "$bl/actual_brightness"
     printf '1000\n' > "$bl/max_brightness"
     printf '0\n' > "$bl/bl_power"
-    printf 'raw\n' > "$bl/type"
+    printf 'platform\n' > "$bl/type"
     printf 'DEVTYPE=backlight\nSUBSYSTEM=backlight\n' > "$bl/uevent"
     ln -s ../.. "$bl/device"
     ln -s ../../../../../class/backlight "$bl/subsystem"
@@ -834,6 +846,7 @@ let
     uid=$(id -u)
     for sock in \
       "''${WC_BRIDGE_SOCKET:-}" \
+      "/run/waycompose-host/gnome-window-bridge.sock" \
       "''${XDG_RUNTIME_DIR:-/run/user/$uid}/gnome-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/gnome/gnome-window-bridge.sock"; do
       if [[ -n "$sock" && -S "$sock" ]]; then
@@ -859,15 +872,8 @@ let
       exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
     fi
     uid=$(id -u)
-    sock=""
-    for cand in "''${WC_HOST_GNOME_SOCKET:-}" "$HOME/Library/Caches/waycompose/session-$uid/gnome/runtime/wayland-0" "''${XDG_RUNTIME_DIR:-/run/user/$uid}/wayland-0"; do
-      if [[ -n "$cand" && -S "$cand" ]]; then
-        sock="$cand"
-        break
-      fi
-    done
-    if [[ -n "$sock" ]]; then
-      exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$sock" "$@"
+    if [[ -n "''${WC_HOST_GNOME_SOCKET:-}" ]]; then
+      exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$WC_HOST_GNOME_SOCKET" "$@"
     fi
     exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
     EOF
@@ -880,6 +886,7 @@ let
     runtime="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
     for bridge_sock in \
       "''${WC_BRIDGE_SOCKET:-}" \
+      "/run/waycompose-host/gnome-window-bridge.sock" \
       "$runtime/gnome-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/gnome/gnome-window-bridge.sock"; do
       if [[ -n "$bridge_sock" && -S "$bridge_sock" ]]; then
@@ -1348,6 +1355,15 @@ let
         "${guestApps.firefox}/share/applications/firefox.desktop" \
         > "$out/usr/share/waycompose/applications/firefox.desktop"
     fi
+    mkdir -p "$out/usr/share/waycompose/apps-manager" "$out/usr/share/waycompose/locales"
+    cp -r ${../../crates/wc-hl-container/assets/waycompose-macos-apps-manager}/* "$out/usr/share/waycompose/apps-manager/"
+    cp -r ${../../locales}/* "$out/usr/share/waycompose/locales/"
+    cat > "$out/usr/bin/waycompose-macos-apps-manager" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    export WC_LOCALES_DIR="/usr/share/waycompose/locales"
+    exec ${guestApps.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 /usr/share/waycompose/apps-manager/waycompose-macos-apps-manager.py "$@"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-macos-apps-manager"
     cat > "$out/usr/share/waycompose/applications/waycompose-macos-apps-manager.desktop" <<'EOF'
     [Desktop Entry]
     Type=Application
@@ -1373,7 +1389,7 @@ let
     Name[zh_CN]=macOS 应用管理器
     Name[zh_TW]=macOS 應用程式管理員
     Comment=View, manage, and quit running or background macOS applications
-    Exec=${guestApps.dbus}/bin/dbus-send --session --type=method_call --dest=org.waycompose.MacWindowBridge /org/waycompose/MacWindowBridge org.waycompose.MacWindowBridge.ShowAppsManager
+    Exec=/usr/bin/waycompose-macos-apps-manager
     Icon=utilities-system-monitor
     Categories=System;Utility;
     EOF
@@ -1543,6 +1559,18 @@ let
     ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service" \
       "$out$services/org.freedesktop.impl.portal.PermissionStore.service"
 
+    # Portal backend selection for GNOME (prefer gnome, fallback to gtk, Secret via gnome-keyring).
+    if [ -f "${guestApps.gnome-session}/share/xdg-desktop-portal/gnome-portals.conf" ]; then
+      ln -s "${guestApps.gnome-session}/share/xdg-desktop-portal/gnome-portals.conf" \
+        "$out/etc/xdg/xdg-desktop-portal/gnome-portals.conf"
+    else
+      cat > "$out/etc/xdg/xdg-desktop-portal/gnome-portals.conf" <<'EOF'
+    [preferred]
+    default=gnome;gtk;
+    org.freedesktop.impl.portal.Secret=gnome-keyring;
+    EOF
+    fi
+
     # Install guest macOS app launcher CLI (`/usr/bin/wc-macos-app-launch`).
     ${if guestMacosAppLaunch != null then ''
     ln -s ${guestMacosAppLaunch}/bin/wc-macos-app-launch "$out/usr/bin/wc-macos-app-launch"
@@ -1580,17 +1608,21 @@ let
     if (mode === "passthrough" && appPath.endsWith(".app") && bundleId && !bundleId.startsWith("drm-hole-punch:")) {
       bundleId = "drm-hole-punch:" + bundleId;
     }
-    const candidates = [
+    const xdgRuntime = GLib.getenv("XDG_RUNTIME_DIR") || "";
+    const rawCandidates = [
       socketOverride,
       GLib.getenv("HL_CONTAINER_SOCKET"),
       "/run/waycompose-host/wc-hl-gnome.mgr.sock",
-      GLib.getenv("XDG_RUNTIME_DIR") ? (GLib.getenv("XDG_RUNTIME_DIR") + "/wc-hl-gnome.mgr.sock") : null,
+      xdgRuntime ? (xdgRuntime + "/wc-hl-gnome.mgr.sock") : null,
+      xdgRuntime ? (xdgRuntime + "/wc-hl-desktop.mgr.sock") : null,
     ].filter(Boolean);
-    const sockPath = candidates.find(p => GLib.file_test(p, GLib.FileTest.EXISTS)) || candidates[0];
-    if (!sockPath) {
+    const candidates = [...new Set(rawCandidates)];
+    if (candidates.length === 0) {
       printerr("wc-macos-app-launch: HL_CONTAINER_SOCKET is not set");
       imports.system.exit(1);
     }
+    const existingCandidates = candidates.filter(p => GLib.file_test(p, GLib.FileTest.EXISTS));
+    const tryPaths = existingCandidates.length > 0 ? existingCandidates : candidates;
     const waylandDisplay = waylandOverride ?? (GLib.getenv("WAYLAND_DISPLAY") || "");
     const envVpid = Number.parseInt(GLib.getenv("HL_CALLER_VPID") || "", 10);
     const selfVpid = new Gio.Credentials().get_unix_pid();
@@ -1616,7 +1648,23 @@ let
     let off = 4;
     for (const p of parts) { frame.set(p, off); off += p.length; }
     const client = new Gio.SocketClient();
-    const conn = client.connect(Gio.UnixSocketAddress.new(sockPath), null);
+    let conn = null;
+    let lastErr = null;
+    let connectedPath = tryPaths[0];
+    for (const p of tryPaths) {
+      try {
+        conn = client.connect(Gio.UnixSocketAddress.new(p), null);
+        connectedPath = p;
+        break;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (!conn) {
+      printerr("wc-macos-app-launch: failed to connect to " + tryPaths.join(", ") + ": " + (lastErr ? lastErr.message : "no socket"));
+      imports.system.exit(1);
+    }
+    void connectedPath;
     conn.get_output_stream().write_all(frame, null);
     const ins = conn.get_input_stream();
     const hdr = ins.read_bytes(4, null).toArray();
@@ -1871,7 +1919,7 @@ let
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in WC_SESSION_ID WC_HOST_GNOME_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_GNOME_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
     EOF
 
     # Enable core user session sockets, PulseAudio env propagation, and WirePlumber.
@@ -1908,10 +1956,21 @@ let
 
     # Standard upstream Linux gating: skip xdg-document-portal when /dev/fuse
     # is absent so it does not stall/SIGKILL and trigger xdg-desktop-portal ABRT.
-    mkdir -p "$out/etc/systemd/user/xdg-document-portal.service.d"
+    mkdir -p "$out/etc/systemd/user/xdg-document-portal.service.d" \
+             "$out/etc/systemd/user/xdg-desktop-portal.service.d"
     cat > "$out/etc/systemd/user/xdg-document-portal.service.d/10-fuse-condition.conf" <<'EOF'
     [Unit]
     ConditionPathExists=/dev/fuse
+    EOF
+    # Upstream xdg-desktop-portal only installs a SIGHUP handler (not SIGTERM),
+    # so teardown/logout SIGTERM can be recorded as Failed with result 'signal'.
+    # Treat clean SIGTERM as success, bound stop time, and inherit stderr for logs.
+    cat > "$out/etc/systemd/user/xdg-desktop-portal.service.d/10-waycompose.conf" <<'EOF'
+    [Service]
+    StandardOutput=inherit
+    StandardError=inherit
+    TimeoutStopSec=3s
+    SuccessExitStatus=SIGTERM
     EOF
 
     # Select the bridge mode for the user session only. The runtime drop-ins
@@ -2659,7 +2718,7 @@ let
         "WC_HOST_GNOME_SOCKET=$gnome_runtime/wayland-0"
         "WC_HOLES_SOCKET=$session/wayland-0.holes"
         "WC_CONTROL_SOCKET=$session/wayland-0.control"
-        "WC_BRIDGE_SOCKET=$bridge_sock"
+        "WC_BRIDGE_SOCKET=/run/waycompose-host/gnome-window-bridge.sock"
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
         "CUPS_SERVER=/run/cups/cups.sock"
         "DICTATION_API_HOME=/run/user/$uid/dictation-api"
@@ -2788,6 +2847,10 @@ let
     wc_check_live_idle_cpu() {
       local label="''${1:?idle-cpu label}"
       if [[ -n "''${WC_IDLE_CPU_REQUEST_FILE:-}" && -n "''${WC_IDLE_CPU_RESULT_FILE:-}" ]]; then
+        local settle_secs="''${WC_IDLE_CPU_SETTLE_SECS:-0}"
+        if [[ "$settle_secs" =~ ^[0-9]+$ ]] && (( settle_secs > 3 )); then
+          sleep $((settle_secs - 3))
+        fi
         local req_tmp="''${WC_IDLE_CPU_REQUEST_FILE}.tmp.$$"
         rm -f "$WC_IDLE_CPU_RESULT_FILE" "$req_tmp"
         printf '%s\n' "$label" > "$req_tmp"
@@ -2905,7 +2968,6 @@ let
       EOF
       done
 
-      ${lib.optionalString (gpuFixtureTools != null && kosmickrisp != null) ''
       # Provide an isolated virtual GPU endpoint (sv-gpu / sv-gpu.relay / sv-gpu.bell)
       # inside $T/run so Mesa Zink + sv-icd match darwin-subsystem-linux-gnome.
       ${gpuFixtureTools}/bin/wc-broker serve --socket "$T/broker.sock" --keys "$T/keys" --no-default-devices >"$T/broker.log" 2>&1 & broker=$!
@@ -2928,7 +2990,6 @@ let
         sleep 0.1
       done
       [[ -S "$T/run/sv-gpu" && -S "$T/run/sv-gpu.relay" ]] || { echo "sv-guest wayland did not create sv-gpu" >&2; exit 1; }
-      ''}
 
       mgr_sock="$gnome_root/wc-hl-gnome.mgr.sock"
       ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name gnome-test >"$T/mgr.log" 2>&1 & mgr=$!
@@ -3038,6 +3099,15 @@ let
         sleep 0.2
       done
       [[ "$shell_ok" == "1" ]] || { echo "org.gnome.Shell did not register on session bus" >&2; exit 1; }
+      # Wait for graphical-session.target so gsd-* startup finishes before idle-CPU sampling.
+      for _ in $(seq 1 75); do
+        if HL_TIMEOUT=10 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
+          ${guestApps.systemd}/bin/systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
+          break
+        fi
+        kill -0 "$gsess" 2>/dev/null || break
+        sleep 0.2
+      done
       ${liveIdleCpuHelper}
       WC_IDLE_CPU_SETTLE_SECS="''${WC_IDLE_CPU_SETTLE_SECS:-35}" wc_check_live_idle_cpu "hl-gnome50-headless"
       echo "HYPERLINUX_GNOME50_SESSION_PASS"

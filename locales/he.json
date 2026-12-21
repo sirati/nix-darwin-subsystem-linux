@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "השאר תמיד",
   "notify.perms.summary": "Waycompose זקוק להרשאות macOS",
   "notify.perms.body": "חסרות הרשאות macOS עבור {helper}: {perms}. לחץ למטה לפתיחת הגדרות המערכת של macOS.",
-  "notify.perms.open_manager": "פתח את מנהל יישומי macOS"
+  "notify.perms.open_manager": "פתח את מנהל יישומי macOS",
+  "manager.tab.apps": "יישומים",
+  "manager.tab.permissions": "הרשאות",
+  "perm.checklist_title": "רשימת הרשאות macOS",
+  "perm.checklist_missing_count": "חסרות {count}",
+  "perm.badge.granted": "[OK] אושר",
+  "perm.badge.missing": "[!] חסר",
+  "perm.btn.open_settings": "פתח הגדרות",
+  "perm.restart_hint": "חלק מההרשאות (כגון הקלטת מסך או מצלמה) עשויות לדרוש הפעלה מחדש של מסייע החומרה לאחר האישור.",
+  "perm.btn.restart_helper": "הפעל מחדש מסייע חומרה",
+  "perm.restart_confirm_title": "להפעיל מחדש את מסייע החומרה?",
+  "perm.restart_confirm_msg": "להפעיל מחדש את Waycompose Hardware Helper? לכידות חלונות macOS פעילות ושידורי מצלמה יתחברו מחדש לרגע.",
+  "perm.btn.confirm_restart": "אשר הפעלה מחדש",
+  "perm.btn.cancel": "ביטול",
+  "perm.restarting_status": "מפעיל מחדש את מסייע החומרה...",
+  "perm.restarted_status": "מסייע החומרה התחבר מחדש. ההרשאות רועננו.",
+  "perm.restart_failed_status": "לא ניתן היה להפעיל מחדש את מסייע החומרה"
 }

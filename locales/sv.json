@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Behåll alltid",
   "notify.perms.summary": "Waycompose behöver macOS-behörigheter",
   "notify.perms.body": "Saknar macOS-behörigheter för {helper}: {perms}. Klicka nedan för att öppna macOS Systeminställningar.",
-  "notify.perms.open_manager": "Öppna macOS-apphanterare"
+  "notify.perms.open_manager": "Öppna macOS-apphanterare",
+  "manager.tab.apps": "Appar",
+  "manager.tab.permissions": "Behörigheter",
+  "perm.checklist_title": "Checklista för macOS-behörigheter",
+  "perm.checklist_missing_count": "{count} saknas",
+  "perm.badge.granted": "[OK] Beviljad",
+  "perm.badge.missing": "[!] Saknas",
+  "perm.btn.open_settings": "Öppna inställningar",
+  "perm.restart_hint": "Vissa behörigheter (som Skärminspelning eller Kamera) kan kräva omstart av hårdvaruhjälparen efter godkännande.",
+  "perm.btn.restart_helper": "Starta om hårdvaruhjälpare",
+  "perm.restart_confirm_title": "Starta om hårdvaruhjälparen?",
+  "perm.restart_confirm_msg": "Starta om Waycompose Hardware Helper? Aktiva macOS-fönsterinspelningar och kameraströmmar återansluter kort.",
+  "perm.btn.confirm_restart": "Bekräfta omstart",
+  "perm.btn.cancel": "Avbryt",
+  "perm.restarting_status": "Startar om hårdvaruhjälpare...",
+  "perm.restarted_status": "Hårdvaruhjälpare återansluten. Behörigheter uppdaterade.",
+  "perm.restart_failed_status": "Kunde inte starta om hårdvaruhjälparen"
 }

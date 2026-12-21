@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "ಯಾವಾಗಲೂ ಇರಿಸಿ",
   "notify.perms.summary": "Waycompose ಗೆ macOS ಅನುಮತಿಗಳು ಬೇಕಾಗಿವೆ",
   "notify.perms.body": "{helper} ಗಾಗಿ macOS ಅನುಮತಿಗಳು ಕಾಣೆಯಾಗಿವೆ: {perms}. macOS ಸಿಸ್ಟಮ್ ಸೆಟ್ಟಿಂಗ್‌ಗಳನ್ನು ತೆರೆಯಲು ಕೆಳಗೆ ಕ್ಲಿಕ್ ಮಾಡಿ.",
-  "notify.perms.open_manager": "macOS ಆ್ಯಪ್ ವ್ಯವಸ್ಥಾಪಕ ತೆರೆಯಿರಿ"
+  "notify.perms.open_manager": "macOS ಆ್ಯಪ್ ವ್ಯವಸ್ಥಾಪಕ ತೆರೆಯಿರಿ",
+  "manager.tab.apps": "ಅಪ್ಲಿಕೇಶನ್‌ಗಳು",
+  "manager.tab.permissions": "ಅನುಮತಿಗಳು",
+  "perm.checklist_title": "macOS ಅನುಮತಿಗಳ ಪರಿಶೀಲನಾ ಪಟ್ಟಿ",
+  "perm.checklist_missing_count": "{count} ಕಾಣೆಯಾಗಿದೆ",
+  "perm.badge.granted": "[OK] ನೀಡಲಾಗಿದೆ",
+  "perm.badge.missing": "[!] ಕಾಣೆಯಾಗಿದೆ",
+  "perm.btn.open_settings": "ಸೆಟ್ಟಿಂಗ್‌ಗಳನ್ನು ತೆರೆಯಿರಿ",
+  "perm.restart_hint": "ಕೆಲವು ಅನುಮತಿಗಳನ್ನು (ಉದಾಹರಣೆಗೆ ಸ್ಕ್ರೀನ್ ರೆಕಾರ್ಡಿಂಗ್ ಅಥವಾ ಕ್ಯಾಮೆರಾ) ನೀಡಿದ ನಂತರ ಹಾರ್ಡ್‌ವೇರ್ ಹೆಲ್ಪರ್ ಅನ್ನು ಮರುಪ್ರಾರಂಭಿಸಬೇಕಾಗಬಹುದು.",
+  "perm.btn.restart_helper": "ಹಾರ್ಡ್‌ವೇರ್ ಹೆಲ್ಪರ್ ಮರುಪ್ರಾರಂಭಿಸಿ",
+  "perm.restart_confirm_title": "ಹಾರ್ಡ್‌ವೇರ್ ಹೆಲ್ಪರ್ ಮರುಪ್ರಾರಂಭಿಸುವುದೇ?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper ಮರುಪ್ರಾರಂಭಿಸುವುದೇ? ಸಕ್ರಿಯ macOS ವಿಂಡೋ ಕ್ಯಾಪ್ಚರ್‌ಗಳು ಮತ್ತು ಕ್ಯಾಮೆರಾ ಸ್ಟ್ರೀಮ್‌ಗಳು ಕ್ಷಣಿಕವಾಗಿ ಮರುಸಂಪರ್ಕಗೊಳ್ಳುತ್ತವೆ.",
+  "perm.btn.confirm_restart": "ಮರುಪ್ರಾರಂಭ ದೃಢೀಕರಿಸಿ",
+  "perm.btn.cancel": "ರದ್ದುಮಾಡಿ",
+  "perm.restarting_status": "ಹಾರ್ಡ್‌ವೇರ್ ಹೆಲ್ಪರ್ ಮರುಪ್ರಾರಂಭಿಸಲಾಗುತ್ತಿದೆ...",
+  "perm.restarted_status": "ಹಾರ್ಡ್‌ವೇರ್ ಹೆಲ್ಪರ್ ಮರುಸಂಪರ್ಕಗೊಂಡಿದೆ. ಅನುಮತಿಗಳನ್ನು ನವೀಕರಿಸಲಾಗಿದೆ.",
+  "perm.restart_failed_status": "ಹಾರ್ಡ್‌ವೇರ್ ಹೆಲ್ಪರ್ ಮರುಪ್ರಾರಂಭಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ"
 }

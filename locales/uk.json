@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Завжди залишати",
   "notify.perms.summary": "Waycompose потрібні дозволи macOS",
   "notify.perms.body": "Бракує дозволів macOS для {helper}: {perms}. Натисніть нижче, щоб відкрити Системні параметри macOS.",
-  "notify.perms.open_manager": "Відкрити диспетчер програм macOS"
+  "notify.perms.open_manager": "Відкрити диспетчер програм macOS",
+  "manager.tab.apps": "Програми",
+  "manager.tab.permissions": "Дозволи",
+  "perm.checklist_title": "Список дозволів macOS",
+  "perm.checklist_missing_count": "Бракує: {count}",
+  "perm.badge.granted": "[OK] Надано",
+  "perm.badge.missing": "[!] Відсутній",
+  "perm.btn.open_settings": "Відкрити параметри",
+  "perm.restart_hint": "Деякі дозволи (як-от Запис екрана або Камера) можуть вимагати перезапуску помічника обладнання після надання.",
+  "perm.btn.restart_helper": "Перезапустити помічника",
+  "perm.restart_confirm_title": "Перезапустити помічника обладнання?",
+  "perm.restart_confirm_msg": "Перезапустити Waycompose Hardware Helper? Активне захоплення вікон macOS і потоки камери ненадовго перепідключаться.",
+  "perm.btn.confirm_restart": "Підтвердити перезапуск",
+  "perm.btn.cancel": "Скасувати",
+  "perm.restarting_status": "Перезапуск помічника обладнання...",
+  "perm.restarted_status": "Помічника обладнання перепідключено. Дозволи оновлено.",
+  "perm.restart_failed_status": "Не вдалося перезапустити помічника обладнання"
 }

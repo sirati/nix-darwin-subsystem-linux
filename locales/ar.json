@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "إبقاء دائماً",
   "notify.perms.summary": "يحتاج Waycompose إلى أذونات macOS",
   "notify.perms.body": "أذونات macOS مفقودة لـ {helper}: {perms}. انقر أدناه لفتح إعدادات النظام في macOS.",
-  "notify.perms.open_manager": "فتح مدير تطبيقات macOS"
+  "notify.perms.open_manager": "فتح مدير تطبيقات macOS",
+  "manager.tab.apps": "التطبيقات",
+  "manager.tab.permissions": "الأذونات",
+  "perm.checklist_title": "قائمة أذونات macOS",
+  "perm.checklist_missing_count": "{count} مفقود",
+  "perm.badge.granted": "[OK] ممنوح",
+  "perm.badge.missing": "[!] مفقود",
+  "perm.btn.open_settings": "فتح الإعدادات",
+  "perm.restart_hint": "قد تتطلب بعض الأذونات (مثل تسجيل الشاشة أو الكاميرا) إعادة تشغيل مساعد الأجهزة بعد منحها.",
+  "perm.btn.restart_helper": "إعادة تشغيل مساعد الأجهزة",
+  "perm.restart_confirm_title": "إعادة تشغيل مساعد الأجهزة؟",
+  "perm.restart_confirm_msg": "هل تريد إعادة تشغيل Waycompose Hardware Helper؟ ستعيد لقطات نوافذ macOS النشطة وبث الكاميرا الاتصال لفترة وجيزة.",
+  "perm.btn.confirm_restart": "تأكيد إعادة التشغيل",
+  "perm.btn.cancel": "إلغاء",
+  "perm.restarting_status": "جارٍ إعادة تشغيل مساعد الأجهزة...",
+  "perm.restarted_status": "تمت إعادة اتصال مساعد الأجهزة وتحديث الأذونات.",
+  "perm.restart_failed_status": "تعذرت إعادة تشغيل مساعد الأجهزة"
 }

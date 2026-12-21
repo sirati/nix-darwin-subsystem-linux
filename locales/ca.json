@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Mantén sempre",
   "notify.perms.summary": "Waycompose necessita permisos de macOS",
   "notify.perms.body": "Falten permisos de macOS per a {helper}: {perms}. Fes clic a continuació per obrir la Configuració del Sistema de macOS.",
-  "notify.perms.open_manager": "Obre el gestor d'apps de macOS"
+  "notify.perms.open_manager": "Obre el gestor d'apps de macOS",
+  "manager.tab.apps": "Aplicacions",
+  "manager.tab.permissions": "Permisos",
+  "perm.checklist_title": "Llista de permisos de macOS",
+  "perm.checklist_missing_count": "Falten {count}",
+  "perm.badge.granted": "[OK] Concedit",
+  "perm.badge.missing": "[!] Falta",
+  "perm.btn.open_settings": "Obre la configuració",
+  "perm.restart_hint": "Alguns permisos (com l'Enregistrament de pantalla o la Càmera) poden requerir reiniciar l'assistent de maquinari després de concedir-los.",
+  "perm.btn.restart_helper": "Reinicia l'assistent de maquinari",
+  "perm.restart_confirm_title": "Voleu reiniciar l'assistent de maquinari?",
+  "perm.restart_confirm_msg": "Voleu reiniciar Waycompose Hardware Helper? Les captures actives de finestres de macOS i els fluxos de càmera es tornaran a connectar breument.",
+  "perm.btn.confirm_restart": "Confirma el reinici",
+  "perm.btn.cancel": "Cancel·la",
+  "perm.restarting_status": "S'està reiniciant l'assistent de maquinari...",
+  "perm.restarted_status": "L'assistent de maquinari s'ha reconnectat. Permisos actualitzats.",
+  "perm.restart_failed_status": "No s'ha pogut reiniciar l'assistent de maquinari"
 }

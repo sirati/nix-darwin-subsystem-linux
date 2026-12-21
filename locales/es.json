@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Mantener siempre",
   "notify.perms.summary": "Waycompose necesita permisos de macOS",
   "notify.perms.body": "Faltan permisos de macOS para {helper}: {perms}. Haz clic abajo para abrir Ajustes del Sistema de macOS.",
-  "notify.perms.open_manager": "Abrir gestor de apps de macOS"
+  "notify.perms.open_manager": "Abrir gestor de apps de macOS",
+  "manager.tab.apps": "Aplicaciones",
+  "manager.tab.permissions": "Permisos",
+  "perm.checklist_title": "Lista de permisos de macOS",
+  "perm.checklist_missing_count": "Faltan {count}",
+  "perm.badge.granted": "[OK] Concedido",
+  "perm.badge.missing": "[!] Falta",
+  "perm.btn.open_settings": "Abrir ajustes",
+  "perm.restart_hint": "Algunos permisos (como Grabación de pantalla o Cámara) pueden requerir reiniciar el asistente de hardware tras concederlos.",
+  "perm.btn.restart_helper": "Reiniciar asistente de hardware",
+  "perm.restart_confirm_title": "¿Reiniciar el asistente de hardware?",
+  "perm.restart_confirm_msg": "¿Reiniciar Waycompose Hardware Helper? Las capturas activas de ventanas de macOS y las transmisiones de cámara se reconectarán brevemente.",
+  "perm.btn.confirm_restart": "Confirmar reinicio",
+  "perm.btn.cancel": "Cancelar",
+  "perm.restarting_status": "Reiniciando asistente de hardware...",
+  "perm.restarted_status": "Asistente de hardware reconectado. Permisos actualizados.",
+  "perm.restart_failed_status": "No se pudo reiniciar el asistente de hardware"
 }

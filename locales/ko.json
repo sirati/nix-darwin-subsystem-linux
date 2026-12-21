@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "항상 유지",
   "notify.perms.summary": "Waycompose에 macOS 권한이 필요합니다",
   "notify.perms.body": "{helper}에 필요한 macOS 권한이 없습니다: {perms}. 아래를 클릭하여 macOS 시스템 설정을 여세요.",
-  "notify.perms.open_manager": "macOS 앱 관리자 열기"
+  "notify.perms.open_manager": "macOS 앱 관리자 열기",
+  "manager.tab.apps": "앱",
+  "manager.tab.permissions": "권한",
+  "perm.checklist_title": "macOS 권한 체크리스트",
+  "perm.checklist_missing_count": "{count}개 누락",
+  "perm.badge.granted": "[OK] 허용됨",
+  "perm.badge.missing": "[!] 누락됨",
+  "perm.btn.open_settings": "설정 열기",
+  "perm.restart_hint": "일부 권한(예: 화면 기록 또는 카메라)은 허용 후 하드웨어 도우미를 다시 시작해야 할 수 있습니다.",
+  "perm.btn.restart_helper": "하드웨어 도우미 재시작",
+  "perm.restart_confirm_title": "하드웨어 도우미를 재시작할까요?",
+  "perm.restart_confirm_msg": "Waycompose 하드웨어 도우미를 재시작할까요? 활성 macOS 창 캡처와 카메라 스트림이 잠시 다시 연결됩니다.",
+  "perm.btn.confirm_restart": "재시작 확인",
+  "perm.btn.cancel": "취소",
+  "perm.restarting_status": "하드웨어 도우미 재시작 중...",
+  "perm.restarted_status": "하드웨어 도우미가 다시 연결되었고 권한이 새로고침되었습니다.",
+  "perm.restart_failed_status": "하드웨어 도우미를 재시작하지 못했습니다"
 }

@@ -38,12 +38,25 @@ pub const MANAGER_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 const CSD_BAR_H: i32 = 36;
 const TOP_HEADER_H: i32 = 44;
+const TAB_BAR_H: i32 = 34;
 const TABLE_HEADER_H: i32 = 28;
 const FOOTER_H: i32 = 54;
 const ROW_H: i32 = 48;
 const ROW_GAP: i32 = 4;
+const CHECKLIST_ROW_H: i32 = 44;
+const CHECKLIST_ROW_GAP: i32 = 4;
 const PAD_X: i32 = 14;
 const ICON_SZ: usize = 32;
+
+/// Canonical ordered list of all macOS TCC permissions shown in the interactive
+/// Permissions Checklist tab.
+pub const CHECKLIST_PERMISSIONS: [&str; 5] = [
+    "accessibility",
+    "screen_recording",
+    "camera",
+    "bluetooth",
+    "location",
+];
 
 // ---------------------------------------------- Bitmap font localization ---
 
@@ -650,6 +663,31 @@ fn permission_banner_description(permission: &str) -> String {
     bitmap_tr(key)
 }
 
+fn permission_display_name(permission: &str) -> String {
+    match permission_name_key(permission) {
+        Some(key) => bitmap_tr(key),
+        None => bitmap_tr("perm.desc.generic"),
+    }
+}
+
+fn permission_state_for(
+    perms: Option<&TccPermissionsStatus>,
+    permission: &str,
+) -> crate::macos_ax::TccPermissionState {
+    use crate::macos_ax::TccPermissionState;
+    let Some(st) = perms else {
+        return TccPermissionState::Unknown;
+    };
+    match permission {
+        "accessibility" => st.accessibility,
+        "screen_recording" => st.screen_recording,
+        "camera" => st.camera,
+        "bluetooth" => st.bluetooth,
+        "location" => st.location,
+        _ => TccPermissionState::Unknown,
+    }
+}
+
 /// Build the live `/StatusNotifierMenu` tree listing any missing macOS TCC
 /// permissions at the top, followed by `"Open macOS Apps Manager..."` and every
 /// running macOS app with RAM footprint and Show Window / App Menu / Policy /
@@ -1003,6 +1041,22 @@ pub enum RowButton {
     ForceQuit,
 }
 
+/// Active top-level tab inside [`AppsManagerUi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerTab {
+    Apps,
+    Permissions,
+}
+
+/// Live restart progress state shown in the Permissions Checklist tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperRestartState {
+    Idle,
+    Restarting,
+    Reconnected,
+    Failed(String),
+}
+
 /// Interactive hit-test result for pointer coordinates `(x, y)` inside the
 /// shared Wayland Apps Manager window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1011,8 +1065,13 @@ pub enum ManagerHit {
     CloseWindow,
     TitlebarDrag,
     ToggleMacosDecorations,
+    Tab(ManagerTab),
     ColumnHeader(SortColumn),
     PermissionOpenSettings(String),
+    RestartHelperButton,
+    ConfirmRestartButton,
+    CancelRestartButton,
+    ConfirmDialogOutside,
     Row(usize),
     RowButton(usize, RowButton),
     PopupTab(usize),
@@ -1027,6 +1086,7 @@ pub enum ManagerHit {
 pub enum ManagerUiAction {
     ToggleMacosDecorations,
     OpenPermissionSettings { permission: String },
+    RestartHelper,
     OpenAppMenu { pid: i32, app_name: String },
     PressMenuItem { pid: i32, path: Vec<u32> },
     ReopenApp { bundle_id: String },
@@ -1097,6 +1157,9 @@ impl UiRect {
 /// for the shared Wayland "macOS Apps Manager" window.
 pub struct AppsManagerUi {
     open: bool,
+    active_tab: ManagerTab,
+    confirm_restart_open: bool,
+    restart_state: HelperRestartState,
     width: i32,
     height: i32,
     scroll_y: i32,
@@ -1113,7 +1176,11 @@ pub struct AppsManagerUi {
     hovered_column: Option<SortColumn>,
     hovered_close: bool,
     hovered_decorations_toggle: bool,
+    hovered_tab: Option<ManagerTab>,
     hovered_perm_btn: Option<String>,
+    hovered_restart_btn: bool,
+    hovered_confirm_btn: bool,
+    hovered_cancel_btn: bool,
     macos_decorations_enabled: bool,
     menu_popup: Option<InlineMenuPopup>,
     icon_cache: HashMap<String, Vec<u32>>,
@@ -1136,6 +1203,9 @@ impl AppsManagerUi {
     pub fn with_icon_dirs(icon_search_dirs: Vec<PathBuf>) -> Self {
         Self {
             open: false,
+            active_tab: ManagerTab::Apps,
+            confirm_restart_open: false,
+            restart_state: HelperRestartState::Idle,
             width: MANAGER_DEFAULT_WIDTH,
             height: MANAGER_DEFAULT_HEIGHT,
             scroll_y: 0,
@@ -1152,7 +1222,11 @@ impl AppsManagerUi {
             hovered_column: None,
             hovered_close: false,
             hovered_decorations_toggle: false,
+            hovered_tab: None,
             hovered_perm_btn: None,
+            hovered_restart_btn: false,
+            hovered_confirm_btn: false,
+            hovered_cancel_btn: false,
             macos_decorations_enabled: true,
             menu_popup: None,
             icon_cache: HashMap::new(),
@@ -1171,15 +1245,74 @@ impl AppsManagerUi {
         self.dirty = true;
     }
 
+    /// Open the window focused directly on the interactive Permissions Checklist tab.
+    pub fn open_permissions(&mut self) {
+        self.open = true;
+        self.active_tab = ManagerTab::Permissions;
+        self.menu_popup = None;
+        self.confirm_restart_open = false;
+        self.dirty = true;
+    }
+
+    pub fn active_tab(&self) -> ManagerTab {
+        self.active_tab
+    }
+
+    pub fn set_active_tab(&mut self, tab: ManagerTab) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.confirm_restart_open = false;
+            self.menu_popup = None;
+            self.hovered_row = None;
+            self.hovered_button = None;
+            self.protected_tooltip_row = None;
+            self.hovered_column = None;
+            self.hovered_perm_btn = None;
+            self.hovered_restart_btn = false;
+            self.hovered_confirm_btn = false;
+            self.hovered_cancel_btn = false;
+            self.dirty = true;
+        }
+    }
+
+    pub fn is_restart_confirm_open(&self) -> bool {
+        self.confirm_restart_open
+    }
+
+    pub fn close_restart_confirm(&mut self) {
+        if self.confirm_restart_open {
+            self.confirm_restart_open = false;
+            self.hovered_confirm_btn = false;
+            self.hovered_cancel_btn = false;
+            self.dirty = true;
+        }
+    }
+
+    pub fn restart_state(&self) -> &HelperRestartState {
+        &self.restart_state
+    }
+
+    pub fn set_restart_state(&mut self, state: HelperRestartState) {
+        if self.restart_state != state {
+            self.restart_state = state;
+            self.dirty = true;
+        }
+    }
+
     pub fn close(&mut self) {
         self.open = false;
+        self.confirm_restart_open = false;
         self.menu_popup = None;
         self.hovered_row = None;
         self.hovered_button = None;
         self.protected_tooltip_row = None;
         self.hovered_column = None;
         self.hovered_decorations_toggle = false;
+        self.hovered_tab = None;
         self.hovered_perm_btn = None;
+        self.hovered_restart_btn = false;
+        self.hovered_confirm_btn = false;
+        self.hovered_cancel_btn = false;
         self.last_refresh = None;
     }
 
@@ -1438,7 +1571,113 @@ impl AppsManagerUi {
     }
 
     fn header_bottom(&self, csd: bool) -> i32 {
+        (if csd { CSD_BAR_H } else { 0 }) + TOP_HEADER_H + TAB_BAR_H
+    }
+
+    fn tab_bar_y(&self, csd: bool) -> i32 {
         (if csd { CSD_BAR_H } else { 0 }) + TOP_HEADER_H
+    }
+
+    fn tab_rects(&self, csd: bool) -> [(ManagerTab, UiRect); 2] {
+        let ty = self.tab_bar_y(csd) + 4;
+        let th = 26;
+        let apps_r = UiRect {
+            x: PAD_X,
+            y: ty,
+            w: 112,
+            h: th,
+        };
+        let perms_r = UiRect {
+            x: PAD_X + 118,
+            y: ty,
+            w: 184,
+            h: th,
+        };
+        [(ManagerTab::Apps, apps_r), (ManagerTab::Permissions, perms_r)]
+    }
+
+    fn checklist_row_rects(&self, csd: bool) -> Vec<(&'static str, UiRect, UiRect)> {
+        let start_y = self.header_bottom(csd) + 34;
+        let row_w = (self.width - PAD_X * 2).max(200);
+        let btn_w = 122;
+        let btn_h = 26;
+        CHECKLIST_PERMISSIONS
+            .iter()
+            .enumerate()
+            .map(|(i, &perm)| {
+                let ry = start_y + (i as i32) * (CHECKLIST_ROW_H + CHECKLIST_ROW_GAP);
+                let row = UiRect {
+                    x: PAD_X,
+                    y: ry,
+                    w: row_w,
+                    h: CHECKLIST_ROW_H,
+                };
+                let btn = UiRect {
+                    x: row.x + row.w - btn_w - 10,
+                    y: row.y + (row.h - btn_h) / 2,
+                    w: btn_w,
+                    h: btn_h,
+                };
+                (perm, row, btn)
+            })
+            .collect()
+    }
+
+    fn restart_helper_card_rect(&self, csd: bool) -> UiRect {
+        let rows_bottom = self.header_bottom(csd)
+            + 34
+            + (CHECKLIST_PERMISSIONS.len() as i32) * (CHECKLIST_ROW_H + CHECKLIST_ROW_GAP);
+        UiRect {
+            x: PAD_X,
+            y: rows_bottom + 6,
+            w: (self.width - PAD_X * 2).max(200),
+            h: 82,
+        }
+    }
+
+    fn restart_helper_button_rect(&self, csd: bool) -> UiRect {
+        let card = self.restart_helper_card_rect(csd);
+        let btn_w = 204;
+        let btn_h = 28;
+        UiRect {
+            x: card.x + card.w - btn_w - 12,
+            y: card.y + card.h - btn_h - 10,
+            w: btn_w,
+            h: btn_h,
+        }
+    }
+
+    fn restart_confirm_dialog_rect(&self, csd: bool) -> UiRect {
+        let top = if csd { CSD_BAR_H } else { 0 };
+        let dw = (self.width - 80).clamp(380, 540);
+        let dh = 148;
+        UiRect {
+            x: (self.width - dw) / 2,
+            y: top + (self.height - top - dh) / 2,
+            w: dw,
+            h: dh,
+        }
+    }
+
+    fn restart_confirm_button_rects(&self, csd: bool) -> (UiRect, UiRect) {
+        let dlg = self.restart_confirm_dialog_rect(csd);
+        let bh = 28;
+        let by = dlg.y + dlg.h - bh - 14;
+        let confirm_w = 148;
+        let cancel_w = 92;
+        let confirm_rect = UiRect {
+            x: dlg.x + dlg.w - confirm_w - 14,
+            y: by,
+            w: confirm_w,
+            h: bh,
+        };
+        let cancel_rect = UiRect {
+            x: confirm_rect.x - cancel_w - 10,
+            y: by,
+            w: cancel_w,
+            h: bh,
+        };
+        (confirm_rect, cancel_rect)
     }
 
     fn decorations_toggle_rect(&self, csd: bool) -> UiRect {
@@ -1705,6 +1944,21 @@ impl AppsManagerUi {
             return ManagerHit::TitlebarDrag;
         }
 
+        if self.confirm_restart_open {
+            let dlg = self.restart_confirm_dialog_rect(csd);
+            if !dlg.contains(px, py) {
+                return ManagerHit::ConfirmDialogOutside;
+            }
+            let (confirm_r, cancel_r) = self.restart_confirm_button_rects(csd);
+            if confirm_r.contains(px, py) {
+                return ManagerHit::ConfirmRestartButton;
+            }
+            if cancel_r.contains(px, py) {
+                return ManagerHit::CancelRestartButton;
+            }
+            return ManagerHit::None;
+        }
+
         if let Some(ref popup) = self.menu_popup {
             let pr = self.popup_rect(csd);
             if !pr.contains(px, py) {
@@ -1770,6 +2024,24 @@ impl AppsManagerUi {
             return ManagerHit::ToggleMacosDecorations;
         }
 
+        for (tab, rect) in self.tab_rects(csd) {
+            if rect.contains(px, py) {
+                return ManagerHit::Tab(tab);
+            }
+        }
+
+        if self.active_tab == ManagerTab::Permissions {
+            for (perm, _, btn_rect) in self.checklist_row_rects(csd) {
+                if btn_rect.contains(px, py) {
+                    return ManagerHit::PermissionOpenSettings(perm.to_string());
+                }
+            }
+            if self.restart_helper_button_rect(csd).contains(px, py) {
+                return ManagerHit::RestartHelperButton;
+            }
+            return ManagerHit::None;
+        }
+
         for (perm, rect, _) in self.permission_button_rects(csd) {
             if rect.contains(px, py) {
                 return ManagerHit::PermissionOpenSettings(perm.to_string());
@@ -1816,7 +2088,11 @@ impl AppsManagerUi {
         let prev_col = self.hovered_column;
         let prev_close = self.hovered_close;
         let prev_dec_toggle = self.hovered_decorations_toggle;
+        let prev_tab = self.hovered_tab;
         let prev_perm = self.hovered_perm_btn.clone();
+        let prev_restart = self.hovered_restart_btn;
+        let prev_confirm = self.hovered_confirm_btn;
+        let prev_cancel = self.hovered_cancel_btn;
         let prev_popup_hover = self.menu_popup.as_ref().and_then(|p| p.hovered_item);
 
         self.hovered_row = None;
@@ -1825,7 +2101,11 @@ impl AppsManagerUi {
         self.hovered_column = None;
         self.hovered_close = false;
         self.hovered_decorations_toggle = false;
+        self.hovered_tab = None;
         self.hovered_perm_btn = None;
+        self.hovered_restart_btn = false;
+        self.hovered_confirm_btn = false;
+        self.hovered_cancel_btn = false;
         if let Some(ref mut popup) = self.menu_popup {
             popup.hovered_item = None;
         }
@@ -1853,7 +2133,11 @@ impl AppsManagerUi {
             ManagerHit::ColumnHeader(col) => self.hovered_column = Some(col),
             ManagerHit::CloseWindow => self.hovered_close = true,
             ManagerHit::ToggleMacosDecorations => self.hovered_decorations_toggle = true,
+            ManagerHit::Tab(tab) => self.hovered_tab = Some(tab),
             ManagerHit::PermissionOpenSettings(perm) => self.hovered_perm_btn = Some(perm),
+            ManagerHit::RestartHelperButton => self.hovered_restart_btn = true,
+            ManagerHit::ConfirmRestartButton => self.hovered_confirm_btn = true,
+            ManagerHit::CancelRestartButton => self.hovered_cancel_btn = true,
             ManagerHit::PopupItem(idx) => {
                 if let Some(ref mut popup) = self.menu_popup {
                     popup.hovered_item = Some(idx);
@@ -1869,7 +2153,11 @@ impl AppsManagerUi {
             || prev_col != self.hovered_column
             || prev_close != self.hovered_close
             || prev_dec_toggle != self.hovered_decorations_toggle
+            || prev_tab != self.hovered_tab
             || prev_perm != self.hovered_perm_btn
+            || prev_restart != self.hovered_restart_btn
+            || prev_confirm != self.hovered_confirm_btn
+            || prev_cancel != self.hovered_cancel_btn
             || prev_popup_hover != next_popup_hover;
         if changed {
             self.dirty = true;
@@ -1884,14 +2172,22 @@ impl AppsManagerUi {
             || self.hovered_column.is_some()
             || self.hovered_close
             || self.hovered_decorations_toggle
-            || self.hovered_perm_btn.is_some();
+            || self.hovered_tab.is_some()
+            || self.hovered_perm_btn.is_some()
+            || self.hovered_restart_btn
+            || self.hovered_confirm_btn
+            || self.hovered_cancel_btn;
         self.hovered_row = None;
         self.hovered_button = None;
         self.protected_tooltip_row = None;
         self.hovered_column = None;
         self.hovered_close = false;
         self.hovered_decorations_toggle = false;
+        self.hovered_tab = None;
         self.hovered_perm_btn = None;
+        self.hovered_restart_btn = false;
+        self.hovered_confirm_btn = false;
+        self.hovered_cancel_btn = false;
         if changed {
             self.dirty = true;
         }
@@ -1930,12 +2226,35 @@ impl AppsManagerUi {
             ManagerHit::CloseWindow => Some(ManagerUiAction::CloseWindow),
             ManagerHit::TitlebarDrag => Some(ManagerUiAction::TitlebarDrag),
             ManagerHit::ToggleMacosDecorations => Some(ManagerUiAction::ToggleMacosDecorations),
+            ManagerHit::Tab(tab) => {
+                self.set_active_tab(tab);
+                None
+            }
             ManagerHit::ColumnHeader(col) => {
                 self.toggle_sort(col);
                 None
             }
             ManagerHit::PermissionOpenSettings(permission) => {
                 Some(ManagerUiAction::OpenPermissionSettings { permission })
+            }
+            ManagerHit::RestartHelperButton => {
+                if !matches!(self.restart_state, HelperRestartState::Restarting) {
+                    self.confirm_restart_open = true;
+                    self.dirty = true;
+                }
+                None
+            }
+            ManagerHit::CancelRestartButton | ManagerHit::ConfirmDialogOutside => {
+                self.close_restart_confirm();
+                None
+            }
+            ManagerHit::ConfirmRestartButton => {
+                self.confirm_restart_open = false;
+                self.hovered_confirm_btn = false;
+                self.hovered_cancel_btn = false;
+                self.restart_state = HelperRestartState::Restarting;
+                self.dirty = true;
+                Some(ManagerUiAction::RestartHelper)
             }
             ManagerHit::RowButton(idx, btn) => {
                 let app = self.apps.get(idx)?.clone();
@@ -2142,6 +2461,90 @@ impl AppsManagerUi {
                 0xFF64_748B,
                 104,
             );
+        }
+
+        // 2a. Top view switcher tab bar: "Apps" | "Permissions".
+        let tb_y = self.tab_bar_y(csd);
+        fill_rect(&mut px, w, h, 0, tb_y, self.width, TAB_BAR_H, 0xFF1A_1F28);
+        fill_rect(
+            &mut px,
+            w,
+            h,
+            0,
+            tb_y + TAB_BAR_H - 1,
+            self.width,
+            1,
+            0xFF2E_3442,
+        );
+        let missing_perm_count = self
+            .permissions
+            .as_ref()
+            .map_or(0, |p| p.missing_permissions().len());
+        for (tab, rect) in self.tab_rects(csd) {
+            let is_active = self.active_tab == tab;
+            let is_h = self.hovered_tab == Some(tab);
+            let bg = if is_active {
+                0xFF25_63EB
+            } else if is_h {
+                0xFF2B_3342
+            } else {
+                0xFF20_2632
+            };
+            let fg = if is_active {
+                0xFFFF_FFFF
+            } else if is_h {
+                0xFFF1_F5F9
+            } else {
+                0xFF94_A3B8
+            };
+            fill_rounded_rect(&mut px, w, h, rect.x, rect.y, rect.w, rect.h, 6, bg);
+            let label = match tab {
+                ManagerTab::Apps => bitmap_tr("manager.tab.apps"),
+                ManagerTab::Permissions => {
+                    let base = bitmap_tr("manager.tab.permissions");
+                    if missing_perm_count > 0 {
+                        format!("{base} ({missing_perm_count})")
+                    } else {
+                        base
+                    }
+                }
+            };
+            draw_text(
+                &mut px,
+                w,
+                h,
+                rect.x + 12,
+                rect.y + 9,
+                &label,
+                1,
+                fg,
+                rect.w - 24,
+            );
+            if tab == ManagerTab::Permissions {
+                let dot_color = if missing_perm_count > 0 {
+                    0xFFF5_9E0B
+                } else if self.permissions.is_some() {
+                    0xFF34_D399
+                } else {
+                    0xFF64_748B
+                };
+                fill_rounded_rect(
+                    &mut px,
+                    w,
+                    h,
+                    rect.x + rect.w - 14,
+                    rect.y + 9,
+                    8,
+                    8,
+                    4,
+                    dot_color,
+                );
+            }
+        }
+
+        if self.active_tab == ManagerTab::Permissions {
+            self.render_permissions_checklist(&mut px, w, h, csd);
+            return argb_u32_to_le_bytes(&px);
         }
 
         // 2b. Live macOS TCC permissions banner (or compact green granted pill).
@@ -2810,12 +3213,516 @@ impl AppsManagerUi {
             }
         }
 
-        let mut out = Vec::with_capacity(px.len() * 4);
-        for pixel in px {
-            out.extend_from_slice(&pixel.to_le_bytes());
-        }
-        out
+        argb_u32_to_le_bytes(&px)
     }
+
+    fn render_permissions_checklist(&self, px: &mut [u32], w: usize, h: usize, csd: bool) {
+        let top = self.header_bottom(csd);
+        let content_bottom = self.content_bottom();
+
+        // 1. Section title + live status pill.
+        let title = bitmap_tr("perm.checklist_title");
+        draw_text(
+            px,
+            w,
+            h,
+            PAD_X,
+            top + 11,
+            &title,
+            2,
+            0xFFF1_F5F9,
+            (self.width - PAD_X * 2 - 200).max(120),
+        );
+        let missing_count = self
+            .permissions
+            .as_ref()
+            .map_or(CHECKLIST_PERMISSIONS.len(), |p| p.missing_permissions().len());
+        let (pill_bg, pill_fg, pill_text) = if missing_count == 0 {
+            (0xFF14_3326, 0xFF34_D399, bitmap_tr("perm.all_granted"))
+        } else {
+            let count_s = missing_count.to_string();
+            (
+                0xFF3B_2314,
+                0xFFFB_BF24,
+                bitmap_tr_fmt("perm.checklist_missing_count", &[("count", &count_s)]),
+            )
+        };
+        let pill_w = ((pill_text.chars().count() as i32) * 6 + 18).clamp(96, 220);
+        let pill_x = (self.width - PAD_X - pill_w).max(PAD_X);
+        fill_rounded_rect(px, w, h, pill_x, top + 8, pill_w, 20, 6, pill_bg);
+        draw_text(
+            px,
+            w,
+            h,
+            pill_x + 9,
+            top + 14,
+            &pill_text,
+            1,
+            pill_fg,
+            pill_w - 14,
+        );
+
+        // 2. Live checklist rows for all 5 macOS permissions.
+        let granted_label = bitmap_tr("perm.badge.granted");
+        let missing_label = bitmap_tr("perm.badge.missing");
+        let open_btn_label = bitmap_tr("perm.btn.open_settings");
+        for (idx, (perm, row, btn_rect)) in self.checklist_row_rects(csd).into_iter().enumerate() {
+            if row.y + row.h < top || row.y >= content_bottom {
+                continue;
+            }
+            let card_bg = if idx % 2 == 0 {
+                0xFF21_2630
+            } else {
+                0xFF1D_222B
+            };
+            fill_rounded_rect_clipped(
+                px,
+                w,
+                h,
+                row.x,
+                row.y,
+                row.w,
+                row.h,
+                6,
+                card_bg,
+                top,
+                content_bottom,
+            );
+            let state = permission_state_for(self.permissions.as_ref(), perm);
+            let is_granted = state.is_granted();
+            let stripe_color = if is_granted { 0xFF10_B981 } else { 0xFFF5_9E0B };
+            fill_rounded_rect_clipped(
+                px,
+                w,
+                h,
+                row.x,
+                row.y + 4,
+                4,
+                row.h - 8,
+                2,
+                stripe_color,
+                top,
+                content_bottom,
+            );
+
+            // Status badge sits directly to the left of [Open Settings].
+            let badge_w = 96;
+            let badge_h = 22;
+            let badge_x = btn_rect.x - badge_w - 10;
+            let badge_y = row.y + (row.h - badge_h) / 2;
+            let (badge_bg, badge_fg, badge_text) = if is_granted {
+                (0xFF14_3326, 0xFF34_D399, granted_label.as_str())
+            } else {
+                (0xFF3F_1D1D, 0xFFFB_BF24, missing_label.as_str())
+            };
+            fill_rounded_rect_clipped(
+                px,
+                w,
+                h,
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                5,
+                badge_bg,
+                top,
+                content_bottom,
+            );
+            draw_text_clipped(
+                px,
+                w,
+                h,
+                badge_x + 8,
+                badge_y + 7,
+                badge_text,
+                1,
+                badge_fg,
+                badge_w - 12,
+                top,
+                content_bottom,
+            );
+
+            // Permission title & concise description on the left.
+            let text_x = row.x + 14;
+            let text_max_w = (badge_x - text_x - 10).max(40);
+            let name = permission_display_name(perm);
+            let desc = permission_banner_description(perm);
+            draw_text_clipped(
+                px,
+                w,
+                h,
+                text_x,
+                row.y + 8,
+                &name,
+                1,
+                0xFFF8_FAFC,
+                text_max_w,
+                top,
+                content_bottom,
+            );
+            draw_text_clipped(
+                px,
+                w,
+                h,
+                text_x,
+                row.y + 24,
+                &desc,
+                1,
+                0xFF94_A3B8,
+                text_max_w,
+                top,
+                content_bottom,
+            );
+
+            // Per-permission [Open Settings] button.
+            let is_h = self.hovered_perm_btn.as_deref() == Some(perm);
+            let btn_bg = if is_h { 0xFF3B_82F6 } else { 0xFF25_63EB };
+            fill_rounded_rect_clipped(
+                px,
+                w,
+                h,
+                btn_rect.x,
+                btn_rect.y,
+                btn_rect.w,
+                btn_rect.h,
+                5,
+                btn_bg,
+                top,
+                content_bottom,
+            );
+            draw_text_clipped(
+                px,
+                w,
+                h,
+                btn_rect.x + 10,
+                btn_rect.y + 9,
+                &open_btn_label,
+                1,
+                0xFFFF_FFFF,
+                btn_rect.w - 14,
+                top,
+                content_bottom,
+            );
+        }
+
+        // 3. Hardware Helper restart hint banner + [Restart Hardware Helper] button.
+        let card = self.restart_helper_card_rect(csd);
+        if card.y < content_bottom {
+            fill_rounded_rect_clipped(
+                px,
+                w,
+                h,
+                card.x,
+                card.y,
+                card.w,
+                card.h,
+                8,
+                0xFF20_2634,
+                top,
+                content_bottom,
+            );
+            fill_rounded_rect_clipped(
+                px,
+                w,
+                h,
+                card.x,
+                card.y + 6,
+                4,
+                card.h - 12,
+                2,
+                0xFF3B_82F6,
+                top,
+                content_bottom,
+            );
+            let hint_text = format!("[i] {}", bitmap_tr("perm.restart_hint"));
+            let hint_max_chars = ((card.w - 24) / 6).max(24) as usize;
+            let hint_lines = wrap_bitmap_text(&hint_text, hint_max_chars);
+            for (li, line) in hint_lines.iter().take(2).enumerate() {
+                draw_text_clipped(
+                    px,
+                    w,
+                    h,
+                    card.x + 14,
+                    card.y + 10 + (li as i32) * 13,
+                    line,
+                    1,
+                    0xFFCB_D5E1,
+                    card.w - 24,
+                    top,
+                    content_bottom,
+                );
+            }
+
+            let btn = self.restart_helper_button_rect(csd);
+            let is_restarting = matches!(self.restart_state, HelperRestartState::Restarting);
+            let btn_bg = if is_restarting {
+                0xFF33_4155
+            } else if self.hovered_restart_btn {
+                0xFFD9_7706
+            } else {
+                0xFFB4_5309
+            };
+            let btn_fg = if is_restarting {
+                0xFF94_A3B8
+            } else {
+                0xFFFF_FFFF
+            };
+            fill_rounded_rect_clipped(
+                px,
+                w,
+                h,
+                btn.x,
+                btn.y,
+                btn.w,
+                btn.h,
+                6,
+                btn_bg,
+                top,
+                content_bottom,
+            );
+            let restart_btn_text = if is_restarting {
+                bitmap_tr("perm.restarting_status")
+            } else {
+                format!("[!] {}", bitmap_tr("perm.btn.restart_helper"))
+            };
+            draw_text_clipped(
+                px,
+                w,
+                h,
+                btn.x + 10,
+                btn.y + 10,
+                &restart_btn_text,
+                1,
+                btn_fg,
+                btn.w - 16,
+                top,
+                content_bottom,
+            );
+
+            // Live restart status message on bottom-left of the restart card.
+            let status_max_w = (btn.x - (card.x + 14) - 10).max(40);
+            match &self.restart_state {
+                HelperRestartState::Idle => {}
+                HelperRestartState::Restarting => {
+                    let s = bitmap_tr("perm.restarting_status");
+                    draw_text_clipped(
+                        px,
+                        w,
+                        h,
+                        card.x + 14,
+                        btn.y + 10,
+                        &s,
+                        1,
+                        0xFF93_C5FD,
+                        status_max_w,
+                        top,
+                        content_bottom,
+                    );
+                }
+                HelperRestartState::Reconnected => {
+                    let s = bitmap_tr("perm.restarted_status");
+                    draw_text_clipped(
+                        px,
+                        w,
+                        h,
+                        card.x + 14,
+                        btn.y + 10,
+                        &s,
+                        1,
+                        0xFF34_D399,
+                        status_max_w,
+                        top,
+                        content_bottom,
+                    );
+                }
+                HelperRestartState::Failed(err) => {
+                    let prefix = bitmap_tr("perm.restart_failed_status");
+                    let msg = if err.is_empty() {
+                        prefix
+                    } else {
+                        format!("{prefix}: {err}")
+                    };
+                    draw_text_clipped(
+                        px,
+                        w,
+                        h,
+                        card.x + 14,
+                        btn.y + 10,
+                        &msg,
+                        1,
+                        0xFFF8_7171,
+                        status_max_w,
+                        top,
+                        content_bottom,
+                    );
+                }
+            }
+        }
+
+        // 4. Permissions footer bar.
+        let fy = content_bottom;
+        fill_rect(px, w, h, 0, fy, self.width, self.height - fy, 0xFF13_161C);
+        fill_rect(px, w, h, 0, fy, self.width, 1, 0xFF2E_3442);
+        let helper_path = self
+            .permissions
+            .as_ref()
+            .map(|p| p.helper_app_path.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("WaycomposeHardwareHelper.app");
+        draw_text(
+            px,
+            w,
+            h,
+            PAD_X,
+            fy + 11,
+            helper_path,
+            1,
+            0xFF93_C5FD,
+            self.width - PAD_X * 2,
+        );
+        let auto_refresh = bitmap_tr("manager.auto_refresh");
+        draw_text(
+            px,
+            w,
+            h,
+            PAD_X,
+            fy + 29,
+            &auto_refresh,
+            1,
+            0xFF94_A3B8,
+            self.width - PAD_X * 2,
+        );
+
+        // 5. Inline restart confirmation dialog overlay (when opened via [Restart Hardware Helper]).
+        if self.confirm_restart_open {
+            for y in top.max(0) as usize..h {
+                for x in 0..w {
+                    px[y * w + x] = darken_argb(px[y * w + x]);
+                }
+            }
+            let dlg = self.restart_confirm_dialog_rect(csd);
+            fill_rounded_rect(
+                px,
+                w,
+                h,
+                dlg.x - 1,
+                dlg.y - 1,
+                dlg.w + 2,
+                dlg.h + 2,
+                11,
+                0xFFD9_7706,
+            );
+            fill_rounded_rect(px, w, h, dlg.x, dlg.y, dlg.w, dlg.h, 10, 0xFF1E_2430);
+            fill_rounded_rect(
+                px,
+                w,
+                h,
+                dlg.x + 4,
+                dlg.y + 8,
+                4,
+                dlg.h - 16,
+                2,
+                0xFFF5_9E0B,
+            );
+
+            let dlg_title = bitmap_tr("perm.restart_confirm_title");
+            draw_text(
+                px,
+                w,
+                h,
+                dlg.x + 18,
+                dlg.y + 14,
+                &dlg_title,
+                2,
+                0xFFFE_F3C7,
+                dlg.w - 32,
+            );
+
+            let dlg_msg = bitmap_tr("perm.restart_confirm_msg");
+            let max_chars = ((dlg.w - 36) / 6).max(24) as usize;
+            let lines = wrap_bitmap_text(&dlg_msg, max_chars);
+            for (li, line) in lines.iter().take(4).enumerate() {
+                draw_text(
+                    px,
+                    w,
+                    h,
+                    dlg.x + 18,
+                    dlg.y + 42 + (li as i32) * 14,
+                    line,
+                    1,
+                    0xFFE2_E8F0,
+                    dlg.w - 32,
+                );
+            }
+
+            let (confirm_r, cancel_r) = self.restart_confirm_button_rects(csd);
+            let cancel_bg = if self.hovered_cancel_btn {
+                0xFF47_5569
+            } else {
+                0xFF33_4155
+            };
+            fill_rounded_rect(
+                px,
+                w,
+                h,
+                cancel_r.x,
+                cancel_r.y,
+                cancel_r.w,
+                cancel_r.h,
+                6,
+                cancel_bg,
+            );
+            let cancel_label = bitmap_tr("perm.btn.cancel");
+            draw_text(
+                px,
+                w,
+                h,
+                cancel_r.x + 14,
+                cancel_r.y + 10,
+                &cancel_label,
+                1,
+                0xFFF8_FAFC,
+                cancel_r.w - 20,
+            );
+
+            let confirm_bg = if self.hovered_confirm_btn {
+                0xFFEA_580C
+            } else {
+                0xFFD9_7706
+            };
+            fill_rounded_rect(
+                px,
+                w,
+                h,
+                confirm_r.x,
+                confirm_r.y,
+                confirm_r.w,
+                confirm_r.h,
+                6,
+                confirm_bg,
+            );
+            let confirm_label = bitmap_tr("perm.btn.confirm_restart");
+            draw_text(
+                px,
+                w,
+                h,
+                confirm_r.x + 14,
+                confirm_r.y + 10,
+                &confirm_label,
+                1,
+                0xFFFF_FFFF,
+                confirm_r.w - 20,
+            );
+        }
+    }
+}
+
+fn argb_u32_to_le_bytes(px: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(px.len() * 4);
+    for pixel in px {
+        out.extend_from_slice(&pixel.to_le_bytes());
+    }
+    out
 }
 
 // ------------------------------------------------ Icon loader & PNG codec ---
@@ -4466,6 +5373,110 @@ mod tests {
                 force: false,
             }
         }));
+
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn permissions_checklist_rendering_hit_testing_and_restart_confirmation() {
+        use crate::macos_ax::TccPermissionState;
+
+        let store = temp_policy_store("perm-checklist");
+        let mut ui = AppsManagerUi::with_icon_dirs(Vec::new());
+        let partial = TccPermissionsStatus {
+            accessibility: TccPermissionState::Granted,
+            screen_recording: TccPermissionState::Denied,
+            camera: TccPermissionState::NotDetermined,
+            bluetooth: TccPermissionState::Granted,
+            location: TccPermissionState::Denied,
+            helper_app_path: "/Applications/WaycomposeHardwareHelper.app".to_string(),
+        };
+        ui.update_permissions(partial);
+        ui.open();
+        assert_eq!(ui.active_tab(), ManagerTab::Apps);
+
+        // Switch to Permissions tab via top tab bar click.
+        let tabs = ui.tab_rects(true);
+        let perm_tab_rect = tabs[1].1;
+        let tx = (perm_tab_rect.x + perm_tab_rect.w / 2) as f64;
+        let ty = (perm_tab_rect.y + perm_tab_rect.h / 2) as f64;
+        assert_eq!(ui.hit_test(tx, ty, true), ManagerHit::Tab(ManagerTab::Permissions));
+        assert_eq!(ui.on_click(tx, ty, true), None);
+        assert_eq!(ui.active_tab(), ManagerTab::Permissions);
+
+        // Render Permissions Checklist cleanly.
+        let frame = ui.render_argb8888(&store, true);
+        assert_eq!(
+            frame.len(),
+            (MANAGER_DEFAULT_WIDTH * MANAGER_DEFAULT_HEIGHT * 4) as usize
+        );
+
+        // Hit-test all 5 per-permission [Open Settings] buttons in canonical order.
+        let rows = ui.checklist_row_rects(true);
+        assert_eq!(rows.len(), 5);
+        let perms: Vec<&str> = rows.iter().map(|(p, _, _)| *p).collect();
+        assert_eq!(
+            perms,
+            vec!["accessibility", "screen_recording", "camera", "bluetooth", "location"]
+        );
+        for (perm, _, btn) in &rows {
+            let cx = (btn.x + btn.w / 2) as f64;
+            let cy = (btn.y + btn.h / 2) as f64;
+            assert_eq!(
+                ui.hit_test(cx, cy, true),
+                ManagerHit::PermissionOpenSettings((*perm).to_string())
+            );
+            assert_eq!(
+                ui.on_click(cx, cy, true),
+                Some(ManagerUiAction::OpenPermissionSettings {
+                    permission: (*perm).to_string(),
+                })
+            );
+        }
+
+        // Clicking [Restart Hardware Helper] MUST open inline confirmation dialog, NOT restart immediately!
+        let restart_btn = ui.restart_helper_button_rect(true);
+        let rx = (restart_btn.x + restart_btn.w / 2) as f64;
+        let ry = (restart_btn.y + restart_btn.h / 2) as f64;
+        assert_eq!(ui.hit_test(rx, ry, true), ManagerHit::RestartHelperButton);
+        assert!(!ui.is_restart_confirm_open());
+        assert_eq!(ui.on_click(rx, ry, true), None);
+        assert!(ui.is_restart_confirm_open());
+        assert_eq!(ui.restart_state(), &HelperRestartState::Idle);
+
+        // Render with confirmation dialog open.
+        let dlg_frame = ui.render_argb8888(&store, true);
+        assert_ne!(dlg_frame, frame, "confirmation dialog overlay must visually render");
+
+        // Clicking [Cancel] dismisses the dialog without emitting RestartHelper.
+        let (confirm_r, cancel_r) = ui.restart_confirm_button_rects(true);
+        let cancel_x = (cancel_r.x + cancel_r.w / 2) as f64;
+        let cancel_y = (cancel_r.y + cancel_r.h / 2) as f64;
+        assert_eq!(ui.hit_test(cancel_x, cancel_y, true), ManagerHit::CancelRestartButton);
+        assert_eq!(ui.on_click(cancel_x, cancel_y, true), None);
+        assert!(!ui.is_restart_confirm_open());
+        assert_eq!(ui.restart_state(), &HelperRestartState::Idle);
+
+        // Re-open confirmation dialog and click [Confirm Restart] -> emits ManagerUiAction::RestartHelper!
+        assert_eq!(ui.on_click(rx, ry, true), None);
+        assert!(ui.is_restart_confirm_open());
+        let confirm_x = (confirm_r.x + confirm_r.w / 2) as f64;
+        let confirm_y = (confirm_r.y + confirm_r.h / 2) as f64;
+        assert_eq!(
+            ui.hit_test(confirm_x, confirm_y, true),
+            ManagerHit::ConfirmRestartButton
+        );
+        assert_eq!(
+            ui.on_click(confirm_x, confirm_y, true),
+            Some(ManagerUiAction::RestartHelper)
+        );
+        assert!(!ui.is_restart_confirm_open());
+        assert_eq!(ui.restart_state(), &HelperRestartState::Restarting);
+
+        // Update permissions live to all granted and reconnected status -> renders cleanly.
+        ui.update_permissions(TccPermissionsStatus::all_granted());
+        ui.set_restart_state(HelperRestartState::Reconnected);
+        let _ok_frame = ui.render_argb8888(&store, true);
 
         let _ = std::fs::remove_file(store.path());
     }

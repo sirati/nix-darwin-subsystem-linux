@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Pidä aina",
   "notify.perms.summary": "Waycompose tarvitsee macOS-käyttöoikeuksia",
   "notify.perms.body": "Kohteelta {helper} puuttuu macOS-käyttöoikeuksia: {perms}. Avaa macOS:n Järjestelmäasetukset napsauttamalla alta.",
-  "notify.perms.open_manager": "Avaa macOS-sovellushallinta"
+  "notify.perms.open_manager": "Avaa macOS-sovellushallinta",
+  "manager.tab.apps": "Sovellukset",
+  "manager.tab.permissions": "Käyttöoikeudet",
+  "perm.checklist_title": "macOS-käyttöoikeuslista",
+  "perm.checklist_missing_count": "{count} puuttuu",
+  "perm.badge.granted": "[OK] Myönnetty",
+  "perm.badge.missing": "[!] Puuttuu",
+  "perm.btn.open_settings": "Avaa asetukset",
+  "perm.restart_hint": "Jotkin käyttöoikeudet (kuten Näytön tallennus tai Kamera) voivat vaatia laitteistoavustajan uudelleenkäynnistyksen myöntämisen jälkeen.",
+  "perm.btn.restart_helper": "Käynnistä laitteistoavustaja uudelleen",
+  "perm.restart_confirm_title": "Käynnistetäänkö laitteistoavustaja uudelleen?",
+  "perm.restart_confirm_msg": "Käynnistetäänkö Waycompose Hardware Helper uudelleen? Aktiiviset macOS-ikkunakaappaukset ja kameravirrat yhdistävät hetkellisesti uudelleen.",
+  "perm.btn.confirm_restart": "Vahvista uudelleenkäynnistys",
+  "perm.btn.cancel": "Peruuta",
+  "perm.restarting_status": "Käynnistetään laitteistoavustajaa uudelleen...",
+  "perm.restarted_status": "Laitteistoavustaja yhdistetty uudelleen. Käyttöoikeudet päivitetty.",
+  "perm.restart_failed_status": "Laitteistoavustajan uudelleenkäynnistys epäonnistui"
 }

@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Винаги запазвай",
   "notify.perms.summary": "Waycompose се нуждае от разрешения за macOS",
   "notify.perms.body": "Липсват разрешения за macOS за {helper}: {perms}. Щракнете отдолу, за да отворите Системните настройки на macOS.",
-  "notify.perms.open_manager": "Отвори мениджъра на приложения за macOS"
+  "notify.perms.open_manager": "Отвори мениджъра на приложения за macOS",
+  "manager.tab.apps": "Приложения",
+  "manager.tab.permissions": "Разрешения",
+  "perm.checklist_title": "Списък с разрешения за macOS",
+  "perm.checklist_missing_count": "Липсват: {count}",
+  "perm.badge.granted": "[OK] Предоставено",
+  "perm.badge.missing": "[!] Липсва",
+  "perm.btn.open_settings": "Отвори настройки",
+  "perm.restart_hint": "Някои разрешения (като Запис на екрана или Камера) може да изискват рестартиране на хардуерния помощник след предоставяне.",
+  "perm.btn.restart_helper": "Рестартирай помощника",
+  "perm.restart_confirm_title": "Рестартиране на хардуерния помощник?",
+  "perm.restart_confirm_msg": "Да се рестартира ли Waycompose Hardware Helper? Активните заснемания на прозорци на macOS и потоци от камерата ще се свържат отново за кратко.",
+  "perm.btn.confirm_restart": "Потвърди рестарта",
+  "perm.btn.cancel": "Отказ",
+  "perm.restarting_status": "Рестартиране на хардуерния помощник...",
+  "perm.restarted_status": "Хардуерният помощник е свързан отново. Разрешенията са обновени.",
+  "perm.restart_failed_status": "Неуспешно рестартиране на хардуерния помощник"
 }

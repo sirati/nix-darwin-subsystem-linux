@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "คงไว้เสมอ",
   "notify.perms.summary": "Waycompose ต้องการสิทธิ์ของ macOS",
   "notify.perms.body": "ขาดสิทธิ์ macOS สำหรับ {helper}: {perms} คลิกปุ่มด้านล่างเพื่อเปิดการตั้งค่าระบบ macOS",
-  "notify.perms.open_manager": "เปิดตัวจัดการแอป macOS"
+  "notify.perms.open_manager": "เปิดตัวจัดการแอป macOS",
+  "manager.tab.apps": "แอป",
+  "manager.tab.permissions": "สิทธิ์",
+  "perm.checklist_title": "รายการตรวจสอบสิทธิ์ macOS",
+  "perm.checklist_missing_count": "ขาด {count} รายการ",
+  "perm.badge.granted": "[OK] อนุญาตแล้ว",
+  "perm.badge.missing": "[!] ยังไม่อนุญาต",
+  "perm.btn.open_settings": "เปิดการตั้งค่า",
+  "perm.restart_hint": "สิทธิ์บางอย่าง (เช่น การบันทึกหน้าจอหรือกล้อง) อาจต้องรีสตาร์ทตัวช่วยฮาร์ดแวร์หลังจากอนุญาต",
+  "perm.btn.restart_helper": "รีสตาร์ทตัวช่วยฮาร์ดแวร์",
+  "perm.restart_confirm_title": "รีสตาร์ทตัวช่วยฮาร์ดแวร์หรือไม่?",
+  "perm.restart_confirm_msg": "รีสตาร์ท Waycompose Hardware Helper หรือไม่? การจับภาพหน้าต่าง macOS และสตรีมกล้องที่ใช้งานอยู่จะเชื่อมต่อใหม่สักครู่",
+  "perm.btn.confirm_restart": "ยืนยันการรีสตาร์ท",
+  "perm.btn.cancel": "ยกเลิก",
+  "perm.restarting_status": "กำลังรีสตาร์ทตัวช่วยฮาร์ดแวร์...",
+  "perm.restarted_status": "เชื่อมต่อตัวช่วยฮาร์ดแวร์ใหม่แล้ว รีเฟรชสิทธิ์เรียบร้อย",
+  "perm.restart_failed_status": "ไม่สามารถรีสตาร์ทตัวช่วยฮาร์ดแวร์ได้"
 }

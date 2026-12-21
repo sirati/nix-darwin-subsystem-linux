@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Mantieni sempre",
   "notify.perms.summary": "Waycompose richiede permessi macOS",
   "notify.perms.body": "Permessi macOS mancanti per {helper}: {perms}. Fai clic qui sotto per aprire Impostazioni di Sistema di macOS.",
-  "notify.perms.open_manager": "Apri Gestore app macOS"
+  "notify.perms.open_manager": "Apri Gestore app macOS",
+  "manager.tab.apps": "App",
+  "manager.tab.permissions": "Permessi",
+  "perm.checklist_title": "Elenco permessi macOS",
+  "perm.checklist_missing_count": "{count} mancanti",
+  "perm.badge.granted": "[OK] Concesso",
+  "perm.badge.missing": "[!] Mancante",
+  "perm.btn.open_settings": "Apri impostazioni",
+  "perm.restart_hint": "Alcuni permessi (come Registrazione schermo o Fotocamera) potrebbero richiedere il riavvio dell'assistente hardware dopo la concessione.",
+  "perm.btn.restart_helper": "Riavvia assistente hardware",
+  "perm.restart_confirm_title": "Riavviare l'assistente hardware?",
+  "perm.restart_confirm_msg": "Riavviare Waycompose Hardware Helper? Le acquisizioni delle finestre macOS e i flussi della fotocamera si riconnetteranno brevemente.",
+  "perm.btn.confirm_restart": "Conferma riavvio",
+  "perm.btn.cancel": "Annulla",
+  "perm.restarting_status": "Riavvio dell'assistente hardware...",
+  "perm.restarted_status": "Assistente hardware riconnesso. Permessi aggiornati.",
+  "perm.restart_failed_status": "Impossibile riavviare l'assistente hardware"
 }

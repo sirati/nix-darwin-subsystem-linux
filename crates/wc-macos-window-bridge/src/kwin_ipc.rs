@@ -343,7 +343,12 @@ pub enum IpcMessage {
     OpenWebKit {
         url: String,
     },
+    LaunchWebKitBrowser {
+        url: Option<String>,
+    },
     ShowAppsManager,
+    OpenPermissionsChecklist,
+    RestartHelper,
     OpenAppMenu {
         host_pid: i32,
     },
@@ -639,8 +644,30 @@ impl IpcMessage {
                     }
                     Ok(Self::OpenWebKit { url: url.into() })
                 }
+                "launch_webkit_browser" => {
+                    let url = match obj.get("url") {
+                        None | Some(JsonValue::Null) => None,
+                        Some(value) => {
+                            let raw = value
+                                .as_str()
+                                .ok_or("launch_webkit_browser 'url' must be a string")?;
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                if !valid_web_url(trimmed) {
+                                    return Err("expected HTTP(S) URL or about:blank".into());
+                                }
+                                Some(trimmed.to_string())
+                            }
+                        }
+                    };
+                    Ok(Self::LaunchWebKitBrowser { url })
+                }
                 "ping" => Ok(Self::Ping),
                 "show_apps_manager" => Ok(Self::ShowAppsManager),
+                "open_permissions_checklist" => Ok(Self::OpenPermissionsChecklist),
+                "restart_helper" => Ok(Self::RestartHelper),
                 "open_app_menu" => {
                     let host_pid = obj
                         .get("host_pid")

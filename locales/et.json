@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Hoia alati",
   "notify.perms.summary": "Waycompose vajab macOS-i lube",
   "notify.perms.body": "Rakendusel {helper} puuduvad macOS-i load: {perms}. Klõpsa allpool, et avada macOS-i süsteemiseaded.",
-  "notify.perms.open_manager": "Ava macOS-i rakenduste haldur"
+  "notify.perms.open_manager": "Ava macOS-i rakenduste haldur",
+  "manager.tab.apps": "Rakendused",
+  "manager.tab.permissions": "Õigused",
+  "perm.checklist_title": "macOS õiguste kontroll-loend",
+  "perm.checklist_missing_count": "Puudub: {count}",
+  "perm.badge.granted": "[OK] Lubatud",
+  "perm.badge.missing": "[!] Puudub",
+  "perm.btn.open_settings": "Ava sätted",
+  "perm.restart_hint": "Mõned õigused (nt Ekraanisalvestus või Kaamera) võivad pärast andmist vajada riistvaraabilise taaskäivitamist.",
+  "perm.btn.restart_helper": "Taaskäivita riistvaraabiline",
+  "perm.restart_confirm_title": "Taaskäivitada riistvaraabiline?",
+  "perm.restart_confirm_msg": "Taaskäivitada Waycompose Hardware Helper? Aktiivsed macOS-i aknahõived ja kaameravood ühenduvad korraks uuesti.",
+  "perm.btn.confirm_restart": "Kinnita taaskäivitus",
+  "perm.btn.cancel": "Tühista",
+  "perm.restarting_status": "Riistvaraabilise taaskäivitamine...",
+  "perm.restarted_status": "Riistvaraabiline uuesti ühendatud. Õigused värskendatud.",
+  "perm.restart_failed_status": "Riistvaraabilise taaskäivitamine ebaõnnestus"
 }

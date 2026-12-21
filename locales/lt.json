@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Visada palikti",
   "notify.perms.summary": "Waycompose reikia macOS leidimų",
   "notify.perms.body": "Trūksta macOS leidimų programai {helper}: {perms}. Spustelėkite žemiau, kad atidarytumėte macOS sistemos nustatymus.",
-  "notify.perms.open_manager": "Atidaryti macOS programų tvarkyklę"
+  "notify.perms.open_manager": "Atidaryti macOS programų tvarkyklę",
+  "manager.tab.apps": "Programos",
+  "manager.tab.permissions": "Leidimai",
+  "perm.checklist_title": "macOS leidimų sąrašas",
+  "perm.checklist_missing_count": "Trūksta: {count}",
+  "perm.badge.granted": "[OK] Suteikta",
+  "perm.badge.missing": "[!] Trūksta",
+  "perm.btn.open_settings": "Atidaryti nustatymus",
+  "perm.restart_hint": "Kai kuriems leidimams (pvz., Ekrano įrašymui ar Kamerai) po suteikimo gali reikėti iš naujo paleisti aparatinės įrangos pagelbiklį.",
+  "perm.btn.restart_helper": "Paleisti pagelbiklį iš naujo",
+  "perm.restart_confirm_title": "Paleisti aparatinės įrangos pagelbiklį iš naujo?",
+  "perm.restart_confirm_msg": "Paleisti Waycompose Hardware Helper iš naujo? Aktyvus macOS langų fiksavimas ir kameros srautai trumpam prisijungs iš naujo.",
+  "perm.btn.confirm_restart": "Patvirtinti paleidimą iš naujo",
+  "perm.btn.cancel": "Atšaukti",
+  "perm.restarting_status": "Iš naujo paleidžiamas aparatinės įrangos pagelbiklis...",
+  "perm.restarted_status": "Aparatinės įrangos pagelbiklis vėl prijungtas. Leidimai atnaujinti.",
+  "perm.restart_failed_status": "Nepavyko iš naujo paleisti aparatinės įrangos pagelbiklio"
 }

@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "সর্বদা রাখুন",
   "notify.perms.summary": "Waycompose-এর macOS অনুমতি প্রয়োজন",
   "notify.perms.body": "{helper}-এর জন্য macOS অনুমতি অনুপস্থিত: {perms}। macOS সিস্টেম সেটিংস খুলতে নিচে ক্লিক করুন।",
-  "notify.perms.open_manager": "macOS অ্যাপ ম্যানেজার খুলুন"
+  "notify.perms.open_manager": "macOS অ্যাপ ম্যানেজার খুলুন",
+  "manager.tab.apps": "অ্যাপসমূহ",
+  "manager.tab.permissions": "অনুমতিসমূহ",
+  "perm.checklist_title": "macOS অনুমতি তালিকা",
+  "perm.checklist_missing_count": "{count}টি অনুপস্থিত",
+  "perm.badge.granted": "[OK] অনুমোদিত",
+  "perm.badge.missing": "[!] অনুপস্থিত",
+  "perm.btn.open_settings": "সেটিংস খুলুন",
+  "perm.restart_hint": "কিছু অনুমতি (যেমন স্ক্রিন রেকর্ডিং বা ক্যামেরা) দেওয়ার পরে হার্ডওয়্যার হেল্পার পুনরায় চালু করার প্রয়োজন হতে পারে।",
+  "perm.btn.restart_helper": "হার্ডওয়্যার হেল্পার পুনরায় চালু করুন",
+  "perm.restart_confirm_title": "হার্ডওয়্যার হেল্পার পুনরায় চালু করবেন?",
+  "perm.restart_confirm_msg": "Waycompose হার্ডওয়্যার হেল্পার পুনরায় চালু করবেন? সক্রিয় macOS উইন্ডো ক্যাপচার এবং ক্যামেরা স্ট্রিম সংক্ষিপ্তভাবে পুনরায় সংযুক্ত হবে।",
+  "perm.btn.confirm_restart": "পুনরায় চালু নিশ্চিত করুন",
+  "perm.btn.cancel": "বাতিল করুন",
+  "perm.restarting_status": "হার্ডওয়্যার হেল্পার পুনরায় চালু হচ্ছে...",
+  "perm.restarted_status": "হার্ডওয়্যার হেল্পার পুনরায় সংযুক্ত হয়েছে। অনুমতিগুলি রিফ্রেশ করা হয়েছে।",
+  "perm.restart_failed_status": "হার্ডওয়্যার হেল্পার পুনরায় চালু করা যায়নি"
 }

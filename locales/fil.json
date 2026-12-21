@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Palaging Panatilihin",
   "notify.perms.summary": "Kailangan ng Waycompose ng mga pahintulot sa macOS",
   "notify.perms.body": "Kulang ang mga pahintulot sa macOS para sa {helper}: {perms}. I-click sa ibaba upang buksan ang System Settings ng macOS.",
-  "notify.perms.open_manager": "Buksan ang Tagapamahala ng macOS Apps"
+  "notify.perms.open_manager": "Buksan ang Tagapamahala ng macOS Apps",
+  "manager.tab.apps": "Mga App",
+  "manager.tab.permissions": "Mga Pahintulot",
+  "perm.checklist_title": "Listahan ng mga Pahintulot sa macOS",
+  "perm.checklist_missing_count": "{count} ang kulang",
+  "perm.badge.granted": "[OK] Ibinigay",
+  "perm.badge.missing": "[!] Kulang",
+  "perm.btn.open_settings": "Buksan ang Settings",
+  "perm.restart_hint": "Ang ilang pahintulot (tulad ng Screen Recording o Camera) ay maaaring mangailangan ng pag-restart ng Hardware Helper matapos ibigay.",
+  "perm.btn.restart_helper": "I-restart ang Hardware Helper",
+  "perm.restart_confirm_title": "I-restart ang Hardware Helper?",
+  "perm.restart_confirm_msg": "I-restart ang Waycompose Hardware Helper? Pansamantalang muling kokonekta ang mga aktibong macOS window capture at camera stream.",
+  "perm.btn.confirm_restart": "Kumpirmahin ang Restart",
+  "perm.btn.cancel": "Kanselahin",
+  "perm.restarting_status": "Nire-restart ang Hardware Helper...",
+  "perm.restarted_status": "Muling nakakonekta ang Hardware Helper. Na-refresh ang mga pahintulot.",
+  "perm.restart_failed_status": "Hindi mai-restart ang Hardware Helper"
 }

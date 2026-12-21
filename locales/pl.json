@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Zawsze zostawiaj",
   "notify.perms.summary": "Waycompose wymaga uprawnień macOS",
   "notify.perms.body": "Brak uprawnień macOS dla {helper}: {perms}. Kliknij poniżej, aby otworzyć Ustawienia systemowe macOS.",
-  "notify.perms.open_manager": "Otwórz menedżer aplikacji macOS"
+  "notify.perms.open_manager": "Otwórz menedżer aplikacji macOS",
+  "manager.tab.apps": "Aplikacje",
+  "manager.tab.permissions": "Uprawnienia",
+  "perm.checklist_title": "Lista uprawnień macOS",
+  "perm.checklist_missing_count": "Brakuje: {count}",
+  "perm.badge.granted": "[OK] Przyznano",
+  "perm.badge.missing": "[!] Brak",
+  "perm.btn.open_settings": "Otwórz ustawienia",
+  "perm.restart_hint": "Niektóre uprawnienia (np. Nagrywanie ekranu lub Kamera) mogą wymagać ponownego uruchomienia pomocnika sprzętu po przyznaniu.",
+  "perm.btn.restart_helper": "Uruchom ponownie pomocnika",
+  "perm.restart_confirm_title": "Uruchomić ponownie pomocnika sprzętu?",
+  "perm.restart_confirm_msg": "Uruchomić ponownie Waycompose Hardware Helper? Aktywne przechwytywanie okien macOS i strumienie kamery na chwilę się połączą ponownie.",
+  "perm.btn.confirm_restart": "Potwierdź restart",
+  "perm.btn.cancel": "Anuluj",
+  "perm.restarting_status": "Ponowne uruchamianie pomocnika sprzętu...",
+  "perm.restarted_status": "Pomocnik sprzętu połączony ponownie. Odświeżono uprawnienia.",
+  "perm.restart_failed_status": "Nie udało się ponownie uruchomić pomocnika sprzętu"
 }

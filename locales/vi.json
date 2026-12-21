@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Luôn giữ",
   "notify.perms.summary": "Waycompose cần quyền macOS",
   "notify.perms.body": "Thiếu quyền macOS cho {helper}: {perms}. Nhấp bên dưới để mở Cài đặt hệ thống macOS.",
-  "notify.perms.open_manager": "Mở trình quản lý ứng dụng macOS"
+  "notify.perms.open_manager": "Mở trình quản lý ứng dụng macOS",
+  "manager.tab.apps": "Ứng dụng",
+  "manager.tab.permissions": "Quyền",
+  "perm.checklist_title": "Danh sách quyền macOS",
+  "perm.checklist_missing_count": "Thiếu {count}",
+  "perm.badge.granted": "[OK] Đã cấp",
+  "perm.badge.missing": "[!] Còn thiếu",
+  "perm.btn.open_settings": "Mở cài đặt",
+  "perm.restart_hint": "Một số quyền (như Ghi màn hình hoặc Camera) có thể cần khởi động lại Trình trợ giúp phần cứng sau khi cấp.",
+  "perm.btn.restart_helper": "Khởi động lại Trình trợ giúp",
+  "perm.restart_confirm_title": "Khởi động lại Trình trợ giúp phần cứng?",
+  "perm.restart_confirm_msg": "Khởi động lại Waycompose Hardware Helper? Các luồng chụp cửa sổ macOS và camera đang hoạt động sẽ kết nối lại trong giây lát.",
+  "perm.btn.confirm_restart": "Xác nhận khởi động lại",
+  "perm.btn.cancel": "Hủy",
+  "perm.restarting_status": "Đang khởi động lại Trình trợ giúp phần cứng...",
+  "perm.restarted_status": "Trình trợ giúp phần cứng đã kết nối lại. Đã làm mới quyền.",
+  "perm.restart_failed_status": "Không thể khởi động lại Trình trợ giúp phần cứng"
 }

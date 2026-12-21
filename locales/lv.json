@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Vienmēr paturēt",
   "notify.perms.summary": "Waycompose nepieciešamas macOS atļaujas",
   "notify.perms.body": "Trūkst macOS atļauju lietotnei {helper}: {perms}. Noklikšķiniet zemāk, lai atvērtu macOS sistēmas iestatījumus.",
-  "notify.perms.open_manager": "Atvērt macOS lietotņu pārvaldnieku"
+  "notify.perms.open_manager": "Atvērt macOS lietotņu pārvaldnieku",
+  "manager.tab.apps": "Lietotnes",
+  "manager.tab.permissions": "Atļaujas",
+  "perm.checklist_title": "macOS atļauju saraksts",
+  "perm.checklist_missing_count": "Trūkst: {count}",
+  "perm.badge.granted": "[OK] Piešķirta",
+  "perm.badge.missing": "[!] Trūkst",
+  "perm.btn.open_settings": "Atvērt iestatījumus",
+  "perm.restart_hint": "Dažām atļaujām (piemēram, Ekrāna ierakstīšanai vai Kamerai) pēc piešķiršanas var būt nepieciešama aparatūras palīga restartēšana.",
+  "perm.btn.restart_helper": "Restartēt aparatūras palīgu",
+  "perm.restart_confirm_title": "Restartēt aparatūras palīgu?",
+  "perm.restart_confirm_msg": "Restartēt Waycompose Hardware Helper? Aktīvā macOS logu tveršana un kameras straumes īslaicīgi pievienosies no jauna.",
+  "perm.btn.confirm_restart": "Apstiprināt restartēšanu",
+  "perm.btn.cancel": "Atcelt",
+  "perm.restarting_status": "Restartē aparatūras palīgu...",
+  "perm.restarted_status": "Aparatūras palīgs atkal pievienots. Atļaujas atjauninātas.",
+  "perm.restart_failed_status": "Neizdevās restartēt aparatūras palīgu"
 }

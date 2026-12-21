@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "எப்போதும் வைத்திரு",
   "notify.perms.summary": "Waycompose-க்கு macOS அனுமதிகள் தேவை",
   "notify.perms.body": "{helper}-க்கு macOS அனுமதிகள் இல்லை: {perms}. macOS கணினி அமைப்புகளைத் திறக்க கீழே கிளிக் செய்யவும்.",
-  "notify.perms.open_manager": "macOS செயலிகள் மேலாளரைத் திற"
+  "notify.perms.open_manager": "macOS செயலிகள் மேலாளரைத் திற",
+  "manager.tab.apps": "செயலிகள்",
+  "manager.tab.permissions": "அனுமதிகள்",
+  "perm.checklist_title": "macOS அனுமதிகள் சரிபார்ப்பு பட்டியல்",
+  "perm.checklist_missing_count": "{count} இல்லை",
+  "perm.badge.granted": "[OK] வழங்கப்பட்டது",
+  "perm.badge.missing": "[!] இல்லை",
+  "perm.btn.open_settings": "அமைப்புகளைத் திற",
+  "perm.restart_hint": "சில அனுமதிகள் (திரை பதிவு அல்லது கேமரா போன்றவை) வழங்கிய பிறகு வன்பொருள் உதவியாளரை மறுதொடக்கம் செய்ய வேண்டியிருக்கலாம்.",
+  "perm.btn.restart_helper": "வன்பொருள் உதவியாளரை மறுதொடக்கம் செய்",
+  "perm.restart_confirm_title": "வன்பொருள் உதவியாளரை மறுதொடக்கம் செய்யவா?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper ஐ மறுதொடக்கம் செய்யவா? செயலில் உள்ள macOS சாளரப் பதிவுகளும் கேமரா ஓட்டங்களும் சிறிது நேரத்தில் மீண்டும் இணையும்.",
+  "perm.btn.confirm_restart": "மறுதொடக்கத்தை உறுதிப்படுத்து",
+  "perm.btn.cancel": "ரத்து செய்",
+  "perm.restarting_status": "வன்பொருள் உதவியாளர் மறுதொடக்கம் செய்யப்படுகிறது...",
+  "perm.restarted_status": "வன்பொருள் உதவியாளர் மீண்டும் இணைக்கப்பட்டது. அனுமதிகள் புதுப்பிக்கப்பட்டன.",
+  "perm.restart_failed_status": "வன்பொருள் உதவியாளரை மறுதொடக்கம் செய்ய முடியவில்லை"
 }

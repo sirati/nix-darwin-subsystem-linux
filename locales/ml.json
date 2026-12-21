@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "എപ്പോഴും സൂക്ഷിക്കുക",
   "notify.perms.summary": "Waycompose-ന് macOS അനുമതികൾ ആവശ്യമാണ്",
   "notify.perms.body": "{helper}-ന് macOS അനുമതികൾ കുറവാണ്: {perms}. macOS സിസ്റ്റം ക്രമീകരണങ്ങൾ തുറക്കാൻ താഴെ ക്ലിക്ക് ചെയ്യുക.",
-  "notify.perms.open_manager": "macOS ആപ്പ് മാനേജർ തുറക്കുക"
+  "notify.perms.open_manager": "macOS ആപ്പ് മാനേജർ തുറക്കുക",
+  "manager.tab.apps": "ആപ്പുകൾ",
+  "manager.tab.permissions": "അനുമതികൾ",
+  "perm.checklist_title": "macOS അനുമതി പട്ടിക",
+  "perm.checklist_missing_count": "{count} കുറവാണ്",
+  "perm.badge.granted": "[OK] അനുവദിച്ചു",
+  "perm.badge.missing": "[!] കുറവാണ്",
+  "perm.btn.open_settings": "ക്രമീകരണങ്ങൾ തുറക്കുക",
+  "perm.restart_hint": "ചില അനുമതികൾ (സ്ക്രീൻ റെക്കോർഡിംഗ് അല്ലെങ്കിൽ ക്യാമറ പോലുള്ളവ) നൽകിയ ശേഷം ഹാർഡ്‌വെയർ ഹെൽപ്പർ പുനരാരംഭിക്കേണ്ടി വന്നേക്കാം.",
+  "perm.btn.restart_helper": "ഹാർഡ്‌വെയർ ഹെൽപ്പർ പുനരാരംഭിക്കുക",
+  "perm.restart_confirm_title": "ഹാർഡ്‌വെയർ ഹെൽപ്പർ പുനരാരംഭിക്കണോ?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper പുനരാരംഭിക്കണോ? സജീവമായ macOS വിൻഡോ ക്യാപ്ചറുകളും ക്യാമറ സ്ട്രീമുകളും ഒരു നിമിഷം വീണ്ടും ബന്ധിപ്പിക്കും.",
+  "perm.btn.confirm_restart": "പുനരാരംഭം സ്ഥിരീകരിക്കുക",
+  "perm.btn.cancel": "റദ്ദാക്കുക",
+  "perm.restarting_status": "ഹാർഡ്‌വെയർ ഹെൽപ്പർ പുനരാരംഭിക്കുന്നു...",
+  "perm.restarted_status": "ഹാർഡ്‌വെയർ ഹെൽപ്പർ വീണ്ടും ബന്ധിപ്പിച്ചു. അനുമതികൾ പുതുക്കി.",
+  "perm.restart_failed_status": "ഹാർഡ്‌വെയർ ഹെൽപ്പർ പുനരാരംഭിക്കാനായില്ല"
 }

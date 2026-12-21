@@ -398,13 +398,18 @@ pub struct KmsConfig {
 }
 
 impl KmsConfig {
-    /// Resolve connector type from `WC_MAC_SOLE_WM`: when `1`, report an
-    /// internal eDP panel (`DRM_MODE_CONNECTOR_eDP = 14`) so `gsd-power` and
-    /// `powerdevil` automatically bind `/sys/class/backlight/apple-panel-bl`.
+    /// Resolve connector type from `WC_DRM_CONNECTOR_TYPE` (`virtual` forces
+    /// `DRM_MODE_CONNECTOR_VIRTUAL = 15`). Defaults to an internal eDP panel
+    /// (`DRM_MODE_CONNECTOR_eDP = 14`) so Mutter 50 (`meta_output_info_is_builtin`),
+    /// KWin `--drm`, and COSMIC automatically bind `/sys/class/backlight/apple-panel-bl`.
     pub fn connector_type_from_env() -> u32 {
-        match std::env::var("WC_MAC_SOLE_WM").ok().as_deref() {
-            Some("1") => DRM_MODE_CONNECTOR_eDP,
-            _ => DRM_MODE_CONNECTOR_VIRTUAL,
+        Self::connector_type_from_value(std::env::var("WC_DRM_CONNECTOR_TYPE").ok().as_deref())
+    }
+
+    pub fn connector_type_from_value(val: Option<&str>) -> u32 {
+        match val.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("virtual") => DRM_MODE_CONNECTOR_VIRTUAL,
+            _ => DRM_MODE_CONNECTOR_eDP,
         }
     }
 
@@ -2113,11 +2118,24 @@ mod tests {
     }
 
     #[test]
-    fn kms_config_supports_edp_connector_type() {
-        let cfg = KmsConfig::default().with_connector_type(DRM_MODE_CONNECTOR_eDP);
+    fn kms_config_defaults_to_edp_and_supports_virtual_override() {
+        let cfg = KmsConfig::default();
         assert_eq!(cfg.connector_type, DRM_MODE_CONNECTOR_eDP);
         assert_eq!(DRM_MODE_CONNECTOR_eDP, 14);
         assert_eq!(cfg.mm_width, DEFAULT_MM_WIDTH);
         assert_eq!(cfg.mm_height, DEFAULT_MM_HEIGHT);
+
+        assert_eq!(KmsConfig::connector_type_from_value(None), DRM_MODE_CONNECTOR_eDP);
+        assert_eq!(KmsConfig::connector_type_from_value(Some("edp")), DRM_MODE_CONNECTOR_eDP);
+        assert_eq!(
+            KmsConfig::connector_type_from_value(Some("virtual")),
+            DRM_MODE_CONNECTOR_VIRTUAL
+        );
+        assert_eq!(
+            KmsConfig::connector_type_from_value(Some("VIRTUAL")),
+            DRM_MODE_CONNECTOR_VIRTUAL
+        );
+        let virt = cfg.with_connector_type(DRM_MODE_CONNECTOR_VIRTUAL);
+        assert_eq!(virt.connector_type, DRM_MODE_CONNECTOR_VIRTUAL);
     }
 }

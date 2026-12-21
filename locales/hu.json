@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Mindig megtart",
   "notify.perms.summary": "A Waycompose macOS engedélyeket igényel",
   "notify.perms.body": "Hiányzó macOS engedélyek ehhez: {helper}: {perms}. Kattintson alább a macOS Rendszerbeállítások megnyitásához.",
-  "notify.perms.open_manager": "macOS alkalmazáskezelő megnyitása"
+  "notify.perms.open_manager": "macOS alkalmazáskezelő megnyitása",
+  "manager.tab.apps": "Alkalmazások",
+  "manager.tab.permissions": "Engedélyek",
+  "perm.checklist_title": "macOS engedélyek ellenőrzőlistája",
+  "perm.checklist_missing_count": "{count} hiányzik",
+  "perm.badge.granted": "[OK] Megadva",
+  "perm.badge.missing": "[!] Hiányzik",
+  "perm.btn.open_settings": "Beállítások",
+  "perm.restart_hint": "Egyes engedélyek (például Képernyőfelvétel vagy Kamera) megadása után szükséges lehet a hardversegéd újraindítása.",
+  "perm.btn.restart_helper": "Hardversegéd újraindítása",
+  "perm.restart_confirm_title": "Újraindítja a hardversegédet?",
+  "perm.restart_confirm_msg": "Újraindítja a Waycompose Hardware Helper alkalmazást? Az aktív macOS ablakrögzítések és kameraképek rövid időre újracsatlakoznak.",
+  "perm.btn.confirm_restart": "Újraindítás megerősítése",
+  "perm.btn.cancel": "Mégse",
+  "perm.restarting_status": "Hardversegéd újraindítása...",
+  "perm.restarted_status": "Hardversegéd újracsatlakozott. Engedélyek frissítve.",
+  "perm.restart_failed_status": "Nem sikerült újraindítani a hardversegédet"
 }

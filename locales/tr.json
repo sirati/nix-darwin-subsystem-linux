@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Her Zaman Tut",
   "notify.perms.summary": "Waycompose için macOS izinleri gerekiyor",
   "notify.perms.body": "{helper} için eksik macOS izinleri: {perms}. macOS Sistem Ayarlarını açmak için aşağıya tıklayın.",
-  "notify.perms.open_manager": "macOS Uygulama Yöneticisini Aç"
+  "notify.perms.open_manager": "macOS Uygulama Yöneticisini Aç",
+  "manager.tab.apps": "Uygulamalar",
+  "manager.tab.permissions": "İzinler",
+  "perm.checklist_title": "macOS İzin Kontrol Listesi",
+  "perm.checklist_missing_count": "{count} eksik",
+  "perm.badge.granted": "[OK] Verildi",
+  "perm.badge.missing": "[!] Eksik",
+  "perm.btn.open_settings": "Ayarları Aç",
+  "perm.restart_hint": "Bazı izinler (Ekran Kaydı veya Kamera gibi) verildikten sonra Donanım Yardımcısının yeniden başlatılmasını gerektirebilir.",
+  "perm.btn.restart_helper": "Donanım Yardımcısını Yeniden Başlat",
+  "perm.restart_confirm_title": "Donanım Yardımcısı yeniden başlatılsın mı?",
+  "perm.restart_confirm_msg": "Waycompose Donanım Yardımcısı yeniden başlatılsın mı? Etkin macOS pencere yakalamaları ve kamera akışları kısa süreliğine yeniden bağlanacaktır.",
+  "perm.btn.confirm_restart": "Yeniden Başlatmayı Onayla",
+  "perm.btn.cancel": "İptal",
+  "perm.restarting_status": "Donanım Yardımcısı yeniden başlatılıyor...",
+  "perm.restarted_status": "Donanım Yardımcısı yeniden bağlandı. İzinler yenilendi.",
+  "perm.restart_failed_status": "Donanım Yardımcısı yeniden başlatılamadı"
 }

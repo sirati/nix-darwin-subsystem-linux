@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Vždy ponechat",
   "notify.perms.summary": "Waycompose potřebuje oprávnění macOS",
   "notify.perms.body": "Chybí oprávnění macOS pro {helper}: {perms}. Kliknutím níže otevřete Nastavení systému macOS.",
-  "notify.perms.open_manager": "Otevřít správce aplikací macOS"
+  "notify.perms.open_manager": "Otevřít správce aplikací macOS",
+  "manager.tab.apps": "Aplikace",
+  "manager.tab.permissions": "Oprávnění",
+  "perm.checklist_title": "Seznam oprávnění macOS",
+  "perm.checklist_missing_count": "Chybí: {count}",
+  "perm.badge.granted": "[OK] Uděleno",
+  "perm.badge.missing": "[!] Chybí",
+  "perm.btn.open_settings": "Otevřít nastavení",
+  "perm.restart_hint": "Některá oprávnění (např. Záznam obrazovky nebo Kamera) mohou po udělení vyžadovat restart pomocníka hardwaru.",
+  "perm.btn.restart_helper": "Restartovat pomocníka hardwaru",
+  "perm.restart_confirm_title": "Restartovat pomocníka hardwaru?",
+  "perm.restart_confirm_msg": "Restartovat Waycompose Hardware Helper? Aktivní snímání oken macOS a přenosy kamery se krátce znovu připojí.",
+  "perm.btn.confirm_restart": "Potvrdit restart",
+  "perm.btn.cancel": "Zrušit",
+  "perm.restarting_status": "Restartování pomocníka hardwaru...",
+  "perm.restarted_status": "Pomocník hardwaru znovu připojen. Oprávnění obnovena.",
+  "perm.restart_failed_status": "Pomocníka hardwaru se nepodařilo restartovat"
 }

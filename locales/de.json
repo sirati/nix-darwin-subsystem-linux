@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Immer behalten",
   "notify.perms.summary": "Waycompose benötigt macOS-Berechtigungen",
   "notify.perms.body": "Fehlende macOS-Berechtigungen für {helper}: {perms}. Klicken Sie unten, um die macOS-Systemeinstellungen zu öffnen.",
-  "notify.perms.open_manager": "macOS-App-Manager öffnen"
+  "notify.perms.open_manager": "macOS-App-Manager öffnen",
+  "manager.tab.apps": "Apps",
+  "manager.tab.permissions": "Berechtigungen",
+  "perm.checklist_title": "macOS-Berechtigungsliste",
+  "perm.checklist_missing_count": "{count} fehlen",
+  "perm.badge.granted": "[OK] Erteilt",
+  "perm.badge.missing": "[!] Fehlt",
+  "perm.btn.open_settings": "Einstellungen",
+  "perm.restart_hint": "Einige Berechtigungen (wie Bildschirmaufnahme oder Kamera) erfordern nach der Freigabe eventuell einen Neustart des Hardware-Helfers.",
+  "perm.btn.restart_helper": "Hardware-Helfer neu starten",
+  "perm.restart_confirm_title": "Hardware-Helfer neu starten?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper neu starten? Aktive macOS-Fensteraufnahmen und Kamerastreams verbinden sich kurz neu.",
+  "perm.btn.confirm_restart": "Neustart bestätigen",
+  "perm.btn.cancel": "Abbrechen",
+  "perm.restarting_status": "Hardware-Helfer wird neu gestartet...",
+  "perm.restarted_status": "Hardware-Helfer verbunden. Berechtigungen aktualisiert.",
+  "perm.restart_failed_status": "Hardware-Helfer konnte nicht neu gestartet werden"
 }

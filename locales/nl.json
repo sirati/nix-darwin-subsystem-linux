@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Altijd behouden",
   "notify.perms.summary": "Waycompose heeft macOS-machtigingen nodig",
   "notify.perms.body": "Ontbrekende macOS-machtigingen voor {helper}: {perms}. Klik hieronder om macOS Systeeminstellingen te openen.",
-  "notify.perms.open_manager": "macOS-appbeheerder openen"
+  "notify.perms.open_manager": "macOS-appbeheerder openen",
+  "manager.tab.apps": "Apps",
+  "manager.tab.permissions": "Machtigingen",
+  "perm.checklist_title": "macOS-machtigingenoverzicht",
+  "perm.checklist_missing_count": "{count} ontbreken",
+  "perm.badge.granted": "[OK] Verleend",
+  "perm.badge.missing": "[!] Ontbreekt",
+  "perm.btn.open_settings": "Open instellingen",
+  "perm.restart_hint": "Voor sommige machtigingen (zoals Schermopname of Camera) moet de Hardware Helper mogelijk opnieuw worden opgestart.",
+  "perm.btn.restart_helper": "Hardware Helper herstarten",
+  "perm.restart_confirm_title": "Hardware Helper opnieuw starten?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper opnieuw starten? Actieve macOS-vensteropnamen en camerastreams maken kort opnieuw verbinding.",
+  "perm.btn.confirm_restart": "Herstart bevestigen",
+  "perm.btn.cancel": "Annuleren",
+  "perm.restarting_status": "Hardware Helper opnieuw starten...",
+  "perm.restarted_status": "Hardware Helper opnieuw verbonden. Machtigingen vernieuwd.",
+  "perm.restart_failed_status": "Kon Hardware Helper niet opnieuw starten"
 }

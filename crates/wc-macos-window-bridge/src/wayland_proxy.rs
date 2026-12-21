@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::csd::{
     CSD_CORNER_RADIUS, CSD_HEADER_HEIGHT, CsdButton, CsdHitZone, CsdPaintState, DecorationMode,
@@ -235,6 +235,28 @@ struct CsdShmBuffer {
     _shm_fd: OwnedFd,
 }
 
+/// Logical Wayland size constraints for a proxied macOS window.
+///
+/// `min_size` and `max_size` specify content bounds in Wayland logical units
+/// (`0` for an unbounded axis per xdg-shell); proxy CSD header height is added
+/// automatically when proxy CSD is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxySizeConstraints {
+    pub resizable: bool,
+    pub min_size: Option<(i32, i32)>,
+    pub max_size: Option<(i32, i32)>,
+}
+
+impl Default for ProxySizeConstraints {
+    fn default() -> Self {
+        Self {
+            resizable: true,
+            min_size: None,
+            max_size: None,
+        }
+    }
+}
+
 struct ProxySurface {
     wl_surface_id: u32,
     xdg_surface_id: u32,
@@ -247,6 +269,11 @@ struct ProxySurface {
     title: String,
     width: i32,
     height: i32,
+    resizable: bool,
+    min_size: Option<(i32, i32)>,
+    max_size: Option<(i32, i32)>,
+    fixed_width: i32,
+    fixed_height: i32,
     activated: bool,
     maximized: bool,
     fullscreen: bool,
@@ -319,6 +346,7 @@ struct ForeignToplevelEntry {
 /// Wayland client owning all macOS proxy toplevels inside KWin 6, GNOME 50, or COSMIC.
 pub struct WaylandProxyClient {
     conn: WaylandConnection,
+    socket_path: Option<PathBuf>,
     registry_id: u32,
     globals: BoundGlobals,
     sentinel_backing: SentinelPixelBacking,
@@ -445,19 +473,32 @@ impl WaylandProxyClient {
     /// or `$gnome_runtime/wayland-0`) and bind globals.
     pub fn connect(socket_path: &Path) -> io::Result<Self> {
         let conn = WaylandConnection::connect(socket_path)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, Some(socket_path.to_path_buf()))
     }
 
     /// Wrap an already-connected `UnixStream` (used by in-process mock compositor tests).
     pub fn from_stream(stream: UnixStream) -> io::Result<Self> {
-        Self::from_connection(WaylandConnection::from_stream(stream))
+        Self::from_connection(WaylandConnection::from_stream(stream), None)
+    }
+
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_deref()
+    }
+
+    /// True if a newly created proxy window on this compositor will draw the
+    /// proxy's 38px Adwaita CSD headerbar (e.g. GNOME / Mutter with decorations enabled).
+    pub fn will_draw_proxy_csd(&self) -> bool {
+        self.decorations_enabled && self.globals.xdg_decoration_manager_id.is_none()
     }
 
     pub fn raw_fd(&self) -> std::os::fd::RawFd {
         self.conn.raw_fd()
     }
 
-    fn from_connection(mut conn: WaylandConnection) -> io::Result<Self> {
+    fn from_connection(
+        mut conn: WaylandConnection,
+        socket_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let registry_id = conn.get_registry()?;
         conn.roundtrip()?;
 
@@ -630,6 +671,7 @@ impl WaylandProxyClient {
 
         let mut client = Self {
             conn,
+            socket_path,
             registry_id,
             globals,
             sentinel_backing,
@@ -1192,7 +1234,7 @@ impl WaylandProxyClient {
         let mut ids: Vec<u32> = self.surfaces.keys().copied().collect();
         ids.sort_unstable();
         for cg_id in ids {
-            let (wl_surface_id, decoration_id, recommit_no_render_plane) = {
+            let (wl_surface_id, decoration_id, recommit_no_render_plane, update_constraints) = {
                 let Some(surf) = self.surfaces.get_mut(&cg_id) else {
                     continue;
                 };
@@ -1202,6 +1244,14 @@ impl WaylandProxyClient {
                     } else {
                         DecorationMode::ClientSide
                     };
+                } else if !surf.resizable {
+                    let delta = if enabled {
+                        CSD_HEADER_HEIGHT
+                    } else {
+                        -CSD_HEADER_HEIGHT
+                    };
+                    surf.fixed_height = (surf.fixed_height + delta).max(1);
+                    surf.height = surf.fixed_height;
                 }
                 if !enabled {
                     surf.hovered_button = None;
@@ -1211,8 +1261,17 @@ impl WaylandProxyClient {
                 let recommit = surf.configured
                     && surf.render_mode == RenderMode::NoRenderPlane
                     && surf.decoration_id.is_none();
-                (surf.wl_surface_id, surf.decoration_id, recommit)
+                let update_constraints = surf.decoration_id.is_none();
+                (
+                    surf.wl_surface_id,
+                    surf.decoration_id,
+                    recommit,
+                    update_constraints,
+                )
             };
+            if update_constraints {
+                let _ = self.apply_size_constraints(cg_id);
+            }
             if let Some(dec_id) = decoration_id {
                 let _ = self.conn.xdg_toplevel_decoration_set_mode(dec_id, wire_mode);
                 let _ = self.conn.surface_commit(wl_surface_id);
@@ -1324,6 +1383,47 @@ impl WaylandProxyClient {
             .map_or(0, |s| s.attached_capture_frames)
     }
 
+    fn compute_wire_size_constraints(
+        &self,
+        surf: &ProxySurface,
+    ) -> ((i32, i32), (i32, i32)) {
+        let csd_h = if self.surface_draws_proxy_csd(surf) && !surf.fullscreen {
+            CSD_HEADER_HEIGHT
+        } else {
+            0
+        };
+        if !surf.resizable {
+            let fixed = (surf.fixed_width.max(1), surf.fixed_height.max(1));
+            return (fixed, fixed);
+        }
+        let min = match surf.min_size {
+            Some((mw, mh)) => (
+                mw.max(0),
+                if mh > 0 { mh.saturating_add(csd_h) } else { 0 },
+            ),
+            None => (0, 0),
+        };
+        let max = match surf.max_size {
+            Some((mw, mh)) => (
+                mw.max(0),
+                if mh > 0 { mh.saturating_add(csd_h) } else { 0 },
+            ),
+            None => (0, 0),
+        };
+        (min, max)
+    }
+
+    fn apply_size_constraints(&mut self, cg_window_id: u32) -> io::Result<()> {
+        let Some(surf) = self.surfaces.get(&cg_window_id) else {
+            return Ok(());
+        };
+        let toplevel_id = surf.xdg_toplevel_id;
+        let ((min_w, min_h), (max_w, max_h)) = self.compute_wire_size_constraints(surf);
+        self.conn.xdg_toplevel_set_min_size(toplevel_id, min_w, min_h)?;
+        self.conn.xdg_toplevel_set_max_size(toplevel_id, max_w, max_h)?;
+        Ok(())
+    }
+
     /// Create one `wl_surface` + `xdg_surface` + `xdg_toplevel` proxy.
     ///
     /// - Requests `server_side` decoration when `zxdg_decoration_manager_v1` is
@@ -1337,6 +1437,28 @@ impl WaylandProxyClient {
         title: &str,
         initial_width: i32,
         initial_height: i32,
+    ) -> io::Result<()> {
+        self.create_window_with_constraints(
+            cg_window_id,
+            app_id,
+            title,
+            initial_width,
+            initial_height,
+            ProxySizeConstraints::default(),
+        )
+    }
+
+    /// Create one `wl_surface` + `xdg_surface` + `xdg_toplevel` proxy and
+    /// immediately publish its `xdg_toplevel.set_min_size` / `set_max_size`
+    /// constraints before the initial `wl_surface.commit()`.
+    pub fn create_window_with_constraints(
+        &mut self,
+        cg_window_id: u32,
+        app_id: &str,
+        title: &str,
+        initial_width: i32,
+        initial_height: i32,
+        constraints: ProxySizeConstraints,
     ) -> io::Result<()> {
         if self.surfaces.contains_key(&cg_window_id) {
             return Ok(());
@@ -1385,41 +1507,50 @@ impl WaylandProxyClient {
                 (None, DecorationMode::ClientSide)
             };
 
+        let proxy_surface = ProxySurface {
+            wl_surface_id,
+            xdg_surface_id,
+            xdg_toplevel_id,
+            viewport_id,
+            decoration_id,
+            decoration_mode,
+            appmenu_id: None,
+            host_pid: 0,
+            title: title.to_string(),
+            width,
+            height,
+            resizable: constraints.resizable,
+            min_size: constraints.min_size,
+            max_size: constraints.max_size,
+            fixed_width: width,
+            fixed_height: height,
+            activated: false,
+            maximized: false,
+            fullscreen: false,
+            hovered_button: None,
+            pressed_button: None,
+            configured: false,
+            pending_configure: None,
+            render_mode: RenderMode::NoRenderPlane,
+            active_csd_buffer: None,
+            last_csd_paint: None,
+            csd_paint_count: 0,
+            active_capture_buffer: None,
+            attached_capture_frames: 0,
+        };
+        let ((min_w, min_h), (max_w, max_h)) = self.compute_wire_size_constraints(&proxy_surface);
+        self.conn
+            .xdg_toplevel_set_min_size(xdg_toplevel_id, min_w, min_h)?;
+        self.conn
+            .xdg_toplevel_set_max_size(xdg_toplevel_id, max_w, max_h)?;
+
         // Initial role commit without a buffer per xdg-shell specification.
         self.conn.surface_commit(wl_surface_id)?;
 
         self.wl_surface_to_cg.insert(wl_surface_id, cg_window_id);
         self.xdg_surface_to_cg.insert(xdg_surface_id, cg_window_id);
         self.xdg_toplevel_to_cg.insert(xdg_toplevel_id, cg_window_id);
-        self.surfaces.insert(
-            cg_window_id,
-            ProxySurface {
-                wl_surface_id,
-                xdg_surface_id,
-                xdg_toplevel_id,
-                viewport_id,
-                decoration_id,
-                decoration_mode,
-                appmenu_id: None,
-                host_pid: 0,
-                title: title.to_string(),
-                width,
-                height,
-                activated: false,
-                maximized: false,
-                fullscreen: false,
-                hovered_button: None,
-                pressed_button: None,
-                configured: false,
-                pending_configure: None,
-                render_mode: RenderMode::NoRenderPlane,
-                active_csd_buffer: None,
-                last_csd_paint: None,
-                csd_paint_count: 0,
-                active_capture_buffer: None,
-                attached_capture_frames: 0,
-            },
-        );
+        self.surfaces.insert(cg_window_id, proxy_surface);
         Ok(())
     }
 
@@ -1881,7 +2012,7 @@ impl WaylandProxyClient {
         let Some(&cg_id) = self.wl_surface_to_cg.get(&wl_surface_id) else {
             return Ok(());
         };
-        let (mode, toplevel_id, w, h, maximized, fullscreen, prev_pressed) = {
+        let (mode, toplevel_id, w, h, resizable, maximized, fullscreen, prev_pressed) = {
             let Some(surf) = self.surfaces.get(&cg_id) else {
                 return Ok(());
             };
@@ -1890,6 +2021,7 @@ impl WaylandProxyClient {
                 surf.xdg_toplevel_id,
                 surf.width,
                 surf.height,
+                surf.resizable,
                 surf.maximized,
                 surf.fullscreen,
                 surf.pressed_button,
@@ -1913,7 +2045,7 @@ impl WaylandProxyClient {
                     }
                 }
                 CsdHitZone::ResizeEdge(edges) => {
-                    if let Some(seat_id) = self.globals.seat_id {
+                    if resizable && let Some(seat_id) = self.globals.seat_id {
                         self.conn
                             .xdg_toplevel_resize(toplevel_id, seat_id, serial, edges)?;
                     }
@@ -1932,10 +2064,12 @@ impl WaylandProxyClient {
                         self.conn.xdg_toplevel_set_minimized(toplevel_id)?;
                     }
                     CsdButton::Maximize => {
-                        if maximized {
-                            self.conn.xdg_toplevel_unset_maximized(toplevel_id)?;
-                        } else {
-                            self.conn.xdg_toplevel_set_maximized(toplevel_id)?;
+                        if resizable {
+                            if maximized {
+                                self.conn.xdg_toplevel_unset_maximized(toplevel_id)?;
+                            } else {
+                                self.conn.xdg_toplevel_set_maximized(toplevel_id)?;
+                            }
                         }
                     }
                     CsdButton::Close => {
@@ -2798,16 +2932,23 @@ impl WaylandProxyClient {
                         .get_mut(&cg_id)
                         .ok_or(io::ErrorKind::NotFound)?;
                     let pending = surf.pending_configure.take().unwrap_or_default();
-                    if pending.width > 0 {
-                        surf.width = pending.width;
-                    }
-                    if pending.height > 0 {
-                        surf.height = pending.height;
+                    if surf.resizable {
+                        if pending.width > 0 {
+                            surf.width = pending.width;
+                        }
+                        if pending.height > 0 {
+                            surf.height = pending.height;
+                        }
+                        surf.maximized = pending.maximized;
+                        surf.fullscreen = pending.fullscreen;
+                    } else {
+                        surf.width = surf.fixed_width;
+                        surf.height = surf.fixed_height;
+                        surf.maximized = false;
+                        surf.fullscreen = false;
                     }
                     let focus_changed = surf.activated != pending.activated;
                     surf.activated = pending.activated;
-                    surf.maximized = pending.maximized;
-                    surf.fullscreen = pending.fullscreen;
                     surf.configured = true;
                     (
                         surf.render_mode,
@@ -2817,9 +2958,9 @@ impl WaylandProxyClient {
                             width: surf.width,
                             height: surf.height,
                             activated: pending.activated,
-                            resizing: pending.resizing,
-                            maximized: pending.maximized,
-                            fullscreen: pending.fullscreen,
+                            resizing: surf.resizable && pending.resizing,
+                            maximized: surf.maximized,
+                            fullscreen: surf.fullscreen,
                         },
                     )
                 };

@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "ہمیشہ رکھیں",
   "notify.perms.summary": "Waycompose کو macOS اجازتوں کی ضرورت ہے",
   "notify.perms.body": "{helper} کے لیے macOS اجازتیں نامکمل ہیں: {perms}۔ macOS سسٹم ترتیبات کھولنے کے لیے نیچے کلک کریں۔",
-  "notify.perms.open_manager": "macOS ایپس مینیجر کھولیں"
+  "notify.perms.open_manager": "macOS ایپس مینیجر کھولیں",
+  "manager.tab.apps": "ایپس",
+  "manager.tab.permissions": "اجازتیں",
+  "perm.checklist_title": "macOS اجازتوں کی فہرست",
+  "perm.checklist_missing_count": "{count} غائب",
+  "perm.badge.granted": "[OK] منظور شدہ",
+  "perm.badge.missing": "[!] غائب",
+  "perm.btn.open_settings": "ترتیبات کھولیں",
+  "perm.restart_hint": "کچھ اجازتیں (جیسے اسکرین ریکارڈنگ یا کیمرہ) دینے کے بعد ہارڈویئر ہیلپر کو دوبارہ شروع کرنے کی ضرورت پڑ سکتی ہے۔",
+  "perm.btn.restart_helper": "ہارڈویئر ہیلپر دوبارہ شروع کریں",
+  "perm.restart_confirm_title": "ہارڈویئر ہیلپر دوبارہ شروع کریں؟",
+  "perm.restart_confirm_msg": "کیا Waycompose Hardware Helper کو دوبارہ شروع کریں؟ فعال macOS ونڈو کیپچرز اور کیمرہ اسٹریمز مختصر طور پر دوبارہ جڑیں گے۔",
+  "perm.btn.confirm_restart": "دوبارہ شروع کی تصدیق کریں",
+  "perm.btn.cancel": "منسوخ کریں",
+  "perm.restarting_status": "ہارڈویئر ہیلپر دوبارہ شروع ہو رہا ہے...",
+  "perm.restarted_status": "ہارڈویئر ہیلپر دوبارہ جڑ گیا۔ اجازتیں تازہ کر دی گئیں۔",
+  "perm.restart_failed_status": "ہارڈویئر ہیلپر دوبارہ شروع نہیں ہو سکا"
 }

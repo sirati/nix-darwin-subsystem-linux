@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Увек задржи",
   "notify.perms.summary": "Waycompose захтева macOS дозволе",
   "notify.perms.body": "Недостају macOS дозволе за {helper}: {perms}. Кликните испод да отворите macOS Подешавања система.",
-  "notify.perms.open_manager": "Отвори менаџер macOS апликација"
+  "notify.perms.open_manager": "Отвори менаџер macOS апликација",
+  "manager.tab.apps": "Апликације",
+  "manager.tab.permissions": "Дозволе",
+  "perm.checklist_title": "Листа macOS дозвола",
+  "perm.checklist_missing_count": "Недостаје: {count}",
+  "perm.badge.granted": "[OK] Одобрено",
+  "perm.badge.missing": "[!] Недостаје",
+  "perm.btn.open_settings": "Отвори подешавања",
+  "perm.restart_hint": "Неке дозволе (као што су Снимање екрана или Камера) могу захтевати поновно покретање хардверског помоћника након одобравања.",
+  "perm.btn.restart_helper": "Поново покрени помоћника",
+  "perm.restart_confirm_title": "Поново покренути хардверског помоћника?",
+  "perm.restart_confirm_msg": "Поново покренути Waycompose Hardware Helper? Активно снимање macOS прозора и токови камере накратко ће се поново повезати.",
+  "perm.btn.confirm_restart": "Потврди поновно покретање",
+  "perm.btn.cancel": "Откажи",
+  "perm.restarting_status": "Поновно покретање хардверског помоћника...",
+  "perm.restarted_status": "Хардверски помоћник је поново повезан. Дозволе су освежене.",
+  "perm.restart_failed_status": "Није могуће поново покренути хардверског помоћника"
 }

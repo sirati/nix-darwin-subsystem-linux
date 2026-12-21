@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Uvijek zadrži",
   "notify.perms.summary": "Waycompose treba macOS dopuštenja",
   "notify.perms.body": "Nedostaju macOS dopuštenja za {helper}: {perms}. Kliknite ispod za otvaranje macOS Postavki sustava.",
-  "notify.perms.open_manager": "Otvori upravitelj macOS aplikacija"
+  "notify.perms.open_manager": "Otvori upravitelj macOS aplikacija",
+  "manager.tab.apps": "Aplikacije",
+  "manager.tab.permissions": "Dopuštenja",
+  "perm.checklist_title": "Popis macOS dopuštenja",
+  "perm.checklist_missing_count": "Nedostaje: {count}",
+  "perm.badge.granted": "[OK] Odobreno",
+  "perm.badge.missing": "[!] Nedostaje",
+  "perm.btn.open_settings": "Otvori postavke",
+  "perm.restart_hint": "Neka dopuštenja (poput Snimanja zaslona ili Kamere) mogu zahtijevati ponovno pokretanje hardverskog pomoćnika nakon odobravanja.",
+  "perm.btn.restart_helper": "Ponovno pokreni pomoćnika",
+  "perm.restart_confirm_title": "Ponovno pokrenuti hardverskog pomoćnika?",
+  "perm.restart_confirm_msg": "Ponovno pokrenuti Waycompose Hardware Helper? Aktivna snimanja macOS prozora i tokovi kamere kratko će se ponovno povezati.",
+  "perm.btn.confirm_restart": "Potvrdi ponovno pokretanje",
+  "perm.btn.cancel": "Odustani",
+  "perm.restarting_status": "Ponovno pokretanje hardverskog pomoćnika...",
+  "perm.restarted_status": "Hardverski pomoćnik ponovno povezan. Dopuštenja osvježena.",
+  "perm.restart_failed_status": "Nije moguće ponovno pokrenuti hardverskog pomoćnika"
 }

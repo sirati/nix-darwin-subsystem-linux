@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "始终保留",
   "notify.perms.summary": "Waycompose 需要 macOS 权限",
   "notify.perms.body": "{helper} 缺少以下 macOS 权限：{perms}。点击下方按钮打开 macOS 系统设置。",
-  "notify.perms.open_manager": "打开 macOS 应用管理器"
+  "notify.perms.open_manager": "打开 macOS 应用管理器",
+  "manager.tab.apps": "应用",
+  "manager.tab.permissions": "权限",
+  "perm.checklist_title": "macOS 权限检查清单",
+  "perm.checklist_missing_count": "缺少 {count} 项",
+  "perm.badge.granted": "[OK] 已授予",
+  "perm.badge.missing": "[!] 未授予",
+  "perm.btn.open_settings": "打开设置",
+  "perm.restart_hint": "部分权限（如屏幕录制或摄像头）在授予后可能需要重启硬件助手才能生效。",
+  "perm.btn.restart_helper": "重启硬件助手",
+  "perm.restart_confirm_title": "重启硬件助手？",
+  "perm.restart_confirm_msg": "确定要重启 Waycompose 硬件助手吗？活动的 macOS 窗口捕获和摄像头流将短暂重连。",
+  "perm.btn.confirm_restart": "确认重启",
+  "perm.btn.cancel": "取消",
+  "perm.restarting_status": "正在重启硬件助手...",
+  "perm.restarted_status": "硬件助手已重新连接，权限状态已刷新。",
+  "perm.restart_failed_status": "无法重启硬件助手"
 }

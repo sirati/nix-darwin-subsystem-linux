@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Selalu Simpan",
   "notify.perms.summary": "Waycompose memerlukan izin macOS",
   "notify.perms.body": "Izin macOS tidak lengkap untuk {helper}: {perms}. Klik tindakan di bawah untuk membuka Pengaturan Sistem macOS.",
-  "notify.perms.open_manager": "Buka Pengelola Aplikasi macOS"
+  "notify.perms.open_manager": "Buka Pengelola Aplikasi macOS",
+  "manager.tab.apps": "Aplikasi",
+  "manager.tab.permissions": "Izin",
+  "perm.checklist_title": "Daftar Periksa Izin macOS",
+  "perm.checklist_missing_count": "{count} belum ada",
+  "perm.badge.granted": "[OK] Diizinkan",
+  "perm.badge.missing": "[!] Belum ada",
+  "perm.btn.open_settings": "Buka Pengaturan",
+  "perm.restart_hint": "Beberapa izin (seperti Perekaman Layar atau Kamera) mungkin memerlukan mulai ulang Hardware Helper setelah diberikan.",
+  "perm.btn.restart_helper": "Mulai Ulang Hardware Helper",
+  "perm.restart_confirm_title": "Mulai Ulang Hardware Helper?",
+  "perm.restart_confirm_msg": "Mulai ulang Waycompose Hardware Helper? Tangkapan jendela macOS aktif dan aliran kamera akan terhubung kembali sebentar.",
+  "perm.btn.confirm_restart": "Konfirmasi Mulai Ulang",
+  "perm.btn.cancel": "Batal",
+  "perm.restarting_status": "Memulai ulang Hardware Helper...",
+  "perm.restarted_status": "Hardware Helper tersambung kembali. Izin diperbarui.",
+  "perm.restart_failed_status": "Tidak dapat memulai ulang Hardware Helper"
 }

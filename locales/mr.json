@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "नेहमी ठेवा",
   "notify.perms.summary": "Waycompose ला macOS परवानग्यांची आवश्यकता आहे",
   "notify.perms.body": "{helper} साठी macOS परवानग्या गहाळ आहेत: {perms}. macOS सिस्टम सेटिंग्ज उघडण्यासाठी खाली क्लिक करा.",
-  "notify.perms.open_manager": "macOS अ‍ॅप व्यवस्थापक उघडा"
+  "notify.perms.open_manager": "macOS अ‍ॅप व्यवस्थापक उघडा",
+  "manager.tab.apps": "अॅप्स",
+  "manager.tab.permissions": "परवानग्या",
+  "perm.checklist_title": "macOS परवानग्या तपासणी यादी",
+  "perm.checklist_missing_count": "{count} गहाळ",
+  "perm.badge.granted": "[OK] मंजूर",
+  "perm.badge.missing": "[!] गहाळ",
+  "perm.btn.open_settings": "सेटिंग्ज उघडा",
+  "perm.restart_hint": "काही परवानग्या (जसे स्क्रीन रेकॉर्डिंग किंवा कॅमेरा) दिल्यानंतर हार्डवेअर हेल्पर पुन्हा सुरू करावा लागू शकतो.",
+  "perm.btn.restart_helper": "हार्डवेअर हेल्पर पुन्हा सुरू करा",
+  "perm.restart_confirm_title": "हार्डवेअर हेल्पर पुन्हा सुरू करायचा का?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper पुन्हा सुरू करायचा का? सक्रिय macOS विंडो कॅप्चर आणि कॅमेरा स्ट्रीम थोड्या वेळासाठी पुन्हा जोडले जातील.",
+  "perm.btn.confirm_restart": "पुन्हा सुरू करण्याची पुष्टी करा",
+  "perm.btn.cancel": "रद्द करा",
+  "perm.restarting_status": "हार्डवेअर हेल्पर पुन्हा सुरू होत आहे...",
+  "perm.restarted_status": "हार्डवेअर हेल्पर पुन्हा जोडला गेला. परवानग्या अद्यतनित केल्या.",
+  "perm.restart_failed_status": "हार्डवेअर हेल्पर पुन्हा सुरू करता आला नाही"
 }

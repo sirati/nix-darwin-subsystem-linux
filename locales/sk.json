@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Vždy ponechať",
   "notify.perms.summary": "Waycompose potrebuje oprávnenia macOS",
   "notify.perms.body": "Chýbajú oprávnenia macOS pre {helper}: {perms}. Kliknutím nižšie otvoríte Systémové nastavenia macOS.",
-  "notify.perms.open_manager": "Otvoriť správcu aplikácií macOS"
+  "notify.perms.open_manager": "Otvoriť správcu aplikácií macOS",
+  "manager.tab.apps": "Aplikácie",
+  "manager.tab.permissions": "Povolenia",
+  "perm.checklist_title": "Zoznam povolení macOS",
+  "perm.checklist_missing_count": "Chýba: {count}",
+  "perm.badge.granted": "[OK] Udelené",
+  "perm.badge.missing": "[!] Chýba",
+  "perm.btn.open_settings": "Otvoriť nastavenia",
+  "perm.restart_hint": "Niektoré povolenia (napr. Nahrávanie obrazovky alebo Kamera) môžu po udelení vyžadovať reštart pomocníka hardvéru.",
+  "perm.btn.restart_helper": "Reštartovať pomocníka hardvéru",
+  "perm.restart_confirm_title": "Reštartovať pomocníka hardvéru?",
+  "perm.restart_confirm_msg": "Reštartovať Waycompose Hardware Helper? Aktívne zachytávanie okien macOS a prenosy kamery sa nakrátko znova pripoja.",
+  "perm.btn.confirm_restart": "Potvrdiť reštart",
+  "perm.btn.cancel": "Zrušiť",
+  "perm.restarting_status": "Reštartuje sa pomocník hardvéru...",
+  "perm.restarted_status": "Pomocník hardvéru znova pripojený. Povolenia obnovené.",
+  "perm.restart_failed_status": "Pomocníka hardvéru sa nepodarilo reštartovať"
 }

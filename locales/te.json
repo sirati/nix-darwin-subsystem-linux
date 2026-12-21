@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "ఎల్లప్పుడూ ఉంచు",
   "notify.perms.summary": "Waycompose కు macOS అనుమతులు అవసరం",
   "notify.perms.body": "{helper} కోసం macOS అనుమతులు లేవు: {perms}. macOS సిస్టమ్ సెట్టింగ్‌లను తెరవడానికి క్రింద క్లిక్ చేయండి.",
-  "notify.perms.open_manager": "macOS యాప్‌ల మేనేజర్ తెరువు"
+  "notify.perms.open_manager": "macOS యాప్‌ల మేనేజర్ తెరువు",
+  "manager.tab.apps": "యాప్‌లు",
+  "manager.tab.permissions": "అనుమతులు",
+  "perm.checklist_title": "macOS అనుమతుల తనిఖీ జాబితా",
+  "perm.checklist_missing_count": "{count} లేవు",
+  "perm.badge.granted": "[OK] అనుమతించబడింది",
+  "perm.badge.missing": "[!] లేదు",
+  "perm.btn.open_settings": "సెట్టింగ్‌లు తెరువు",
+  "perm.restart_hint": "కొన్ని అనుమతులు (స్క్రీన్ రికార్డింగ్ లేదా కెమెరా వంటివి) ఇచ్చిన తర్వాత హార్డ్‌వేర్ హెల్పర్‌ను పునఃప్రారంభించాల్సి రావచ్చు.",
+  "perm.btn.restart_helper": "హార్డ్‌వేర్ హెల్పర్‌ను పునఃప్రారంభించు",
+  "perm.restart_confirm_title": "హార్డ్‌వేర్ హెల్పర్‌ను పునఃప్రారంభించాలా?",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper ను పునఃప్రారంభించాలా? చురుకైన macOS విండో క్యాప్చర్‌లు మరియు కెమెరా స్ట్రీమ్‌లు కొద్దిసేపు మళ్లీ కనెక్ట్ అవుతాయి.",
+  "perm.btn.confirm_restart": "పునఃప్రారంభాన్ని నిర్ధారించు",
+  "perm.btn.cancel": "రద్దు చేయి",
+  "perm.restarting_status": "హార్డ్‌వేర్ హెల్పర్ పునఃప్రారంభమవుతోంది...",
+  "perm.restarted_status": "హార్డ్‌వేర్ హెల్పర్ మళ్లీ కనెక్ట్ అయింది. అనుమతులు రిఫ్రెష్ అయ్యాయి.",
+  "perm.restart_failed_status": "హార్డ్‌వేర్ హెల్పర్‌ను పునఃప్రారంభించలేకపోయింది"
 }

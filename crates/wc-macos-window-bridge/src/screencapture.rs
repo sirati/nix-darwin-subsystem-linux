@@ -382,6 +382,20 @@ impl SidecarSession {
     }
 }
 
+/// Return `true` if a capture poll error came from a transient sidecar helper
+/// disconnect/restart (as opposed to an app blank/stopped frame error).
+pub fn is_sidecar_disconnect_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    ) || err.to_string().contains("sidecar capture closed")
+}
+
 /// Zero-copy ScreenCaptureKit client delegating capture streams to the single
 /// signed `WaycomposeHardwareHelper.app` companion over peer-UID-verified
 /// `hw-sidecar.sock`.
@@ -428,15 +442,31 @@ impl SidecarCaptureBackend {
         timeout: Option<std::time::Duration>,
     ) -> io::Result<std::os::unix::net::UnixStream> {
         use std::os::fd::AsFd;
-        let path = self
-            .resolve_socket()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hw-sidecar.sock not found"))?;
-        let stream = std::os::unix::net::UnixStream::connect(path)?;
-        wc_unix_ipc::verify_same_uid(stream.as_fd())
-            .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "sidecar peer UID mismatch"))?;
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
-        Ok(stream)
+        let mut last_err: Option<io::Error> = None;
+        for path in &self.candidates {
+            if !path.exists() {
+                continue;
+            }
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(stream) => {
+                    if wc_unix_ipc::verify_same_uid(stream.as_fd()).is_err() {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "sidecar peer UID mismatch",
+                        ));
+                        continue;
+                    }
+                    stream.set_read_timeout(timeout)?;
+                    stream.set_write_timeout(timeout)?;
+                    return Ok(stream);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hw-sidecar.sock not found")))
     }
 
     pub fn query_permission(&self, request: bool) -> io::Result<bool> {
@@ -470,7 +500,13 @@ impl SidecarCaptureBackend {
 
     fn open_verified_shm(path: &str) -> io::Result<std::fs::File> {
         use std::os::unix::fs::MetadataExt;
-        let file = std::fs::File::open(path)?;
+        // Open O_RDWR because libwayland-server maps wl_shm_pool fds with
+        // PROT_READ | PROT_WRITE, MAP_SHARED (O_RDONLY causes EACCES and kills
+        // the compositor connection).
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
         let meta = file.metadata()?;
         // SAFETY: geteuid() is always safe and side-effect free.
         let self_uid = unsafe { libc::geteuid() };
@@ -749,6 +785,55 @@ impl WindowCaptureBackend for SidecarCaptureBackend {
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn open_verified_shm_allows_rw_mmap_for_wl_shm_create_pool() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "wc-bridge-shm-rw-{}-{}.shm",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let created = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        created.set_len(4096).unwrap();
+        drop(created);
+
+        let opened = SidecarCaptureBackend::open_verified_shm(path.to_str().unwrap()).unwrap();
+        // SAFETY: `opened` is a 4096-byte regular file opened O_RDWR.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                opened.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(
+            ptr,
+            libc::MAP_FAILED,
+            "wl_shm_pool fd MUST be mappable PROT_READ|PROT_WRITE MAP_SHARED (got {:?})",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `ptr` came from the matching 4096-byte mmap above.
+        unsafe {
+            libc::munmap(ptr, 4096);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn stopped_capture_ignores_late_callback_and_leaves_poll_quiet() {

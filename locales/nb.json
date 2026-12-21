@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Behold alltid",
   "notify.perms.summary": "Waycompose trenger macOS-tillatelser",
   "notify.perms.body": "Manglende macOS-tillatelser for {helper}: {perms}. Klikk nedenfor for å åpne macOS Systeminnstillinger.",
-  "notify.perms.open_manager": "Åpne macOS-appbehandler"
+  "notify.perms.open_manager": "Åpne macOS-appbehandler",
+  "manager.tab.apps": "Apper",
+  "manager.tab.permissions": "Tillatelser",
+  "perm.checklist_title": "Sjekkliste for macOS-tillatelser",
+  "perm.checklist_missing_count": "{count} mangler",
+  "perm.badge.granted": "[OK] Gitt",
+  "perm.badge.missing": "[!] Mangler",
+  "perm.btn.open_settings": "Åpne innstillinger",
+  "perm.restart_hint": "Enkelte tillatelser (som Skjermopptak eller Kamera) kan kreve omstart av maskinvarehjelperen etter godkjenning.",
+  "perm.btn.restart_helper": "Start maskinvarehjelper på nytt",
+  "perm.restart_confirm_title": "Starte maskinvarehjelper på nytt?",
+  "perm.restart_confirm_msg": "Starte Waycompose Hardware Helper på nytt? Aktive macOS-vindusopptak og kamerastrømmer kobler til på nytt et øyeblikk.",
+  "perm.btn.confirm_restart": "Bekreft omstart",
+  "perm.btn.cancel": "Avbryt",
+  "perm.restarting_status": "Starter maskinvarehjelper på nytt...",
+  "perm.restarted_status": "Maskinvarehjelper koblet til igjen. Tillatelser oppdatert.",
+  "perm.restart_failed_status": "Kunne ikke starte maskinvarehjelper på nytt"
 }

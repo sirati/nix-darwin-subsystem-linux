@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Păstrează mereu",
   "notify.perms.summary": "Waycompose necesită permisiuni macOS",
   "notify.perms.body": "Lipsesc permisiuni macOS pentru {helper}: {perms}. Faceți clic mai jos pentru a deschide Configurările de sistem macOS.",
-  "notify.perms.open_manager": "Deschide managerul de aplicații macOS"
+  "notify.perms.open_manager": "Deschide managerul de aplicații macOS",
+  "manager.tab.apps": "Aplicații",
+  "manager.tab.permissions": "Permisiuni",
+  "perm.checklist_title": "Lista permisiunilor macOS",
+  "perm.checklist_missing_count": "{count} lipsă",
+  "perm.badge.granted": "[OK] Acordată",
+  "perm.badge.missing": "[!] Lipsă",
+  "perm.btn.open_settings": "Deschide setări",
+  "perm.restart_hint": "Unele permisiuni (precum Înregistrarea ecranului sau Camera) pot necesita repornirea asistentului hardware după acordare.",
+  "perm.btn.restart_helper": "Repornește asistentul hardware",
+  "perm.restart_confirm_title": "Reporniți asistentul hardware?",
+  "perm.restart_confirm_msg": "Reporniți Waycompose Hardware Helper? Capturile active ale ferestrelor macOS și fluxurile camerei se vor reconecta scurt.",
+  "perm.btn.confirm_restart": "Confirmă repornirea",
+  "perm.btn.cancel": "Anulează",
+  "perm.restarting_status": "Se repornește asistentul hardware...",
+  "perm.restarted_status": "Asistentul hardware s-a reconectat. Permisiunile au fost actualizate.",
+  "perm.restart_failed_status": "Nu s-a putut reporni asistentul hardware"
 }

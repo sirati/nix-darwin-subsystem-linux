@@ -72,6 +72,8 @@ mod tests {
         viewport_destinations: Vec<(u32, i32, i32)>,
         titles: HashMap<u32, String>,
         app_ids: HashMap<u32, String>,
+        min_sizes: HashMap<u32, (i32, i32)>,
+        max_sizes: HashMap<u32, (i32, i32)>,
         acked_serials: Vec<u32>,
         pongs: Vec<u32>,
         wl_surface_ids: Vec<u32>,
@@ -429,6 +431,16 @@ mod tests {
                 ("xdg_toplevel", opcodes::XDG_TOPLEVEL_SET_APP_ID) => {
                     let app_id = r.get_string()?;
                     self.state.lock().unwrap().app_ids.insert(obj, app_id);
+                }
+                ("xdg_toplevel", opcodes::XDG_TOPLEVEL_SET_MAX_SIZE) => {
+                    let w = r.get_i32()?;
+                    let h = r.get_i32()?;
+                    self.state.lock().unwrap().max_sizes.insert(obj, (w, h));
+                }
+                ("xdg_toplevel", opcodes::XDG_TOPLEVEL_SET_MIN_SIZE) => {
+                    let w = r.get_i32()?;
+                    let h = r.get_i32()?;
+                    self.state.lock().unwrap().min_sizes.insert(obj, (w, h));
                 }
                 ("xdg_toplevel", opcodes::XDG_TOPLEVEL_MOVE) => {
                     let seat = r.get_u32()?;
@@ -833,6 +845,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
 
         let mut capture = MockCaptureBackend::new();
@@ -943,6 +956,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
 
         let mut bridge = WindowBridge::new(
@@ -1154,6 +1168,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: true,
+            ..NativeWindowInfo::default()
         });
 
         let mut bridge = WindowBridge::new(
@@ -1215,6 +1230,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
         mac_backend.mark_in_process(1001);
 
@@ -1228,6 +1244,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
 
         let mut bridge = WindowBridge::new(
@@ -1348,6 +1365,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
 
         let backend = CountingBackend {
@@ -1596,6 +1614,7 @@ mod tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
         let event_sender = mac_backend.event_sender().unwrap();
 
@@ -2141,5 +2160,390 @@ mod tests {
             AppClosePolicy::QuitOnLastWindow
         );
         let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn wayland_reconnect_recovers_after_transient_compositor_disconnect() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wc-macos-bridge-reconnect-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("wayland-0");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind test wayland listener");
+
+        let (tx_drop, rx_drop) = std::sync::mpsc::channel::<()>();
+        let (tx_reconnected, rx_reconnected) = std::sync::mpsc::channel::<()>();
+        let state2_slot: Arc<Mutex<Option<Arc<Mutex<MockCompositorState>>>>> =
+            Arc::new(Mutex::new(None));
+        let state2_slot_bg = state2_slot.clone();
+        let stop_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_all_bg = stop_all.clone();
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: handshake + map window, then abruptly drop the socket.
+            let (stream1, _) = listener.accept().expect("accept conn 1");
+            let (mut comp1, _st1) = MockWaylandCompositor::new(stream1, true, true, true, true);
+            loop {
+                let _ = comp1.pump_once();
+                if rx_drop.try_recv().is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(comp1);
+
+            // Connection 2: accept reconnect and pump until test finishes.
+            let (stream2, _) = listener.accept().expect("accept conn 2");
+            let (mut comp2, st2) = MockWaylandCompositor::new(stream2, true, true, true, true);
+            *state2_slot_bg.lock().unwrap() = Some(st2);
+            let _ = tx_reconnected.send(());
+            while !stop_all_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = comp2.pump_once();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let proxy = WaylandProxyClient::connect(&sock_path).expect("connect conn 1");
+        assert_eq!(proxy.socket_path(), Some(sock_path.as_path()));
+
+        let mut mac_backend = MockMacWindowBackend::new();
+        mac_backend.insert_window(NativeWindowInfo {
+            cg_window_id: 77,
+            host_pid: 4242,
+            bundle_id: "com.apple.Calculator".into(),
+            title: "Calculator".into(),
+            quartz_rect: MacRect::new(100.0, 100.0, 400.0, 300.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+            resizable: false,
+            min_size: None,
+            max_size: None,
+        });
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            Some(proxy),
+            mac_backend,
+            MockCaptureBackend::new(),
+        );
+
+        let t0 = Instant::now();
+        bridge
+            .register_window_with_constraints(
+                77,
+                4242,
+                "com.apple.Calculator",
+                "Calculator",
+                None,
+                Rect::new(100, 100, 400, 300),
+                crate::macos_ax::WindowSizeConstraints {
+                    resizable: false,
+                    min_size: None,
+                    max_size: None,
+                },
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        bridge.step(t0).unwrap();
+        assert!(bridge.proxy().is_some());
+
+        // Simulate fatal compositor disconnect on connection 1.
+        tx_drop.send(()).unwrap();
+        let mut scheduled = false;
+        for step_idx in 1..40u64 {
+            std::thread::sleep(Duration::from_millis(5));
+            // Must NOT return Err in a tight loop when socket_path is known.
+            bridge.step(t0 + Duration::from_millis(step_idx * 5)).unwrap();
+            if bridge.proxy().is_none() {
+                scheduled = true;
+                break;
+            }
+        }
+        assert!(scheduled, "disconnect must drop dead proxy and schedule reconnect");
+        assert!(
+            bridge
+                .time_until_manager_refresh(t0 + Duration::from_millis(50))
+                .is_some(),
+            "event loop must have a bounded reconnect timer"
+        );
+
+        // Advance past initial 200ms backoff and step -> reconnects and restores window 77!
+        bridge.step(t0 + Duration::from_millis(500)).unwrap();
+        rx_reconnected
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second connection must be accepted");
+        assert!(bridge.proxy().is_some(), "proxy must be restored after reconnect");
+
+        // Give server thread a moment to process restored surface requests.
+        std::thread::sleep(Duration::from_millis(20));
+        bridge.step(t0 + Duration::from_millis(520)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        let st2 = state2_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("state2 populated")
+            .clone();
+        {
+            let st = st2.lock().unwrap();
+            assert!(
+                st.app_ids.values().any(|v| v == "macos-com.apple.Calculator"),
+                "reconnected compositor must receive recreated proxy surface: {:?}",
+                st.app_ids
+            );
+            assert!(
+                st.min_sizes.values().any(|&s| s == (400, 300)),
+                "reconnected proxy must preserve non-resizable min_size: {:?}",
+                st.min_sizes
+            );
+            assert!(
+                st.max_sizes.values().any(|&s| s == (400, 300)),
+                "reconnected proxy must preserve non-resizable max_size: {:?}",
+                st.max_sizes
+            );
+        }
+
+        stop_all.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_resizable_and_min_max_size_constraints_enforced_for_ssd_and_gnome_csd() {
+        use crate::macos_ax::{WindowSizeConstraints, sanitize_ax_size_bound};
+
+        // AppKit huge sentinel max-size values (e.g. 1e7) sanitize to 0.0 / None (unbounded).
+        assert_eq!(sanitize_ax_size_bound(Some((10_000_000.0, 10_000_000.0))), None);
+        assert_eq!(sanitize_ax_size_bound(Some((-5.0, f64::NAN))), None);
+        assert_eq!(
+            sanitize_ax_size_bound(Some((640.0, 10_000_000.0))),
+            Some((640.0, 0.0))
+        );
+
+        for server_decorations in [true, false] {
+            let (proxy, comp, state) =
+                spawn_mock_proxy_with(true, true, server_decorations, true);
+            let display = DisplayGeometry::new(0.0, 0.0, 1.0, 900.0);
+            let mut mac_backend = MockMacWindowBackend::new();
+
+            // 1. Non-resizable macOS window (like Bluetooth File Exchange) at 420x260.
+            let fixed_info = NativeWindowInfo {
+                cg_window_id: 901,
+                host_pid: 5501,
+                bundle_id: "com.apple.BluetoothFileExchange".into(),
+                title: "Bluetooth File Exchange".into(),
+                quartz_rect: MacRect::new(120.0, 80.0, 420.0, 260.0),
+                crop_top: 0.0,
+                on_screen: true,
+                minimized: false,
+                active: true,
+                resizable: false,
+                min_size: None,
+                max_size: None,
+            };
+            mac_backend.insert_window(fixed_info.clone());
+
+            // 2. Resizable macOS window with explicit min_size and partially bounded max_size.
+            let resizable_info = NativeWindowInfo {
+                cg_window_id: 902,
+                host_pid: 5502,
+                bundle_id: "com.apple.TextEdit".into(),
+                title: "TextEdit".into(),
+                quartz_rect: MacRect::new(200.0, 100.0, 640.0, 480.0),
+                crop_top: 0.0,
+                on_screen: true,
+                minimized: false,
+                active: false,
+                resizable: true,
+                min_size: Some((300.0, 200.0)),
+                max_size: Some((1200.0, 0.0)), // width capped at 1200, height unbounded
+            };
+            mac_backend.insert_window(resizable_info.clone());
+
+            let mut bridge = WindowBridge::new(
+                display,
+                WindowReconciler::default(),
+                Some(proxy),
+                mac_backend,
+                MockCaptureBackend::new(),
+            );
+            let t0 = Instant::now();
+
+            // Emit WindowCreated for both windows.
+            bridge
+                .handle_macos_event(
+                    MacOsEvent::WindowCreated {
+                        info: fixed_info.clone(),
+                    },
+                    &[5501, 5502],
+                    &[],
+                    t0,
+                )
+                .unwrap();
+            bridge
+                .handle_macos_event(
+                    MacOsEvent::WindowCreated {
+                        info: resizable_info.clone(),
+                    },
+                    &[5501, 5502],
+                    &[],
+                    t0,
+                )
+                .unwrap();
+
+            comp.lock().unwrap().pump_once().unwrap();
+            bridge.step(t0).unwrap();
+            comp.lock().unwrap().pump_once().unwrap();
+
+            let csd_extra = if server_decorations {
+                0
+            } else {
+                CSD_HEADER_HEIGHT
+            };
+            let expected_fixed_h = 260 + csd_extra;
+
+            // Initial size matches macOS Quartz size (+ CSD header when drawn).
+            assert_eq!(bridge.window(901).unwrap().kwin_rect.width, 420);
+            assert_eq!(bridge.window(901).unwrap().kwin_rect.height, expected_fixed_h);
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.width, 640);
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.height, 480 + csd_extra);
+            assert_eq!(
+                bridge.window_size_constraints(901),
+                WindowSizeConstraints {
+                    resizable: false,
+                    min_size: None,
+                    max_size: None,
+                }
+            );
+
+            let (fixed_xdg, fixed_tl, fixed_wl, resiz_xdg, resiz_tl, ptr_id) = {
+                let st = state.lock().unwrap();
+                assert_eq!(
+                    st.min_sizes.get(&st.xdg_toplevel_ids[0]),
+                    Some(&(420, expected_fixed_h)),
+                    "non-resizable window must send min_size == fixed size (ssd={server_decorations})"
+                );
+                assert_eq!(
+                    st.max_sizes.get(&st.xdg_toplevel_ids[0]),
+                    Some(&(420, expected_fixed_h)),
+                    "non-resizable window must send max_size == fixed size (ssd={server_decorations})"
+                );
+                assert_eq!(
+                    st.min_sizes.get(&st.xdg_toplevel_ids[1]),
+                    Some(&(300, 200 + csd_extra)),
+                    "resizable window must forward min_size (ssd={server_decorations})"
+                );
+                assert_eq!(
+                    st.max_sizes.get(&st.xdg_toplevel_ids[1]),
+                    Some(&(1200, 0)),
+                    "resizable window must forward max_size with 0 for unbounded axis"
+                );
+                (
+                    st.xdg_surface_ids[0],
+                    st.xdg_toplevel_ids[0],
+                    st.wl_surface_ids[0],
+                    st.xdg_surface_ids[1],
+                    st.xdg_toplevel_ids[1],
+                    st.pointer_ids[0],
+                )
+            };
+
+            // Compositor tries to resize the non-resizable window to 900x700 -> MUST be ignored!
+            bridge.mac_backend_mut().commands.clear();
+            comp.lock()
+                .unwrap()
+                .send_toplevel_configure(fixed_tl, fixed_xdg, 900, 700, true)
+                .unwrap();
+            bridge.step(t0 + Duration::from_millis(50)).unwrap();
+            comp.lock().unwrap().pump_once().unwrap();
+
+            assert_eq!(bridge.window(901).unwrap().kwin_rect.width, 420);
+            assert_eq!(bridge.window(901).unwrap().kwin_rect.height, expected_fixed_h);
+            assert!(
+                !bridge.mac_backend().commands.iter().any(|c| matches!(
+                    c,
+                    MockMacCommand::SetGeometry { cg_window_id: 901, quartz_rect, .. }
+                        if (quartz_rect.width - 420.0).abs() > 1.0
+                            || (quartz_rect.height - 260.0).abs() > 1.0
+                )),
+                "compositor-proposed resize must NEVER be pushed to a !resizable macOS window"
+            );
+
+            // Under GNOME CSD, clicking a resize border or maximize button on a !resizable window
+            // must NOT emit xdg_toplevel.resize or xdg_toplevel.set_maximized.
+            if !server_decorations {
+                {
+                    let c = comp.lock().unwrap();
+                    c.send_pointer_enter(ptr_id, 10, fixed_wl, 2.0, 140.0).unwrap();
+                    c.send_pointer_button(
+                        ptr_id,
+                        11,
+                        100,
+                        opcodes::WL_POINTER_BUTTON_LEFT,
+                        opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+                    )
+                    .unwrap();
+                    c.send_pointer_button(
+                        ptr_id,
+                        12,
+                        102,
+                        opcodes::WL_POINTER_BUTTON_LEFT,
+                        opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+                    )
+                    .unwrap();
+                    // Maximize button position for width=420: right edge - 54 = 366, y = 19.
+                    c.send_pointer_motion(ptr_id, 104, 366.0, 19.0).unwrap();
+                    c.send_pointer_button(
+                        ptr_id,
+                        13,
+                        106,
+                        opcodes::WL_POINTER_BUTTON_LEFT,
+                        opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+                    )
+                    .unwrap();
+                    c.send_pointer_button(
+                        ptr_id,
+                        14,
+                        108,
+                        opcodes::WL_POINTER_BUTTON_LEFT,
+                        opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+                    )
+                    .unwrap();
+                }
+                bridge.step(t0 + Duration::from_millis(80)).unwrap();
+                comp.lock().unwrap().pump_once().unwrap();
+                let st = state.lock().unwrap();
+                assert!(
+                    st.toplevel_resizes.is_empty(),
+                    "non-resizable CSD window must not start interactive resize"
+                );
+                assert!(
+                    st.toplevel_maximizes.is_empty(),
+                    "non-resizable CSD window must not maximize"
+                );
+            }
+
+            // Resizable window STILL accepts compositor resizes normally!
+            comp.lock()
+                .unwrap()
+                .send_toplevel_configure(resiz_tl, resiz_xdg, 800, 600 + csd_extra, true)
+                .unwrap();
+            bridge.step(t0 + Duration::from_millis(120)).unwrap();
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.width, 800);
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.height, 600 + csd_extra);
+            assert!(
+                (bridge.mac_backend().window(902).unwrap().quartz_rect.width - 800.0).abs() < 1.0
+            );
+            assert!(
+                (bridge.mac_backend().window(902).unwrap().quartz_rect.height - 600.0).abs() < 1.0
+            );
+        }
     }
 }

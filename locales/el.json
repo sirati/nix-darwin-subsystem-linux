@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Πάντα διατήρηση",
   "notify.perms.summary": "Το Waycompose χρειάζεται δικαιώματα macOS",
   "notify.perms.body": "Λείπουν δικαιώματα macOS για το {helper}: {perms}. Κάντε κλικ παρακάτω για να ανοίξετε τις Ρυθμίσεις συστήματος macOS.",
-  "notify.perms.open_manager": "Άνοιγμα διαχείρισης εφαρμογών macOS"
+  "notify.perms.open_manager": "Άνοιγμα διαχείρισης εφαρμογών macOS",
+  "manager.tab.apps": "Εφαρμογές",
+  "manager.tab.permissions": "Δικαιώματα",
+  "perm.checklist_title": "Λίστα δικαιωμάτων macOS",
+  "perm.checklist_missing_count": "Λείπουν {count}",
+  "perm.badge.granted": "[OK] Εκχωρήθηκε",
+  "perm.badge.missing": "[!] Λείπει",
+  "perm.btn.open_settings": "Άνοιγμα ρυθμίσεων",
+  "perm.restart_hint": "Ορισμένα δικαιώματα (όπως Εγγραφή οθόνης ή Κάμερα) ενδέχεται να απαιτούν επανεκκίνηση του βοηθού υλικού μετά την εκχώρηση.",
+  "perm.btn.restart_helper": "Επανεκκίνηση βοηθού υλικού",
+  "perm.restart_confirm_title": "Επανεκκίνηση βοηθού υλικού;",
+  "perm.restart_confirm_msg": "Επανεκκίνηση του Waycompose Hardware Helper; Οι ενεργές καταγραφές παραθύρων macOS και οι ροές κάμερας θα επανασυνδεθούν στιγμιαία.",
+  "perm.btn.confirm_restart": "Επιβεβαίωση επανεκκίνησης",
+  "perm.btn.cancel": "Ακύρωση",
+  "perm.restarting_status": "Επανεκκίνηση βοηθού υλικού...",
+  "perm.restarted_status": "Ο βοηθός υλικού επανασυνδέθηκε. Τα δικαιώματα ανανεώθηκαν.",
+  "perm.restart_failed_status": "Αδυναμία επανεκκίνησης βοηθού υλικού"
 }

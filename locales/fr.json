@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Toujours garder",
   "notify.perms.summary": "Waycompose a besoin d'autorisations macOS",
   "notify.perms.body": "Autorisations macOS manquantes pour {helper} : {perms}. Cliquez ci-dessous pour ouvrir les Réglages Système macOS.",
-  "notify.perms.open_manager": "Ouvrir le gestionnaire d'apps macOS"
+  "notify.perms.open_manager": "Ouvrir le gestionnaire d'apps macOS",
+  "manager.tab.apps": "Applications",
+  "manager.tab.permissions": "Autorisations",
+  "perm.checklist_title": "Liste des autorisations macOS",
+  "perm.checklist_missing_count": "{count} manquantes",
+  "perm.badge.granted": "[OK] Accordée",
+  "perm.badge.missing": "[!] Manquante",
+  "perm.btn.open_settings": "Ouvrir réglages",
+  "perm.restart_hint": "Certaines autorisations (comme l'enregistrement d'écran ou la caméra) peuvent nécessiter le redémarrage de l'assistant matériel.",
+  "perm.btn.restart_helper": "Redémarrer l'assistant matériel",
+  "perm.restart_confirm_title": "Redémarrer l'assistant matériel ?",
+  "perm.restart_confirm_msg": "Redémarrer Waycompose Hardware Helper ? Les captures de fenêtres macOS et les flux caméra se reconnecteront brièvement.",
+  "perm.btn.confirm_restart": "Confirmer le redémarrage",
+  "perm.btn.cancel": "Annuler",
+  "perm.restarting_status": "Redémarrage de l'assistant matériel...",
+  "perm.restarted_status": "Assistant matériel reconnecté. Autorisations actualisées.",
+  "perm.restart_failed_status": "Impossible de redémarrer l'assistant matériel"
 }

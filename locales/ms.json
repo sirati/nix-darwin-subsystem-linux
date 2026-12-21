@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Sentiasa Kekal",
   "notify.perms.summary": "Waycompose memerlukan kebenaran macOS",
   "notify.perms.body": "Kebenaran macOS tiada untuk {helper}: {perms}. Klik tindakan di bawah untuk membuka Tetapan Sistem macOS.",
-  "notify.perms.open_manager": "Buka Pengurus Aplikasi macOS"
+  "notify.perms.open_manager": "Buka Pengurus Aplikasi macOS",
+  "manager.tab.apps": "Aplikasi",
+  "manager.tab.permissions": "Keizinan",
+  "perm.checklist_title": "Senarai Semak Keizinan macOS",
+  "perm.checklist_missing_count": "{count} tiada",
+  "perm.badge.granted": "[OK] Diberikan",
+  "perm.badge.missing": "[!] Tiada",
+  "perm.btn.open_settings": "Buka Tetapan",
+  "perm.restart_hint": "Sesetengah keizinan (seperti Rakaman Skrin atau Kamera) mungkin memerlukan mula semula Pembantu Perkakasan selepas diberikan.",
+  "perm.btn.restart_helper": "Mula Semula Pembantu Perkakasan",
+  "perm.restart_confirm_title": "Mula Semula Pembantu Perkakasan?",
+  "perm.restart_confirm_msg": "Mula semula Waycompose Hardware Helper? Tangkapan tetingkap macOS aktif dan strim kamera akan bersambung semula seketika.",
+  "perm.btn.confirm_restart": "Sahkan Mula Semula",
+  "perm.btn.cancel": "Batal",
+  "perm.restarting_status": "Memulakan semula Pembantu Perkakasan...",
+  "perm.restarted_status": "Pembantu Perkakasan disambung semula. Keizinan dimuat semula.",
+  "perm.restart_failed_status": "Tidak dapat memulakan semula Pembantu Perkakasan"
 }

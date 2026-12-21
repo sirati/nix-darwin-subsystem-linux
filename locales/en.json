@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Always Keep",
   "notify.perms.summary": "Waycompose needs macOS permissions",
   "notify.perms.body": "Missing macOS permissions for {helper}: {perms}. Click an action below to open macOS System Settings.",
-  "notify.perms.open_manager": "Open macOS Apps Manager"
+  "notify.perms.open_manager": "Open macOS Apps Manager",
+  "manager.tab.apps": "Apps",
+  "manager.tab.permissions": "Permissions",
+  "perm.checklist_title": "macOS Permissions Checklist",
+  "perm.checklist_missing_count": "{count} missing",
+  "perm.badge.granted": "[OK] Granted",
+  "perm.badge.missing": "[!] Missing",
+  "perm.btn.open_settings": "Open Settings",
+  "perm.restart_hint": "Some permissions (such as Screen Recording or Camera) may require restarting the Hardware Helper after granting.",
+  "perm.btn.restart_helper": "Restart Hardware Helper",
+  "perm.restart_confirm_title": "Restart Hardware Helper?",
+  "perm.restart_confirm_msg": "Restart Waycompose Hardware Helper? Active macOS window captures and camera streams will briefly reconnect.",
+  "perm.btn.confirm_restart": "Confirm Restart",
+  "perm.btn.cancel": "Cancel",
+  "perm.restarting_status": "Restarting Hardware Helper...",
+  "perm.restarted_status": "Hardware Helper reconnected. Permissions refreshed.",
+  "perm.restart_failed_status": "Could not restart Hardware Helper"
 }

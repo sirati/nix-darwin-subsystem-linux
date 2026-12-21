@@ -1486,6 +1486,25 @@ fn main() -> io::Result<()> {
         helper_sock,
         cfg!(target_os = "macos"),
     ));
+    let _helper_supervisor = if cfg!(target_os = "macos") {
+        match sidecar::start_helper_supervisor(
+            Arc::clone(&sidecar_client),
+            Duration::from_millis(400),
+            Duration::from_millis(500),
+            Duration::from_secs(15),
+            sidecar::launch_macos_helper_app,
+        ) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to start hardware helper supervisor: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     #[cfg(target_os = "macos")]
     let (wifi_base, bt_base, fingerprint, loc_base, brightness, sleep) = (

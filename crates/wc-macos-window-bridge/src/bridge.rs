@@ -21,10 +21,10 @@ use crate::appmenu::{
     dispatch_menu_dbus_call, encode_menu_nodes_json, parse_menubar_pid,
 };
 use crate::apps_manager::{
-    AppsManagerUi, ManagerUiAction, SNI_OBJECT_PATH, SniAction, TrayMenuAction, build_tray_menu,
-    dispatch_sni_dbus_call,
+    AppsManagerUi, HelperRestartState, ManagerUiAction, SNI_OBJECT_PATH, SniAction, TrayMenuAction,
+    build_tray_menu, dispatch_sni_dbus_call,
 };
-use crate::csd::CSD_CORNER_RADIUS;
+use crate::csd::{CSD_CORNER_RADIUS, CSD_HEADER_HEIGHT};
 use crate::dbus_bridge::{
     DBUS_INTERFACE, DBUS_OBJECT_PATH, DbusBridgeEvent, DbusMessage, DbusReader, DbusWriter,
 };
@@ -39,10 +39,11 @@ use crate::kwin_ipc::{
 };
 use crate::macos_ax::{
     MacOsEvent, MacWindowBackend, MenuNode, TccPermissionState, TccPermissionsStatus,
-    VirtualStageBounds, current_wc_session_id, is_valid_tcc_permission, sanitize_session_id,
+    VirtualStageBounds, WindowSizeConstraints, current_wc_session_id, is_valid_tcc_permission,
+    sanitize_session_id,
 };
 use crate::screencapture::{CaptureStatus, WindowCaptureBackend};
-use crate::wayland_proxy::{ProxyEvent, WaylandProxyClient};
+use crate::wayland_proxy::{ProxyEvent, ProxySizeConstraints, WaylandProxyClient};
 
 /// Presentation policy is independent of the legacy proxy backing enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,11 +75,94 @@ impl RenderMode {
 /// `wc-compositor`'s `ToFace::SetHoles`.
 pub type HoleUpdateCallback = Box<dyn FnMut(HoleGeometryUpdate) + Send>;
 
+/// Bounded grace-period discovery entry for a newly launched or watched app
+/// whose first window may appear 50-500ms after `watch_bundle` / `AppLaunched`.
+#[derive(Debug, Clone)]
+struct PendingWindowDiscovery {
+    bundle_id: Option<String>,
+    host_pid: Option<i32>,
+    next_check: Instant,
+    step_index: usize,
+}
+
+const DISCOVERY_GRACE_DELAYS_MS: &[u64] = &[75, 150, 250, 400];
+const WAYLAND_RECONNECT_BASE_MS: u64 = 200;
+const WAYLAND_RECONNECT_MAX_MS: u64 = 2000;
+
+/// Environment variable overriding the `wc-webkit-browser` binary path when no
+/// sibling binary sits next to `std::env::current_exe()`.
+pub const WC_WEBKIT_BROWSER_BIN_ENV: &str = "WC_WEBKIT_BROWSER_BIN";
+
+/// Resolve the `wc-webkit-browser` binary path:
+/// 1. Sibling `wc-webkit-browser` next to `current_exe` (when present on disk).
+/// 2. Explicit `env_override` (`WC_WEBKIT_BROWSER_BIN`).
+/// 3. Bare `"wc-webkit-browser"` (resolved via `PATH`).
+pub fn resolve_webkit_browser_binary_with(
+    current_exe: Option<&Path>,
+    env_override: Option<&Path>,
+) -> PathBuf {
+    if let Some(exe) = current_exe
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("wc-webkit-browser");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    if let Some(override_path) = env_override
+        && !override_path.as_os_str().is_empty()
+    {
+        return override_path.to_path_buf();
+    }
+    PathBuf::from("wc-webkit-browser")
+}
+
+/// Resolve the host `wc-webkit-browser` binary using the live process executable
+/// path and `WC_WEBKIT_BROWSER_BIN`.
+pub fn resolve_webkit_browser_binary() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let env_bin = std::env::var_os(WC_WEBKIT_BROWSER_BIN_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_webkit_browser_binary_with(exe.as_deref(), env_bin.as_deref())
+}
+
+/// Filter a parent environment down to clean host macOS GUI variables so spawned
+/// native macOS helpers (`wc-webkit-browser`) never inherit Linux container vars
+/// (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `LD_*`, etc.).
+pub fn build_clean_macos_gui_env<I, K, V>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<String>,
+    V: Into<String>,
+{
+    const ALLOWED: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "PATH",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "__CF_USER_TEXT_ENCODING",
+        "Apple_PubSub_Socket_Render",
+        "SSH_AUTH_SOCK",
+        "WC_SESSION_ID",
+    ];
+    vars.into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .filter(|(k, v)| !v.is_empty() && ALLOWED.contains(&k.as_str()))
+        .collect()
+}
+
 /// Orchestrates proxied macOS windows inside KWin 6 and GNOME 50.
 pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     display: DisplayGeometry,
     reconciler: WindowReconciler,
     windows: HashMap<u32, TrackedMacWindow>,
+    window_constraints: HashMap<u32, WindowSizeConstraints>,
     app_id_index: HashMap<String, u32>,
     launched: HashSet<String>,
     watched_pids: HashSet<i32>,
@@ -91,6 +175,10 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     recording_active: bool,
     overview_active: bool,
     proxy: Option<WaylandProxyClient>,
+    wayland_socket_path: Option<PathBuf>,
+    wayland_reconnect_at: Option<Instant>,
+    wayland_reconnect_attempts: u32,
+    cached_dbus_unique_name: Option<String>,
     mac_backend: M,
     capture_backend: C,
     hole_callback: Option<HoleUpdateCallback>,
@@ -122,6 +210,14 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     pre_stage_origins: HashMap<u32, (f64, f64)>,
     last_focused_hosted_pid: Option<i32>,
     last_focused_hosted_wid: Option<u32>,
+    pending_helper_reconnect: Option<Instant>,
+    helper_reconnect_earliest: Option<Instant>,
+    last_reconnect_probe: Option<Instant>,
+    user_initiated_restart: bool,
+    pending_window_discoveries: Vec<PendingWindowDiscovery>,
+    spawned_browsers: Vec<std::process::Child>,
+    #[cfg(test)]
+    webkit_browser_bin_override: Option<PathBuf>,
 }
 
 fn env_flag_enabled(key: &str) -> bool {
@@ -162,12 +258,16 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             crate::wayland_proxy::default_decorations_enabled_from_env,
             WaylandProxyClient::decorations_enabled,
         );
+        let wayland_socket_path = proxy
+            .as_ref()
+            .and_then(|p| p.socket_path().map(Path::to_path_buf));
         let mut apps_manager = AppsManagerUi::new();
         apps_manager.set_macos_decorations_enabled(macos_decorations_enabled);
         Self {
             display,
             reconciler,
             windows: HashMap::new(),
+            window_constraints: HashMap::new(),
             app_id_index: HashMap::new(),
             launched: Default::default(),
             watched_pids: Default::default(),
@@ -180,6 +280,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             recording_active: false,
             overview_active: false,
             proxy,
+            wayland_socket_path,
+            wayland_reconnect_at: None,
+            wayland_reconnect_attempts: 0,
+            cached_dbus_unique_name: None,
             mac_backend,
             capture_backend,
             hole_callback: None,
@@ -211,6 +315,14 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             pre_stage_origins: HashMap::new(),
             last_focused_hosted_pid: None,
             last_focused_hosted_wid: None,
+            pending_helper_reconnect: None,
+            helper_reconnect_earliest: None,
+            last_reconnect_probe: None,
+            user_initiated_restart: false,
+            pending_window_discoveries: Vec::new(),
+            spawned_browsers: Vec::new(),
+            #[cfg(test)]
+            webkit_browser_bin_override: None,
         }
     }
 
@@ -228,6 +340,47 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     pub fn desktop_target(&self) -> &str {
         &self.desktop_target
+    }
+
+    /// Override or inspect the active Wayland compositor socket path used for
+    /// Wayland reconnect resilience and host-side `wc-webkit-browser` spawning.
+    pub fn set_wayland_socket_path(&mut self, path: Option<PathBuf>) {
+        self.wayland_socket_path = path;
+    }
+
+    pub fn wayland_socket_path(&self) -> Option<&Path> {
+        self.wayland_socket_path.as_deref()
+    }
+
+    pub fn is_wayland_reconnecting(&self) -> bool {
+        self.proxy.is_none() && self.wayland_reconnect_at.is_some()
+    }
+
+    pub fn window_size_constraints(&self, cg_window_id: u32) -> WindowSizeConstraints {
+        self.window_constraints
+            .get(&cg_window_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn logical_constraints(&self, c: WindowSizeConstraints) -> ProxySizeConstraints {
+        let s = if self.display.scale.is_finite() && self.display.scale > 0.0 {
+            self.display.scale
+        } else {
+            1.0
+        };
+        let scale_pair = |pair: Option<(f64, f64)>| {
+            pair.and_then(|(w, h)| {
+                let lw = if w > 0.0 { (w * s).round().max(1.0) as i32 } else { 0 };
+                let lh = if h > 0.0 { (h * s).round().max(1.0) as i32 } else { 0 };
+                (lw > 0 || lh > 0).then_some((lw, lh))
+            })
+        };
+        ProxySizeConstraints {
+            resizable: c.resizable,
+            min_size: scale_pair(c.min_size),
+            max_size: scale_pair(c.max_size),
+        }
     }
 
     /// True when Full Shell Mode (`WC_MAC_SOLE_WM=1`) is enabled.
@@ -321,8 +474,23 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         };
         let max_w = stage.w.max(1.0);
         let max_h = stage.h.max(1.0);
-        let w = ((logical_w.max(1) as f64) / s).clamp(1.0, max_w);
-        let h = ((logical_h.max(1) as f64) / s).clamp(1.0, max_h);
+        let (w, h) = if !self.window_size_constraints(cg_window_id).resizable
+            && let Some(win) = self.windows.get(&cg_window_id)
+            && win.macos_rect.width >= 1.0
+            && win.macos_rect.height >= 1.0
+        {
+            (
+                win.macos_rect.width.clamp(1.0, max_w),
+                win.macos_rect.height.clamp(1.0, max_h),
+            )
+        } else {
+            let csd_h = self.csd_header_height_for(cg_window_id);
+            let content_h = (logical_h - csd_h).max(1);
+            (
+                ((logical_w.max(1) as f64) / s).clamp(1.0, max_w),
+                ((content_h as f64) / s).clamp(1.0, max_h),
+            )
+        };
         let slot = f64::from(cg_window_id % 8);
         let dx = (slot * 24.0).min((max_w - w).max(0.0));
         let dy = (slot * 24.0).min((max_h - h).max(0.0));
@@ -832,6 +1000,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     /// KWin's `org_kde_kwin_appmenu` surfaces immediately advertise `/MenuBar/<pid>`,
     /// and perform the one-shot startup macOS TCC permissions check.
     pub fn set_dbus_unique_name(&mut self, unique_name: &str) {
+        if !unique_name.is_empty() {
+            self.cached_dbus_unique_name = Some(unique_name.to_string());
+        }
         if let Some(proxy) = self.proxy.as_mut() {
             let _ = proxy.set_dbus_unique_name(unique_name);
         }
@@ -864,10 +1035,275 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         }
     }
 
-    /// Time until the next lazy refresh of the Apps Manager window, or `None`
-    /// while the Manager window is closed (0% idle CPU).
+    /// Time until the next lazy refresh of the Apps Manager window, active
+    /// Hardware Helper / Wayland reconnection probe, or bounded post-launch
+    /// window discovery grace check, or `None` when idle (0% idle CPU).
     pub fn time_until_manager_refresh(&self, now: Instant) -> Option<Duration> {
-        self.apps_manager.time_until_refresh(now)
+        let mut earliest = self.apps_manager.time_until_refresh(now);
+        let mut merge = |cand: Duration| {
+            earliest = Some(match earliest {
+                Some(prev) => prev.min(cand),
+                None => cand,
+            });
+        };
+        if self.pending_helper_reconnect.is_some() {
+            merge(Duration::from_millis(200));
+        }
+        if let Some(at) = self.wayland_reconnect_at {
+            merge(at.saturating_duration_since(now));
+        }
+        for pending in &self.pending_window_discoveries {
+            merge(pending.next_check.saturating_duration_since(now));
+        }
+        earliest
+    }
+
+    fn schedule_wayland_reconnect(&mut self, now: Instant, reason: &io::Error) {
+        let attempt = self.wayland_reconnect_attempts.saturating_add(1);
+        self.wayland_reconnect_attempts = attempt;
+        let shift = attempt.saturating_sub(1).min(4);
+        let backoff_ms = (WAYLAND_RECONNECT_BASE_MS << shift).min(WAYLAND_RECONNECT_MAX_MS);
+        self.proxy = None;
+        let _ = self.capture_backend.stop_all();
+        self.capturing.clear();
+        for w in self.windows.values_mut() {
+            w.render_mode = ProxyMode::NoRenderPlane;
+        }
+        self.wayland_reconnect_at = Some(now + Duration::from_millis(backoff_ms));
+        if let Some(ref path) = self.wayland_socket_path {
+            eprintln!(
+                "wc-macos-window-bridge: Wayland connection lost ({reason}); scheduling reconnect attempt {attempt} to {} in {backoff_ms}ms",
+                path.display()
+            );
+        }
+    }
+
+    fn poll_wayland_reconnect(&mut self, now: Instant) {
+        if self.proxy.is_some() {
+            return;
+        }
+        let Some(due) = self.wayland_reconnect_at else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        let Some(path) = self.wayland_socket_path.clone() else {
+            self.wayland_reconnect_at = None;
+            return;
+        };
+        match WaylandProxyClient::connect(&path) {
+            Ok(mut new_proxy) => {
+                new_proxy.set_sole_wm_mode(self.sole_wm_mode);
+                new_proxy.set_virtual_stage(self.virtual_stage);
+                let _ = new_proxy.set_decorations_enabled(self.macos_decorations_enabled);
+                if let Some(ref unique) = self.cached_dbus_unique_name {
+                    let _ = new_proxy.set_dbus_unique_name(unique);
+                }
+                let mut ids: Vec<u32> = self.windows.keys().copied().collect();
+                ids.sort_unstable();
+                for id in ids {
+                    let constraints = self.logical_constraints(self.window_size_constraints(id));
+                    if let Some(win) = self.windows.get(&id) {
+                        let _ = new_proxy.create_window_with_constraints(
+                            win.cg_window_id,
+                            &win.app_id,
+                            &win.title,
+                            win.kwin_rect.width,
+                            win.kwin_rect.height,
+                            constraints,
+                        );
+                        if win.host_pid > 0 {
+                            let _ = new_proxy.set_window_appmenu(win.cg_window_id, win.host_pid);
+                        }
+                    }
+                }
+                if self.apps_manager.is_open() {
+                    let _ = new_proxy.open_manager_window(
+                        self.apps_manager.width(),
+                        self.apps_manager.height(),
+                    );
+                    self.apps_manager.mark_dirty();
+                }
+                self.proxy = Some(new_proxy);
+                self.wayland_reconnect_at = None;
+                self.wayland_reconnect_attempts = 0;
+                self.capture_paused_errors.clear();
+                let _ = self.reapply_presentation_for_all();
+                eprintln!(
+                    "wc-macos-window-bridge: reconnected to Wayland {} ({} windows restored)",
+                    path.display(),
+                    self.windows.len()
+                );
+            }
+            Err(err) => {
+                let attempt = self.wayland_reconnect_attempts.saturating_add(1);
+                self.wayland_reconnect_attempts = attempt;
+                let shift = attempt.saturating_sub(1).min(4);
+                let backoff_ms = (WAYLAND_RECONNECT_BASE_MS << shift).min(WAYLAND_RECONNECT_MAX_MS);
+                self.wayland_reconnect_at = Some(now + Duration::from_millis(backoff_ms));
+                if attempt == 1 || attempt.is_multiple_of(5) {
+                    eprintln!(
+                        "wc-macos-window-bridge: Wayland reconnect attempt {attempt} to {} failed ({err}); retrying in {backoff_ms}ms",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    fn has_tracked_window_for(&self, bundle_id: Option<&str>, host_pid: Option<i32>) -> bool {
+        self.windows.values().any(|w| {
+            host_pid.is_some_and(|p| p > 0 && w.host_pid == p)
+                || bundle_id.is_some_and(|b| !b.is_empty() && w.bundle_id == b)
+        })
+    }
+
+    fn schedule_window_discovery(
+        &mut self,
+        bundle_id: Option<String>,
+        host_pid: Option<i32>,
+        now: Instant,
+    ) {
+        let bundle_id = bundle_id.filter(|b| !b.is_empty());
+        let host_pid = host_pid.filter(|&p| p > 0);
+        if bundle_id.is_none() && host_pid.is_none() {
+            return;
+        }
+        if self.has_tracked_window_for(bundle_id.as_deref(), host_pid) {
+            return;
+        }
+        if let Some(existing) = self
+            .pending_window_discoveries
+            .iter_mut()
+            .find(|p| p.bundle_id == bundle_id && p.host_pid == host_pid)
+        {
+            existing.step_index = 0;
+            existing.next_check = now + Duration::from_millis(DISCOVERY_GRACE_DELAYS_MS[0]);
+            return;
+        }
+        self.pending_window_discoveries.push(PendingWindowDiscovery {
+            bundle_id,
+            host_pid,
+            next_check: now + Duration::from_millis(DISCOVERY_GRACE_DELAYS_MS[0]),
+            step_index: 0,
+        });
+    }
+
+    fn clear_pending_discovery_for(&mut self, bundle_id: &str, host_pid: i32) {
+        self.pending_window_discoveries.retain(|p| {
+            let pid_match = p.host_pid.is_some_and(|pid| pid > 0 && pid == host_pid);
+            let bundle_match = p
+                .bundle_id
+                .as_deref()
+                .is_some_and(|b| !b.is_empty() && b == bundle_id);
+            !(pid_match || bundle_match)
+        });
+    }
+
+    fn poll_pending_window_discoveries(&mut self, now: Instant) {
+        if self.pending_window_discoveries.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_window_discoveries);
+        let mut keep = Vec::with_capacity(pending.len());
+        for mut entry in pending {
+            if now < entry.next_check {
+                keep.push(entry);
+                continue;
+            }
+            if let Some(pid) = entry.host_pid {
+                let _ = self.discover_pid(pid, now);
+            }
+            if let Some(ref bundle) = entry.bundle_id {
+                let _ = self.discover_bundle(bundle, now);
+            }
+            if self.has_tracked_window_for(entry.bundle_id.as_deref(), entry.host_pid) {
+                continue;
+            }
+            let next_step = entry.step_index + 1;
+            if let Some(&delay_ms) = DISCOVERY_GRACE_DELAYS_MS.get(next_step) {
+                entry.step_index = next_step;
+                entry.next_check = now + Duration::from_millis(delay_ms);
+                keep.push(entry);
+            }
+        }
+        // Preserve any new entries scheduled while discovering above.
+        if !self.pending_window_discoveries.is_empty() {
+            keep.append(&mut self.pending_window_discoveries);
+        }
+        self.pending_window_discoveries = keep;
+    }
+
+    fn reap_spawned_browsers(&mut self) {
+        self.spawned_browsers
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    /// Spawn the host-side `wc-webkit-browser` binary detached against the active
+    /// Wayland compositor socket with a clean macOS GUI environment.
+    pub fn launch_webkit_browser(&mut self, url: Option<&str>) -> Result<u32, String> {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        self.reap_spawned_browsers();
+        let socket_path = self
+            .wayland_socket_path
+            .clone()
+            .or_else(|| {
+                let display = std::env::var("WAYLAND_DISPLAY").ok()?;
+                if display.is_empty() {
+                    return None;
+                }
+                let p = PathBuf::from(&display);
+                if p.is_absolute() {
+                    Some(p)
+                } else {
+                    let rt = std::env::var_os("XDG_RUNTIME_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/tmp"));
+                    Some(rt.join(p))
+                }
+            })
+            .ok_or_else(|| "active Wayland socket path unavailable".to_string())?;
+
+        if let Some(u) = url {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && !crate::kwin_ipc::valid_web_url(trimmed) {
+                return Err("expected HTTP(S) URL or about:blank".to_string());
+            }
+        }
+
+        #[cfg(test)]
+        let bin = self
+            .webkit_browser_bin_override
+            .clone()
+            .unwrap_or_else(resolve_webkit_browser_binary);
+        #[cfg(not(test))]
+        let bin = resolve_webkit_browser_binary();
+        let mut cmd = Command::new(&bin);
+        cmd.env_clear()
+            .envs(build_clean_macos_gui_env(std::env::vars()))
+            .arg("--wayland-socket")
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg(u);
+        }
+        let child = cmd.spawn().map_err(|e| {
+            format!(
+                "failed to spawn {} (--wayland-socket {}): {e}",
+                bin.display(),
+                socket_path.display()
+            )
+        })?;
+        let pid = child.id();
+        self.spawned_browsers.push(child);
+        Ok(pid)
     }
 
     /// Drain pending `(pid, bundle_id, app_name)` background-app confirmation
@@ -894,6 +1330,129 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             );
         }
         self.repaint_manager_if_dirty();
+    }
+
+    /// Open (or focus/refresh) the shared Wayland window switched directly to
+    /// the interactive macOS Permissions Checklist tab.
+    pub fn open_permissions_checklist(&mut self, now: Instant) {
+        self.apps_manager
+            .set_macos_decorations_enabled(self.macos_decorations_enabled());
+        self.apps_manager.open_permissions();
+        if let Ok(status) = self.mac_backend.tcc_permissions_status() {
+            self.apps_manager.update_permissions(status);
+        }
+        if let Ok(apps) = self.mac_backend.list_running_apps() {
+            self.apps_manager.update_apps(apps, now);
+        }
+        if let Some(proxy) = self.proxy.as_mut() {
+            let _ = proxy.open_manager_window(
+                self.apps_manager.width(),
+                self.apps_manager.height(),
+            );
+        }
+        self.repaint_manager_if_dirty();
+    }
+
+    /// Safely restore staged windows, stop active captures, ask
+    /// `WaycomposeHardwareHelper.app` to perform a clean self-restart, and
+    /// schedule automatic reconnection + permissions refresh + capture resume.
+    pub fn restart_hardware_helper(&mut self, now: Instant) -> Result<(), String> {
+        let _ = self.stop_all_captures();
+        self.apps_manager
+            .set_restart_state(HelperRestartState::Restarting);
+        self.repaint_manager_if_dirty();
+
+        if let Err(err) = self.mac_backend.restart_helper() {
+            let msg = err.to_string();
+            self.apps_manager
+                .set_restart_state(HelperRestartState::Failed(msg.clone()));
+            let _ = self.reapply_presentation_for_all();
+            self.repaint_manager_if_dirty();
+            return Err(msg);
+        }
+
+        self.user_initiated_restart = true;
+        let delay = self.mac_backend.helper_restart_wait_delay();
+        self.pending_helper_reconnect = Some(now);
+        self.helper_reconnect_earliest = Some(now + delay);
+        self.last_reconnect_probe = None;
+
+        if delay.is_zero() && self.mac_backend.is_sidecar_connected() {
+            self.complete_helper_reconnect(now);
+        }
+        Ok(())
+    }
+
+    fn complete_helper_reconnect(&mut self, now: Instant) {
+        self.pending_helper_reconnect = None;
+        self.helper_reconnect_earliest = None;
+        self.last_reconnect_probe = None;
+
+        if let Ok(status) = self.mac_backend.tcc_permissions_status() {
+            self.apps_manager.update_permissions(status);
+        }
+        if self.apps_manager.is_open()
+            && let Ok(apps) = self.mac_backend.list_running_apps()
+        {
+            self.apps_manager.update_apps(apps, now);
+        }
+
+        // Re-ensure virtual display stage and restart any active captures on the fresh helper.
+        self.virtual_stage = None;
+        self.virtual_stage_probed = false;
+        self.capture_paused_errors.clear();
+        let _ = self.reapply_presentation_for_all();
+
+        if let Some(pid) = self.last_focused_hosted_pid {
+            self.mac_backend
+                .set_focus_sync_hosted_pid(pid, &self.desktop_target);
+        }
+        if std::mem::take(&mut self.user_initiated_restart) {
+            self.apps_manager
+                .set_restart_state(HelperRestartState::Reconnected);
+        }
+        self.repaint_manager_if_dirty();
+    }
+
+    fn poll_helper_reconnect(&mut self, now: Instant) {
+        if let Some(started_at) = self.pending_helper_reconnect {
+            if now.saturating_duration_since(started_at) > Duration::from_secs(15) {
+                self.pending_helper_reconnect = None;
+                self.helper_reconnect_earliest = None;
+                self.last_reconnect_probe = None;
+                if std::mem::take(&mut self.user_initiated_restart) {
+                    self.apps_manager.set_restart_state(HelperRestartState::Failed(
+                        "timed out waiting for Hardware Helper".to_string(),
+                    ));
+                    self.repaint_manager_if_dirty();
+                }
+                return;
+            }
+            if self.helper_reconnect_earliest.is_some_and(|t| now < t) {
+                return;
+            }
+            if self
+                .last_reconnect_probe
+                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(200))
+            {
+                return;
+            }
+            self.last_reconnect_probe = Some(now);
+            if self.mac_backend.poll_sidecar_reconnect()
+                || (self.mac_backend.is_sidecar_connected()
+                    && self.mac_backend.tcc_permissions_status().is_ok())
+            {
+                self.complete_helper_reconnect(now);
+            }
+        } else if !self.mac_backend.is_sidecar_connected() {
+            // Unexpected helper exit (e.g. macOS "Quit & Reopen"): reconnect cleanly.
+            self.pending_helper_reconnect = Some(now);
+            self.helper_reconnect_earliest = Some(now);
+            self.last_reconnect_probe = Some(now);
+            if self.mac_backend.poll_sidecar_reconnect() {
+                self.complete_helper_reconnect(now);
+            }
+        }
     }
 
     /// Toggle the shared Wayland "macOS Apps Manager" window (invoked by
@@ -1048,6 +1607,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         TrayMenuAction::OpenAppMenu { pid } => self.open_app_menu_ui(pid, now),
                         TrayMenuAction::ReopenApp { bundle_id } => {
                             let _ = self.mac_backend.reopen_app(&bundle_id);
+                            self.launched.insert(bundle_id.clone());
+                            self.schedule_window_discovery(Some(bundle_id), None, now);
                         }
                         TrayMenuAction::CyclePolicy { bundle_id } => {
                             let _ = self.lifecycle.policies_mut().cycle(&bundle_id);
@@ -1074,6 +1635,25 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         signature: None,
                         body: Vec::new(),
                     });
+                }
+                "OpenPermissionsChecklist" => {
+                    self.open_permissions_checklist(now);
+                    return Some(MenuDbusReply::Return {
+                        signature: None,
+                        body: Vec::new(),
+                    });
+                }
+                "RestartHardwareHelper" => {
+                    return match self.restart_hardware_helper(now) {
+                        Ok(()) => Some(MenuDbusReply::Return {
+                            signature: None,
+                            body: Vec::new(),
+                        }),
+                        Err(message) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message,
+                        }),
+                    };
                 }
                 "OpenAppMenu" => {
                     let mut r = DbusReader::new(&msg.body, msg.endian);
@@ -1221,6 +1801,185 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         body: w.into_bytes(),
                     });
                 }
+                "LaunchWebKitBrowser" => {
+                    let url = if msg.body.is_empty() {
+                        None
+                    } else {
+                        let mut r = DbusReader::new(&msg.body, msg.endian);
+                        match r.get_string() {
+                            Ok(s) => {
+                                let trimmed = s.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_string())
+                                }
+                            }
+                            Err(_) => {
+                                return Some(MenuDbusReply::Error {
+                                    name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                    message: "LaunchWebKitBrowser expects string url".to_string(),
+                                });
+                            }
+                        }
+                    };
+                    return match self.launch_webkit_browser(url.as_deref()) {
+                        Ok(_pid) => Some(MenuDbusReply::Return {
+                            signature: None,
+                            body: Vec::new(),
+                        }),
+                        Err(message) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message,
+                        }),
+                    };
+                }
+                "ListRunningApps" => {
+                    let apps = self.mac_backend.list_running_apps().unwrap_or_default();
+                    let policies = self.lifecycle.policies();
+                    let mut json = String::from("{\"apps\":[");
+                    for (idx, app) in apps.iter().enumerate() {
+                        if idx > 0 {
+                            json.push(',');
+                        }
+                        let policy = policies.get(&app.bundle_id).as_str();
+                        json.push_str(&format!(
+                            "{{\"pid\":{},\"bundle_id\":\"{}\",\"name\":\"{}\",\"bundle_path\":{},\"active\":{},\"hidden\":{},\"window_count\":{},\"phys_footprint_bytes\":{},\"resident_bytes\":{},\"compressed_swap_bytes\":{},\"cpu_time_ns\":{},\"close_policy\":\"{}\"}}",
+                            app.pid,
+                            json_escape(&app.bundle_id),
+                            json_escape(&app.name),
+                            match app.bundle_path.as_deref() {
+                                Some(p) => format!("\"{}\"", json_escape(p)),
+                                None => "null".to_string(),
+                            },
+                            app.active,
+                            app.hidden,
+                            app.window_count,
+                            app.phys_footprint_bytes,
+                            app.resident_bytes,
+                            app.compressed_swap_bytes,
+                            app.cpu_time_ns,
+                            policy,
+                        ));
+                    }
+                    json.push_str("]}");
+                    let mut w = DbusWriter::new_le();
+                    w.put_string(&json);
+                    return Some(MenuDbusReply::Return {
+                        signature: Some("s"),
+                        body: w.into_bytes(),
+                    });
+                }
+                "ActivateApp" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(pid) = r.get_i32() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "ActivateApp expects i32 pid".to_string(),
+                        });
+                    };
+                    return match self.mac_backend.activate_app(pid) {
+                        Ok(()) => Some(MenuDbusReply::Return {
+                            signature: None,
+                            body: Vec::new(),
+                        }),
+                        Err(e) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message: format!("ActivateApp failed: {e}"),
+                        }),
+                    };
+                }
+                "ReopenApp" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(bundle_id) = r.get_string() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "ReopenApp expects string bundle_id".to_string(),
+                        });
+                    };
+                    return match self.mac_backend.reopen_app(&bundle_id) {
+                        Ok(()) => Some(MenuDbusReply::Return {
+                            signature: None,
+                            body: Vec::new(),
+                        }),
+                        Err(e) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message: format!("ReopenApp failed: {e}"),
+                        }),
+                    };
+                }
+                "CycleClosePolicy" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(bundle_id) = r.get_string() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "CycleClosePolicy expects string bundle_id".to_string(),
+                        });
+                    };
+                    return match self.lifecycle.policies_mut().cycle(&bundle_id) {
+                        Ok(next) => {
+                            let mut w = DbusWriter::new_le();
+                            w.put_string(next.as_str());
+                            Some(MenuDbusReply::Return {
+                                signature: Some("s"),
+                                body: w.into_bytes(),
+                            })
+                        }
+                        Err(e) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message: format!("CycleClosePolicy failed: {e}"),
+                        }),
+                    };
+                }
+                "PressMenuItem" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(pid) = r.get_u32() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "PressMenuItem expects u32 pid".to_string(),
+                        });
+                    };
+                    let Ok(path) = r.get_u32_array() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "PressMenuItem expects u32[] path".to_string(),
+                        });
+                    };
+                    return match self.mac_backend.press_menu_item(pid as i32, &path) {
+                        Ok(()) => Some(MenuDbusReply::Return {
+                            signature: None,
+                            body: Vec::new(),
+                        }),
+                        Err(e) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message: format!("PressMenuItem failed: {e}"),
+                        }),
+                    };
+                }
+                "GetSoleWmMode" => {
+                    let mut w = DbusWriter::new_le();
+                    w.put_bool(self.sole_wm_mode());
+                    return Some(MenuDbusReply::Return {
+                        signature: Some("b"),
+                        body: w.into_bytes(),
+                    });
+                }
+                "SetSoleWmMode" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(enabled) = r.get_bool() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "SetSoleWmMode expects bool enabled".to_string(),
+                        });
+                    };
+                    let eff = self.set_sole_wm_mode(enabled);
+                    let mut w = DbusWriter::new_le();
+                    w.put_bool(eff);
+                    return Some(MenuDbusReply::Return {
+                        signature: Some("b"),
+                        body: w.into_bytes(),
+                    });
+                }
                 "QuitApp" | "ForceQuitApp" => {
                     let default_force = member == "ForceQuitApp";
                     let mut r = DbusReader::new(&msg.body, msg.endian);
@@ -1308,10 +2067,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     }
                     NotificationResolution::KeepRunning => {}
                     NotificationResolution::OpenPermissionSettings { permission } => {
+                        self.open_permissions_checklist(Instant::now());
                         let _ = self.mac_backend.open_permission_settings(&permission);
                     }
                     NotificationResolution::OpenAppsManager => {
-                        self.show_apps_manager(Instant::now());
+                        self.open_permissions_checklist(Instant::now());
                     }
                 }
             }
@@ -1622,6 +2382,35 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         explicit_app_id: Option<&str>,
         initial_kwin_rect: Rect,
     ) -> io::Result<()> {
+        let constraints = self
+            .mac_backend
+            .window_size_constraints(cg_window_id, host_pid)
+            .unwrap_or_default();
+        self.register_window_with_constraints(
+            cg_window_id,
+            host_pid,
+            bundle_id,
+            title,
+            explicit_app_id,
+            initial_kwin_rect,
+            constraints,
+        )
+    }
+
+    /// Register a native macOS window with explicit resizability / min / max size
+    /// constraints, forwarding them immediately via `xdg_toplevel.set_min_size`
+    /// and `xdg_toplevel.set_max_size`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_window_with_constraints(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        bundle_id: impl Into<String>,
+        title: impl Into<String>,
+        explicit_app_id: Option<&str>,
+        initial_kwin_rect: Rect,
+        constraints: WindowSizeConstraints,
+    ) -> io::Result<()> {
         if self.windows.contains_key(&cg_window_id) {
             self.unregister_window(cg_window_id)?;
         }
@@ -1652,19 +2441,29 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             0.0
         };
 
+        let proxy_constraints = self.logical_constraints(constraints);
         if let Some(proxy) = self.proxy.as_mut() {
-            proxy.create_window(
+            proxy.create_window_with_constraints(
                 tracked.cg_window_id,
                 &tracked.app_id,
                 &tracked.title,
                 tracked.kwin_rect.width,
                 tracked.kwin_rect.height,
+                proxy_constraints,
             )?;
             if host_pid > 0 {
                 let _ = proxy.set_window_appmenu(tracked.cg_window_id, host_pid);
             }
-            if proxy.csd_header_height(tracked.cg_window_id) > 0 {
+            let csd_h = proxy.csd_header_height(tracked.cg_window_id);
+            if csd_h > 0 {
                 tracked.corner_radius = CSD_CORNER_RADIUS as f32;
+                let content_rect = Rect::new(
+                    tracked.kwin_rect.x,
+                    tracked.kwin_rect.y,
+                    tracked.kwin_rect.width,
+                    (tracked.kwin_rect.height - csd_h).max(1),
+                );
+                tracked.macos_rect = self.display.kwin_to_quartz(content_rect);
             }
         }
 
@@ -1675,7 +2474,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         self.app_id_index
             .insert(tracked.app_id.clone(), tracked.cg_window_id);
         let id = tracked.cg_window_id;
+        let tracked_bundle = tracked.bundle_id.clone();
+        self.window_constraints.insert(id, constraints);
         self.windows.insert(id, tracked);
+        self.clear_pending_discovery_for(&tracked_bundle, host_pid);
         self.sync_window_stage_placement(id);
         self.refresh_capture(id)?;
         self.emit_hole_update_if_changed(id);
@@ -1724,6 +2526,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
         }
         self.last_emitted_holes.remove(&cg_window_id);
+        self.window_constraints.remove(&cg_window_id);
         self.drm_hole_punch_windows.remove(&cg_window_id);
         self.capture_paused_errors.remove(&cg_window_id);
         self.capturing.remove(&cg_window_id);
@@ -1967,6 +2770,30 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
         let csd_h = self.csd_header_height_for(cg_window_id);
         let uses_hole = self.window_uses_hole(cg_window_id);
+        let resizable = self.window_size_constraints(cg_window_id).resizable;
+        let (effective_kwin_rect, effective_client_rect) = if !resizable
+            && let Some(existing) = self.windows.get(&cg_window_id)
+        {
+            // Never allow a compositor-proposed resize to alter a non-resizable
+            // macOS window's dimensions; preserve position/state updates only.
+            let locked_kwin = Rect::new(
+                kwin_rect.x,
+                kwin_rect.y,
+                existing.kwin_rect.width,
+                existing.kwin_rect.height,
+            );
+            let locked_client = client_rect.map(|cr| {
+                Rect::new(
+                    cr.x,
+                    cr.y,
+                    existing.client_rect.width,
+                    existing.client_rect.height,
+                )
+            });
+            (locked_kwin, locked_client)
+        } else {
+            (kwin_rect, client_rect)
+        };
         let stage_opt = if !uses_hole
             && self.windows.contains_key(&cg_window_id)
             && !self.mac_backend.is_in_process_window(cg_window_id)
@@ -1976,7 +2803,12 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             None
         };
         let stage_target_rect = stage_opt.map(|stage| {
-            self.compute_stage_rect(stage, cg_window_id, kwin_rect.width, kwin_rect.height)
+            self.compute_stage_rect(
+                stage,
+                cg_window_id,
+                effective_kwin_rect.width,
+                effective_kwin_rect.height,
+            )
         });
         let (host_pid, crop_top, action, focus_changed) = {
             let Some(win) = self.windows.get_mut(&cg_window_id) else {
@@ -1986,10 +2818,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 ));
             };
             let prev_active = win.active;
-            if let Some(cr) = client_rect {
+            if let Some(cr) = effective_client_rect {
                 win.client_rect = cr.clamped_min_size(1, 1);
             } else {
-                win.client_rect = kwin_rect.clamped_min_size(1, 1);
+                win.client_rect = effective_kwin_rect.clamped_min_size(1, 1);
             }
             if let Some(occ) = occluders {
                 win.occluders = occ;
@@ -2000,7 +2832,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             let host_pid = win.host_pid;
             let crop_top = win.crop_top;
             let action = if let Some(stage_rect) = stage_target_rect {
-                let new_kwin = kwin_rect.clamped_min_size(1, 1);
+                let new_kwin = effective_kwin_rect.clamped_min_size(1, 1);
                 let geometry_changed = !stage_rect.approx_eq(
                     &win.macos_rect,
                     self.reconciler.config.position_epsilon_pts,
@@ -2036,8 +2868,15 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 // Adwaita CSD headerbar.
                 let target_rect = if uses_hole {
                     win.hole_geometry_update(false, csd_h).content_rect
+                } else if csd_h > 0 {
+                    Rect::new(
+                        effective_kwin_rect.x,
+                        effective_kwin_rect.y + csd_h,
+                        effective_kwin_rect.width,
+                        (effective_kwin_rect.height - csd_h).max(1),
+                    )
                 } else {
-                    kwin_rect
+                    effective_kwin_rect
                 };
                 let act = self.reconciler.on_kwin_update(
                     win,
@@ -2049,7 +2888,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 );
                 // Keep outer frame coordinates tracked alongside inner client_rect.
                 if matches!(act, ReconcileAction::ApplyToMacOs { .. }) {
-                    win.kwin_rect = kwin_rect.clamped_min_size(1, 1);
+                    win.kwin_rect = effective_kwin_rect.clamped_min_size(1, 1);
                 }
                 act
             };
@@ -2340,7 +3179,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 }
                 self.launched.insert(bundle_id.clone());
                 self.mac_backend.watch_bundle(&bundle_id);
-                match self.discover_bundle(&bundle_id, now) {
+                let res = self.discover_bundle(&bundle_id, now);
+                if !self.has_tracked_window_for(Some(&bundle_id), None) {
+                    self.schedule_window_discovery(Some(bundle_id), None, now);
+                }
+                match res {
                     Ok(()) => format_ok_reply(""),
                     Err(e) => format_err_reply(&e.to_string()),
                 }
@@ -2374,10 +3217,24 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 }
                 Err(e) => format_err_reply(&e.to_string()),
             },
+            IpcMessage::LaunchWebKitBrowser { url } => {
+                match self.launch_webkit_browser(url.as_deref()) {
+                    Ok(pid) => format_ok_reply(&format!("\"pid\":{pid}")),
+                    Err(e) => format_err_reply(&e),
+                }
+            }
             IpcMessage::ShowAppsManager => {
                 self.show_apps_manager(now);
                 format_ok_reply("\"open\":true")
             }
+            IpcMessage::OpenPermissionsChecklist => {
+                self.open_permissions_checklist(now);
+                format_ok_reply("\"open\":true,\"tab\":\"permissions\"")
+            }
+            IpcMessage::RestartHelper => match self.restart_hardware_helper(now) {
+                Ok(()) => format_ok_reply("\"restarting\":true"),
+                Err(e) => format_err_reply(&e),
+            },
             IpcMessage::OpenAppMenu { host_pid } => {
                 self.open_app_menu_ui(host_pid, now);
                 format_ok_reply(&format!("\"host_pid\":{host_pid}"))
@@ -2415,7 +3272,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     self.print_dialog_pids.insert(host_pid);
                 }
                 let _ = self.mac_backend.watch_pid(host_pid);
-                match self.discover_pid(host_pid, now) {
+                let res = self.discover_pid(host_pid, now);
+                if !self.has_tracked_window_for(None, Some(host_pid)) {
+                    self.schedule_window_discovery(None, Some(host_pid), now);
+                }
+                match res {
                     Ok(()) => format_ok_reply(&format!("\"host_pid\":{host_pid}")),
                     Err(e) => format_err_reply(&e.to_string()),
                 }
@@ -2703,6 +3564,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 let _ = self.mac_backend.open_permission_settings(&permission);
                 Ok(())
             }
+            ManagerUiAction::RestartHelper => self.restart_hardware_helper(now),
             ManagerUiAction::OpenAppMenu { pid, app_name } => {
                 let backend = &self.mac_backend;
                 let (items, _, _) = self
@@ -2719,6 +3581,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
             ManagerUiAction::ReopenApp { bundle_id } => {
                 let _ = self.mac_backend.reopen_app(&bundle_id);
+                self.launched.insert(bundle_id.clone());
+                self.schedule_window_discovery(Some(bundle_id), None, now);
                 Ok(())
             }
             ManagerUiAction::CyclePolicy { bundle_id } => {
@@ -2749,8 +3613,21 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     /// Drain Wayland events and the latest complete sample per active stream.
     pub fn step(&mut self, now: Instant) -> io::Result<()> {
+        self.reap_spawned_browsers();
+        self.poll_wayland_reconnect(now);
+        self.poll_pending_window_discoveries(now);
+
         let events = match self.proxy.as_mut() {
-            Some(proxy) => proxy.poll_events()?,
+            Some(proxy) => match proxy.poll_events() {
+                Ok(evs) => evs,
+                Err(e) => {
+                    if self.wayland_socket_path.is_some() {
+                        self.schedule_wayland_reconnect(now, &e);
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+            },
             None => Vec::new(),
         };
         for ev in events {
@@ -2767,6 +3644,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     let is_csd = self.proxy.as_ref().is_some_and(|p| {
                         p.csd_header_height(cg_window_id) > 0
                     });
+                    let resizable = self.window_size_constraints(cg_window_id).resizable;
                     if let Some(win) = self.windows.get_mut(&cg_window_id) {
                         win.corner_radius = if is_csd && !maximized && !fullscreen {
                             CSD_CORNER_RADIUS as f32
@@ -2778,6 +3656,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         // Preserve any KWin SSD frame-to-client offset (e.g. Breeze
                         // titlebar height) when Wayland xdg_toplevel.configure
                         // updates the inner surface dimensions without a position.
+                        // Never push a compositor-proposed resize back to a `!resizable`
+                        // macOS window.
+                        let (eff_w, eff_h) = if resizable {
+                            (width, height)
+                        } else {
+                            (win.client_rect.width, win.client_rect.height)
+                        };
                         let dx = win.client_rect.x - win.kwin_rect.x;
                         let dy = win.client_rect.y - win.kwin_rect.y;
                         let extra_w = (win.kwin_rect.width - win.client_rect.width).max(0);
@@ -2785,14 +3670,14 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         let new_client = Rect::new(
                             win.kwin_rect.x + dx,
                             win.kwin_rect.y + dy,
-                            width,
-                            height,
+                            eff_w,
+                            eff_h,
                         );
                         let new_frame = Rect::new(
                             win.kwin_rect.x,
                             win.kwin_rect.y,
-                            width + extra_w,
-                            height + extra_h,
+                            eff_w + extra_w,
+                            eff_h + extra_h,
                         );
                         let minimized = win.minimized;
                         let _ = self.apply_wm_window_state(
@@ -2904,6 +3789,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
         }
 
+        // Reconnect seamlessly if WaycomposeHardwareHelper.app restarted or exited.
+        self.poll_helper_reconnect(now);
+
         // Lazily refresh running apps & TCC permissions (~2s) ONLY while the Manager window is open (0% idle CPU when closed).
         if self.apps_manager.needs_refresh(now) {
             if let Ok(status) = self.mac_backend.tcc_permissions_status() {
@@ -2927,15 +3815,27 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 continue;
             }
             let frame = self.capture_backend.poll_frame(id);
+            let mut sidecar_disconnected = false;
             let fail = match frame {
-                Err(_) => true,
+                Err(ref err) => {
+                    if crate::screencapture::is_sidecar_disconnect_error(err) {
+                        sidecar_disconnected = true;
+                    }
+                    true
+                }
                 Ok(None) => self.capture_backend.status(id) != CaptureStatus::Active,
                 Ok(Some(frame)) => {
                     if let Some(proxy) = self.proxy.as_mut() {
                         match proxy.attach_capture_frame(frame) {
                             Ok(()) => false,
                             Err(e) if e.kind() == io::ErrorKind::Unsupported => true,
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                if self.wayland_socket_path.is_some() {
+                                    self.schedule_wayland_reconnect(now, &e);
+                                    return Ok(());
+                                }
+                                return Err(e);
+                            }
                         }
                     } else {
                         false
@@ -2948,6 +3848,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 self.capture_paused_errors.insert(id);
                 self.refresh_capture(id)?;
                 self.emit_hole_update_if_changed(id);
+                if sidecar_disconnected {
+                    self.pending_helper_reconnect.get_or_insert(now);
+                    self.helper_reconnect_earliest
+                        .get_or_insert(now + Duration::from_millis(200));
+                }
             }
         }
         Ok(())
@@ -3204,7 +4109,25 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     } else {
                         info.quartz_rect
                     };
-                    let kwin_rect = self.display.quartz_to_kwin(content_quartz);
+                    let mut kwin_rect = self.display.quartz_to_kwin(content_quartz);
+                    let proxy_csd_h = self.proxy.as_ref().map_or(0, |p| {
+                        if p.will_draw_proxy_csd() {
+                            CSD_HEADER_HEIGHT
+                        } else {
+                            0
+                        }
+                    });
+                    kwin_rect.height = kwin_rect.height.saturating_add(proxy_csd_h);
+                    let mut constraints = info.size_constraints();
+                    if constraints.resizable
+                        && constraints.min_size.is_none()
+                        && constraints.max_size.is_none()
+                        && let Some(queried) = self
+                            .mac_backend
+                            .window_size_constraints(info.cg_window_id, info.host_pid)
+                    {
+                        constraints = queried;
+                    }
                     let wid = info.cg_window_id;
                     let pid = info.host_pid;
                     if info.quartz_rect.x.is_finite()
@@ -3214,13 +4137,14 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         self.pre_stage_origins
                             .insert(wid, (info.quartz_rect.x, info.quartz_rect.y));
                     }
-                    self.register_window(
+                    self.register_window_with_constraints(
                         wid,
                         pid,
                         info.bundle_id,
                         info.title,
                         None,
                         kwin_rect,
+                        constraints,
                     )?;
                     if will_use_hole
                         && let Some(win) = self.windows.get_mut(&wid)
@@ -3245,11 +4169,23 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 bundle_id,
             } => {
                 let matches_watch = (!watch_pids.is_empty() && watch_pids.contains(&host_pid))
+                    || self.watched_pids.contains(&host_pid)
                     || (!watch_bundles.is_empty() && watch_bundles.iter().any(|b| b == &bundle_id));
                 if (matches_watch || self.launched.contains(&bundle_id)) && host_pid > 0 {
                     let _ = self.mac_backend.watch_pid(host_pid);
-                    if self.launched.contains(&bundle_id) {
+                    self.discover_pid(host_pid, now)?;
+                    if !bundle_id.is_empty() {
                         self.discover_bundle(&bundle_id, now)?;
+                    }
+                    if !self.has_tracked_window_for(
+                        (!bundle_id.is_empty()).then_some(bundle_id.as_str()),
+                        Some(host_pid),
+                    ) {
+                        self.schedule_window_discovery(
+                            (!bundle_id.is_empty()).then_some(bundle_id),
+                            Some(host_pid),
+                            now,
+                        );
                     }
                 }
                 Ok(None)
@@ -3261,9 +4197,18 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 if let Some(host_comp_pid) = self.host_compositor_pid {
                     self.forward_host_focus(host_pid == host_comp_pid);
                 }
-                if self.launched.contains(&bundle_id) {
-                    let _ = self.mac_backend.watch_pid(host_pid);
-                    self.discover_bundle(&bundle_id, now)?;
+                let matches_watch = self.launched.contains(&bundle_id)
+                    || self.watched_pids.contains(&host_pid)
+                    || (!watch_pids.is_empty() && watch_pids.contains(&host_pid))
+                    || (!watch_bundles.is_empty() && watch_bundles.iter().any(|b| b == &bundle_id));
+                if matches_watch {
+                    if host_pid > 0 {
+                        let _ = self.mac_backend.watch_pid(host_pid);
+                        self.discover_pid(host_pid, now)?;
+                    }
+                    if !bundle_id.is_empty() {
+                        self.discover_bundle(&bundle_id, now)?;
+                    }
                 }
                 if let Some(win) = self.windows.values().find(|w| {
                     w.host_pid == host_pid || (!bundle_id.is_empty() && w.bundle_id == bundle_id)
@@ -3276,9 +4221,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 }
                 Ok(None)
             }
-            MacOsEvent::AppTerminated { host_pid, .. } => {
+            MacOsEvent::AppTerminated {
+                host_pid,
+                bundle_id,
+            } => {
                 self.watched_pids.remove(&host_pid);
                 self.print_dialog_pids.remove(&host_pid);
+                self.clear_pending_discovery_for(&bundle_id, host_pid);
                 let dead_ids: Vec<u32> = self
                     .windows
                     .values()
@@ -3289,6 +4238,12 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     self.unregister_window_internal(id, false)?;
                 }
                 let _ = self.mac_backend.unwatch_pid(host_pid);
+                Ok(None)
+            }
+            MacOsEvent::SidecarDisconnected => {
+                self.pending_helper_reconnect.get_or_insert(now);
+                self.helper_reconnect_earliest
+                    .get_or_insert(now + Duration::from_millis(200));
                 Ok(None)
             }
         }
@@ -3426,6 +4381,7 @@ mod policy_tests {
             on_screen: true,
             active: true,
             minimized: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         };
         b.mac_backend_mut().insert_window(info.clone());
         let reply = b.handle_ipc(
@@ -3638,6 +4594,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         let mut capture = MockCaptureBackend::new();
         capture.permission = Some(true);
@@ -3958,12 +4915,21 @@ mod policy_tests {
             sig_w.into_bytes(),
         );
         bridge.handle_dbus_signal(&sig_msg);
+        assert!(
+            bridge.apps_manager().is_open(),
+            "clicking ANY missing-permissions notification action must open the Permissions Checklist"
+        );
+        assert_eq!(
+            bridge.apps_manager().active_tab(),
+            crate::apps_manager::ManagerTab::Permissions
+        );
         assert_eq!(
             bridge.mac_backend().opened_permission_settings(),
             vec!["screen_recording".to_string(), "accessibility".to_string()]
         );
 
-        // 4. ActionInvoked("open_manager") opens the Apps Manager window.
+        // 4. ActionInvoked("open_manager") also opens the Permissions Checklist window.
+        bridge.close_apps_manager();
         let status = bridge.mac_backend().tcc_permissions_status().unwrap();
         let _ = bridge
             .lifecycle_mut()
@@ -3988,6 +4954,10 @@ mod policy_tests {
         assert!(!bridge.apps_manager().is_open());
         bridge.handle_dbus_signal(&sig2_msg);
         assert!(bridge.apps_manager().is_open());
+        assert_eq!(
+            bridge.apps_manager().active_tab(),
+            crate::apps_manager::ManagerTab::Permissions
+        );
     }
 
     #[test]
@@ -4003,6 +4973,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: true,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         let mut capture = MockCaptureBackend::new();
         capture.permission = Some(true);
@@ -4244,6 +5215,7 @@ mod policy_tests {
                     on_screen: true,
                     minimized: false,
                     active: true,
+                    ..crate::macos_ax::NativeWindowInfo::default()
                 },
             },
             &[],
@@ -4323,6 +5295,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
 
         // Session-tagged helper descendant.
@@ -4721,6 +5694,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         mac.insert_window(crate::macos_ax::NativeWindowInfo {
             cg_window_id: 202,
@@ -4732,6 +5706,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         let mut cap = MockCaptureBackend::new();
         cap.permission = Some(true);
@@ -4863,6 +5838,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         mac.insert_window(crate::macos_ax::NativeWindowInfo {
             cg_window_id: 302,
@@ -4874,6 +5850,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         let mut cap = MockCaptureBackend::new();
         cap.permission = Some(true);
@@ -5022,6 +5999,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         let mut cap = MockCaptureBackend::new();
         cap.permission = Some(true);
@@ -5160,6 +6138,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         mac.insert_window(crate::macos_ax::NativeWindowInfo {
             cg_window_id: 602,
@@ -5171,6 +6150,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
         });
         let mut cap = MockCaptureBackend::new();
         cap.permission = Some(true);
@@ -5282,6 +6262,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
         // Window 702 is registered directly (no pre_stage_origin) under a live KWin host origin (120, 80)
         // -> must fall back to (host_x + 24, host_y + 24) = (144, 104) behind KWin's opaque window!
@@ -5295,6 +6276,7 @@ mod policy_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
         mac.running_apps.push(RunningAppInfo {
             pid: 9302,
@@ -5339,6 +6321,7 @@ mod policy_tests {
                     on_screen: true,
                     minimized: false,
                     active: false,
+                    ..NativeWindowInfo::default()
                 },
             },
             &[9301],
@@ -5974,5 +6957,441 @@ mod policy_tests {
                 .any(|l| l.contains("\"app_id\":\"firefox\"") && l.contains("\"is_mac_proxy\":false")),
             "expected Linux firefox dictation focus line, got {lines:?}"
         );
+    }
+
+    #[test]
+    fn confirming_helper_restart_restores_stage_re_polls_permissions_and_resumes_captures() {
+        use crate::apps_manager::{HelperRestartState, ManagerTab};
+        use crate::dbus_bridge::{DBUS_INTERFACE, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME};
+
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(VirtualStageBounds {
+            display_id: 9001,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        });
+        mac.tcc_permissions = Some(TccPermissionsStatus {
+            accessibility: TccPermissionState::Granted,
+            screen_recording: TccPermissionState::Denied,
+            location: TccPermissionState::Granted,
+            bluetooth: TccPermissionState::Granted,
+            camera: TccPermissionState::NotDetermined,
+            helper_app_path: "/Applications/WaycomposeHardwareHelper.app".to_string(),
+        });
+        mac.post_restart_permissions = Some(TccPermissionsStatus::all_granted());
+        mac.async_restart = true;
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 501,
+            host_pid: 7700,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari".into(),
+            quartz_rect: MacRect::new(120.0, 90.0, 900.0, 640.0),
+            crop_top: 0.0,
+            on_screen: true,
+            active: true,
+            minimized: false,
+            ..crate::macos_ax::NativeWindowInfo::default()
+        });
+
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        let now = Instant::now();
+
+        // Register a zero-copy window so it is staged on the virtual display and actively capturing.
+        bridge
+            .register_window(
+                501,
+                7700,
+                "com.apple.Safari",
+                "Safari",
+                None,
+                Rect::new(100, 100, 900, 640),
+            )
+            .unwrap();
+        assert!(bridge.is_window_staged(501));
+        assert!(bridge.capture_backend().is_capturing(501));
+
+        // 1. Open Permissions Checklist via IPC command {"cmd":"open_permissions_checklist"}.
+        let ipc_reply = bridge.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"open_permissions_checklist"}"#),
+            now,
+        );
+        assert!(ipc_reply.contains("\"ok\":true"), "{ipc_reply}");
+        assert!(bridge.apps_manager().is_open());
+        assert_eq!(bridge.apps_manager().active_tab(), ManagerTab::Permissions);
+        assert_eq!(
+            bridge.apps_manager().permissions().unwrap().missing_permissions(),
+            vec!["screen_recording", "camera"]
+        );
+
+        // 2. Also verify D-Bus OpenPermissionsChecklist() opens the Permissions Checklist.
+        bridge.close_apps_manager();
+        let dbus_msg = DbusMessage::method_call(
+            5,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "OpenPermissionsChecklist",
+            None,
+            Vec::new(),
+        );
+        assert!(matches!(
+            bridge.handle_dbus_ext_call(&dbus_msg, now),
+            Some(MenuDbusReply::Return { .. })
+        ));
+        assert!(bridge.apps_manager().is_open());
+        assert_eq!(bridge.apps_manager().active_tab(), ManagerTab::Permissions);
+
+        // 3. Confirming [Restart Hardware Helper] restores staged window, stops captures, calls restart_helper,
+        //    and enters Restarting state until the helper reconnects.
+        bridge
+            .handle_manager_action(ManagerUiAction::RestartHelper, 1, now)
+            .unwrap();
+        assert_eq!(bridge.mac_backend().restart_helper_calls, 1);
+        assert!(
+            !bridge.is_window_staged(501),
+            "staged window must be safely restored before restarting helper"
+        );
+        assert!(bridge.mac_backend().is_virtual_stage_released());
+        assert_eq!(bridge.capture_backend().active_capture_count(), 0);
+        assert_eq!(
+            bridge.apps_manager().restart_state(),
+            &HelperRestartState::Restarting
+        );
+        assert!(bridge.time_until_manager_refresh(now).is_some());
+
+        // 4. Helper comes back online after handoff delay -> step() reconnects, re-polls permissions (now all granted!),
+        //    re-ensures virtual stage, and resumes active captures cleanly!
+        bridge.mac_backend_mut().pending_reconnect_ready = true;
+        bridge.step(now + Duration::from_millis(350)).unwrap();
+
+        assert_eq!(
+            bridge.apps_manager().restart_state(),
+            &HelperRestartState::Reconnected
+        );
+        assert!(
+            bridge
+                .apps_manager()
+                .permissions()
+                .unwrap()
+                .missing_permissions()
+                .is_empty(),
+            "newly granted permissions must turn green right after helper reconnects"
+        );
+        assert!(
+            bridge.is_window_staged(501),
+            "virtual stage must be re-ensured after reconnect"
+        );
+        assert!(
+            bridge.capture_backend().is_capturing(501),
+            "interrupted ScreenCaptureKit capture must automatically resume after reconnect"
+        );
+
+        // 5. Unexpected sidecar disconnect (e.g. macOS "Quit & Reopen") also recovers cleanly!
+        bridge.mac_backend_mut().sidecar_connected = false;
+        bridge
+            .handle_macos_event(
+                MacOsEvent::SidecarDisconnected,
+                &[],
+                &[],
+                now + Duration::from_secs(1),
+            )
+            .unwrap();
+        bridge.mac_backend_mut().pending_reconnect_ready = true;
+        bridge.step(now + Duration::from_millis(1350)).unwrap();
+        assert!(bridge.mac_backend().is_sidecar_connected());
+        assert!(bridge.capture_backend().is_capturing(501));
+    }
+
+    #[test]
+    fn delayed_macos_window_discovery_after_app_launch_without_focus_switch() {
+        let mac = MockMacWindowBackend::new();
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        let t0 = Instant::now();
+
+        // Simulate launching Bluetooth File Exchange: watch_bundle + AppLaunched arrives
+        // BEFORE its first NSWindow exists (so AXWindowCreated did not fire yet).
+        let reply = bridge.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"watch_bundle","bundle_id":"com.apple.BluetoothFileExchange"}"#,
+            ),
+            t0,
+        );
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        bridge
+            .handle_macos_event(
+                MacOsEvent::AppLaunched {
+                    host_pid: 8400,
+                    bundle_id: "com.apple.BluetoothFileExchange".into(),
+                },
+                &[],
+                &[],
+                t0,
+            )
+            .unwrap();
+        assert_eq!(bridge.tracked_window_count(), 0);
+        // Bounded post-launch grace check must be scheduled (no busy polling, finite wakeup).
+        let wakeup = bridge
+            .time_until_manager_refresh(t0)
+            .expect("post-launch grace wakeup must be scheduled");
+        assert!(wakeup <= Duration::from_millis(100), "got {wakeup:?}");
+
+        // 100ms later, Bluetooth File Exchange opens its initial non-resizable window
+        // WITHOUT any AppActivated / focus switch event.
+        bridge
+            .mac_backend_mut()
+            .insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 9401,
+            host_pid: 8400,
+            bundle_id: "com.apple.BluetoothFileExchange".into(),
+            title: "Bluetooth File Exchange".into(),
+            quartz_rect: MacRect::new(150.0, 120.0, 440.0, 280.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+            resizable: false,
+            min_size: None,
+            max_size: None,
+        });
+
+        bridge.step(t0 + Duration::from_millis(100)).unwrap();
+        let win = bridge
+            .window(9401)
+            .expect("Bluetooth File Exchange window must auto-appear without focus switch");
+        assert_eq!(win.kwin_rect.width, 440);
+        assert_eq!(win.kwin_rect.height, 280);
+        assert!(!bridge.window_size_constraints(9401).resizable);
+
+        // Once discovered, the pending grace timer is cleared -> 0% idle CPU.
+        assert!(bridge.time_until_manager_refresh(t0 + Duration::from_millis(100)).is_none());
+
+        // Unwatched macOS background daemons must NOT schedule discovery timers.
+        bridge
+            .handle_macos_event(
+                MacOsEvent::AppLaunched {
+                    host_pid: 8498,
+                    bundle_id: "com.apple.UnwatchedDaemon".into(),
+                },
+                &[],
+                &[],
+                t0 + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(
+            bridge
+                .time_until_manager_refresh(t0 + Duration::from_secs(1))
+                .is_none()
+        );
+
+        // Also verify bounded expiration when a watched app launches but never opens any window.
+        let reply2 = bridge.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"watch_bundle","bundle_id":"com.apple.BackgroundHelper"}"#,
+            ),
+            t0 + Duration::from_secs(1),
+        );
+        assert!(reply2.contains("\"ok\":true"), "{reply2}");
+        bridge
+            .handle_macos_event(
+                MacOsEvent::AppLaunched {
+                    host_pid: 8499,
+                    bundle_id: "com.apple.BackgroundHelper".into(),
+                },
+                &[],
+                &[],
+                t0 + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(
+            bridge
+                .time_until_manager_refresh(t0 + Duration::from_secs(1))
+                .is_some()
+        );
+        for offset_ms in [1100u64, 1300, 1600, 2100] {
+            bridge.step(t0 + Duration::from_millis(offset_ms)).unwrap();
+        }
+        assert!(
+            bridge
+                .time_until_manager_refresh(t0 + Duration::from_millis(2100))
+                .is_none(),
+            "post-launch discovery grace checks must expire cleanly with zero idle polling"
+        );
+    }
+
+    #[test]
+    fn webkit_browser_binary_resolution_clean_env_and_ipc_dbus_launch() {
+        use crate::dbus_bridge::{
+            DBUS_INTERFACE, DBUS_OBJECT_PATH, DBUS_SERVICE_NAME, DbusWriter,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wc-webkit-launch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Binary resolution precedence: sibling > WC_WEBKIT_BROWSER_BIN > PATH.
+        let fake_exe = dir.join("wc-macos-window-bridge");
+        let sibling_bin = dir.join("wc-webkit-browser");
+        let env_bin = dir.join("env-webkit-browser");
+        std::fs::write(&env_bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_webkit_browser_binary_with(Some(&fake_exe), Some(env_bin.as_path())),
+            env_bin
+        );
+        std::fs::write(&sibling_bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_webkit_browser_binary_with(Some(&fake_exe), Some(env_bin.as_path())),
+            sibling_bin
+        );
+        assert_eq!(
+            resolve_webkit_browser_binary_with(None, None),
+            PathBuf::from("wc-webkit-browser")
+        );
+
+        // 2. Clean macOS GUI env strips Linux container vars and keeps host vars.
+        let cleaned = build_clean_macos_gui_env([
+            ("HOME", "/Users/alice"),
+            ("USER", "alice"),
+            ("PATH", "/usr/bin:/bin"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("LD_LIBRARY_PATH", "/linux/lib"),
+            ("LD_PRELOAD", "/linux/preload.so"),
+            ("DISPLAY", ":0"),
+            ("QT_QPA_PLATFORM", "wayland"),
+            ("GDK_BACKEND", "wayland"),
+            ("LANG", "en_US.UTF-8"),
+        ]);
+        let keys: std::collections::HashSet<&str> = cleaned.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains("HOME"));
+        assert!(keys.contains("USER"));
+        assert!(keys.contains("PATH"));
+        assert!(keys.contains("LANG"));
+        for forbidden in [
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "DISPLAY",
+            "QT_QPA_PLATFORM",
+            "GDK_BACKEND",
+        ] {
+            assert!(!keys.contains(forbidden), "must strip container env {forbidden}");
+        }
+
+        // 3. End-to-end IPC + D-Bus LaunchWebKitBrowser spawns detached with --wayland-socket + [url].
+        let log_file = dir.join("invocations.log");
+        let stub = dir.join("stub-wc-webkit-browser.sh");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" \"${{WAYLAND_DISPLAY:-UNSET}}\" >> \"{}\"\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let fake_sock = dir.join("wayland-0");
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            MockMacWindowBackend::new(),
+            MockCaptureBackend::new(),
+        );
+        bridge.set_wayland_socket_path(Some(fake_sock.clone()));
+        bridge.webkit_browser_bin_override = Some(stub.clone());
+
+        let now = Instant::now();
+        // IPC with URL
+        let ipc_reply = bridge.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"launch_webkit_browser","url":"https://webkit.org/blog"}"#,
+            ),
+            now,
+        );
+        assert!(ipc_reply.contains("\"ok\":true"), "{ipc_reply}");
+        assert!(ipc_reply.contains("\"pid\":"), "{ipc_reply}");
+
+        // IPC rejects non-HTTP(S) URL
+        let bad_reply = bridge.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"launch_webkit_browser","url":"file:///etc/passwd"}"#),
+            now,
+        );
+        assert!(bad_reply.contains("\"ok\":false"), "{bad_reply}");
+
+        // D-Bus LaunchWebKitBrowser("") launches without URL arg
+        let mut body = DbusWriter::new_le();
+        body.put_string("");
+        let dbus_msg = DbusMessage::method_call(
+            12,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "LaunchWebKitBrowser",
+            Some("s"),
+            body.into_bytes(),
+        );
+        assert!(matches!(
+            bridge.handle_dbus_ext_call(&dbus_msg, now),
+            Some(MenuDbusReply::Return { .. })
+        ));
+
+        // Wait briefly for the tiny shell script to finish writing both lines.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut contents = String::new();
+        while Instant::now() < deadline {
+            if let Ok(s) = std::fs::read_to_string(&log_file) {
+                contents = s;
+                if contents.lines().count() >= 2 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 invocations, got: {contents:?}");
+        let expected_with_url = format!(
+            "--wayland-socket|{}|https://webkit.org/blog|UNSET",
+            fake_sock.display()
+        );
+        let expected_no_url = format!("--wayland-socket|{}||UNSET", fake_sock.display());
+        assert!(
+            lines.contains(&expected_with_url.as_str()),
+            "missing URL launch line in {lines:?}"
+        );
+        assert!(
+            lines.contains(&expected_no_url.as_str()),
+            "missing bare launch line in {lines:?}"
+        );
+
+        bridge.reap_spawned_browsers();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

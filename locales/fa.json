@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "همیشه نگه دار",
   "notify.perms.summary": "Waycompose به مجوزهای macOS نیاز دارد",
   "notify.perms.body": "مجوزهای macOS برای {helper} ناقص است: {perms}. برای باز کردن تنظیمات سیستم macOS روی گزینه زیر کلیک کنید.",
-  "notify.perms.open_manager": "باز کردن مدیر برنامه‌های macOS"
+  "notify.perms.open_manager": "باز کردن مدیر برنامه‌های macOS",
+  "manager.tab.apps": "برنامه‌ها",
+  "manager.tab.permissions": "مجوزها",
+  "perm.checklist_title": "فهرست مجوزهای macOS",
+  "perm.checklist_missing_count": "{count} مورد ناقص",
+  "perm.badge.granted": "[OK] اعطا شد",
+  "perm.badge.missing": "[!] ناقص",
+  "perm.btn.open_settings": "باز کردن تنظیمات",
+  "perm.restart_hint": "برخی مجوزها (مانند ضبط صفحه یا دوربین) ممکن است پس از اعطا به راه‌اندازی مجدد دستیار سخت‌افزار نیاز داشته باشند.",
+  "perm.btn.restart_helper": "راه‌اندازی مجدد دستیار سخت‌افزار",
+  "perm.restart_confirm_title": "دستیار سخت‌افزار راه‌اندازی مجدد شود؟",
+  "perm.restart_confirm_msg": "Waycompose Hardware Helper راه‌اندازی مجدد شود؟ ضبط پنجره‌های فعال macOS و جریان‌های دوربین برای لحظه‌ای دوباره متصل می‌شوند.",
+  "perm.btn.confirm_restart": "تأیید راه‌اندازی مجدد",
+  "perm.btn.cancel": "لغو",
+  "perm.restarting_status": "در حال راه‌اندازی مجدد دستیار سخت‌افزار...",
+  "perm.restarted_status": "دستیار سخت‌افزار دوباره متصل شد. مجوزها به‌روزرسانی شدند.",
+  "perm.restart_failed_status": "راه‌اندازی مجدد دستیار سخت‌افزار ناموفق بود"
 }

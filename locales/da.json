@@ -79,5 +79,21 @@
   "notify.bg.always_keep": "Behold altid",
   "notify.perms.summary": "Waycompose mangler macOS-tilladelser",
   "notify.perms.body": "Manglende macOS-tilladelser for {helper}: {perms}. Klik nedenfor for at åbne macOS Systemindstillinger.",
-  "notify.perms.open_manager": "Åbn macOS-appstyring"
+  "notify.perms.open_manager": "Åbn macOS-appstyring",
+  "manager.tab.apps": "Apps",
+  "manager.tab.permissions": "Tilladelser",
+  "perm.checklist_title": "Tjekliste for macOS-tilladelser",
+  "perm.checklist_missing_count": "{count} mangler",
+  "perm.badge.granted": "[OK] Givet",
+  "perm.badge.missing": "[!] Mangler",
+  "perm.btn.open_settings": "Åbn indstillinger",
+  "perm.restart_hint": "Nogle tilladelser (som Skærmoptagelse eller Kamera) kan kræve genstart af hardwarehjælperen, efter de er givet.",
+  "perm.btn.restart_helper": "Genstart hardwarehjælper",
+  "perm.restart_confirm_title": "Genstart hardwarehjælper?",
+  "perm.restart_confirm_msg": "Genstart Waycompose Hardware Helper? Aktive macOS-vinduesoptagelser og kamerastrømme genopretter kort forbindelsen.",
+  "perm.btn.confirm_restart": "Bekræft genstart",
+  "perm.btn.cancel": "Annuller",
+  "perm.restarting_status": "Genstarter hardwarehjælper...",
+  "perm.restarted_status": "Hardwarehjælper genforbundet. Tilladelser opdateret.",
+  "perm.restart_failed_status": "Kunne ikke genstarte hardwarehjælper"
 }

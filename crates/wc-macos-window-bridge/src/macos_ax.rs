@@ -237,6 +237,49 @@ pub const NS_WORKSPACE_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceDidTerminateApplicationNotification",
 ];
 
+/// Native macOS window resizability and min/max size constraints in Quartz points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowSizeConstraints {
+    pub resizable: bool,
+    pub min_size: Option<(f64, f64)>,
+    pub max_size: Option<(f64, f64)>,
+}
+
+impl Default for WindowSizeConstraints {
+    fn default() -> Self {
+        Self {
+            resizable: true,
+            min_size: None,
+            max_size: None,
+        }
+    }
+}
+
+/// Sanitize a raw macOS `AXMinimumSize` / `AXMaximumSize` pair in Quartz points.
+///
+/// Filters non-finite, negative, or huge AppKit sentinel values (e.g. `1e7` / `FLT_MAX`
+/// returned for unbounded axes) down to `0.0` (unbounded per xdg-shell), returning
+/// `None` when neither axis carries a finite positive bound.
+pub fn sanitize_ax_size_bound(raw: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    const MAX_REASONABLE_PT: f64 = 100_000.0;
+    let (rw, rh) = raw?;
+    let w = if rw.is_finite() && rw > 0.0 && rw < MAX_REASONABLE_PT {
+        rw
+    } else {
+        0.0
+    };
+    let h = if rh.is_finite() && rh > 0.0 && rh < MAX_REASONABLE_PT {
+        rh
+    } else {
+        0.0
+    };
+    if w > 0.0 || h > 0.0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
 /// Snapshot of a native macOS window discovered via CoreGraphics / AppKit / AX.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeWindowInfo {
@@ -252,6 +295,52 @@ pub struct NativeWindowInfo {
     pub on_screen: bool,
     pub minimized: bool,
     pub active: bool,
+    /// Whether macOS Accessibility reports `kAXSizeAttribute` as settable
+    /// (`true` by default when unavailable/mocked).
+    pub resizable: bool,
+    /// Optional `AXMinimumSize` in Quartz points (`0.0` per unbounded axis).
+    pub min_size: Option<(f64, f64)>,
+    /// Optional `AXMaximumSize` in Quartz points (`0.0` per unbounded axis).
+    pub max_size: Option<(f64, f64)>,
+}
+
+impl Default for NativeWindowInfo {
+    fn default() -> Self {
+        Self {
+            cg_window_id: 0,
+            host_pid: 0,
+            bundle_id: String::new(),
+            title: String::new(),
+            quartz_rect: MacRect::default(),
+            crop_top: 0.0,
+            on_screen: false,
+            minimized: false,
+            active: false,
+            resizable: true,
+            min_size: None,
+            max_size: None,
+        }
+    }
+}
+
+impl NativeWindowInfo {
+    pub fn size_constraints(&self) -> WindowSizeConstraints {
+        let min_size = sanitize_ax_size_bound(self.min_size);
+        let max_size = sanitize_ax_size_bound(self.max_size);
+        let fixed_by_bounds = matches!(
+            (min_size, max_size),
+            (Some((min_w, min_h)), Some((max_w, max_h)))
+                if min_w > 0.0
+                    && min_h > 0.0
+                    && (max_w - min_w).abs() <= 1.0
+                    && (max_h - min_h).abs() <= 1.0
+        );
+        WindowSizeConstraints {
+            resizable: self.resizable && !fixed_by_bounds,
+            min_size,
+            max_size,
+        }
+    }
 }
 
 /// Event-driven native macOS window / application notification delivered via
@@ -302,6 +391,9 @@ pub enum MacOsEvent {
         host_pid: i32,
         bundle_id: String,
     },
+    /// Emitted when the `hw-sidecar.sock` event stream disconnects (e.g.
+    /// `WaycomposeHardwareHelper.app` restarted or macOS triggered "Quit & Reopen").
+    SidecarDisconnected,
 }
 
 use wc_unix_ipc::WakePipe;
@@ -676,6 +768,16 @@ pub trait MacWindowBackend: Send {
         0.0
     }
 
+    /// Query native macOS window resizability (`AXUIElementIsAttributeSettable` on `AXSize`)
+    /// and optional `AXMinimumSize` / `AXMaximumSize` bounds in Quartz points.
+    fn window_size_constraints(
+        &self,
+        _cg_window_id: u32,
+        _host_pid: i32,
+    ) -> Option<WindowSizeConstraints> {
+        None
+    }
+
     /// Attach an event-driven `AXObserver` for `host_pid` on the backend's
     /// `CFRunLoop` (idempotent).
     fn watch_pid(&mut self, _host_pid: i32) -> io::Result<()> {
@@ -871,6 +973,29 @@ pub trait MacWindowBackend: Send {
     /// when Full Shell Mode (`sole_wm_mode == true`) is active. Strictly a
     /// no-op when `sole_wm_mode == false` or under `cfg!(test)`.
     fn warp_cursor_if_sole_wm(&self, _sole_wm_mode: bool, _x: f64, _y: f64) {}
+
+    /// Request a graceful self-restart of `WaycomposeHardwareHelper.app`.
+    fn restart_helper(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Attempt to re-establish a disconnected sidecar event stream. Returns
+    /// `true` on the transition from disconnected to connected.
+    fn poll_sidecar_reconnect(&mut self) -> bool {
+        false
+    }
+
+    /// True when the backend is currently connected (or does not depend on a
+    /// sidecar socket).
+    fn is_sidecar_connected(&self) -> bool {
+        true
+    }
+
+    /// Minimum handoff delay after `restart_helper()` before probing for the
+    /// newly spawned helper instance.
+    fn helper_restart_wait_delay(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 // ------------------------------------------------------------ Mock backend ---
@@ -943,6 +1068,12 @@ pub struct MockMacWindowBackend {
     opened_permission_settings: Mutex<Vec<String>>,
     warped_cursors: Mutex<Vec<(f64, f64)>>,
     events: Option<MacEventChannel>,
+    pub restart_helper_calls: usize,
+    pub restart_helper_error: Option<String>,
+    pub post_restart_permissions: Option<TccPermissionsStatus>,
+    pub async_restart: bool,
+    pub sidecar_connected: bool,
+    pub pending_reconnect_ready: bool,
 }
 
 impl Default for MockMacWindowBackend {
@@ -976,6 +1107,12 @@ impl MockMacWindowBackend {
             opened_permission_settings: Mutex::new(Vec::new()),
             warped_cursors: Mutex::new(Vec::new()),
             events: MacEventChannel::new().ok(),
+            restart_helper_calls: 0,
+            restart_helper_error: None,
+            post_restart_permissions: None,
+            async_restart: false,
+            sidecar_connected: true,
+            pending_reconnect_ready: false,
         }
     }
 
@@ -1066,6 +1203,7 @@ impl MacWindowBackend for MockMacWindowBackend {
             on_screen: true,
             active: true,
             minimized: false,
+            ..NativeWindowInfo::default()
         });
         self.mark_in_process(id);
         Ok(id)
@@ -1167,6 +1305,16 @@ impl MacWindowBackend for MockMacWindowBackend {
         self.windows
             .get(&cg_window_id)
             .map_or(0.0, |w| w.crop_top)
+    }
+
+    fn window_size_constraints(
+        &self,
+        cg_window_id: u32,
+        _host_pid: i32,
+    ) -> Option<WindowSizeConstraints> {
+        self.windows
+            .get(&cg_window_id)
+            .map(NativeWindowInfo::size_constraints)
     }
 
     fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
@@ -1349,6 +1497,42 @@ impl MacWindowBackend for MockMacWindowBackend {
         }
     }
 
+    fn restart_helper(&mut self) -> io::Result<()> {
+        if let Some(ref err) = self.restart_helper_error {
+            return Err(io::Error::other(err.clone()));
+        }
+        self.restart_helper_calls += 1;
+        if let Some(next_perms) = self.post_restart_permissions.take() {
+            self.tcc_permissions = Some(next_perms);
+        }
+        if self.async_restart {
+            self.sidecar_connected = false;
+            self.pending_reconnect_ready = false;
+        }
+        Ok(())
+    }
+
+    fn poll_sidecar_reconnect(&mut self) -> bool {
+        if !self.sidecar_connected && self.pending_reconnect_ready {
+            self.sidecar_connected = true;
+            self.pending_reconnect_ready = false;
+            return true;
+        }
+        false
+    }
+
+    fn is_sidecar_connected(&self) -> bool {
+        self.sidecar_connected
+    }
+
+    fn helper_restart_wait_delay(&self) -> Duration {
+        if self.async_restart {
+            Duration::from_millis(250)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     fn primary_display_visible_origin(&self) -> (f64, f64) {
         self.primary_visible_origin
     }
@@ -1429,6 +1613,33 @@ fn ax_encode_str_array(values: &[String]) -> String {
     out
 }
 
+fn parse_optional_size_pair(
+    obj: &BTreeMap<String, JsonValue>,
+    pair_key: &str,
+    w_key: &str,
+    h_key: &str,
+) -> Option<(f64, f64)> {
+    if let Some(arr) = obj.get(pair_key).and_then(JsonValue::as_array)
+        && arr.len() >= 2
+    {
+        let w = arr[0].as_f64().unwrap_or(0.0);
+        let h = arr[1].as_f64().unwrap_or(0.0);
+        return sanitize_ax_size_bound(Some((w, h)));
+    }
+    if let Some(sub) = obj.get(pair_key).and_then(JsonValue::as_object) {
+        let w = sub.get("width").or_else(|| sub.get("w")).and_then(JsonValue::as_f64).unwrap_or(0.0);
+        let h = sub.get("height").or_else(|| sub.get("h")).and_then(JsonValue::as_f64).unwrap_or(0.0);
+        return sanitize_ax_size_bound(Some((w, h)));
+    }
+    let w = obj.get(w_key).and_then(JsonValue::as_f64);
+    let h = obj.get(h_key).and_then(JsonValue::as_f64);
+    if w.is_some() || h.is_some() {
+        sanitize_ax_size_bound(Some((w.unwrap_or(0.0), h.unwrap_or(0.0))))
+    } else {
+        None
+    }
+}
+
 fn parse_sidecar_window(obj: &BTreeMap<String, JsonValue>) -> Option<NativeWindowInfo> {
     let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32)?;
     let host_pid = obj.get("host_pid").and_then(JsonValue::as_i32)?;
@@ -1461,6 +1672,12 @@ fn parse_sidecar_window(obj: &BTreeMap<String, JsonValue>) -> Option<NativeWindo
         .get("active")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let resizable = obj
+        .get("resizable")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let min_size = parse_optional_size_pair(obj, "min_size", "min_width", "min_height");
+    let max_size = parse_optional_size_pair(obj, "max_size", "max_width", "max_height");
     Some(NativeWindowInfo {
         cg_window_id,
         host_pid,
@@ -1471,6 +1688,9 @@ fn parse_sidecar_window(obj: &BTreeMap<String, JsonValue>) -> Option<NativeWindo
         on_screen,
         minimized,
         active,
+        resizable,
+        min_size,
+        max_size,
     })
 }
 
@@ -1716,19 +1936,31 @@ impl SidecarAxClient {
     }
 
     fn connect_verified(&self, timeout: Option<Duration>) -> io::Result<UnixStream> {
-        let path = self
-            .resolve_socket()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hw-sidecar.sock not found"))?;
-        let stream = UnixStream::connect(path)?;
-        wc_unix_ipc::verify_same_uid(stream.as_fd()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "sidecar peer UID mismatch",
-            )
-        })?;
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
-        Ok(stream)
+        let mut last_err: Option<io::Error> = None;
+        for path in &self.candidates {
+            if !path.exists() {
+                continue;
+            }
+            match UnixStream::connect(path) {
+                Ok(stream) => {
+                    if wc_unix_ipc::verify_same_uid(stream.as_fd()).is_err() {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "sidecar peer UID mismatch",
+                        ));
+                        continue;
+                    }
+                    stream.set_read_timeout(timeout)?;
+                    stream.set_write_timeout(timeout)?;
+                    return Ok(stream);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hw-sidecar.sock not found")))
     }
 
     fn rpc_line(&self, req_line: &str) -> io::Result<BTreeMap<String, JsonValue>> {
@@ -1820,7 +2052,9 @@ impl SidecarAxClient {
                         }
                     }
                 }
-                alive_rx.store(false, Ordering::Release);
+                if alive_rx.swap(false, Ordering::AcqRel) {
+                    sender.push(MacOsEvent::SidecarDisconnected);
+                }
             })
         else {
             return false;
@@ -2159,6 +2393,28 @@ impl SidecarAxClient {
         let _ = self.rpc_line(&req)?;
         Ok(())
     }
+
+    pub fn restart_helper(&mut self) -> io::Result<()> {
+        let obj = self.rpc_line("{\"cmd\":\"restart_helper\"}\n")?;
+        if obj.get("restarting").and_then(JsonValue::as_bool) != Some(true) {
+            return Err(io::Error::other("sidecar did not confirm helper restart"));
+        }
+        self.stop_subscription();
+        Ok(())
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.sub_alive.load(Ordering::Acquire)
+    }
+
+    /// Re-establish `ax_subscribe` after a sidecar disconnect/restart.
+    /// Returns `true` only on a fresh transition into the connected state.
+    pub fn poll_reconnect(&mut self) -> bool {
+        if self.sub_alive.load(Ordering::Acquire) {
+            return false;
+        }
+        self.ensure_subscribed()
+    }
 }
 
 impl Drop for SidecarAxClient {
@@ -2318,6 +2574,14 @@ impl<F: MacWindowBackend> MacWindowBackend for SidecarMacWindowBackend<F> {
             Ok(crop) => crop,
             Err(_) => self.fallback.window_crop_top(cg_window_id, host_pid),
         }
+    }
+
+    fn window_size_constraints(
+        &self,
+        cg_window_id: u32,
+        host_pid: i32,
+    ) -> Option<WindowSizeConstraints> {
+        self.fallback.window_size_constraints(cg_window_id, host_pid)
     }
 
     fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
@@ -2484,6 +2748,26 @@ impl<F: MacWindowBackend> MacWindowBackend for SidecarMacWindowBackend<F> {
     fn warp_cursor_if_sole_wm(&self, sole_wm_mode: bool, x: f64, y: f64) {
         self.fallback.warp_cursor_if_sole_wm(sole_wm_mode, x, y);
     }
+
+    fn restart_helper(&mut self) -> io::Result<()> {
+        match self.sidecar.restart_helper() {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.restart_helper(),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn poll_sidecar_reconnect(&mut self) -> bool {
+        self.sidecar.poll_reconnect()
+    }
+
+    fn is_sidecar_connected(&self) -> bool {
+        self.sidecar.is_connected()
+    }
+
+    fn helper_restart_wait_delay(&self) -> Duration {
+        Duration::from_millis(250)
+    }
 }
 
 // --------------------------------------------------------- macOS backend ---
@@ -2628,6 +2912,11 @@ mod macos_impl {
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: CFTypeRef,
+        ) -> AXError;
+        fn AXUIElementIsAttributeSettable(
+            element: AXUIElementRef,
+            attribute: CFStringRef,
+            settable: *mut u8,
         ) -> AXError;
         fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
         fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
@@ -2796,6 +3085,82 @@ mod macos_impl {
         let pos = ax_copy_point(elem, "AXPosition")?;
         let sz = ax_copy_size(elem, "AXSize")?;
         Some(MacRect::new(pos.x, pos.y, sz.width, sz.height))
+    }
+
+    fn ax_is_size_settable(elem: AXUIElementRef) -> Option<bool> {
+        let key = cf_str("AXSize").ok()?;
+        let mut settable: u8 = 0;
+        // SAFETY: `elem` is live through the call, `key` is a CFString, and `settable` is writable.
+        let err = unsafe { AXUIElementIsAttributeSettable(elem, key.as_ptr(), &mut settable) };
+        (err == K_AX_ERROR_SUCCESS).then_some(settable != 0)
+    }
+
+    fn ax_query_size_constraints(elem: AXUIElementRef) -> WindowSizeConstraints {
+        let resizable = ax_is_size_settable(elem).unwrap_or(true);
+        let min_size = sanitize_ax_size_bound(
+            ax_copy_size(elem, "AXMinimumSize").map(|s| (s.width, s.height)),
+        );
+        let max_size = sanitize_ax_size_bound(
+            ax_copy_size(elem, "AXMaximumSize").map(|s| (s.width, s.height)),
+        );
+        let fixed_by_bounds = matches!(
+            (min_size, max_size),
+            (Some((min_w, min_h)), Some((max_w, max_h)))
+                if min_w > 0.0
+                    && min_h > 0.0
+                    && (max_w - min_w).abs() <= 1.0
+                    && (max_h - min_h).abs() <= 1.0
+        );
+        WindowSizeConstraints {
+            resizable: resizable && !fixed_by_bounds,
+            min_size,
+            max_size,
+        }
+    }
+
+    fn emit_existing_ax_windows(pid: i32, app_elem: AXUIElementRef, sender: &MacEventSender) {
+        let Some(windows) = ax_copy_attr(app_elem, "AXWindows") else {
+            return;
+        };
+        let bundle_id = bundle_id_for_pid(pid).unwrap_or_default();
+        // SAFETY: `AXWindows` is a retained CFArray of AXUIElement references.
+        let count = unsafe { CFArrayGetCount(windows.as_ptr()) };
+        for i in 0..count {
+            // SAFETY: `i` is in bounds and element stays borrowed for this iteration.
+            let win = unsafe { CFArrayGetValueAtIndex(windows.as_ptr(), i) as AXUIElementRef };
+            if win.is_null() {
+                continue;
+            }
+            let (Some(cg_window_id), Some(quartz_rect)) = (ax_window_id(win), ax_copy_rect(win))
+            else {
+                continue;
+            };
+            if quartz_rect.width < 1.0 || quartz_rect.height < 1.0 {
+                continue;
+            }
+            let title = ax_copy_string(win, "AXTitle")
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| bundle_id.clone());
+            let minimized = ax_copy_bool(win, "AXMinimized").unwrap_or(false);
+            let crop_top = compute_ax_crop_top(win);
+            let constraints = ax_query_size_constraints(win);
+            sender.push(MacOsEvent::WindowCreated {
+                info: NativeWindowInfo {
+                    cg_window_id,
+                    host_pid: pid,
+                    bundle_id: bundle_id.clone(),
+                    title,
+                    quartz_rect,
+                    crop_top,
+                    on_screen: !minimized,
+                    minimized,
+                    active: false,
+                    resizable: constraints.resizable,
+                    min_size: constraints.min_size,
+                    max_size: constraints.max_size,
+                },
+            });
+        }
     }
 
     /// Compute the raw native macOS titlebar/toolbar height (`crop_top` in
@@ -2997,6 +3362,7 @@ mod macos_impl {
                         .unwrap_or_else(|| bundle_id.clone());
                     let minimized = ax_copy_bool(element, "AXMinimized").unwrap_or(false);
                     let crop_top = compute_ax_crop_top(element);
+                    let constraints = ax_query_size_constraints(element);
                     ctx.sender.push(MacOsEvent::WindowCreated {
                         info: NativeWindowInfo {
                             cg_window_id,
@@ -3008,6 +3374,9 @@ mod macos_impl {
                             on_screen: !minimized,
                             minimized,
                             active: false,
+                            resizable: constraints.resizable,
+                            min_size: constraints.min_size,
+                            max_size: constraints.max_size,
                         },
                     });
                 }
@@ -3086,6 +3455,9 @@ mod macos_impl {
                         // SAFETY: The source and run loop are live and the default mode is a CF constant.
                         unsafe { CFRunLoopAddSource(current_rl, src, kCFRunLoopDefaultMode) };
                     }
+                    // Immediately enumerate existing AXWindows so windows created
+                    // right before AXObserver attached are never missed.
+                    emit_existing_ax_windows(pid, app_elem.as_ptr(), &ctrl.sender);
                     map.insert(
                         pid,
                         ObservedApp {
@@ -3479,6 +3851,18 @@ mod macos_impl {
     }
 
     impl MacWindowBackend for MacOsAxBackend {
+        fn watch_bundle(&mut self, bundle: &str) {
+            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                &NSString::from_str(bundle),
+            );
+            for app in apps.iter() {
+                let pid = app.processIdentifier();
+                if pid > 0 {
+                    let _ = self.watch_pid(pid);
+                }
+            }
+        }
+
         fn accessibility_status(&self) -> AccessibilityStatus {
             if let Some(sidecar) = &self.sidecar
                 && let Ok(status) = sidecar.ax_status()
@@ -3533,15 +3917,11 @@ mod macos_impl {
                     continue;
                 }
 
-                let bundle_id = if filter_bundles.is_empty() {
-                    dict.string("kCGWindowOwnerName").unwrap_or_default()
-                } else {
-                    bundle_cache
-                        .entry(pid)
-                        .or_insert_with(|| bundle_id_for_pid(pid))
-                        .clone()
-                        .unwrap_or_else(|| dict.string("kCGWindowOwnerName").unwrap_or_default())
-                };
+                let bundle_id = bundle_cache
+                    .entry(pid)
+                    .or_insert_with(|| bundle_id_for_pid(pid))
+                    .clone()
+                    .unwrap_or_else(|| dict.string("kCGWindowOwnerName").unwrap_or_default());
 
                 let bundle_match =
                     !filter_bundles.is_empty() && filter_bundles.iter().any(|b| b == &bundle_id);
@@ -3569,6 +3949,10 @@ mod macos_impl {
                     .unwrap_or_default();
                 let on_screen = dict.boolean("kCGWindowIsOnscreen").unwrap_or(false);
 
+                let constraints = self
+                    .window_size_constraints(wid as u32, pid)
+                    .unwrap_or_default();
+
                 out.push(NativeWindowInfo {
                     cg_window_id: wid as u32,
                     host_pid: pid,
@@ -3584,6 +3968,9 @@ mod macos_impl {
                     on_screen,
                     minimized: !on_screen,
                     active: false,
+                    resizable: constraints.resizable,
+                    min_size: constraints.min_size,
+                    max_size: constraints.max_size,
                 });
             }
             Ok(out)
@@ -3640,6 +4027,7 @@ mod macos_impl {
                             on_screen,
                             minimized: !on_screen,
                             active: false,
+                            ..NativeWindowInfo::default()
                         });
                     }
                 }
@@ -3671,10 +4059,13 @@ mod macos_impl {
                 };
                 let k_pos = cf_str("AXPosition")?;
                 let k_size = cf_str("AXSize")?;
+                let size_settable = ax_is_size_settable(win).unwrap_or(true);
                 // Apply position -> size -> position: many macOS apps clamp or
                 // nudge their window origin while resizing (for example near a
                 // display edge), so a second AXPosition write guarantees the
-                // final (x, y) lands accurately on every drag/resize.
+                // final (x, y) lands accurately on every drag/resize. Skip AXSize
+                // on non-resizable windows so moving them onto the virtual stage
+                // never fails with an AXSize error.
                 // SAFETY: each type tag matches its input struct. AXValueCreate
                 // copies the value and returns a +1 CF object.
                 let (e1, e2, e3) = unsafe {
@@ -3683,13 +4074,17 @@ mod macos_impl {
                         (&raw const pt).cast(),
                     ))
                     .ok_or(io::ErrorKind::OutOfMemory)?;
-                    let size = CfRef::<()>::from_owned(AXValueCreate(
-                        K_AX_VALUE_TYPE_CGSIZE,
-                        (&raw const sz).cast(),
-                    ))
-                    .ok_or(io::ErrorKind::OutOfMemory)?;
                     let r1 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
-                    let r2 = AXUIElementSetAttributeValue(win, k_size.as_ptr(), size.as_ptr());
+                    let r2 = if size_settable {
+                        let size = CfRef::<()>::from_owned(AXValueCreate(
+                            K_AX_VALUE_TYPE_CGSIZE,
+                            (&raw const sz).cast(),
+                        ))
+                        .ok_or(io::ErrorKind::OutOfMemory)?;
+                        AXUIElementSetAttributeValue(win, k_size.as_ptr(), size.as_ptr())
+                    } else {
+                        K_AX_ERROR_SUCCESS
+                    };
                     let r3 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
                     (r1, r2, r3)
                 };
@@ -3779,6 +4174,19 @@ mod macos_impl {
                 Ok(())
             });
             crop
+        }
+
+        fn window_size_constraints(
+            &self,
+            cg_window_id: u32,
+            host_pid: i32,
+        ) -> Option<WindowSizeConstraints> {
+            let mut out = None;
+            let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
+                out = Some(ax_query_size_constraints(win));
+                Ok(())
+            });
+            out
         }
 
         fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
@@ -4221,6 +4629,37 @@ mod macos_impl {
             }
         }
 
+        fn restart_helper(&mut self) -> io::Result<()> {
+            if let Some(sidecar) = &mut self.sidecar {
+                sidecar.restart_helper()
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "hardware helper sidecar unavailable",
+                ))
+            }
+        }
+
+        fn poll_sidecar_reconnect(&mut self) -> bool {
+            self.sidecar
+                .as_mut()
+                .is_some_and(SidecarAxClient::poll_reconnect)
+        }
+
+        fn is_sidecar_connected(&self) -> bool {
+            self.sidecar
+                .as_ref()
+                .is_none_or(SidecarAxClient::is_connected)
+        }
+
+        fn helper_restart_wait_delay(&self) -> Duration {
+            if self.sidecar.is_some() {
+                Duration::from_millis(250)
+            } else {
+                Duration::ZERO
+            }
+        }
+
         fn primary_display_visible_origin(&self) -> (f64, f64) {
             // SAFETY: CoreGraphics main display bounds query.
             let bounds = unsafe { CGDisplayBounds(display::main_display_id()) };
@@ -4528,6 +4967,7 @@ mod macos_impl {
                 on_screen: !st.minimized,
                 minimized: st.minimized,
                 active: st.active,
+                ..NativeWindowInfo::default()
             })
         }
 
@@ -4814,6 +5254,17 @@ mod macos_impl {
             self.ax.window_crop_top(cg_window_id, host_pid)
         }
 
+        fn window_size_constraints(
+            &self,
+            cg_window_id: u32,
+            host_pid: i32,
+        ) -> Option<WindowSizeConstraints> {
+            if self.matches_owned(cg_window_id).is_some() {
+                return Some(WindowSizeConstraints::default());
+            }
+            self.ax.window_size_constraints(cg_window_id, host_pid)
+        }
+
         fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
             self.ax.watch_pid(host_pid)
         }
@@ -4910,6 +5361,22 @@ mod macos_impl {
 
         fn warp_cursor_if_sole_wm(&self, sole_wm_mode: bool, x: f64, y: f64) {
             self.ax.warp_cursor_if_sole_wm(sole_wm_mode, x, y);
+        }
+
+        fn restart_helper(&mut self) -> io::Result<()> {
+            self.ax.restart_helper()
+        }
+
+        fn poll_sidecar_reconnect(&mut self) -> bool {
+            self.ax.poll_sidecar_reconnect()
+        }
+
+        fn is_sidecar_connected(&self) -> bool {
+            self.ax.is_sidecar_connected()
+        }
+
+        fn helper_restart_wait_delay(&self) -> Duration {
+            self.ax.helper_restart_wait_delay()
         }
     }
 }
@@ -5154,6 +5621,7 @@ mod sidecar_ax_tests {
             on_screen: true,
             minimized: false,
             active: false,
+            ..NativeWindowInfo::default()
         });
 
         let mut backend = SidecarMacWindowBackend::new(fallback, vec![missing]).unwrap();

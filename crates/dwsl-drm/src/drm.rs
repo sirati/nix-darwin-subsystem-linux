@@ -3201,7 +3201,7 @@ mod tests {
         assert_eq!(n_modes, 3);
         assert!(n_props >= 2);
         assert_eq!(n_encs, 1);
-        assert_eq!(u32_at(m.st(), 52), crate::kms::DRM_MODE_CONNECTOR_VIRTUAL);
+        assert_eq!(u32_at(m.st(), 52), crate::kms::DRM_MODE_CONNECTOR_eDP);
         assert_eq!(u32_at(m.st(), 60), DRM_MODE_CONNECTED);
 
         let mut st = vec![0u8; GET_CONNECTOR_SIZE];
