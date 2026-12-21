@@ -350,6 +350,7 @@ impl CgroupTree {
                 | "memory.oom.group"
                 | "cpu.weight"
                 | "cpu.max"
+                | "cpu.stat"
                 | "io.weight"
         )
     }
@@ -378,6 +379,7 @@ impl CgroupTree {
             "cpu.weight" => 21,
             "cpu.max" => 22,
             "io.weight" => 23,
+            "cpu.stat" => 24,
             _ => 15,
         };
         (dir_ino << 8) | slot
@@ -415,7 +417,7 @@ impl CgroupTree {
             let content = self.read_control_file(parent, &parent_path, file)?;
             let mode = match file {
                 "cgroup.controllers" | "cgroup.events" | "cgroup.stat" | "pids.current"
-                | "memory.current" => 0o100_444,
+                | "memory.current" | "cpu.stat" => 0o100_444,
                 "cgroup.kill" => 0o100_200,
                 _ => 0o100_644,
             };
@@ -447,6 +449,7 @@ impl CgroupTree {
             "pids.current",
             "pids.max",
             "memory.current",
+            "cpu.stat",
         ] {
             if norm == "/" && (name == "cgroup.events" || name == "cgroup.freeze" || name == "cgroup.type") {
                 continue;
@@ -536,6 +539,7 @@ impl CgroupTree {
             "memory.low" | "memory.min" | "memory.oom.group" => "0\n".to_string(),
             "cpu.weight" => "100\n".to_string(),
             "cpu.max" => "max 100000\n".to_string(),
+            "cpu.stat" => "usage_usec 0\nuser_usec 0\nsystem_usec 0\n".to_string(),
             "io.weight" => "default 100\n".to_string(),
             _ => return Err(-libc::ENOENT),
         };
@@ -667,7 +671,7 @@ impl CgroupTree {
             | "cpu.max"
             | "io.weight" => Ok((Vec::new(), Vec::new())),
             "cgroup.events" | "cgroup.controllers" | "cgroup.stat" | "pids.current"
-            | "memory.current" => Err(-libc::EACCES),
+            | "memory.current" | "cpu.stat" => Err(-libc::EACCES),
             _ => Err(-libc::ENOENT),
         }
     }
@@ -738,5 +742,39 @@ mod tests {
         cg.move_pid(21, "/app.slice/firefox").unwrap();
         let (_, kill_pids) = cg.write_file("/app.slice/cgroup.kill", b"1\n", 1).unwrap();
         assert_eq!(kill_pids, vec![20, 21]);
+    }
+
+    #[test]
+    fn cpu_stat_is_listed_readable_and_read_only() {
+        let mut cg = CgroupTree::new();
+        cg.mkdir("/user.slice").unwrap();
+        cg.mkdir("/user.slice/app-macos-safari.service").unwrap();
+
+        for dir in ["/", "/user.slice/app-macos-safari.service"] {
+            let entries = cg.readdir(dir).unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.name == "cpu.stat" && e.kind == VfsEntryKind::File),
+                "cpu.stat missing from readdir({dir})"
+            );
+
+            let stat_path = if dir == "/" {
+                "/cpu.stat".to_string()
+            } else {
+                format!("{dir}/cpu.stat")
+            };
+            let content = String::from_utf8(cg.read_file(&stat_path).unwrap()).unwrap();
+            assert_eq!(content, "usage_usec 0\nuser_usec 0\nsystem_usec 0\n");
+
+            let st = cg.stat(&stat_path).unwrap();
+            assert_eq!(st.kind, VfsEntryKind::File);
+            assert_eq!(st.mode, 0o100_444);
+            assert_eq!(st.size, content.len() as u64);
+
+            assert_eq!(cg.write_file(&stat_path, b"0\n", 1), Err(-libc::EACCES));
+        }
+
+        assert_eq!(cg.mkdir("/cpu.stat"), Err(-libc::EEXIST));
     }
 }

@@ -59,7 +59,7 @@ const GNOME_HOST_ENDPOINTS: &[&str] = &[
     "sv-gpu.relay",
 ];
 
-const GNOME_UDEV_DATA_FILES: &[(&str, &str)] = &[
+const SEAT_UDEV_DATA_FILES: &[(&str, &str)] = &[
     (
         "c226:0",
         "S:dri/by-path/pci-0000:00:02.0-card\n\
@@ -155,7 +155,7 @@ const GNOME_UDEV_DATA_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-const GNOME_UDEV_TOUCH_FILES: &[&str] = &[
+const SEAT_UDEV_TOUCH_FILES: &[&str] = &[
     "run/udev/control",
     "run/udev/tags/seat/c226:0",
     "run/udev/tags/seat/c13:64",
@@ -1628,6 +1628,25 @@ where
     if let Some((ref localtime_src, _)) = host_tz {
         binds.push(join_bind(localtime_src, "/etc/localtime", true));
     }
+    let dictation_host_dir = req
+        .id
+        .home
+        .join("Library/Application Support/org.dictationapi.dictation-api");
+    let has_host_dictation = dictation_host_dir.is_dir();
+    if has_host_dictation {
+        let dictation_mount = req.session.join("dictation-api");
+        if !dictation_mount.is_dir() {
+            fs::create_dir_all(&dictation_mount)
+                .map_err(|e| format!("failed to create dictation-api mountpoint: {e}"))?;
+        }
+        let _ = fs::set_permissions(&dictation_mount, fs::Permissions::from_mode(0o700));
+        binds.push(join_bind(
+            &dictation_host_dir,
+            &format!("{guest_runtime}/dictation-api"),
+            true,
+        ));
+    }
+    let has_host_pipewire = is_unix_socket(&req.session.join("pipewire-0"));
     let guest_cmd = resolve_guest_command(req.target, req.cfg, &req.id.home, req.store_prefix)?;
     let socket_updates = probe_session_sockets(req.session, req.id.uid, &env_get);
 
@@ -1644,11 +1663,10 @@ where
         .unwrap_or_else(|| req.id.home.join(".local/state").into_os_string());
     let xdg_cache_home =
         non_empty("XDG_CACHE_HOME").unwrap_or_else(|| req.id.home.join(".cache").into_os_string());
-    let home_data_dir = format!("{home_str}/.local/share");
     let home_icons_dir = format!("{home_str}/.local/share/icons");
 
     let xdg_data_dirs = join_colon_paths(&[
-        home_data_dir.as_str(),
+        "/usr/share/waycompose",
         req.cfg.plasma_data_dirs.as_str(),
         "/usr/share",
     ]);
@@ -1735,6 +1753,19 @@ where
         && let Some((_, Some(iana_tz))) = host_tz
     {
         cmd.env("TZ", iana_tz);
+    }
+
+    if has_host_dictation && non_empty("DICTATION_API_HOME").is_none() {
+        cmd.env("DICTATION_API_HOME", format!("{guest_runtime}/dictation-api"));
+    }
+
+    if has_host_pipewire {
+        if non_empty("PIPEWIRE_RUNTIME_DIR").is_none() {
+            cmd.env("PIPEWIRE_RUNTIME_DIR", &guest_runtime);
+        }
+        if non_empty("PIPEWIRE_REMOTE").is_none() {
+            cmd.env("PIPEWIRE_REMOTE", "pipewire-0");
+        }
     }
 
     for (key, val) in socket_updates {
@@ -1841,9 +1872,17 @@ where
 
     let kde_root = req.session.join("kde");
     let kde_runtime = kde_root.join("runtime");
+    let kde_drm_mode = !matches!(
+        env_get("WC_KWIN_BACKEND").as_deref().and_then(OsStr::to_str),
+        Some(v) if v.eq_ignore_ascii_case("wayland")
+    );
 
     ensure_kde_dirs(&kde_root, &kde_runtime, &req.id.home, req.id.uid)
         .map_err(|e| format!("failed to prepare KDE container dirs: {e}"))?;
+    if kde_drm_mode {
+        ensure_seat_udev_db(&kde_root)
+            .map_err(|e| format!("failed to populate KDE udev database: {e}"))?;
+    }
     ensure_kde_passwd_group(&kde_root, req.id)
         .map_err(|e| format!("failed to generate KDE passwd/group: {e}"))?;
     ensure_resolv_conf_with_scutil(&kde_root, req.resolv_sources, req.scutil_bin)
@@ -1865,6 +1904,11 @@ where
         join_bind(&kde_root.join("var/lib"), "/var/lib", false),
         join_bind(&kde_root.join("var/log"), "/var/log", false),
         join_bind(&req.cfg.sysroot.join("dev/dri"), "/dev/dri", true),
+    ];
+    if kde_drm_mode {
+        binds.push(join_bind(&req.cfg.sysroot.join("dev/input"), "/dev/input", true));
+    }
+    binds.extend([
         join_bind(&req.cfg.sysroot.join("sys"), "/sys", true),
         join_bind(&kde_root.join("sys-cpu"), "/sys/devices/system/cpu", true),
         join_bind(
@@ -1885,7 +1929,7 @@ where
         join_bind(&req.cfg.sysroot.join("usr"), "/usr", true),
         join_bind(&req.cfg.sysroot.join("bin"), "/bin", true),
         OsString::from("/nix/store:/nix/store:ro"),
-    ];
+    ]);
 
     let host_tz = detect_host_timezone(req.localtime_path);
     if let Some((ref localtime_src, _)) = host_tz {
@@ -1916,11 +1960,32 @@ where
         ));
     }
 
+    let host_pipewire = req.session.join("pipewire-0");
+    let has_host_pipewire = is_unix_socket(&host_pipewire);
+    let host_pw_sentinel = kde_runtime.join(".wc-host-pipewire");
+    if has_host_pipewire {
+        ensure_mountpoint_file(&kde_runtime.join("pipewire-0"));
+        let _ = fs::write(&host_pw_sentinel, b"1\n");
+        binds.push(join_bind(
+            &host_pipewire,
+            &format!("{guest_runtime}/pipewire-0"),
+            false,
+        ));
+    } else {
+        let _ = fs::remove_file(&host_pw_sentinel);
+    }
+
+    let kde_dictation_dir = kde_runtime.join("dictation-api");
+    if !kde_dictation_dir.is_dir() {
+        fs::create_dir_all(&kde_dictation_dir)
+            .map_err(|e| format!("failed to create KDE dictation-api dir: {e}"))?;
+    }
+    let _ = fs::set_permissions(&kde_dictation_dir, fs::Permissions::from_mode(0o700));
+
     let host_path = non_empty("HL_HOST_PATH")
         .or_else(|| env_get("PATH"))
         .unwrap_or_default();
     let xdg_data_dirs = join_colon_paths(&[
-        "/home/user/.local/share",
         "/usr/share/waycompose",
         req.cfg.plasma_data_dirs.as_str(),
         "/usr/share",
@@ -1992,11 +2057,17 @@ where
         )
         .env(
             "XDG_VTNR",
-            non_empty("XDG_VTNR").unwrap_or_else(|| OsString::from("1")),
+            non_empty("XDG_VTNR").unwrap_or_else(|| {
+                OsString::from(if kde_drm_mode { "0" } else { "1" })
+            }),
         )
         .env(
             "XDG_SESSION_ID",
-            non_empty("XDG_SESSION_ID").unwrap_or_else(|| OsString::from("1")),
+            if kde_drm_mode {
+                resolve_session_id(&kde_root, env_get("XDG_SESSION_ID"))
+            } else {
+                non_empty("XDG_SESSION_ID").unwrap_or_else(|| OsString::from("1"))
+            },
         )
         .env(
             "XDG_SESSION_CLASS",
@@ -2014,6 +2085,11 @@ where
         .env(
             "CUPS_SERVER",
             non_empty("CUPS_SERVER").unwrap_or_else(|| OsString::from("/run/cups/cups.sock")),
+        )
+        .env(
+            "DICTATION_API_HOME",
+            non_empty("DICTATION_API_HOME")
+                .unwrap_or_else(|| OsString::from(format!("{guest_runtime}/dictation-api"))),
         )
         .env("KDE_FULL_SESSION", "true")
         .env("KDE_SESSION_VERSION", "6")
@@ -2047,6 +2123,11 @@ where
             .env("PULSE_COOKIE", format!("{guest_runtime}/pulse/cookie"));
     } else {
         cmd.env_remove("PULSE_SERVER").env_remove("PULSE_COOKIE");
+    }
+
+    if has_host_pipewire {
+        cmd.env("PIPEWIRE_RUNTIME_DIR", &guest_runtime)
+            .env("PIPEWIRE_REMOTE", "pipewire-0");
     }
 
     Ok(cmd)
@@ -2093,16 +2174,27 @@ fn ensure_gnome_dirs(
     Ok(())
 }
 
-fn ensure_gnome_udev_db(gnome_root: &Path) -> io::Result<()> {
-    let data_dir = gnome_root.join("run/udev/data");
-    for &(name, body) in GNOME_UDEV_DATA_FILES {
+fn ensure_seat_udev_db(container_root: &Path) -> io::Result<()> {
+    for sub in [
+        "run/udev/data",
+        "run/udev/tags/seat",
+        "run/udev/tags/master-of-seat",
+        "run/udev/tags/uaccess",
+    ] {
+        let dir = container_root.join(sub);
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir)?;
+        }
+    }
+    let data_dir = container_root.join("run/udev/data");
+    for &(name, body) in SEAT_UDEV_DATA_FILES {
         let dest = data_dir.join(name);
         if !dest.is_file() {
             atomic_write_file(&dest, body.as_bytes(), 0o644)?;
         }
     }
-    for rel in GNOME_UDEV_TOUCH_FILES {
-        ensure_mountpoint_file(&gnome_root.join(rel));
+    for rel in SEAT_UDEV_TOUCH_FILES {
+        ensure_mountpoint_file(&container_root.join(rel));
     }
     Ok(())
 }
@@ -2171,11 +2263,11 @@ fn ensure_gnome_passwd_group_shadow(
     Ok(())
 }
 
-fn resolve_gnome_session_id(gnome_root: &Path, env_session_id: Option<OsString>) -> OsString {
+fn resolve_session_id(container_root: &Path, env_session_id: Option<OsString>) -> OsString {
     if let Some(val) = env_session_id.filter(|v| !v.is_empty()) {
         return val;
     }
-    let session_id_file = gnome_root.join("run/waycompose-session-id");
+    let session_id_file = container_root.join("run/waycompose-session-id");
     if session_id_file.is_file()
         && let Ok(raw) = fs::read_to_string(&session_id_file)
     {
@@ -2218,7 +2310,7 @@ where
         .map_err(|e| format!("failed to prepare GNOME container dirs: {e}"))?;
     ensure_sys_cpu(&gnome_root.join("sys-cpu"), req.ncpu)
         .map_err(|e| format!("failed to generate GNOME sys-cpu topology: {e}"))?;
-    ensure_gnome_udev_db(&gnome_root)
+    ensure_seat_udev_db(&gnome_root)
         .map_err(|e| format!("failed to populate GNOME udev database: {e}"))?;
     ensure_gnome_passwd_group_shadow(&gnome_root, &req.cfg.sysroot, req.id)
         .map_err(|e| format!("failed to generate GNOME passwd/group/shadow: {e}"))?;
@@ -2309,6 +2401,21 @@ where
         ));
     }
 
+    let host_pipewire = req.session.join("pipewire-0");
+    let has_host_pipewire = is_unix_socket(&host_pipewire);
+    let host_pw_sentinel = gnome_runtime.join(".wc-host-pipewire");
+    if has_host_pipewire {
+        ensure_mountpoint_file(&gnome_runtime.join("pipewire-0"));
+        let _ = fs::write(&host_pw_sentinel, b"1\n");
+        binds.push(join_bind(
+            &host_pipewire,
+            &format!("{guest_runtime}/pipewire-0"),
+            false,
+        ));
+    } else {
+        let _ = fs::remove_file(&host_pw_sentinel);
+    }
+
     let host_path = non_empty("HL_HOST_PATH")
         .or_else(|| env_get("PATH"))
         .unwrap_or_default();
@@ -2319,7 +2426,7 @@ where
         req.cfg.gnome_icon_dirs.as_str(),
         "/usr/share/icons",
     ]);
-    let xdg_session_id = resolve_gnome_session_id(&gnome_root, env_get("XDG_SESSION_ID"));
+    let xdg_session_id = resolve_session_id(&gnome_root, env_get("XDG_SESSION_ID"));
     let systemd_unit_path = format!("{guest_runtime}/systemd/user:/etc/systemd/user:/usr/lib/systemd/user");
 
     let mut cmd = Command::new(&req.cfg.hl_bin);
@@ -2498,6 +2605,17 @@ where
             .env("PULSE_COOKIE", format!("{guest_runtime}/pulse/cookie"));
     } else {
         cmd.env_remove("PULSE_SERVER").env_remove("PULSE_COOKIE");
+    }
+
+    if has_host_pipewire {
+        cmd.env("PIPEWIRE_RUNTIME_DIR", &guest_runtime)
+            .env("PIPEWIRE_REMOTE", "pipewire-0");
+    }
+
+    if let Some(val) = non_empty("DICTATION_API_HOME") {
+        cmd.env("DICTATION_API_HOME", val);
+    } else if gnome_runtime.join("dictation-api").is_dir() {
+        cmd.env("DICTATION_API_HOME", format!("{guest_runtime}/dictation-api"));
     }
 
     cmd.env("TZDIR", "/usr/share/zoneinfo");
@@ -3629,7 +3747,7 @@ resolver #1
         );
         assert!(
             stdout.contains(
-                "XDG_DATA_DIRS=/home/user/.local/share:/usr/share/waycompose:/nix/store/p1/share:/nix/store/p2/share:/usr/share\n"
+                "XDG_DATA_DIRS=/usr/share/waycompose:/nix/store/p1/share:/nix/store/p2/share:/usr/share\n"
             ),
             "{stdout}"
         );
@@ -3791,6 +3909,7 @@ resolver #1
 
         let mut env_map = BTreeMap::new();
         env_map.insert("PATH", OsString::from("/opt/mac/bin:/usr/bin"));
+        env_map.insert("WC_KWIN_BACKEND", OsString::from("wayland"));
         env_map.insert("WAYLAND_DISPLAY", OsString::from("/run/waycompose-host/wayland-0"));
         env_map.insert("SV_SOCKET", OsString::from("/run/waycompose-host/sv-gpu"));
         env_map.insert("SV_BELL", OsString::from("/run/waycompose-host/sv-gpu.bell"));
@@ -3943,7 +4062,7 @@ resolver #1
         assert_eq!(env_out["XDG_CACHE_HOME"], "/home/user/.cache");
         assert_eq!(
             env_out["XDG_DATA_DIRS"],
-            "/home/user/.local/share:/usr/share/waycompose:/nix/store/p1/share:/nix/store/p2/share:/usr/share"
+            "/usr/share/waycompose:/nix/store/p1/share:/nix/store/p2/share:/usr/share"
         );
         assert_eq!(env_out["XDG_CONFIG_DIRS"], "/nix/store/p1/etc/xdg:/etc/xdg");
         assert_eq!(env_out["QT_PLUGIN_PATH"], "/nix/store/p1/lib/qt-6/plugins");
@@ -4155,11 +4274,11 @@ resolver #1
         assert!(home.join(".config").is_dir());
 
         // Verify udev database & tag files.
-        for &(name, expected) in GNOME_UDEV_DATA_FILES {
+        for &(name, expected) in SEAT_UDEV_DATA_FILES {
             let actual = fs::read_to_string(gnome_root.join("run/udev/data").join(name)).unwrap();
             assert_eq!(actual, expected, "udev data mismatch for {name}");
         }
-        for rel in GNOME_UDEV_TOUCH_FILES {
+        for rel in SEAT_UDEV_TOUCH_FILES {
             assert!(gnome_root.join(rel).is_file(), "missing udev file {rel}");
         }
 
@@ -4560,5 +4679,273 @@ resolver #1
             host_out.contains("SSL_CERT_DIR=/etc/ssl/certs\n"),
             "{host_out}"
         );
+    }
+
+    #[test]
+    fn host_dictation_api_and_native_pipewire_passthrough() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new("dictation-pw");
+        let home = dir.path().join("home");
+        let session = dir.path().join("session");
+        let sysroot = dir.path().join("sysroot");
+        let store_bin = dir.path().join("store/bin");
+        let ca_bundle = dir.path().join("ca-bundle.crt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(sysroot.join("etc")).unwrap();
+        fs::create_dir_all(&store_bin).unwrap();
+        fs::write(&ca_bundle, b"FAKE CERT\n").unwrap();
+        fs::write(sysroot.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        fs::write(sysroot.join("etc/group"), "root:x:0:\n").unwrap();
+        fs::write(sysroot.join("etc/shadow"), "root:!:20000:0:99999:7:::\n").unwrap();
+
+        let fake_hl = dir.path().join("fake-hl");
+        fs::write(
+            &fake_hl,
+            "#!/bin/sh\n\
+             printf 'DICTATION_API_HOME=%s\\n' \"${DICTATION_API_HOME:-UNSET}\"\n\
+             printf 'PIPEWIRE_RUNTIME_DIR=%s\\n' \"${PIPEWIRE_RUNTIME_DIR:-UNSET}\"\n\
+             printf 'PIPEWIRE_REMOTE=%s\\n' \"${PIPEWIRE_REMOTE:-UNSET}\"\n\
+             for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\"; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_hl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let id = UserIdentity {
+            // SAFETY: `geteuid` is thread-safe and always succeeds.
+            uid: unsafe { libc::geteuid() },
+            // SAFETY: `getegid` is thread-safe and always succeeds.
+            gid: unsafe { libc::getegid() },
+            user: "tester".to_owned(),
+            group: "staff".to_owned(),
+            home: home.clone(),
+        };
+        let guest_runtime = format!("/run/user/{}", id.uid);
+        let missing_localtime = dir.path().join("no-localtime");
+
+        // 1. Standalone host runner: absent dictation dir -> no bind, no env.
+        let host_cfg =
+            LaunchConfig::parse(&sample_config_text(&fake_hl, &sysroot, &store_bin)).unwrap();
+        let target = LaunchTarget::Command(vec![OsString::from("/bin/true")]);
+        let host_req = LaunchRequest {
+            cfg: &host_cfg,
+            id: &id,
+            session: &session,
+            cwd: &home,
+            target: &target,
+            resolv_sources: &[],
+            localtime_path: &missing_localtime,
+            ncpu: 4,
+            store_prefix: STORE_PREFIX,
+        };
+        let mut host_cmd_absent = prepare_host_command(&host_req, |_| None).unwrap();
+        let host_out_absent =
+            String::from_utf8(host_cmd_absent.output().unwrap().stdout).unwrap();
+        assert!(
+            host_out_absent.contains("DICTATION_API_HOME=UNSET\n"),
+            "{host_out_absent}"
+        );
+        assert!(
+            !host_out_absent.contains("/dictation-api:ro"),
+            "{host_out_absent}"
+        );
+
+        // 2. Standalone host runner: existing macOS dictation dir -> :ro bind + env.
+        let host_dictation = home.join("Library/Application Support/org.dictationapi.dictation-api");
+        fs::create_dir_all(&host_dictation).unwrap();
+        let _pw_listener = UnixListener::bind(session.join("pipewire-0")).unwrap();
+        let mut host_cmd_present = prepare_host_command(&host_req, |_| None).unwrap();
+        let host_out_present =
+            String::from_utf8(host_cmd_present.output().unwrap().stdout).unwrap();
+        assert!(
+            host_out_present.contains(&format!(
+                "DICTATION_API_HOME={guest_runtime}/dictation-api\n"
+            )),
+            "{host_out_present}"
+        );
+        assert!(
+            host_out_present.contains(&format!(
+                "ARG:{}:{guest_runtime}/dictation-api:ro\n",
+                host_dictation.display()
+            )),
+            "{host_out_present}"
+        );
+        assert!(
+            host_out_present.contains(&format!("PIPEWIRE_RUNTIME_DIR={guest_runtime}\n")),
+            "{host_out_present}"
+        );
+        assert!(
+            host_out_present.contains("PIPEWIRE_REMOTE=pipewire-0\n"),
+            "{host_out_present}"
+        );
+
+        // 3. KDE container: host pipewire-0 socket -> bind-mounted + sentinel + DICTATION_API_HOME.
+        let kde_cfg = KdeContainerConfig::parse(&sample_kde_config_text(&fake_hl, &sysroot)).unwrap();
+        let cmd_args = vec![OsString::from("/bin/true")];
+        let kde_req = KdeLaunchRequest {
+            cfg: &kde_cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            localtime_path: &missing_localtime,
+            scutil_bin: None,
+            ncpu: 4,
+        };
+        let mut kde_cmd_pw = prepare_kde_container_command(&kde_req, |_| None).unwrap();
+        let kde_out_pw = String::from_utf8(kde_cmd_pw.output().unwrap().stdout).unwrap();
+        assert!(
+            kde_out_pw.contains(&format!(
+                "DICTATION_API_HOME={guest_runtime}/dictation-api\n"
+            )),
+            "{kde_out_pw}"
+        );
+        assert!(
+            kde_out_pw.contains(&format!(
+                "ARG:{}:{guest_runtime}/pipewire-0\n",
+                session.join("pipewire-0").display()
+            )),
+            "{kde_out_pw}"
+        );
+        assert!(
+            kde_out_pw.contains(&format!("PIPEWIRE_RUNTIME_DIR={guest_runtime}\n")),
+            "{kde_out_pw}"
+        );
+        assert!(
+            kde_out_pw.contains("PIPEWIRE_REMOTE=pipewire-0\n"),
+            "{kde_out_pw}"
+        );
+        assert!(session.join("kde/runtime/.wc-host-pipewire").is_file());
+        assert!(session.join("kde/runtime/dictation-api").is_dir());
+
+        // 4. GNOME container: host pipewire-0 socket -> bind-mounted + sentinel.
+        let gnome_cfg =
+            GnomeContainerConfig::parse(&sample_gnome_config_text(&fake_hl, &sysroot, &ca_bundle))
+                .unwrap();
+        let gnome_req = GnomeLaunchRequest {
+            cfg: &gnome_cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            localtime_path: &missing_localtime,
+            scutil_bin: None,
+            ncpu: 4,
+        };
+        let mut gnome_cmd_pw = prepare_gnome_container_command(&gnome_req, |_| None).unwrap();
+        let gnome_out_pw = String::from_utf8(gnome_cmd_pw.output().unwrap().stdout).unwrap();
+        assert!(
+            gnome_out_pw.contains(&format!(
+                "ARG:{}:{guest_runtime}/pipewire-0\n",
+                session.join("pipewire-0").display()
+            )),
+            "{gnome_out_pw}"
+        );
+        assert!(session.join("gnome/runtime/.wc-host-pipewire").is_file());
+
+        // 5. Removing host pipewire-0 cleans up sentinels and omits pipewire-0 bind.
+        drop(_pw_listener);
+        fs::remove_file(session.join("pipewire-0")).unwrap();
+        let mut kde_cmd_nopw = prepare_kde_container_command(&kde_req, |_| None).unwrap();
+        let kde_out_nopw = String::from_utf8(kde_cmd_nopw.output().unwrap().stdout).unwrap();
+        assert!(
+            !kde_out_nopw.contains(&format!("{guest_runtime}/pipewire-0")),
+            "{kde_out_nopw}"
+        );
+        assert!(!session.join("kde/runtime/.wc-host-pipewire").exists());
+    }
+
+    #[test]
+    fn kde_container_runner_drm_mode_seeds_udev_binds_input_and_propagates_session_id() {
+        let dir = TempDir::new("kde-drm");
+        let home = dir.path().join("home");
+        let session = dir.path().join("session");
+        let sysroot = dir.path().join("sysroot");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(&sysroot).unwrap();
+
+        let fake_hl = dir.path().join("fake-hl");
+        fs::write(
+            &fake_hl,
+            "#!/bin/sh\n\
+             printf 'XDG_SESSION_ID=%s\\n' \"$XDG_SESSION_ID\"\n\
+             printf 'XDG_SEAT=%s\\n' \"$XDG_SEAT\"\n\
+             printf 'XDG_VTNR=%s\\n' \"$XDG_VTNR\"\n\
+             for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\"; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_hl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = KdeContainerConfig::parse(&sample_kde_config_text(&fake_hl, &sysroot)).unwrap();
+        let id = UserIdentity {
+            // SAFETY: `geteuid` is thread-safe and always succeeds.
+            uid: unsafe { libc::geteuid() },
+            // SAFETY: `getegid` is thread-safe and always succeeds.
+            gid: unsafe { libc::getegid() },
+            user: "kdedrm".to_owned(),
+            group: "staff".to_owned(),
+            home: home.clone(),
+        };
+
+        let kde_root = session.join("kde");
+        fs::create_dir_all(kde_root.join("run")).unwrap();
+        fs::write(kde_root.join("run/waycompose-session-id"), "c4\r\n").unwrap();
+
+        let cmd_args = vec![OsString::from("/bin/true")];
+        let missing_localtime = dir.path().join("no-localtime");
+        let req = KdeLaunchRequest {
+            cfg: &cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            localtime_path: &missing_localtime,
+            scutil_bin: None,
+            ncpu: 4,
+        };
+
+        // Default (unset WC_KWIN_BACKEND -> DRM/KMS mode) seeds udev DB, binds /dev/input,
+        // resolves XDG_SESSION_ID from run/waycompose-session-id, and sets XDG_SEAT=seat0, XDG_VTNR=0.
+        let mut drm_cmd = prepare_kde_container_command(&req, |_| None).unwrap();
+        let drm_out = String::from_utf8(drm_cmd.output().unwrap().stdout).unwrap();
+        for &(name, expected) in SEAT_UDEV_DATA_FILES {
+            let actual = fs::read_to_string(kde_root.join("run/udev/data").join(name)).unwrap();
+            assert_eq!(actual, expected, "KDE udev data mismatch for {name}");
+        }
+        for rel in SEAT_UDEV_TOUCH_FILES {
+            assert!(kde_root.join(rel).is_file(), "missing KDE udev file {rel}");
+        }
+        assert!(
+            drm_out.contains(&format!(
+                "ARG:{}:/dev/input:ro\n",
+                sysroot.join("dev/input").display()
+            )),
+            "{drm_out}"
+        );
+        assert!(drm_out.contains("XDG_SESSION_ID=c4\n"), "{drm_out}");
+        assert!(drm_out.contains("XDG_SEAT=seat0\n"), "{drm_out}");
+        assert!(drm_out.contains("XDG_VTNR=0\n"), "{drm_out}");
+
+        // Explicit XDG_SESSION_ID in caller env overrides the file in DRM mode.
+        let mut override_env = BTreeMap::new();
+        override_env.insert("WC_KWIN_BACKEND", OsString::from("drm"));
+        override_env.insert("XDG_SESSION_ID", OsString::from("42"));
+        let mut ov_cmd =
+            prepare_kde_container_command(&req, |k| override_env.get(k).cloned()).unwrap();
+        let ov_out = String::from_utf8(ov_cmd.output().unwrap().stdout).unwrap();
+        assert!(ov_out.contains("XDG_SESSION_ID=42\n"), "{ov_out}");
+        assert!(ov_out.contains("XDG_SEAT=seat0\n"), "{ov_out}");
+        assert!(ov_out.contains("XDG_VTNR=0\n"), "{ov_out}");
+
+        // Explicit WC_KWIN_BACKEND=wayland keeps legacy XDG_VTNR=1, XDG_SESSION_ID=1, and omits /dev/input.
+        let mut wl_env = BTreeMap::new();
+        wl_env.insert("WC_KWIN_BACKEND", OsString::from("wayland"));
+        let mut wl_cmd = prepare_kde_container_command(&req, |k| wl_env.get(k).cloned()).unwrap();
+        let wl_out = String::from_utf8(wl_cmd.output().unwrap().stdout).unwrap();
+        assert!(!wl_out.contains(":/dev/input:ro\n"), "{wl_out}");
+        assert!(wl_out.contains("XDG_SESSION_ID=1\n"), "{wl_out}");
+        assert!(wl_out.contains("XDG_VTNR=1\n"), "{wl_out}");
     }
 }

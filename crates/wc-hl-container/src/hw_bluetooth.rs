@@ -69,6 +69,7 @@ const BLUEZ_ERR_NOT_CONNECTED: &str = "org.bluez.Error.NotConnected";
 const BLUEZ_ERR_AUTH_FAILED: &str = "org.bluez.Error.AuthenticationFailed";
 const BLUEZ_ERR_DOES_NOT_EXIST: &str = "org.bluez.Error.DoesNotExist";
 const BLUEZ_ERR_NOT_SUPPORTED: &str = "org.bluez.Error.NotSupported";
+const BLUEZ_ERR_NOT_PERMITTED: &str = "org.bluez.Error.NotPermitted";
 const BLUEZ_ERR_INVALID_ARGS: &str = "org.bluez.Error.InvalidArguments";
 
 // -------------------------------------------------- Platform-neutral types ---
@@ -334,6 +335,7 @@ pub enum BtError {
     AuthFailed(String),
     DoesNotExist(String),
     NotSupported(String),
+    NotPermitted(String),
     InvalidArgs(String),
     Failed(String),
 }
@@ -348,6 +350,7 @@ impl BtError {
             Self::AuthFailed(_) => BLUEZ_ERR_AUTH_FAILED,
             Self::DoesNotExist(_) => BLUEZ_ERR_DOES_NOT_EXIST,
             Self::NotSupported(_) => BLUEZ_ERR_NOT_SUPPORTED,
+            Self::NotPermitted(_) => BLUEZ_ERR_NOT_PERMITTED,
             Self::InvalidArgs(_) => BLUEZ_ERR_INVALID_ARGS,
             Self::Failed(_) => BLUEZ_ERR_FAILED,
         }
@@ -364,6 +367,7 @@ impl fmt::Display for BtError {
             Self::AuthFailed(s) => write!(f, "pairing failed: {s}"),
             Self::DoesNotExist(s) => write!(f, "device does not exist: {s}"),
             Self::NotSupported(s) => write!(f, "operation not supported: {s}"),
+            Self::NotPermitted(s) => write!(f, "operation not permitted: {s}"),
             Self::InvalidArgs(s) => write!(f, "invalid arguments: {s}"),
             Self::Failed(s) => write!(f, "bluetooth error: {s}"),
         }
@@ -426,6 +430,7 @@ struct MockBtInner {
     devices: BTreeMap<String, BtDeviceInfo>,
     nearby_devices: Vec<BtDeviceInfo>,
     subscribers: Vec<mpsc::Sender<BtEvent>>,
+    power_toggle_calls: Vec<bool>,
 }
 
 /// Deterministic in-memory Bluetooth backend for Linux unit tests.
@@ -445,6 +450,7 @@ impl MockBluetoothBackend {
                 devices: map,
                 nearby_devices: Vec::new(),
                 subscribers: Vec::new(),
+                power_toggle_calls: Vec::new(),
             }),
         }
     }
@@ -499,6 +505,14 @@ impl MockBluetoothBackend {
             .power_control_supported = supported;
     }
 
+    pub fn power_toggle_calls(&self) -> Vec<bool> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .power_toggle_calls
+            .clone()
+    }
+
     pub fn inject_battery_update(&self, address: &str, percentage: Option<u8>) {
         let norm = normalize_bt_address(address);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -536,6 +550,7 @@ impl BluetoothBackend for MockBluetoothBackend {
                     .to_string(),
             ));
         }
+        g.power_toggle_calls.push(powered);
         g.adapter.powered = powered;
         if !powered {
             g.adapter.discovering = false;
@@ -2478,6 +2493,12 @@ pub mod macos {
         }
 
         fn set_powered(&self, powered: bool) -> Result<bool, BtError> {
+            if std::env::var_os("WC_DISABLE_LIVE_RADIO_TOGGLE").is_some() {
+                return Err(BtError::NotPermitted(
+                    "live Bluetooth radio toggle disabled via WC_DISABLE_LIVE_RADIO_TOGGLE"
+                        .to_string(),
+                ));
+            }
             let Some(set_pwr) = self.api.pref_set_power else {
                 return Err(BtError::NotSupported(
                     "IOBluetoothPreferenceSetControllerPowerState unavailable (read-only fallback)"
@@ -4173,14 +4194,21 @@ impl<B: BluetoothBackend> BluezService<B> {
         if path == self.adapter.path && iface == BLUEZ_ADAPTER_IFACE {
             return match (prop.as_str(), val) {
                 ("Powered", DbusVal::Bool(p)) => match self.backend.set_powered(p) {
-                    Ok(_) => {
+                    Ok(actual) => {
                         let mut sigs = self.refresh_from_backend();
+                        if self.adapter.powered != actual {
+                            self.adapter.powered = actual;
+                            sigs.push(self.sig_adapter_props_changed());
+                        }
                         let mut out = self.reply_empty(msg);
                         out.append(&mut sigs);
                         out
                     }
                     Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
                 },
+                ("Powered", _) => {
+                    self.reply_err(msg, ERR_INVALID_ARGS, "Powered requires boolean")
+                }
                 ("Discoverable", DbusVal::Bool(d)) => {
                     self.adapter.discoverable = d;
                     let sig = self.sig_adapter_props_changed();
@@ -5327,5 +5355,127 @@ mod tests {
             get_prop(&mut svc, 5, "PowerState"),
             DbusVal::Str("off".to_string())
         );
+    }
+
+    #[test]
+    fn bluez_properties_set_powered_toggles_backend_and_emits_signal() {
+        let backend = Arc::new(MockBluetoothBackend::with_sample_devices());
+        let mut svc = BluezService::new(Arc::clone(&backend));
+
+        let get_adapter_prop =
+            |svc: &mut BluezService<MockBluetoothBackend>, serial: u32, prop: &str| {
+                let mut w = DbusWriter::new_le();
+                w.put_str(BLUEZ_ADAPTER_IFACE);
+                w.put_str(prop);
+                let req = DbusMessage::method_call(
+                    serial,
+                    BLUEZ_ADAPTER_PATH,
+                    DBUS_PROPS_IFACE,
+                    "Get",
+                    Some("ss"),
+                    w.finish(),
+                );
+                let out = svc.handle_message(&req);
+                assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+                let mut r = DbusReader::new(&out[0].body, out[0].endian);
+                r.get_variant().expect("decode adapter property variant")
+            };
+
+        let find_adapter_props_changed = |msgs: &[DbusMessage]| -> BTreeMap<String, DbusVal> {
+            let sig = msgs
+                .iter()
+                .find(|m| {
+                    m.msg_type == MSG_TYPE_SIGNAL
+                        && m.path.as_deref() == Some(BLUEZ_ADAPTER_PATH)
+                        && m.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                        && m.member.as_deref() == Some("PropertiesChanged")
+                })
+                .expect("expected PropertiesChanged on /org/bluez/hci0");
+            let mut r = DbusReader::new(&sig.body, sig.endian);
+            assert_eq!(r.get_str().unwrap(), BLUEZ_ADAPTER_IFACE);
+            match r.get_typed("a{sv}").unwrap() {
+                DbusVal::Dict(map) => map,
+                other => panic!("expected dict in Adapter1 PropertiesChanged, got {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            get_adapter_prop(&mut svc, 1, "Powered"),
+            DbusVal::Bool(true)
+        );
+
+        // Toggle Powered -> false.
+        let mut off_w = DbusWriter::new_le();
+        off_w.put_str(BLUEZ_ADAPTER_IFACE);
+        off_w.put_str("Powered");
+        off_w.put_variant_bool(false);
+        let off_req = DbusMessage::method_call(
+            2,
+            BLUEZ_ADAPTER_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            off_w.finish(),
+        );
+        let off_out = svc.handle_message(&off_req);
+        assert_eq!(off_out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(backend.power_toggle_calls(), vec![false]);
+        assert!(!backend.snapshot().adapter.powered);
+        assert_eq!(
+            get_adapter_prop(&mut svc, 3, "Powered"),
+            DbusVal::Bool(false)
+        );
+        let off_changed = find_adapter_props_changed(&off_out);
+        assert_eq!(off_changed.get("Powered"), Some(&DbusVal::Bool(false)));
+        assert_eq!(
+            off_changed.get("PowerState"),
+            Some(&DbusVal::Str("off".to_string()))
+        );
+
+        // Toggle Powered -> true.
+        let mut on_w = DbusWriter::new_le();
+        on_w.put_str(BLUEZ_ADAPTER_IFACE);
+        on_w.put_str("Powered");
+        on_w.put_variant_bool(true);
+        let on_req = DbusMessage::method_call(
+            4,
+            BLUEZ_ADAPTER_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            on_w.finish(),
+        );
+        let on_out = svc.handle_message(&on_req);
+        assert_eq!(on_out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(backend.power_toggle_calls(), vec![false, true]);
+        assert!(backend.snapshot().adapter.powered);
+        assert_eq!(
+            get_adapter_prop(&mut svc, 5, "Powered"),
+            DbusVal::Bool(true)
+        );
+        let on_changed = find_adapter_props_changed(&on_out);
+        assert_eq!(on_changed.get("Powered"), Some(&DbusVal::Bool(true)));
+        assert_eq!(
+            on_changed.get("PowerState"),
+            Some(&DbusVal::Str("on".to_string()))
+        );
+
+        // Non-boolean Powered value must return InvalidArgs without invoking backend.
+        let mut bad_w = DbusWriter::new_le();
+        bad_w.put_str(BLUEZ_ADAPTER_IFACE);
+        bad_w.put_str("Powered");
+        bad_w.put_variant_str("invalid");
+        let bad_req = DbusMessage::method_call(
+            6,
+            BLUEZ_ADAPTER_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            bad_w.finish(),
+        );
+        let bad_out = svc.handle_message(&bad_req);
+        assert_eq!(bad_out[0].msg_type, MSG_TYPE_ERROR);
+        assert_eq!(bad_out[0].error_name.as_deref(), Some(ERR_INVALID_ARGS));
+        assert_eq!(backend.power_toggle_calls(), vec![false, true]);
     }
 }

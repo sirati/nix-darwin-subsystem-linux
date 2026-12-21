@@ -125,6 +125,8 @@ let
     guestApps.iana-etc
     guestApps.linux-pam
     guestApps.cups
+    guestApps.brightnessctl
+    guestApps.socat
   ];
 
   upstreamPackages = gnomePackages ++ gnomeCliPackages;
@@ -343,8 +345,10 @@ let
         <allow send_destination="org.bluez"/>
         <allow send_destination="org.freedesktop.UPower.PowerProfiles"/>
         <allow send_destination="net.hadess.PowerProfiles"/>
+        <allow send_destination="org.freedesktop.UDisks2"/>
         <allow send_destination="net.reactivated.Fprint"/>
         <allow send_destination="org.freedesktop.GeoClue2"/>
+        <allow send_destination="org.freedesktop.login1"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -360,6 +364,7 @@ let
       <policy user="root">
         <allow own="*"/>
         <allow own="org.freedesktop.GeoClue2"/>
+        <allow own="org.freedesktop.login1"/>
         <allow send_type="method_call"/>
       </policy>
       ${lib.concatMapStringsSep "\n      " (p: "<includedir>${p}/share/dbus-1/system.d</includedir>") dbusSystemServicePackages}
@@ -425,8 +430,7 @@ let
         flags = [ ifexists nofail ]
         args = {
           tunnel.mode = "sink"
-          audio.format = S16LE
-          audio.rate = 48000
+          audio.format = F32LE
           audio.channels = 2
           node.name = "macos-coreaudio-sink"
           node.description = "macOS CoreAudio Output"
@@ -437,11 +441,13 @@ let
         flags = [ ifexists nofail ]
         args = {
           tunnel.mode = "source"
-          audio.format = S16LE
-          audio.rate = 48000
+          audio.format = F32LE
           audio.channels = 2
           node.name = "macos-coreaudio-source"
           node.description = "macOS CoreAudio Input"
+          stream.props = {
+            node.passive = true
+          }
         }
       }
     ]
@@ -586,10 +592,14 @@ let
       "$out/usr/lib/systemd/user" "$out/usr/lib/tmpfiles.d" \
       "$out/home/user" "$out/Users" "$out/Applications" "$out/Volumes" \
       "$out/dev/dri/by-path" "$out/dev/input/by-path" \
-      "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/class/input" "$out/sys/fs/cgroup" \
+      "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/class/input" "$out/sys/class/backlight" "$out/sys/class/misc" "$out/sys/class/rfkill" "$out/sys/fs/cgroup" \
       "$out/sys/bus/pci/devices" "$out/sys/bus/platform/devices" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-Virtual-1" \
+      "$out/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl" \
+      "$out/sys/devices/virtual/misc/rfkill" \
+      "$out/sys/devices/virtual/rfkill/rfkill0" \
+      "$out/sys/devices/virtual/rfkill/rfkill1" \
       "$out/sys/devices/system/cpu" \
       "$out/sys/devices/platform/waycompose-input/input/input0/id" \
       "$out/sys/devices/platform/waycompose-input/input/input0/capabilities" \
@@ -602,6 +612,9 @@ let
       "$out/etc/systemd/user/sockets.target.wants" \
       "$out/etc/systemd/user/default.target.wants" \
       "$out/etc/systemd/user/pipewire.service.wants" \
+      "$out/etc/systemd/user/pipewire.socket.d" \
+      "$out/etc/systemd/user/pipewire.service.d" \
+      "$out/etc/systemd/user/wireplumber.service.d" \
       "$out/etc/systemd/user/pipewire-pulse.socket.d" \
       "$out/etc/systemd/user/pipewire-pulse.service.d" \
       "$out/etc/systemd/user/org.gnome.Shell@.service.d" \
@@ -614,6 +627,7 @@ let
       "$out/run/dbus" "$out/run/cups" "$out/run/log/journal" "$out/run/udev/data" "$out/run/systemd/system" "$out/run/waycompose-host" \
       "$out/run/current-system/sw/bin" "$out/run/wrappers/bin" \
       "$out/var/lib/AccountsService/users" "$out/var/lib/AccountsService/icons" \
+      "$out/var/lib/systemd/linger" \
       "$out/var/lib/upower" "$out/var/lib/polkit-1" "$out/var/log" \
       "$out/tmp" "$out/var/tmp"
 
@@ -627,14 +641,14 @@ let
 
     # DRM primary (226:0) + render (226:128) PCI sysfs identity for libdrm / Mesa Zink / Mutter / logind.
     pci="$out/sys/devices/pci0000:00/0000:00:02.0"
-    printf '0x1af4\n' > "$pci/vendor"
-    printf '0x1050\n' > "$pci/device"
-    printf '0x1af4\n' > "$pci/subsystem_vendor"
-    printf '0x1050\n' > "$pci/subsystem_device"
+    printf '0x106b\n' > "$pci/vendor"
+    printf '0x0064\n' > "$pci/device"
+    printf '0x106b\n' > "$pci/subsystem_vendor"
+    printf '0x0064\n' > "$pci/subsystem_device"
     printf '0x030000\n' > "$pci/class"
     printf '0x00\n' > "$pci/revision"
     printf '1\n' > "$pci/boot_vga"
-    printf 'DRIVER=svdrm\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1050\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
+    printf 'DRIVER=svdrm\nPCI_ID=106B:0064\nPCI_SUBSYS_ID=106B:0064\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
     printf '226:0\n' > "$pci/drm/card0/dev"
     printf 'MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n' > "$pci/drm/card0/uevent"
     printf 'connected\n' > "$pci/drm/card0/card0-Virtual-1/status"
@@ -711,6 +725,54 @@ let
     ln -s ../../devices/platform/waycompose-input/input/input1 "$out/sys/class/input/input1"
     ln -s ../../devices/platform/waycompose-input/input/input1/event1 "$out/sys/class/input/event1"
 
+    # Virtual Apple Silicon display backlight sysfs (live reads/writes intercepted by hl_container.c).
+    bl_plat="$out/sys/devices/platform/apple-panel-bl"
+    bl="$bl_plat/backlight/apple-panel-bl"
+    ln -s ../../../devices/platform/apple-panel-bl "$out/sys/bus/platform/devices/apple-panel-bl"
+    ln -s ../../../bus/platform "$bl_plat/subsystem"
+    printf 'DRIVER=apple-panel-bl\nMODALIAS=platform:apple-panel-bl\n' > "$bl_plat/uevent"
+    printf '750\n' > "$bl/brightness"
+    printf '750\n' > "$bl/actual_brightness"
+    printf '1000\n' > "$bl/max_brightness"
+    printf '0\n' > "$bl/bl_power"
+    printf 'raw\n' > "$bl/type"
+    printf 'DEVTYPE=backlight\nSUBSYSTEM=backlight\n' > "$bl/uevent"
+    ln -s ../.. "$bl/device"
+    ln -s ../../../../../class/backlight "$bl/subsystem"
+    ln -s ../../devices/platform/apple-panel-bl/backlight/apple-panel-bl "$out/sys/class/backlight/apple-panel-bl"
+
+    # Virtual /dev/rfkill misc char device (10:242) sysfs so gsd-rfkill's
+    # libgudev query_by_subsystem_and_name("misc", "rfkill") discovers and opens
+    # hl's virtual /dev/rfkill device, enabling Bluetooth & Airplane Mode toggles.
+    rfk_misc="$out/sys/devices/virtual/misc/rfkill"
+    printf '10:242\n' > "$rfk_misc/dev"
+    printf 'MAJOR=10\nMINOR=242\nDEVNAME=rfkill\n' > "$rfk_misc/uevent"
+    ln -s ../../../../class/misc "$rfk_misc/subsystem"
+    ln -s ../../devices/virtual/misc/rfkill "$out/sys/class/misc/rfkill"
+    ln -s ../../devices/virtual/misc/rfkill "$out/sys/dev/char/10:242"
+
+    rfk0="$out/sys/devices/virtual/rfkill/rfkill0"
+    printf 'waycompose-wlan\n' > "$rfk0/name"
+    printf 'wlan\n' > "$rfk0/type"
+    printf '0\n' > "$rfk0/index"
+    printf '0\n' > "$rfk0/soft"
+    printf '0\n' > "$rfk0/hard"
+    printf '1\n' > "$rfk0/state"
+    printf 'RFKILL_NAME=waycompose-wlan\nRFKILL_TYPE=wlan\nRFKILL_STATE=1\n' > "$rfk0/uevent"
+    ln -s ../../../../class/rfkill "$rfk0/subsystem"
+    ln -s ../../devices/virtual/rfkill/rfkill0 "$out/sys/class/rfkill/rfkill0"
+
+    rfk1="$out/sys/devices/virtual/rfkill/rfkill1"
+    printf 'waycompose-bluetooth\n' > "$rfk1/name"
+    printf 'bluetooth\n' > "$rfk1/type"
+    printf '1\n' > "$rfk1/index"
+    printf '0\n' > "$rfk1/soft"
+    printf '0\n' > "$rfk1/hard"
+    printf '1\n' > "$rfk1/state"
+    printf 'RFKILL_NAME=waycompose-bluetooth\nRFKILL_TYPE=bluetooth\nRFKILL_STATE=1\n' > "$rfk1/uevent"
+    ln -s ../../../../class/rfkill "$rfk1/subsystem"
+    ln -s ../../devices/virtual/rfkill/rfkill1 "$out/sys/class/rfkill/rfkill1"
+
     # Keep complete ARM64 Linux ELF closure referenced in the store.
     cp ${closure}/store-paths "$out/store-paths"
     ln -s ${guestApps.glibc}/lib/ld-linux-aarch64.so.1 "$out/lib/ld-linux-aarch64.so.1"
@@ -729,6 +791,130 @@ let
     ${hlContainerTools}/bin/wc-touchid-keyring unlock "$@" | /run/wrappers/bin/gnome-keyring-daemon --unlock --components=secrets,pkcs11,ssh
     EOF
     chmod +x "$out/usr/bin/wc-gnome-keyring-unlock-touchid"
+    cat > "$out/usr/bin/waycompose-toggle-full-shell" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    mode="''${1:-toggle}"
+    case "$mode" in
+      on|off|toggle) ;;
+      *)
+        echo "usage: waycompose-toggle-full-shell [on|off|toggle]" >&2
+        exit 2
+        ;;
+    esac
+    uid=$(id -u)
+    for holes in "''${WC_HOLES_SOCKET:-}" "/run/waycompose-host/wayland-0.holes" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.holes"; do
+      if [[ -n "$holes" && -S "$holes" ]]; then
+        printf '{"cmd":"set_sole_wm","target":"gnome","mode":"%s"}\n' "$mode" \
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes"
+        exit 0
+      fi
+    done
+    for ctrl in "''${WC_CONTROL_SOCKET:-}" "/run/waycompose-host/wayland-0.control" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.control"; do
+      if [[ -n "$ctrl" && -S "$ctrl" ]]; then
+        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl"
+        exit 0
+      fi
+    done
+    echo "waycompose-toggle-full-shell: compositor holes/control socket not found" >&2
+    exit 1
+    EOF
+    chmod +x "$out/usr/bin/waycompose-toggle-full-shell"
+    cat > "$out/usr/bin/waycompose-toggle-macos-decorations" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    mode="''${1:-toggle}"
+    case "$mode" in
+      on|off|toggle) ;;
+      *)
+        echo "usage: waycompose-toggle-macos-decorations [on|off|toggle]" >&2
+        exit 2
+        ;;
+    esac
+    uid=$(id -u)
+    for sock in \
+      "''${WC_BRIDGE_SOCKET:-}" \
+      "''${XDG_RUNTIME_DIR:-/run/user/$uid}/gnome-window-bridge.sock" \
+      "$HOME/Library/Caches/waycompose/session-$uid/gnome/gnome-window-bridge.sock"; do
+      if [[ -n "$sock" && -S "$sock" ]]; then
+        printf '{"cmd":"set_macos_decorations","mode":"%s"}\n' "$mode" \
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock"
+        exit 0
+      fi
+    done
+    echo "waycompose-toggle-macos-decorations: window bridge socket not found" >&2
+    exit 1
+    EOF
+    chmod +x "$out/usr/bin/waycompose-toggle-macos-decorations"
+    cat > "$out/usr/bin/wc-webkit-browser" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    has_sock=0
+    for arg in "$@"; do
+      case "$arg" in
+        --wayland-socket|--wayland-socket=*) has_sock=1; break ;;
+      esac
+    done
+    if [[ "$has_sock" == "1" ]]; then
+      exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
+    fi
+    uid=$(id -u)
+    sock=""
+    for cand in "''${WC_HOST_GNOME_SOCKET:-}" "$HOME/Library/Caches/waycompose/session-$uid/gnome/runtime/wayland-0" "''${XDG_RUNTIME_DIR:-/run/user/$uid}/wayland-0"; do
+      if [[ -n "$cand" && -S "$cand" ]]; then
+        sock="$cand"
+        break
+      fi
+    done
+    if [[ -n "$sock" ]]; then
+      exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$sock" "$@"
+    fi
+    exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
+    EOF
+    chmod +x "$out/usr/bin/wc-webkit-browser"
+    cat > "$out/usr/bin/waycompose-gnome-logout" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set +e
+    uid=$(id -u)
+    user="''${USER:-$(id -un 2>/dev/null || echo user)}"
+    runtime="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
+    for bridge_sock in \
+      "''${WC_BRIDGE_SOCKET:-}" \
+      "$runtime/gnome-window-bridge.sock" \
+      "$HOME/Library/Caches/waycompose/session-$uid/gnome/gnome-window-bridge.sock"; do
+      if [[ -n "$bridge_sock" && -S "$bridge_sock" ]]; then
+        if [[ -n "''${WC_SESSION_ID:-}" ]]; then
+          printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID" \
+            | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+        else
+          printf '{"cmd":"session_logout"}\n' \
+            | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+        fi
+        break
+      fi
+    done
+    if [[ -e "/var/lib/systemd/linger/$user" ]]; then
+      ${guestApps.systemd}/bin/systemctl --user --no-block stop graphical-session.target >/dev/null 2>&1 || true
+    else
+      ${guestApps.systemd}/bin/systemctl --user --no-block stop gnome-session.target >/dev/null 2>&1 || true
+      ${guestApps.systemd}/bin/systemctl --user --no-block exit >/dev/null 2>&1 || true
+    fi
+    exit 0
+    EOF
+    chmod +x "$out/usr/bin/waycompose-gnome-logout"
+    cat > "$out/usr/bin/waycompose-touchid-demo" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    echo "Waycompose Touch ID Demo (fprintd-verify)"
+    echo "Place your finger on the Touch ID sensor when prompted..."
+    echo
+    /usr/bin/fprintd-verify "$@"
+    rc=$?
+    echo
+    echo "Exit status: $rc"
+    read -r -p "Press Enter to close..." _
+    exit "$rc"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-touchid-demo"
     ln -s ${guestApps.coreutils}/bin/env "$out/usr/bin/env"
     ln -s ${guestApps.coreutils}/bin/echo "$out/bin/echo"
     ln -s ${guestApps.coreutils}/bin/true "$out/bin/true"
@@ -824,6 +1010,8 @@ let
             this._displaySignals = [];
             this._wsSignals = [];
             this._overviewSignals = [];
+            this._stageSignals = [];
+            this._layoutSignals = [];
             this._dbusSubId = 0;
             this._wmExport = null;
             this._wmNameId = 0;
@@ -856,6 +1044,20 @@ let
                 Main.overview.connect('hiding', () => this._pushAllTracked()),
                 Main.overview.connect('hidden', () => this._pushAllTracked()),
             );
+
+            // Upstream GNOME Shell 50 marks layoutManager.uiGroup with
+            // set_no_layout(true) while UiActor overrides preferred size from
+            // global.stage.width/height, so dynamic KMS hotplug resizes leave
+            // uiGroup (and #overviewGroup's #222 background bound to it) stuck
+            // at the boot resolution unless relayout is queued on stage resize.
+            this._stageSignals.push(
+                global.stage.connect('notify::width', () => this._syncStageLayout()),
+                global.stage.connect('notify::height', () => this._syncStageLayout()),
+            );
+            this._layoutSignals.push(
+                Main.layoutManager.connect('monitors-changed', () => this._syncStageLayout()),
+            );
+            this._syncStageLayout();
 
             this._wmExport = Gio.DBusExportedObject.wrapJSObject(WM_DBUS_XML, {
                 ActivateWindow: appId => this._activateWindow(appId),
@@ -907,6 +1109,14 @@ let
             for (const id of this._overviewSignals)
                 Main.overview.disconnect(id);
             this._overviewSignals = [];
+
+            for (const id of this._stageSignals)
+                global.stage.disconnect(id);
+            this._stageSignals = [];
+
+            for (const id of this._layoutSignals)
+                Main.layoutManager.disconnect(id);
+            this._layoutSignals = [];
 
             if (this._dbusSubId) {
                 Gio.DBus.session.signal_unsubscribe(this._dbusSubId);
@@ -1067,6 +1277,15 @@ let
                 this._sendWindowState(win, entry.appId);
         }
 
+        _syncStageLayout() {
+            if (Main.layoutManager?.uiGroup)
+                Main.layoutManager.uiGroup.queue_relayout();
+            Main.layoutManager?.overviewGroup?.queue_relayout();
+            Main.layoutManager?.screenShieldGroup?.queue_relayout();
+            Main.layoutManager?.screenTransition?.queue_relayout();
+            global.stage?.queue_relayout();
+        }
+
         _activateWindow(appId) {
             if (typeof appId !== 'string' || appId.length === 0)
                 return false;
@@ -1129,6 +1348,157 @@ let
         "${guestApps.firefox}/share/applications/firefox.desktop" \
         > "$out/usr/share/waycompose/applications/firefox.desktop"
     fi
+    cat > "$out/usr/share/waycompose/applications/waycompose-macos-apps-manager.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=macOS Apps Manager
+    Name[ar]=مدير تطبيقات macOS
+    Name[cs]=Správce aplikací macOS
+    Name[de]=macOS-App-Manager
+    Name[es]=Gestor de apps de macOS
+    Name[fr]=Gestionnaire d'apps macOS
+    Name[hi]=macOS ऐप प्रबंधक
+    Name[it]=Gestore app macOS
+    Name[ja]=macOSアプリマネージャー
+    Name[ko]=macOS 앱 관리자
+    Name[nl]=macOS-appbeheerder
+    Name[pl]=Menedżer aplikacji macOS
+    Name[pt_BR]=Gerenciador de apps macOS
+    Name[ru]=Диспетчер приложений macOS
+    Name[sv]=macOS-apphanterare
+    Name[th]=ตัวจัดการแอป macOS
+    Name[tr]=macOS Uygulama Yöneticisi
+    Name[uk]=Диспетчер програм macOS
+    Name[vi]=Trình quản lý ứng dụng macOS
+    Name[zh_CN]=macOS 应用管理器
+    Name[zh_TW]=macOS 應用程式管理員
+    Comment=View, manage, and quit running or background macOS applications
+    Exec=${guestApps.dbus}/bin/dbus-send --session --type=method_call --dest=org.waycompose.MacWindowBridge /org/waycompose/MacWindowBridge org.waycompose.MacWindowBridge.ShowAppsManager
+    Icon=utilities-system-monitor
+    Categories=System;Utility;
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-touchid-demo.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Touch ID Demo
+    Name[ar]=تجربة Touch ID
+    Name[cs]=Ukázka Touch ID
+    Name[de]=Touch ID-Demo
+    Name[es]=Demo de Touch ID
+    Name[fr]=Démo Touch ID
+    Name[hi]=Touch ID डेमो
+    Name[it]=Demo Touch ID
+    Name[ja]=Touch ID デモ
+    Name[ko]=Touch ID 데모
+    Name[nl]=Touch ID-demo
+    Name[pl]=Demo Touch ID
+    Name[pt_BR]=Demonstração do Touch ID
+    Name[ru]=Демо Touch ID
+    Name[sv]=Touch ID-demo
+    Name[th]=สาธิต Touch ID
+    Name[tr]=Touch ID Demosu
+    Name[uk]=Демо Touch ID
+    Name[vi]=Demo Touch ID
+    Name[zh_CN]=Touch ID 演示
+    Name[zh_TW]=Touch ID 示範
+    Comment=Verify your fingerprint with macOS Touch ID via fprintd-verify
+    Exec=${guestApps.gnome-console}/bin/kgx -e /usr/bin/waycompose-touchid-demo
+    Icon=fingerprint
+    Categories=System;Utility;Security;
+    Terminal=false
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-toggle-full-shell.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Toggle Full Shell Mode
+    Name[ar]=تبديل وضع الصدفة الكاملة
+    Name[cs]=Přepnout celoobrazovkový režim shellu
+    Name[de]=Vollbild-Shell-Modus umschalten
+    Name[es]=Alternar modo de shell completo
+    Name[fr]=Basculer en mode shell plein écran
+    Name[hi]=पूर्ण शेल मोड टॉगल करें
+    Name[it]=Attiva/disattiva modalità shell completa
+    Name[ja]=フルシェルモードを切り替え
+    Name[ko]=전체 셸 모드 전환
+    Name[nl]=Volledige shell-modus schakelen
+    Name[pl]=Przełącz tryb pełnej powłoki
+    Name[pt_BR]=Alternar modo shell completo
+    Name[ru]=Переключить полноэкранный режим оболочки
+    Name[sv]=Växla fullskärmsskal-läge
+    Name[th]=สลับโหมดเชลล์เต็มหน้าจอ
+    Name[tr]=Tam Kabuk Modunu Değiştir
+    Name[uk]=Перемкнути повноекранний режим оболонки
+    Name[vi]=Chuyển đổi chế độ toàn màn hình
+    Name[zh_CN]=切换全屏桌面模式
+    Name[zh_TW]=切換全螢幕桌面模式
+    Comment=Toggle borderless full-screen Sole-WM shell mode on the current macOS Desktop Space
+    Exec=/usr/bin/waycompose-toggle-full-shell toggle
+    Icon=view-fullscreen
+    Categories=System;Utility;
+    Terminal=false
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-toggle-macos-decorations.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Toggle macOS Window Decorations
+    Name[ar]=تبديل إطارات نوافذ macOS
+    Name[cs]=Přepnout dekorace oken macOS
+    Name[de]=macOS-Fensterdekorationen umschalten
+    Name[es]=Alternar decoraciones de ventanas de macOS
+    Name[fr]=Basculer les décorations de fenêtres macOS
+    Name[hi]=macOS विंडो सजावट टॉगल करें
+    Name[it]=Attiva/disattiva decorazioni finestre macOS
+    Name[ja]=macOS ウィンドウ装飾を切り替え
+    Name[ko]=macOS 창 장식 전환
+    Name[nl]=macOS-vensterdecoraties schakelen
+    Name[pl]=Przełącz dekoracje okien macOS
+    Name[pt_BR]=Alternar decorações de janela do macOS
+    Name[ru]=Переключить оформление окон macOS
+    Name[sv]=Växla fönsterdekorationer för macOS
+    Name[th]=สลับการตกแต่งหน้าต่าง macOS
+    Name[tr]=macOS Pencere Süslemelerini Değiştir
+    Name[uk]=Перемкнути оформлення вікон macOS
+    Name[vi]=Chuyển đổi viền cửa sổ macOS
+    Name[zh_CN]=切换 macOS 窗口装饰
+    Name[zh_TW]=切換 macOS 視窗裝飾
+    Comment=Toggle native macOS titlebars and window decorations on proxied macOS windows
+    Exec=/usr/bin/waycompose-toggle-macos-decorations toggle
+    Icon=preferences-system-windows
+    Categories=System;Utility;
+    Terminal=false
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-webkit-browser.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Safari WebKit (Native Wayland)
+    Name[ar]=Safari WebKit (Wayland أصلي)
+    Name[cs]=Safari WebKit (nativní Wayland)
+    Name[de]=Safari WebKit (Natives Wayland)
+    Name[es]=Safari WebKit (Wayland nativo)
+    Name[fr]=Safari WebKit (Wayland natif)
+    Name[hi]=Safari WebKit (नेटिव Wayland)
+    Name[it]=Safari WebKit (Wayland nativo)
+    Name[ja]=Safari WebKit（ネイティブ Wayland）
+    Name[ko]=Safari WebKit (네이티브 Wayland)
+    Name[nl]=Safari WebKit (Native Wayland)
+    Name[pl]=Safari WebKit (natywny Wayland)
+    Name[pt_BR]=Safari WebKit (Wayland nativo)
+    Name[ru]=Safari WebKit (нативный Wayland)
+    Name[sv]=Safari WebKit (inbyggt Wayland)
+    Name[th]=Safari WebKit (Wayland เนทีฟ)
+    Name[tr]=Safari WebKit (Yerel Wayland)
+    Name[uk]=Safari WebKit (нативний Wayland)
+    Name[vi]=Safari WebKit (Wayland gốc)
+    Name[zh_CN]=Safari WebKit（原生 Wayland）
+    Name[zh_TW]=Safari WebKit（原生 Wayland）
+    Comment=Native macOS WebKit browser rendering directly into GNOME Wayland
+    Exec=/usr/bin/wc-webkit-browser %u
+    Icon=web-browser
+    StartupWMClass=org.waycompose.WebKitBrowser
+    Categories=Network;WebBrowser;
+    MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+    Terminal=false
+    EOF
 
     # gnome-extensions talks to the separate org.gnome.Shell.Extensions
     # service. Starting Adwaita during bus activation requires a working GTK
@@ -1183,6 +1553,8 @@ let
 
     let bundleId = "";
     let appPath = "";
+    let mode = null;
+    let callerVpidOverride = null;
     let socketOverride = null;
     let waylandOverride = null;
     let verbose = false;
@@ -1194,6 +1566,8 @@ let
       if (a === "--") positionalOnly = true;
       else if (a === "--bundle-id" && i + 1 < ARGV.length) bundleId = ARGV[++i];
       else if (a === "--app-path" && i + 1 < ARGV.length) appPath = ARGV[++i];
+      else if (a === "--mode" && i + 1 < ARGV.length) mode = ARGV[++i];
+      else if (a === "--caller-vpid" && i + 1 < ARGV.length) callerVpidOverride = Number.parseInt(ARGV[++i], 10);
       else if (a === "--socket" && i + 1 < ARGV.length) socketOverride = ARGV[++i];
       else if (a === "--wayland-display" && i + 1 < ARGV.length) waylandOverride = ARGV[++i];
       else if (a === "--verbose" || a === "-v") verbose = true;
@@ -1202,6 +1576,9 @@ let
     if (!appPath) {
       printerr("wc-macos-app-launch: missing required --app-path");
       imports.system.exit(2);
+    }
+    if (mode === "passthrough" && appPath.endsWith(".app") && bundleId && !bundleId.startsWith("drm-hole-punch:")) {
+      bundleId = "drm-hole-punch:" + bundleId;
     }
     const candidates = [
       socketOverride,
@@ -1215,6 +1592,11 @@ let
       imports.system.exit(1);
     }
     const waylandDisplay = waylandOverride ?? (GLib.getenv("WAYLAND_DISPLAY") || "");
+    const envVpid = Number.parseInt(GLib.getenv("HL_CALLER_VPID") || "", 10);
+    const selfVpid = new Gio.Credentials().get_unix_pid();
+    const callerVpid = Number.isFinite(callerVpidOverride)
+      ? callerVpidOverride
+      : (Number.isFinite(envVpid) && envVpid > 0 ? envVpid : selfVpid);
     const enc = new TextEncoder();
     const parts = [];
     const pushU16 = v => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v, true); parts.push(b); };
@@ -1222,7 +1604,7 @@ let
     const pushU32 = v => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v, true); parts.push(b); };
     const pushStr = s => { const bytes = enc.encode(s); pushU32(bytes.length); parts.push(bytes); };
     pushU16(64); // OP_MACOS_LAUNCH_APP
-    pushI32(Number.parseInt(GLib.getenv("HL_CALLER_VPID") || "0", 10) || 0);
+    pushI32(callerVpid);
     pushStr(bundleId);
     pushStr(appPath);
     pushStr(waylandDisplay);
@@ -1475,22 +1857,21 @@ let
     TimeoutStopSec=3s
     EOF
 
-    # Propagate host macOS PulseAudio socket/cookie to systemd --user and D-Bus
-    # activation environments before PipeWire, GNOME Shell, gsd-sound, and
-    # gnome-control-center start.
+    # Propagate host macOS audio, dictation, and session variables to systemd --user
+    # and D-Bus activation environments before PipeWire, GNOME Shell, gsd-sound,
+    # and gnome-control-center start.
     cat > "$out/usr/lib/systemd/user/waycompose-pulse-env.service" <<'EOF'
     [Unit]
-    Description=Propagate macOS PulseAudio Environment to systemd and D-Bus
+    Description=Propagate macOS Session Audio & Dictation Environment to systemd and D-Bus
     DefaultDependencies=no
     Requires=dbus.socket
     After=dbus.socket dbus.service
     Before=pipewire.service wireplumber.service gnome-session-pre.target graphical-session-pre.target
-    ConditionPathExists=%t/pulse/native
 
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c '${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in WC_SESSION_ID WC_HOST_GNOME_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
     EOF
 
     # Enable core user session sockets, PulseAudio env propagation, and WirePlumber.
@@ -1507,6 +1888,15 @@ let
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/pipewire.service.wants/wireplumber.service"
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/default.target.wants/wireplumber.service"
     fi
+
+    # Skip container PipeWire/WirePlumber when host native macOS PipeWire
+    # (WC_AUDIO_BACKEND=pipewire) is bind-mounted at %t/pipewire-0.
+    for unit in pipewire.socket pipewire.service wireplumber.service; do
+      cat > "$out/etc/systemd/user/$unit.d/10-host-pipewire-guard.conf" <<'EOF'
+    [Unit]
+    ConditionPathExists=!%t/.wc-host-pipewire
+    EOF
+    done
 
     # Prevent pipewire-pulse from ever binding over host macOS PulseAudio at %t/pulse/native.
     for unit in pipewire-pulse.socket pipewire-pulse.service; do
@@ -1533,6 +1923,11 @@ let
     [Service]
     ExecStart=
     ExecStart=${guestApps.gnome-shell}/bin/gnome-shell --mode=waycompose
+    ExecStopPost=-/usr/bin/waycompose-gnome-logout
+    EOF
+    cat > "$out/etc/systemd/user/org.gnome.Shell@wayland.service.d/01-waycompose-logout.conf" <<'EOF'
+    [Service]
+    ExecStopPost=-/usr/bin/waycompose-gnome-logout
     EOF
 
     cat > "$out/usr/bin/wc-logind-session.mjs" <<'EOF'
@@ -1872,11 +2267,11 @@ let
       session="$HOME/Library/Caches/waycompose/session-$uid"
 
       if [[ "''${HL_GNOME_HEADLESS:-0}" != "1" ]]; then
-        ${sessionServices}/bin/wc-macos-session-services --ensure
+        [[ -f "$session/ready" ]] || ${sessionServices}/bin/wc-macos-session-services --ensure
         [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
           echo 'Hyper Linux native session services are not ready' >&2; exit 1;
         }
-        ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+        [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
         [[ -S "$session/wayland-0" && -S "$session/sv-gpu" ]] || {
           echo 'Hyper Linux Wayland/GPU endpoints are not ready' >&2; exit 1;
         }
@@ -1893,12 +2288,15 @@ let
       gnome_runtime="$gnome_root/runtime"
       mgr_sock="$gnome_root/wc-hl-gnome.mgr.sock"
       bridge_sock="$gnome_root/gnome-window-bridge.sock"
+      wc_session_id="waycompose-gnome-$$"
+      export WC_SESSION_ID="$wc_session_id"
       gnome_res="''${HL_GNOME_RES:-1280x800}"
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
       mkdir -p "$gnome_root"/{run/dbus,run/cups,run/log/journal,tmp,shm,runtime,var/lib,var/log,binfmt} \
+               "$gnome_runtime/dictation-api" \
                "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
                "$gnome_runtime/systemd/user/org.gnome.Shell@wayland.service.d"
-      chmod 700 "$gnome_runtime" 2>/dev/null || true
+      chmod 700 "$gnome_runtime" "$gnome_runtime/dictation-api" 2>/dev/null || true
 
       kms_mode=1
       if [[ "''${HL_GNOME_HEADLESS:-0}" == "1" || "''${HL_GNOME_KMS:-1}" == "0" ]]; then
@@ -1929,10 +2327,13 @@ let
             "$gnome_root/run/waycompose-session-id" \
             "$gnome_root/run/waycompose-systemd1-ready" \
             "$gnome_root/run/dbus/system_bus_socket" \
+            "$gnome_root/run/dbus/.hw-dbus-ready" \
             "$gnome_root/run/cups/cups.sock" \
+            "$gnome_root/run/dictation-focus.sock" \
             "$gnome_root/tmp/.X11-unix/X0" "$gnome_root/tmp/.X0-lock" \
             "$gnome_runtime/bus" \
             "$gnome_runtime/wayland-0" "$gnome_runtime/wayland-0.lock" \
+            "$gnome_runtime/.wc-host-pipewire" \
             "$gnome_runtime/pipewire-0" "$gnome_runtime/pipewire-0.lock" \
             "$gnome_runtime/pipewire-0-manager" "$gnome_runtime/pipewire-0-manager.lock"
 
@@ -1965,6 +2366,18 @@ let
         local status=$?
         set +e
         trap - EXIT INT TERM
+        # Notify wc-macos-window-bridge of session logout so session-launched
+        # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
+        if [[ -S "$bridge_sock" ]]; then
+          /usr/bin/perl -MIO::Socket::UNIX -e '
+            my ($sock, $sid) = @ARGV;
+            alarm 2;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock, Timeout => 2) or exit 0;
+            print $s qq({"cmd":"session_logout","session_id":"$sid"}\n);
+            my $_reply = <$s>;
+            close $s;
+          ' "$bridge_sock" "$wc_session_id" >/dev/null 2>&1 || true
+        fi
         # Unlink the session-scoped TCC helper socket early so wc-macos-hw-helper
         # exits immediately via kqueue EVFILT_VNODE.
         unlink "$gnome_root/run/hw-sidecar.sock" 2>/dev/null || true
@@ -2014,6 +2427,7 @@ let
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
       export CUPS_SERVER="/run/cups/cups.sock"
+      export DICTATION_API_HOME="/run/user/$uid/dictation-api"
       export SHELL=/bin/bash
       export USER="$user" LOGNAME="$user"
       export GST_PLUGIN_SYSTEM_PATH_1_0="${gnomeGstPluginPath}"
@@ -2022,6 +2436,13 @@ let
         export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
       else
         unset PULSE_SERVER PULSE_COOKIE
+      fi
+      if [[ -S "$session/pipewire-0" ]]; then
+        printf '1\n' > "$gnome_runtime/.wc-host-pipewire"
+        export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
+        export PIPEWIRE_REMOTE="pipewire-0"
+      else
+        rm -f "$gnome_runtime/.wc-host-pipewire"
       fi
       [[ -S "$session/wayland-0.prime" ]] && export WC_HL_PRIME="$session/wayland-0.prime"
       [[ -S "$session/sv-gpu.relay" ]] && export WC_HL_RELAY="$session/sv-gpu.relay"
@@ -2052,45 +2473,98 @@ let
 
       # Own bus names before Shell initializes its NMClient, BlueZ, and GeoClue2 proxies.
       # Sync the lightweight TCC sidecar .app into a stable Application Support
-      # path on macOS keyed on a semantic revision (never a Nix store path) so
-      # Location & Bluetooth grants persist across rebuilds.
-      hw_dbus_env=()
+      # path on macOS and sign it with a persistent per-user local certificate
+      # (`signing.pem`) so designated requirements use `certificate root`/`certificate leaf`
+      # instead of ad-hoc `cdhash`, preserving TCC grants permanently across updates.
+      hw_dbus_env=(
+        "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
+      )
       hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
       if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
         hw_helper_dir="$HOME/Library/Application Support/Waycompose"
         hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
-        hw_helper_rev="hw-helper-v2"
+        hw_helper_pem="$hw_helper_dir/signing.pem"
+        hw_helper_rev="hw-helper-v4"
         hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
-        if [[ -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" && ! -f "$hw_helper_rev_file" ]]; then
-          mkdir -p "$hw_helper_dir"
-          printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
-        elif [[ ! -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" || "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
-          mkdir -p "$hw_helper_dir"
+        mkdir -p "$hw_helper_dir"
+        if [[ ! -s "$hw_helper_pem" ]]; then
+          hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
+          chmod 700 "$hw_helper_tmp_dir"
+          cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
+      [req]
+      distinguished_name = dn
+      x509_extensions = v3_codesign
+      prompt = no
+
+      [dn]
+      CN = Waycompose Local Code Signing
+
+      [v3_codesign]
+      basicConstraints = critical,CA:false
+      keyUsage = critical,digitalSignature
+      extendedKeyUsage = critical,codeSigning
+      OPENSSL_EOF
+          if /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -days 36500 \
+            -config "$hw_helper_tmp_dir/openssl.cnf" -extensions v3_codesign \
+            -keyout "$hw_helper_tmp_dir/key.pem" -out "$hw_helper_tmp_dir/cert.pem" >/dev/null 2>&1; then
+            (
+              umask 077
+              cat "$hw_helper_tmp_dir/key.pem" "$hw_helper_tmp_dir/cert.pem" > "$hw_helper_tmp_dir/signing.pem"
+              chmod 600 "$hw_helper_tmp_dir/signing.pem"
+              mv -f "$hw_helper_tmp_dir/signing.pem" "$hw_helper_pem"
+            )
+          else
+            echo "darwin-subsystem-linux-gnome: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
+          fi
+          rm -rf "$hw_helper_tmp_dir"
+        fi
+        hw_helper_needs_install=0
+        if [[ ! -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" ]]; then
+          hw_helper_needs_install=1
+        elif [[ "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
+          hw_helper_needs_install=1
+        elif ! grep -q 'NSCameraUsageDescription' "$hw_helper_app/Contents/Info.plist" 2>/dev/null; then
+          hw_helper_needs_install=1
+        else
+          hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+          if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+            hw_helper_needs_install=1
+          fi
+        fi
+        if [[ "$hw_helper_needs_install" == "1" ]]; then
           if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
             chmod -R u+w "$hw_helper_app" 2>/dev/null || true
             find "$hw_helper_app" -depth -delete
           fi
           cp -R "$hw_helper_src" "$hw_helper_app"
           chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-          printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+          if [[ -s "$hw_helper_pem" ]]; then
+            ${native.rcodesign}/bin/rcodesign sign --timestamp-url none --pem-file "$hw_helper_pem" "$hw_helper_app"
+            hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+            if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+              echo "darwin-subsystem-linux-gnome: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
+            else
+              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+            fi
+          else
+            printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+          fi
         fi
-        hw_dbus_env=(
+        hw_dbus_env+=(
           "WC_HW_HELPER_APP=$hw_helper_app"
           "WC_HW_HELPER_SOCKET=$gnome_root/run/hw-sidecar.sock"
         )
       fi
       hw_log="$gnome_root/hl-gnome-hw-dbus.log"
       : > "$hw_log"
-      if [[ ''${#hw_dbus_env[@]} -gt 0 ]]; then
-        env "''${hw_dbus_env[@]}" \
-          ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$gnome_root/run/dbus/system_bus_socket" \
-          --cups-socket "$gnome_root/run/cups/cups.sock" >"$hw_log" 2>&1 &
-      else
+      env "''${hw_dbus_env[@]}" \
         ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$gnome_root/run/dbus/system_bus_socket" \
-          --cups-socket "$gnome_root/run/cups/cups.sock" >"$hw_log" 2>&1 &
-      fi
+        --system-bus "$gnome_root/run/dbus/system_bus_socket" \
+        --cups-socket "$gnome_root/run/cups/cups.sock" \
+        --dictation-endpoint "$gnome_runtime/dictation-api" \
+        --dictation-session-bus "$gnome_runtime/bus" \
+        --dictation-focus-socket "$gnome_root/run/dictation-focus.sock" \
+        --no-login1 >"$hw_log" 2>&1 &
       hw_dbus_pid=$!
       for _ in $(seq 1 100); do
         grep -qx ready "$hw_log" && break
@@ -2181,8 +2655,14 @@ let
       guest_mgr_sock="/run/waycompose-host/wc-hl-gnome.mgr.sock"
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
+        "WC_SESSION_ID=$wc_session_id"
+        "WC_HOST_GNOME_SOCKET=$gnome_runtime/wayland-0"
+        "WC_HOLES_SOCKET=$session/wayland-0.holes"
+        "WC_CONTROL_SOCKET=$session/wayland-0.control"
+        "WC_BRIDGE_SOCKET=$bridge_sock"
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
         "CUPS_SERVER=/run/cups/cups.sock"
+        "DICTATION_API_HOME=/run/user/$uid/dictation-api"
         "SHELL=/bin/bash"
         "USER=$user"
         "LOGNAME=$user"
@@ -2192,6 +2672,12 @@ let
         systemd_env_args+=(
           "PULSE_SERVER=unix:/run/user/$uid/pulse/native"
           "PULSE_COOKIE=/run/user/$uid/pulse/cookie"
+        )
+      fi
+      if [[ -S "$session/pipewire-0" ]]; then
+        systemd_env_args+=(
+          "PIPEWIRE_RUNTIME_DIR=/run/user/$uid"
+          "PIPEWIRE_REMOTE=pipewire-0"
         )
       fi
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
@@ -2257,14 +2743,23 @@ let
       # GNOME's container session D-Bus ($gnome_runtime/bus).
       if [[ "''${HL_GNOME_HEADLESS:-0}" != "1" ]]; then
         (
+          trap - EXIT INT TERM
           for _ in $(seq 1 200); do [[ -S "$gnome_runtime/wayland-0" ]] && break; sleep 0.1; done
           if [[ -S "$gnome_runtime/wayland-0" ]]; then
-            exec env "WC_HW_SIDECAR_SOCKET=$gnome_root/run/hw-sidecar.sock" \
+            bridge_extra_args=()
+            if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
+              bridge_extra_args+=(--dictation-focus-socket "$gnome_root/run/dictation-focus.sock")
+            fi
+            exec env \
+              "WC_SESSION_ID=$wc_session_id" \
+              "WC_HW_SIDECAR_SOCKET=$gnome_root/run/hw-sidecar.sock" \
+              "WC_DICTATION_FOCUS_SOCKET=$gnome_root/run/dictation-focus.sock" \
               ${hlContainerTools}/bin/wc-macos-window-bridge \
               --session "$gnome_runtime" \
               --kwin-socket "$gnome_runtime/wayland-0" \
               --bridge-socket "$bridge_sock" \
-              --dbus-socket "$gnome_runtime/bus"
+              --dbus-socket "$gnome_runtime/bus" \
+              "''${bridge_extra_args[@]}"
           fi
         ) >"$gnome_root/hl-gnome-window-bridge.log" 2>&1 &
         bridge_pid=$!
@@ -2479,11 +2974,13 @@ let
         env "''${hw_dbus_env[@]}" \
           ${hlContainerTools}/bin/wc-macos-hw-dbus \
           --system-bus "$gnome_root/run/dbus/system_bus_socket" \
-          --cups-socket "$gnome_root/run/cups/cups.sock" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+          --cups-socket "$gnome_root/run/cups/cups.sock" \
+          --no-login1 >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
       else
         ${hlContainerTools}/bin/wc-macos-hw-dbus \
           --system-bus "$gnome_root/run/dbus/system_bus_socket" \
-          --cups-socket "$gnome_root/run/cups/cups.sock" >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
+          --cups-socket "$gnome_root/run/cups/cups.sock" \
+          --no-login1 >"$T/hw-dbus.log" 2>&1 & hw_dbus=$!
       fi
       for _ in $(seq 1 100); do
         grep -qx ready "$T/hw-dbus.log" && break

@@ -6,7 +6,7 @@ rustPlatform.buildRustPackage {
   version = "0.1.0";
   src = lib.fileset.toSource {
     root = ../..;
-    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../include ];
+    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../include ../../locales ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
   cargoBuildFlags = [ "-p" "wc-hyperlinux" "--lib" ];

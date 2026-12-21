@@ -123,6 +123,7 @@ const ERR_UNKNOWN_INTERFACE: &str = "org.freedesktop.DBus.Error.UnknownInterface
 const ERR_UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 const ERR_INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 const ERR_PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
+const ERR_PERMISSION_DENIED: &str = "org.freedesktop.NetworkManager.PermissionDenied";
 const ERR_FAILED: &str = "org.freedesktop.NetworkManager.Failed";
 const ERR_AUTH_FAILED: &str = "org.freedesktop.NetworkManager.Connection.Failed";
 
@@ -586,6 +587,7 @@ pub enum WifiError {
     NotFound(String),
     AuthFailed(String),
     InvalidArgs(String),
+    PermissionDenied(String),
     Unsupported(String),
     Backend(String),
 }
@@ -595,7 +597,22 @@ impl WifiError {
         match self {
             Self::InvalidArgs(_) => ERR_INVALID_ARGS,
             Self::AuthFailed(_) => ERR_AUTH_FAILED,
+            Self::PermissionDenied(_) => ERR_PERMISSION_DENIED,
             _ => ERR_FAILED,
+        }
+    }
+
+    pub fn into_io_error(self) -> io::Error {
+        match &self {
+            Self::PermissionDenied(_) => {
+                io::Error::new(io::ErrorKind::PermissionDenied, self.to_string())
+            }
+            Self::Unsupported(_) => io::Error::new(io::ErrorKind::Unsupported, self.to_string()),
+            Self::InvalidArgs(_) => io::Error::new(io::ErrorKind::InvalidInput, self.to_string()),
+            Self::NotFound(_) => io::Error::new(io::ErrorKind::NotFound, self.to_string()),
+            Self::Disabled | Self::AuthFailed(_) | Self::Backend(_) => {
+                io::Error::other(self.to_string())
+            }
         }
     }
 }
@@ -607,6 +624,7 @@ impl fmt::Display for WifiError {
             Self::NotFound(s) => write!(f, "network not found: {s}"),
             Self::AuthFailed(s) => write!(f, "authentication failed: {s}"),
             Self::InvalidArgs(s) => write!(f, "invalid arguments: {s}"),
+            Self::PermissionDenied(s) => write!(f, "permission denied: {s}"),
             Self::Unsupported(s) => write!(f, "unsupported operation: {s}"),
             Self::Backend(s) => write!(f, "wifi backend error: {s}"),
         }
@@ -659,6 +677,13 @@ pub trait WifiBackend: Send + Sync {
         self.request_scan().map(Some)
     }
     fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError>;
+    /// Toggle Wi-Fi radio power, returning a standard [`io::Result`] (`PermissionDenied`
+    /// when blocked by `WC_DISABLE_LIVE_RADIO_TOGGLE`, `Unsupported` if unavailable).
+    fn set_wifi_power(&self, enabled: bool) -> io::Result<()> {
+        self.set_wireless_enabled(enabled)
+            .map(|_| ())
+            .map_err(WifiError::into_io_error)
+    }
     fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError>;
     fn disassociate(&self) -> Result<WifiState, WifiError>;
     fn saved_profiles(&self) -> Vec<SavedProfile>;
@@ -676,6 +701,7 @@ struct MockWifiInner {
     keychain_ssids: BTreeMap<String, String>,
     subscribers: Vec<mpsc::Sender<WifiEvent>>,
     scan_count: u32,
+    power_toggle_calls: Vec<bool>,
 }
 
 /// Deterministic in-memory Wi-Fi backend for Linux unit tests and headless runs.
@@ -694,6 +720,7 @@ impl MockWifiBackend {
                 keychain_ssids: BTreeMap::new(),
                 subscribers: Vec::new(),
                 scan_count: 0,
+                power_toggle_calls: Vec::new(),
             }),
         }
     }
@@ -789,6 +816,14 @@ impl MockWifiBackend {
             .scan_count
     }
 
+    pub fn power_toggle_calls(&self) -> Vec<bool> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .power_toggle_calls
+            .clone()
+    }
+
     pub fn inject_connectivity(
         &self,
         connectivity: NetworkConnectivity,
@@ -860,6 +895,7 @@ impl WifiBackend for MockWifiBackend {
 
     fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.power_toggle_calls.push(enabled);
         g.state.wireless_enabled = enabled;
         if !enabled {
             g.state.active_ssid = None;
@@ -990,6 +1026,13 @@ pub fn is_redacted_wifi_value(raw: &str) -> bool {
         lower.as_str(),
         "<redacted>" | "redacted" | "(null)" | "null" | "none" | "00:00:00:00:00:00"
     )
+}
+
+/// Returns true when `ssid` is a synthetic fallback label synthesized because macOS
+/// Location Services redacted the real Wi-Fi network name.
+pub fn is_synthetic_fallback_ssid(ssid: &str) -> bool {
+    let trimmed = ssid.trim();
+    trimmed.starts_with("Android Hotspot (") || trimmed.starts_with("Connected Wi-Fi (")
 }
 
 /// Generate a deterministic, valid, locally-administered unicast MAC address for redacted BSSIDs.
@@ -1502,11 +1545,11 @@ pub fn merge_scan_access_points(
 ) -> Vec<AccessPointInfo> {
     let cw_named: Vec<AccessPointInfo> = cw_aps
         .into_iter()
-        .filter(|ap| !is_redacted_ap(ap))
+        .filter(|ap| !is_redacted_ap(ap) && !is_synthetic_fallback_ssid(&ap.ssid))
         .collect();
     let sp_named: Vec<AccessPointInfo> = sp_aps
         .iter()
-        .filter(|ap| !is_redacted_ap(ap))
+        .filter(|ap| !is_redacted_ap(ap) && !is_synthetic_fallback_ssid(&ap.ssid))
         .cloned()
         .collect();
 
@@ -2806,6 +2849,7 @@ pub mod macos {
         subscribers: Arc<Mutex<Vec<mpsc::Sender<WifiEvent>>>>,
         scan_in_flight: Arc<AtomicBool>,
         sp_refresh_in_flight: Arc<AtomicBool>,
+        sidecar_active: Arc<AtomicBool>,
     }
 
     impl MacOsWifiBackend {
@@ -2822,7 +2866,19 @@ pub mod macos {
                 subscribers: Arc::new(Mutex::new(Vec::new())),
                 scan_in_flight: Arc::new(AtomicBool::new(false)),
                 sp_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+                sidecar_active: Arc::new(AtomicBool::new(false)),
             })
+        }
+
+        /// Opt out of background `system_profiler` CLI refreshes when wrapped by
+        /// `SidecarWifiBackend`, which supplies authoritative unredacted SSIDs.
+        pub fn set_sidecar_active(&self, active: bool) {
+            self.sidecar_active.store(active, Ordering::Release);
+        }
+
+        /// Returns whether an external sidecar backend is currently wrapping this backend.
+        pub fn is_sidecar_active(&self) -> bool {
+            self.sidecar_active.load(Ordering::Acquire)
         }
 
         fn invalidate_caches(&self) {
@@ -2923,6 +2979,9 @@ pub mod macos {
         /// Spawn a coalesced one-shot background refresh of `system_profiler SPAirPortDataType`
         /// so `snapshot()` never blocks the D-Bus poll loop for 3-6 seconds on macOS.
         fn spawn_sp_refresh(&self) {
+            if self.sidecar_active.load(Ordering::Acquire) {
+                return;
+            }
             if self.sp_refresh_in_flight.swap(true, Ordering::AcqRel) {
                 return;
             }
@@ -2933,6 +2992,7 @@ pub mod macos {
             let snapshot_cache = Arc::clone(&self.snapshot_cache);
             let subscribers = Arc::clone(&self.subscribers);
             let in_flight = Arc::clone(&self.sp_refresh_in_flight);
+            let sidecar_active = Arc::clone(&self.sidecar_active);
 
             let spawned = thread::Builder::new()
                 .name("wc-wifi-sp-refresh".to_string())
@@ -2940,6 +3000,9 @@ pub mod macos {
                     let _guard = FlagGuard(in_flight);
                     objc2::rc::autoreleasepool(|_| {
                         let sp = run_system_profiler_airport();
+                        if sidecar_active.load(Ordering::Acquire) {
+                            return;
+                        }
                         *sp_airport_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), sp.clone()));
@@ -3131,7 +3194,8 @@ pub mod macos {
                         .ssid
                         .as_deref()
                         .is_none_or(is_redacted_wifi_value);
-                    let sp = if cw.power_on && (ssid_redacted || aps.is_empty()) {
+                    let sidecar_active = self.sidecar_active.load(Ordering::Acquire);
+                    let sp = if !sidecar_active && cw.power_on && (ssid_redacted || aps.is_empty()) {
                         let (cached_sp, needs_refresh) = self.read_sp_airport_cached_nonblocking();
                         if needs_refresh {
                             self.spawn_sp_refresh();
@@ -3223,6 +3287,11 @@ pub mod macos {
         }
 
         fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
+            if std::env::var_os("WC_DISABLE_LIVE_RADIO_TOGGLE").is_some() {
+                return Err(WifiError::PermissionDenied(
+                    "live Wi-Fi radio toggle disabled via WC_DISABLE_LIVE_RADIO_TOGGLE".to_string(),
+                ));
+            }
             // SAFETY: The interface receives a BOOL and writable NSError output with the setPower:error: ABI.
             unsafe {
                 let iface = self.api.default_interface();
@@ -4504,6 +4573,22 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         paths
     }
 
+    /// Return only saved Wi-Fi connection paths whose SSID is currently visible in
+    /// `access_points` or equals `active_ssid`, matching NetworkManager's
+    /// `Device.AvailableConnections` semantics so out-of-range saved networks are
+    /// not shown as connectable in KDE `plasma-nm` or GNOME.
+    fn available_wifi_connection_paths(&self) -> Vec<String> {
+        self.settings_paths
+            .iter()
+            .filter_map(|(uuid, path)| {
+                let prof = self.state.saved_profiles.iter().find(|p| p.uuid == *uuid)?;
+                let in_range = self.state.access_points.iter().any(|ap| ap.ssid == prof.ssid)
+                    || self.state.active_ssid.as_deref() == Some(prof.ssid.as_str());
+                in_range.then(|| path.clone())
+            })
+            .collect()
+    }
+
     fn find_settings_path_by_uuid(&self, uuid: &str) -> Option<&str> {
         if let Some(p) = self.settings_paths.get(uuid) {
             return Some(p.as_str());
@@ -4605,10 +4690,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     }
 
     fn active_ap_path(&self) -> String {
-        if let Some(ref bssid) = self.state.active_bssid
-            && let Some(p) = self.ap_paths.get(bssid)
-        {
-            return p.clone();
+        if let Some(ref bssid) = self.state.active_bssid {
+            let upper = bssid.to_ascii_uppercase();
+            if let Some(p) = self.ap_paths.get(&upper) {
+                return p.clone();
+            }
         }
         if let Some(ref ssid) = self.state.active_ssid
             && let Some(ap) = self.state.access_points.iter().find(|a| &a.ssid == ssid)
@@ -4640,6 +4726,21 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     /// Synchronize internal object paths against a new [`WifiState`] and emit signals.
     fn apply_state(&mut self, mut new_state: WifiState) -> Vec<DbusMessage> {
         new_state.recompute_derived_states();
+        // Strip synthetic fallback labels ("Android Hotspot (en0)", "Connected Wi-Fi (en0)")
+        // whenever Wi-Fi is disconnected or associated with a real unredacted SSID.
+        let keep_synthetic = new_state
+            .active_ssid
+            .as_deref()
+            .is_some_and(is_synthetic_fallback_ssid);
+        if !keep_synthetic {
+            new_state
+                .saved_profiles
+                .retain(|p| !is_synthetic_fallback_ssid(&p.ssid));
+            new_state
+                .access_points
+                .retain(|ap| !is_synthetic_fallback_ssid(&ap.ssid));
+        }
+
         // Ensure active Wi-Fi always has both an AccessPoint object and a Settings.Connection profile
         // so plasma-nm and libnm never see ActiveAccessPoint="/" or ActiveConnection.Connection="/".
         if let Some(ref ssid) = new_state.active_ssid {
@@ -4653,7 +4754,8 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             if !has_ap {
                 let bssid = new_state
                     .active_bssid
-                    .clone()
+                    .as_deref()
+                    .map(str::to_ascii_uppercase)
                     .unwrap_or_else(|| synthetic_bssid(&format!("active:{ssid}")));
                 new_state.active_bssid = Some(bssid.clone());
                 new_state.access_points.insert(
@@ -4670,13 +4772,52 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
             if !new_state.saved_profiles.iter().any(|p| p.ssid == *ssid) {
                 let sec = new_state
-                    .access_points
-                    .iter()
-                    .find(|ap| ap.ssid == *ssid)
+                    .active_bssid
+                    .as_deref()
+                    .and_then(|b| {
+                        new_state
+                            .access_points
+                            .iter()
+                            .find(|ap| ap.ssid == *ssid && ap.bssid.eq_ignore_ascii_case(b))
+                    })
+                    .or_else(|| new_state.access_points.iter().find(|ap| ap.ssid == *ssid))
                     .map_or(WifiSecurity::Wpa2Psk, |ap| ap.security);
                 new_state
                     .saved_profiles
                     .push(SavedProfile::new(ssid.clone(), sec));
+            }
+        }
+
+        // Sync every saved profile's security against matching live APs (preferring the active
+        // BSSID when associated, else the strongest visible AP) so profiles imported via
+        // `networksetup` (which default to Wpa2Psk) upgrade cleanly to live Wpa3Sae/Open flags.
+        let active_ssid_ref = new_state.active_ssid.as_deref();
+        let active_bssid_ref = new_state.active_bssid.as_deref();
+        for prof in &mut new_state.saved_profiles {
+            let matched_ap = if active_ssid_ref == Some(prof.ssid.as_str()) {
+                active_bssid_ref
+                    .and_then(|b| {
+                        new_state
+                            .access_points
+                            .iter()
+                            .find(|ap| ap.ssid == prof.ssid && ap.bssid.eq_ignore_ascii_case(b))
+                    })
+                    .or_else(|| {
+                        new_state
+                            .access_points
+                            .iter()
+                            .filter(|ap| ap.ssid == prof.ssid)
+                            .max_by_key(|ap| ap.strength)
+                    })
+            } else {
+                new_state
+                    .access_points
+                    .iter()
+                    .filter(|ap| ap.ssid == prof.ssid)
+                    .max_by_key(|ap| ap.strength)
+            };
+            if let Some(ap) = matched_ap {
+                prof.security = ap.security;
             }
         }
 
@@ -4686,6 +4827,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         let old_vpn_conn_path = self.active_vpn_conn_path.clone();
         let old_wifi_default = self.wifi_is_default_active();
         let old_wifi_flags = self.wifi_active_state_flags();
+        let prev_available = self.available_wifi_connection_paths();
         let old = std::mem::replace(&mut self.state, new_state);
         let mut signals = Vec::new();
         let now = Instant::now();
@@ -4708,7 +4850,8 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     && (old_ap.strength != ap.strength
                         || old_ap.ssid != ap.ssid
                         || old_ap.frequency_mhz != ap.frequency_mhz
-                        || old_ap.max_bitrate_kbps != ap.max_bitrate_kbps)
+                        || old_ap.max_bitrate_kbps != ap.max_bitrate_kbps
+                        || old_ap.security != ap.security)
                 {
                     updated_aps.push((existing.clone(), ap.clone()));
                 }
@@ -4768,14 +4911,32 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         // Sync Settings paths (Wi-Fi + active Ethernet + active Tailscale/VPN) and announce
         // newly created Settings.Connection objects BEFORE publishing ActiveConnections.
         let mut added_settings: Vec<String> = Vec::new();
+        let mut updated_settings: Vec<String> = Vec::new();
         let mut removed_settings: Vec<String> = Vec::new();
         for prof in &self.state.saved_profiles {
-            if !self.settings_paths.contains_key(&prof.uuid) {
+            if let Some(existing_path) = self.settings_paths.get(&prof.uuid) {
+                if let Some(old_prof) = old.saved_profiles.iter().find(|p| p.uuid == prof.uuid)
+                    && old_prof.security != prof.security
+                {
+                    updated_settings.push(existing_path.clone());
+                }
+            } else {
                 let id = self.next_settings_id;
                 self.next_settings_id += 1;
                 let path = format!("/org/freedesktop/NetworkManager/Settings/{id}");
                 self.settings_paths.insert(prof.uuid.clone(), path.clone());
                 added_settings.push(path);
+            }
+        }
+        let stale_uuids: Vec<String> = self
+            .settings_paths
+            .keys()
+            .filter(|uuid| !self.state.saved_profiles.iter().any(|p| &p.uuid == *uuid))
+            .cloned()
+            .collect();
+        for uuid in stale_uuids {
+            if let Some(old_p) = self.settings_paths.remove(&uuid) {
+                removed_settings.push(old_p);
             }
         }
         if self.state.ethernet_connected {
@@ -4814,6 +4975,15 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 "InterfacesAdded",
                 "oa{sa{sv}}",
                 w.finish(),
+            ));
+        }
+        for path in &updated_settings {
+            signals.push(self.make_signal(
+                path,
+                NM_SETTINGS_CONN_IFACE,
+                "Updated",
+                "",
+                Vec::new(),
             ));
         }
         if !added_settings.is_empty() {
@@ -4927,6 +5097,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
         }
         for path in &removed_settings {
+            signals.push(self.sig_connection_removed(path));
             signals.push(self.sig_interfaces_removed(path, &[NM_SETTINGS_CONN_IFACE]));
         }
         if !removed_settings.is_empty() {
@@ -4967,6 +5138,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
 
         // Emit manager PropertiesChanged if top-level state changed.
         if old.wireless_enabled != self.state.wireless_enabled
+            || old.wireless_hardware_enabled != self.state.wireless_hardware_enabled
             || old.connectivity != self.state.connectivity
             || old.nm_state != self.state.nm_state
             || old.active_ssid != self.state.active_ssid
@@ -4980,10 +5152,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
         }
 
+        let new_available = self.available_wifi_connection_paths();
         if old.device_state != self.state.device_state
             || old.active_ssid != self.state.active_ssid
             || old.ip4_config != self.state.ip4_config
-            || !added_settings.is_empty()
+            || prev_available != new_available
         {
             let mut w = DbusWriter::new_le();
             w.put_str(NM_DEVICE_IFACE);
@@ -5567,7 +5740,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 w.put_variant_obj_path("/");
             }
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "AvailableConnections") => {
-                let conns: Vec<String> = self.settings_paths.values().cloned().collect();
+                let conns = self.available_wifi_connection_paths();
                 w.put_variant_obj_path_array(&conns);
             }
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Managed" | "Autoconnect" | "Real") => {
@@ -5799,15 +5972,25 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         };
         match (path, iface.as_str(), prop.as_str(), val) {
             (NM_PATH, NM_IFACE, "WirelessEnabled", DbusVal::Bool(enabled)) => {
-                match self.backend.set_wireless_enabled(enabled) {
-                    Ok(_) => {
-                        let st = self.backend.snapshot();
+                match self.backend.set_wifi_power(enabled) {
+                    Ok(()) => {
+                        let mut st = self.backend.snapshot();
+                        st.wireless_enabled = enabled;
+                        st.wireless_hardware_enabled = true;
+                        st.recompute_derived_states();
                         let mut sigs = self.apply_state(st);
                         let mut res = self.reply_empty(msg);
                         res.append(&mut sigs);
                         res
                     }
-                    Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
+                    Err(e) => {
+                        let err_name = match e.kind() {
+                            io::ErrorKind::PermissionDenied => ERR_PERMISSION_DENIED,
+                            io::ErrorKind::InvalidInput => ERR_INVALID_ARGS,
+                            _ => ERR_FAILED,
+                        };
+                        self.reply_err(msg, err_name, &e.to_string())
+                    }
                 }
             }
             (NM_PATH, NM_IFACE, "WirelessEnabled", _) => {
@@ -5886,7 +6069,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         let active = self.active_wifi_conn_path.as_deref().unwrap_or("/");
         let ip4_path = self.wifi_ip4_config_path();
         let ip4_addr = self.wifi_ip4_address_u32();
-        let avail_conns: Vec<String> = self.settings_paths.values().cloned().collect();
+        let avail_conns = self.available_wifi_connection_paths();
         w.put_array(8, |w| {
             w.put_dict_entry_sv("Udi", |w| {
                 w.put_variant_str("/sys/devices/virtual/net/wlan0")
@@ -6971,7 +7154,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             reply_serial: None,
             destination: None,
             sender: None,
-            signature: Some(signature.to_string()),
+            signature: if signature.is_empty() {
+                None
+            } else {
+                Some(signature.to_string())
+            },
             body,
         }
     }
@@ -7042,6 +7229,18 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             NM_WIFI_DEVICE_PATH,
             NM_WIRELESS_IFACE,
             "AccessPointRemoved",
+            "o",
+            w.finish(),
+        )
+    }
+
+    fn sig_connection_removed(&mut self, path: &str) -> DbusMessage {
+        let mut w = DbusWriter::new_le();
+        w.put_obj_path(path);
+        self.make_signal(
+            NM_SETTINGS_PATH,
+            NM_SETTINGS_IFACE,
+            "ConnectionRemoved",
             "o",
             w.finish(),
         )
@@ -8580,5 +8779,573 @@ Preferred networks on en0:
         let _ = svc.handle_backend_event(WifiEvent::StateChanged(Box::new(initial)));
         assert_eq!(svc.ap_paths.get(&victim_key), Some(&victim_path));
         assert_eq!(svc.ap_paths.get(&kept_key), Some(&kept_path));
+    }
+
+    #[test]
+    fn is_synthetic_fallback_ssid_matches_only_fallback_labels() {
+        assert!(is_synthetic_fallback_ssid("Android Hotspot (en0)"));
+        assert!(is_synthetic_fallback_ssid("  Android Hotspot (en1)  "));
+        assert!(is_synthetic_fallback_ssid("Connected Wi-Fi (en0)"));
+        assert!(!is_synthetic_fallback_ssid("sirati"));
+        assert!(!is_synthetic_fallback_ssid("Android Hotspot"));
+        assert!(!is_synthetic_fallback_ssid("Connected Wi-Fi"));
+        assert!(!is_synthetic_fallback_ssid(""));
+    }
+
+    #[test]
+    fn available_connections_excludes_out_of_range_saved_profiles_and_emits_on_range_change() {
+        let mut initial = WifiState {
+            wireless_enabled: true,
+            wireless_hardware_enabled: true,
+            connectivity: NetworkConnectivity::Full,
+            active_ssid: Some("sirati".to_string()),
+            active_bssid: Some("5A:BB:3D:26:DC:E5".to_string()),
+            access_points: vec![AccessPointInfo::new(
+                "sirati",
+                "5A:BB:3D:26:DC:E5",
+                -52,
+                5180,
+                866_700,
+                WifiSecurity::Wpa3Sae,
+            )],
+            saved_profiles: vec![
+                SavedProfile::new("sirati", WifiSecurity::Wpa3Sae),
+                SavedProfile::new("FarAwayCafe", WifiSecurity::Wpa2Psk),
+                SavedProfile::new("AirportLounge", WifiSecurity::Open),
+            ],
+            ..WifiState::default()
+        };
+        initial.recompute_derived_states();
+        let backend = Arc::new(MockWifiBackend::new(initial.clone()));
+        let mut svc = NetworkManagerService::new(Arc::clone(&backend));
+
+        let sirati_path = svc
+            .settings_paths
+            .get(&deterministic_uuid_for_ssid("sirati"))
+            .cloned()
+            .unwrap();
+        let cafe_path = svc
+            .settings_paths
+            .get(&deterministic_uuid_for_ssid("FarAwayCafe"))
+            .cloned()
+            .unwrap();
+        let airport_path = svc
+            .settings_paths
+            .get(&deterministic_uuid_for_ssid("AirportLounge"))
+            .cloned()
+            .unwrap();
+
+        // Settings.Connections contains all 3 saved profiles.
+        let mut settings_w = DbusWriter::new_le();
+        settings_w.put_str(NM_SETTINGS_IFACE);
+        settings_w.put_str("Connections");
+        let settings_rep = &svc.handle_message(&DbusMessage::method_call(
+            960,
+            NM_SETTINGS_PATH,
+            DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            settings_w.finish(),
+        ))[0];
+        let DbusVal::ObjPaths(all_settings) =
+            DbusReader::new(&settings_rep.body, settings_rep.endian)
+                .get_variant()
+                .unwrap()
+        else {
+            panic!("expected ObjPaths for Settings.Connections");
+        };
+        assert_eq!(all_settings.len(), 3);
+        assert!(all_settings.contains(&sirati_path));
+        assert!(all_settings.contains(&cafe_path));
+        assert!(all_settings.contains(&airport_path));
+
+        // Device.AvailableConnections (via Properties.Get) ONLY includes in-range/active "sirati".
+        let get_avail = |svc: &mut NetworkManagerService<MockWifiBackend>, serial: u32| {
+            let mut w = DbusWriter::new_le();
+            w.put_str(NM_DEVICE_IFACE);
+            w.put_str("AvailableConnections");
+            let rep = &svc.handle_message(&DbusMessage::method_call(
+                serial,
+                NM_WIFI_DEVICE_PATH,
+                DBUS_PROPS_IFACE,
+                "Get",
+                Some("ss"),
+                w.finish(),
+            ))[0];
+            match DbusReader::new(&rep.body, rep.endian).get_variant().unwrap() {
+                DbusVal::ObjPaths(paths) => paths,
+                other => panic!("expected ObjPaths for AvailableConnections, got {other:?}"),
+            }
+        };
+        assert_eq!(get_avail(&mut svc, 961), vec![sirati_path.clone()]);
+
+        // Device Properties.GetAll also reports the filtered AvailableConnections.
+        let mut ga_w = DbusWriter::new_le();
+        ga_w.put_str(NM_DEVICE_IFACE);
+        let ga_rep = &svc.handle_message(&DbusMessage::method_call(
+            962,
+            NM_WIFI_DEVICE_PATH,
+            DBUS_PROPS_IFACE,
+            "GetAll",
+            Some("s"),
+            ga_w.finish(),
+        ))[0];
+        let DbusVal::Dict(dev_props) =
+            DbusReader::new(&ga_rep.body, ga_rep.endian)
+                .get_typed("a{sv}")
+                .unwrap()
+        else {
+            panic!("expected dict from Device GetAll");
+        };
+        assert_eq!(
+            dev_props.get("AvailableConnections"),
+            Some(&DbusVal::ObjPaths(vec![sirati_path.clone()]))
+        );
+
+        // Bring "FarAwayCafe" into scan range -> AvailableConnections gains cafe_path and emits Device PropertiesChanged.
+        let mut in_range = initial.clone();
+        in_range.access_points.push(AccessPointInfo::new(
+            "FarAwayCafe",
+            "11:22:33:44:55:66",
+            -65,
+            2437,
+            144_400,
+            WifiSecurity::Wpa2Psk,
+        ));
+        let sigs = svc.handle_backend_event(WifiEvent::StateChanged(Box::new(in_range)));
+        let dev_sig = sigs
+            .iter()
+            .find(|s| {
+                s.path.as_deref() == Some(NM_WIFI_DEVICE_PATH)
+                    && s.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                    && s.member.as_deref() == Some("PropertiesChanged")
+                    && DbusReader::new(&s.body, s.endian)
+                        .get_str()
+                        .ok()
+                        .as_deref()
+                        == Some(NM_DEVICE_IFACE)
+            })
+            .expect("expected Device PropertiesChanged when AvailableConnections changed");
+        let mut sig_r = DbusReader::new(&dev_sig.body, dev_sig.endian);
+        assert_eq!(sig_r.get_str().unwrap(), NM_DEVICE_IFACE);
+        let DbusVal::Dict(sig_props) = sig_r.get_typed("a{sv}").unwrap() else {
+            panic!("expected dict in Device PropertiesChanged");
+        };
+        let Some(DbusVal::ObjPaths(sig_avail)) = sig_props.get("AvailableConnections") else {
+            panic!("expected AvailableConnections in Device PropertiesChanged");
+        };
+        assert_eq!(sig_avail.len(), 2);
+        assert!(sig_avail.contains(&sirati_path));
+        assert!(sig_avail.contains(&cafe_path));
+        assert!(!sig_avail.contains(&airport_path));
+
+        let avail_after = get_avail(&mut svc, 963);
+        assert_eq!(avail_after.len(), 2);
+        assert!(avail_after.contains(&sirati_path));
+        assert!(avail_after.contains(&cafe_path));
+    }
+
+    #[test]
+    fn lowercase_active_bssid_resolves_active_ap_and_specific_object() {
+        let mut st = WifiState {
+            wireless_enabled: true,
+            wireless_hardware_enabled: true,
+            connectivity: NetworkConnectivity::Full,
+            active_ssid: Some("sirati".to_string()),
+            active_bssid: Some("5a:bb:3d:26:dc:e5".to_string()),
+            access_points: vec![
+                AccessPointInfo::new(
+                    "sirati",
+                    "AA:BB:CC:DD:EE:01",
+                    -72,
+                    2412,
+                    144_400,
+                    WifiSecurity::Wpa3Sae,
+                ),
+                AccessPointInfo::new(
+                    "sirati",
+                    "5A:BB:3D:26:DC:E5",
+                    -48,
+                    5180,
+                    866_700,
+                    WifiSecurity::Wpa3Sae,
+                ),
+            ],
+            saved_profiles: vec![SavedProfile::new("sirati", WifiSecurity::Wpa3Sae)],
+            ..WifiState::default()
+        };
+        st.recompute_derived_states();
+        let backend = Arc::new(MockWifiBackend::new(st));
+        let mut svc = NetworkManagerService::new(backend);
+
+        let expected_ap_path = svc
+            .ap_paths
+            .get("5A:BB:3D:26:DC:E5")
+            .cloned()
+            .expect("expected AP path for uppercase BSSID");
+        assert_eq!(svc.active_ap_path(), expected_ap_path);
+
+        // Verify Device.Wireless.ActiveAccessPoint returns the exact BSSID-matched AP path.
+        let mut ap_w = DbusWriter::new_le();
+        ap_w.put_str(NM_WIRELESS_IFACE);
+        ap_w.put_str("ActiveAccessPoint");
+        let ap_rep = &svc.handle_message(&DbusMessage::method_call(
+            970,
+            NM_WIFI_DEVICE_PATH,
+            DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            ap_w.finish(),
+        ))[0];
+        assert_eq!(
+            DbusReader::new(&ap_rep.body, ap_rep.endian)
+                .get_variant()
+                .unwrap(),
+            DbusVal::ObjPath(expected_ap_path.clone())
+        );
+
+        // Verify ActiveConnection.SpecificObject matches too.
+        let active_conn = svc.active_wifi_conn_path.clone().unwrap();
+        let mut so_w = DbusWriter::new_le();
+        so_w.put_str(NM_ACTIVE_CONN_IFACE);
+        so_w.put_str("SpecificObject");
+        let so_rep = &svc.handle_message(&DbusMessage::method_call(
+            971,
+            &active_conn,
+            DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            so_w.finish(),
+        ))[0];
+        assert_eq!(
+            DbusReader::new(&so_rep.body, so_rep.endian)
+                .get_variant()
+                .unwrap(),
+            DbusVal::ObjPath(expected_ap_path)
+        );
+    }
+
+    #[test]
+    fn saved_profile_security_syncs_with_live_wpa3_sae_ap() {
+        // Initially "sirati" was imported via `networksetup` (defaulting to Wpa2Psk) before scan arrived.
+        let mut initial = WifiState {
+            wireless_enabled: true,
+            wireless_hardware_enabled: true,
+            connectivity: NetworkConnectivity::None,
+            saved_profiles: vec![SavedProfile::new("sirati", WifiSecurity::Wpa2Psk)],
+            ..WifiState::default()
+        };
+        initial.recompute_derived_states();
+        let backend = Arc::new(MockWifiBackend::new(initial.clone()));
+        let mut svc = NetworkManagerService::new(backend);
+
+        let conn_path = svc
+            .settings_paths
+            .get(&deterministic_uuid_for_ssid("sirati"))
+            .cloned()
+            .unwrap();
+
+        let get_key_mgmt = |svc: &mut NetworkManagerService<MockWifiBackend>, serial: u32| {
+            let rep = &svc.handle_message(&DbusMessage::method_call(
+                serial,
+                &conn_path,
+                NM_SETTINGS_CONN_IFACE,
+                "GetSettings",
+                None,
+                Vec::new(),
+            ))[0];
+            assert_eq!(rep.msg_type, MSG_TYPE_METHOD_RETURN);
+            let settings = DbusReader::new(&rep.body, rep.endian)
+                .get_nested_settings()
+                .unwrap();
+            settings
+                .get("802-11-wireless-security")
+                .and_then(|s| s.get("key-mgmt"))
+                .cloned()
+        };
+        assert_eq!(
+            get_key_mgmt(&mut svc, 980),
+            Some(DbusVal::Str("wpa-psk".to_string()))
+        );
+
+        // Live scan + association reveals "sirati" is WPA3-SAE while saved_profiles still defaults to Wpa2Psk.
+        let mut with_sae_ap = initial;
+        with_sae_ap.connectivity = NetworkConnectivity::Full;
+        with_sae_ap.active_ssid = Some("sirati".to_string());
+        with_sae_ap.active_bssid = Some("5a:bb:3d:26:dc:e5".to_string());
+        with_sae_ap.access_points = vec![AccessPointInfo::new(
+            "sirati",
+            "5A:BB:3D:26:DC:E5",
+            -50,
+            5180,
+            866_700,
+            WifiSecurity::Wpa3Sae,
+        )];
+        let sigs = svc.handle_backend_event(WifiEvent::StateChanged(Box::new(with_sae_ap)));
+
+        // Profile security upgraded to Wpa3Sae -> key-mgmt = "sae" and Updated signal emitted.
+        assert_eq!(
+            get_key_mgmt(&mut svc, 981),
+            Some(DbusVal::Str("sae".to_string()))
+        );
+        assert!(sigs.iter().any(|s| {
+            s.path.as_deref() == Some(conn_path.as_str())
+                && s.interface.as_deref() == Some(NM_SETTINGS_CONN_IFACE)
+                && s.member.as_deref() == Some("Updated")
+        }));
+    }
+
+    #[test]
+    fn removing_stale_or_synthetic_profile_prunes_settings_paths_and_emits_signals() {
+        let mut initial = WifiState {
+            wireless_enabled: true,
+            wireless_hardware_enabled: true,
+            connectivity: NetworkConnectivity::Full,
+            active_ssid: Some("Android Hotspot (en0)".to_string()),
+            active_bssid: Some("02:11:22:33:44:55".to_string()),
+            access_points: vec![AccessPointInfo::new(
+                "Android Hotspot (en0)",
+                "02:11:22:33:44:55",
+                -54,
+                5180,
+                433_000,
+                WifiSecurity::Wpa2Psk,
+            )],
+            saved_profiles: vec![
+                SavedProfile::new("Android Hotspot (en0)", WifiSecurity::Wpa2Psk),
+                SavedProfile::new("StaleProfile", WifiSecurity::Wpa2Psk),
+                SavedProfile::new("sirati", WifiSecurity::Wpa3Sae),
+            ],
+            ..WifiState::default()
+        };
+        initial.recompute_derived_states();
+        let backend = Arc::new(MockWifiBackend::new(initial));
+        let mut svc = NetworkManagerService::new(backend);
+
+        let synthetic_uuid = deterministic_uuid_for_ssid("Android Hotspot (en0)");
+        let stale_uuid = deterministic_uuid_for_ssid("StaleProfile");
+        let sirati_uuid = deterministic_uuid_for_ssid("sirati");
+        let synthetic_path = svc.settings_paths.get(&synthetic_uuid).cloned().unwrap();
+        let stale_path = svc.settings_paths.get(&stale_uuid).cloned().unwrap();
+        let sirati_path = svc.settings_paths.get(&sirati_uuid).cloned().unwrap();
+
+        // Transition to real SSID "sirati" and drop "StaleProfile" + synthetic fallback.
+        let mut next = WifiState {
+            wireless_enabled: true,
+            wireless_hardware_enabled: true,
+            connectivity: NetworkConnectivity::Full,
+            active_ssid: Some("sirati".to_string()),
+            active_bssid: Some("5A:BB:3D:26:DC:E5".to_string()),
+            access_points: vec![AccessPointInfo::new(
+                "sirati",
+                "5A:BB:3D:26:DC:E5",
+                -50,
+                5180,
+                866_700,
+                WifiSecurity::Wpa3Sae,
+            )],
+            saved_profiles: vec![SavedProfile::new("sirati", WifiSecurity::Wpa3Sae)],
+            ..WifiState::default()
+        };
+        next.recompute_derived_states();
+        let sigs = svc.handle_backend_event(WifiEvent::StateChanged(Box::new(next)));
+
+        assert!(!svc.settings_paths.contains_key(&synthetic_uuid));
+        assert!(!svc.settings_paths.contains_key(&stale_uuid));
+        assert_eq!(svc.settings_paths.get(&sirati_uuid), Some(&sirati_path));
+
+        for pruned in [&synthetic_path, &stale_path] {
+            // InterfacesRemoved emitted for each pruned Settings.Connection path.
+            assert!(
+                sigs.iter().any(|s| {
+                    s.interface.as_deref() == Some(DBUS_OBJMGR_IFACE)
+                        && s.member.as_deref() == Some("InterfacesRemoved")
+                        && DbusReader::new(&s.body, s.endian).get_str().ok().as_deref()
+                            == Some(pruned.as_str())
+                }),
+                "expected InterfacesRemoved for {pruned}"
+            );
+            // ConnectionRemoved emitted on /org/freedesktop/NetworkManager/Settings.
+            assert!(
+                sigs.iter().any(|s| {
+                    s.path.as_deref() == Some(NM_SETTINGS_PATH)
+                        && s.interface.as_deref() == Some(NM_SETTINGS_IFACE)
+                        && s.member.as_deref() == Some("ConnectionRemoved")
+                        && DbusReader::new(&s.body, s.endian).get_str().ok().as_deref()
+                            == Some(pruned.as_str())
+                }),
+                "expected ConnectionRemoved for {pruned}"
+            );
+            // GetSettings on pruned path now returns UnknownObject.
+            let rep = &svc.handle_message(&DbusMessage::method_call(
+                990,
+                pruned,
+                NM_SETTINGS_CONN_IFACE,
+                "GetSettings",
+                None,
+                Vec::new(),
+            ))[0];
+            assert_eq!(rep.msg_type, MSG_TYPE_ERROR);
+            assert_eq!(rep.error_name.as_deref(), Some(ERR_UNKNOWN_OBJECT));
+        }
+
+        // Settings PropertiesChanged emitted with updated Connections containing only sirati.
+        assert!(sigs.iter().any(|s| {
+            s.path.as_deref() == Some(NM_SETTINGS_PATH)
+                && s.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                && s.member.as_deref() == Some("PropertiesChanged")
+        }));
+    }
+
+    #[test]
+    fn nm_properties_set_wireless_enabled_toggles_backend_and_emits_signal() {
+        let backend = Arc::new(MockWifiBackend::with_sample_environment());
+        let mut svc = NetworkManagerService::new(Arc::clone(&backend));
+
+        let get_nm_prop =
+            |svc: &mut NetworkManagerService<MockWifiBackend>, serial: u32, prop: &str| {
+                let mut w = DbusWriter::new_le();
+                w.put_str(NM_IFACE);
+                w.put_str(prop);
+                let req = DbusMessage::method_call(
+                    serial,
+                    NM_PATH,
+                    DBUS_PROPS_IFACE,
+                    "Get",
+                    Some("ss"),
+                    w.finish(),
+                );
+                let out = svc.handle_message(&req);
+                assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+                let mut r = DbusReader::new(&out[0].body, out[0].endian);
+                r.get_variant().expect("decode NM property variant")
+            };
+
+        let find_nm_props_changed = |msgs: &[DbusMessage]| -> BTreeMap<String, DbusVal> {
+            let sig = msgs
+                .iter()
+                .find(|m| {
+                    m.msg_type == MSG_TYPE_SIGNAL
+                        && m.path.as_deref() == Some(NM_PATH)
+                        && m.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                        && m.member.as_deref() == Some("PropertiesChanged")
+                })
+                .expect("expected PropertiesChanged on /org/freedesktop/NetworkManager");
+            let mut r = DbusReader::new(&sig.body, sig.endian);
+            assert_eq!(r.get_str().unwrap(), NM_IFACE);
+            match r.get_typed("a{sv}").unwrap() {
+                DbusVal::Dict(map) => map,
+                other => panic!("expected dict in NM PropertiesChanged, got {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            get_nm_prop(&mut svc, 1, "WirelessEnabled"),
+            DbusVal::Bool(true)
+        );
+        assert_eq!(
+            get_nm_prop(&mut svc, 2, "WirelessHardwareEnabled"),
+            DbusVal::Bool(true)
+        );
+        assert_eq!(
+            get_nm_prop(&mut svc, 3, "State"),
+            DbusVal::U32(NmState::ConnectedGlobal.as_u32())
+        );
+
+        // Toggle WirelessEnabled -> false (Airplane Mode on).
+        let mut off_w = DbusWriter::new_le();
+        off_w.put_str(NM_IFACE);
+        off_w.put_str("WirelessEnabled");
+        off_w.put_variant_bool(false);
+        let off_req = DbusMessage::method_call(
+            4,
+            NM_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            off_w.finish(),
+        );
+        let off_out = svc.handle_message(&off_req);
+        assert_eq!(off_out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(backend.power_toggle_calls(), vec![false]);
+        assert!(!backend.snapshot().wireless_enabled);
+        assert_eq!(
+            get_nm_prop(&mut svc, 5, "WirelessEnabled"),
+            DbusVal::Bool(false)
+        );
+        assert_eq!(
+            get_nm_prop(&mut svc, 6, "WirelessHardwareEnabled"),
+            DbusVal::Bool(true)
+        );
+        assert_eq!(
+            get_nm_prop(&mut svc, 7, "State"),
+            DbusVal::U32(NmState::Disconnected.as_u32())
+        );
+        let off_changed = find_nm_props_changed(&off_out);
+        assert_eq!(
+            off_changed.get("WirelessEnabled"),
+            Some(&DbusVal::Bool(false))
+        );
+        assert_eq!(
+            off_changed.get("WirelessHardwareEnabled"),
+            Some(&DbusVal::Bool(true))
+        );
+        assert_eq!(
+            off_changed.get("State"),
+            Some(&DbusVal::U32(NmState::Disconnected.as_u32()))
+        );
+
+        // Toggle WirelessEnabled -> true (Airplane Mode off).
+        let mut on_w = DbusWriter::new_le();
+        on_w.put_str(NM_IFACE);
+        on_w.put_str("WirelessEnabled");
+        on_w.put_variant_bool(true);
+        let on_req = DbusMessage::method_call(
+            8,
+            NM_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            on_w.finish(),
+        );
+        let on_out = svc.handle_message(&on_req);
+        assert_eq!(on_out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(backend.power_toggle_calls(), vec![false, true]);
+        assert!(backend.snapshot().wireless_enabled);
+        assert_eq!(
+            get_nm_prop(&mut svc, 9, "WirelessEnabled"),
+            DbusVal::Bool(true)
+        );
+        assert_eq!(
+            get_nm_prop(&mut svc, 10, "WirelessHardwareEnabled"),
+            DbusVal::Bool(true)
+        );
+        let on_changed = find_nm_props_changed(&on_out);
+        assert_eq!(
+            on_changed.get("WirelessEnabled"),
+            Some(&DbusVal::Bool(true))
+        );
+        assert_eq!(
+            on_changed.get("WirelessHardwareEnabled"),
+            Some(&DbusVal::Bool(true))
+        );
+
+        // Non-boolean WirelessEnabled value must return InvalidArgs without invoking backend.
+        let mut bad_w = DbusWriter::new_le();
+        bad_w.put_str(NM_IFACE);
+        bad_w.put_str("WirelessEnabled");
+        bad_w.put_variant_str("nope");
+        let bad_req = DbusMessage::method_call(
+            11,
+            NM_PATH,
+            DBUS_PROPS_IFACE,
+            "Set",
+            Some("ssv"),
+            bad_w.finish(),
+        );
+        let bad_out = svc.handle_message(&bad_req);
+        assert_eq!(bad_out[0].msg_type, MSG_TYPE_ERROR);
+        assert_eq!(bad_out[0].error_name.as_deref(), Some(ERR_INVALID_ARGS));
+        assert_eq!(backend.power_toggle_calls(), vec![false, true]);
     }
 }

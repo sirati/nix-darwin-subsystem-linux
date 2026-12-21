@@ -224,6 +224,27 @@ pub struct HoleGeometryUpdate {
 /// geometry is unavailable for a titled window.
 pub const DEFAULT_MACOS_TITLEBAR_PT: f64 = 28.0;
 
+/// Environment variable that opts into cropping native macOS titlebars
+/// (`crop_top > 0`). Disabled by default so proxied macOS windows display the
+/// entire macOS window (including unified titlebars/toolbars like Safari tabs,
+/// Clock, System Settings, and Finder) inside KWin's frame.
+pub const MAC_CROP_TITLEBAR_ENV: &str = "WC_MAC_CROP_TITLEBAR";
+
+/// Returns `true` only when `WC_MAC_CROP_TITLEBAR=1` is explicitly set.
+pub fn mac_crop_titlebar_enabled() -> bool {
+    std::env::var_os(MAC_CROP_TITLEBAR_ENV).is_some_and(|v| v == "1")
+}
+
+/// Resolve the effective `crop_top` offset in Quartz points. Returns `0.0`
+/// unless titlebar cropping is explicitly opted in (`WC_MAC_CROP_TITLEBAR=1`).
+pub fn effective_crop_top(raw_crop_top: f64, crop_titlebar_enabled: bool) -> f64 {
+    if crop_titlebar_enabled && raw_crop_top.is_finite() && raw_crop_top > 0.0 {
+        raw_crop_top
+    } else {
+        0.0
+    }
+}
+
 /// Compute the top titlebar crop offset (`crop_top`, in Quartz points) for a
 /// native macOS window from Accessibility child rects, clamped safely to
 /// `[0.0, window_height * 0.5]`.
@@ -653,5 +674,39 @@ impl WindowReconciler {
             win.render_mode = target;
             Some(target)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_crop_top_zero_preserves_full_macos_window_and_opt_in_crops() {
+        let raw = compute_crop_top_from_rects(
+            100.0,
+            600.0,
+            Some(152.0),
+            Some(138.0),
+            Some((108.0, 12.0)),
+            true,
+        );
+        assert_eq!(raw, 52.0);
+
+        // Default (WC_MAC_CROP_TITLEBAR != "1"): crop_top is 0.0 so the entire
+        // macOS window (including unified titlebars/toolbars) is preserved 1:1.
+        let default_crop = effective_crop_top(raw, false);
+        assert_eq!(default_crop, 0.0);
+        let target = MacRect::new(200.0, 140.0, 960.0, 640.0);
+        assert_eq!(apply_crop_top_to_quartz(target, default_crop), target);
+        assert_eq!(strip_crop_top_from_quartz(target, default_crop), target);
+
+        // Opt-in (WC_MAC_CROP_TITLEBAR=1): preserves computed titlebar crop.
+        let opted_in_crop = effective_crop_top(raw, true);
+        assert_eq!(opted_in_crop, 52.0);
+        assert_eq!(
+            apply_crop_top_to_quartz(target, opted_in_crop),
+            MacRect::new(200.0, 88.0, 960.0, 692.0)
+        );
     }
 }

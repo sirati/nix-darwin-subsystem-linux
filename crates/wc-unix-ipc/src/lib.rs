@@ -7,6 +7,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 //! Unix IPC and process primitives for safe callers.
 
+pub mod i18n;
 pub mod peer_cred;
 pub mod poll;
 pub mod sandbox;

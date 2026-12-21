@@ -102,6 +102,33 @@ const INTROSPECT_XML: &str = concat!(
     "    <method name=\"SetRecording\">\n",
     "      <arg name=\"active\" type=\"b\" direction=\"in\"/>\n",
     "    </method>\n",
+    "    <method name=\"OpenAppMenu\">\n",
+    "      <arg name=\"pid\" type=\"u\" direction=\"in\"/>\n",
+    "    </method>\n",
+    "    <method name=\"GetAppMenu\">\n",
+    "      <arg name=\"pid\" type=\"u\" direction=\"in\"/>\n",
+    "      <arg name=\"menu_json\" type=\"s\" direction=\"out\"/>\n",
+    "    </method>\n",
+    "    <method name=\"ShowAppsManager\"/>\n",
+    "    <method name=\"GetPermissionsStatus\">\n",
+    "      <arg name=\"status_json\" type=\"s\" direction=\"out\"/>\n",
+    "    </method>\n",
+    "    <method name=\"OpenPermissionSettings\">\n",
+    "      <arg name=\"permission\" type=\"s\" direction=\"in\"/>\n",
+    "    </method>\n",
+    "    <method name=\"ActiveWindowChanged\">\n",
+    "      <arg name=\"pid\" type=\"u\" direction=\"in\"/>\n",
+    "      <arg name=\"app_id\" type=\"s\" direction=\"in\"/>\n",
+    "      <arg name=\"caption\" type=\"s\" direction=\"in\"/>\n",
+    "      <arg name=\"is_mac_proxy\" type=\"b\" direction=\"in\"/>\n",
+    "    </method>\n",
+    "    <method name=\"SetMacosDecorations\">\n",
+    "      <arg name=\"mode\" type=\"s\" direction=\"in\"/>\n",
+    "      <arg name=\"enabled\" type=\"b\" direction=\"out\"/>\n",
+    "    </method>\n",
+    "    <method name=\"GetMacosDecorations\">\n",
+    "      <arg name=\"enabled\" type=\"b\" direction=\"out\"/>\n",
+    "    </method>\n",
     "    <signal name=\"ActivateWindow\">\n",
     "      <arg name=\"app_id\" type=\"s\"/>\n",
     "    </signal>\n",
@@ -292,10 +319,100 @@ impl DbusWriter {
         self.buf.push(0);
     }
 
+    pub fn put_object_path(&mut self, path: &str) {
+        self.put_string(path);
+    }
+
     pub fn put_signature(&mut self, sig: &str) {
         self.put_u8(sig.len() as u8);
         self.buf.extend_from_slice(sig.as_bytes());
         self.buf.push(0);
+    }
+
+    pub fn put_bytes(&mut self, data: &[u8]) {
+        self.put_u32(data.len() as u32);
+        self.buf.extend_from_slice(data);
+    }
+
+    pub fn put_array<F>(&mut self, elem_align: usize, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.align(4);
+        let len_pos = self.buf.len();
+        self.buf.extend_from_slice(&[0u8; 4]);
+        self.align(elem_align);
+        let data_start = self.buf.len();
+        f(self);
+        let byte_len = (self.buf.len() - data_start) as u32;
+        self.buf[len_pos..len_pos + 4].copy_from_slice(&self.endian.u32_to_bytes(byte_len));
+    }
+
+    pub fn put_struct<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.align(8);
+        f(self);
+    }
+
+    pub fn put_dict_entry<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.align(8);
+        f(self);
+    }
+
+    pub fn put_string_array(&mut self, items: &[&str]) {
+        self.put_array(4, |w| {
+            for item in items {
+                w.put_string(item);
+            }
+        });
+    }
+
+    pub fn put_variant<F>(&mut self, sig: &str, f: F)
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.put_signature(sig);
+        f(self);
+    }
+
+    pub fn put_variant_string(&mut self, val: &str) {
+        self.put_signature("s");
+        self.put_string(val);
+    }
+
+    pub fn put_variant_object_path(&mut self, path: &str) {
+        self.put_signature("o");
+        self.put_object_path(path);
+    }
+
+    pub fn put_variant_bool(&mut self, val: bool) {
+        self.put_signature("b");
+        self.put_bool(val);
+    }
+
+    pub fn put_variant_u32(&mut self, val: u32) {
+        self.put_signature("u");
+        self.put_u32(val);
+    }
+
+    pub fn put_variant_i32(&mut self, val: i32) {
+        self.put_signature("i");
+        self.put_i32(val);
+    }
+
+    pub fn put_variant_u8(&mut self, val: u8) {
+        self.put_signature("y");
+        self.put_u8(val);
+    }
+
+    pub fn put_variant_string_array(&mut self, items: &[&str]) {
+        self.put_signature("as");
+        self.put_string_array(items);
     }
 
     fn put_header_field_str(&mut self, code: u8, sig: &str, val: &str) {
@@ -490,6 +607,72 @@ impl<'a> DbusReader<'a> {
         Ok(s)
     }
 
+    pub fn get_string_array(&mut self) -> io::Result<Vec<String>> {
+        let byte_len = self.get_u32()? as usize;
+        self.align(4)?;
+        let end = self
+            .pos
+            .checked_add(byte_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "string array overflow"))?;
+        if end > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated string array",
+            ));
+        }
+        let mut out = Vec::new();
+        while self.pos < end {
+            out.push(self.get_string()?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_i32_array(&mut self) -> io::Result<Vec<i32>> {
+        let byte_len = self.get_u32()? as usize;
+        self.align(4)?;
+        let end = self
+            .pos
+            .checked_add(byte_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "i32 array overflow"))?;
+        if end > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated i32 array",
+            ));
+        }
+        let mut out = Vec::new();
+        while self.pos < end {
+            out.push(self.get_i32()?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_u32_array(&mut self) -> io::Result<Vec<u32>> {
+        let byte_len = self.get_u32()? as usize;
+        self.align(4)?;
+        let end = self
+            .pos
+            .checked_add(byte_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "u32 array overflow"))?;
+        if end > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated u32 array",
+            ));
+        }
+        let mut out = Vec::new();
+        while self.pos < end {
+            out.push(self.get_u32()?);
+        }
+        Ok(out)
+    }
+
+    pub fn skip_variant(&mut self) -> io::Result<()> {
+        let inner = self.get_signature()?;
+        let mut idx = 0;
+        self.skip_single_complete_type(inner.as_bytes(), &mut idx)
+    }
+
     fn get_numeric_as_i32(&mut self, type_code: u8) -> io::Result<i32> {
         match type_code {
             b'i' => self.get_i32(),
@@ -499,6 +682,28 @@ impl<'a> DbusReader<'a> {
             b't' => self.get_u64().map(|v| v as i32),
             b'n' => self.get_i16().map(i32::from),
             b'q' => self.get_u16().map(i32::from),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported numeric D-Bus type '{}'", other as char),
+            )),
+        }
+    }
+
+    fn get_numeric_as_u32(&mut self, type_code: u8) -> io::Result<u32> {
+        match type_code {
+            b'u' => self.get_u32(),
+            b'i' => self.get_i32().map(|v| v.max(0) as u32),
+            b'd' => self.get_f64().map(|v| {
+                if v.is_finite() && v >= 0.0 {
+                    v.round().min(u32::MAX as f64) as u32
+                } else {
+                    0
+                }
+            }),
+            b'x' => self.get_i64().map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+            b't' => self.get_u64().map(|v| v.min(u64::from(u32::MAX)) as u32),
+            b'n' => self.get_i16().map(|v| v.max(0) as u32),
+            b'q' => self.get_u16().map(u32::from),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported numeric D-Bus type '{}'", other as char),
@@ -762,6 +967,57 @@ impl DbusMessage {
         }
     }
 
+    pub fn method_call(
+        serial: u32,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        signature: Option<&str>,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            endian: Endian::Little,
+            msg_type: MSG_TYPE_METHOD_CALL,
+            flags: 0,
+            serial,
+            path: Some(path.to_string()),
+            interface: Some(interface.to_string()),
+            member: Some(member.to_string()),
+            error_name: None,
+            reply_serial: None,
+            destination: Some(destination.to_string()),
+            sender: None,
+            signature: signature.filter(|s| !s.is_empty()).map(str::to_string),
+            body,
+        }
+    }
+
+    pub fn signal(
+        serial: u32,
+        path: &str,
+        interface: &str,
+        member: &str,
+        signature: Option<&str>,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            endian: Endian::Little,
+            msg_type: MSG_TYPE_SIGNAL,
+            flags: 0,
+            serial,
+            path: Some(path.to_string()),
+            interface: Some(interface.to_string()),
+            member: Some(member.to_string()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: None,
+            signature: signature.filter(|s| !s.is_empty()).map(str::to_string),
+            body,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut w = DbusWriter::new(self.endian);
         w.put_u8(self.endian.to_byte());
@@ -953,6 +1209,12 @@ pub enum DbusBridgeEvent {
     SetRecording {
         active: bool,
     },
+    ActiveWindowChanged {
+        pid: u32,
+        app_id: String,
+        caption: String,
+        is_mac_proxy: bool,
+    },
 }
 
 impl From<DbusBridgeEvent> for IpcMessage {
@@ -1003,6 +1265,17 @@ impl From<DbusBridgeEvent> for IpcMessage {
                 cg_window_id: None,
             },
             DbusBridgeEvent::SetRecording { active } => Self::SetRecording { active },
+            DbusBridgeEvent::ActiveWindowChanged {
+                pid,
+                app_id,
+                caption,
+                is_mac_proxy,
+            } => Self::ActiveWindowChanged {
+                pid,
+                app_id,
+                caption,
+                is_mac_proxy,
+            },
         }
     }
 }
@@ -1068,6 +1341,7 @@ fn dispatch_method_call(msg: &DbusMessage) -> MethodDispatch {
         "ActivateWindow" => decode_activate_window_args(&msg.body, msg.endian, sig),
         "WaitActivateWindow" => MethodDispatch::WaitActivateWindow,
         "SetRecording" => decode_set_recording_args(&msg.body, msg.endian, sig),
+        "ActiveWindowChanged" => decode_active_window_changed_args(&msg.body, msg.endian, sig),
         other => MethodDispatch::Error(
             "org.freedesktop.DBus.Error.UnknownMethod",
             format!("unknown method {other:?} on {DBUS_INTERFACE}"),
@@ -1303,6 +1577,46 @@ fn decode_set_recording_args(
     }
 }
 
+fn decode_active_window_changed_args(
+    body: &[u8],
+    endian: Endian,
+    signature: Option<&str>,
+) -> MethodDispatch {
+    let effective_sig = signature.unwrap_or("ussb");
+    let sig_bytes = effective_sig.as_bytes();
+    if sig_bytes.len() != 4
+        || !is_numeric_dbus_type(sig_bytes[0])
+        || sig_bytes[1] != b's'
+        || sig_bytes[2] != b's'
+        || sig_bytes[3] != b'b'
+    {
+        return MethodDispatch::Error(
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            format!("ActiveWindowChanged expects signature 'ussb', got {effective_sig:?}"),
+        );
+    }
+    let mut r = DbusReader::new(body, endian);
+    let parsed = (|| -> io::Result<DbusBridgeEvent> {
+        let pid = r.get_numeric_as_u32(sig_bytes[0])?;
+        let app_id = r.get_string()?;
+        let caption = r.get_string()?;
+        let is_mac_proxy = r.get_bool()?;
+        Ok(DbusBridgeEvent::ActiveWindowChanged {
+            pid,
+            app_id,
+            caption,
+            is_mac_proxy,
+        })
+    })();
+    match parsed {
+        Ok(ev) => MethodDispatch::Event(ev),
+        Err(e) => MethodDispatch::Error(
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            format!("ActiveWindowChanged decode failed: {e}"),
+        ),
+    }
+}
+
 // ------------------------------------------------- Non-blocking D-Bus client ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1342,6 +1656,18 @@ pub struct DbusBridge {
     state: DbusState,
     unique_name: Option<String>,
     name_acquired: bool,
+    auto_register_session_services: bool,
+}
+
+/// Incoming D-Bus dispatch item delivered by [`DbusBridge::poll_dispatch`].
+pub enum DbusIncoming<'a> {
+    BridgeEvent(DbusBridgeEvent),
+    ExtMethodCall(&'a DbusMessage),
+    MethodReturn {
+        reply_serial: u32,
+        msg: &'a DbusMessage,
+    },
+    Signal(&'a DbusMessage),
 }
 
 impl DbusBridge {
@@ -1371,7 +1697,15 @@ impl DbusBridge {
             state: DbusState::Disconnected,
             unique_name: None,
             name_acquired: false,
+            auto_register_session_services: false,
         }
+    }
+
+    /// Enable automatic `org.freedesktop.Notifications` signal subscription and
+    /// `org.kde.StatusNotifierWatcher.RegisterStatusNotifierItem` registration
+    /// whenever the bus enters [`DbusState::Ready`].
+    pub fn set_auto_register_session_services(&mut self, enabled: bool) {
+        self.auto_register_session_services = enabled;
     }
 
     pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
@@ -1404,7 +1738,11 @@ impl DbusBridge {
     }
 
     pub fn unique_name(&self) -> Option<&str> {
-        self.unique_name.as_deref()
+        if self.state == DbusState::Ready {
+            self.unique_name.as_deref()
+        } else {
+            None
+        }
     }
 
     pub fn is_name_acquired(&self) -> bool {
@@ -1418,6 +1756,26 @@ impl DbusBridge {
             self.next_serial = 1;
         }
         s
+    }
+
+    /// Allocate a non-zero D-Bus message serial for outbound calls (such as
+    /// `org.freedesktop.Notifications.Notify`).
+    pub fn next_serial(&mut self) -> u32 {
+        self.alloc_serial()
+    }
+
+    /// Queue and flush an outbound D-Bus message once the bus connection is ready.
+    pub fn send_message(&mut self, msg: &DbusMessage) -> bool {
+        if self.state != DbusState::Ready {
+            return false;
+        }
+        if let Some(conn) = self.conn.as_mut() {
+            conn.tx_buf.extend_from_slice(&msg.encode());
+        } else {
+            return false;
+        }
+        let _ = self.flush_tx(Instant::now());
+        true
     }
 
     /// Broadcast an activation request for `app_id` to the active Linux window
@@ -1617,6 +1975,22 @@ impl DbusBridge {
     where
         F: FnMut(DbusBridgeEvent),
     {
+        self.poll_dispatch(now, |inc| {
+            if let DbusIncoming::BridgeEvent(ev) = inc {
+                on_event(ev);
+            }
+            None
+        })
+    }
+
+    /// Extended poll delivering bridge events, custom object method calls
+    /// (`/MenuBar/<pid>`, `/StatusNotifierItem`, `/StatusNotifierMenu`,
+    /// `OpenAppMenu`/`GetAppMenu`/`ShowAppsManager`), outbound notification
+    /// `METHOD_RETURN`s, and incoming D-Bus signals through a single callback.
+    pub fn poll_dispatch<F>(&mut self, now: Instant, mut on_incoming: F) -> usize
+    where
+        F: FnMut(DbusIncoming<'_>) -> Option<crate::appmenu::MenuDbusReply>,
+    {
         if self.conn.is_none() {
             self.try_connect(now);
             if self.conn.is_none() {
@@ -1664,7 +2038,7 @@ impl DbusBridge {
                 break;
             };
 
-            if !self.handle_message(msg, now, &mut on_event, &mut handled) {
+            if !self.handle_message(msg, now, &mut on_incoming, &mut handled) {
                 return handled;
             }
         }
@@ -1739,11 +2113,11 @@ impl DbusBridge {
         &mut self,
         msg: DbusMessage,
         now: Instant,
-        on_event: &mut F,
+        on_incoming: &mut F,
         handled: &mut usize,
     ) -> bool
     where
-        F: FnMut(DbusBridgeEvent),
+        F: FnMut(DbusIncoming<'_>) -> Option<crate::appmenu::MenuDbusReply>,
     {
         match msg.msg_type {
             MSG_TYPE_METHOD_RETURN => {
@@ -1777,6 +2151,21 @@ impl DbusBridge {
                     self.name_acquired = code == REQUEST_NAME_REPLY_PRIMARY_OWNER
                         || code == REQUEST_NAME_REPLY_ALREADY_OWNER;
                     self.state = DbusState::Ready;
+                    if self.auto_register_session_services {
+                        // Subscribe to org.freedesktop.Notifications signals and register
+                        // the StatusNotifierItem tray icon cleanly (non-fatal if absent).
+                        let match_serial = self.alloc_serial();
+                        let sni_serial = self.alloc_serial();
+                        let match_bytes =
+                            crate::app_lifecycle::build_notifications_add_match_call(match_serial)
+                                .encode();
+                        let sni_bytes =
+                            crate::apps_manager::build_register_sni_call(sni_serial).encode();
+                        if let Some(conn) = self.conn.as_mut() {
+                            conn.tx_buf.extend_from_slice(&match_bytes);
+                            conn.tx_buf.extend_from_slice(&sni_bytes);
+                        }
+                    }
                     eprintln!(
                         "wc-macos-window-bridge: D-Bus service {} ready on {} (unique={}, acquired={})",
                         self.service_name,
@@ -1784,6 +2173,11 @@ impl DbusBridge {
                         self.unique_name.as_deref().unwrap_or("?"),
                         self.name_acquired,
                     );
+                } else if let Some(reply_serial) = msg.reply_serial {
+                    let _ = on_incoming(DbusIncoming::MethodReturn {
+                        reply_serial,
+                        msg: &msg,
+                    });
                 }
                 true
             }
@@ -1806,9 +2200,39 @@ impl DbusBridge {
             }
             MSG_TYPE_METHOD_CALL => {
                 let expect_reply = (msg.flags & FLAG_NO_REPLY_EXPECTED) == 0;
+                if let Some(ext_reply) = on_incoming(DbusIncoming::ExtMethodCall(&msg)) {
+                    *handled += 1;
+                    if expect_reply {
+                        let s = self.alloc_serial();
+                        let reply_msg = match ext_reply {
+                            crate::appmenu::MenuDbusReply::Return { signature, body } => {
+                                DbusMessage::method_return(
+                                    s,
+                                    msg.serial,
+                                    msg.sender.as_deref(),
+                                    signature,
+                                    body,
+                                )
+                            }
+                            crate::appmenu::MenuDbusReply::Error { name, message } => {
+                                DbusMessage::error_reply(
+                                    s,
+                                    msg.serial,
+                                    msg.sender.as_deref(),
+                                    name,
+                                    &message,
+                                )
+                            }
+                        };
+                        if let Some(conn) = self.conn.as_mut() {
+                            conn.tx_buf.extend_from_slice(&reply_msg.encode());
+                        }
+                    }
+                    return true;
+                }
                 let reply = match dispatch_method_call(&msg) {
                     MethodDispatch::Event(ev) => {
-                        on_event(ev);
+                        let _ = on_incoming(DbusIncoming::BridgeEvent(ev));
                         *handled += 1;
                         expect_reply.then(|| {
                             let s = self.alloc_serial();
@@ -1873,7 +2297,10 @@ impl DbusBridge {
                 }
                 true
             }
-            MSG_TYPE_SIGNAL => true,
+            MSG_TYPE_SIGNAL => {
+                let _ = on_incoming(DbusIncoming::Signal(&msg));
+                true
+            }
             _ => true,
         }
     }
@@ -2389,6 +2816,8 @@ mod tests {
             assert!(xml.contains("WindowGeometry"));
             assert!(xml.contains("WindowClosed"));
             assert!(xml.contains("SetRecording"));
+            assert!(xml.contains("SetMacosDecorations"));
+            assert!(xml.contains("GetMacosDecorations"));
 
             // 5) Unknown method returns ERROR.
             let bad_call = make_method_call(
@@ -2751,6 +3180,63 @@ mod tests {
                 decode_bridge_method_call(&adec).unwrap(),
                 DbusBridgeEvent::ActivateWindow {
                     app_id: "macos-com.apple.Safari".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn marshal_and_unmarshal_active_window_changed_standard_and_qt_double_pid() {
+        assert!(INTROSPECT_XML.contains("<method name=\"ActiveWindowChanged\">"));
+        for endian in [Endian::Little, Endian::Big] {
+            let mut w = DbusWriter::new(endian);
+            w.put_u32(4242);
+            w.put_string("org.kde.konsole");
+            w.put_string("Konsole — bash");
+            w.put_bool(false);
+            let msg = make_method_call(
+                endian,
+                40,
+                0,
+                Some(":1.88"),
+                "ActiveWindowChanged",
+                Some("ussb"),
+                w.into_bytes(),
+            );
+            let (dec, _) = DbusMessage::try_decode(&msg.encode()).unwrap().unwrap();
+            assert_eq!(
+                decode_bridge_method_call(&dec).unwrap(),
+                DbusBridgeEvent::ActiveWindowChanged {
+                    pid: 4242,
+                    app_id: "org.kde.konsole".into(),
+                    caption: "Konsole — bash".into(),
+                    is_mac_proxy: false,
+                }
+            );
+
+            // Qt6 callDBus may box JS numbers as D-Bus double ('d').
+            let mut dw = DbusWriter::new(endian);
+            dw.put_f64(9001.0);
+            dw.put_string("macos-com.apple.Safari");
+            dw.put_string("Apple");
+            dw.put_bool(true);
+            let dmsg = make_method_call(
+                endian,
+                41,
+                0,
+                Some(":1.88"),
+                "ActiveWindowChanged",
+                Some("dssb"),
+                dw.into_bytes(),
+            );
+            let (ddec, _) = DbusMessage::try_decode(&dmsg.encode()).unwrap().unwrap();
+            assert_eq!(
+                decode_bridge_method_call(&ddec).unwrap(),
+                DbusBridgeEvent::ActiveWindowChanged {
+                    pid: 9001,
+                    app_id: "macos-com.apple.Safari".into(),
+                    caption: "Apple".into(),
+                    is_mac_proxy: true,
                 }
             );
         }

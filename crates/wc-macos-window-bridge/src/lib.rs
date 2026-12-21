@@ -14,6 +14,9 @@
 
 #![cfg(unix)]
 
+pub mod app_lifecycle;
+pub mod appmenu;
+pub mod apps_manager;
 pub mod bridge;
 pub mod csd;
 pub mod dbus_bridge;
@@ -84,6 +87,9 @@ mod tests {
         data_control_sources: Vec<u32>,
         data_control_offered_mimes: Vec<String>,
         data_control_selections: Vec<u32>,
+        appmenu_created: Vec<(u32, u32)>,
+        appmenu_addresses: Vec<(u32, String, String)>,
+        appmenu_released: Vec<u32>,
     }
 
     struct MockWaylandCompositor {
@@ -211,6 +217,7 @@ mod tests {
                     }
                     if self.advertise_xdg_decoration {
                         self.send_global(reg, 7, "zxdg_decoration_manager_v1", 1)?;
+                        self.send_global(reg, 10, "org_kde_kwin_appmenu_manager", 1)?;
                     }
                     if self.advertise_seat_and_clipboard {
                         self.send_global(reg, 8, "wl_seat", 7)?;
@@ -245,6 +252,28 @@ mod tests {
                     let _toplevel = r.get_u32()?;
                     self.object_types
                         .insert(dec_id, "zxdg_toplevel_decoration_v1".into());
+                }
+                ("org_kde_kwin_appmenu_manager", opcodes::ORG_KDE_KWIN_APPMENU_MANAGER_CREATE) => {
+                    let menu_id = r.get_u32()?;
+                    let surf_id = r.get_u32()?;
+                    self.object_types.insert(menu_id, "org_kde_kwin_appmenu".into());
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .appmenu_created
+                        .push((menu_id, surf_id));
+                }
+                ("org_kde_kwin_appmenu", opcodes::ORG_KDE_KWIN_APPMENU_SET_ADDRESS) => {
+                    let service_name = r.get_string()?;
+                    let object_path = r.get_string()?;
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .appmenu_addresses
+                        .push((obj, service_name, object_path));
+                }
+                ("org_kde_kwin_appmenu", opcodes::ORG_KDE_KWIN_APPMENU_RELEASE) => {
+                    self.state.lock().unwrap().appmenu_released.push(obj);
                 }
                 ("zxdg_toplevel_decoration_v1", opcodes::ZXDG_TOPLEVEL_DECORATION_SET_MODE) => {
                     let mode = r.get_u32()?;
@@ -1916,5 +1945,201 @@ mod tests {
         assert_eq!(proxy.native_pointer_target(Some(wl_surf), 300.0, 15.0), None);
         // Content region below 38px headerbar (y=120) MUST route to Safari.
         assert_eq!(proxy.native_pointer_target(Some(wl_surf), 300.0, 120.0), Some(99));
+    }
+
+    #[test]
+    fn kwin_appmenu_manager_binds_sets_address_and_releases_on_destroy() {
+        let (mut proxy, comp, state) = spawn_mock_proxy_with(true, true, true, true);
+        assert!(proxy.supports_kwin_appmenu());
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .bound_globals
+                .contains(&"org_kde_kwin_appmenu_manager".to_string())
+        );
+
+        proxy.set_dbus_unique_name(":1.77").unwrap();
+        proxy
+            .create_window(123, "macos-com.apple.Safari", "Safari", 900, 650)
+            .unwrap();
+        proxy.set_window_appmenu(123, 4567).unwrap();
+        comp.lock().unwrap().pump_once().unwrap();
+
+        let (menu_id, wl_surf) = {
+            let st = state.lock().unwrap();
+            assert_eq!(st.appmenu_created.len(), 1);
+            assert_eq!(st.appmenu_addresses.len(), 1);
+            let (mid, ref svc, ref path) = st.appmenu_addresses[0];
+            assert_eq!(mid, st.appmenu_created[0].0);
+            assert_eq!(svc, ":1.77");
+            assert_eq!(path, "/MenuBar/4567");
+            st.appmenu_created[0]
+        };
+        assert_eq!(wl_surf, state.lock().unwrap().wl_surface_ids[0]);
+
+        proxy.destroy_window(123).unwrap();
+        comp.lock().unwrap().pump_once().unwrap();
+        assert_eq!(state.lock().unwrap().appmenu_released, vec![menu_id]);
+    }
+
+    #[test]
+    fn bridge_dbusmenu_and_last_window_close_policy_end_to_end() {
+        use crate::app_lifecycle::{ACTION_ALWAYS_QUIT, AppClosePolicy, NOTIFICATIONS_IFACE, NOTIFICATIONS_PATH};
+        use crate::appmenu::DBUSMENU_IFACE;
+        use crate::dbus_bridge::{DbusMessage, DbusWriter};
+        use crate::macos_ax::{MenuNode, RunningAppInfo};
+
+        let (proxy, comp, state) = spawn_mock_proxy_with(true, true, true, true);
+        let mut mac = MockMacWindowBackend::new();
+        mac.menus.insert(
+            6100,
+            vec![MenuNode {
+                id: 1,
+                path: vec![2],
+                label: "File".to_string(),
+                enabled: true,
+                checked: false,
+                is_separator: false,
+                shortcut: None,
+                children: vec![MenuNode {
+                    id: 2,
+                    path: vec![2, 0],
+                    label: "New Tab".to_string(),
+                    enabled: true,
+                    checked: false,
+                    is_separator: false,
+                    shortcut: Some("Cmd+T".to_string()),
+                    children: Vec::new(),
+                }],
+            }],
+        );
+        mac.running_apps.push(RunningAppInfo {
+            pid: 6100,
+            bundle_id: "com.apple.Safari".to_string(),
+            name: "Safari".to_string(),
+            bundle_path: None,
+            active: true,
+            hidden: false,
+            window_count: 0,
+            phys_footprint_bytes: 200 * 1024 * 1024,
+            resident_bytes: 220 * 1024 * 1024,
+            compressed_swap_bytes: 10 * 1024 * 1024,
+            cpu_time_ns: 1_000_000_000,
+        });
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            Some(proxy),
+            mac,
+            MockCaptureBackend::new(),
+        );
+        // Isolate policy file to temp dir so test never touches real user config.
+        let policy_path = std::env::temp_dir().join(format!(
+            "wc-bridge-e2e-policy-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&policy_path);
+        *bridge.lifecycle_mut() =
+            crate::app_lifecycle::AppLifecycleManager::new(
+                crate::app_lifecycle::AppClosePolicyStore::load(policy_path.clone()),
+            );
+
+        bridge.set_dbus_unique_name(":1.99");
+        bridge
+            .register_window(
+                501,
+                6100,
+                "com.apple.Safari",
+                "Safari",
+                None,
+                Rect::new(0, 0, 800, 600),
+            )
+            .unwrap();
+        comp.lock().unwrap().pump_once().unwrap();
+        assert_eq!(
+            state.lock().unwrap().appmenu_addresses[0].2,
+            "/MenuBar/6100"
+        );
+
+        let now = Instant::now();
+        // Trigger com.canonical.dbusmenu Event("clicked") on item 2 -> AXPress [2, 0].
+        let mut ev_body = DbusWriter::new_le();
+        ev_body.put_i32(2);
+        ev_body.put_string("clicked");
+        ev_body.put_variant_i32(0);
+        ev_body.put_u32(0);
+        let ev_msg = DbusMessage::method_call(
+            1,
+            ":1.99",
+            "/MenuBar/6100",
+            DBUSMENU_IFACE,
+            "Event",
+            Some("isvu"),
+            ev_body.into_bytes(),
+        );
+        // Warm cache via AboutToShow then click.
+        let mut about_body = DbusWriter::new_le();
+        about_body.put_i32(0);
+        let about_msg = DbusMessage::method_call(
+            2,
+            ":1.99",
+            "/MenuBar/6100",
+            DBUSMENU_IFACE,
+            "AboutToShow",
+            Some("i"),
+            about_body.into_bytes(),
+        );
+        assert!(bridge.handle_dbus_ext_call(&about_msg, now).is_some());
+        assert!(bridge.handle_dbus_ext_call(&ev_msg, now).is_some());
+        assert!(bridge.mac_backend().commands.iter().any(|c| matches!(
+            c,
+            MockMacCommand::PressMenuItem { host_pid: 6100, path } if path == &[2, 0]
+        )));
+
+        // Closing the last window queues an Ask notification (does NOT blindly quit).
+        bridge.handle_kwin_close(501).unwrap();
+        assert!(!bridge.mac_backend().commands.iter().any(|c| matches!(
+            c,
+            MockMacCommand::QuitApp { .. }
+        )));
+        let asks = bridge.drain_pending_notify_asks();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].0, 6100);
+
+        // Simulate Notify reply + ActionInvoked("always_quit") -> quits app & saves policy!
+        let _ = bridge.lifecycle_mut().create_ask_notification_call(
+            10,
+            6100,
+            "com.apple.Safari",
+            "Safari",
+        );
+        let mut ret_body = DbusWriter::new_le();
+        ret_body.put_u32(777);
+        let ret_msg = DbusMessage::method_return(11, 10, Some(":1.99"), Some("u"), ret_body.into_bytes());
+        bridge.handle_dbus_method_return(10, &ret_msg);
+
+        let mut sig_body = DbusWriter::new_le();
+        sig_body.put_u32(777);
+        sig_body.put_string(ACTION_ALWAYS_QUIT);
+        let sig_msg = DbusMessage::signal(
+            12,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS_IFACE,
+            "ActionInvoked",
+            Some("us"),
+            sig_body.into_bytes(),
+        );
+        bridge.handle_dbus_signal(&sig_msg);
+        assert!(bridge.mac_backend().commands.iter().any(|c| matches!(
+            c,
+            MockMacCommand::QuitApp { pid: 6100, force: false }
+        )));
+        assert_eq!(
+            bridge.lifecycle().policies().get("com.apple.Safari"),
+            AppClosePolicy::QuitOnLastWindow
+        );
+        let _ = std::fs::remove_file(&policy_path);
     }
 }

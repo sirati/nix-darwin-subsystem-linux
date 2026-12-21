@@ -4,14 +4,219 @@
 //! direct in-process `NSWindow` support for `--test-cocoa-window`), behind a
 //! cross-platform [`MacWindowBackend`] trait so full tests run on Linux.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use crate::geometry::MacRect;
+use crate::kwin_ipc::{JsonValue, parse_json};
 
 pub(crate) const WEBKIT_ID: &str = "org.waycompose.safari-webkit";
+
+/// Environment variable name used to tag macOS apps and descendant processes
+/// launched from a Waycompose desktop session.
+pub const WC_SESSION_ID_ENV: &str = "WC_SESSION_ID";
+
+/// Validate and trim an optional session ID string, rejecting empty or
+/// NUL-containing values.
+pub fn sanitize_session_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.as_bytes().contains(&0) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Return the current non-empty `WC_SESSION_ID` from the process environment.
+pub fn current_wc_session_id() -> Option<String> {
+    sanitize_session_id(std::env::var(WC_SESSION_ID_ENV).ok().as_deref())
+}
+
+/// Build `/usr/bin/open` `--env WC_SESSION_ID=<id>` arguments when `session_id`
+/// is non-empty and valid.
+pub fn build_open_env_args(session_id: Option<&str>) -> Vec<String> {
+    match sanitize_session_id(session_id) {
+        Some(id) => vec!["--env".to_string(), format!("{WC_SESSION_ID_ENV}={id}")],
+        None => Vec::new(),
+    }
+}
+
+/// Parse the `envp` block of a Darwin `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`
+/// binary buffer into `(key, value)` pairs.
+///
+/// Binary layout of Darwin `KERN_PROCARGS2`:
+/// - `i32` (`argc`, native endian)
+/// - `exec_path` (NUL-terminated) followed by NUL alignment padding
+/// - `argc` NUL-terminated `argv` strings
+/// - optional NUL alignment padding
+/// - NUL-terminated `KEY=VALUE` `envp` entries until an empty entry or end of buffer
+pub fn parse_kern_procargs2_env(buf: &[u8]) -> Vec<(String, String)> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 {
+        return Vec::new();
+    }
+    let mut pos = 4usize;
+
+    // 1. Skip saved exec_path up to its terminating NUL.
+    let Some(rel_nul) = buf[pos..].iter().position(|&b| b == 0) else {
+        return Vec::new();
+    };
+    pos += rel_nul + 1;
+
+    // 2. Skip NUL alignment padding between exec_path and argv[0].
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    // 3. Skip `argc` NUL-terminated argv strings.
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            return Vec::new();
+        }
+        let Some(arg_nul) = buf[pos..].iter().position(|&b| b == 0) else {
+            return Vec::new();
+        };
+        pos += arg_nul + 1;
+    }
+
+    // 4. Skip any NUL alignment padding between argv and envp[0].
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    // 5. Parse NUL-terminated `KEY=VALUE` envp entries until NUL sentinel or EOF.
+    let mut envs = Vec::new();
+    while pos < buf.len() && buf[pos] != 0 {
+        let end = match buf[pos..].iter().position(|&b| b == 0) {
+            Some(rel) => pos + rel,
+            None => buf.len(),
+        };
+        let entry = &buf[pos..end];
+        if let Some(eq) = entry.iter().position(|&b| b == b'=')
+            && eq > 0
+        {
+            let k = String::from_utf8_lossy(&entry[..eq]).into_owned();
+            let v = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+            envs.push((k, v));
+        }
+        pos = end.saturating_add(1);
+    }
+    envs
+}
+
+/// Return `true` iff `buf` is a `KERN_PROCARGS2` buffer whose `envp` block
+/// contains an exact `key=value` entry (rejecting empty `key` or `value`).
+pub fn kern_procargs2_env_matches(buf: &[u8], key: &str, value: &str) -> bool {
+    if key.is_empty() || value.is_empty() {
+        return false;
+    }
+    parse_kern_procargs2_env(buf)
+        .into_iter()
+        .any(|(k, v)| k == key && v == value)
+}
+
+/// Find all host PIDs whose process environment (`envp`) contains an exact
+/// `key=value` match, using Darwin `proc_listallpids` +
+/// `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` without spawning any shell.
+///
+/// Safety invariants:
+/// - NEVER matches empty `key` or empty `value`.
+/// - NEVER includes PID `0`, `1`, negative PIDs, or `std::process::id()`.
+pub fn find_pids_with_env_var(key: &str, value: &str) -> Vec<i32> {
+    if key.is_empty() || value.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_find_pids_with_env_var(key, value)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (key, value);
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_find_pids_with_env_var(key: &str, value: &str) -> Vec<i32> {
+    #[link(name = "System")]
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: libc::c_int) -> libc::c_int;
+    }
+
+    let self_pid = std::process::id() as i32;
+
+    // SAFETY: Passing NULL/0 queries the current process count.
+    let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if estimated <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0i32; (estimated as usize).saturating_add(64)];
+    let byte_cap = i32::try_from(pids.len().saturating_mul(std::mem::size_of::<i32>()))
+        .unwrap_or(i32::MAX);
+    // SAFETY: `pids` is writable storage of `byte_cap` bytes.
+    let filled = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), byte_cap) };
+    if filled <= 0 {
+        return Vec::new();
+    }
+    let count = (filled as usize).min(pids.len());
+
+    let mut argmax: libc::c_int = 262_144;
+    let mut argmax_len = std::mem::size_of::<libc::c_int>();
+    let mut mib_argmax = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: `mib_argmax` has length 2 and `argmax` is valid writable storage.
+    unsafe {
+        let _ = libc::sysctl(
+            mib_argmax.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut argmax_len,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    let buf_cap = usize::try_from(argmax)
+        .unwrap_or(262_144)
+        .clamp(4096, 1024 * 1024);
+
+    let mut buf = vec![0u8; buf_cap];
+    let mut matched = Vec::new();
+    for &pid in &pids[..count] {
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let mut size = buf.len();
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        // SAFETY: `mib` has length 3 and `buf` has `size` writable bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && size > 4 && kern_procargs2_env_matches(&buf[..size], key, value) {
+            matched.push(pid);
+        }
+    }
+    matched.sort_unstable();
+    matched.dedup();
+    matched
+}
 
 /// Accessibility notifications registered on every watched PID's `AXObserver`.
 pub const AX_OBSERVED_NOTIFICATIONS: &[&str] = &[
@@ -160,6 +365,201 @@ pub struct AccessibilityStatus {
     pub detail: String,
 }
 
+/// Allowlisted macOS TCC permission keys accepted by `OpenPermissionSettings`.
+pub const ALLOWED_TCC_PERMISSIONS: &[&str] = &[
+    "accessibility",
+    "screen_recording",
+    "location",
+    "bluetooth",
+    "camera",
+];
+
+/// Validate a macOS TCC permission key against [`ALLOWED_TCC_PERMISSIONS`].
+pub fn is_valid_tcc_permission(permission: &str) -> bool {
+    ALLOWED_TCC_PERMISSIONS.contains(&permission)
+}
+
+/// Authorization state of one macOS TCC permission for `WaycomposeHardwareHelper.app`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TccPermissionState {
+    Granted,
+    Denied,
+    NotDetermined,
+    Unknown,
+}
+
+impl TccPermissionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+            Self::NotDetermined => "not_determined",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "granted" | "authorized" | "authorized_always" | "authorized_when_in_use" => {
+                Self::Granted
+            }
+            "denied" | "restricted" => Self::Denied,
+            "not_determined" => Self::NotDetermined,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn is_granted(self) -> bool {
+        matches!(self, Self::Granted)
+    }
+}
+
+/// Live macOS TCC permissions status for `WaycomposeHardwareHelper.app`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TccPermissionsStatus {
+    pub accessibility: TccPermissionState,
+    pub screen_recording: TccPermissionState,
+    pub location: TccPermissionState,
+    pub bluetooth: TccPermissionState,
+    pub camera: TccPermissionState,
+    pub helper_app_path: String,
+}
+
+impl TccPermissionsStatus {
+    pub fn all_granted() -> Self {
+        Self {
+            accessibility: TccPermissionState::Granted,
+            screen_recording: TccPermissionState::Granted,
+            location: TccPermissionState::Granted,
+            bluetooth: TccPermissionState::Granted,
+            camera: TccPermissionState::Granted,
+            helper_app_path: String::new(),
+        }
+    }
+
+    pub fn is_all_granted(&self) -> bool {
+        self.accessibility.is_granted()
+            && self.screen_recording.is_granted()
+            && self.location.is_granted()
+            && self.bluetooth.is_granted()
+            && self.camera.is_granted()
+    }
+
+    /// True when either Accessibility or Screen Recording is missing.
+    pub fn missing_critical(&self) -> bool {
+        !self.accessibility.is_granted() || !self.screen_recording.is_granted()
+    }
+
+    /// Ordered list of allowlisted permission keys whose state is not `Granted`.
+    pub fn missing_permissions(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(5);
+        if !self.accessibility.is_granted() {
+            out.push("accessibility");
+        }
+        if !self.screen_recording.is_granted() {
+            out.push("screen_recording");
+        }
+        if !self.location.is_granted() {
+            out.push("location");
+        }
+        if !self.bluetooth.is_granted() {
+            out.push("bluetooth");
+        }
+        if !self.camera.is_granted() {
+            out.push("camera");
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"accessibility\":{},\"screen_recording\":{},\"location\":{},\"bluetooth\":{},\"camera\":{},\"helper_app_path\":{}}}",
+            ax_json_escape(self.accessibility.as_str()),
+            ax_json_escape(self.screen_recording.as_str()),
+            ax_json_escape(self.location.as_str()),
+            ax_json_escape(self.bluetooth.as_str()),
+            ax_json_escape(self.camera.as_str()),
+            ax_json_escape(&self.helper_app_path),
+        )
+    }
+
+    pub fn from_json_obj(obj: &BTreeMap<String, JsonValue>) -> Self {
+        Self {
+            accessibility: obj
+                .get("accessibility")
+                .and_then(JsonValue::as_str)
+                .map(TccPermissionState::parse)
+                .unwrap_or(TccPermissionState::Unknown),
+            screen_recording: obj
+                .get("screen_recording")
+                .and_then(JsonValue::as_str)
+                .map(TccPermissionState::parse)
+                .unwrap_or(TccPermissionState::Unknown),
+            location: obj
+                .get("location")
+                .and_then(JsonValue::as_str)
+                .map(TccPermissionState::parse)
+                .unwrap_or(TccPermissionState::Unknown),
+            bluetooth: obj
+                .get("bluetooth")
+                .and_then(JsonValue::as_str)
+                .map(TccPermissionState::parse)
+                .unwrap_or(TccPermissionState::Unknown),
+            camera: obj
+                .get("camera")
+                .and_then(JsonValue::as_str)
+                .map(TccPermissionState::parse)
+                .unwrap_or(TccPermissionState::NotDetermined),
+            helper_app_path: obj
+                .get("helper_app_path")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }
+    }
+}
+
+/// One node in a macOS application's native `AXMenuBar` tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuNode {
+    pub id: u32,
+    pub path: Vec<u32>,
+    pub label: String,
+    pub enabled: bool,
+    pub checked: bool,
+    pub is_separator: bool,
+    pub shortcut: Option<String>,
+    pub children: Vec<MenuNode>,
+}
+
+/// Snapshot of one running macOS application (with Darwin `proc_pid_rusage` stats).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningAppInfo {
+    pub pid: i32,
+    pub bundle_id: String,
+    pub name: String,
+    pub bundle_path: Option<String>,
+    pub active: bool,
+    pub hidden: bool,
+    pub window_count: u32,
+    pub phys_footprint_bytes: u64,
+    pub resident_bytes: u64,
+    pub compressed_swap_bytes: u64,
+    pub cpu_time_ns: u64,
+}
+
+/// Bounds and Retina backing scale of the hidden `CGVirtualDisplay` stage where
+/// zero-copy `ScreenCaptureKit` macOS windows stay off the user's real monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualStageBounds {
+    pub display_id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub scale: f64,
+}
+
 /// Platform-independent interface for listing, observing, and driving native macOS windows.
 pub trait MacWindowBackend: Send {
     /// Attach to an already-running application even if it has no visible windows.
@@ -248,6 +648,161 @@ pub trait MacWindowBackend: Send {
         let _ = tracked_ids;
         self.list_windows(filter_pids, filter_bundles)
     }
+
+    /// Update the cached display geometry (e.g. primary screen height or live
+    /// host KDE/GNOME window origin) on any owned in-process windows.
+    fn set_display_geometry(&mut self, _display: crate::geometry::DisplayGeometry) {}
+
+    /// Fallback query for the host KDE/GNOME compositor window's content-area
+    /// origin in macOS Quartz top-left points: `(origin_x, origin_y,
+    /// primary_screen_height, owner_pid)`.
+    fn query_host_desktop_origin(&self, _target: &str) -> Option<(f64, f64, f64, Option<i32>)> {
+        None
+    }
+
+    /// Read a native macOS application's `AXMenuBar` tree via `WaycomposeHardwareHelper.app`.
+    fn get_menubar(&self, _host_pid: i32) -> io::Result<Vec<MenuNode>> {
+        Ok(Vec::new())
+    }
+
+    /// Trigger `AXPress` on a macOS menu item identified by its `AXMenuBar` child-index `path`.
+    fn press_menu_item(&mut self, _host_pid: i32, _path: &[u32]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// List running regular/tracked macOS apps and their live Darwin memory/CPU stats.
+    fn list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+        Ok(Vec::new())
+    }
+
+    /// Ask a running macOS application to terminate (`!force`) or force-terminate (`force`).
+    fn quit_app(&mut self, _pid: i32, _force: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Reopen / launch a window for a macOS bundle ID via `/usr/bin/open -b <bundle_id>`.
+    fn reopen_app(&mut self, _bundle_id: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Bring a running macOS application (and any open modal sheet such as a
+    /// Save/Cancel unsaved-changes dialog) to the foreground.
+    fn activate_app(&mut self, _pid: i32) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Return sorted host PIDs whose `envp` carries `WC_SESSION_ID=<session_id>`,
+    /// excluding PIDs `<= 1` and the current process.
+    fn find_session_pids(&self, session_id: &str) -> Vec<i32> {
+        find_pids_with_env_var(WC_SESSION_ID_ENV, session_id)
+    }
+
+    /// Return `true` if `pid` is currently alive on the host.
+    fn is_pid_alive(&self, pid: i32) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: `kill(pid, 0)` only checks process existence without delivering a signal.
+            let rc = unsafe { libc::kill(pid, 0) };
+            rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    /// Send a POSIX signal (`SIGTERM` / `SIGKILL`) to a host PID (never `<= 1`
+    /// or `std::process::id()`).
+    fn signal_pid(&mut self, pid: i32, sig: i32) -> io::Result<()> {
+        let self_pid = std::process::id() as i32;
+        if pid <= 1 || pid == self_pid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to signal protected pid {pid}"),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: `pid` is validated (> 1 and != self_pid) before calling libc::kill.
+            let rc = unsafe { libc::kill(pid, sig) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sig;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Query live macOS TCC permissions status from `WaycomposeHardwareHelper.app`.
+    fn tcc_permissions_status(&self) -> io::Result<TccPermissionsStatus> {
+        let ax = self.accessibility_status();
+        Ok(TccPermissionsStatus {
+            accessibility: if ax.trusted {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            },
+            screen_recording: TccPermissionState::Unknown,
+            location: TccPermissionState::Unknown,
+            bluetooth: TccPermissionState::Unknown,
+            camera: TccPermissionState::NotDetermined,
+            helper_app_path: String::new(),
+        })
+    }
+
+    /// Trigger the macOS TCC prompt (when applicable) and open the matching System Settings pane.
+    fn open_permission_settings(&self, _permission: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Ensure the hidden Retina `CGVirtualDisplay` stage exists and return its
+    /// WindowServer bounds, or `None` when unavailable or disabled.
+    fn ensure_virtual_stage(&self) -> Option<VirtualStageBounds> {
+        None
+    }
+
+    /// Release the hidden Retina `CGVirtualDisplay` stage when no longer needed.
+    fn release_virtual_stage(&self) {}
+
+    /// Return the PID of macOS's currently frontmost application.
+    fn frontmost_app_pid(&self) -> Option<i32> {
+        None
+    }
+
+    /// Activate Waycompose's host compositor face (`kwin`, `gnome`, or `waycompose`)
+    /// so focus returns cleanly to Linux windows.
+    fn activate_compositor_face(&self, _target: &str) -> bool {
+        false
+    }
+
+    /// Update the active focus-synced hosted macOS PID for optional WM-chord
+    /// handback in `WaycomposeHardwareHelper.app` (`0` disables monitoring).
+    fn set_focus_sync_hosted_pid(&self, _pid: i32, _target: &str) {}
+
+    /// Visible Quartz top-left origin on the primary display used to restore
+    /// staged windows cleanly on teardown so no window is ever stranded offscreen.
+    fn primary_display_visible_origin(&self) -> (f64, f64) {
+        (100.0, 100.0)
+    }
+
+    /// Mirror the hidden macOS cursor to `(x, y)` on the virtual stage ONLY
+    /// when Full Shell Mode (`sole_wm_mode == true`) is active. Strictly a
+    /// no-op when `sole_wm_mode == false` or under `cfg!(test)`.
+    fn warp_cursor_if_sole_wm(&self, _sole_wm_mode: bool, _x: f64, _y: f64) {}
 }
 
 // ------------------------------------------------------------ Mock backend ---
@@ -272,6 +827,24 @@ pub enum MockMacCommand {
         cg_window_id: u32,
         host_pid: i32,
     },
+    PressMenuItem {
+        host_pid: i32,
+        path: Vec<u32>,
+    },
+    QuitApp {
+        pid: i32,
+        force: bool,
+    },
+    ReopenApp {
+        bundle_id: String,
+    },
+    ActivateApp {
+        pid: i32,
+    },
+    SignalPid {
+        pid: i32,
+        sig: i32,
+    },
 }
 
 /// In-memory mock backend for Linux unit and integration tests.
@@ -279,8 +852,28 @@ pub struct MockMacWindowBackend {
     pub windows: HashMap<u32, NativeWindowInfo>,
     pub in_process_ids: HashSet<u32>,
     pub watched_pids: HashSet<i32>,
+    pub menus: HashMap<i32, Vec<MenuNode>>,
+    pub running_apps: Vec<RunningAppInfo>,
+    /// Optional mapping `pid -> WC_SESSION_ID` for deterministic session-logout tests.
+    pub session_tagged_pids: HashMap<i32, String>,
+    /// Extra non-GUI alive PIDs (e.g. session-tagged helper / child processes).
+    pub alive_pids: HashSet<i32>,
+    /// App PIDs that decline graceful `quit_app(pid, false)` (e.g. unsaved changes sheet).
+    pub stubborn_apps: HashSet<i32>,
+    /// PIDs that ignore `SIGTERM` and require `SIGKILL`.
+    pub stubborn_sigterm_pids: HashSet<i32>,
     pub commands: Vec<MockMacCommand>,
     pub trusted: bool,
+    pub tcc_permissions: Option<TccPermissionsStatus>,
+    pub virtual_stage: Option<VirtualStageBounds>,
+    pub primary_visible_origin: (f64, f64),
+    pub compositor_face_pid: Option<i32>,
+    frontmost_pid: Mutex<Option<i32>>,
+    virtual_stage_released: AtomicBool,
+    activated_faces: Mutex<Vec<String>>,
+    focus_sync_pids: Mutex<Vec<(i32, String)>>,
+    opened_permission_settings: Mutex<Vec<String>>,
+    warped_cursors: Mutex<Vec<(f64, f64)>>,
     events: Option<MacEventChannel>,
 }
 
@@ -296,10 +889,64 @@ impl MockMacWindowBackend {
             windows: HashMap::new(),
             in_process_ids: HashSet::new(),
             watched_pids: HashSet::new(),
+            menus: HashMap::new(),
+            running_apps: Vec::new(),
+            session_tagged_pids: HashMap::new(),
+            alive_pids: HashSet::new(),
+            stubborn_apps: HashSet::new(),
+            stubborn_sigterm_pids: HashSet::new(),
             commands: Vec::new(),
             trusted: true,
+            tcc_permissions: None,
+            virtual_stage: None,
+            primary_visible_origin: (100.0, 100.0),
+            compositor_face_pid: None,
+            frontmost_pid: Mutex::new(None),
+            virtual_stage_released: AtomicBool::new(false),
+            activated_faces: Mutex::new(Vec::new()),
+            focus_sync_pids: Mutex::new(Vec::new()),
+            opened_permission_settings: Mutex::new(Vec::new()),
+            warped_cursors: Mutex::new(Vec::new()),
             events: MacEventChannel::new().ok(),
         }
+    }
+
+    pub fn set_frontmost_pid(&self, pid: Option<i32>) {
+        if let Ok(mut g) = self.frontmost_pid.lock() {
+            *g = pid;
+        }
+    }
+
+    pub fn is_virtual_stage_released(&self) -> bool {
+        self.virtual_stage_released.load(Ordering::Acquire)
+    }
+
+    pub fn activated_faces(&self) -> Vec<String> {
+        self.activated_faces
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn focus_sync_pids(&self) -> Vec<(i32, String)> {
+        self.focus_sync_pids
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn opened_permission_settings(&self) -> Vec<String> {
+        self.opened_permission_settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn warped_cursors(&self) -> Vec<(f64, f64)> {
+        self.warped_cursors
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn insert_window(&mut self, info: NativeWindowInfo) {
@@ -480,6 +1127,1295 @@ impl MacWindowBackend for MockMacWindowBackend {
     fn is_in_process_window(&self, cg_window_id: u32) -> bool {
         self.in_process_ids.contains(&cg_window_id)
     }
+
+    fn get_menubar(&self, host_pid: i32) -> io::Result<Vec<MenuNode>> {
+        Ok(self.menus.get(&host_pid).cloned().unwrap_or_default())
+    }
+
+    fn press_menu_item(&mut self, host_pid: i32, path: &[u32]) -> io::Result<()> {
+        self.commands.push(MockMacCommand::PressMenuItem {
+            host_pid,
+            path: path.to_vec(),
+        });
+        Ok(())
+    }
+
+    fn list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+        Ok(self.running_apps.clone())
+    }
+
+    fn quit_app(&mut self, pid: i32, force: bool) -> io::Result<()> {
+        self.commands.push(MockMacCommand::QuitApp { pid, force });
+        if force || !self.stubborn_apps.contains(&pid) {
+            self.running_apps.retain(|a| a.pid != pid);
+            self.alive_pids.remove(&pid);
+            self.session_tagged_pids.remove(&pid);
+        }
+        Ok(())
+    }
+
+    fn reopen_app(&mut self, bundle_id: &str) -> io::Result<()> {
+        self.commands.push(MockMacCommand::ReopenApp {
+            bundle_id: bundle_id.to_string(),
+        });
+        Ok(())
+    }
+
+    fn activate_app(&mut self, pid: i32) -> io::Result<()> {
+        self.commands.push(MockMacCommand::ActivateApp { pid });
+        if let Ok(mut g) = self.frontmost_pid.lock() {
+            *g = Some(pid);
+        }
+        Ok(())
+    }
+
+    fn find_session_pids(&self, session_id: &str) -> Vec<i32> {
+        if session_id.is_empty() {
+            return Vec::new();
+        }
+        let self_pid = std::process::id() as i32;
+        let mut out: Vec<i32> = self
+            .session_tagged_pids
+            .iter()
+            .filter(|&(&pid, sid)| {
+                pid > 1
+                    && pid != self_pid
+                    && sid == session_id
+                    && (self.alive_pids.contains(&pid)
+                        || self.running_apps.iter().any(|a| a.pid == pid))
+            })
+            .map(|(&pid, _)| pid)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn is_pid_alive(&self, pid: i32) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        self.alive_pids.contains(&pid) || self.running_apps.iter().any(|a| a.pid == pid)
+    }
+
+    fn signal_pid(&mut self, pid: i32, sig: i32) -> io::Result<()> {
+        let self_pid = std::process::id() as i32;
+        if pid <= 1 || pid == self_pid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to signal protected pid {pid}"),
+            ));
+        }
+        self.commands.push(MockMacCommand::SignalPid { pid, sig });
+        if sig == libc::SIGKILL
+            || (sig == libc::SIGTERM && !self.stubborn_sigterm_pids.contains(&pid))
+        {
+            self.alive_pids.remove(&pid);
+            self.running_apps.retain(|a| a.pid != pid);
+            self.session_tagged_pids.remove(&pid);
+        }
+        Ok(())
+    }
+
+    fn tcc_permissions_status(&self) -> io::Result<TccPermissionsStatus> {
+        if let Some(ref st) = self.tcc_permissions {
+            return Ok(st.clone());
+        }
+        Ok(TccPermissionsStatus {
+            accessibility: if self.trusted {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            },
+            screen_recording: TccPermissionState::Granted,
+            location: TccPermissionState::Granted,
+            bluetooth: TccPermissionState::Granted,
+            camera: TccPermissionState::Granted,
+            helper_app_path: "/Applications/WaycomposeHardwareHelper.app".to_string(),
+        })
+    }
+
+    fn open_permission_settings(&self, permission: &str) -> io::Result<()> {
+        if !is_valid_tcc_permission(permission) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown tcc permission: {permission}"),
+            ));
+        }
+        if let Ok(mut guard) = self.opened_permission_settings.lock() {
+            guard.push(permission.to_string());
+        }
+        Ok(())
+    }
+
+    fn ensure_virtual_stage(&self) -> Option<VirtualStageBounds> {
+        if self.virtual_stage.is_some() {
+            self.virtual_stage_released.store(false, Ordering::Release);
+        }
+        self.virtual_stage
+    }
+
+    fn release_virtual_stage(&self) {
+        self.virtual_stage_released.store(true, Ordering::Release);
+    }
+
+    fn frontmost_app_pid(&self) -> Option<i32> {
+        self.frontmost_pid.lock().ok().and_then(|g| *g)
+    }
+
+    fn activate_compositor_face(&self, target: &str) -> bool {
+        if let Ok(mut guard) = self.activated_faces.lock() {
+            guard.push(target.to_string());
+        }
+        if let Some(face_pid) = self.compositor_face_pid
+            && let Ok(mut g) = self.frontmost_pid.lock()
+        {
+            *g = Some(face_pid);
+        }
+        true
+    }
+
+    fn set_focus_sync_hosted_pid(&self, pid: i32, target: &str) {
+        if let Ok(mut guard) = self.focus_sync_pids.lock() {
+            guard.push((pid, target.to_string()));
+        }
+    }
+
+    fn primary_display_visible_origin(&self) -> (f64, f64) {
+        self.primary_visible_origin
+    }
+
+    fn warp_cursor_if_sole_wm(&self, sole_wm_mode: bool, x: f64, y: f64) {
+        if sole_wm_mode
+            && x.is_finite()
+            && y.is_finite()
+            && let Ok(mut guard) = self.warped_cursors.lock()
+        {
+            guard.push((x, y));
+        }
+    }
+}
+
+// -------------------------------------------------- Sidecar AX client ---
+
+const SIDECAR_AX_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn ax_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn ax_json_f64(v: f64, fallback: f64) -> String {
+    let clean = if v.is_finite() { v } else { fallback };
+    format!("{clean}")
+}
+
+fn ax_encode_i32_array(values: &[i32]) -> String {
+    let mut out = String::from("[");
+    for (idx, v) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+    out
+}
+
+fn ax_encode_u32_array(values: &[u32]) -> String {
+    let mut out = String::from("[");
+    for (idx, v) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+    out
+}
+
+fn ax_encode_str_array(values: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, v) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&ax_json_escape(v));
+    }
+    out.push(']');
+    out
+}
+
+fn parse_sidecar_window(obj: &BTreeMap<String, JsonValue>) -> Option<NativeWindowInfo> {
+    let cg_window_id = obj.get("cg_window_id").and_then(JsonValue::as_u32)?;
+    let host_pid = obj.get("host_pid").and_then(JsonValue::as_i32)?;
+    let bundle_id = obj
+        .get("bundle_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = obj
+        .get("title")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let x = obj.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let y = obj.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let width = obj.get("width").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let height = obj.get("height").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let raw_crop_top = obj.get("crop_top").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let crop_top =
+        crate::geometry::effective_crop_top(raw_crop_top, crate::geometry::mac_crop_titlebar_enabled());
+    let on_screen = obj
+        .get("on_screen")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let minimized = obj
+        .get("minimized")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let active = obj
+        .get("active")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    Some(NativeWindowInfo {
+        cg_window_id,
+        host_pid,
+        bundle_id,
+        title,
+        quartz_rect: MacRect::new(x, y, width, height),
+        crop_top,
+        on_screen,
+        minimized,
+        active,
+    })
+}
+
+fn parse_u64_json(obj: &BTreeMap<String, JsonValue>, key: &str) -> u64 {
+    obj.get(key)
+        .and_then(JsonValue::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_sidecar_menu_node(obj: &BTreeMap<String, JsonValue>) -> Option<MenuNode> {
+    let id = obj.get("id").and_then(JsonValue::as_u32)?;
+    let path = obj
+        .get("path")
+        .and_then(JsonValue::as_array)
+        .map(|arr| arr.iter().filter_map(JsonValue::as_u32).collect())
+        .unwrap_or_default();
+    let label = obj
+        .get("label")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let enabled = obj
+        .get("enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let checked = obj
+        .get("checked")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let is_separator = obj
+        .get("is_separator")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let shortcut = obj
+        .get("shortcut")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut children = Vec::new();
+    if let Some(arr) = obj.get("children").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(c_obj) = item.as_object()
+                && let Some(child) = parse_sidecar_menu_node(c_obj)
+            {
+                children.push(child);
+            }
+        }
+    }
+    Some(MenuNode {
+        id,
+        path,
+        label,
+        enabled,
+        checked,
+        is_separator,
+        shortcut,
+        children,
+    })
+}
+
+fn parse_sidecar_running_app(obj: &BTreeMap<String, JsonValue>) -> Option<RunningAppInfo> {
+    let pid = obj.get("pid").and_then(JsonValue::as_i32)?;
+    let bundle_id = obj
+        .get("bundle_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let name = obj
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let bundle_path = obj
+        .get("bundle_path")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let active = obj
+        .get("active")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let hidden = obj
+        .get("hidden")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let window_count = obj
+        .get("window_count")
+        .and_then(JsonValue::as_u32)
+        .unwrap_or(0);
+    Some(RunningAppInfo {
+        pid,
+        bundle_id,
+        name,
+        bundle_path,
+        active,
+        hidden,
+        window_count,
+        phys_footprint_bytes: parse_u64_json(obj, "phys_footprint_bytes"),
+        resident_bytes: parse_u64_json(obj, "resident_bytes"),
+        compressed_swap_bytes: parse_u64_json(obj, "compressed_swap_bytes"),
+        cpu_time_ns: parse_u64_json(obj, "cpu_time_ns"),
+    })
+}
+
+fn parse_sidecar_ax_event(obj: &BTreeMap<String, JsonValue>) -> Option<MacOsEvent> {
+    if obj.get("event").and_then(JsonValue::as_str) != Some("ax_event") {
+        return None;
+    }
+    let kind = obj.get("kind").and_then(JsonValue::as_str)?;
+    match kind {
+        "WindowMoved" => Some(MacOsEvent::WindowMoved {
+            cg_window_id: obj.get("cg_window_id").and_then(JsonValue::as_u32)?,
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+            quartz_rect: MacRect::new(
+                obj.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                obj.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                obj.get("width").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                obj.get("height").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            ),
+        }),
+        "WindowResized" => Some(MacOsEvent::WindowResized {
+            cg_window_id: obj.get("cg_window_id").and_then(JsonValue::as_u32)?,
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+            quartz_rect: MacRect::new(
+                obj.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                obj.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                obj.get("width").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                obj.get("height").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            ),
+            crop_top: crate::geometry::effective_crop_top(
+                obj.get("crop_top").and_then(JsonValue::as_f64).unwrap_or(0.0),
+                crate::geometry::mac_crop_titlebar_enabled(),
+            ),
+        }),
+        "WindowMiniaturized" => Some(MacOsEvent::WindowMiniaturized {
+            cg_window_id: obj.get("cg_window_id").and_then(JsonValue::as_u32)?,
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+            minimized: obj
+                .get("minimized")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+        }),
+        "WindowTitleChanged" => Some(MacOsEvent::WindowTitleChanged {
+            cg_window_id: obj.get("cg_window_id").and_then(JsonValue::as_u32)?,
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+            title: obj
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "FocusedWindowChanged" => Some(MacOsEvent::FocusedWindowChanged {
+            cg_window_id: obj.get("cg_window_id").and_then(JsonValue::as_u32),
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+        }),
+        "WindowCreated" => Some(MacOsEvent::WindowCreated {
+            info: obj
+                .get("info")
+                .and_then(JsonValue::as_object)
+                .and_then(parse_sidecar_window)?,
+        }),
+        "WindowDestroyed" => Some(MacOsEvent::WindowDestroyed {
+            cg_window_id: obj.get("cg_window_id").and_then(JsonValue::as_u32)?,
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+        }),
+        "AppLaunched" => Some(MacOsEvent::AppLaunched {
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+            bundle_id: obj
+                .get("bundle_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "AppActivated" => Some(MacOsEvent::AppActivated {
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+            bundle_id: obj
+                .get("bundle_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "AppTerminated" => Some(MacOsEvent::AppTerminated {
+            host_pid: obj.get("host_pid").and_then(JsonValue::as_i32)?,
+            bundle_id: obj
+                .get("bundle_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        _ => None,
+    }
+}
+
+fn is_sidecar_transport_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
+    )
+}
+
+/// Peer-UID-verified Unix socket client talking JSON-lines Accessibility RPCs
+/// and 0%-idle-CPU `ax_subscribe` event streaming to the single
+/// `WaycomposeHardwareHelper.app` TCC sidecar (`hw-sidecar.sock`).
+pub struct SidecarAxClient {
+    candidates: Vec<PathBuf>,
+    sender: MacEventSender,
+    sub_stream: Option<UnixStream>,
+    sub_alive: Arc<AtomicBool>,
+    sub_thread: Option<thread::JoinHandle<()>>,
+    watched_pids: HashSet<i32>,
+}
+
+impl SidecarAxClient {
+    pub fn with_sender(candidates: Vec<PathBuf>, sender: MacEventSender) -> Self {
+        Self {
+            candidates,
+            sender,
+            sub_stream: None,
+            sub_alive: Arc::new(AtomicBool::new(false)),
+            sub_thread: None,
+            watched_pids: HashSet::new(),
+        }
+    }
+
+    pub fn resolve_socket(&self) -> Option<&Path> {
+        self.candidates
+            .iter()
+            .find(|p| p.exists())
+            .map(PathBuf::as_path)
+    }
+
+    pub fn has_live_socket(&self) -> bool {
+        self.resolve_socket().is_some()
+    }
+
+    fn connect_verified(&self, timeout: Option<Duration>) -> io::Result<UnixStream> {
+        let path = self
+            .resolve_socket()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hw-sidecar.sock not found"))?;
+        let stream = UnixStream::connect(path)?;
+        wc_unix_ipc::verify_same_uid(stream.as_fd()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "sidecar peer UID mismatch",
+            )
+        })?;
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        Ok(stream)
+    }
+
+    fn rpc_line(&self, req_line: &str) -> io::Result<BTreeMap<String, JsonValue>> {
+        let mut stream = self.connect_verified(Some(SIDECAR_AX_RPC_TIMEOUT))?;
+        stream.write_all(req_line.as_bytes())?;
+        if !req_line.ends_with('\n') {
+            stream.write_all(b"\n")?;
+        }
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sidecar closed connection",
+            ));
+        }
+        let val = parse_json(line.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let obj = match val {
+            JsonValue::Object(map) => map,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid sidecar reply object",
+                ));
+            }
+        };
+        if obj.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            let msg = obj
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("sidecar AX request failed");
+            return Err(io::Error::other(msg.to_string()));
+        }
+        Ok(obj)
+    }
+
+    pub fn ensure_subscribed(&mut self) -> bool {
+        if self.sub_alive.load(Ordering::Acquire) {
+            return true;
+        }
+        self.stop_subscription();
+
+        let Ok(mut stream) = self.connect_verified(Some(SIDECAR_AX_RPC_TIMEOUT)) else {
+            return false;
+        };
+        if stream.write_all(b"{\"op\":\"ax_subscribe\"}\n").is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let Ok(read_stream) = stream.try_clone() else {
+            return false;
+        };
+        let mut reader = BufReader::new(read_stream);
+        let mut ack_line = String::new();
+        if reader.read_line(&mut ack_line).unwrap_or(0) == 0 {
+            return false;
+        }
+        let Ok(JsonValue::Object(ack)) = parse_json(ack_line.trim()) else {
+            return false;
+        };
+        if ack.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            return false;
+        }
+        if reader.get_ref().set_read_timeout(None).is_err() {
+            return false;
+        }
+        let _ = stream.set_write_timeout(Some(SIDECAR_AX_RPC_TIMEOUT));
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_rx = Arc::clone(&alive);
+        let sender = self.sender.clone();
+        let Ok(handle) = thread::Builder::new()
+            .name("wc-bridge-sidecar-ax-rx".to_string())
+            .spawn(move || {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Ok(JsonValue::Object(obj)) = parse_json(line.trim())
+                                && let Some(ev) = parse_sidecar_ax_event(&obj)
+                            {
+                                sender.push(ev);
+                            }
+                        }
+                    }
+                }
+                alive_rx.store(false, Ordering::Release);
+            })
+        else {
+            return false;
+        };
+
+        self.sub_stream = Some(stream);
+        self.sub_alive = alive;
+        self.sub_thread = Some(handle);
+
+        let pids: Vec<i32> = self.watched_pids.iter().copied().collect();
+        for pid in pids {
+            let _ = self.rpc_line(&format!("{{\"op\":\"ax_watch_pid\",\"host_pid\":{pid}}}\n"));
+        }
+        true
+    }
+
+    fn stop_subscription(&mut self) {
+        self.sub_alive.store(false, Ordering::Release);
+        if let Some(mut stream) = self.sub_stream.take() {
+            let _ = stream.write_all(b"{\"op\":\"ax_unsubscribe\"}\n");
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        if let Some(handle) = self.sub_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn ax_status(&self) -> io::Result<AccessibilityStatus> {
+        let obj = self.rpc_line("{\"op\":\"ax_status\"}\n")?;
+        let trusted = obj
+            .get("trusted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let detail = obj
+            .get("detail")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok(AccessibilityStatus { trusted, detail })
+    }
+
+    pub fn list_windows(
+        &self,
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<NativeWindowInfo>> {
+        let req = format!(
+            "{{\"op\":\"ax_list_windows\",\"filter_pids\":{},\"filter_bundles\":{}}}\n",
+            ax_encode_i32_array(filter_pids),
+            ax_encode_str_array(filter_bundles),
+        );
+        let obj = self.rpc_line(&req)?;
+        let mut out = Vec::new();
+        if let Some(arr) = obj.get("windows").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(w_obj) = item.as_object()
+                    && let Some(w) = parse_sidecar_window(w_obj)
+                {
+                    out.push(w);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn query_tracked_windows(
+        &self,
+        tracked_ids: &[u32],
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<NativeWindowInfo>> {
+        let req = format!(
+            "{{\"op\":\"ax_query_tracked_windows\",\"tracked_ids\":{},\"filter_pids\":{},\"filter_bundles\":{}}}\n",
+            ax_encode_u32_array(tracked_ids),
+            ax_encode_i32_array(filter_pids),
+            ax_encode_str_array(filter_bundles),
+        );
+        let obj = self.rpc_line(&req)?;
+        let mut out = Vec::new();
+        if let Some(arr) = obj.get("windows").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(w_obj) = item.as_object()
+                    && let Some(w) = parse_sidecar_window(w_obj)
+                {
+                    out.push(w);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_geometry(
+        &self,
+        cg_window_id: u32,
+        host_pid: i32,
+        quartz_rect: MacRect,
+    ) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_set_geometry\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}\n",
+            ax_json_f64(quartz_rect.x, 0.0),
+            ax_json_f64(quartz_rect.y, 0.0),
+            ax_json_f64(quartz_rect.width, 1.0),
+            ax_json_f64(quartz_rect.height, 1.0),
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn set_minimized(
+        &self,
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    ) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_set_minimized\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"minimized\":{minimized}}}\n"
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn raise_and_focus(&self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_raise_and_focus\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid}}}\n"
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn close_window(&self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_close_window\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid}}}\n"
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn raw_window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> io::Result<f64> {
+        let req = format!(
+            "{{\"op\":\"ax_window_crop_top\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid}}}\n"
+        );
+        let obj = self.rpc_line(&req)?;
+        Ok(obj
+            .get("crop_top")
+            .and_then(JsonValue::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0))
+    }
+
+    pub fn window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> io::Result<f64> {
+        if !crate::geometry::mac_crop_titlebar_enabled() {
+            return Ok(0.0);
+        }
+        self.raw_window_crop_top(cg_window_id, host_pid)
+    }
+
+    pub fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+        if host_pid > 0 {
+            self.watched_pids.insert(host_pid);
+        }
+        let _ = self.ensure_subscribed();
+        let req = format!("{{\"op\":\"ax_watch_pid\",\"host_pid\":{host_pid}}}\n");
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn unwatch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+        self.watched_pids.remove(&host_pid);
+        let req = format!("{{\"op\":\"ax_unwatch_pid\",\"host_pid\":{host_pid}}}\n");
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn get_menubar(&self, host_pid: i32) -> io::Result<Vec<MenuNode>> {
+        let req = format!("{{\"op\":\"ax_get_menubar\",\"host_pid\":{host_pid}}}\n");
+        let obj = self.rpc_line(&req)?;
+        let mut out = Vec::new();
+        if let Some(arr) = obj.get("items").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(m_obj) = item.as_object()
+                    && let Some(node) = parse_sidecar_menu_node(m_obj)
+                {
+                    out.push(node);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn press_menu_item(&self, host_pid: i32, path: &[u32]) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_press_menu_item\",\"host_pid\":{host_pid},\"path\":{}}}\n",
+            ax_encode_u32_array(path),
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+        let obj = self.rpc_line("{\"op\":\"ax_list_running_apps\"}\n")?;
+        let mut out = Vec::new();
+        if let Some(arr) = obj.get("apps").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(a_obj) = item.as_object()
+                    && let Some(app) = parse_sidecar_running_app(a_obj)
+                {
+                    out.push(app);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn quit_app(&self, pid: i32, force: bool) -> io::Result<()> {
+        let req = format!("{{\"op\":\"ax_quit_app\",\"pid\":{pid},\"force\":{force}}}\n");
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn reopen_app(&self, bundle_id: &str) -> io::Result<()> {
+        let req = if let Some(sid) = current_wc_session_id() {
+            format!(
+                "{{\"op\":\"ax_reopen_app\",\"bundle_id\":{},\"session_id\":{}}}\n",
+                ax_json_escape(bundle_id),
+                ax_json_escape(&sid),
+            )
+        } else {
+            format!(
+                "{{\"op\":\"ax_reopen_app\",\"bundle_id\":{}}}\n",
+                ax_json_escape(bundle_id),
+            )
+        };
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn tcc_permissions_status(&self) -> io::Result<TccPermissionsStatus> {
+        let obj = self.rpc_line("{\"op\":\"tcc_permissions_status\"}\n")?;
+        Ok(TccPermissionsStatus::from_json_obj(&obj))
+    }
+
+    pub fn open_permission_settings(&self, permission: &str) -> io::Result<()> {
+        if !is_valid_tcc_permission(permission) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown tcc permission: {permission}"),
+            ));
+        }
+        let req = format!(
+            "{{\"op\":\"tcc_open_settings\",\"permission\":{}}}\n",
+            ax_json_escape(permission),
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+
+    pub fn virtual_display_ensure(&self) -> io::Result<Option<VirtualStageBounds>> {
+        let obj = self.rpc_line("{\"op\":\"virtual_display_ensure\"}\n")?;
+        if obj.get("available").and_then(JsonValue::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        let Some(display_id) = obj.get("display_id").and_then(JsonValue::as_u32) else {
+            return Ok(None);
+        };
+        if display_id == 0 {
+            return Ok(None);
+        }
+        let x = obj.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
+        let y = obj.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
+        let w = obj.get("w").and_then(JsonValue::as_f64).unwrap_or(0.0);
+        let h = obj.get("h").and_then(JsonValue::as_f64).unwrap_or(0.0);
+        let scale = obj.get("scale").and_then(JsonValue::as_f64).unwrap_or(2.0);
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || !scale.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || scale <= 0.0
+        {
+            return Ok(None);
+        }
+        Ok(Some(VirtualStageBounds {
+            display_id,
+            x,
+            y,
+            w,
+            h,
+            scale,
+        }))
+    }
+
+    pub fn virtual_display_release(&self) -> io::Result<()> {
+        let _ = self.rpc_line("{\"op\":\"virtual_display_release\"}\n")?;
+        Ok(())
+    }
+
+    pub fn frontmost_app_pid(&self) -> io::Result<Option<i32>> {
+        let obj = self.rpc_line("{\"op\":\"frontmost_app\"}\n")?;
+        Ok(obj
+            .get("pid")
+            .and_then(JsonValue::as_i32)
+            .filter(|&p| p > 0))
+    }
+
+    pub fn activate_face_for_target(&self, target: &str) -> io::Result<bool> {
+        let req = format!(
+            "{{\"op\":\"activate_face_for_target\",\"target\":{}}}\n",
+            ax_json_escape(target),
+        );
+        let obj = self.rpc_line(&req)?;
+        Ok(obj
+            .get("activated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false))
+    }
+
+    pub fn activate_app(&self, pid: i32) -> io::Result<bool> {
+        if pid <= 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+        }
+        let req = format!("{{\"op\":\"activate_app\",\"pid\":{pid}}}\n");
+        let obj = self.rpc_line(&req)?;
+        Ok(obj
+            .get("activated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false))
+    }
+
+    pub fn set_focus_sync_hosted_pid(&self, pid: i32, target: &str) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"set_focus_sync_hosted_pid\",\"pid\":{pid},\"target\":{}}}\n",
+            ax_json_escape(target),
+        );
+        let _ = self.rpc_line(&req)?;
+        Ok(())
+    }
+}
+
+impl Drop for SidecarAxClient {
+    fn drop(&mut self) {
+        self.stop_subscription();
+    }
+}
+
+/// Cross-platform [`MacWindowBackend`] wrapper delegating Accessibility RPCs
+/// and streaming `ax_subscribe` events to `WaycomposeHardwareHelper.app` when
+/// reachable, falling back cleanly to `fallback` when the sidecar socket is
+/// absent or unreachable.
+pub struct SidecarMacWindowBackend<F: MacWindowBackend> {
+    fallback: F,
+    events: MacEventChannel,
+    sidecar: SidecarAxClient,
+}
+
+impl<F: MacWindowBackend> SidecarMacWindowBackend<F> {
+    pub fn new(fallback: F, candidates: Vec<PathBuf>) -> io::Result<Self> {
+        let events = MacEventChannel::new()?;
+        let mut sidecar = SidecarAxClient::with_sender(candidates, events.sender());
+        let _ = sidecar.ensure_subscribed();
+        Ok(Self {
+            fallback,
+            events,
+            sidecar,
+        })
+    }
+
+    pub fn fallback(&self) -> &F {
+        &self.fallback
+    }
+
+    pub fn fallback_mut(&mut self) -> &mut F {
+        &mut self.fallback
+    }
+
+    pub fn is_sidecar_subscribed(&self) -> bool {
+        self.sidecar.sub_alive.load(Ordering::Acquire)
+    }
+}
+
+impl<F: MacWindowBackend> MacWindowBackend for SidecarMacWindowBackend<F> {
+    fn watch_bundle(&mut self, bundle: &str) {
+        self.fallback.watch_bundle(bundle);
+    }
+
+    fn open_webkit(
+        &mut self,
+        url: &str,
+        display: crate::geometry::DisplayGeometry,
+        rect: crate::geometry::Rect,
+    ) -> io::Result<u32> {
+        self.fallback.open_webkit(url, display, rect)
+    }
+
+    fn accessibility_status(&self) -> AccessibilityStatus {
+        match self.sidecar.ax_status() {
+            Ok(st) => st,
+            Err(_) => self.fallback.accessibility_status(),
+        }
+    }
+
+    fn list_windows(
+        &self,
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<NativeWindowInfo>> {
+        match self.sidecar.list_windows(filter_pids, filter_bundles) {
+            Ok(wins) => Ok(wins),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.list_windows(filter_pids, filter_bundles)
+            }
+            Err(_) => self.fallback.list_windows(filter_pids, filter_bundles),
+        }
+    }
+
+    fn query_tracked_windows(
+        &self,
+        tracked_ids: &[u32],
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<NativeWindowInfo>> {
+        match self
+            .sidecar
+            .query_tracked_windows(tracked_ids, filter_pids, filter_bundles)
+        {
+            Ok(wins) => Ok(wins),
+            Err(_) => self
+                .fallback
+                .query_tracked_windows(tracked_ids, filter_pids, filter_bundles),
+        }
+    }
+
+    fn set_geometry(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        quartz_rect: MacRect,
+    ) -> io::Result<()> {
+        match self
+            .sidecar
+            .set_geometry(cg_window_id, host_pid, quartz_rect)
+        {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.set_geometry(cg_window_id, host_pid, quartz_rect)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn set_minimized(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    ) -> io::Result<()> {
+        match self
+            .sidecar
+            .set_minimized(cg_window_id, host_pid, minimized)
+        {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.set_minimized(cg_window_id, host_pid, minimized)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn raise_and_focus(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        match self.sidecar.raise_and_focus(cg_window_id, host_pid) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.raise_and_focus(cg_window_id, host_pid)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        match self.sidecar.close_window(cg_window_id, host_pid) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.close_window(cg_window_id, host_pid)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> f64 {
+        if !crate::geometry::mac_crop_titlebar_enabled() {
+            return 0.0;
+        }
+        match self.sidecar.window_crop_top(cg_window_id, host_pid) {
+            Ok(crop) => crop,
+            Err(_) => self.fallback.window_crop_top(cg_window_id, host_pid),
+        }
+    }
+
+    fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+        match self.sidecar.watch_pid(host_pid) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.watch_pid(host_pid),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn unwatch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+        match self.sidecar.unwatch_pid(host_pid) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.unwatch_pid(host_pid),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn event_fd(&self) -> Option<RawFd> {
+        if self.sidecar.sub_alive.load(Ordering::Acquire) || self.sidecar.has_live_socket() {
+            Some(self.events.raw_fd())
+        } else {
+            self.fallback.event_fd().or(Some(self.events.raw_fd()))
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<MacOsEvent> {
+        let mut out = self.events.drain();
+        out.extend(self.fallback.drain_events());
+        out
+    }
+
+    fn get_menubar(&self, host_pid: i32) -> io::Result<Vec<MenuNode>> {
+        match self.sidecar.get_menubar(host_pid) {
+            Ok(items) => Ok(items),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.get_menubar(host_pid),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn press_menu_item(&mut self, host_pid: i32, path: &[u32]) -> io::Result<()> {
+        match self.sidecar.press_menu_item(host_pid, path) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.press_menu_item(host_pid, path)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+        match self.sidecar.list_running_apps() {
+            Ok(apps) => Ok(apps),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.list_running_apps(),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn quit_app(&mut self, pid: i32, force: bool) -> io::Result<()> {
+        match self.sidecar.quit_app(pid, force) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.quit_app(pid, force),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn reopen_app(&mut self, bundle_id: &str) -> io::Result<()> {
+        match self.sidecar.reopen_app(bundle_id) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.reopen_app(bundle_id),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn activate_app(&mut self, pid: i32) -> io::Result<()> {
+        match self.sidecar.activate_app(pid) {
+            Ok(true) => Ok(()),
+            Ok(false) => self.fallback.activate_app(pid),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.activate_app(pid),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn find_session_pids(&self, session_id: &str) -> Vec<i32> {
+        self.fallback.find_session_pids(session_id)
+    }
+
+    fn is_pid_alive(&self, pid: i32) -> bool {
+        self.fallback.is_pid_alive(pid)
+    }
+
+    fn signal_pid(&mut self, pid: i32, sig: i32) -> io::Result<()> {
+        self.fallback.signal_pid(pid, sig)
+    }
+
+    fn tcc_permissions_status(&self) -> io::Result<TccPermissionsStatus> {
+        match self.sidecar.tcc_permissions_status() {
+            Ok(st) => Ok(st),
+            Err(e) if is_sidecar_transport_error(&e) => self.fallback.tcc_permissions_status(),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open_permission_settings(&self, permission: &str) -> io::Result<()> {
+        match self.sidecar.open_permission_settings(permission) {
+            Ok(()) => Ok(()),
+            Err(e) if is_sidecar_transport_error(&e) => {
+                self.fallback.open_permission_settings(permission)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_in_process_window(&self, cg_window_id: u32) -> bool {
+        self.fallback.is_in_process_window(cg_window_id)
+    }
+
+    fn set_display_geometry(&mut self, display: crate::geometry::DisplayGeometry) {
+        self.fallback.set_display_geometry(display);
+    }
+
+    fn query_host_desktop_origin(&self, target: &str) -> Option<(f64, f64, f64, Option<i32>)> {
+        self.fallback.query_host_desktop_origin(target)
+    }
+
+    fn ensure_virtual_stage(&self) -> Option<VirtualStageBounds> {
+        match self.sidecar.virtual_display_ensure() {
+            Ok(Some(stage)) => Some(stage),
+            Ok(None) => None,
+            Err(_) => self.fallback.ensure_virtual_stage(),
+        }
+    }
+
+    fn release_virtual_stage(&self) {
+        if self.sidecar.virtual_display_release().is_err() {
+            self.fallback.release_virtual_stage();
+        }
+    }
+
+    fn frontmost_app_pid(&self) -> Option<i32> {
+        match self.sidecar.frontmost_app_pid() {
+            Ok(pid) => pid,
+            Err(_) => self.fallback.frontmost_app_pid(),
+        }
+    }
+
+    fn activate_compositor_face(&self, target: &str) -> bool {
+        match self.sidecar.activate_face_for_target(target) {
+            Ok(ok) => ok,
+            Err(_) => self.fallback.activate_compositor_face(target),
+        }
+    }
+
+    fn set_focus_sync_hosted_pid(&self, pid: i32, target: &str) {
+        if self.sidecar.set_focus_sync_hosted_pid(pid, target).is_err() {
+            self.fallback.set_focus_sync_hosted_pid(pid, target);
+        }
+    }
+
+    fn primary_display_visible_origin(&self) -> (f64, f64) {
+        self.fallback.primary_display_visible_origin()
+    }
+
+    fn warp_cursor_if_sole_wm(&self, sole_wm_mode: bool, x: f64, y: f64) {
+        self.fallback.warp_cursor_if_sole_wm(sole_wm_mode, x, y);
+    }
 }
 
 // --------------------------------------------------------- macOS backend ---
@@ -606,6 +2542,9 @@ mod macos_impl {
         fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
         -> bool;
         fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        #[cfg(not(test))]
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
         static kCGWindowBounds: CFStringRef;
     }
 
@@ -791,9 +2730,9 @@ mod macos_impl {
         Some(MacRect::new(pos.x, pos.y, sz.width, sz.height))
     }
 
-    /// Compute the native macOS titlebar/toolbar crop offset (`crop_top` in
-    /// Quartz points) from an `AXWindow` element for Mode A hole-punching.
-    fn compute_ax_crop_top(win: AXUIElementRef) -> f64 {
+    /// Compute the raw native macOS titlebar/toolbar height (`crop_top` in
+    /// Quartz points) from an `AXWindow` element.
+    fn compute_ax_crop_top_raw(win: AXUIElementRef) -> f64 {
         let Some(win_rect) = ax_copy_rect(win) else {
             return 0.0;
         };
@@ -852,6 +2791,15 @@ mod macos_impl {
             close_rect,
             close_rect.is_some(),
         )
+    }
+
+    /// Compute the effective native macOS titlebar/toolbar crop offset for a
+    /// proxied window (`0.0` by default unless `WC_MAC_CROP_TITLEBAR=1`).
+    fn compute_ax_crop_top(win: AXUIElementRef) -> f64 {
+        if !crate::geometry::mac_crop_titlebar_enabled() {
+            return 0.0;
+        }
+        compute_ax_crop_top_raw(win)
     }
 
     // ----------------------------- Zero-polling AXObserver + NSWorkspace ---
@@ -1149,17 +3097,15 @@ mod macos_impl {
     /// Event-driven `AXObserver` + `NSWorkspace` observer running on a dedicated
     /// `CFRunLoop` thread (0.0% idle CPU, wakes the bridge `poll()` fd via self-pipe).
     pub struct MacOsAxObserver {
-        channel: MacEventChannel,
         ctrl: Arc<RunLoopControl>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl MacOsAxObserver {
-        pub fn spawn() -> io::Result<Self> {
-            let channel = MacEventChannel::new()?;
+        pub fn spawn_with_sender(sender: MacEventSender) -> io::Result<Self> {
             let ctrl = Arc::new(RunLoopControl {
                 commands: Mutex::new(VecDeque::new()),
-                sender: channel.sender(),
+                sender,
                 run_loop: Mutex::new(None),
                 ready_cv: Condvar::new(),
                 observed_apps: Mutex::new(HashMap::new()),
@@ -1183,7 +3129,6 @@ mod macos_impl {
             }
 
             Ok(Self {
-                channel,
                 ctrl,
                 thread: Some(thread),
             })
@@ -1212,14 +3157,6 @@ mod macos_impl {
 
         pub fn unwatch_pid(&self, pid: i32) {
             self.send_cmd(ObserverCmd::UnwatchPid(pid));
-        }
-
-        pub fn raw_fd(&self) -> RawFd {
-            self.channel.raw_fd()
-        }
-
-        pub fn drain(&self) -> Vec<MacOsEvent> {
-            self.channel.drain()
         }
     }
 
@@ -1369,20 +3306,60 @@ mod macos_impl {
 
     /// Real macOS CoreGraphics + Accessibility API backend with zero-polling
     /// `AXObserver` + `NSWorkspace` event delivery.
+    ///
+    /// Routes Accessibility operations, window listing (unredacted titles), and
+    /// `ax_subscribe` events through the single `WaycomposeHardwareHelper.app`
+    /// TCC sidecar whenever `hw-sidecar.sock` is reachable, falling back to
+    /// direct in-process AX/CoreGraphics when no sidecar is present.
     pub struct MacOsAxBackend {
         primary_screen_height: f64,
+        events: Option<MacEventChannel>,
+        sidecar: Option<SidecarAxClient>,
         observer: Option<MacOsAxObserver>,
     }
 
     impl MacOsAxBackend {
         pub fn new(primary_screen_height: f64) -> Self {
+            Self::with_sidecar_candidates(
+                primary_screen_height,
+                crate::screencapture::resolve_sidecar_socket_candidates(None, None),
+            )
+        }
+
+        pub fn with_sidecar_candidates(
+            primary_screen_height: f64,
+            sidecar_candidates: Vec<PathBuf>,
+        ) -> Self {
+            let events = MacEventChannel::new().ok();
+            let mut sidecar = events.as_ref().and_then(|ch| {
+                if sidecar_candidates.is_empty() {
+                    None
+                } else {
+                    Some(SidecarAxClient::with_sender(
+                        sidecar_candidates,
+                        ch.sender(),
+                    ))
+                }
+            });
+            let sidecar_subscribed = sidecar
+                .as_mut()
+                .is_some_and(SidecarAxClient::ensure_subscribed);
+            let observer = if sidecar_subscribed {
+                None
+            } else {
+                events
+                    .as_ref()
+                    .and_then(|ch| MacOsAxObserver::spawn_with_sender(ch.sender()).ok())
+            };
             Self {
                 primary_screen_height: if primary_screen_height > 0.0 {
                     primary_screen_height
                 } else {
                     primary_display_geometry(0.0, 0.0).primary_screen_height
                 },
-                observer: MacOsAxObserver::spawn().ok(),
+                events,
+                sidecar,
+                observer,
             }
         }
 
@@ -1435,6 +3412,11 @@ mod macos_impl {
 
     impl MacWindowBackend for MacOsAxBackend {
         fn accessibility_status(&self) -> AccessibilityStatus {
+            if let Some(sidecar) = &self.sidecar
+                && let Ok(status) = sidecar.ax_status()
+            {
+                return status;
+            }
             let trusted = ax::is_process_trusted();
             AccessibilityStatus {
                 trusted,
@@ -1452,6 +3434,11 @@ mod macos_impl {
             filter_pids: &[i32],
             filter_bundles: &[String],
         ) -> io::Result<Vec<NativeWindowInfo>> {
+            if let Some(sidecar) = &self.sidecar
+                && let Ok(wins) = sidecar.list_windows(filter_pids, filter_bundles)
+            {
+                return Ok(wins);
+            }
             let _ = self.primary_screen_height;
             let mut out = Vec::new();
             let mut bundle_cache: HashMap<i32, Option<String>> = HashMap::new();
@@ -1537,9 +3524,15 @@ mod macos_impl {
         fn query_tracked_windows(
             &self,
             tracked_ids: &[u32],
-            _filter_pids: &[i32],
-            _filter_bundles: &[String],
+            filter_pids: &[i32],
+            filter_bundles: &[String],
         ) -> io::Result<Vec<NativeWindowInfo>> {
+            if let Some(sidecar) = &self.sidecar
+                && let Ok(wins) =
+                    sidecar.query_tracked_windows(tracked_ids, filter_pids, filter_bundles)
+            {
+                return Ok(wins);
+            }
             let mut out = Vec::with_capacity(tracked_ids.len());
             for &wid in tracked_ids {
                 // O(1) per tracked CGWindowID: avoids serializing every window on
@@ -1592,6 +3585,13 @@ mod macos_impl {
             host_pid: i32,
             quartz_rect: MacRect,
         ) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.set_geometry(cg_window_id, host_pid, quartz_rect) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_sidecar_transport_error(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             self.with_ax_window(host_pid, cg_window_id, |win| {
                 let pt = CGPoint {
                     x: quartz_rect.x,
@@ -1603,9 +3603,13 @@ mod macos_impl {
                 };
                 let k_pos = cf_str("AXPosition")?;
                 let k_size = cf_str("AXSize")?;
+                // Apply position -> size -> position: many macOS apps clamp or
+                // nudge their window origin while resizing (for example near a
+                // display edge), so a second AXPosition write guarantees the
+                // final (x, y) lands accurately on every drag/resize.
                 // SAFETY: each type tag matches its input struct. AXValueCreate
                 // copies the value and returns a +1 CF object.
-                let (e1, e2) = unsafe {
+                let (e1, e2, e3) = unsafe {
                     let pos = CfRef::<()>::from_owned(AXValueCreate(
                         K_AX_VALUE_TYPE_CGPOINT,
                         (&raw const pt).cast(),
@@ -1616,14 +3620,16 @@ mod macos_impl {
                         (&raw const sz).cast(),
                     ))
                     .ok_or(io::ErrorKind::OutOfMemory)?;
-                    (
-                        AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr()),
-                        AXUIElementSetAttributeValue(win, k_size.as_ptr(), size.as_ptr()),
-                    )
+                    let r1 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
+                    let r2 = AXUIElementSetAttributeValue(win, k_size.as_ptr(), size.as_ptr());
+                    let r3 = AXUIElementSetAttributeValue(win, k_pos.as_ptr(), pos.as_ptr());
+                    (r1, r2, r3)
                 };
-                if e1 != K_AX_ERROR_SUCCESS || e2 != K_AX_ERROR_SUCCESS {
+                if (e1 != K_AX_ERROR_SUCCESS && e3 != K_AX_ERROR_SUCCESS)
+                    || e2 != K_AX_ERROR_SUCCESS
+                {
                     return Err(io::Error::other(format!(
-                        "AX set_geometry failed (pos_err={e1}, size_err={e2})"
+                        "AX set_geometry failed (pos1_err={e1}, size_err={e2}, pos2_err={e3})"
                     )));
                 }
                 Ok(())
@@ -1636,6 +3642,13 @@ mod macos_impl {
             host_pid: i32,
             minimized: bool,
         ) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.set_minimized(cg_window_id, host_pid, minimized) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_sidecar_transport_error(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             self.with_ax_window(host_pid, cg_window_id, |win| {
                 let k_min = cf_str("AXMinimized")?;
                 // SAFETY: Both CFBoolean constants have process lifetime.
@@ -1658,6 +3671,13 @@ mod macos_impl {
         }
 
         fn raise_and_focus(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.raise_and_focus(cg_window_id, host_pid) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_sidecar_transport_error(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             // Raise the target window to the top of its level-0 stack (`AXMain` +
             // `AXRaise`) WITHOUT calling `activateWithOptions:` on the external app.
             // KWin/GNOME MUST stay the active/focused macOS window so Safari never
@@ -1677,6 +3697,14 @@ mod macos_impl {
         }
 
         fn window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> f64 {
+            if !crate::geometry::mac_crop_titlebar_enabled() {
+                return 0.0;
+            }
+            if let Some(sidecar) = &self.sidecar
+                && let Ok(crop) = sidecar.window_crop_top(cg_window_id, host_pid)
+            {
+                return crop;
+            }
             let mut crop = 0.0;
             let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
                 crop = compute_ax_crop_top(win);
@@ -1686,6 +3714,13 @@ mod macos_impl {
         }
 
         fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+            if let Some(sidecar) = &mut self.sidecar {
+                match sidecar.watch_pid(host_pid) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_sidecar_transport_error(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             if let Some(obs) = &self.observer {
                 obs.watch_pid(host_pid);
             }
@@ -1693,6 +3728,13 @@ mod macos_impl {
         }
 
         fn unwatch_pid(&mut self, host_pid: i32) -> io::Result<()> {
+            if let Some(sidecar) = &mut self.sidecar {
+                match sidecar.unwatch_pid(host_pid) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_sidecar_transport_error(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             if let Some(obs) = &self.observer {
                 obs.unwatch_pid(host_pid);
             }
@@ -1700,17 +3742,24 @@ mod macos_impl {
         }
 
         fn event_fd(&self) -> Option<RawFd> {
-            self.observer.as_ref().map(MacOsAxObserver::raw_fd)
+            self.events.as_ref().map(MacEventChannel::raw_fd)
         }
 
         fn drain_events(&mut self) -> Vec<MacOsEvent> {
-            self.observer
+            self.events
                 .as_ref()
-                .map(MacOsAxObserver::drain)
+                .map(MacEventChannel::drain)
                 .unwrap_or_default()
         }
 
         fn close_window(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.close_window(cg_window_id, host_pid) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if is_sidecar_transport_error(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             self.with_ax_window(host_pid, cg_window_id, |win| {
                 let btn = ax_attribute(win, "AXCloseButton").map_err(|err| {
                     io::Error::other(format!("AXCloseButton lookup failed (err={err})"))
@@ -1726,6 +3775,448 @@ mod macos_impl {
                 Ok(())
             })
         }
+
+        fn query_host_desktop_origin(&self, target: &str) -> Option<(f64, f64, f64, Option<i32>)> {
+            let own_pid = std::process::id() as i32;
+            // SAFETY: CoreGraphics main display bounds query.
+            let display_bounds = unsafe { CGDisplayBounds(display::main_display_id()) };
+            let screen_h = if display_bounds.size.height > 0.0 {
+                display_bounds.size.height
+            } else {
+                self.primary_screen_height
+            };
+            let target_lc = target.trim().to_ascii_lowercase();
+            let mut fallback: Option<(f64, f64, f64, i32, u32, bool)> = None;
+
+            for dict in window_dictionaries(
+                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            ) {
+                let layer = dict_i32(&dict, "kCGWindowLayer").unwrap_or(-1);
+                // Desktop host windows run at level 0 (normal) or level 3 (floating with holes).
+                if layer != 0 && layer != 3 {
+                    continue;
+                }
+                if !dict.boolean("kCGWindowIsOnscreen").unwrap_or(false) {
+                    continue;
+                }
+                let Some(pid) = dict_i32(&dict, "kCGWindowOwnerPID") else {
+                    continue;
+                };
+                if pid <= 0 || pid == own_pid {
+                    continue;
+                }
+                let Some(wid) = dict_i32(&dict, "kCGWindowNumber") else {
+                    continue;
+                };
+                let owner = dict.string("kCGWindowOwnerName").unwrap_or_default();
+                let title = dict.string("kCGWindowName").unwrap_or_default();
+                let owner_lc = owner.to_ascii_lowercase();
+                let title_lc = title.to_ascii_lowercase();
+                let is_wc_owner = owner_lc.contains("waycompose")
+                    || owner_lc.contains("sv-guest")
+                    || owner_lc.contains("wc-compositor")
+                    || owner_lc.contains("wc-hl-face");
+                let is_kwin_win = title_lc.contains("kde")
+                    || title_lc.contains("kwin")
+                    || title_lc.contains("wayland compositor")
+                    || owner_lc.contains("kwin");
+                let is_gnome_win = title_lc.contains("gnome")
+                    || title_lc.contains("mutter")
+                    || owner_lc.contains("gnome");
+                if !is_wc_owner && !is_kwin_win && !is_gnome_win {
+                    continue;
+                }
+                // SAFETY: The retained window dictionary owns the borrowed bounds value.
+                let bounds_dict = unsafe { CFDictionaryGetValue(dict.as_ptr(), kCGWindowBounds) };
+                let mut cg_rect = CGRect::default();
+                if bounds_dict.is_null()
+                    // SAFETY: The bounds dictionary is non-null and cg_rect is writable.
+                    || !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
+                {
+                    continue;
+                }
+                if cg_rect.size.width < 200.0 || cg_rect.size.height < 150.0 {
+                    continue;
+                }
+                let exact_match = (target_lc == "kwin" && is_kwin_win)
+                    || (target_lc == "gnome" && is_gnome_win);
+                let is_fullscreen = cg_rect.origin.x.abs() < 1.0
+                    && cg_rect.origin.y.abs() < 1.0
+                    && (cg_rect.size.height - screen_h).abs() < 2.0;
+                let area = cg_rect.size.width * cg_rect.size.height;
+                let replace = match fallback {
+                    None => true,
+                    Some((_, _, prev_area, _, _, prev_exact)) => {
+                        (exact_match && !prev_exact) || (exact_match == prev_exact && area > prev_area)
+                    }
+                };
+                if replace {
+                    let titlebar = if is_fullscreen {
+                        0.0
+                    } else {
+                        let ax_crop = if let Some(sidecar) = &self.sidecar
+                            && let Ok(crop) = sidecar.raw_window_crop_top(wid as u32, pid)
+                        {
+                            crop
+                        } else {
+                            let mut crop = 0.0;
+                            let _ = self.with_ax_window(pid, wid as u32, |win| {
+                                crop = compute_ax_crop_top_raw(win);
+                                Ok(())
+                            });
+                            crop
+                        };
+                        if ax_crop > 0.0 {
+                            ax_crop
+                        } else {
+                            crate::geometry::DEFAULT_MACOS_TITLEBAR_PT
+                        }
+                    };
+                    fallback = Some((
+                        cg_rect.origin.x,
+                        cg_rect.origin.y + titlebar,
+                        area,
+                        pid,
+                        wid as u32,
+                        exact_match,
+                    ));
+                }
+            }
+
+            fallback.map(|(x, y, _, pid, _, _)| (x, y, screen_h, Some(pid)))
+        }
+
+        fn get_menubar(&self, host_pid: i32) -> io::Result<Vec<MenuNode>> {
+            if let Some(sidecar) = &self.sidecar {
+                return sidecar.get_menubar(host_pid);
+            }
+            Ok(Vec::new())
+        }
+
+        fn press_menu_item(&mut self, host_pid: i32, path: &[u32]) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                return sidecar.press_menu_item(host_pid, path);
+            }
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.list_running_apps() {
+                    Ok(apps) => return Ok(apps),
+                    Err(e) if !is_sidecar_transport_error(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            Ok(Vec::new())
+        }
+
+        fn quit_app(&mut self, pid: i32, force: bool) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.quit_app(pid, force) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if !is_sidecar_transport_error(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            if pid <= 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+            }
+            let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "app not found"))?;
+            let ok = if force {
+                app.forceTerminate()
+            } else {
+                app.terminate()
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(io::Error::other("NSRunningApplication terminate returned false"))
+            }
+        }
+
+        fn reopen_app(&mut self, bundle_id: &str) -> io::Result<()> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.reopen_app(bundle_id) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if !is_sidecar_transport_error(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            if bundle_id.trim().is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty bundle_id"));
+            }
+            let session_id = current_wc_session_id();
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.args(build_open_env_args(session_id.as_deref()))
+                .arg("-b")
+                .arg(bundle_id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(sid) = session_id {
+                cmd.env(WC_SESSION_ID_ENV, sid);
+            }
+            cmd.spawn().map(|_| ())
+        }
+
+        fn activate_app(&mut self, pid: i32) -> io::Result<()> {
+            if pid <= 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+            }
+            if let Some(sidecar) = &self.sidecar
+                && matches!(sidecar.activate_app(pid), Ok(true))
+            {
+                return Ok(());
+            }
+            let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "app not found"))?;
+            let _ = app.unhide();
+            // SAFETY: `activateWithOptions:` takes NSApplicationActivationOptions (NSUInteger).
+            // Value 2 (1 << 1 = ActivateIgnoringOtherApps) brings the app and any Save/Cancel
+            // sheet in front so the user can respond to unsaved-changes prompts.
+            let ok: bool = unsafe { msg_send![&*app, activateWithOptions: 2usize] };
+            if ok {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "NSRunningApplication activateWithOptions returned false",
+                ))
+            }
+        }
+
+        fn tcc_permissions_status(&self) -> io::Result<TccPermissionsStatus> {
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.tcc_permissions_status() {
+                    Ok(st) => return Ok(st),
+                    Err(e) if !is_sidecar_transport_error(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            let accessibility = if ax::is_process_trusted() {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            };
+            // SAFETY: Non-prompting Screen Recording TCC preflight query.
+            let screen_recording = if unsafe { CGPreflightScreenCaptureAccess() } {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            };
+            Ok(TccPermissionsStatus {
+                accessibility,
+                screen_recording,
+                location: TccPermissionState::Unknown,
+                bluetooth: TccPermissionState::Unknown,
+                camera: TccPermissionState::NotDetermined,
+                helper_app_path: String::new(),
+            })
+        }
+
+        fn open_permission_settings(&self, permission: &str) -> io::Result<()> {
+            if !is_valid_tcc_permission(permission) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown tcc permission: {permission}"),
+                ));
+            }
+            if let Some(sidecar) = &self.sidecar {
+                match sidecar.open_permission_settings(permission) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if !is_sidecar_transport_error(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            let url = match permission {
+                "accessibility" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+                }
+                "screen_recording" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                }
+                "location" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"
+                }
+                "bluetooth" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
+                }
+                "camera" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unknown tcc permission: {permission}"),
+                    ));
+                }
+            };
+            std::process::Command::new("/usr/bin/open")
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map(|_| ())
+        }
+
+        fn ensure_virtual_stage(&self) -> Option<VirtualStageBounds> {
+            let disabled = std::env::var("WC_DISABLE_VIRTUAL_DISPLAY")
+                .ok()
+                .is_some_and(|raw| {
+                    matches!(
+                        raw.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                });
+            if disabled {
+                return None;
+            }
+            self.sidecar.as_ref()?.virtual_display_ensure().ok().flatten()
+        }
+
+        fn release_virtual_stage(&self) {
+            if let Some(sidecar) = &self.sidecar {
+                let _ = sidecar.virtual_display_release();
+            }
+        }
+
+        fn frontmost_app_pid(&self) -> Option<i32> {
+            if let Some(sidecar) = &self.sidecar
+                && let Ok(pid) = sidecar.frontmost_app_pid()
+            {
+                return pid;
+            }
+            objc2::rc::autoreleasepool(|_| {
+                // SAFETY: `NSWorkspace.sharedWorkspace.frontmostApplication` returns an
+                // autoreleased `NSRunningApplication` or null.
+                unsafe {
+                    let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+                    if ws.is_null() {
+                        return None;
+                    }
+                    let app: *mut AnyObject = msg_send![ws, frontmostApplication];
+                    if app.is_null() {
+                        return None;
+                    }
+                    let pid: i32 = msg_send![app, processIdentifier];
+                    (pid > 0).then_some(pid)
+                }
+            })
+        }
+
+        fn activate_compositor_face(&self, target: &str) -> bool {
+            if let Some(sidecar) = &self.sidecar
+                && let Ok(ok) = sidecar.activate_face_for_target(target)
+            {
+                return ok;
+            }
+            let target_lc = target.trim().to_ascii_lowercase();
+            let self_pid = std::process::id() as i32;
+            objc2::rc::autoreleasepool(|_| {
+                // SAFETY: Scans `NSWorkspace.sharedWorkspace.runningApplications` for Waycompose face.
+                unsafe {
+                    let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+                    if ws.is_null() {
+                        return false;
+                    }
+                    let apps: *mut AnyObject = msg_send![ws, runningApplications];
+                    if apps.is_null() {
+                        return false;
+                    }
+                    let count: usize = msg_send![apps, count];
+                    let mut best: Option<(u8, *mut AnyObject)> = None;
+                    for i in 0..count {
+                        let app: *mut AnyObject = msg_send![apps, objectAtIndex: i];
+                        if app.is_null() {
+                            continue;
+                        }
+                        let pid: i32 = msg_send![app, processIdentifier];
+                        if pid <= 0 || pid == self_pid {
+                            continue;
+                        }
+                        let bundle_obj: *mut NSString = msg_send![app, bundleIdentifier];
+                        if bundle_obj.is_null() {
+                            continue;
+                        }
+                        let b_lc = (*bundle_obj).to_string().to_ascii_lowercase();
+                        if b_lc == "org.waycompose.hardware-helper" {
+                            continue;
+                        }
+                        let rank: Option<u8> = if target_lc == "kwin"
+                            && matches!(
+                                b_lc.as_str(),
+                                "org.waycompose.hl-app.kwin"
+                                    | "org.waycompose.hl-app.kde"
+                                    | "org.waycompose.kwin"
+                            ) {
+                            Some(0)
+                        } else if target_lc == "gnome"
+                            && matches!(
+                                b_lc.as_str(),
+                                "org.waycompose.hl-app.gnome" | "org.waycompose.gnome"
+                            )
+                        {
+                            Some(0)
+                        } else if matches!(
+                            b_lc.as_str(),
+                            "org.waycompose.hl-app.waycompose"
+                                | "org.waycompose.waycompose"
+                                | "org.waycompose.compositor"
+                        ) {
+                            Some(1)
+                        } else if b_lc.starts_with("org.waycompose.hl-app.") {
+                            Some(2)
+                        } else {
+                            None
+                        };
+                        if let Some(r) = rank
+                            && best.is_none_or(|(prev_r, _)| r < prev_r)
+                        {
+                            best = Some((r, app));
+                            if r == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((_, app)) = best {
+                        let _: bool = msg_send![app, unhide];
+                        let ok: bool = msg_send![app, activateWithOptions: 2usize];
+                        return ok;
+                    }
+                    false
+                }
+            })
+        }
+
+        fn set_focus_sync_hosted_pid(&self, pid: i32, target: &str) {
+            if let Some(sidecar) = &self.sidecar {
+                let _ = sidecar.set_focus_sync_hosted_pid(pid, target);
+            }
+        }
+
+        fn primary_display_visible_origin(&self) -> (f64, f64) {
+            // SAFETY: CoreGraphics main display bounds query.
+            let bounds = unsafe { CGDisplayBounds(display::main_display_id()) };
+            if bounds.size.width > 200.0 && bounds.size.height > 200.0 {
+                (bounds.origin.x + 100.0, bounds.origin.y + 100.0)
+            } else {
+                (100.0, 100.0)
+            }
+        }
+
+        fn warp_cursor_if_sole_wm(&self, sole_wm_mode: bool, x: f64, y: f64) {
+            if !sole_wm_mode || !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            #[cfg(not(test))]
+            // SAFETY: Strictly gated on Full Shell Mode (`sole_wm_mode == true`) and `not(test)`.
+            unsafe {
+                let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
+            }
+        }
     }
 
     // ----------------------------------------- In-process NSWindow control ---
@@ -1736,6 +4227,28 @@ mod macos_impl {
     use objc2::DefinedClass;
     use objc2_app_kit::{NSAutoresizingMaskOptions as Mask, NSTextField, NSView};
     use objc2_foundation::{NSURL, NSURLRequest};
+
+    objc2::define_class!(
+        // SAFETY: NSWindow subclass overriding canBecomeKeyWindow/canBecomeMainWindow
+        // so borderless embedded WKWebView windows accept keyboard input in the
+        // URL bar and web content without rendering a duplicate macOS titlebar.
+        #[unsafe(super(NSWindow))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "WaycomposeWebKitWindow"]
+        struct BorderlessWebKitWindow;
+
+        impl BorderlessWebKitWindow {
+            #[unsafe(method(canBecomeKeyWindow))]
+            fn can_become_key_window(&self) -> bool {
+                true
+            }
+
+            #[unsafe(method(canBecomeMainWindow))]
+            fn can_become_main_window(&self) -> bool {
+                true
+            }
+        }
+    );
 
     objc2::define_class!(
         // SAFETY: NSView supports subclassing and the action uses the
@@ -1893,9 +4406,12 @@ mod macos_impl {
                 NSPoint::new(cocoa.x, cocoa.y),
                 NSSize::new(cocoa.width.max(100.0), cocoa.height.max(80.0)),
             );
-            // The Linux WM owns close/resize controls for browser windows.
-            let style = if bundle_id == WEBKIT_ID {
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Miniaturizable
+            // Embedded WKWebView runs borderless inside the KDE/GNOME window
+            // frame (keeping its own in-view URL bar without a duplicate macOS
+            // titlebar). `--test-cocoa-window` keeps a standard titled frame.
+            let is_webkit = bundle_id == WEBKIT_ID;
+            let style = if is_webkit {
+                NSWindowStyleMask::Borderless
             } else {
                 NSWindowStyleMask::Titled
                     | NSWindowStyleMask::Closable
@@ -1903,23 +4419,43 @@ mod macos_impl {
                     | NSWindowStyleMask::Resizable
             };
             // SAFETY: The main-thread marker authorizes AppKit allocation and the initializer consumes it.
-            let window = unsafe {
-                NSWindow::initWithContentRect_styleMask_backing_defer(
-                    NSWindow::alloc(mtm),
-                    frame,
-                    style,
-                    NSBackingStoreType::Buffered,
-                    false,
-                )
+            let window: Retained<NSWindow> = if is_webkit {
+                unsafe {
+                    let alloc: objc2::rc::Allocated<BorderlessWebKitWindow> =
+                        BorderlessWebKitWindow::alloc(mtm);
+                    let w: Retained<BorderlessWebKitWindow> = msg_send![
+                        alloc,
+                        initWithContentRect: frame,
+                        styleMask: style,
+                        backing: NSBackingStoreType::Buffered,
+                        defer: false
+                    ];
+                    Retained::into_super(w)
+                }
+            } else {
+                unsafe {
+                    NSWindow::initWithContentRect_styleMask_backing_defer(
+                        NSWindow::alloc(mtm),
+                        frame,
+                        style,
+                        NSBackingStoreType::Buffered,
+                        false,
+                    )
+                }
             };
             // SAFETY: The newly created window is main-thread owned and retained by Rust.
             unsafe { window.setReleasedWhenClosed(false) };
             window.setTitle(&NSString::from_str(title));
-            window.makeKeyAndOrderFront(None);
+            if is_webkit {
+                window.setHasShadow(false);
+                window.setLevel(0);
+                window.orderFrontRegardless();
+            } else {
+                window.makeKeyAndOrderFront(None);
+            }
 
-            let crop_top = if bundle_id == WEBKIT_ID {
-                let frame = window.frame();
-                (frame.size.height - window.contentRectForFrameRect(frame).size.height).max(0.0)
+            let crop_top = if is_webkit || !crate::geometry::mac_crop_titlebar_enabled() {
+                0.0
             } else {
                 crate::geometry::DEFAULT_MACOS_TITLEBAR_PT
             };
@@ -2005,6 +4541,10 @@ mod macos_impl {
             }
         }
 
+        pub fn set_display(&mut self, display: DisplayGeometry) {
+            self.display = display;
+        }
+
         pub fn apply_quartz_geometry(&self, quartz: MacRect) {
             let cocoa = self.display.quartz_to_cocoa(quartz);
             self.run_on_main(|win| {
@@ -2034,11 +4574,12 @@ mod macos_impl {
 
         pub fn apply_raise(&self) {
             self.run_on_main(|win| {
-                // Keep test Cocoa window strictly at NSNormalWindowLevel (0) so
-                // it never rises above Waycompose's level-3 desktop overlay.
+                // Keep embedded/test Cocoa window strictly at NSNormalWindowLevel (0)
+                // so it stays beneath Waycompose's level-3 hole-punched desktop
+                // canvas while ordering to the top of level 0.
                 win.setLevel(0);
+                win.orderFrontRegardless();
                 win.makeKeyWindow();
-                win.orderFront(None);
             });
             if let Ok(mut st) = self.state.lock() {
                 st.active = true;
@@ -2095,8 +4636,23 @@ mod macos_impl {
 
     impl HybridMacBackend {
         pub fn new(primary_screen_height: f64, owned_test_window: Option<OwnedTestCocoaWindow>) -> Self {
+            Self::with_sidecar_candidates(
+                primary_screen_height,
+                owned_test_window,
+                crate::screencapture::resolve_sidecar_socket_candidates(None, None),
+            )
+        }
+
+        pub fn with_sidecar_candidates(
+            primary_screen_height: f64,
+            owned_test_window: Option<OwnedTestCocoaWindow>,
+            sidecar_candidates: Vec<PathBuf>,
+        ) -> Self {
             Self {
-                ax: MacOsAxBackend::new(primary_screen_height),
+                ax: MacOsAxBackend::with_sidecar_candidates(
+                    primary_screen_height,
+                    sidecar_candidates,
+                ),
                 owned: owned_test_window
                     .into_iter()
                     .map(|w| (w.cg_window_id(), w))
@@ -2249,6 +4805,88 @@ mod macos_impl {
         fn drain_events(&mut self) -> Vec<MacOsEvent> {
             self.ax.drain_events()
         }
+
+        fn set_display_geometry(&mut self, display: DisplayGeometry) {
+            for win in self.owned.values_mut() {
+                win.set_display(display);
+            }
+        }
+
+        fn query_host_desktop_origin(&self, target: &str) -> Option<(f64, f64, f64, Option<i32>)> {
+            self.ax.query_host_desktop_origin(target)
+        }
+
+        fn get_menubar(&self, host_pid: i32) -> io::Result<Vec<MenuNode>> {
+            self.ax.get_menubar(host_pid)
+        }
+
+        fn press_menu_item(&mut self, host_pid: i32, path: &[u32]) -> io::Result<()> {
+            self.ax.press_menu_item(host_pid, path)
+        }
+
+        fn list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+            self.ax.list_running_apps()
+        }
+
+        fn quit_app(&mut self, pid: i32, force: bool) -> io::Result<()> {
+            self.ax.quit_app(pid, force)
+        }
+
+        fn reopen_app(&mut self, bundle_id: &str) -> io::Result<()> {
+            self.ax.reopen_app(bundle_id)
+        }
+
+        fn activate_app(&mut self, pid: i32) -> io::Result<()> {
+            self.ax.activate_app(pid)
+        }
+
+        fn find_session_pids(&self, session_id: &str) -> Vec<i32> {
+            self.ax.find_session_pids(session_id)
+        }
+
+        fn is_pid_alive(&self, pid: i32) -> bool {
+            self.ax.is_pid_alive(pid)
+        }
+
+        fn signal_pid(&mut self, pid: i32, sig: i32) -> io::Result<()> {
+            self.ax.signal_pid(pid, sig)
+        }
+
+        fn tcc_permissions_status(&self) -> io::Result<TccPermissionsStatus> {
+            self.ax.tcc_permissions_status()
+        }
+
+        fn open_permission_settings(&self, permission: &str) -> io::Result<()> {
+            self.ax.open_permission_settings(permission)
+        }
+
+        fn ensure_virtual_stage(&self) -> Option<VirtualStageBounds> {
+            self.ax.ensure_virtual_stage()
+        }
+
+        fn release_virtual_stage(&self) {
+            self.ax.release_virtual_stage()
+        }
+
+        fn frontmost_app_pid(&self) -> Option<i32> {
+            self.ax.frontmost_app_pid()
+        }
+
+        fn activate_compositor_face(&self, target: &str) -> bool {
+            self.ax.activate_compositor_face(target)
+        }
+
+        fn set_focus_sync_hosted_pid(&self, pid: i32, target: &str) {
+            self.ax.set_focus_sync_hosted_pid(pid, target)
+        }
+
+        fn primary_display_visible_origin(&self) -> (f64, f64) {
+            self.ax.primary_display_visible_origin()
+        }
+
+        fn warp_cursor_if_sole_wm(&self, sole_wm_mode: bool, x: f64, y: f64) {
+            self.ax.warp_cursor_if_sole_wm(sole_wm_mode, x, y);
+        }
     }
 }
 
@@ -2256,3 +4894,393 @@ mod macos_impl {
 pub use macos_impl::{
     HybridMacBackend, MacOsAxBackend, OwnedTestCocoaWindow, primary_display_geometry,
 };
+
+#[cfg(test)]
+mod sidecar_ax_tests {
+    use super::*;
+    use std::os::fd::BorrowedFd;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicU64;
+
+    fn temp_sock(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "wc-bridge-ax-sidecar-{}-{}-{n}.sock",
+            std::process::id(),
+            tag
+        ))
+    }
+
+    #[test]
+    fn sidecar_ax_delegates_all_ops_and_streams_events_to_event_fd() {
+        let sock_path = temp_sock("full");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let recorded_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sub_writer: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let ops_srv = Arc::clone(&recorded_ops);
+        let sub_srv = Arc::clone(&sub_writer);
+        let stop_srv = Arc::clone(&stop);
+        let srv_path = sock_path.clone();
+        let server = thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let ops_conn = Arc::clone(&ops_srv);
+                let sub_conn = Arc::clone(&sub_srv);
+                thread::spawn(move || {
+                    let Ok(write_stream) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let trimmed = line.trim().to_string();
+                        line.clear();
+                        let Ok(JsonValue::Object(req)) = parse_json(&trimmed) else {
+                            continue;
+                        };
+                        let op = req
+                            .get("op")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        ops_conn.lock().unwrap().push(op.clone());
+                        let mut out = write_stream.try_clone().unwrap();
+                        match op.as_str() {
+                            "ax_status" => {
+                                let _ = out.write_all(
+                                    b"{\"ok\":true,\"trusted\":true,\"detail\":\"WaycomposeHardwareHelper.app\"}\n",
+                                );
+                            }
+                            "ax_list_windows" | "ax_query_tracked_windows" => {
+                                let _ = out.write_all(
+                                    b"{\"ok\":true,\"windows\":[{\"cg_window_id\":555,\"host_pid\":9001,\"bundle_id\":\"com.apple.Safari\",\"title\":\"Real Unredacted Title\",\"x\":10,\"y\":20,\"width\":1200,\"height\":800,\"crop_top\":38,\"on_screen\":true,\"minimized\":false,\"active\":true}]}\n",
+                                );
+                            }
+                            "ax_window_crop_top" => {
+                                let _ = out.write_all(b"{\"ok\":true,\"crop_top\":38.0}\n");
+                            }
+                            "ax_subscribe" => {
+                                let _ = out.write_all(b"{\"ok\":true}\n");
+                                let _ = out.flush();
+                                *sub_conn.lock().unwrap() = Some(out);
+                                continue;
+                            }
+                            "ax_unsubscribe" => {
+                                let _ = out.write_all(b"{\"ok\":true}\n");
+                                let _ = out.flush();
+                                *sub_conn.lock().unwrap() = None;
+                                break;
+                            }
+                            "virtual_display_ensure" => {
+                                let _ = out.write_all(
+                                    b"{\"ok\":true,\"available\":true,\"display_id\":888,\"x\":1920,\"y\":0,\"w\":1920,\"h\":1200,\"scale\":2}\n",
+                                );
+                            }
+                            "virtual_display_release" => {
+                                let _ = out.write_all(b"{\"ok\":true}\n");
+                            }
+                            "frontmost_app" => {
+                                let _ = out.write_all(
+                                    b"{\"ok\":true,\"pid\":9001,\"bundle_id\":\"com.apple.Safari\"}\n",
+                                );
+                            }
+                            "activate_face_for_target" | "activate_app" => {
+                                let _ = out.write_all(b"{\"ok\":true,\"activated\":true}\n");
+                            }
+                            "set_focus_sync_hosted_pid" => {
+                                let _ = out.write_all(b"{\"ok\":true,\"pid\":9001}\n");
+                            }
+                            _ => {
+                                let _ = out.write_all(b"{\"ok\":true}\n");
+                            }
+                        }
+                        let _ = out.flush();
+                    }
+                });
+            }
+            let _ = std::fs::remove_file(&srv_path);
+        });
+
+        let mut fallback = MockMacWindowBackend::new();
+        fallback.trusted = false;
+        let mut backend =
+            SidecarMacWindowBackend::new(fallback, vec![sock_path.clone()]).unwrap();
+
+        assert!(backend.is_sidecar_subscribed());
+        let status = backend.accessibility_status();
+        assert!(status.trusted);
+        assert!(status.detail.contains("WaycomposeHardwareHelper.app"));
+
+        let listed = backend.list_windows(&[9001], &[]).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "Real Unredacted Title");
+
+        let tracked = backend.query_tracked_windows(&[555], &[], &[]).unwrap();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].cg_window_id, 555);
+
+        backend
+            .set_geometry(555, 9001, MacRect::new(100.0, 200.0, 640.0, 480.0))
+            .unwrap();
+        backend.set_minimized(555, 9001, true).unwrap();
+        backend.raise_and_focus(555, 9001).unwrap();
+        backend.close_window(555, 9001).unwrap();
+        assert!((backend.window_crop_top(555, 9001) - 0.0).abs() < 1e-6);
+        assert!((listed[0].crop_top - 0.0).abs() < 1e-6);
+        backend.watch_pid(9001).unwrap();
+        backend.unwatch_pid(9001).unwrap();
+        let stage = backend
+            .ensure_virtual_stage()
+            .expect("sidecar virtual stage must be returned");
+        assert_eq!(stage.display_id, 888);
+        assert_eq!(stage.x, 1920.0);
+        assert_eq!(stage.w, 1920.0);
+        assert_eq!(stage.h, 1200.0);
+        assert_eq!(stage.scale, 2.0);
+        assert_eq!(backend.frontmost_app_pid(), Some(9001));
+        assert!(backend.activate_compositor_face("kwin"));
+        backend.activate_app(9001).unwrap();
+        backend.set_focus_sync_hosted_pid(9001, "kwin");
+        backend.release_virtual_stage();
+        assert!(
+            backend.fallback().commands.is_empty(),
+            "commands must go to sidecar, not local fallback"
+        );
+
+        // Push a live AX event over the sidecar stream and verify event_fd() wakes immediately.
+        let fd = backend.event_fd().expect("sidecar event_fd must be present");
+        {
+            let mut guard = sub_writer.lock().unwrap();
+            let stream = guard.as_mut().expect("ax_subscribe writer must be connected");
+            stream
+                .write_all(
+                    b"{\"event\":\"ax_event\",\"kind\":\"WindowMoved\",\"cg_window_id\":555,\"host_pid\":9001,\"x\":33,\"y\":44,\"width\":640,\"height\":480}\n",
+                )
+                .unwrap();
+            stream
+                .write_all(
+                    b"{\"event\":\"ax_event\",\"kind\":\"AppActivated\",\"host_pid\":9001,\"bundle_id\":\"com.apple.Safari\"}\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        }
+
+        // Wait on event_fd() using poll_fds (0% CPU wakeup).
+        // SAFETY: `fd` belongs to `backend`'s live WakePipe for the duration of poll.
+        let mut pfds = [wc_unix_ipc::PollEntry::new(
+            unsafe { BorrowedFd::borrow_raw(fd) },
+            libc::POLLIN,
+        )];
+        let ready = wc_unix_ipc::poll_fds(&mut pfds, 2000).unwrap();
+        assert!(ready > 0 && (pfds[0].revents & libc::POLLIN) != 0);
+
+        let mut received = Vec::new();
+        for _ in 0..40 {
+            received.extend(backend.drain_events());
+            if received.len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            received,
+            vec![
+                MacOsEvent::WindowMoved {
+                    cg_window_id: 555,
+                    host_pid: 9001,
+                    quartz_rect: MacRect::new(33.0, 44.0, 640.0, 480.0),
+                },
+                MacOsEvent::AppActivated {
+                    host_pid: 9001,
+                    bundle_id: "com.apple.Safari".to_string(),
+                },
+            ]
+        );
+
+        drop(backend);
+        stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&sock_path);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn sidecar_ax_falls_back_cleanly_when_socket_is_absent() {
+        let missing = temp_sock("missing");
+        let mut fallback = MockMacWindowBackend::new();
+        fallback.trusted = true;
+        fallback.insert_window(NativeWindowInfo {
+            cg_window_id: 77,
+            host_pid: 1234,
+            bundle_id: "org.waycompose.test".into(),
+            title: "Local Fallback".into(),
+            quartz_rect: MacRect::new(0.0, 0.0, 400.0, 300.0),
+            crop_top: 28.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+
+        let mut backend = SidecarMacWindowBackend::new(fallback, vec![missing]).unwrap();
+        assert!(!backend.is_sidecar_subscribed());
+        assert!(backend.accessibility_status().trusted);
+        assert_eq!(backend.list_windows(&[], &[]).unwrap().len(), 1);
+        backend
+            .set_geometry(77, 1234, MacRect::new(5.0, 6.0, 400.0, 300.0))
+            .unwrap();
+        backend.watch_pid(1234).unwrap();
+        assert!(backend.fallback().watched_pids.contains(&1234));
+        assert_eq!(backend.fallback().commands.len(), 1);
+        assert!((backend.window_crop_top(77, 1234) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tcc_permissions_status_includes_camera_with_backward_compat_default() {
+        assert!(is_valid_tcc_permission("camera"));
+        assert!(ALLOWED_TCC_PERMISSIONS.contains(&"camera"));
+
+        // Older sidecar JSON omitting "camera" defaults to NotDetermined.
+        let legacy_val = parse_json(
+            r#"{"accessibility":"granted","screen_recording":"granted","location":"granted","bluetooth":"granted","helper_app_path":"/Applications/WaycomposeHardwareHelper.app"}"#,
+        )
+        .unwrap();
+        let legacy = TccPermissionsStatus::from_json_obj(legacy_val.as_object().unwrap());
+        assert_eq!(legacy.camera, TccPermissionState::NotDetermined);
+        assert!(!legacy.is_all_granted());
+        assert!(!legacy.missing_critical());
+        assert_eq!(legacy.missing_permissions(), vec!["camera"]);
+
+        // Explicit camera=granted satisfies all_granted and round-trips via to_json().
+        let full_val = parse_json(
+            r#"{"accessibility":"granted","screen_recording":"granted","location":"granted","bluetooth":"granted","camera":"granted","helper_app_path":"/Applications/WaycomposeHardwareHelper.app"}"#,
+        )
+        .unwrap();
+        let full = TccPermissionsStatus::from_json_obj(full_val.as_object().unwrap());
+        assert_eq!(full.camera, TccPermissionState::Granted);
+        assert!(full.is_all_granted());
+        assert!(full.missing_permissions().is_empty());
+        assert!(full.to_json().contains("\"camera\":\"granted\""));
+    }
+
+    fn build_kern_procargs2_buffer(
+        exec_path: &str,
+        exec_nul_pad: usize,
+        argv: &[&str],
+        env_nul_pad: usize,
+        envp: &[&str],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(argv.len() as i32).to_ne_bytes());
+        buf.extend_from_slice(exec_path.as_bytes());
+        buf.push(0);
+        buf.resize(buf.len() + exec_nul_pad, 0);
+        for arg in argv {
+            buf.extend_from_slice(arg.as_bytes());
+            buf.push(0);
+        }
+        buf.resize(buf.len() + env_nul_pad, 0);
+        for env in envp {
+            buf.extend_from_slice(env.as_bytes());
+            buf.push(0);
+        }
+        buf.push(0);
+        buf
+    }
+
+    #[test]
+    fn parse_kern_procargs2_env_extracts_exact_wc_session_id_and_rejects_mismatches() {
+        let buf = build_kern_procargs2_buffer(
+            "/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+            5, // realistic pointer-alignment NUL padding
+            &[
+                "/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+                "-psn_0_12345",
+            ],
+            2,
+            &[
+                "HOME=/Users/alice",
+                "WC_SESSION_ID=session-abc-123",
+                "PATH=/usr/bin:/bin",
+                "EXTRA=a=b=c",
+            ],
+        );
+
+        let envs = parse_kern_procargs2_env(&buf);
+        assert_eq!(
+            envs,
+            vec![
+                ("HOME".to_string(), "/Users/alice".to_string()),
+                ("WC_SESSION_ID".to_string(), "session-abc-123".to_string()),
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                ("EXTRA".to_string(), "a=b=c".to_string()),
+            ]
+        );
+        assert!(kern_procargs2_env_matches(
+            &buf,
+            WC_SESSION_ID_ENV,
+            "session-abc-123"
+        ));
+        // Non-matching value or prefix/substring must NOT match.
+        assert!(!kern_procargs2_env_matches(
+            &buf,
+            WC_SESSION_ID_ENV,
+            "session-abc"
+        ));
+        assert!(!kern_procargs2_env_matches(
+            &buf,
+            WC_SESSION_ID_ENV,
+            "session-other"
+        ));
+        // Empty key or empty value must NEVER match.
+        assert!(!kern_procargs2_env_matches(&buf, WC_SESSION_ID_ENV, ""));
+        assert!(!kern_procargs2_env_matches(&buf, "", "session-abc-123"));
+
+        // An argv entry containing `WC_SESSION_ID=...` (like `/usr/bin/open --env WC_SESSION_ID=...`)
+        // must NEVER false-match as an envp variable!
+        let open_argv_buf = build_kern_procargs2_buffer(
+            "/usr/bin/open",
+            3,
+            &[
+                "/usr/bin/open",
+                "--env",
+                "WC_SESSION_ID=session-abc-123",
+                "-b",
+                "com.apple.TextEdit",
+            ],
+            0,
+            &["HOME=/Users/alice"],
+        );
+        assert!(!kern_procargs2_env_matches(
+            &open_argv_buf,
+            WC_SESSION_ID_ENV,
+            "session-abc-123"
+        ));
+
+        // Truncated or malformed buffers never panic and return empty.
+        assert!(parse_kern_procargs2_env(&[]).is_empty());
+        assert!(parse_kern_procargs2_env(&[1, 0, 0]).is_empty());
+        assert!(parse_kern_procargs2_env(&(-1i32).to_ne_bytes()).is_empty());
+
+        // `find_pids_with_env_var` rejects empty key/value unconditionally.
+        assert!(find_pids_with_env_var(WC_SESSION_ID_ENV, "").is_empty());
+        assert!(find_pids_with_env_var("", "session-abc-123").is_empty());
+
+        // `/usr/bin/open` env arg helper.
+        assert_eq!(
+            build_open_env_args(Some("session-abc-123")),
+            vec!["--env", "WC_SESSION_ID=session-abc-123"]
+        );
+        assert!(build_open_env_args(None).is_empty());
+        assert!(build_open_env_args(Some("   ")).is_empty());
+    }
+}

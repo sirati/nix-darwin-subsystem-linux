@@ -36,8 +36,9 @@ use crate::wayland_wire::{
     WL_DISPLAY_ID, WaylandConnection, WireReader, create_shm_fd_with_bytes, opcodes,
 };
 
-/// Events emitted by the Linux Wayland compositor for proxied macOS windows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Events emitted by the Linux Wayland compositor for proxied macOS windows
+/// and the shared macOS Apps Manager window.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProxyEvent {
     Configured {
         cg_window_id: u32,
@@ -50,6 +51,24 @@ pub enum ProxyEvent {
     },
     CloseRequested {
         cg_window_id: u32,
+    },
+    ManagerConfigured {
+        width: i32,
+        height: i32,
+    },
+    ManagerCloseRequested,
+    ManagerPointerMove {
+        x: f64,
+        y: f64,
+    },
+    ManagerPointerLeave,
+    ManagerPointerClick {
+        x: f64,
+        y: f64,
+        serial: u32,
+    },
+    ManagerScroll {
+        delta: f64,
     },
 }
 
@@ -67,6 +86,7 @@ pub struct BoundGlobals {
     pub xdg_decoration_manager_id: Option<u32>,
     pub data_control_manager_id: Option<u32>,
     pub uses_ext_data_control: bool,
+    pub appmenu_manager_id: Option<u32>,
 }
 
 struct SentinelPixelBacking {
@@ -95,6 +115,8 @@ struct ProxySurface {
     viewport_id: Option<u32>,
     decoration_id: Option<u32>,
     decoration_mode: DecorationMode,
+    appmenu_id: Option<u32>,
+    host_pid: i32,
     title: String,
     width: i32,
     height: i32,
@@ -111,6 +133,19 @@ struct ProxySurface {
     csd_paint_count: u64,
     active_capture_buffer: Option<LiveCaptureBuffer>,
     attached_capture_frames: u64,
+}
+
+struct ManagerSurface {
+    wl_surface_id: u32,
+    xdg_surface_id: u32,
+    xdg_toplevel_id: u32,
+    decoration_id: Option<u32>,
+    decoration_mode: DecorationMode,
+    width: i32,
+    height: i32,
+    configured: bool,
+    pending_size: Option<(i32, i32)>,
+    active_buffer: Option<CsdShmBuffer>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -155,6 +190,27 @@ pub struct WaylandProxyClient {
     xdg_toplevel_to_cg: HashMap<u32, u32>,
     decoration_to_cg: HashMap<u32, u32>,
     retired_buffers: HashMap<u32, LiveCaptureBuffer>,
+    dbus_unique_name: Option<String>,
+    manager_surface: Option<ManagerSurface>,
+    decorations_enabled: bool,
+    sole_wm_mode: bool,
+    virtual_stage: Option<crate::macos_ax::VirtualStageBounds>,
+    last_warped_cursor: Option<(f64, f64)>,
+    warp_count: u64,
+}
+
+/// Parse `WC_MACOS_APP_DECORATIONS` environment value (default `true`;
+/// `"0"`, `"false"`, `"off"`, or `"no"` disables extra compositor decorations).
+pub fn parse_decorations_env(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Read the initial `WC_MACOS_APP_DECORATIONS` preference from the environment.
+pub fn default_decorations_enabled_from_env() -> bool {
+    parse_decorations_env(std::env::var("WC_MACOS_APP_DECORATIONS").ok().as_deref())
 }
 
 impl WaylandProxyClient {
@@ -207,7 +263,7 @@ impl WaylandProxyClient {
             return Some(id);
         }
         let surf = self.surfaces.get(&id)?;
-        if surf.decoration_mode == DecorationMode::ClientSide {
+        if self.surface_draws_proxy_csd(surf) {
             if surf.pressed_button.is_some() {
                 return None;
             }
@@ -224,6 +280,10 @@ impl WaylandProxyClient {
             }
         }
         Some(id)
+    }
+
+    fn surface_draws_proxy_csd(&self, surf: &ProxySurface) -> bool {
+        self.decorations_enabled && surf.decoration_mode == DecorationMode::ClientSide
     }
 
     /// Connect to the Linux compositor Wayland socket (e.g. `$session/kwin-0`
@@ -293,6 +353,10 @@ impl WaylandProxyClient {
                 }
                 "zxdg_decoration_manager_v1" if globals.xdg_decoration_manager_id.is_none() => {
                     globals.xdg_decoration_manager_id =
+                        Some(conn.registry_bind(registry_id, name, &iface, 1)?);
+                }
+                "org_kde_kwin_appmenu_manager" if globals.appmenu_manager_id.is_none() => {
+                    globals.appmenu_manager_id =
                         Some(conn.registry_bind(registry_id, name, &iface, 1)?);
                 }
                 "ext_data_control_manager_v1" if ext_dc.is_none() => {
@@ -379,6 +443,13 @@ impl WaylandProxyClient {
             xdg_toplevel_to_cg: HashMap::new(),
             decoration_to_cg: HashMap::new(),
             retired_buffers: HashMap::new(),
+            dbus_unique_name: None,
+            manager_surface: None,
+            decorations_enabled: default_decorations_enabled_from_env(),
+            sole_wm_mode: false,
+            virtual_stage: None,
+            last_warped_cursor: None,
+            warp_count: 0,
         };
 
         // Drain any initial seat capability events received during the roundtrip
@@ -395,9 +466,325 @@ impl WaylandProxyClient {
         self.sentinel_backing.uses_single_pixel_protocol
     }
 
+    /// True if the compositor advertised `org_kde_kwin_appmenu_manager` (KWin).
+    pub fn supports_kwin_appmenu(&self) -> bool {
+        self.globals.appmenu_manager_id.is_some()
+    }
+
+    /// Record the bridge's session D-Bus unique name (e.g. `":1.42"`) and
+    /// immediately attach `org_kde_kwin_appmenu` addresses to all tracked proxy
+    /// surfaces that already know their `host_pid`.
+    pub fn set_dbus_unique_name(&mut self, unique_name: &str) -> io::Result<()> {
+        if unique_name.is_empty() || self.dbus_unique_name.as_deref() == Some(unique_name) {
+            return Ok(());
+        }
+        self.dbus_unique_name = Some(unique_name.to_string());
+        let targets: Vec<(u32, i32)> = self
+            .surfaces
+            .iter()
+            .filter_map(|(&cg_id, s)| (s.host_pid > 0).then_some((cg_id, s.host_pid)))
+            .collect();
+        for (cg_id, pid) in targets {
+            let _ = self.set_window_appmenu(cg_id, pid);
+        }
+        Ok(())
+    }
+
+    /// Attach or update `org_kde_kwin_appmenu` on the proxy surface for
+    /// `cg_window_id`, pointing KWin to `(unique_dbus_name, "/MenuBar/<host_pid>")`.
+    pub fn set_window_appmenu(&mut self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        let Some(surf) = self.surfaces.get_mut(&cg_window_id) else {
+            return Ok(());
+        };
+        surf.host_pid = host_pid;
+        if host_pid <= 0 {
+            return Ok(());
+        }
+        let Some(appmenu_mgr) = self.globals.appmenu_manager_id else {
+            return Ok(());
+        };
+        let Some(service_name) = self.dbus_unique_name.clone() else {
+            return Ok(());
+        };
+        let wl_surface_id = surf.wl_surface_id;
+        let appmenu_id = match surf.appmenu_id {
+            Some(existing) => existing,
+            None => {
+                let id = self
+                    .conn
+                    .appmenu_manager_create(appmenu_mgr, wl_surface_id)?;
+                surf.appmenu_id = Some(id);
+                id
+            }
+        };
+        let path = crate::appmenu::menubar_object_path(host_pid);
+        self.conn
+            .appmenu_set_address(appmenu_id, &service_name, &path)
+    }
+
+    /// True if the shared Wayland macOS Apps Manager window is open.
+    pub fn has_manager_window(&self) -> bool {
+        self.manager_surface.is_some()
+    }
+
+    /// True if the shared Manager window is ready to accept frames.
+    pub fn is_manager_configured(&self) -> bool {
+        self.manager_surface.as_ref().is_some_and(|m| m.configured)
+    }
+
+    /// True if the shared Manager window should draw its own CSD titlebar
+    /// (e.g. GNOME / Mutter when `zxdg_decoration_manager_v1` is absent).
+    pub fn manager_uses_csd(&self) -> bool {
+        self.manager_surface
+            .as_ref()
+            .map_or(!self.supports_server_side_decorations(), |m| {
+                m.decoration_mode == DecorationMode::ClientSide
+            })
+    }
+
+    /// Open the shared Wayland "macOS Apps Manager" window on this compositor
+    /// display (`kwin-0` or GNOME `wayland-0`).
+    pub fn open_manager_window(&mut self, width: i32, height: i32) -> io::Result<()> {
+        if self.manager_surface.is_some() {
+            return Ok(());
+        }
+        let w = width.max(460);
+        let h = height.max(320);
+        let wl_surface_id = self
+            .conn
+            .compositor_create_surface(self.globals.compositor_id)?;
+        self.conn.surface_set_input_region(wl_surface_id, 0)?;
+        let xdg_surface_id = self
+            .conn
+            .xdg_wm_base_get_surface(self.globals.xdg_wm_base_id, wl_surface_id)?;
+        let xdg_toplevel_id = self.conn.xdg_surface_get_toplevel(xdg_surface_id)?;
+        self.conn
+            .xdg_toplevel_set_app_id(xdg_toplevel_id, crate::apps_manager::MANAGER_APP_ID)?;
+        self.conn.xdg_toplevel_set_title(
+            xdg_toplevel_id,
+            wc_unix_ipc::i18n::tr("manager.window_title"),
+        )?;
+
+        let (decoration_id, decoration_mode) =
+            if let Some(dec_mgr) = self.globals.xdg_decoration_manager_id {
+                let dec_id = self
+                    .conn
+                    .xdg_decoration_get_toplevel_decoration(dec_mgr, xdg_toplevel_id)?;
+                self.conn.xdg_toplevel_decoration_set_mode(
+                    dec_id,
+                    opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE,
+                )?;
+                (Some(dec_id), DecorationMode::ServerSide)
+            } else {
+                (None, DecorationMode::ClientSide)
+            };
+
+        self.conn.surface_commit(wl_surface_id)?;
+        self.manager_surface = Some(ManagerSurface {
+            wl_surface_id,
+            xdg_surface_id,
+            xdg_toplevel_id,
+            decoration_id,
+            decoration_mode,
+            width: w,
+            height: h,
+            configured: false,
+            pending_size: None,
+            active_buffer: None,
+        });
+        Ok(())
+    }
+
+    /// Commit a rendered ARGB8888 frame to the shared Wayland Apps Manager window.
+    pub fn commit_manager_frame(
+        &mut self,
+        width: i32,
+        height: i32,
+        argb_bytes: &[u8],
+    ) -> io::Result<()> {
+        let (wl_surface_id, xdg_surface_id) = match self.manager_surface.as_ref() {
+            Some(m) if m.configured => (m.wl_surface_id, m.xdg_surface_id),
+            _ => return Ok(()),
+        };
+        let w = width.max(1);
+        let h = height.max(1);
+        let stride = w.saturating_mul(4);
+        if argb_bytes.len() < (stride as usize).saturating_mul(h as usize) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "manager frame buffer shorter than width * height * 4",
+            ));
+        }
+        let fd = create_shm_fd_with_bytes(argb_bytes)?;
+        let pool_id =
+            self.conn
+                .shm_create_pool(self.globals.shm_id, fd.as_raw_fd(), argb_bytes.len() as i32)?;
+        let buf_id = self.conn.shm_pool_create_buffer(
+            pool_id,
+            0,
+            w,
+            h,
+            stride,
+            opcodes::WL_SHM_FORMAT_ARGB8888,
+        )?;
+        self.set_opaque_rect(wl_surface_id, 0, 0, w, h)?;
+        self.conn
+            .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, w, h)?;
+        self.conn.surface_attach(wl_surface_id, buf_id, 0, 0)?;
+        self.conn.surface_damage(wl_surface_id, 0, 0, w, h)?;
+        self.conn.surface_commit(wl_surface_id)?;
+
+        let new_buf = CsdShmBuffer {
+            buffer_id: buf_id,
+            shm_pool_id: pool_id,
+            _shm_fd: fd,
+        };
+        if let Some(m) = self.manager_surface.as_mut() {
+            m.width = w;
+            m.height = h;
+            if let Some(prev) = m.active_buffer.replace(new_buf) {
+                self.retired_buffers.insert(
+                    prev.buffer_id,
+                    LiveCaptureBuffer {
+                        buffer_id: prev.buffer_id,
+                        shm_pool_id: Some(prev.shm_pool_id),
+                        _backing_fd: Some(prev._shm_fd),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn start_manager_move(&mut self, serial: u32) -> io::Result<()> {
+        if let (Some(m), Some(seat_id)) = (self.manager_surface.as_ref(), self.globals.seat_id) {
+            self.conn
+                .xdg_toplevel_move(m.xdg_toplevel_id, seat_id, serial)?;
+        }
+        Ok(())
+    }
+
+    /// Close and destroy the shared Wayland Apps Manager window.
+    pub fn close_manager_window(&mut self) -> io::Result<()> {
+        let Some(m) = self.manager_surface.take() else {
+            return Ok(());
+        };
+        if let Some(dec_id) = m.decoration_id {
+            let _ = self.conn.xdg_toplevel_decoration_destroy(dec_id);
+        }
+        if let Some(buf) = m.active_buffer {
+            let _ = self.conn.buffer_destroy(buf.buffer_id);
+            let _ = self.conn.shm_pool_destroy(buf.shm_pool_id);
+        }
+        let _ = self.conn.xdg_toplevel_destroy(m.xdg_toplevel_id);
+        let _ = self.conn.xdg_surface_destroy(m.xdg_surface_id);
+        let _ = self.conn.surface_destroy(m.wl_surface_id);
+        Ok(())
+    }
+
     /// True if the compositor advertised `zxdg_decoration_manager_v1` (KWin 6 SSD).
     pub fn supports_server_side_decorations(&self) -> bool {
         self.globals.xdg_decoration_manager_id.is_some()
+    }
+
+    /// True if extra compositor decorations (e.g. KWin SSD titlebar or GNOME
+    /// proxy CSD headerbar) are currently enabled for proxied macOS windows.
+    pub fn decorations_enabled(&self) -> bool {
+        self.decorations_enabled
+    }
+
+    /// True when Full Shell Mode (`WC_MAC_SOLE_WM=1`) is enabled.
+    ///
+    /// Hidden macOS cursor mirroring (`CGWarpMouseCursorPosition`) onto the
+    /// virtual stage is STRICTLY gated on this flag and is NEVER active in
+    /// windowed mode (`false`).
+    pub fn sole_wm_mode(&self) -> bool {
+        self.sole_wm_mode
+    }
+
+    pub fn set_sole_wm_mode(&mut self, enabled: bool) {
+        self.sole_wm_mode = enabled;
+    }
+
+    pub fn virtual_stage(&self) -> Option<crate::macos_ax::VirtualStageBounds> {
+        self.virtual_stage
+    }
+
+    pub fn set_virtual_stage(&mut self, stage: Option<crate::macos_ax::VirtualStageBounds>) {
+        self.virtual_stage = stage;
+    }
+
+    pub fn last_warped_cursor(&self) -> Option<(f64, f64)> {
+        self.last_warped_cursor
+    }
+
+    pub fn warp_count(&self) -> u64 {
+        self.warp_count
+    }
+
+    fn warp_cursor_if_sole_wm(&mut self, x: f64, y: f64) -> bool {
+        if !self.sole_wm_mode || !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        self.last_warped_cursor = Some((x, y));
+        self.warp_count = self.warp_count.saturating_add(1);
+        #[cfg(all(target_os = "macos", not(test)))]
+        native_input::warp_cursor_if_sole_wm(self.sole_wm_mode, x, y);
+        true
+    }
+
+    /// Enable or disable extra compositor decorations for all proxied macOS
+    /// windows live at runtime, returning the resulting `decorations_enabled`
+    /// state.
+    ///
+    /// For every open proxied macOS window with a `zxdg_toplevel_decoration_v1`
+    /// object, requests `ServerSide` when `enabled` is `true` or `ClientSide`
+    /// when `false` and immediately commits its `wl_surface` over the Wayland
+    /// socket so every open window switches live without restarting.
+    pub fn set_decorations_enabled(&mut self, enabled: bool) -> bool {
+        if self.decorations_enabled == enabled {
+            return self.decorations_enabled;
+        }
+        self.decorations_enabled = enabled;
+        let wire_mode = if enabled {
+            opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+        } else {
+            opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+        };
+        let mut ids: Vec<u32> = self.surfaces.keys().copied().collect();
+        ids.sort_unstable();
+        for cg_id in ids {
+            let (wl_surface_id, decoration_id, recommit_no_render_plane) = {
+                let Some(surf) = self.surfaces.get_mut(&cg_id) else {
+                    continue;
+                };
+                if surf.decoration_id.is_some() {
+                    surf.decoration_mode = if enabled {
+                        DecorationMode::ServerSide
+                    } else {
+                        DecorationMode::ClientSide
+                    };
+                }
+                if !enabled {
+                    surf.hovered_button = None;
+                    surf.pressed_button = None;
+                }
+                surf.last_csd_paint = None;
+                let recommit = surf.configured
+                    && surf.render_mode == RenderMode::NoRenderPlane
+                    && surf.decoration_id.is_none();
+                (surf.wl_surface_id, surf.decoration_id, recommit)
+            };
+            if let Some(dec_id) = decoration_id {
+                let _ = self.conn.xdg_toplevel_decoration_set_mode(dec_id, wire_mode);
+                let _ = self.conn.surface_commit(wl_surface_id);
+            } else if recommit_no_render_plane {
+                let _ = self.commit_no_render_plane(cg_id);
+            } else {
+                let _ = self.conn.surface_commit(wl_surface_id);
+            }
+        }
+        self.decorations_enabled
     }
 
     /// True if the compositor advertised `ext_data_control_manager_v1` or
@@ -464,10 +851,11 @@ impl WaylandProxyClient {
     }
 
     /// Returns the CSD headerbar height in pixels for `cg_window_id` (`38` when
-    /// rendering GNOME 50 Adwaita CSD and not fullscreen, `0` for KWin SSD).
+    /// extra decorations are enabled and rendering GNOME 50 Adwaita CSD while
+    /// not fullscreen, `0` otherwise).
     pub fn csd_header_height(&self, cg_window_id: u32) -> i32 {
         self.surfaces.get(&cg_window_id).map_or(0, |s| {
-            if s.decoration_mode == DecorationMode::ClientSide && !s.fullscreen {
+            if self.surface_draws_proxy_csd(s) && !s.fullscreen {
                 CSD_HEADER_HEIGHT
             } else {
                 0
@@ -540,12 +928,21 @@ impl WaylandProxyClient {
                 let dec_id = self
                     .conn
                     .xdg_decoration_get_toplevel_decoration(dec_mgr, xdg_toplevel_id)?;
-                self.conn.xdg_toplevel_decoration_set_mode(
-                    dec_id,
-                    opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE,
-                )?;
+                let (wire_mode, mode) = if self.decorations_enabled {
+                    (
+                        opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE,
+                        DecorationMode::ServerSide,
+                    )
+                } else {
+                    (
+                        opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE,
+                        DecorationMode::ClientSide,
+                    )
+                };
+                self.conn
+                    .xdg_toplevel_decoration_set_mode(dec_id, wire_mode)?;
                 self.decoration_to_cg.insert(dec_id, cg_window_id);
-                (Some(dec_id), DecorationMode::ServerSide)
+                (Some(dec_id), mode)
             } else {
                 (None, DecorationMode::ClientSide)
             };
@@ -565,6 +962,8 @@ impl WaylandProxyClient {
                 viewport_id,
                 decoration_id,
                 decoration_mode,
+                appmenu_id: None,
+                host_pid: 0,
                 title: title.to_string(),
                 width,
                 height,
@@ -596,6 +995,7 @@ impl WaylandProxyClient {
                 .xdg_toplevel_set_title(surface.xdg_toplevel_id, title)?;
             surface.configured
                 && surface.render_mode == RenderMode::NoRenderPlane
+                && self.decorations_enabled
                 && surface.decoration_mode == DecorationMode::ClientSide
         } else {
             false
@@ -661,84 +1061,81 @@ impl WaylandProxyClient {
         let w = paint_state.width;
         let h = paint_state.height;
 
-        match mode {
-            DecorationMode::ServerSide => {
-                // Drop any prior CSD shm buffer if the compositor switched us to SSD.
-                if let Some(old_csd) = self
-                    .surfaces
-                    .get_mut(&cg_window_id)
-                    .and_then(|s| s.active_csd_buffer.take())
-                {
-                    let _ = self.conn.buffer_destroy(old_csd.buffer_id);
-                    let _ = self.conn.shm_pool_destroy(old_csd.shm_pool_id);
-                }
-                if let Some(vp) = viewport_id {
-                    self.conn.viewport_set_destination(vp, w, h)?;
-                }
-                self.set_opaque_rect(wl_surface_id, 0, 0, w, h)?;
-                self.conn
-                    .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, w, h)?;
-                self.conn
-                    .surface_attach(wl_surface_id, self.sentinel_backing.buffer_id, 0, 0)?;
-                self.conn.surface_damage(wl_surface_id, 0, 0, w, h)?;
-                self.conn.surface_commit(wl_surface_id)?;
+        if self.decorations_enabled && mode == DecorationMode::ClientSide {
+            if !needs_csd_repaint {
+                return Ok(());
             }
-            DecorationMode::ClientSide => {
-                if !needs_csd_repaint {
-                    return Ok(());
-                }
-                let bytes = render_adwaita_csd_argb8888(&paint_state);
-                let stride = w.saturating_mul(4);
-                let fd = create_shm_fd_with_bytes(&bytes)?;
-                let pool_id = self.conn.shm_create_pool(
-                    self.globals.shm_id,
-                    fd.as_raw_fd(),
-                    bytes.len() as i32,
-                )?;
-                let buf_id = self.conn.shm_pool_create_buffer(
-                    pool_id,
-                    0,
-                    w,
-                    h,
-                    stride,
-                    opcodes::WL_SHM_FORMAT_ARGB8888,
-                )?;
+            let bytes = render_adwaita_csd_argb8888(&paint_state);
+            let stride = w.saturating_mul(4);
+            let fd = create_shm_fd_with_bytes(&bytes)?;
+            let pool_id = self.conn.shm_create_pool(
+                self.globals.shm_id,
+                fd.as_raw_fd(),
+                bytes.len() as i32,
+            )?;
+            let buf_id = self.conn.shm_pool_create_buffer(
+                pool_id,
+                0,
+                w,
+                h,
+                stride,
+                opcodes::WL_SHM_FORMAT_ARGB8888,
+            )?;
 
-                if let Some(vp) = viewport_id {
-                    self.conn.viewport_set_destination(vp, w, h)?;
-                }
-                let corner_r = if paint_state.maximized || paint_state.fullscreen {
-                    0
-                } else {
-                    CSD_CORNER_RADIUS.min(w / 2).min(h / 2)
-                };
-                self.set_opaque_rect(wl_surface_id, 0, corner_r, w, (h - corner_r).max(0))?;
-                self.conn
-                    .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, w, h)?;
-                self.conn.surface_attach(wl_surface_id, buf_id, 0, 0)?;
-                self.conn.surface_damage(wl_surface_id, 0, 0, w, h)?;
-                self.conn.surface_commit(wl_surface_id)?;
-
-                let new_csd = CsdShmBuffer {
-                    buffer_id: buf_id,
-                    shm_pool_id: pool_id,
-                    _shm_fd: fd,
-                };
-                if let Some(surface) = self.surfaces.get_mut(&cg_window_id) {
-                    if let Some(prev) = surface.active_csd_buffer.replace(new_csd) {
-                        self.retired_buffers.insert(
-                            prev.buffer_id,
-                            LiveCaptureBuffer {
-                                buffer_id: prev.buffer_id,
-                                shm_pool_id: Some(prev.shm_pool_id),
-                                _backing_fd: Some(prev._shm_fd),
-                            },
-                        );
-                    }
-                    surface.last_csd_paint = Some(paint_state);
-                    surface.csd_paint_count += 1;
-                }
+            if let Some(vp) = viewport_id {
+                self.conn.viewport_set_destination(vp, w, h)?;
             }
+            let corner_r = if paint_state.maximized || paint_state.fullscreen {
+                0
+            } else {
+                CSD_CORNER_RADIUS.min(w / 2).min(h / 2)
+            };
+            self.set_opaque_rect(wl_surface_id, 0, corner_r, w, (h - corner_r).max(0))?;
+            self.conn
+                .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, w, h)?;
+            self.conn.surface_attach(wl_surface_id, buf_id, 0, 0)?;
+            self.conn.surface_damage(wl_surface_id, 0, 0, w, h)?;
+            self.conn.surface_commit(wl_surface_id)?;
+
+            let new_csd = CsdShmBuffer {
+                buffer_id: buf_id,
+                shm_pool_id: pool_id,
+                _shm_fd: fd,
+            };
+            if let Some(surface) = self.surfaces.get_mut(&cg_window_id) {
+                if let Some(prev) = surface.active_csd_buffer.replace(new_csd) {
+                    self.retired_buffers.insert(
+                        prev.buffer_id,
+                        LiveCaptureBuffer {
+                            buffer_id: prev.buffer_id,
+                            shm_pool_id: Some(prev.shm_pool_id),
+                            _backing_fd: Some(prev._shm_fd),
+                        },
+                    );
+                }
+                surface.last_csd_paint = Some(paint_state);
+                surface.csd_paint_count += 1;
+            }
+        } else {
+            // Drop any prior CSD shm buffer if switched to SSD or extra decorations disabled.
+            if let Some(old_csd) = self
+                .surfaces
+                .get_mut(&cg_window_id)
+                .and_then(|s| s.active_csd_buffer.take())
+            {
+                let _ = self.conn.buffer_destroy(old_csd.buffer_id);
+                let _ = self.conn.shm_pool_destroy(old_csd.shm_pool_id);
+            }
+            if let Some(vp) = viewport_id {
+                self.conn.viewport_set_destination(vp, w, h)?;
+            }
+            self.set_opaque_rect(wl_surface_id, 0, 0, w, h)?;
+            self.conn
+                .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, w, h)?;
+            self.conn
+                .surface_attach(wl_surface_id, self.sentinel_backing.buffer_id, 0, 0)?;
+            self.conn.surface_damage(wl_surface_id, 0, 0, w, h)?;
+            self.conn.surface_commit(wl_surface_id)?;
         }
         Ok(())
     }
@@ -977,6 +1374,9 @@ impl WaylandProxyClient {
             self.decoration_to_cg.remove(&dec_id);
             let _ = self.conn.xdg_toplevel_decoration_destroy(dec_id);
         }
+        if let Some(appmenu_id) = surface.appmenu_id {
+            let _ = self.conn.appmenu_release(appmenu_id);
+        }
         if let Some(csd_buf) = surface.active_csd_buffer {
             let _ = self.conn.buffer_destroy(csd_buf.buffer_id);
             let _ = self.conn.shm_pool_destroy(csd_buf.shm_pool_id);
@@ -997,7 +1397,7 @@ impl WaylandProxyClient {
 
     fn update_csd_hover(&mut self, cg_window_id: u32, x: f64, y: f64) -> io::Result<()> {
         let hovered_changed = if let Some(surf) = self.surfaces.get_mut(&cg_window_id) {
-            if surf.decoration_mode != DecorationMode::ClientSide {
+            if !self.decorations_enabled || surf.decoration_mode != DecorationMode::ClientSide {
                 false
             } else {
                 let next_hover = match hit_test_csd(
@@ -1057,7 +1457,7 @@ impl WaylandProxyClient {
                 surf.pressed_button,
             )
         };
-        if mode != DecorationMode::ClientSide {
+        if !self.decorations_enabled || mode != DecorationMode::ClientSide {
             return Ok(());
         }
 
@@ -1282,26 +1682,45 @@ impl WaylandProxyClient {
                         self.pointer_surface_id = Some(surf_id);
                         self.pointer_x = sx;
                         self.pointer_y = sy;
+                        if self
+                            .manager_surface
+                            .as_ref()
+                            .is_some_and(|m| m.wl_surface_id == surf_id)
+                        {
+                            out.push(ProxyEvent::ManagerPointerMove { x: sx, y: sy });
+                            continue;
+                        }
                         if let Some(id) = self.native_pointer_target(self.pointer_surface_id, sx, sy)
                         {
                             if let Some(&cg_id) = self.wl_surface_to_cg.get(&surf_id) {
                                 self.update_csd_hover(cg_id, sx, sy)?;
                             }
-                            #[cfg(target_os = "macos")]
                             if let Some(&target) = self.input_targets.get(&id) {
-                                let flags = self.modifiers.cg_flags();
-                                native_input::post_mouse(
-                                    &mut self.mouse_state,
-                                    id,
-                                    target,
-                                    sx,
-                                    sy,
-                                    None,
-                                    flags,
-                                );
+                                if let Some((wx, wy)) =
+                                    input_map::compute_sole_wm_stage_cursor_point(
+                                        self.sole_wm_mode,
+                                        self.virtual_stage,
+                                        target,
+                                        sx,
+                                        sy,
+                                    )
+                                {
+                                    self.warp_cursor_if_sole_wm(wx, wy);
+                                }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let flags = self.modifiers.cg_flags();
+                                    native_input::post_mouse(
+                                        &mut self.mouse_state,
+                                        id,
+                                        target,
+                                        sx,
+                                        sy,
+                                        None,
+                                        flags,
+                                    );
+                                }
                             }
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = id;
                             continue;
                         }
                         if let Some(&cg_id) = self.wl_surface_to_cg.get(&surf_id) {
@@ -1311,6 +1730,15 @@ impl WaylandProxyClient {
                     opcodes::WL_POINTER_EVT_LEAVE => {
                         let prev = self.pointer_surface_id.take();
                         if let Some(surf_id) = prev
+                            && self
+                                .manager_surface
+                                .as_ref()
+                                .is_some_and(|m| m.wl_surface_id == surf_id)
+                        {
+                            out.push(ProxyEvent::ManagerPointerLeave);
+                            continue;
+                        }
+                        if let Some(surf_id) = prev
                             && let Some(&cg_id) = self.wl_surface_to_cg.get(&surf_id)
                         {
                             let changed = if let Some(s) = self.surfaces.get_mut(&cg_id) {
@@ -1318,6 +1746,7 @@ impl WaylandProxyClient {
                                 if s.hovered_button.take().is_some() {
                                     s.configured
                                         && s.render_mode == RenderMode::NoRenderPlane
+                                        && self.decorations_enabled
                                         && s.decoration_mode == DecorationMode::ClientSide
                                 } else {
                                     false
@@ -1337,6 +1766,14 @@ impl WaylandProxyClient {
                         let sy = r.get_fixed()?;
                         self.pointer_x = sx;
                         self.pointer_y = sy;
+                        if self.pointer_surface_id.is_some_and(|sid| {
+                            self.manager_surface
+                                .as_ref()
+                                .is_some_and(|m| m.wl_surface_id == sid)
+                        }) {
+                            out.push(ProxyEvent::ManagerPointerMove { x: sx, y: sy });
+                            continue;
+                        }
                         if let Some(id) = self.native_pointer_target(self.pointer_surface_id, sx, sy)
                         {
                             if let Some(surf_id) = self.pointer_surface_id
@@ -1344,21 +1781,32 @@ impl WaylandProxyClient {
                             {
                                 self.update_csd_hover(cg_id, sx, sy)?;
                             }
-                            #[cfg(target_os = "macos")]
                             if let Some(&target) = self.input_targets.get(&id) {
-                                let flags = self.modifiers.cg_flags();
-                                native_input::post_mouse(
-                                    &mut self.mouse_state,
-                                    id,
-                                    target,
-                                    sx,
-                                    sy,
-                                    None,
-                                    flags,
-                                );
+                                if let Some((wx, wy)) =
+                                    input_map::compute_sole_wm_stage_cursor_point(
+                                        self.sole_wm_mode,
+                                        self.virtual_stage,
+                                        target,
+                                        sx,
+                                        sy,
+                                    )
+                                {
+                                    self.warp_cursor_if_sole_wm(wx, wy);
+                                }
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let flags = self.modifiers.cg_flags();
+                                    native_input::post_mouse(
+                                        &mut self.mouse_state,
+                                        id,
+                                        target,
+                                        sx,
+                                        sy,
+                                        None,
+                                        flags,
+                                    );
+                                }
                             }
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = id;
                             continue;
                         }
                         if let Some(surf_id) = self.pointer_surface_id
@@ -1373,6 +1821,22 @@ impl WaylandProxyClient {
                         let _time = r.get_u32()?;
                         let button = r.get_u32()?;
                         let state = r.get_u32()?;
+                        if self.pointer_surface_id.is_some_and(|sid| {
+                            self.manager_surface
+                                .as_ref()
+                                .is_some_and(|m| m.wl_surface_id == sid)
+                        }) {
+                            if button == opcodes::WL_POINTER_BUTTON_LEFT
+                                && state == opcodes::WL_POINTER_BUTTON_STATE_PRESSED
+                            {
+                                out.push(ProxyEvent::ManagerPointerClick {
+                                    x: self.pointer_x,
+                                    y: self.pointer_y,
+                                    serial,
+                                });
+                            }
+                            continue;
+                        }
                         if let Some(id) = self.native_pointer_target(
                             self.pointer_surface_id,
                             self.pointer_x,
@@ -1402,6 +1866,16 @@ impl WaylandProxyClient {
                         let _time = r.get_u32()?;
                         let axis = r.get_u32()?;
                         let value = r.get_fixed()?;
+                        if self.pointer_surface_id.is_some_and(|sid| {
+                            self.manager_surface
+                                .as_ref()
+                                .is_some_and(|m| m.wl_surface_id == sid)
+                        }) {
+                            if axis == 0 {
+                                out.push(ProxyEvent::ManagerScroll { delta: value });
+                            }
+                            continue;
+                        }
                         if let Some(id) = self.native_pointer_target(
                             self.pointer_surface_id,
                             self.pointer_x,
@@ -1513,6 +1987,59 @@ impl WaylandProxyClient {
                 continue;
             }
 
+            if let Some(ref mut m) = self.manager_surface {
+                if m.decoration_id == Some(msg.object_id)
+                    && msg.opcode == opcodes::ZXDG_TOPLEVEL_DECORATION_EVT_CONFIGURE
+                {
+                    let mut r = WireReader::new(&msg.payload);
+                    let mode_val = r.get_u32()?;
+                    m.decoration_mode =
+                        if mode_val == opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE {
+                            DecorationMode::ServerSide
+                        } else {
+                            DecorationMode::ClientSide
+                        };
+                    continue;
+                }
+                if m.xdg_toplevel_id == msg.object_id {
+                    match msg.opcode {
+                        opcodes::XDG_TOPLEVEL_EVT_CONFIGURE => {
+                            let mut r = WireReader::new(&msg.payload);
+                            let width = r.get_i32()?;
+                            let height = r.get_i32()?;
+                            let _states = r.get_array()?;
+                            m.pending_size = Some((width, height));
+                        }
+                        opcodes::XDG_TOPLEVEL_EVT_CLOSE => {
+                            out.push(ProxyEvent::ManagerCloseRequested);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if m.xdg_surface_id == msg.object_id
+                    && msg.opcode == opcodes::XDG_SURFACE_EVT_CONFIGURE
+                {
+                    let mut r = WireReader::new(&msg.payload);
+                    let serial = r.get_u32()?;
+                    self.conn.xdg_surface_ack_configure(msg.object_id, serial)?;
+                    if let Some((pw, ph)) = m.pending_size.take() {
+                        if pw > 0 {
+                            m.width = pw;
+                        }
+                        if ph > 0 {
+                            m.height = ph;
+                        }
+                    }
+                    m.configured = true;
+                    out.push(ProxyEvent::ManagerConfigured {
+                        width: m.width,
+                        height: m.height,
+                    });
+                    continue;
+                }
+            }
+
             if let Some(&cg_id) = self.decoration_to_cg.get(&msg.object_id)
                 && msg.opcode == opcodes::ZXDG_TOPLEVEL_DECORATION_EVT_CONFIGURE
             {
@@ -1525,9 +2052,15 @@ impl WaylandProxyClient {
                 };
                 let should_commit = if let Some(surf) = self.surfaces.get_mut(&cg_id) {
                     if surf.decoration_mode != new_mode {
+                        let was_proxy_csd =
+                            self.decorations_enabled && surf.decoration_mode == DecorationMode::ClientSide;
+                        let is_proxy_csd =
+                            self.decorations_enabled && new_mode == DecorationMode::ClientSide;
                         surf.decoration_mode = new_mode;
                         surf.last_csd_paint = None;
-                        surf.configured && surf.render_mode == RenderMode::NoRenderPlane
+                        surf.configured
+                            && surf.render_mode == RenderMode::NoRenderPlane
+                            && was_proxy_csd != is_proxy_csd
                     } else {
                         false
                     }
@@ -1646,6 +2179,7 @@ impl WaylandProxyClient {
 
 impl Drop for WaylandProxyClient {
     fn drop(&mut self) {
+        let _ = self.close_manager_window();
         let ids: Vec<u32> = self.surfaces.keys().copied().collect();
         for id in ids {
             let _ = self.destroy_window(id);
@@ -1717,6 +2251,19 @@ pub mod input_map {
     pub const CG_FLAG_ALTERNATE: u64 = 0x0008_0000;
     pub const CG_FLAG_COMMAND: u64 = 0x0010_0000;
 
+    /// `kCGEventSourceUserData` integer field ID (`42`).
+    pub const CG_EVENT_SOURCE_USER_DATA_FIELD: u32 = 42;
+    /// Synthetic event user-data tag (`"WCINPUT1"` = `0x5743_494E_5055_5431`),
+    /// matching `wc_hl_container::hw_sidecar::WC_BRIDGE_SYNTHETIC_EVENT_TAG` so
+    /// the hardware helper's `CGEventTap` ignores bridge-injected input.
+    pub const WC_BRIDGE_SYNTHETIC_EVENT_TAG: i64 = 0x5743_494E_5055_5431;
+
+    /// Return the `(field_id, user_data_tag)` pair stamped onto every synthetic
+    /// `CGEvent` immediately before `CGEventPostToPid`.
+    pub const fn synthetic_event_user_data_tag() -> (u32, i64) {
+        (CG_EVENT_SOURCE_USER_DATA_FIELD, WC_BRIDGE_SYNTHETIC_EVENT_TAG)
+    }
+
     pub const CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
     pub const CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
     pub const CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
@@ -1750,6 +2297,65 @@ pub mod input_map {
             target.quartz_rect.x + sx / s,
             target.quartz_rect.y + content_y / s,
         )
+    }
+
+    /// Compute the clamped virtual-stage cursor mirror target in global Quartz
+    /// coordinates when hovering a hosted macOS window staged on the hidden
+    /// `CGVirtualDisplay`.
+    ///
+    /// STRICTLY returns `None` whenever `sole_wm_mode == false` (windowed mode
+    /// MUST NEVER warp the macOS cursor), when `virtual_stage` is `None`, or
+    /// when the target window does not sit on `virtual_stage` (e.g. a DRM
+    /// hole-punch window on the primary display).
+    pub fn compute_sole_wm_stage_cursor_point(
+        sole_wm_mode: bool,
+        virtual_stage: Option<crate::macos_ax::VirtualStageBounds>,
+        target: InputTarget,
+        sx: f64,
+        sy: f64,
+    ) -> Option<(f64, f64)> {
+        if !sole_wm_mode || !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        let stage = virtual_stage?;
+        if !stage.x.is_finite()
+            || !stage.y.is_finite()
+            || !stage.w.is_finite()
+            || !stage.h.is_finite()
+            || stage.w <= 0.0
+            || stage.h <= 0.0
+        {
+            return None;
+        }
+        let rect = target.quartz_rect;
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return None;
+        }
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        if cx < stage.x || cx >= stage.x + stage.w || cy < stage.y || cy >= stage.y + stage.h {
+            return None;
+        }
+        let (raw_x, raw_y) = surface_to_quartz_point(target, sx, sy);
+        if !raw_x.is_finite() || !raw_y.is_finite() {
+            return None;
+        }
+        let stage_max_x = (stage.x + stage.w - 1.0).max(stage.x);
+        let stage_max_y = (stage.y + stage.h - 1.0).max(stage.y);
+        let win_min_x = rect.x.clamp(stage.x, stage_max_x);
+        let win_min_y = rect.y.clamp(stage.y, stage_max_y);
+        let win_max_x = (rect.x + rect.width - 1.0).clamp(win_min_x, stage_max_x);
+        let win_max_y = (rect.y + rect.height - 1.0).clamp(win_min_y, stage_max_y);
+        Some((
+            raw_x.clamp(win_min_x, win_max_x),
+            raw_y.clamp(win_min_y, win_max_y),
+        ))
     }
 
     /// Convert a Wayland `wl_pointer.axis` event (`axis`: 0=vertical, 1=horizontal)
@@ -1992,7 +2598,7 @@ pub mod input_map {
 mod native_input {
     use super::input_map::{
         InputTarget, MouseStateTracker, evdev_to_macos_keycode, scroll_axis_to_quartz_pixels,
-        surface_to_quartz_point,
+        surface_to_quartz_point, synthetic_event_user_data_tag,
     };
     use std::{ffi::c_void, ptr::null_mut, time::Instant};
     type Event = *mut c_void;
@@ -2019,14 +2625,30 @@ mod native_input {
         fn CGEventSetIntegerValueField(event: Event, field: u32, value: i64);
         fn CGEventSetLocation(event: Event, point: Point);
         fn CGEventPostToPid(pid: i32, event: Event);
+        #[cfg(not(test))]
+        fn CGWarpMouseCursorPosition(new_cursor_position: Point) -> i32;
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn warp_cursor_if_sole_wm(sole_wm_mode: bool, x: f64, y: f64) {
+        if !sole_wm_mode || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        // SAFETY: Strictly gated on Full Shell Mode (`sole_wm_mode == true`),
+        // finite virtual-stage coordinates, and `not(test)`.
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(Point { x, y });
+        }
     }
 
     fn post_with_flags(pid: i32, event: Event, flags: u64) {
         // SAFETY: each caller transfers one CGEventCreate result, possibly null.
         if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(event) } {
-            // SAFETY: the retained event lives through flags update and synchronous post.
+            let (tag_field, tag_value) = synthetic_event_user_data_tag();
+            // SAFETY: the retained event lives through flags/tag update and synchronous post.
             unsafe {
                 CGEventSetFlags(event.as_ptr(), flags);
+                CGEventSetIntegerValueField(event.as_ptr(), tag_field, tag_value);
                 CGEventPostToPid(pid, event.as_ptr());
             }
         }
@@ -2051,6 +2673,7 @@ mod native_input {
             CGEventCreateMouseEvent(null_mut(), resolved.kind, point, resolved.button)
         };
         if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(raw) } {
+            let (tag_field, tag_value) = synthetic_event_user_data_tag();
             // SAFETY: retained CGEvent lives through field updates and CGEventPostToPid.
             unsafe {
                 if resolved.click_count > 0 {
@@ -2061,6 +2684,7 @@ mod native_input {
                     );
                 }
                 CGEventSetFlags(event.as_ptr(), flags);
+                CGEventSetIntegerValueField(event.as_ptr(), tag_field, tag_value);
                 CGEventPostToPid(target.host_pid, event.as_ptr());
             }
         }
@@ -2082,10 +2706,12 @@ mod native_input {
         // SAFETY: The wheel count matches the supplied signed 32-bit pixel deltas.
         let raw = unsafe { CGEventCreateScrollWheelEvent(null_mut(), 0, 2, v, h) };
         if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(raw) } {
-            // SAFETY: retained CGEvent lives through location/flags updates and post.
+            let (tag_field, tag_value) = synthetic_event_user_data_tag();
+            // SAFETY: retained CGEvent lives through location/flags/tag updates and post.
             unsafe {
                 CGEventSetLocation(event.as_ptr(), Point { x: qx, y: qy });
                 CGEventSetFlags(event.as_ptr(), flags);
+                CGEventSetIntegerValueField(event.as_ptr(), tag_field, tag_value);
                 CGEventPostToPid(target.host_pid, event.as_ptr());
             }
         }
@@ -2097,5 +2723,527 @@ mod native_input {
         };
         // SAFETY: CoreGraphics accepts a null source, virtual key code, and key-down flag.
         post_with_flags(pid, unsafe { CGEventCreateKeyboardEvent(null_mut(), key, down) }, flags);
+    }
+}
+
+#[cfg(test)]
+mod decoration_toggle_tests {
+    use super::*;
+    use crate::wayland_wire::{WireWriter, encode_frame, recv_with_fds, send_with_fds};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct MiniState {
+        decoration_modes: Vec<(u32, u32)>,
+        surface_commits: Vec<u32>,
+        wl_surfaces: Vec<u32>,
+        pointer_id: Option<u32>,
+    }
+
+    struct MiniCompositor {
+        stream: UnixStream,
+        rx_buf: Vec<u8>,
+        rx_fds: VecDeque<OwnedFd>,
+        object_types: HashMap<u32, &'static str>,
+        state: Arc<Mutex<MiniState>>,
+        next_serial: u32,
+    }
+
+    impl MiniCompositor {
+        fn new(stream: UnixStream) -> (Self, Arc<Mutex<MiniState>>) {
+            let state = Arc::new(Mutex::new(MiniState::default()));
+            let mut object_types = HashMap::new();
+            object_types.insert(WL_DISPLAY_ID, "wl_display");
+            (
+                Self {
+                    stream,
+                    rx_buf: Vec::new(),
+                    rx_fds: VecDeque::new(),
+                    object_types,
+                    state: Arc::clone(&state),
+                    next_serial: 1,
+                },
+                state,
+            )
+        }
+
+        fn send_event(&self, obj: u32, opcode: u16, payload: &[u8]) -> io::Result<()> {
+            let frame = encode_frame(obj, opcode, payload)?;
+            send_with_fds(self.stream.as_raw_fd(), &frame, &[])
+        }
+
+        fn send_global(&self, reg: u32, name: u32, iface: &str, ver: u32) -> io::Result<()> {
+            let mut w = WireWriter::new();
+            w.put_u32(name);
+            w.put_string(iface);
+            w.put_u32(ver);
+            self.send_event(reg, opcodes::WL_REGISTRY_EVT_GLOBAL, &w.into_bytes())
+        }
+
+        fn pump(&mut self) -> io::Result<usize> {
+            self.stream.set_nonblocking(true)?;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match recv_with_fds(self.stream.as_raw_fd(), &mut chunk, &mut self.rx_fds) {
+                    Ok(0) => break,
+                    Ok(n) => self.rx_buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut handled = 0;
+            while self.rx_buf.len() >= 8 {
+                let obj = u32::from_le_bytes(self.rx_buf[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(self.rx_buf[4..8].try_into().unwrap());
+                let size = (w1 >> 16) as usize;
+                let opcode = (w1 & 0xffff) as u16;
+                if self.rx_buf.len() < size {
+                    break;
+                }
+                let payload = self.rx_buf[8..size].to_vec();
+                self.rx_buf.drain(..size);
+                self.handle(obj, opcode, &payload)?;
+                handled += 1;
+            }
+            Ok(handled)
+        }
+
+        fn handle(&mut self, obj: u32, opcode: u16, payload: &[u8]) -> io::Result<()> {
+            let kind = *self.object_types.get(&obj).unwrap_or(&"unknown");
+            let mut r = WireReader::new(payload);
+            match (kind, opcode) {
+                ("wl_display", opcodes::WL_DISPLAY_SYNC) => {
+                    let cb = r.get_u32()?;
+                    let mut w = WireWriter::new();
+                    w.put_u32(1);
+                    self.send_event(cb, opcodes::WL_CALLBACK_EVT_DONE, &w.into_bytes())?;
+                }
+                ("wl_display", opcodes::WL_DISPLAY_GET_REGISTRY) => {
+                    let reg = r.get_u32()?;
+                    self.object_types.insert(reg, "wl_registry");
+                    self.send_global(reg, 1, "wl_compositor", 4)?;
+                    self.send_global(reg, 2, "wl_shm", 1)?;
+                    self.send_global(reg, 3, "xdg_wm_base", 2)?;
+                    self.send_global(reg, 4, "wp_viewporter", 1)?;
+                    self.send_global(reg, 5, "wp_single_pixel_buffer_manager_v1", 1)?;
+                    self.send_global(reg, 6, "zxdg_decoration_manager_v1", 1)?;
+                    self.send_global(reg, 7, "wl_seat", 7)?;
+                }
+                ("wl_registry", opcodes::WL_REGISTRY_BIND) => {
+                    let _name = r.get_u32()?;
+                    let iface = r.get_string()?;
+                    let _ver = r.get_u32()?;
+                    let new_id = r.get_u32()?;
+                    let tag: &'static str = match iface.as_str() {
+                        "wl_compositor" => "wl_compositor",
+                        "wl_shm" => "wl_shm",
+                        "xdg_wm_base" => "xdg_wm_base",
+                        "wp_viewporter" => "wp_viewporter",
+                        "wp_single_pixel_buffer_manager_v1" => "wp_single_pixel",
+                        "zxdg_decoration_manager_v1" => "zxdg_dec_mgr",
+                        "wl_seat" => "wl_seat",
+                        _ => "other",
+                    };
+                    self.object_types.insert(new_id, tag);
+                    if tag == "wl_seat" {
+                        let mut w = WireWriter::new();
+                        w.put_u32(opcodes::WL_SEAT_CAPABILITY_POINTER);
+                        self.send_event(new_id, opcodes::WL_SEAT_EVT_CAPABILITIES, &w.into_bytes())?;
+                    }
+                }
+                ("wl_seat", opcodes::WL_SEAT_GET_POINTER) => {
+                    let ptr_id = r.get_u32()?;
+                    self.object_types.insert(ptr_id, "wl_pointer");
+                    self.state.lock().unwrap().pointer_id = Some(ptr_id);
+                }
+                ("wl_compositor", opcodes::WL_COMPOSITOR_CREATE_SURFACE) => {
+                    let id = r.get_u32()?;
+                    self.object_types.insert(id, "wl_surface");
+                    self.state.lock().unwrap().wl_surfaces.push(id);
+                }
+                ("wl_surface", opcodes::WL_SURFACE_COMMIT) => {
+                    self.state.lock().unwrap().surface_commits.push(obj);
+                }
+                ("xdg_wm_base", opcodes::XDG_WM_BASE_GET_XDG_SURFACE) => {
+                    let id = r.get_u32()?;
+                    self.object_types.insert(id, "xdg_surface");
+                }
+                ("xdg_surface", opcodes::XDG_SURFACE_GET_TOPLEVEL) => {
+                    let id = r.get_u32()?;
+                    self.object_types.insert(id, "xdg_toplevel");
+                    let mut tw = WireWriter::new();
+                    tw.put_i32(0);
+                    tw.put_i32(0);
+                    tw.put_array(&[]);
+                    self.send_event(id, opcodes::XDG_TOPLEVEL_EVT_CONFIGURE, &tw.into_bytes())?;
+                    self.next_serial += 1;
+                    let mut sw = WireWriter::new();
+                    sw.put_u32(self.next_serial);
+                    self.send_event(obj, opcodes::XDG_SURFACE_EVT_CONFIGURE, &sw.into_bytes())?;
+                }
+                ("zxdg_dec_mgr", opcodes::ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION) => {
+                    let dec_id = r.get_u32()?;
+                    self.object_types.insert(dec_id, "zxdg_dec");
+                }
+                ("zxdg_dec", opcodes::ZXDG_TOPLEVEL_DECORATION_SET_MODE) => {
+                    let mode = r.get_u32()?;
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .decoration_modes
+                        .push((obj, mode));
+                    let mut w = WireWriter::new();
+                    w.put_u32(mode);
+                    self.send_event(
+                        obj,
+                        opcodes::ZXDG_TOPLEVEL_DECORATION_EVT_CONFIGURE,
+                        &w.into_bytes(),
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn spawn_mini_proxy() -> (
+        WaylandProxyClient,
+        Arc<Mutex<MiniCompositor>>,
+        Arc<Mutex<MiniState>>,
+    ) {
+        let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let (comp, state) = MiniCompositor::new(server_sock);
+        let comp = Arc::new(Mutex::new(comp));
+        let comp_bg = Arc::clone(&comp);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let jh = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = comp_bg.lock().unwrap().pump();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let proxy = WaylandProxyClient::from_stream(client_sock).expect("connect mini compositor");
+        stop.store(true, Ordering::Relaxed);
+        jh.join().unwrap();
+        (proxy, comp, state)
+    }
+
+    #[test]
+    fn parse_decorations_env_values() {
+        assert!(parse_decorations_env(None));
+        assert!(parse_decorations_env(Some("")));
+        assert!(parse_decorations_env(Some("1")));
+        assert!(parse_decorations_env(Some("true")));
+        assert!(parse_decorations_env(Some("on")));
+        assert!(!parse_decorations_env(Some("0")));
+        assert!(!parse_decorations_env(Some("false")));
+        assert!(!parse_decorations_env(Some("off")));
+        assert!(!parse_decorations_env(Some(" OFF ")));
+        assert!(!parse_decorations_env(Some("no")));
+    }
+
+    #[test]
+    fn live_decoration_toggle_updates_open_and_new_windows_without_proxy_csd() {
+        let (mut proxy, comp, state) = spawn_mini_proxy();
+        assert!(proxy.decorations_enabled());
+
+        // Create two open windows while extra decorations are ON -> both request ServerSide.
+        proxy
+            .create_window(10, "macos-com.apple.Safari", "Safari", 900, 650)
+            .unwrap();
+        proxy
+            .create_window(20, "macos-com.apple.Notes", "Notes", 600, 450)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        assert_eq!(proxy.decoration_mode(10), Some(DecorationMode::ServerSide));
+        assert_eq!(proxy.decoration_mode(20), Some(DecorationMode::ServerSide));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.decoration_modes.len(), 2);
+            assert!(st
+                .decoration_modes
+                .iter()
+                .all(|&(_, m)| m == opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE));
+        }
+
+        // Toggle OFF live -> BOTH open windows switch to ClientSide and commit immediately.
+        let commits_before_off = state.lock().unwrap().surface_commits.len();
+        assert!(!proxy.set_decorations_enabled(false));
+        assert!(!proxy.decorations_enabled());
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+
+        assert_eq!(proxy.decoration_mode(10), Some(DecorationMode::ClientSide));
+        assert_eq!(proxy.decoration_mode(20), Some(DecorationMode::ClientSide));
+        // When toggled OFF on KWin, proxy MUST NOT draw an extra 38px Adwaita CSD headerbar.
+        assert_eq!(proxy.csd_header_height(10), 0);
+        assert_eq!(proxy.csd_paint_count(10), 0);
+        // Pointer clicks in the top 38px (macOS native titlebar) route straight to the macOS app.
+        let surf10 = state.lock().unwrap().wl_surfaces[0];
+        proxy.set_input_target(
+            10,
+            1234,
+            crate::geometry::MacRect::new(0.0, 0.0, 900.0, 650.0),
+            0,
+            1.0,
+        );
+        assert_eq!(proxy.native_pointer_target(Some(surf10), 100.0, 12.0), Some(10));
+
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.decoration_modes.len(), 4);
+            assert_eq!(
+                st.decoration_modes[2].1,
+                opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+            );
+            assert_eq!(
+                st.decoration_modes[3].1,
+                opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+            );
+            assert!(
+                st.surface_commits.len() >= commits_before_off + 2,
+                "toggling off must immediately commit both open surfaces"
+            );
+        }
+
+        // Newly created window while OFF starts directly in ClientSide.
+        proxy
+            .create_window(30, "macos-com.apple.TextEdit", "TextEdit", 700, 500)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(proxy.decoration_mode(30), Some(DecorationMode::ClientSide));
+        assert_eq!(
+            state.lock().unwrap().decoration_modes.last().unwrap().1,
+            opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+        );
+
+        // Toggle back ON live -> all three open windows switch to ServerSide and commit.
+        let commits_before_on = state.lock().unwrap().surface_commits.len();
+        assert!(proxy.set_decorations_enabled(true));
+        assert!(proxy.decorations_enabled());
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(proxy.decoration_mode(10), Some(DecorationMode::ServerSide));
+        assert_eq!(proxy.decoration_mode(20), Some(DecorationMode::ServerSide));
+        assert_eq!(proxy.decoration_mode(30), Some(DecorationMode::ServerSide));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.decoration_modes.len(), 8);
+            assert!(st.decoration_modes[5..8]
+                .iter()
+                .all(|&(_, m)| m == opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE));
+            assert!(st.surface_commits.len() >= commits_before_on + 3);
+        }
+    }
+
+    #[test]
+    fn synthetic_cgevent_tag_matches_sidecar_constant() {
+        assert_eq!(input_map::CG_EVENT_SOURCE_USER_DATA_FIELD, 42);
+        assert_eq!(
+            input_map::WC_BRIDGE_SYNTHETIC_EVENT_TAG,
+            0x5743_494E_5055_5431i64
+        );
+        assert_eq!(
+            input_map::WC_BRIDGE_SYNTHETIC_EVENT_TAG.to_be_bytes(),
+            *b"WCINPUT1"
+        );
+        assert_eq!(
+            input_map::synthetic_event_user_data_tag(),
+            (42, 0x5743_494E_5055_5431i64)
+        );
+    }
+
+    #[test]
+    fn sole_wm_stage_cursor_point_gating_and_clamping() {
+        use crate::geometry::MacRect;
+        use crate::macos_ax::VirtualStageBounds;
+
+        let stage = VirtualStageBounds {
+            display_id: 9001,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let staged_target = input_map::InputTarget {
+            host_pid: 4200,
+            quartz_rect: MacRect::new(1944.0, 24.0, 800.0, 600.0),
+            csd_inset_y: 0,
+            scale: 1.0,
+        };
+        let primary_target = input_map::InputTarget {
+            host_pid: 4201,
+            quartz_rect: MacRect::new(120.0, 80.0, 900.0, 600.0),
+            csd_inset_y: 0,
+            scale: 1.0,
+        };
+
+        // Windowed mode (`sole_wm_mode == false`) MUST NEVER compute a warp point!
+        assert_eq!(
+            input_map::compute_sole_wm_stage_cursor_point(
+                false,
+                Some(stage),
+                staged_target,
+                100.0,
+                50.0,
+            ),
+            None
+        );
+
+        // Full Shell Mode with no virtual stage -> None.
+        assert_eq!(
+            input_map::compute_sole_wm_stage_cursor_point(true, None, staged_target, 100.0, 50.0),
+            None
+        );
+
+        // Full Shell Mode over primary-display DRM window -> None (never warps off virtual stage).
+        assert_eq!(
+            input_map::compute_sole_wm_stage_cursor_point(
+                true,
+                Some(stage),
+                primary_target,
+                100.0,
+                50.0,
+            ),
+            None
+        );
+
+        // Full Shell Mode over staged window -> exact virtual-stage coordinates.
+        assert_eq!(
+            input_map::compute_sole_wm_stage_cursor_point(
+                true,
+                Some(stage),
+                staged_target,
+                100.0,
+                50.0,
+            ),
+            Some((2044.0, 74.0))
+        );
+
+        // Scale & CSD inset accounted for accurately.
+        let scaled_csd_target = input_map::InputTarget {
+            host_pid: 4200,
+            quartz_rect: MacRect::new(1944.0, 24.0, 800.0, 600.0),
+            csd_inset_y: 38,
+            scale: 2.0,
+        };
+        assert_eq!(
+            input_map::compute_sole_wm_stage_cursor_point(
+                true,
+                Some(stage),
+                scaled_csd_target,
+                200.0,
+                138.0,
+            ),
+            Some((2044.0, 74.0))
+        );
+
+        // Out-of-bounds hover is clamped strictly inside the staged window & virtual stage.
+        assert_eq!(
+            input_map::compute_sole_wm_stage_cursor_point(
+                true,
+                Some(stage),
+                staged_target,
+                -50.0,
+                9999.0,
+            ),
+            Some((1944.0, 623.0))
+        );
+
+        // Non-finite input -> None.
+        assert_eq!(
+            input_map::compute_sole_wm_stage_cursor_point(
+                true,
+                Some(stage),
+                staged_target,
+                f64::NAN,
+                50.0,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pointer_motion_warps_only_in_sole_wm_mode_on_staged_window() {
+        use crate::geometry::MacRect;
+        use crate::macos_ax::VirtualStageBounds;
+
+        let (mut proxy, comp, state) = spawn_mini_proxy();
+        let stage = VirtualStageBounds {
+            display_id: 9001,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        proxy.set_virtual_stage(Some(stage));
+        proxy
+            .create_window(10, "macos-com.apple.Notes", "Notes", 800, 600)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        let (surf_id, ptr_id) = {
+            let st = state.lock().unwrap();
+            (st.wl_surfaces[0], st.pointer_id.expect("wl_pointer bound"))
+        };
+        proxy.set_input_target(
+            10,
+            4200,
+            MacRect::new(1944.0, 24.0, 800.0, 600.0),
+            0,
+            1.0,
+        );
+
+        // Send pointer enter + motion while `sole_wm_mode == false` (windowed mode): NEVER warps!
+        assert!(!proxy.sole_wm_mode());
+        {
+            let mut w = WireWriter::new();
+            w.put_u32(1);
+            w.put_u32(surf_id);
+            w.put_fixed(100.0);
+            w.put_fixed(50.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &w.into_bytes())
+                .unwrap();
+
+            let mut m = WireWriter::new();
+            m.put_u32(10);
+            m.put_fixed(150.0);
+            m.put_fixed(75.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_MOTION, &m.into_bytes())
+                .unwrap();
+        }
+        proxy.poll_events().unwrap();
+        assert_eq!(proxy.warp_count(), 0);
+        assert_eq!(proxy.last_warped_cursor(), None);
+
+        // Enable Full Shell Mode (`sole_wm_mode == true`) and send motion -> warps to exact stage coords!
+        proxy.set_sole_wm_mode(true);
+        {
+            let mut m = WireWriter::new();
+            m.put_u32(20);
+            m.put_fixed(150.0);
+            m.put_fixed(75.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_MOTION, &m.into_bytes())
+                .unwrap();
+        }
+        proxy.poll_events().unwrap();
+        assert_eq!(proxy.warp_count(), 1);
+        assert_eq!(proxy.last_warped_cursor(), Some((2094.0, 99.0)));
     }
 }

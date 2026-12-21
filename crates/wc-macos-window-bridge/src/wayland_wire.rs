@@ -362,6 +362,11 @@ pub mod opcodes {
     pub const ZWP_LINUX_BUFFER_PARAMS_DESTROY: u16 = 0;
     pub const ZWP_LINUX_BUFFER_PARAMS_ADD: u16 = 1;
     pub const ZWP_LINUX_BUFFER_PARAMS_CREATE_IMMED: u16 = 3;
+
+    // org_kde_kwin_appmenu_manager / org_kde_kwin_appmenu (KDE plasma-wayland-protocols)
+    pub const ORG_KDE_KWIN_APPMENU_MANAGER_CREATE: u16 = 0;
+    pub const ORG_KDE_KWIN_APPMENU_SET_ADDRESS: u16 = 0;
+    pub const ORG_KDE_KWIN_APPMENU_RELEASE: u16 = 1;
 }
 
 // ------------------------------------------------------ WaylandConnection ---
@@ -1011,6 +1016,43 @@ impl WaylandConnection {
 
     pub fn dmabuf_params_destroy(&mut self, params_id: u32) -> io::Result<()> {
         self.send(params_id, opcodes::ZWP_LINUX_BUFFER_PARAMS_DESTROY, &[])
+    }
+
+    pub fn appmenu_manager_create(
+        &mut self,
+        manager_id: u32,
+        surface_id: u32,
+    ) -> io::Result<u32> {
+        let id = self.alloc_id();
+        let mut w = WireWriter::new();
+        w.put_u32(id);
+        w.put_u32(surface_id);
+        self.send(
+            manager_id,
+            opcodes::ORG_KDE_KWIN_APPMENU_MANAGER_CREATE,
+            &w.into_bytes(),
+        )?;
+        Ok(id)
+    }
+
+    pub fn appmenu_set_address(
+        &mut self,
+        appmenu_id: u32,
+        service_name: &str,
+        object_path: &str,
+    ) -> io::Result<()> {
+        let mut w = WireWriter::new();
+        w.put_string(service_name);
+        w.put_string(object_path);
+        self.send(
+            appmenu_id,
+            opcodes::ORG_KDE_KWIN_APPMENU_SET_ADDRESS,
+            &w.into_bytes(),
+        )
+    }
+
+    pub fn appmenu_release(&mut self, appmenu_id: u32) -> io::Result<()> {
+        self.send(appmenu_id, opcodes::ORG_KDE_KWIN_APPMENU_RELEASE, &[])
     }
 }
 

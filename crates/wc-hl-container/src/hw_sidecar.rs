@@ -16,11 +16,15 @@ use crate::hw_bluetooth::{
     BluetoothBackend, BtAdapterInfo, BtDeviceInfo, BtError, BtEvent, BtObserverGuard, BtSnapshot,
     merge_bt_snapshots,
 };
+use crate::hw_camera::{
+    CAMERA_SHM_SLOTS, CameraDevice, CameraPixelFormat, CameraSessionInfo, CameraStartError,
+    decode_camera_device_json, encode_camera_device_json,
+};
 use crate::hw_location::{LocationBackend, LocationError, LocationEvent, LocationFix};
 use crate::hw_wifi::{
     AccessPointInfo, CwInterfaceReading, NetworkConnectivity, SavedProfile, WifiBackend, WifiError,
     WifiEvent, WifiObserverGuard, WifiSecurity, WifiState, channel_to_freq_mhz_with_band,
-    is_redacted_wifi_value, merge_scan_access_points, synthetic_bssid,
+    is_redacted_wifi_value, is_synthetic_fallback_ssid, merge_scan_access_points, synthetic_bssid,
 };
 use crate::protocol::peer_uid;
 use std::collections::BTreeMap;
@@ -51,6 +55,12 @@ pub const HW_HELPER_APP_ENV: &str = "WC_HW_HELPER_APP";
 pub const DEFAULT_SIDECAR_SOCKET_NAME: &str = "hw-sidecar.sock";
 pub const CAPTURE_RING_SLOTS: u32 = 3;
 pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+/// `CGEventSourceUserData` tag attached to synthetic events posted by
+/// `wc-macos-window-bridge`'s `CGEventPostToPid` input router so `CGEventTap`
+/// never loops on bridge-injected input.
+pub const WC_BRIDGE_SYNTHETIC_EVENT_TAG: i64 = 0x5743_494E_5055_5431;
+/// Bundle ID prefix for Waycompose host desktop face apps (`kwin`, `gnome`, `waycompose`).
+pub const WAYCOMPOSE_FACE_BUNDLE_PREFIX: &str = "org.waycompose.hl-app.";
 
 const CONNECT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
@@ -486,6 +496,26 @@ fn encode_capture_err_json(err: &CaptureStartError) -> String {
     )
 }
 
+fn encode_camera_err_json(err: &CameraStartError) -> String {
+    format!(
+        "{{\"ok\":false,\"status\":{},\"error\":{}}}",
+        json_escape(err.status),
+        json_escape(&err.message),
+    )
+}
+
+fn encode_camera_list_reply_json(devices: &[CameraDevice]) -> String {
+    let mut arr = String::from("[");
+    for (idx, dev) in devices.iter().enumerate() {
+        if idx > 0 {
+            arr.push(',');
+        }
+        arr.push_str(&encode_camera_device_json(dev));
+    }
+    arr.push(']');
+    format!("{{\"ok\":true,\"devices\":{arr}}}")
+}
+
 /// Metadata for one frame written into a sidecar shared-memory capture ring.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureFrameNotice {
@@ -625,6 +655,978 @@ pub fn decode_capture_event_json(val: &JsonValue) -> Option<CaptureStreamEvent> 
         }
         _ => None,
     }
+}
+
+/// Reported macOS Accessibility (`AXIsProcessTrusted`) status from the sidecar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AxStatusInfo {
+    pub trusted: bool,
+    pub detail: String,
+}
+
+/// Allowlisted macOS TCC permission keys accepted by `tcc_open_settings`.
+pub const ALLOWED_TCC_PERMISSIONS: &[&str] = &[
+    "accessibility",
+    "screen_recording",
+    "location",
+    "bluetooth",
+    "camera",
+];
+
+/// Validate a macOS TCC permission key against [`ALLOWED_TCC_PERMISSIONS`].
+pub fn is_valid_tcc_permission(permission: &str) -> bool {
+    ALLOWED_TCC_PERMISSIONS.contains(&permission)
+}
+
+/// Authorization state of one macOS TCC permission for `WaycomposeHardwareHelper.app`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TccPermissionState {
+    Granted,
+    Denied,
+    NotDetermined,
+    Unknown,
+}
+
+impl TccPermissionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+            Self::NotDetermined => "not_determined",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "granted" | "authorized" | "authorized_always" | "authorized_when_in_use" => {
+                Self::Granted
+            }
+            "denied" | "restricted" => Self::Denied,
+            "not_determined" => Self::NotDetermined,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn is_granted(self) -> bool {
+        matches!(self, Self::Granted)
+    }
+}
+
+/// Live macOS TCC permissions snapshot for `WaycomposeHardwareHelper.app`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TccPermissionsStatus {
+    pub accessibility: TccPermissionState,
+    pub screen_recording: TccPermissionState,
+    pub location: TccPermissionState,
+    pub bluetooth: TccPermissionState,
+    pub camera: TccPermissionState,
+    pub helper_app_path: String,
+}
+
+pub fn encode_tcc_permissions_status_json(st: &TccPermissionsStatus) -> String {
+    format!(
+        "{{\"accessibility\":{},\"screen_recording\":{},\"location\":{},\"bluetooth\":{},\"camera\":{},\"helper_app_path\":{}}}",
+        json_escape(st.accessibility.as_str()),
+        json_escape(st.screen_recording.as_str()),
+        json_escape(st.location.as_str()),
+        json_escape(st.bluetooth.as_str()),
+        json_escape(st.camera.as_str()),
+        json_escape(&st.helper_app_path),
+    )
+}
+
+fn encode_tcc_permissions_reply_json(st: &TccPermissionsStatus) -> String {
+    format!(
+        "{{\"ok\":true,\"accessibility\":{},\"screen_recording\":{},\"location\":{},\"bluetooth\":{},\"camera\":{},\"helper_app_path\":{}}}",
+        json_escape(st.accessibility.as_str()),
+        json_escape(st.screen_recording.as_str()),
+        json_escape(st.location.as_str()),
+        json_escape(st.bluetooth.as_str()),
+        json_escape(st.camera.as_str()),
+        json_escape(&st.helper_app_path),
+    )
+}
+
+pub fn decode_tcc_permissions_status_json(val: &JsonValue) -> Option<TccPermissionsStatus> {
+    let acc = val
+        .get("accessibility")
+        .and_then(JsonValue::as_str)
+        .map(TccPermissionState::parse)?;
+    let scr = val
+        .get("screen_recording")
+        .and_then(JsonValue::as_str)
+        .map(TccPermissionState::parse)?;
+    let loc = val
+        .get("location")
+        .and_then(JsonValue::as_str)
+        .map(TccPermissionState::parse)
+        .unwrap_or(TccPermissionState::Unknown);
+    let bt = val
+        .get("bluetooth")
+        .and_then(JsonValue::as_str)
+        .map(TccPermissionState::parse)
+        .unwrap_or(TccPermissionState::Unknown);
+    let cam = val
+        .get("camera")
+        .and_then(JsonValue::as_str)
+        .map(TccPermissionState::parse)
+        .unwrap_or(TccPermissionState::Unknown);
+    let helper_app_path = val
+        .get("helper_app_path")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(TccPermissionsStatus {
+        accessibility: acc,
+        screen_recording: scr,
+        location: loc,
+        bluetooth: bt,
+        camera: cam,
+        helper_app_path,
+    })
+}
+
+/// Snapshot of one native macOS window returned by `ax_list_windows` /
+/// `ax_query_tracked_windows` / `WindowCreated`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxWindowInfo {
+    pub cg_window_id: u32,
+    pub host_pid: i32,
+    pub bundle_id: String,
+    pub title: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub crop_top: f64,
+    pub on_screen: bool,
+    pub minimized: bool,
+    pub active: bool,
+}
+
+/// One node in a macOS application's native `AXMenuBar` tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuNode {
+    pub id: u32,
+    pub path: Vec<u32>,
+    pub label: String,
+    pub enabled: bool,
+    pub checked: bool,
+    pub is_separator: bool,
+    pub shortcut: Option<String>,
+    pub children: Vec<MenuNode>,
+}
+
+/// Snapshot of one running regular/tracked macOS application with Darwin rusage stats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningAppInfo {
+    pub pid: i32,
+    pub bundle_id: String,
+    pub name: String,
+    pub bundle_path: Option<String>,
+    pub active: bool,
+    pub hidden: bool,
+    pub window_count: u32,
+    pub phys_footprint_bytes: u64,
+    pub resident_bytes: u64,
+    pub compressed_swap_bytes: u64,
+    pub cpu_time_ns: u64,
+}
+
+/// Geometry and identity of the hidden Retina 2x `CGVirtualDisplay` stage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VirtualDisplayInfo {
+    pub display_id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub scale: f64,
+}
+
+/// Axis-aligned rectangle in Quartz / ScreenCaptureKit logical points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptureRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl CaptureRect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Minimal `SCWindow` metadata used to decide which sibling windows of the same
+/// application to exclude when capturing a staged window on the hidden virtual
+/// display via `initWithDisplay:includingApplications:exceptingWindows:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureWindowCandidate {
+    pub window_id: u32,
+    pub owner_pid: i32,
+    pub window_layer: isize,
+}
+
+/// Compute a display-local `SCStreamConfiguration.sourceRect` when `window_frame`
+/// is staged inside the active hidden virtual display (`display_frame`).
+///
+/// Returns `None` when the window's center lies outside `display_frame` (e.g. a
+/// window on the primary display) or when any dimension is invalid, signaling
+/// the caller to keep the standard `initWithDesktopIndependentWindow:` path.
+pub fn compute_virtual_display_source_rect(
+    window_frame: CaptureRect,
+    display_frame: CaptureRect,
+) -> Option<CaptureRect> {
+    if !window_frame.x.is_finite()
+        || !window_frame.y.is_finite()
+        || !window_frame.width.is_finite()
+        || !window_frame.height.is_finite()
+        || !display_frame.x.is_finite()
+        || !display_frame.y.is_finite()
+        || !display_frame.width.is_finite()
+        || !display_frame.height.is_finite()
+        || window_frame.width <= 0.0
+        || window_frame.height <= 0.0
+        || display_frame.width <= 0.0
+        || display_frame.height <= 0.0
+    {
+        return None;
+    }
+
+    let cx = window_frame.x + window_frame.width * 0.5;
+    let cy = window_frame.y + window_frame.height * 0.5;
+    if cx < display_frame.x
+        || cx >= display_frame.x + display_frame.width
+        || cy < display_frame.y
+        || cy >= display_frame.y + display_frame.height
+    {
+        return None;
+    }
+
+    let raw_x0 = window_frame.x - display_frame.x;
+    let raw_y0 = window_frame.y - display_frame.y;
+    let raw_x1 = raw_x0 + window_frame.width;
+    let raw_y1 = raw_y0 + window_frame.height;
+
+    let x0 = raw_x0.clamp(0.0, display_frame.width);
+    let y0 = raw_y0.clamp(0.0, display_frame.height);
+    let x1 = raw_x1.clamp(0.0, display_frame.width);
+    let y1 = raw_y1.clamp(0.0, display_frame.height);
+
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width < 1.0 || height < 1.0 {
+        return None;
+    }
+    Some(CaptureRect::new(x0, y0, width, height))
+}
+
+/// Select sibling `SCWindow` IDs to pass to `exceptingWindows:` when capturing
+/// a staged window via `SCContentFilter::initWithDisplay:includingApplications:exceptingWindows:`.
+///
+/// Keeps `target_window_id` plus every auxiliary popup/menu/`<select>`/popover/
+/// tooltip/sheet window (`window_layer != 0`) belonging to `target_pid`, while
+/// excluding unrelated sibling top-level standard windows (`window_layer == 0`)
+/// of the same app so overlapping staged windows never bleed into each other.
+pub fn select_virtual_display_excluded_windows(
+    target_window_id: u32,
+    target_pid: i32,
+    windows: &[CaptureWindowCandidate],
+) -> Vec<u32> {
+    if target_pid <= 0 {
+        return Vec::new();
+    }
+    windows
+        .iter()
+        .filter(|w| {
+            w.owner_pid == target_pid && w.window_id != target_window_id && w.window_layer == 0
+        })
+        .map(|w| w.window_id)
+        .collect()
+}
+
+/// Frontmost macOS application reported by `NSWorkspace.sharedWorkspace.frontmostApplication`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontmostAppInfo {
+    pub pid: i32,
+    pub bundle_id: String,
+}
+
+/// Return `true` when `(keycode, cg_flags)` is a Linux WM shortcut chord
+/// (`Alt+Tab`, `Alt+F4`, `Ctrl+Alt+Arrow`, or `Ctrl+Cmd+Arrow/Tab`) that should
+/// hand macOS activation back to the Waycompose compositor face while a hosted
+/// macOS app is frontmost. Plain typing and standard macOS Command shortcuts
+/// (`Cmd+Tab`, `Cmd+C`, `Cmd+V`, `Cmd+W`, `Cmd+Q`, etc.) always return `false`.
+pub fn is_wm_handback_chord(keycode: i64, cg_flags: u64) -> bool {
+    const FLAG_CTRL: u64 = 1 << 18;
+    const FLAG_ALT: u64 = 1 << 19;
+    const FLAG_CMD: u64 = 1 << 20;
+    const KEY_TAB: i64 = 48;
+    const KEY_F4: i64 = 118;
+    const KEY_LEFT: i64 = 123;
+    const KEY_RIGHT: i64 = 124;
+    const KEY_DOWN: i64 = 125;
+    const KEY_UP: i64 = 126;
+
+    let ctrl = (cg_flags & FLAG_CTRL) != 0;
+    let alt = (cg_flags & FLAG_ALT) != 0;
+    let cmd = (cg_flags & FLAG_CMD) != 0;
+
+    if alt && !cmd && !ctrl && (keycode == KEY_TAB || keycode == KEY_F4) {
+        return true;
+    }
+    if ctrl && alt && !cmd && matches!(keycode, KEY_LEFT | KEY_RIGHT | KEY_DOWN | KEY_UP) {
+        return true;
+    }
+    if ctrl
+        && cmd
+        && !alt
+        && matches!(keycode, KEY_TAB | KEY_LEFT | KEY_RIGHT | KEY_DOWN | KEY_UP)
+    {
+        return true;
+    }
+    false
+}
+
+pub fn encode_virtual_display_reply_json(info: Option<VirtualDisplayInfo>) -> String {
+    match info {
+        Some(v) => format!(
+            "{{\"ok\":true,\"available\":true,\"display_id\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"scale\":{}}}",
+            v.display_id,
+            json_f64(v.x, 0.0),
+            json_f64(v.y, 0.0),
+            json_f64(v.w, 1920.0),
+            json_f64(v.h, 1200.0),
+            json_f64(v.scale, 2.0),
+        ),
+        None => "{\"ok\":true,\"available\":false,\"display_id\":0,\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"scale\":1}".to_string(),
+    }
+}
+
+pub fn decode_virtual_display_reply_json(val: &JsonValue) -> Option<VirtualDisplayInfo> {
+    if val.get("available").and_then(JsonValue::as_bool) != Some(true) {
+        return None;
+    }
+    let display_id = val
+        .get("display_id")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())?;
+    if display_id == 0 {
+        return None;
+    }
+    let x = val.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let y = val.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let w = val.get("w").and_then(JsonValue::as_f64)?;
+    let h = val.get("h").and_then(JsonValue::as_f64)?;
+    let scale = val.get("scale").and_then(JsonValue::as_f64).unwrap_or(2.0);
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || !scale.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || scale <= 0.0
+    {
+        return None;
+    }
+    Some(VirtualDisplayInfo {
+        display_id,
+        x,
+        y,
+        w,
+        h,
+        scale,
+    })
+}
+
+pub fn encode_frontmost_app_reply_json(info: Option<&FrontmostAppInfo>) -> String {
+    match info {
+        Some(app) => format!(
+            "{{\"ok\":true,\"pid\":{},\"bundle_id\":{}}}",
+            app.pid,
+            json_escape(&app.bundle_id),
+        ),
+        None => "{\"ok\":true,\"pid\":0,\"bundle_id\":\"\"}".to_string(),
+    }
+}
+
+pub fn decode_frontmost_app_reply_json(val: &JsonValue) -> Option<FrontmostAppInfo> {
+    let pid = val
+        .get("pid")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&p| p > 0)?;
+    let bundle_id = val
+        .get("bundle_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(FrontmostAppInfo { pid, bundle_id })
+}
+
+/// Asynchronous Accessibility / `NSWorkspace` event streamed over `ax_subscribe`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AxStreamEvent {
+    WindowMoved {
+        cg_window_id: u32,
+        host_pid: i32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    WindowResized {
+        cg_window_id: u32,
+        host_pid: i32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        crop_top: f64,
+    },
+    WindowMiniaturized {
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    },
+    WindowTitleChanged {
+        cg_window_id: u32,
+        host_pid: i32,
+        title: String,
+    },
+    FocusedWindowChanged {
+        cg_window_id: Option<u32>,
+        host_pid: i32,
+    },
+    WindowCreated {
+        info: AxWindowInfo,
+    },
+    WindowDestroyed {
+        cg_window_id: u32,
+        host_pid: i32,
+    },
+    AppLaunched {
+        host_pid: i32,
+        bundle_id: String,
+    },
+    AppActivated {
+        host_pid: i32,
+        bundle_id: String,
+    },
+    AppTerminated {
+        host_pid: i32,
+        bundle_id: String,
+    },
+}
+
+pub fn encode_ax_window_json(w: &AxWindowInfo) -> String {
+    format!(
+        "{{\"cg_window_id\":{},\"host_pid\":{},\"bundle_id\":{},\"title\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"crop_top\":{},\"on_screen\":{},\"minimized\":{},\"active\":{}}}",
+        w.cg_window_id,
+        w.host_pid,
+        json_escape(&w.bundle_id),
+        json_escape(&w.title),
+        json_f64(w.x, 0.0),
+        json_f64(w.y, 0.0),
+        json_f64(w.width, 0.0),
+        json_f64(w.height, 0.0),
+        json_f64(w.crop_top, 0.0),
+        w.on_screen,
+        w.minimized,
+        w.active,
+    )
+}
+
+pub fn decode_ax_window_json(val: &JsonValue) -> Option<AxWindowInfo> {
+    let cg_window_id = val
+        .get("cg_window_id")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())?;
+    let host_pid = val
+        .get("host_pid")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| i32::try_from(v).ok())?;
+    let bundle_id = val
+        .get("bundle_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = val
+        .get("title")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let x = val.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let y = val.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let width = val.get("width").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let height = val.get("height").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let crop_top = val.get("crop_top").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let on_screen = val
+        .get("on_screen")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let minimized = val
+        .get("minimized")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let active = val
+        .get("active")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    Some(AxWindowInfo {
+        cg_window_id,
+        host_pid,
+        bundle_id,
+        title,
+        x,
+        y,
+        width,
+        height,
+        crop_top,
+        on_screen,
+        minimized,
+        active,
+    })
+}
+
+pub fn encode_ax_event_json(ev: &AxStreamEvent) -> String {
+    match ev {
+        AxStreamEvent::WindowMoved {
+            cg_window_id,
+            host_pid,
+            x,
+            y,
+            width,
+            height,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"WindowMoved\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+            json_f64(*x, 0.0),
+            json_f64(*y, 0.0),
+            json_f64(*width, 0.0),
+            json_f64(*height, 0.0),
+        ),
+        AxStreamEvent::WindowResized {
+            cg_window_id,
+            host_pid,
+            x,
+            y,
+            width,
+            height,
+            crop_top,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"WindowResized\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"crop_top\":{}}}",
+            json_f64(*x, 0.0),
+            json_f64(*y, 0.0),
+            json_f64(*width, 0.0),
+            json_f64(*height, 0.0),
+            json_f64(*crop_top, 0.0),
+        ),
+        AxStreamEvent::WindowMiniaturized {
+            cg_window_id,
+            host_pid,
+            minimized,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"WindowMiniaturized\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"minimized\":{minimized}}}"
+        ),
+        AxStreamEvent::WindowTitleChanged {
+            cg_window_id,
+            host_pid,
+            title,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"WindowTitleChanged\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"title\":{}}}",
+            json_escape(title),
+        ),
+        AxStreamEvent::FocusedWindowChanged {
+            cg_window_id,
+            host_pid,
+        } => {
+            let wid = match cg_window_id {
+                Some(id) => id.to_string(),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"event\":\"ax_event\",\"kind\":\"FocusedWindowChanged\",\"cg_window_id\":{wid},\"host_pid\":{host_pid}}}"
+            )
+        }
+        AxStreamEvent::WindowCreated { info } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"WindowCreated\",\"info\":{}}}",
+            encode_ax_window_json(info),
+        ),
+        AxStreamEvent::WindowDestroyed {
+            cg_window_id,
+            host_pid,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"WindowDestroyed\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid}}}"
+        ),
+        AxStreamEvent::AppLaunched {
+            host_pid,
+            bundle_id,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"AppLaunched\",\"host_pid\":{host_pid},\"bundle_id\":{}}}",
+            json_escape(bundle_id),
+        ),
+        AxStreamEvent::AppActivated {
+            host_pid,
+            bundle_id,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"AppActivated\",\"host_pid\":{host_pid},\"bundle_id\":{}}}",
+            json_escape(bundle_id),
+        ),
+        AxStreamEvent::AppTerminated {
+            host_pid,
+            bundle_id,
+        } => format!(
+            "{{\"event\":\"ax_event\",\"kind\":\"AppTerminated\",\"host_pid\":{host_pid},\"bundle_id\":{}}}",
+            json_escape(bundle_id),
+        ),
+    }
+}
+
+pub fn decode_ax_event_json(val: &JsonValue) -> Option<AxStreamEvent> {
+    if val.get("event").and_then(JsonValue::as_str) != Some("ax_event") {
+        return None;
+    }
+    let kind = val.get("kind").and_then(JsonValue::as_str)?;
+    let get_u32 = |k: &str| {
+        val.get(k)
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    let get_i32 = |k: &str| {
+        val.get(k)
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+    };
+    match kind {
+        "WindowMoved" => Some(AxStreamEvent::WindowMoved {
+            cg_window_id: get_u32("cg_window_id")?,
+            host_pid: get_i32("host_pid")?,
+            x: val.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            y: val.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            width: val.get("width").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            height: val.get("height").and_then(JsonValue::as_f64).unwrap_or(0.0),
+        }),
+        "WindowResized" => Some(AxStreamEvent::WindowResized {
+            cg_window_id: get_u32("cg_window_id")?,
+            host_pid: get_i32("host_pid")?,
+            x: val.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            y: val.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            width: val.get("width").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            height: val.get("height").and_then(JsonValue::as_f64).unwrap_or(0.0),
+            crop_top: val.get("crop_top").and_then(JsonValue::as_f64).unwrap_or(0.0),
+        }),
+        "WindowMiniaturized" => Some(AxStreamEvent::WindowMiniaturized {
+            cg_window_id: get_u32("cg_window_id")?,
+            host_pid: get_i32("host_pid")?,
+            minimized: val
+                .get("minimized")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+        }),
+        "WindowTitleChanged" => Some(AxStreamEvent::WindowTitleChanged {
+            cg_window_id: get_u32("cg_window_id")?,
+            host_pid: get_i32("host_pid")?,
+            title: val
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "FocusedWindowChanged" => Some(AxStreamEvent::FocusedWindowChanged {
+            cg_window_id: get_u32("cg_window_id"),
+            host_pid: get_i32("host_pid")?,
+        }),
+        "WindowCreated" => Some(AxStreamEvent::WindowCreated {
+            info: val.get("info").and_then(decode_ax_window_json)?,
+        }),
+        "WindowDestroyed" => Some(AxStreamEvent::WindowDestroyed {
+            cg_window_id: get_u32("cg_window_id")?,
+            host_pid: get_i32("host_pid")?,
+        }),
+        "AppLaunched" => Some(AxStreamEvent::AppLaunched {
+            host_pid: get_i32("host_pid")?,
+            bundle_id: val
+                .get("bundle_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "AppActivated" => Some(AxStreamEvent::AppActivated {
+            host_pid: get_i32("host_pid")?,
+            bundle_id: val
+                .get("bundle_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "AppTerminated" => Some(AxStreamEvent::AppTerminated {
+            host_pid: get_i32("host_pid")?,
+            bundle_id: val
+                .get("bundle_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        }),
+        _ => None,
+    }
+}
+
+fn encode_ax_windows_reply_json(windows: &[AxWindowInfo]) -> String {
+    let mut arr = String::from("[");
+    for (idx, w) in windows.iter().enumerate() {
+        if idx > 0 {
+            arr.push(',');
+        }
+        arr.push_str(&encode_ax_window_json(w));
+    }
+    arr.push(']');
+    format!("{{\"ok\":true,\"windows\":{arr}}}")
+}
+
+fn decode_u64_field(val: &JsonValue, key: &str) -> u64 {
+    val.get(key)
+        .and_then(|v| {
+            v.as_i64()
+                .and_then(|n| u64::try_from(n).ok())
+                .or_else(|| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n as u64))
+        })
+        .unwrap_or(0)
+}
+
+pub fn encode_menu_node_json(node: &MenuNode) -> String {
+    let mut children_json = String::from("[");
+    for (idx, child) in node.children.iter().enumerate() {
+        if idx > 0 {
+            children_json.push(',');
+        }
+        children_json.push_str(&encode_menu_node_json(child));
+    }
+    children_json.push(']');
+    format!(
+        "{{\"id\":{},\"path\":{},\"label\":{},\"enabled\":{},\"checked\":{},\"is_separator\":{},\"shortcut\":{},\"children\":{children_json}}}",
+        node.id,
+        encode_u32_array_json(&node.path),
+        json_escape(&node.label),
+        node.enabled,
+        node.checked,
+        node.is_separator,
+        json_opt_str(node.shortcut.as_deref()),
+    )
+}
+
+pub fn decode_menu_node_json(val: &JsonValue) -> Option<MenuNode> {
+    let id = val
+        .get("id")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())?;
+    let path = decode_u32_array(val.get("path"));
+    let label = val
+        .get("label")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let enabled = val
+        .get("enabled")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let checked = val
+        .get("checked")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let is_separator = val
+        .get("is_separator")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let shortcut = val
+        .get("shortcut")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut children = Vec::new();
+    if let Some(arr) = val.get("children").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(child) = decode_menu_node_json(item) {
+                children.push(child);
+            }
+        }
+    }
+    Some(MenuNode {
+        id,
+        path,
+        label,
+        enabled,
+        checked,
+        is_separator,
+        shortcut,
+        children,
+    })
+}
+
+fn encode_menubar_reply_json(items: &[MenuNode]) -> String {
+    let mut arr = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            arr.push(',');
+        }
+        arr.push_str(&encode_menu_node_json(item));
+    }
+    arr.push(']');
+    format!("{{\"ok\":true,\"items\":{arr}}}")
+}
+
+pub fn encode_running_app_json(app: &RunningAppInfo) -> String {
+    format!(
+        "{{\"pid\":{},\"bundle_id\":{},\"name\":{},\"bundle_path\":{},\"active\":{},\"hidden\":{},\"window_count\":{},\"phys_footprint_bytes\":{},\"resident_bytes\":{},\"compressed_swap_bytes\":{},\"cpu_time_ns\":{}}}",
+        app.pid,
+        json_escape(&app.bundle_id),
+        json_escape(&app.name),
+        json_opt_str(app.bundle_path.as_deref()),
+        app.active,
+        app.hidden,
+        app.window_count,
+        app.phys_footprint_bytes,
+        app.resident_bytes,
+        app.compressed_swap_bytes,
+        app.cpu_time_ns,
+    )
+}
+
+pub fn decode_running_app_json(val: &JsonValue) -> Option<RunningAppInfo> {
+    let pid = val
+        .get("pid")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| i32::try_from(v).ok())?;
+    let bundle_id = val
+        .get("bundle_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let name = val
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let bundle_path = val
+        .get("bundle_path")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let active = val
+        .get("active")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let hidden = val
+        .get("hidden")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let window_count = val
+        .get("window_count")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    Some(RunningAppInfo {
+        pid,
+        bundle_id,
+        name,
+        bundle_path,
+        active,
+        hidden,
+        window_count,
+        phys_footprint_bytes: decode_u64_field(val, "phys_footprint_bytes"),
+        resident_bytes: decode_u64_field(val, "resident_bytes"),
+        compressed_swap_bytes: decode_u64_field(val, "compressed_swap_bytes"),
+        cpu_time_ns: decode_u64_field(val, "cpu_time_ns"),
+    })
+}
+
+fn encode_running_apps_reply_json(apps: &[RunningAppInfo]) -> String {
+    let mut arr = String::from("[");
+    for (idx, app) in apps.iter().enumerate() {
+        if idx > 0 {
+            arr.push(',');
+        }
+        arr.push_str(&encode_running_app_json(app));
+    }
+    arr.push(']');
+    format!("{{\"ok\":true,\"apps\":{arr}}}")
+}
+
+fn encode_i32_array_json(values: &[i32]) -> String {
+    let mut out = String::from("[");
+    for (idx, v) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+    out
+}
+
+fn encode_u32_array_json(values: &[u32]) -> String {
+    let mut out = String::from("[");
+    for (idx, v) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+    out
+}
+
+fn encode_str_array_json(values: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, v) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_escape(v));
+    }
+    out.push(']');
+    out
+}
+
+fn decode_i32_array(val: Option<&JsonValue>) -> Vec<i32> {
+    val.and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_i64)
+                .filter_map(|v| i32::try_from(v).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn decode_u32_array(val: Option<&JsonValue>) -> Vec<u32> {
+    val.and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_i64)
+                .filter_map(|v| u32::try_from(v).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn decode_str_array(val: Option<&JsonValue>) -> Vec<String> {
+    val.and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Triple-buffered `0600` shared-memory ring file written by the sidecar helper
@@ -881,6 +1883,171 @@ pub trait SidecarProvider: Send + Sync + 'static {
         ))
     }
     fn stop_capture(&self, _window_id: u32) {}
+
+    fn ax_status(&self) -> AxStatusInfo {
+        AxStatusInfo {
+            trusted: false,
+            detail: "accessibility unavailable on this sidecar".to_string(),
+        }
+    }
+
+    fn ax_list_windows(
+        &self,
+        _filter_pids: &[i32],
+        _filter_bundles: &[String],
+    ) -> Result<Vec<AxWindowInfo>, String> {
+        Err("ax_list_windows unavailable on this sidecar".to_string())
+    }
+
+    fn ax_query_tracked_windows(
+        &self,
+        tracked_ids: &[u32],
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> Result<Vec<AxWindowInfo>, String> {
+        let mut list = self.ax_list_windows(filter_pids, filter_bundles)?;
+        if !tracked_ids.is_empty() {
+            list.retain(|w| tracked_ids.contains(&w.cg_window_id));
+        }
+        Ok(list)
+    }
+
+    fn ax_set_geometry(
+        &self,
+        _cg_window_id: u32,
+        _host_pid: i32,
+        _x: f64,
+        _y: f64,
+        _width: f64,
+        _height: f64,
+    ) -> Result<(), String> {
+        Err("ax_set_geometry unavailable on this sidecar".to_string())
+    }
+
+    fn ax_set_minimized(
+        &self,
+        _cg_window_id: u32,
+        _host_pid: i32,
+        _minimized: bool,
+    ) -> Result<(), String> {
+        Err("ax_set_minimized unavailable on this sidecar".to_string())
+    }
+
+    fn ax_raise_and_focus(&self, _cg_window_id: u32, _host_pid: i32) -> Result<(), String> {
+        Err("ax_raise_and_focus unavailable on this sidecar".to_string())
+    }
+
+    fn ax_close_window(&self, _cg_window_id: u32, _host_pid: i32) -> Result<(), String> {
+        Err("ax_close_window unavailable on this sidecar".to_string())
+    }
+
+    fn ax_window_crop_top(&self, _cg_window_id: u32, _host_pid: i32) -> Result<f64, String> {
+        Ok(0.0)
+    }
+
+    fn ax_watch_pid(&self, _host_pid: i32) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn ax_unwatch_pid(&self, _host_pid: i32) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn ax_start_events(&self, _tx: mpsc::Sender<AxStreamEvent>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn ax_stop_events(&self) {}
+
+    fn ax_get_menubar(&self, _host_pid: i32) -> Result<Vec<MenuNode>, String> {
+        Err("ax_get_menubar unavailable on this sidecar".to_string())
+    }
+
+    fn ax_press_menu_item(&self, _host_pid: i32, _path: &[u32]) -> Result<(), String> {
+        Err("ax_press_menu_item unavailable on this sidecar".to_string())
+    }
+
+    fn ax_list_running_apps(&self) -> Result<Vec<RunningAppInfo>, String> {
+        Err("ax_list_running_apps unavailable on this sidecar".to_string())
+    }
+
+    fn ax_quit_app(&self, _pid: i32, _force: bool) -> Result<(), String> {
+        Err("ax_quit_app unavailable on this sidecar".to_string())
+    }
+
+    fn ax_reopen_app(&self, _bundle_id: &str) -> Result<(), String> {
+        Err("ax_reopen_app unavailable on this sidecar".to_string())
+    }
+
+    fn camera_permission(&self) -> TccPermissionState {
+        TccPermissionState::Unknown
+    }
+
+    fn camera_list(&self) -> Result<Vec<CameraDevice>, String> {
+        Ok(Vec::new())
+    }
+
+    fn camera_start(
+        &self,
+        _device_id: &str,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+    ) -> Result<CameraSessionInfo, CameraStartError> {
+        Err(CameraStartError::unavailable(
+            "camera capture unavailable on this sidecar",
+        ))
+    }
+
+    fn camera_stop(&self, _session_id: &str) {}
+
+    fn tcc_permissions_status(&self) -> TccPermissionsStatus {
+        TccPermissionsStatus {
+            accessibility: if self.ax_status().trusted {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            },
+            screen_recording: if self.capture_permission(false) {
+                TccPermissionState::Granted
+            } else {
+                TccPermissionState::Denied
+            },
+            location: TccPermissionState::parse(&self.location_auth()),
+            bluetooth: TccPermissionState::Unknown,
+            camera: self.camera_permission(),
+            helper_app_path: String::new(),
+        }
+    }
+
+    fn tcc_open_settings(&self, permission: &str) -> Result<(), String> {
+        if !is_valid_tcc_permission(permission) {
+            return Err(format!("unknown tcc permission: {permission}"));
+        }
+        Err("tcc_open_settings unavailable on this sidecar".to_string())
+    }
+
+    fn virtual_display_ensure(&self) -> Option<VirtualDisplayInfo> {
+        None
+    }
+
+    fn virtual_display_release(&self) {}
+
+    fn frontmost_app(&self) -> Option<FrontmostAppInfo> {
+        None
+    }
+
+    fn activate_face_for_target(&self, _target: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn activate_app(&self, _pid: Option<i32>, _bundle_id: Option<&str>) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn set_focus_sync_hosted_pid(&self, _pid: i32, _target: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Bind a `0600` Unix domain socket for the TCC sidecar helper.
@@ -990,6 +2157,100 @@ impl<P: SidecarProvider> LocationHub<P> {
     }
 }
 
+struct AxEventHub<P: SidecarProvider> {
+    provider: Arc<P>,
+    subscribers: Mutex<BTreeMap<u64, Arc<Mutex<UnixStream>>>>,
+    next_id: AtomicU64,
+    active: AtomicBool,
+}
+
+impl<P: SidecarProvider> AxEventHub<P> {
+    fn new(provider: Arc<P>) -> Self {
+        Self {
+            provider,
+            subscribers: Mutex::new(BTreeMap::new()),
+            next_id: AtomicU64::new(1),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn subscribe(self: &Arc<Self>, writer: Arc<Mutex<UnixStream>>) -> Result<u64, String> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let should_start = {
+            let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            let was_empty = subs.is_empty();
+            subs.insert(id, writer);
+            was_empty
+        };
+        if should_start && !self.active.swap(true, Ordering::SeqCst) {
+            let (tx, rx) = mpsc::channel::<AxStreamEvent>();
+            if let Err(err) = self.provider.ax_start_events(tx) {
+                self.active.store(false, Ordering::SeqCst);
+                self.subscribers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                return Err(err);
+            }
+            let hub = Arc::clone(self);
+            let _ = thread::Builder::new()
+                .name("wc-hw-helper-ax-fanout".to_string())
+                .spawn(move || {
+                    while let Ok(ev) = rx.recv() {
+                        hub.broadcast_event(&ev);
+                    }
+                });
+        }
+        Ok(id)
+    }
+
+    fn unsubscribe(&self, id: u64) {
+        let became_empty = {
+            let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            subs.remove(&id);
+            subs.is_empty()
+        };
+        if became_empty && self.active.swap(false, Ordering::SeqCst) {
+            self.provider.ax_stop_events();
+        }
+    }
+
+    fn stop_all(&self) {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if self.active.swap(false, Ordering::SeqCst) {
+            self.provider.ax_stop_events();
+        }
+    }
+
+    fn broadcast_event(&self, ev: &AxStreamEvent) {
+        let line = format!("{}\n", encode_ax_event_json(ev));
+        let targets: Vec<(u64, Arc<Mutex<UnixStream>>)> = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (*k, Arc::clone(v)))
+            .collect();
+        let mut dead = Vec::new();
+        for (id, writer) in targets {
+            let ok = writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write_all(line.as_bytes())
+                .is_ok();
+            if !ok {
+                dead.push(id);
+            }
+        }
+        for id in dead {
+            self.unsubscribe(id);
+        }
+    }
+}
+
 fn write_json_line(writer: &Arc<Mutex<UnixStream>>, line: &str) -> io::Result<()> {
     let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
     guard.write_all(line.as_bytes())?;
@@ -1001,6 +2262,7 @@ fn handle_sidecar_connection<P: SidecarProvider>(
     stream: UnixStream,
     provider: Arc<P>,
     loc_hub: Arc<LocationHub<P>>,
+    ax_hub: Arc<AxEventHub<P>>,
     shutdown: Option<SidecarShutdownHandle>,
 ) {
     if verify_peer_same_uid(&stream).is_err() {
@@ -1012,7 +2274,9 @@ fn handle_sidecar_connection<P: SidecarProvider>(
     let writer = Arc::new(Mutex::new(write_stream));
     let mut reader = BufReader::new(stream);
     let mut loc_sub_id: Option<u64> = None;
+    let mut ax_sub_id: Option<u64> = None;
     let mut active_captures: Vec<u32> = Vec::new();
+    let mut active_cameras: Vec<String> = Vec::new();
 
     let mut line = String::new();
     loop {
@@ -1031,7 +2295,11 @@ fn handle_sidecar_connection<P: SidecarProvider>(
             }
             continue;
         };
-        let Some(op) = req.get("op").and_then(JsonValue::as_str) else {
+        let Some(op) = req
+            .get("op")
+            .or_else(|| req.get("cmd"))
+            .and_then(JsonValue::as_str)
+        else {
             if write_json_line(&writer, &encode_err_json("missing op")).is_err() {
                 break;
             }
@@ -1207,6 +2475,463 @@ fn handle_sidecar_connection<P: SidecarProvider>(
                     break;
                 }
             }
+            "ax_status" => {
+                let st = provider.ax_status();
+                let resp = format!(
+                    "{{\"ok\":true,\"trusted\":{},\"detail\":{}}}",
+                    st.trusted,
+                    json_escape(&st.detail),
+                );
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_list_windows" => {
+                let filter_pids = decode_i32_array(req.get("filter_pids"));
+                let filter_bundles = decode_str_array(req.get("filter_bundles"));
+                let resp = match provider.ax_list_windows(&filter_pids, &filter_bundles) {
+                    Ok(wins) => encode_ax_windows_reply_json(&wins),
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_query_tracked_windows" => {
+                let tracked_ids = decode_u32_array(req.get("tracked_ids"));
+                let filter_pids = decode_i32_array(req.get("filter_pids"));
+                let filter_bundles = decode_str_array(req.get("filter_bundles"));
+                let resp = match provider.ax_query_tracked_windows(
+                    &tracked_ids,
+                    &filter_pids,
+                    &filter_bundles,
+                ) {
+                    Ok(wins) => encode_ax_windows_reply_json(&wins),
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_set_geometry" => {
+                let wid = req
+                    .get("cg_window_id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let x = req.get("x").and_then(JsonValue::as_f64);
+                let y = req.get("y").and_then(JsonValue::as_f64);
+                let width = req.get("width").and_then(JsonValue::as_f64);
+                let height = req.get("height").and_then(JsonValue::as_f64);
+                let resp = match (wid, pid, x, y, width, height) {
+                    (Some(wid), Some(pid), Some(x), Some(y), Some(w), Some(h)) => {
+                        match provider.ax_set_geometry(wid, pid, x, y, w, h) {
+                            Ok(()) => "{\"ok\":true}".to_string(),
+                            Err(e) => encode_err_json(&e),
+                        }
+                    }
+                    _ => encode_err_json("ax_set_geometry missing fields"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_set_minimized" => {
+                let wid = req
+                    .get("cg_window_id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let minimized = req.get("minimized").and_then(JsonValue::as_bool);
+                let resp = match (wid, pid, minimized) {
+                    (Some(wid), Some(pid), Some(minimized)) => {
+                        match provider.ax_set_minimized(wid, pid, minimized) {
+                            Ok(()) => "{\"ok\":true}".to_string(),
+                            Err(e) => encode_err_json(&e),
+                        }
+                    }
+                    _ => encode_err_json("ax_set_minimized missing fields"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_raise_and_focus" => {
+                let wid = req
+                    .get("cg_window_id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let resp = match (wid, pid) {
+                    (Some(wid), Some(pid)) => match provider.ax_raise_and_focus(wid, pid) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    _ => encode_err_json("ax_raise_and_focus missing fields"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_close_window" => {
+                let wid = req
+                    .get("cg_window_id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let resp = match (wid, pid) {
+                    (Some(wid), Some(pid)) => match provider.ax_close_window(wid, pid) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    _ => encode_err_json("ax_close_window missing fields"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_window_crop_top" => {
+                let wid = req
+                    .get("cg_window_id")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let resp = match (wid, pid) {
+                    (Some(wid), Some(pid)) => match provider.ax_window_crop_top(wid, pid) {
+                        Ok(crop_top) => format!(
+                            "{{\"ok\":true,\"crop_top\":{}}}",
+                            json_f64(crop_top, 0.0)
+                        ),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    _ => encode_err_json("ax_window_crop_top missing fields"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_watch_pid" => {
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let resp = match pid {
+                    Some(pid) => match provider.ax_watch_pid(pid) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    None => encode_err_json("ax_watch_pid missing host_pid"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_unwatch_pid" => {
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let resp = match pid {
+                    Some(pid) => match provider.ax_unwatch_pid(pid) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    None => encode_err_json("ax_unwatch_pid missing host_pid"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_subscribe" => {
+                if ax_sub_id.is_none() {
+                    match ax_hub.subscribe(Arc::clone(&writer)) {
+                        Ok(id) => {
+                            ax_sub_id = Some(id);
+                            if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if write_json_line(&writer, &encode_err_json(&e)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                } else if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                    break;
+                }
+            }
+            "ax_unsubscribe" => {
+                if let Some(id) = ax_sub_id.take() {
+                    ax_hub.unsubscribe(id);
+                }
+                if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                    break;
+                }
+            }
+            "ax_get_menubar" => {
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let resp = match pid {
+                    Some(pid) => match provider.ax_get_menubar(pid) {
+                        Ok(items) => encode_menubar_reply_json(&items),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    None => encode_err_json("ax_get_menubar missing host_pid"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_press_menu_item" => {
+                let pid = req
+                    .get("host_pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let path = decode_u32_array(req.get("path"));
+                let resp = match pid {
+                    Some(pid) if !path.is_empty() => match provider.ax_press_menu_item(pid, &path) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    _ => encode_err_json("ax_press_menu_item missing host_pid or path"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_list_running_apps" => {
+                let resp = match provider.ax_list_running_apps() {
+                    Ok(apps) => encode_running_apps_reply_json(&apps),
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_quit_app" => {
+                let pid = req
+                    .get("pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok());
+                let force = req
+                    .get("force")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let resp = match pid {
+                    Some(pid) => match provider.ax_quit_app(pid, force) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    None => encode_err_json("ax_quit_app missing pid"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "ax_reopen_app" => {
+                let bundle_id = req.get("bundle_id").and_then(JsonValue::as_str);
+                let resp = match bundle_id {
+                    Some(b) if !b.is_empty() => match provider.ax_reopen_app(b) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    _ => encode_err_json("ax_reopen_app missing bundle_id"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "camera_permission" => {
+                let state = provider.camera_permission();
+                let resp = format!(
+                    "{{\"ok\":true,\"state\":{},\"granted\":{}}}",
+                    json_escape(state.as_str()),
+                    state.is_granted(),
+                );
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "camera_list" => {
+                let resp = match provider.camera_list() {
+                    Ok(devices) => encode_camera_list_reply_json(&devices),
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "camera_start" => {
+                let device_id = req
+                    .get("device_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let width = req
+                    .get("width")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(1280);
+                let height = req
+                    .get("height")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(720);
+                let fps = req
+                    .get("fps")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(30);
+                let resp = match provider.camera_start(device_id, width, height, fps) {
+                    Ok(info) => {
+                        active_cameras.push(info.session_id.clone());
+                        format!(
+                            "{{\"ok\":true,\"status\":\"active\",\"session_id\":{},\"device_id\":{},\"shm_path\":{},\"width\":{},\"height\":{},\"fps\":{},\"pixel_format\":{},\"slots\":{},\"slot_bytes\":{}}}",
+                            json_escape(&info.session_id),
+                            json_escape(&info.device_id),
+                            json_escape(&info.shm_path),
+                            info.width,
+                            info.height,
+                            info.fps,
+                            json_escape(info.pixel_format.as_str()),
+                            info.slots,
+                            info.slot_bytes,
+                        )
+                    }
+                    Err(err) => encode_camera_err_json(&err),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "camera_stop" => {
+                if let Some(session_id) = req
+                    .get("session_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    provider.camera_stop(session_id);
+                    active_cameras.retain(|s| s != session_id);
+                } else {
+                    for sid in active_cameras.drain(..) {
+                        provider.camera_stop(&sid);
+                    }
+                }
+                if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                    break;
+                }
+            }
+            "tcc_permissions_status" => {
+                let st = provider.tcc_permissions_status();
+                let resp = encode_tcc_permissions_reply_json(&st);
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "tcc_open_settings" => {
+                let permission = req.get("permission").and_then(JsonValue::as_str);
+                let resp = match permission {
+                    Some(p) if is_valid_tcc_permission(p) => match provider.tcc_open_settings(p) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    Some(p) => encode_err_json(&format!("unknown tcc permission: {p}")),
+                    None => encode_err_json("tcc_open_settings missing permission"),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "virtual_display_ensure" => {
+                let info = provider.virtual_display_ensure();
+                let resp = encode_virtual_display_reply_json(info);
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "virtual_display_release" => {
+                provider.virtual_display_release();
+                if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                    break;
+                }
+            }
+            "frontmost_app" => {
+                let info = provider.frontmost_app();
+                let resp = encode_frontmost_app_reply_json(info.as_ref());
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "activate_face_for_target" => {
+                let target = req
+                    .get("target")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("auto");
+                let resp = match provider.activate_face_for_target(target) {
+                    Ok(activated) => format!("{{\"ok\":true,\"activated\":{activated}}}"),
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "activate_app" => {
+                let pid = req
+                    .get("pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .filter(|&p| p > 0);
+                let bundle_id = req
+                    .get("bundle_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let resp = if pid.is_none() && bundle_id.is_none() {
+                    encode_err_json("activate_app requires pid or bundle_id")
+                } else {
+                    match provider.activate_app(pid, bundle_id) {
+                        Ok(activated) => format!("{{\"ok\":true,\"activated\":{activated}}}"),
+                        Err(e) => encode_err_json(&e),
+                    }
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "set_focus_sync_hosted_pid" => {
+                let pid = req
+                    .get("pid")
+                    .and_then(JsonValue::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(0);
+                let target = req
+                    .get("target")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let resp = match provider.set_focus_sync_hosted_pid(pid, target) {
+                    Ok(()) => format!("{{\"ok\":true,\"pid\":{pid}}}"),
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
             "shutdown" => {
                 let _ = write_json_line(&writer, "{\"ok\":true}");
                 if let Some(ref sd) = shutdown {
@@ -1227,8 +2952,14 @@ fn handle_sidecar_connection<P: SidecarProvider>(
     if let Some(id) = loc_sub_id.take() {
         loc_hub.unsubscribe(id);
     }
+    if let Some(id) = ax_sub_id.take() {
+        ax_hub.unsubscribe(id);
+    }
     for wid in active_captures.drain(..) {
         provider.stop_capture(wid);
+    }
+    for sid in active_cameras.drain(..) {
+        provider.camera_stop(&sid);
     }
 }
 
@@ -1392,6 +3123,7 @@ fn run_accept_loop<P: SidecarProvider>(
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let loc_hub = Arc::new(LocationHub::new(Arc::clone(&provider)));
+    let ax_hub = Arc::new(AxEventHub::new(Arc::clone(&provider)));
 
     #[cfg(target_os = "macos")]
     let vnode_watcher = match socket_path {
@@ -1399,6 +3131,7 @@ fn run_accept_loop<P: SidecarProvider>(
             Ok(w) => Some(w),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 loc_hub.stop_all();
+                ax_hub.stop_all();
                 return Ok(());
             }
             Err(e) => {
@@ -1453,14 +3186,16 @@ fn run_accept_loop<P: SidecarProvider>(
                         let _ = stream.set_nonblocking(false);
                         let prov = Arc::clone(&provider);
                         let hub = Arc::clone(&loc_hub);
+                        let axh = Arc::clone(&ax_hub);
                         let sd = shutdown_handle.clone();
                         let _ = thread::Builder::new()
                             .name("wc-hw-helper-conn".to_string())
-                            .spawn(move || handle_sidecar_connection(stream, prov, hub, Some(sd)));
+                            .spawn(move || handle_sidecar_connection(stream, prov, hub, axh, Some(sd)));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
                         loc_hub.stop_all();
+                        ax_hub.stop_all();
                         return Err(e);
                     }
                 }
@@ -1468,6 +3203,7 @@ fn run_accept_loop<P: SidecarProvider>(
         }
     }
     loc_hub.stop_all();
+    ax_hub.stop_all();
     Ok(())
 }
 
@@ -1544,6 +3280,49 @@ pub struct SidecarPingReply {
     pub location_auth: String,
 }
 
+/// Active streaming session guard for sidecar `camera_start`.
+///
+/// Keeps the authenticated Unix socket open for the lifetime of the stream so that
+/// either dropping the guard (sending `camera_stop`) or an abrupt client crash
+/// immediately stops the sidecar `AVCaptureSession` and turns off the macOS green LED.
+pub struct CameraSubscriptionGuard {
+    session_id: String,
+    stream: Option<UnixStream>,
+}
+
+impl CameraSubscriptionGuard {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn stop(mut self) -> io::Result<()> {
+        if let Some(mut s) = self.stream.take() {
+            let stop_req = format!(
+                "{{\"op\":\"camera_stop\",\"session_id\":{}}}\n",
+                json_escape(&self.session_id),
+            );
+            let res = s.write_all(stop_req.as_bytes()).and_then(|()| s.flush());
+            let _ = s.shutdown(Shutdown::Both);
+            return res;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CameraSubscriptionGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.stream.take() {
+            let stop_req = format!(
+                "{{\"op\":\"camera_stop\",\"session_id\":{}}}\n",
+                json_escape(&self.session_id),
+            );
+            let _ = s.write_all(stop_req.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 /// Active streaming subscription to sidecar `capture_start` frame events.
 pub struct CaptureSubscriptionGuard {
     window_id: u32,
@@ -1574,6 +3353,24 @@ impl Drop for LocationSubscriptionGuard {
     fn drop(&mut self) {
         if let Some(mut s) = self.stream.take() {
             let _ = s.write_all(b"{\"op\":\"location_stop\"}\n");
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Active streaming subscription to sidecar `ax_subscribe` Accessibility events.
+pub struct AxSubscriptionGuard {
+    stream: Option<UnixStream>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for AxSubscriptionGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.stream.take() {
+            let _ = s.write_all(b"{\"op\":\"ax_unsubscribe\"}\n");
             let _ = s.shutdown(Shutdown::Both);
         }
         if let Some(handle) = self.thread.take() {
@@ -1714,10 +3511,12 @@ impl HwSidecarClient {
         }
     }
 
-    fn rpc(&self, op: &str, timeout: Duration) -> io::Result<JsonValue> {
+    fn rpc_line(&self, req_line: &str, timeout: Duration) -> io::Result<JsonValue> {
         let mut stream = self.connect_authenticated(Some(timeout))?;
-        let req = format!("{{\"op\":{}}}\n", json_escape(op));
-        stream.write_all(req.as_bytes())?;
+        stream.write_all(req_line.as_bytes())?;
+        if !req_line.ends_with('\n') {
+            stream.write_all(b"\n")?;
+        }
         stream.flush()?;
 
         let mut reader = BufReader::new(stream);
@@ -1740,6 +3539,11 @@ impl HwSidecarClient {
             return Err(io::Error::other(msg.to_string()));
         }
         Ok(val)
+    }
+
+    fn rpc(&self, op: &str, timeout: Duration) -> io::Result<JsonValue> {
+        let req = format!("{{\"op\":{}}}\n", json_escape(op));
+        self.rpc_line(&req, timeout)
     }
 
     pub fn ping(&self) -> io::Result<SidecarPingReply> {
@@ -1986,6 +3790,482 @@ impl HwSidecarClient {
             thread: Some(handle),
         })
     }
+
+    pub fn ax_status(&self) -> io::Result<AxStatusInfo> {
+        let val = self.rpc("ax_status", RPC_TIMEOUT)?;
+        Ok(AxStatusInfo {
+            trusted: val
+                .get("trusted")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            detail: val
+                .get("detail")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+        })
+    }
+
+    pub fn ax_list_windows(
+        &self,
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<AxWindowInfo>> {
+        let req = format!(
+            "{{\"op\":\"ax_list_windows\",\"filter_pids\":{},\"filter_bundles\":{}}}\n",
+            encode_i32_array_json(filter_pids),
+            encode_str_array_json(filter_bundles),
+        );
+        let val = self.rpc_line(&req, RPC_TIMEOUT)?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("windows").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(w) = decode_ax_window_json(item) {
+                    out.push(w);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn ax_query_tracked_windows(
+        &self,
+        tracked_ids: &[u32],
+        filter_pids: &[i32],
+        filter_bundles: &[String],
+    ) -> io::Result<Vec<AxWindowInfo>> {
+        let req = format!(
+            "{{\"op\":\"ax_query_tracked_windows\",\"tracked_ids\":{},\"filter_pids\":{},\"filter_bundles\":{}}}\n",
+            encode_u32_array_json(tracked_ids),
+            encode_i32_array_json(filter_pids),
+            encode_str_array_json(filter_bundles),
+        );
+        let val = self.rpc_line(&req, RPC_TIMEOUT)?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("windows").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(w) = decode_ax_window_json(item) {
+                    out.push(w);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn ax_set_geometry(
+        &self,
+        cg_window_id: u32,
+        host_pid: i32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_set_geometry\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}\n",
+            json_f64(x, 0.0),
+            json_f64(y, 0.0),
+            json_f64(width, 1.0),
+            json_f64(height, 1.0),
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_set_minimized(
+        &self,
+        cg_window_id: u32,
+        host_pid: i32,
+        minimized: bool,
+    ) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_set_minimized\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid},\"minimized\":{minimized}}}\n"
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_raise_and_focus(&self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_raise_and_focus\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid}}}\n"
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_close_window(&self, cg_window_id: u32, host_pid: i32) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_close_window\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid}}}\n"
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_window_crop_top(&self, cg_window_id: u32, host_pid: i32) -> io::Result<f64> {
+        let req = format!(
+            "{{\"op\":\"ax_window_crop_top\",\"cg_window_id\":{cg_window_id},\"host_pid\":{host_pid}}}\n"
+        );
+        let val = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(val
+            .get("crop_top")
+            .and_then(JsonValue::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0))
+    }
+
+    pub fn ax_watch_pid(&self, host_pid: i32) -> io::Result<()> {
+        let req = format!("{{\"op\":\"ax_watch_pid\",\"host_pid\":{host_pid}}}\n");
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_unwatch_pid(&self, host_pid: i32) -> io::Result<()> {
+        let req = format!("{{\"op\":\"ax_unwatch_pid\",\"host_pid\":{host_pid}}}\n");
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_get_menubar(&self, host_pid: i32) -> io::Result<Vec<MenuNode>> {
+        let req = format!("{{\"op\":\"ax_get_menubar\",\"host_pid\":{host_pid}}}\n");
+        let val = self.rpc_line(&req, RPC_TIMEOUT)?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("items").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(node) = decode_menu_node_json(item) {
+                    out.push(node);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn ax_press_menu_item(&self, host_pid: i32, path: &[u32]) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_press_menu_item\",\"host_pid\":{host_pid},\"path\":{}}}\n",
+            encode_u32_array_json(path),
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+        let val = self.rpc("ax_list_running_apps", RPC_TIMEOUT)?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("apps").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(app) = decode_running_app_json(item) {
+                    out.push(app);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn ax_quit_app(&self, pid: i32, force: bool) -> io::Result<()> {
+        let req = format!("{{\"op\":\"ax_quit_app\",\"pid\":{pid},\"force\":{force}}}\n");
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn ax_reopen_app(&self, bundle_id: &str) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"ax_reopen_app\",\"bundle_id\":{}}}\n",
+            json_escape(bundle_id),
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn camera_permission(&self) -> io::Result<TccPermissionState> {
+        let val = self.rpc("camera_permission", RPC_TIMEOUT)?;
+        let state = val
+            .get("state")
+            .and_then(JsonValue::as_str)
+            .map(TccPermissionState::parse)
+            .unwrap_or_else(|| {
+                if val
+                    .get("granted")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false)
+                {
+                    TccPermissionState::Granted
+                } else {
+                    TccPermissionState::Unknown
+                }
+            });
+        Ok(state)
+    }
+
+    pub fn camera_list(&self) -> io::Result<Vec<CameraDevice>> {
+        let val = self.rpc("camera_list", RPC_TIMEOUT)?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("devices").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(dev) = decode_camera_device_json(item) {
+                    out.push(dev);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn camera_start(
+        &self,
+        device_id: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> io::Result<(CameraSessionInfo, CameraSubscriptionGuard)> {
+        let mut stream = self.connect_authenticated(Some(RPC_TIMEOUT))?;
+        let req = format!(
+            "{{\"op\":\"camera_start\",\"device_id\":{},\"width\":{width},\"height\":{height},\"fps\":{fps}}}\n",
+            json_escape(device_id),
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+
+        let read_stream = stream.try_clone()?;
+        let mut reader = BufReader::new(read_stream);
+        let mut ack_line = String::new();
+        let n = reader.read_line(&mut ack_line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sidecar closed before camera_start ack",
+            ));
+        }
+        let ack = mini_json::parse(ack_line.trim()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid camera_start ack")
+        })?;
+        if ack.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            let status = ack
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("failed");
+            let msg = ack
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("camera_start rejected");
+            let kind = match status {
+                "permission_denied" => io::ErrorKind::PermissionDenied,
+                "not_found" => io::ErrorKind::NotFound,
+                _ => io::ErrorKind::Other,
+            };
+            return Err(io::Error::new(kind, msg.to_string()));
+        }
+
+        let session_id = ack
+            .get("session_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "camera_start missing session_id")
+            })?
+            .to_string();
+        let resolved_device_id = ack
+            .get("device_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(device_id)
+            .to_string();
+        let shm_path = ack
+            .get("shm_path")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "camera_start missing shm_path")
+            })?
+            .to_string();
+        let out_width = ack
+            .get("width")
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(width);
+        let out_height = ack
+            .get("height")
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(height);
+        let out_fps = ack
+            .get("fps")
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(fps);
+        let pixel_format = ack
+            .get("pixel_format")
+            .and_then(JsonValue::as_str)
+            .and_then(CameraPixelFormat::parse)
+            .unwrap_or(CameraPixelFormat::Bgra32);
+        let slots = ack
+            .get("slots")
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(CAMERA_SHM_SLOTS);
+        let slot_bytes = ack
+            .get("slot_bytes")
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+
+        stream.set_write_timeout(Some(RPC_TIMEOUT))?;
+        let info = CameraSessionInfo {
+            session_id: session_id.clone(),
+            device_id: resolved_device_id,
+            shm_path,
+            width: out_width,
+            height: out_height,
+            fps: out_fps,
+            pixel_format,
+            slots,
+            slot_bytes,
+        };
+        Ok((
+            info,
+            CameraSubscriptionGuard {
+                session_id,
+                stream: Some(stream),
+            },
+        ))
+    }
+
+    pub fn camera_stop(&self, session_id: &str) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"camera_stop\",\"session_id\":{}}}\n",
+            json_escape(session_id),
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn tcc_permissions_status(&self) -> io::Result<TccPermissionsStatus> {
+        let val = self.rpc("tcc_permissions_status", RPC_TIMEOUT)?;
+        decode_tcc_permissions_status_json(&val).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing tcc_permissions_status fields",
+            )
+        })
+    }
+
+    pub fn tcc_open_settings(&self, permission: &str) -> io::Result<()> {
+        let req = format!(
+            "{{\"op\":\"tcc_open_settings\",\"permission\":{}}}\n",
+            json_escape(permission),
+        );
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn virtual_display_ensure(&self) -> io::Result<Option<VirtualDisplayInfo>> {
+        let val = self.rpc("virtual_display_ensure", RPC_TIMEOUT)?;
+        Ok(decode_virtual_display_reply_json(&val))
+    }
+
+    pub fn virtual_display_release(&self) -> io::Result<()> {
+        let _ = self.rpc("virtual_display_release", RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn frontmost_app(&self) -> io::Result<Option<FrontmostAppInfo>> {
+        let val = self.rpc("frontmost_app", RPC_TIMEOUT)?;
+        Ok(decode_frontmost_app_reply_json(&val))
+    }
+
+    pub fn activate_face_for_target(&self, target: &str) -> io::Result<bool> {
+        let req = format!(
+            "{{\"op\":\"activate_face_for_target\",\"target\":{}}}\n",
+            json_escape(target),
+        );
+        let val = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(val
+            .get("activated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false))
+    }
+
+    pub fn activate_app(&self, pid: Option<i32>, bundle_id: Option<&str>) -> io::Result<bool> {
+        let mut fields = String::from("\"op\":\"activate_app\"");
+        if let Some(p) = pid.filter(|&p| p > 0) {
+            let _ = write!(fields, ",\"pid\":{p}");
+        }
+        if let Some(b) = bundle_id.filter(|s| !s.trim().is_empty()) {
+            let _ = write!(fields, ",\"bundle_id\":{}", json_escape(b));
+        }
+        let req = format!("{{{fields}}}\n");
+        let val = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(val
+            .get("activated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false))
+    }
+
+    pub fn set_focus_sync_hosted_pid(&self, pid: i32, target: Option<&str>) -> io::Result<()> {
+        let req = match target.filter(|s| !s.trim().is_empty()) {
+            Some(t) => format!(
+                "{{\"op\":\"set_focus_sync_hosted_pid\",\"pid\":{pid},\"target\":{}}}\n",
+                json_escape(t),
+            ),
+            None => format!("{{\"op\":\"set_focus_sync_hosted_pid\",\"pid\":{pid}}}\n"),
+        };
+        let _ = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn subscribe_ax(
+        &self,
+        tx: mpsc::Sender<AxStreamEvent>,
+    ) -> io::Result<AxSubscriptionGuard> {
+        let mut stream = self.connect_authenticated(Some(RPC_TIMEOUT))?;
+        stream.write_all(b"{\"op\":\"ax_subscribe\"}\n")?;
+        stream.flush()?;
+
+        let read_stream = stream.try_clone()?;
+        let mut reader = BufReader::new(read_stream);
+        let mut ack_line = String::new();
+        let n = reader.read_line(&mut ack_line)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sidecar closed before ax_subscribe ack",
+            ));
+        }
+        let ack = mini_json::parse(ack_line.trim()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid ax_subscribe ack")
+        })?;
+        if ack.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+            let msg = ack
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("ax_subscribe rejected");
+            return Err(io::Error::other(msg.to_string()));
+        }
+
+        // Remove read timeout for 0% idle CPU streaming.
+        reader.get_ref().set_read_timeout(None)?;
+        stream.set_write_timeout(Some(RPC_TIMEOUT))?;
+
+        let handle = thread::Builder::new()
+            .name("wc-sidecar-ax-rx".to_string())
+            .spawn(move || {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some(val) = mini_json::parse(line.trim())
+                                && let Some(ev) = decode_ax_event_json(&val)
+                                && tx.send(ev).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        Ok(AxSubscriptionGuard {
+            stream: Some(stream),
+            thread: Some(handle),
+        })
+    }
 }
 
 // -------------------------------------------- Sidecar-backed host wrappers ---
@@ -1995,18 +4275,22 @@ impl HwSidecarClient {
 pub fn merge_sidecar_wifi_reading(
     mut base: WifiState,
     cw: &CwInterfaceReading,
-    scan_aps: Vec<AccessPointInfo>,
+    mut scan_aps: Vec<AccessPointInfo>,
 ) -> WifiState {
     if !is_redacted_wifi_value(&cw.hw_address) {
         base.hw_address = cw.hw_address.to_ascii_uppercase();
     }
     base.wireless_enabled = cw.power_on;
 
+    for ap in &mut scan_aps {
+        ap.bssid = ap.bssid.to_ascii_uppercase();
+    }
+
     let clean_ssid = cw
         .ssid
         .as_deref()
         .map(str::trim)
-        .filter(|s| !is_redacted_wifi_value(s))
+        .filter(|s| !is_redacted_wifi_value(s) && !is_synthetic_fallback_ssid(s))
         .map(str::to_string);
     let clean_bssid = cw
         .bssid
@@ -2014,6 +4298,20 @@ pub fn merge_sidecar_wifi_reading(
         .map(str::trim)
         .filter(|s| !is_redacted_wifi_value(s))
         .map(|s| s.to_ascii_uppercase());
+
+    let sidecar_has_valid_reading = !cw.power_on || clean_ssid.is_some() || !scan_aps.is_empty();
+    if sidecar_has_valid_reading {
+        base.saved_profiles
+            .retain(|p| !is_synthetic_fallback_ssid(&p.ssid));
+        base.access_points
+            .retain(|ap| !is_synthetic_fallback_ssid(&ap.ssid));
+    }
+
+    for profile in &mut base.saved_profiles {
+        if let Some(ap) = scan_aps.iter().find(|ap| ap.ssid == profile.ssid) {
+            profile.security = ap.security;
+        }
+    }
 
     let is_associated = cw.power_on
         && (clean_ssid.is_some()
@@ -2034,7 +4332,7 @@ pub fn merge_sidecar_wifi_reading(
                     base.active_bssid
                         .as_deref()
                         .filter(|b| !is_redacted_wifi_value(b))
-                        .map(str::to_string)
+                        .map(|b| b.to_ascii_uppercase())
                 })
                 .unwrap_or_else(|| synthetic_bssid(&format!("active:{bsd}:{ssid}")));
             let rssi = if cw.rssi_dbm != 0 { cw.rssi_dbm } else { -55 };
@@ -2052,7 +4350,9 @@ pub fn merge_sidecar_wifi_reading(
                 bitrate,
                 cw.security,
             );
-            if !base.saved_profiles.iter().any(|p| p.ssid == ssid) {
+            if let Some(existing) = base.saved_profiles.iter_mut().find(|p| p.ssid == ssid) {
+                existing.security = cw.security;
+            } else {
                 base.saved_profiles
                     .push(SavedProfile::new(ssid.clone(), cw.security));
             }
@@ -2067,13 +4367,124 @@ pub fn merge_sidecar_wifi_reading(
         base.bitrate_kbps = 0;
     }
 
+    let has_live_scan = !scan_aps.is_empty();
     base.access_points = if cw.power_on {
-        merge_scan_access_points(scan_aps, &base.access_points, active_ap.as_ref())
+        let fallback_aps: &[AccessPointInfo] = if has_live_scan {
+            &[]
+        } else {
+            &base.access_points
+        };
+        merge_scan_access_points(scan_aps, fallback_aps, active_ap.as_ref())
     } else {
         Vec::new()
     };
     base.recompute_derived_states();
     base
+}
+
+fn is_redacted_or_synthetic_ssid(ssid: &str) -> bool {
+    is_redacted_wifi_value(ssid)
+        || is_synthetic_fallback_ssid(ssid)
+        || ssid.starts_with("Hidden/Redacted Wi-Fi")
+}
+
+/// Filter and re-merge a fallback [`WifiEvent`] through the live sidecar snapshot so
+/// redacted/synthetic CLI labels never overwrite unredacted sidecar state.
+fn filter_sidecar_wifi_event<F: WifiBackend>(
+    client: &HwSidecarClient,
+    fallback: &F,
+    event: WifiEvent,
+) -> Option<WifiEvent> {
+    match event {
+        WifiEvent::StateChanged(base_state) => match client.wifi_snapshot() {
+            Ok((cw, aps)) => {
+                let base_was_synthetic = base_state
+                    .active_ssid
+                    .as_deref()
+                    .is_some_and(is_redacted_or_synthetic_ssid);
+                let merged = merge_sidecar_wifi_reading(*base_state, &cw, aps);
+                if base_was_synthetic
+                    && merged
+                        .active_ssid
+                        .as_deref()
+                        .is_some_and(is_redacted_or_synthetic_ssid)
+                {
+                    return None;
+                }
+                Some(WifiEvent::StateChanged(Box::new(merged)))
+            }
+            Err(_) => Some(WifiEvent::StateChanged(base_state)),
+        },
+        WifiEvent::ScanCompleted(fallback_aps) => match client.wifi_snapshot() {
+            Ok((cw, aps)) => {
+                let had_fallback_aps = !fallback_aps.is_empty();
+                let mut base = fallback.snapshot();
+                base.access_points = fallback_aps;
+                let mut merged = merge_sidecar_wifi_reading(base, &cw, aps);
+                merged
+                    .access_points
+                    .retain(|ap| !is_redacted_or_synthetic_ssid(&ap.ssid));
+                if cw.power_on && had_fallback_aps && merged.access_points.is_empty() {
+                    return None;
+                }
+                Some(WifiEvent::ScanCompleted(merged.access_points))
+            }
+            Err(_) => Some(WifiEvent::ScanCompleted(fallback_aps)),
+        },
+        WifiEvent::SsidChanged(fallback_ssid) => match client.wifi_snapshot() {
+            Ok((cw, _)) => {
+                if !cw.power_on {
+                    return Some(WifiEvent::SsidChanged(None));
+                }
+                if let Some(real_ssid) = cw
+                    .ssid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !is_redacted_or_synthetic_ssid(s))
+                {
+                    return Some(WifiEvent::SsidChanged(Some(real_ssid.to_string())));
+                }
+                if fallback_ssid
+                    .as_deref()
+                    .is_some_and(is_redacted_or_synthetic_ssid)
+                {
+                    return None;
+                }
+                Some(WifiEvent::SsidChanged(fallback_ssid))
+            }
+            Err(_) => Some(WifiEvent::SsidChanged(fallback_ssid)),
+        },
+        WifiEvent::BssidChanged(fallback_bssid) => match client.wifi_snapshot() {
+            Ok((cw, _)) => {
+                if !cw.power_on {
+                    return Some(WifiEvent::BssidChanged(None));
+                }
+                if let Some(real_bssid) = cw
+                    .bssid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !is_redacted_wifi_value(b))
+                {
+                    return Some(WifiEvent::BssidChanged(Some(
+                        real_bssid.to_ascii_uppercase(),
+                    )));
+                }
+                if fallback_bssid
+                    .as_deref()
+                    .is_some_and(is_redacted_wifi_value)
+                {
+                    return None;
+                }
+                Some(WifiEvent::BssidChanged(
+                    fallback_bssid.map(|b| b.to_ascii_uppercase()),
+                ))
+            }
+            Err(_) => Some(WifiEvent::BssidChanged(fallback_bssid)),
+        },
+        other @ (WifiEvent::PowerChanged(_)
+        | WifiEvent::LinkQualityChanged { .. }
+        | WifiEvent::ConnectivityChanged { .. }) => Some(other),
+    }
 }
 
 /// [`WifiBackend`] wrapper that queries [`HwSidecarClient`] for unredacted SSIDs/RSSIs
@@ -2087,6 +4498,12 @@ pub struct SidecarWifiBackend<F: WifiBackend + 'static> {
 
 impl<F: WifiBackend + 'static> SidecarWifiBackend<F> {
     pub fn new(fallback: Arc<F>, client: Arc<HwSidecarClient>) -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(macos) = (&*fallback as &dyn std::any::Any)
+            .downcast_ref::<crate::hw_wifi::macos::MacOsWifiBackend>()
+        {
+            macos.set_sidecar_active(true);
+        }
         Self {
             fallback,
             client,
@@ -2094,15 +4511,19 @@ impl<F: WifiBackend + 'static> SidecarWifiBackend<F> {
             scan_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    fn merge_with_sidecar(&self, base: WifiState) -> WifiState {
+        match self.client.wifi_snapshot() {
+            Ok((cw, aps)) => merge_sidecar_wifi_reading(base, &cw, aps),
+            Err(_) => base,
+        }
+    }
 }
 
 impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
     fn snapshot(&self) -> WifiState {
         let base = self.fallback.snapshot();
-        match self.client.wifi_snapshot() {
-            Ok((cw, aps)) => merge_sidecar_wifi_reading(base, &cw, aps),
-            Err(_) => base,
-        }
+        self.merge_with_sidecar(base)
     }
 
     fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
@@ -2158,19 +4579,42 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
     }
 
     fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
-        self.fallback.set_wireless_enabled(enabled)
+        let actual = self.fallback.set_wireless_enabled(enabled)?;
+        if let Ok((cw, aps)) = self.client.wifi_snapshot()
+            && cw.power_on == actual
+        {
+            let merged = merge_sidecar_wifi_reading(self.fallback.snapshot(), &cw, aps);
+            let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain(|tx| {
+                tx.send(WifiEvent::StateChanged(Box::new(merged.clone())))
+                    .is_ok()
+            });
+        }
+        Ok(actual)
     }
 
     fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError> {
-        self.fallback.associate(ssid, password)
+        let state = self.fallback.associate(ssid, password)?;
+        Ok(self.merge_with_sidecar(state))
     }
 
     fn disassociate(&self) -> Result<WifiState, WifiError> {
-        self.fallback.disassociate()
+        let state = self.fallback.disassociate()?;
+        Ok(self.merge_with_sidecar(state))
     }
 
     fn saved_profiles(&self) -> Vec<SavedProfile> {
-        self.fallback.saved_profiles()
+        let profiles = self.fallback.saved_profiles();
+        match self.client.wifi_snapshot() {
+            Ok((cw, aps)) => {
+                let base = WifiState {
+                    saved_profiles: profiles,
+                    ..WifiState::default()
+                };
+                merge_sidecar_wifi_reading(base, &cw, aps).saved_profiles
+            }
+            Err(_) => profiles,
+        }
     }
 
     fn check_connectivity(&self) -> NetworkConnectivity {
@@ -2182,7 +4626,36 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(tx.clone());
-        self.fallback.start_observing(tx)
+        let (inner_tx, inner_rx) = mpsc::channel::<WifiEvent>();
+        let fallback_guard = self.fallback.start_observing(inner_tx)?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop_flag);
+        let client = Arc::clone(&self.client);
+        let fallback = Arc::clone(&self.fallback);
+        thread::Builder::new()
+            .name("wc-sidecar-wifi-obs".to_string())
+            .spawn(move || {
+                while let Ok(evt) = inner_rx.recv() {
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(clean_evt) =
+                        filter_sidecar_wifi_event(&client, fallback.as_ref(), evt)
+                    else {
+                        continue;
+                    };
+                    if tx.send(clean_evt).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| WifiError::Backend(format!("spawn sidecar wifi observer: {e}")))?;
+        Ok(WifiObserverGuard::new(
+            stop_flag,
+            Box::new(move || {
+                drop(fallback_guard);
+            }),
+        ))
     }
 }
 
@@ -2719,5 +5192,1285 @@ mod tests {
         shutdown.shutdown();
         join.join().unwrap().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_ax_protocol_roundtrip_serves_rpcs_and_streaming_events() {
+        struct AxTestProvider {
+            inner: TestProvider,
+            windows: Mutex<Vec<AxWindowInfo>>,
+            watched_pids: Mutex<Vec<i32>>,
+            events_tx: Mutex<Option<mpsc::Sender<AxStreamEvent>>>,
+            events_stopped: AtomicBool,
+            actions: Mutex<Vec<String>>,
+        }
+
+        impl SidecarProvider for AxTestProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_snapshot()
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_scan()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location();
+            }
+            fn ax_status(&self) -> AxStatusInfo {
+                AxStatusInfo {
+                    trusted: true,
+                    detail: "AXIsProcessTrusted() == true (WaycomposeHardwareHelper.app)"
+                        .to_string(),
+                }
+            }
+            fn ax_list_windows(
+                &self,
+                filter_pids: &[i32],
+                filter_bundles: &[String],
+            ) -> Result<Vec<AxWindowInfo>, String> {
+                let wins = self.windows.lock().unwrap();
+                Ok(wins
+                    .iter()
+                    .filter(|w| {
+                        let pid_ok = filter_pids.is_empty() || filter_pids.contains(&w.host_pid);
+                        let bundle_ok = filter_bundles.is_empty()
+                            || filter_bundles.iter().any(|b| b == &w.bundle_id);
+                        pid_ok && bundle_ok
+                    })
+                    .cloned()
+                    .collect())
+            }
+            fn ax_set_geometry(
+                &self,
+                cg_window_id: u32,
+                host_pid: i32,
+                x: f64,
+                y: f64,
+                width: f64,
+                height: f64,
+            ) -> Result<(), String> {
+                self.actions.lock().unwrap().push(format!(
+                    "geom:{cg_window_id}:{host_pid}:{x}:{y}:{width}:{height}"
+                ));
+                Ok(())
+            }
+            fn ax_set_minimized(
+                &self,
+                cg_window_id: u32,
+                host_pid: i32,
+                minimized: bool,
+            ) -> Result<(), String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("min:{cg_window_id}:{host_pid}:{minimized}"));
+                Ok(())
+            }
+            fn ax_raise_and_focus(&self, cg_window_id: u32, host_pid: i32) -> Result<(), String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("raise:{cg_window_id}:{host_pid}"));
+                Ok(())
+            }
+            fn ax_close_window(&self, cg_window_id: u32, host_pid: i32) -> Result<(), String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("close:{cg_window_id}:{host_pid}"));
+                Ok(())
+            }
+            fn ax_window_crop_top(&self, cg_window_id: u32, _host_pid: i32) -> Result<f64, String> {
+                Ok(if cg_window_id == 101 { 38.0 } else { 0.0 })
+            }
+            fn ax_watch_pid(&self, host_pid: i32) -> Result<(), String> {
+                self.watched_pids.lock().unwrap().push(host_pid);
+                Ok(())
+            }
+            fn ax_unwatch_pid(&self, host_pid: i32) -> Result<(), String> {
+                self.watched_pids.lock().unwrap().retain(|&p| p != host_pid);
+                Ok(())
+            }
+            fn ax_start_events(&self, tx: mpsc::Sender<AxStreamEvent>) -> Result<(), String> {
+                self.events_stopped.store(false, Ordering::Release);
+                *self.events_tx.lock().unwrap() = Some(tx);
+                Ok(())
+            }
+            fn ax_stop_events(&self) {
+                self.events_stopped.store(true, Ordering::Release);
+                *self.events_tx.lock().unwrap() = None;
+            }
+        }
+
+        let sample_win = AxWindowInfo {
+            cg_window_id: 101,
+            host_pid: 4242,
+            bundle_id: "com.apple.Safari".to_string(),
+            title: "Example — Safari".to_string(),
+            x: 100.0,
+            y: 120.0,
+            width: 1024.0,
+            height: 768.0,
+            crop_top: 38.0,
+            on_screen: true,
+            minimized: false,
+            active: true,
+        };
+        let sock_path = temp_sock_path("ax-roundtrip");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let provider = Arc::new(AxTestProvider {
+            inner: TestProvider { loc: loc_mock },
+            windows: Mutex::new(vec![sample_win.clone()]),
+            watched_pids: Mutex::new(Vec::new()),
+            events_tx: Mutex::new(None),
+            events_stopped: AtomicBool::new(false),
+            actions: Mutex::new(Vec::new()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        let st = client.ax_status().unwrap();
+        assert!(st.trusted);
+        assert!(st.detail.contains("WaycomposeHardwareHelper.app"));
+
+        let listed = client
+            .ax_list_windows(&[4242], &["com.apple.Safari".to_string()])
+            .unwrap();
+        assert_eq!(listed, vec![sample_win.clone()]);
+        let tracked = client.ax_query_tracked_windows(&[101], &[], &[]).unwrap();
+        assert_eq!(tracked, vec![sample_win.clone()]);
+
+        client
+            .ax_set_geometry(101, 4242, 10.0, 20.0, 800.0, 600.0)
+            .unwrap();
+        client.ax_set_minimized(101, 4242, true).unwrap();
+        client.ax_raise_and_focus(101, 4242).unwrap();
+        client.ax_close_window(101, 4242).unwrap();
+        assert!((client.ax_window_crop_top(101, 4242).unwrap() - 38.0).abs() < 1e-6);
+        client.ax_watch_pid(4242).unwrap();
+        assert_eq!(*provider.watched_pids.lock().unwrap(), vec![4242]);
+        client.ax_unwatch_pid(4242).unwrap();
+        assert!(provider.watched_pids.lock().unwrap().is_empty());
+
+        let (tx, rx) = mpsc::channel();
+        let sub = client.subscribe_ax(tx).unwrap();
+        let events_to_send = vec![
+            AxStreamEvent::WindowMoved {
+                cg_window_id: 101,
+                host_pid: 4242,
+                x: 50.0,
+                y: 60.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            AxStreamEvent::WindowResized {
+                cg_window_id: 101,
+                host_pid: 4242,
+                x: 50.0,
+                y: 60.0,
+                width: 900.0,
+                height: 700.0,
+                crop_top: 38.0,
+            },
+            AxStreamEvent::WindowMiniaturized {
+                cg_window_id: 101,
+                host_pid: 4242,
+                minimized: true,
+            },
+            AxStreamEvent::WindowTitleChanged {
+                cg_window_id: 101,
+                host_pid: 4242,
+                title: "Updated".to_string(),
+            },
+            AxStreamEvent::FocusedWindowChanged {
+                cg_window_id: Some(101),
+                host_pid: 4242,
+            },
+            AxStreamEvent::WindowCreated {
+                info: sample_win.clone(),
+            },
+            AxStreamEvent::WindowDestroyed {
+                cg_window_id: 101,
+                host_pid: 4242,
+            },
+            AxStreamEvent::AppLaunched {
+                host_pid: 4242,
+                bundle_id: "com.apple.Safari".to_string(),
+            },
+            AxStreamEvent::AppActivated {
+                host_pid: 4242,
+                bundle_id: "com.apple.Safari".to_string(),
+            },
+            AxStreamEvent::AppTerminated {
+                host_pid: 4242,
+                bundle_id: "com.apple.Safari".to_string(),
+            },
+        ];
+        {
+            let guard = provider.events_tx.lock().unwrap();
+            let sender = guard.as_ref().expect("ax_start_events must install sender");
+            for ev in &events_to_send {
+                sender.send(ev.clone()).unwrap();
+            }
+        }
+        for expected in &events_to_send {
+            let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(&got, expected);
+        }
+
+        drop(sub);
+        for _ in 0..40 {
+            if provider.events_stopped.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(provider.events_stopped.load(Ordering::Acquire));
+
+        let actions = provider.actions.lock().unwrap().clone();
+        assert_eq!(
+            actions,
+            vec![
+                "geom:101:4242:10:20:800:600",
+                "min:101:4242:true",
+                "raise:101:4242",
+                "close:101:4242",
+            ]
+        );
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_menubar_and_running_apps_roundtrip() {
+        struct MenuAppsProvider {
+            inner: TestProvider,
+            menu_items: Mutex<Vec<MenuNode>>,
+            apps: Mutex<Vec<RunningAppInfo>>,
+            actions: Mutex<Vec<String>>,
+        }
+
+        impl SidecarProvider for MenuAppsProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_snapshot()
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_scan()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location();
+            }
+            fn ax_get_menubar(&self, host_pid: i32) -> Result<Vec<MenuNode>, String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("menubar:{host_pid}"));
+                Ok(self.menu_items.lock().unwrap().clone())
+            }
+            fn ax_press_menu_item(&self, host_pid: i32, path: &[u32]) -> Result<(), String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("press:{host_pid}:{path:?}"));
+                Ok(())
+            }
+            fn ax_list_running_apps(&self) -> Result<Vec<RunningAppInfo>, String> {
+                Ok(self.apps.lock().unwrap().clone())
+            }
+            fn ax_quit_app(&self, pid: i32, force: bool) -> Result<(), String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("quit:{pid}:{force}"));
+                Ok(())
+            }
+            fn ax_reopen_app(&self, bundle_id: &str) -> Result<(), String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("reopen:{bundle_id}"));
+                Ok(())
+            }
+        }
+
+        let sample_menu = vec![MenuNode {
+            id: 1,
+            path: vec![2],
+            label: "File".to_string(),
+            enabled: true,
+            checked: false,
+            is_separator: false,
+            shortcut: None,
+            children: vec![
+                MenuNode {
+                    id: 2,
+                    path: vec![2, 0],
+                    label: "New Window".to_string(),
+                    enabled: true,
+                    checked: false,
+                    is_separator: false,
+                    shortcut: Some("Cmd+N".to_string()),
+                    children: Vec::new(),
+                },
+                MenuNode {
+                    id: 3,
+                    path: vec![2, 1],
+                    label: String::new(),
+                    enabled: false,
+                    checked: false,
+                    is_separator: true,
+                    shortcut: None,
+                    children: Vec::new(),
+                },
+                MenuNode {
+                    id: 4,
+                    path: vec![2, 2],
+                    label: "Show Sidebar".to_string(),
+                    enabled: true,
+                    checked: true,
+                    is_separator: false,
+                    shortcut: Some("Ctrl+Cmd+S".to_string()),
+                    children: Vec::new(),
+                },
+            ],
+        }];
+        let sample_apps = vec![RunningAppInfo {
+            pid: 5150,
+            bundle_id: "com.apple.Safari".to_string(),
+            name: "Safari".to_string(),
+            bundle_path: Some("/Applications/Safari.app".to_string()),
+            active: true,
+            hidden: false,
+            window_count: 2,
+            phys_footprint_bytes: 256 * 1024 * 1024,
+            resident_bytes: 310 * 1024 * 1024,
+            compressed_swap_bytes: 18 * 1024 * 1024,
+            cpu_time_ns: 4_500_000_000,
+        }];
+
+        let sock_path = temp_sock_path("menubar-apps-roundtrip");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let provider = Arc::new(MenuAppsProvider {
+            inner: TestProvider { loc: loc_mock },
+            menu_items: Mutex::new(sample_menu.clone()),
+            apps: Mutex::new(sample_apps.clone()),
+            actions: Mutex::new(Vec::new()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        let menu = client.ax_get_menubar(5150).unwrap();
+        assert_eq!(menu, sample_menu);
+
+        client.ax_press_menu_item(5150, &[2, 0]).unwrap();
+        let apps = client.ax_list_running_apps().unwrap();
+        assert_eq!(apps, sample_apps);
+
+        client.ax_quit_app(5150, false).unwrap();
+        client.ax_quit_app(5150, true).unwrap();
+        client.ax_reopen_app("com.apple.Safari").unwrap();
+
+        assert_eq!(
+            *provider.actions.lock().unwrap(),
+            vec![
+                "menubar:5150",
+                "press:5150:[2, 0]",
+                "quit:5150:false",
+                "quit:5150:true",
+                "reopen:com.apple.Safari",
+            ]
+        );
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn merge_sidecar_wifi_reading_strips_synthetic_fallback_syncs_security_and_normalizes_bssid() {
+        let mut base = WifiState {
+            wireless_enabled: true,
+            wireless_hardware_enabled: true,
+            active_ssid: Some("Android Hotspot (en0)".to_string()),
+            active_bssid: Some("02:aa:bb:cc:dd:ee".to_string()),
+            access_points: vec![
+                AccessPointInfo::new(
+                    "Android Hotspot (en0)",
+                    "02:aa:bb:cc:dd:ee",
+                    -58,
+                    5180,
+                    54_000,
+                    WifiSecurity::Wpa2Psk,
+                ),
+                AccessPointInfo::new(
+                    "StaleFallbackAP",
+                    "02:11:22:33:44:55",
+                    -82,
+                    2412,
+                    54_000,
+                    WifiSecurity::Open,
+                ),
+            ],
+            saved_profiles: vec![
+                SavedProfile::new("Android Hotspot (en0)", WifiSecurity::Wpa2Psk),
+                SavedProfile::new("sirati", WifiSecurity::Wpa2Psk),
+                SavedProfile::new("NeighborNet", WifiSecurity::Wpa2Psk),
+            ],
+            ..WifiState::default()
+        };
+        base.recompute_derived_states();
+
+        let cw = CwInterfaceReading {
+            bsd_name: Some("en0".to_string()),
+            hw_address: "7c:d1:ad:72:b9:0d".to_string(),
+            power_on: true,
+            service_active: true,
+            interface_mode: 1,
+            has_wlan_channel: true,
+            channel: 36,
+            channel_band: Some(2),
+            ssid: Some("sirati".to_string()),
+            bssid: Some("aa:bb:cc:11:22:33".to_string()),
+            rssi_dbm: -51,
+            bitrate_kbps: 1_201_000,
+            security: WifiSecurity::Wpa3Sae,
+        };
+        let scan_aps = vec![
+            AccessPointInfo::new(
+                "sirati",
+                "aa:bb:cc:11:22:33",
+                -51,
+                5180,
+                1_201_000,
+                WifiSecurity::Wpa3Sae,
+            ),
+            AccessPointInfo::new(
+                "NeighborNet",
+                "dd:ee:ff:44:55:66",
+                -69,
+                2437,
+                144_400,
+                WifiSecurity::Wpa2Wpa3Transition,
+            ),
+        ];
+
+        let merged = merge_sidecar_wifi_reading(base, &cw, scan_aps);
+        assert_eq!(merged.active_ssid.as_deref(), Some("sirati"));
+        assert_eq!(merged.active_bssid.as_deref(), Some("AA:BB:CC:11:22:33"));
+        assert_eq!(merged.hw_address, "7C:D1:AD:72:B9:0D");
+
+        // Synthetic fallback labels stripped from both APs and saved profiles.
+        assert!(
+            !merged
+                .access_points
+                .iter()
+                .any(|ap| ap.ssid == "Android Hotspot (en0)")
+        );
+        assert!(
+            !merged
+                .saved_profiles
+                .iter()
+                .any(|p| p.ssid == "Android Hotspot (en0)")
+        );
+        // Non-empty sidecar scan must NOT merge stale fallback APs.
+        assert!(
+            !merged
+                .access_points
+                .iter()
+                .any(|ap| ap.ssid == "StaleFallbackAP")
+        );
+        assert_eq!(merged.access_points.len(), 2);
+        assert!(
+            merged
+                .access_points
+                .iter()
+                .any(|ap| ap.ssid == "sirati" && ap.bssid == "AA:BB:CC:11:22:33")
+        );
+        assert!(
+            merged
+                .access_points
+                .iter()
+                .any(|ap| ap.ssid == "NeighborNet" && ap.bssid == "DD:EE:FF:44:55:66")
+        );
+
+        // Existing saved profiles upgraded to match sidecar active & scanned security.
+        let sirati_profiles: Vec<_> = merged
+            .saved_profiles
+            .iter()
+            .filter(|p| p.ssid == "sirati")
+            .collect();
+        assert_eq!(sirati_profiles.len(), 1);
+        assert_eq!(sirati_profiles[0].security, WifiSecurity::Wpa3Sae);
+
+        let neighbor = merged
+            .saved_profiles
+            .iter()
+            .find(|p| p.ssid == "NeighborNet")
+            .expect("NeighborNet profile preserved");
+        assert_eq!(neighbor.security, WifiSecurity::Wpa2Wpa3Transition);
+
+        // Power-off sidecar reading also strips synthetic fallback profiles.
+        let mut off_base = WifiState {
+            saved_profiles: vec![
+                SavedProfile::new("Android Hotspot (en0)", WifiSecurity::Wpa2Psk),
+                SavedProfile::new("sirati", WifiSecurity::Wpa3Sae),
+            ],
+            ..WifiState::default()
+        };
+        off_base.recompute_derived_states();
+        let cw_off = CwInterfaceReading {
+            power_on: false,
+            ..CwInterfaceReading::default()
+        };
+        let off_merged = merge_sidecar_wifi_reading(off_base, &cw_off, Vec::new());
+        assert!(!off_merged.wireless_enabled);
+        assert!(off_merged.access_points.is_empty());
+        assert_eq!(off_merged.saved_profiles.len(), 1);
+        assert_eq!(off_merged.saved_profiles[0].ssid, "sirati");
+    }
+
+    #[test]
+    fn sidecar_wifi_start_observing_intercepts_redacted_fallback_events() {
+        struct SiratiProvider {
+            inner: TestProvider,
+            cw: Mutex<CwInterfaceReading>,
+            aps: Mutex<Vec<AccessPointInfo>>,
+        }
+
+        impl SidecarProvider for SiratiProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Ok((
+                    self.cw.lock().unwrap().clone(),
+                    self.aps.lock().unwrap().clone(),
+                ))
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.wifi_snapshot()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location();
+            }
+        }
+
+        struct InjectableFallback {
+            state: Mutex<WifiState>,
+            subscribers: Mutex<Vec<mpsc::Sender<WifiEvent>>>,
+        }
+
+        impl InjectableFallback {
+            fn emit(&self, evt: WifiEvent) {
+                self.subscribers
+                    .lock()
+                    .unwrap()
+                    .retain(|tx| tx.send(evt.clone()).is_ok());
+            }
+        }
+
+        impl WifiBackend for InjectableFallback {
+            fn snapshot(&self) -> WifiState {
+                self.state.lock().unwrap().clone()
+            }
+            fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
+                Ok(self.state.lock().unwrap().access_points.clone())
+            }
+            fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
+                self.state.lock().unwrap().wireless_enabled = enabled;
+                Ok(enabled)
+            }
+            fn associate(&self, _ssid: &str, _password: Option<&str>) -> Result<WifiState, WifiError> {
+                Ok(self.state.lock().unwrap().clone())
+            }
+            fn disassociate(&self) -> Result<WifiState, WifiError> {
+                Ok(self.state.lock().unwrap().clone())
+            }
+            fn saved_profiles(&self) -> Vec<SavedProfile> {
+                self.state.lock().unwrap().saved_profiles.clone()
+            }
+            fn check_connectivity(&self) -> NetworkConnectivity {
+                NetworkConnectivity::Full
+            }
+            fn start_observing(
+                &self,
+                tx: mpsc::Sender<WifiEvent>,
+            ) -> Result<WifiObserverGuard, WifiError> {
+                self.subscribers.lock().unwrap().push(tx);
+                Ok(WifiObserverGuard::noop())
+            }
+        }
+
+        let sock_path = temp_sock_path("wifi-obs-intercept");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let cw_sirati = CwInterfaceReading {
+            bsd_name: Some("en0".to_string()),
+            hw_address: "7c:d1:ad:72:b9:0d".to_string(),
+            power_on: true,
+            service_active: true,
+            interface_mode: 1,
+            has_wlan_channel: true,
+            channel: 36,
+            channel_band: Some(2),
+            ssid: Some("sirati".to_string()),
+            bssid: Some("aa:bb:cc:11:22:33".to_string()),
+            rssi_dbm: -52,
+            bitrate_kbps: 866_700,
+            security: WifiSecurity::Wpa3Sae,
+        };
+        let ap_sirati = AccessPointInfo::new(
+            "sirati",
+            "aa:bb:cc:11:22:33",
+            -52,
+            5180,
+            866_700,
+            WifiSecurity::Wpa3Sae,
+        );
+        let provider = Arc::new(SiratiProvider {
+            inner: TestProvider { loc: loc_mock },
+            cw: Mutex::new(cw_sirati),
+            aps: Mutex::new(vec![ap_sirati]),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let redacted_state = WifiState {
+            wireless_enabled: true,
+            wireless_hardware_enabled: true,
+            connectivity: NetworkConnectivity::Full,
+            active_ssid: Some("Android Hotspot (en0)".to_string()),
+            active_bssid: Some("02:11:22:33:44:55".to_string()),
+            access_points: vec![AccessPointInfo::new(
+                "Android Hotspot (en0)",
+                "02:11:22:33:44:55",
+                -58,
+                5180,
+                54_000,
+                WifiSecurity::Wpa2Psk,
+            )],
+            saved_profiles: vec![
+                SavedProfile::new("Android Hotspot (en0)", WifiSecurity::Wpa2Psk),
+                SavedProfile::new("sirati", WifiSecurity::Wpa2Psk),
+            ],
+            ..WifiState::default()
+        };
+        let fallback = Arc::new(InjectableFallback {
+            state: Mutex::new(redacted_state.clone()),
+            subscribers: Mutex::new(Vec::new()),
+        });
+        let client = Arc::new(HwSidecarClient::new(sock_path.clone()));
+        let wifi = SidecarWifiBackend::new(Arc::clone(&fallback), client);
+
+        let (tx, rx) = mpsc::channel();
+        let guard = wifi.start_observing(tx).unwrap();
+
+        // 1. Redacted fallback StateChanged is intercepted and emitted as clean "sirati" state.
+        fallback.emit(WifiEvent::StateChanged(Box::new(redacted_state.clone())));
+        let evt = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let WifiEvent::StateChanged(clean) = evt else {
+            panic!("expected StateChanged, got {evt:?}");
+        };
+        assert_eq!(clean.active_ssid.as_deref(), Some("sirati"));
+        assert_eq!(clean.active_bssid.as_deref(), Some("AA:BB:CC:11:22:33"));
+        assert!(
+            !clean
+                .access_points
+                .iter()
+                .any(|ap| is_synthetic_fallback_ssid(&ap.ssid))
+        );
+        assert!(
+            !clean
+                .saved_profiles
+                .iter()
+                .any(|p| is_synthetic_fallback_ssid(&p.ssid))
+        );
+        assert_eq!(
+            clean
+                .saved_profiles
+                .iter()
+                .find(|p| p.ssid == "sirati")
+                .unwrap()
+                .security,
+            WifiSecurity::Wpa3Sae
+        );
+
+        // 2. Redacted fallback SsidChanged is rewritten to "sirati".
+        fallback.emit(WifiEvent::SsidChanged(Some(
+            "Android Hotspot (en0)".to_string(),
+        )));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            WifiEvent::SsidChanged(Some("sirati".to_string()))
+        );
+
+        // 3. associate() / disassociate() re-merge sidecar snapshot so returned state is unredacted.
+        let assoc = wifi.associate("sirati", None).unwrap();
+        assert_eq!(assoc.active_ssid.as_deref(), Some("sirati"));
+        assert_eq!(assoc.active_bssid.as_deref(), Some("AA:BB:CC:11:22:33"));
+
+        // 4. When sidecar is healthy but returns no SSID, synthetic-only fallback events are dropped.
+        {
+            let mut cw = provider.cw.lock().unwrap();
+            cw.ssid = None;
+            cw.bssid = None;
+            provider.aps.lock().unwrap().clear();
+        }
+        fallback.emit(WifiEvent::SsidChanged(Some(
+            "Android Hotspot (en0)".to_string(),
+        )));
+        fallback.emit(WifiEvent::StateChanged(Box::new(redacted_state)));
+        fallback.emit(WifiEvent::PowerChanged(true));
+        // The synthetic SsidChanged and StateChanged must be dropped, so PowerChanged arrives first.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            WifiEvent::PowerChanged(true)
+        );
+
+        drop(guard);
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_tcc_permissions_status_and_open_settings_roundtrip_and_allowlist() {
+        struct TccProvider {
+            inner: TestProvider,
+            status: Mutex<TccPermissionsStatus>,
+            opened: Mutex<Vec<String>>,
+        }
+
+        impl SidecarProvider for TccProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_snapshot()
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_scan()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location()
+            }
+            fn tcc_permissions_status(&self) -> TccPermissionsStatus {
+                self.status.lock().unwrap().clone()
+            }
+            fn tcc_open_settings(&self, permission: &str) -> Result<(), String> {
+                if !is_valid_tcc_permission(permission) {
+                    return Err(format!("invalid permission {permission}"));
+                }
+                self.opened.lock().unwrap().push(permission.to_string());
+                Ok(())
+            }
+        }
+
+        let sock_path = temp_sock_path("tcc-perms");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let expected = TccPermissionsStatus {
+            accessibility: TccPermissionState::Denied,
+            screen_recording: TccPermissionState::Granted,
+            location: TccPermissionState::NotDetermined,
+            bluetooth: TccPermissionState::Unknown,
+            camera: TccPermissionState::NotDetermined,
+            helper_app_path: "/Users/test/Library/Application Support/Waycompose/WaycomposeHardwareHelper.app".to_string(),
+        };
+        let provider = Arc::new(TccProvider {
+            inner: TestProvider { loc: loc_mock },
+            status: Mutex::new(expected.clone()),
+            opened: Mutex::new(Vec::new()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        let got = client.tcc_permissions_status().unwrap();
+        assert_eq!(got, expected);
+
+        for perm in ALLOWED_TCC_PERMISSIONS {
+            client.tcc_open_settings(perm).unwrap();
+        }
+        assert_eq!(
+            *provider.opened.lock().unwrap(),
+            vec![
+                "accessibility".to_string(),
+                "screen_recording".to_string(),
+                "location".to_string(),
+                "bluetooth".to_string(),
+                "camera".to_string(),
+            ]
+        );
+
+        // Allowlist rejection for unknown permission strings & shell injection attempts.
+        let err1 = client.tcc_open_settings("microphone").unwrap_err();
+        assert!(err1.to_string().contains("unknown tcc permission"), "{err1}");
+        let err2 = client
+            .tcc_open_settings("accessibility; rm -rf /")
+            .unwrap_err();
+        assert!(err2.to_string().contains("unknown tcc permission"), "{err2}");
+        assert_eq!(provider.opened.lock().unwrap().len(), 5);
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_camera_roundtrip_lists_starts_reads_shm_and_stops() {
+        use crate::hw_camera::{CameraBackend, CameraShmReader, MockCameraBackend};
+
+        struct CameraTestProvider {
+            inner: TestProvider,
+            cam: MockCameraBackend,
+        }
+
+        impl SidecarProvider for CameraTestProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_snapshot()
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_scan()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location();
+            }
+            fn camera_permission(&self) -> TccPermissionState {
+                self.cam.permission_state()
+            }
+            fn camera_list(&self) -> Result<Vec<CameraDevice>, String> {
+                self.cam.list_devices().map_err(|e| e.to_string())
+            }
+            fn camera_start(
+                &self,
+                device_id: &str,
+                width: u32,
+                height: u32,
+                fps: u32,
+            ) -> Result<CameraSessionInfo, CameraStartError> {
+                self.cam.start_session_raw(device_id, width, height, fps)
+            }
+            fn camera_stop(&self, session_id: &str) {
+                self.cam.stop_session_raw(session_id);
+            }
+        }
+
+        let sock_path = temp_sock_path("camera-roundtrip");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let provider = Arc::new(CameraTestProvider {
+            inner: TestProvider { loc: loc_mock },
+            cam: MockCameraBackend::with_sample_camera(),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        assert_eq!(
+            client.camera_permission().unwrap(),
+            TccPermissionState::Granted
+        );
+        let status = client.tcc_permissions_status().unwrap();
+        assert_eq!(status.camera, TccPermissionState::Granted);
+
+        let devices = client.camera_list().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "mock-facetime-hd");
+        assert_eq!(devices[0].name, "FaceTime HD Camera");
+
+        // Start stream and verify SHM frame read.
+        let (info, guard) = client
+            .camera_start(&devices[0].id, 64, 32, 30)
+            .unwrap();
+        assert_eq!(info.device_id, "mock-facetime-hd");
+        assert_eq!(info.width, 64);
+        assert_eq!(info.height, 32);
+        assert_eq!(provider.cam.active_stream_count(), 1);
+        assert!(Path::new(&info.shm_path).exists());
+
+        let reader = CameraShmReader::open(Path::new(&info.shm_path)).unwrap();
+        let mut frame = Vec::new();
+        let hdr = reader.read_latest_frame(&mut frame).unwrap().unwrap();
+        assert_eq!(hdr.width, 64);
+        assert_eq!(hdr.height, 32);
+        assert_eq!(hdr.frame_seq, 1);
+        assert_eq!(frame.len(), 64 * 32 * 4);
+        assert_eq!(frame[2], 0xC0);
+        assert_eq!(frame[3], 0xFF);
+
+        // Explicit camera_stop shuts down stream and unlinks SHM file.
+        let shm_path = PathBuf::from(&info.shm_path);
+        client.camera_stop(&info.session_id).unwrap();
+        assert_eq!(provider.cam.active_stream_count(), 0);
+        drop(reader);
+        drop(guard);
+        assert!(!shm_path.exists());
+
+        // Dropping guard without explicit camera_stop auto-stops on disconnect.
+        let (info2, guard2) = client.camera_start("", 32, 16, 15).unwrap();
+        assert_eq!(provider.cam.active_stream_count(), 1);
+        let shm_path2 = PathBuf::from(&info2.shm_path);
+        drop(guard2);
+        for _ in 0..40 {
+            if provider.cam.active_stream_count() == 0 && !shm_path2.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(provider.cam.active_stream_count(), 0);
+        assert!(!shm_path2.exists());
+
+        // Denied camera permission returns PermissionDenied.
+        provider.cam.set_permission(TccPermissionState::Denied);
+        let err = client.camera_start("", 64, 32, 30).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_virtual_display_frontmost_and_face_activation_roundtrip() {
+        struct StageFocusProvider {
+            inner: TestProvider,
+            stage_active: AtomicBool,
+            released_count: AtomicU64,
+            frontmost: Mutex<Option<FrontmostAppInfo>>,
+            actions: Mutex<Vec<String>>,
+        }
+
+        impl SidecarProvider for StageFocusProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_snapshot()
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_scan()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location();
+            }
+            fn virtual_display_ensure(&self) -> Option<VirtualDisplayInfo> {
+                self.stage_active.store(true, Ordering::Release);
+                Some(VirtualDisplayInfo {
+                    display_id: 777,
+                    x: 1728.0,
+                    y: 0.0,
+                    w: 1920.0,
+                    h: 1200.0,
+                    scale: 2.0,
+                })
+            }
+            fn virtual_display_release(&self) {
+                self.stage_active.store(false, Ordering::Release);
+                self.released_count.fetch_add(1, Ordering::AcqRel);
+            }
+            fn frontmost_app(&self) -> Option<FrontmostAppInfo> {
+                self.frontmost.lock().unwrap().clone()
+            }
+            fn activate_face_for_target(&self, target: &str) -> Result<bool, String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("activate_face:{target}"));
+                Ok(true)
+            }
+            fn activate_app(
+                &self,
+                pid: Option<i32>,
+                bundle_id: Option<&str>,
+            ) -> Result<bool, String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("activate_app:{pid:?}:{bundle_id:?}"));
+                Ok(true)
+            }
+            fn set_focus_sync_hosted_pid(
+                &self,
+                pid: i32,
+                target: Option<&str>,
+            ) -> Result<(), String> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push(format!("focus_tap:{pid}:{target:?}"));
+                Ok(())
+            }
+        }
+
+        let sock_path = temp_sock_path("virtual-display-focus");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let provider = Arc::new(StageFocusProvider {
+            inner: TestProvider { loc: loc_mock },
+            stage_active: AtomicBool::new(false),
+            released_count: AtomicU64::new(0),
+            frontmost: Mutex::new(Some(FrontmostAppInfo {
+                pid: 4321,
+                bundle_id: "com.apple.Safari".to_string(),
+            })),
+            actions: Mutex::new(Vec::new()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        let stage = client
+            .virtual_display_ensure()
+            .unwrap()
+            .expect("virtual display must be available");
+        assert_eq!(stage.display_id, 777);
+        assert_eq!(stage.x, 1728.0);
+        assert_eq!(stage.y, 0.0);
+        assert_eq!(stage.w, 1920.0);
+        assert_eq!(stage.h, 1200.0);
+        assert_eq!(stage.scale, 2.0);
+        assert!(provider.stage_active.load(Ordering::Acquire));
+
+        let front = client.frontmost_app().unwrap().expect("frontmost app");
+        assert_eq!(front.pid, 4321);
+        assert_eq!(front.bundle_id, "com.apple.Safari");
+
+        assert!(client.activate_face_for_target("kwin").unwrap());
+        assert!(client.activate_app(Some(4321), None).unwrap());
+        assert!(
+            client
+                .activate_app(None, Some(WAYCOMPOSE_FACE_BUNDLE_PREFIX))
+                .unwrap()
+        );
+        client
+            .set_focus_sync_hosted_pid(4321, Some("kwin"))
+            .unwrap();
+        client.set_focus_sync_hosted_pid(0, None).unwrap();
+
+        client.virtual_display_release().unwrap();
+        assert!(!provider.stage_active.load(Ordering::Acquire));
+        assert_eq!(provider.released_count.load(Ordering::Acquire), 1);
+
+        // Also verify `{"cmd":"..."}` protocol alias directly over the Unix socket.
+        {
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            stream
+                .write_all(b"{\"cmd\":\"virtual_display_ensure\"}\n{\"cmd\":\"frontmost_app\"}\n{\"cmd\":\"activate_face_for_target\",\"target\":\"gnome\"}\n{\"cmd\":\"virtual_display_release\"}\n")
+                .unwrap();
+            stream.flush().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut l1 = String::new();
+            let mut l2 = String::new();
+            let mut l3 = String::new();
+            let mut l4 = String::new();
+            reader.read_line(&mut l1).unwrap();
+            reader.read_line(&mut l2).unwrap();
+            reader.read_line(&mut l3).unwrap();
+            reader.read_line(&mut l4).unwrap();
+            assert!(l1.contains("\"available\":true") && l1.contains("\"display_id\":777"), "{l1}");
+            assert!(l2.contains("\"pid\":4321") && l2.contains("\"bundle_id\":\"com.apple.Safari\""), "{l2}");
+            assert!(l3.contains("\"ok\":true") && l3.contains("\"activated\":true"), "{l3}");
+            assert!(l4.contains("\"ok\":true"), "{l4}");
+        }
+        assert_eq!(provider.released_count.load(Ordering::Acquire), 2);
+        assert_eq!(
+            *provider.actions.lock().unwrap(),
+            vec![
+                "activate_face:kwin",
+                "activate_app:Some(4321):None",
+                "activate_app:None:Some(\"org.waycompose.hl-app.\")",
+                "focus_tap:4321:Some(\"kwin\")",
+                "focus_tap:0:None",
+                "activate_face:gnome",
+            ]
+        );
+
+        // Pure WM chord filter checks: catch Alt+Tab / Alt+F4 / Ctrl+Alt+Arrow, never Cmd+Tab or normal typing.
+        const FLAG_CTRL: u64 = 1 << 18;
+        const FLAG_ALT: u64 = 1 << 19;
+        const FLAG_CMD: u64 = 1 << 20;
+        assert!(is_wm_handback_chord(48, FLAG_ALT)); // Alt+Tab
+        assert!(is_wm_handback_chord(118, FLAG_ALT)); // Alt+F4
+        assert!(is_wm_handback_chord(123, FLAG_CTRL | FLAG_ALT)); // Ctrl+Alt+Left
+        assert!(is_wm_handback_chord(124, FLAG_CTRL | FLAG_ALT)); // Ctrl+Alt+Right
+        assert!(!is_wm_handback_chord(48, FLAG_CMD)); // Cmd+Tab stays native macOS
+        assert!(!is_wm_handback_chord(8, FLAG_CMD)); // Cmd+C stays native macOS
+        assert!(!is_wm_handback_chord(0, 0)); // Plain 'a' typing never intercepted
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn virtual_display_source_rect_clamping_and_primary_fallback() {
+        let stage = CaptureRect::new(1920.0, 0.0, 1920.0, 1200.0);
+
+        // Staged window cleanly inside virtual display -> exact display-local sourceRect.
+        let staged = CaptureRect::new(1944.0, 24.0, 800.0, 600.0);
+        assert_eq!(
+            compute_virtual_display_source_rect(staged, stage),
+            Some(CaptureRect::new(24.0, 24.0, 800.0, 600.0))
+        );
+
+        // Staged window slightly overhanging right/bottom edges -> clamped within stage bounds.
+        let overhanging = CaptureRect::new(3000.0, 700.0, 1000.0, 600.0);
+        assert_eq!(
+            compute_virtual_display_source_rect(overhanging, stage),
+            Some(CaptureRect::new(1080.0, 700.0, 840.0, 500.0))
+        );
+
+        // Staged window slightly overhanging left/top edges (center still inside) -> clamped to (0, 0).
+        let left_overhang = CaptureRect::new(1910.0, -10.0, 400.0, 300.0);
+        assert_eq!(
+            compute_virtual_display_source_rect(left_overhang, stage),
+            Some(CaptureRect::new(0.0, 0.0, 390.0, 290.0))
+        );
+
+        // Window on primary display -> None (keeps initWithDesktopIndependentWindow: path).
+        let primary = CaptureRect::new(100.0, 80.0, 900.0, 650.0);
+        assert_eq!(compute_virtual_display_source_rect(primary, stage), None);
+
+        // Primary display window touching/overhanging stage edge by 10px (center still on primary) -> None.
+        let primary_edge = CaptureRect::new(1130.0, 100.0, 800.0, 600.0);
+        assert_eq!(
+            compute_virtual_display_source_rect(primary_edge, stage),
+            None
+        );
+
+        // Invalid / zero / non-finite dimensions -> None.
+        assert_eq!(
+            compute_virtual_display_source_rect(CaptureRect::new(1920.0, 0.0, 0.0, 500.0), stage),
+            None
+        );
+        assert_eq!(
+            compute_virtual_display_source_rect(
+                CaptureRect::new(f64::NAN, 0.0, 800.0, 600.0),
+                stage
+            ),
+            None
+        );
+        assert_eq!(
+            compute_virtual_display_source_rect(staged, CaptureRect::new(1920.0, 0.0, 0.0, 1200.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn virtual_display_excluded_windows_keeps_popups_menus_and_tooltips() {
+        let windows = vec![
+            // Target main Safari window (layer 0) -> MUST NOT be excluded.
+            CaptureWindowCandidate {
+                window_id: 100,
+                owner_pid: 4200,
+                window_layer: 0,
+            },
+            // Sibling standard Safari window (layer 0) -> MUST be excluded so it never bleeds through.
+            CaptureWindowCandidate {
+                window_id: 101,
+                owner_pid: 4200,
+                window_layer: 0,
+            },
+            // NSMenu / <select> dropdown (kCGPopUpMenuWindowLevel = 101) -> KEPT!
+            CaptureWindowCandidate {
+                window_id: 102,
+                owner_pid: 4200,
+                window_layer: 101,
+            },
+            // Floating popover / tooltip (kCGFloatingWindowLevel = 3) -> KEPT!
+            CaptureWindowCandidate {
+                window_id: 103,
+                owner_pid: 4200,
+                window_layer: 3,
+            },
+            // Modal sheet / dialog (kCGModalPanelWindowLevel = 8) -> KEPT!
+            CaptureWindowCandidate {
+                window_id: 104,
+                owner_pid: 4200,
+                window_layer: 8,
+            },
+            // Another sibling standard window of Safari -> excluded.
+            CaptureWindowCandidate {
+                window_id: 105,
+                owner_pid: 4200,
+                window_layer: 0,
+            },
+            // Window owned by a different app (Notes, PID 4300) -> ignored (already excluded by app filter).
+            CaptureWindowCandidate {
+                window_id: 200,
+                owner_pid: 4300,
+                window_layer: 0,
+            },
+        ];
+
+        assert_eq!(
+            select_virtual_display_excluded_windows(100, 4200, &windows),
+            vec![101, 105]
+        );
+        assert!(select_virtual_display_excluded_windows(100, 0, &windows).is_empty());
+        assert!(select_virtual_display_excluded_windows(100, -1, &windows).is_empty());
     }
 }

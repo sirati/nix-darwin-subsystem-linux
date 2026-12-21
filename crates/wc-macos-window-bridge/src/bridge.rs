@@ -4,19 +4,43 @@
 //! emission, and on-demand zero-copy ScreenCaptureKit.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::RawFd;
-use std::time::Instant;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::csd::{CSD_CORNER_RADIUS, DecorationMode};
-use crate::dbus_bridge::DbusBridgeEvent;
+use crate::app_lifecycle::{
+    AppLifecycleManager, LastWindowDecision, NotificationResolution, PERMISSIONS_NOTIFY_SENTINEL,
+    PRINT_FALLBACK_NOTIFY_SENTINEL, PROTECTED_SYSTEM_APP_ERR, SessionLogoutCleanup,
+    SessionLogoutOutcome, decode_action_invoked_signal, decode_notification_closed_signal,
+    is_protected_system_app,
+};
+use crate::appmenu::{
+    MenuActionRequest, MenuDbusReply, MenuTreeCache, STATUS_NOTIFIER_MENU_PATH,
+    dispatch_menu_dbus_call, encode_menu_nodes_json, parse_menubar_pid,
+};
+use crate::apps_manager::{
+    AppsManagerUi, ManagerUiAction, SNI_OBJECT_PATH, SniAction, TrayMenuAction, build_tray_menu,
+    dispatch_sni_dbus_call,
+};
+use crate::csd::CSD_CORNER_RADIUS;
+use crate::dbus_bridge::{
+    DBUS_INTERFACE, DBUS_OBJECT_PATH, DbusBridgeEvent, DbusMessage, DbusReader, DbusWriter,
+};
 use crate::geometry::{
-    DisplayGeometry, HoleGeometryUpdate, ReconcileAction, Rect, RenderMode as ProxyMode,
+    DisplayGeometry, HoleGeometryUpdate, MacRect, ReconcileAction, Rect, RenderMode as ProxyMode,
     TrackedMacWindow, WindowReconciler, apply_crop_top_to_quartz, normalize_proxy_app_id,
     strip_crop_top_from_quartz,
 };
-use crate::kwin_ipc::{IpcMessage, format_err_reply, format_ok_reply, format_window_json};
-use crate::macos_ax::{MacOsEvent, MacWindowBackend};
+use crate::kwin_ipc::{
+    IpcMessage, JsonValue, format_err_reply, format_ok_reply, format_window_json, json_escape,
+    parse_json,
+};
+use crate::macos_ax::{
+    MacOsEvent, MacWindowBackend, MenuNode, TccPermissionState, TccPermissionsStatus,
+    VirtualStageBounds, current_wc_session_id, is_valid_tcc_permission, sanitize_session_id,
+};
 use crate::screencapture::{CaptureStatus, WindowCaptureBackend};
 use crate::wayland_proxy::{ProxyEvent, WaylandProxyClient};
 
@@ -57,6 +81,8 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     windows: HashMap<u32, TrackedMacWindow>,
     app_id_index: HashMap<String, u32>,
     launched: HashSet<String>,
+    watched_pids: HashSet<i32>,
+    print_dialog_pids: HashSet<i32>,
     drm_hole_punch_bundles: HashSet<String>,
     drm_hole_punch_windows: HashSet<u32>,
     drm_hole_punch_pids: HashSet<i32>,
@@ -71,22 +97,81 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     pending_hole_updates: Vec<HoleGeometryUpdate>,
     last_emitted_holes: HashMap<u32, HoleGeometryUpdate>,
     pending_wm_activations: Vec<String>,
+    host_compositor_pid: Option<i32>,
+    host_origin_dirty: bool,
+    menu_cache: MenuTreeCache,
+    lifecycle: AppLifecycleManager,
+    apps_manager: AppsManagerUi,
+    tray_menu_items: Vec<MenuNode>,
+    tray_menu_actions: HashMap<u32, TrayMenuAction>,
+    tray_menu_rev: u32,
+    pending_notify_asks: Vec<(i32, String, String)>,
+    startup_permissions_notified: bool,
+    dictation_focus_socket: Option<PathBuf>,
+    last_host_focus: Option<bool>,
+    session_id: Option<String>,
+    logout_cleanup: SessionLogoutCleanup,
+    session_logout_on_drop: bool,
+    session_logout_ran: bool,
+    macos_decorations_enabled: bool,
+    desktop_target: String,
+    sole_wm_mode: bool,
+    virtual_stage: Option<VirtualStageBounds>,
+    virtual_stage_probed: bool,
+    staged_windows: HashMap<u32, MacRect>,
+    pre_stage_origins: HashMap<u32, (f64, f64)>,
+    last_focused_hosted_pid: Option<i32>,
+    last_focused_hosted_wid: Option<u32>,
+}
+
+fn env_flag_enabled(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Resolve a decoration toggle mode (`"on"`, `"off"`, `"toggle"`, or boolean
+/// aliases) against the current state.
+pub fn parse_decoration_toggle_mode(mode: &str, current: bool) -> Result<bool, String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "enable" | "enabled" => Ok(true),
+        "off" | "false" | "0" | "disable" | "disabled" => Ok(false),
+        "toggle" | "" => Ok(!current),
+        _ => Err(format!(
+            "invalid decoration mode {mode:?}; expected \"on\", \"off\", or \"toggle\""
+        )),
+    }
 }
 
 impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     pub fn new(
         display: DisplayGeometry,
         reconciler: WindowReconciler,
-        proxy: Option<WaylandProxyClient>,
+        mut proxy: Option<WaylandProxyClient>,
         mac_backend: M,
         capture_backend: C,
     ) -> Self {
+        let sole_wm_mode = env_flag_enabled("WC_MAC_SOLE_WM");
+        if let Some(p) = proxy.as_mut() {
+            p.set_sole_wm_mode(sole_wm_mode);
+        }
+        let macos_decorations_enabled = proxy.as_ref().map_or_else(
+            crate::wayland_proxy::default_decorations_enabled_from_env,
+            WaylandProxyClient::decorations_enabled,
+        );
+        let mut apps_manager = AppsManagerUi::new();
+        apps_manager.set_macos_decorations_enabled(macos_decorations_enabled);
         Self {
             display,
             reconciler,
             windows: HashMap::new(),
             app_id_index: HashMap::new(),
             launched: Default::default(),
+            watched_pids: Default::default(),
+            print_dialog_pids: Default::default(),
             drm_hole_punch_bundles: Default::default(),
             drm_hole_punch_windows: Default::default(),
             drm_hole_punch_pids: Default::default(),
@@ -101,6 +186,1139 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             pending_hole_updates: Vec::new(),
             last_emitted_holes: HashMap::new(),
             pending_wm_activations: Vec::new(),
+            host_compositor_pid: None,
+            host_origin_dirty: false,
+            menu_cache: MenuTreeCache::default(),
+            lifecycle: AppLifecycleManager::load_default(),
+            apps_manager,
+            tray_menu_items: Vec::new(),
+            tray_menu_actions: HashMap::new(),
+            tray_menu_rev: 1,
+            pending_notify_asks: Vec::new(),
+            startup_permissions_notified: false,
+            dictation_focus_socket: None,
+            last_host_focus: None,
+            session_id: current_wc_session_id(),
+            logout_cleanup: SessionLogoutCleanup::default(),
+            session_logout_on_drop: env_flag_enabled("WC_SESSION_LOGOUT_CLEANUP"),
+            session_logout_ran: false,
+            macos_decorations_enabled,
+            desktop_target: "auto".to_string(),
+            sole_wm_mode,
+            virtual_stage: None,
+            virtual_stage_probed: false,
+            staged_windows: HashMap::new(),
+            pre_stage_origins: HashMap::new(),
+            last_focused_hosted_pid: None,
+            last_focused_hosted_wid: None,
+        }
+    }
+
+    /// Set the active desktop compositor target (`"kwin"`, `"gnome"`, or `"auto"`)
+    /// used when handing macOS app activation back to the Waycompose face.
+    pub fn set_desktop_target(&mut self, target: impl Into<String>) {
+        let t = target.into();
+        let trimmed = t.trim();
+        self.desktop_target = if trimmed.is_empty() {
+            "auto".to_string()
+        } else {
+            trimmed.to_string()
+        };
+    }
+
+    pub fn desktop_target(&self) -> &str {
+        &self.desktop_target
+    }
+
+    /// True when Full Shell Mode (`WC_MAC_SOLE_WM=1`) is enabled.
+    pub fn sole_wm_mode(&self) -> bool {
+        self.sole_wm_mode
+    }
+
+    /// Enable or disable Full Shell Mode at runtime, synchronizing the gate
+    /// with the Wayland proxy client so hidden macOS cursor mirroring is ONLY
+    /// ever active when `sole_wm_mode == true`.
+    pub fn set_sole_wm_mode(&mut self, enabled: bool) -> bool {
+        self.sole_wm_mode = enabled;
+        if let Some(proxy) = self.proxy.as_mut() {
+            proxy.set_sole_wm_mode(enabled);
+        }
+        enabled
+    }
+
+    /// Mirror the hidden macOS cursor to the clamped virtual-stage coordinates
+    /// for surface-local `(sx, sy)` over a hosted staged window.
+    ///
+    /// STRICTLY gated: returns `None` and NEVER invokes cursor warping in
+    /// windowed mode (`sole_wm_mode == false`), when no virtual stage is active,
+    /// or when `cg_window_id` is not staged on the virtual display.
+    pub fn warp_cursor_if_sole_wm(
+        &self,
+        cg_window_id: u32,
+        sx: f64,
+        sy: f64,
+    ) -> Option<(f64, f64)> {
+        if !self.sole_wm_mode {
+            return None;
+        }
+        let stage = self.virtual_stage?;
+        let &staged_rect = self.staged_windows.get(&cg_window_id)?;
+        let win = self.windows.get(&cg_window_id)?;
+        let target = crate::wayland_proxy::input_map::InputTarget {
+            host_pid: win.host_pid,
+            quartz_rect: staged_rect,
+            csd_inset_y: self.csd_header_height_for(cg_window_id),
+            scale: self.display.scale,
+        };
+        let (wx, wy) = crate::wayland_proxy::input_map::compute_sole_wm_stage_cursor_point(
+            self.sole_wm_mode,
+            Some(stage),
+            target,
+            sx,
+            sy,
+        )?;
+        self.mac_backend
+            .warp_cursor_if_sole_wm(self.sole_wm_mode, wx, wy);
+        Some((wx, wy))
+    }
+
+    pub fn virtual_stage(&self) -> Option<VirtualStageBounds> {
+        self.virtual_stage
+    }
+
+    pub fn is_window_staged(&self, cg_window_id: u32) -> bool {
+        self.staged_windows.contains_key(&cg_window_id)
+    }
+
+    fn ensure_virtual_stage_cached(&mut self) -> Option<VirtualStageBounds> {
+        if env_flag_enabled("WC_DISABLE_VIRTUAL_DISPLAY") {
+            return None;
+        }
+        if let Some(stage) = self.virtual_stage {
+            return Some(stage);
+        }
+        if !self.virtual_stage_probed {
+            self.virtual_stage_probed = true;
+            self.virtual_stage = self.mac_backend.ensure_virtual_stage();
+            if let Some(proxy) = self.proxy.as_mut() {
+                proxy.set_virtual_stage(self.virtual_stage);
+            }
+        }
+        self.virtual_stage
+    }
+
+    fn compute_stage_rect(
+        &self,
+        stage: VirtualStageBounds,
+        cg_window_id: u32,
+        logical_w: i32,
+        logical_h: i32,
+    ) -> MacRect {
+        let s = if self.display.scale.is_finite() && self.display.scale > 0.0 {
+            self.display.scale
+        } else {
+            1.0
+        };
+        let max_w = stage.w.max(1.0);
+        let max_h = stage.h.max(1.0);
+        let w = ((logical_w.max(1) as f64) / s).clamp(1.0, max_w);
+        let h = ((logical_h.max(1) as f64) / s).clamp(1.0, max_h);
+        let slot = f64::from(cg_window_id % 8);
+        let dx = (slot * 24.0).min((max_w - w).max(0.0));
+        let dy = (slot * 24.0).min((max_h - h).max(0.0));
+        MacRect::new(stage.x + dx, stage.y + dy, w, h)
+    }
+
+    fn window_eligible_for_focus_sync(&self, cg_window_id: u32) -> bool {
+        let Some(win) = self.windows.get(&cg_window_id) else {
+            return false;
+        };
+        if win.host_pid <= 0 || self.mac_backend.is_in_process_window(cg_window_id) {
+            return false;
+        }
+        let is_drm = self.render_mode(cg_window_id) == Some(RenderMode::HolePunchDirect);
+        let is_staged = self.staged_windows.contains_key(&cg_window_id);
+        is_drm || is_staged || self.sole_wm_mode
+    }
+
+    fn sync_focus_to_hosted_window(&mut self, cg_window_id: u32, host_pid: i32) {
+        if host_pid <= 0 || !self.window_eligible_for_focus_sync(cg_window_id) {
+            return;
+        }
+        if self.last_focused_hosted_pid == Some(host_pid)
+            && self.last_focused_hosted_wid == Some(cg_window_id)
+        {
+            return;
+        }
+        if self.last_focused_hosted_pid != Some(host_pid) {
+            let _ = self.mac_backend.activate_app(host_pid);
+            self.mac_backend
+                .set_focus_sync_hosted_pid(host_pid, &self.desktop_target);
+        }
+        let _ = self.mac_backend.raise_and_focus(cg_window_id, host_pid);
+        self.last_focused_hosted_pid = Some(host_pid);
+        self.last_focused_hosted_wid = Some(cg_window_id);
+    }
+
+    fn hand_back_focus_to_compositor_if_safe(&mut self) {
+        let Some(prev_pid) = self.last_focused_hosted_pid.take() else {
+            return;
+        };
+        self.last_focused_hosted_wid = None;
+        self.mac_backend
+            .set_focus_sync_hosted_pid(0, &self.desktop_target);
+        let Some(frontmost_pid) = self.mac_backend.frontmost_app_pid() else {
+            return;
+        };
+        let is_hosted = frontmost_pid == prev_pid
+            || self.windows.values().any(|w| {
+                w.host_pid == frontmost_pid && !self.mac_backend.is_in_process_window(w.cg_window_id)
+            });
+        if is_hosted {
+            let _ = self
+                .mac_backend
+                .activate_compositor_face(&self.desktop_target);
+        }
+    }
+
+    fn point_on_virtual_stage(&self, x: f64, y: f64) -> bool {
+        self.virtual_stage.is_some_and(|stage| {
+            x >= stage.x && x < stage.x + stage.w && y >= stage.y && y < stage.y + stage.h
+        })
+    }
+
+    /// Resolve a safe primary-display Quartz origin for restoring a staged
+    /// window so it lands behind KWin/GNOME's opaque host window (zero flash)
+    /// and never lets an app persist vanished virtual-display coordinates on
+    /// close or quit.
+    fn resolve_primary_restore_origin(&self, cg_window_id: u32) -> (f64, f64) {
+        if let Some(&(ox, oy)) = self.pre_stage_origins.get(&cg_window_id)
+            && ox.is_finite()
+            && oy.is_finite()
+            && !self.point_on_virtual_stage(ox, oy)
+        {
+            return (ox, oy);
+        }
+        if self.display.kwin_origin_x.is_finite()
+            && self.display.kwin_origin_y.is_finite()
+            && (self.display.kwin_origin_x > 0.0 || self.display.kwin_origin_y > 0.0)
+        {
+            let hx = self.display.kwin_origin_x + 24.0;
+            let hy = self.display.kwin_origin_y + 24.0;
+            if !self.point_on_virtual_stage(hx, hy) {
+                return (hx, hy);
+            }
+        }
+        self.mac_backend.primary_display_visible_origin()
+    }
+
+    fn restore_staged_window_geometry(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        staged_rect: MacRect,
+    ) {
+        if host_pid <= 0 {
+            return;
+        }
+        let (ox, oy) = self.resolve_primary_restore_origin(cg_window_id);
+        let restored = MacRect::new(
+            ox,
+            oy,
+            staged_rect.width.max(1.0),
+            staged_rect.height.max(1.0),
+        );
+        let _ = self.mac_backend.set_geometry(cg_window_id, host_pid, restored);
+        if let Some(win) = self.windows.get_mut(&cg_window_id) {
+            win.macos_rect = restored;
+        }
+    }
+
+    /// Move a staged window back to primary-display coordinates right BEFORE
+    /// closing it (`AXClose`) so `windowWillClose:` persists a valid
+    /// primary-display frame instead of a vanished virtual-display coordinate.
+    fn restore_staged_window_before_close(&mut self, cg_window_id: u32) {
+        if let Some(&staged_rect) = self.staged_windows.get(&cg_window_id)
+            && let Some(host_pid) = self.windows.get(&cg_window_id).map(|w| w.host_pid)
+        {
+            self.restore_staged_window_geometry(cg_window_id, host_pid, staged_rect);
+        }
+    }
+
+    /// Move all staged windows belonging to `pid` back to primary-display
+    /// coordinates right BEFORE terminating the app (`quit_app`).
+    fn restore_staged_windows_for_pid(&mut self, pid: i32) {
+        if pid <= 0 {
+            return;
+        }
+        let mut to_restore: Vec<(u32, MacRect)> = self
+            .staged_windows
+            .iter()
+            .filter_map(|(&wid, &rect)| {
+                self.windows
+                    .get(&wid)
+                    .filter(|w| w.host_pid == pid)
+                    .map(|_| (wid, rect))
+            })
+            .collect();
+        to_restore.sort_by_key(|(wid, _)| *wid);
+        for (wid, rect) in to_restore {
+            self.restore_staged_window_geometry(wid, pid, rect);
+        }
+    }
+
+    /// Move all staged windows of session-terminating apps back to primary-display
+    /// coordinates right BEFORE `session_logout` invokes `quit_app`.
+    fn restore_staged_windows_before_logout(&mut self, keep_bundles: &HashSet<String>) {
+        let mut to_restore: Vec<(u32, i32, MacRect)> = self
+            .staged_windows
+            .iter()
+            .filter_map(|(&wid, &rect)| {
+                let win = self.windows.get(&wid)?;
+                if keep_bundles.contains(&win.bundle_id)
+                    || is_protected_system_app(&win.bundle_id, &win.title)
+                {
+                    return None;
+                }
+                Some((wid, win.host_pid, rect))
+            })
+            .collect();
+        to_restore.sort_by_key(|(wid, _, _)| *wid);
+        for (wid, pid, rect) in to_restore {
+            self.restore_staged_window_geometry(wid, pid, rect);
+        }
+    }
+
+    /// Returns `true` if `pid` belongs to Waycompose itself (the bridge process,
+    /// the host compositor face, or any running/tracked protected Waycompose
+    /// system app).
+    pub fn is_protected_pid(&self, pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        if pid == std::process::id() as i32 || self.host_compositor_pid == Some(pid) {
+            return true;
+        }
+        if let Ok(running) = self.mac_backend.list_running_apps()
+            && running
+                .iter()
+                .any(|app| app.pid == pid && is_protected_system_app(&app.bundle_id, &app.name))
+        {
+            return true;
+        }
+        if self
+            .apps_manager
+            .apps()
+            .iter()
+            .any(|app| app.pid == pid && is_protected_system_app(&app.bundle_id, &app.name))
+        {
+            return true;
+        }
+        self.windows
+            .values()
+            .any(|w| w.host_pid == pid && is_protected_system_app(&w.bundle_id, &w.title))
+    }
+
+    /// Terminate (or force-terminate) a macOS app by PID after enforcing
+    /// Waycompose system-app protection.
+    ///
+    /// Refuses cleanly with [`PROTECTED_SYSTEM_APP_ERR`] and NEVER calls
+    /// `mac_backend.quit_app` when `pid` belongs to a protected Waycompose
+    /// process.
+    pub fn quit_app(&mut self, pid: i32, force: bool) -> Result<(), String> {
+        if pid <= 0 {
+            return Err("quit_app requires a positive pid".to_string());
+        }
+        if self.is_protected_pid(pid) {
+            return Err(PROTECTED_SYSTEM_APP_ERR.to_string());
+        }
+        self.restore_staged_windows_for_pid(pid);
+        self.mac_backend
+            .quit_app(pid, force)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Terminate (or force-terminate) a macOS app by bundle ID after enforcing
+    /// Waycompose system-app protection.
+    pub fn quit_app_by_bundle(&mut self, bundle_id: &str, force: bool) -> Result<i32, String> {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return Err("quit_app requires a non-empty bundle_id".to_string());
+        }
+        if is_protected_system_app(trimmed, "") {
+            return Err(PROTECTED_SYSTEM_APP_ERR.to_string());
+        }
+        let running = self
+            .mac_backend
+            .list_running_apps()
+            .map_err(|e| e.to_string())?;
+        let Some(app) = running
+            .into_iter()
+            .find(|a| a.bundle_id.eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(format!("running app not found for bundle {trimmed:?}"));
+        };
+        if is_protected_system_app(&app.bundle_id, &app.name) {
+            return Err(PROTECTED_SYSTEM_APP_ERR.to_string());
+        }
+        self.quit_app(app.pid, force)?;
+        Ok(app.pid)
+    }
+
+    /// Move all still-tracked staged windows back onto the primary display BEFORE
+    /// releasing the hidden `CGVirtualDisplay` stage so no user window is ever
+    /// stranded offscreen on shutdown.
+    pub fn teardown_virtual_stage(&mut self) {
+        if self.last_focused_hosted_pid.take().is_some() {
+            self.last_focused_hosted_wid = None;
+            self.mac_backend
+                .set_focus_sync_hosted_pid(0, &self.desktop_target);
+        }
+        let mut staged_ids: Vec<(u32, MacRect)> = self.staged_windows.drain().collect();
+        staged_ids.sort_by_key(|(id, _)| *id);
+        for (wid, rect) in staged_ids {
+            if let Some(host_pid) = self.windows.get(&wid).map(|w| w.host_pid) {
+                self.restore_staged_window_geometry(wid, host_pid, rect);
+            }
+        }
+        self.pre_stage_origins.clear();
+        if self.virtual_stage.take().is_some() {
+            self.mac_backend.release_virtual_stage();
+            self.virtual_stage_probed = false;
+            if let Some(proxy) = self.proxy.as_mut() {
+                proxy.set_virtual_stage(None);
+            }
+        }
+    }
+
+    fn sync_window_stage_placement(&mut self, id: u32) {
+        let Some((host_pid, kwin_rect, crop_top, minimized)) = self
+            .windows
+            .get(&id)
+            .map(|w| (w.host_pid, w.kwin_rect, w.crop_top, w.minimized))
+        else {
+            return;
+        };
+        if self.mac_backend.is_in_process_window(id) || host_pid <= 0 {
+            return;
+        }
+        let mode = self.render_mode(id);
+        if mode == Some(RenderMode::ZeroCopyScreenCapture) {
+            if let Some(stage) = self.ensure_virtual_stage_cached() {
+                let stage_rect =
+                    self.compute_stage_rect(stage, id, kwin_rect.width, kwin_rect.height);
+                let prev = self.staged_windows.insert(id, stage_rect);
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.macos_rect = stage_rect;
+                }
+                if !minimized
+                    && prev.is_none_or(|p| {
+                        !p.approx_eq(
+                            &stage_rect,
+                            self.reconciler.config.position_epsilon_pts,
+                            self.reconciler.config.size_epsilon_pts,
+                        )
+                    })
+                {
+                    let _ = self.mac_backend.set_geometry(id, host_pid, stage_rect);
+                }
+            }
+        } else if self.staged_windows.remove(&id).is_some() {
+            self.pre_stage_origins.remove(&id);
+            // Window transitioned from zero-copy stage to DRM hole-punch cutout:
+            // move it onto its exact physical cutout coordinates on the primary display.
+            let csd_h = self.csd_header_height_for(id);
+            let effective = self
+                .windows
+                .get(&id)
+                .map(|w| w.hole_geometry_update(false, csd_h).content_rect)
+                .unwrap_or(kwin_rect);
+            let content_quartz = self.display.kwin_to_quartz(effective);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.macos_rect = content_quartz;
+            }
+            if !minimized {
+                let adjusted = apply_crop_top_to_quartz(content_quartz, crop_top);
+                let _ = self.mac_backend.set_geometry(id, host_pid, adjusted);
+            }
+        }
+    }
+
+    /// Override the `WC_SESSION_ID` used by [`Self::session_logout`].
+    pub fn set_session_id(&mut self, session_id: Option<String>) {
+        self.session_id = sanitize_session_id(session_id.as_deref());
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// Configure grace/poll timeouts used during session logout teardown.
+    pub fn set_logout_cleanup(&mut self, cleanup: SessionLogoutCleanup) {
+        self.logout_cleanup = cleanup;
+    }
+
+    /// Enable or disable running graceful session logout cleanup automatically
+    /// when the bridge drops on clean `SIGTERM` shutdown (`WC_SESSION_LOGOUT_CLEANUP=1`).
+    pub fn set_session_logout_on_drop(&mut self, enabled: bool) {
+        self.session_logout_on_drop = enabled;
+    }
+
+    /// Perform session-scoped macOS app cleanup for the active `WC_SESSION_ID`.
+    ///
+    /// - Respects user `KeepInBackground` ("KeepRunning") policies.
+    /// - Never touches pre-existing macOS apps lacking `WC_SESSION_ID`.
+    /// - When `force == false` and any session-launched `.app` declines graceful
+    ///   `terminate()` (unsaved changes), focuses/activates the blocking app
+    ///   window and returns [`SessionLogoutOutcome::Blocked`] without sending
+    ///   `SIGTERM` or `SIGKILL`.
+    pub fn session_logout(&mut self, force: bool) -> SessionLogoutOutcome {
+        self.perform_session_logout(None, force, None)
+    }
+
+    fn perform_session_logout(
+        &mut self,
+        session_id_override: Option<&str>,
+        force: bool,
+        grace_override: Option<Duration>,
+    ) -> SessionLogoutOutcome {
+        let sid = sanitize_session_id(session_id_override).or_else(|| self.session_id.clone());
+        let Some(session_id) = sid else {
+            return SessionLogoutOutcome::Completed(Default::default());
+        };
+        let keep_bundles = self.lifecycle.policies().keep_in_background_bundles();
+        self.restore_staged_windows_before_logout(&keep_bundles);
+        let mut cleanup = self.logout_cleanup;
+        if let Some(grace) = grace_override {
+            cleanup.grace_wait = grace;
+        }
+        let outcome = cleanup.logout_session(&mut self.mac_backend, &session_id, &keep_bundles, force);
+        match &outcome {
+            SessionLogoutOutcome::Completed(_) => {
+                self.session_logout_ran = true;
+            }
+            SessionLogoutOutcome::Blocked { blocking_apps, .. } => {
+                for app in blocking_apps {
+                    if let Some((wid, app_id)) = self
+                        .windows
+                        .values()
+                        .find(|w| w.host_pid == app.pid)
+                        .map(|w| (w.cg_window_id, w.app_id.clone()))
+                    {
+                        let _ = self.mac_backend.raise_and_focus(wid, app.pid);
+                        self.pending_wm_activations.push(app_id);
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Configure the optional `dictation-api` focus Unix domain socket path.
+    pub fn set_dictation_focus_socket(&mut self, path: Option<PathBuf>) {
+        self.dictation_focus_socket = path;
+    }
+
+    pub fn dictation_focus_socket(&self) -> Option<&Path> {
+        self.dictation_focus_socket.as_deref()
+    }
+
+    fn send_dictation_focus_line(&self, line: &str) {
+        let Some(ref path) = self.dictation_focus_socket else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        if let Ok(mut stream) = UnixStream::connect(path) {
+            let timeout = Some(Duration::from_millis(50));
+            let _ = stream.set_write_timeout(timeout);
+            let _ = stream.set_read_timeout(timeout);
+            let _ = stream.write_all(line.as_bytes());
+        }
+    }
+
+    /// Forward a KWin `ActiveWindowChanged` focus transition to the `dictation-api`
+    /// focus socket as JSON-lines without blocking the bridge loop.
+    pub fn forward_window_focus(
+        &self,
+        pid: u32,
+        app_id: &str,
+        caption: &str,
+        is_mac_proxy: bool,
+    ) {
+        let line = format!(
+            "{{\"op\":\"window_focus\",\"pid\":{pid},\"app_id\":{},\"caption\":{},\"is_mac_proxy\":{is_mac_proxy}}}\n",
+            json_escape(app_id),
+            json_escape(caption),
+        );
+        self.send_dictation_focus_line(&line);
+    }
+
+    /// Forward a host KWin/GNOME window active-state transition to the
+    /// `dictation-api` focus socket when its state changes.
+    pub fn forward_host_focus(&mut self, active: bool) {
+        if self.last_host_focus == Some(active) {
+            return;
+        }
+        self.last_host_focus = Some(active);
+        let line = format!("{{\"op\":\"host_focus\",\"active\":{active}}}\n");
+        self.send_dictation_focus_line(&line);
+    }
+
+    pub fn lifecycle(&self) -> &AppLifecycleManager {
+        &self.lifecycle
+    }
+
+    pub fn lifecycle_mut(&mut self) -> &mut AppLifecycleManager {
+        &mut self.lifecycle
+    }
+
+    pub fn apps_manager(&self) -> &AppsManagerUi {
+        &self.apps_manager
+    }
+
+    /// Return whether extra compositor decorations (titlebars/borders) are
+    /// enabled around proxied macOS windows.
+    pub fn macos_decorations_enabled(&self) -> bool {
+        self.proxy.as_ref().map_or(
+            self.macos_decorations_enabled,
+            WaylandProxyClient::decorations_enabled,
+        )
+    }
+
+    /// Enable or disable extra compositor decorations around proxied macOS
+    /// windows live at runtime, returning the resulting state.
+    pub fn set_macos_decorations(&mut self, enabled: bool) -> bool {
+        let effective = if let Some(proxy) = self.proxy.as_mut() {
+            proxy.set_decorations_enabled(enabled)
+        } else {
+            enabled
+        };
+        self.macos_decorations_enabled = effective;
+        self.apps_manager.set_macos_decorations_enabled(effective);
+        let ids: Vec<u32> = self.windows.keys().copied().collect();
+        for id in ids {
+            let csd_h = self.csd_header_height_for(id);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.corner_radius = if csd_h > 0 {
+                    CSD_CORNER_RADIUS as f32
+                } else {
+                    0.0
+                };
+                if let Some(proxy) = self.proxy.as_mut() {
+                    proxy.set_input_target(
+                        id,
+                        win.host_pid,
+                        win.macos_rect,
+                        csd_h,
+                        self.display.scale,
+                    );
+                }
+            }
+        }
+        self.emit_all_hole_updates_if_changed();
+        self.repaint_manager_if_dirty();
+        effective
+    }
+
+    /// Toggle extra compositor decorations around proxied macOS windows live.
+    pub fn toggle_macos_decorations(&mut self) -> bool {
+        let next = !self.macos_decorations_enabled();
+        self.set_macos_decorations(next)
+    }
+
+    /// Notify the Wayland proxy of the bridge's session D-Bus unique name so
+    /// KWin's `org_kde_kwin_appmenu` surfaces immediately advertise `/MenuBar/<pid>`,
+    /// and perform the one-shot startup macOS TCC permissions check.
+    pub fn set_dbus_unique_name(&mut self, unique_name: &str) {
+        if let Some(proxy) = self.proxy.as_mut() {
+            let _ = proxy.set_dbus_unique_name(unique_name);
+        }
+        self.check_startup_permissions();
+    }
+
+    /// Perform a one-shot macOS TCC permissions check on session startup and
+    /// queue a single `org.freedesktop.Notifications.Notify` prompt if
+    /// Accessibility or Screen Recording is missing.
+    pub fn check_startup_permissions(&mut self) {
+        if self.startup_permissions_notified {
+            return;
+        }
+        self.startup_permissions_notified = true;
+        if let Ok(status) = self.mac_backend.tcc_permissions_status() {
+            self.apps_manager.update_permissions(status.clone());
+            if status.missing_critical() {
+                let helper_label = if status.helper_app_path.is_empty() {
+                    "WaycomposeHardwareHelper.app".to_string()
+                } else {
+                    status.helper_app_path.clone()
+                };
+                self.lifecycle.stash_startup_permissions_status(status);
+                self.pending_notify_asks.push((
+                    0,
+                    PERMISSIONS_NOTIFY_SENTINEL.to_string(),
+                    helper_label,
+                ));
+            }
+        }
+    }
+
+    /// Time until the next lazy refresh of the Apps Manager window, or `None`
+    /// while the Manager window is closed (0% idle CPU).
+    pub fn time_until_manager_refresh(&self, now: Instant) -> Option<Duration> {
+        self.apps_manager.time_until_refresh(now)
+    }
+
+    /// Drain pending `(pid, bundle_id, app_name)` background-app confirmation
+    /// notifications to send via `org.freedesktop.Notifications.Notify`.
+    pub fn drain_pending_notify_asks(&mut self) -> Vec<(i32, String, String)> {
+        std::mem::take(&mut self.pending_notify_asks)
+    }
+
+    /// Open (or focus/refresh) the shared Wayland "macOS Apps Manager" window.
+    pub fn show_apps_manager(&mut self, now: Instant) {
+        self.apps_manager
+            .set_macos_decorations_enabled(self.macos_decorations_enabled());
+        self.apps_manager.open();
+        if let Ok(status) = self.mac_backend.tcc_permissions_status() {
+            self.apps_manager.update_permissions(status);
+        }
+        if let Ok(apps) = self.mac_backend.list_running_apps() {
+            self.apps_manager.update_apps(apps, now);
+        }
+        if let Some(proxy) = self.proxy.as_mut() {
+            let _ = proxy.open_manager_window(
+                self.apps_manager.width(),
+                self.apps_manager.height(),
+            );
+        }
+        self.repaint_manager_if_dirty();
+    }
+
+    /// Toggle the shared Wayland "macOS Apps Manager" window (invoked by
+    /// clicking the `StatusNotifierItem` tray icon).
+    pub fn toggle_apps_manager(&mut self, now: Instant) {
+        if self.apps_manager.is_open() {
+            self.close_apps_manager();
+        } else {
+            self.show_apps_manager(now);
+        }
+    }
+
+    pub fn close_apps_manager(&mut self) {
+        self.apps_manager.close();
+        if let Some(proxy) = self.proxy.as_mut() {
+            let _ = proxy.close_manager_window();
+        }
+    }
+
+    /// Open the Apps Manager window directly onto `host_pid`'s live `AXMenuBar`
+    /// inline menu popup (usable from both GNOME and KDE).
+    pub fn open_app_menu_ui(&mut self, host_pid: i32, now: Instant) {
+        self.show_apps_manager(now);
+        let app_name = self
+            .apps_manager
+            .apps()
+            .iter()
+            .find(|a| a.pid == host_pid)
+            .map(|a| a.name.clone())
+            .or_else(|| {
+                self.windows
+                    .values()
+                    .find(|w| w.host_pid == host_pid)
+                    .map(|w| w.title.clone())
+            })
+            .unwrap_or_else(|| format!("PID {host_pid}"));
+        let backend = &self.mac_backend;
+        let (items, _, _) = self
+            .menu_cache
+            .get_or_refresh(host_pid, now, true, |pid| backend.get_menubar(pid));
+        let menus = items.to_vec();
+        self.apps_manager.open_menu_popup(host_pid, app_name, menus);
+        self.repaint_manager_if_dirty();
+    }
+
+    fn repaint_manager_if_dirty(&mut self) {
+        if !self.apps_manager.is_open() || !self.apps_manager.is_dirty() {
+            return;
+        }
+        let Some(proxy) = self.proxy.as_mut() else {
+            return;
+        };
+        if !proxy.is_manager_configured() {
+            return;
+        }
+        let csd = proxy.manager_uses_csd();
+        let w = self.apps_manager.width();
+        let h = self.apps_manager.height();
+        let bytes = self.apps_manager.render_argb8888(self.lifecycle.policies(), csd);
+        if proxy.commit_manager_frame(w, h, &bytes).is_ok() {
+            self.apps_manager.clear_dirty();
+        }
+    }
+
+    fn refresh_tray_menu(&mut self) {
+        let apps = self.mac_backend.list_running_apps().unwrap_or_default();
+        let perms = self.mac_backend.tcc_permissions_status().ok();
+        if let Some(ref st) = perms {
+            self.apps_manager.update_permissions(st.clone());
+        }
+        let (items, actions) = build_tray_menu(&apps, self.lifecycle.policies(), perms.as_ref());
+        if items != self.tray_menu_items {
+            self.tray_menu_rev = self.tray_menu_rev.wrapping_add(1).max(1);
+        }
+        self.tray_menu_items = items;
+        self.tray_menu_actions = actions;
+    }
+
+    /// Dispatch extended D-Bus calls targeting `/MenuBar/<pid>`,
+    /// `/StatusNotifierItem`, `/StatusNotifierMenu`, or
+    /// `org.waycompose.MacWindowBridge.{OpenAppMenu, GetAppMenu, ShowAppsManager}`.
+    pub fn handle_dbus_ext_call(&mut self, msg: &DbusMessage, now: Instant) -> Option<MenuDbusReply> {
+        let path = msg.path.as_deref().unwrap_or("");
+        let iface = msg.interface.as_deref().unwrap_or("");
+        let member = msg.member.as_deref().unwrap_or("");
+
+        // 1. `/MenuBar/<pid>` -> com.canonical.dbusmenu + org.gtk.Menus + org.gtk.Actions
+        if let Some(host_pid) = parse_menubar_pid(path) {
+            let force_refresh = member == "AboutToShow";
+            let (items, rev, changed) = {
+                let backend = &self.mac_backend;
+                let (it, r, c) = self
+                    .menu_cache
+                    .get_or_refresh(host_pid, now, force_refresh, |pid| backend.get_menubar(pid));
+                (it.to_vec(), r, c)
+            };
+            let (reply, actions) = dispatch_menu_dbus_call(msg, &items, rev, changed);
+            for act in actions {
+                let MenuActionRequest::PressItem { id } = act;
+                if let Some(ax_path) = self.menu_cache.lookup_path(host_pid, id) {
+                    let _ = self.mac_backend.press_menu_item(host_pid, &ax_path);
+                    self.menu_cache.invalidate(host_pid);
+                }
+            }
+            return Some(reply);
+        }
+
+        // 2. `/StatusNotifierItem` -> org.kde.StatusNotifierItem
+        if path == SNI_OBJECT_PATH {
+            let app_count = self
+                .mac_backend
+                .list_running_apps()
+                .map(|a| a.len())
+                .unwrap_or(self.apps_manager.apps().len());
+            let needs_attention = match self.mac_backend.tcc_permissions_status() {
+                Ok(st) => {
+                    let missing = st.missing_critical();
+                    self.apps_manager.update_permissions(st);
+                    missing
+                }
+                Err(_) => self
+                    .apps_manager
+                    .permissions()
+                    .is_some_and(|p| p.missing_critical()),
+            };
+            let (reply, action) = dispatch_sni_dbus_call(msg, app_count, needs_attention);
+            if let Some(act) = action {
+                match act {
+                    SniAction::ToggleManager => self.toggle_apps_manager(now),
+                    SniAction::OpenManager => self.show_apps_manager(now),
+                }
+            }
+            return Some(reply);
+        }
+
+        // 3. `/StatusNotifierMenu` -> com.canonical.dbusmenu for the tray icon
+        if path == STATUS_NOTIFIER_MENU_PATH {
+            if member == "AboutToShow" || self.tray_menu_items.is_empty() {
+                self.refresh_tray_menu();
+            }
+            let items = self.tray_menu_items.clone();
+            let rev = self.tray_menu_rev;
+            let (reply, actions) = dispatch_menu_dbus_call(msg, &items, rev, true);
+            for act in actions {
+                let MenuActionRequest::PressItem { id } = act;
+                if let Some(tray_act) = self.tray_menu_actions.get(&id).cloned() {
+                    match tray_act {
+                        TrayMenuAction::OpenManager => self.show_apps_manager(now),
+                        TrayMenuAction::OpenPermissionSettings { permission } => {
+                            let _ = self.mac_backend.open_permission_settings(&permission);
+                        }
+                        TrayMenuAction::OpenAppMenu { pid } => self.open_app_menu_ui(pid, now),
+                        TrayMenuAction::ReopenApp { bundle_id } => {
+                            let _ = self.mac_backend.reopen_app(&bundle_id);
+                        }
+                        TrayMenuAction::CyclePolicy { bundle_id } => {
+                            let _ = self.lifecycle.policies_mut().cycle(&bundle_id);
+                            self.refresh_tray_menu();
+                            self.apps_manager.mark_dirty();
+                            self.repaint_manager_if_dirty();
+                        }
+                        TrayMenuAction::QuitApp { pid, force } => {
+                            let _ = self.quit_app(pid, force);
+                            self.refresh_tray_menu();
+                        }
+                    }
+                }
+            }
+            return Some(reply);
+        }
+
+        // 4. Bridge convenience D-Bus methods on `/org/waycompose/MacWindowBridge`
+        if path == DBUS_OBJECT_PATH && (iface == DBUS_INTERFACE || iface.is_empty()) {
+            match member {
+                "ShowAppsManager" => {
+                    self.show_apps_manager(now);
+                    return Some(MenuDbusReply::Return {
+                        signature: None,
+                        body: Vec::new(),
+                    });
+                }
+                "OpenAppMenu" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(pid) = r.get_u32() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "OpenAppMenu expects u32 pid".to_string(),
+                        });
+                    };
+                    self.open_app_menu_ui(pid as i32, now);
+                    return Some(MenuDbusReply::Return {
+                        signature: None,
+                        body: Vec::new(),
+                    });
+                }
+                "GetAppMenu" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(pid) = r.get_u32() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "GetAppMenu expects u32 pid".to_string(),
+                        });
+                    };
+                    let backend = &self.mac_backend;
+                    let (items, _, _) = self
+                        .menu_cache
+                        .get_or_refresh(pid as i32, now, false, |p| backend.get_menubar(p));
+                    let json = encode_menu_nodes_json(items);
+                    let mut w = DbusWriter::new_le();
+                    w.put_string(&json);
+                    return Some(MenuDbusReply::Return {
+                        signature: Some("s"),
+                        body: w.into_bytes(),
+                    });
+                }
+                "GetPermissionsStatus" => {
+                    return match self.mac_backend.tcc_permissions_status() {
+                        Ok(status) => {
+                            let json = status.to_json();
+                            self.apps_manager.update_permissions(status);
+                            let mut w = DbusWriter::new_le();
+                            w.put_string(&json);
+                            Some(MenuDbusReply::Return {
+                                signature: Some("s"),
+                                body: w.into_bytes(),
+                            })
+                        }
+                        Err(e) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message: format!("GetPermissionsStatus failed: {e}"),
+                        }),
+                    };
+                }
+                "OpenPermissionSettings" => {
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let Ok(permission) = r.get_string() else {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: "OpenPermissionSettings expects string permission".to_string(),
+                        });
+                    };
+                    if !is_valid_tcc_permission(&permission) {
+                        return Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.InvalidArgs",
+                            message: format!("unknown tcc permission: {permission}"),
+                        });
+                    }
+                    return match self.mac_backend.open_permission_settings(&permission) {
+                        Ok(()) => Some(MenuDbusReply::Return {
+                            signature: None,
+                            body: Vec::new(),
+                        }),
+                        Err(e) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message: format!("OpenPermissionSettings failed: {e}"),
+                        }),
+                    };
+                }
+                "SessionLogout" => {
+                    let force = if msg.body.is_empty() {
+                        false
+                    } else {
+                        let mut r = DbusReader::new(&msg.body, msg.endian);
+                        match r.get_bool() {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return Some(MenuDbusReply::Error {
+                                    name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                    message: "SessionLogout expects optional boolean force"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    };
+                    let outcome = self.session_logout(force);
+                    let json = outcome.to_json_reply();
+                    let mut w = DbusWriter::new_le();
+                    w.put_string(json.trim_end());
+                    return Some(MenuDbusReply::Return {
+                        signature: Some("s"),
+                        body: w.into_bytes(),
+                    });
+                }
+                "GetMacosDecorations" => {
+                    let mut w = DbusWriter::new_le();
+                    w.put_bool(self.macos_decorations_enabled());
+                    return Some(MenuDbusReply::Return {
+                        signature: Some("b"),
+                        body: w.into_bytes(),
+                    });
+                }
+                "SetMacosDecorations" => {
+                    let mode = if msg.body.is_empty() {
+                        "toggle".to_string()
+                    } else {
+                        let mut r = DbusReader::new(&msg.body, msg.endian);
+                        match r.get_string() {
+                            Ok(s) => s,
+                            Err(_) => {
+                                return Some(MenuDbusReply::Error {
+                                    name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                    message: "SetMacosDecorations expects string mode (\"on\", \"off\", or \"toggle\")"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    };
+                    let next = match parse_decoration_toggle_mode(
+                        &mode,
+                        self.macos_decorations_enabled(),
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Some(MenuDbusReply::Error {
+                                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                message: err,
+                            });
+                        }
+                    };
+                    let enabled = self.set_macos_decorations(next);
+                    let mut w = DbusWriter::new_le();
+                    w.put_bool(enabled);
+                    return Some(MenuDbusReply::Return {
+                        signature: Some("b"),
+                        body: w.into_bytes(),
+                    });
+                }
+                "QuitApp" | "ForceQuitApp" => {
+                    let default_force = member == "ForceQuitApp";
+                    let mut r = DbusReader::new(&msg.body, msg.endian);
+                    let res = if msg
+                        .signature
+                        .as_deref()
+                        .is_some_and(|sig| sig.starts_with('s'))
+                    {
+                        let Ok(bundle_id) = r.get_string() else {
+                            return Some(MenuDbusReply::Error {
+                                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                message: format!("{member} expects string bundle_id"),
+                            });
+                        };
+                        let force = if r.position() < msg.body.len() {
+                            match r.get_bool() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    return Some(MenuDbusReply::Error {
+                                        name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                        message: format!("{member} expects optional boolean force"),
+                                    });
+                                }
+                            }
+                        } else {
+                            default_force
+                        };
+                        self.quit_app_by_bundle(&bundle_id, force).map(|_| ())
+                    } else {
+                        let Ok(pid) = r.get_i32() else {
+                            return Some(MenuDbusReply::Error {
+                                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                message: format!("{member} expects pid (i32/u32)"),
+                            });
+                        };
+                        let force = if r.position() < msg.body.len() {
+                            match r.get_bool() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    return Some(MenuDbusReply::Error {
+                                        name: "org.freedesktop.DBus.Error.InvalidArgs",
+                                        message: format!("{member} expects optional boolean force"),
+                                    });
+                                }
+                            }
+                        } else {
+                            default_force
+                        };
+                        self.quit_app(pid, force)
+                    };
+                    return match res {
+                        Ok(()) => Some(MenuDbusReply::Return {
+                            signature: None,
+                            body: Vec::new(),
+                        }),
+                        Err(message) => Some(MenuDbusReply::Error {
+                            name: "org.freedesktop.DBus.Error.Failed",
+                            message,
+                        }),
+                    };
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Correlate a `METHOD_RETURN` from `org.freedesktop.Notifications.Notify`.
+    pub fn handle_dbus_method_return(&mut self, reply_serial: u32, msg: &DbusMessage) {
+        let mut r = DbusReader::new(&msg.body, msg.endian);
+        if let Ok(notif_id) = r.get_u32() {
+            self.lifecycle.on_notify_reply(reply_serial, notif_id);
+        }
+    }
+
+    /// Handle incoming D-Bus signals (`org.freedesktop.Notifications.ActionInvoked`
+    /// and `NotificationClosed`) for background-app close prompts and startup
+    /// missing-permissions notifications.
+    pub fn handle_dbus_signal(&mut self, msg: &DbusMessage) {
+        if let Some((notif_id, action_key)) = decode_action_invoked_signal(msg) {
+            if let Some(resolution) = self.lifecycle.handle_action_invoked(notif_id, &action_key) {
+                match resolution {
+                    NotificationResolution::QuitApp { pid } => {
+                        let _ = self.quit_app(pid, false);
+                    }
+                    NotificationResolution::KeepRunning => {}
+                    NotificationResolution::OpenPermissionSettings { permission } => {
+                        let _ = self.mac_backend.open_permission_settings(&permission);
+                    }
+                    NotificationResolution::OpenAppsManager => {
+                        self.show_apps_manager(Instant::now());
+                    }
+                }
+            }
+            self.apps_manager.mark_dirty();
+            self.repaint_manager_if_dirty();
+        } else if let Some((notif_id, _reason)) = decode_notification_closed_signal(msg) {
+            self.lifecycle.handle_notification_closed(notif_id);
         }
     }
 
@@ -110,6 +1328,116 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     pub fn set_display(&mut self, display: DisplayGeometry) {
         self.display = display;
+        self.mac_backend.set_display_geometry(display);
+    }
+
+    /// Track the host KDE/GNOME compositor process PID so `AXMoved`/`AXResized`
+    /// events on the host desktop `NSWindow` trigger live origin refresh (0 Hz polling).
+    pub fn set_host_compositor_pid(&mut self, pid: i32) {
+        if pid <= 0 || self.host_compositor_pid == Some(pid) {
+            return;
+        }
+        self.host_compositor_pid = Some(pid);
+        let _ = self.mac_backend.watch_pid(pid);
+    }
+
+    /// Returns `true` if the watched host compositor window emitted an AX
+    /// move/resize event since the last check.
+    pub fn take_host_origin_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.host_origin_dirty, false)
+    }
+
+    /// Update the live host desktop content origin and immediately re-position
+    /// all tracked visible macOS windows so embedded WebKit and pass-through
+    /// apps stay locked to the KDE/GNOME window when it moves on macOS.
+    pub fn update_display_origin(
+        &mut self,
+        display: DisplayGeometry,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let changed = (self.display.kwin_origin_x - display.kwin_origin_x).abs() > 0.25
+            || (self.display.kwin_origin_y - display.kwin_origin_y).abs() > 0.25
+            || (self.display.scale - display.scale).abs() > 0.001
+            || (self.display.primary_screen_height - display.primary_screen_height).abs() > 0.25;
+        if !changed {
+            return Ok(false);
+        }
+        self.display = display;
+        self.mac_backend.set_display_geometry(display);
+
+        let ids: Vec<u32> = self.windows.keys().copied().collect();
+        for id in ids {
+            let csd_h = self.csd_header_height_for(id);
+            if let Some(&stage_rect) = self.staged_windows.get(&id) {
+                if let Some(win) = self.windows.get_mut(&id) {
+                    win.macos_rect = stage_rect;
+                    if let Some(proxy) = self.proxy.as_mut() {
+                        proxy.set_input_target(
+                            id,
+                            win.host_pid,
+                            stage_rect,
+                            csd_h,
+                            self.display.scale,
+                        );
+                    }
+                }
+                continue;
+            }
+            let uses_hole = self.window_uses_hole(id);
+            let update_info = self.windows.get_mut(&id).and_then(|win| {
+                if win.minimized {
+                    return None;
+                }
+                let effective = if uses_hole {
+                    win.hole_geometry_update(false, csd_h).content_rect
+                } else {
+                    win.kwin_rect
+                };
+                let target_quartz = self.display.kwin_to_quartz(effective);
+                win.macos_rect = target_quartz;
+                win.last_kwin_push = Some(crate::geometry::SyncStamp {
+                    at: now,
+                    kwin_rect: effective,
+                    macos_rect: target_quartz,
+                    active: win.active,
+                    minimized: win.minimized,
+                });
+                Some((win.host_pid, win.crop_top, target_quartz))
+            });
+            if let Some((host_pid, crop_top, target_quartz)) = update_info {
+                let adjusted = if uses_hole {
+                    apply_crop_top_to_quartz(target_quartz, crop_top)
+                } else {
+                    target_quartz
+                };
+                let _ = self.mac_backend.set_geometry(id, host_pid, adjusted);
+                if let Some(proxy) = self.proxy.as_mut() {
+                    proxy.set_input_target(id, host_pid, target_quartz, csd_h, self.display.scale);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Return the deduplicated, sorted list of native macOS PIDs currently
+    /// hosted inside visible DRM hole-punch or embedded WebView windows
+    /// (forwarded to `wc-compositor` so the hole-punched desktop canvas stays
+    /// elevated only while a cutout window is active).
+    pub fn hosted_pids(&self) -> Vec<i32> {
+        let mut pids: Vec<i32> = self
+            .windows
+            .values()
+            .filter(|w| {
+                !w.minimized
+                    && w.workspace_visible
+                    && w.host_pid > 0
+                    && self.window_uses_hole(w.cg_window_id)
+            })
+            .map(|w| w.host_pid)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
     }
 
     pub fn wayland_raw_fd(&self) -> Option<RawFd> {
@@ -300,7 +1628,22 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             &self.display,
         );
 
-        tracked.crop_top = self.mac_backend.window_crop_top(cg_window_id, host_pid);
+        let will_use_hole = matches!(
+            RenderMode::route(
+                &tracked.bundle_id,
+                self.drm_hole_punch_windows.contains(&cg_window_id)
+                    || (host_pid > 0 && self.drm_hole_punch_pids.contains(&host_pid))
+                    || self
+                        .drm_hole_punch_bundles
+                        .contains(&tracked.bundle_id.to_ascii_lowercase()),
+            ),
+            RenderMode::HolePunchDirect | RenderMode::EmbeddedWebView
+        );
+        tracked.crop_top = if will_use_hole {
+            self.mac_backend.window_crop_top(cg_window_id, host_pid)
+        } else {
+            0.0
+        };
 
         if let Some(proxy) = self.proxy.as_mut() {
             proxy.create_window(
@@ -310,7 +1653,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 tracked.kwin_rect.width,
                 tracked.kwin_rect.height,
             )?;
-            if proxy.decoration_mode(tracked.cg_window_id) == Some(DecorationMode::ClientSide) {
+            if host_pid > 0 {
+                let _ = proxy.set_window_appmenu(tracked.cg_window_id, host_pid);
+            }
+            if proxy.csd_header_height(tracked.cg_window_id) > 0 {
                 tracked.corner_radius = CSD_CORNER_RADIUS as f32;
             }
         }
@@ -323,18 +1669,46 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             .insert(tracked.app_id.clone(), tracked.cg_window_id);
         let id = tracked.cg_window_id;
         self.windows.insert(id, tracked);
+        self.sync_window_stage_placement(id);
         self.refresh_capture(id)?;
         self.emit_hole_update_if_changed(id);
         Ok(())
     }
 
-    /// Unregister a window, stopping any capture, detaching its `AXObserver` if
-    /// no sibling windows remain for that PID, emitting a hidden hole update,
-    /// and destroying its Wayland proxy surface.
+    /// Unregister a window, restoring it onto the primary display if it was
+    /// parked on the hidden virtual stage, stopping any capture, detaching its
+    /// `AXObserver` if no sibling windows remain for that PID, emitting a hidden
+    /// hole update, and destroying its Wayland proxy surface.
     pub fn unregister_window(&mut self, cg_window_id: u32) -> io::Result<()> {
+        self.unregister_window_internal(cg_window_id, true)
+    }
+
+    fn unregister_window_internal(
+        &mut self,
+        cg_window_id: u32,
+        restore_staged_if_alive: bool,
+    ) -> io::Result<()> {
         let Some(removed) = self.windows.remove(&cg_window_id) else {
             return Ok(());
         };
+        if let Some(staged_rect) = self.staged_windows.remove(&cg_window_id) {
+            if restore_staged_if_alive {
+                self.restore_staged_window_geometry(cg_window_id, removed.host_pid, staged_rect);
+            }
+            if self.staged_windows.is_empty() && self.virtual_stage.take().is_some() {
+                self.mac_backend.release_virtual_stage();
+                self.virtual_stage_probed = false;
+                if let Some(proxy) = self.proxy.as_mut() {
+                    proxy.set_virtual_stage(None);
+                }
+            }
+        }
+        self.pre_stage_origins.remove(&cg_window_id);
+        if self.last_focused_hosted_wid == Some(cg_window_id)
+            && !self.windows.values().any(|w| w.active && !w.minimized)
+        {
+            self.hand_back_focus_to_compositor_if_safe();
+        }
         if self.app_id_index.get(&removed.app_id) == Some(&cg_window_id) {
             self.app_id_index.remove(&removed.app_id);
             if let Some(other) = self.windows.values().find(|w| w.app_id == removed.app_id) {
@@ -400,6 +1774,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         }
         self.capture_paused_errors.remove(&cg_window_id);
         if self.windows.contains_key(&cg_window_id) {
+            self.sync_window_stage_placement(cg_window_id);
             self.refresh_capture(cg_window_id)?;
             self.emit_hole_update_if_changed(cg_window_id);
         }
@@ -441,13 +1816,15 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     fn reapply_presentation_for_all(&mut self) -> io::Result<()> {
         self.capture_paused_errors.clear();
         for id in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.sync_window_stage_placement(id);
             self.refresh_capture(id)?;
             self.emit_hole_update_if_changed(id);
         }
         Ok(())
     }
 
-    /// Stop all active ScreenCaptureKit streams (used during daemon shutdown).
+    /// Stop all active ScreenCaptureKit streams and restore any staged windows
+    /// before releasing the virtual display (used during daemon shutdown).
     pub fn stop_all_captures(&mut self) -> io::Result<()> {
         self.capture_backend.stop_all()?;
         let ids: Vec<u32> = self.capturing.drain().map(|(id, _)| id).collect();
@@ -459,6 +1836,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 let _ = proxy.revert_to_no_render_plane(id);
             }
         }
+        self.teardown_virtual_stage();
         Ok(())
     }
 
@@ -582,6 +1960,17 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
         let csd_h = self.csd_header_height_for(cg_window_id);
         let uses_hole = self.window_uses_hole(cg_window_id);
+        let stage_opt = if !uses_hole
+            && self.windows.contains_key(&cg_window_id)
+            && !self.mac_backend.is_in_process_window(cg_window_id)
+        {
+            self.ensure_virtual_stage_cached()
+        } else {
+            None
+        };
+        let stage_target_rect = stage_opt.map(|stage| {
+            self.compute_stage_rect(stage, cg_window_id, kwin_rect.width, kwin_rect.height)
+        });
         let (host_pid, crop_top, action, focus_changed) = {
             let Some(win) = self.windows.get_mut(&cg_window_id) else {
                 return Err(io::Error::new(
@@ -603,29 +1992,70 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
             let host_pid = win.host_pid;
             let crop_top = win.crop_top;
-            // Align hole-punched / embedded WebKit windows directly to the
-            // inner cutout rect below KWin's Breeze SSD titlebar or GNOME's
-            // Adwaita CSD headerbar.
-            let target_rect = if uses_hole {
-                win.hole_geometry_update(false, csd_h).content_rect
+            let action = if let Some(stage_rect) = stage_target_rect {
+                let new_kwin = kwin_rect.clamped_min_size(1, 1);
+                let geometry_changed = !stage_rect.approx_eq(
+                    &win.macos_rect,
+                    self.reconciler.config.position_epsilon_pts,
+                    self.reconciler.config.size_epsilon_pts,
+                );
+                let minimized_changed = minimized != win.minimized;
+                let raise_focus = active && !win.active && !minimized;
+                win.kwin_rect = new_kwin;
+                win.macos_rect = stage_rect;
+                win.active = active;
+                win.minimized = minimized;
+                if geometry_changed || minimized_changed || raise_focus {
+                    win.last_kwin_push = Some(crate::geometry::SyncStamp {
+                        at: now,
+                        kwin_rect: new_kwin,
+                        macos_rect: stage_rect,
+                        active,
+                        minimized,
+                    });
+                    ReconcileAction::ApplyToMacOs {
+                        quartz: stage_rect,
+                        geometry_changed,
+                        minimized_changed,
+                        minimized,
+                        raise_focus,
+                    }
+                } else {
+                    ReconcileAction::None
+                }
             } else {
-                kwin_rect
+                // Align hole-punched / embedded WebKit windows directly to the
+                // inner cutout rect below KWin's Breeze SSD titlebar or GNOME's
+                // Adwaita CSD headerbar.
+                let target_rect = if uses_hole {
+                    win.hole_geometry_update(false, csd_h).content_rect
+                } else {
+                    kwin_rect
+                };
+                let act = self.reconciler.on_kwin_update(
+                    win,
+                    target_rect,
+                    active,
+                    minimized,
+                    &self.display,
+                    now,
+                );
+                // Keep outer frame coordinates tracked alongside inner client_rect.
+                if matches!(act, ReconcileAction::ApplyToMacOs { .. }) {
+                    win.kwin_rect = kwin_rect.clamped_min_size(1, 1);
+                }
+                act
             };
-            let action = self.reconciler.on_kwin_update(
-                win,
-                target_rect,
-                active,
-                minimized,
-                &self.display,
-                now,
-            );
-            // Keep outer frame coordinates tracked alongside inner client_rect.
-            if matches!(action, ReconcileAction::ApplyToMacOs { .. }) {
-                win.kwin_rect = kwin_rect.clamped_min_size(1, 1);
-            }
             (host_pid, crop_top, action, prev_active != active)
         };
 
+        if let Some(stage_rect) = stage_target_rect {
+            self.staged_windows.insert(cg_window_id, stage_rect);
+        } else if uses_hole {
+            self.staged_windows.remove(&cg_window_id);
+        }
+
+        let focus_sync_eligible = self.window_eligible_for_focus_sync(cg_window_id);
         if let ReconcileAction::ApplyToMacOs {
             quartz,
             geometry_changed,
@@ -647,9 +2077,21 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 self.mac_backend
                     .set_minimized(cg_window_id, host_pid, minimized)?;
             }
-            if raise_focus {
+            if raise_focus && !focus_sync_eligible {
                 self.mac_backend.raise_and_focus(cg_window_id, host_pid)?;
             }
+        }
+
+        // Focus-synced macOS app activation (both DRM cutouts and staged zero-copy windows).
+        if active && !minimized {
+            if focus_sync_eligible {
+                self.sync_focus_to_hosted_window(cg_window_id, host_pid);
+            }
+        } else if (self.last_focused_hosted_wid == Some(cg_window_id)
+            || self.last_focused_hosted_pid == Some(host_pid))
+            && !self.windows.values().any(|w| w.active && !w.minimized)
+        {
+            self.hand_back_focus_to_compositor_if_safe();
         }
 
         // Zero-polling clipboard check on focus transition.
@@ -667,15 +2109,47 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         Ok(action)
     }
 
-    /// Close a proxied macOS window in response to KWin/GNOME closing it.
+    /// Close ONLY the requested proxied macOS window in response to KWin/GNOME
+    /// closing it, then evaluate the per-bundle last-window-closed policy if no
+    /// sibling windows remain tracked for that app.
     pub fn handle_kwin_close(&mut self, cg_window_id: u32) -> io::Result<()> {
-        let host_pid = self
+        let (host_pid, bundle_id) = self
             .windows
             .get(&cg_window_id)
-            .map(|w| w.host_pid)
-            .unwrap_or(0);
+            .map(|w| (w.host_pid, w.bundle_id.clone()))
+            .unwrap_or((0, String::new()));
+        self.restore_staged_window_before_close(cg_window_id);
         let _ = self.mac_backend.close_window(cg_window_id, host_pid);
-        self.unregister_window(cg_window_id)
+        self.unregister_window_internal(cg_window_id, false)?;
+
+        if host_pid > 0 && !bundle_id.is_empty() {
+            let remaining = self
+                .windows
+                .values()
+                .filter(|w| w.host_pid == host_pid || w.bundle_id == bundle_id)
+                .count();
+            if remaining == 0
+                && let Ok(running) = self.mac_backend.list_running_apps()
+                && let Some(decision) =
+                    self.lifecycle
+                        .evaluate_last_window_closed(&bundle_id, host_pid, remaining, &running)
+            {
+                match decision {
+                    LastWindowDecision::Quit { pid } => {
+                        let _ = self.quit_app(pid, false);
+                    }
+                    LastWindowDecision::Keep => {}
+                    LastWindowDecision::NotifyAsk {
+                        pid,
+                        bundle_id,
+                        app_name,
+                    } => {
+                        self.pending_notify_asks.push((pid, bundle_id, app_name));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Handle one decoded D-Bus event by dispatching it into the bridge command handler.
@@ -688,6 +2162,19 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         for info in self.mac_backend.list_windows(&[], &filter)? {
             if info.bundle_id == bundle && info.on_screen {
                 self.handle_macos_event(MacOsEvent::WindowCreated { info }, &[], &filter, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn discover_pid(&mut self, host_pid: i32, now: Instant) -> io::Result<()> {
+        if host_pid <= 0 {
+            return Ok(());
+        }
+        let pids = [host_pid];
+        for info in self.mac_backend.list_windows(&pids, &[])? {
+            if info.host_pid == host_pid && info.on_screen {
+                self.handle_macos_event(MacOsEvent::WindowCreated { info }, &pids, &[], now)?;
             }
         }
         Ok(())
@@ -711,10 +2198,129 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         Ok((id, pid))
     }
 
+    /// Handle one raw JSON-lines IPC line, supporting `{"cmd":"session_logout"}`
+    /// (with optional `"force"`, `"session_id"`, and `"grace_ms"` fields),
+    /// `{"cmd":"set_macos_decorations"}`, and `{"cmd":"get_macos_decorations"}`
+    /// before delegating standard messages to [`Self::handle_ipc`].
+    pub fn handle_ipc_line(&mut self, line: &str, now: Instant) -> String {
+        if let Ok(JsonValue::Object(obj)) = parse_json(line.trim())
+            && let Some(cmd) = obj.get("cmd").and_then(JsonValue::as_str)
+        {
+            match cmd {
+                "session_logout" | "session_logout_force" => {
+                    let force = if cmd == "session_logout_force" {
+                        true
+                    } else {
+                        obj.get("force")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false)
+                    };
+                    let session_id = obj.get("session_id").and_then(JsonValue::as_str);
+                    let grace = obj
+                        .get("grace_ms")
+                        .and_then(JsonValue::as_u32)
+                        .map(|ms| Duration::from_millis(u64::from(ms)));
+                    return self
+                        .perform_session_logout(session_id, force, grace)
+                        .to_json_reply();
+                }
+                "get_macos_decorations" => {
+                    return format_ok_reply(&format!(
+                        "\"decorations_enabled\":{}",
+                        self.macos_decorations_enabled()
+                    ));
+                }
+                "get_sole_wm_mode" => {
+                    return format_ok_reply(&format!("\"sole_wm_mode\":{}", self.sole_wm_mode()));
+                }
+                "set_sole_wm_mode" => {
+                    let Some(enabled) = obj.get("enabled").and_then(JsonValue::as_bool) else {
+                        return format_err_reply(
+                            "set_sole_wm_mode 'enabled' must be a boolean",
+                        );
+                    };
+                    let effective = self.set_sole_wm_mode(enabled);
+                    return format_ok_reply(&format!("\"sole_wm_mode\":{effective}"));
+                }
+                "set_macos_decorations" => {
+                    let current = self.macos_decorations_enabled();
+                    let next = if let Some(mode_val) = obj.get("mode") {
+                        let Some(mode_str) = mode_val.as_str() else {
+                            return format_err_reply(
+                                "set_macos_decorations 'mode' must be a string",
+                            );
+                        };
+                        match parse_decoration_toggle_mode(mode_str, current) {
+                            Ok(v) => v,
+                            Err(err) => return format_err_reply(&err),
+                        }
+                    } else if let Some(enabled_val) = obj.get("enabled") {
+                        let Some(flag) = enabled_val.as_bool() else {
+                            return format_err_reply(
+                                "set_macos_decorations 'enabled' must be a boolean",
+                            );
+                        };
+                        flag
+                    } else {
+                        !current
+                    };
+                    let enabled = self.set_macos_decorations(next);
+                    return format_ok_reply(&format!("\"decorations_enabled\":{enabled}"));
+                }
+                "quit_app" | "force_quit_app" => {
+                    let force = if cmd == "force_quit_app" {
+                        true
+                    } else {
+                        obj.get("force")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false)
+                    };
+                    let bundle_id = obj
+                        .get("bundle_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let name = obj.get("name").and_then(JsonValue::as_str).unwrap_or("");
+                    if is_protected_system_app(bundle_id, name) {
+                        return format_err_reply(PROTECTED_SYSTEM_APP_ERR);
+                    }
+                    let pid_opt = obj
+                        .get("pid")
+                        .or_else(|| obj.get("host_pid"))
+                        .and_then(JsonValue::as_i32);
+                    if let Some(pid) = pid_opt {
+                        return match self.quit_app(pid, force) {
+                            Ok(()) => format_ok_reply(&format!("\"pid\":{pid},\"force\":{force}")),
+                            Err(err) => format_err_reply(&err),
+                        };
+                    }
+                    if !bundle_id.trim().is_empty() {
+                        return match self.quit_app_by_bundle(bundle_id, force) {
+                            Ok(pid) => format_ok_reply(&format!("\"pid\":{pid},\"force\":{force}")),
+                            Err(err) => format_err_reply(&err),
+                        };
+                    }
+                    return format_err_reply("quit_app requires 'pid' or 'bundle_id'");
+                }
+                _ => {}
+            }
+        }
+        self.handle_ipc(IpcMessage::parse_line(line), now)
+    }
+
     /// Handle one parsed JSON-lines IPC message and return the JSON reply line.
     pub fn handle_ipc(&mut self, msg: Result<IpcMessage, String>, now: Instant) -> String {
         let msg = match msg {
             Ok(m) => m,
+            Err(e) if e == "unknown IPC cmd \"session_logout\"" => {
+                return self
+                    .perform_session_logout(None, false, None)
+                    .to_json_reply();
+            }
+            Err(e) if e == "unknown IPC cmd \"session_logout_force\"" => {
+                return self
+                    .perform_session_logout(None, true, None)
+                    .to_json_reply();
+            }
             Err(e) => return format_err_reply(&e),
         };
         match msg {
@@ -761,6 +2367,139 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 }
                 Err(e) => format_err_reply(&e.to_string()),
             },
+            IpcMessage::ShowAppsManager => {
+                self.show_apps_manager(now);
+                format_ok_reply("\"open\":true")
+            }
+            IpcMessage::OpenAppMenu { host_pid } => {
+                self.open_app_menu_ui(host_pid, now);
+                format_ok_reply(&format!("\"host_pid\":{host_pid}"))
+            }
+            IpcMessage::GetAppMenu { host_pid } => {
+                let backend = &self.mac_backend;
+                let (items, _, _) = self
+                    .menu_cache
+                    .get_or_refresh(host_pid, now, false, |pid| backend.get_menubar(pid));
+                let json = encode_menu_nodes_json(items);
+                format_ok_reply(&format!("\"items\":{json}"))
+            }
+            IpcMessage::GetPermissions => match self.mac_backend.tcc_permissions_status() {
+                Ok(status) => {
+                    let perms_json = status.to_json();
+                    let extra = format!(
+                        "\"accessibility\":{},\"screen_recording\":{},\"location\":{},\"bluetooth\":{},\"camera\":{},\"permissions\":{perms_json}",
+                        json_escape(status.accessibility.as_str()),
+                        json_escape(status.screen_recording.as_str()),
+                        json_escape(status.location.as_str()),
+                        json_escape(status.bluetooth.as_str()),
+                        json_escape(status.camera.as_str()),
+                    );
+                    self.apps_manager.update_permissions(status);
+                    format_ok_reply(&extra)
+                }
+                Err(e) => format_err_reply(&e.to_string()),
+            },
+            IpcMessage::WatchPid {
+                host_pid,
+                is_print_dialog,
+            } => {
+                self.watched_pids.insert(host_pid);
+                if is_print_dialog {
+                    self.print_dialog_pids.insert(host_pid);
+                }
+                let _ = self.mac_backend.watch_pid(host_pid);
+                match self.discover_pid(host_pid, now) {
+                    Ok(()) => format_ok_reply(&format!("\"host_pid\":{host_pid}")),
+                    Err(e) => format_err_reply(&e.to_string()),
+                }
+            }
+            IpcMessage::NotifyPrintFallback { missing } => {
+                let status = self
+                    .mac_backend
+                    .tcc_permissions_status()
+                    .unwrap_or_else(|_| {
+                        let has = |key: &str| missing.iter().any(|m| m == key);
+                        let acc_missing = missing.is_empty() || has("accessibility");
+                        let scr_missing = missing.is_empty() || has("screen_recording");
+                        TccPermissionsStatus {
+                            accessibility: if acc_missing {
+                                TccPermissionState::Denied
+                            } else {
+                                TccPermissionState::Granted
+                            },
+                            screen_recording: if scr_missing {
+                                TccPermissionState::Denied
+                            } else {
+                                TccPermissionState::Granted
+                            },
+                            location: TccPermissionState::Granted,
+                            bluetooth: TccPermissionState::Granted,
+                            camera: TccPermissionState::Granted,
+                            helper_app_path: "WaycomposeHardwareHelper.app".to_string(),
+                        }
+                    });
+                let helper_label = if status.helper_app_path.is_empty() {
+                    "WaycomposeHardwareHelper.app".to_string()
+                } else {
+                    status.helper_app_path.clone()
+                };
+                self.apps_manager.update_permissions(status.clone());
+                self.lifecycle.stash_startup_permissions_status(status);
+                self.pending_notify_asks.push((
+                    0,
+                    PRINT_FALLBACK_NOTIFY_SENTINEL.to_string(),
+                    helper_label,
+                ));
+                format_ok_reply("\"notified\":true")
+            }
+            IpcMessage::ActiveWindowChanged {
+                pid,
+                app_id,
+                caption,
+                is_mac_proxy,
+            } => {
+                self.forward_window_focus(pid, &app_id, &caption, is_mac_proxy);
+                if is_mac_proxy {
+                    if let Some(id) = self.resolve_id(None, Some(&app_id)) {
+                        let target_info = self
+                            .windows
+                            .get(&id)
+                            .filter(|w| !w.minimized)
+                            .map(|w| w.host_pid);
+                        if let Some(host_pid) = target_info {
+                            for (&wid, win) in &mut self.windows {
+                                win.active = wid == id;
+                            }
+                            if self.window_eligible_for_focus_sync(id) {
+                                self.sync_focus_to_hosted_window(id, host_pid);
+                            }
+                        }
+                    }
+                } else {
+                    for win in self.windows.values_mut() {
+                        win.active = false;
+                    }
+                    self.hand_back_focus_to_compositor_if_safe();
+                }
+                format_ok_reply("")
+            }
+            IpcMessage::HostFocus { active } => {
+                self.forward_host_focus(active);
+                format_ok_reply(&format!("\"active\":{active}"))
+            }
+            IpcMessage::GetMacosDecorations => format_ok_reply(&format!(
+                "\"decorations_enabled\":{}",
+                self.macos_decorations_enabled()
+            )),
+            IpcMessage::SetMacosDecorations { mode } => {
+                let current = self.macos_decorations_enabled();
+                let next = match parse_decoration_toggle_mode(&mode, current) {
+                    Ok(v) => v,
+                    Err(err) => return format_err_reply(&err),
+                };
+                let enabled = self.set_macos_decorations(next);
+                format_ok_reply(&format!("\"decorations_enabled\":{enabled}"))
+            }
             IpcMessage::Ping => format_ok_reply("\"pong\":true"),
             IpcMessage::SetKwinOrigin {
                 x,
@@ -768,12 +2507,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 scale,
                 screen_height,
             } => {
-                self.display = DisplayGeometry::new(
+                let next = DisplayGeometry::new(
                     x,
                     y,
                     scale.unwrap_or(self.display.scale),
                     screen_height.unwrap_or(self.display.primary_screen_height),
                 );
+                let _ = self.update_display_origin(next, now);
                 format_ok_reply(&format!(
                     "\"origin\":{{\"x\":{:.2},\"y\":{:.2},\"scale\":{:.2},\"screen_height\":{:.2}}}",
                     self.display.kwin_origin_x,
@@ -884,7 +2624,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     }
                     None => return format_err_reply("window not tracked"),
                 };
-                if let Err(e) = self.mac_backend.raise_and_focus(id, host_pid) {
+                if self.window_eligible_for_focus_sync(id) {
+                    self.sync_focus_to_hosted_window(id, host_pid);
+                } else if let Err(e) = self.mac_backend.raise_and_focus(id, host_pid) {
                     return format_err_reply(&e.to_string());
                 }
                 let _ = self.refresh_capture(id);
@@ -937,6 +2679,67 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         }
     }
 
+    /// Execute an action emitted by [`AppsManagerUi::on_click`], enforcing
+    /// Waycompose system-app protection on [`ManagerUiAction::QuitApp`].
+    pub fn handle_manager_action(
+        &mut self,
+        action: ManagerUiAction,
+        serial: u32,
+        now: Instant,
+    ) -> Result<(), String> {
+        match action {
+            ManagerUiAction::ToggleMacosDecorations => {
+                self.toggle_macos_decorations();
+                Ok(())
+            }
+            ManagerUiAction::OpenPermissionSettings { permission } => {
+                let _ = self.mac_backend.open_permission_settings(&permission);
+                Ok(())
+            }
+            ManagerUiAction::OpenAppMenu { pid, app_name } => {
+                let backend = &self.mac_backend;
+                let (items, _, _) = self
+                    .menu_cache
+                    .get_or_refresh(pid, now, true, |p| backend.get_menubar(p));
+                let menus = items.to_vec();
+                self.apps_manager.open_menu_popup(pid, app_name, menus);
+                Ok(())
+            }
+            ManagerUiAction::PressMenuItem { pid, path } => {
+                let _ = self.mac_backend.press_menu_item(pid, &path);
+                self.menu_cache.invalidate(pid);
+                Ok(())
+            }
+            ManagerUiAction::ReopenApp { bundle_id } => {
+                let _ = self.mac_backend.reopen_app(&bundle_id);
+                Ok(())
+            }
+            ManagerUiAction::CyclePolicy { bundle_id } => {
+                let _ = self.lifecycle.policies_mut().cycle(&bundle_id);
+                self.apps_manager.sync_policies(self.lifecycle.policies());
+                self.apps_manager.mark_dirty();
+                Ok(())
+            }
+            ManagerUiAction::QuitApp { pid, force } => {
+                self.quit_app(pid, force)?;
+                if let Ok(apps) = self.mac_backend.list_running_apps() {
+                    self.apps_manager.update_apps(apps, now);
+                }
+                Ok(())
+            }
+            ManagerUiAction::CloseWindow => {
+                self.close_apps_manager();
+                Ok(())
+            }
+            ManagerUiAction::TitlebarDrag => {
+                if let Some(proxy) = self.proxy.as_mut() {
+                    let _ = proxy.start_manager_move(serial);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Drain Wayland events and the latest complete sample per active stream.
     pub fn step(&mut self, now: Instant) -> io::Result<()> {
         let events = match self.proxy.as_mut() {
@@ -955,7 +2758,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     ..
                 } => {
                     let is_csd = self.proxy.as_ref().is_some_and(|p| {
-                        p.decoration_mode(cg_window_id) == Some(DecorationMode::ClientSide)
+                        p.csd_header_height(cg_window_id) > 0
                     });
                     if let Some(win) = self.windows.get_mut(&cg_window_id) {
                         win.corner_radius = if is_csd && !maximized && !fullscreen {
@@ -965,17 +2768,79 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         };
                     }
                     if let Some(win) = self.windows.get(&cg_window_id) {
-                        let rect = Rect::new(win.kwin_rect.x, win.kwin_rect.y, width, height);
+                        // Preserve any KWin SSD frame-to-client offset (e.g. Breeze
+                        // titlebar height) when Wayland xdg_toplevel.configure
+                        // updates the inner surface dimensions without a position.
+                        let dx = win.client_rect.x - win.kwin_rect.x;
+                        let dy = win.client_rect.y - win.kwin_rect.y;
+                        let extra_w = (win.kwin_rect.width - win.client_rect.width).max(0);
+                        let extra_h = (win.kwin_rect.height - win.client_rect.height).max(0);
+                        let new_client = Rect::new(
+                            win.kwin_rect.x + dx,
+                            win.kwin_rect.y + dy,
+                            width,
+                            height,
+                        );
+                        let new_frame = Rect::new(
+                            win.kwin_rect.x,
+                            win.kwin_rect.y,
+                            width + extra_w,
+                            height + extra_h,
+                        );
                         let minimized = win.minimized;
-                        let _ =
-                            self.apply_kwin_geometry(cg_window_id, rect, activated, minimized, now);
+                        let _ = self.apply_wm_window_state(
+                            cg_window_id,
+                            new_frame,
+                            Some(new_client),
+                            None,
+                            None,
+                            None,
+                            activated,
+                            minimized,
+                            now,
+                        );
                     }
                 }
                 ProxyEvent::CloseRequested { cg_window_id } => {
                     self.handle_kwin_close(cg_window_id)?;
                 }
+                ProxyEvent::ManagerConfigured { width, height } => {
+                    self.apps_manager.set_size(width, height);
+                    self.apps_manager.mark_dirty();
+                }
+                ProxyEvent::ManagerCloseRequested => {
+                    self.close_apps_manager();
+                }
+                ProxyEvent::ManagerPointerMove { x, y } => {
+                    let csd = self.proxy.as_ref().is_none_or(|p| p.manager_uses_csd());
+                    self.apps_manager.on_pointer_move(x, y, csd);
+                }
+                ProxyEvent::ManagerPointerLeave => {
+                    self.apps_manager.on_pointer_leave();
+                }
+                ProxyEvent::ManagerScroll { delta } => {
+                    let csd = self.proxy.as_ref().is_none_or(|p| p.manager_uses_csd());
+                    self.apps_manager.on_scroll(delta, csd);
+                }
+                ProxyEvent::ManagerPointerClick { x, y, serial } => {
+                    let csd = self.proxy.as_ref().is_none_or(|p| p.manager_uses_csd());
+                    if let Some(action) = self.apps_manager.on_click(x, y, csd) {
+                        let _ = self.handle_manager_action(action, serial, now);
+                    }
+                }
             }
         }
+
+        // Lazily refresh running apps & TCC permissions (~2s) ONLY while the Manager window is open (0% idle CPU when closed).
+        if self.apps_manager.needs_refresh(now) {
+            if let Ok(status) = self.mac_backend.tcc_permissions_status() {
+                self.apps_manager.update_permissions(status);
+            }
+            if let Ok(apps) = self.mac_backend.list_running_apps() {
+                self.apps_manager.update_apps(apps, now);
+            }
+        }
+        self.repaint_manager_if_dirty();
 
         self.capture_backend.drain_wake();
         for id in self.capturing.keys().copied().collect::<Vec<_>>() {
@@ -1044,9 +2909,23 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         match event {
             MacOsEvent::WindowMoved {
                 cg_window_id,
+                host_pid,
                 quartz_rect,
-                ..
             } => {
+                if self.host_compositor_pid == Some(host_pid)
+                    && !self.windows.contains_key(&cg_window_id)
+                {
+                    self.host_origin_dirty = true;
+                    return Ok(None);
+                }
+                if let Some(slot) = self.staged_windows.get_mut(&cg_window_id) {
+                    *slot = quartz_rect;
+                    if let Some(win) = self.windows.get_mut(&cg_window_id) {
+                        win.macos_rect = quartz_rect;
+                    }
+                    self.refresh_capture(cg_window_id)?;
+                    return Ok(None);
+                }
                 let uses_hole = self.window_uses_hole(cg_window_id);
                 let Some(win) = self.windows.get_mut(&cg_window_id) else {
                     return Ok(None);
@@ -1076,10 +2955,24 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
             MacOsEvent::WindowResized {
                 cg_window_id,
+                host_pid,
                 quartz_rect,
                 crop_top,
-                ..
             } => {
+                if self.host_compositor_pid == Some(host_pid)
+                    && !self.windows.contains_key(&cg_window_id)
+                {
+                    self.host_origin_dirty = true;
+                    return Ok(None);
+                }
+                if let Some(slot) = self.staged_windows.get_mut(&cg_window_id) {
+                    *slot = quartz_rect;
+                    if let Some(win) = self.windows.get_mut(&cg_window_id) {
+                        win.macos_rect = quartz_rect;
+                    }
+                    self.refresh_capture(cg_window_id)?;
+                    return Ok(None);
+                }
                 let uses_hole = self.window_uses_hole(cg_window_id);
                 let Some(win) = self.windows.get_mut(&cg_window_id) else {
                     return Ok(None);
@@ -1165,6 +3058,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 cg_window_id,
                 host_pid,
             } => {
+                if self.host_compositor_pid == Some(host_pid) {
+                    self.forward_host_focus(true);
+                }
                 let target_id = cg_window_id.or_else(|| {
                     self.windows
                         .values()
@@ -1197,35 +3093,74 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 }
                 Ok(None)
             }
-            MacOsEvent::WindowCreated { info } => {
+            MacOsEvent::WindowCreated { mut info } => {
                 let matches_watch = self.launched.contains(&info.bundle_id)
+                    || self.watched_pids.contains(&info.host_pid)
                     || watch_pids.contains(&info.host_pid)
                     || (!watch_bundles.is_empty()
                         && watch_bundles.iter().any(|b| b == &info.bundle_id))
                     || self.windows.values().any(|w| w.host_pid == info.host_pid);
                 if matches_watch && !self.windows.contains_key(&info.cg_window_id) {
-                    let content_quartz =
-                        strip_crop_top_from_quartz(info.quartz_rect, info.crop_top);
+                    let is_print_dialog = self.print_dialog_pids.contains(&info.host_pid);
+                    if is_print_dialog {
+                        if info.bundle_id.is_empty() {
+                            info.bundle_id = "org.waycompose.print-dialog".to_string();
+                        }
+                        if info.title.is_empty() {
+                            info.title = "Print via macOS".to_string();
+                        }
+                    }
+                    let was_launched = self.launched.contains(&info.bundle_id);
+                    let will_use_hole = matches!(
+                        RenderMode::route(
+                            &info.bundle_id,
+                            self.drm_hole_punch_windows.contains(&info.cg_window_id)
+                                || (info.host_pid > 0
+                                    && self.drm_hole_punch_pids.contains(&info.host_pid))
+                                || self
+                                    .drm_hole_punch_bundles
+                                    .contains(&info.bundle_id.to_ascii_lowercase()),
+                        ),
+                        RenderMode::HolePunchDirect | RenderMode::EmbeddedWebView
+                    );
+                    let content_quartz = if will_use_hole {
+                        strip_crop_top_from_quartz(info.quartz_rect, info.crop_top)
+                    } else {
+                        info.quartz_rect
+                    };
                     let kwin_rect = self.display.quartz_to_kwin(content_quartz);
+                    let wid = info.cg_window_id;
+                    let pid = info.host_pid;
+                    if info.quartz_rect.x.is_finite()
+                        && info.quartz_rect.y.is_finite()
+                        && !self.point_on_virtual_stage(info.quartz_rect.x, info.quartz_rect.y)
+                    {
+                        self.pre_stage_origins
+                            .insert(wid, (info.quartz_rect.x, info.quartz_rect.y));
+                    }
                     self.register_window(
-                        info.cg_window_id,
-                        info.host_pid,
+                        wid,
+                        pid,
                         info.bundle_id,
                         info.title,
                         None,
                         kwin_rect,
                     )?;
-                    if let Some(win) = self.windows.get_mut(&info.cg_window_id)
+                    if will_use_hole
+                        && let Some(win) = self.windows.get_mut(&wid)
                         && info.crop_top > 0.0
                     {
                         win.crop_top = info.crop_top;
+                    }
+                    if was_launched || is_print_dialog {
+                        let _ = self.mac_backend.raise_and_focus(wid, pid);
                     }
                 }
                 Ok(None)
             }
             MacOsEvent::WindowDestroyed { cg_window_id, .. } => {
                 if self.windows.contains_key(&cg_window_id) {
-                    self.unregister_window(cg_window_id)?;
+                    self.unregister_window_internal(cg_window_id, false)?;
                 }
                 Ok(None)
             }
@@ -1247,6 +3182,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 host_pid,
                 bundle_id,
             } => {
+                if let Some(host_comp_pid) = self.host_compositor_pid {
+                    self.forward_host_focus(host_pid == host_comp_pid);
+                }
                 if self.launched.contains(&bundle_id) {
                     let _ = self.mac_backend.watch_pid(host_pid);
                     self.discover_bundle(&bundle_id, now)?;
@@ -1263,6 +3201,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 Ok(None)
             }
             MacOsEvent::AppTerminated { host_pid, .. } => {
+                self.watched_pids.remove(&host_pid);
+                self.print_dialog_pids.remove(&host_pid);
                 let dead_ids: Vec<u32> = self
                     .windows
                     .values()
@@ -1270,7 +3210,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     .map(|w| w.cg_window_id)
                     .collect();
                 for id in dead_ids {
-                    self.unregister_window(id)?;
+                    self.unregister_window_internal(id, false)?;
                 }
                 let _ = self.mac_backend.unwatch_pid(host_pid);
                 Ok(None)
@@ -1323,6 +3263,15 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
         }
         Ok(actions)
+    }
+}
+
+impl<M: MacWindowBackend, C: WindowCaptureBackend> Drop for WindowBridge<M, C> {
+    fn drop(&mut self) {
+        self.teardown_virtual_stage();
+        if self.session_logout_on_drop && !self.session_logout_ran {
+            let _ = self.perform_session_logout(None, false, None);
+        }
     }
 }
 
@@ -1412,6 +3361,7 @@ mod policy_tests {
         assert_eq!(b.render_mode(43), Some(RenderMode::ZeroCopyScreenCapture));
         assert!(b.capture_backend().is_capturing(43));
         assert!(b.current_holes().iter().all(|h| !h.visible));
+        assert!(b.hosted_pids().is_empty());
 
         b.handle_kwin_close(43).unwrap();
         info.cg_window_id = 44;
@@ -1469,6 +3419,7 @@ mod policy_tests {
             b.current_holes().iter().all(|h| !h.visible),
             "denied Screen Recording permission must NEVER punch a hole"
         );
+        assert!(b.hosted_pids().is_empty());
         let state = b.handle_ipc(
             IpcMessage::parse_line(r#"{"cmd":"get_window_state","cg_window_id":8}"#),
             Instant::now(),
@@ -1493,6 +3444,7 @@ mod policy_tests {
         );
         assert_eq!(b.capture_backend().active_capture_count(), 0);
         assert!(!b.current_holes()[0].visible);
+        assert!(b.hosted_pids().is_empty());
     }
 
     #[test]
@@ -1514,6 +3466,7 @@ mod policy_tests {
         assert!(b.capture_backend().is_capturing(7));
         assert!(b.capture_backend().is_capturing(8));
         assert!(b.current_holes().iter().all(|h| !h.visible));
+        assert!(b.hosted_pids().is_empty());
 
         // Explicit IPC opt-in for DRM Safari hole-cutout mode.
         let reply = b.handle_ipc(
@@ -1532,6 +3485,7 @@ mod policy_tests {
         assert!(!holes[0].visible, "Notes must remain non-hole-punched");
         assert!(holes[1].visible, "DRM Safari must emit visible hole cutout");
         assert_eq!(holes[1].content_rect, Rect::new(50, 60, 800, 600));
+        assert_eq!(b.hosted_pids(), vec![43]);
 
         let state = b.handle_ipc(
             IpcMessage::parse_line(r#"{"cmd":"get_window_state","cg_window_id":8}"#),
@@ -1550,6 +3504,7 @@ mod policy_tests {
         assert_eq!(b.render_mode(8), Some(RenderMode::ZeroCopyScreenCapture));
         assert!(b.capture_backend().is_capturing(8));
         assert!(b.current_holes().iter().all(|h| !h.visible));
+        assert!(b.hosted_pids().is_empty());
     }
 
     #[test]
@@ -1593,6 +3548,7 @@ mod policy_tests {
             assert_eq!(b.capture_backend().is_capturing(7), visible && !minimized);
         }
     }
+
     #[test]
     fn drm_safari_alignment_applies_crop_top_and_host_origin_and_occluders() {
         let mut mac = MockMacWindowBackend::new();
@@ -1650,5 +3606,1926 @@ mod policy_tests {
         assert!(holes[0].visible);
         assert_eq!(holes[0].content_rect, Rect::new(120, 110, 900, 600));
         assert_eq!(holes[0].occluders, vec![Rect::new(500, 300, 200, 150)]);
+    }
+
+    #[test]
+    fn windowed_host_origin_translates_webkit_move_and_resize_and_tracks_host_drag() {
+        let mac = MockMacWindowBackend::new();
+        let mut capture = MockCaptureBackend::new();
+        capture.permission = Some(false);
+        // Host KDE window sits on the right half of a 1440x900 display with a 28pt macOS titlebar.
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(720.0, 78.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            capture,
+        );
+        let t0 = Instant::now();
+        let reply = b.handle_ipc(IpcMessage::parse_line(r#"{"cmd":"open_webkit"}"#), t0);
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        let id = b
+            .window_by_app_id("macos-org.waycompose.safari-webkit")
+            .unwrap()
+            .cg_window_id;
+
+        // Initial placement uses host origin (720 + 80 = 800, 78 + 80 = 158).
+        let host0 = b.mac_backend().window(id).unwrap().quartz_rect;
+        assert_eq!(host0, crate::geometry::MacRect::new(800.0, 158.0, 1024.0, 720.0));
+
+        // KWin drags AND resizes the window with a 30px Breeze SSD titlebar (frame y=120, client y=150).
+        b.apply_wm_window_state(
+            id,
+            Rect::new(200, 120, 640, 510),
+            Some(Rect::new(200, 150, 640, 480)),
+            Some(vec![Rect::new(0, 760, 1280, 40)]),
+            Some(true),
+            Some(false),
+            true,
+            false,
+            t0 + std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+        // Borderless WKWebView aligns to client_rect (720+200=920, 78+150=228, 640x480),
+        // and Cocoa bottom-left Y = 900 - (228 + 480) = 192.
+        let host1 = b.mac_backend().window(id).unwrap().quartz_rect;
+        assert_eq!(host1, crate::geometry::MacRect::new(920.0, 228.0, 640.0, 480.0));
+        assert_eq!(
+            b.display().quartz_to_cocoa(host1),
+            crate::geometry::MacRect::new(920.0, 192.0, 640.0, 480.0)
+        );
+        let holes = b.current_holes();
+        assert_eq!(holes.len(), 1);
+        assert_eq!(holes[0].content_rect, Rect::new(200, 150, 640, 480));
+        assert!(holes[0].visible);
+        assert_eq!(b.hosted_pids(), vec![std::process::id() as i32]);
+
+        // Now drag ONLY position inside KDE (same size 640x480 -> moved to x=350, y=240).
+        b.apply_wm_window_state(
+            id,
+            Rect::new(350, 210, 640, 510),
+            Some(Rect::new(350, 240, 640, 480)),
+            None,
+            Some(true),
+            Some(false),
+            true,
+            false,
+            t0 + std::time::Duration::from_millis(40),
+        )
+        .unwrap();
+        assert_eq!(
+            b.mac_backend().window(id).unwrap().quartz_rect,
+            crate::geometry::MacRect::new(1070.0, 318.0, 640.0, 480.0)
+        );
+
+        // Now drag the host KDE macOS window itself from (720, 78) to (100, 50).
+        b.set_host_compositor_pid(9999);
+        assert!(b.mac_backend().watched_pids.contains(&9999));
+        b.handle_macos_event(
+            MacOsEvent::WindowMoved {
+                cg_window_id: 55555,
+                host_pid: 9999,
+                quartz_rect: crate::geometry::MacRect::new(100.0, 22.0, 1280.0, 828.0),
+            },
+            &[],
+            &[],
+            t0 + std::time::Duration::from_millis(60),
+        )
+        .unwrap();
+        assert!(b.take_host_origin_dirty());
+        let moved_host = b
+            .update_display_origin(
+                DisplayGeometry::new(100.0, 50.0, 1.0, 900.0),
+                t0 + std::time::Duration::from_millis(65),
+            )
+            .unwrap();
+        assert!(moved_host);
+        // Embedded WKWebView immediately translates to (100+350=450, 50+240=290, 640x480).
+        assert_eq!(
+            b.mac_backend().window(id).unwrap().quartz_rect,
+            crate::geometry::MacRect::new(450.0, 290.0, 640.0, 480.0)
+        );
+    }
+
+    #[test]
+    fn compositor_holes_client_forwards_holes_and_reads_live_host_origin() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use crate::kwin_ipc::CompositorHolesClient;
+
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "wc-bhc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("wayland-0.holes");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("\"cmd\":\"set_holes\""), "{line}");
+            assert!(line.contains("\"target\":\"kwin\""), "{line}");
+            assert!(line.contains("\"x\":120,\"y\":150,\"w\":640,\"h\":480"), "{line}");
+            assert!(line.contains("\"hosted_pids\":[4242]"), "{line}");
+            writeln!(
+                stream,
+                "{{\"ok\":true,\"window_id\":3,\"x\":720.00,\"y\":78.00,\"w\":1280.00,\"h\":800.00,\"scale\":2.00,\"screen_height\":900.00,\"host_pid\":8888}}"
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut client = CompositorHolesClient::new(vec![sock], "kwin");
+        let hole = HoleGeometryUpdate {
+            app_id: "macos-org.waycompose.safari-webkit".into(),
+            content_rect: Rect::new(120, 150, 640, 480),
+            corner_radius: 0.0,
+            occluders: vec![Rect::new(0, 760, 1280, 40)],
+            visible: true,
+        };
+        let origin = client.push_holes(&[hole], &[4242]).unwrap();
+        assert_eq!(origin.window_id, 3);
+        assert_eq!(origin.x, 720.0);
+        assert_eq!(origin.y, 78.0);
+        assert_eq!(origin.screen_height, 900.0);
+        assert_eq!(origin.host_pid, Some(8888));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dbus_permissions_methods_and_startup_notification_routing() {
+        use crate::app_lifecycle::{
+            ACTION_OPEN_ACCESSIBILITY, ACTION_OPEN_MANAGER, NOTIFICATIONS_IFACE,
+            NOTIFICATIONS_PATH,
+        };
+        use crate::dbus_bridge::{DBUS_SERVICE_NAME, Endian};
+        use crate::macos_ax::{TccPermissionState, TccPermissionsStatus};
+
+        let mut mac = MockMacWindowBackend::new();
+        mac.tcc_permissions = Some(TccPermissionsStatus {
+            accessibility: TccPermissionState::Denied,
+            screen_recording: TccPermissionState::Granted,
+            location: TccPermissionState::NotDetermined,
+            bluetooth: TccPermissionState::Granted,
+            camera: TccPermissionState::NotDetermined,
+            helper_app_path: "/Applications/WaycomposeHardwareHelper.app".to_string(),
+        });
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        let now = Instant::now();
+
+        // 1. D-Bus GetPermissionsStatus() returns live JSON status.
+        let get_msg = DbusMessage::method_call(
+            1,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "GetPermissionsStatus",
+            None,
+            Vec::new(),
+        );
+        let MenuDbusReply::Return {
+            signature, body, ..
+        } = bridge
+            .handle_dbus_ext_call(&get_msg, now)
+            .expect("GetPermissionsStatus handled")
+        else {
+            panic!("expected Return reply");
+        };
+        assert_eq!(signature, Some("s"));
+        let mut r = DbusReader::new(&body, Endian::Little);
+        let json = r.get_string().unwrap();
+        assert!(json.contains("\"accessibility\":\"denied\""), "{json}");
+        assert!(json.contains("\"screen_recording\":\"granted\""), "{json}");
+        assert!(json.contains("\"location\":\"not_determined\""), "{json}");
+
+        // 2. D-Bus OpenPermissionSettings(s) delegates allowlisted key and rejects unknown key.
+        let mut open_w = DbusWriter::new_le();
+        open_w.put_string("screen_recording");
+        let open_msg = DbusMessage::method_call(
+            2,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "OpenPermissionSettings",
+            Some("s"),
+            open_w.into_bytes(),
+        );
+        assert!(matches!(
+            bridge.handle_dbus_ext_call(&open_msg, now),
+            Some(MenuDbusReply::Return { .. })
+        ));
+        assert_eq!(
+            bridge.mac_backend().opened_permission_settings(),
+            vec!["screen_recording".to_string()]
+        );
+
+        let mut bad_w = DbusWriter::new_le();
+        bad_w.put_string("invalid_key");
+        let bad_msg = DbusMessage::method_call(
+            3,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "OpenPermissionSettings",
+            Some("s"),
+            bad_w.into_bytes(),
+        );
+        assert!(matches!(
+            bridge.handle_dbus_ext_call(&bad_msg, now),
+            Some(MenuDbusReply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            })
+        ));
+
+        // 3. One-shot startup notification fires once on set_dbus_unique_name() and routes ActionInvoked.
+        bridge.set_dbus_unique_name(":1.50");
+        bridge.set_dbus_unique_name(":1.50");
+        let asks = bridge.drain_pending_notify_asks();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1, PERMISSIONS_NOTIFY_SENTINEL);
+
+        let notify_msg = bridge
+            .lifecycle_mut()
+            .create_ask_notification_call(20, asks[0].0, &asks[0].1, &asks[0].2);
+        assert_eq!(notify_msg.member.as_deref(), Some("Notify"));
+        let mut ret_w = DbusWriter::new_le();
+        ret_w.put_u32(801);
+        let ret_msg = DbusMessage::method_return(21, 20, Some(":1.50"), Some("u"), ret_w.into_bytes());
+        bridge.handle_dbus_method_return(20, &ret_msg);
+
+        let mut sig_w = DbusWriter::new_le();
+        sig_w.put_u32(801);
+        sig_w.put_string(ACTION_OPEN_ACCESSIBILITY);
+        let sig_msg = DbusMessage::signal(
+            22,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS_IFACE,
+            "ActionInvoked",
+            Some("us"),
+            sig_w.into_bytes(),
+        );
+        bridge.handle_dbus_signal(&sig_msg);
+        assert_eq!(
+            bridge.mac_backend().opened_permission_settings(),
+            vec!["screen_recording".to_string(), "accessibility".to_string()]
+        );
+
+        // 4. ActionInvoked("open_manager") opens the Apps Manager window.
+        let status = bridge.mac_backend().tcc_permissions_status().unwrap();
+        let _ = bridge
+            .lifecycle_mut()
+            .create_permissions_notification_call(30, &status)
+            .unwrap();
+        let mut ret2_w = DbusWriter::new_le();
+        ret2_w.put_u32(802);
+        let ret2_msg = DbusMessage::method_return(31, 30, Some(":1.50"), Some("u"), ret2_w.into_bytes());
+        bridge.handle_dbus_method_return(30, &ret2_msg);
+
+        let mut sig2_w = DbusWriter::new_le();
+        sig2_w.put_u32(802);
+        sig2_w.put_string(ACTION_OPEN_MANAGER);
+        let sig2_msg = DbusMessage::signal(
+            32,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS_IFACE,
+            "ActionInvoked",
+            Some("us"),
+            sig2_w.into_bytes(),
+        );
+        assert!(!bridge.apps_manager().is_open());
+        bridge.handle_dbus_signal(&sig2_msg);
+        assert!(bridge.apps_manager().is_open());
+    }
+
+    #[test]
+    fn default_zero_copy_window_keeps_crop_top_zero_for_full_window() {
+        let mut mac = MockMacWindowBackend::new();
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 105,
+            host_pid: 5500,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari".into(),
+            quartz_rect: crate::geometry::MacRect::new(100.0, 80.0, 1000.0, 700.0),
+            crop_top: 52.0,
+            on_screen: true,
+            minimized: false,
+            active: true,
+        });
+        let mut capture = MockCaptureBackend::new();
+        capture.permission = Some(true);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            capture,
+        );
+        let t0 = Instant::now();
+        b.register_window(
+            105,
+            5500,
+            "com.apple.Safari",
+            "Safari",
+            None,
+            Rect::new(100, 80, 1000, 700),
+        )
+        .unwrap();
+        assert_eq!(b.window(105).unwrap().crop_top, 0.0);
+
+        b.apply_wm_window_state(
+            105,
+            Rect::new(120, 90, 960, 640),
+            Some(Rect::new(120, 120, 960, 610)),
+            None,
+            Some(true),
+            Some(false),
+            true,
+            false,
+            t0 + Duration::from_millis(20),
+        )
+        .unwrap();
+        // Full macOS window (including unified Safari tab bar) preserved with crop_top = 0.
+        assert_eq!(
+            b.mac_backend().window(105).unwrap().quartz_rect,
+            crate::geometry::MacRect::new(120.0, 90.0, 960.0, 640.0)
+        );
+    }
+
+    #[test]
+    fn active_window_changed_dbus_and_host_focus_forward_to_dictation_socket() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use crate::dbus_bridge::{DBUS_SERVICE_NAME, Endian, decode_bridge_method_call};
+
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "wc-dict-focus-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("dictation-focus.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recv_srv = std::sync::Arc::clone(&received);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    recv_srv.lock().unwrap().push(line);
+                }
+            }
+        });
+
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            MockMacWindowBackend::new(),
+            MockCaptureBackend::new(),
+        );
+        b.set_dictation_focus_socket(Some(sock.clone()));
+        b.set_host_compositor_pid(7777);
+
+        let now = Instant::now();
+        // 1. Incoming D-Bus ActiveWindowChanged(pid, app_id, caption, is_mac_proxy)
+        let mut w = DbusWriter::new_le();
+        w.put_u32(4242);
+        w.put_string("org.t3code.T3");
+        w.put_string("T3 Code");
+        w.put_bool(false);
+        let msg = DbusMessage::method_call(
+            1,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "ActiveWindowChanged",
+            Some("ussb"),
+            w.into_bytes(),
+        );
+        let (wire_dec, _) = DbusMessage::try_decode(&msg.encode()).unwrap().unwrap();
+        assert_eq!(wire_dec.endian, Endian::Little);
+        let ev = decode_bridge_method_call(&wire_dec).unwrap();
+        let reply = b.handle_dbus_event(ev, now);
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+
+        // 2. Host KWin macOS window becomes active -> host_focus true
+        b.handle_macos_event(
+            MacOsEvent::AppActivated {
+                host_pid: 7777,
+                bundle_id: "org.waycompose.kwin".into(),
+            },
+            &[],
+            &[],
+            now,
+        )
+        .unwrap();
+
+        // 3. Another native macOS app becomes active -> host_focus false
+        b.handle_macos_event(
+            MacOsEvent::AppActivated {
+                host_pid: 8888,
+                bundle_id: "com.apple.Finder".into(),
+            },
+            &[],
+            &[],
+            now,
+        )
+        .unwrap();
+
+        srv.join().unwrap();
+        let lines = received.lock().unwrap().clone();
+        assert_eq!(
+            lines,
+            vec![
+                "{\"op\":\"window_focus\",\"pid\":4242,\"app_id\":\"org.t3code.T3\",\"caption\":\"T3 Code\",\"is_mac_proxy\":false}\n",
+                "{\"op\":\"host_focus\",\"active\":true}\n",
+                "{\"op\":\"host_focus\",\"active\":false}\n",
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_print_dialog_permissions_registration_and_fallback_notification() {
+        use crate::app_lifecycle::{
+            ACTION_OPEN_SCREEN_RECORDING, NOTIFICATIONS_IFACE, NOTIFICATIONS_PATH,
+        };
+        use crate::dbus_bridge::Endian;
+
+        let mut mac = MockMacWindowBackend::new();
+        mac.tcc_permissions = Some(TccPermissionsStatus {
+            accessibility: TccPermissionState::Granted,
+            screen_recording: TccPermissionState::Denied,
+            location: TccPermissionState::Granted,
+            bluetooth: TccPermissionState::Granted,
+            camera: TccPermissionState::Granted,
+            helper_app_path: "/Applications/WaycomposeHardwareHelper.app".to_string(),
+        });
+        let mut capture = MockCaptureBackend::new();
+        capture.permission = Some(true);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            capture,
+        );
+        let now = Instant::now();
+
+        // 1. get_permissions returns live TCC states
+        let perm_reply = b.handle_ipc(IpcMessage::parse_line(r#"{"cmd":"get_permissions"}"#), now);
+        assert!(perm_reply.contains("\"ok\":true"), "{perm_reply}");
+        assert!(perm_reply.contains("\"accessibility\":\"granted\""), "{perm_reply}");
+        assert!(perm_reply.contains("\"screen_recording\":\"denied\""), "{perm_reply}");
+        assert!(perm_reply.contains("\"camera\":\"granted\""), "{perm_reply}");
+
+        // 2. notify_print_fallback queues localized notification with Open Settings button
+        let fb_reply = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"notify_print_fallback","missing":["screen_recording"]}"#),
+            now,
+        );
+        assert!(fb_reply.contains("\"ok\":true"), "{fb_reply}");
+        let asks = b.drain_pending_notify_asks();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].1, PRINT_FALLBACK_NOTIFY_SENTINEL);
+        let notify_msg = b
+            .lifecycle_mut()
+            .create_ask_notification_call(50, asks[0].0, &asks[0].1, &asks[0].2);
+        let mut r = DbusReader::new(&notify_msg.body, Endian::Little);
+        assert_eq!(r.get_string().unwrap(), "Waycompose");
+        assert_eq!(r.get_u32().unwrap(), 0);
+        let _icon = r.get_string().unwrap();
+        let summary = r.get_string().unwrap();
+        let body = r.get_string().unwrap();
+        let actions = r.get_string_array().unwrap();
+        assert!(summary.contains("Print via macOS"), "{summary}");
+        assert!(body.contains("Screen Recording"), "{body}");
+        assert!(actions.iter().any(|a| a == ACTION_OPEN_SCREEN_RECORDING), "{actions:?}");
+
+        // Clicking [Open Screen Recording Settings] routes to open_permission_settings
+        let mut ret_w = DbusWriter::new_le();
+        ret_w.put_u32(950);
+        let ret_msg = DbusMessage::method_return(51, 50, Some(":1.50"), Some("u"), ret_w.into_bytes());
+        b.handle_dbus_method_return(50, &ret_msg);
+        let mut sig_w = DbusWriter::new_le();
+        sig_w.put_u32(950);
+        sig_w.put_string(ACTION_OPEN_SCREEN_RECORDING);
+        let sig_msg = DbusMessage::signal(
+            52,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS_IFACE,
+            "ActionInvoked",
+            Some("us"),
+            sig_w.into_bytes(),
+        );
+        b.handle_dbus_signal(&sig_msg);
+        assert_eq!(
+            b.mac_backend().opened_permission_settings(),
+            vec!["screen_recording".to_string()]
+        );
+
+        // 3. register_print_dialog watches PID and proxies late-created Print dialog window
+        let reg_reply = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"register_print_dialog","host_pid":6123}"#),
+            now,
+        );
+        assert!(reg_reply.contains("\"ok\":true"), "{reg_reply}");
+        assert!(b.mac_backend().watched_pids.contains(&6123));
+
+        b.handle_macos_event(
+            MacOsEvent::WindowCreated {
+                info: crate::macos_ax::NativeWindowInfo {
+                    cg_window_id: 9123,
+                    host_pid: 6123,
+                    bundle_id: String::new(),
+                    title: "Print".into(),
+                    quartz_rect: crate::geometry::MacRect::new(100.0, 100.0, 620.0, 520.0),
+                    crop_top: 0.0,
+                    on_screen: true,
+                    minimized: false,
+                    active: true,
+                },
+            },
+            &[],
+            &[],
+            now,
+        )
+        .unwrap();
+        let tracked = b.window(9123).expect("print dialog window must be tracked");
+        assert_eq!(tracked.app_id, "macos-org.waycompose.print-dialog");
+        assert_eq!(tracked.title, "Print");
+    }
+
+    #[test]
+    fn ipc_session_logout_handles_unsaved_block_force_and_drop_cleanup() {
+        use crate::app_lifecycle::{AppClosePolicy, SessionLogoutCleanup};
+        use crate::macos_ax::{MockMacCommand, NativeWindowInfo, RunningAppInfo};
+        use std::sync::{Arc, Mutex};
+
+        let mut mac = MockMacWindowBackend::new();
+        // Pre-existing Finder app (no WC_SESSION_ID) -> never touched.
+        mac.running_apps.push(RunningAppInfo {
+            pid: 1100,
+            bundle_id: "com.apple.Finder".into(),
+            name: "Finder".into(),
+            bundle_path: None,
+            active: false,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 0,
+            resident_bytes: 0,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 0,
+        });
+        mac.alive_pids.insert(1100);
+
+        // Session-launched Notes configured with KeepInBackground -> never killed.
+        mac.running_apps.push(RunningAppInfo {
+            pid: 1200,
+            bundle_id: "com.apple.Notes".into(),
+            name: "Notes".into(),
+            bundle_path: None,
+            active: false,
+            hidden: false,
+            window_count: 0,
+            phys_footprint_bytes: 0,
+            resident_bytes: 0,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 0,
+        });
+        mac.alive_pids.insert(1200);
+        mac.session_tagged_pids.insert(1200, "sess-bridge".into());
+
+        // Session-launched TextEdit with unsaved changes -> blocks graceful logout.
+        mac.running_apps.push(RunningAppInfo {
+            pid: 1300,
+            bundle_id: "com.apple.TextEdit".into(),
+            name: "TextEdit".into(),
+            bundle_path: None,
+            active: false,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 0,
+            resident_bytes: 0,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 0,
+        });
+        mac.alive_pids.insert(1300);
+        mac.session_tagged_pids.insert(1300, "sess-bridge".into());
+        mac.stubborn_apps.insert(1300);
+        mac.insert_window(NativeWindowInfo {
+            cg_window_id: 700,
+            host_pid: 1300,
+            bundle_id: "com.apple.TextEdit".into(),
+            title: "Untitled.rtf — Edited".into(),
+            quartz_rect: crate::geometry::MacRect::new(50.0, 50.0, 600.0, 400.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+
+        // Session-tagged helper descendant.
+        mac.alive_pids.insert(1301);
+        mac.session_tagged_pids.insert(1301, "sess-bridge".into());
+
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        let policy_path = std::env::temp_dir().join(format!(
+            "wc-bridge-logout-policy-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&policy_path);
+        *b.lifecycle_mut() =
+            AppLifecycleManager::new(crate::app_lifecycle::AppClosePolicyStore::load(
+                policy_path.clone(),
+            ));
+        b.lifecycle_mut()
+            .policies_mut()
+            .set("com.apple.Notes", AppClosePolicy::KeepInBackground)
+            .unwrap();
+        b.set_session_id(Some("sess-bridge".into()));
+        b.set_logout_cleanup(SessionLogoutCleanup::new(
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+        ));
+        b.register_window(
+            700,
+            1300,
+            "com.apple.TextEdit",
+            "Untitled.rtf — Edited",
+            None,
+            Rect::new(50, 50, 600, 400),
+        )
+        .unwrap();
+
+        let now = Instant::now();
+        // 1. Graceful session_logout (force=false) -> Blocked by TextEdit, focuses it, NEVER signals!
+        let blocked_reply =
+            b.handle_ipc_line(r#"{"cmd":"session_logout","force":false}"#, now);
+        assert!(blocked_reply.contains("\"ok\":false"), "{blocked_reply}");
+        assert!(blocked_reply.contains("\"blocked\":true"), "{blocked_reply}");
+        assert!(
+            blocked_reply.contains("\"bundle_id\":\"com.apple.TextEdit\""),
+            "{blocked_reply}"
+        );
+        assert!(b.mac_backend().commands.contains(&MockMacCommand::ActivateApp { pid: 1300 }));
+        assert!(b
+            .mac_backend()
+            .commands
+            .contains(&MockMacCommand::RaiseAndFocus {
+                cg_window_id: 700,
+                host_pid: 1300,
+            }));
+        assert_eq!(b.drain_wm_activations(), vec!["macos-com.apple.TextEdit"]);
+        assert!(
+            !b.mac_backend()
+                .commands
+                .iter()
+                .any(|c| matches!(c, MockMacCommand::SignalPid { .. }))
+        );
+        assert!(b.mac_backend().is_pid_alive(1300));
+        assert!(b.mac_backend().is_pid_alive(1301));
+
+        // 2. Forced session_logout (force=true) -> terminates TextEdit + helper, skips Finder & Notes!
+        let forced_reply =
+            b.handle_ipc_line(r#"{"cmd":"session_logout","force":true}"#, now);
+        assert!(forced_reply.contains("\"ok\":true"), "{forced_reply}");
+        assert!(forced_reply.contains("\"blocked\":false"), "{forced_reply}");
+        assert!(forced_reply.contains("\"quit_pids\":[1300]"), "{forced_reply}");
+        assert!(
+            forced_reply.contains("\"sigtermed_pids\":[1301]"),
+            "{forced_reply}"
+        );
+        assert!(
+            forced_reply.contains("\"skipped_keep_running_pids\":[1200]"),
+            "{forced_reply}"
+        );
+        assert!(b.mac_backend().is_pid_alive(1100));
+        assert!(b.mac_backend().is_pid_alive(1200));
+        assert!(!b.mac_backend().is_pid_alive(1300));
+        assert!(!b.mac_backend().is_pid_alive(1301));
+
+        // 3. Verify Drop triggers session logout cleanup when session_logout_on_drop=true.
+        struct SharedMock(Arc<Mutex<MockMacWindowBackend>>);
+        impl MacWindowBackend for SharedMock {
+            fn accessibility_status(&self) -> crate::macos_ax::AccessibilityStatus {
+                self.0.lock().unwrap().accessibility_status()
+            }
+            fn list_windows(
+                &self,
+                p: &[i32],
+                b: &[String],
+            ) -> io::Result<Vec<crate::macos_ax::NativeWindowInfo>> {
+                self.0.lock().unwrap().list_windows(p, b)
+            }
+            fn set_geometry(&mut self, id: u32, p: i32, r: crate::geometry::MacRect) -> io::Result<()> {
+                self.0.lock().unwrap().set_geometry(id, p, r)
+            }
+            fn set_minimized(&mut self, id: u32, p: i32, m: bool) -> io::Result<()> {
+                self.0.lock().unwrap().set_minimized(id, p, m)
+            }
+            fn raise_and_focus(&mut self, id: u32, p: i32) -> io::Result<()> {
+                self.0.lock().unwrap().raise_and_focus(id, p)
+            }
+            fn close_window(&mut self, id: u32, p: i32) -> io::Result<()> {
+                self.0.lock().unwrap().close_window(id, p)
+            }
+            fn list_running_apps(&self) -> io::Result<Vec<RunningAppInfo>> {
+                self.0.lock().unwrap().list_running_apps()
+            }
+            fn quit_app(&mut self, pid: i32, force: bool) -> io::Result<()> {
+                self.0.lock().unwrap().quit_app(pid, force)
+            }
+            fn find_session_pids(&self, sid: &str) -> Vec<i32> {
+                self.0.lock().unwrap().find_session_pids(sid)
+            }
+            fn is_pid_alive(&self, pid: i32) -> bool {
+                self.0.lock().unwrap().is_pid_alive(pid)
+            }
+            fn signal_pid(&mut self, pid: i32, sig: i32) -> io::Result<()> {
+                self.0.lock().unwrap().signal_pid(pid, sig)
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(MockMacWindowBackend::new()));
+        {
+            let mut g = shared.lock().unwrap();
+            g.alive_pids.insert(5500);
+            g.session_tagged_pids.insert(5500, "sess-drop".into());
+        }
+        {
+            let mut drop_bridge = WindowBridge::new(
+                DisplayGeometry::default(),
+                WindowReconciler::default(),
+                None,
+                SharedMock(Arc::clone(&shared)),
+                MockCaptureBackend::new(),
+            );
+            drop_bridge.set_session_id(Some("sess-drop".into()));
+            drop_bridge.set_session_logout_on_drop(true);
+            drop_bridge.set_logout_cleanup(SessionLogoutCleanup::new(
+                Duration::from_millis(10),
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+            ));
+        }
+        assert!(
+            !shared.lock().unwrap().is_pid_alive(5500),
+            "Drop with WC_SESSION_LOGOUT_CLEANUP=1 must clean up session-tagged PIDs"
+        );
+
+        let _ = std::fs::remove_file(&policy_path);
+    }
+
+    #[test]
+    fn ipc_and_dbus_macos_decorations_roundtrip_and_crop_top_zero() {
+        use crate::dbus_bridge::{DBUS_SERVICE_NAME, Endian};
+
+        let mut b = bridge(true);
+        let now = Instant::now();
+
+        // Default is enabled (true), and crop_top remains 0.
+        assert!(b.macos_decorations_enabled());
+        assert!(b.apps_manager().macos_decorations_enabled());
+        assert_eq!(b.window(7).unwrap().crop_top, 0.0);
+
+        let r_get0 = b.handle_ipc_line(r#"{"cmd":"get_macos_decorations"}"#, now);
+        assert_eq!(r_get0, "{\"ok\":true,\"decorations_enabled\":true}\n");
+
+        // IPC mode: "off" -> false
+        let r_off = b.handle_ipc_line(r#"{"cmd":"set_macos_decorations","mode":"off"}"#, now);
+        assert_eq!(r_off, "{\"ok\":true,\"decorations_enabled\":false}\n");
+        assert!(!b.macos_decorations_enabled());
+        assert!(!b.apps_manager().macos_decorations_enabled());
+        assert_eq!(b.window(7).unwrap().crop_top, 0.0);
+
+        // IPC mode: "on" -> true
+        let r_on = b.handle_ipc_line(r#"{"cmd":"set_macos_decorations","mode":"on"}"#, now);
+        assert_eq!(r_on, "{\"ok\":true,\"decorations_enabled\":true}\n");
+        assert!(b.macos_decorations_enabled());
+        assert!(b.apps_manager().macos_decorations_enabled());
+
+        // IPC mode: "toggle" -> false, then omitted mode defaults to "toggle" -> true
+        let r_tog1 = b.handle_ipc_line(r#"{"cmd":"set_macos_decorations","mode":"toggle"}"#, now);
+        assert_eq!(r_tog1, "{\"ok\":true,\"decorations_enabled\":false}\n");
+        let r_tog2 = b.handle_ipc_line(r#"{"cmd":"set_macos_decorations"}"#, now);
+        assert_eq!(r_tog2, "{\"ok\":true,\"decorations_enabled\":true}\n");
+
+        // IPC convenience boolean "enabled": false / true
+        let r_en_false =
+            b.handle_ipc_line(r#"{"cmd":"set_macos_decorations","enabled":false}"#, now);
+        assert_eq!(r_en_false, "{\"ok\":true,\"decorations_enabled\":false}\n");
+        let r_en_true = b.handle_ipc_line(r#"{"cmd":"set_macos_decorations","enabled":true}"#, now);
+        assert_eq!(r_en_true, "{\"ok\":true,\"decorations_enabled\":true}\n");
+
+        // Invalid mode returns error without changing state
+        let r_bad = b.handle_ipc_line(r#"{"cmd":"set_macos_decorations","mode":"bogus"}"#, now);
+        assert!(r_bad.contains("\"ok\":false"), "{r_bad}");
+        assert!(b.macos_decorations_enabled());
+
+        // handle_ipc fallback also works for get/toggle/explicit aliases
+        let r_fb_tog = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations"}"#),
+            now,
+        );
+        assert_eq!(r_fb_tog, "{\"ok\":true,\"decorations_enabled\":false}\n");
+        let r_fb_get = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"get_macos_decorations"}"#),
+            now,
+        );
+        assert_eq!(r_fb_get, "{\"ok\":true,\"decorations_enabled\":false}\n");
+        let r_fb_on = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations_on"}"#),
+            now,
+        );
+        assert_eq!(r_fb_on, "{\"ok\":true,\"decorations_enabled\":true}\n");
+        let r_fb_off = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations_off"}"#),
+            now,
+        );
+        assert_eq!(r_fb_off, "{\"ok\":true,\"decorations_enabled\":false}\n");
+
+        // D-Bus GetMacosDecorations() -> false
+        let get_msg = DbusMessage::method_call(
+            1,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "GetMacosDecorations",
+            None,
+            Vec::new(),
+        );
+        let MenuDbusReply::Return { signature, body } = b
+            .handle_dbus_ext_call(&get_msg, now)
+            .expect("GetMacosDecorations handled")
+        else {
+            panic!("expected Return reply");
+        };
+        assert_eq!(signature, Some("b"));
+        assert!(!DbusReader::new(&body, Endian::Little).get_bool().unwrap());
+
+        // D-Bus SetMacosDecorations("on") -> true, then "toggle" -> false, then invalid -> InvalidArgs
+        for (mode, expected) in [("on", true), ("toggle", false), ("off", false), ("toggle", true)] {
+            let mut w = DbusWriter::new_le();
+            w.put_string(mode);
+            let set_msg = DbusMessage::method_call(
+                2,
+                DBUS_SERVICE_NAME,
+                DBUS_OBJECT_PATH,
+                DBUS_INTERFACE,
+                "SetMacosDecorations",
+                Some("s"),
+                w.into_bytes(),
+            );
+            let MenuDbusReply::Return { signature, body } = b
+                .handle_dbus_ext_call(&set_msg, now)
+                .expect("SetMacosDecorations handled")
+            else {
+                panic!("expected Return reply for mode {mode}");
+            };
+            assert_eq!(signature, Some("b"));
+            assert_eq!(
+                DbusReader::new(&body, Endian::Little).get_bool().unwrap(),
+                expected
+            );
+            assert_eq!(b.macos_decorations_enabled(), expected);
+            assert_eq!(b.apps_manager().macos_decorations_enabled(), expected);
+        }
+
+        let mut bad_w = DbusWriter::new_le();
+        bad_w.put_string("nonsense");
+        let bad_dbus = DbusMessage::method_call(
+            3,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "SetMacosDecorations",
+            Some("s"),
+            bad_w.into_bytes(),
+        );
+        assert!(matches!(
+            b.handle_dbus_ext_call(&bad_dbus, now),
+            Some(MenuDbusReply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn kwin_ipc_parses_macos_decorations_modes_and_enabled_boolean_and_roundtrips() {
+        assert_eq!(
+            IpcMessage::parse_line(r#"{"cmd":"get_macos_decorations"}"#).unwrap(),
+            IpcMessage::GetMacosDecorations
+        );
+        assert_eq!(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":"on"}"#).unwrap(),
+            IpcMessage::SetMacosDecorations { mode: "on".into() }
+        );
+        assert_eq!(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":"off"}"#).unwrap(),
+            IpcMessage::SetMacosDecorations { mode: "off".into() }
+        );
+        assert_eq!(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":"toggle"}"#).unwrap(),
+            IpcMessage::SetMacosDecorations {
+                mode: "toggle".into()
+            }
+        );
+        assert_eq!(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","enabled":false}"#).unwrap(),
+            IpcMessage::SetMacosDecorations { mode: "off".into() }
+        );
+        assert_eq!(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","enabled":true}"#).unwrap(),
+            IpcMessage::SetMacosDecorations { mode: "on".into() }
+        );
+        assert_eq!(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations"}"#).unwrap(),
+            IpcMessage::SetMacosDecorations {
+                mode: "toggle".into()
+            }
+        );
+        assert!(IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":123}"#).is_err());
+        assert!(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","enabled":"yes"}"#).is_err()
+        );
+
+        let mut b = bridge(true);
+        let now = Instant::now();
+        assert_eq!(
+            b.handle_ipc(
+                IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":"off"}"#),
+                now
+            ),
+            "{\"ok\":true,\"decorations_enabled\":false}\n"
+        );
+        assert_eq!(
+            b.handle_ipc(IpcMessage::parse_line(r#"{"cmd":"get_macos_decorations"}"#), now),
+            "{\"ok\":true,\"decorations_enabled\":false}\n"
+        );
+        assert_eq!(
+            b.handle_ipc(
+                IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":"toggle"}"#),
+                now
+            ),
+            "{\"ok\":true,\"decorations_enabled\":true}\n"
+        );
+        assert_eq!(
+            b.handle_ipc(
+                IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","enabled":false}"#),
+                now
+            ),
+            "{\"ok\":true,\"decorations_enabled\":false}\n"
+        );
+        assert_eq!(
+            b.handle_ipc(
+                IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":"on"}"#),
+                now
+            ),
+            "{\"ok\":true,\"decorations_enabled\":true}\n"
+        );
+        let err = b.handle_ipc(
+            IpcMessage::parse_line(r#"{"cmd":"set_macos_decorations","mode":"invalid"}"#),
+            now,
+        );
+        assert!(err.contains("\"ok\":false"), "{err}");
+    }
+
+    #[test]
+    fn zero_copy_windows_stage_on_virtual_display_while_drm_cutout_stays_on_primary() {
+        let stage = VirtualStageBounds {
+            display_id: 9001,
+            x: 1728.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 101,
+            host_pid: 4100,
+            bundle_id: "com.apple.Notes".into(),
+            title: "Notes".into(),
+            quartz_rect: MacRect::new(40.0, 40.0, 800.0, 600.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 202,
+            host_pid: 4200,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari DRM".into(),
+            quartz_rect: MacRect::new(80.0, 80.0, 900.0, 600.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(100.0, 50.0, 1.0, 1117.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        b.set_drm_hole_punch_bundle("com.apple.Safari", true).unwrap();
+
+        // Register zero-copy Notes -> immediately moved onto virtual stage!
+        b.register_window(
+            101,
+            4100,
+            "com.apple.Notes",
+            "Notes",
+            None,
+            Rect::new(60, 70, 800, 600),
+        )
+        .unwrap();
+        assert!(b.is_window_staged(101));
+        let notes_rect = b.mac_backend().window(101).unwrap().quartz_rect;
+        assert!(
+            notes_rect.x >= stage.x && notes_rect.x + notes_rect.width <= stage.x + stage.w,
+            "Notes must sit inside virtual stage X range: {notes_rect:?}"
+        );
+        assert!(
+            notes_rect.y >= stage.y && notes_rect.y + notes_rect.height <= stage.y + stage.h,
+            "Notes must sit inside virtual stage Y range: {notes_rect:?}"
+        );
+        assert_eq!(notes_rect.width, 800.0);
+        assert_eq!(notes_rect.height, 600.0);
+        assert_eq!(
+            b.window(101).unwrap().macos_rect,
+            notes_rect,
+            "tracked macos_rect (used for InputTarget) must match virtual stage origin"
+        );
+
+        // Register DRM Safari -> stays off virtual stage, positioned at primary cutout!
+        b.register_window(
+            202,
+            4200,
+            "com.apple.Safari",
+            "Safari DRM",
+            None,
+            Rect::new(120, 90, 900, 600),
+        )
+        .unwrap();
+        assert!(!b.is_window_staged(202));
+
+        let t0 = Instant::now();
+        // Move/resize both windows in KWin:
+        // - Notes moves to (300, 200) and resizes to 1024x700 -> stays on virtual stage with 1024x700!
+        b.apply_wm_window_state(
+            101,
+            Rect::new(300, 200, 1024, 700),
+            None,
+            None,
+            Some(true),
+            Some(false),
+            false,
+            false,
+            t0,
+        )
+        .unwrap();
+        let notes_after = b.mac_backend().window(101).unwrap().quartz_rect;
+        assert!(notes_after.x >= stage.x);
+        assert_eq!(notes_after.width, 1024.0);
+        assert_eq!(notes_after.height, 700.0);
+        assert_eq!(b.window(101).unwrap().macos_rect, notes_after);
+
+        // - DRM Safari moves to (150, 110, 900, 600) -> primary display at (100+150=250, 50+110=160)!
+        b.apply_wm_window_state(
+            202,
+            Rect::new(150, 80, 900, 630),
+            Some(Rect::new(150, 110, 900, 600)),
+            None,
+            Some(true),
+            Some(false),
+            false,
+            false,
+            t0 + Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            b.mac_backend().window(202).unwrap().quartz_rect,
+            MacRect::new(250.0, 160.0, 900.0, 600.0)
+        );
+
+        // Dragging host KDE window moves DRM Safari, NEVER pulls staged Notes off virtual display!
+        b.update_display_origin(
+            DisplayGeometry::new(220.0, 90.0, 1.0, 1117.0),
+            t0 + Duration::from_millis(20),
+        )
+        .unwrap();
+        assert_eq!(b.mac_backend().window(101).unwrap().quartz_rect, notes_after);
+        assert_eq!(
+            b.mac_backend().window(202).unwrap().quartz_rect,
+            MacRect::new(370.0, 200.0, 900.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn focus_sync_activates_hosted_apps_once_and_respects_non_stealing_guard() {
+        use crate::macos_ax::MockMacCommand;
+
+        let stage = VirtualStageBounds {
+            display_id: 9002,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        mac.compositor_face_pid = Some(5000);
+        mac.set_frontmost_pid(Some(5000));
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 301,
+            host_pid: 6100,
+            bundle_id: "com.apple.Notes".into(),
+            title: "Notes".into(),
+            quartz_rect: MacRect::new(10.0, 10.0, 700.0, 500.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 302,
+            host_pid: 6200,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari DRM".into(),
+            quartz_rect: MacRect::new(20.0, 20.0, 900.0, 600.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        b.set_desktop_target("kwin");
+        b.set_drm_hole_punch_bundle("com.apple.Safari", true).unwrap();
+        b.register_window(
+            301,
+            6100,
+            "com.apple.Notes",
+            "Notes",
+            None,
+            Rect::new(20, 20, 700, 500),
+        )
+        .unwrap();
+        b.register_window(
+            302,
+            6200,
+            "com.apple.Safari",
+            "Safari DRM",
+            None,
+            Rect::new(40, 40, 900, 600),
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        // 1. Focus staged zero-copy Notes -> activates PID 6100 + raises 301 ONCE (no per-tick spam).
+        for step in 0..3 {
+            b.apply_kwin_geometry(
+                301,
+                Rect::new(20 + step * 10, 20, 700, 500),
+                true,
+                false,
+                t0 + Duration::from_millis(step as u64 * 16),
+            )
+            .unwrap();
+        }
+        let act_6100_count = b
+            .mac_backend()
+            .commands
+            .iter()
+            .filter(|c| matches!(c, MockMacCommand::ActivateApp { pid: 6100 }))
+            .count();
+        let raise_301_count = b
+            .mac_backend()
+            .commands
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    MockMacCommand::RaiseAndFocus {
+                        cg_window_id: 301,
+                        host_pid: 6100
+                    }
+                )
+            })
+            .count();
+        assert_eq!(act_6100_count, 1, "must activate Notes exactly once without spam");
+        assert_eq!(raise_301_count, 1, "must raise Notes window once without spam");
+        assert_eq!(b.mac_backend().frontmost_app_pid(), Some(6100));
+
+        // 2. Focus moves to Linux window while macOS frontmost is Notes (6100) -> hands back to kwin face!
+        let _ = b.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"event":"active_window","pid":7000,"app_id":"org.kde.konsole","caption":"Konsole","is_mac_proxy":false}"#,
+            ),
+            t0 + Duration::from_millis(60),
+        );
+        assert_eq!(b.mac_backend().activated_faces(), vec!["kwin"]);
+        assert_eq!(b.mac_backend().frontmost_app_pid(), Some(5000));
+
+        // 3. Focus DRM Safari cutout (302, PID 6200) -> activates Safari once!
+        b.apply_kwin_geometry(
+            302,
+            Rect::new(40, 40, 900, 600),
+            true,
+            false,
+            t0 + Duration::from_millis(80),
+        )
+        .unwrap();
+        b.apply_kwin_geometry(
+            302,
+            Rect::new(50, 40, 900, 600),
+            true,
+            false,
+            t0 + Duration::from_millis(96),
+        )
+        .unwrap();
+        let act_6200_count = b
+            .mac_backend()
+            .commands
+            .iter()
+            .filter(|c| matches!(c, MockMacCommand::ActivateApp { pid: 6200 }))
+            .count();
+        assert_eq!(act_6200_count, 1, "must activate DRM Safari once");
+        assert_eq!(b.mac_backend().frontmost_app_pid(), Some(6200));
+
+        // 4. CRITICAL NON-STEALING GUARD: user Cmd+Tabs to an unrelated macOS app (Terminal PID 9999).
+        // When KWin later focuses a Linux window, bridge MUST NOT steal macOS focus back!
+        b.mac_backend().set_frontmost_pid(Some(9999));
+        let _ = b.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"event":"active_window","pid":7001,"app_id":"org.kde.dolphin","caption":"Dolphin","is_mac_proxy":false}"#,
+            ),
+            t0 + Duration::from_millis(120),
+        );
+        assert_eq!(
+            b.mac_backend().activated_faces(),
+            vec!["kwin"],
+            "must NOT steal focus when frontmost macOS app is an unrelated external app"
+        );
+        assert_eq!(b.mac_backend().frontmost_app_pid(), Some(9999));
+    }
+
+    #[test]
+    fn teardown_and_window_removal_restore_staged_windows_before_releasing_stage() {
+        use std::sync::{Arc, Mutex};
+
+        let stage = VirtualStageBounds {
+            display_id: 9003,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+
+        // 1. Removing the sole staged window restores it to primary display visible origin, then releases stage.
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        mac.primary_visible_origin = (140.0, 120.0);
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 401,
+            host_pid: 7100,
+            bundle_id: "com.apple.Notes".into(),
+            title: "Notes".into(),
+            quartz_rect: MacRect::new(10.0, 10.0, 720.0, 480.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        b.register_window(
+            401,
+            7100,
+            "com.apple.Notes",
+            "Notes",
+            None,
+            Rect::new(0, 0, 720, 480),
+        )
+        .unwrap();
+        assert!(b.mac_backend().window(401).unwrap().quartz_rect.x >= stage.x);
+        assert!(!b.mac_backend().is_virtual_stage_released());
+
+        b.unregister_window(401).unwrap();
+        assert_eq!(
+            b.mac_backend().window(401).unwrap().quartz_rect,
+            MacRect::new(140.0, 120.0, 720.0, 480.0)
+        );
+        assert!(b.mac_backend().is_virtual_stage_released());
+
+        // 2. Bridge Drop restores all staged windows STRICTLY BEFORE releasing the virtual display.
+        struct OrderedStageBackend {
+            events: Arc<Mutex<Vec<String>>>,
+            stage: VirtualStageBounds,
+        }
+        impl MacWindowBackend for OrderedStageBackend {
+            fn accessibility_status(&self) -> crate::macos_ax::AccessibilityStatus {
+                crate::macos_ax::AccessibilityStatus {
+                    trusted: true,
+                    detail: String::new(),
+                }
+            }
+            fn list_windows(
+                &self,
+                _: &[i32],
+                _: &[String],
+            ) -> io::Result<Vec<crate::macos_ax::NativeWindowInfo>> {
+                Ok(Vec::new())
+            }
+            fn set_geometry(&mut self, id: u32, _pid: i32, r: MacRect) -> io::Result<()> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("set_geometry:{id}:{:.0},{:.0}", r.x, r.y));
+                Ok(())
+            }
+            fn set_minimized(&mut self, _: u32, _: i32, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn raise_and_focus(&mut self, _: u32, _: i32) -> io::Result<()> {
+                Ok(())
+            }
+            fn close_window(&mut self, _: u32, _: i32) -> io::Result<()> {
+                Ok(())
+            }
+            fn ensure_virtual_stage(&self) -> Option<VirtualStageBounds> {
+                self.events.lock().unwrap().push("ensure_stage".into());
+                Some(self.stage)
+            }
+            fn release_virtual_stage(&self) {
+                self.events.lock().unwrap().push("release_stage".into());
+            }
+            fn primary_display_visible_origin(&self) -> (f64, f64) {
+                (100.0, 100.0)
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let mut cap2 = MockCaptureBackend::new();
+            cap2.permission = Some(true);
+            let mut drop_b = WindowBridge::new(
+                DisplayGeometry::default(),
+                WindowReconciler::default(),
+                None,
+                OrderedStageBackend {
+                    events: Arc::clone(&events),
+                    stage,
+                },
+                cap2,
+            );
+            drop_b
+                .register_window(
+                    501,
+                    8100,
+                    "com.apple.TextEdit",
+                    "Doc",
+                    None,
+                    Rect::new(0, 0, 640, 480),
+                )
+                .unwrap();
+        }
+        let log = events.lock().unwrap().clone();
+        let restore_idx = log
+            .iter()
+            .position(|e| e == "set_geometry:501:100,100")
+            .expect("staged window must be restored to primary origin on Drop");
+        let release_idx = log
+            .iter()
+            .position(|e| e == "release_stage")
+            .expect("virtual stage must be released on Drop");
+        assert!(
+            restore_idx < release_idx,
+            "staged window MUST be restored BEFORE releasing virtual stage: {log:?}"
+        );
+    }
+
+    #[test]
+    fn sole_wm_mode_ipc_and_cursor_warp_gating() {
+        let stage = VirtualStageBounds {
+            display_id: 9010,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 601,
+            host_pid: 9100,
+            bundle_id: "com.apple.Notes".into(),
+            title: "Notes".into(),
+            quartz_rect: MacRect::new(40.0, 40.0, 800.0, 600.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        mac.insert_window(crate::macos_ax::NativeWindowInfo {
+            cg_window_id: 602,
+            host_pid: 9200,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari DRM".into(),
+            quartz_rect: MacRect::new(60.0, 60.0, 900.0, 600.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 1080.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        b.set_drm_hole_punch_bundle("com.apple.Safari", true)
+            .unwrap();
+        b.register_window(
+            601,
+            9100,
+            "com.apple.Notes",
+            "Notes",
+            None,
+            Rect::new(20, 20, 800, 600),
+        )
+        .unwrap();
+        b.register_window(
+            602,
+            9200,
+            "com.apple.Safari",
+            "Safari DRM",
+            None,
+            Rect::new(40, 40, 900, 600),
+        )
+        .unwrap();
+        assert!(b.is_window_staged(601));
+        assert!(!b.is_window_staged(602));
+
+        let now = Instant::now();
+        // Windowed mode (`sole_wm_mode == false`): IPC reports false and cursor warp is NEVER invoked.
+        b.set_sole_wm_mode(false);
+        assert_eq!(
+            b.handle_ipc_line(r#"{"cmd":"get_sole_wm_mode"}"#, now),
+            "{\"ok\":true,\"sole_wm_mode\":false}\n"
+        );
+        assert_eq!(b.warp_cursor_if_sole_wm(601, 100.0, 50.0), None);
+        assert!(b.mac_backend().warped_cursors().is_empty());
+
+        // Invalid `set_sole_wm_mode` payload rejected cleanly.
+        assert!(
+            b.handle_ipc_line(r#"{"cmd":"set_sole_wm_mode","enabled":"yes"}"#, now)
+                .contains("\"ok\":false")
+        );
+
+        // Enable Full Shell Mode via IPC -> staged window hover warps to exact clamped stage coords!
+        assert_eq!(
+            b.handle_ipc_line(r#"{"cmd":"set_sole_wm_mode","enabled":true}"#, now),
+            "{\"ok\":true,\"sole_wm_mode\":true}\n"
+        );
+        assert!(b.sole_wm_mode());
+        let staged_rect = b.window(601).unwrap().macos_rect;
+        assert_eq!(
+            b.warp_cursor_if_sole_wm(601, 120.0, 80.0),
+            Some((staged_rect.x + 120.0, staged_rect.y + 80.0))
+        );
+        // Out-of-bounds hover is clamped strictly inside the staged window on the virtual stage.
+        assert_eq!(
+            b.warp_cursor_if_sole_wm(601, 5000.0, -40.0),
+            Some((staged_rect.x + staged_rect.width - 1.0, staged_rect.y))
+        );
+        // Primary-display DRM window MUST NOT warp onto the virtual stage.
+        assert_eq!(b.warp_cursor_if_sole_wm(602, 100.0, 50.0), None);
+        assert_eq!(
+            b.mac_backend().warped_cursors(),
+            vec![
+                (staged_rect.x + 120.0, staged_rect.y + 80.0),
+                (staged_rect.x + staged_rect.width - 1.0, staged_rect.y),
+            ]
+        );
+
+        // Disable via IPC -> warping stops immediately.
+        assert_eq!(
+            b.handle_ipc_line(r#"{"cmd":"set_sole_wm_mode","enabled":false}"#, now),
+            "{\"ok\":true,\"sole_wm_mode\":false}\n"
+        );
+        assert_eq!(b.warp_cursor_if_sole_wm(601, 10.0, 10.0), None);
+        assert_eq!(b.mac_backend().warped_cursors().len(), 2);
+    }
+
+    #[test]
+    fn staged_window_restores_to_primary_before_close_and_session_logout() {
+        use crate::macos_ax::{MockMacCommand, NativeWindowInfo, RunningAppInfo};
+
+        let stage = VirtualStageBounds {
+            display_id: 9011,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        mac.primary_visible_origin = (110.0, 90.0);
+        // Window 701 arrives via WindowCreated with pre-stage primary origin (260, 180).
+        mac.insert_window(NativeWindowInfo {
+            cg_window_id: 701,
+            host_pid: 9301,
+            bundle_id: "com.apple.Notes".into(),
+            title: "Notes".into(),
+            quartz_rect: MacRect::new(260.0, 180.0, 760.0, 520.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        // Window 702 is registered directly (no pre_stage_origin) under a live KWin host origin (120, 80)
+        // -> must fall back to (host_x + 24, host_y + 24) = (144, 104) behind KWin's opaque window!
+        mac.insert_window(NativeWindowInfo {
+            cg_window_id: 702,
+            host_pid: 9302,
+            bundle_id: "com.apple.TextEdit".into(),
+            title: "TextEdit".into(),
+            quartz_rect: MacRect::new(20.0, 20.0, 680.0, 480.0),
+            crop_top: 0.0,
+            on_screen: true,
+            minimized: false,
+            active: false,
+        });
+        mac.running_apps.push(RunningAppInfo {
+            pid: 9302,
+            bundle_id: "com.apple.TextEdit".into(),
+            name: "TextEdit".into(),
+            bundle_path: None,
+            active: false,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 0,
+            resident_bytes: 0,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 0,
+        });
+        mac.session_tagged_pids
+            .insert(9302, "sess-568y-test".into());
+        mac.alive_pids.insert(9302);
+
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(120.0, 80.0, 1.0, 1080.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        b.set_session_id(Some("sess-568y-test".into()));
+
+        let now = Instant::now();
+        // 1. Discover window 701 via WindowCreated -> pre_stage_origin (260, 180) recorded, then moved to stage.
+        b.handle_macos_event(
+            MacOsEvent::WindowCreated {
+                info: NativeWindowInfo {
+                    cg_window_id: 701,
+                    host_pid: 9301,
+                    bundle_id: "com.apple.Notes".into(),
+                    title: "Notes".into(),
+                    quartz_rect: MacRect::new(260.0, 180.0, 760.0, 520.0),
+                    crop_top: 0.0,
+                    on_screen: true,
+                    minimized: false,
+                    active: false,
+                },
+            },
+            &[9301],
+            &[],
+            now,
+        )
+        .unwrap();
+        assert!(b.is_window_staged(701));
+        assert!(b.mac_backend().window(701).unwrap().quartz_rect.x >= stage.x);
+
+        // Register window 702 directly -> staged on virtual display.
+        b.register_window(
+            702,
+            9302,
+            "com.apple.TextEdit",
+            "TextEdit",
+            None,
+            Rect::new(40, 40, 680, 480),
+        )
+        .unwrap();
+        assert!(b.is_window_staged(702));
+        assert!(b.mac_backend().window(702).unwrap().quartz_rect.x >= stage.x);
+
+        // 2. Closing window 701 MUST restore it to pre_stage_origin (260, 180) STRICTLY BEFORE CloseWindow!
+        b.handle_kwin_close(701).unwrap();
+        let restore_701_idx = b
+            .mac_backend()
+            .commands
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    MockMacCommand::SetGeometry {
+                        cg_window_id: 701,
+                        host_pid: 9301,
+                        quartz_rect,
+                    } if (quartz_rect.x - 260.0).abs() < 0.01 && (quartz_rect.y - 180.0).abs() < 0.01
+                )
+            })
+            .expect("window 701 must be moved back to pre_stage_origin before close");
+        let close_701_idx = b
+            .mac_backend()
+            .commands
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    MockMacCommand::CloseWindow {
+                        cg_window_id: 701,
+                        host_pid: 9301,
+                    }
+                )
+            })
+            .expect("window 701 must receive CloseWindow");
+        assert!(
+            restore_701_idx < close_701_idx,
+            "staged window 701 MUST restore to primary display BEFORE CloseWindow: {:?}",
+            b.mac_backend().commands
+        );
+
+        // 3. Running session_logout MUST restore staged window 702 to (host_x + 24, host_y + 24) = (144, 104)
+        //    STRICTLY BEFORE QuitApp!
+        let outcome = b.session_logout(false);
+        assert!(matches!(outcome, SessionLogoutOutcome::Completed(_)));
+        let restore_702_idx = b
+            .mac_backend()
+            .commands
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    MockMacCommand::SetGeometry {
+                        cg_window_id: 702,
+                        host_pid: 9302,
+                        quartz_rect,
+                    } if (quartz_rect.x - 144.0).abs() < 0.01 && (quartz_rect.y - 104.0).abs() < 0.01
+                )
+            })
+            .expect("window 702 must restore behind KWin host origin (144, 104) before session_logout quit");
+        let quit_702_idx = b
+            .mac_backend()
+            .commands
+            .iter()
+            .position(|c| matches!(c, MockMacCommand::QuitApp { pid: 9302, .. }))
+            .expect("session_logout must quit PID 9302");
+        assert!(
+            restore_702_idx < quit_702_idx,
+            "staged window 702 MUST restore to primary display BEFORE QuitApp: {:?}",
+            b.mac_backend().commands
+        );
+    }
+
+    #[test]
+    fn bridge_refuses_quit_and_force_quit_on_protected_waycompose_apps() {
+        use crate::dbus_bridge::DBUS_SERVICE_NAME;
+        use crate::macos_ax::{MockMacCommand, RunningAppInfo};
+
+        let mut mac = MockMacWindowBackend::new();
+        mac.running_apps.push(RunningAppInfo {
+            pid: 8101,
+            bundle_id: "org.waycompose.hl-app.kwin".to_string(),
+            name: "KDE Plasma".to_string(),
+            bundle_path: None,
+            active: true,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 380 * 1024 * 1024,
+            resident_bytes: 420 * 1024 * 1024,
+            compressed_swap_bytes: 16 * 1024 * 1024,
+            cpu_time_ns: 2_000_000_000,
+        });
+        mac.alive_pids.insert(8101);
+        mac.running_apps.push(RunningAppInfo {
+            pid: 8102,
+            bundle_id: "org.waycompose.hardware-helper".to_string(),
+            name: "WaycomposeHardwareHelper".to_string(),
+            bundle_path: None,
+            active: false,
+            hidden: false,
+            window_count: 0,
+            phys_footprint_bytes: 60 * 1024 * 1024,
+            resident_bytes: 70 * 1024 * 1024,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 100_000_000,
+        });
+        mac.alive_pids.insert(8102);
+        mac.running_apps.push(RunningAppInfo {
+            pid: 8103,
+            bundle_id: "com.apple.Safari".to_string(),
+            name: "Safari".to_string(),
+            bundle_path: None,
+            active: false,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 200 * 1024 * 1024,
+            resident_bytes: 220 * 1024 * 1024,
+            compressed_swap_bytes: 8 * 1024 * 1024,
+            cpu_time_ns: 500_000_000,
+        });
+        mac.alive_pids.insert(8103);
+
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        let now = Instant::now();
+
+        // 1. Direct quit_app refuses both graceful and forced quit for protected PIDs.
+        assert_eq!(
+            b.quit_app(8101, false).unwrap_err(),
+            PROTECTED_SYSTEM_APP_ERR
+        );
+        assert_eq!(
+            b.quit_app(8101, true).unwrap_err(),
+            PROTECTED_SYSTEM_APP_ERR
+        );
+        assert_eq!(
+            b.quit_app(8102, true).unwrap_err(),
+            PROTECTED_SYSTEM_APP_ERR
+        );
+
+        // 2. IPC quit_app / force_quit_app refuses protected PIDs and bundles.
+        let ipc_pid = b.handle_ipc_line(r#"{"cmd":"quit_app","pid":8101}"#, now);
+        assert!(ipc_pid.contains("\"ok\":false"), "{ipc_pid}");
+        assert!(ipc_pid.contains(PROTECTED_SYSTEM_APP_ERR), "{ipc_pid}");
+
+        let ipc_force = b.handle_ipc_line(r#"{"cmd":"force_quit_app","pid":8102}"#, now);
+        assert!(ipc_force.contains("\"ok\":false"), "{ipc_force}");
+        assert!(ipc_force.contains(PROTECTED_SYSTEM_APP_ERR), "{ipc_force}");
+
+        let ipc_bundle = b.handle_ipc_line(
+            r#"{"cmd":"force_quit_app","bundle_id":"org.waycompose.hl-app.gnome"}"#,
+            now,
+        );
+        assert!(ipc_bundle.contains("\"ok\":false"), "{ipc_bundle}");
+        assert!(ipc_bundle.contains(PROTECTED_SYSTEM_APP_ERR), "{ipc_bundle}");
+
+        // 3. D-Bus QuitApp refuses protected PIDs and bundles.
+        let mut w_pid = DbusWriter::new_le();
+        w_pid.put_u32(8101);
+        w_pid.put_bool(true);
+        let dbus_pid = DbusMessage::method_call(
+            1,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "QuitApp",
+            Some("ub"),
+            w_pid.into_bytes(),
+        );
+        match b.handle_dbus_ext_call(&dbus_pid, now) {
+            Some(MenuDbusReply::Error { message, .. }) => {
+                assert_eq!(message, PROTECTED_SYSTEM_APP_ERR);
+            }
+            other => panic!("expected D-Bus error for protected QuitApp, got {other:?}"),
+        }
+
+        let mut w_bundle = DbusWriter::new_le();
+        w_bundle.put_string("org.waycompose.hardware-helper");
+        w_bundle.put_bool(false);
+        let dbus_bundle = DbusMessage::method_call(
+            2,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "QuitApp",
+            Some("sb"),
+            w_bundle.into_bytes(),
+        );
+        match b.handle_dbus_ext_call(&dbus_bundle, now) {
+            Some(MenuDbusReply::Error { message, .. }) => {
+                assert_eq!(message, PROTECTED_SYSTEM_APP_ERR);
+            }
+            other => panic!("expected D-Bus error for protected bundle QuitApp, got {other:?}"),
+        }
+
+        // 4. ManagerUiAction::QuitApp refuses protected apps (both Quit and Force Quit).
+        assert_eq!(
+            b.handle_manager_action(
+                ManagerUiAction::QuitApp {
+                    pid: 8101,
+                    force: false,
+                },
+                0,
+                now
+            )
+            .unwrap_err(),
+            PROTECTED_SYSTEM_APP_ERR
+        );
+        assert_eq!(
+            b.handle_manager_action(
+                ManagerUiAction::QuitApp {
+                    pid: 8102,
+                    force: true,
+                },
+                0,
+                now
+            )
+            .unwrap_err(),
+            PROTECTED_SYSTEM_APP_ERR
+        );
+
+        // Verify backend.quit_app was NEVER called for either protected PID.
+        assert!(
+            !b.mac_backend().commands.iter().any(|c| matches!(
+                c,
+                MockMacCommand::QuitApp { pid, .. } if *pid == 8101 || *pid == 8102
+            )),
+            "backend.quit_app must NEVER be called on protected PIDs: {:?}",
+            b.mac_backend().commands
+        );
+        assert!(b.mac_backend().is_pid_alive(8101));
+        assert!(b.mac_backend().is_pid_alive(8102));
+
+        // 5. Normal non-protected apps (Safari) can still be quit cleanly via IPC/backend.
+        let ipc_safari = b.handle_ipc_line(r#"{"cmd":"quit_app","pid":8103}"#, now);
+        assert!(ipc_safari.contains("\"ok\":true"), "{ipc_safari}");
+        assert!(b.mac_backend().commands.contains(&MockMacCommand::QuitApp {
+            pid: 8103,
+            force: false,
+        }));
     }
 }

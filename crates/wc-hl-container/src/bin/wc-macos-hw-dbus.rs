@@ -13,11 +13,497 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 use wc_hl_container::{
-    hw_bluetooth as bt, hw_fingerprint as fp, hw_location as loc, hw_print as print,
-    hw_sidecar as sidecar, hw_wifi as nm,
+    hw_bluetooth as bt, hw_brightness as br, hw_dictation as dictation, hw_fingerprint as fp,
+    hw_location as loc, hw_print as print, hw_sidecar as sidecar, hw_wifi as nm,
 };
 use wc_unix_ipc::{PollEntry, poll_fds};
+
+const UPOWER_SERVICE: &str = "org.freedesktop.UPower";
+const UPOWER_PATH: &str = "/org/freedesktop/UPower";
+const UPOWER_IFACE: &str = "org.freedesktop.UPower";
+const UPOWER_DISPLAY_DEVICE_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+const UPOWER_DEVICE_IFACE: &str = "org.freedesktop.UPower.Device";
+
+const UDISKS2_SERVICE: &str = "org.freedesktop.UDisks2";
+const UDISKS2_PATH: &str = "/org/freedesktop/UDisks2";
+
+const MACHINE_ID_STUB: &str = "0123456789abcdef0123456789abcdef";
+
+fn dbus_method_return(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<&str>,
+    signature: Option<&str>,
+    body: Vec<u8>,
+) -> nm::DbusMessage {
+    nm::DbusMessage {
+        endian: nm::DbusEndian::Little,
+        msg_type: nm::MSG_TYPE_METHOD_RETURN,
+        flags: 0,
+        serial,
+        path: None,
+        interface: None,
+        member: None,
+        error_name: None,
+        reply_serial: Some(reply_serial),
+        destination: destination.map(str::to_string),
+        sender: None,
+        signature: signature.map(str::to_string),
+        body,
+    }
+}
+
+fn dbus_error_reply(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<&str>,
+    error_name: &str,
+    message: &str,
+) -> nm::DbusMessage {
+    let mut w = nm::DbusWriter::new_le();
+    w.put_str(message);
+    nm::DbusMessage {
+        endian: nm::DbusEndian::Little,
+        msg_type: nm::MSG_TYPE_ERROR,
+        flags: 0,
+        serial,
+        path: None,
+        interface: None,
+        member: None,
+        error_name: Some(error_name.to_string()),
+        reply_serial: Some(reply_serial),
+        destination: destination.map(str::to_string),
+        sender: None,
+        signature: Some("s".to_string()),
+        body: w.finish(),
+    }
+}
+
+const UPOWER_ROOT_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg type="s" name="machine_uuid" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg type="s" name="xml_data" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg type="s" name="interface_name" direction="in"/>
+      <arg type="s" name="property_name" direction="in"/>
+      <arg type="v" name="value" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg type="s" name="interface_name" direction="in"/>
+      <arg type="a{sv}" name="properties" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.UPower">
+    <method name="EnumerateDevices">
+      <arg type="ao" name="devices" direction="out"/>
+    </method>
+    <method name="GetDisplayDevice">
+      <arg type="o" name="device" direction="out"/>
+    </method>
+    <method name="GetCriticalAction">
+      <arg type="s" name="action" direction="out"/>
+    </method>
+    <property type="s" name="DaemonVersion" access="read"/>
+    <property type="b" name="OnBattery" access="read"/>
+    <property type="b" name="LidIsClosed" access="read"/>
+    <property type="b" name="LidIsPresent" access="read"/>
+  </interface>
+  <node name="devices"/>
+</node>
+"#;
+
+const UPOWER_DEVICE_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg type="s" name="machine_uuid" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg type="s" name="xml_data" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg type="s" name="interface_name" direction="in"/>
+      <arg type="s" name="property_name" direction="in"/>
+      <arg type="v" name="value" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg type="s" name="interface_name" direction="in"/>
+      <arg type="a{sv}" name="properties" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.UPower.Device">
+    <method name="Refresh"/>
+    <property type="s" name="NativePath" access="read"/>
+    <property type="s" name="Vendor" access="read"/>
+    <property type="s" name="Model" access="read"/>
+    <property type="s" name="Serial" access="read"/>
+    <property type="t" name="UpdateTime" access="read"/>
+    <property type="u" name="Type" access="read"/>
+    <property type="b" name="PowerSupply" access="read"/>
+    <property type="b" name="HasHistory" access="read"/>
+    <property type="b" name="HasStatistics" access="read"/>
+    <property type="b" name="Online" access="read"/>
+    <property type="d" name="Energy" access="read"/>
+    <property type="d" name="EnergyEmpty" access="read"/>
+    <property type="d" name="EnergyFull" access="read"/>
+    <property type="d" name="EnergyFullDesign" access="read"/>
+    <property type="d" name="EnergyRate" access="read"/>
+    <property type="d" name="Voltage" access="read"/>
+    <property type="i" name="ChargeCycles" access="read"/>
+    <property type="d" name="Luminosity" access="read"/>
+    <property type="x" name="TimeToEmpty" access="read"/>
+    <property type="x" name="TimeToFull" access="read"/>
+    <property type="d" name="Percentage" access="read"/>
+    <property type="d" name="Temperature" access="read"/>
+    <property type="b" name="IsPresent" access="read"/>
+    <property type="u" name="State" access="read"/>
+    <property type="b" name="IsRechargeable" access="read"/>
+    <property type="d" name="Capacity" access="read"/>
+    <property type="u" name="Technology" access="read"/>
+    <property type="u" name="WarningLevel" access="read"/>
+    <property type="u" name="BatteryLevel" access="read"/>
+    <property type="s" name="IconName" access="read"/>
+  </interface>
+</node>
+"#;
+
+const UDISKS2_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg type="s" name="machine_uuid" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg type="s" name="xml_data" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="GetAll">
+      <arg type="s" name="interface_name" direction="in"/>
+      <arg type="a{sv}" name="properties" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.ObjectManager">
+    <method name="GetManagedObjects">
+      <arg type="a{oa{sa{sv}}}" name="object_paths_interfaces_and_properties" direction="out"/>
+    </method>
+  </interface>
+</node>
+"#;
+
+struct UpowerStubService {
+    next_serial: u32,
+}
+
+impl UpowerStubService {
+    fn new() -> Self {
+        Self { next_serial: 1 }
+    }
+
+    fn alloc_serial(&mut self) -> u32 {
+        let s = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn put_manager_prop(w: &mut nm::DbusWriter, prop: &str) -> bool {
+        match prop {
+            "DaemonVersion" => {
+                w.put_variant_str("1.90.0");
+                true
+            }
+            "OnBattery" | "LidIsClosed" | "LidIsPresent" => {
+                w.put_variant_bool(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn put_device_prop(w: &mut nm::DbusWriter, prop: &str) -> bool {
+        match prop {
+            "NativePath" | "Vendor" | "Model" | "Serial" | "IconName" => {
+                w.put_variant_str("");
+                true
+            }
+            "UpdateTime" => {
+                w.put_variant_u64(0);
+                true
+            }
+            "Type" | "State" | "Technology" => {
+                w.put_variant_u32(0);
+                true
+            }
+            "WarningLevel" | "BatteryLevel" => {
+                w.put_variant_u32(1);
+                true
+            }
+            "PowerSupply" | "HasHistory" | "HasStatistics" | "IsPresent" | "IsRechargeable" => {
+                w.put_variant_bool(false);
+                true
+            }
+            "Online" => {
+                w.put_variant_bool(true);
+                true
+            }
+            "Energy" | "EnergyEmpty" | "EnergyFull" | "EnergyFullDesign" | "EnergyRate"
+            | "Voltage" | "Luminosity" | "Percentage" | "Temperature" | "Capacity" => {
+                w.put_variant_f64(0.0);
+                true
+            }
+            "ChargeCycles" => {
+                w.put_variant_i32(-1);
+                true
+            }
+            "TimeToEmpty" | "TimeToFull" => {
+                w.put_variant_i64(0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_raw(&mut self, raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        let msg = nm::DbusMessage::decode(raw)?;
+        if msg.msg_type != nm::MSG_TYPE_METHOD_CALL {
+            return Ok(Vec::new());
+        }
+        let path = msg.path.as_deref().unwrap_or("");
+        let iface = msg.interface.as_deref().unwrap_or("");
+        let member = msg.member.as_deref().unwrap_or("");
+        let serial = self.alloc_serial();
+        let dest = msg.sender.as_deref();
+
+        let reply = match (iface, member) {
+            (nm::DBUS_PEER_IFACE, "Ping") => {
+                dbus_method_return(serial, msg.serial, dest, None, Vec::new())
+            }
+            (nm::DBUS_PEER_IFACE, "GetMachineId") => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str(MACHINE_ID_STUB);
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            (nm::DBUS_INTROSPECT_IFACE, "Introspect") => {
+                let xml = match path {
+                    UPOWER_PATH => UPOWER_ROOT_INTROSPECT_XML,
+                    UPOWER_DISPLAY_DEVICE_PATH => UPOWER_DEVICE_INTROSPECT_XML,
+                    "/" => "<node><node name=\"org\"/></node>\n",
+                    "/org" => "<node><node name=\"freedesktop\"/></node>\n",
+                    "/org/freedesktop" => "<node><node name=\"UPower\"/></node>\n",
+                    "/org/freedesktop/UPower/devices" => {
+                        "<node><node name=\"DisplayDevice\"/></node>\n"
+                    }
+                    _ => "<node/>\n",
+                };
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str(xml);
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            (UPOWER_IFACE, "EnumerateDevices") if path == UPOWER_PATH => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_array(4, |_| {});
+                dbus_method_return(serial, msg.serial, dest, Some("ao"), w.finish())
+            }
+            (UPOWER_IFACE, "GetDisplayDevice") if path == UPOWER_PATH => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_obj_path(UPOWER_DISPLAY_DEVICE_PATH);
+                dbus_method_return(serial, msg.serial, dest, Some("o"), w.finish())
+            }
+            (UPOWER_IFACE, "GetCriticalAction") if path == UPOWER_PATH => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str("Ignore");
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            (UPOWER_DEVICE_IFACE, "Refresh") if path == UPOWER_DISPLAY_DEVICE_PATH => {
+                dbus_method_return(serial, msg.serial, dest, None, Vec::new())
+            }
+            (nm::DBUS_PROPS_IFACE, "Get") => {
+                let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+                let prop_iface = r.get_str()?;
+                let prop_name = r.get_str()?;
+                let mut w = nm::DbusWriter::new_le();
+                let found = match (path, prop_iface.as_str()) {
+                    (UPOWER_PATH, UPOWER_IFACE | "") => Self::put_manager_prop(&mut w, &prop_name),
+                    (UPOWER_DISPLAY_DEVICE_PATH, UPOWER_DEVICE_IFACE | "") => {
+                        Self::put_device_prop(&mut w, &prop_name)
+                    }
+                    _ => false,
+                };
+                if found {
+                    dbus_method_return(serial, msg.serial, dest, Some("v"), w.finish())
+                } else {
+                    dbus_error_reply(
+                        serial,
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.UnknownProperty",
+                        &format!("unknown property {prop_iface}.{prop_name} on {path}"),
+                    )
+                }
+            }
+            (nm::DBUS_PROPS_IFACE, "GetAll") => {
+                let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+                let prop_iface = r.get_str()?;
+                let mut w = nm::DbusWriter::new_le();
+                w.put_array(8, |w| match (path, prop_iface.as_str()) {
+                    (UPOWER_PATH, UPOWER_IFACE | "") => {
+                        for key in ["DaemonVersion", "OnBattery", "LidIsClosed", "LidIsPresent"] {
+                            w.put_dict_entry_sv(key, |w| {
+                                let _ = Self::put_manager_prop(w, key);
+                            });
+                        }
+                    }
+                    (UPOWER_DISPLAY_DEVICE_PATH, UPOWER_DEVICE_IFACE | "") => {
+                        for key in [
+                            "NativePath",
+                            "Vendor",
+                            "Model",
+                            "Serial",
+                            "UpdateTime",
+                            "Type",
+                            "PowerSupply",
+                            "HasHistory",
+                            "HasStatistics",
+                            "Online",
+                            "Energy",
+                            "EnergyEmpty",
+                            "EnergyFull",
+                            "EnergyFullDesign",
+                            "EnergyRate",
+                            "Voltage",
+                            "ChargeCycles",
+                            "Luminosity",
+                            "TimeToEmpty",
+                            "TimeToFull",
+                            "Percentage",
+                            "Temperature",
+                            "IsPresent",
+                            "State",
+                            "IsRechargeable",
+                            "Capacity",
+                            "Technology",
+                            "WarningLevel",
+                            "BatteryLevel",
+                            "IconName",
+                        ] {
+                            w.put_dict_entry_sv(key, |w| {
+                                let _ = Self::put_device_prop(w, key);
+                            });
+                        }
+                    }
+                    _ => {}
+                });
+                dbus_method_return(serial, msg.serial, dest, Some("a{sv}"), w.finish())
+            }
+            _ => dbus_error_reply(
+                serial,
+                msg.serial,
+                dest,
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                &format!("unknown method {iface}.{member} on {path}"),
+            ),
+        };
+        Ok(vec![reply.encode()])
+    }
+}
+
+struct Udisks2StubService {
+    next_serial: u32,
+}
+
+impl Udisks2StubService {
+    fn new() -> Self {
+        Self { next_serial: 1 }
+    }
+
+    fn alloc_serial(&mut self) -> u32 {
+        let s = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn handle_raw(&mut self, raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        let msg = nm::DbusMessage::decode(raw)?;
+        if msg.msg_type != nm::MSG_TYPE_METHOD_CALL {
+            return Ok(Vec::new());
+        }
+        let path = msg.path.as_deref().unwrap_or("");
+        let iface = msg.interface.as_deref().unwrap_or("");
+        let member = msg.member.as_deref().unwrap_or("");
+        let serial = self.alloc_serial();
+        let dest = msg.sender.as_deref();
+
+        let reply = match (iface, member) {
+            (nm::DBUS_PEER_IFACE, "Ping") => {
+                dbus_method_return(serial, msg.serial, dest, None, Vec::new())
+            }
+            (nm::DBUS_PEER_IFACE, "GetMachineId") => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str(MACHINE_ID_STUB);
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            (nm::DBUS_INTROSPECT_IFACE, "Introspect") => {
+                let xml = match path {
+                    UDISKS2_PATH => UDISKS2_INTROSPECT_XML,
+                    "/" => "<node><node name=\"org\"/></node>\n",
+                    "/org" => "<node><node name=\"freedesktop\"/></node>\n",
+                    "/org/freedesktop" => "<node><node name=\"UDisks2\"/></node>\n",
+                    _ => "<node/>\n",
+                };
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str(xml);
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            (bt::DBUS_OBJMGR_IFACE, "GetManagedObjects") if path == UDISKS2_PATH || path == "/" => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_array(8, |_| {});
+                dbus_method_return(
+                    serial,
+                    msg.serial,
+                    dest,
+                    Some("a{oa{sa{sv}}}"),
+                    w.finish(),
+                )
+            }
+            (nm::DBUS_PROPS_IFACE, "GetAll") => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_array(8, |_| {});
+                dbus_method_return(serial, msg.serial, dest, Some("a{sv}"), w.finish())
+            }
+            _ => dbus_error_reply(
+                serial,
+                msg.serial,
+                dest,
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                &format!("unknown method {iface}.{member} on {path}"),
+            ),
+        };
+        Ok(vec![reply.encode()])
+    }
+}
 
 fn frame(mut socket: &UnixStream) -> io::Result<Vec<u8>> {
     let mut header = [0; 16];
@@ -60,11 +546,7 @@ fn auth_line(socket: &mut UnixStream) -> io::Result<Vec<u8>> {
     Err(io::ErrorKind::InvalidData.into())
 }
 
-fn register_with_match(
-    path: &Path,
-    name: &str,
-    match_rule: Option<&str>,
-) -> io::Result<UnixStream> {
+fn connect_and_auth(path: &Path, negotiate_unix_fd: bool) -> io::Result<UnixStream> {
     let mut socket = UnixStream::connect(path)?;
     // Empty authorization identity selects the UID from SO_PEERCRED.
     // Hyper Linux maps a native peer to virtual root on the system bus.
@@ -77,7 +559,45 @@ fn register_with_match(
     if !response.starts_with(b"OK ") {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    if negotiate_unix_fd {
+        socket.write_all(b"NEGOTIATE_UNIX_FD\r\n")?;
+        let _ = auth_line(&mut socket)?;
+    }
     socket.write_all(b"BEGIN\r\n")?;
+    Ok(socket)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dbus_call_sync(
+    socket: &mut UnixStream,
+    serial: u32,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    signature: Option<&str>,
+    body: Vec<u8>,
+) -> io::Result<nm::DbusMessage> {
+    let mut call = nm::DbusMessage::method_call(serial, path, interface, member, signature, body);
+    call.sender = None;
+    call.destination = Some(destination.to_string());
+    socket.write_all(&call.encode())?;
+    loop {
+        let reply = nm::DbusMessage::decode(&frame(socket)?)?;
+        if reply.reply_serial != Some(serial) {
+            continue;
+        }
+        return Ok(reply);
+    }
+}
+
+fn register_with_options(
+    path: &Path,
+    name: &str,
+    match_rule: Option<&str>,
+    negotiate_unix_fd: bool,
+) -> io::Result<UnixStream> {
+    let mut socket = connect_and_auth(path, negotiate_unix_fd)?;
     let mut req_name_args = nm::DbusWriter::new_le();
     req_name_args.put_str(name);
     req_name_args.put_u32(4); // DO_NOT_QUEUE
@@ -94,41 +614,111 @@ fn register_with_match(
 
     for (serial, member, signature, body) in calls {
         const BUS: &str = "org.freedesktop.DBus";
-        let mut call = nm::DbusMessage::method_call(
+        let reply = dbus_call_sync(
+            &mut socket,
             serial,
+            BUS,
             "/org/freedesktop/DBus",
             BUS,
             member,
             signature,
             body,
-        );
-        call.sender = None;
-        call.destination = Some(BUS.into());
-        socket.write_all(&call.encode())?;
-        loop {
-            let reply = nm::DbusMessage::decode(&frame(&socket)?)?;
-            if reply.reply_serial != Some(serial) {
-                continue;
-            }
-            if reply.msg_type != nm::MSG_TYPE_METHOD_RETURN {
-                return Err(io::Error::other(format!(
-                    "{member} for {name}: {:?}",
-                    reply.error_name
-                )));
-            }
-            if member == "RequestName"
-                && nm::DbusReader::new(&reply.body, reply.endian).get_u32()? != 1
-            {
-                return Err(io::Error::other(format!("{name} already owned")));
-            }
-            break;
+        )?;
+        if reply.msg_type != nm::MSG_TYPE_METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "{member} for {name}: {:?}",
+                reply.error_name
+            )));
+        }
+        if member == "RequestName"
+            && nm::DbusReader::new(&reply.body, reply.endian).get_u32()? != 1
+        {
+            return Err(io::Error::other(format!("{name} already owned")));
         }
     }
     Ok(socket)
 }
 
+fn register_with_match(
+    path: &Path,
+    name: &str,
+    match_rule: Option<&str>,
+) -> io::Result<UnixStream> {
+    register_with_options(path, name, match_rule, false)
+}
+
 fn register(path: &Path, name: &str) -> io::Result<UnixStream> {
-    register_with_match(path, name, None)
+    register_with_options(path, name, None, false)
+}
+
+fn register_login1(path: &Path) -> io::Result<UnixStream> {
+    register_with_options(path, br::LOGIN1_SERVICE, None, true)
+}
+
+fn register_login1_mirror(path: &Path) -> io::Result<(UnixStream, String)> {
+    const BUS: &str = "org.freedesktop.DBus";
+    let mut socket = connect_and_auth(path, false)?;
+
+    let hello = dbus_call_sync(
+        &mut socket,
+        1,
+        BUS,
+        "/org/freedesktop/DBus",
+        BUS,
+        "Hello",
+        None,
+        vec![],
+    )?;
+    if hello.msg_type != nm::MSG_TYPE_METHOD_RETURN {
+        return Err(io::Error::other(format!(
+            "Hello for login1 mirror: {:?}",
+            hello.error_name
+        )));
+    }
+
+    let mut match_args = nm::DbusWriter::new_le();
+    match_args.put_str(br::sleep::LOGIN1_PROPERTIES_CHANGED_MATCH);
+    let add_match = dbus_call_sync(
+        &mut socket,
+        2,
+        BUS,
+        "/org/freedesktop/DBus",
+        BUS,
+        "AddMatch",
+        Some("s"),
+        match_args.finish(),
+    )?;
+    if add_match.msg_type != nm::MSG_TYPE_METHOD_RETURN {
+        return Err(io::Error::other(format!(
+            "AddMatch for login1 mirror: {:?}",
+            add_match.error_name
+        )));
+    }
+
+    let mut prop_args = nm::DbusWriter::new_le();
+    prop_args.put_str(br::LOGIN1_MANAGER_IFACE);
+    prop_args.put_str("BlockInhibited");
+    let initial = match dbus_call_sync(
+        &mut socket,
+        3,
+        br::LOGIN1_SERVICE,
+        br::LOGIN1_MANAGER_PATH,
+        br::DBUS_PROPS_IFACE,
+        "Get",
+        Some("ss"),
+        prop_args.finish(),
+    ) {
+        Ok(reply) if reply.msg_type == nm::MSG_TYPE_METHOD_RETURN => {
+            let mut r = nm::DbusReader::new(&reply.body, reply.endian);
+            if r.get_sig().ok().as_deref() == Some("s") {
+                r.get_str().unwrap_or_default()
+            } else {
+                String::new()
+            }
+        }
+        Ok(_) | Err(_) => String::new(),
+    };
+    Ok((socket, initial))
 }
 
 fn spawn_event_bridge<T: Send + 'static>(
@@ -167,6 +757,10 @@ enum ServiceSlot {
     Bluetooth,
     Fingerprint,
     Location,
+    Login1,
+    Login1Mirror,
+    Upower,
+    Udisks2,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,15 +769,23 @@ fn serve<
     B: bt::BluetoothBackend,
     F: fp::FingerprintBackend,
     L: loc::LocationBackend,
+    D: br::BrightnessBackend,
+    S: br::sleep::SleepInhibitBackend,
 >(
     wifi_sock: Option<UnixStream>,
     bt_sock: Option<UnixStream>,
     fp_sock: Option<UnixStream>,
     loc_sock: Option<UnixStream>,
+    login1_sock: Option<UnixStream>,
+    login1_mirror_sock: Option<(UnixStream, String)>,
+    upower_sock: Option<UnixStream>,
+    udisks2_sock: Option<UnixStream>,
     wifi: Arc<W>,
     bluetooth: Arc<B>,
     fingerprint: Arc<F>,
     location: Arc<L>,
+    brightness: Arc<D>,
+    sleep: Arc<S>,
 ) -> io::Result<()> {
     let (wake_rx, wake_tx_base) = UnixStream::pair()?;
     wake_rx.set_nonblocking(true)?;
@@ -196,11 +798,17 @@ fn serve<
     let loc_events: Arc<Mutex<VecDeque<loc::LocationEvent>>> =
         Arc::new(Mutex::new(VecDeque::new()));
 
-    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(4);
+    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(8);
     let mut network: Option<nm::NetworkManagerService<W>> = None;
     let mut bluez: Option<bt::BluezService<B>> = None;
     let mut fprintd: Option<fp::FprintdService<F>> = None;
     let mut geoclue: Option<loc::GeoClue2Service<L>> = None;
+    let mut login1: Option<br::BrightnessService<D, S>> = None;
+    let mut login1_mirror: Option<br::sleep::Login1InhibitMirror<S>> = None;
+    let mut upower: Option<UpowerStubService> = None;
+    let mut udisks2: Option<Udisks2StubService> = None;
+    let mut mirror_next_serial: u32 = 100;
+    let mut mirror_pending_refresh_serial: Option<u32> = None;
 
     let mut _wifi_guard = None;
     let mut _bt_guard = None;
@@ -279,6 +887,35 @@ fn serve<
         active_sockets.push((ServiceSlot::Location, sock));
     }
 
+    if let Some(sock) = login1_sock {
+        login1 = Some(br::BrightnessService::with_sleep_backend(
+            brightness,
+            Arc::clone(&sleep),
+        ));
+        active_sockets.push((ServiceSlot::Login1, sock));
+    }
+
+    if let Some((sock, initial_block_inhibited)) = login1_mirror_sock {
+        let mut mirror = br::sleep::Login1InhibitMirror::new(sleep);
+        if let Err(err) = mirror.update_block_inhibited(&initial_block_inhibited) {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to apply initial login1 BlockInhibited '{initial_block_inhibited}': {err}"
+            );
+        }
+        login1_mirror = Some(mirror);
+        active_sockets.push((ServiceSlot::Login1Mirror, sock));
+    }
+
+    if let Some(sock) = upower_sock {
+        upower = Some(UpowerStubService::new());
+        active_sockets.push((ServiceSlot::Upower, sock));
+    }
+
+    if let Some(sock) = udisks2_sock {
+        udisks2 = Some(Udisks2StubService::new());
+        active_sockets.push((ServiceSlot::Udisks2, sock));
+    }
+
     drop(wake_tx_base);
 
     if active_sockets.is_empty() {
@@ -287,15 +924,50 @@ fn serve<
 
     let wake_idx = active_sockets.len();
     loop {
-        let mut entries: Vec<PollEntry<'_>> = Vec::with_capacity(active_sockets.len() + 1);
-        for (_, sock) in &active_sockets {
-            entries.push(PollEntry::new(sock.as_fd(), libc::POLLIN));
+        let (sock_revents, wake_revents, ready_inhibitors) = {
+            let inhibitor_fds = login1
+                .as_ref()
+                .map(|svc| svc.inhibitor_poll_fds())
+                .unwrap_or_default();
+            let mut entries: Vec<PollEntry<'_>> =
+                Vec::with_capacity(active_sockets.len() + 1 + inhibitor_fds.len());
+            for (_, sock) in &active_sockets {
+                entries.push(PollEntry::new(sock.as_fd(), libc::POLLIN));
+            }
+            entries.push(PollEntry::new(wake_rx.as_fd(), libc::POLLIN));
+            for &(_, fd) in &inhibitor_fds {
+                entries.push(PollEntry::new(fd, libc::POLLIN | libc::POLLHUP));
+            }
+
+            poll_fds(&mut entries, -1)?;
+
+            let sock_revents: Vec<i16> = entries[..wake_idx].iter().map(|e| e.revents).collect();
+            let wake_revents = entries[wake_idx].revents;
+            let ready_inhibitors: Vec<(u64, i16)> = inhibitor_fds
+                .iter()
+                .zip(entries[wake_idx + 1..].iter())
+                .filter(|(_, e)| e.revents != 0)
+                .map(|(&(lock_id, _), e)| (lock_id, e.revents))
+                .collect();
+            (sock_revents, wake_revents, ready_inhibitors)
+        };
+
+        if !ready_inhibitors.is_empty()
+            && let Some(ref mut login1_svc) = login1
+            && let Some((_, mut sock)) = active_sockets
+                .iter()
+                .find(|(slot, _)| *slot == ServiceSlot::Login1)
+                .map(|(slot, s)| (*slot, s))
+        {
+            for (lock_id, revents) in ready_inhibitors {
+                let signals = login1_svc.handle_inhibitor_poll_event(lock_id, revents);
+                for sig in signals {
+                    sock.write_all(&sig.encode())?;
+                }
+            }
         }
-        entries.push(PollEntry::new(wake_rx.as_fd(), libc::POLLIN));
 
-        poll_fds(&mut entries, -1)?;
-
-        if entries[wake_idx].revents & libc::POLLIN != 0 {
+        if wake_revents & libc::POLLIN != 0 {
             drain_wake_pipe(&wake_rx);
 
             if let Some(ref mut net_svc) = network
@@ -399,11 +1071,11 @@ fn serve<
             }
         }
 
-        for (i, entry) in entries.iter().take(wake_idx).enumerate() {
-            if entry.revents == 0 {
+        for (i, &revents) in sock_revents.iter().enumerate() {
+            if revents == 0 {
                 continue;
             }
-            if entry.revents & libc::POLLIN == 0 {
+            if revents & libc::POLLIN == 0 {
                 return Ok(());
             }
             let (slot, mut socket) = (active_sockets[i].0, &active_sockets[i].1);
@@ -418,10 +1090,75 @@ fn serve<
                 }
                 result => result?,
             };
+            if slot == ServiceSlot::Login1Mirror {
+                if let Some(ref mut mirror) = login1_mirror
+                    && let Ok(msg) = nm::DbusMessage::decode(&raw)
+                {
+                    if msg.msg_type == nm::MSG_TYPE_SIGNAL {
+                        match mirror.handle_properties_changed(&msg) {
+                            Ok(br::sleep::MirrorSignalAction::NeedRefresh) => {
+                                let serial = mirror_next_serial;
+                                mirror_next_serial = mirror_next_serial.wrapping_add(1).max(1);
+                                mirror_pending_refresh_serial = Some(serial);
+                                let req = br::sleep::build_get_block_inhibited_call(serial);
+                                socket.write_all(&req.encode())?;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                eprintln!(
+                                    "wc-macos-hw-dbus: warning: login1 mirror PropertiesChanged failed: {err}"
+                                );
+                            }
+                        }
+                    } else if msg.msg_type == nm::MSG_TYPE_METHOD_RETURN
+                        && mirror_pending_refresh_serial == msg.reply_serial
+                    {
+                        mirror_pending_refresh_serial = None;
+                        let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+                        if r.get_sig().ok().as_deref() == Some("s")
+                            && let Ok(val) = r.get_str()
+                            && let Err(err) = mirror.update_block_inhibited(&val)
+                        {
+                            eprintln!(
+                                "wc-macos-hw-dbus: warning: login1 mirror update failed: {err}"
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
             let is_signal = raw[1] == nm::MSG_TYPE_SIGNAL;
             if raw[1] != nm::MSG_TYPE_METHOD_CALL
                 && !(matches!(slot, ServiceSlot::Fingerprint | ServiceSlot::Location) && is_signal)
             {
+                continue;
+            }
+            if slot == ServiceSlot::Login1 {
+                let mut dispatch_login1 = || match login1.as_mut() {
+                    Some(svc) => svc.handle_raw_with_fds(&raw),
+                    None => Ok(Vec::new()),
+                };
+                #[cfg(target_os = "macos")]
+                let dispatch_res = objc2::rc::autoreleasepool(|_| dispatch_login1());
+                #[cfg(not(target_os = "macos"))]
+                let dispatch_res = dispatch_login1();
+                let replies = match dispatch_res {
+                    Ok(replies) => replies,
+                    Err(err) => nm::error_reply_for_raw_call(
+                        &raw,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &err.to_string(),
+                    )
+                    .into_iter()
+                    .map(|bytes| (bytes, Vec::new()))
+                    .collect(),
+                };
+                for (reply, fds) in replies {
+                    if raw[2] & 1 == 0 || reply[1] == nm::MSG_TYPE_SIGNAL {
+                        br::sleep::send_dbus_frame_with_fds(socket, &reply, &fds)?;
+                    }
+                }
                 continue;
             }
             let mut dispatch = || match slot {
@@ -441,6 +1178,15 @@ fn serve<
                     Some(svc) => svc.handle_raw(&raw),
                     None => Ok(Vec::new()),
                 },
+                ServiceSlot::Upower => match upower.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Udisks2 => match udisks2.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Login1 | ServiceSlot::Login1Mirror => Ok(Vec::new()),
             };
             #[cfg(target_os = "macos")]
             let dispatch_res = objc2::rc::autoreleasepool(|_| dispatch());
@@ -479,19 +1225,31 @@ enum CliMode {
         system_bus: PathBuf,
         helper_socket: Option<PathBuf>,
         cups_socket: Option<PathBuf>,
+        dictation_endpoint: Option<PathBuf>,
+        dictation_host_endpoint: Option<PathBuf>,
+        dictation_session_bus: Option<PathBuf>,
+        dictation_focus_socket: Option<PathBuf>,
+        no_login1: bool,
+        upower_stub: bool,
     },
     PrintDialog {
         path: PathBuf,
     },
 }
 
-const USAGE: &str = "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH] [--cups-socket PATH]\n       wc-macos-hw-dbus --print-dialog PATH";
+const USAGE: &str = "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH] [--cups-socket PATH] [--dictation-endpoint DIR] [--dictation-host-endpoint PATH] [--dictation-session-bus PATH] [--dictation-focus-socket PATH] [--no-login1] [--upower-stub | --no-upower-stub]\n       wc-macos-hw-dbus --print-dialog PATH";
 
 fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let mut system_bus: Option<PathBuf> = None;
     let mut helper_socket: Option<PathBuf> = None;
     let mut cups_socket: Option<PathBuf> = None;
+    let mut dictation_endpoint: Option<PathBuf> = None;
+    let mut dictation_host_endpoint: Option<PathBuf> = None;
+    let mut dictation_session_bus: Option<PathBuf> = None;
+    let mut dictation_focus_socket: Option<PathBuf> = None;
     let mut print_dialog: Option<PathBuf> = None;
+    let mut no_login1 = false;
+    let mut upower_stub_override: Option<bool> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--system-bus" && i + 1 < args.len() {
@@ -503,6 +1261,27 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
         } else if args[i] == "--cups-socket" && i + 1 < args.len() {
             cups_socket = Some(PathBuf::from(&args[i + 1]));
             i += 2;
+        } else if args[i] == "--dictation-endpoint" && i + 1 < args.len() {
+            dictation_endpoint = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--dictation-host-endpoint" && i + 1 < args.len() {
+            dictation_host_endpoint = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--dictation-session-bus" && i + 1 < args.len() {
+            dictation_session_bus = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--dictation-focus-socket" && i + 1 < args.len() {
+            dictation_focus_socket = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--no-login1" {
+            no_login1 = true;
+            i += 1;
+        } else if args[i] == "--upower-stub" {
+            upower_stub_override = Some(true);
+            i += 1;
+        } else if args[i] == "--no-upower-stub" {
+            upower_stub_override = Some(false);
+            i += 1;
         } else if args[i] == "--print-dialog" && i + 1 < args.len() {
             print_dialog = Some(PathBuf::from(&args[i + 1]));
             i += 2;
@@ -511,7 +1290,16 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
         }
     }
     if let Some(path) = print_dialog {
-        if system_bus.is_some() || helper_socket.is_some() || cups_socket.is_some() {
+        if system_bus.is_some()
+            || helper_socket.is_some()
+            || cups_socket.is_some()
+            || dictation_endpoint.is_some()
+            || dictation_host_endpoint.is_some()
+            || dictation_session_bus.is_some()
+            || dictation_focus_socket.is_some()
+            || no_login1
+            || upower_stub_override.is_some()
+        {
             return Err(io::Error::other(USAGE));
         }
         return Ok(CliMode::PrintDialog { path });
@@ -519,10 +1307,17 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let Some(system_bus) = system_bus else {
         return Err(io::Error::other(USAGE));
     };
+    let upower_stub = upower_stub_override.unwrap_or(!no_login1);
     Ok(CliMode::Serve {
         system_bus,
         helper_socket,
         cups_socket,
+        dictation_endpoint,
+        dictation_host_endpoint,
+        dictation_session_bus,
+        dictation_focus_socket,
+        no_login1,
+        upower_stub,
     })
 }
 
@@ -532,7 +1327,17 @@ fn parse_args() -> io::Result<CliMode> {
 }
 
 fn main() -> io::Result<()> {
-    let (bus_path, helper_override, cups_socket) = match parse_args()? {
+    let (
+        bus_path,
+        helper_override,
+        cups_socket,
+        dictation_endpoint,
+        dictation_host_endpoint,
+        dictation_session_bus,
+        dictation_focus_socket,
+        no_login1,
+        upower_stub,
+    ) = match parse_args()? {
         CliMode::PrintDialog { path } => {
             #[cfg(target_os = "macos")]
             {
@@ -551,7 +1356,23 @@ fn main() -> io::Result<()> {
             system_bus,
             helper_socket,
             cups_socket,
-        } => (system_bus, helper_socket, cups_socket),
+            dictation_endpoint,
+            dictation_host_endpoint,
+            dictation_session_bus,
+            dictation_focus_socket,
+            no_login1,
+            upower_stub,
+        } => (
+            system_bus,
+            helper_socket,
+            cups_socket,
+            dictation_endpoint,
+            dictation_host_endpoint,
+            dictation_session_bus,
+            dictation_focus_socket,
+            no_login1,
+            upower_stub,
+        ),
     };
     // Background jobs can inherit SIG_IGN for SIGINT. Both default actions
     // terminate immediately and close the bus connections even mid-request.
@@ -581,6 +1402,83 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
+
+    let (_dictation_bridge, _dictation_focus_server) = if let Some(guest_dir) = dictation_endpoint {
+        let host_ep = dictation_host_endpoint.unwrap_or_else(dictation::default_host_endpoint_path);
+        match dictation::DictationBridgeServer::start(guest_dir.clone(), host_ep, None) {
+            Ok(bridge) => {
+                let focus_srv = if let Some(focus_path) = dictation_focus_socket {
+                    match dictation::DictationFocusServer::start(focus_path.clone(), bridge.router())
+                    {
+                        Ok(srv) => Some(srv),
+                        Err(err) => {
+                            eprintln!(
+                                "wc-macos-hw-dbus: warning: failed to bind dictation focus socket at {}: {err}",
+                                focus_path.display()
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(session_bus_path) = dictation_session_bus {
+                    let endpoint_path = bridge.endpoint_path().to_path_buf();
+                    let _ = thread::Builder::new()
+                        .name("wc-dictation-dbus".to_string())
+                        .spawn(move || {
+                            // Wait asynchronously for the user session bus so system D-Bus
+                            // names (NM, BlueZ, login1, UPower, UDisks2) register immediately.
+                            let deadline = Instant::now() + Duration::from_secs(15);
+                            let session_sock = loop {
+                                match register_with_match(
+                                    &session_bus_path,
+                                    dictation::DICTATION_DBUS_SERVICE,
+                                    Some(dictation::DBUS_NAME_OWNER_CHANGED_MATCH),
+                                ) {
+                                    Ok(sock) => break Ok(sock),
+                                    Err(err) if Instant::now() < deadline => {
+                                        let _ = err;
+                                        thread::sleep(Duration::from_millis(50));
+                                    }
+                                    Err(err) => break Err(err),
+                                }
+                            };
+                            match session_sock {
+                                Ok(sock) => {
+                                    let dbus_svc =
+                                        Arc::new(dictation::DictationDbusService::new(endpoint_path));
+                                    if let Err(err) = dictation::run_dbus_session_loop(sock, dbus_svc) {
+                                        eprintln!(
+                                            "wc-macos-hw-dbus: warning: dictation session D-Bus loop exited: {err}"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "wc-macos-hw-dbus: warning: failed to acquire {} on {}: {err}",
+                                        dictation::DICTATION_DBUS_SERVICE,
+                                        session_bus_path.display()
+                                    );
+                                }
+                            }
+                        });
+                }
+
+                (Some(bridge), focus_srv)
+            }
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to start dictation bridge in {}: {err}",
+                    guest_dir.display()
+                );
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
     let path = bus_path.as_path();
     let helper_sock =
         helper_override.unwrap_or_else(|| sidecar::default_socket_path_for_bus(path));
@@ -590,7 +1488,7 @@ fn main() -> io::Result<()> {
     ));
 
     #[cfg(target_os = "macos")]
-    let (wifi_base, bt_base, fingerprint, loc_base) = (
+    let (wifi_base, bt_base, fingerprint, loc_base, brightness, sleep) = (
         Arc::new(
             nm::macos::MacOsWifiBackend::new().map_err(|e| io::Error::other(format!("{e:?}")))?,
         ),
@@ -600,13 +1498,17 @@ fn main() -> io::Result<()> {
         ),
         Arc::new(fp::macos::MacOsFingerprintBackend::new()),
         Arc::new(loc::macos::MacOsLocationBackend::new()),
+        Arc::new(br::macos::MacOsBrightnessBackend::new()),
+        Arc::new(br::sleep::macos::MacOsSleepInhibitBackend::new()),
     );
     #[cfg(not(target_os = "macos"))]
-    let (wifi_base, bt_base, fingerprint, loc_base) = (
+    let (wifi_base, bt_base, fingerprint, loc_base, brightness, sleep) = (
         Arc::new(nm::MockWifiBackend::with_sample_environment()),
         Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
         Arc::new(fp::MockFingerprintBackend::new_touch_id()),
         Arc::new(loc::MockLocationBackend::with_sample_fix()),
+        Arc::new(br::MockBrightnessBackend::default()),
+        Arc::new(br::sleep::MockSleepInhibitBackend::new()),
     );
 
     let wifi = Arc::new(sidecar::SidecarWifiBackend::new(
@@ -671,22 +1573,87 @@ fn main() -> io::Result<()> {
         }
     };
 
-    if wifi_sock.is_none() && bt_sock.is_none() && fp_sock.is_none() && loc_sock.is_none() {
+    let (login1_sock, login1_mirror_sock) = if no_login1 {
+        let mirror = match register_login1_mirror(path) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to attach passive login1 inhibitor mirror: {err}"
+                );
+                None
+            }
+        };
+        (None, mirror)
+    } else {
+        let owned = match register_login1(path) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    br::LOGIN1_SERVICE
+                );
+                None
+            }
+        };
+        (owned, None)
+    };
+
+    let upower_sock = if upower_stub {
+        match register(path, UPOWER_SERVICE) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!(
+                    "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                    UPOWER_SERVICE
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let udisks2_sock = match register(path, UDISKS2_SERVICE) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                UDISKS2_SERVICE
+            );
+            None
+        }
+    };
+
+    if wifi_sock.is_none()
+        && bt_sock.is_none()
+        && fp_sock.is_none()
+        && loc_sock.is_none()
+        && login1_sock.is_none()
+        && login1_mirror_sock.is_none()
+        && upower_sock.is_none()
+        && udisks2_sock.is_none()
+    {
         return Err(io::Error::other(
             "wc-macos-hw-dbus: failed to acquire any system D-Bus name",
         ));
     }
 
+    let _ = std::fs::write(path.with_file_name(".hw-dbus-ready"), b"ready\n");
     println!("ready");
     serve(
         wifi_sock,
         bt_sock,
         fp_sock,
         loc_sock,
+        login1_sock,
+        login1_mirror_sock,
+        upower_sock,
+        udisks2_sock,
         wifi,
         bluetooth,
         fingerprint,
         location,
+        brightness,
+        sleep,
     )
 }
 
@@ -748,14 +1715,17 @@ mod tests {
     }
 
     #[test]
-    fn all_four_services_sleep_between_requests_and_exit_on_disconnect() -> io::Result<()> {
+    fn all_five_services_sleep_between_requests_and_exit_on_disconnect() -> io::Result<()> {
         let (mut client, network) = UnixStream::pair()?;
         let (mut blue, bluetooth) = UnixStream::pair()?;
         let (mut fprint_client, fprint_server) = UnixStream::pair()?;
         let (mut loc_client, loc_server) = UnixStream::pair()?;
-        for socket in [&client, &blue, &fprint_client, &loc_client] {
+        let (mut login1_client, login1_server) = UnixStream::pair()?;
+        for socket in [&client, &blue, &fprint_client, &loc_client, &login1_client] {
             socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         }
+        let brightness_backend = Arc::new(br::MockBrightnessBackend::new(750));
+        let brightness_bg = Arc::clone(&brightness_backend);
         #[cfg(target_os = "linux")]
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
@@ -767,10 +1737,16 @@ mod tests {
                 Some(bluetooth),
                 Some(fprint_server),
                 Some(loc_server),
+                Some(login1_server),
+                None,
+                None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                brightness_bg,
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
             )
         });
         for (path, iface, member, expected) in [
@@ -860,6 +1836,25 @@ mod tests {
         let gc_client_path = loc::DbusReader::new(&gc_reply.body, gc_reply.endian).get_str()?;
         assert_eq!(gc_client_path, "/org/freedesktop/GeoClue2/Client/1");
 
+        // Exercise org.freedesktop.login1 SetBrightness alongside the other services.
+        let mut set_br_w = br::DbusWriter::new_le();
+        set_br_w.put_str(br::BACKLIGHT_SUBSYSTEM);
+        set_br_w.put_str(br::BACKLIGHT_DEVICE_NAME);
+        set_br_w.put_u32(620);
+        let set_br_call = br::DbusMessage::method_call(
+            11,
+            br::LOGIN1_SESSION_AUTO_PATH,
+            br::LOGIN1_SESSION_IFACE,
+            "SetBrightness",
+            Some("ssu"),
+            set_br_w.finish(),
+        );
+        login1_client.write_all(&set_br_call.encode())?;
+        let br_reply = br::DbusMessage::decode(&frame(&login1_client)?)?;
+        assert_eq!(br_reply.reply_serial, Some(11));
+        assert_eq!(br_reply.msg_type, br::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(brightness_backend.current(), 620);
+
         #[cfg(target_os = "linux")]
         {
             // An idle poll timeout would cause another voluntary context switch.
@@ -904,10 +1899,16 @@ mod tests {
                 Some(bluetooth),
                 Some(fprint_server),
                 Some(loc_server),
+                None,
+                None,
+                None,
+                None,
                 wifi_bg,
                 bt_bg,
                 fp_bg,
                 loc_bg,
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
             )
         });
 
@@ -1107,10 +2108,16 @@ mod tests {
                 Some(bluetooth),
                 None,
                 None,
+                None,
+                None,
+                None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
             )
         });
         let ping = nm::DbusMessage::method_call(
@@ -1142,10 +2149,16 @@ mod tests {
                 Some(bluetooth),
                 Some(fprint_server),
                 None,
+                None,
+                None,
+                None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
             )
         });
 
@@ -1210,6 +2223,102 @@ mod tests {
                 system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
                 helper_socket: None,
                 cups_socket: Some(PathBuf::from("/run/cups/cups.sock")),
+                dictation_endpoint: None,
+                dictation_host_endpoint: None,
+                dictation_session_bus: None,
+                dictation_focus_socket: None,
+                no_login1: false,
+                upower_stub: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--dictation-endpoint",
+                "/run/user/1000/dictation-api",
+                "--dictation-host-endpoint",
+                "/Users/test/Library/Application Support/org.dictationapi.dictation-api/endpoint.json",
+                "--dictation-session-bus",
+                "/run/user/1000/bus",
+                "--dictation-focus-socket",
+                "/run/user/1000/dictation-focus.sock",
+            ]))
+            .unwrap(),
+            CliMode::Serve {
+                system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
+                helper_socket: None,
+                cups_socket: None,
+                dictation_endpoint: Some(PathBuf::from("/run/user/1000/dictation-api")),
+                dictation_host_endpoint: Some(PathBuf::from(
+                    "/Users/test/Library/Application Support/org.dictationapi.dictation-api/endpoint.json"
+                )),
+                dictation_session_bus: Some(PathBuf::from("/run/user/1000/bus")),
+                dictation_focus_socket: Some(PathBuf::from("/run/user/1000/dictation-focus.sock")),
+                no_login1: false,
+                upower_stub: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--no-login1",
+            ]))
+            .unwrap(),
+            CliMode::Serve {
+                system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
+                helper_socket: None,
+                cups_socket: None,
+                dictation_endpoint: None,
+                dictation_host_endpoint: None,
+                dictation_session_bus: None,
+                dictation_focus_socket: None,
+                no_login1: true,
+                upower_stub: false,
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--no-login1",
+                "--upower-stub",
+            ]))
+            .unwrap(),
+            CliMode::Serve {
+                system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
+                helper_socket: None,
+                cups_socket: None,
+                dictation_endpoint: None,
+                dictation_host_endpoint: None,
+                dictation_session_bus: None,
+                dictation_focus_socket: None,
+                no_login1: true,
+                upower_stub: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args_from(&to_os(&[
+                "--system-bus",
+                "/run/dbus/system_bus_socket",
+                "--no-upower-stub",
+            ]))
+            .unwrap(),
+            CliMode::Serve {
+                system_bus: PathBuf::from("/run/dbus/system_bus_socket"),
+                helper_socket: None,
+                cups_socket: None,
+                dictation_endpoint: None,
+                dictation_host_endpoint: None,
+                dictation_session_bus: None,
+                dictation_focus_socket: None,
+                no_login1: false,
+                upower_stub: false,
             }
         );
 
@@ -1224,10 +2333,280 @@ mod tests {
             parse_args_from(&to_os(&[
                 "--print-dialog",
                 "/tmp/job-1.pdf",
+                "--upower-stub",
+            ]))
+            .is_err()
+        );
+
+        assert!(
+            parse_args_from(&to_os(&[
+                "--print-dialog",
+                "/tmp/job-1.pdf",
                 "--system-bus",
                 "/run/dbus/system_bus_socket",
             ]))
             .is_err()
         );
+    }
+
+    fn recv_frame_with_fds(
+        socket: &UnixStream,
+        max_fds: usize,
+    ) -> io::Result<(Vec<u8>, Vec<std::os::fd::OwnedFd>)> {
+        let mut buf = vec![0u8; 4096];
+        let (n, fds) = wc_unix_ipc::recv_with_fds(socket.as_fd(), &mut buf, max_fds)?;
+        buf.truncate(n);
+        if buf.len() < 16 {
+            let mut rest = vec![0u8; 16 - buf.len()];
+            (&*socket).read_exact(&mut rest)?;
+            buf.extend_from_slice(&rest);
+        }
+        let word = match buf[0] {
+            b'l' => u32::from_le_bytes,
+            b'B' => u32::from_be_bytes,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let body_len = word(buf[4..8].try_into().unwrap()) as usize;
+        let fields_len = word(buf[12..16].try_into().unwrap()) as usize;
+        let total = 16 + fields_len.next_multiple_of(8) + body_len;
+        if buf.len() < total {
+            let mut rest = vec![0u8; total - buf.len()];
+            (&*socket).read_exact(&mut rest)?;
+            buf.extend_from_slice(&rest);
+        }
+        Ok((buf, fds))
+    }
+
+    #[test]
+    fn login1_inhibit_passes_scm_rights_fd_and_auto_releases_on_close() -> io::Result<()> {
+        let (mut login1_client, login1_server) = UnixStream::pair()?;
+        login1_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let sleep_backend = Arc::new(br::sleep::MockSleepInhibitBackend::new());
+        let sleep_bg = Arc::clone(&sleep_backend);
+
+        let worker = thread::spawn(move || {
+            serve(
+                None,
+                None,
+                None,
+                None,
+                Some(login1_server),
+                None,
+                None,
+                None,
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                sleep_bg,
+            )
+        });
+
+        let mut inh_w = br::DbusWriter::new_le();
+        inh_w.put_str("sleep:idle");
+        inh_w.put_str("PowerDevil");
+        inh_w.put_str("User toggled keep awake");
+        inh_w.put_str("block");
+        let inh_call = br::DbusMessage::method_call(
+            50,
+            br::LOGIN1_MANAGER_PATH,
+            br::LOGIN1_MANAGER_IFACE,
+            "Inhibit",
+            Some("ssss"),
+            inh_w.finish(),
+        );
+        login1_client.write_all(&inh_call.encode())?;
+
+        // Receive MethodReturn with SCM_RIGHTS FD + subsequent PropertiesChanged signal.
+        let (raw_reply, mut fds) = recv_frame_with_fds(&login1_client, 4)?;
+        let reply = br::DbusMessage::decode(&raw_reply)?;
+        assert_eq!(reply.msg_type, br::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(reply.reply_serial, Some(50));
+        assert_eq!(reply.signature.as_deref(), Some("h"));
+        assert_eq!(fds.len(), 1);
+        assert_eq!(
+            br::DbusReader::new(&reply.body, reply.endian).get_u32()?,
+            0
+        );
+
+        let total_first = 16
+            + (u32::from_le_bytes(raw_reply[12..16].try_into().unwrap()) as usize)
+                .next_multiple_of(8)
+            + (u32::from_le_bytes(raw_reply[4..8].try_into().unwrap()) as usize);
+        let sig_bytes = if raw_reply.len() > total_first {
+            raw_reply[total_first..].to_vec()
+        } else {
+            frame(&login1_client)?
+        };
+        let props_sig = br::DbusMessage::decode(&sig_bytes)?;
+        assert_eq!(props_sig.msg_type, br::MSG_TYPE_SIGNAL);
+        assert_eq!(props_sig.member.as_deref(), Some("PropertiesChanged"));
+        assert!(sleep_backend.has_active(br::sleep::SleepInhibitKind::SystemSleep));
+        assert!(sleep_backend.has_active(br::sleep::SleepInhibitKind::DisplayIdle));
+
+        // Dropping the received write-end FD wakes poll_fds via POLLHUP and releases both assertions.
+        drop(fds.pop());
+        let release_sig = br::DbusMessage::decode(&frame(&login1_client)?)?;
+        assert_eq!(release_sig.msg_type, br::MSG_TYPE_SIGNAL);
+        assert_eq!(release_sig.member.as_deref(), Some("PropertiesChanged"));
+        assert_eq!(sleep_backend.active_count(), 0);
+
+        drop(login1_client);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn gnome_no_login1_mirror_tracks_properties_changed_and_releases_on_exit() -> io::Result<()> {
+        let (mut mirror_client, mirror_server) = UnixStream::pair()?;
+        mirror_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let sleep_backend = Arc::new(br::sleep::MockSleepInhibitBackend::new());
+        let sleep_bg = Arc::clone(&sleep_backend);
+
+        let worker = thread::spawn(move || {
+            serve(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some((mirror_server, "sleep".to_string())),
+                None,
+                None,
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                sleep_bg,
+            )
+        });
+
+        // Initial "sleep" state should acquire SystemSleep on startup.
+        for _ in 0..50 {
+            if sleep_backend.has_active(br::sleep::SleepInhibitKind::SystemSleep) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sleep_backend.has_active(br::sleep::SleepInhibitKind::SystemSleep));
+        assert!(!sleep_backend.has_active(br::sleep::SleepInhibitKind::DisplayIdle));
+
+        // Send PropertiesChanged("sleep:idle") -> both assertions active.
+        let sig = br::sleep::build_inhibited_properties_changed_signal(
+            1,
+            Some("sleep:idle"),
+            None,
+        );
+        mirror_client.write_all(&sig.encode())?;
+        for _ in 0..50 {
+            if sleep_backend.has_active(br::sleep::SleepInhibitKind::DisplayIdle) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sleep_backend.active_count(), 2);
+
+        // Disconnect mirror socket -> serve exits and Drop releases all held assertions.
+        drop(mirror_client);
+        worker.join().unwrap()?;
+        assert_eq!(sleep_backend.active_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn upower_and_udisks2_stubs_answer_solid_queries_cleanly() -> io::Result<()> {
+        let (mut upower_client, upower_server) = UnixStream::pair()?;
+        let (mut udisks2_client, udisks2_server) = UnixStream::pair()?;
+        for socket in [&upower_client, &udisks2_client] {
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        }
+        let worker = thread::spawn(move || {
+            serve(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(upower_server),
+                Some(udisks2_server),
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+            )
+        });
+
+        let enum_call = nm::DbusMessage::method_call(
+            1,
+            UPOWER_PATH,
+            UPOWER_IFACE,
+            "EnumerateDevices",
+            None,
+            vec![],
+        );
+        upower_client.write_all(&enum_call.encode())?;
+        let enum_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(enum_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(enum_reply.signature.as_deref(), Some("ao"));
+        let devs = nm::DbusReader::new(&enum_reply.body, enum_reply.endian)
+            .read_array(4, |r| r.get_str())?;
+        assert!(devs.is_empty());
+
+        let disp_call = nm::DbusMessage::method_call(
+            2,
+            UPOWER_PATH,
+            UPOWER_IFACE,
+            "GetDisplayDevice",
+            None,
+            vec![],
+        );
+        upower_client.write_all(&disp_call.encode())?;
+        let disp_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(disp_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(disp_reply.signature.as_deref(), Some("o"));
+        let disp_path = nm::DbusReader::new(&disp_reply.body, disp_reply.endian).get_str()?;
+        assert_eq!(disp_path, UPOWER_DISPLAY_DEVICE_PATH);
+
+        let mut get_prop = nm::DbusWriter::new_le();
+        get_prop.put_str(UPOWER_IFACE);
+        get_prop.put_str("OnBattery");
+        let prop_call = nm::DbusMessage::method_call(
+            3,
+            UPOWER_PATH,
+            nm::DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            get_prop.finish(),
+        );
+        upower_client.write_all(&prop_call.encode())?;
+        let prop_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(prop_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        let mut pr = nm::DbusReader::new(&prop_reply.body, prop_reply.endian);
+        assert_eq!(pr.get_sig()?, "b");
+        assert!(!pr.get_bool()?);
+
+        let udisks_call = nm::DbusMessage::method_call(
+            4,
+            UDISKS2_PATH,
+            bt::DBUS_OBJMGR_IFACE,
+            "GetManagedObjects",
+            None,
+            vec![],
+        );
+        udisks2_client.write_all(&udisks_call.encode())?;
+        let udisks_reply = nm::DbusMessage::decode(&frame(&udisks2_client)?)?;
+        assert_eq!(udisks_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(udisks_reply.signature.as_deref(), Some("a{oa{sa{sv}}}"));
+        assert_eq!(
+            nm::DbusReader::new(&udisks_reply.body, udisks_reply.endian).get_u32()?,
+            0
+        );
+
+        drop(udisks2_client);
+        worker.join().unwrap()
     }
 }

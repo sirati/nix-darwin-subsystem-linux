@@ -28,14 +28,14 @@ let
     # "Cannot find DRM device" warning and populating MESA_VENDOR_ID/DEVICE_ID).
     touch "$out/dev/dri/card0" "$out/dev/dri/renderD128"
     pci="$out/sys/devices/pci0000:00/0000:00:02.0"
-    printf '0x1af4\n' > "$pci/vendor"
-    printf '0x1050\n' > "$pci/device"
-    printf '0x1af4\n' > "$pci/subsystem_vendor"
-    printf '0x1050\n' > "$pci/subsystem_device"
+    printf '0x106b\n' > "$pci/vendor"
+    printf '0x0064\n' > "$pci/device"
+    printf '0x106b\n' > "$pci/subsystem_vendor"
+    printf '0x0064\n' > "$pci/subsystem_device"
     printf '0x030000\n' > "$pci/class"
     printf '0x00\n' > "$pci/revision"
     printf '1\n' > "$pci/boot_vga"
-    printf 'DRIVER=svdrm\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1050\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
+    printf 'DRIVER=svdrm\nPCI_ID=106B:0064\nPCI_SUBSYS_ID=106B:0064\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
     printf '226:0\n' > "$pci/drm/card0/dev"
     printf 'MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n' > "$pci/drm/card0/uevent"
     printf '226:128\n' > "$pci/drm/renderD128/dev"
@@ -456,6 +456,9 @@ let
       else
         unset PULSE_SERVER PULSE_COOKIE
       fi
+      if [[ -S "$session/pipewire-0" ]]; then
+        export PIPEWIRE_RUNTIME_DIR="$guest_runtime" PIPEWIRE_REMOTE="pipewire-0"
+      fi
       # Graphics drivers are found through /run/opengl-driver and /etc/drirc
       # in the sysroot. What remains configures our own ICD and runtime.
       unset VK_DRIVER_FILES VK_ICD_FILENAMES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
@@ -518,6 +521,13 @@ let
       [[ -d /Volumes ]] && binds+=(--bind "/Volumes:/Volumes")
       if [[ -d "$HOME" && "$HOME" != /tmp && "$HOME" != /tmp/* ]]; then
         binds+=(--bind "$HOME:$HOME")
+      fi
+      dictation_host_dir="$HOME/Library/Application Support/org.dictationapi.dictation-api"
+      if [[ -d "$dictation_host_dir" ]]; then
+        mkdir -p "$session/dictation-api"
+        chmod 700 "$session/dictation-api" 2>/dev/null || true
+        binds+=(--bind "$dictation_host_dir:$guest_runtime/dictation-api:ro")
+        export DICTATION_API_HOME="$guest_runtime/dictation-api"
       fi
       if [[ ''${#xdg_dir_binds[@]} -gt 0 ]]; then
         binds+=("''${xdg_dir_binds[@]}")

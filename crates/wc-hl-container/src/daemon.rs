@@ -1067,6 +1067,18 @@ impl ContainerDaemon {
         socket_path: PathBuf,
         host_exec: HostExecConfig,
     ) -> io::Result<Self> {
+        Self::spawn_with_options(container_id, socket_path, host_exec, false)
+    }
+
+    /// Start an isolated native container manager daemon listening on `socket_path`
+    /// with an explicit initial [`HostExecConfig`] and optional vpid 1 reservation
+    /// applied before accepting any client connections.
+    pub fn spawn_with_options(
+        container_id: String,
+        socket_path: PathBuf,
+        host_exec: HostExecConfig,
+        reserve_vpid1: bool,
+    ) -> io::Result<Self> {
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
@@ -1079,6 +1091,9 @@ impl ContainerDaemon {
         // SAFETY: getegid has no arguments or preconditions.
         let gid = unsafe { libc::getegid() };
         let mut daemon_inner = DaemonInner::new(container_id, uid, gid);
+        if reserve_vpid1 {
+            daemon_inner.state.next_vpid = daemon_inner.state.next_vpid.max(2);
+        }
         daemon_inner.bridge_sock = session_bridge(&socket_path);
         daemon_inner.state.set_host_exec_config(host_exec);
         let inner = Arc::new(Mutex::new(daemon_inner));
@@ -1681,5 +1696,59 @@ mod browser_tests {
             daemon.stop();
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    #[test]
+    fn reserve_vpid1_allocates_first_guest_vpid_at_least_2() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-mgr-vpid1-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        let reserved_sock = dir.join("reserved.mgr.sock");
+        let reserved = ContainerDaemon::spawn_with_options(
+            "desktop".into(),
+            reserved_sock.clone(),
+            HostExecConfig::default(),
+            true,
+        )
+        .unwrap();
+        let mut client = crate::client::ContainerClient::connect(&reserved_sock).unwrap();
+        let first = client
+            .register_process(2001, None, 0, "systemd", "/usr/lib/systemd/systemd", &[])
+            .unwrap();
+        assert!(first >= 2, "expected first vpid >= 2, got {first}");
+        assert_eq!(first, 2);
+        let second = client
+            .register_process(2002, None, 0, "dbus-daemon", "/usr/bin/dbus-daemon", &[])
+            .unwrap();
+        assert_eq!(second, 3);
+        drop(client);
+        reserved.stop();
+
+        let default_sock = dir.join("default.mgr.sock");
+        let unreserved = ContainerDaemon::spawn_with_options(
+            "default".into(),
+            default_sock.clone(),
+            HostExecConfig::default(),
+            false,
+        )
+        .unwrap();
+        let mut default_client = crate::client::ContainerClient::connect(&default_sock).unwrap();
+        let default_first = default_client
+            .register_process(2003, None, 0, "init", "/sbin/init", &[])
+            .unwrap();
+        assert_eq!(default_first, 1);
+        drop(default_client);
+        unreserved.stop();
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

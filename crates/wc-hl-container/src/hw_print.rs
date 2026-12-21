@@ -1,13 +1,15 @@
 //! Native "Print via macOS" IPP 1.1/2.0 / CUPS Unix-socket print bridge.
 //!
-//! Exposes a single virtual CUPS printer (`Print_via_macOS`, display name
-//! `"Print via macOS"`) over an `AF_UNIX` stream socket (`0600`, peer-UID
-//! authenticated via `getpeereid` / `SO_PEERCRED`).
+//! Exposes a single virtual CUPS printer (URL slug `Print-via-macOS`,
+//! localized display name e.g. `"Print via macOS"` with zero underscores) over
+//! an `AF_UNIX` stream socket (`0600`, peer-UID authenticated via `getpeereid`
+//! / `SO_PEERCRED`).
 //!
 //! Design goals:
 //! - Pure Rust HTTP/1.1 + IPP 1.1/2.0 encoder/decoder (no external crates).
 //! - Supports `Content-Length`, `Transfer-Encoding: chunked`, `Expect: 100-continue`,
-//!   HTTP keep-alive, and `GET /printers/Print_via_macOS.ppd`.
+//!   HTTP keep-alive, and `GET /printers/<slug>.ppd` (including percent-encoded
+//!   spaces and legacy `Print_via_macOS`).
 //! - Zero idle polling (`0.0%` idle CPU): the accept loop sleeps in `poll(2)`
 //!   with an infinite timeout until a client connects or shutdown is signaled.
 //! - Spools print jobs with `0600` permissions and, on macOS, opens the native
@@ -26,18 +28,110 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use wc_unix_ipc::{PollEntry, poll_fds};
+use wc_unix_ipc::{PollEntry, i18n, poll_fds};
 
 use crate::protocol::peer_uid;
 
-pub const PRINTER_NAME: &str = "Print_via_macOS";
+pub const PRINTER_SLUG: &str = "Print-via-macOS";
+pub const PRINTER_NAME: &str = "Print via macOS";
 pub const PRINTER_INFO: &str = "Print via macOS";
 pub const PRINTER_LOCATION: &str = "macOS";
 pub const PRINTER_MAKE_AND_MODEL: &str = "Print via macOS";
-pub const PRINTER_URI: &str = "ipp://localhost/printers/Print_via_macOS";
+pub const PRINTER_URI: &str = "ipp://localhost/printers/Print-via-macOS";
 pub const PRINTER_UUID: &str = "urn:uuid:77617963-6f6d-706f-7365-7072696e7401";
 pub const PRINTER_DEVICE_URI: &str = "macos-print://localhost";
-pub const PRINTER_PPD_PATH: &str = "/printers/Print_via_macOS.ppd";
+pub const PRINTER_PPD_PATH: &str = "/printers/Print-via-macOS.ppd";
+
+/// Return the localized printer display name (zero underscores across all 50
+/// supported locales, e.g. `"Print via macOS"`, `"Über macOS drucken"`,
+/// `"通过 macOS 打印"`).
+pub fn localized_printer_name() -> &'static str {
+    i18n::tr("print.printer_name")
+}
+
+/// Render a valid CUPS PDF PPD using `display_name` for `*Product`,
+/// `*ModelName`, `*ShortNickName`, and `*NickName`.
+pub fn render_ppd_for_name(display_name: &str) -> String {
+    let safe: String = display_name
+        .chars()
+        .filter(|&c| c != '"' && c != '\r' && c != '\n')
+        .collect();
+    let name = if safe.is_empty() {
+        PRINTER_NAME
+    } else {
+        safe.as_str()
+    };
+    format!(
+        "*PPD-Adobe: \"4.3\"\n\
+         *FormatVersion: \"4.3\"\n\
+         *FileVersion: \"1.0\"\n\
+         *LanguageVersion: English\n\
+         *LanguageEncoding: UTF-8\n\
+         *PCFileName: \"MACOSPDF.PPD\"\n\
+         *Manufacturer: \"Waycompose\"\n\
+         *Product: \"({name})\"\n\
+         *ModelName: \"{name}\"\n\
+         *ShortNickName: \"{name}\"\n\
+         *NickName: \"{name}\"\n\
+         *PSVersion: \"(3010.000) 0\"\n\
+         *LanguageLevel: \"3\"\n\
+         *ColorDevice: True\n\
+         *DefaultColorSpace: RGB\n\
+         *FileSystem: False\n\
+         *Throughput: \"1\"\n\
+         *TTRasterizer: Type42\n\
+         *cupsVersion: 2.4\n\
+         *cupsModelNumber: 0\n\
+         *cupsManualCopies: False\n\
+         *cupsFilter2: \"application/pdf application/pdf 0 -\"\n\
+         \n\
+         *OpenUI *PageSize/Media Size: PickOne\n\
+         *OrderDependency: 10 AnySetup *PageSize\n\
+         *DefaultPageSize: A4\n\
+         *PageSize Letter/US Letter: \"<</PageSize[612 792]/ImagingBBox null>>setpagedevice\"\n\
+         *PageSize A4/A4: \"<</PageSize[595 842]/ImagingBBox null>>setpagedevice\"\n\
+         *PageSize Legal/US Legal: \"<</PageSize[612 1008]/ImagingBBox null>>setpagedevice\"\n\
+         *CloseUI: *PageSize\n\
+         \n\
+         *OpenUI *PageRegion/Media Size: PickOne\n\
+         *OrderDependency: 10 AnySetup *PageRegion\n\
+         *DefaultPageRegion: A4\n\
+         *PageRegion Letter/US Letter: \"<</PageSize[612 792]/ImagingBBox null>>setpagedevice\"\n\
+         *PageRegion A4/A4: \"<</PageSize[595 842]/ImagingBBox null>>setpagedevice\"\n\
+         *PageRegion Legal/US Legal: \"<</PageSize[612 1008]/ImagingBBox null>>setpagedevice\"\n\
+         *CloseUI: *PageRegion\n\
+         \n\
+         *DefaultImageableArea: A4\n\
+         *ImageableArea Letter/US Letter: \"0 0 612 792\"\n\
+         *ImageableArea A4/A4: \"0 0 595 842\"\n\
+         *ImageableArea Legal/US Legal: \"0 0 612 1008\"\n\
+         \n\
+         *DefaultPaperDimension: A4\n\
+         *PaperDimension Letter/US Letter: \"612 792\"\n\
+         *PaperDimension A4/A4: \"595 842\"\n\
+         *PaperDimension Legal/US Legal: \"612 1008\"\n\
+         \n\
+         *OpenUI *Duplex/Two-Sided: PickOne\n\
+         *OrderDependency: 10 AnySetup *Duplex\n\
+         *DefaultDuplex: None\n\
+         *Duplex None/Off: \"<</Duplex false>>setpagedevice\"\n\
+         *Duplex DuplexNoTumble/Long-Edge Binding: \"<</Duplex true/Tumble false>>setpagedevice\"\n\
+         *Duplex DuplexTumble/Short-Edge Binding: \"<</Duplex true/Tumble true>>setpagedevice\"\n\
+         *CloseUI: *Duplex\n\
+         \n\
+         *OpenUI *ColorModel/Color Mode: PickOne\n\
+         *OrderDependency: 10 AnySetup *ColorModel\n\
+         *DefaultColorModel: RGB\n\
+         *ColorModel RGB/Color: \"<</ProcessColorModel /DeviceRGB>>setpagedevice\"\n\
+         *ColorModel Gray/Grayscale: \"<</ProcessColorModel /DeviceGray>>setpagedevice\"\n\
+         *CloseUI: *ColorModel\n"
+    )
+}
+
+/// Render the CUPS PDF PPD localized to the active process locale.
+pub fn render_localized_ppd() -> String {
+    render_ppd_for_name(localized_printer_name())
+}
 
 /// CUPS `printer-type` bitmask: local + B&W + color + duplex + copies + collate.
 /// Deliberately excludes remote/discovered flags so GTK/Qt/Firefox treat it as a
@@ -261,6 +355,175 @@ impl PrintBackend for MockPrintBackend {
     }
 }
 
+/// Optional environment variable pointing to the active desktop window bridge
+/// Unix socket (`kwin-window-bridge.sock` or `gnome-window-bridge.sock`).
+/// When unset or missing, printing runs in standalone native macOS mode.
+pub const PRINT_BRIDGE_SOCKET_ENV: &str = "WC_PRINT_BRIDGE_SOCKET";
+
+/// Optional environment variable pointing to `WaycomposeHardwareHelper.app`'s
+/// `hw-sidecar.sock` for querying live macOS TCC permissions.
+pub const HW_HELPER_SOCKET_ENV: &str = "WC_HW_HELPER_SOCKET";
+
+const BRIDGE_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Routing decision for launching the native macOS Print dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrintDialogRoute {
+    /// Standalone mode (`WC_PRINT_BRIDGE_SOCKET` unset or socket absent):
+    /// launch `--print-dialog` directly as a normal macOS window.
+    StandaloneNative,
+    /// Desktop compositor mode with both Accessibility and Screen Recording
+    /// granted: launch `--print-dialog` and register its child PID with the
+    /// window bridge so it appears inside KWin/GNOME as a managed Wayland window.
+    CompositorManaged { bridge_socket: PathBuf },
+    /// Desktop compositor mode with Accessibility and/or Screen Recording
+    /// missing: launch `--print-dialog` natively on macOS (never proxy a blank
+    /// window) and notify the window bridge to post a localized desktop
+    /// notification with `[Open Settings]` actions.
+    CompositorFallbackNative {
+        bridge_socket: PathBuf,
+        missing_permissions: Vec<String>,
+    },
+}
+
+fn extract_json_string_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut search = json;
+    while let Some(idx) = search.find(&needle) {
+        let after_key = &search[idx + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val_part = after_colon.trim_start();
+            if let Some(rest) = val_part.strip_prefix('"')
+                && let Some(end_quote) = rest.find('"')
+            {
+                return Some(&rest[..end_quote]);
+            }
+        }
+        search = &search[idx + needle.len()..];
+    }
+    None
+}
+
+fn parse_print_permissions_reply(reply: &str) -> Option<(bool, bool)> {
+    let acc = extract_json_string_field(reply, "accessibility")?;
+    let scr = extract_json_string_field(reply, "screen_recording")?;
+    Some((acc == "granted", scr == "granted"))
+}
+
+fn send_json_rpc_line(socket_path: &Path, line: &str) -> io::Result<String> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    let _ = stream.set_read_timeout(Some(BRIDGE_RPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(BRIDGE_RPC_TIMEOUT));
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    let _ = reader.read_line(&mut reply)?;
+    Ok(reply)
+}
+
+fn query_print_permissions(
+    bridge_socket: &Path,
+    hw_helper_socket: Option<&Path>,
+) -> Option<(bool, bool)> {
+    if let Ok(reply) = send_json_rpc_line(bridge_socket, "{\"cmd\":\"get_permissions\"}\n")
+        && let Some(pair) = parse_print_permissions_reply(&reply)
+    {
+        return Some(pair);
+    }
+    if let Some(helper) = hw_helper_socket
+        && helper.exists()
+        && let Ok(reply) = send_json_rpc_line(helper, "{\"op\":\"tcc_permissions_status\"}\n")
+        && let Some(pair) = parse_print_permissions_reply(&reply)
+    {
+        return Some(pair);
+    }
+    None
+}
+
+/// Decide how to route the macOS Print dialog based on whether a desktop
+/// compositor window bridge socket exists and whether both Accessibility and
+/// Screen Recording TCC permissions are granted.
+pub fn resolve_print_dialog_route(
+    bridge_socket: Option<&Path>,
+    hw_helper_socket: Option<&Path>,
+) -> PrintDialogRoute {
+    let Some(sock) = bridge_socket.filter(|p| p.exists()) else {
+        return PrintDialogRoute::StandaloneNative;
+    };
+    match query_print_permissions(sock, hw_helper_socket) {
+        Some((true, true)) => PrintDialogRoute::CompositorManaged {
+            bridge_socket: sock.to_path_buf(),
+        },
+        Some((acc_granted, scr_granted)) => {
+            let mut missing = Vec::with_capacity(2);
+            if !acc_granted {
+                missing.push("accessibility".to_string());
+            }
+            if !scr_granted {
+                missing.push("screen_recording".to_string());
+            }
+            PrintDialogRoute::CompositorFallbackNative {
+                bridge_socket: sock.to_path_buf(),
+                missing_permissions: missing,
+            }
+        }
+        None => PrintDialogRoute::CompositorFallbackNative {
+            bridge_socket: sock.to_path_buf(),
+            missing_permissions: vec![
+                "accessibility".to_string(),
+                "screen_recording".to_string(),
+            ],
+        },
+    }
+}
+
+/// Ask the desktop window bridge to watch and proxy a short-lived
+/// `--print-dialog` child process inside KWin/GNOME.
+pub fn notify_bridge_register_print_dialog(
+    bridge_socket: &Path,
+    child_pid: u32,
+) -> io::Result<()> {
+    let req = format!("{{\"cmd\":\"register_print_dialog\",\"host_pid\":{child_pid}}}\n");
+    let _ = send_json_rpc_line(bridge_socket, &req)?;
+    Ok(())
+}
+
+/// Ask the desktop window bridge to post a localized desktop notification
+/// explaining that the Print dialog was opened natively on macOS because
+/// required permissions are missing.
+pub fn notify_bridge_print_fallback(bridge_socket: &Path, missing: &[String]) -> io::Result<()> {
+    let escaped: Vec<String> = missing.iter().map(|m| json_escape(m)).collect();
+    let req = format!(
+        "{{\"cmd\":\"notify_print_fallback\",\"missing\":[{}]}}\n",
+        escaped.join(",")
+    );
+    let _ = send_json_rpc_line(bridge_socket, &req)?;
+    Ok(())
+}
+
+/// Perform the post-spawn bridge notification for a resolved [`PrintDialogRoute`].
+pub fn apply_print_dialog_route_post_spawn(
+    route: &PrintDialogRoute,
+    print_dialog_pid: Option<u32>,
+) -> io::Result<()> {
+    match route {
+        PrintDialogRoute::StandaloneNative => Ok(()),
+        PrintDialogRoute::CompositorManaged { bridge_socket } => {
+            if let Some(pid) = print_dialog_pid {
+                notify_bridge_register_print_dialog(bridge_socket, pid)
+            } else {
+                Ok(())
+            }
+        }
+        PrintDialogRoute::CompositorFallbackNative {
+            bridge_socket,
+            missing_permissions,
+        } => notify_bridge_print_fallback(bridge_socket, missing_permissions),
+    }
+}
+
 /// Production backend: spools the document (`0600`) + JSON metadata into
 /// `spool_dir` and, on macOS (unless `WC_PRINT_NO_DIALOG=1`), opens the native
 /// macOS Print dialog in a detached short-lived child process.
@@ -269,6 +532,8 @@ pub struct SpoolAndMacOsPrintBackend {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     dialog_exe: Option<PathBuf>,
     force_no_dialog: bool,
+    bridge_socket: Option<PathBuf>,
+    hw_helper_socket: Option<PathBuf>,
 }
 
 impl SpoolAndMacOsPrintBackend {
@@ -277,6 +542,8 @@ impl SpoolAndMacOsPrintBackend {
             spool_dir,
             dialog_exe: std::env::current_exe().ok(),
             force_no_dialog: false,
+            bridge_socket: None,
+            hw_helper_socket: None,
         }
     }
 
@@ -285,6 +552,8 @@ impl SpoolAndMacOsPrintBackend {
             spool_dir,
             dialog_exe: Some(dialog_exe),
             force_no_dialog: false,
+            bridge_socket: None,
+            hw_helper_socket: None,
         }
     }
 
@@ -293,11 +562,37 @@ impl SpoolAndMacOsPrintBackend {
             spool_dir,
             dialog_exe: None,
             force_no_dialog: true,
+            bridge_socket: None,
+            hw_helper_socket: None,
         }
+    }
+
+    pub fn with_sockets(
+        mut self,
+        bridge_socket: Option<PathBuf>,
+        hw_helper_socket: Option<PathBuf>,
+    ) -> Self {
+        self.bridge_socket = bridge_socket;
+        self.hw_helper_socket = hw_helper_socket;
+        self
     }
 
     pub fn spool_dir(&self) -> &Path {
         &self.spool_dir
+    }
+
+    pub fn resolve_route(&self) -> PrintDialogRoute {
+        let bridge_sock = self.bridge_socket.clone().or_else(|| {
+            std::env::var_os(PRINT_BRIDGE_SOCKET_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let helper_sock = self.hw_helper_socket.clone().or_else(|| {
+            std::env::var_os(HW_HELPER_SOCKET_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        resolve_print_dialog_route(bridge_sock.as_deref(), helper_sock.as_deref())
     }
 
     fn suppress_dialog(&self) -> bool {
@@ -332,10 +627,12 @@ impl PrintBackend for SpoolAndMacOsPrintBackend {
 
         #[cfg(target_os = "macos")]
         {
+            let route = self.resolve_route();
             spawn_macos_print_ui(
                 &spool_path,
                 ext == "pdf" || job.data.starts_with(b"%PDF-"),
                 self.dialog_exe.as_deref(),
+                &route,
             )?;
         }
 
@@ -443,18 +740,19 @@ fn format_job_metadata_json(job: &PrintJobDocument, spool_path: &Path) -> String
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_and_reap(mut cmd: std::process::Command, thread_name: &str) -> io::Result<()> {
+fn spawn_and_reap(mut cmd: std::process::Command, thread_name: &str) -> io::Result<u32> {
     use std::process::Stdio;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = cmd.spawn()?;
+    let pid = child.id();
     let _ = thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
             let _ = child.wait();
         });
-    Ok(())
+    Ok(pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -462,15 +760,20 @@ fn spawn_macos_print_ui(
     spool_path: &Path,
     is_pdf: bool,
     dialog_exe: Option<&Path>,
+    route: &PrintDialogRoute,
 ) -> io::Result<()> {
-    if is_pdf && let Some(exe) = dialog_exe {
+    let dialog_pid = if is_pdf && let Some(exe) = dialog_exe {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("--print-dialog").arg(spool_path);
-        return spawn_and_reap(cmd, "wc-print-dialog-reap");
-    }
-    let mut cmd = std::process::Command::new("/usr/bin/open");
-    cmd.arg("-a").arg("Preview").arg(spool_path);
-    spawn_and_reap(cmd, "wc-print-preview-reap")
+        Some(spawn_and_reap(cmd, "wc-print-dialog-reap")?)
+    } else {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        cmd.arg("-a").arg("Preview").arg(spool_path);
+        let _ = spawn_and_reap(cmd, "wc-print-preview-reap")?;
+        None
+    };
+    let _ = apply_print_dialog_route_post_spawn(route, dialog_pid);
+    Ok(())
 }
 
 /// Short-lived macOS helper entrypoint (`wc-macos-hw-dbus --print-dialog <path>`).
@@ -997,12 +1300,13 @@ impl IppPrintService {
         enc.begin_group(TAG_PRINTER_ATTRIBUTES);
 
         let wants = |name: &str| filter.as_ref().is_none_or(|set| set.contains(name));
+        let display_name = localized_printer_name();
 
         if wants("printer-name") {
-            enc.put_str(TAG_NAME_WITHOUT_LANGUAGE, "printer-name", PRINTER_NAME);
+            enc.put_str(TAG_NAME_WITHOUT_LANGUAGE, "printer-name", display_name);
         }
         if wants("printer-info") {
-            enc.put_str(TAG_TEXT_WITHOUT_LANGUAGE, "printer-info", PRINTER_INFO);
+            enc.put_str(TAG_TEXT_WITHOUT_LANGUAGE, "printer-info", display_name);
         }
         if wants("printer-location") {
             enc.put_str(
@@ -1015,7 +1319,7 @@ impl IppPrintService {
             enc.put_str(
                 TAG_TEXT_WITHOUT_LANGUAGE,
                 "printer-make-and-model",
-                PRINTER_MAKE_AND_MODEL,
+                display_name,
             );
         }
         if wants("printer-uri-supported") {
@@ -1493,12 +1797,67 @@ fn negotiate_ipp_version(major: u8, minor: u8) -> (u8, u8) {
     }
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn printer_uri_matches(uri: &str) -> bool {
     let trimmed = uri.trim_end_matches('/');
     if let Some((_, tail)) = trimmed.rsplit_once("/printers/") {
-        return tail == PRINTER_NAME;
+        let decoded = percent_decode(tail);
+        if decoded == PRINTER_SLUG
+            || decoded == "Print_via_macOS"
+            || decoded == PRINTER_NAME
+            || decoded == localized_printer_name()
+        {
+            return true;
+        }
+        return i18n::available_locales()
+            .iter()
+            .any(|&loc| i18n::tr_for(loc, "print.printer_name") == decoded);
     }
     true
+}
+
+fn is_printer_ppd_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/printers/") else {
+        return false;
+    };
+    let Some(slug) = rest.strip_suffix(".ppd") else {
+        return false;
+    };
+    !slug.is_empty() && !slug.contains('/')
+}
+
+fn is_printer_path(path: &str) -> bool {
+    let Some(slug) = path.strip_prefix("/printers/") else {
+        return false;
+    };
+    !slug.is_empty() && !slug.contains('/') && !slug.ends_with(".ppd")
 }
 
 fn build_attr_filter(requested: &[String]) -> Option<HashSet<String>> {
@@ -1869,27 +2228,33 @@ fn handle_client_connection(stream: UnixStream, service: Arc<IppPrintService>) {
 
         let path = req.target.split('?').next().unwrap_or(&req.target);
         let write_res = match (req.method.as_str(), path) {
-            ("GET" | "HEAD", PRINTER_PPD_PATH) => write_http_response(
-                &mut writer,
-                "200 OK",
-                "application/vnd.cups-ppd",
-                MINIMAL_PDF_PPD.as_bytes(),
-                req.method == "GET",
-                req.keep_alive,
-            ),
-            ("GET" | "HEAD", "/" | "/printers/Print_via_macOS") => write_http_response(
-                &mut writer,
-                "200 OK",
-                "text/plain; charset=utf-8",
-                b"Print via macOS (Waycompose IPP Bridge)\n",
-                req.method == "GET",
-                req.keep_alive,
-            ),
+            ("GET" | "HEAD", p) if is_printer_ppd_path(p) => {
+                let ppd = render_localized_ppd();
+                write_http_response(
+                    &mut writer,
+                    "200 OK",
+                    "application/vnd.cups-ppd",
+                    ppd.as_bytes(),
+                    req.method == "GET",
+                    req.keep_alive,
+                )
+            }
+            ("GET" | "HEAD", p) if p == "/" || is_printer_path(p) => {
+                let banner = format!("{}\n", i18n::tr("print.bridge_banner"));
+                write_http_response(
+                    &mut writer,
+                    "200 OK",
+                    "text/plain; charset=utf-8",
+                    banner.as_bytes(),
+                    req.method == "GET",
+                    req.keep_alive,
+                )
+            }
             ("POST", p)
                 if p == "/"
                     || p == "/printers"
                     || p == "/printers/"
-                    || p == "/printers/Print_via_macOS"
+                    || is_printer_path(p)
                     || p == "/jobs"
                     || p == "/jobs/"
                     || p.starts_with("/jobs/") =>
@@ -2185,34 +2550,41 @@ mod tests {
         assert_eq!(mode, 0o600);
 
         // CUPS-Get-Printers
+        let expected_name = localized_printer_name();
         let req_bytes = build_op_req(OP_CUPS_GET_PRINTERS, 101).finish();
         let (_, resp) = send_ipp_post(&sock, "/", &req_bytes);
         assert_eq!(resp.code, STATUS_OK);
         assert_eq!(resp.request_id, 101);
-        assert_eq!(
-            resp.get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-name")
-                .as_deref(),
-            Some(PRINTER_NAME)
+        let printer_name = resp
+            .get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-name")
+            .expect("printer-name must be present");
+        assert_eq!(printer_name, expected_name);
+        assert!(
+            !printer_name.contains('_'),
+            "printer-name must not contain underscores: {printer_name}"
         );
         assert_eq!(
             resp.get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-info")
                 .as_deref(),
-            Some("Print via macOS")
+            Some(expected_name)
         );
         assert_eq!(
             resp.get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-make-and-model")
                 .as_deref(),
-            Some("Print via macOS")
+            Some(expected_name)
         );
         assert_eq!(
             resp.get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-location")
                 .as_deref(),
             Some("macOS")
         );
-        assert_eq!(
-            resp.get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-uri-supported")
-                .as_deref(),
-            Some(PRINTER_URI)
+        let printer_uri = resp
+            .get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-uri-supported")
+            .expect("printer-uri-supported must be present");
+        assert_eq!(printer_uri, PRINTER_URI);
+        assert!(
+            !printer_uri.contains(' '),
+            "printer-uri-supported must not contain unencoded spaces: {printer_uri}"
         );
         assert_eq!(
             resp.get_i32(Some(TAG_PRINTER_ATTRIBUTES), "printer-state"),
@@ -2248,14 +2620,27 @@ mod tests {
             def_resp
                 .get_str(Some(TAG_PRINTER_ATTRIBUTES), "printer-info")
                 .as_deref(),
-            Some("Print via macOS")
+            Some(expected_name)
         );
 
         // Get-Printer-Attributes with unknown printer returns client-error-not-found
         let mut bad = build_op_req(OP_GET_PRINTER_ATTRIBUTES, 103);
         bad.put_str(TAG_URI, "printer-uri", "ipp://localhost/printers/NoSuch");
-        let (_, bad_resp) = send_ipp_post(&sock, "/printers/Print_via_macOS", &bad.finish());
+        let (_, bad_resp) = send_ipp_post(&sock, "/printers/Print-via-macOS", &bad.finish());
         assert_eq!(bad_resp.code, STATUS_CLIENT_ERROR_NOT_FOUND);
+
+        // Get-Printer-Attributes accepts new slug, percent-encoded spaces, and legacy underscore URI.
+        for uri in [
+            "ipp://localhost/printers/Print-via-macOS",
+            "ipp://localhost/printers/Print%20via%20macOS",
+            "ipp://localhost/printers/Print_via_macOS",
+            "ipp://localhost/printers/%C3%9Cber%20macOS%20drucken",
+        ] {
+            let mut ok_req = build_op_req(OP_GET_PRINTER_ATTRIBUTES, 104);
+            ok_req.put_str(TAG_URI, "printer-uri", uri);
+            let (_, ok_resp) = send_ipp_post(&sock, "/printers/Print-via-macOS", &ok_req.finish());
+            assert_eq!(ok_resp.code, STATUS_OK, "URI should match: {uri}");
+        }
     }
 
     #[test]
@@ -2265,40 +2650,52 @@ mod tests {
         let backend = Arc::new(MockPrintBackend::new());
         let _server = PrintBridgeServer::start(sock.clone(), backend).unwrap();
 
-        let mut stream = UnixStream::connect(&sock).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream
-            .write_all(
-                b"GET /printers/Print_via_macOS.ppd?version=2 HTTP/1.1\r\n\
-                  Host: localhost\r\n\
-                  Connection: close\r\n\
-                  \r\n",
-            )
-            .unwrap();
-        stream.flush().unwrap();
+        let expected_name = localized_printer_name();
+        for ppd_target in [
+            "/printers/Print-via-macOS.ppd",
+            "/printers/Print%20via%20macOS.ppd",
+            "/printers/Print_via_macOS.ppd?version=2",
+        ] {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = format!(
+                "GET {ppd_target} HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Connection: close\r\n\
+                 \r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.flush().unwrap();
 
-        let mut reader = BufReader::new(stream);
-        let resp = read_raw_http_response(&mut reader);
-        assert_eq!(resp.status_line, "HTTP/1.1 200 OK");
-        assert_eq!(
-            resp.headers.get("content-type").map(String::as_str),
-            Some("application/vnd.cups-ppd")
-        );
-        let ppd = String::from_utf8(resp.body).unwrap();
-        assert!(ppd.contains("*PCFileName: \"MACOSPDF.PPD\""));
-        assert!(ppd.contains("*NickName: \"Print via macOS\""));
-        assert!(ppd.contains("*ModelName: \"Print via macOS\""));
-        assert!(ppd.contains("*ShortNickName: \"Print via macOS\""));
-        assert!(ppd.contains("*ColorDevice: True"));
-        assert!(ppd.contains("*DefaultColorSpace: RGB"));
-        assert!(ppd.contains("*cupsFilter2: \"application/pdf application/pdf 0 -\""));
-        assert!(ppd.contains("*PageSize Letter"));
-        assert!(ppd.contains("*PageSize A4"));
-        assert!(ppd.contains("*PageSize Legal"));
-        assert!(ppd.contains("*Duplex DuplexNoTumble"));
-        assert!(ppd.contains("*Duplex DuplexTumble"));
+            let mut reader = BufReader::new(stream);
+            let resp = read_raw_http_response(&mut reader);
+            assert_eq!(resp.status_line, "HTTP/1.1 200 OK", "target={ppd_target}");
+            assert_eq!(
+                resp.headers.get("content-type").map(String::as_str),
+                Some("application/vnd.cups-ppd")
+            );
+            let ppd = String::from_utf8(resp.body).unwrap();
+            assert!(ppd.contains("*PCFileName: \"MACOSPDF.PPD\""));
+            assert!(ppd.contains(&format!("*NickName: \"{expected_name}\"")));
+            assert!(ppd.contains(&format!("*ModelName: \"{expected_name}\"")));
+            assert!(ppd.contains(&format!("*ShortNickName: \"{expected_name}\"")));
+            assert!(ppd.contains("*ColorDevice: True"));
+            assert!(ppd.contains("*DefaultColorSpace: RGB"));
+            assert!(ppd.contains("*cupsFilter2: \"application/pdf application/pdf 0 -\""));
+            assert!(ppd.contains("*PageSize Letter"));
+            assert!(ppd.contains("*PageSize A4"));
+            assert!(ppd.contains("*PageSize Legal"));
+            assert!(ppd.contains("*Duplex DuplexNoTumble"));
+            assert!(ppd.contains("*Duplex DuplexTumble"));
+        }
+
+        // Verify localized PPD rendering for non-English locales.
+        let de_ppd = render_ppd_for_name(i18n::tr_for("de", "print.printer_name"));
+        assert!(de_ppd.contains("*NickName: \"Über macOS drucken\""));
+        let zh_ppd = render_ppd_for_name(i18n::tr_for("zh-Hans", "print.printer_name"));
+        assert!(zh_ppd.contains("*NickName: \"通过 macOS 打印\""));
     }
 
     #[test]
@@ -2573,5 +2970,163 @@ mod tests {
         assert!(meta.contains("\"job_id\": 7"));
         assert!(meta.contains("\"copies\": 3"));
         assert!(meta.contains("\"document_format\": \"application/pdf\""));
+    }
+
+    #[test]
+    fn print_dialog_routing_standalone_mode_when_bridge_socket_unset_or_missing() {
+        let dir = TempDir::new("print-route-standalone");
+        assert_eq!(
+            resolve_print_dialog_route(None, None),
+            PrintDialogRoute::StandaloneNative
+        );
+        let missing = dir.path().join("nonexistent-bridge.sock");
+        assert_eq!(
+            resolve_print_dialog_route(Some(&missing), None),
+            PrintDialogRoute::StandaloneNative
+        );
+        apply_print_dialog_route_post_spawn(&PrintDialogRoute::StandaloneNative, Some(1234))
+            .unwrap();
+    }
+
+    #[test]
+    fn print_dialog_routing_desktop_with_permissions_registers_child_pid() {
+        let dir = TempDir::new("print-route-managed");
+        let bridge_sock = dir.path().join("kwin-window-bridge.sock");
+        let listener = UnixListener::bind(&bridge_sock).unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_srv = Arc::clone(&recorded);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                rec_srv.lock().unwrap().push(line.clone());
+                if line.contains("\"get_permissions\"") {
+                    stream
+                        .write_all(
+                            b"{\"ok\":true,\"accessibility\":\"granted\",\"screen_recording\":\"granted\"}\n",
+                        )
+                        .unwrap();
+                } else {
+                    stream.write_all(b"{\"ok\":true}\n").unwrap();
+                }
+                stream.flush().unwrap();
+            }
+        });
+
+        let route = resolve_print_dialog_route(Some(&bridge_sock), None);
+        assert_eq!(
+            route,
+            PrintDialogRoute::CompositorManaged {
+                bridge_socket: bridge_sock.clone(),
+            }
+        );
+        apply_print_dialog_route_post_spawn(&route, Some(4567)).unwrap();
+        srv.join().unwrap();
+
+        let msgs = recorded.lock().unwrap().clone();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].contains("\"cmd\":\"get_permissions\""), "{msgs:?}");
+        assert!(
+            msgs[1].contains("\"cmd\":\"register_print_dialog\"")
+                && msgs[1].contains("\"host_pid\":4567"),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn print_dialog_routing_desktop_without_permissions_falls_back_native_and_notifies() {
+        let dir = TempDir::new("print-route-fallback");
+        let bridge_sock = dir.path().join("gnome-window-bridge.sock");
+        let listener = UnixListener::bind(&bridge_sock).unwrap();
+
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec_srv = Arc::clone(&recorded);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                rec_srv.lock().unwrap().push(line.clone());
+                if line.contains("\"get_permissions\"") {
+                    stream
+                        .write_all(
+                            b"{\"ok\":true,\"accessibility\":\"granted\",\"screen_recording\":\"denied\"}\n",
+                        )
+                        .unwrap();
+                } else {
+                    stream.write_all(b"{\"ok\":true,\"notified\":true}\n").unwrap();
+                }
+                stream.flush().unwrap();
+            }
+        });
+
+        let route = resolve_print_dialog_route(Some(&bridge_sock), None);
+        assert_eq!(
+            route,
+            PrintDialogRoute::CompositorFallbackNative {
+                bridge_socket: bridge_sock.clone(),
+                missing_permissions: vec!["screen_recording".to_string()],
+            }
+        );
+        apply_print_dialog_route_post_spawn(&route, Some(7890)).unwrap();
+        srv.join().unwrap();
+
+        let msgs = recorded.lock().unwrap().clone();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].contains("\"cmd\":\"get_permissions\""), "{msgs:?}");
+        assert!(
+            msgs[1].contains("\"cmd\":\"notify_print_fallback\"")
+                && msgs[1].contains("\"screen_recording\"")
+                && !msgs[1].contains("register_print_dialog"),
+            "{msgs:?}"
+        );
+    }
+
+    #[test]
+    fn print_dialog_routing_falls_back_to_hw_helper_socket_for_permissions() {
+        let dir = TempDir::new("print-route-sidecar");
+        let bridge_sock = dir.path().join("kwin-window-bridge.sock");
+        let helper_sock = dir.path().join("hw-sidecar.sock");
+        let bridge_listener = UnixListener::bind(&bridge_sock).unwrap();
+        let helper_listener = UnixListener::bind(&helper_sock).unwrap();
+
+        let bridge_srv = thread::spawn(move || {
+            let (mut stream, _) = bridge_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            stream
+                .write_all(b"{\"ok\":false,\"error\":\"unknown IPC cmd\"}\n")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+        let helper_srv = thread::spawn(move || {
+            let (mut stream, _) = helper_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("\"op\":\"tcc_permissions_status\""), "{line}");
+            stream
+                .write_all(
+                    b"{\"ok\":true,\"accessibility\":\"granted\",\"screen_recording\":\"granted\",\"location\":\"denied\",\"bluetooth\":\"denied\"}\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let backend = SpoolAndMacOsPrintBackend::with_no_dialog(dir.path().join("spool"))
+            .with_sockets(Some(bridge_sock.clone()), Some(helper_sock.clone()));
+        assert_eq!(
+            backend.resolve_route(),
+            PrintDialogRoute::CompositorManaged {
+                bridge_socket: bridge_sock,
+            }
+        );
+        bridge_srv.join().unwrap();
+        helper_srv.join().unwrap();
     }
 }

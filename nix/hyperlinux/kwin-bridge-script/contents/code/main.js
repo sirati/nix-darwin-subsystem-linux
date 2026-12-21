@@ -182,6 +182,53 @@
         }
     }
 
+    function resolveWindowAppId(win, proxyAppId) {
+        if (proxyAppId) {
+            return proxyAppId;
+        }
+        if (!win) {
+            return "";
+        }
+        if (typeof win.desktopFileName === "string" && win.desktopFileName.length > 0) {
+            return win.desktopFileName;
+        }
+        if (typeof win.resourceClass === "string" && win.resourceClass.length > 0) {
+            return win.resourceClass;
+        }
+        if (typeof win.resourceName === "string" && win.resourceName.length > 0) {
+            return win.resourceName;
+        }
+        return "";
+    }
+
+    function sendActiveWindow(win) {
+        var pid = 0;
+        var appId = "";
+        var caption = "";
+        var isMacProxy = false;
+        if (win) {
+            if (typeof win.pid === "number" && isFinite(win.pid) && win.pid > 0) {
+                pid = Math.round(win.pid);
+            }
+            var proxyId = resolveProxyAppId(win);
+            isMacProxy = !!proxyId;
+            appId = resolveWindowAppId(win, proxyId);
+            if (typeof win.caption === "string") {
+                caption = win.caption;
+            }
+        }
+        callDBus(
+            DBUS_SERVICE,
+            DBUS_PATH,
+            DBUS_INTERFACE,
+            "ActiveWindowChanged",
+            pid,
+            appId,
+            caption,
+            isMacProxy
+        );
+    }
+
     function sendClosed(appId) {
         if (!appId) {
             return;
@@ -384,6 +431,12 @@
                 }
             }
             pushAllTracked();
+            sendActiveWindow(win);
         });
+    }
+
+    // Push initial active window once on script load (0 timers).
+    if (typeof workspace.activeWindow !== "undefined") {
+        sendActiveWindow(workspace.activeWindow);
     }
 })();

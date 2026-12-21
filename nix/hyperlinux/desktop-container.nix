@@ -66,6 +66,7 @@ let
     guestApps.kdePackages.plasma5support
     guestApps.kdePackages.plasma-pa
     guestApps.kdePackages.plasma-nm
+    guestApps.kdePackages.powerdevil
     guestApps.kdePackages.networkmanager-qt
     guestApps.kdePackages.bluedevil
     guestApps.kdePackages.bluez-qt
@@ -125,16 +126,157 @@ let
       "$out/share/tessdata/eng.traineddata"
   '';
 
+  # Build-time pruned & unified KDE search paths shared across systemd --user,
+  # unwrapped KDE daemon ELFs, kde-container.conf, and host-runner.conf.
   # Use direct store paths rather than symlinkJoin (lndir): KF6 KPackage
   # canonicalizes package roots and rejects symlinks escaping the joined dir
   # with "Path traversal attempt detected".
-  plasmaDataDirs =
-    lib.concatMapStringsSep ":" (p: "${p}/share") plasmaDesktopPackages
-    + ":${guestApps.gsettings-desktop-schemas}/share/gsettings-schemas/${guestApps.gsettings-desktop-schemas.name}";
-  plasmaConfigDirs = lib.concatMapStringsSep ":" (p: "${p}/etc/xdg") plasmaDesktopPackages;
-  plasmaPluginPaths = lib.concatMapStringsSep ":" (p: "${p}/lib/qt-6/plugins") plasmaDesktopPackages;
-  plasmaQmlPaths = lib.concatMapStringsSep ":" (p: "${p}/lib/qt-6/qml") plasmaDesktopPackages;
-  plasmaIconDirs = lib.concatMapStringsSep ":" (p: "${p}/share/icons") plasmaDesktopPackages;
+  plasmaWrapperBins = [
+    "${guestApps.kdePackages.kwin}/bin/kwin_wayland"
+    "${guestApps.kdePackages.kactivitymanagerd}/libexec/kactivitymanagerd"
+    "${guestApps.kdePackages.kded}/bin/kded6"
+    "${guestApps.kdePackages.plasma-workspace}/bin/plasmashell"
+    "${guestApps.kdePackages.powerdevil}/libexec/org_kde_powerdevil"
+    "${guestApps.kdePackages.kservice}/bin/kbuildsycoca6"
+  ];
+
+  plasmaEnv = pkgs.runCommand "waycompose-plasma-env" { preferLocalBuild = true; } ''
+    set -euo pipefail
+    mkdir -p "$out"
+
+    declare -A seen_data=() seen_config=() seen_plugin=() seen_qml=() seen_icon=()
+    data_dirs=()
+    config_dirs=()
+    plugin_paths=()
+    qml_paths=()
+    icon_dirs=()
+
+    has_runtime_share_data() {
+      local d="$1"
+      local entry base
+      for entry in "$d"/* "$d"/.*; do
+        base="''${entry##*/}"
+        [ "$base" = "." ] || [ "$base" = ".." ] && continue
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        case "$base" in
+          doc|man|info|emacs|locale|qlogging-categories6|aclocal|bash-completion|zsh|fish|gdb|cmake|systemtap|pkgconfig|gettext|gettext-1.0)
+            ;;
+          *)
+            return 0
+            ;;
+        esac
+      done
+      return 1
+    }
+
+    add_data_dir() {
+      local d="$1"
+      [ -d "$d" ] || return 0
+      [ -z "''${seen_data[$d]+x}" ] || return 0
+      case "$d" in
+        */share/gsettings-schemas/*)
+          seen_data["$d"]=1
+          data_dirs+=("$d")
+          ;;
+        *)
+          if has_runtime_share_data "$d"; then
+            seen_data["$d"]=1
+            data_dirs+=("$d")
+          fi
+          ;;
+      esac
+    }
+
+    add_config_dir() {
+      local d="$1"
+      [ -d "$d" ] || return 0
+      [ -z "''${seen_config[$d]+x}" ] || return 0
+      seen_config["$d"]=1
+      config_dirs+=("$d")
+    }
+
+    add_plugin_path() {
+      local d="$1"
+      [ -d "$d" ] || return 0
+      [ -z "''${seen_plugin[$d]+x}" ] || return 0
+      seen_plugin["$d"]=1
+      plugin_paths+=("$d")
+    }
+
+    add_qml_path() {
+      local d="$1"
+      [ -d "$d" ] || return 0
+      [ -z "''${seen_qml[$d]+x}" ] || return 0
+      seen_qml["$d"]=1
+      qml_paths+=("$d")
+    }
+
+    add_icon_dir() {
+      local d="$1"
+      [ -d "$d" ] || return 0
+      [ -z "''${seen_icon[$d]+x}" ] || return 0
+      seen_icon["$d"]=1
+      icon_dirs+=("$d")
+    }
+
+    # 1. Explicit desktop packages (preserve priority order).
+    for pkg in ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") plasmaDesktopPackages}; do
+      add_data_dir "$pkg/share"
+      add_config_dir "$pkg/etc/xdg"
+      add_plugin_path "$pkg/lib/qt-6/plugins"
+      add_qml_path "$pkg/lib/qt-6/qml"
+      add_icon_dir "$pkg/share/icons"
+    done
+    add_data_dir "${guestApps.gsettings-desktop-schemas}/share/gsettings-schemas/${guestApps.gsettings-desktop-schemas.name}"
+
+    # 2. Harvest transitive runtime search paths embedded in Nixpkgs'
+    # wrapQtAppsHook binary (or shell) wrappers for the core KDE session daemons
+    # without executing any aarch64-linux ELF on the x86_64-linux build host.
+    sq="'"
+    for wrapper in ${lib.concatMapStringsSep " " lib.escapeShellArg plasmaWrapperBins}; do
+      [ -r "$wrapper" ] || continue
+      while IFS= read -r path; do
+        case "$path" in
+          */lib/qt-6/plugins)
+            add_plugin_path "$path"
+            ;;
+          */lib/qt-6/qml)
+            add_qml_path "$path"
+            ;;
+          */etc/xdg)
+            add_config_dir "$path"
+            ;;
+          */share/gsettings-schemas/*)
+            add_data_dir "$path"
+            ;;
+          */share)
+            add_data_dir "$path"
+            add_icon_dir "$path/icons"
+            ;;
+        esac
+      done < <(grep -aoE "/nix/store/[a-z0-9]{32}-[^[:cntrl:][:space:]\":;''${sq}]+" "$wrapper" || true)
+    done
+
+    join_colon() {
+      local IFS=:
+      printf '%s' "$*"
+    }
+
+    PLASMA_DATA_DIRS="$(join_colon ''${data_dirs[@]+"''${data_dirs[@]}"})"
+    PLASMA_CONFIG_DIRS="$(join_colon ''${config_dirs[@]+"''${config_dirs[@]}"})"
+    PLASMA_PLUGIN_PATHS="$(join_colon ''${plugin_paths[@]+"''${plugin_paths[@]}"})"
+    PLASMA_QML_PATHS="$(join_colon ''${qml_paths[@]+"''${qml_paths[@]}"})"
+    PLASMA_ICON_DIRS="$(join_colon ''${icon_dirs[@]+"''${icon_dirs[@]}"})"
+
+    {
+      printf 'PLASMA_DATA_DIRS=%q\n' "$PLASMA_DATA_DIRS"
+      printf 'PLASMA_CONFIG_DIRS=%q\n' "$PLASMA_CONFIG_DIRS"
+      printf 'PLASMA_PLUGIN_PATHS=%q\n' "$PLASMA_PLUGIN_PATHS"
+      printf 'PLASMA_QML_PATHS=%q\n' "$PLASMA_QML_PATHS"
+      printf 'PLASMA_ICON_DIRS=%q\n' "$PLASMA_ICON_DIRS"
+    } > "$out/env.sh"
+  '';
+
   plasmaBinPath = lib.makeBinPath (lib.filter (p: p != guestApps.firefox) plasmaDesktopPackages);
 
   gstPluginPackages = [
@@ -146,10 +288,14 @@ let
   ];
   gstPluginPath = lib.concatMapStringsSep ":" (p: "${p}/lib/gstreamer-1.0") gstPluginPackages;
 
+  # Note: plasma-workspace's session D-Bus services are linked individually into
+  # /usr/share/dbus-1/services below (omitting org.kde.KSplash.service) while
+  # /usr/share/waycompose/dbus-1/services overrides org.kde.KSplash to prevent
+  # plasma_waitforname from blocking startup for 60s when ksplashqml is disabled.
   kdeDbusSessionServicePackages = [
-    guestApps.kdePackages.plasma-workspace
     guestApps.kdePackages.kactivitymanagerd
     guestApps.kdePackages.kded
+    guestApps.kdePackages.kglobalacceld
     guestApps.kdePackages.kio
     guestApps.kdePackages.kio-extras
     guestApps.kdePackages.dolphin
@@ -194,6 +340,8 @@ let
     guestApps.linux-pam
     guestApps.gnome-keyring
     guestApps.cups
+    guestApps.brightnessctl
+    guestApps.socat
   ];
   guestCliBinPath = lib.makeBinPath guestCliPackages;
   guestPath = "${plasmaBinPath}:${guestCliBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin";
@@ -219,6 +367,9 @@ let
     crossEventfdClient
     binderLeptonClient
     guestMacosAppLaunch
+    guestApps.glib
+    guestApps.gobject-introspection
+    guestApps.gjs
     guestApps.xdg-desktop-portal
     tesseractEng
     guestIcd
@@ -285,8 +436,7 @@ let
         flags = [ ifexists nofail ]
         args = {
           tunnel.mode = sink
-          audio.format = S16LE
-          audio.rate = 48000
+          audio.format = F32LE
           audio.channels = 2
           node.name = "macos-coreaudio-sink"
           node.description = "macOS CoreAudio Output"
@@ -297,11 +447,13 @@ let
         flags = [ ifexists nofail ]
         args = {
           tunnel.mode = source
-          audio.format = S16LE
-          audio.rate = 48000
+          audio.format = F32LE
           audio.channels = 2
           node.name = "macos-coreaudio-source"
           node.description = "macOS CoreAudio Input"
+          stream.props = {
+            node.passive = true
+          }
         }
       }
     ]
@@ -319,6 +471,11 @@ let
     ]
   '';
 
+  gjsTypelibPath = lib.concatStringsSep ":" [
+    "${guestApps.glib.out}/lib/girepository-1.0"
+    "${guestApps.gobject-introspection}/lib/girepository-1.0"
+  ];
+
   # Native bridge connections authenticate as virtual root via SO_PEERCRED.
   dbusSystemConf = pkgs.writeText "waycompose-desktop-dbus-system.conf" ''
     <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
@@ -335,8 +492,11 @@ let
         <allow send_destination="org.freedesktop.NetworkManager"/>
         <allow send_destination="org.bluez"/>
         <allow send_destination="org.freedesktop.UPower"/>
+        <allow send_destination="org.freedesktop.UDisks2"/>
         <allow send_destination="net.reactivated.Fprint"/>
         <allow send_destination="org.freedesktop.GeoClue2"/>
+        <allow send_destination="org.freedesktop.login1"/>
+        <allow send_destination="org.freedesktop.systemd1"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -346,8 +506,11 @@ let
         <allow own="org.freedesktop.NetworkManager"/>
         <allow own="org.bluez"/>
         <allow own="org.freedesktop.UPower"/>
+        <allow own="org.freedesktop.UDisks2"/>
         <allow own="net.reactivated.Fprint"/>
         <allow own="org.freedesktop.GeoClue2"/>
+        <allow own="org.freedesktop.login1"/>
+        <allow own="org.freedesktop.systemd1"/>
         <allow send_type="method_call"/>
       </policy>
     </busconfig>
@@ -361,6 +524,7 @@ let
       <keep_umask/>
       <auth>EXTERNAL</auth>
       <listen>unix:tmpdir=/tmp</listen>
+      <servicedir>/usr/share/waycompose/dbus-1/services</servicedir>
       <standard_session_servicedirs/>
       <servicedir>/usr/share/dbus-1/services</servicedir>
       ${lib.concatMapStringsSep "\n      " (p: "<servicedir>${p}/share/dbus-1/services</servicedir>") kdeDbusSessionServicePackages}
@@ -375,10 +539,19 @@ let
   desktopSysroot = pkgs.runCommand "waycompose-hl-desktop-sysroot" { } ''
     mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" "$out/usr/share/terminfo" "$out/home/user" \
       "$out/Users" "$out/Applications" "$out/Volumes" \
-      "$out/dev/dri" "$out/dev/binderfs" \
-      "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/fs/cgroup" \
-      "$out/sys/bus/pci/devices" "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
+      "$out/dev/dri/by-path" "$out/dev/input/by-path" "$out/dev/binderfs" \
+      "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/class/input" "$out/sys/class/backlight" "$out/sys/fs/cgroup" \
+      "$out/sys/bus/pci/devices" "$out/sys/bus/platform/devices" \
+      "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
+      "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-Virtual-1" \
+      "$out/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl" \
       "$out/sys/devices/system/cpu" \
+      "$out/sys/devices/platform/waycompose-input/input/input0/id" \
+      "$out/sys/devices/platform/waycompose-input/input/input0/capabilities" \
+      "$out/sys/devices/platform/waycompose-input/input/input0/event0" \
+      "$out/sys/devices/platform/waycompose-input/input/input1/id" \
+      "$out/sys/devices/platform/waycompose-input/input/input1/capabilities" \
+      "$out/sys/devices/platform/waycompose-input/input/input1/event1" \
       "$out/etc/fonts" "$out/etc/dbus-1" "$out/etc/cups" "$out/etc/pipewire" "$out/etc/ssl/certs" "$out/etc/pki/tls/certs" "$out/etc/systemd/user" "$out/etc/profiles" "$out/etc/static" "$out/etc/pam.d" "$out/etc/xdg/xdg-desktop-portal" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
       "$out/run/opengl-driver/share/vulkan/icd.d" \
@@ -390,33 +563,125 @@ let
       "$out/run/dbus" \
       "$out/run/cups" \
       "$out/run/log/journal" \
+      "$out/run/udev/data" \
       "$out/run/systemd/system" \
-      "$out/var/lib" \
+      "$out/var/lib/systemd/linger" \
       "$out/var/log" \
       "$out/usr/share/dbus-1/services" \
+      "$out/usr/share/waycompose/dbus-1/services" \
       "$out/usr/share/waycompose/applications" \
       "$out/tmp" "$out/var/tmp"
 
-    # DRM render node + PCI sysfs identity for stock libdrm / Mesa Zink.
-    touch "$out/dev/dri/renderD128"
+    # DRM primary + render nodes, virtual evdev placeholders + by-path links, and Android/rfkill nodes.
+    touch "$out/dev/dri/card0" "$out/dev/dri/renderD128" \
+          "$out/dev/input/event0" "$out/dev/input/event1"
+    ln -s ../card0 "$out/dev/dri/by-path/pci-0000:00:02.0-card"
+    ln -s ../renderD128 "$out/dev/dri/by-path/pci-0000:00:02.0-render"
+    ln -s ../event0 "$out/dev/input/by-path/platform-waycompose-event-kbd"
+    ln -s ../event1 "$out/dev/input/by-path/platform-waycompose-event-mouse"
     touch "$out/dev/binder" "$out/dev/hwbinder" "$out/dev/vndbinder" "$out/dev/ashmem" "$out/dev/rfkill"
     touch "$out/dev/binderfs/binder" "$out/dev/binderfs/hwbinder" "$out/dev/binderfs/vndbinder"
+    # DRM primary (226:0) + render (226:128) PCI sysfs identity for libdrm / Mesa Zink / KWin / logind.
     pci="$out/sys/devices/pci0000:00/0000:00:02.0"
-    printf '0x1af4\n' > "$pci/vendor"
-    printf '0x1050\n' > "$pci/device"
-    printf '0x1af4\n' > "$pci/subsystem_vendor"
-    printf '0x1050\n' > "$pci/subsystem_device"
+    printf '0x106b\n' > "$pci/vendor"
+    printf '0x0064\n' > "$pci/device"
+    printf '0x106b\n' > "$pci/subsystem_vendor"
+    printf '0x0064\n' > "$pci/subsystem_device"
     printf '0x030000\n' > "$pci/class"
     printf '0x00\n' > "$pci/revision"
-    printf 'DRIVER=svdrm\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1050\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
+    printf '1\n' > "$pci/boot_vga"
+    printf 'DRIVER=svdrm\nPCI_ID=106B:0064\nPCI_SUBSYS_ID=106B:0064\nPCI_SLOT_NAME=0000:00:02.0\n' > "$pci/uevent"
+    printf '226:0\n' > "$pci/drm/card0/dev"
+    printf 'MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n' > "$pci/drm/card0/uevent"
+    printf 'connected\n' > "$pci/drm/card0/card0-Virtual-1/status"
+    printf 'enabled\n' > "$pci/drm/card0/card0-Virtual-1/enabled"
+    printf 'On\n' > "$pci/drm/card0/card0-Virtual-1/dpms"
     printf '226:128\n' > "$pci/drm/renderD128/dev"
     printf 'MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n' > "$pci/drm/renderD128/uevent"
     ln -s ../../../bus/pci "$pci/subsystem"
+    ln -s ../.. "$pci/drm/card0/device"
+    ln -s ../../../../../class/drm "$pci/drm/card0/subsystem"
     ln -s ../.. "$pci/drm/renderD128/device"
     ln -s ../../../../../class/drm "$pci/drm/renderD128/subsystem"
+    ln -s ../../devices/pci0000:00/0000:00:02.0/drm/card0 "$out/sys/dev/char/226:0"
+    ln -s ../../devices/pci0000:00/0000:00:02.0/drm/card0 "$out/sys/class/drm/card0"
     ln -s ../../devices/pci0000:00/0000:00:02.0/drm/renderD128 "$out/sys/dev/char/226:128"
     ln -s ../../devices/pci0000:00/0000:00:02.0/drm/renderD128 "$out/sys/class/drm/renderD128"
     ln -s ../../../devices/pci0000:00/0000:00:02.0 "$out/sys/bus/pci/devices/0000:00:02.0"
+
+    # Virtual input sysfs for /dev/input/event0 (keyboard 13:64) and /dev/input/event1 (pointer 13:65).
+    plat="$out/sys/devices/platform/waycompose-input"
+    ln -s ../../../devices/platform/waycompose-input "$out/sys/bus/platform/devices/waycompose-input"
+    ln -s ../../../bus/platform "$plat/subsystem"
+    printf 'DRIVER=waycompose-input\nMODALIAS=platform:waycompose-input\n' > "$plat/uevent"
+
+    in0="$plat/input/input0"
+    printf 'Waycompose Virtual Keyboard\n' > "$in0/name"
+    printf 'waycompose/input0\n' > "$in0/phys"
+    printf 'wc-kbd-0\n' > "$in0/uniq"
+    printf '0006\n' > "$in0/id/bustype"
+    printf '1af4\n' > "$in0/id/vendor"
+    printf '0001\n' > "$in0/id/product"
+    printf '0001\n' > "$in0/id/version"
+    printf '100003\n' > "$in0/capabilities/ev"
+    printf '1ffffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe\n' > "$in0/capabilities/key"
+    for cap in rel abs msc led snd ff sw; do
+      printf '0\n' > "$in0/capabilities/$cap"
+    done
+    printf '0\n' > "$in0/properties"
+    ln -s ../../../../../class/input "$in0/subsystem"
+    ln -s ../.. "$in0/device"
+    printf 'PRODUCT=6/1af4/1/1\nNAME="Waycompose Virtual Keyboard"\nPHYS="waycompose/input0"\nPROP=0\nEV=100003\n' > "$in0/uevent"
+    printf '13:64\n' > "$in0/event0/dev"
+    printf 'MAJOR=13\nMINOR=64\nDEVNAME=input/event0\n' > "$in0/event0/uevent"
+    ln -s .. "$in0/event0/device"
+    ln -s ../../../../../../class/input "$in0/event0/subsystem"
+    ln -s ../../devices/platform/waycompose-input/input/input0/event0 "$out/sys/dev/char/13:64"
+    ln -s ../../devices/platform/waycompose-input/input/input0 "$out/sys/class/input/input0"
+    ln -s ../../devices/platform/waycompose-input/input/input0/event0 "$out/sys/class/input/event0"
+
+    in1="$plat/input/input1"
+    printf 'Waycompose Virtual Pointer\n' > "$in1/name"
+    printf 'waycompose/input1\n' > "$in1/phys"
+    printf 'wc-ptr-1\n' > "$in1/uniq"
+    printf '0006\n' > "$in1/id/bustype"
+    printf '1af4\n' > "$in1/id/vendor"
+    printf '0002\n' > "$in1/id/product"
+    printf '0001\n' > "$in1/id/version"
+    printf 'f\n' > "$in1/capabilities/ev"
+    printf '1f0000 0 0 0 0\n' > "$in1/capabilities/key"
+    printf '1940\n' > "$in1/capabilities/rel"
+    printf '3\n' > "$in1/capabilities/abs"
+    for cap in msc led snd ff sw; do
+      printf '0\n' > "$in1/capabilities/$cap"
+    done
+    printf '0\n' > "$in1/properties"
+    ln -s ../../../../../class/input "$in1/subsystem"
+    ln -s ../.. "$in1/device"
+    printf 'PRODUCT=6/1af4/2/1\nNAME="Waycompose Virtual Pointer"\nPHYS="waycompose/input1"\nPROP=0\nEV=f\n' > "$in1/uevent"
+    printf '13:65\n' > "$in1/event1/dev"
+    printf 'MAJOR=13\nMINOR=65\nDEVNAME=input/event1\n' > "$in1/event1/uevent"
+    ln -s .. "$in1/event1/device"
+    ln -s ../../../../../../class/input "$in1/event1/subsystem"
+    ln -s ../../devices/platform/waycompose-input/input/input1/event1 "$out/sys/dev/char/13:65"
+    ln -s ../../devices/platform/waycompose-input/input/input1 "$out/sys/class/input/input1"
+    ln -s ../../devices/platform/waycompose-input/input/input1/event1 "$out/sys/class/input/event1"
+
+    # Virtual Apple Silicon display backlight sysfs (live reads/writes intercepted by hl_container.c).
+    bl_plat="$out/sys/devices/platform/apple-panel-bl"
+    bl="$bl_plat/backlight/apple-panel-bl"
+    ln -s ../../../devices/platform/apple-panel-bl "$out/sys/bus/platform/devices/apple-panel-bl"
+    ln -s ../../../bus/platform "$bl_plat/subsystem"
+    printf 'DRIVER=apple-panel-bl\nMODALIAS=platform:apple-panel-bl\n' > "$bl_plat/uevent"
+    printf '750\n' > "$bl/brightness"
+    printf '750\n' > "$bl/actual_brightness"
+    printf '1000\n' > "$bl/max_brightness"
+    printf '0\n' > "$bl/bl_power"
+    printf 'raw\n' > "$bl/type"
+    printf 'DEVTYPE=backlight\nSUBSYSTEM=backlight\n' > "$bl/uevent"
+    ln -s ../.. "$bl/device"
+    ln -s ../../../../../class/backlight "$bl/subsystem"
+    ln -s ../../devices/platform/apple-panel-bl/backlight/apple-panel-bl "$out/sys/class/backlight/apple-panel-bl"
 
     # Keep complete ARM64 Linux ELF closure referenced in the store.
     cp ${closure}/store-paths "$out/store-paths"
@@ -442,6 +707,112 @@ let
     ${hlContainerTools}/bin/wc-touchid-keyring unlock "$@" | /run/wrappers/bin/gnome-keyring-daemon --unlock --components=secrets,pkcs11,ssh
     EOF
     chmod +x "$out/usr/bin/wc-gnome-keyring-unlock-touchid"
+    cat > "$out/usr/bin/waycompose-toggle-full-shell" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    mode="''${1:-toggle}"
+    case "$mode" in
+      on|off|toggle) ;;
+      *)
+        echo "usage: waycompose-toggle-full-shell [on|off|toggle]" >&2
+        exit 2
+        ;;
+    esac
+    uid=$(id -u)
+    for ctrl in "''${WC_CONTROL_SOCKET:-}" "/run/waycompose-host/wayland-0.control" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.control"; do
+      if [[ -n "$ctrl" && -S "$ctrl" ]]; then
+        printf 'set-sole-wm %s\n' "$mode" | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$ctrl"
+        exit 0
+      fi
+    done
+    for holes in "''${WC_HOLES_SOCKET:-}" "/run/waycompose-host/wayland-0.holes" "$HOME/Library/Caches/waycompose/session-$uid/wayland-0.holes"; do
+      if [[ -n "$holes" && -S "$holes" ]]; then
+        printf '{"cmd":"set_sole_wm","target":"auto","mode":"%s"}\n' "$mode" \
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$holes"
+        exit 0
+      fi
+    done
+    echo "waycompose-toggle-full-shell: compositor control/holes socket not found" >&2
+    exit 1
+    EOF
+    chmod +x "$out/usr/bin/waycompose-toggle-full-shell"
+    cat > "$out/usr/bin/waycompose-toggle-macos-decorations" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    mode="''${1:-toggle}"
+    case "$mode" in
+      on|off|toggle) ;;
+      *)
+        echo "usage: waycompose-toggle-macos-decorations [on|off|toggle]" >&2
+        exit 2
+        ;;
+    esac
+    uid=$(id -u)
+    for sock in \
+      "''${WC_BRIDGE_SOCKET:-}" \
+      "''${XDG_RUNTIME_DIR:-/run/user/$uid}/kwin-window-bridge.sock" \
+      "$HOME/Library/Caches/waycompose/session-$uid/kde/runtime/kwin-window-bridge.sock"; do
+      if [[ -n "$sock" && -S "$sock" ]]; then
+        printf '{"cmd":"set_macos_decorations","mode":"%s"}\n' "$mode" \
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$sock"
+        exit 0
+      fi
+    done
+    echo "waycompose-toggle-macos-decorations: window bridge socket not found" >&2
+    exit 1
+    EOF
+    chmod +x "$out/usr/bin/waycompose-toggle-macos-decorations"
+    cat > "$out/usr/bin/wc-webkit-browser" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set -euo pipefail
+    has_sock=0
+    for arg in "$@"; do
+      case "$arg" in
+        --wayland-socket|--wayland-socket=*) has_sock=1; break ;;
+      esac
+    done
+    if [[ "$has_sock" == "1" ]]; then
+      exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
+    fi
+    uid=$(id -u)
+    sock=""
+    for cand in "''${WC_HOST_KWIN_SOCKET:-}" "$HOME/Library/Caches/waycompose/session-$uid/kde/runtime/kwin-0" "''${XDG_RUNTIME_DIR:-/run/user/$uid}/kwin-0"; do
+      if [[ -n "$cand" && -S "$cand" ]]; then
+        sock="$cand"
+        break
+      fi
+    done
+    if [[ -n "$sock" ]]; then
+      exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$sock" "$@"
+    fi
+    exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
+    EOF
+    chmod +x "$out/usr/bin/wc-webkit-browser"
+    cat > "$out/usr/bin/waycompose-kde-logout" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    set +e
+    uid=$(id -u)
+    user="''${USER:-$(id -un 2>/dev/null || echo user)}"
+    runtime="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
+    bridge_sock="$runtime/kwin-window-bridge.sock"
+    if [[ -S "$bridge_sock" ]]; then
+      if [[ -n "''${WC_SESSION_ID:-}" ]]; then
+        printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID" \
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+      else
+        printf '{"cmd":"session_logout"}\n' \
+          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [[ -e "/var/lib/systemd/linger/$user" ]]; then
+      ${guestApps.systemd}/bin/systemctl --user --no-block stop graphical-session.target >/dev/null 2>&1 || true
+    else
+      ${guestApps.systemd}/bin/systemctl --user --no-block stop waycompose-desktop.target >/dev/null 2>&1 || true
+      ${guestApps.systemd}/bin/systemctl --user --no-block exit >/dev/null 2>&1 || true
+    fi
+    exit 0
+    EOF
+    chmod +x "$out/usr/bin/waycompose-kde-logout"
     ln -s ${guestApps.coreutils}/bin/echo "$out/bin/echo"
     ln -s ${guestApps.coreutils}/bin/true "$out/bin/true"
     ln -s ${guestApps.coreutils}/bin/sleep "$out/bin/sleep"
@@ -485,6 +856,170 @@ let
         "${guestApps.firefox}/share/applications/firefox.desktop" \
         > "$out/usr/share/waycompose/applications/firefox.desktop"
     fi
+    cat > "$out/usr/bin/waycompose-touchid-demo" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    echo "Waycompose Touch ID Demo (fprintd-verify)"
+    echo "Place your finger on the Touch ID sensor when prompted..."
+    echo
+    /usr/bin/fprintd-verify "$@"
+    rc=$?
+    echo
+    echo "Exit status: $rc"
+    read -r -p "Press Enter to close..." _
+    exit "$rc"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-touchid-demo"
+    cat > "$out/usr/share/waycompose/applications/waycompose-macos-apps-manager.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=macOS Apps Manager
+    Name[ar]=مدير تطبيقات macOS
+    Name[cs]=Správce aplikací macOS
+    Name[de]=macOS-App-Manager
+    Name[es]=Gestor de apps de macOS
+    Name[fr]=Gestionnaire d'apps macOS
+    Name[hi]=macOS ऐप प्रबंधक
+    Name[it]=Gestore app macOS
+    Name[ja]=macOSアプリマネージャー
+    Name[ko]=macOS 앱 관리자
+    Name[nl]=macOS-appbeheerder
+    Name[pl]=Menedżer aplikacji macOS
+    Name[pt_BR]=Gerenciador de apps macOS
+    Name[ru]=Диспетчер приложений macOS
+    Name[sv]=macOS-apphanterare
+    Name[th]=ตัวจัดการแอป macOS
+    Name[tr]=macOS Uygulama Yöneticisi
+    Name[uk]=Диспетчер програм macOS
+    Name[vi]=Trình quản lý ứng dụng macOS
+    Name[zh_CN]=macOS 应用管理器
+    Name[zh_TW]=macOS 應用程式管理員
+    Comment=View, manage, and quit running or background macOS applications
+    Exec=${guestApps.dbus}/bin/dbus-send --session --type=method_call --dest=org.waycompose.MacWindowBridge /org/waycompose/MacWindowBridge org.waycompose.MacWindowBridge.ShowAppsManager
+    Icon=utilities-system-monitor
+    Categories=System;Utility;
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-touchid-demo.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Touch ID Demo
+    Name[ar]=تجربة Touch ID
+    Name[cs]=Ukázka Touch ID
+    Name[de]=Touch ID-Demo
+    Name[es]=Demo de Touch ID
+    Name[fr]=Démo Touch ID
+    Name[hi]=Touch ID डेमो
+    Name[it]=Demo Touch ID
+    Name[ja]=Touch ID デモ
+    Name[ko]=Touch ID 데모
+    Name[nl]=Touch ID-demo
+    Name[pl]=Demo Touch ID
+    Name[pt_BR]=Demonstração do Touch ID
+    Name[ru]=Демо Touch ID
+    Name[sv]=Touch ID-demo
+    Name[th]=สาธิต Touch ID
+    Name[tr]=Touch ID Demosu
+    Name[uk]=Демо Touch ID
+    Name[vi]=Demo Touch ID
+    Name[zh_CN]=Touch ID 演示
+    Name[zh_TW]=Touch ID 示範
+    Comment=Verify your fingerprint with macOS Touch ID via fprintd-verify
+    Exec=${guestApps.kdePackages.konsole}/bin/konsole -e /usr/bin/waycompose-touchid-demo
+    Icon=fingerprint
+    Categories=System;Utility;Security;
+    Terminal=false
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-toggle-full-shell.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Toggle Full Shell Mode
+    Name[ar]=تبديل وضع الصدفة الكاملة
+    Name[cs]=Přepnout celoobrazovkový režim shellu
+    Name[de]=Vollbild-Shell-Modus umschalten
+    Name[es]=Alternar modo de shell completo
+    Name[fr]=Basculer en mode shell plein écran
+    Name[hi]=पूर्ण शेल मोड टॉगल करें
+    Name[it]=Attiva/disattiva modalità shell completa
+    Name[ja]=フルシェルモードを切り替え
+    Name[ko]=전체 셸 모드 전환
+    Name[nl]=Volledige shell-modus schakelen
+    Name[pl]=Przełącz tryb pełnej powłoki
+    Name[pt_BR]=Alternar modo shell completo
+    Name[ru]=Переключить полноэкранный режим оболочки
+    Name[sv]=Växla fullskärmsskal-läge
+    Name[th]=สลับโหมดเชลล์เต็มหน้าจอ
+    Name[tr]=Tam Kabuk Modunu Değiştir
+    Name[uk]=Перемкнути повноекранний режим оболонки
+    Name[vi]=Chuyển đổi chế độ toàn màn hình
+    Name[zh_CN]=切换全屏桌面模式
+    Name[zh_TW]=切換全螢幕桌面模式
+    Comment=Toggle borderless full-screen Sole-WM shell mode on the current macOS Desktop Space
+    Exec=/usr/bin/waycompose-toggle-full-shell toggle
+    Icon=view-fullscreen
+    Categories=System;Utility;
+    Terminal=false
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-toggle-macos-decorations.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Toggle macOS Window Decorations
+    Name[ar]=تبديل إطارات نوافذ macOS
+    Name[cs]=Přepnout dekorace oken macOS
+    Name[de]=macOS-Fensterdekorationen umschalten
+    Name[es]=Alternar decoraciones de ventanas de macOS
+    Name[fr]=Basculer les décorations de fenêtres macOS
+    Name[hi]=macOS विंडो सजावट टॉगल करें
+    Name[it]=Attiva/disattiva decorazioni finestre macOS
+    Name[ja]=macOS ウィンドウ装飾を切り替え
+    Name[ko]=macOS 창 장식 전환
+    Name[nl]=macOS-vensterdecoraties schakelen
+    Name[pl]=Przełącz dekoracje okien macOS
+    Name[pt_BR]=Alternar decorações de janela do macOS
+    Name[ru]=Переключить оформление окон macOS
+    Name[sv]=Växla fönsterdekorationer för macOS
+    Name[th]=สลับการตกแต่งหน้าต่าง macOS
+    Name[tr]=macOS Pencere Süslemelerini Değiştir
+    Name[uk]=Перемкнути оформлення вікон macOS
+    Name[vi]=Chuyển đổi viền cửa sổ macOS
+    Name[zh_CN]=切换 macOS 窗口装饰
+    Name[zh_TW]=切換 macOS 視窗裝飾
+    Comment=Toggle native macOS titlebars and window decorations on proxied macOS windows
+    Exec=/usr/bin/waycompose-toggle-macos-decorations toggle
+    Icon=preferences-system-windows
+    Categories=System;Utility;
+    Terminal=false
+    EOF
+    cat > "$out/usr/share/waycompose/applications/waycompose-webkit-browser.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Safari WebKit (Native Wayland)
+    Name[ar]=Safari WebKit (Wayland أصلي)
+    Name[cs]=Safari WebKit (nativní Wayland)
+    Name[de]=Safari WebKit (Natives Wayland)
+    Name[es]=Safari WebKit (Wayland nativo)
+    Name[fr]=Safari WebKit (Wayland natif)
+    Name[hi]=Safari WebKit (नेटिव Wayland)
+    Name[it]=Safari WebKit (Wayland nativo)
+    Name[ja]=Safari WebKit（ネイティブ Wayland）
+    Name[ko]=Safari WebKit (네이티브 Wayland)
+    Name[nl]=Safari WebKit (Native Wayland)
+    Name[pl]=Safari WebKit (natywny Wayland)
+    Name[pt_BR]=Safari WebKit (Wayland nativo)
+    Name[ru]=Safari WebKit (нативный Wayland)
+    Name[sv]=Safari WebKit (inbyggt Wayland)
+    Name[th]=Safari WebKit (Wayland เนทีฟ)
+    Name[tr]=Safari WebKit (Yerel Wayland)
+    Name[uk]=Safari WebKit (нативний Wayland)
+    Name[vi]=Safari WebKit (Wayland gốc)
+    Name[zh_CN]=Safari WebKit（原生 Wayland）
+    Name[zh_TW]=Safari WebKit（原生 Wayland）
+    Comment=Native macOS WebKit browser rendering directly into KWin Wayland
+    Exec=/usr/bin/wc-webkit-browser %u
+    Icon=web-browser
+    StartupWMClass=org.waycompose.WebKitBrowser
+    Categories=Network;WebBrowser;
+    MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+    Terminal=false
+    EOF
 
     # Graphics driver discovery without environment overrides.
     drivers="$out/run/opengl-driver"
@@ -523,6 +1058,28 @@ let
       "$out/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service"
     ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service" \
       "$out/usr/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service"
+    # Link plasma-workspace session D-Bus services except org.kde.KSplash.service,
+    # and override org.kde.KSplash in the highest-priority servicedir (backed by a
+    # masked plasma-ksplash.service + ksplashrc Engine=none) so plasmashell never
+    # triggers plasma_waitforname org.kde.KSplash (60s startup stall).
+    for svc in "${guestApps.kdePackages.plasma-workspace}/share/dbus-1/services"/*.service; do
+      [ -f "$svc" ] || continue
+      base="$(basename "$svc")"
+      [ "$base" = "org.kde.KSplash.service" ] && continue
+      ln -s "$svc" "$out/usr/share/dbus-1/services/$base"
+    done
+    cat > "$out/usr/share/waycompose/dbus-1/services/org.kde.KSplash.service" <<'EOF'
+    [D-BUS Service]
+    Name=org.kde.KSplash
+    Exec=/bin/true
+    SystemdService=plasma-ksplash.service
+    EOF
+    ln -s /dev/null "$out/etc/systemd/user/plasma-ksplash.service"
+    cat > "$out/etc/xdg/ksplashrc" <<'EOF'
+    [KSplash]
+    Engine=none
+    Theme=None
+    EOF
     cat > "$out/etc/xdg/xdg-desktop-portal/kde-portals.conf" <<'EOF'
     [preferred]
     default=kde
@@ -578,25 +1135,295 @@ let
     # PATH with Nixpkgs' defaultPathNormal (only systemd/bin) and unsets
     # XDG_SEAT/XDG_VTNR/XDG_SESSION_*. Restore them for all user units and
     # transient scopes (e.g. KIO launching dolphin/systemsettings from Plasma).
-    cat > "$out/etc/systemd/user.conf" <<'EOF'
+    source ${plasmaEnv}/env.sh
+
+    resolve_unwrapped() {
+      local bin="$1"
+      local dir base unwrapped
+      dir="$(dirname "$bin")"
+      base="$(basename "$bin")"
+      unwrapped="$dir/.$base-wrapped"
+      if [ -x "$unwrapped" ]; then
+        printf '%s' "$unwrapped"
+      else
+        printf '%s' "$bin"
+      fi
+    }
+
+    KWIN_BIN="$(resolve_unwrapped "${guestApps.kdePackages.kwin}/bin/kwin_wayland")"
+    KACTIVITYMANAGERD_BIN="$(resolve_unwrapped "${guestApps.kdePackages.kactivitymanagerd}/libexec/kactivitymanagerd")"
+    KDED_BIN="$(resolve_unwrapped "${guestApps.kdePackages.kded}/bin/kded6")"
+    PLASMASHELL_BIN="$(resolve_unwrapped "${guestApps.kdePackages.plasma-workspace}/bin/plasmashell")"
+    POWERDEVIL_BIN="$(resolve_unwrapped "${guestApps.kdePackages.powerdevil}/libexec/org_kde_powerdevil")"
+    KBUILDSYCOCA_BIN="$(resolve_unwrapped "${guestApps.kdePackages.kservice}/bin/kbuildsycoca6")"
+
+    cat > "$out/usr/bin/wc-logind-session.mjs" <<'EOF'
+    import Gio from 'gi://Gio';
+    import GLib from 'gi://GLib';
+    import GLibUnix from 'gi://GLibUnix';
+
+    const [uidStr, outPath] = ARGV;
+    const uid = Number.parseInt(uidStr, 10);
+    const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
+    const params = new GLib.Variant('(uusssssussbssa(sv))', [
+      uid, 0, "waycompose", "wayland", "user", "KDE", "seat0",
+      0, "", "", false, "", "", [],
+    ]);
+    const [reply, outFdList] = bus.call_with_unix_fd_list_sync(
+      'org.freedesktop.login1',
+      '/org/freedesktop/login1',
+      'org.freedesktop.login1.Manager',
+      'CreateSession',
+      params,
+      new GLib.VariantType('(soshusub)'),
+      Gio.DBusCallFlags.NONE,
+      10000,
+      null,
+      null,
+    );
+    const sessionId = reply.get_child_value(0).get_string()[0];
+    GLib.file_set_contents(outPath, sessionId + "\n");
+    const loop = new GLib.MainLoop(null, false);
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, () => { loop.quit(); return false; });
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, () => { loop.quit(); return false; });
+    loop.run();
+    void outFdList;
+    EOF
+
+    cat > "$out/usr/bin/wc-systemd1-shim.mjs" <<'EOF'
+    import Gio from 'gi://Gio';
+    import GLib from 'gi://GLib';
+    import GLibUnix from 'gi://GLibUnix';
+
+    const readyPath = ARGV[0] || "";
+
+    const MANAGER_XML = `
+    <node>
+      <interface name="org.freedesktop.systemd1.Manager">
+        <method name="Subscribe"/>
+        <method name="Unsubscribe"/>
+        <method name="StartUnit">
+          <arg type="s" name="name" direction="in"/>
+          <arg type="s" name="mode" direction="in"/>
+          <arg type="o" name="job" direction="out"/>
+        </method>
+        <method name="StartTransientUnit">
+          <arg type="s" name="name" direction="in"/>
+          <arg type="s" name="mode" direction="in"/>
+          <arg type="a(sv)" name="properties" direction="in"/>
+          <arg type="a(sa(sv))" name="aux" direction="in"/>
+          <arg type="o" name="job" direction="out"/>
+        </method>
+        <method name="StopUnit">
+          <arg type="s" name="name" direction="in"/>
+          <arg type="s" name="mode" direction="in"/>
+          <arg type="o" name="job" direction="out"/>
+        </method>
+        <method name="KillUnit">
+          <arg type="s" name="name" direction="in"/>
+          <arg type="s" name="whom" direction="in"/>
+          <arg type="i" name="signal" direction="in"/>
+        </method>
+        <method name="GetUnit">
+          <arg type="s" name="name" direction="in"/>
+          <arg type="o" name="unit" direction="out"/>
+        </method>
+        <method name="LoadUnit">
+          <arg type="s" name="name" direction="in"/>
+          <arg type="o" name="unit" direction="out"/>
+        </method>
+        <method name="RefUnit">
+          <arg type="s" name="name" direction="in"/>
+        </method>
+        <method name="UnrefUnit">
+          <arg type="s" name="name" direction="in"/>
+        </method>
+        <method name="ResetFailed"/>
+        <method name="ResetFailedUnit">
+          <arg type="s" name="name" direction="in"/>
+        </method>
+        <signal name="JobRemoved">
+          <arg type="u" name="id"/>
+          <arg type="o" name="job"/>
+          <arg type="s" name="unit"/>
+          <arg type="s" name="result"/>
+        </signal>
+        <signal name="UnitRemoved">
+          <arg type="s" name="unit"/>
+          <arg type="o" name="path"/>
+        </signal>
+        <property name="Version" type="s" access="read"/>
+        <property name="SystemState" type="s" access="read"/>
+      </interface>
+    </node>`;
+
+    const UNIT_XML = `
+    <node>
+      <interface name="org.freedesktop.systemd1.Unit">
+        <property name="Id" type="s" access="read"/>
+        <property name="LoadState" type="s" access="read"/>
+        <property name="ActiveState" type="s" access="read"/>
+        <property name="SubState" type="s" access="read"/>
+      </interface>
+    </node>`;
+
+    const SCOPE_XML = `
+    <node>
+      <interface name="org.freedesktop.systemd1.Scope">
+        <method name="Abandon"/>
+      </interface>
+    </node>`;
+
+    function unitPathFromName(name) {
+      let out = "/org/freedesktop/systemd1/unit/";
+      for (let i = 0; i < name.length; i++) {
+        const c = name.charCodeAt(i);
+        const isAlnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if (isAlnum) out += name[i];
+        else out += "_" + c.toString(16).padStart(2, "0");
+      }
+      return out;
+    }
+
+    const bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
+    let nextJobId = 1;
+    const units = new Map();
+    let mgrExported = null;
+
+    function ensureUnit(name, active) {
+      let u = units.get(name);
+      if (u) {
+        u.active = active;
+        return u;
+      }
+      const path = unitPathFromName(name);
+      u = { name, path, active, exports: [] };
+      const unitObj = Gio.DBusExportedObject.wrapJSObject(UNIT_XML, {
+        get Id() { return u.name; },
+        get LoadState() { return "loaded"; },
+        get ActiveState() { return u.active ? "active" : "inactive"; },
+        get SubState() { return u.active ? "running" : "dead"; },
+      });
+      unitObj.export(bus, path);
+      u.exports.push(unitObj);
+      if (name.endsWith(".scope")) {
+        const scopeObj = Gio.DBusExportedObject.wrapJSObject(SCOPE_XML, {
+          Abandon() {},
+        });
+        scopeObj.export(bus, path);
+        u.exports.push(scopeObj);
+      }
+      units.set(name, u);
+      return u;
+    }
+
+    function emitJobDone(jobId, jobPath, unitName, removedPath) {
+      GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+        mgrExported.emit_signal(
+          "JobRemoved",
+          new GLib.Variant("(uoss)", [jobId, jobPath, unitName, "done"]),
+        );
+        if (removedPath) {
+          mgrExported.emit_signal(
+            "UnitRemoved",
+            new GLib.Variant("(so)", [unitName, removedPath]),
+          );
+        }
+        return GLib.SOURCE_REMOVE;
+      });
+    }
+
+    const mgrImpl = {
+      get Version() { return "258"; },
+      get SystemState() { return "running"; },
+      Subscribe() {},
+      Unsubscribe() {},
+      KillUnit(_name, _whom, _signal) {},
+      RefUnit(_name) {},
+      UnrefUnit(_name) {},
+      ResetFailed() {},
+      ResetFailedUnit(_name) {},
+      StartUnitAsync([name, _mode], invocation) {
+        ensureUnit(name, true);
+        const jobId = nextJobId++;
+        const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
+        invocation.return_value(new GLib.Variant("(o)", [jobPath]));
+        emitJobDone(jobId, jobPath, name, null);
+      },
+      StartTransientUnitAsync([name, _mode, _props, _aux], invocation) {
+        ensureUnit(name, true);
+        const jobId = nextJobId++;
+        const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
+        invocation.return_value(new GLib.Variant("(o)", [jobPath]));
+        emitJobDone(jobId, jobPath, name, null);
+      },
+      StopUnitAsync([name, _mode], invocation) {
+        const u = ensureUnit(name, false);
+        const jobId = nextJobId++;
+        const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
+        invocation.return_value(new GLib.Variant("(o)", [jobPath]));
+        emitJobDone(jobId, jobPath, name, u.path);
+      },
+      GetUnitAsync([name], invocation) {
+        const u = units.get(name);
+        if (!u || !u.active) {
+          invocation.return_dbus_error(
+            "org.freedesktop.systemd1.NoSuchUnit",
+            "Unit " + name + " not loaded.",
+          );
+          return;
+        }
+        invocation.return_value(new GLib.Variant("(o)", [u.path]));
+      },
+      LoadUnitAsync([name], invocation) {
+        const u = units.get(name);
+        const ensured = ensureUnit(name, u ? u.active : false);
+        invocation.return_value(new GLib.Variant("(o)", [ensured.path]));
+      },
+    };
+
+    mgrExported = Gio.DBusExportedObject.wrapJSObject(MANAGER_XML, mgrImpl);
+    mgrExported.export(bus, "/org/freedesktop/systemd1");
+
+    const loop = new GLib.MainLoop(null, false);
+    Gio.bus_own_name_on_connection(
+      bus,
+      "org.freedesktop.systemd1",
+      Gio.BusNameOwnerFlags.NONE,
+      () => {
+        if (readyPath) GLib.file_set_contents(readyPath, "ready\n");
+      },
+      () => {
+        loop.quit();
+      },
+    );
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, () => { loop.quit(); return false; });
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, () => { loop.quit(); return false; });
+    loop.run();
+    EOF
+
+    cat > "$out/etc/systemd/user.conf" <<EOF
     [Manager]
     DefaultEnvironment="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"
     DefaultEnvironment="CUPS_SERVER=/run/cups/cups.sock"
     DefaultEnvironment="PATH=${guestPath}"
     DefaultEnvironment="SHELL=/bin/bash"
     DefaultEnvironment="XDG_SEAT=seat0"
-    DefaultEnvironment="XDG_VTNR=1"
-    DefaultEnvironment="XDG_SESSION_ID=1"
+    DefaultEnvironment="XDG_VTNR=0"
     DefaultEnvironment="XDG_SESSION_CLASS=user"
     DefaultEnvironment="XDG_SESSION_TYPE=wayland"
     DefaultEnvironment="XDG_SESSION_DESKTOP=KDE"
     DefaultEnvironment="XDG_CURRENT_DESKTOP=KDE"
+    DefaultEnvironment="XDG_MENU_PREFIX=plasma-"
     DefaultEnvironment="QT_QPA_PLATFORM=wayland"
     DefaultEnvironment="QT_QPA_PLATFORMTHEME=kde"
-    DefaultEnvironment="QT_PLUGIN_PATH=${plasmaPluginPaths}"
-    DefaultEnvironment="QML_IMPORT_PATH=${plasmaQmlPaths}"
-    DefaultEnvironment="XDG_DATA_DIRS=/usr/share/waycompose:${plasmaDataDirs}:/usr/share"
-    DefaultEnvironment="XDG_CONFIG_DIRS=${plasmaConfigDirs}:/etc/xdg"
+    DefaultEnvironment="QT_PLUGIN_PATH=$PLASMA_PLUGIN_PATHS"
+    DefaultEnvironment="QML_IMPORT_PATH=$PLASMA_QML_PATHS"
+    DefaultEnvironment="QML2_IMPORT_PATH=$PLASMA_QML_PATHS"
+    DefaultEnvironment="QT_QML_IMPORT_PATH=$PLASMA_QML_PATHS"
+    DefaultEnvironment="NIXPKGS_QT6_QML_IMPORT_PATH=$PLASMA_QML_PATHS"
+    DefaultEnvironment="XDG_DATA_DIRS=/usr/share/waycompose:$PLASMA_DATA_DIRS:/usr/share"
+    DefaultEnvironment="XDG_CONFIG_DIRS=$PLASMA_CONFIG_DIRS:/etc/xdg"
     DefaultEnvironment="SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     DefaultEnvironment="SSL_CERT_DIR=/etc/ssl/certs"
@@ -704,21 +1531,35 @@ let
     [Unit]
     Description=Waycompose KDE Plasma 6 Desktop Session
     DefaultDependencies=no
-    Wants=basic.target dbus.socket dbus.service waycompose-pulse-env.service pipewire.service xwayland-satellite.service plasma-kwin_wayland.service graphical-session.target plasma-kactivitymanagerd.service plasma-kded6.service plasma-plasmashell.service
+    Wants=basic.target dbus.socket dbus.service waycompose-pulse-env.service pipewire.service xwayland-satellite.service plasma-ksycoca.service plasma-kwin_wayland.service graphical-session.target plasma-kactivitymanagerd.service plasma-kded6.service plasma-powerdevil.service plasma-plasmashell.service
     EOF
     cat > "$out/etc/systemd/user/waycompose-pulse-env.service" <<'EOF'
     [Unit]
-    Description=Propagate macOS PulseAudio Environment to systemd and D-Bus
+    Description=Propagate macOS Session Audio & Dictation Environment to systemd and D-Bus
     DefaultDependencies=no
     Requires=dbus.socket
     After=dbus.socket dbus.service
     Before=pipewire.service plasma-kwin_wayland.service plasma-kded6.service plasma-plasmashell.service
-    ConditionPathExists=%t/pulse/native
 
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c '${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; if [ -s /run/waycompose-session-id ]; then sid="$(${guestApps.coreutils}/bin/tr -d "\r\n" < /run/waycompose-session-id)"; if [ -n "$sid" ]; then vars+=("XDG_SESSION_ID=$sid" "XDG_SEAT=seat0" "XDG_VTNR=0"); fi; else vars+=("XDG_SESSION_ID=1" "XDG_SEAT=seat0" "XDG_VTNR=1"); fi; for k in WC_SESSION_ID WC_HOST_KWIN_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    EOF
+    cat > "$out/etc/systemd/user/plasma-ksycoca.service" <<EOF
+    [Unit]
+    Description=KDE Sycoca Cache Warmup (Incremental)
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service
+    Conflicts=shutdown.target
+    Before=shutdown.target
+
+    [Service]
+    Type=oneshot
+    StandardOutput=inherit
+    StandardError=inherit
+    ExecStart=@$KBUILDSYCOCA_BIN ${guestApps.kdePackages.kservice}/bin/kbuildsycoca6
     EOF
     cat > "$out/etc/systemd/user/pipewire.service" <<'EOF'
     [Unit]
@@ -729,13 +1570,14 @@ let
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
+    ConditionPathExists=!%t/.wc-host-pipewire
 
     [Service]
-    StandardOutput=inherit
-    StandardError=inherit
+    StandardOutput=append:%t/hl-pipewire.log
+    StandardError=append:%t/hl-pipewire.log
     Environment=PIPEWIRE_RUNTIME_DIR=%t
     ExecStartPre=${guestApps.bashInteractive}/bin/bash -c '${guestApps.coreutils}/bin/mkdir -p "%t"; ${guestApps.coreutils}/bin/rm -f "%t/pipewire-0" "%t/pipewire-0.lock" "%t/pipewire-0-manager" "%t/pipewire-0-manager.lock"'
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.pipewire}/bin/pipewire -c /etc/pipewire/pipewire.conf >"%t/hl-pipewire.log" 2>&1'
+    ExecStart=${guestApps.pipewire}/bin/pipewire -c /etc/pipewire/pipewire.conf
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=3s
@@ -750,43 +1592,50 @@ let
     Before=shutdown.target
 
     [Service]
-    StandardOutput=inherit
-    StandardError=inherit
+    StandardOutput=append:%t/hl-xwayland.log
+    StandardError=append:%t/hl-xwayland.log
     UnsetEnvironment=DISPLAY
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=RUST_LOG=info
     Environment=RUST_BACKTRACE=1
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c '${guestApps.coreutils}/bin/mkdir -p /tmp/.X11-unix; ${guestApps.coreutils}/bin/rm -f /tmp/.X11-unix/X0 /tmp/.X0-lock; i=0; while [ $i -lt 150 ]; do [ -S "%t/kwin-0" ] && { /bin/sleep 0.5; exit 0; }; /bin/sleep 0.1; i=$((i+1)); done; exit 1'
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.xwayland-satellite}/bin/xwayland-satellite :0 >"%t/hl-xwayland.log" 2>&1'
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c '${guestApps.coreutils}/bin/mkdir -p /tmp/.X11-unix; ${guestApps.coreutils}/bin/rm -f /tmp/.X11-unix/X0 /tmp/.X0-lock; i=0; while [ $i -lt 750 ]; do [ -S "%t/kwin-0" ] && exit 0; /bin/sleep 0.02; i=$((i+1)); done; exit 1'
+    ExecStart=${guestApps.xwayland-satellite}/bin/xwayland-satellite :0
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=3s
     EOF
-    cat > "$out/etc/systemd/user/plasma-kwin_wayland.service" <<'EOF'
+    cat > "$out/etc/systemd/user/plasma-kwin_wayland.service" <<EOF
     [Unit]
     Description=KDE KWin Wayland Compositor
     DefaultDependencies=no
     Requires=dbus.socket
-    After=dbus.socket dbus.service
+    After=dbus.socket dbus.service waycompose-pulse-env.service
     Conflicts=shutdown.target
     Before=shutdown.target
-    SuccessAction=exit
-    FailureAction=exit
 
     [Service]
-    StandardOutput=inherit
-    StandardError=inherit
-    Environment=WAYLAND_DISPLAY=/run/waycompose-host/wayland-0
+    Type=dbus
+    BusName=org.kde.KWin
+    TimeoutStartSec=30s
+    StandardOutput=append:%t/hl-kwin.log
+    StandardError=append:%t/hl-kwin.log
     Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
     Environment=KWIN_RENDER_NODES=/dev/dri/renderD128
     Environment=XCURSOR_THEME=breeze_cursors
     Environment=XCURSOR_SIZE=24
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.kdePackages.kwin}/bin/kwin_wayland --wayland-display /run/waycompose-host/wayland-0 --socket kwin-0 --width 1280 --height 800 --no-lockscreen --no-global-shortcuts 2>"%t/hl-kwin.log"'
+    ExecStart=@$KWIN_BIN ${guestApps.kdePackages.kwin}/bin/kwin_wayland --drm --socket kwin-0 --no-lockscreen --no-global-shortcuts
+    ExecStopPost=/usr/bin/waycompose-kde-logout
     Restart=no
     TimeoutStopSec=3s
     EOF
-    cat > "$out/etc/systemd/user/plasma-kactivitymanagerd.service" <<'EOF'
+    cat > "$out/usr/share/waycompose/kwin-wayland-backend.conf" <<EOF
+    [Service]
+    Environment=WAYLAND_DISPLAY=/run/waycompose-host/wayland-0
+    ExecStart=
+    ExecStart=@$KWIN_BIN ${guestApps.kdePackages.kwin}/bin/kwin_wayland --wayland-display /run/waycompose-host/wayland-0 --socket kwin-0 --width 1280 --height 800 --no-lockscreen --no-global-shortcuts
+    EOF
+    cat > "$out/etc/systemd/user/plasma-kactivitymanagerd.service" <<EOF
     [Unit]
     Description=KDE Activity Manager Daemon
     DefaultDependencies=no
@@ -797,50 +1646,79 @@ let
     Before=shutdown.target
 
     [Service]
-    StandardOutput=inherit
-    StandardError=inherit
+    Type=dbus
+    BusName=org.kde.ActivityManager
+    StandardOutput=append:%t/hl-kactivitymanagerd.log
+    StandardError=append:%t/hl-kactivitymanagerd.log
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=QT_QPA_PLATFORM=wayland
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 150 ]; do [ -S "%t/kwin-0" ] && exit 0; /bin/sleep 0.1; i=$((i+1)); done; exit 1'
-    ExecStart=${guestApps.kdePackages.kactivitymanagerd}/libexec/kactivitymanagerd
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 750 ]; do [ -S "%t/kwin-0" ] && exit 0; /bin/sleep 0.02; i=\$((i+1)); done; exit 1'
+    ExecStart=@$KACTIVITYMANAGERD_BIN ${guestApps.kdePackages.kactivitymanagerd}/libexec/kactivitymanagerd
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=3s
     EOF
-    cat > "$out/etc/systemd/user/plasma-kded6.service" <<'EOF'
+    cat > "$out/etc/systemd/user/plasma-kded6.service" <<EOF
     [Unit]
     Description=KDE Daemon 6
     DefaultDependencies=no
     Requires=dbus.socket
-    After=dbus.socket dbus.service plasma-kwin_wayland.service
+    After=dbus.socket dbus.service waycompose-pulse-env.service plasma-ksycoca.service plasma-kwin_wayland.service
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
 
     [Service]
-    StandardOutput=inherit
-    StandardError=inherit
+    StandardOutput=append:%t/hl-kded6.log
+    StandardError=append:%t/hl-kded6.log
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 150 ]; do [ -S "%t/kwin-0" ] && exit 0; /bin/sleep 0.1; i=$((i+1)); done; exit 1'
-    ExecStart=${guestApps.kdePackages.kded}/bin/kded6
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 750 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && exit 0; /bin/sleep 0.02; i=\$((i+1)); done; exit 0'
+    ExecStart=@$KDED_BIN ${guestApps.kdePackages.kded}/bin/kded6
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=3s
     EOF
-    cat > "$out/etc/systemd/user/plasma-plasmashell.service" <<'EOF'
+    cat > "$out/etc/systemd/user/plasma-powerdevil.service" <<EOF
     [Unit]
-    Description=KDE Plasma 6 Desktop Shell
+    Description=KDE PowerDevil (macOS Display Brightness Controller)
     DefaultDependencies=no
     Requires=dbus.socket
-    After=dbus.socket dbus.service plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service
+    After=dbus.socket dbus.service plasma-kwin_wayland.service plasma-kded6.service
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
 
     [Service]
-    StandardOutput=inherit
-    StandardError=inherit
+    Type=dbus
+    BusName=org.kde.Solid.PowerManagement
+    StandardOutput=append:%t/hl-powerdevil.log
+    StandardError=append:%t/hl-powerdevil.log
+    Environment=WAYLAND_DISPLAY=kwin-0
+    Environment=QT_QPA_PLATFORM=wayland
+    Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 750 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && exit 0; /bin/sleep 0.02; i=\$((i+1)); done; exit 0'
+    ExecStart=@$POWERDEVIL_BIN ${guestApps.kdePackages.powerdevil}/libexec/org_kde_powerdevil
+    Restart=on-failure
+    RestartSec=1s
+    TimeoutStopSec=3s
+    EOF
+    cat > "$out/etc/systemd/user/plasma-plasmashell.service" <<EOF
+    [Unit]
+    Description=KDE Plasma 6 Desktop Shell
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service waycompose-pulse-env.service plasma-ksycoca.service plasma-kwin_wayland.service plasma-kactivitymanagerd.service plasma-kded6.service
+    PartOf=plasma-kwin_wayland.service
+    Conflicts=shutdown.target
+    Before=shutdown.target
+
+    [Service]
+    Type=dbus
+    BusName=org.kde.plasmashell
+    TimeoutStartSec=45s
+    StandardOutput=append:%t/hl-plasmashell.log
+    StandardError=append:%t/hl-plasmashell.log
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=DISPLAY=:0
     Environment=QT_QPA_PLATFORM=wayland
@@ -851,8 +1729,8 @@ let
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
     Environment=SHELL=/bin/bash
     Environment="PATH=${guestPath}"
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 200 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.systemd}/bin/systemctl --user set-environment XDG_RUNTIME_DIR=%t WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=kde XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE XDG_SESSION_TYPE=wayland XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock CUPS_SERVER=/run/cups/cups.sock SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt SSL_CERT_DIR=/etc/ssl/certs TZDIR=/usr/share/zoneinfo "QT_PLUGIN_PATH=${plasmaPluginPaths}" "QML_IMPORT_PATH=${plasmaQmlPaths}" "XDG_DATA_DIRS=/usr/share/waycompose:${plasmaDataDirs}:/usr/share" "XDG_CONFIG_DIRS=${plasmaConfigDirs}:/etc/xdg" "GST_PLUGIN_SYSTEM_PATH_1_0=${gstPluginPath}" "TESSDATA_PREFIX=${tesseractEng}/share/tessdata" "PATH=${guestPath}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd XDG_RUNTIME_DIR=%t WAYLAND_DISPLAY=kwin-0 DISPLAY=:0 QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=kde XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE XDG_SESSION_TYPE=wayland XDG_MENU_PREFIX=plasma- SHELL=/bin/bash HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock CUPS_SERVER=/run/cups/cups.sock SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt SSL_CERT_DIR=/etc/ssl/certs TZDIR=/usr/share/zoneinfo "QT_PLUGIN_PATH=${plasmaPluginPaths}" "QML_IMPORT_PATH=${plasmaQmlPaths}" "XDG_DATA_DIRS=/usr/share/waycompose:${plasmaDataDirs}:/usr/share" "XDG_CONFIG_DIRS=${plasmaConfigDirs}:/etc/xdg" "GST_PLUGIN_SYSTEM_PATH_1_0=${gstPluginPath}" "TESSDATA_PREFIX=${tesseractEng}/share/tessdata" "PATH=${guestPath}" || true; if [ -n "$USER" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "USER=$USER" "LOGNAME=$USER" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "USER=$USER" "LOGNAME=$USER" || true; fi; if [ -n "$TZ" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "TZ=$TZ" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "TZ=$TZ" || true; fi; if [ -d "%t/pulse" ]; then ${guestApps.systemd}/bin/systemctl --user set-environment "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie" || true; fi; i=0; while [ $i -lt 100 ]; do out=$(${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.ActivityManager 2>/dev/null || true); case "$out" in *"boolean true"*) break;; esac; /bin/sleep 0.1; i=$((i+1)); done; ${guestApps.kdePackages.kservice}/bin/kbuildsycoca6 --noincremental || true'
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'exec ${guestApps.kdePackages.plasma-workspace}/bin/plasmashell --no-respawn 2>"%t/hl-plasmashell.log"'
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 1000 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && break; /bin/sleep 0.02; i=\$((i+1)); done; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY USER LOGNAME TZ || true'
+    ExecStart=@$PLASMASHELL_BIN ${guestApps.kdePackages.plasma-workspace}/bin/plasmashell --no-respawn
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=3s
@@ -1027,20 +1905,23 @@ let
 
   # Static configuration consumed by the native Rust `wc-dsl-launch` binary in
   # `wc-hl-container-runner` mode (zero Bash wrapper or PATH collision).
-  kdeContainerConf = pkgs.writeText "kde-container.conf" ''
+  kdeContainerConf = pkgs.runCommand "kde-container.conf" { preferLocalBuild = true; } ''
+    source ${plasmaEnv}/env.sh
+    cat > "$out" <<EOF
     hl_bin=${hl}/bin/hl
     sysroot=${desktopSysroot}
     trampoline_bin=${hlContainerTools}/bin/wc-elf-trampoline
     guest_path=${guestPath}
-    plasma_data_dirs=${plasmaDataDirs}
-    plasma_config_dirs=${plasmaConfigDirs}
-    plasma_plugin_paths=${plasmaPluginPaths}
-    plasma_qml_paths=${plasmaQmlPaths}
-    plasma_icon_dirs=${plasmaIconDirs}
+    plasma_data_dirs=$PLASMA_DATA_DIRS
+    plasma_config_dirs=$PLASMA_CONFIG_DIRS
+    plasma_plugin_paths=$PLASMA_PLUGIN_PATHS
+    plasma_qml_paths=$PLASMA_QML_PATHS
+    plasma_icon_dirs=$PLASMA_ICON_DIRS
     xkb_config_root=${guestApps.xkeyboard_config}/share/X11/xkb
     spa_plugin_dir=${guestApps.pipewire}/lib/spa-0.2
     pipewire_module_dir=${guestApps.pipewire}/lib/pipewire-0.3
     native_terminfo_dir=${native.ncurses}/share/terminfo
+    EOF
   '';
 
   # Reusable container box runner: connects each `hl` process to the container's
@@ -1102,7 +1983,9 @@ let
 
   # Static configuration consumed by the native Rust `wc-dsl-launch` binary so
   # standalone CLI entry points execute directly with zero Bash or Perl scripts.
-  hostRunnerConf = pkgs.writeText "host-runner.conf" ''
+  hostRunnerConf = pkgs.runCommand "host-runner.conf" { preferLocalBuild = true; } ''
+    source ${plasmaEnv}/env.sh
+    cat > "$out" <<EOF
     hl_bin=${hl}/bin/hl
     sysroot=${desktopSysroot}
     trampoline_bin=${hlContainerTools}/bin/wc-elf-trampoline
@@ -1111,15 +1994,16 @@ let
     linux_btop=${guestApps.btop}/bin/btop
     guest_coreutils_env=${guestApps.coreutils}/bin/env
     guest_path=${guestCliBinPath}:${plasmaBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin
-    plasma_data_dirs=${plasmaDataDirs}
-    plasma_config_dirs=${plasmaConfigDirs}
-    plasma_plugin_paths=${plasmaPluginPaths}
-    plasma_qml_paths=${plasmaQmlPaths}
-    plasma_icon_dirs=${plasmaIconDirs}
+    plasma_data_dirs=$PLASMA_DATA_DIRS
+    plasma_config_dirs=$PLASMA_CONFIG_DIRS
+    plasma_plugin_paths=$PLASMA_PLUGIN_PATHS
+    plasma_qml_paths=$PLASMA_QML_PATHS
+    plasma_icon_dirs=$PLASMA_ICON_DIRS
     xkb_config_root=${guestApps.xkeyboard_config}/share/X11/xkb
     spa_plugin_dir=${guestApps.pipewire}/lib/spa-0.2
     pipewire_module_dir=${guestApps.pipewire}/lib/pipewire-0.3
     native_terminfo_dir=${native.ncurses}/share/terminfo
+    EOF
   '';
 
   # Uncontained host runner for standalone CLI tools (darwin-subsystem-linux-bash, htop, btop):
@@ -1569,16 +2453,51 @@ let
         exec ${hostRunner}/bin/wc-dsl-launch --cmd "$@"
       fi
 
-      ${sessionServices}/bin/wc-macos-session-services --ensure
-      ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+      [[ -f "$session/ready" ]] || ${sessionServices}/bin/wc-macos-session-services --ensure
+      [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
       user=$(id -un)
+      kwin_backend="''${WC_KWIN_BACKEND:-drm}"
+      case "$kwin_backend" in
+        drm|wayland) ;;
+        *)
+          echo "darwin-subsystem-linux-desktop: invalid WC_KWIN_BACKEND='$kwin_backend' (expected 'drm' or 'wayland')" >&2
+          exit 2
+          ;;
+      esac
+      export WC_KWIN_BACKEND="$kwin_backend"
+      kde_res="''${HL_KDE_RES:-1280x800}"
       kde_root="$session/kde"
       kde_runtime="$kde_root/runtime"
       mgr_sock="$kde_runtime/wc-hl-desktop.mgr.sock"
       bridge_sock="$kde_runtime/kwin-window-bridge.sock"
+      wc_session_id="waycompose-kde-$$"
+      export WC_SESSION_ID="$wc_session_id"
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
-      mkdir -p "$kde_root"/{run/dbus,run/cups,tmp,shm,runtime,var/lib,binfmt}
-      chmod 700 "$kde_runtime" 2>/dev/null || true
+      mkdir -p "$kde_root"/{run/dbus,run/cups,tmp,shm,runtime,var/lib,binfmt} \
+               "$kde_runtime/dictation-api" \
+               "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d" \
+               "$kde_runtime/systemd/user/plasma-powerdevil.service.d" \
+               "$kde_runtime/systemd/user/plasma-plasmashell.service.d"
+      chmod 700 "$kde_runtime" "$kde_runtime/dictation-api" 2>/dev/null || true
+      rm -f "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d/05-waycompose-session.conf" \
+            "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d/10-waycompose-backend.conf" \
+            "$kde_runtime/systemd/user/plasma-powerdevil.service.d/05-waycompose-session.conf" \
+            "$kde_runtime/systemd/user/plasma-plasmashell.service.d/05-waycompose-session.conf"
+      if [[ "$kwin_backend" == "wayland" ]]; then
+        cat "${desktopSysroot}/usr/share/waycompose/kwin-wayland-backend.conf" \
+          > "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d/10-waycompose-backend.conf"
+        for d in \
+          "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d" \
+          "$kde_runtime/systemd/user/plasma-powerdevil.service.d" \
+          "$kde_runtime/systemd/user/plasma-plasmashell.service.d"; do
+          cat > "$d/05-waycompose-session.conf" <<'EOF'
+      [Service]
+      Environment=XDG_SESSION_ID=1
+      Environment=XDG_SEAT=seat0
+      Environment=XDG_VTNR=1
+      EOF
+        done
+      fi
       # Enable the unmodified-KWin waycompose-window-bridge JS script in kwinrc.
       if [[ ! -f "$HOME/.config/kwinrc" ]]; then
         printf '[Plugins]\nwaycompose-window-bridgeEnabled=true\n' > "$HOME/.config/kwinrc"
@@ -1598,18 +2517,32 @@ let
         rm -f "$appletsrc" "$shellrc" "$HOME/.cache"/ksycoca6_*
       fi
       rm -f "$mgr_sock" "$bridge_sock" \
+            "$kde_root/run/waycompose-session-id" \
+            "$kde_root/run/waycompose-systemd1-ready" \
             "$kde_root/run/dbus/system_bus_socket" \
+            "$kde_root/run/dbus/.hw-dbus-ready" \
             "$kde_root/run/cups/cups.sock" \
+            "$kde_root/run/dictation-focus.sock" \
             "$kde_runtime/bus" \
             "$kde_runtime/kwin-0" "$kde_runtime/kwin-0.lock" \
+            "$kde_runtime/.wc-host-pipewire" \
+            "$kde_runtime"/hl-*.log \
             "$kde_runtime/pipewire-0" "$kde_runtime/pipewire-0.lock" \
             "$kde_runtime/pipewire-0-manager" "$kde_runtime/pipewire-0-manager.lock" \
             "$kde_root/tmp/.X11-unix/X0" "$kde_root/tmp/.X0-lock"
-      mgr_args=(--socket "$mgr_sock" --name desktop)
+      mgr_args=(--socket "$mgr_sock" --name desktop --reserve-vpid1)
       if [[ "''${HL_DISABLE_MACOS_APPS:-0}" != "1" ]]; then
         mgr_args+=(
           --sync-macos-apps "$HOME/.local/share"
           --launcher-bin /usr/bin/wc-macos-app-launch
+        )
+      fi
+      if [[ "$kwin_backend" == "drm" && -S "$session/wayland-0" ]]; then
+        mgr_args+=(
+          --kms-wayland-socket "$session/wayland-0"
+          --kms-size "$kde_res"
+          --kms-title "Waycompose KDE Plasma"
+          --kms-app-id "org.waycompose.kwin"
         )
       fi
       ${hlContainerTools}/bin/wc-hl-manager "''${mgr_args[@]}" >"$kde_root/hl-manager.log" 2>&1 &
@@ -1617,12 +2550,27 @@ let
       echo "$mgr_pid" > "$kde_root/wc-hl-desktop.mgr.pid"
       bridge_pid=
       sysdbus_pid=
+      systemd1_pid=
+      logind_pid=
+      session_leader_pid=
       hw_dbus_pid=
       child_pid=
       cleanup() {
         local status=$?
         set +e
         trap - EXIT INT TERM
+        # Notify wc-macos-window-bridge of session logout so session-launched
+        # macOS apps tagged with WC_SESSION_ID are cleaned up before teardown.
+        if [[ -S "$bridge_sock" ]]; then
+          /usr/bin/perl -MIO::Socket::UNIX -e '
+            my ($sock, $sid) = @ARGV;
+            alarm 2;
+            my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock, Timeout => 2) or exit 0;
+            print $s qq({"cmd":"session_logout","session_id":"$sid"}\n);
+            my $_reply = <$s>;
+            close $s;
+          ' "$bridge_sock" "$wc_session_id" >/dev/null 2>&1 || true
+        fi
         # Unlink the session-scoped TCC helper socket early so wc-macos-hw-helper
         # exits immediately via kqueue EVFILT_VNODE.
         unlink "$kde_root/run/hw-sidecar.sock" 2>/dev/null || true
@@ -1635,7 +2583,7 @@ let
           kill -KILL "$child_pid" 2>/dev/null || true
         fi
         local p alive
-        local services=("$bridge_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid")
+        local services=("$bridge_pid" "$session_leader_pid" "$logind_pid" "$systemd1_pid" "$hw_dbus_pid" "$sysdbus_pid" "$mgr_pid")
         for p in "''${services[@]}"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null
         done
@@ -1664,13 +2612,28 @@ let
       trap cleanup EXIT
       trap 'exit 130' INT
       trap 'exit 143' TERM
-      for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; sleep 0.05; done
+      for _ in $(seq 1 250); do
+        [[ -S "$mgr_sock" ]] && break
+        kill -0 "$mgr_pid" 2>/dev/null || break
+        sleep 0.01
+      done
+      [[ -S "$mgr_sock" ]] || {
+        echo "darwin-subsystem-linux-desktop: manager socket unavailable, see $kde_root/hl-manager.log" >&2
+        exit 1
+      }
       unset DISPLAY
       export HL_CONTAINER_SOCKET="$mgr_sock"
       export WC_HL_COMPOSITOR_MODE=kwin
-      export SYSTEMD_UNIT_PATH="/etc/systemd/user"
+      export SYSTEMD_UNIT_PATH="/run/user/$uid/systemd/user:/etc/systemd/user"
       export USER="$user" LOGNAME="$user" SHELL=/bin/bash
-      export XDG_SEAT=seat0 XDG_VTNR=1 XDG_SESSION_ID=1
+      export XDG_SEAT=seat0
+      if [[ "$kwin_backend" == "drm" ]]; then
+        export XDG_VTNR=0
+        unset XDG_SESSION_ID WAYLAND_DISPLAY
+      else
+        export XDG_VTNR=1 XDG_SESSION_ID=1
+        export WAYLAND_DISPLAY="/run/waycompose-host/wayland-0"
+      fi
       export XDG_SESSION_CLASS=user XDG_SESSION_TYPE=wayland
       export XDG_SESSION_DESKTOP=KDE XDG_CURRENT_DESKTOP=KDE
       export XDG_MENU_PREFIX=plasma-
@@ -1678,13 +2641,20 @@ let
       export QT_WAYLAND_RECONNECT=1
       export XCURSOR_THEME=breeze_cursors XCURSOR_SIZE=24
       export GST_PLUGIN_SYSTEM_PATH_1_0="${gstPluginPath}"
-      export WAYLAND_DISPLAY="/run/waycompose-host/wayland-0"
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+      export DICTATION_API_HOME="/run/user/$uid/dictation-api"
       if [[ -d "$session/pulse" ]]; then
         export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
         export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
       else
         unset PULSE_SERVER PULSE_COOKIE
+      fi
+      if [[ -S "$session/pipewire-0" ]]; then
+        printf '1\n' > "$kde_runtime/.wc-host-pipewire"
+        export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
+        export PIPEWIRE_REMOTE="pipewire-0"
+      else
+        rm -f "$kde_runtime/.wc-host-pipewire"
       fi
       export WC_HL_PRIME="$session/wayland-0.prime"
       export WC_HL_RELAY="$session/sv-gpu.relay"
@@ -1692,6 +2662,9 @@ let
       export SV_BELL="/run/waycompose-host/sv-gpu.bell"
 
       # KDE's container system bus is isolated under $kde_root/run/dbus.
+      # Start system-dbus and wc-macos-hw-dbus in parallel with systemd --user so
+      # kwin_wayland boots immediately while hardware/system D-Bus settles in the
+      # background (plasma-kded6 and plasma-powerdevil wait for system_bus_socket).
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
       export CUPS_SERVER="/run/cups/cups.sock"
       mkdir -p "$kde_root/run/dbus" "$kde_root/run/cups"
@@ -1700,77 +2673,212 @@ let
         ${guestApps.dbus}/bin/dbus-daemon --config-file=/etc/dbus-1/system.conf \
         --nofork --nopidfile >"$kde_root/hl-system-dbus.log" 2>&1 &
       sysdbus_pid=$!
-      for _ in $(seq 1 100); do
-        [[ -S "$kde_root/run/dbus/system_bus_socket" ]] && break
-        kill -0 "$sysdbus_pid" 2>/dev/null || break
-        sleep 0.05
-      done
-      [[ -S "$kde_root/run/dbus/system_bus_socket" ]] || {
-        echo "darwin-subsystem-linux-desktop: system bus unavailable, see $kde_root/hl-system-dbus.log" >&2
-        exit 1
-      }
 
-      # Wait for bus names before kded6 and the tray initialize their proxies.
       # Sync the lightweight TCC sidecar .app into a stable Application Support
-      # path on macOS keyed on a semantic revision (never a Nix store path) so
-      # Location & Bluetooth grants persist across rebuilds.
-      hw_dbus_env=()
-      hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
-      if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
-        hw_helper_dir="$HOME/Library/Application Support/Waycompose"
-        hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
-        hw_helper_rev="hw-helper-v2"
-        hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
-        if [[ -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" && ! -f "$hw_helper_rev_file" ]]; then
-          mkdir -p "$hw_helper_dir"
-          printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
-        elif [[ ! -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" || "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
-          mkdir -p "$hw_helper_dir"
-          if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
-            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-            find "$hw_helper_app" -depth -delete
-          fi
-          cp -R "$hw_helper_src" "$hw_helper_app"
-          chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-          printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
-        fi
-        hw_dbus_env=(
-          "WC_HW_HELPER_APP=$hw_helper_app"
-          "WC_HW_HELPER_SOCKET=$kde_root/run/hw-sidecar.sock"
-        )
-      fi
+      # path on macOS and sign it with a persistent per-user local certificate
+      # (`signing.pem`) so designated requirements use `certificate root`/`certificate leaf`
+      # instead of ad-hoc `cdhash`, preserving TCC grants permanently across updates.
       hw_log="$kde_root/hl-hw-dbus.log"
       : > "$hw_log"
-      if [[ ''${#hw_dbus_env[@]} -gt 0 ]]; then
-        env "''${hw_dbus_env[@]}" \
+      (
+        trap - EXIT INT TERM
+        hw_dbus_env=(
+          "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
+        )
+        hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
+        if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
+          hw_helper_dir="$HOME/Library/Application Support/Waycompose"
+          hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
+          hw_helper_pem="$hw_helper_dir/signing.pem"
+          hw_helper_rev="hw-helper-v4"
+          hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
+          mkdir -p "$hw_helper_dir"
+          if [[ ! -s "$hw_helper_pem" ]]; then
+            hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
+            chmod 700 "$hw_helper_tmp_dir"
+            cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
+      [req]
+      distinguished_name = dn
+      x509_extensions = v3_codesign
+      prompt = no
+
+      [dn]
+      CN = Waycompose Local Code Signing
+
+      [v3_codesign]
+      basicConstraints = critical,CA:false
+      keyUsage = critical,digitalSignature
+      extendedKeyUsage = critical,codeSigning
+      OPENSSL_EOF
+            if /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -days 36500 \
+              -config "$hw_helper_tmp_dir/openssl.cnf" -extensions v3_codesign \
+              -keyout "$hw_helper_tmp_dir/key.pem" -out "$hw_helper_tmp_dir/cert.pem" >/dev/null 2>&1; then
+              (
+                umask 077
+                cat "$hw_helper_tmp_dir/key.pem" "$hw_helper_tmp_dir/cert.pem" > "$hw_helper_tmp_dir/signing.pem"
+                chmod 600 "$hw_helper_tmp_dir/signing.pem"
+                mv -f "$hw_helper_tmp_dir/signing.pem" "$hw_helper_pem"
+              )
+            else
+              echo "darwin-subsystem-linux-desktop: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
+            fi
+            rm -rf "$hw_helper_tmp_dir"
+          fi
+          hw_helper_needs_install=0
+          if [[ ! -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" ]]; then
+            hw_helper_needs_install=1
+          elif [[ "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
+            hw_helper_needs_install=1
+          elif ! grep -q 'NSCameraUsageDescription' "$hw_helper_app/Contents/Info.plist" 2>/dev/null; then
+            hw_helper_needs_install=1
+          else
+            hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+            if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+              hw_helper_needs_install=1
+            fi
+          fi
+          if [[ "$hw_helper_needs_install" == "1" ]]; then
+            if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
+              chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+              find "$hw_helper_app" -depth -delete
+            fi
+            cp -R "$hw_helper_src" "$hw_helper_app"
+            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+            if [[ -s "$hw_helper_pem" ]]; then
+              ${native.rcodesign}/bin/rcodesign sign --timestamp-url none --pem-file "$hw_helper_pem" "$hw_helper_app"
+              hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+              if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+                echo "darwin-subsystem-linux-desktop: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
+              else
+                printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+              fi
+            else
+              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+            fi
+          fi
+          hw_dbus_env+=(
+            "WC_HW_HELPER_APP=$hw_helper_app"
+            "WC_HW_HELPER_SOCKET=$kde_root/run/hw-sidecar.sock"
+          )
+        fi
+        for _ in $(seq 1 500); do
+          [[ -S "$kde_root/run/dbus/system_bus_socket" ]] && break
+          kill -0 "$sysdbus_pid" 2>/dev/null || exit 1
+          sleep 0.01
+        done
+        [[ -S "$kde_root/run/dbus/system_bus_socket" ]] || {
+          echo "darwin-subsystem-linux-desktop: system bus unavailable, see $kde_root/hl-system-dbus.log" >&2
+          exit 1
+        }
+        hw_dbus_args=(
+          --system-bus "$kde_root/run/dbus/system_bus_socket"
+          --cups-socket "$kde_root/run/cups/cups.sock"
+          --dictation-endpoint "$kde_runtime/dictation-api"
+          --dictation-session-bus "$kde_runtime/bus"
+          --dictation-focus-socket "$kde_root/run/dictation-focus.sock"
+        )
+        if [[ "$kwin_backend" == "drm" ]]; then
+          hw_dbus_args+=(--no-login1 --upower-stub)
+        fi
+        exec env "''${hw_dbus_env[@]}" \
           ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$kde_root/run/dbus/system_bus_socket" \
-          --cups-socket "$kde_root/run/cups/cups.sock" >"$hw_log" 2>&1 &
-      else
-        ${hlContainerTools}/bin/wc-macos-hw-dbus \
-          --system-bus "$kde_root/run/dbus/system_bus_socket" \
-          --cups-socket "$kde_root/run/cups/cups.sock" >"$hw_log" 2>&1 &
-      fi
+          "''${hw_dbus_args[@]}"
+      ) >"$hw_log" 2>&1 &
       hw_dbus_pid=$!
-      for _ in $(seq 1 100); do
-        grep -qx ready "$hw_log" && break
-        kill -0 "$hw_dbus_pid" 2>/dev/null || break
-        sleep 0.05
-      done
-      if ! grep -qx ready "$hw_log"; then
-        echo "darwin-subsystem-linux-desktop: hardware bridge unavailable, see $hw_log" >&2
+
+      # In native DRM/KMS mode, bring up the lightweight org.freedesktop.systemd1
+      # responder, real systemd-logind, and an active seat0 session leader
+      # (CanGraphical=yes, CanTTY=no) before starting systemd --user so
+      # kwin_wayland --drm can call TakeControl / TakeDevice on card0 + evdev.
+      if [[ "$kwin_backend" == "drm" ]]; then
+        for _ in $(seq 1 500); do
+          [[ -S "$kde_root/run/dbus/system_bus_socket" ]] && break
+          kill -0 "$sysdbus_pid" 2>/dev/null || break
+          sleep 0.01
+        done
+        [[ -S "$kde_root/run/dbus/system_bus_socket" ]] || {
+          echo "darwin-subsystem-linux-desktop: system bus unavailable, see $kde_root/hl-system-dbus.log" >&2
+          exit 1
+        }
+
+        rm -f "$kde_root/run/waycompose-systemd1-ready" "$kde_root/run/waycompose-session-id"
+        HL_VIRTUAL_ROOT=1 GI_TYPELIB_PATH="${gjsTypelibPath}" \
+          ${containerRunner}/bin/wc-hl-container-runner "$session" \
+          ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
+          /run/waycompose-systemd1-ready \
+          >"$kde_root/hl-systemd1.log" 2>&1 &
+        systemd1_pid=$!
+        for _ in $(seq 1 200); do
+          [[ -f "$kde_root/run/waycompose-systemd1-ready" ]] && break
+          kill -0 "$systemd1_pid" 2>/dev/null || break
+          sleep 0.02
+        done
+
+        HL_VIRTUAL_ROOT=1 ${containerRunner}/bin/wc-hl-container-runner "$session" \
+          ${guestApps.systemd}/lib/systemd/systemd-logind \
+          >"$kde_root/hl-logind.log" 2>&1 &
+        logind_pid=$!
+
+        for _ in $(seq 1 200); do
+          if HL_VIRTUAL_ROOT=1 ${containerRunner}/bin/wc-hl-container-runner "$session" \
+              ${guestApps.systemd}/bin/busctl --system status org.freedesktop.login1 \
+              >/dev/null 2>&1; then
+            break
+          fi
+          kill -0 "$logind_pid" 2>/dev/null || break
+          sleep 0.02
+        done
+
+        HL_VIRTUAL_ROOT=1 GI_TYPELIB_PATH="${gjsTypelibPath}" \
+          ${containerRunner}/bin/wc-hl-container-runner "$session" \
+          ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-logind-session.mjs \
+          "$uid" /run/waycompose-session-id \
+          >"$kde_root/hl-session-leader.log" 2>&1 &
+        session_leader_pid=$!
+        for _ in $(seq 1 200); do
+          [[ -s "$kde_root/run/waycompose-session-id" ]] && break
+          kill -0 "$session_leader_pid" 2>/dev/null || break
+          sleep 0.02
+        done
+        if [[ -s "$kde_root/run/waycompose-session-id" ]]; then
+          export XDG_SESSION_ID="$(tr -d '\r\n' < "$kde_root/run/waycompose-session-id")"
+          export XDG_SEAT=seat0
+          export XDG_VTNR=0
+          for d in \
+            "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d" \
+            "$kde_runtime/systemd/user/plasma-powerdevil.service.d" \
+            "$kde_runtime/systemd/user/plasma-plasmashell.service.d"; do
+            cat > "$d/05-waycompose-session.conf" <<EOF
+      [Service]
+      Environment=XDG_SESSION_ID=$XDG_SESSION_ID
+      Environment=XDG_SEAT=seat0
+      Environment=XDG_VTNR=0
+      EOF
+          done
+        else
+          echo "darwin-subsystem-linux-desktop: warning: logind session registration failed, see $kde_root/hl-session-leader.log and $kde_root/hl-logind.log" >&2
+        fi
       fi
 
       # Background macOS window proxy bridge attaches once KWin exposes kwin-0,
       # and connects to KDE's isolated container session D-Bus for KWin's
       # waycompose-window-bridge JS script.
       (
-        for _ in $(seq 1 200); do [[ -S "$kde_runtime/kwin-0" ]] && break; sleep 0.1; done
+        trap - EXIT INT TERM
+        for _ in $(seq 1 1000); do [[ -S "$kde_runtime/kwin-0" ]] && break; sleep 0.02; done
         if [[ -S "$kde_runtime/kwin-0" ]]; then
-          exec env "WC_HW_SIDECAR_SOCKET=$kde_root/run/hw-sidecar.sock" \
+          bridge_extra_args=()
+          if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
+            bridge_extra_args+=(--dictation-focus-socket "$kde_root/run/dictation-focus.sock")
+          fi
+          exec env \
+            "WC_SESSION_ID=$wc_session_id" \
+            "WC_HW_SIDECAR_SOCKET=$kde_root/run/hw-sidecar.sock" \
+            "WC_DICTATION_FOCUS_SOCKET=$kde_root/run/dictation-focus.sock" \
             ${hlContainerTools}/bin/wc-macos-window-bridge \
             --session "$kde_runtime" --kwin-socket kwin-0 \
-            --bridge-socket "$bridge_sock" --dbus-socket "$kde_runtime/bus"
+            --bridge-socket "$bridge_sock" --dbus-socket "$kde_runtime/bus" \
+            "''${bridge_extra_args[@]}"
         fi
       ) >"$kde_root/hl-window-bridge.log" 2>&1 &
       bridge_pid=$!
@@ -1782,10 +2890,15 @@ let
       guest_mgr_sock="/run/user/$uid/wc-hl-desktop.mgr.sock"
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
+        "WC_SESSION_ID=$wc_session_id"
+        "WC_HOST_KWIN_SOCKET=$kde_runtime/kwin-0"
+        "WC_HOLES_SOCKET=$session/wayland-0.holes"
+        "WC_CONTROL_SOCKET=$session/wayland-0.control"
         "SHELL=/bin/bash"
         "USER=$user"
         "LOGNAME=$user"
         "GST_PLUGIN_SYSTEM_PATH_1_0=${gstPluginPath}"
+        "DICTATION_API_HOME=/run/user/$uid/dictation-api"
       )
       if [[ -d "$session/pulse" ]]; then
         systemd_env_args+=(
@@ -1793,10 +2906,17 @@ let
           "PULSE_COOKIE=/run/user/$uid/pulse/cookie"
         )
       fi
-      # Reserve vpid 1 so unmodified systemd --user runs with PID > 1.
-      ${containerRunner}/bin/wc-hl-container-runner "$session" \
-        ${guestApps.systemd}/bin/systemctl --version >/dev/null
-      echo "Starting KDE Plasma 6 + KWin inside systemd --user session (seat0)..." >&2
+      if [[ -S "$session/pipewire-0" ]]; then
+        systemd_env_args+=(
+          "PIPEWIRE_RUNTIME_DIR=/run/user/$uid"
+          "PIPEWIRE_REMOTE=pipewire-0"
+        )
+      fi
+      if [[ "$kwin_backend" == "drm" ]]; then
+        echo "Starting KDE Plasma 6 + KWin (native Virtual KMS + systemd-logind seat0)..." >&2
+      else
+        echo "Starting KDE Plasma 6 + KWin inside systemd --user session (nested Wayland backend)..." >&2
+      fi
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${systemd_env_args[@]}" \
@@ -1818,6 +2938,12 @@ let
     cp ${hostRunnerConf} "$out/share/darwin-subsystem-linux/host-runner.conf"
     ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-desktop"
     ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-kwin"
+    cat > "$out/bin/darwin-subsystem-linux-kwin-wayland" <<EOF
+    #!${native.bashNonInteractive}/bin/bash
+    export WC_KWIN_BACKEND=wayland
+    exec "$out/bin/darwin-subsystem-linux-desktop" "\$@"
+    EOF
+    chmod +x "$out/bin/darwin-subsystem-linux-kwin-wayland"
     ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-bash"
     ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-htop"
     ln -s wc-dsl-launch "$out/bin/darwin-subsystem-linux-btop"
@@ -2613,8 +3739,8 @@ EOF
       fi
       trap - INT
 
-      ${sessionServices}/bin/wc-macos-session-services --ensure
-      ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
+      [[ -f "$session/ready" ]] || ${sessionServices}/bin/wc-macos-session-services --ensure
+      [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
 
       mkdir -p "$data_dir/misc/keystore" "$work"/{dev/socket,dev/__properties__,mnt,cache,acct,apex,linkerconfig,storage,metadata,tmp,run,sock,cg}
       chmod 700 "$data_dir/misc/keystore"

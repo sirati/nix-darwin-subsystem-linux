@@ -25130,7 +25130,9 @@ diff -ruN a/src/syscall_internal.h b/src/syscall_internal.h
  /* Spawn a native macOS Mach-O executable via posix_spawn(2), tear down this
   * process's Hypervisor.framework VM cleanly, wait for the child, and _exit
   * with its status.
-@@ -92,23 +175,33 @@
+@@ -90,25 +173,35 @@
+         "XKB_CONFIG_ROOT=", "TERMINFO_DIRS=", "XDG_DATA_DIRS=", "XDG_CONFIG_DIRS=",
+         "SV_DRM_NODE=", NULL
      };
 -    const char *host_search_path = NULL;
 -    for (int i = 0; i < envc && envp[i]; i++) {
@@ -29447,3 +29449,707 @@ diff --git a/src/syscall_net.c b/src/syscall_net.c
          if (ret < 0) {
              return received > 0 ? (int64_t)received : ret;
          }
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -1544,6 +1544,17 @@
+     return -LINUX_ECONNRESET;
+ }
+ 
++static int64_t netlink_handle_zero_recv(int host_fd, hl_open_file_t *description, int flags) {
++    struct pollfd pfd = { .fd = host_fd, .events = POLLIN, .revents = 0 };
++    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR))) {
++        (void)hl_container_netlink_recover_eof(description, host_fd);
++    } else if (flags & 0x02 /* MSG_PEEK */) {
++        char dummy;
++        (void)recv(host_fd, &dummy, 1, MSG_DONTWAIT);
++    }
++    return netlink_eof_errno(host_fd, description, flags);
++}
++
+ static int host_fd_is_msg_trunc_sock(int host_fd) {
+     int stype = 0;
+     socklen_t slen = sizeof(stype);
+@@ -1734,7 +1745,7 @@
+     }
+ 
+     if (ret == 0 && !(recv_msg_flags & MSG_TRUNC) && is_netlink)
+-        return netlink_eof_errno(host_fd, description, flags);
++        return netlink_handle_zero_recv(host_fd, description, flags);
+ 
+     /* Write back source address if requested */
+     if (src_gva && addrlen_gva && ret >= 0) {
+@@ -2286,6 +2297,9 @@
+     if (hl_wc_socket_seqpacket_of(description))
+         return hl_wc_socket_shutdown_pair(description, host_fd, how) < 0 ? linux_errno() : 0;
+ 
++    if (hl_container_is_netlink(description))
++        return 0;
++
+     /* Shutdown constants are identical on Linux and macOS */
+     if (shutdown(host_fd, how) < 0)
+         return linux_errno();
+@@ -2682,7 +2696,7 @@
+         ssize_t ret = recvmsg(host_fd, &msg, mac_flags);
+         if (ret < 0) return linux_errno();
+         if (ret == 0 && !(msg.msg_flags & MSG_TRUNC) && is_netlink)
+-            return netlink_eof_errno(host_fd, description, flags);
++            return netlink_handle_zero_recv(host_fd, description, flags);
+ 
+         /* Guest CMSG_FIRSTHDR must see controllen=0; msg_flags translated. */
+         uint64_t zero64 = 0;
+@@ -2747,7 +2761,7 @@
+     }
+     if (ret < 0) return linux_errno();
+     if (ret == 0 && !(msg.msg_flags & MSG_TRUNC) && is_netlink)
+-        return netlink_eof_errno(host_fd, description, flags);
++        return netlink_handle_zero_recv(host_fd, description, flags);
+     int record = seqpacket ? peer.pid != 0 : (is_dgram_passcred ? (ret >= 0) : (ret > 0));
+     if (passcred && record && is_dgram_passcred && !(flags & 2)) {
+         if (!hl_wc_socket_dgram_cred_pop(description, &peer)) {
+diff --git a/src/syscall_poll.c b/src/syscall_poll.c
+--- a/src/syscall_poll.c
++++ b/src/syscall_poll.c
+@@ -14,6 +14,7 @@
+ #include "fd_object.h"
+ #include "hl_socket.h"
+ #include "hl_seqpoll.h"
++#include "hl_container.h"
+ #include "syscall_internal.h"
+ #include "syscall_inotify.h"
+ #include "syscall_signal.h"
+@@ -31,6 +32,7 @@
+ #include <stdatomic.h>
+ #include <time.h>
+ #include <sys/event.h>
++#include <sys/ioctl.h>
+ #include <sys/stat.h>
+ #include <poll.h>
+ 
+@@ -195,6 +197,26 @@
+ 
+ #define PPOLL_SMALL_NFDS 8U
+ 
++static int poll_filter_netlink_hup(struct pollfd *host_fds, hl_fd_ref_t *refs,
++                                   uint32_t nfds, int *ret_inout) {
++    int recovered = 0;
++    if (*ret_inout <= 0) return 0;
++    for (uint32_t i = 0; i < nfds; i++) {
++        if (host_fds[i].fd < 0 || !(host_fds[i].revents & POLLHUP)) continue;
++        if (!refs[i].of || !hl_container_is_netlink(refs[i].of)) continue;
++        int avail = 0;
++        if (ioctl(host_fds[i].fd, FIONREAD, &avail) < 0) avail = 0;
++        if (avail <= 0) {
++            (void)hl_container_netlink_recover_eof(refs[i].of, host_fds[i].fd);
++            host_fds[i].revents &= (short)~(POLLHUP | POLLIN);
++            if (host_fds[i].revents == 0 && *ret_inout > 0)
++                --(*ret_inout);
++            recovered = 1;
++        }
++    }
++    return recovered;
++}
++
+ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+                               uint64_t timeout_gva, uint64_t sigmask_gva,
+                               hl_fd_ref_t *held_refs, uint16_t *held_slots,
+@@ -364,6 +386,8 @@
+              * hv_vcpu_destroy/create thrash on already-ready fds under high
+              * thread counts (e.g. 175-thread Android system_server). */
+             ret = poll(host_fds, nfds, 0);
++            if (ret > 0)
++                (void)poll_filter_netlink_hup(host_fds, held.refs, nfds, &ret);
+             if (ret > 0 || (ret < 0 && errno != EINTR))
+                 break;
+         }
+@@ -419,18 +443,24 @@
+             wake_fired = 1;
+         }
+ 
++        int nl_recovered = 0;
++        if (ret > 0) {
++            nl_recovered = poll_filter_netlink_hup(host_fds, held.refs, nfds, &ret);
++        }
++
+         if (ret == 0 && !force_immediate) {
+             if (poll_should_interrupt(lw_epoch)) {
+                 pure_wake = 1;
+                 break;
+             }
+-            if (wake_fired) {
++            if (wake_fired || nl_recovered) {
+                 if (timeout_ms > 0) {
+                     int64_t rem = deadline - hl_seqpoll_now();
+                     if (rem <= 0) break;
+                     host_timeout = (int)((rem + 999999LL) / 1000000LL);
+                 }
+-                continue;
++                if (timeout_ms != 0)
++                    continue;
+             }
+             if (timeout_ms < 0 && !added_wakeup)
+                 continue;
+@@ -463,6 +493,10 @@
+             continue;
+         }
+         uint16_t rev = (uint16_t)host_fds[i].revents;
++        if ((rev & POLLHUP) && host_fds[i].fd >= 0 &&
++            held.refs[i].of && hl_container_is_netlink(held.refs[i].of)) {
++            rev &= (uint16_t)~POLLHUP;
++        }
+         if ((rev & POLLPRI) &&
+             (suppress_pri[i] ||
+              (guest_fds[i].fd >= 0 &&
+@@ -1468,8 +1502,16 @@
+                     !epoll_tag_matches(tag, &inst->regs[gfd])) {
+                     kevents[i] = kevents[--nready]; i--; continue;
+                 }
+-                if (kevents[i].filter != EVFILT_VNODE) continue;
+                 epoll_reg_t *reg = &inst->regs[gfd];
++                if (kevents[i].filter == EVFILT_READ &&
++                    (kevents[i].flags & EV_EOF) && kevents[i].data == 0 &&
++                    reg->of && hl_container_is_netlink(reg->of) && reg->host_fd >= 0) {
++                    if (hl_container_netlink_recover_eof(reg->of, reg->host_fd) == 0) {
++                        (void)epoll_add_filters(kq_fd, gfd, reg, reg->events);
++                    }
++                    kevents[i] = kevents[--nready]; i--; continue;
++                }
++                if (kevents[i].filter != EVFILT_VNODE) continue;
+                 uint32_t logical = epoll_seqpacket_logical_events(reg);
+                 if (reg->events & LINUX_EPOLLET) logical &= ~reg->seq_et_reported;
+                 if (!logical) { kevents[i] = kevents[--nready]; i--; }
+@@ -1588,7 +1630,8 @@
+                     out[j].events |= lbits;
+                     out_seq_logical[j] |= lbits;
+                 }
+-                if (kevents[i].flags & EV_EOF) {
++                if ((kevents[i].flags & EV_EOF) &&
++                    !(reg->of && hl_container_is_netlink(reg->of))) {
+                     out[j].events |= LINUX_EPOLLHUP;
+                     if (kevents[i].filter == EVFILT_READ &&
+                         (reg->events & LINUX_EPOLLRDHUP))
+@@ -1617,7 +1660,8 @@
+                 out[nout].events |= lbits;
+                 out_seq_logical[nout] |= lbits;
+             }
+-            if (kevents[i].flags & EV_EOF) {
++            if ((kevents[i].flags & EV_EOF) &&
++                !(reg->of && hl_container_is_netlink(reg->of))) {
+                 out[nout].events |= LINUX_EPOLLHUP;
+                 if (kevents[i].filter == EVFILT_READ &&
+                     (reg->events & LINUX_EPOLLRDHUP))
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -35,6 +35,7 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <signal.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
+@@ -1439,6 +1440,7 @@
+     uint64_t dc_fault_addr = 0;
+     int deferred_signal_irq = 0;
+     int iter = 0;
++    int consecutive_unknown_exits = 0;
+     /* The watchdog is now OPT-IN and covers the main vCPU only: it fires when
+      * the guest runs `timeout_sec` seconds without a VM exit (a coarse hang
+      * detector). It is OFF by default (timeout_sec == 0) because it killed
+@@ -1545,6 +1547,9 @@
+             break;
+         }
+ 
++        if (vexit->reason != HV_EXIT_REASON_UNKNOWN)
++            consecutive_unknown_exits = 0;
++
+         if (vexit->reason == HV_EXIT_REASON_EXCEPTION) {
+             uint32_t ec = (vexit->exception.syndrome >> 26) & 0x3F;
+ 
+@@ -2530,6 +2535,62 @@
+              * mask the vtimer and continue. Without this, a pending vtimer
+              * would cause an "unexpected exit reason" crash. */
+             hv_vcpu_set_vtimer_mask(vcpu, true);
++        } else if (vexit->reason == HV_EXIT_REASON_UNKNOWN) {
++            /* macOS Hypervisor.framework (e.g. macOS 27.2.1 during signal or
++             * teardown races) can return HV_EXIT_REASON_UNKNOWN (0x3) instead
++             * of HV_EXIT_REASON_CANCELED. Handle teardown, stop requests, and
++             * pending signals cleanly, and retry bounded transient exits. */
++            if (watchdog && g_timed_out) {
++                continue;
++            }
++            if ((atomic_load(&exit_group_requested) || thread_seccomp_terminated())) {
++                exit_code = thread_seccomp_terminated() ? 128+LINUX_SIGSYS : atomic_load(&exit_group_code);
++                break;
++            }
++            if (gdb_stub_stop_requested()) {
++                if (verbose)
++                    fprintf(stderr, "%s: GDB stop request → entering "
++                            "GDB stop\n", prefix);
++                gdb_stub_handle_stop(GDB_STOP_SIGNAL, 0);
++                gdb_stub_sync_debug_regs(vcpu);
++                consecutive_unknown_exits = 0;
++                continue;
++            }
++            if (current_thread && current_thread->ptraced && !current_thread->ptrace_stopped &&
++                atomic_exchange(&current_thread->ptrace_interrupt, 0)) {
++                if (verbose)
++                    fprintf(stderr, "%s: ptrace interrupt → ptrace-stop\n",
++                            prefix);
++                int cont_sig = thread_ptrace_stop(current_thread, 5);
++                if (cont_sig > 0) signal_queue(cont_sig);
++            }
++            signal_check_timer();
++            if (signal_pending()) {
++                int sig_ret = deliver_canceled_signal(vcpu, g, &exit_code);
++                if (sig_ret == 2) deferred_signal_irq = 1;
++                if (sig_ret < 0)
++                    running = 0;
++                consecutive_unknown_exits = 0;
++                continue;
++            }
++            consecutive_unknown_exits++;
++            if (consecutive_unknown_exits <= 64) {
++                if (verbose)
++                    fprintf(stderr, "%s: transient HV_EXIT_REASON_UNKNOWN (%d/64), retrying\n",
++                            prefix, consecutive_unknown_exits);
++                sched_yield();
++                continue;
++            }
++            fprintf(stderr, "%s: repeated HV_EXIT_REASON_UNKNOWN (0x%x) after %d retries\n",
++                    prefix, vexit->reason, consecutive_unknown_exits);
++            {
++                char detail[64];
++                snprintf(detail, sizeof(detail),
++                         "exit reason 0x%x (repeated)", vexit->reason);
++                crash_report(vcpu, g, CRASH_UNEXPECTED_EXIT, detail);
++            }
++            exit_code = 128;
++            running = 0;
+         } else {
+             fprintf(stderr, "%s: unexpected exit reason 0x%x\n",
+                     prefix, vexit->reason);
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 2537623..1833f44 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -192,9 +192,11 @@ typedef struct {
+     int32_t guest_fd;
+     uint8_t abstract_name_len;
+     uint8_t peer_abstract_name_len;
+-    uint8_t pad[2];
++    uint8_t guest_path_hint_len;
++    uint8_t pad;
+     uint8_t abstract_name[107];
+     uint8_t peer_abstract_name[107];
++    char guest_path_hint[108];
+ } ipc_abstract_sock_t;
+ 
+ /* ---------- IPC I/O helpers ---------- */
+@@ -2285,7 +2287,8 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+                 guest_destroy(&g); return 1;
+             }
+             if (rec.guest_fd >= 0 && rec.guest_fd < FD_TABLE_SIZE &&
+-                rec.abstract_name_len <= 107 && rec.peer_abstract_name_len <= 107) {
++                rec.abstract_name_len <= 107 && rec.peer_abstract_name_len <= 107 &&
++                rec.guest_path_hint_len < sizeof(rec.guest_path_hint)) {
+                 pthread_mutex_lock(&fd_lock);
+                 hl_open_file_t *of = fd_table[rec.guest_fd].of;
+                 if (of) {
+@@ -2297,6 +2300,15 @@ int fork_child_main(int ipc_fd, int verbose, int timeout_sec) {
+                         memcpy(of->peer_abstract_name, rec.peer_abstract_name, rec.peer_abstract_name_len);
+                         of->peer_abstract_name_len = rec.peer_abstract_name_len;
+                     }
++                    if (rec.guest_path_hint_len > 0) {
++                        char *dup = malloc((size_t)rec.guest_path_hint_len + 1);
++                        if (dup) {
++                            memcpy(dup, rec.guest_path_hint, rec.guest_path_hint_len);
++                            dup[rec.guest_path_hint_len] = '\0';
++                            free(of->guest_path_hint);
++                            of->guest_path_hint = dup;
++                        }
++                    }
+                 }
+                 pthread_mutex_unlock(&fd_lock);
+             }
+@@ -4365,15 +4377,25 @@ static int64_t sys_clone_fork(hv_vcpu_t vcpu, guest_t *g, uint64_t flags,
+         for (int fd = 0; fd < FD_TABLE_SIZE; fd++) {
+             if (fd_table[fd].type != FD_SOCKET || !fd_table[fd].of) continue;
+             hl_open_file_t *of = fd_table[fd].of;
+-            if (of->abstract_name_len == 0 && of->peer_abstract_name_len == 0) continue;
++            size_t hlen = (of->guest_path_hint && of->guest_path_hint[0])
++                ? strlen(of->guest_path_hint) : 0;
++            if (hlen >= sizeof(abs_recs[0].guest_path_hint))
++                hlen = sizeof(abs_recs[0].guest_path_hint) - 1;
++            if (of->abstract_name_len == 0 && of->peer_abstract_name_len == 0 &&
++                hlen == 0) continue;
+             ipc_abstract_sock_t *r = &abs_recs[num_abs++];
+             r->guest_fd = fd;
+             r->abstract_name_len = of->abstract_name_len;
+             r->peer_abstract_name_len = of->peer_abstract_name_len;
++            r->guest_path_hint_len = (uint8_t)hlen;
+             if (r->abstract_name_len > 0)
+                 memcpy(r->abstract_name, of->abstract_name, r->abstract_name_len);
+             if (r->peer_abstract_name_len > 0)
+                 memcpy(r->peer_abstract_name, of->peer_abstract_name, r->peer_abstract_name_len);
++            if (hlen > 0) {
++                memcpy(r->guest_path_hint, of->guest_path_hint, hlen);
++                r->guest_path_hint[hlen] = '\0';
++            }
+         }
+         pthread_mutex_unlock(&fd_lock);
+         int aerr = ipc_write_all(ipc_sock, &num_abs, sizeof(num_abs));
+diff --git a/src/proc_emulation.c b/src/proc_emulation.c
+index 1f11ac5..7cc28d3 100644
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -1617,10 +1617,18 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
+             }
+         }
+         if (fcntl(host_fd, F_GETPATH, fdpath) < 0) { errno = ENOENT; return -1; }
+-        /* Map back into the guest namespace. musl's realpath() reads this,
+-         * so returning a host path handed the guest e.g. /Users/<name>/...
+-         * which then failed to reopen — and disclosed the host layout. */
+-        if (hl_vfs_mode() == HL_FS_ROOTED) {
++        /* Translate Darwin UNIX98 PTY slave paths (/dev/ttysNNN) to Linux
++         * /dev/pts/N so glibc ttyname() finds and verifies the slave node. */
++        if (strncmp(fdpath, "/dev/ttys", 9) == 0 &&
++            fdpath[9] >= '0' && fdpath[9] <= '9') {
++            char *p_end = NULL;
++            unsigned long ptn = strtoul(fdpath + 9, &p_end, 10);
++            if (p_end && *p_end == '\0' && ptn <= UINT32_MAX)
++                snprintf(fdpath, sizeof(fdpath), "/dev/pts/%lu", ptn);
++        } else if (hl_vfs_mode() == HL_FS_ROOTED) {
++            /* Map back into the guest namespace. musl's realpath() reads this,
++             * so returning a host path handed the guest e.g. /Users/<name>/...
++             * which then failed to reopen — and disclosed the host layout. */
+             char guestpath[LINUX_PATH_MAX];
+             if (hl_vfs_host_to_guest(fdpath, guestpath, sizeof(guestpath)) == 0)
+                 snprintf(fdpath, sizeof(fdpath), "%s", guestpath);
+diff --git a/src/syscall.c b/src/syscall.c
+index bf99eb1..8772f53 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -3149,6 +3149,10 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = 0;  /* Stub: process groups not meaningful */
+         break;
+     case SYS_setsid:
++        /* Create a real Darwin session when possible so a subsequent
++         * ioctl(pty_slave, TIOCSCTTY, 0) attaches the controlling terminal
++         * and enables shell job control (tcgetpgrp/tcsetpgrp). */
++        (void)setsid();
+         result = proc_get_pid();
+         break;
+ 
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index 7813ee5..0e80b2e 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -367,6 +367,12 @@ static dev_t host_chrdev_number(dev_t dev) {
+             return makedev(n >> 8, n & 255);
+         }
+     }
++    /* Darwin UNIX98 PTY slaves (/dev/ttysNNN) have major 16; map to Linux
++     * devpts UNIX98 slave majors 136..143 so glibc ttyname()/is_pty() match. */
++    if ((((unsigned int)dev >> 24) & 0xFFu) == 16u) {
++        unsigned int m = (unsigned int)dev & 0xFFFFFFu;
++        return makedev(136u + ((m >> 8) & 7u), m & 0xFFu);
++    }
+     return dev;
+ }
+ 
+diff --git a/src/syscall_io.c b/src/syscall_io.c
+index 820d7c2..efd0a02 100644
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -1635,12 +1635,24 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+     }
+ 
+     case LINUX_TIOCSPGRP: {
+-        /* Set foreground process group — stub (single-process model) */
++        /* Set foreground process group */
++        int32_t req_pgrp = 0;
++        if (guest_read(g, arg, &req_pgrp, sizeof(req_pgrp)) < 0)
++            return -LINUX_EFAULT;
++        if (isatty(host_fd) != 1)
++            return -LINUX_ENOTTY;
++        if (req_pgrp == (int32_t)proc_get_pid())
++            (void)tcsetpgrp(host_fd, getpgrp());
+         return 0;
+     }
+ 
+     case LINUX_TIOCSCTTY: {
+-        /* Acquire controlling terminal — stub */
++        /* Acquire controlling terminal on Darwin so tcgetpgrp/tcsetpgrp and
++         * interactive shell job control work inside PTY emulators. */
++        if (isatty(host_fd) != 1)
++            return -LINUX_ENOTTY;
++        if (ioctl(host_fd, TIOCSCTTY, (int)arg) < 0 && errno == ENOTTY)
++            return -LINUX_ENOTTY;
+         return 0;
+     }
+ 
+@@ -1671,6 +1683,16 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+         int avail = 0;
+         if (ioctl(host_fd, FIONREAD, &avail) < 0)
+             return linux_errno();
++        /* macOS Darwin's FIONREAD on /dev/ptmx master fds returns 0 even when
++         * slave output is buffered and readable, causing Qt/KDE KPtyDevice to
++         * treat every POLLIN as EOF and never read from the PTY. Probe with
++         * non-blocking poll(POLLIN) so buffered PTY data reports 4096 bytes
++         * while pure POLLHUP (EOF) still reports 0. */
++        if (avail == 0 && isatty(host_fd) == 1) {
++            struct pollfd pfd = { .fd = host_fd, .events = POLLIN, .revents = 0 };
++            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
++                avail = 4096;
++        }
+         int32_t val = (int32_t)avail;
+         if (guest_write(g, arg, &val, sizeof(val)) < 0)
+             return -LINUX_EFAULT;
+diff --git a/src/syscall_net.c b/src/syscall_net.c
+--- a/src/syscall_net.c
++++ b/src/syscall_net.c
+@@ -108,6 +108,7 @@
+ #define HL_LINUX_IPV6_DONTFRAG      62
+ #define HL_LINUX_IPV6_RECVTCLASS    66
+ #define HL_LINUX_IPV6_TCLASS        67
++#define HL_LINUX_MSG_ERRQUEUE       0x2000
+ #define HL_LINUX_MSG_WAITFORONE     0x10000
+ 
+ static int host_sock_is_ipv6(int host_fd) {
+@@ -1676,6 +1677,8 @@
+     if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
+     int host_fd = native_ref.host_fd;
+     hl_open_file_t *description __attribute__((unused)) = native_ref.of;
++    if (flags & HL_LINUX_MSG_ERRQUEUE)
++        return -LINUX_EAGAIN;
+     if (hl_wc_socket_seqpacket_of(description) && (flags & ~(0x20 | 0x40 | 0x100 | 0x40000000))) return -LINUX_EOPNOTSUPP;
+ 
+     struct iovec vectors[HL_GUEST_IOV_MAX]; int vector_count = 0;
+@@ -1906,14 +1909,17 @@
+         case HL_LINUX_IP_RECVTTL:   mac_optname = HL_DARWIN_IP_RECVTTL; break;
+         case HL_LINUX_IP_RECVTOS:   mac_optname = HL_DARWIN_IP_RECVTOS; break;
+         case LINUX_IP_MTU_DISCOVER: {
++            /* Do not enable IP_DONTFRAG on IP_MTU_DISCOVER: Darwin has no
++             * Linux MSG_ERRQUEUE ICMP feedback, so DF=1 can blackhole QUIC on
++             * <1500 MTU Wi-Fi/hotspot paths. Succeed as a safe no-op. */
+             int pmtu = 0;
+             if (optlen >= sizeof(int) && guest_read(g, optval_gva, &pmtu, sizeof(pmtu)) < 0)
+                 return -LINUX_EFAULT;
+-            int df = (pmtu == 2 || pmtu == 3) ? 1 : 0; /* IP_PMTUDISC_DO / PROBE */
+-            (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_DONTFRAG, &df, sizeof(df));
+             return 0;
+         }
+         case 11 /* IP_RECVERR */:   /* Never collide with Darwin IP_MULTICAST_LOOP (11) */
++            /* macOS has no Linux MSG_ERRQUEUE ICMP error queue. */
++            return -LINUX_ENOPROTOOPT;
+         case 19 /* IP_TRANSPARENT */:
+             return 0;
+         default: break;
+@@ -1929,16 +1935,17 @@
+         case HL_LINUX_IPV6_RECVTCLASS:   mac_optname = HL_DARWIN_IPV6_RECVTCLASS; break;
+         case HL_LINUX_IPV6_TCLASS:       mac_optname = HL_DARWIN_IPV6_TCLASS; break;
+         case 23 /* IPV6_MTU_DISCOVER */: {
+-            /* Never collide with Darwin IPV6_2292DSTOPTS (23 -> EPERM) */
++            /* Never collide with Darwin IPV6_2292DSTOPTS (23 -> EPERM).
++             * Keep as safe no-op without setting IPV6_DONTFRAG so QUIC does
++             * not hit a silent PMTUD blackhole without MSG_ERRQUEUE. */
+             int pmtu = 0;
+             if (optlen >= sizeof(int) && guest_read(g, optval_gva, &pmtu, sizeof(pmtu)) < 0)
+                 return -LINUX_EFAULT;
+-            int df = (pmtu == 2 || pmtu == 3) ? 1 : 0;
+-            (void)setsockopt(host_fd, IPPROTO_IPV6, HL_DARWIN_IPV6_DONTFRAG, &df, sizeof(df));
+             return 0;
+         }
+         case 25 /* IPV6_RECVERR */:      /* Never collide with Darwin IPV6_DONTFRAG */
+-            return 0;
++            /* macOS has no Linux MSG_ERRQUEUE ICMP error queue. */
++            return -LINUX_ENOPROTOOPT;
+         default: break;
+         }
+     } else if (level == LINUX_IPPROTO_UDP) {
+@@ -1958,17 +1965,44 @@
+ 
+     if (setsockopt(host_fd, mac_level, mac_optname, optval,
+                    (socklen_t)optlen) < 0) {
++        int orig_errno = errno;
++        /* On Darwin, SO_RCVBUF / SO_SNDBUF fails with ENOBUFS/EINVAL when the
++         * requested size exceeds kern.ipc.maxsockbuf, whereas Linux clamps
++         * silently. Retry progressively smaller sizes so QUIC/Firefox socket
++         * setup never fails. */
++        if (level == LINUX_SOL_SOCKET &&
++            (optname == LINUX_SO_RCVBUF || optname == LINUX_SO_SNDBUF) &&
++            optlen >= sizeof(int) &&
++            (orig_errno == ENOBUFS || orig_errno == EINVAL)) {
++            int req = 0;
++            memcpy(&req, optval, sizeof(req));
++            if (req > 1048576) {
++                static const int clamp_steps[] = { 4194304, 2097152, 1048576, 524288 };
++                for (size_t ci = 0; ci < sizeof(clamp_steps) / sizeof(clamp_steps[0]); ci++) {
++                    if (clamp_steps[ci] >= req)
++                        continue;
++                    int clamped = clamp_steps[ci];
++                    if (setsockopt(host_fd, mac_level, mac_optname, &clamped,
++                                   (socklen_t)sizeof(clamped)) == 0) {
++                        return 0;
++                    }
++                }
++            }
++            errno = orig_errno;
++        }
+         /* Linux QUIC stacks (quinn_udp / neqo_glue) set IPPROTO_IP options
+-         * (IP_RECVTOS / IP_PKTINFO / IP_RECVTTL) on dual-stack AF_INET6
+-         * sockets. XNU may reject IPPROTO_IP on AF_INET6 with EINVAL or
++         * (IP_RECVTOS / IP_PKTINFO / IP_RECVTTL / IP_TOS / IP_TTL) on dual-stack
++         * AF_INET6 sockets. XNU may reject IPPROTO_IP on AF_INET6 with EINVAL or
+          * ENOPROTOOPT; treat as best-effort so dual-stack init succeeds. */
+         if (level == LINUX_IPPROTO_IP &&
+             (optname == HL_LINUX_IP_RECVTOS || optname == HL_LINUX_IP_PKTINFO ||
+-             optname == HL_LINUX_IP_RECVTTL) &&
+-            (errno == EINVAL || errno == ENOPROTOOPT) &&
++             optname == HL_LINUX_IP_RECVTTL || optname == LINUX_IP_TOS ||
++             optname == HL_LINUX_IP_TTL) &&
++            (orig_errno == EINVAL || orig_errno == ENOPROTOOPT) &&
+             host_sock_is_ipv6(host_fd)) {
+             return 0;
+         }
++        errno = orig_errno;
+         if (hl_verbose)
+             fprintf(stderr, "hl: setsockopt(fd=%d, level=%d/%d, opt=%d/%d, len=%u): %s\n",
+                     fd, level, mac_level, optname, mac_optname, optlen, strerror(errno));
+@@ -2173,8 +2207,9 @@
+         case HL_LINUX_IP_PKTINFO: mac_optname = HL_DARWIN_IP_PKTINFO; break;
+         case HL_LINUX_IP_RECVTTL: mac_optname = HL_DARWIN_IP_RECVTTL; break;
+         case HL_LINUX_IP_RECVTOS: mac_optname = HL_DARWIN_IP_RECVTOS; break;
+-        case LINUX_IP_MTU_DISCOVER:
+         case 11 /* IP_RECVERR */:
++            return -LINUX_ENOPROTOOPT;
++        case LINUX_IP_MTU_DISCOVER:
+         case 19 /* IP_TRANSPARENT */: {
+             uint32_t guest_optlen_val;
+             if (guest_read(g, optlen_gva, &guest_optlen_val, 4) < 0)
+@@ -2208,8 +2243,9 @@
+         case HL_LINUX_IPV6_DONTFRAG:     mac_optname = HL_DARWIN_IPV6_DONTFRAG; break;
+         case HL_LINUX_IPV6_RECVTCLASS:   mac_optname = HL_DARWIN_IPV6_RECVTCLASS; break;
+         case HL_LINUX_IPV6_TCLASS:       mac_optname = HL_DARWIN_IPV6_TCLASS; break;
+-        case 23 /* IPV6_MTU_DISCOVER */:
+-        case 25 /* IPV6_RECVERR */: {
++        case 25 /* IPV6_RECVERR */:
++            return -LINUX_ENOPROTOOPT;
++        case 23 /* IPV6_MTU_DISCOVER */: {
+             uint32_t guest_optlen_val;
+             if (guest_read(g, optlen_gva, &guest_optlen_val, 4) < 0)
+                 return -LINUX_EFAULT;
+@@ -2442,6 +2478,7 @@
+         size_t lpos = 0;   /* position in linux_ctrl */
+         size_t mpos = 0;   /* position in mac_ctrl */
+         uint64_t lctl_len = lmsg.msg_controllen;
++        int sock_is_v6 = (dest_sa && dest_sa->sa_family == AF_INET6) ? 1 : -1;
+ 
+         while (lpos + 16 <= lctl_len) {
+             uint64_t lcmsg_len;
+@@ -2486,34 +2523,53 @@
+             size_t native_data_len = ldata_len;
+             if (lcmsg_level == LINUX_IPPROTO_IP) {
+                 mac_level = IPPROTO_IP;
++                if (sock_is_v6 < 0)
++                    sock_is_v6 = host_sock_is_ipv6(host_fd);
+                 if (lcmsg_type == HL_LINUX_IP_TOS) {
+                     /* XNU ip_setpktopts rejects IP_TOS as a sendmsg cmsg;
+-                     * apply via setsockopt(IP_TOS) best-effort and omit cmsg. */
+-                    int tos = 0;
+-                    if (ldata_len >= sizeof(int32_t)) {
+-                        int32_t v = 0;
+-                        memcpy(&v, data_src, sizeof(v));
+-                        tos = (int)v;
+-                    } else if (ldata_len >= 1) {
+-                        tos = (int)(*(const uint8_t *)data_src);
++                     * apply via setsockopt(IP_TOS) best-effort and omit cmsg.
++                     * On dual-stack AF_INET6 sockets, XNU rejects IPPROTO_IP. */
++                    if (!sock_is_v6) {
++                        int tos = 0;
++                        if (ldata_len >= sizeof(int32_t)) {
++                            int32_t v = 0;
++                            memcpy(&v, data_src, sizeof(v));
++                            tos = (int)v;
++                        } else if (ldata_len >= 1) {
++                            tos = (int)(*(const uint8_t *)data_src);
++                        }
++                        (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_TOS, &tos, sizeof(tos));
+                     }
+-                    (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_TOS, &tos, sizeof(tos));
+                     lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
+                     continue;
+                 } else if (lcmsg_type == HL_LINUX_IP_TTL) {
+-                    int ttl = 0;
+-                    if (ldata_len >= sizeof(int32_t)) {
+-                        int32_t v = 0;
+-                        memcpy(&v, data_src, sizeof(v));
+-                        ttl = (int)v;
+-                    } else if (ldata_len >= 1) {
+-                        ttl = (int)(*(const uint8_t *)data_src);
++                    if (!sock_is_v6) {
++                        int ttl = 0;
++                        if (ldata_len >= sizeof(int32_t)) {
++                            int32_t v = 0;
++                            memcpy(&v, data_src, sizeof(v));
++                            ttl = (int)v;
++                        } else if (ldata_len >= 1) {
++                            ttl = (int)(*(const uint8_t *)data_src);
++                        }
++                        (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_TTL, &ttl, sizeof(ttl));
+                     }
+-                    (void)setsockopt(host_fd, IPPROTO_IP, HL_DARWIN_IP_TTL, &ttl, sizeof(ttl));
+                     lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
+                     continue;
+                 } else if (lcmsg_type == HL_LINUX_IP_PKTINFO) {
++                    if (sock_is_v6) {
++                        /* On macOS XNU, udp6_send()/ip6_setpktopts() rejects ANY
++                         * cmsg_level == IPPROTO_IP on an AF_INET6 socket with EINVAL.
++                         * Drop IP_PKTINFO on dual-stack sockets so IPv4-mapped QUIC
++                         * packets route cleanly instead of stalling with EINVAL. */
++                        lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
++                        continue;
++                    }
+                     mac_type = HL_DARWIN_IP_PKTINFO;
++                } else if (sock_is_v6) {
++                    /* Drop any other IPPROTO_IP cmsg on dual-stack AF_INET6 sockets. */
++                    lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
++                    continue;
+                 }
+             } else if (lcmsg_level == LINUX_IPPROTO_IPV6) {
+                 mac_level = IPPROTO_IPV6;
+@@ -2541,6 +2597,11 @@
+                         native_data_len = sizeof(widen_int);
+                     }
+                 }
++            } else if (lcmsg_level == LINUX_IPPROTO_UDP) {
++                if (lcmsg_type == 103 /* UDP_SEGMENT */)
++                    return -LINUX_EINVAL;
++                lpos += (size_t)((lcmsg_len + 7) & ~7ULL);
++                continue;
+             }
+             if (mac_level == SOL_SOCKET && mac_type == SCM_RIGHTS) {
+                 if (ldata_len % sizeof(int)) return -LINUX_EINVAL;
+@@ -2636,6 +2697,8 @@
+     if (hl_fd_get_pinned(fd, &socket_ref) < 0) return -LINUX_EBADF;
+     int host_fd = socket_ref.host_fd;
+     hl_open_file_t *description = socket_ref.of;
++    if (flags & HL_LINUX_MSG_ERRQUEUE)
++        return -LINUX_EAGAIN;
+     if (hl_wc_socket_seqpacket_of(description) && (flags & ~(0x20 | 0x40 | 0x100 | 0x40000000))) return -LINUX_EOPNOTSUPP;
+ 
+     int seqpacket = hl_wc_socket_seqpacket_of(description);
+@@ -3058,6 +3121,11 @@
+     (void)timeout_gva;  /* Timeout not implemented (rarely used) */
+     if (vlen == 0) return 0;
+     if (vlen > 1024) vlen = 1024;
++    if (flags & HL_LINUX_MSG_ERRQUEUE) {
++        hl_fd_ref_t check_ref __attribute__((cleanup(hl_fd_put))) = {0};
++        if (hl_fd_get_pinned(fd, &check_ref) < 0) return -LINUX_EBADF;
++        return -LINUX_EAGAIN;
++    }
+ 
+     int waitforone = (flags & HL_LINUX_MSG_WAITFORONE) != 0;
+     int base_flags = flags & ~HL_LINUX_MSG_WAITFORONE;

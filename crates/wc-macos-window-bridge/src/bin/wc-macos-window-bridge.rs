@@ -24,11 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use wc_macos_window_bridge::bridge::WindowBridge;
-use wc_macos_window_bridge::dbus_bridge::DbusBridge;
-#[cfg(not(target_os = "macos"))]
-use wc_macos_window_bridge::geometry::DisplayGeometry;
-use wc_macos_window_bridge::geometry::WindowReconciler;
-use wc_macos_window_bridge::kwin_ipc::KwinIpcServer;
+use wc_macos_window_bridge::dbus_bridge::{DbusBridge, DbusIncoming};
+use wc_macos_window_bridge::geometry::{DisplayGeometry, WindowReconciler};
+use wc_macos_window_bridge::kwin_ipc::{CompositorHolesClient, HostOriginInfo, KwinIpcServer};
+use wc_macos_window_bridge::macos_ax::MacWindowBackend;
 use wc_macos_window_bridge::screencapture::WindowCaptureBackend;
 use wc_macos_window_bridge::wayland_proxy::WaylandProxyClient;
 
@@ -37,10 +36,13 @@ struct CliArgs {
     kwin_socket: PathBuf,
     bridge_socket: PathBuf,
     dbus_socket: PathBuf,
+    holes_socket: Option<PathBuf>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sidecar_socket: Option<PathBuf>,
+    dictation_focus_socket: Option<PathBuf>,
     kwin_origin_x: f64,
     kwin_origin_y: f64,
+    kwin_origin_explicit: bool,
     scale: f64,
     screen_height: Option<f64>,
     watch_bundles: Vec<String>,
@@ -59,7 +61,9 @@ fn print_usage() {
            --kwin-socket <path>     KWin Wayland socket name or path (default: <session>/kwin-0)\n\
            --bridge-socket <path>   Bridge JSON-lines Unix socket (default: <session>/kwin-window-bridge.sock)\n\
            --dbus-socket <path>     Session D-Bus Unix socket (default: <session>/bus; retries in background)\n\
+           --holes-socket <path>    wc-compositor <wayland>.holes Unix socket override\n\
            --sidecar-socket <path>  WaycomposeHardwareHelper.app hw-sidecar.sock override\n\
+           --dictation-focus-socket <path>  dictation-api focus control Unix socket (or $WC_DICTATION_FOCUS_SOCKET)\n\
            --kwin-origin <x,y>      KWin outer window origin in macOS Quartz points (default: 0,0)\n\
            --scale <f64>            KWin units per macOS point (default: 1.0)\n\
            --screen-height <f64>    Primary macOS display height in points\n\
@@ -82,9 +86,12 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut kwin_socket_arg: Option<PathBuf> = None;
     let mut bridge_socket_arg: Option<PathBuf> = None;
     let mut dbus_socket_arg: Option<PathBuf> = None;
+    let mut holes_socket_arg: Option<PathBuf> = None;
     let mut sidecar_socket_arg: Option<PathBuf> = None;
+    let mut dictation_focus_socket_arg: Option<PathBuf> = None;
     let mut kwin_origin_x = 0.0f64;
     let mut kwin_origin_y = 0.0f64;
+    let mut kwin_origin_explicit = false;
     let mut scale = 1.0f64;
     let mut screen_height: Option<f64> = None;
     let mut watch_bundles = Vec::new();
@@ -116,9 +123,17 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = it.next().ok_or("--dbus-socket requires a path")?;
                 dbus_socket_arg = Some(PathBuf::from(v));
             }
+            "--holes-socket" => {
+                let v = it.next().ok_or("--holes-socket requires a path")?;
+                holes_socket_arg = Some(PathBuf::from(v));
+            }
             "--sidecar-socket" => {
                 let v = it.next().ok_or("--sidecar-socket requires a path")?;
                 sidecar_socket_arg = Some(PathBuf::from(v));
+            }
+            "--dictation-focus-socket" => {
+                let v = it.next().ok_or("--dictation-focus-socket requires a path")?;
+                dictation_focus_socket_arg = Some(PathBuf::from(v));
             }
             "--kwin-origin" => {
                 let v = it.next().ok_or("--kwin-origin requires x,y")?;
@@ -127,6 +142,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or("--kwin-origin must be formatted as x,y")?;
                 kwin_origin_x = xs.parse().map_err(|_| "invalid kwin-origin x")?;
                 kwin_origin_y = ys.parse().map_err(|_| "invalid kwin-origin y")?;
+                kwin_origin_explicit = true;
             }
             "--scale" => {
                 let v = it.next().ok_or("--scale requires a number")?;
@@ -173,15 +189,25 @@ fn parse_args() -> Result<CliArgs, String> {
         Some(p) => session.join(p),
         None => session.join("bus"),
     };
+    let dictation_focus_socket = dictation_focus_socket_arg
+        .or_else(|| {
+            std::env::var_os("WC_DICTATION_FOCUS_SOCKET")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .map(|p| if p.is_absolute() { p } else { session.join(p) });
 
     Ok(CliArgs {
         session,
         kwin_socket,
         bridge_socket,
         dbus_socket,
+        holes_socket: holes_socket_arg,
         sidecar_socket: sidecar_socket_arg,
+        dictation_focus_socket,
         kwin_origin_x,
         kwin_origin_y,
+        kwin_origin_explicit,
         scale,
         screen_height,
         watch_bundles,
@@ -190,6 +216,138 @@ fn parse_args() -> Result<CliArgs, String> {
         test_cocoa_window,
         no_wayland,
     })
+}
+
+fn infer_desktop_target(args: &CliArgs) -> &'static str {
+    let bridge_name = args
+        .bridge_socket
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wayland_str = args.kwin_socket.to_string_lossy().to_ascii_lowercase();
+    if bridge_name.contains("gnome") || wayland_str.contains("gnome") {
+        "gnome"
+    } else if bridge_name.contains("kwin") || wayland_str.contains("kwin") {
+        "kwin"
+    } else {
+        "auto"
+    }
+}
+
+fn build_holes_client(args: &CliArgs) -> CompositorHolesClient {
+    let mut candidates = Vec::new();
+    if let Some(p) = &args.holes_socket {
+        candidates.push(p.clone());
+    }
+    if let Some(env_p) = std::env::var_os("WC_COMPOSITOR_HOLES_SOCKET")
+        && !env_p.is_empty()
+    {
+        candidates.push(PathBuf::from(env_p));
+    }
+    if let Some(prime_p) = std::env::var_os("WC_HL_PRIME")
+        && !prime_p.is_empty()
+        && let Some(parent) = PathBuf::from(prime_p).parent()
+    {
+        candidates.push(parent.join("wayland-0.holes"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        candidates.push(PathBuf::from(xdg).join("wayland-0.holes"));
+    }
+    // Session layout in Hyper Linux is `$outer_session/{kde,gnome}/runtime`, so
+    // walk up to 2 ancestor levels to reliably locate `$outer_session/wayland-0.holes`.
+    for base in [
+        args.bridge_socket.parent(),
+        Some(args.session.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        candidates.push(base.join("wayland-0.holes"));
+        if let Some(parent) = base.parent() {
+            candidates.push(parent.join("wayland-0.holes"));
+            if let Some(grandparent) = parent.parent() {
+                candidates.push(grandparent.join("wayland-0.holes"));
+            }
+        }
+    }
+    let mut dedup = Vec::new();
+    for p in candidates {
+        if !dedup.contains(&p) {
+            dedup.push(p);
+        }
+    }
+    CompositorHolesClient::new(dedup, infer_desktop_target(args))
+}
+
+fn apply_host_origin_info<M: MacWindowBackend, C: WindowCaptureBackend>(
+    bridge: &mut WindowBridge<M, C>,
+    info: HostOriginInfo,
+    explicit_origin: bool,
+    now: Instant,
+) {
+    if let Some(pid) = info.host_pid {
+        bridge.set_host_compositor_pid(pid);
+    }
+    if explicit_origin {
+        return;
+    }
+    let cur = bridge.display();
+    let next = DisplayGeometry::new(
+        info.x,
+        info.y,
+        cur.scale,
+        if info.screen_height > 0.0 {
+            info.screen_height
+        } else {
+            cur.primary_screen_height
+        },
+    );
+    let _ = bridge.update_display_origin(next, now);
+}
+
+fn refresh_host_origin<M: MacWindowBackend, C: WindowCaptureBackend>(
+    bridge: &mut WindowBridge<M, C>,
+    holes_client: &mut CompositorHolesClient,
+    explicit_origin: bool,
+    now: Instant,
+) {
+    if explicit_origin {
+        return;
+    }
+    if let Some(info) = holes_client.query_host_rect() {
+        apply_host_origin_info(bridge, info, explicit_origin, now);
+        return;
+    }
+    let target = holes_client.target().to_string();
+    if let Some((x, y, screen_h, host_pid)) = bridge.mac_backend().query_host_desktop_origin(&target) {
+        if let Some(pid) = host_pid {
+            bridge.set_host_compositor_pid(pid);
+        }
+        let cur = bridge.display();
+        let next = DisplayGeometry::new(x, y, cur.scale, screen_h);
+        let _ = bridge.update_display_origin(next, now);
+    }
+}
+
+fn sync_holes_to_compositor<M: MacWindowBackend, C: WindowCaptureBackend>(
+    bridge: &mut WindowBridge<M, C>,
+    holes_client: &mut CompositorHolesClient,
+    explicit_origin: bool,
+    force: bool,
+    now: Instant,
+) {
+    let drained = bridge.drain_hole_updates();
+    if !force && drained.is_empty() {
+        return;
+    }
+    let current = bridge.current_holes();
+    let hosted = bridge.hosted_pids();
+    if let Some(info) = holes_client.push_holes(&current, &hosted) {
+        apply_host_origin_info(bridge, info, explicit_origin, now);
+    }
 }
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
@@ -249,6 +407,7 @@ fn wait_for_bridge_events(
     wayland_fd: Option<RawFd>,
     mac_event_fd: Option<RawFd>,
     capture_fd: Option<RawFd>,
+    manager_refresh_in: Option<Duration>,
 ) -> std::io::Result<()> {
     let mut raw_fds: Vec<RawFd> = Vec::with_capacity(10);
     ipc.collect_poll_fds(&mut raw_fds);
@@ -277,7 +436,13 @@ fn wait_for_bridge_events(
             events,
         ));
     }
-    let timeout_ms = dbus.time_until_retry(Instant::now()).map_or(-1, |d| {
+    let next_deadline = match (dbus.time_until_retry(Instant::now()), manager_refresh_in) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let timeout_ms = next_deadline.map_or(-1, |d| {
         d.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
     });
     wc_unix_ipc::poll_fds(&mut pfds, timeout_ms)?;
@@ -416,13 +581,6 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         owned_window = Some(win);
     }
 
-    let mac_backend = HybridMacBackend::new(display.primary_screen_height, owned_window);
-    let ax_status = mac_backend.accessibility_status();
-    eprintln!(
-        "wc-macos-window-bridge: accessibility trusted={} ({})",
-        ax_status.trusted, ax_status.detail
-    );
-
     let mut sidecar_candidates = wc_macos_window_bridge::screencapture::resolve_sidecar_socket_candidates(
         Some(&args.session),
         Some(&args.bridge_socket),
@@ -430,6 +588,18 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     if let Some(explicit_sidecar) = &args.sidecar_socket {
         sidecar_candidates.insert(0, explicit_sidecar.clone());
     }
+
+    let mac_backend = HybridMacBackend::with_sidecar_candidates(
+        display.primary_screen_height,
+        owned_window,
+        sidecar_candidates.clone(),
+    );
+    let ax_status = mac_backend.accessibility_status();
+    eprintln!(
+        "wc-macos-window-bridge: accessibility trusted={} ({})",
+        ax_status.trusted, ax_status.detail
+    );
+
     let mut capture_backend =
         MacOsScreenCaptureBackend::with_sidecar_candidates(sidecar_candidates);
     if let Some((wid, _)) = initial_test_info {
@@ -456,6 +626,8 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         mac_backend,
         capture_backend,
     );
+    bridge.set_dictation_focus_socket(args.dictation_focus_socket.clone());
+    bridge.set_desktop_target(infer_desktop_target(&args));
 
     if let Some((wid, pid)) = initial_test_info {
         bridge
@@ -482,22 +654,93 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
 
     let watch_pids = args.watch_pids.clone();
     let watch_bundles = args.watch_bundles.clone();
+    for bundle in &args.drm_bundles {
+        let _ = bridge.set_drm_hole_punch_bundle(bundle, true);
+    }
+
+    let explicit_origin = args.kwin_origin_explicit;
+    let mut holes_client = build_holes_client(&args);
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
+    dbus.set_auto_register_session_services(true);
 
     // Run the bridge event loop on a worker thread while AppKit runs a true
     // blocking loop on the main thread (0 Hz idle wakeups).
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
     let handle = std::thread::spawn(move || {
+        refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, Instant::now());
+        sync_holes_to_compositor(
+            &mut bridge,
+            &mut holes_client,
+            explicit_origin,
+            true,
+            Instant::now(),
+        );
         while !STOP_FLAG.load(Ordering::Relaxed) {
             let now = Instant::now();
-            let _ = ipc.poll(|msg| bridge.handle_ipc(msg, now));
-            dbus.poll(now, |ev| {
-                let _ = bridge.handle_dbus_event(ev, now);
+            let mut had_activity = false;
+            let ipc_n = ipc
+                .poll(|msg| {
+                    // Refresh live host KDE/GNOME origin right before opening
+                    // WebKit or applying geometry so windows appear inside the
+                    // host desktop window immediately.
+                    if matches!(
+                        msg,
+                        Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::OpenWebKit { .. })
+                            | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::GeometryEvent { .. })
+                            | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::WatchBundle { .. })
+                            | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::SetDrmHolePunch { .. })
+                    ) {
+                        refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                    }
+                    bridge.handle_ipc(msg, now)
+                })
+                .unwrap_or(0);
+            if ipc_n > 0 {
+                had_activity = true;
+            }
+            let dbus_n = dbus.poll_dispatch(now, |inc| match inc {
+                DbusIncoming::BridgeEvent(ev) => {
+                    if !matches!(
+                        ev,
+                        wc_macos_window_bridge::dbus_bridge::DbusBridgeEvent::ActiveWindowChanged { .. }
+                    ) {
+                        refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                    }
+                    let _ = bridge.handle_dbus_event(ev, now);
+                    None
+                }
+                DbusIncoming::ExtMethodCall(msg) => bridge.handle_dbus_ext_call(msg, now),
+                DbusIncoming::MethodReturn { reply_serial, msg } => {
+                    bridge.handle_dbus_method_return(reply_serial, msg);
+                    None
+                }
+                DbusIncoming::Signal(msg) => {
+                    bridge.handle_dbus_signal(msg);
+                    None
+                }
             });
+            if let Some(unique) = dbus.unique_name() {
+                bridge.set_dbus_unique_name(unique);
+            }
+            if dbus_n > 0 {
+                had_activity = true;
+            }
             let _ = bridge.drain_macos_events(&watch_pids, &watch_bundles, now);
+            if bridge.take_host_origin_dirty() {
+                refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+            }
             for app_id in bridge.drain_wm_activations() {
                 dbus.send_activate_window(&app_id);
+            }
+            for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
+                if dbus.is_ready() {
+                    let serial = dbus.next_serial();
+                    let msg = bridge
+                        .lifecycle_mut()
+                        .create_ask_notification_call(serial, pid, &bundle_id, &app_name);
+                    let _ = dbus.send_message(&msg);
+                }
             }
             if let Err(e) = bridge.step(now) {
                 eprintln!("wc-macos-window-bridge: step error: {e}");
@@ -506,17 +749,36 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                     break;
                 }
             }
+            for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
+                if dbus.is_ready() {
+                    let serial = dbus.next_serial();
+                    let msg = bridge
+                        .lifecycle_mut()
+                        .create_ask_notification_call(serial, pid, &bundle_id, &app_name);
+                    let _ = dbus.send_message(&msg);
+                }
+            }
+            let force_holes = had_activity && bridge.tracked_window_count() > 0;
+            sync_holes_to_compositor(
+                &mut bridge,
+                &mut holes_client,
+                explicit_origin,
+                force_holes,
+                now,
+            );
             if let Err(e) = wait_for_bridge_events(
                 &ipc,
                 &dbus,
                 bridge.wayland_raw_fd(),
                 bridge.mac_event_fd(),
                 bridge.capture_backend().event_fd(),
+                bridge.time_until_manager_refresh(Instant::now()),
             ) {
                 eprintln!("wc-macos-window-bridge: poll failed: {e}");
                 break;
             }
         }
+        holes_client.clear_holes();
         let _ = bridge.stop_all_captures();
         worker_finished.store(true, Ordering::Release);
         macos_app_stop::request_stop_on_main();
@@ -585,22 +847,74 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         MockMacWindowBackend::new(),
         MockCaptureBackend::new(),
     );
+    bridge.set_dictation_focus_socket(args.dictation_focus_socket.clone());
+    bridge.set_desktop_target(infer_desktop_target(&args));
 
     for bundle in &args.drm_bundles {
         let _ = bridge.set_drm_hole_punch_bundle(bundle, true);
     }
 
+    let explicit_origin = args.kwin_origin_explicit;
+    let mut holes_client = build_holes_client(&args);
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
+    dbus.set_auto_register_session_services(true);
     let _keep_arc = Arc::new(());
+    refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, Instant::now());
     while !STOP_FLAG.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let _ = ipc.poll(|msg| bridge.handle_ipc(msg, now));
-        dbus.poll(now, |ev| {
-            let _ = bridge.handle_dbus_event(ev, now);
+        let ipc_n = ipc
+            .poll(|msg| {
+                if matches!(
+                    msg,
+                    Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::OpenWebKit { .. })
+                        | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::GeometryEvent { .. })
+                        | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::WatchBundle { .. })
+                        | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::SetDrmHolePunch { .. })
+                ) {
+                    refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                }
+                bridge.handle_ipc(msg, now)
+            })
+            .unwrap_or(0);
+        let dbus_n = dbus.poll_dispatch(now, |inc| match inc {
+            DbusIncoming::BridgeEvent(ev) => {
+                if !matches!(
+                    ev,
+                    wc_macos_window_bridge::dbus_bridge::DbusBridgeEvent::ActiveWindowChanged { .. }
+                ) {
+                    refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                }
+                let _ = bridge.handle_dbus_event(ev, now);
+                None
+            }
+            DbusIncoming::ExtMethodCall(msg) => bridge.handle_dbus_ext_call(msg, now),
+            DbusIncoming::MethodReturn { reply_serial, msg } => {
+                bridge.handle_dbus_method_return(reply_serial, msg);
+                None
+            }
+            DbusIncoming::Signal(msg) => {
+                bridge.handle_dbus_signal(msg);
+                None
+            }
         });
+        if let Some(unique) = dbus.unique_name() {
+            bridge.set_dbus_unique_name(unique);
+        }
         let _ = bridge.drain_macos_events(&args.watch_pids, &args.watch_bundles, now);
+        if bridge.take_host_origin_dirty() {
+            refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+        }
         for app_id in bridge.drain_wm_activations() {
             dbus.send_activate_window(&app_id);
+        }
+        for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
+            if dbus.is_ready() {
+                let serial = dbus.next_serial();
+                let msg = bridge
+                    .lifecycle_mut()
+                    .create_ask_notification_call(serial, pid, &bundle_id, &app_name);
+                let _ = dbus.send_message(&msg);
+            }
         }
         if let Err(e) = bridge.step(now) {
             eprintln!("wc-macos-window-bridge: step error: {e}");
@@ -608,17 +922,36 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                 break;
             }
         }
+        for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
+            if dbus.is_ready() {
+                let serial = dbus.next_serial();
+                let msg = bridge
+                    .lifecycle_mut()
+                    .create_ask_notification_call(serial, pid, &bundle_id, &app_name);
+                let _ = dbus.send_message(&msg);
+            }
+        }
+        let force_holes = (ipc_n > 0 || dbus_n > 0) && bridge.tracked_window_count() > 0;
+        sync_holes_to_compositor(
+            &mut bridge,
+            &mut holes_client,
+            explicit_origin,
+            force_holes,
+            now,
+        );
         if let Err(e) = wait_for_bridge_events(
             &ipc,
             &dbus,
             bridge.wayland_raw_fd(),
             bridge.mac_event_fd(),
             bridge.capture_backend().event_fd(),
+            bridge.time_until_manager_refresh(Instant::now()),
         ) {
             eprintln!("wc-macos-window-bridge: poll failed: {e}");
             break;
         }
     }
+    holes_client.clear_holes();
     let _ = bridge.stop_all_captures();
     Ok(())
 }

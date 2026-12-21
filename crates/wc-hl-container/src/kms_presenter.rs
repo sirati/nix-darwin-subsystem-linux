@@ -35,7 +35,9 @@ use dwsl_drm::kms::{
 use crate::drm::{
     DrmBroker, create_nonblock_pipe, drain_wake_pipe, set_nonblock_cloexec, signal_wake_pipe,
 };
-use crate::evdev::EvdevBroker;
+use crate::evdev::{
+    EvdevBroker, MtContact, TOUCHPAD_ABS_X_MAX, TOUCHPAD_ABS_Y_MAX, TOUCHPAD_MAX_SLOTS,
+};
 use crate::uevent::UeventBroker;
 
 // ---- Wayland core bootstrap ID ----
@@ -70,7 +72,14 @@ pub const REQ_SURFACE_ATTACH: u16 = 1;
 pub const REQ_SURFACE_DAMAGE: u16 = 2;
 pub const REQ_SURFACE_FRAME: u16 = 3;
 pub const REQ_SURFACE_COMMIT: u16 = 6;
+pub const REQ_SURFACE_SET_BUFFER_SCALE: u16 = 8;
 pub const REQ_SURFACE_DAMAGE_BUFFER: u16 = 9;
+pub const EVT_SURFACE_PREFERRED_BUFFER_SCALE: u16 = 2;
+
+pub const EVT_OUTPUT_GEOMETRY: u16 = 0;
+pub const EVT_OUTPUT_MODE: u16 = 1;
+pub const EVT_OUTPUT_DONE: u16 = 2;
+pub const EVT_OUTPUT_SCALE: u16 = 3;
 
 pub const REQ_WM_BASE_GET_XDG_SURFACE: u16 = 2;
 pub const REQ_WM_BASE_PONG: u16 = 3;
@@ -103,7 +112,19 @@ pub const EVT_POINTER_MOTION: u16 = 2;
 pub const EVT_POINTER_BUTTON: u16 = 3;
 pub const EVT_POINTER_AXIS: u16 = 4;
 pub const EVT_POINTER_FRAME: u16 = 5;
+pub const EVT_POINTER_AXIS_SOURCE: u16 = 6;
+pub const EVT_POINTER_AXIS_STOP: u16 = 7;
+pub const EVT_POINTER_AXIS_DISCRETE: u16 = 8;
 pub const EVT_POINTER_AXIS_VALUE120: u16 = 9;
+
+pub const REQ_POINTER_GESTURES_GET_SWIPE_GESTURE: u16 = 0;
+pub const REQ_POINTER_GESTURES_GET_PINCH_GESTURE: u16 = 1;
+pub const EVT_GESTURE_SWIPE_BEGIN: u16 = 0;
+pub const EVT_GESTURE_SWIPE_UPDATE: u16 = 1;
+pub const EVT_GESTURE_SWIPE_END: u16 = 2;
+pub const EVT_GESTURE_PINCH_BEGIN: u16 = 0;
+pub const EVT_GESTURE_PINCH_UPDATE: u16 = 1;
+pub const EVT_GESTURE_PINCH_END: u16 = 2;
 
 pub const EVT_KEYBOARD_KEYMAP: u16 = 0;
 pub const EVT_KEYBOARD_ENTER: u16 = 1;
@@ -172,6 +193,23 @@ pub fn parse_kms_size(raw: &str) -> Result<(u32, u32), String> {
         ));
     }
     Ok((w, h))
+}
+
+/// Nominal logical pixels-per-inch matching Apple Retina panels (~110 logical
+/// PPI -> ~220 physical PPI at 2x scale, above Mutter's 192 DPI HiDPI
+/// threshold and matching KDE Plasma's 200% auto-scaling).
+const LOGICAL_RETINA_PPI: f64 = 110.0;
+
+/// Compute realistic physical display dimensions `(mm_width, mm_height)` for a
+/// connector whose logical window size is `(logical_width, logical_height)`.
+pub fn physical_mm_for_logical_size(logical_width: u32, logical_height: u32) -> (u32, u32) {
+    let mm_w = ((f64::from(logical_width.max(1)) * 25.4) / LOGICAL_RETINA_PPI)
+        .round()
+        .clamp(1.0, 2550.0) as u32;
+    let mm_h = ((f64::from(logical_height.max(1)) * 25.4) / LOGICAL_RETINA_PPI)
+        .round()
+        .clamp(1.0, 2550.0) as u32;
+    (mm_w, mm_h)
 }
 
 /// Build the virtual connector mode list containing only the current
@@ -429,6 +467,7 @@ struct CursorApplied {
     height: u32,
     hot_x: i32,
     hot_y: i32,
+    buffer_scale: u32,
     applied_serial: Option<u32>,
 }
 
@@ -440,6 +479,81 @@ struct CursorLogSignature {
     fourcc: u32,
 }
 
+const TOUCHPAD_CENTER_X: f64 = (TOUCHPAD_ABS_X_MAX as f64) / 2.0;
+const TOUCHPAD_CENTER_Y: f64 = (TOUCHPAD_ABS_Y_MAX as f64) / 2.0;
+const SWIPE_FINGER_SPACING: f64 = 900.0;
+const PINCH_INITIAL_RADIUS: f64 = 1200.0;
+const GESTURE_DELTA_SCALE: f64 = 12.0;
+
+#[derive(Clone, Debug)]
+enum ActiveGesture {
+    Swipe {
+        tracking_ids: Vec<u16>,
+        cx: f64,
+        cy: f64,
+    },
+    Pinch {
+        tracking_ids: Vec<u16>,
+        cx: f64,
+        cy: f64,
+        scale: f64,
+        angle_rad: f64,
+    },
+}
+
+impl ActiveGesture {
+    fn contacts(&self) -> Vec<MtContact> {
+        match self {
+            Self::Swipe {
+                tracking_ids,
+                cx,
+                cy,
+            } => {
+                let n = tracking_ids.len();
+                let half_span = (n.saturating_sub(1) as f64) * 0.5 * SWIPE_FINGER_SPACING;
+                tracking_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| {
+                        let x = (cx - half_span + (i as f64) * SWIPE_FINGER_SPACING).round() as i32;
+                        let y = cy.round() as i32;
+                        MtContact {
+                            id,
+                            x: x.clamp(0, TOUCHPAD_ABS_X_MAX),
+                            y: y.clamp(0, TOUCHPAD_ABS_Y_MAX),
+                        }
+                    })
+                    .collect()
+            }
+            Self::Pinch {
+                tracking_ids,
+                cx,
+                cy,
+                scale,
+                angle_rad,
+            } => {
+                let n = tracking_ids.len().max(1);
+                let radius = (PINCH_INITIAL_RADIUS * scale).clamp(200.0, 2900.0);
+                let step = std::f64::consts::TAU / (n as f64);
+                tracking_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| {
+                        let theta = angle_rad + (i as f64) * step;
+                        let x = (cx + radius * theta.cos()).round() as i32;
+                        let y = (cy + radius * theta.sin()).round() as i32;
+                        MtContact {
+                            id,
+                            x: x.clamp(0, TOUCHPAD_ABS_X_MAX),
+                            y: y.clamp(0, TOUCHPAD_ABS_Y_MAX),
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct RegistryGlobals {
     compositor: Option<(u32, u32)>,
@@ -447,6 +561,8 @@ struct RegistryGlobals {
     wm_base: Option<(u32, u32)>,
     dmabuf: Option<(u32, u32)>,
     seat: Option<(u32, u32)>,
+    output: Option<(u32, u32)>,
+    pointer_gestures: Option<(u32, u32)>,
 }
 
 struct PresenterState {
@@ -467,6 +583,10 @@ struct PresenterState {
     wm_base_id: Option<u32>,
     dmabuf_id: Option<u32>,
     seat_id: Option<u32>,
+    output_id: Option<u32>,
+    pointer_gestures_id: Option<u32>,
+    swipe_gesture_id: Option<u32>,
+    pinch_gesture_id: Option<u32>,
     surface_id: Option<u32>,
     cursor_surface_id: Option<u32>,
     xdg_surface_id: Option<u32>,
@@ -480,6 +600,9 @@ struct PresenterState {
     seat_version: u32,
     configured: bool,
 
+    output_scale: u32,
+    has_preferred_buffer_scale: bool,
+    logical_size: (u32, u32),
     current_mode: (u32, u32),
     pending_resize: Option<(u32, u32, Instant)>,
     frame_cb_id: Option<u32>,
@@ -501,10 +624,16 @@ struct PresenterState {
     pending_h120: i32,
     pending_v120_set: bool,
     pending_h120_set: bool,
-    pending_v_legacy: i32,
-    pending_h_legacy: i32,
+    pending_v_legacy: f64,
+    pending_h_legacy: f64,
+    scroll_v_frac: f64,
+    scroll_h_frac: f64,
+    pending_axis_stop_v: bool,
+    pending_axis_stop_h: bool,
     wheel_v_accum: i32,
     wheel_h_accum: i32,
+    active_gesture: Option<ActiveGesture>,
+    next_mt_tracking_id: u16,
 
     closed: bool,
     logged_first_frame: bool,
@@ -523,7 +652,7 @@ impl PresenterState {
         evdev: Arc<Mutex<EvdevBroker>>,
         uevent: Arc<Mutex<UeventBroker>>,
     ) -> Self {
-        let current_mode = (config.initial_width, config.initial_height);
+        let initial_size = (config.initial_width, config.initial_height);
         Self {
             conn,
             config,
@@ -540,6 +669,10 @@ impl PresenterState {
             wm_base_id: None,
             dmabuf_id: None,
             seat_id: None,
+            output_id: None,
+            pointer_gestures_id: None,
+            swipe_gesture_id: None,
+            pinch_gesture_id: None,
             surface_id: None,
             cursor_surface_id: None,
             xdg_surface_id: None,
@@ -551,7 +684,10 @@ impl PresenterState {
             compositor_version: 0,
             seat_version: 0,
             configured: false,
-            current_mode,
+            output_scale: 1,
+            has_preferred_buffer_scale: false,
+            logical_size: initial_size,
+            current_mode: initial_size,
             pending_resize: None,
             frame_cb_id: None,
             pending_commit: None,
@@ -570,10 +706,16 @@ impl PresenterState {
             pending_h120: 0,
             pending_v120_set: false,
             pending_h120_set: false,
-            pending_v_legacy: 0,
-            pending_h_legacy: 0,
+            pending_v_legacy: 0.0,
+            pending_h_legacy: 0.0,
+            scroll_v_frac: 0.0,
+            scroll_h_frac: 0.0,
+            pending_axis_stop_v: false,
+            pending_axis_stop_h: false,
             wheel_v_accum: 0,
             wheel_h_accum: 0,
+            active_gesture: None,
+            next_mt_tracking_id: 1,
             closed: false,
             logged_first_frame: false,
             logged_no_dmabuf: false,
@@ -629,7 +771,7 @@ impl PresenterState {
             ));
         };
         self.bound = true;
-        self.compositor_version = comp.1.min(4);
+        self.compositor_version = comp.1.min(6);
 
         let compositor_id = self.alloc_id()?;
         let shm_id = self.alloc_id()?;
@@ -671,6 +813,30 @@ impl PresenterState {
             self.seat_id = Some(seat_id);
             out.extend_from_slice(&wl_bind(registry_id, name, "wl_seat", bind_ver, seat_id));
             self.seat_version = bind_ver;
+        }
+        if let Some((name, ver)) = self.globals.output
+            && ver >= 2
+        {
+            let output_id = self.alloc_id()?;
+            self.output_id = Some(output_id);
+            out.extend_from_slice(&wl_bind(
+                registry_id,
+                name,
+                "wl_output",
+                ver.min(4),
+                output_id,
+            ));
+        }
+        if let Some((name, ver)) = self.globals.pointer_gestures {
+            let pg_id = self.alloc_id()?;
+            self.pointer_gestures_id = Some(pg_id);
+            out.extend_from_slice(&wl_bind(
+                registry_id,
+                name,
+                "zwp_pointer_gestures_v1",
+                ver.min(3),
+                pg_id,
+            ));
         }
 
         // Create main scanout surface + hardware cursor surface + xdg toplevel.
@@ -719,10 +885,12 @@ impl PresenterState {
         // Initial bufferless commit to request the initial xdg_surface.configure.
         out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]));
         eprintln!(
-            "wc-kms-presenter: globals bound (compositor v{}, has_dmabuf={}, seat v{}, mode={}x{})",
+            "wc-kms-presenter: globals bound (compositor v{}, has_dmabuf={}, seat v{}, has_output={}, has_gestures={}, mode={}x{})",
             self.compositor_version,
             self.dmabuf_id.is_some(),
             self.seat_version,
+            self.output_id.is_some(),
+            self.pointer_gestures_id.is_some(),
             self.current_mode.0,
             self.current_mode.1,
         );
@@ -781,8 +949,71 @@ impl PresenterState {
                     "xdg_wm_base" => self.globals.wm_base = Some((name, version)),
                     "zwp_linux_dmabuf_v1" => self.globals.dmabuf = Some((name, version)),
                     "wl_seat" => self.globals.seat = Some((name, version)),
+                    "wl_output" => {
+                        if self.globals.output.is_none() {
+                            self.globals.output = Some((name, version));
+                        }
+                        if self.bound
+                            && self.output_id.is_none()
+                            && version >= 2
+                            && let Some(reg_id) = self.registry_id
+                        {
+                            let output_id = self.alloc_id()?;
+                            self.output_id = Some(output_id);
+                            let msg = wl_bind(
+                                reg_id,
+                                name,
+                                "wl_output",
+                                version.min(4),
+                                output_id,
+                            );
+                            self.conn.send(&msg, &[])?;
+                        }
+                    }
+                    "zwp_pointer_gestures_v1" => {
+                        self.globals.pointer_gestures = Some((name, version));
+                        if self.bound
+                            && self.pointer_gestures_id.is_none()
+                            && let Some(reg_id) = self.registry_id
+                        {
+                            let pg_id = self.alloc_id()?;
+                            self.pointer_gestures_id = Some(pg_id);
+                            let mut out = wl_bind(
+                                reg_id,
+                                name,
+                                "zwp_pointer_gestures_v1",
+                                version.min(3),
+                                pg_id,
+                            );
+                            if let Some(ptr_id) = self.pointer_id {
+                                self.append_pointer_gesture_bindings(pg_id, ptr_id, &mut out)?;
+                            }
+                            self.conn.send(&out, &[])?;
+                        }
+                    }
                     _ => {}
                 }
+            }
+        } else if Some(obj) == self.output_id {
+            match opcode {
+                EVT_OUTPUT_SCALE => {
+                    if let Some(scale) = r.i32()
+                        && scale >= 1
+                        && !self.has_preferred_buffer_scale
+                    {
+                        self.set_output_scale(scale as u32);
+                    }
+                }
+                EVT_OUTPUT_GEOMETRY | EVT_OUTPUT_MODE | EVT_OUTPUT_DONE => {}
+                _ => {}
+            }
+        } else if Some(obj) == self.surface_id {
+            if opcode == EVT_SURFACE_PREFERRED_BUFFER_SCALE
+                && let Some(scale) = r.i32()
+                && scale >= 1
+            {
+                self.has_preferred_buffer_scale = true;
+                self.set_output_scale(scale as u32);
             }
         } else if Some(obj) == self.init_sync_id && opcode == EVT_CALLBACK_DONE {
             self.init_sync_id = None;
@@ -799,19 +1030,8 @@ impl PresenterState {
                         && w > 0
                         && h > 0
                     {
-                        let new_mode = (w as u32, h as u32);
-                        if new_mode == self.current_mode {
-                            self.pending_resize = None;
-                        } else if self.config.resize_debounce.is_zero() {
-                            self.pending_resize = None;
-                            self.apply_resize_mode(new_mode);
-                        } else {
-                            self.pending_resize = Some((
-                                new_mode.0,
-                                new_mode.1,
-                                Instant::now() + self.config.resize_debounce,
-                            ));
-                        }
+                        self.logical_size = (w as u32, h as u32);
+                        self.schedule_mode_update();
                     }
                 }
                 EVT_TOPLEVEL_CLOSE => {
@@ -858,6 +1078,9 @@ impl PresenterState {
                     let ptr_id = self.alloc_id()?;
                     self.pointer_id = Some(ptr_id);
                     out.extend_from_slice(&wl_msg(obj, REQ_SEAT_GET_POINTER, &[ptr_id]));
+                    if let Some(pg_id) = self.pointer_gestures_id {
+                        self.append_pointer_gesture_bindings(pg_id, ptr_id, &mut out)?;
+                    }
                 }
                 if !out.is_empty() {
                     self.conn.send(&out, &[])?;
@@ -906,6 +1129,11 @@ impl PresenterState {
                 }
                 EVT_POINTER_LEAVE => {
                     self.flush_pointer_frame();
+                    self.scroll_v_frac = 0.0;
+                    self.scroll_h_frac = 0.0;
+                    self.wheel_v_accum = 0;
+                    self.wheel_h_accum = 0;
+                    self.end_active_gesture();
                 }
                 EVT_POINTER_MOTION => {
                     let _time = r.u32();
@@ -936,9 +1164,11 @@ impl PresenterState {
                 EVT_POINTER_AXIS => {
                     let _time = r.u32();
                     if let (Some(axis), Some(val_fixed)) = (r.u32(), r.i32()) {
-                        // Convert Wayland wl_fixed_t (10.0 units per wheel detent)
-                        // into Linux 120-step hi-res units.
-                        let hi_res = ((f64::from(val_fixed) / 256.0) * 12.0).round() as i32;
+                        // Convert Wayland wl_fixed_t (10.0 logical units per
+                        // wheel detent) into Linux 120-step hi-res units using
+                        // floating-point accumulation so slow smooth 2D scrolls
+                        // never lose fractional sub-unit deltas.
+                        let hi_res = (f64::from(val_fixed) / 256.0) * 12.0;
                         match axis {
                             0 => self.pending_v_legacy += -hi_res,
                             1 => self.pending_h_legacy += hi_res,
@@ -949,6 +1179,23 @@ impl PresenterState {
                         }
                     }
                 }
+                EVT_POINTER_AXIS_SOURCE => {
+                    let _source = r.u32();
+                }
+                EVT_POINTER_AXIS_STOP => {
+                    let _time = r.u32();
+                    if let Some(axis) = r.u32() {
+                        match axis {
+                            0 => self.pending_axis_stop_v = true,
+                            1 => self.pending_axis_stop_h = true,
+                            _ => {}
+                        }
+                        if self.seat_version < 5 {
+                            self.flush_pointer_frame();
+                        }
+                    }
+                }
+                EVT_POINTER_AXIS_DISCRETE => {}
                 EVT_POINTER_AXIS_VALUE120 => {
                     if let (Some(axis), Some(val120)) = (r.u32(), r.i32()) {
                         match axis {
@@ -971,6 +1218,50 @@ impl PresenterState {
                 }
                 _ => {}
             }
+        } else if Some(obj) == self.swipe_gesture_id {
+            match opcode {
+                EVT_GESTURE_SWIPE_BEGIN => {
+                    let _serial = r.u32();
+                    let _time = r.u32();
+                    let _surface = r.u32();
+                    if let Some(fingers) = r.u32() {
+                        self.begin_swipe_gesture(fingers);
+                    }
+                }
+                EVT_GESTURE_SWIPE_UPDATE => {
+                    let _time = r.u32();
+                    if let (Some(dx), Some(dy)) = (r.i32(), r.i32()) {
+                        self.update_swipe_gesture(dx, dy);
+                    }
+                }
+                EVT_GESTURE_SWIPE_END => {
+                    self.end_active_gesture();
+                }
+                _ => {}
+            }
+        } else if Some(obj) == self.pinch_gesture_id {
+            match opcode {
+                EVT_GESTURE_PINCH_BEGIN => {
+                    let _serial = r.u32();
+                    let _time = r.u32();
+                    let _surface = r.u32();
+                    if let Some(fingers) = r.u32() {
+                        self.begin_pinch_gesture(fingers);
+                    }
+                }
+                EVT_GESTURE_PINCH_UPDATE => {
+                    let _time = r.u32();
+                    if let (Some(dx), Some(dy), Some(scale), Some(rotation)) =
+                        (r.i32(), r.i32(), r.i32(), r.i32())
+                    {
+                        self.update_pinch_gesture(dx, dy, scale, rotation);
+                    }
+                }
+                EVT_GESTURE_PINCH_END => {
+                    self.end_active_gesture();
+                }
+                _ => {}
+            }
         } else if Some(obj) == self.frame_cb_id && opcode == EVT_CALLBACK_DONE {
             self.frame_cb_id = None;
             self.try_present_pending()?;
@@ -980,18 +1271,196 @@ impl PresenterState {
         Ok(())
     }
 
+    fn append_pointer_gesture_bindings(
+        &mut self,
+        pg_id: u32,
+        ptr_id: u32,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if self.swipe_gesture_id.is_none() {
+            let swipe_id = self.alloc_id()?;
+            self.swipe_gesture_id = Some(swipe_id);
+            out.extend_from_slice(&wl_msg(
+                pg_id,
+                REQ_POINTER_GESTURES_GET_SWIPE_GESTURE,
+                &[swipe_id, ptr_id],
+            ));
+        }
+        if self.pinch_gesture_id.is_none() {
+            let pinch_id = self.alloc_id()?;
+            self.pinch_gesture_id = Some(pinch_id);
+            out.extend_from_slice(&wl_msg(
+                pg_id,
+                REQ_POINTER_GESTURES_GET_PINCH_GESTURE,
+                &[pinch_id, ptr_id],
+            ));
+        }
+        Ok(())
+    }
+
+    fn alloc_mt_tracking_ids(&mut self, count: usize) -> Vec<u16> {
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = self.next_mt_tracking_id;
+            self.next_mt_tracking_id = self.next_mt_tracking_id.wrapping_add(1).max(1);
+            ids.push(id);
+        }
+        ids
+    }
+
+    fn begin_swipe_gesture(&mut self, fingers: u32) {
+        let count = (fingers as usize).clamp(2, TOUCHPAD_MAX_SLOTS);
+        let tracking_ids = self.alloc_mt_tracking_ids(count);
+        let gesture = ActiveGesture::Swipe {
+            tracking_ids,
+            cx: TOUCHPAD_CENTER_X,
+            cy: TOUCHPAD_CENTER_Y,
+        };
+        let contacts = gesture.contacts();
+        self.active_gesture = Some(gesture);
+        self.evdev
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inject_multitouch_frame(&contacts);
+    }
+
+    fn update_swipe_gesture(&mut self, dx_fixed: i32, dy_fixed: i32) {
+        let dx = f64::from(dx_fixed) / 256.0;
+        let dy = f64::from(dy_fixed) / 256.0;
+        let contacts = match self.active_gesture.as_mut() {
+            Some(ActiveGesture::Swipe { cx, cy, .. }) => {
+                *cx = (*cx + dx * GESTURE_DELTA_SCALE)
+                    .clamp(1500.0, (TOUCHPAD_ABS_X_MAX as f64) - 1500.0);
+                *cy = (*cy + dy * GESTURE_DELTA_SCALE)
+                    .clamp(500.0, (TOUCHPAD_ABS_Y_MAX as f64) - 500.0);
+                self.active_gesture.as_ref().map(ActiveGesture::contacts)
+            }
+            _ => None,
+        };
+        if let Some(contacts) = contacts {
+            self.evdev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inject_multitouch_frame(&contacts);
+        }
+    }
+
+    fn begin_pinch_gesture(&mut self, fingers: u32) {
+        let count = (fingers as usize).clamp(2, TOUCHPAD_MAX_SLOTS);
+        let tracking_ids = self.alloc_mt_tracking_ids(count);
+        let gesture = ActiveGesture::Pinch {
+            tracking_ids,
+            cx: TOUCHPAD_CENTER_X,
+            cy: TOUCHPAD_CENTER_Y,
+            scale: 1.0,
+            angle_rad: 0.0,
+        };
+        let contacts = gesture.contacts();
+        self.active_gesture = Some(gesture);
+        self.evdev
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inject_multitouch_frame(&contacts);
+    }
+
+    fn update_pinch_gesture(
+        &mut self,
+        dx_fixed: i32,
+        dy_fixed: i32,
+        scale_fixed: i32,
+        rotation_fixed: i32,
+    ) {
+        let dx = f64::from(dx_fixed) / 256.0;
+        let dy = f64::from(dy_fixed) / 256.0;
+        let new_scale = (f64::from(scale_fixed) / 256.0).clamp(0.1, 4.0);
+        let rot_deg = f64::from(rotation_fixed) / 256.0;
+        let contacts = match self.active_gesture.as_mut() {
+            Some(ActiveGesture::Pinch {
+                cx,
+                cy,
+                scale,
+                angle_rad,
+                ..
+            }) => {
+                *cx = (*cx + dx * GESTURE_DELTA_SCALE)
+                    .clamp(1500.0, (TOUCHPAD_ABS_X_MAX as f64) - 1500.0);
+                *cy = (*cy + dy * GESTURE_DELTA_SCALE)
+                    .clamp(500.0, (TOUCHPAD_ABS_Y_MAX as f64) - 500.0);
+                *scale = new_scale;
+                *angle_rad += rot_deg.to_radians();
+                self.active_gesture.as_ref().map(ActiveGesture::contacts)
+            }
+            _ => None,
+        };
+        if let Some(contacts) = contacts {
+            self.evdev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inject_multitouch_frame(&contacts);
+        }
+    }
+
+    fn end_active_gesture(&mut self) {
+        if self.active_gesture.take().is_some() {
+            self.evdev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .inject_multitouch_frame(&[]);
+        }
+    }
+
+    fn set_output_scale(&mut self, scale: u32) {
+        let clamped = scale.clamp(1, 8);
+        if clamped != self.output_scale {
+            self.output_scale = clamped;
+            self.schedule_mode_update();
+        }
+    }
+
+    fn desired_physical_mode(&self) -> (u32, u32) {
+        let scale = self.output_scale.max(1);
+        (
+            self.logical_size
+                .0
+                .max(1)
+                .saturating_mul(scale)
+                .min(u16::MAX as u32),
+            self.logical_size
+                .1
+                .max(1)
+                .saturating_mul(scale)
+                .min(u16::MAX as u32),
+        )
+    }
+
+    fn schedule_mode_update(&mut self) {
+        let new_mode = self.desired_physical_mode();
+        if new_mode == self.current_mode {
+            self.pending_resize = None;
+        } else if self.config.resize_debounce.is_zero() {
+            self.pending_resize = None;
+            self.apply_resize_mode(new_mode);
+        } else {
+            self.pending_resize = Some((
+                new_mode.0,
+                new_mode.1,
+                Instant::now() + self.config.resize_debounce,
+            ));
+        }
+    }
+
     fn apply_resize_mode(&mut self, new_mode: (u32, u32)) {
         if new_mode == self.current_mode {
             return;
         }
         let old_mode = self.current_mode;
         self.current_mode = new_mode;
+        let (mm_w, mm_h) = physical_mm_for_logical_size(self.logical_size.0, self.logical_size.1);
         let modes = build_mode_list(new_mode.0, new_mode.1);
         {
-            self.drm
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_modes(modes);
+            let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+            drm.shared().set_physical_mm(mm_w, mm_h);
+            drm.set_modes(modes);
         }
         let delivered = {
             self.uevent
@@ -1000,8 +1469,16 @@ impl PresenterState {
                 .broadcast_drm_hotplug()
         };
         eprintln!(
-            "wc-kms-presenter: resize {}x{} -> {}x{} (hotplug_delivered={delivered})",
-            old_mode.0, old_mode.1, new_mode.0, new_mode.1,
+            "wc-kms-presenter: resize {}x{} -> {}x{} (logical={}x{}, scale={}, mm={}x{}, hotplug_delivered={delivered})",
+            old_mode.0,
+            old_mode.1,
+            new_mode.0,
+            new_mode.1,
+            self.logical_size.0,
+            self.logical_size.1,
+            self.output_scale,
+            mm_w,
+            mm_h,
         );
     }
 
@@ -1028,8 +1505,8 @@ impl PresenterState {
     }
 
     fn scale_pointer_fixed(&self, sx_fixed: i32, sy_fixed: i32) -> (i32, i32) {
-        let win_w = self.current_mode.0.max(1) as f64;
-        let win_h = self.current_mode.1.max(1) as f64;
+        let win_w = self.logical_size.0.max(1) as f64;
+        let win_h = self.logical_size.1.max(1) as f64;
         let sx = (f64::from(sx_fixed) / 256.0).clamp(0.0, win_w);
         let sy = (f64::from(sy_fixed) / 256.0).clamp(0.0, win_h);
         let abs_x = ((sx / win_w) * 65535.0).round() as i32;
@@ -1040,37 +1517,62 @@ impl PresenterState {
     fn flush_pointer_frame(&mut self) {
         let abs = self.pending_abs.take();
         let v120 = if self.pending_v120_set {
+            self.scroll_v_frac = 0.0;
             self.pending_v120
+        } else if self.pending_v_legacy != 0.0 {
+            let total = self.scroll_v_frac + self.pending_v_legacy;
+            let emit = total.round() as i32;
+            self.scroll_v_frac = total - f64::from(emit);
+            emit
         } else {
-            self.pending_v_legacy
+            0
         };
         let h120 = if self.pending_h120_set {
+            self.scroll_h_frac = 0.0;
             self.pending_h120
+        } else if self.pending_h_legacy != 0.0 {
+            let total = self.scroll_h_frac + self.pending_h_legacy;
+            let emit = total.round() as i32;
+            self.scroll_h_frac = total - f64::from(emit);
+            emit
         } else {
-            self.pending_h_legacy
+            0
         };
+        let stop_v = self.pending_axis_stop_v;
+        let stop_h = self.pending_axis_stop_h;
+
         self.pending_v120 = 0;
         self.pending_h120 = 0;
         self.pending_v120_set = false;
         self.pending_h120_set = false;
-        self.pending_v_legacy = 0;
-        self.pending_h_legacy = 0;
+        self.pending_v_legacy = 0.0;
+        self.pending_h_legacy = 0.0;
+        self.pending_axis_stop_v = false;
+        self.pending_axis_stop_h = false;
 
-        if abs.is_none() && v120 == 0 && h120 == 0 {
-            return;
+        if abs.is_some() || v120 != 0 || h120 != 0 {
+            let mut evdev = self.evdev.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((x, y)) = abs {
+                evdev.inject_abs_motion(x, y);
+            }
+            if v120 != 0 || h120 != 0 {
+                self.wheel_v_accum += v120;
+                self.wheel_h_accum += h120;
+                let rel_v = self.wheel_v_accum / 120;
+                self.wheel_v_accum %= 120;
+                let rel_h = self.wheel_h_accum / 120;
+                self.wheel_h_accum %= 120;
+                evdev.inject_wheel(v120, h120, rel_v, rel_h);
+            }
         }
-        let mut evdev = self.evdev.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((x, y)) = abs {
-            evdev.inject_abs_motion(x, y);
+
+        if stop_v {
+            self.scroll_v_frac = 0.0;
+            self.wheel_v_accum = 0;
         }
-        if v120 != 0 || h120 != 0 {
-            self.wheel_v_accum += v120;
-            self.wheel_h_accum += h120;
-            let rel_v = self.wheel_v_accum / 120;
-            self.wheel_v_accum %= 120;
-            let rel_h = self.wheel_h_accum / 120;
-            self.wheel_h_accum %= 120;
-            evdev.inject_wheel(v120, h120, rel_v, rel_h);
+        if stop_h {
+            self.scroll_h_frac = 0.0;
+            self.wheel_h_accum = 0;
         }
     }
 
@@ -1291,13 +1793,47 @@ impl PresenterState {
         }
     }
 
-    fn damage_request(&self, surface_id: u32, width: u32, height: u32) -> Vec<u8> {
-        let opcode = if self.compositor_version >= 4 {
-            REQ_SURFACE_DAMAGE_BUFFER
+    fn primary_buffer_scale(&self, buf_w: u32, buf_h: u32) -> u32 {
+        let scale = self.output_scale.max(1);
+        if scale == 1 || !buf_w.is_multiple_of(scale) || !buf_h.is_multiple_of(scale) {
+            return 1;
+        }
+        if (buf_w, buf_h) == self.current_mode
+            || buf_w > self.logical_size.0
+            || buf_h > self.logical_size.1
+        {
+            scale
         } else {
-            REQ_SURFACE_DAMAGE
-        };
-        wl_msg(surface_id, opcode, &[0, 0, width, height])
+            1
+        }
+    }
+
+    fn cursor_buffer_scale(&self, buf_w: u32, buf_h: u32) -> u32 {
+        let scale = self.output_scale.max(1);
+        if scale > 1 && buf_w.is_multiple_of(scale) && buf_h.is_multiple_of(scale) {
+            scale
+        } else {
+            1
+        }
+    }
+
+    fn damage_request(
+        &self,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        buffer_scale: u32,
+    ) -> Vec<u8> {
+        if self.compositor_version >= 4 {
+            wl_msg(surface_id, REQ_SURFACE_DAMAGE_BUFFER, &[0, 0, width, height])
+        } else {
+            let scale = buffer_scale.max(1);
+            wl_msg(
+                surface_id,
+                REQ_SURFACE_DAMAGE,
+                &[0, 0, width.div_ceil(scale), height.div_ceil(scale)],
+            )
+        }
     }
 
     fn present_commit(&mut self, commit: &KmsScanoutCommit) -> io::Result<bool> {
@@ -1336,8 +1872,22 @@ impl PresenterState {
         let mut committed = false;
         if let (Some(buf_id), Some(surface_id)) = (primary_buf, self.surface_id) {
             let cb_id = self.alloc_id()?;
-            let mut out = wl_msg(surface_id, REQ_SURFACE_ATTACH, &[buf_id, 0, 0]);
-            out.extend_from_slice(&self.damage_request(surface_id, commit.width, commit.height));
+            let buf_scale = self.primary_buffer_scale(commit.width, commit.height);
+            let mut out = Vec::new();
+            if self.compositor_version >= 3 {
+                out.extend_from_slice(&wl_msg(
+                    surface_id,
+                    REQ_SURFACE_SET_BUFFER_SCALE,
+                    &[buf_scale],
+                ));
+            }
+            out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_ATTACH, &[buf_id, 0, 0]));
+            out.extend_from_slice(&self.damage_request(
+                surface_id,
+                commit.width,
+                commit.height,
+                buf_scale,
+            ));
             out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_FRAME, &[cb_id]));
             out.extend_from_slice(&wl_msg(surface_id, REQ_SURFACE_COMMIT, &[]));
             self.conn.send(&out, &[])?;
@@ -1352,7 +1902,7 @@ impl PresenterState {
                     None => "none",
                 };
                 eprintln!(
-                    "wc-kms-presenter: first frame presented (kind={kind}, fb={}, {}x{}, stride={}, fourcc={:#010x}, mod={:#x})",
+                    "wc-kms-presenter: first frame presented (kind={kind}, fb={}, {}x{}, scale={buf_scale}, stride={}, fourcc={:#010x}, mod={:#x})",
                     commit.fb_id,
                     commit.width,
                     commit.height,
@@ -1378,6 +1928,7 @@ impl PresenterState {
             height: 0,
             hot_x: 0,
             hot_y: 0,
+            buffer_scale: 1,
             applied_serial: self.last_pointer_enter_serial,
         };
 
@@ -1409,6 +1960,8 @@ impl PresenterState {
                         fb.fb_id,
                         fb.stride,
                     ));
+                    let cursor_scale = self.cursor_buffer_scale(fb.width, fb.height);
+                    let scale_i32 = cursor_scale as i32;
                     CursorApplied {
                         enabled: true,
                         fb_id: fb.fb_id,
@@ -1416,8 +1969,9 @@ impl PresenterState {
                         buf_id,
                         width: fb.width,
                         height: fb.height,
-                        hot_x: clamp_cursor_hotspot(cur.hot_x, fb.width),
-                        hot_y: clamp_cursor_hotspot(cur.hot_y, fb.height),
+                        hot_x: clamp_cursor_hotspot(cur.hot_x, fb.width) / scale_i32,
+                        hot_y: clamp_cursor_hotspot(cur.hot_y, fb.height) / scale_i32,
+                        buffer_scale: cursor_scale,
                         applied_serial: self.last_pointer_enter_serial,
                     }
                 } else {
@@ -1472,6 +2026,8 @@ impl PresenterState {
                             0,
                             stride,
                         ));
+                        let cursor_scale = self.cursor_buffer_scale(w, h);
+                        let scale_i32 = cursor_scale as i32;
                         CursorApplied {
                             enabled: true,
                             fb_id: 0,
@@ -1479,8 +2035,9 @@ impl PresenterState {
                             buf_id,
                             width: w,
                             height: h,
-                            hot_x: clamp_cursor_hotspot(cur.hot_x, w),
-                            hot_y: clamp_cursor_hotspot(cur.hot_y, h),
+                            hot_x: clamp_cursor_hotspot(cur.hot_x, w) / scale_i32,
+                            hot_y: clamp_cursor_hotspot(cur.hot_y, h) / scale_i32,
+                            buffer_scale: cursor_scale,
                             applied_serial: self.last_pointer_enter_serial,
                         }
                     } else {
@@ -1546,6 +2103,13 @@ impl PresenterState {
                     ],
                 ));
             }
+            if self.compositor_version >= 3 {
+                out.extend_from_slice(&wl_msg(
+                    cursor_surface_id,
+                    REQ_SURFACE_SET_BUFFER_SCALE,
+                    &[next_applied.buffer_scale],
+                ));
+            }
             out.extend_from_slice(&wl_msg(
                 cursor_surface_id,
                 REQ_SURFACE_ATTACH,
@@ -1555,6 +2119,7 @@ impl PresenterState {
                 cursor_surface_id,
                 next_applied.width,
                 next_applied.height,
+                next_applied.buffer_scale,
             ));
             out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_COMMIT, &[]));
             self.conn.send(&out, &[])?;
@@ -1592,8 +2157,20 @@ impl PresenterState {
                 REQ_POINTER_SET_CURSOR,
                 &[serial, cursor_surface_id, c.hot_x as u32, c.hot_y as u32],
             );
+            if self.compositor_version >= 3 {
+                out.extend_from_slice(&wl_msg(
+                    cursor_surface_id,
+                    REQ_SURFACE_SET_BUFFER_SCALE,
+                    &[c.buffer_scale],
+                ));
+            }
             out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_ATTACH, &[c.buf_id, 0, 0]));
-            out.extend_from_slice(&self.damage_request(cursor_surface_id, c.width, c.height));
+            out.extend_from_slice(&self.damage_request(
+                cursor_surface_id,
+                c.width,
+                c.height,
+                c.buffer_scale,
+            ));
             out.extend_from_slice(&wl_msg(cursor_surface_id, REQ_SURFACE_COMMIT, &[]));
             self.conn.send(&out, &[])
         } else {
@@ -1700,10 +2277,13 @@ impl KmsPresenter {
             wake_wfd: Arc::clone(&commit_wake_wfd),
         });
 
-        // Apply initial preferred mode and install the commit sink on SharedDrm.
+        // Apply initial preferred mode + physical mm and install the commit sink on SharedDrm.
         {
             let initial_modes = build_mode_list(config.initial_width, config.initial_height);
+            let (mm_w, mm_h) =
+                physical_mm_for_logical_size(config.initial_width, config.initial_height);
             let guard = drm.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shared().set_physical_mm(mm_w, mm_h);
             guard.set_modes(initial_modes);
             guard.set_commit_sink(Some(sink));
         }
@@ -1847,8 +2427,9 @@ mod tests {
 
     use crate::drm::{create_unlinked_file, pwrite_all};
     use crate::evdev::{
-        ABS_X, ABS_Y, BTN_LEFT, EV_ABS, EV_KEY, EV_REL, EV_SYN, EvdevKind, LinuxInputEvent,
-        REL_WHEEL, REL_WHEEL_HI_RES, SYN_REPORT,
+        ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID, ABS_X, ABS_Y, BTN_LEFT,
+        BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP, BTN_TOUCH, EV_ABS, EV_KEY, EV_REL, EV_SYN,
+        EvdevKind, LinuxInputEvent, REL_HWHEEL_HI_RES, REL_WHEEL, REL_WHEEL_HI_RES, SYN_REPORT,
     };
     use crate::uevent::{UDEV_MONITOR_HEADER_SIZE, UEVENT_GROUP_UDEV};
 
@@ -1862,6 +2443,10 @@ mod tests {
         WmBase,
         Dmabuf,
         Seat,
+        Output,
+        PointerGestures,
+        SwipeGesture,
+        PinchGesture,
         Surface,
         XdgSurface,
         Toplevel,
@@ -1880,10 +2465,15 @@ mod tests {
         allocated_new_ids: Vec<(u32, WlObjKind)>,
         registry_id: Option<u32>,
         compositor_id: Option<u32>,
+        compositor_bound_ver: Option<u32>,
         shm_id: Option<u32>,
         wm_base_id: Option<u32>,
         dmabuf_id: Option<u32>,
         seat_id: Option<u32>,
+        output_id: Option<u32>,
+        pointer_gestures_id: Option<u32>,
+        swipe_gesture_id: Option<u32>,
+        pinch_gesture_id: Option<u32>,
         surface_id: Option<u32>,
         cursor_surface_id: Option<u32>,
         xdg_surface_id: Option<u32>,
@@ -1904,10 +2494,15 @@ mod tests {
                 allocated_new_ids: Vec::new(),
                 registry_id: None,
                 compositor_id: None,
+                compositor_bound_ver: None,
                 shm_id: None,
                 wm_base_id: None,
                 dmabuf_id: None,
                 seat_id: None,
+                output_id: None,
+                pointer_gestures_id: None,
+                swipe_gesture_id: None,
+                pinch_gesture_id: None,
                 surface_id: None,
                 cursor_surface_id: None,
                 xdg_surface_id: None,
@@ -1972,11 +2567,12 @@ mod tests {
                 (WlObjKind::Registry, REQ_REGISTRY_BIND) => {
                     let _name = r.u32().unwrap();
                     let iface = r.string().unwrap();
-                    let _ver = r.u32().unwrap();
+                    let ver = r.u32().unwrap();
                     let new_id = r.u32().unwrap();
                     let bound_kind = match iface {
                         "wl_compositor" => {
                             self.compositor_id = Some(new_id);
+                            self.compositor_bound_ver = Some(ver);
                             WlObjKind::Compositor
                         }
                         "wl_shm" => {
@@ -1994,6 +2590,14 @@ mod tests {
                         "wl_seat" => {
                             self.seat_id = Some(new_id);
                             WlObjKind::Seat
+                        }
+                        "wl_output" => {
+                            self.output_id = Some(new_id);
+                            WlObjKind::Output
+                        }
+                        "zwp_pointer_gestures_v1" => {
+                            self.pointer_gestures_id = Some(new_id);
+                            WlObjKind::PointerGestures
                         }
                         other => panic!("unexpected global bind: {other}"),
                     };
@@ -2027,6 +2631,18 @@ mod tests {
                     let id = r.u32().unwrap();
                     self.register_new_id(id, WlObjKind::Pointer);
                     self.pointer_id = Some(id);
+                }
+                (WlObjKind::PointerGestures, REQ_POINTER_GESTURES_GET_SWIPE_GESTURE) => {
+                    let id = r.u32().unwrap();
+                    let _ptr = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::SwipeGesture);
+                    self.swipe_gesture_id = Some(id);
+                }
+                (WlObjKind::PointerGestures, REQ_POINTER_GESTURES_GET_PINCH_GESTURE) => {
+                    let id = r.u32().unwrap();
+                    let _ptr = r.u32().unwrap();
+                    self.register_new_id(id, WlObjKind::PinchGesture);
+                    self.pinch_gesture_id = Some(id);
                 }
                 (WlObjKind::Dmabuf, REQ_DMABUF_CREATE_PARAMS) => {
                     let id = r.u32().unwrap();
@@ -2108,10 +2724,13 @@ mod tests {
             }
         }
 
-        fn advertise_globals_and_handshake_with(
+        fn advertise_globals_and_handshake_opts(
             &mut self,
+            compositor_ver: u32,
             advertise_dmabuf: bool,
             seat_caps: Option<u32>,
+            output_ver: Option<u32>,
+            gestures_ver: Option<u32>,
         ) -> Vec<(u32, u16, Vec<u8>, Vec<OwnedFd>)> {
             // Expect get_registry + sync.
             let (obj1, op1, body1, _) = self.recv_msg(Duration::from_secs(2));
@@ -2125,7 +2744,7 @@ mod tests {
 
             // Advertise requested globals + finish sync.
             let mut globals: Vec<(u32, &str, u32)> = vec![
-                (1, "wl_compositor", 4),
+                (1, "wl_compositor", compositor_ver),
                 (2, "wl_shm", 1),
                 (3, "xdg_wm_base", 2),
             ];
@@ -2134,6 +2753,12 @@ mod tests {
             }
             if seat_caps.is_some() {
                 globals.push((5, "wl_seat", 8));
+            }
+            if let Some(ver) = output_ver {
+                globals.push((6, "wl_output", ver));
+            }
+            if let Some(ver) = gestures_ver {
+                globals.push((7, "zwp_pointer_gestures_v1", ver));
             }
             let mut burst = Vec::new();
             for (name, iface, ver) in globals {
@@ -2175,12 +2800,16 @@ mod tests {
 
             let want_kbd = seat_caps.is_some_and(|c| (c & SEAT_CAP_KEYBOARD) != 0);
             let want_ptr = seat_caps.is_some_and(|c| (c & SEAT_CAP_POINTER) != 0);
+            let want_gestures = want_ptr && self.pointer_gestures_id.is_some();
             let seat_id = self.seat_id;
+            let pg_id = self.pointer_gestures_id;
 
-            // Wait for ack_configure(42) and expected seat input objects.
+            // Wait for ack_configure(42) and expected seat input/gesture objects.
             let mut saw_ack = false;
             let mut saw_kbd = !want_kbd;
             let mut saw_ptr = !want_ptr;
+            let mut saw_swipe = !want_gestures;
+            let mut saw_pinch = !want_gestures;
             let post = self.recv_until(Duration::from_secs(2), |obj, op, body, _| {
                 if obj == xdg_surface_id && op == REQ_XDG_SURFACE_ACK_CONFIGURE {
                     assert_eq!(u32::from_ne_bytes(body[0..4].try_into().unwrap()), 42);
@@ -2192,11 +2821,25 @@ mod tests {
                 if Some(obj) == seat_id && op == REQ_SEAT_GET_POINTER {
                     saw_ptr = true;
                 }
-                saw_ack && saw_kbd && saw_ptr
+                if Some(obj) == pg_id && op == REQ_POINTER_GESTURES_GET_SWIPE_GESTURE {
+                    saw_swipe = true;
+                }
+                if Some(obj) == pg_id && op == REQ_POINTER_GESTURES_GET_PINCH_GESTURE {
+                    saw_pinch = true;
+                }
+                saw_ack && saw_kbd && saw_ptr && saw_swipe && saw_pinch
             });
             let mut all = setup;
             all.extend(post);
             all
+        }
+
+        fn advertise_globals_and_handshake_with(
+            &mut self,
+            advertise_dmabuf: bool,
+            seat_caps: Option<u32>,
+        ) -> Vec<(u32, u16, Vec<u8>, Vec<OwnedFd>)> {
+            self.advertise_globals_and_handshake_opts(4, advertise_dmabuf, seat_caps, None, None)
         }
 
         fn advertise_globals_and_handshake(&mut self) -> Vec<(u32, u16, Vec<u8>, Vec<OwnedFd>)> {
@@ -4098,5 +4741,710 @@ mod tests {
             assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 50).unwrap(), 1);
             presenter.stop();
         }
+    }
+
+    fn query_connector_mode_and_mm(drm: &Arc<Mutex<DrmBroker>>, fh: u64) -> (DrmModeInfo, u32, u32) {
+        let mut mem = LocalMem::new();
+        let modes_ptr = mem.alloc(vec![0u8; MODEINFO_SIZE * 4]);
+        let mut req = [0u8; GET_CONNECTOR_SIZE];
+        req[8..16].copy_from_slice(&modes_ptr.to_ne_bytes());
+        req[32..36].copy_from_slice(&4u32.to_ne_bytes());
+        req[48..52].copy_from_slice(&CONNECTOR_ID.to_ne_bytes());
+        let req_addr = mem.alloc(req.to_vec());
+        broker_ioctl(
+            drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_GETCONNECTOR, GET_CONNECTOR_SIZE as u32),
+            req_addr,
+            &[],
+            None,
+        );
+        let resp = mem.read(req_addr, GET_CONNECTOR_SIZE);
+        let count_modes = u32::from_ne_bytes(resp[32..36].try_into().unwrap());
+        assert_eq!(count_modes, 1);
+        let mm_width = u32::from_ne_bytes(resp[64..68].try_into().unwrap());
+        let mm_height = u32::from_ne_bytes(resp[68..72].try_into().unwrap());
+        let mode = DrmModeInfo::from_bytes(&mem.read(modes_ptr, MODEINFO_SIZE)).unwrap();
+        (mode, mm_width, mm_height)
+    }
+
+    fn create_test_dumb_fb(
+        drm: &Arc<Mutex<DrmBroker>>,
+        mem: &mut LocalMem,
+        fh: u64,
+        w: u32,
+        h: u32,
+        fourcc: u32,
+    ) -> u32 {
+        let mut dumb_req = [0u8; CREATE_DUMB_SIZE];
+        dumb_req[0..4].copy_from_slice(&h.to_ne_bytes());
+        dumb_req[4..8].copy_from_slice(&w.to_ne_bytes());
+        dumb_req[8..12].copy_from_slice(&32u32.to_ne_bytes());
+        let d_addr = mem.alloc(dumb_req.to_vec());
+        broker_ioctl(
+            drm,
+            mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATE_DUMB, CREATE_DUMB_SIZE as u32),
+            d_addr,
+            &[],
+            None,
+        );
+        let d_out = mem.read(d_addr, CREATE_DUMB_SIZE);
+        let handle = u32::from_ne_bytes(d_out[16..20].try_into().unwrap());
+        let pitch = u32::from_ne_bytes(d_out[20..24].try_into().unwrap());
+
+        let mut map_req = [0u8; MAP_DUMB_SIZE];
+        map_req[0..4].copy_from_slice(&handle.to_ne_bytes());
+        let m_addr = mem.alloc(map_req.to_vec());
+        broker_ioctl(
+            drm,
+            mem,
+            fh,
+            drm_ioc(3, DRM_MODE_MAP_DUMB, MAP_DUMB_SIZE as u32),
+            m_addr,
+            &[],
+            None,
+        );
+        let off = u64::from_ne_bytes(mem.read(m_addr, MAP_DUMB_SIZE)[8..16].try_into().unwrap());
+        let _ = drm.lock().unwrap().dumb_mmap(fh, off).unwrap();
+
+        let mut fb = [0u8; FB_CMD2_SIZE];
+        fb[4..8].copy_from_slice(&w.to_ne_bytes());
+        fb[8..12].copy_from_slice(&h.to_ne_bytes());
+        fb[12..16].copy_from_slice(&fourcc.to_ne_bytes());
+        fb[20..24].copy_from_slice(&handle.to_ne_bytes());
+        fb[36..40].copy_from_slice(&pitch.to_ne_bytes());
+        let fb_addr = mem.alloc(fb.to_vec());
+        broker_ioctl(
+            drm,
+            mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+            fb_addr,
+            &[],
+            None,
+        );
+        u32::from_ne_bytes(mem.read(fb_addr, 4).try_into().unwrap())
+    }
+
+    fn create_test_mode_blob(
+        drm: &Arc<Mutex<DrmBroker>>,
+        mem: &mut LocalMem,
+        fh: u64,
+        w: u16,
+        h: u16,
+    ) -> u32 {
+        let mode_bytes = DrmModeInfo::new(w, h, 60, true).to_bytes();
+        let mode_ptr = mem.alloc(mode_bytes.to_vec());
+        let mut blob_req = [0u8; CREATE_BLOB_SIZE];
+        blob_req[0..8].copy_from_slice(&mode_ptr.to_ne_bytes());
+        blob_req[8..12].copy_from_slice(&(mode_bytes.len() as u32).to_ne_bytes());
+        let blob_addr = mem.alloc(blob_req.to_vec());
+        broker_ioctl(
+            drm,
+            mem,
+            fh,
+            drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+            blob_addr,
+            &[],
+            None,
+        );
+        u32::from_ne_bytes(mem.read(blob_addr, CREATE_BLOB_SIZE)[12..16].try_into().unwrap())
+    }
+
+    #[test]
+    fn kms_presenter_retina_scale_2x_exposes_physical_drm_mode_and_sets_buffer_scale() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+        let (ptr_id, pwake, _) = evdev.lock().unwrap().open(EvdevKind::Pointer).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                resize_debounce: Duration::from_millis(30),
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let _ = server.advertise_globals_and_handshake_opts(
+            6,
+            true,
+            Some(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD),
+            Some(4),
+            None,
+        );
+        assert_eq!(server.compositor_bound_ver, Some(6));
+        let output_id = server.output_id.expect("wl_output should be bound");
+        let toplevel_id = server.toplevel_id.unwrap();
+        let xdg_surface_id = server.xdg_surface_id.unwrap();
+        let surface_id = server.surface_id.unwrap();
+        let cursor_surface_id = server.cursor_surface_id.unwrap();
+        let pointer_id = server.pointer_id.unwrap();
+        let wm_base_id = server.wm_base_id.unwrap();
+
+        // Host advertises 2x Retina wl_output scale and configures logical 1637x962 window.
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_SCALE, &[2]));
+        burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_DONE, &[]));
+        burst.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1637, 962, 0]));
+        burst.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[43]));
+        server.send(&burst);
+
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 43
+        });
+
+        // Wait for debounced DRM hotplug uevent.
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
+        let mut ubuf = [0u8; 2048];
+        // SAFETY: The receive buffer is writable for the supplied length.
+        let n = unsafe { libc::recv(udev_fd.as_raw_fd(), ubuf.as_mut_ptr().cast(), ubuf.len(), 0) };
+        assert!(n as usize > UDEV_MONITOR_HEADER_SIZE);
+
+        // Verify DRM mode is physical 3274x1924 with ~220 DPI physical mm (~378x222mm).
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 70).unwrap();
+        let (mode, mm_w, mm_h) = query_connector_mode_and_mm(&drm, fh);
+        assert_eq!((mode.hdisplay, mode.vdisplay), (3274, 1924));
+        assert_ne!(mode.type_flags & dwsl_drm::kms::DRM_MODE_TYPE_PREFERRED, 0);
+        assert_eq!((mm_w, mm_h), physical_mm_for_logical_size(1637, 962));
+        let dpi_x = f64::from(mode.hdisplay) / (f64::from(mm_w) / 25.4);
+        assert!(
+            (215.0..=225.0).contains(&dpi_x),
+            "expected ~220 Retina DPI, got {dpi_x:.1}"
+        );
+
+        // Enable atomic KMS and commit a native 3274x1924 physical framebuffer + 64x64 2x cursor.
+        let mut mem = LocalMem::new();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cap.to_ne_bytes());
+            b[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(b.to_vec());
+            broker_ioctl(&drm, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None);
+        }
+
+        // Enter pointer so set_cursor has a valid enter serial.
+        server.send(&wl_msg(pointer_id, EVT_POINTER_ENTER, &[88, surface_id, 0, 0]));
+
+        let mode_blob = create_test_mode_blob(&drm, &mut mem, fh, 3274, 1924);
+        let fb_id = create_test_dumb_fb(&drm, &mut mem, fh, 3274, 1924, DRM_FORMAT_XRGB8888);
+        let cur_fb_id = create_test_dumb_fb(&drm, &mut mem, fh, 64, 64, DRM_FORMAT_ARGB8888);
+
+        let objs: [u32; 4] = [CONNECTOR_ID, CRTC_ID, PRIMARY_PLANE_ID, CURSOR_PLANE_ID];
+        let counts: [u32; 4] = [1, 2, 10, 12];
+        let props: [u32; 25] = [
+            PROP_CRTC_ID,
+            PROP_ACTIVE,
+            PROP_MODE_ID,
+            PROP_FB_ID,
+            PROP_CRTC_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+            PROP_CRTC_ID,
+            PROP_FB_ID,
+            PROP_SRC_X,
+            PROP_SRC_Y,
+            PROP_SRC_W,
+            PROP_SRC_H,
+            PROP_CRTC_X,
+            PROP_CRTC_Y,
+            PROP_CRTC_W,
+            PROP_CRTC_H,
+            PROP_HOTSPOT_X,
+            PROP_HOTSPOT_Y,
+        ];
+        let vals: [u64; 25] = [
+            CRTC_ID as u64,
+            1,
+            mode_blob as u64,
+            fb_id as u64,
+            CRTC_ID as u64,
+            0,
+            0,
+            3274u64 << 16,
+            1924u64 << 16,
+            0,
+            0,
+            3274,
+            1924,
+            CRTC_ID as u64,
+            cur_fb_id as u64,
+            0,
+            0,
+            64 << 16,
+            64 << 16,
+            10,
+            20,
+            64,
+            64,
+            10, // physical 2x hotspot X -> logical 5
+            18, // physical 2x hotspot Y -> logical 9
+        ];
+        let objs_ptr = mem.alloc(objs.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let cnt_ptr = mem.alloc(counts.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let props_ptr = mem.alloc(props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let vals_ptr = mem.alloc(vals.iter().flat_map(|v| v.to_ne_bytes()).collect());
+        let mut areq = [0u8; ATOMIC_SIZE];
+        areq[0..4].copy_from_slice(&DRM_MODE_ATOMIC_ALLOW_MODESET.to_ne_bytes());
+        areq[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
+        areq[8..16].copy_from_slice(&objs_ptr.to_ne_bytes());
+        areq[16..24].copy_from_slice(&cnt_ptr.to_ne_bytes());
+        areq[24..32].copy_from_slice(&props_ptr.to_ne_bytes());
+        areq[32..40].copy_from_slice(&vals_ptr.to_ne_bytes());
+        let a_addr = mem.alloc(areq.to_vec());
+        broker_ioctl(
+            &drm,
+            &mut mem,
+            fh,
+            drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+            a_addr,
+            &[],
+            None,
+        );
+
+        let msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+
+        // Verify primary surface sets buffer_scale=2 before commit.
+        let scale_idx = msgs
+            .iter()
+            .position(|(obj, op, body, _)| {
+                *obj == surface_id
+                    && *op == REQ_SURFACE_SET_BUFFER_SCALE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 2
+            })
+            .expect("expected wl_surface.set_buffer_scale(2) on primary surface");
+        let commit_idx = msgs
+            .iter()
+            .position(|(obj, op, _, _)| *obj == surface_id && *op == REQ_SURFACE_COMMIT)
+            .unwrap();
+        assert!(
+            scale_idx < commit_idx,
+            "set_buffer_scale(2) must precede wl_surface.commit"
+        );
+
+        // Verify cursor surface sets buffer_scale=2 and divides physical hotspot (10,18) -> (5,9).
+        let set_cur = msgs
+            .iter()
+            .find(|(obj, op, _, _)| *obj == pointer_id && *op == REQ_POINTER_SET_CURSOR)
+            .expect("expected wl_pointer.set_cursor");
+        assert_eq!(u32::from_ne_bytes(set_cur.2[8..12].try_into().unwrap()), 5);
+        assert_eq!(u32::from_ne_bytes(set_cur.2[12..16].try_into().unwrap()), 9);
+        assert!(
+            msgs.iter().any(|(obj, op, body, _)| {
+                *obj == cursor_surface_id
+                    && *op == REQ_SURFACE_SET_BUFFER_SCALE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 2
+            }),
+            "expected wl_surface.set_buffer_scale(2) on cursor surface"
+        );
+
+        // Drain the pointer-enter abs(0,0) event, then verify pointer motion at logical
+        // midpoint (818.5, 481.0) maps to exact ABS center (32768, 32768).
+        let _ = evdev.lock().unwrap().read(ptr_id, 480);
+        let sx_fixed = ((818.5f64 * 256.0).round() as i32) as u32;
+        let sy_fixed = ((481.0f64 * 256.0).round() as i32) as u32;
+        let mut ptr_ev = Vec::new();
+        ptr_ev.extend_from_slice(&wl_msg(
+            pointer_id,
+            EVT_POINTER_MOTION,
+            &[200, sx_fixed, sy_fixed],
+        ));
+        ptr_ev.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_FRAME, &[]));
+        ptr_ev.extend_from_slice(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[901]));
+        server.send(&ptr_ev);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 901
+        });
+
+        let mut ppfd = [wc_unix_ipc::PollEntry::new(pwake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut ppfd, 200).unwrap(), 1);
+        let praw = evdev.lock().unwrap().read(ptr_id, 240).unwrap();
+        let pevs: Vec<LinuxInputEvent> = praw
+            .chunks_exact(24)
+            .map(|c| LinuxInputEvent::from_bytes(c).unwrap())
+            .collect();
+        assert_eq!(pevs.len(), 3);
+        assert_eq!((pevs[0].type_, pevs[0].code, pevs[0].value), (EV_ABS, ABS_X, 32768));
+        assert_eq!((pevs[1].type_, pevs[1].code, pevs[1].value), (EV_ABS, ABS_Y, 32768));
+        assert_eq!((pevs[2].type_, pevs[2].code, pevs[2].value), (EV_SYN, SYN_REPORT, 0));
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_preferred_buffer_scale_updates_drm_mode_and_buffer_scale() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                initial_width: 1280,
+                initial_height: 800,
+                resize_debounce: Duration::ZERO,
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let _ = server.advertise_globals_and_handshake_opts(
+            6,
+            true,
+            Some(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD),
+            None,
+            None,
+        );
+        assert_eq!(server.compositor_bound_ver, Some(6));
+        let surface_id = server.surface_id.unwrap();
+
+        // Send wl_surface.preferred_buffer_scale(2) -> DRM mode upgrades 1280x800 -> 2560x1600.
+        server.send(&wl_msg(surface_id, EVT_SURFACE_PREFERRED_BUFFER_SCALE, &[2]));
+
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
+        let mut ubuf = [0u8; 2048];
+        // SAFETY: The receive buffer is writable for the supplied length.
+        let n = unsafe { libc::recv(udev_fd.as_raw_fd(), ubuf.as_mut_ptr().cast(), ubuf.len(), 0) };
+        assert!(n as usize > UDEV_MONITOR_HEADER_SIZE);
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 71).unwrap();
+        let (mode, _, _) = query_connector_mode_and_mm(&drm, fh);
+        assert_eq!((mode.hdisplay, mode.vdisplay), (2560, 1600));
+
+        // Commit 1: 2560x1600 Retina framebuffer -> emits set_buffer_scale(2).
+        let mut mem = LocalMem::new();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&cap.to_ne_bytes());
+            b[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(b.to_vec());
+            broker_ioctl(&drm, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None);
+        }
+        let blob_2x = create_test_mode_blob(&drm, &mut mem, fh, 2560, 1600);
+        let fb_2x = create_test_dumb_fb(&drm, &mut mem, fh, 2560, 1600, DRM_FORMAT_XRGB8888);
+        commit_atomic_fb(&drm, &mut mem, fh, fb_2x, 2560, 1600, blob_2x);
+
+        let msgs_2x = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        assert!(
+            msgs_2x.iter().any(|(obj, op, body, _)| {
+                *obj == surface_id
+                    && *op == REQ_SURFACE_SET_BUFFER_SCALE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 2
+            }),
+            "2560x1600 Retina buffer must emit set_buffer_scale(2)"
+        );
+        let cb1 = msgs_2x
+            .iter()
+            .find_map(|(obj, op, body, _)| {
+                (*obj == surface_id && *op == REQ_SURFACE_FRAME)
+                    .then(|| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            })
+            .unwrap();
+        server.send(&wl_msg(cb1, EVT_CALLBACK_DONE, &[1]));
+        server.send_delete_id(cb1);
+
+        // Commit 2: 1x fallback framebuffer (640x480) -> emits set_buffer_scale(1).
+        let blob_1x = create_test_mode_blob(&drm, &mut mem, fh, 640, 480);
+        let fb_1x = create_test_dumb_fb(&drm, &mut mem, fh, 640, 480, DRM_FORMAT_XRGB8888);
+        commit_atomic_fb(&drm, &mut mem, fh, fb_1x, 640, 480, blob_1x);
+
+        let msgs_1x = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        assert!(
+            msgs_1x.iter().any(|(obj, op, body, _)| {
+                *obj == surface_id
+                    && *op == REQ_SURFACE_SET_BUFFER_SCALE
+                    && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 1
+            }),
+            "1x fallback buffer must emit set_buffer_scale(1)"
+        );
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_diagonal_2d_smooth_scroll_and_axis_stop() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let (ptr_id, pwake, _) = evdev.lock().unwrap().open(EvdevKind::Pointer).unwrap();
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+        let _ = server.advertise_globals_and_handshake();
+        let pointer_id = server.pointer_id.unwrap();
+        let wm_base_id = server.wm_base_id.unwrap();
+
+        // 1) Diagonal 2D trackpad scroll: axis_source(Finger=1) + horizontal(-8.5) + vertical(12.25) + frame.
+        //    Expect both REL_WHEEL_HI_RES (-147) and REL_HWHEEL_HI_RES (-102) in ONE atomic SYN_REPORT frame.
+        let h_fixed = ((-8.5f64 * 256.0).round() as i32) as u32;
+        let v_fixed = ((12.25f64 * 256.0).round() as i32) as u32;
+        let mut evs = Vec::new();
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS_SOURCE, &[1]));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS, &[100, 1, h_fixed]));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS, &[100, 0, v_fixed]));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_FRAME, &[]));
+        // Lift fingers with axis_stop on both axes so fractional/detent accumulators reset.
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS_SOURCE, &[1]));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS_STOP, &[110, 1]));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS_STOP, &[110, 0]));
+        evs.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_FRAME, &[]));
+        evs.extend_from_slice(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[902]));
+        server.send(&evs);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 902
+        });
+
+        let mut ppfd = [wc_unix_ipc::PollEntry::new(pwake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut ppfd, 200).unwrap(), 1);
+        let praw = evdev.lock().unwrap().read(ptr_id, 480).unwrap();
+        let pevs: Vec<LinuxInputEvent> = praw
+            .chunks_exact(24)
+            .map(|c| LinuxInputEvent::from_bytes(c).unwrap())
+            .collect();
+        // Single SYN_REPORT containing vertical hi-res (-147), vertical detent (-1), and horizontal hi-res (-102).
+        assert_eq!(pevs.len(), 4, "expected 1 diagonal scroll frame: {pevs:?}");
+        assert_eq!(
+            (pevs[0].type_, pevs[0].code, pevs[0].value),
+            (EV_REL, REL_WHEEL_HI_RES, -147)
+        );
+        assert_eq!(
+            (pevs[1].type_, pevs[1].code, pevs[1].value),
+            (EV_REL, REL_WHEEL, -1)
+        );
+        assert_eq!(
+            (pevs[2].type_, pevs[2].code, pevs[2].value),
+            (EV_REL, REL_HWHEEL_HI_RES, -102)
+        );
+        assert_eq!((pevs[3].type_, pevs[3].code, pevs[3].value), (EV_SYN, SYN_REPORT, 0));
+
+        // 2) Slow sub-unit trackpad scroll: 5 frames of 0.0390625 px (10/256 * 12 = 0.46875 hi-res each,
+        //    total ~2.34 hi-res) must accumulate cleanly instead of rounding every frame to 0.
+        let mut slow = Vec::new();
+        for t in 0..5u32 {
+            slow.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS_SOURCE, &[1]));
+            slow.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS, &[200 + t, 0, 10]));
+            slow.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_AXIS, &[200 + t, 1, 10]));
+            slow.extend_from_slice(&wl_msg(pointer_id, EVT_POINTER_FRAME, &[]));
+        }
+        slow.extend_from_slice(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[903]));
+        server.send(&slow);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 903
+        });
+
+        let sraw = evdev.lock().unwrap().read(ptr_id, 960).unwrap();
+        let sevs: Vec<LinuxInputEvent> = sraw
+            .chunks_exact(24)
+            .map(|c| LinuxInputEvent::from_bytes(c).unwrap())
+            .collect();
+        let v_sum: i32 = sevs
+            .iter()
+            .filter(|e| e.type_ == EV_REL && e.code == REL_WHEEL_HI_RES)
+            .map(|e| e.value)
+            .sum();
+        let h_sum: i32 = sevs
+            .iter()
+            .filter(|e| e.type_ == EV_REL && e.code == REL_HWHEEL_HI_RES)
+            .map(|e| e.value)
+            .sum();
+        assert_eq!(v_sum, -2, "5 * -0.46875 hi-res must accumulate to -2: {sevs:?}");
+        assert_eq!(h_sum, 2, "5 * +0.46875 hi-res must accumulate to +2: {sevs:?}");
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_pointer_gestures_synthesize_touchpad_mt_b_frames() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+
+        let (tp_id, tpwake, _) = evdev.lock().unwrap().open(EvdevKind::Touchpad).unwrap();
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig::default(),
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let _ = server.advertise_globals_and_handshake_opts(
+            6,
+            true,
+            Some(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD),
+            Some(4),
+            Some(3),
+        );
+        let swipe_id = server.swipe_gesture_id.expect("swipe gesture object bound");
+        let pinch_id = server.pinch_gesture_id.expect("pinch gesture object bound");
+        let surface_id = server.surface_id.unwrap();
+        let wm_base_id = server.wm_base_id.unwrap();
+
+        // 1) 2-finger pinch Begin -> Update(scale=1.5) -> End.
+        let scale_1_5 = ((1.5f64 * 256.0).round() as i32) as u32;
+        let mut pinch = Vec::new();
+        pinch.extend_from_slice(&wl_msg(
+            pinch_id,
+            EVT_GESTURE_PINCH_BEGIN,
+            &[1, 10, surface_id, 2],
+        ));
+        pinch.extend_from_slice(&wl_msg(
+            pinch_id,
+            EVT_GESTURE_PINCH_UPDATE,
+            &[20, 0, 0, scale_1_5, 0],
+        ));
+        pinch.extend_from_slice(&wl_msg(pinch_id, EVT_GESTURE_PINCH_END, &[2, 30, 0]));
+        pinch.extend_from_slice(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[904]));
+        server.send(&pinch);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 904
+        });
+
+        let mut pfd = [wc_unix_ipc::PollEntry::new(tpwake.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 200).unwrap(), 1);
+        let praw = evdev.lock().unwrap().read(tp_id, 4096).unwrap();
+        let pevs: Vec<LinuxInputEvent> = praw
+            .chunks_exact(24)
+            .map(|c| LinuxInputEvent::from_bytes(c).unwrap())
+            .collect();
+        assert!(
+            pevs.iter()
+                .any(|e| e.type_ == EV_KEY && e.code == BTN_TOUCH && e.value == 1),
+            "pinch begin must press BTN_TOUCH: {pevs:?}"
+        );
+        assert!(
+            pevs.iter()
+                .any(|e| e.type_ == EV_KEY && e.code == BTN_TOOL_DOUBLETAP && e.value == 1),
+            "2-finger pinch must press BTN_TOOL_DOUBLETAP: {pevs:?}"
+        );
+        // Scale 1.5 expands 2 fingers from +/-1200 to +/-1800 around center 5000 -> 6800 and 3200.
+        assert!(
+            pevs.iter()
+                .any(|e| e.type_ == EV_ABS && e.code == ABS_MT_POSITION_X && e.value == 6800),
+            "pinch scale 1.5 must move contact 0 to X=6800: {pevs:?}"
+        );
+        assert!(
+            pevs.iter()
+                .any(|e| e.type_ == EV_ABS && e.code == ABS_MT_POSITION_X && e.value == 3200),
+            "pinch scale 1.5 must move contact 1 to X=3200: {pevs:?}"
+        );
+        assert!(
+            pevs.iter()
+                .any(|e| e.type_ == EV_ABS && e.code == ABS_MT_TRACKING_ID && e.value == -1),
+            "pinch end must lift contacts (ABS_MT_TRACKING_ID=-1)"
+        );
+        assert!(
+            pevs.iter()
+                .any(|e| e.type_ == EV_KEY && e.code == BTN_TOUCH && e.value == 0),
+            "pinch end must release BTN_TOUCH"
+        );
+
+        // 2) 3-finger swipe Begin -> Update(dx=40.0, dy=-20.0) -> End.
+        let dx_40 = ((40.0f64 * 256.0).round() as i32) as u32;
+        let dy_neg20 = ((-20.0f64 * 256.0).round() as i32) as u32;
+        let mut swipe = Vec::new();
+        swipe.extend_from_slice(&wl_msg(
+            swipe_id,
+            EVT_GESTURE_SWIPE_BEGIN,
+            &[3, 40, surface_id, 3],
+        ));
+        swipe.extend_from_slice(&wl_msg(
+            swipe_id,
+            EVT_GESTURE_SWIPE_UPDATE,
+            &[50, dx_40, dy_neg20],
+        ));
+        swipe.extend_from_slice(&wl_msg(swipe_id, EVT_GESTURE_SWIPE_END, &[4, 60, 0]));
+        swipe.extend_from_slice(&wl_msg(wm_base_id, EVT_WM_BASE_PING, &[905]));
+        server.send(&swipe);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm_base_id
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 905
+        });
+
+        let sraw = evdev.lock().unwrap().read(tp_id, 4096).unwrap();
+        let sevs: Vec<LinuxInputEvent> = sraw
+            .chunks_exact(24)
+            .map(|c| LinuxInputEvent::from_bytes(c).unwrap())
+            .collect();
+        assert!(
+            sevs.iter()
+                .any(|e| e.type_ == EV_KEY && e.code == BTN_TOOL_TRIPLETAP && e.value == 1),
+            "3-finger swipe must press BTN_TOOL_TRIPLETAP: {sevs:?}"
+        );
+        // Center moves by dx=40*12=+480 (5000 -> 5480), dy=-20*12=-240 (3100 -> 2860).
+        assert!(
+            sevs.iter()
+                .any(|e| e.type_ == EV_ABS && e.code == ABS_MT_POSITION_X && e.value == 5480),
+            "3-finger swipe update must move middle finger to X=5480: {sevs:?}"
+        );
+        assert!(
+            sevs.iter()
+                .any(|e| e.type_ == EV_ABS && e.code == ABS_MT_POSITION_Y && e.value == 2860),
+            "3-finger swipe update must move fingers to Y=2860: {sevs:?}"
+        );
+        assert!(
+            sevs.iter()
+                .any(|e| e.type_ == EV_KEY && e.code == BTN_TOUCH && e.value == 0),
+            "swipe end must release BTN_TOUCH"
+        );
+
+        presenter.stop();
     }
 }

@@ -110,6 +110,7 @@ int hl_container_is_netlink(hl_open_file_t *of);
 void hl_container_netlink_drop(hl_open_file_t *of);
 int64_t hl_container_netlink_socket(int domain, int real_type, int protocol, int nonblock, int cloexec);
 int64_t hl_container_netlink_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen);
+int hl_container_netlink_recover_eof(hl_open_file_t *of, int host_fd);
 int64_t hl_container_netlink_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen);
 int64_t hl_container_netlink_getsockname(guest_t *g, int fd, uint64_t addr_gva, uint64_t addrlen_gva);
 int64_t hl_container_netlink_setsockopt(int fd, int level, int optname);

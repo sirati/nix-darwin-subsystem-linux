@@ -343,6 +343,34 @@ pub enum IpcMessage {
     OpenWebKit {
         url: String,
     },
+    ShowAppsManager,
+    OpenAppMenu {
+        host_pid: i32,
+    },
+    GetAppMenu {
+        host_pid: i32,
+    },
+    GetPermissions,
+    WatchPid {
+        host_pid: i32,
+        is_print_dialog: bool,
+    },
+    NotifyPrintFallback {
+        missing: Vec<String>,
+    },
+    ActiveWindowChanged {
+        pid: u32,
+        app_id: String,
+        caption: String,
+        is_mac_proxy: bool,
+    },
+    HostFocus {
+        active: bool,
+    },
+    SetMacosDecorations {
+        mode: String,
+    },
+    GetMacosDecorations,
     Ping,
 }
 
@@ -434,6 +462,36 @@ impl IpcMessage {
                         .and_then(JsonValue::as_bool)
                         .ok_or("recording event missing boolean 'active'")?;
                     Ok(Self::RecordingEvent { active })
+                }
+                "active_window" => {
+                    let pid = obj.get("pid").and_then(JsonValue::as_u32).unwrap_or(0);
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let caption = obj
+                        .get("caption")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let is_mac_proxy = obj
+                        .get("is_mac_proxy")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    Ok(Self::ActiveWindowChanged {
+                        pid,
+                        app_id,
+                        caption,
+                        is_mac_proxy,
+                    })
+                }
+                "host_focus" => {
+                    let active = obj
+                        .get("active")
+                        .and_then(JsonValue::as_bool)
+                        .ok_or("host_focus event missing boolean 'active'")?;
+                    Ok(Self::HostFocus { active })
                 }
                 other => Err(format!("unknown IPC event {other:?}")),
             };
@@ -582,6 +640,108 @@ impl IpcMessage {
                     Ok(Self::OpenWebKit { url: url.into() })
                 }
                 "ping" => Ok(Self::Ping),
+                "show_apps_manager" => Ok(Self::ShowAppsManager),
+                "open_app_menu" => {
+                    let host_pid = obj
+                        .get("host_pid")
+                        .or_else(|| obj.get("pid"))
+                        .and_then(JsonValue::as_i32)
+                        .filter(|&p| p > 0)
+                        .ok_or("open_app_menu missing positive 'host_pid'")?;
+                    Ok(Self::OpenAppMenu { host_pid })
+                }
+                "get_app_menu" => {
+                    let host_pid = obj
+                        .get("host_pid")
+                        .or_else(|| obj.get("pid"))
+                        .and_then(JsonValue::as_i32)
+                        .filter(|&p| p > 0)
+                        .ok_or("get_app_menu missing positive 'host_pid'")?;
+                    Ok(Self::GetAppMenu { host_pid })
+                }
+                "get_permissions" => Ok(Self::GetPermissions),
+                "watch_pid" | "register_print_dialog" => {
+                    let host_pid = obj
+                        .get("host_pid")
+                        .or_else(|| obj.get("pid"))
+                        .and_then(JsonValue::as_i32)
+                        .filter(|&p| p > 0)
+                        .ok_or("watch_pid/register_print_dialog missing positive 'host_pid'")?;
+                    Ok(Self::WatchPid {
+                        host_pid,
+                        is_print_dialog: cmd == "register_print_dialog",
+                    })
+                }
+                "notify_print_fallback" => {
+                    let missing = obj
+                        .get("missing")
+                        .and_then(JsonValue::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(JsonValue::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(Self::NotifyPrintFallback { missing })
+                }
+                "active_window" => {
+                    let pid = obj.get("pid").and_then(JsonValue::as_u32).unwrap_or(0);
+                    let app_id = obj
+                        .get("app_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let caption = obj
+                        .get("caption")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let is_mac_proxy = obj
+                        .get("is_mac_proxy")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    Ok(Self::ActiveWindowChanged {
+                        pid,
+                        app_id,
+                        caption,
+                        is_mac_proxy,
+                    })
+                }
+                "host_focus" => {
+                    let active = obj
+                        .get("active")
+                        .and_then(JsonValue::as_bool)
+                        .ok_or("host_focus cmd missing boolean 'active'")?;
+                    Ok(Self::HostFocus { active })
+                }
+                "get_macos_decorations" => Ok(Self::GetMacosDecorations),
+                "set_macos_decorations" => {
+                    let mode = if let Some(mode_val) = obj.get("mode") {
+                        mode_val
+                            .as_str()
+                            .ok_or("set_macos_decorations 'mode' must be a string")?
+                            .to_string()
+                    } else if let Some(enabled_val) = obj.get("enabled") {
+                        let flag = enabled_val
+                            .as_bool()
+                            .ok_or("set_macos_decorations 'enabled' must be a boolean")?;
+                        if flag {
+                            "on".to_string()
+                        } else {
+                            "off".to_string()
+                        }
+                    } else {
+                        "toggle".to_string()
+                    };
+                    Ok(Self::SetMacosDecorations { mode })
+                }
+                "set_macos_decorations_on" => Ok(Self::SetMacosDecorations {
+                    mode: "on".to_string(),
+                }),
+                "set_macos_decorations_off" => Ok(Self::SetMacosDecorations {
+                    mode: "off".to_string(),
+                }),
                 other => Err(format!("unknown IPC cmd {other:?}")),
             };
         }
@@ -835,4 +995,188 @@ pub(crate) fn valid_web_url(url: &str) -> bool {
                     && !rest.is_empty()
                     && !rest.starts_with('/')
             }))
+}
+
+// ----------------------------------------- wc-compositor SetHoles client ---
+
+/// Live host desktop `NSWindow` content-area geometry returned by
+/// `wc-compositor` over `<wayland>.holes`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostOriginInfo {
+    pub window_id: u64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+    pub screen_height: f64,
+    pub host_pid: Option<i32>,
+}
+
+/// Format a `set_holes` JSON-line request for `wc-compositor`'s `<wayland>.holes` socket.
+pub fn format_set_holes_request(
+    target: &str,
+    updates: &[crate::geometry::HoleGeometryUpdate],
+    hosted_pids: &[i32],
+) -> String {
+    let mut holes_parts = Vec::new();
+    let mut occ_parts = Vec::new();
+    for upd in updates {
+        if !upd.visible || !upd.content_rect.has_positive_size() {
+            continue;
+        }
+        let r = upd.content_rect;
+        holes_parts.push(format!(
+            "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"r\":{:.2}}}",
+            r.x, r.y, r.width, r.height, upd.corner_radius.max(0.0)
+        ));
+        for occ in &upd.occluders {
+            if occ.has_positive_size() {
+                occ_parts.push(format!(
+                    "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                    occ.x, occ.y, occ.width, occ.height
+                ));
+            }
+        }
+    }
+    let pids_str: Vec<String> = hosted_pids
+        .iter()
+        .copied()
+        .filter(|&p| p > 0)
+        .map(|p| p.to_string())
+        .collect();
+    format!(
+        "{{\"cmd\":\"set_holes\",\"target\":{},\"holes\":[{}],\"occluders\":[{}],\"hosted_pids\":[{}]}}\n",
+        json_escape(target),
+        holes_parts.join(","),
+        occ_parts.join(","),
+        pids_str.join(","),
+    )
+}
+
+/// Parse a `wc-compositor` `<wayland>.holes` JSON reply into [`HostOriginInfo`]
+/// when the compositor reported a live content rectangle.
+pub fn parse_host_origin_reply(line: &str) -> Option<HostOriginInfo> {
+    let val = parse_json(line.trim()).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+        return None;
+    }
+    let window_id = obj.get("window_id").and_then(JsonValue::as_f64)? as u64;
+    if window_id == 0 {
+        return None;
+    }
+    let x = obj.get("x").and_then(JsonValue::as_f64)?;
+    let y = obj.get("y").and_then(JsonValue::as_f64)?;
+    let width = obj.get("w").and_then(JsonValue::as_f64)?;
+    let height = obj.get("h").and_then(JsonValue::as_f64)?;
+    let scale = obj.get("scale").and_then(JsonValue::as_f64).unwrap_or(1.0);
+    let screen_height = obj
+        .get("screen_height")
+        .and_then(JsonValue::as_f64)
+        .unwrap_or(900.0);
+    let host_pid = obj
+        .get("host_pid")
+        .and_then(JsonValue::as_i32)
+        .filter(|&p| p > 0);
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    Some(HostOriginInfo {
+        window_id,
+        x,
+        y,
+        width,
+        height,
+        scale,
+        screen_height,
+        host_pid,
+    })
+}
+
+/// Persistent Unix-socket client forwarding `SetHoles` + `hosted_pids` and
+/// querying live host desktop `NSWindow` content geometry from `wc-compositor`.
+pub struct CompositorHolesClient {
+    candidates: Vec<PathBuf>,
+    target: String,
+    stream: Option<UnixStream>,
+    last_sent_holes: Option<String>,
+}
+
+impl CompositorHolesClient {
+    pub fn new(candidates: Vec<PathBuf>, target: impl Into<String>) -> Self {
+        Self {
+            candidates,
+            target: target.into(),
+            stream: None,
+            last_sent_holes: None,
+        }
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    fn send_rpc(&mut self, payload: &str) -> Option<String> {
+        for attempt in 0..2 {
+            if self.stream.is_none() {
+                let path = self.candidates.iter().find(|p| p.exists())?;
+                let Ok(stream) = UnixStream::connect(path) else {
+                    return None;
+                };
+                let timeout = Some(std::time::Duration::from_millis(250));
+                let _ = stream.set_read_timeout(timeout);
+                let _ = stream.set_write_timeout(timeout);
+                self.stream = Some(stream);
+            }
+            let stream = self.stream.as_mut()?;
+            if stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok() {
+                let mut reply = String::new();
+                let mut reader = BufReader::new(&*stream);
+                if reader.read_line(&mut reply).is_ok() && !reply.is_empty() {
+                    return Some(reply);
+                }
+            }
+            self.stream = None;
+            if attempt == 1 {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn query_host_rect(&mut self) -> Option<HostOriginInfo> {
+        let req = format!(
+            "{{\"cmd\":\"get_host_rect\",\"target\":{}}}\n",
+            json_escape(&self.target)
+        );
+        let reply = self.send_rpc(&req)?;
+        parse_host_origin_reply(&reply)
+    }
+
+    pub fn push_holes(
+        &mut self,
+        updates: &[crate::geometry::HoleGeometryUpdate],
+        hosted_pids: &[i32],
+    ) -> Option<HostOriginInfo> {
+        let payload = format_set_holes_request(&self.target, updates, hosted_pids);
+        if self.last_sent_holes.as_deref() == Some(payload.as_str()) {
+            return None;
+        }
+        let reply = self.send_rpc(&payload)?;
+        self.last_sent_holes = Some(payload);
+        parse_host_origin_reply(&reply)
+    }
+
+    pub fn clear_holes(&mut self) {
+        let payload = format_set_holes_request(&self.target, &[], &[]);
+        self.last_sent_holes = None;
+        let _ = self.send_rpc(&payload);
+    }
 }

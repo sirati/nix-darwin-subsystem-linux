@@ -29,7 +29,7 @@ let
   lib = pkgs.lib;
   project = lib.fileset.toSource {
     root = ../..;
-    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../include ];
+    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../include ../../locales ];
   };
   rustEnv = {
     SDKROOT = "${t.sdk}";
@@ -802,7 +802,7 @@ let
     src = project; cargoLock.lockFile = ../../Cargo.lock;
     cargoBuildFlags = [
       "-p" "wc-hl-container" "--bin" "wc-hl-manager" "--bin" "wc-macos-hw-dbus" "--bin" "wc-macos-hw-helper"
-      "--bin" "wc-elf-trampoline" "--bin" "wc-dsl-launch" "--bin" "wc-touchid-keyring"
+      "--bin" "wc-elf-trampoline" "--bin" "wc-dsl-launch" "--bin" "wc-touchid-keyring" "--bin" "wc-webkit-browser"
       "-p" "wc-macos-window-bridge" "--bin" "wc-macos-window-bridge"
       "-p" "wc-net-broker" "--bin" "wc-net-broker" "--bin" "wc-net-iface"
       "-p" "wc-neo-testrunner" "--bin" "wc-neo-testrunner"
@@ -811,7 +811,7 @@ let
     installPhase = ''
       mkdir -p "$out/bin" "$out/Applications/WaycomposeHardwareHelper.app/Contents/MacOS"
       release=target/aarch64-apple-darwin/release
-      cp "$release/wc-hl-manager" "$release/wc-elf-trampoline" "$release/wc-dsl-launch" "$release/wc-macos-hw-dbus" "$release/wc-macos-hw-helper" "$release/wc-touchid-keyring" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
+      cp "$release/wc-hl-manager" "$release/wc-elf-trampoline" "$release/wc-dsl-launch" "$release/wc-macos-hw-dbus" "$release/wc-macos-hw-helper" "$release/wc-touchid-keyring" "$release/wc-webkit-browser" "$release/wc-macos-window-bridge" "$release/wc-neo-testrunner" \
         "$release/wc-net-broker" "$release/wc-net-iface" "$out/bin/"
       cp "$release/wc-macos-hw-helper" "$out/Applications/WaycomposeHardwareHelper.app/Contents/MacOS/wc-macos-hw-helper"
       ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$out/Applications/WaycomposeHardwareHelper.app/Contents/MacOS/wc-macos-hw-helper"
@@ -840,6 +840,8 @@ let
   <string>Waycompose Hardware Helper provides macOS Location Services to Linux apps (GeoClue2) and reads Wi-Fi network names.</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
   <string>Waycompose Hardware Helper shares macOS Bluetooth devices with Linux apps (BlueZ).</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Waycompose Hardware Helper shares macOS cameras with Linux apps.</string>
 </dict>
 </plist>
 PLIST

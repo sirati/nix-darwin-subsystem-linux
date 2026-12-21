@@ -30,6 +30,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -1181,6 +1182,7 @@ typedef struct {
     int is_dir;
     int is_sysfs;
     int is_net_sink;
+    int is_backlight;
     size_t file_size;
     uint64_t ino;
     uid_t uid;
@@ -1229,6 +1231,157 @@ static void container_file_free(container_file_t *cf) {
 }
 static int net_vfs_stat(const char *norm, struct stat *st);
 static int64_t net_vfs_open(const char *norm, int linux_flags);
+static int join_normalize_guest_path(const char *base, const char *rel,
+                                     char *out, size_t out_sz);
+
+/* =========================================================================
+ * Virtual /sys/class/backlight/apple-panel-bl/ -> macOS DisplayServices
+ * ========================================================================= */
+
+#define HL_BACKLIGHT_MAX 1000U
+
+typedef uint32_t (*bl_cg_main_display_fn)(void);
+typedef int32_t (*bl_ds_get_fn)(uint32_t, float *);
+typedef int32_t (*bl_ds_set_fn)(uint32_t, float);
+typedef double (*bl_cd_get_fn)(uint32_t);
+typedef void (*bl_cd_set_fn)(uint32_t, double);
+
+static pthread_once_t g_bl_once = PTHREAD_ONCE_INIT;
+static bl_cg_main_display_fn g_bl_cg_main_display = NULL;
+static bl_ds_get_fn g_bl_ds_get = NULL;
+static bl_ds_set_fn g_bl_ds_set = NULL;
+static bl_cd_get_fn g_bl_cd_get = NULL;
+static bl_cd_set_fn g_bl_cd_set = NULL;
+static _Atomic uint32_t g_bl_cached = 750U;
+
+static void backlight_init_once(void) {
+#ifdef __APPLE__
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+    if (cg) {
+        g_bl_cg_main_display = (bl_cg_main_display_fn)dlsym(cg, "CGMainDisplayID");
+    }
+    void *ds = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+    if (ds) {
+        g_bl_ds_get = (bl_ds_get_fn)dlsym(ds, "DisplayServicesGetBrightness");
+        g_bl_ds_set = (bl_ds_set_fn)dlsym(ds, "DisplayServicesSetBrightness");
+    }
+    void *cd = dlopen("/System/Library/PrivateFrameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY);
+    if (cd) {
+        g_bl_cd_get = (bl_cd_get_fn)dlsym(cd, "CoreDisplay_Display_GetUserBrightness");
+        g_bl_cd_set = (bl_cd_set_fn)dlsym(cd, "CoreDisplay_Display_SetUserBrightness");
+    }
+#endif
+}
+
+static uint32_t backlight_get_brightness(void) {
+    pthread_once(&g_bl_once, backlight_init_once);
+    uint32_t display = g_bl_cg_main_display ? g_bl_cg_main_display() : 0U;
+    if (g_bl_ds_get) {
+        float val = 0.0f;
+        if (g_bl_ds_get(display, &val) == 0 && val >= 0.0f && val <= 1.0f) {
+            uint32_t scaled = (uint32_t)(val * (float)HL_BACKLIGHT_MAX + 0.5f);
+            if (scaled > HL_BACKLIGHT_MAX) scaled = HL_BACKLIGHT_MAX;
+            atomic_store(&g_bl_cached, scaled);
+            return scaled;
+        }
+    }
+    if (g_bl_cd_get) {
+        double val = g_bl_cd_get(display);
+        if (val >= 0.0 && val <= 1.0) {
+            uint32_t scaled = (uint32_t)(val * (double)HL_BACKLIGHT_MAX + 0.5);
+            if (scaled > HL_BACKLIGHT_MAX) scaled = HL_BACKLIGHT_MAX;
+            atomic_store(&g_bl_cached, scaled);
+            return scaled;
+        }
+    }
+    return atomic_load(&g_bl_cached);
+}
+
+static void backlight_set_brightness(uint32_t val) {
+    if (val > HL_BACKLIGHT_MAX) val = HL_BACKLIGHT_MAX;
+    pthread_once(&g_bl_once, backlight_init_once);
+    atomic_store(&g_bl_cached, val);
+    float f = (float)val / (float)HL_BACKLIGHT_MAX;
+    uint32_t display = g_bl_cg_main_display ? g_bl_cg_main_display() : 0U;
+    if (g_bl_ds_set && g_bl_ds_set(display, f) == 0) {
+        return;
+    }
+    if (g_bl_cd_set) {
+        g_bl_cd_set(display, (double)f);
+    }
+}
+
+/* Returns 1 for writable `brightness`, 2 for read-only `actual_brightness`, 0 otherwise. */
+static int backlight_classify_path(const char *norm) {
+    if (!norm) return 0;
+    if (strcmp(norm, "/sys/class/backlight/apple-panel-bl/brightness") == 0 ||
+        strcmp(norm, "/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl/brightness") == 0) {
+        return 1;
+    }
+    if (strcmp(norm, "/sys/class/backlight/apple-panel-bl/actual_brightness") == 0 ||
+        strcmp(norm, "/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl/actual_brightness") == 0) {
+        return 2;
+    }
+    return 0;
+}
+
+static int backlight_vfs_stat(const char *norm, struct stat *st) {
+    int kind = backlight_classify_path(norm);
+    if (kind == 0) return -2;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%u\n", backlight_get_brightness());
+    memset(st, 0, sizeof(*st));
+    st->st_ino = (kind == 1) ? 0x53000001ULL : 0x53000002ULL;
+    st->st_dev = (dev_t)3;
+    st->st_mode = S_IFREG | (kind == 1 ? 0666 : 0444);
+    st->st_size = (off_t)(n > 0 ? n : 2);
+    st->st_nlink = 1;
+    return 0;
+}
+
+static int64_t backlight_vfs_open(const char *norm, int linux_flags) {
+    int kind = backlight_classify_path(norm);
+    if (kind == 0) return INT64_MIN;
+    if (linux_flags & LINUX_O_DIRECTORY) return -LINUX_ENOTDIR;
+    if (kind == 2 && (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR))) return -LINUX_EACCES;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%u\n", backlight_get_brightness());
+    size_t len = (n > 0 && (size_t)n < sizeof(buf)) ? (size_t)n : 2U;
+    int host = make_synthetic_fd((const uint8_t *)buf, len);
+    if (host < 0) return linux_errno();
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { close(host); return -LINUX_ENOMEM; }
+    cf->is_dir = 0;
+    cf->is_sysfs = 1;
+    cf->is_backlight = kind;
+    cf->file_size = len;
+    cf->ino = (kind == 1) ? 0x53000001ULL : 0x53000002ULL;
+    snprintf(cf->path, sizeof(cf->path), "%s", norm);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, get_container_file_ops(),
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = linux_flags;
+    return gfd;
+}
+
+static int parse_backlight_u32(const uint8_t *buf, size_t len, uint32_t *out) {
+    if (!buf || !out) return -1;
+    size_t i = 0;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    if (i >= len || buf[i] < '0' || buf[i] > '9') return -1;
+    uint64_t acc = 0;
+    while (i < len && buf[i] >= '0' && buf[i] <= '9') {
+        acc = acc * 10ULL + (uint64_t)(buf[i] - '0');
+        if (acc > HL_BACKLIGHT_MAX) acc = HL_BACKLIGHT_MAX;
+        i++;
+    }
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n' || buf[i] == '\0')) i++;
+    if (i != len) return -1;
+    *out = (uint32_t)acc;
+    return 0;
+}
 
 /* Normalize /proc paths: collapse duplicate slashes, strip trailing '/' and '/.'. */
 static int normalize_proc_path(const char *path, char *out, size_t cap) {
@@ -1685,6 +1838,24 @@ static int64_t container_file_write(hl_open_file_t *of, int host_fd, guest_t *g,
     if (cf->is_net_sink) {
         return (int64_t)count;
     }
+    if (cf->is_backlight) {
+        if (cf->is_backlight != 1) return -LINUX_EACCES;
+        uint32_t val = 0;
+        if (parse_backlight_u32(kbuf, (size_t)count, &val) < 0) {
+            return -LINUX_EINVAL;
+        }
+        backlight_set_brightness(val);
+        char updated[32];
+        int n = snprintf(updated, sizeof(updated), "%u\n", val);
+        if (host_fd >= 0 && n > 0 && (size_t)n < sizeof(updated)) {
+            if (lseek(host_fd, 0, SEEK_SET) == 0 && ftruncate(host_fd, 0) == 0) {
+                (void)write(host_fd, updated, (size_t)n);
+                (void)lseek(host_fd, 0, SEEK_SET);
+                cf->file_size = (size_t)n;
+            }
+        }
+        return (int64_t)count;
+    }
     if (cf->is_cgroup) {
         int32_t kill_pids[64];
         size_t kill_count = 0;
@@ -1710,7 +1881,24 @@ static void container_file_destroy(hl_open_file_t *of) {
 }
 
 int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, size_t out_cap) {
-    if (!rel_path || rel_path[0] == '/' || dirfd < 0 || dirfd >= FD_TABLE_SIZE)
+    if (!rel_path || rel_path[0] == '/')
+        return 0;
+    if (dirfd == LINUX_AT_FDCWD) {
+        if (hl_vfs_mode() == HL_FS_ROOTED) {
+            char cwd[LINUX_PATH_MAX];
+            char candidate[LINUX_PATH_MAX];
+            hl_vfs_cwd_copy(cwd, sizeof(cwd));
+            if (cwd[0] == '/' &&
+                join_normalize_guest_path(cwd, rel_path, candidate, sizeof(candidate)) &&
+                backlight_classify_path(candidate) != 0) {
+                if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if (dirfd < 0 || dirfd >= FD_TABLE_SIZE)
         return 0;
     hl_fd_ref_t ref;
     if (hl_fd_get(dirfd, &ref) < 0) return 0;
@@ -1731,6 +1919,18 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
                 } else {
                     snprintf(out_path, out_cap, "%s/%s", cf->path, rel_path);
                 }
+                hit = 1;
+            }
+        }
+    } else if (hl_vfs_mode() == HL_FS_ROOTED && ref.host_fd >= 0) {
+        char hpath[LINUX_PATH_MAX];
+        char base_gpath[LINUX_PATH_MAX];
+        char candidate[LINUX_PATH_MAX];
+        if (fcntl(ref.host_fd, F_GETPATH, hpath) == 0 &&
+            hl_vfs_host_to_guest(hpath, base_gpath, sizeof(base_gpath)) == 0 &&
+            join_normalize_guest_path(base_gpath, rel_path, candidate, sizeof(candidate)) &&
+            backlight_classify_path(candidate) != 0) {
+            if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
                 hit = 1;
             }
         }
@@ -1793,6 +1993,10 @@ int hl_container_stat(const char *path, struct stat *st) {
         st->st_mode = S_IFDIR | 0555;
         st->st_nlink = 2;
         return 0;
+    }
+    {
+        int brc = backlight_vfs_stat(norm, st);
+        if (brc != -2) return brc;
     }
     {
         int nrc = net_vfs_stat(norm, st);
@@ -1946,7 +2150,7 @@ int hl_container_fstat_meta(int guest_fd, struct stat *st) {
         } else {
             st->st_ino = cf->ino ? (ino_t)cf->ino : (ino_t)1;
             st->st_mode = cf->is_dir ? (S_IFDIR | 0555)
-                : (S_IFREG | (cf->is_net_sink ? 0644 : 0444));
+                : (S_IFREG | (cf->is_backlight == 1 ? 0666 : (cf->is_net_sink ? 0644 : 0444)));
             st->st_size = cf->is_dir ? 0 : (off_t)cf->file_size;
             st->st_nlink = cf->is_dir ? 2 : 1;
             st->st_dev = (dev_t)(cf->is_sysfs ? 3 : 2);
@@ -2065,6 +2269,9 @@ static int resolve_live_fd_guest_path(int guest_fd, char *gpath, size_t gpath_sz
             }
             rc = 1;
         } else if (strcmp(cf->path, "/proc") == 0 || strncmp(cf->path, "/proc/", 6) == 0) {
+            snprintf(gpath, gpath_sz, "%s", cf->path);
+            rc = 1;
+        } else if (cf->is_sysfs && strncmp(cf->path, "/sys/", 5) == 0) {
             snprintf(gpath, gpath_sz, "%s", cf->path);
             rc = 1;
         } else if (cf->path[0] == '/') {
@@ -2539,6 +2746,10 @@ int64_t hl_container_open(const char *path, int linux_flags) {
 
     const hl_fd_ops_t *cf_ops = get_container_file_ops();
 
+    {
+        int64_t bl_fd = backlight_vfs_open(norm, linux_flags);
+        if (bl_fd != INT64_MIN) return bl_fd;
+    }
     {
         int64_t net_fd = net_vfs_open(norm, linux_flags);
         if (net_fd != INT64_MIN) return net_fd;
@@ -7674,6 +7885,109 @@ int64_t hl_container_netlink_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_
         }
     }
     hl_fd_put(&ref);
+    return 0;
+}
+
+int hl_container_netlink_recover_eof(hl_open_file_t *of, int host_fd) {
+    if (!of || host_fd < 0) return -1;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl = nl_find_locked(of);
+    if (!nl) {
+        pthread_mutex_unlock(&g_nl_lock);
+        return -1;
+    }
+    int protocol = nl->protocol;
+    uint32_t eff_groups = nl->nl_groups;
+    pthread_mutex_unlock(&g_nl_lock);
+
+    int old_fl = fcntl(host_fd, F_GETFL);
+    int old_fdfl = fcntl(host_fd, F_GETFD);
+
+    if (protocol == LINUX_NETLINK_KOBJECT_UEVENT) {
+        int fresh_fd = -1;
+        if (g_active && eff_groups != 0U) {
+            int32_t sub_fd = -1;
+            if (wc_hl_uevent_subscribe(eff_groups, &sub_fd) == 0 && sub_fd >= 0) {
+                fresh_fd = (int)sub_fd;
+            }
+        }
+        if (fresh_fd < 0) {
+            fresh_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+            if (fresh_fd < 0) return -1;
+        }
+        if (old_fl >= 0) {
+            int fl = fcntl(fresh_fd, F_GETFL);
+            if (fl >= 0) {
+                if (old_fl & O_NONBLOCK) (void)fcntl(fresh_fd, F_SETFL, fl | O_NONBLOCK);
+                else (void)fcntl(fresh_fd, F_SETFL, fl & ~O_NONBLOCK);
+            }
+        }
+        if (dup2(fresh_fd, host_fd) < 0) {
+            close(fresh_fd);
+            return -1;
+        }
+        if (old_fdfl >= 0 && (old_fdfl & FD_CLOEXEC)) {
+            (void)fcntl(host_fd, F_SETFD, FD_CLOEXEC);
+        }
+        if (fresh_fd != host_fd) close(fresh_fd);
+
+        int stale_rfd = -1;
+        pthread_mutex_lock(&g_nl_lock);
+        container_netlink_t *nl2 = nl_find_locked(of);
+        if (nl2 && nl2->reply_fd >= 0) {
+            stale_rfd = nl2->reply_fd;
+            nl2->reply_fd = -1;
+        }
+        pthread_mutex_unlock(&g_nl_lock);
+        if (stale_rfd >= 0) close(stale_rfd);
+        return 0;
+    }
+
+    int pair[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) < 0) return -1;
+    int is_route = (protocol == LINUX_NETLINK_ROUTE);
+    int buf_sz = is_route ? 256 * 1024 : 65536;
+    (void)setsockopt(pair[0], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+    (void)setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    (void)fcntl(pair[1], F_SETFD, FD_CLOEXEC);
+    int rfl = fcntl(pair[1], F_GETFL);
+    if (rfl >= 0) (void)fcntl(pair[1], F_SETFL, rfl | O_NONBLOCK);
+    if (old_fl >= 0) {
+        int fl = fcntl(pair[0], F_GETFL);
+        if (fl >= 0) {
+            if (old_fl & O_NONBLOCK) (void)fcntl(pair[0], F_SETFL, fl | O_NONBLOCK);
+            else (void)fcntl(pair[0], F_SETFL, fl & ~O_NONBLOCK);
+        }
+    }
+    if (dup2(pair[0], host_fd) < 0) {
+        close(pair[0]);
+        close(pair[1]);
+        return -1;
+    }
+    if (old_fdfl >= 0 && (old_fdfl & FD_CLOEXEC)) {
+        (void)fcntl(host_fd, F_SETFD, FD_CLOEXEC);
+    }
+    if (pair[0] != host_fd) close(pair[0]);
+
+    int old_rfd = -1;
+    int need_route_sync = 0;
+    pthread_mutex_lock(&g_nl_lock);
+    container_netlink_t *nl2 = nl_find_locked(of);
+    if (!nl2) {
+        pthread_mutex_unlock(&g_nl_lock);
+        close(pair[1]);
+        return -1;
+    }
+    old_rfd = nl2->reply_fd;
+    nl2->reply_fd = pair[1];
+    if (is_route && g_active && nl2->nl_groups != 0U) {
+        nl2->route_sub_id = 0;
+        need_route_sync = 1;
+    }
+    pthread_mutex_unlock(&g_nl_lock);
+
+    if (old_rfd >= 0) close(old_rfd);
+    if (need_route_sync) nl_route_sync_subscription(of);
     return 0;
 }
 

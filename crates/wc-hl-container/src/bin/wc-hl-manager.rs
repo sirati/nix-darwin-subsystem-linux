@@ -5,7 +5,7 @@
 //! Standalone native container manager daemon for Hyper Linux.
 //!
 //! Usage:
-//! `wc-hl-manager --socket <path> [--name <container-id>] [--sync-macos-apps <xdg_data_dir>] [--launcher-bin <path>] [--sync-linux-apps <mac_apps_dir>] [--face-bin <path>] [--linux-desktop-dirs <colon-separated-dirs>] [--linux-icon-dirs <colon-separated-dirs>] [--host-launcher <app-id>=<path>]`
+//! `wc-hl-manager --socket <path> [--name <container-id>] [--reserve-vpid1] [--sync-macos-apps <xdg_data_dir>] [--launcher-bin <path>] [--sync-linux-apps <mac_apps_dir>] [--face-bin <path>] [--linux-desktop-dirs <colon-separated-dirs>] [--linux-icon-dirs <colon-separated-dirs>] [--host-launcher <app-id>=<path>]`
 //! `wc-hl-manager --sync-linux-apps-once [<mac_apps_dir>] [--face-bin <path>] [--linux-desktop-dirs <colon-separated-dirs>] [--linux-icon-dirs <colon-separated-dirs>] [--host-launcher <app-id>=<path>]`
 //!
 //! One daemon instance per isolated container.
@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ use wc_hl_container::macos_apps::{MacAppSyncer, default_macos_app_dirs, spawn_di
 static STOP: AtomicBool = AtomicBool::new(false);
 static SIG_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
 
-const USAGE: &str = "usage: wc-hl-manager --socket <path> [--name <container-id>] \
+const USAGE: &str = "usage: wc-hl-manager --socket <path> [--name <container-id>] [--reserve-vpid1] \
     [--sync-macos-apps <xdg_data_dir>] [--launcher-bin <path>] \
     [--host-exec-policy <denied|sandboxed|unrestricted>] \
     [--sync-linux-apps <mac_apps_dir>] [--sync-linux-apps-once [<mac_apps_dir>]] \
@@ -48,6 +49,7 @@ const USAGE: &str = "usage: wc-hl-manager --socket <path> [--name <container-id>
 struct ManagerArgs {
     socket: Option<PathBuf>,
     name: String,
+    reserve_vpid1: bool,
     sync_macos_apps: Option<PathBuf>,
     launcher_bin: String,
     host_exec_policy: Option<HostExecPolicy>,
@@ -110,6 +112,7 @@ where
     let mut args = args.peekable();
     let mut socket: Option<PathBuf> = None;
     let mut name = String::from("default");
+    let mut reserve_vpid1 = false;
     let mut sync_macos_apps: Option<PathBuf> = None;
     let mut launcher_bin = String::from("wc-macos-app-launch");
     let mut host_exec_policy: Option<HostExecPolicy> = None;
@@ -135,6 +138,9 @@ where
                 if let Some(n) = args.next() {
                     name = n;
                 }
+            }
+            "--reserve-vpid1" => {
+                reserve_vpid1 = true;
             }
             "--sync-macos-apps" => sync_macos_apps = args.next().map(PathBuf::from),
             "--launcher-bin" => {
@@ -264,6 +270,7 @@ where
     Ok(ManagerArgs {
         socket,
         name,
+        reserve_vpid1,
         sync_macos_apps,
         launcher_bin,
         host_exec_policy,
@@ -414,10 +421,11 @@ fn main() {
         eprintln!("wc-hl-manager: network broker startup failed: {e}");
         std::process::exit(1);
     });
-    let daemon = match ContainerDaemon::spawn_with_host_exec(
+    let daemon = match ContainerDaemon::spawn_with_options(
         parsed.name.clone(),
         socket_path.clone(),
         host_exec_cfg,
+        parsed.reserve_vpid1,
     ) {
         Ok(d) => d,
         Err(e) => {
@@ -480,15 +488,35 @@ fn main() {
         }
     });
 
-    let sync_handle = parsed.sync_macos_apps.and_then(|xdg_dir| {
-        let app_dirs = default_macos_app_dirs();
-        let mut syncer = MacAppSyncer::new(app_dirs.clone(), xdg_dir, parsed.launcher_bin.clone());
-        sync_macos_if_changed(&mut syncer);
-        spawn_dir_watcher("wc-macos-app-sync", app_dirs, true, move || {
-            sync_macos_if_changed(&mut syncer);
-        })
-        .ok()
-    });
+    let (sync_handle, macos_init_sync_thread) = match parsed.sync_macos_apps {
+        Some(xdg_dir) => {
+            let app_dirs = default_macos_app_dirs();
+            let syncer = Arc::new(Mutex::new(MacAppSyncer::new(
+                app_dirs.clone(),
+                xdg_dir,
+                parsed.launcher_bin.clone(),
+            )));
+            let watcher_syncer = Arc::clone(&syncer);
+            let handle = spawn_dir_watcher("wc-macos-app-sync", app_dirs, true, move || {
+                if !STOP.load(Ordering::Acquire) {
+                    let mut guard = watcher_syncer.lock().unwrap_or_else(|e| e.into_inner());
+                    sync_macos_if_changed(&mut guard);
+                }
+            })
+            .ok();
+            let init_thread = thread::Builder::new()
+                .name("wc-macos-app-sync-init".into())
+                .spawn(move || {
+                    if !STOP.load(Ordering::Acquire) {
+                        let mut guard = syncer.lock().unwrap_or_else(|e| e.into_inner());
+                        sync_macos_if_changed(&mut guard);
+                    }
+                })
+                .ok();
+            (handle, init_thread)
+        }
+        None => (None, None),
+    };
 
     let linux_sync_handle = parsed.sync_linux_apps.and_then(|mac_apps_dir| {
         let sep_cfg = build_separation_config(
@@ -530,6 +558,9 @@ fn main() {
     if let Some(handle) = sync_handle {
         handle.stop();
     }
+    if let Some(init_thread) = macos_init_sync_thread {
+        let _ = init_thread.join();
+    }
     if let Some(handle) = linux_sync_handle {
         handle.stop();
     }
@@ -566,7 +597,7 @@ mod tests {
             "--linux-icon-dirs",
             "/nix/store/firefox/share/icons:/usr/share/icons",
             "--host-launcher",
-            "firefox=/Users/test/.local/bin/darwin-subsystem-linux-firefox",
+            "firefox=/Users/test/.local/bin/hyperlinux-firefox",
         ]
         .into_iter()
         .map(String::from);
@@ -595,7 +626,7 @@ mod tests {
         );
         assert_eq!(
             parsed.host_launchers.get("firefox").map(String::as_str),
-            Some("/Users/test/.local/bin/darwin-subsystem-linux-firefox")
+            Some("/Users/test/.local/bin/hyperlinux-firefox")
         );
 
         let cfg = build_separation_config(
@@ -615,7 +646,7 @@ mod tests {
         );
         assert_eq!(
             cfg.host_launchers.get("firefox").map(String::as_str),
-            Some("/Users/test/.local/bin/darwin-subsystem-linux-firefox")
+            Some("/Users/test/.local/bin/hyperlinux-firefox")
         );
     }
 
@@ -630,7 +661,7 @@ mod tests {
                 "--linux-desktop-dirs",
                 "/nix/store/ff/share/applications",
                 "--host-launcher",
-                "firefox=/Users/test/.local/bin/darwin-subsystem-linux-firefox",
+                "firefox=/Users/test/.local/bin/hyperlinux-firefox",
             ]
             .into_iter()
             .map(String::from),
@@ -911,5 +942,57 @@ mod tests {
         ] {
             assert!(parse_args(bad.into_iter().map(String::from)).is_err());
         }
+    }
+
+    #[test]
+    fn parse_args_accepts_reserve_vpid1_and_daemon_skips_vpid_1() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use wc_hl_container::client::ContainerClient;
+
+        let plain = parse_args(["--socket", "/tmp/hl.sock"].into_iter().map(String::from)).unwrap();
+        assert!(!plain.reserve_vpid1);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock = std::env::temp_dir().join(format!(
+            "wc-hl-mgr-vpid1-{}-{nanos}.sock",
+            std::process::id()
+        ));
+
+        let parsed = parse_args(
+            [
+                "--socket",
+                sock.to_str().unwrap(),
+                "--name",
+                "desktop",
+                "--reserve-vpid1",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(parsed.reserve_vpid1);
+
+        let daemon = ContainerDaemon::spawn_with_options(
+            parsed.name.clone(),
+            sock.clone(),
+            resolve_host_exec_config(&parsed),
+            parsed.reserve_vpid1,
+        )
+        .unwrap();
+
+        let mut client = ContainerClient::connect(&sock).unwrap();
+        let first_vpid = client
+            .register_process(1500, None, 0, "systemd", "/usr/lib/systemd/systemd", &[])
+            .unwrap();
+        assert!(
+            first_vpid >= 2,
+            "first guest vpid must be >= 2 when --reserve-vpid1 is set, got {first_vpid}"
+        );
+
+        daemon.stop();
+        let _ = std::fs::remove_file(&sock);
     }
 }
