@@ -560,6 +560,74 @@ pub struct VirtualStageBounds {
     pub scale: f64,
 }
 
+/// Classify whether a CoreGraphics window `(owner, title)` is a Waycompose host
+/// desktop candidate and whether it is an exact match for `target`
+/// (`"kwin"`, `"gnome"`, `"cosmic"`, or `"auto"`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn classify_host_desktop_window(target: &str, owner: &str, title: &str) -> (bool, bool) {
+    let target_lc = target.trim().to_ascii_lowercase();
+    let owner_lc = owner.to_ascii_lowercase();
+    let title_lc = title.to_ascii_lowercase();
+    let is_wc_owner = owner_lc.contains("waycompose")
+        || owner_lc.contains("sv-guest")
+        || owner_lc.contains("wc-compositor")
+        || owner_lc.contains("wc-hl-face");
+    let is_kwin_win = title_lc.contains("kde")
+        || title_lc.contains("kwin")
+        || title_lc.contains("wayland compositor")
+        || owner_lc.contains("kwin");
+    let is_gnome_win = title_lc.contains("gnome")
+        || title_lc.contains("mutter")
+        || owner_lc.contains("gnome");
+    let is_cosmic_win = title_lc.contains("cosmic") || owner_lc.contains("cosmic");
+    let is_candidate = is_wc_owner || is_kwin_win || is_gnome_win || is_cosmic_win;
+    let exact_match = (target_lc == "kwin" && is_kwin_win)
+        || (target_lc == "gnome" && is_gnome_win)
+        || (target_lc == "cosmic" && is_cosmic_win);
+    (is_candidate, exact_match)
+}
+
+/// Rank a running macOS application bundle ID for `activate_compositor_face(target)`
+/// (`Some(0)` = exact target face, `Some(1)` = Waycompose fallback face,
+/// `Some(2)` = any other Waycompose face, `None` = non-face / hardware helper).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn compositor_face_bundle_rank(target: &str, bundle_id: &str) -> Option<u8> {
+    let target_lc = target.trim().to_ascii_lowercase();
+    let b_lc = bundle_id.trim().to_ascii_lowercase();
+    if b_lc == "org.waycompose.hardware-helper" {
+        return None;
+    }
+    let is_exact_target = (target_lc == "kwin"
+        && matches!(
+            b_lc.as_str(),
+            "org.waycompose.hl-app.kwin" | "org.waycompose.hl-app.kde" | "org.waycompose.kwin"
+        ))
+        || (target_lc == "gnome"
+            && matches!(
+                b_lc.as_str(),
+                "org.waycompose.hl-app.gnome" | "org.waycompose.gnome"
+            ))
+        || (target_lc == "cosmic"
+            && matches!(
+                b_lc.as_str(),
+                "org.waycompose.hl-app.cosmic" | "org.waycompose.cosmic" | "com.system76.cosmic"
+            ));
+    if is_exact_target {
+        Some(0)
+    } else if matches!(
+        b_lc.as_str(),
+        "org.waycompose.hl-app.waycompose"
+            | "org.waycompose.waycompose"
+            | "org.waycompose.compositor"
+    ) {
+        Some(1)
+    } else if b_lc.starts_with("org.waycompose.hl-app.") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
 /// Platform-independent interface for listing, observing, and driving native macOS windows.
 pub trait MacWindowBackend: Send {
     /// Attach to an already-running application even if it has no visible windows.
@@ -783,7 +851,7 @@ pub trait MacWindowBackend: Send {
         None
     }
 
-    /// Activate Waycompose's host compositor face (`kwin`, `gnome`, or `waycompose`)
+    /// Activate Waycompose's host compositor face (`kwin`, `gnome`, `cosmic`, or `waycompose`)
     /// so focus returns cleanly to Linux windows.
     fn activate_compositor_face(&self, _target: &str) -> bool {
         false
@@ -3785,7 +3853,6 @@ mod macos_impl {
             } else {
                 self.primary_screen_height
             };
-            let target_lc = target.trim().to_ascii_lowercase();
             let mut fallback: Option<(f64, f64, f64, i32, u32, bool)> = None;
 
             for dict in window_dictionaries(
@@ -3811,20 +3878,9 @@ mod macos_impl {
                 };
                 let owner = dict.string("kCGWindowOwnerName").unwrap_or_default();
                 let title = dict.string("kCGWindowName").unwrap_or_default();
-                let owner_lc = owner.to_ascii_lowercase();
-                let title_lc = title.to_ascii_lowercase();
-                let is_wc_owner = owner_lc.contains("waycompose")
-                    || owner_lc.contains("sv-guest")
-                    || owner_lc.contains("wc-compositor")
-                    || owner_lc.contains("wc-hl-face");
-                let is_kwin_win = title_lc.contains("kde")
-                    || title_lc.contains("kwin")
-                    || title_lc.contains("wayland compositor")
-                    || owner_lc.contains("kwin");
-                let is_gnome_win = title_lc.contains("gnome")
-                    || title_lc.contains("mutter")
-                    || owner_lc.contains("gnome");
-                if !is_wc_owner && !is_kwin_win && !is_gnome_win {
+                let (is_candidate, exact_match) =
+                    classify_host_desktop_window(target, &owner, &title);
+                if !is_candidate {
                     continue;
                 }
                 // SAFETY: The retained window dictionary owns the borrowed bounds value.
@@ -3839,8 +3895,6 @@ mod macos_impl {
                 if cg_rect.size.width < 200.0 || cg_rect.size.height < 150.0 {
                     continue;
                 }
-                let exact_match = (target_lc == "kwin" && is_kwin_win)
-                    || (target_lc == "gnome" && is_gnome_win);
                 let is_fullscreen = cg_rect.origin.x.abs() < 1.0
                     && cg_rect.origin.y.abs() < 1.0
                     && (cg_rect.size.height - screen_h).abs() < 2.0;
@@ -4113,7 +4167,6 @@ mod macos_impl {
             {
                 return ok;
             }
-            let target_lc = target.trim().to_ascii_lowercase();
             let self_pid = std::process::id() as i32;
             objc2::rc::autoreleasepool(|_| {
                 // SAFETY: Scans `NSWorkspace.sharedWorkspace.runningApplications` for Waycompose face.
@@ -4141,37 +4194,8 @@ mod macos_impl {
                         if bundle_obj.is_null() {
                             continue;
                         }
-                        let b_lc = (*bundle_obj).to_string().to_ascii_lowercase();
-                        if b_lc == "org.waycompose.hardware-helper" {
-                            continue;
-                        }
-                        let rank: Option<u8> = if target_lc == "kwin"
-                            && matches!(
-                                b_lc.as_str(),
-                                "org.waycompose.hl-app.kwin"
-                                    | "org.waycompose.hl-app.kde"
-                                    | "org.waycompose.kwin"
-                            ) {
-                            Some(0)
-                        } else if target_lc == "gnome"
-                            && matches!(
-                                b_lc.as_str(),
-                                "org.waycompose.hl-app.gnome" | "org.waycompose.gnome"
-                            )
-                        {
-                            Some(0)
-                        } else if matches!(
-                            b_lc.as_str(),
-                            "org.waycompose.hl-app.waycompose"
-                                | "org.waycompose.waycompose"
-                                | "org.waycompose.compositor"
-                        ) {
-                            Some(1)
-                        } else if b_lc.starts_with("org.waycompose.hl-app.") {
-                            Some(2)
-                        } else {
-                            None
-                        };
+                        let bundle_id = (*bundle_obj).to_string();
+                        let rank = compositor_face_bundle_rank(target, &bundle_id);
                         if let Some(r) = rank
                             && best.is_none_or(|(prev_r, _)| r < prev_r)
                         {
@@ -5050,6 +5074,7 @@ mod sidecar_ax_tests {
         assert_eq!(stage.scale, 2.0);
         assert_eq!(backend.frontmost_app_pid(), Some(9001));
         assert!(backend.activate_compositor_face("kwin"));
+        assert!(backend.activate_compositor_face("cosmic"));
         backend.activate_app(9001).unwrap();
         backend.set_focus_sync_hosted_pid(9001, "kwin");
         backend.release_virtual_stage();
@@ -5282,5 +5307,46 @@ mod sidecar_ax_tests {
         );
         assert!(build_open_env_args(None).is_empty());
         assert!(build_open_env_args(Some("   ")).is_empty());
+    }
+
+    #[test]
+    fn cosmic_host_window_matching_and_face_bundle_ranking() {
+        assert_eq!(
+            classify_host_desktop_window("cosmic", "COSMIC", "COSMIC Desktop"),
+            (true, true)
+        );
+        assert_eq!(
+            classify_host_desktop_window("cosmic", "Waycompose", "cosmic-comp"),
+            (true, true)
+        );
+        assert_eq!(
+            classify_host_desktop_window("cosmic", "GNOME", "GNOME Shell"),
+            (true, false)
+        );
+        assert_eq!(
+            classify_host_desktop_window("cosmic", "Safari", "Example"),
+            (false, false)
+        );
+
+        assert_eq!(
+            compositor_face_bundle_rank("cosmic", "org.waycompose.hl-app.cosmic"),
+            Some(0)
+        );
+        assert_eq!(
+            compositor_face_bundle_rank("cosmic", "org.waycompose.hl-app.waycompose"),
+            Some(1)
+        );
+        assert_eq!(
+            compositor_face_bundle_rank("cosmic", "org.waycompose.hl-app.gnome"),
+            Some(2)
+        );
+        assert_eq!(
+            compositor_face_bundle_rank("cosmic", "org.waycompose.hardware-helper"),
+            None
+        );
+        assert_eq!(
+            compositor_face_bundle_rank("cosmic", "com.apple.Safari"),
+            None
+        );
     }
 }

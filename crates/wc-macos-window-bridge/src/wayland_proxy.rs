@@ -19,7 +19,7 @@
 //!   `zwlr_data_control_manager_v1`) and synchronizes `NSPasteboard` on
 //!   focus/paste transitions with 0 Hz polling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -30,11 +30,109 @@ use crate::csd::{
     HostClipboardBackend, SENTINEL_HOLE_ARGB, SENTINEL_SINGLE_PIXEL_RGBA, hit_test_csd,
     render_adwaita_csd_argb8888,
 };
-use crate::geometry::RenderMode;
+use crate::geometry::{RenderMode, normalize_proxy_app_id};
 use crate::screencapture::{CaptureBuffer, CapturedFrame};
 use crate::wayland_wire::{
-    WL_DISPLAY_ID, WaylandConnection, WireReader, create_shm_fd_with_bytes, opcodes,
+    WL_DISPLAY_ID, WaylandConnection, WireReader, WireWriter, create_shm_fd_with_bytes, opcodes,
 };
+
+/// Wire opcodes and state enums for `ext_foreign_toplevel_list_v1`,
+/// `zcosmic_toplevel_info_v1` (v2+), `zcosmic_toplevel_manager_v1`, and `wl_output`.
+pub mod cosmic_opcodes {
+    // ext_foreign_toplevel_list_v1
+    pub const EXT_FOREIGN_TOPLEVEL_LIST_STOP: u16 = 0;
+    pub const EXT_FOREIGN_TOPLEVEL_LIST_DESTROY: u16 = 1;
+    pub const EXT_FOREIGN_TOPLEVEL_LIST_EVT_TOPLEVEL: u16 = 0;
+    pub const EXT_FOREIGN_TOPLEVEL_LIST_EVT_FINISHED: u16 = 1;
+
+    // ext_foreign_toplevel_handle_v1
+    pub const EXT_FOREIGN_TOPLEVEL_HANDLE_DESTROY: u16 = 0;
+    pub const EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_CLOSED: u16 = 0;
+    pub const EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_DONE: u16 = 1;
+    pub const EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_TITLE: u16 = 2;
+    pub const EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_APP_ID: u16 = 3;
+    pub const EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_IDENTIFIER: u16 = 4;
+
+    // zcosmic_toplevel_info_v1 (v2+: get_cosmic_toplevel + done)
+    pub const ZCOSMIC_TOPLEVEL_INFO_STOP: u16 = 0;
+    pub const ZCOSMIC_TOPLEVEL_INFO_GET_COSMIC_TOPLEVEL: u16 = 1;
+    pub const ZCOSMIC_TOPLEVEL_INFO_EVT_TOPLEVEL: u16 = 0;
+    pub const ZCOSMIC_TOPLEVEL_INFO_EVT_FINISHED: u16 = 1;
+    pub const ZCOSMIC_TOPLEVEL_INFO_EVT_DONE: u16 = 2;
+
+    // zcosmic_toplevel_handle_v1
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_DESTROY: u16 = 0;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_CLOSED: u16 = 0;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_DONE: u16 = 1;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_TITLE: u16 = 2;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_APP_ID: u16 = 3;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_OUTPUT_ENTER: u16 = 4;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_OUTPUT_LEAVE: u16 = 5;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_WORKSPACE_ENTER: u16 = 6;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_WORKSPACE_LEAVE: u16 = 7;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_STATE: u16 = 8;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_GEOMETRY: u16 = 9;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_EXT_WORKSPACE_ENTER: u16 = 10;
+    pub const ZCOSMIC_TOPLEVEL_HANDLE_EVT_EXT_WORKSPACE_LEAVE: u16 = 11;
+
+    // zcosmic_toplevel_handle_v1::state enum values
+    pub const ZCOSMIC_TOPLEVEL_STATE_MAXIMIZED: u32 = 0;
+    pub const ZCOSMIC_TOPLEVEL_STATE_MINIMIZED: u32 = 1;
+    pub const ZCOSMIC_TOPLEVEL_STATE_ACTIVATED: u32 = 2;
+    pub const ZCOSMIC_TOPLEVEL_STATE_FULLSCREEN: u32 = 3;
+    pub const ZCOSMIC_TOPLEVEL_STATE_STICKY: u32 = 4;
+
+    // zcosmic_toplevel_manager_v1
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_DESTROY: u16 = 0;
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_CLOSE: u16 = 1;
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_ACTIVATE: u16 = 2;
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_SET_MAXIMIZED: u16 = 3;
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_UNSET_MAXIMIZED: u16 = 4;
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_SET_MINIMIZED: u16 = 5;
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_UNSET_MINIMIZED: u16 = 6;
+    pub const ZCOSMIC_TOPLEVEL_MANAGER_EVT_CAPABILITIES: u16 = 0;
+
+    // wl_output
+    pub const WL_OUTPUT_RELEASE: u16 = 0;
+    pub const WL_OUTPUT_EVT_GEOMETRY: u16 = 0;
+}
+
+/// Decoded state flags from `zcosmic_toplevel_handle_v1.state(array<u32>)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CosmicToplevelStates {
+    pub maximized: bool,
+    pub minimized: bool,
+    pub activated: bool,
+    pub fullscreen: bool,
+    pub sticky: bool,
+}
+
+/// Decode a `zcosmic_toplevel_handle_v1.state` `wl_array` payload into flags.
+pub fn decode_cosmic_toplevel_states(raw_array: &[u8]) -> CosmicToplevelStates {
+    let mut st = CosmicToplevelStates::default();
+    for &chunk in raw_array.as_chunks::<4>().0 {
+        match u32::from_le_bytes(chunk) {
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_MAXIMIZED => st.maximized = true,
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_MINIMIZED => st.minimized = true,
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_ACTIVATED => st.activated = true,
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_FULLSCREEN => st.fullscreen = true,
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_STICKY => st.sticky = true,
+            _ => {}
+        }
+    }
+    st
+}
+
+/// Decode a `zcosmic_toplevel_handle_v1.geometry(output, x, y, width, height)` event payload.
+pub fn decode_cosmic_toplevel_geometry(payload: &[u8]) -> io::Result<(u32, i32, i32, i32, i32)> {
+    let mut r = WireReader::new(payload);
+    let output_id = r.get_u32()?;
+    let x = r.get_i32()?;
+    let y = r.get_i32()?;
+    let width = r.get_i32()?;
+    let height = r.get_i32()?;
+    Ok((output_id, x, y, width, height))
+}
 
 /// Events emitted by the Linux Wayland compositor for proxied macOS windows
 /// and the shared macOS Apps Manager window.
@@ -70,6 +168,31 @@ pub enum ProxyEvent {
     ManagerScroll {
         delta: f64,
     },
+    /// Native `cosmic-comp` foreign toplevel geometry & state update from
+    /// `ext_foreign_toplevel_list_v1` + `zcosmic_toplevel_info_v1`.
+    ForeignToplevelState {
+        app_id: String,
+        title: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        has_geometry: bool,
+        activated: bool,
+        minimized: bool,
+        maximized: bool,
+        fullscreen: bool,
+    },
+    /// Active window focus transition reported by `zcosmic_toplevel_info_v1`
+    /// (for both Linux apps and macOS proxy windows).
+    ForeignActiveWindowChanged {
+        app_id: String,
+        title: String,
+    },
+    /// Foreign toplevel closed by the compositor.
+    ForeignToplevelClosed {
+        app_id: String,
+    },
 }
 
 /// Capabilities bound from the compositor's Wayland registry.
@@ -87,6 +210,10 @@ pub struct BoundGlobals {
     pub data_control_manager_id: Option<u32>,
     pub uses_ext_data_control: bool,
     pub appmenu_manager_id: Option<u32>,
+    pub foreign_toplevel_list_id: Option<u32>,
+    pub cosmic_toplevel_info_id: Option<u32>,
+    pub cosmic_toplevel_info_version: u32,
+    pub cosmic_toplevel_manager_id: Option<u32>,
 }
 
 struct SentinelPixelBacking {
@@ -167,9 +294,32 @@ struct ClipboardState {
     backend: Option<Box<dyn HostClipboardBackend>>,
 }
 
-/// Wayland client owning all macOS proxy toplevels inside KWin 6 or GNOME 50.
+#[derive(Debug, Default, Clone)]
+struct ForeignToplevelEntry {
+    cosmic_id: Option<u32>,
+    identifier: String,
+    app_id: String,
+    title: String,
+    pending_app_id: Option<String>,
+    pending_title: Option<String>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    has_geometry: bool,
+    pending_geometry: Option<(i32, i32, i32, i32)>,
+    states: CosmicToplevelStates,
+    pending_states: Option<CosmicToplevelStates>,
+    entered_outputs: HashSet<u32>,
+    workspaces: HashSet<u32>,
+    has_state_or_geom: bool,
+    dirty: bool,
+}
+
+/// Wayland client owning all macOS proxy toplevels inside KWin 6, GNOME 50, or COSMIC.
 pub struct WaylandProxyClient {
     conn: WaylandConnection,
+    registry_id: u32,
     globals: BoundGlobals,
     sentinel_backing: SentinelPixelBacking,
     input_targets: HashMap<u32, input_map::InputTarget>,
@@ -190,6 +340,11 @@ pub struct WaylandProxyClient {
     xdg_toplevel_to_cg: HashMap<u32, u32>,
     decoration_to_cg: HashMap<u32, u32>,
     retired_buffers: HashMap<u32, LiveCaptureBuffer>,
+    bound_outputs: HashMap<u32, (u32, (i32, i32))>,
+    foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
+    cosmic_to_foreign: HashMap<u32, u32>,
+    cosmic_manager_caps: Vec<u32>,
+    last_active_foreign: Option<(u32, String, String)>,
     dbus_unique_name: Option<String>,
     manager_surface: Option<ManagerSurface>,
     decorations_enabled: bool,
@@ -320,6 +475,10 @@ impl WaylandProxyClient {
         let mut globals = BoundGlobals::default();
         let mut ext_dc: Option<(u32, u32)> = None;
         let mut wlr_dc: Option<(u32, u32)> = None;
+        let mut ext_toplevel_list: Option<(u32, u32)> = None;
+        let mut cosmic_toplevel_info: Option<(u32, u32)> = None;
+        let mut cosmic_toplevel_mgr: Option<(u32, u32)> = None;
+        let mut advertised_outputs: Vec<(u32, u32)> = Vec::new();
 
         for (name, iface, version) in advertised {
             match iface.as_str() {
@@ -365,7 +524,55 @@ impl WaylandProxyClient {
                 "zwlr_data_control_manager_v1" if wlr_dc.is_none() => {
                     wlr_dc = Some((name, version.min(2)));
                 }
+                "ext_foreign_toplevel_list_v1" if ext_toplevel_list.is_none() => {
+                    ext_toplevel_list = Some((name, version.min(1)));
+                }
+                "zcosmic_toplevel_info_v1" if cosmic_toplevel_info.is_none() => {
+                    cosmic_toplevel_info = Some((name, version.min(3)));
+                }
+                "zcosmic_toplevel_manager_v1" if cosmic_toplevel_mgr.is_none() => {
+                    cosmic_toplevel_mgr = Some((name, version.min(4)));
+                }
+                "wl_output" => {
+                    advertised_outputs.push((name, version.min(4)));
+                }
                 _ => {}
+            }
+        }
+
+        // Bind COSMIC foreign toplevel protocols (and `wl_output` so `cosmic-comp`
+        // emits per-output `geometry` events) only when `zcosmic_toplevel_info_v1`
+        // is advertised; degrades cleanly to a complete no-op on KWin / GNOME.
+        let mut bound_outputs: HashMap<u32, (u32, (i32, i32))> = HashMap::new();
+        if let Some((info_name, info_ver)) = cosmic_toplevel_info {
+            if let Some((list_name, list_ver)) = ext_toplevel_list {
+                globals.foreign_toplevel_list_id = Some(conn.registry_bind(
+                    registry_id,
+                    list_name,
+                    "ext_foreign_toplevel_list_v1",
+                    list_ver,
+                )?);
+            }
+            if globals.foreign_toplevel_list_id.is_some() || info_ver == 1 {
+                globals.cosmic_toplevel_info_id = Some(conn.registry_bind(
+                    registry_id,
+                    info_name,
+                    "zcosmic_toplevel_info_v1",
+                    info_ver,
+                )?);
+                globals.cosmic_toplevel_info_version = info_ver;
+                if let Some((mgr_name, mgr_ver)) = cosmic_toplevel_mgr {
+                    globals.cosmic_toplevel_manager_id = Some(conn.registry_bind(
+                        registry_id,
+                        mgr_name,
+                        "zcosmic_toplevel_manager_v1",
+                        mgr_ver,
+                    )?);
+                }
+                for (out_name, out_ver) in advertised_outputs {
+                    let out_id = conn.registry_bind(registry_id, out_name, "wl_output", out_ver)?;
+                    bound_outputs.insert(out_id, (out_ver, (0, 0)));
+                }
             }
         }
 
@@ -423,6 +630,7 @@ impl WaylandProxyClient {
 
         let mut client = Self {
             conn,
+            registry_id,
             globals,
             sentinel_backing,
             input_targets: HashMap::new(),
@@ -443,6 +651,11 @@ impl WaylandProxyClient {
             xdg_toplevel_to_cg: HashMap::new(),
             decoration_to_cg: HashMap::new(),
             retired_buffers: HashMap::new(),
+            bound_outputs,
+            foreign_toplevels: HashMap::new(),
+            cosmic_to_foreign: HashMap::new(),
+            cosmic_manager_caps: Vec::new(),
+            last_active_foreign: None,
             dbus_unique_name: None,
             manager_surface: None,
             decorations_enabled: default_decorations_enabled_from_env(),
@@ -469,6 +682,231 @@ impl WaylandProxyClient {
     /// True if the compositor advertised `org_kde_kwin_appmenu_manager` (KWin).
     pub fn supports_kwin_appmenu(&self) -> bool {
         self.globals.appmenu_manager_id.is_some()
+    }
+
+    /// True if the compositor advertised native `cosmic-comp` foreign toplevel
+    /// tracking (`zcosmic_toplevel_info_v1`).
+    pub fn supports_cosmic_toplevel(&self) -> bool {
+        self.globals.cosmic_toplevel_info_id.is_some()
+    }
+
+    /// True if the compositor advertised `zcosmic_toplevel_manager_v1`.
+    pub fn supports_cosmic_toplevel_manager(&self) -> bool {
+        self.globals.cosmic_toplevel_manager_id.is_some()
+    }
+
+    fn find_cosmic_handle_for_app_id(&self, app_id: &str) -> Option<u32> {
+        let want = app_id.trim();
+        if want.is_empty() {
+            return None;
+        }
+        let want_norm = normalize_proxy_app_id(want);
+        let mut best: Option<(u32, u32)> = None;
+        for (&foreign_id, entry) in &self.foreign_toplevels {
+            let Some(cosmic_id) = entry.cosmic_id else {
+                continue;
+            };
+            if (entry.app_id == want
+                || entry.app_id.eq_ignore_ascii_case(want)
+                || normalize_proxy_app_id(&entry.app_id) == want_norm)
+                && best.is_none_or(|(prev_fid, _)| foreign_id < prev_fid)
+            {
+                best = Some((foreign_id, cosmic_id));
+            }
+        }
+        best.map(|(_, cid)| cid)
+    }
+
+    /// Request `cosmic-comp` to activate/focus the toplevel matching `app_id`
+    /// via `zcosmic_toplevel_manager_v1.activate(toplevel, seat)`.
+    ///
+    /// Returns `Ok(false)` gracefully when `zcosmic_toplevel_manager_v1`,
+    /// `wl_seat`, or a matching handle is unavailable (e.g. KWin / GNOME).
+    pub fn cosmic_activate_app_id(&mut self, app_id: &str) -> io::Result<bool> {
+        let (Some(mgr_id), Some(seat_id)) = (
+            self.globals.cosmic_toplevel_manager_id,
+            self.globals.seat_id,
+        ) else {
+            return Ok(false);
+        };
+        let Some(cosmic_id) = self.find_cosmic_handle_for_app_id(app_id) else {
+            return Ok(false);
+        };
+        let mut w = WireWriter::new();
+        w.put_u32(cosmic_id);
+        w.put_u32(seat_id);
+        self.conn.send(
+            mgr_id,
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_ACTIVATE,
+            &w.into_bytes(),
+        )?;
+        Ok(true)
+    }
+
+    /// Request `cosmic-comp` to minimize (`minimized = true`) or unminimize
+    /// (`minimized = false`) the toplevel matching `app_id`.
+    pub fn cosmic_set_minimized_app_id(
+        &mut self,
+        app_id: &str,
+        minimized: bool,
+    ) -> io::Result<bool> {
+        let Some(mgr_id) = self.globals.cosmic_toplevel_manager_id else {
+            return Ok(false);
+        };
+        let Some(cosmic_id) = self.find_cosmic_handle_for_app_id(app_id) else {
+            return Ok(false);
+        };
+        let opcode = if minimized {
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_SET_MINIMIZED
+        } else {
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_UNSET_MINIMIZED
+        };
+        let mut w = WireWriter::new();
+        w.put_u32(cosmic_id);
+        self.conn.send(mgr_id, opcode, &w.into_bytes())?;
+        Ok(true)
+    }
+
+    /// Request `cosmic-comp` to close the toplevel matching `app_id`.
+    pub fn cosmic_close_app_id(&mut self, app_id: &str) -> io::Result<bool> {
+        let Some(mgr_id) = self.globals.cosmic_toplevel_manager_id else {
+            return Ok(false);
+        };
+        let Some(cosmic_id) = self.find_cosmic_handle_for_app_id(app_id) else {
+            return Ok(false);
+        };
+        let mut w = WireWriter::new();
+        w.put_u32(cosmic_id);
+        self.conn.send(
+            mgr_id,
+            cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_CLOSE,
+            &w.into_bytes(),
+        )?;
+        Ok(true)
+    }
+
+    fn flush_foreign_toplevel(&mut self, foreign_id: u32, out: &mut Vec<ProxyEvent>) {
+        let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) else {
+            return;
+        };
+        let mut app_or_title_changed = false;
+        let mut geom_or_state_changed = false;
+
+        if let Some(new_app_id) = entry.pending_app_id.take()
+            && entry.app_id != new_app_id
+        {
+            entry.app_id = new_app_id;
+            app_or_title_changed = true;
+        }
+        if let Some(new_title) = entry.pending_title.take()
+            && entry.title != new_title
+        {
+            entry.title = new_title;
+            app_or_title_changed = true;
+        }
+        if let Some((gx, gy, gw, gh)) = entry.pending_geometry.take()
+            && (!entry.has_geometry
+                || entry.x != gx
+                || entry.y != gy
+                || entry.width != gw
+                || entry.height != gh)
+        {
+            entry.x = gx;
+            entry.y = gy;
+            entry.width = gw;
+            entry.height = gh;
+            entry.has_geometry = true;
+            entry.has_state_or_geom = true;
+            geom_or_state_changed = true;
+        }
+        if let Some(new_states) = entry.pending_states.take()
+            && (!entry.has_state_or_geom || entry.states != new_states)
+        {
+            entry.states = new_states;
+            entry.has_state_or_geom = true;
+            geom_or_state_changed = true;
+        }
+        entry.dirty = false;
+
+        if entry.app_id.is_empty() {
+            return;
+        }
+        let app_id = entry.app_id.clone();
+        let title = entry.title.clone();
+        let states = entry.states;
+        let (x, y, width, height, has_geometry, has_state_or_geom) = (
+            entry.x,
+            entry.y,
+            entry.width,
+            entry.height,
+            entry.has_geometry,
+            entry.has_state_or_geom,
+        );
+
+        if has_state_or_geom && (geom_or_state_changed || app_or_title_changed) {
+            out.push(ProxyEvent::ForeignToplevelState {
+                app_id: app_id.clone(),
+                title: title.clone(),
+                x,
+                y,
+                width,
+                height,
+                has_geometry,
+                activated: states.activated,
+                minimized: states.minimized,
+                maximized: states.maximized,
+                fullscreen: states.fullscreen,
+            });
+        }
+
+        if states.activated {
+            let key = (foreign_id, app_id.clone(), title.clone());
+            if self.last_active_foreign.as_ref() != Some(&key) {
+                self.last_active_foreign = Some(key);
+                out.push(ProxyEvent::ForeignActiveWindowChanged { app_id, title });
+            }
+        } else if self
+            .last_active_foreign
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == foreign_id)
+        {
+            self.last_active_foreign = None;
+        }
+    }
+
+    fn close_foreign_toplevel(&mut self, foreign_id: u32, out: &mut Vec<ProxyEvent>) {
+        let Some(entry) = self.foreign_toplevels.remove(&foreign_id) else {
+            return;
+        };
+        if let Some(cosmic_id) = entry.cosmic_id {
+            self.cosmic_to_foreign.remove(&cosmic_id);
+            // Protocol requires destroying the cosmic extension handle before
+            // destroying the underlying ext_foreign_toplevel_handle_v1.
+            let _ = self
+                .conn
+                .send(cosmic_id, cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_DESTROY, &[]);
+        }
+        if self.globals.foreign_toplevel_list_id.is_some()
+            && entry.cosmic_id != Some(foreign_id)
+        {
+            let _ = self.conn.send(
+                foreign_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_DESTROY,
+                &[],
+            );
+        }
+        if self
+            .last_active_foreign
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == foreign_id)
+        {
+            self.last_active_foreign = None;
+        }
+        if !entry.app_id.is_empty() {
+            out.push(ProxyEvent::ForeignToplevelClosed {
+                app_id: entry.app_id,
+            });
+        }
     }
 
     /// Record the bridge's session D-Bus unique name (e.g. `":1.42"`) and
@@ -1594,6 +2032,238 @@ impl WaylandProxyClient {
                 )));
             }
 
+            if msg.object_id == self.registry_id
+                && msg.opcode == opcodes::WL_REGISTRY_EVT_GLOBAL
+                && self.globals.cosmic_toplevel_info_id.is_some()
+            {
+                let mut r = WireReader::new(&msg.payload);
+                if let (Ok(name), Ok(iface), Ok(version)) =
+                    (r.get_u32(), r.get_string(), r.get_u32())
+                    && iface == "wl_output"
+                {
+                    let ver = version.min(4);
+                    if let Ok(out_id) =
+                        self.conn
+                            .registry_bind(self.registry_id, name, "wl_output", ver)
+                    {
+                        self.bound_outputs.insert(out_id, (ver, (0, 0)));
+                    }
+                }
+                continue;
+            }
+
+            if let Some(entry) = self.bound_outputs.get_mut(&msg.object_id) {
+                if msg.opcode == cosmic_opcodes::WL_OUTPUT_EVT_GEOMETRY {
+                    let mut r = WireReader::new(&msg.payload);
+                    if let (Ok(x), Ok(y)) = (r.get_i32(), r.get_i32()) {
+                        entry.1 = (x, y);
+                    }
+                }
+                continue;
+            }
+
+            if Some(msg.object_id) == self.globals.foreign_toplevel_list_id {
+                match msg.opcode {
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_LIST_EVT_TOPLEVEL => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let foreign_id = r.get_u32()?;
+                        let cosmic_id = if let Some(info_id) = self.globals.cosmic_toplevel_info_id
+                            && self.globals.cosmic_toplevel_info_version >= 2
+                        {
+                            let cid = self.conn.alloc_id();
+                            let mut w = WireWriter::new();
+                            w.put_u32(cid);
+                            w.put_u32(foreign_id);
+                            self.conn.send(
+                                info_id,
+                                cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_GET_COSMIC_TOPLEVEL,
+                                &w.into_bytes(),
+                            )?;
+                            self.cosmic_to_foreign.insert(cid, foreign_id);
+                            Some(cid)
+                        } else {
+                            None
+                        };
+                        self.foreign_toplevels.insert(
+                            foreign_id,
+                            ForeignToplevelEntry {
+                                cosmic_id,
+                                ..ForeignToplevelEntry::default()
+                            },
+                        );
+                    }
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_LIST_EVT_FINISHED => {}
+                    _ => {}
+                }
+                continue;
+            }
+
+            if Some(msg.object_id) == self.globals.cosmic_toplevel_info_id {
+                match msg.opcode {
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_EVT_TOPLEVEL => {
+                        // v1 fallback if server only advertises version 1 without ext_foreign_toplevel_list_v1.
+                        let mut r = WireReader::new(&msg.payload);
+                        let cosmic_id = r.get_u32()?;
+                        self.cosmic_to_foreign.insert(cosmic_id, cosmic_id);
+                        self.foreign_toplevels.insert(
+                            cosmic_id,
+                            ForeignToplevelEntry {
+                                cosmic_id: Some(cosmic_id),
+                                ..ForeignToplevelEntry::default()
+                            },
+                        );
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_EVT_DONE => {
+                        let mut dirty_ids: Vec<u32> = self
+                            .foreign_toplevels
+                            .iter()
+                            .filter_map(|(&fid, e)| e.dirty.then_some(fid))
+                            .collect();
+                        dirty_ids.sort_unstable();
+                        for fid in dirty_ids {
+                            self.flush_foreign_toplevel(fid, &mut out);
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_EVT_FINISHED => {}
+                    _ => {}
+                }
+                continue;
+            }
+
+            if Some(msg.object_id) == self.globals.cosmic_toplevel_manager_id {
+                if msg.opcode == cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_EVT_CAPABILITIES {
+                    let mut r = WireReader::new(&msg.payload);
+                    if let Ok(arr) = r.get_array() {
+                        self.cosmic_manager_caps = arr
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&c| u32::from_le_bytes(c))
+                            .collect();
+                    }
+                }
+                continue;
+            }
+
+            if let Some(&foreign_id) = self.cosmic_to_foreign.get(&msg.object_id) {
+                match msg.opcode {
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_CLOSED => {
+                        self.close_foreign_toplevel(foreign_id, &mut out);
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_DONE => {
+                        self.flush_foreign_toplevel(foreign_id, &mut out);
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_TITLE => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let title = r.get_string()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.pending_title = Some(title);
+                            entry.dirty = true;
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_APP_ID => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let app_id = r.get_string()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.pending_app_id = Some(app_id);
+                            entry.dirty = true;
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_OUTPUT_ENTER => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let output_id = r.get_u32()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.entered_outputs.insert(output_id);
+                            entry.dirty = true;
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_OUTPUT_LEAVE => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let output_id = r.get_u32()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.entered_outputs.remove(&output_id);
+                            entry.dirty = true;
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_WORKSPACE_ENTER
+                    | cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_EXT_WORKSPACE_ENTER => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let ws_id = r.get_u32()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.workspaces.insert(ws_id);
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_WORKSPACE_LEAVE
+                    | cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_EXT_WORKSPACE_LEAVE => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let ws_id = r.get_u32()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.workspaces.remove(&ws_id);
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_STATE => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let raw = r.get_array()?;
+                        let states = decode_cosmic_toplevel_states(&raw);
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.pending_states = Some(states);
+                            entry.dirty = true;
+                        }
+                    }
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_GEOMETRY => {
+                        let (output_id, x, y, width, height) =
+                            decode_cosmic_toplevel_geometry(&msg.payload)?;
+                        let (ox, oy) = self
+                            .bound_outputs
+                            .get(&output_id)
+                            .map_or((0, 0), |&(_, origin)| origin);
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.pending_geometry = Some((x + ox, y + oy, width, height));
+                            entry.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if self.foreign_toplevels.contains_key(&msg.object_id) {
+                let foreign_id = msg.object_id;
+                match msg.opcode {
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_CLOSED => {
+                        self.close_foreign_toplevel(foreign_id, &mut out);
+                    }
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_DONE => {
+                        self.flush_foreign_toplevel(foreign_id, &mut out);
+                    }
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_TITLE => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let title = r.get_string()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.pending_title = Some(title);
+                            entry.dirty = true;
+                        }
+                    }
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_APP_ID => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let app_id = r.get_string()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.pending_app_id = Some(app_id);
+                            entry.dirty = true;
+                        }
+                    }
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_IDENTIFIER => {
+                        let mut r = WireReader::new(&msg.payload);
+                        let ident = r.get_string()?;
+                        if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
+                            entry.identifier = ident;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             if msg.object_id == self.globals.xdg_wm_base_id
                 && msg.opcode == opcodes::XDG_WM_BASE_EVT_PING
             {
@@ -2195,6 +2865,48 @@ impl Drop for WaylandProxyClient {
         }
         if let Some(ptr) = self.pointer_id.take() {
             let _ = self.conn.pointer_release(ptr);
+        }
+        let foreign_entries: Vec<(u32, Option<u32>)> = self
+            .foreign_toplevels
+            .drain()
+            .map(|(fid, e)| (fid, e.cosmic_id))
+            .collect();
+        self.cosmic_to_foreign.clear();
+        for (fid, cid) in foreign_entries {
+            if let Some(cosmic_id) = cid {
+                let _ = self.conn.send(
+                    cosmic_id,
+                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_DESTROY,
+                    &[],
+                );
+            }
+            if self.globals.foreign_toplevel_list_id.is_some() && cid != Some(fid) {
+                let _ = self.conn.send(
+                    fid,
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_DESTROY,
+                    &[],
+                );
+            }
+        }
+        if let Some(mgr_id) = self.globals.cosmic_toplevel_manager_id.take() {
+            let _ = self
+                .conn
+                .send(mgr_id, cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_DESTROY, &[]);
+        }
+        if let Some(list_id) = self.globals.foreign_toplevel_list_id.take() {
+            let _ = self
+                .conn
+                .send(list_id, cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_LIST_STOP, &[]);
+            let _ = self.conn.send(
+                list_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_LIST_DESTROY,
+                &[],
+            );
+        }
+        for (out_id, (ver, _)) in self.bound_outputs.drain() {
+            if ver >= 3 {
+                let _ = self.conn.send(out_id, cosmic_opcodes::WL_OUTPUT_RELEASE, &[]);
+            }
         }
         let _ = self.conn.buffer_destroy(self.sentinel_backing.buffer_id);
         if let Some(pool) = self.sentinel_backing.shm_pool_id {
@@ -3245,5 +3957,429 @@ mod decoration_toggle_tests {
         proxy.poll_events().unwrap();
         assert_eq!(proxy.warp_count(), 1);
         assert_eq!(proxy.last_warped_cursor(), Some((2094.0, 99.0)));
+    }
+
+    #[test]
+    fn cosmic_toplevel_wire_decoders_and_graceful_degradation() {
+        // Without COSMIC globals (KWin / GNOME), proxy degrades gracefully to no-op.
+        let (mut proxy, _comp, _state) = spawn_mini_proxy();
+        assert!(!proxy.supports_cosmic_toplevel());
+        assert!(!proxy.supports_cosmic_toplevel_manager());
+        assert!(!proxy.cosmic_activate_app_id("macos-com.apple.Safari").unwrap());
+        assert!(!proxy.cosmic_set_minimized_app_id("macos-com.apple.Safari", true).unwrap());
+        assert!(!proxy.cosmic_close_app_id("macos-com.apple.Safari").unwrap());
+
+        // Pure wire decoding of zcosmic_toplevel_handle_v1.state(array<u32>).
+        let mut raw_states = Vec::new();
+        raw_states.extend_from_slice(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_MAXIMIZED.to_le_bytes());
+        raw_states.extend_from_slice(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+        raw_states.extend_from_slice(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_STICKY.to_le_bytes());
+        let decoded = decode_cosmic_toplevel_states(&raw_states);
+        assert_eq!(
+            decoded,
+            CosmicToplevelStates {
+                maximized: true,
+                minimized: false,
+                activated: true,
+                fullscreen: false,
+                sticky: true,
+            }
+        );
+
+        let mut min_fs = Vec::new();
+        min_fs.extend_from_slice(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_MINIMIZED.to_le_bytes());
+        min_fs.extend_from_slice(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_FULLSCREEN.to_le_bytes());
+        assert_eq!(
+            decode_cosmic_toplevel_states(&min_fs),
+            CosmicToplevelStates {
+                maximized: false,
+                minimized: true,
+                activated: false,
+                fullscreen: true,
+                sticky: false,
+            }
+        );
+
+        // Pure wire decoding of zcosmic_toplevel_handle_v1.geometry(output, x, y, w, h).
+        let mut gw = WireWriter::new();
+        gw.put_u32(77);
+        gw.put_i32(140);
+        gw.put_i32(64);
+        gw.put_i32(1024);
+        gw.put_i32(720);
+        assert_eq!(
+            decode_cosmic_toplevel_geometry(&gw.into_bytes()).unwrap(),
+            (77, 140, 64, 1024, 720)
+        );
+        assert!(decode_cosmic_toplevel_geometry(&[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn cosmic_comp_foreign_toplevel_geometry_state_focus_and_activation_wire_roundtrip() {
+        #[derive(Default)]
+        struct CosmicState {
+            list_id: Option<u32>,
+            info_id: Option<u32>,
+            mgr_id: Option<u32>,
+            output_id: Option<u32>,
+            seat_id: Option<u32>,
+            cosmic_handles: Vec<(u32, u32)>, // (cosmic_id, foreign_id)
+            activations: Vec<(u32, u32)>,    // (cosmic_id, seat_id)
+            minimized_reqs: Vec<(u32, bool)>,
+            close_reqs: Vec<u32>,
+            destroyed: Vec<u32>,
+        }
+
+        struct MockCosmicComp {
+            stream: UnixStream,
+            rx_buf: Vec<u8>,
+            rx_fds: VecDeque<OwnedFd>,
+            object_types: HashMap<u32, &'static str>,
+            state: Arc<Mutex<CosmicState>>,
+        }
+
+        impl MockCosmicComp {
+            fn new(stream: UnixStream) -> (Self, Arc<Mutex<CosmicState>>) {
+                let state = Arc::new(Mutex::new(CosmicState::default()));
+                let mut object_types = HashMap::new();
+                object_types.insert(WL_DISPLAY_ID, "wl_display");
+                (
+                    Self {
+                        stream,
+                        rx_buf: Vec::new(),
+                        rx_fds: VecDeque::new(),
+                        object_types,
+                        state: Arc::clone(&state),
+                    },
+                    state,
+                )
+            }
+
+            fn send_event(&self, obj: u32, opcode: u16, payload: &[u8]) -> io::Result<()> {
+                let frame = encode_frame(obj, opcode, payload)?;
+                send_with_fds(self.stream.as_raw_fd(), &frame, &[])
+            }
+
+            fn send_global(&self, reg: u32, name: u32, iface: &str, ver: u32) -> io::Result<()> {
+                let mut w = WireWriter::new();
+                w.put_u32(name);
+                w.put_string(iface);
+                w.put_u32(ver);
+                self.send_event(reg, opcodes::WL_REGISTRY_EVT_GLOBAL, &w.into_bytes())
+            }
+
+            fn pump(&mut self) -> io::Result<usize> {
+                self.stream.set_nonblocking(true)?;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match recv_with_fds(self.stream.as_raw_fd(), &mut chunk, &mut self.rx_fds) {
+                        Ok(0) => break,
+                        Ok(n) => self.rx_buf.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                let mut handled = 0;
+                while self.rx_buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(self.rx_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(self.rx_buf[4..8].try_into().unwrap());
+                    let size = (w1 >> 16) as usize;
+                    let opcode = (w1 & 0xffff) as u16;
+                    if self.rx_buf.len() < size {
+                        break;
+                    }
+                    let payload = self.rx_buf[8..size].to_vec();
+                    self.rx_buf.drain(..size);
+                    self.handle(obj, opcode, &payload)?;
+                    handled += 1;
+                }
+                Ok(handled)
+            }
+
+            fn handle(&mut self, obj: u32, opcode: u16, payload: &[u8]) -> io::Result<()> {
+                let kind = *self.object_types.get(&obj).unwrap_or(&"unknown");
+                let mut r = WireReader::new(payload);
+                match (kind, opcode) {
+                    ("wl_display", opcodes::WL_DISPLAY_SYNC) => {
+                        let cb = r.get_u32()?;
+                        let mut w = WireWriter::new();
+                        w.put_u32(1);
+                        self.send_event(cb, opcodes::WL_CALLBACK_EVT_DONE, &w.into_bytes())?;
+                    }
+                    ("wl_display", opcodes::WL_DISPLAY_GET_REGISTRY) => {
+                        let reg = r.get_u32()?;
+                        self.object_types.insert(reg, "wl_registry");
+                        self.send_global(reg, 1, "wl_compositor", 4)?;
+                        self.send_global(reg, 2, "wl_shm", 1)?;
+                        self.send_global(reg, 3, "xdg_wm_base", 2)?;
+                        self.send_global(reg, 4, "wl_seat", 7)?;
+                        self.send_global(reg, 5, "wl_output", 4)?;
+                        self.send_global(reg, 6, "ext_foreign_toplevel_list_v1", 1)?;
+                        self.send_global(reg, 7, "zcosmic_toplevel_info_v1", 3)?;
+                        self.send_global(reg, 8, "zcosmic_toplevel_manager_v1", 4)?;
+                    }
+                    ("wl_registry", opcodes::WL_REGISTRY_BIND) => {
+                        let _name = r.get_u32()?;
+                        let iface = r.get_string()?;
+                        let _ver = r.get_u32()?;
+                        let new_id = r.get_u32()?;
+                        let tag: &'static str = match iface.as_str() {
+                            "wl_compositor" => "wl_compositor",
+                            "wl_shm" => "wl_shm",
+                            "xdg_wm_base" => "xdg_wm_base",
+                            "wl_seat" => "wl_seat",
+                            "wl_output" => "wl_output",
+                            "ext_foreign_toplevel_list_v1" => "ext_list",
+                            "zcosmic_toplevel_info_v1" => "cosmic_info",
+                            "zcosmic_toplevel_manager_v1" => "cosmic_mgr",
+                            _ => "other",
+                        };
+                        self.object_types.insert(new_id, tag);
+                        let mut st = self.state.lock().unwrap();
+                        match tag {
+                            "wl_seat" => st.seat_id = Some(new_id),
+                            "wl_output" => {
+                                st.output_id = Some(new_id);
+                                // Emit wl_output.geometry with x=10, y=20 offset to verify global coordinate translation.
+                                let mut ow = WireWriter::new();
+                                ow.put_i32(10);
+                                ow.put_i32(20);
+                                ow.put_i32(300);
+                                ow.put_i32(200);
+                                ow.put_i32(0);
+                                ow.put_string("Waycompose");
+                                ow.put_string("Virtual");
+                                ow.put_i32(0);
+                                self.send_event(
+                                    new_id,
+                                    cosmic_opcodes::WL_OUTPUT_EVT_GEOMETRY,
+                                    &ow.into_bytes(),
+                                )?;
+                            }
+                            "ext_list" => st.list_id = Some(new_id),
+                            "cosmic_info" => st.info_id = Some(new_id),
+                            "cosmic_mgr" => {
+                                st.mgr_id = Some(new_id);
+                                let mut caps = Vec::new();
+                                for c in [1u32, 2, 3, 4] {
+                                    caps.extend_from_slice(&c.to_le_bytes());
+                                }
+                                let mut cw = WireWriter::new();
+                                cw.put_array(&caps);
+                                self.send_event(
+                                    new_id,
+                                    cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_EVT_CAPABILITIES,
+                                    &cw.into_bytes(),
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    ("cosmic_info", cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_GET_COSMIC_TOPLEVEL) => {
+                        let cid = r.get_u32()?;
+                        let fid = r.get_u32()?;
+                        self.object_types.insert(cid, "cosmic_handle");
+                        self.state.lock().unwrap().cosmic_handles.push((cid, fid));
+                    }
+                    ("cosmic_mgr", cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_ACTIVATE) => {
+                        let cid = r.get_u32()?;
+                        let sid = r.get_u32()?;
+                        self.state.lock().unwrap().activations.push((cid, sid));
+                    }
+                    ("cosmic_mgr", cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_SET_MINIMIZED) => {
+                        let cid = r.get_u32()?;
+                        self.state.lock().unwrap().minimized_reqs.push((cid, true));
+                    }
+                    ("cosmic_mgr", cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_UNSET_MINIMIZED) => {
+                        let cid = r.get_u32()?;
+                        self.state.lock().unwrap().minimized_reqs.push((cid, false));
+                    }
+                    ("cosmic_mgr", cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_CLOSE) => {
+                        let cid = r.get_u32()?;
+                        self.state.lock().unwrap().close_reqs.push(cid);
+                    }
+                    ("cosmic_handle", cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_DESTROY)
+                    | ("ext_handle", cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_DESTROY) => {
+                        self.state.lock().unwrap().destroyed.push(obj);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let (comp, state) = MockCosmicComp::new(server_sock);
+        let comp = Arc::new(Mutex::new(comp));
+        let comp_bg = Arc::clone(&comp);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let jh = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = comp_bg.lock().unwrap().pump();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let mut proxy = WaylandProxyClient::from_stream(client_sock).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        jh.join().unwrap();
+
+        assert!(proxy.supports_cosmic_toplevel());
+        assert!(proxy.supports_cosmic_toplevel_manager());
+        let (list_id, info_id, output_id, seat_id) = {
+            let st = state.lock().unwrap();
+            (
+                st.list_id.expect("ext_foreign_toplevel_list_v1 bound"),
+                st.info_id.expect("zcosmic_toplevel_info_v1 bound"),
+                st.output_id.expect("wl_output bound"),
+                st.seat_id.expect("wl_seat bound"),
+            )
+        };
+
+        // Compositor announces a proxied macOS window via ext_foreign_toplevel_list_v1.
+        let foreign_id: u32 = 0xff00_0001;
+        {
+            let mut c = comp.lock().unwrap();
+            c.object_types.insert(foreign_id, "ext_handle");
+            let mut w = WireWriter::new();
+            w.put_u32(foreign_id);
+            c.send_event(
+                list_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_LIST_EVT_TOPLEVEL,
+                &w.into_bytes(),
+            )
+            .unwrap();
+            let mut iw = WireWriter::new();
+            iw.put_string("win-ident-1");
+            c.send_event(
+                foreign_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_IDENTIFIER,
+                &iw.into_bytes(),
+            )
+            .unwrap();
+            let mut aw = WireWriter::new();
+            aw.put_string("macos-com.apple.Safari");
+            c.send_event(
+                foreign_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_APP_ID,
+                &aw.into_bytes(),
+            )
+            .unwrap();
+            let mut tw = WireWriter::new();
+            tw.put_string("Safari - Start Page");
+            c.send_event(
+                foreign_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_TITLE,
+                &tw.into_bytes(),
+            )
+            .unwrap();
+            c.send_event(
+                foreign_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_DONE,
+                &[],
+            )
+            .unwrap();
+        }
+        // Client sends zcosmic_toplevel_info_v1.get_cosmic_toplevel(cosmic_id, foreign_id).
+        assert!(proxy.poll_events().unwrap().is_empty());
+        comp.lock().unwrap().pump().unwrap();
+        let cosmic_id = {
+            let st = state.lock().unwrap();
+            assert_eq!(st.cosmic_handles.len(), 1);
+            assert_eq!(st.cosmic_handles[0].1, foreign_id);
+            st.cosmic_handles[0].0
+        };
+
+        // Compositor sends output_enter, geometry (100, 50, 900, 640), state=[activated], and info.done.
+        {
+            let c = comp.lock().unwrap();
+            let mut ow = WireWriter::new();
+            ow.put_u32(output_id);
+            c.send_event(
+                cosmic_id,
+                cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_OUTPUT_ENTER,
+                &ow.into_bytes(),
+            )
+            .unwrap();
+            let mut gw = WireWriter::new();
+            gw.put_u32(output_id);
+            gw.put_i32(100);
+            gw.put_i32(50);
+            gw.put_i32(900);
+            gw.put_i32(640);
+            c.send_event(
+                cosmic_id,
+                cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_GEOMETRY,
+                &gw.into_bytes(),
+            )
+            .unwrap();
+            let mut sw = WireWriter::new();
+            sw.put_array(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+            c.send_event(
+                cosmic_id,
+                cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_STATE,
+                &sw.into_bytes(),
+            )
+            .unwrap();
+            c.send_event(info_id, cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_EVT_DONE, &[])
+                .unwrap();
+        }
+
+        let events = proxy.poll_events().unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ProxyEvent::ForeignToplevelState {
+                    app_id: "macos-com.apple.Safari".into(),
+                    title: "Safari - Start Page".into(),
+                    // Includes output origin offset (10, 20)!
+                    x: 110,
+                    y: 70,
+                    width: 900,
+                    height: 640,
+                    has_geometry: true,
+                    activated: true,
+                    minimized: false,
+                    maximized: false,
+                    fullscreen: false,
+                },
+                ProxyEvent::ForeignActiveWindowChanged {
+                    app_id: "macos-com.apple.Safari".into(),
+                    title: "Safari - Start Page".into(),
+                },
+            ]
+        );
+
+        // macOS -> COSMIC activation, minimize/unminimize, and close requests.
+        assert!(proxy.cosmic_activate_app_id("macos-com.apple.Safari").unwrap());
+        assert!(proxy.cosmic_set_minimized_app_id("macos-com.apple.Safari", true).unwrap());
+        assert!(proxy.cosmic_set_minimized_app_id("macos-com.apple.Safari", false).unwrap());
+        assert!(proxy.cosmic_close_app_id("macos-com.apple.Safari").unwrap());
+        comp.lock().unwrap().pump().unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.activations, vec![(cosmic_id, seat_id)]);
+            assert_eq!(st.minimized_reqs, vec![(cosmic_id, true), (cosmic_id, false)]);
+            assert_eq!(st.close_reqs, vec![cosmic_id]);
+        }
+
+        // Compositor closes the foreign toplevel -> emits ForeignToplevelClosed and destroys cosmic handle first.
+        comp.lock()
+            .unwrap()
+            .send_event(
+                foreign_id,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_CLOSED,
+                &[],
+            )
+            .unwrap();
+        let closed_events = proxy.poll_events().unwrap();
+        assert_eq!(
+            closed_events,
+            vec![ProxyEvent::ForeignToplevelClosed {
+                app_id: "macos-com.apple.Safari".into(),
+            }]
+        );
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(state.lock().unwrap().destroyed, vec![cosmic_id, foreign_id]);
     }
 }

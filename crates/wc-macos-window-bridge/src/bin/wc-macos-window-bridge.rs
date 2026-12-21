@@ -218,6 +218,44 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
+pub(super) fn infer_desktop_target_from(
+    bridge_name: &str,
+    bridge_path: &str,
+    wayland_path: &str,
+    xdg_current_desktop: &str,
+) -> &'static str {
+    if bridge_name.contains("cosmic")
+        || bridge_path.contains("cosmic")
+        || wayland_path.contains("cosmic")
+    {
+        "cosmic"
+    } else if bridge_name.contains("gnome")
+        || bridge_path.contains("gnome")
+        || wayland_path.contains("gnome")
+    {
+        "gnome"
+    } else if bridge_name.contains("kwin") || wayland_path.contains("kwin") {
+        "kwin"
+    } else if xdg_current_desktop
+        .split(':')
+        .any(|p| p.trim().eq_ignore_ascii_case("cosmic"))
+    {
+        "cosmic"
+    } else if xdg_current_desktop
+        .split(':')
+        .any(|p| p.trim().eq_ignore_ascii_case("gnome"))
+    {
+        "gnome"
+    } else if xdg_current_desktop
+        .split(':')
+        .any(|p| p.trim().eq_ignore_ascii_case("kde"))
+    {
+        "kwin"
+    } else {
+        "auto"
+    }
+}
+
 fn infer_desktop_target(args: &CliArgs) -> &'static str {
     let bridge_name = args
         .bridge_socket
@@ -225,14 +263,10 @@ fn infer_desktop_target(args: &CliArgs) -> &'static str {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let bridge_path = args.bridge_socket.to_string_lossy().to_ascii_lowercase();
     let wayland_str = args.kwin_socket.to_string_lossy().to_ascii_lowercase();
-    if bridge_name.contains("gnome") || wayland_str.contains("gnome") {
-        "gnome"
-    } else if bridge_name.contains("kwin") || wayland_str.contains("kwin") {
-        "kwin"
-    } else {
-        "auto"
-    }
+    let xdg_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    infer_desktop_target_from(&bridge_name, &bridge_path, &wayland_str, &xdg_desktop)
 }
 
 fn build_holes_client(args: &CliArgs) -> CompositorHolesClient {
@@ -256,7 +290,7 @@ fn build_holes_client(args: &CliArgs) -> CompositorHolesClient {
     {
         candidates.push(PathBuf::from(xdg).join("wayland-0.holes"));
     }
-    // Session layout in Hyper Linux is `$outer_session/{kde,gnome}/runtime`, so
+    // Session layout in Hyper Linux is `$outer_session/{kde,gnome,cosmic}/runtime`, so
     // walk up to 2 ancestor levels to reliably locate `$outer_session/wayland-0.holes`.
     for base in [
         args.bridge_socket.parent(),
@@ -472,13 +506,14 @@ fn connect_kwin_proxy(args: &CliArgs) -> Result<Option<WaylandProxyClient>, Stri
         }
     };
     eprintln!(
-        "wc-macos-window-bridge: connected to Wayland {} (single_pixel={}, viewporter={}, dmabuf={}, xdg_decoration={}, data_control={})",
+        "wc-macos-window-bridge: connected to Wayland {} (single_pixel={}, viewporter={}, dmabuf={}, xdg_decoration={}, data_control={}, cosmic_toplevel={})",
         args.kwin_socket.display(),
         proxy.uses_single_pixel_no_render_plane(),
         proxy.globals().viewporter_id.is_some(),
         proxy.globals().dmabuf_id.is_some(),
         proxy.globals().xdg_decoration_manager_id.is_some(),
         proxy.has_clipboard_bridge(),
+        proxy.supports_cosmic_toplevel(),
     );
     Ok(Some(proxy))
 }
@@ -978,4 +1013,67 @@ pub fn run_main() {
 #[cfg(unix)]
 fn main() {
     unix_main::run_main();
+}
+
+#[cfg(all(test, unix))]
+mod target_tests {
+    use super::unix_main::infer_desktop_target_from;
+
+    #[test]
+    fn infers_cosmic_gnome_kwin_and_auto_targets() {
+        assert_eq!(
+            infer_desktop_target_from(
+                "cosmic-window-bridge.sock",
+                "/tmp/session/cosmic/runtime/cosmic-window-bridge.sock",
+                "/tmp/session/cosmic/runtime/wayland-0",
+                "",
+            ),
+            "cosmic"
+        );
+        assert_eq!(
+            infer_desktop_target_from(
+                "window-bridge.sock",
+                "/tmp/session/cosmic/runtime/window-bridge.sock",
+                "/tmp/session/wayland-0",
+                "",
+            ),
+            "cosmic"
+        );
+        assert_eq!(
+            infer_desktop_target_from(
+                "window-bridge.sock",
+                "/tmp/session/window-bridge.sock",
+                "/tmp/session/wayland-0",
+                "COSMIC",
+            ),
+            "cosmic"
+        );
+        assert_eq!(
+            infer_desktop_target_from(
+                "gnome-window-bridge.sock",
+                "/tmp/session/gnome/runtime/gnome-window-bridge.sock",
+                "/tmp/session/gnome/runtime/wayland-0",
+                "",
+            ),
+            "gnome"
+        );
+        assert_eq!(
+            infer_desktop_target_from(
+                "kwin-window-bridge.sock",
+                "/tmp/session/kwin-window-bridge.sock",
+                "/tmp/session/kwin-0",
+                "",
+            ),
+            "kwin"
+        );
+        assert_eq!(
+            infer_desktop_target_from(
+                "window-bridge.sock",
+                "/tmp/session/window-bridge.sock",
+                "/tmp/session/wayland-0",
+                "",
+            ),
+            "auto"
+        );
+    }
 }

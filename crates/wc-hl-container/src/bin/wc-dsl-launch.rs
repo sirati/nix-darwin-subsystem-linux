@@ -16,6 +16,7 @@
 //! - `wc-hl-host-runner <session> <program> [args...]`
 //! - `wc-hl-container-runner <session> <cmd> [args...]`
 //! - `wc-hl-gnome-runner <session> <cmd> [args...]`
+//! - `wc-hl-cosmic-runner <session> <cmd> [args...]`
 //! - `wc-dsl-launch [--config <path>] [--session <dir>] [--cmd | --] <program> [args...]`
 //!
 //! When invoked as `darwin-subsystem-linux-desktop` or `darwin-subsystem-linux-kwin`
@@ -538,6 +539,155 @@ impl GnomeContainerConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct CosmicContainerConfig {
+    hl_bin: PathBuf,
+    sysroot: PathBuf,
+    trampoline_bin: PathBuf,
+    ca_bundle: PathBuf,
+    guest_path: String,
+    cosmic_data_dirs: String,
+    cosmic_config_dirs: String,
+    cosmic_icon_dirs: String,
+    dconf_profile: String,
+    x11_base_rules_xml: String,
+    x11_extra_rules_xml: String,
+    xcursor_theme: String,
+    xcursor_size: String,
+    gio_extra_modules: String,
+    gi_typelib_path: String,
+    gst_plugin_system_path: String,
+    gsettings_overrides_dir: String,
+    xkb_config_root: String,
+    spa_plugin_dir: String,
+    pipewire_module_dir: String,
+    wireplumber_module_dir: String,
+    wireplumber_data_dir: String,
+    wireplumber_config_dir: String,
+    native_terminfo_dir: String,
+}
+
+impl CosmicContainerConfig {
+    fn parse(content: &str) -> Result<Self, String> {
+        let mut hl_bin = None;
+        let mut sysroot = None;
+        let mut trampoline_bin = None;
+        let mut ca_bundle = None;
+        let mut guest_path = None;
+        let mut cosmic_data_dirs = String::new();
+        let mut cosmic_config_dirs = String::new();
+        let mut cosmic_icon_dirs = String::new();
+        let mut dconf_profile = String::new();
+        let mut x11_base_rules_xml = String::new();
+        let mut x11_extra_rules_xml = String::new();
+        let mut xcursor_theme = String::from("Cosmic");
+        let mut xcursor_size = String::from("24");
+        let mut gio_extra_modules = String::new();
+        let mut gi_typelib_path = String::new();
+        let mut gst_plugin_system_path = String::new();
+        let mut gsettings_overrides_dir = String::new();
+        let mut xkb_config_root = String::new();
+        let mut spa_plugin_dir = String::new();
+        let mut pipewire_module_dir = String::new();
+        let mut wireplumber_module_dir = String::new();
+        let mut wireplumber_data_dir = String::new();
+        let mut wireplumber_config_dir = String::new();
+        let mut native_terminfo_dir = String::new();
+
+        for (line_idx, raw_line) in content.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                return Err(format!(
+                    "cosmic-container.conf:{}: expected KEY=VALUE",
+                    line_idx + 1
+                ));
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "hl_bin" => hl_bin = Some(PathBuf::from(val)),
+                "sysroot" => sysroot = Some(PathBuf::from(val)),
+                "trampoline_bin" => trampoline_bin = Some(PathBuf::from(val)),
+                "ca_bundle" => ca_bundle = Some(PathBuf::from(val)),
+                "guest_path" => guest_path = Some(val.to_owned()),
+                "cosmic_data_dirs" => cosmic_data_dirs = val.to_owned(),
+                "cosmic_config_dirs" => cosmic_config_dirs = val.to_owned(),
+                "cosmic_icon_dirs" => cosmic_icon_dirs = val.to_owned(),
+                "dconf_profile" => dconf_profile = val.to_owned(),
+                "x11_base_rules_xml" => x11_base_rules_xml = val.to_owned(),
+                "x11_extra_rules_xml" => x11_extra_rules_xml = val.to_owned(),
+                "xcursor_theme" if !val.is_empty() => xcursor_theme = val.to_owned(),
+                "xcursor_size" if !val.is_empty() => xcursor_size = val.to_owned(),
+                "gio_extra_modules" => gio_extra_modules = val.to_owned(),
+                "gi_typelib_path" => gi_typelib_path = val.to_owned(),
+                "gst_plugin_system_path" => gst_plugin_system_path = val.to_owned(),
+                "gsettings_overrides_dir" => gsettings_overrides_dir = val.to_owned(),
+                "xkb_config_root" => xkb_config_root = val.to_owned(),
+                "spa_plugin_dir" => spa_plugin_dir = val.to_owned(),
+                "pipewire_module_dir" => pipewire_module_dir = val.to_owned(),
+                "wireplumber_module_dir" => wireplumber_module_dir = val.to_owned(),
+                "wireplumber_data_dir" => wireplumber_data_dir = val.to_owned(),
+                "wireplumber_config_dir" => wireplumber_config_dir = val.to_owned(),
+                "native_terminfo_dir" => native_terminfo_dir = val.to_owned(),
+                _ => {}
+            }
+        }
+
+        let req_path = |opt: Option<PathBuf>, name: &str| -> Result<PathBuf, String> {
+            match opt {
+                Some(p) if !p.as_os_str().is_empty() => Ok(p),
+                _ => Err(format!(
+                    "cosmic-container.conf: missing required key '{name}'"
+                )),
+            }
+        };
+        let req_str = |opt: Option<String>, name: &str| -> Result<String, String> {
+            match opt {
+                Some(s) if !s.is_empty() => Ok(s),
+                _ => Err(format!(
+                    "cosmic-container.conf: missing required key '{name}'"
+                )),
+            }
+        };
+
+        Ok(Self {
+            hl_bin: req_path(hl_bin, "hl_bin")?,
+            sysroot: req_path(sysroot, "sysroot")?,
+            trampoline_bin: req_path(trampoline_bin, "trampoline_bin")?,
+            ca_bundle: req_path(ca_bundle, "ca_bundle")?,
+            guest_path: req_str(guest_path, "guest_path")?,
+            cosmic_data_dirs,
+            cosmic_config_dirs,
+            cosmic_icon_dirs,
+            dconf_profile,
+            x11_base_rules_xml,
+            x11_extra_rules_xml,
+            xcursor_theme,
+            xcursor_size,
+            gio_extra_modules,
+            gi_typelib_path,
+            gst_plugin_system_path,
+            gsettings_overrides_dir,
+            xkb_config_root,
+            spa_plugin_dir,
+            pipewire_module_dir,
+            wireplumber_module_dir,
+            wireplumber_data_dir,
+            wireplumber_config_dir,
+            native_terminfo_dir,
+        })
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
+        Self::parse(&raw)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LaunchTarget {
     Bash(Vec<OsString>),
     Htop(Vec<OsString>),
@@ -562,6 +712,11 @@ enum DispatchAction {
         command: Vec<OsString>,
     },
     LaunchGnomeContainer {
+        config_override: Option<PathBuf>,
+        session: PathBuf,
+        command: Vec<OsString>,
+    },
+    LaunchCosmicContainer {
         config_override: Option<PathBuf>,
         session: PathBuf,
         command: Vec<OsString>,
@@ -734,12 +889,27 @@ fn parse_invocation(argv0: &OsStr, args: &[OsString]) -> Result<DispatchAction, 
                 command: parsed.command,
             })
         }
+        p if p == "wc-hl-cosmic-runner" || p.ends_with("wc-hl-cosmic-runner") => {
+            let parsed = parse_session_runner_args("wc-hl-cosmic-runner", args)?;
+            Ok(DispatchAction::LaunchCosmicContainer {
+                config_override: parsed.config_override,
+                session: parsed.session,
+                command: parsed.command,
+            })
+        }
         _ => {
             let mut idx = 0usize;
             let mut config_override = None;
             let mut session_override = None;
             while let Some(arg) = args.get(idx) {
-                if arg == "--config" {
+                if arg == "--cosmic-container" {
+                    let parsed = parse_session_runner_args("wc-hl-cosmic-runner", &args[idx + 1..])?;
+                    return Ok(DispatchAction::LaunchCosmicContainer {
+                        config_override: parsed.config_override.or(config_override),
+                        session: parsed.session,
+                        command: parsed.command,
+                    });
+                } else if arg == "--config" {
                     let Some(val) = args.get(idx + 1) else {
                         return Err((2, "wc-dsl-launch: --config requires a value".into()));
                     };
@@ -2628,6 +2798,453 @@ where
     Ok(cmd)
 }
 
+fn ensure_cosmic_dirs(
+    cosmic_root: &Path,
+    cosmic_runtime: &Path,
+    home: &Path,
+    uid: u32,
+) -> io::Result<()> {
+    let user_run = format!("run/user/{uid}");
+    for sub in [
+        "runtime",
+        "tmp",
+        "shm",
+        "binfmt",
+        user_run.as_str(),
+        "run/dbus",
+        "run/cups",
+        "run/log/journal",
+        "run/systemd/system",
+        "run/opengl-driver",
+        "run/current-system",
+        "run/wrappers",
+        "run/waycompose-host",
+        "var/lib/AccountsService/users",
+        "var/lib/AccountsService/icons",
+        "var/lib/upower",
+        "var/lib/polkit-1",
+        "var/log",
+    ] {
+        let dir = cosmic_root.join(sub);
+        if !dir.is_dir() {
+            fs::create_dir_all(&dir)?;
+        }
+    }
+    ensure_home_xdg_dirs(home)?;
+    let _ = fs::set_permissions(cosmic_runtime, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+struct CosmicLaunchRequest<'a> {
+    cfg: &'a CosmicContainerConfig,
+    id: &'a UserIdentity,
+    session: &'a Path,
+    command: &'a [OsString],
+    resolv_sources: &'a [&'a Path],
+    localtime_path: &'a Path,
+    scutil_bin: Option<&'a Path>,
+    ncpu: usize,
+}
+
+fn prepare_cosmic_container_command<F>(
+    req: &CosmicLaunchRequest<'_>,
+    env_get: F,
+) -> Result<Command, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if req.command.is_empty() {
+        return Err("missing command to execute".to_owned());
+    }
+    validate_existing_session_dir(req.session, req.id.uid)
+        .map_err(|e| format!("invalid session directory '{}': {e}", req.session.display()))?;
+
+    let cosmic_root = req.session.join("cosmic");
+    let cosmic_runtime = cosmic_root.join("runtime");
+    let cosmic_drm_mode = env_get("HL_COSMIC_KMS")
+        .as_deref()
+        .and_then(OsStr::to_str)
+        != Some("0");
+
+    ensure_cosmic_dirs(&cosmic_root, &cosmic_runtime, &req.id.home, req.id.uid)
+        .map_err(|e| format!("failed to prepare COSMIC container dirs: {e}"))?;
+    ensure_sys_cpu(&cosmic_root.join("sys-cpu"), req.ncpu)
+        .map_err(|e| format!("failed to generate COSMIC sys-cpu topology: {e}"))?;
+    if cosmic_drm_mode {
+        ensure_seat_udev_db(&cosmic_root)
+            .map_err(|e| format!("failed to populate COSMIC udev database: {e}"))?;
+    }
+    let has_shadow_sysroot = req.cfg.sysroot.join("etc/passwd").is_file()
+        && req.cfg.sysroot.join("etc/group").is_file()
+        && req.cfg.sysroot.join("etc/shadow").is_file();
+    if has_shadow_sysroot {
+        ensure_gnome_passwd_group_shadow(&cosmic_root, &req.cfg.sysroot, req.id)
+            .map_err(|e| format!("failed to generate COSMIC passwd/group/shadow: {e}"))?;
+    } else {
+        ensure_kde_passwd_group(&cosmic_root, req.id)
+            .map_err(|e| format!("failed to generate COSMIC passwd/group: {e}"))?;
+    }
+    ensure_resolv_conf_with_scutil(&cosmic_root, req.resolv_sources, req.scutil_bin)
+        .map_err(|e| format!("failed to generate COSMIC resolv.conf: {e}"))?;
+
+    let non_empty = |key: &str| -> Option<OsString> { env_get(key).filter(|v| !v.is_empty()) };
+    let guest_runtime = format!("/run/user/{}", req.id.uid);
+
+    let mut binds = vec![
+        join_bind(&req.cfg.sysroot.join("home"), "/home", true),
+        join_bind(&req.id.home, "/home/user", false),
+        join_bind(&cosmic_root.join("run"), "/run", false),
+        join_bind(&cosmic_runtime, &guest_runtime, false),
+        join_bind(&cosmic_root.join("shm"), "/dev/shm", false),
+        join_bind(&cosmic_root.join("tmp"), "/tmp", false),
+        join_bind(&cosmic_root.join("tmp"), "/var/tmp", false),
+        join_bind(&cosmic_root.join("var/lib"), "/var/lib", false),
+        join_bind(&cosmic_root.join("var/log"), "/var/log", false),
+        join_bind(&req.cfg.sysroot.join("dev/dri"), "/dev/dri", true),
+    ];
+    if cosmic_drm_mode {
+        binds.push(join_bind(&req.cfg.sysroot.join("dev/input"), "/dev/input", true));
+    }
+    binds.extend([
+        join_bind(&req.cfg.sysroot.join("sys"), "/sys", true),
+        join_bind(&cosmic_root.join("sys-cpu"), "/sys/devices/system/cpu", true),
+        join_bind(
+            &req.cfg.sysroot.join("run/opengl-driver"),
+            "/run/opengl-driver",
+            true,
+        ),
+        join_bind(
+            &req.cfg.sysroot.join("run/current-system"),
+            "/run/current-system",
+            true,
+        ),
+        join_bind(&req.cfg.sysroot.join("run/wrappers"), "/run/wrappers", true),
+        join_bind(&req.cfg.sysroot.join("etc"), "/etc", true),
+        join_bind(&cosmic_root.join("passwd"), "/etc/passwd", true),
+        join_bind(&cosmic_root.join("group"), "/etc/group", true),
+    ]);
+    if has_shadow_sysroot {
+        binds.push(join_bind(&cosmic_root.join("shadow"), "/etc/shadow", true));
+    }
+    binds.extend([
+        join_bind(&cosmic_root.join("resolv.conf"), "/etc/resolv.conf", true),
+        join_bind(
+            &req.cfg.ca_bundle,
+            "/etc/ssl/certs/ca-certificates.crt",
+            true,
+        ),
+        join_bind(&req.cfg.ca_bundle, "/etc/ssl/certs/ca-bundle.crt", true),
+        join_bind(&req.cfg.sysroot.join("usr"), "/usr", true),
+        join_bind(&req.cfg.sysroot.join("bin"), "/bin", true),
+        OsString::from("/nix/store:/nix/store:ro"),
+    ]);
+
+    let host_tz = detect_host_timezone(req.localtime_path);
+    if let Some((ref localtime_src, _)) = host_tz {
+        binds.push(join_bind(localtime_src, "/etc/localtime", true));
+    }
+
+    let waycompose_host_dir = cosmic_root.join("run/waycompose-host");
+    for ep in GNOME_HOST_ENDPOINTS {
+        let ep_src = req.session.join(ep);
+        if fs::metadata(&ep_src).is_ok() {
+            ensure_mountpoint_file(&waycompose_host_dir.join(ep));
+            binds.push(join_bind(&ep_src, &format!("/run/waycompose-host/{ep}"), false));
+        }
+    }
+
+    let mgr_sock = cosmic_root.join("wc-hl-cosmic.mgr.sock");
+    let has_mgr_sock = is_unix_socket(&mgr_sock);
+    if has_mgr_sock {
+        ensure_mountpoint_file(&waycompose_host_dir.join("wc-hl-cosmic.mgr.sock"));
+        binds.push(join_bind(
+            &mgr_sock,
+            "/run/waycompose-host/wc-hl-cosmic.mgr.sock",
+            false,
+        ));
+    }
+
+    let pulse_src = req.session.join("pulse");
+    let has_pulse = pulse_src.is_dir();
+    if has_pulse {
+        let pulse_dst = cosmic_runtime.join("pulse");
+        if !pulse_dst.is_dir() {
+            fs::create_dir_all(&pulse_dst)
+                .map_err(|e| format!("failed to create COSMIC pulse mountpoint: {e}"))?;
+        }
+        binds.push(join_bind(
+            &pulse_src,
+            &format!("{guest_runtime}/pulse"),
+            false,
+        ));
+    }
+
+    let host_pipewire = req.session.join("pipewire-0");
+    let has_host_pipewire = is_unix_socket(&host_pipewire);
+    let host_pw_sentinel = cosmic_runtime.join(".wc-host-pipewire");
+    if has_host_pipewire {
+        ensure_mountpoint_file(&cosmic_runtime.join("pipewire-0"));
+        let _ = fs::write(&host_pw_sentinel, b"1\n");
+        binds.push(join_bind(
+            &host_pipewire,
+            &format!("{guest_runtime}/pipewire-0"),
+            false,
+        ));
+    } else {
+        let _ = fs::remove_file(&host_pw_sentinel);
+    }
+
+    let host_path = non_empty("HL_HOST_PATH")
+        .or_else(|| env_get("PATH"))
+        .unwrap_or_default();
+    let terminfo_dirs =
+        join_colon_paths(&["/usr/share/terminfo", req.cfg.native_terminfo_dir.as_str()]);
+    let xcursor_path = join_colon_paths(&[
+        "/home/user/.local/share/icons",
+        req.cfg.cosmic_icon_dirs.as_str(),
+        "/usr/share/icons",
+    ]);
+    let xdg_session_id = if cosmic_drm_mode {
+        resolve_session_id(&cosmic_root, env_get("XDG_SESSION_ID"))
+    } else {
+        non_empty("XDG_SESSION_ID").unwrap_or_else(|| OsString::from("1"))
+    };
+    let systemd_unit_path = format!("{guest_runtime}/systemd/user:/etc/systemd/user:/usr/lib/systemd/user");
+
+    let mut cmd = Command::new(&req.cfg.hl_bin);
+    if let Some(timeout) = non_empty("HL_TIMEOUT") {
+        cmd.arg("--timeout").arg(timeout);
+    }
+
+    cmd.args([
+        "--audio-backend",
+        "null",
+        "--fs-mode=rooted",
+        "--isolated",
+        "--sysroot",
+    ])
+    .arg(&req.cfg.sysroot)
+    .args(["--guest-home", "/home/user", "--guest-cwd", "/home/user"]);
+
+    for bind in binds {
+        cmd.arg("--bind").arg(bind);
+    }
+    cmd.args(req.command);
+
+    for key in UNSET_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("WC_DSL_CONFIG");
+
+    cmd.env("USER", &req.id.user)
+        .env("LOGNAME", &req.id.user)
+        .env("SHELL", "/bin/bash")
+        .env("XDG_RUNTIME_DIR", &guest_runtime)
+        .env("TMPDIR", "/tmp")
+        .env("XDG_CONFIG_HOME", "/home/user/.config")
+        .env("XDG_DATA_HOME", "/home/user/.local/share")
+        .env("XDG_STATE_HOME", "/home/user/.local/state")
+        .env("XDG_CACHE_HOME", "/home/user/.cache")
+        .env("XDG_DATA_DIRS", &req.cfg.cosmic_data_dirs)
+        .env("XDG_CONFIG_DIRS", &req.cfg.cosmic_config_dirs)
+        .env("GIO_EXTRA_MODULES", &req.cfg.gio_extra_modules)
+        .env("GI_TYPELIB_PATH", &req.cfg.gi_typelib_path)
+        .env(
+            "NIX_GSETTINGS_OVERRIDES_DIR",
+            &req.cfg.gsettings_overrides_dir,
+        )
+        .env("XCURSOR_PATH", xcursor_path)
+        .env(
+            "XCURSOR_THEME",
+            non_empty("XCURSOR_THEME").unwrap_or_else(|| OsString::from(&req.cfg.xcursor_theme)),
+        )
+        .env(
+            "XCURSOR_SIZE",
+            non_empty("XCURSOR_SIZE").unwrap_or_else(|| OsString::from(&req.cfg.xcursor_size)),
+        )
+        .env("XKB_CONFIG_ROOT", &req.cfg.xkb_config_root)
+        .env(
+            "XDG_SEAT",
+            non_empty("XDG_SEAT").unwrap_or_else(|| OsString::from("seat0")),
+        )
+        .env(
+            "XDG_VTNR",
+            non_empty("XDG_VTNR").unwrap_or_else(|| {
+                OsString::from(if cosmic_drm_mode { "0" } else { "1" })
+            }),
+        )
+        .env("XDG_SESSION_ID", xdg_session_id)
+        .env(
+            "XDG_SESSION_CLASS",
+            non_empty("XDG_SESSION_CLASS").unwrap_or_else(|| OsString::from("user")),
+        )
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_SESSION_DESKTOP", "COSMIC")
+        .env("XDG_CURRENT_DESKTOP", "COSMIC")
+        .env("GDK_BACKEND", "wayland,x11")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env("QT_QPA_PLATFORM", "wayland;xcb")
+        .env("_JAVA_AWT_WM_NONREPARENTING", "1")
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "unix:path=/run/dbus/system_bus_socket",
+        )
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={guest_runtime}/bus"),
+        )
+        .env(
+            "CUPS_SERVER",
+            non_empty("CUPS_SERVER").unwrap_or_else(|| OsString::from("/run/cups/cups.sock")),
+        )
+        .env("SYSTEMD_UNIT_PATH", systemd_unit_path)
+        .env("PIPEWIRE_CONFIG_DIR", "/etc/pipewire")
+        .env("SPA_PLUGIN_DIR", &req.cfg.spa_plugin_dir)
+        .env("PIPEWIRE_MODULE_DIR", &req.cfg.pipewire_module_dir)
+        .env("WIREPLUMBER_MODULE_DIR", &req.cfg.wireplumber_module_dir)
+        .env("WIREPLUMBER_DATA_DIR", &req.cfg.wireplumber_data_dir)
+        .env("WIREPLUMBER_CONFIG_DIR", &req.cfg.wireplumber_config_dir)
+        .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+        .env("SSL_CERT_DIR", "/etc/ssl/certs")
+        .env("TERMINFO_DIRS", terminfo_dirs)
+        .env(
+            "TERM",
+            non_empty("TERM").unwrap_or_else(|| OsString::from("xterm-256color")),
+        )
+        .env(
+            "LANG",
+            non_empty("LANG").unwrap_or_else(|| OsString::from("C.UTF-8")),
+        )
+        .env(
+            "LC_ALL",
+            non_empty("LC_ALL").unwrap_or_else(|| OsString::from("C.UTF-8")),
+        )
+        .env("HL_BINFMT_MIRROR_ROOT", cosmic_root.join("binfmt"))
+        .env("HL_ELF_TRAMPOLINE", &req.cfg.trampoline_bin)
+        .env("HL_HOST_PATH", host_path)
+        .env("SV_DRM_NODE", "/dev/dri/renderD128")
+        .env("PATH", &req.cfg.guest_path);
+
+    if let Some(dconf_prof) = non_empty("DCONF_PROFILE") {
+        cmd.env("DCONF_PROFILE", dconf_prof);
+    } else if !req.cfg.dconf_profile.is_empty() {
+        cmd.env("DCONF_PROFILE", &req.cfg.dconf_profile);
+    }
+    if let Some(base_rules) = non_empty("X11_BASE_RULES_XML") {
+        cmd.env("X11_BASE_RULES_XML", base_rules);
+    } else if !req.cfg.x11_base_rules_xml.is_empty() {
+        cmd.env("X11_BASE_RULES_XML", &req.cfg.x11_base_rules_xml);
+    }
+    if let Some(extra_rules) = non_empty("X11_EXTRA_RULES_XML") {
+        cmd.env("X11_EXTRA_RULES_XML", extra_rules);
+    } else if !req.cfg.x11_extra_rules_xml.is_empty() {
+        cmd.env("X11_EXTRA_RULES_XML", &req.cfg.x11_extra_rules_xml);
+    }
+    if let Some(gst_path) = non_empty("GST_PLUGIN_SYSTEM_PATH_1_0") {
+        cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", gst_path);
+    } else if !req.cfg.gst_plugin_system_path.is_empty() {
+        cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", &req.cfg.gst_plugin_system_path);
+    }
+
+    let is_virtual_root = env_get("HL_VIRTUAL_ROOT").is_some_and(|v| v == "1");
+    if is_virtual_root {
+        cmd.env("HL_VIRTUAL_ROOT", "1");
+    }
+    let existing_wayland = env_get("WAYLAND_DISPLAY");
+    let is_host_wayland = existing_wayland
+        .as_deref()
+        .is_some_and(|v| v.as_bytes().starts_with(b"/run/waycompose-host/"));
+    if !cosmic_drm_mode {
+        cmd.env(
+            "COSMIC_BACKEND",
+            non_empty("COSMIC_BACKEND").unwrap_or_else(|| OsString::from("winit")),
+        );
+        if is_virtual_root {
+            if let Some(wd) = existing_wayland {
+                cmd.env("WAYLAND_DISPLAY", wd);
+            } else {
+                cmd.env_remove("WAYLAND_DISPLAY");
+            }
+        } else if is_host_wayland
+            && let Some(wd) = existing_wayland
+        {
+            cmd.env("WAYLAND_DISPLAY", wd);
+        } else {
+            cmd.env("WAYLAND_DISPLAY", "/run/waycompose-host/wayland-0");
+        }
+    } else if !is_virtual_root && !is_host_wayland {
+        if is_unix_socket(&cosmic_runtime.join("wayland-0")) {
+            cmd.env("WAYLAND_DISPLAY", "wayland-0");
+        } else {
+            cmd.env_remove("WAYLAND_DISPLAY");
+        }
+    } else if let Some(wd) = existing_wayland {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    } else {
+        cmd.env_remove("WAYLAND_DISPLAY");
+    }
+
+    if let Some(sock) = non_empty("HL_CONTAINER_SOCKET") {
+        cmd.env("HL_CONTAINER_SOCKET", sock);
+    } else if has_mgr_sock {
+        cmd.env("HL_CONTAINER_SOCKET", &mgr_sock);
+    }
+
+    let prime_path = req.session.join("wayland-0.prime");
+    if let Some(val) = non_empty("WC_HL_PRIME") {
+        cmd.env("WC_HL_PRIME", val);
+    } else if is_unix_socket(&prime_path) {
+        cmd.env("WC_HL_PRIME", prime_path);
+    }
+
+    let relay_path = req.session.join("sv-gpu.relay");
+    if let Some(val) = non_empty("WC_HL_RELAY") {
+        cmd.env("WC_HL_RELAY", val);
+    } else if is_unix_socket(&relay_path) {
+        cmd.env("WC_HL_RELAY", relay_path);
+    }
+
+    if let Some(val) = non_empty("SV_SOCKET") {
+        cmd.env("SV_SOCKET", val);
+    } else if is_unix_socket(&req.session.join("sv-gpu")) {
+        cmd.env("SV_SOCKET", "/run/waycompose-host/sv-gpu");
+    }
+
+    if let Some(val) = non_empty("SV_BELL") {
+        cmd.env("SV_BELL", val);
+    } else if is_unix_socket(&req.session.join("sv-gpu.bell")) {
+        cmd.env("SV_BELL", "/run/waycompose-host/sv-gpu.bell");
+    }
+
+    if has_pulse {
+        cmd.env("PULSE_SERVER", format!("unix:{guest_runtime}/pulse/native"))
+            .env("PULSE_COOKIE", format!("{guest_runtime}/pulse/cookie"));
+    } else {
+        cmd.env_remove("PULSE_SERVER").env_remove("PULSE_COOKIE");
+    }
+
+    if has_host_pipewire {
+        cmd.env("PIPEWIRE_RUNTIME_DIR", &guest_runtime)
+            .env("PIPEWIRE_REMOTE", "pipewire-0");
+    }
+
+    if let Some(val) = non_empty("DICTATION_API_HOME") {
+        cmd.env("DICTATION_API_HOME", val);
+    } else if cosmic_runtime.join("dictation-api").is_dir() {
+        cmd.env("DICTATION_API_HOME", format!("{guest_runtime}/dictation-api"));
+    }
+
+    cmd.env("TZDIR", "/usr/share/zoneinfo");
+    if non_empty("TZ").is_none()
+        && let Some((_, Some(iana_tz))) = host_tz
+    {
+        cmd.env("TZ", iana_tz);
+    }
+
+    Ok(cmd)
+}
+
 fn prepare_desktop_session_command(
     canonical_exe: &Path,
     config_override: Option<&Path>,
@@ -2788,6 +3405,40 @@ fn run() -> Result<(), (u8, String)> {
                 ncpu: host_cpu_count(),
             };
             let cmd = prepare_gnome_container_command(&req, |k| std::env::var_os(k))
+                .map_err(|e| (1u8, e))?;
+            exec_or_err(cmd, &format!("'{}'", cfg.hl_bin.display()))
+        }
+        DispatchAction::LaunchCosmicContainer {
+            config_override,
+            session,
+            command,
+        } => {
+            let cfg_path = resolve_config_path(
+                config_override,
+                env_config,
+                &exe_path,
+                Some(&raw_exe),
+                "cosmic-container.conf",
+            )
+            .ok_or_else(|| (1u8, "unable to locate cosmic-container.conf".to_owned()))?;
+            let cfg = CosmicContainerConfig::load(&cfg_path).map_err(|e| (1u8, e))?;
+
+            let env_user = std::env::var("USER").ok();
+            let env_home = std::env::var_os("HOME");
+            let id = real_user_identity(env_user, env_home);
+            let resolv_sources: Vec<&Path> = RESOLV_SOURCES.iter().map(Path::new).collect();
+
+            let req = CosmicLaunchRequest {
+                cfg: &cfg,
+                id: &id,
+                session: &session,
+                command: &command,
+                resolv_sources: &resolv_sources,
+                localtime_path: Path::new(DEFAULT_LOCALTIME_PATH),
+                scutil_bin: Some(Path::new(SCUTIL_BIN)),
+                ncpu: host_cpu_count(),
+            };
+            let cmd = prepare_cosmic_container_command(&req, |k| std::env::var_os(k))
                 .map_err(|e| (1u8, e))?;
             exec_or_err(cmd, &format!("'{}'", cfg.hl_bin.display()))
         }
@@ -4945,6 +5596,284 @@ resolver #1
         let mut wl_cmd = prepare_kde_container_command(&req, |k| wl_env.get(k).cloned()).unwrap();
         let wl_out = String::from_utf8(wl_cmd.output().unwrap().stdout).unwrap();
         assert!(!wl_out.contains(":/dev/input:ro\n"), "{wl_out}");
+        assert!(wl_out.contains("XDG_SESSION_ID=1\n"), "{wl_out}");
+        assert!(wl_out.contains("XDG_VTNR=1\n"), "{wl_out}");
+    }
+
+    fn sample_cosmic_config_text(hl_bin: &Path, sysroot: &Path, ca_bundle: &Path) -> String {
+        format!(
+            "\
+# cosmic-container.conf test fixture
+hl_bin={}
+sysroot={}
+trampoline_bin=/nix/store/aaaa-tools/bin/wc-elf-trampoline
+ca_bundle={}
+guest_path=/nix/store/cosmic/bin:/bin:/usr/bin
+cosmic_data_dirs=/home/user/.local/share:/usr/share/waycompose:/nix/store/c1/share:/usr/share
+cosmic_config_dirs=/nix/store/c1/etc/xdg:/etc/xdg
+cosmic_icon_dirs=/nix/store/cosmic-icons/share/icons
+dconf_profile=/nix/store/dconf/profile/user
+x11_base_rules_xml=/nix/store/xkb/share/X11/xkb/rules/base.xml
+x11_extra_rules_xml=/nix/store/xkb/share/X11/xkb/rules/base.extras.xml
+gio_extra_modules=/nix/store/dconf/lib/gio/modules
+gi_typelib_path=/nix/store/gi/lib/girepository-1.0
+gst_plugin_system_path=/nix/store/gst/lib/gstreamer-1.0
+gsettings_overrides_dir=/nix/store/ov/glib-2.0/schemas
+xkb_config_root=/nix/store/xkb/share/X11/xkb
+spa_plugin_dir=/nix/store/pw/lib/spa-0.2
+pipewire_module_dir=/nix/store/pw/lib/pipewire-0.3
+wireplumber_module_dir=/nix/store/wp/lib/wireplumber-0.5
+wireplumber_data_dir=/nix/store/wp/share/wireplumber
+wireplumber_config_dir=/nix/store/wp/share/wireplumber
+native_terminfo_dir=/nix/store/nc/share/terminfo
+",
+            hl_bin.display(),
+            sysroot.display(),
+            ca_bundle.display(),
+        )
+    }
+
+    #[test]
+    fn dispatches_cosmic_container_runner_argv0_flag_and_config() {
+        let os = |s: &str| OsString::from(s);
+
+        assert_eq!(
+            parse_invocation(
+                OsStr::new("/nix/store/xyz-wc-hl-cosmic-runner/bin/wc-hl-cosmic-runner"),
+                &[os("/tmp/sess"), os("/usr/bin/cosmic-session")],
+            ),
+            Ok(DispatchAction::LaunchCosmicContainer {
+                config_override: None,
+                session: PathBuf::from("/tmp/sess"),
+                command: vec![os("/usr/bin/cosmic-session")],
+            })
+        );
+        assert_eq!(
+            parse_invocation(
+                OsStr::new("wc-dsl-launch"),
+                &[
+                    os("--cosmic-container"),
+                    os("--config"),
+                    os("/etc/cosmic.conf"),
+                    os("/tmp/sess"),
+                    os("/usr/bin/cosmic-comp"),
+                ],
+            ),
+            Ok(DispatchAction::LaunchCosmicContainer {
+                config_override: Some(PathBuf::from("/etc/cosmic.conf")),
+                session: PathBuf::from("/tmp/sess"),
+                command: vec![os("/usr/bin/cosmic-comp")],
+            })
+        );
+        assert_eq!(
+            parse_invocation(
+                OsStr::new("wc-dsl-launch"),
+                &[
+                    os("--config=/etc/cosmic.conf"),
+                    os("--cosmic-container"),
+                    os("/tmp/sess"),
+                    os("/bin/true"),
+                ],
+            ),
+            Ok(DispatchAction::LaunchCosmicContainer {
+                config_override: Some(PathBuf::from("/etc/cosmic.conf")),
+                session: PathBuf::from("/tmp/sess"),
+                command: vec![os("/bin/true")],
+            })
+        );
+
+        let (code, msg) = parse_invocation(OsStr::new("wc-hl-cosmic-runner"), &[]).unwrap_err();
+        assert_eq!(code, 2);
+        assert!(msg.contains("wc-hl-cosmic-runner"), "{msg}");
+
+        let cfg = CosmicContainerConfig::parse(&sample_cosmic_config_text(
+            Path::new("/nix/store/hl/bin/hl"),
+            Path::new("/nix/store/cosmic-sysroot"),
+            Path::new("/nix/store/ca/ca-bundle.crt"),
+        ))
+        .unwrap();
+        assert_eq!(cfg.xcursor_theme, "Cosmic");
+        assert_eq!(cfg.xcursor_size, "24");
+        assert_eq!(cfg.dconf_profile, "/nix/store/dconf/profile/user");
+        assert_eq!(
+            cfg.x11_base_rules_xml,
+            "/nix/store/xkb/share/X11/xkb/rules/base.xml"
+        );
+        assert_eq!(
+            cfg.x11_extra_rules_xml,
+            "/nix/store/xkb/share/X11/xkb/rules/base.extras.xml"
+        );
+        assert!(
+            CosmicContainerConfig::parse(
+                "hl_bin=/bin/hl\nsysroot=/s\ntrampoline_bin=/t\nguest_path=/bin\n"
+            )
+            .unwrap_err()
+            .contains("ca_bundle")
+        );
+    }
+
+    #[test]
+    fn cosmic_container_runner_drm_and_nested_wayland_modes() {
+        let dir = TempDir::new("cosmic-modes");
+        let home = dir.path().join("home");
+        let session = dir.path().join("session");
+        let sysroot = dir.path().join("sysroot");
+        let ca_bundle = dir.path().join("ca-bundle.crt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(sysroot.join("etc")).unwrap();
+        fs::write(&ca_bundle, b"FAKE CERT\n").unwrap();
+        fs::write(
+            sysroot.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\ndbus:x:81:81:dbus:/:/sbin/nologin\n",
+        )
+        .unwrap();
+        fs::write(sysroot.join("etc/group"), "root:x:0:\ndbus:x:81:\n").unwrap();
+        fs::write(
+            sysroot.join("etc/shadow"),
+            "root:!:20000:0:99999:7:::\ndbus:!:20000:0:99999:7:::\n",
+        )
+        .unwrap();
+
+        let fake_hl = dir.path().join("fake-hl");
+        fs::write(
+            &fake_hl,
+            "#!/bin/sh\n\
+             for k in \
+               XDG_SESSION_ID XDG_SEAT XDG_VTNR XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP \
+               XDG_SESSION_TYPE COSMIC_BACKEND WAYLAND_DISPLAY DCONF_PROFILE \
+               X11_BASE_RULES_XML X11_EXTRA_RULES_XML XCURSOR_THEME XCURSOR_SIZE XCURSOR_PATH \
+               XDG_DATA_DIRS XDG_CONFIG_DIRS GDK_BACKEND MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM \
+               _JAVA_AWT_WM_NONREPARENTING HL_BINFMT_MIRROR_ROOT; \
+             do\n\
+               eval \"v=\\${$k-UNSET}\"\n\
+               printf '%s=%s\\n' \"$k\" \"$v\"\n\
+             done\n\
+             for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\"; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_hl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg =
+            CosmicContainerConfig::parse(&sample_cosmic_config_text(&fake_hl, &sysroot, &ca_bundle))
+                .unwrap();
+        let id = UserIdentity {
+            // SAFETY: `geteuid` is thread-safe and always succeeds.
+            uid: unsafe { libc::geteuid() },
+            // SAFETY: `getegid` is thread-safe and always succeeds.
+            gid: unsafe { libc::getegid() },
+            user: "cosmictest".to_owned(),
+            group: "staff".to_owned(),
+            home: home.clone(),
+        };
+
+        let cosmic_root = session.join("cosmic");
+        let cosmic_runtime = cosmic_root.join("runtime");
+        fs::create_dir_all(cosmic_root.join("run")).unwrap();
+        fs::create_dir_all(&cosmic_runtime).unwrap();
+        fs::write(cosmic_root.join("run/waycompose-session-id"), "c9\r\n").unwrap();
+        let _host_wl = UnixListener::bind(session.join("wayland-0")).unwrap();
+
+        let cmd_args = vec![OsString::from("/nix/store/cosmic/bin/cosmic-session")];
+        let missing_localtime = dir.path().join("no-localtime");
+        let req = CosmicLaunchRequest {
+            cfg: &cfg,
+            id: &id,
+            session: &session,
+            command: &cmd_args,
+            resolv_sources: &[],
+            localtime_path: &missing_localtime,
+            scutil_bin: None,
+            ncpu: 4,
+        };
+
+        // 1. Default DRM mode (HL_COSMIC_KMS unset != "0"):
+        //    seeds udev DB, binds /dev/input, reads session ID from cosmic/run/waycompose-session-id,
+        //    sets COSMIC XDG + toolkit env vars, and isolates state under $session/cosmic/*.
+        let mut drm_cmd = prepare_cosmic_container_command(&req, |_| None).unwrap();
+        let drm_out = String::from_utf8(drm_cmd.output().unwrap().stdout).unwrap();
+        for sub in ["run", "tmp", "shm", "runtime", "var/lib", "binfmt"] {
+            assert!(
+                cosmic_root.join(sub).is_dir(),
+                "missing isolated COSMIC dir $session/cosmic/{sub}"
+            );
+        }
+        assert_eq!(
+            fs::metadata(&cosmic_runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for &(name, expected) in SEAT_UDEV_DATA_FILES {
+            let actual =
+                fs::read_to_string(cosmic_root.join("run/udev/data").join(name)).unwrap();
+            assert_eq!(actual, expected, "COSMIC udev data mismatch for {name}");
+        }
+        for rel in SEAT_UDEV_TOUCH_FILES {
+            assert!(cosmic_root.join(rel).is_file(), "missing COSMIC udev file {rel}");
+        }
+        assert!(
+            drm_out.contains(&format!(
+                "ARG:{}:/dev/input:ro\n",
+                sysroot.join("dev/input").display()
+            )),
+            "{drm_out}"
+        );
+        assert!(drm_out.contains("XDG_SESSION_ID=c9\n"), "{drm_out}");
+        assert!(drm_out.contains("XDG_SEAT=seat0\n"), "{drm_out}");
+        assert!(drm_out.contains("XDG_VTNR=0\n"), "{drm_out}");
+        assert!(drm_out.contains("XDG_CURRENT_DESKTOP=COSMIC\n"), "{drm_out}");
+        assert!(drm_out.contains("XDG_SESSION_DESKTOP=COSMIC\n"), "{drm_out}");
+        assert!(drm_out.contains("XDG_SESSION_TYPE=wayland\n"), "{drm_out}");
+        assert!(drm_out.contains("GDK_BACKEND=wayland,x11\n"), "{drm_out}");
+        assert!(drm_out.contains("MOZ_ENABLE_WAYLAND=1\n"), "{drm_out}");
+        assert!(drm_out.contains("QT_QPA_PLATFORM=wayland;xcb\n"), "{drm_out}");
+        assert!(drm_out.contains("_JAVA_AWT_WM_NONREPARENTING=1\n"), "{drm_out}");
+        assert!(
+            drm_out.contains("DCONF_PROFILE=/nix/store/dconf/profile/user\n"),
+            "{drm_out}"
+        );
+        assert!(
+            drm_out.contains("X11_BASE_RULES_XML=/nix/store/xkb/share/X11/xkb/rules/base.xml\n"),
+            "{drm_out}"
+        );
+        assert!(
+            drm_out.contains(
+                "X11_EXTRA_RULES_XML=/nix/store/xkb/share/X11/xkb/rules/base.extras.xml\n"
+            ),
+            "{drm_out}"
+        );
+        assert!(drm_out.contains("XCURSOR_THEME=Cosmic\n"), "{drm_out}");
+        assert!(drm_out.contains("XCURSOR_SIZE=24\n"), "{drm_out}");
+        assert!(
+            drm_out.contains(
+                "XCURSOR_PATH=/home/user/.local/share/icons:/nix/store/cosmic-icons/share/icons:/usr/share/icons\n"
+            ),
+            "{drm_out}"
+        );
+        assert!(drm_out.contains("COSMIC_BACKEND=UNSET\n"), "{drm_out}");
+        assert!(
+            drm_out.contains(&format!(
+                "HL_BINFMT_MIRROR_ROOT={}\n",
+                cosmic_root.join("binfmt").display()
+            )),
+            "{drm_out}"
+        );
+
+        // 2. Nested Wayland mode (HL_COSMIC_KMS=0):
+        //    omits /dev/input bind and exports COSMIC_BACKEND=winit + WAYLAND_DISPLAY=/run/waycompose-host/wayland-0.
+        let mut wl_env = BTreeMap::new();
+        wl_env.insert("HL_COSMIC_KMS", OsString::from("0"));
+        let mut wl_cmd =
+            prepare_cosmic_container_command(&req, |k| wl_env.get(k).cloned()).unwrap();
+        let wl_out = String::from_utf8(wl_cmd.output().unwrap().stdout).unwrap();
+        assert!(!wl_out.contains(":/dev/input:ro\n"), "{wl_out}");
+        assert!(wl_out.contains("COSMIC_BACKEND=winit\n"), "{wl_out}");
+        assert!(
+            wl_out.contains("WAYLAND_DISPLAY=/run/waycompose-host/wayland-0\n"),
+            "{wl_out}"
+        );
+        assert!(wl_out.contains("XDG_CURRENT_DESKTOP=COSMIC\n"), "{wl_out}");
+        assert!(wl_out.contains("XDG_SESSION_DESKTOP=COSMIC\n"), "{wl_out}");
+        assert!(wl_out.contains("XDG_SESSION_TYPE=wayland\n"), "{wl_out}");
         assert!(wl_out.contains("XDG_SESSION_ID=1\n"), "{wl_out}");
         assert!(wl_out.contains("XDG_VTNR=1\n"), "{wl_out}");
     }

@@ -39,6 +39,8 @@
     in packages // {
       darwin-subsystem-linux-desktop = stack.desktopContainer.desktopLauncher;
       darwin-subsystem-linux-gnome = stack.gnomeContainer.gnomeLauncher;
+      darwin-subsystem-linux-cosmic = stack.cosmicContainer.cosmicLauncher;
+      darwin-subsystem-linux-cosmic-test = stack.cosmicContainer.testCosmicHeadless;
       darwin-subsystem-linux-firefox = stack.firefox.launcher;
       darwin-subsystem-linux-copyq = stack.copyq.launcher;
       darwin-subsystem-linux-prism = stack.darwin-subsystem-linux-prism;

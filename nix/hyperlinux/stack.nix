@@ -1026,6 +1026,11 @@ PLIST
       kosmickrisp compositor guestIcd guestMesa;
     sessionServices = session.package;
   };
+  cosmicContainer = import ./cosmic-container.nix {
+    inherit pkgs guestApps native hl hlContainerTools gpuFixtureTools
+      kosmickrisp compositor guestIcd guestMesa guestMacosAppLaunch;
+    sessionServices = session.package;
+  };
   podmanContainer = import ./podman-container.nix {
     inherit pkgs guestApps native hl hlContainerTools;
   };
@@ -1065,7 +1070,7 @@ PLIST
     '';
   };
 in {
-  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer podmanContainer arm32Qemu;
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu;
   inherit hl backend hostTools kosmickrisp session compositor firefox copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;
   darwin-subsystem-linux-podman-test = podmanContainer.testPodmanNixosDaemon;

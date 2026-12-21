@@ -706,7 +706,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         .map(|w| (w.cg_window_id, w.app_id.clone()))
                     {
                         let _ = self.mac_backend.raise_and_focus(wid, app.pid);
-                        self.pending_wm_activations.push(app_id);
+                        self.enqueue_wm_activation(app_id);
                     }
                 }
             }
@@ -1530,10 +1530,17 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             .collect()
     }
 
-    /// Drain pending `app_id`s that should be activated inside KWin/GNOME in
-    /// response to native macOS focus transitions.
+    /// Drain pending `app_id`s that should be activated inside KWin/GNOME/COSMIC
+    /// in response to native macOS focus transitions.
     pub fn drain_wm_activations(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_wm_activations)
+    }
+
+    fn enqueue_wm_activation(&mut self, app_id: String) {
+        if let Some(proxy) = self.proxy.as_mut() {
+            let _ = proxy.cosmic_activate_app_id(&app_id);
+        }
+        self.pending_wm_activations.push(app_id);
     }
 
     pub fn window(&self, cg_window_id: u32) -> Option<&TrackedMacWindow> {
@@ -2630,7 +2637,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     return format_err_reply(&e.to_string());
                 }
                 let _ = self.refresh_capture(id);
-                self.pending_wm_activations.push(canonical.clone());
+                self.enqueue_wm_activation(canonical);
                 self.emit_hole_update_if_changed(id);
                 format_ok_reply(&format!("\"activated\":{id}"))
             }
@@ -2826,6 +2833,72 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     let csd = self.proxy.as_ref().is_none_or(|p| p.manager_uses_csd());
                     if let Some(action) = self.apps_manager.on_click(x, y, csd) {
                         let _ = self.handle_manager_action(action, serial, now);
+                    }
+                }
+                ProxyEvent::ForeignToplevelState {
+                    app_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    has_geometry,
+                    activated,
+                    minimized,
+                    ..
+                } => {
+                    if let Some(cg_window_id) = self.resolve_id(None, Some(&app_id)) {
+                        let target_rect = if has_geometry && width > 0 && height > 0 {
+                            Rect::new(x, y, width, height)
+                        } else {
+                            self.windows
+                                .get(&cg_window_id)
+                                .map(|w| w.kwin_rect)
+                                .unwrap_or_default()
+                        };
+                        let _ = self.apply_wm_window_state(
+                            cg_window_id,
+                            target_rect,
+                            Some(target_rect),
+                            None,
+                            None,
+                            None,
+                            activated,
+                            minimized,
+                            now,
+                        );
+                    }
+                }
+                ProxyEvent::ForeignActiveWindowChanged { app_id, title } => {
+                    let resolved = self.resolve_id(None, Some(&app_id));
+                    let is_mac_proxy =
+                        resolved.is_some() || crate::geometry::is_macos_proxy_app_id(&app_id);
+                    self.forward_window_focus(0, &app_id, &title, is_mac_proxy);
+                    if is_mac_proxy {
+                        if let Some(id) = resolved {
+                            let target_info = self
+                                .windows
+                                .get(&id)
+                                .filter(|w| !w.minimized)
+                                .map(|w| w.host_pid);
+                            if let Some(host_pid) = target_info {
+                                for (&wid, win) in &mut self.windows {
+                                    win.active = wid == id;
+                                }
+                                if self.window_eligible_for_focus_sync(id) {
+                                    self.sync_focus_to_hosted_window(id, host_pid);
+                                }
+                            }
+                        }
+                    } else {
+                        for win in self.windows.values_mut() {
+                            win.active = false;
+                        }
+                        self.hand_back_focus_to_compositor_if_safe();
+                    }
+                }
+                ProxyEvent::ForeignToplevelClosed { app_id } => {
+                    if let Some(cg_window_id) = self.resolve_id(None, Some(&app_id)) {
+                        let _ = self.handle_kwin_close(cg_window_id);
                     }
                 }
             }
@@ -3027,11 +3100,14 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     ..
                 } = action
                 {
-                    if minimized_changed
-                        && minimized
-                        && let Some(proxy) = self.proxy.as_mut()
-                    {
-                        let _ = proxy.set_minimized(cg_window_id);
+                    if minimized_changed && let Some(proxy) = self.proxy.as_mut() {
+                        if minimized {
+                            let _ = proxy.set_minimized(cg_window_id);
+                        } else if let Some(app_id) =
+                            self.windows.get(&cg_window_id).map(|w| w.app_id.clone())
+                        {
+                            let _ = proxy.cosmic_set_minimized_app_id(&app_id, false);
+                        }
                     }
                     self.refresh_capture(cg_window_id)?;
                     self.emit_hole_update_if_changed(cg_window_id);
@@ -3085,7 +3161,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     now,
                 );
                 if matches!(action, ReconcileAction::ApplyToKwin { .. }) {
-                    self.pending_wm_activations.push(app_id);
+                    self.enqueue_wm_activation(app_id);
                     if let Some(proxy) = self.proxy.as_mut() {
                         let _ = proxy.sync_host_clipboard_to_wayland();
                     }
@@ -3193,7 +3269,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     w.host_pid == host_pid || (!bundle_id.is_empty() && w.bundle_id == bundle_id)
                 }) {
                     let app_id = win.app_id.clone();
-                    self.pending_wm_activations.push(app_id);
+                    self.enqueue_wm_activation(app_id);
                 }
                 if let Some(proxy) = self.proxy.as_mut() {
                     let _ = proxy.sync_host_clipboard_to_wayland();
@@ -5527,5 +5603,376 @@ mod policy_tests {
             pid: 8103,
             force: false,
         }));
+    }
+
+    #[test]
+    fn cosmic_foreign_toplevel_drives_bridge_geometry_dictation_focus_and_activation() {
+        use crate::wayland_proxy::cosmic_opcodes;
+        use crate::wayland_wire::{
+            WL_DISPLAY_ID, WireReader, WireWriter, encode_frame, opcodes, recv_with_fds,
+            send_with_fds,
+        };
+        use std::collections::VecDeque;
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct ServerState {
+            list_id: Option<u32>,
+            info_id: Option<u32>,
+            output_id: Option<u32>,
+            seat_id: Option<u32>,
+            cosmic_handles: Vec<(u32, u32)>,
+            activations: Vec<(u32, u32)>,
+        }
+
+        struct MiniCosmicServer {
+            stream: UnixStream,
+            rx_buf: Vec<u8>,
+            rx_fds: VecDeque<OwnedFd>,
+            types: HashMap<u32, &'static str>,
+            state: Arc<Mutex<ServerState>>,
+        }
+
+        impl MiniCosmicServer {
+            fn new(stream: UnixStream) -> (Self, Arc<Mutex<ServerState>>) {
+                let state = Arc::new(Mutex::new(ServerState::default()));
+                let mut types = HashMap::new();
+                types.insert(WL_DISPLAY_ID, "wl_display");
+                (
+                    Self {
+                        stream,
+                        rx_buf: Vec::new(),
+                        rx_fds: VecDeque::new(),
+                        types,
+                        state: Arc::clone(&state),
+                    },
+                    state,
+                )
+            }
+
+            fn send_event(&self, obj: u32, opcode: u16, payload: &[u8]) -> io::Result<()> {
+                let frame = encode_frame(obj, opcode, payload)?;
+                send_with_fds(self.stream.as_raw_fd(), &frame, &[])
+            }
+
+            fn send_global(&self, reg: u32, name: u32, iface: &str, ver: u32) -> io::Result<()> {
+                let mut w = WireWriter::new();
+                w.put_u32(name);
+                w.put_string(iface);
+                w.put_u32(ver);
+                self.send_event(reg, opcodes::WL_REGISTRY_EVT_GLOBAL, &w.into_bytes())
+            }
+
+            fn pump(&mut self) -> io::Result<()> {
+                self.stream.set_nonblocking(true)?;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match recv_with_fds(self.stream.as_raw_fd(), &mut chunk, &mut self.rx_fds) {
+                        Ok(0) => break,
+                        Ok(n) => self.rx_buf.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                while self.rx_buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(self.rx_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(self.rx_buf[4..8].try_into().unwrap());
+                    let size = (w1 >> 16) as usize;
+                    let opcode = (w1 & 0xffff) as u16;
+                    if self.rx_buf.len() < size {
+                        break;
+                    }
+                    let payload = self.rx_buf[8..size].to_vec();
+                    self.rx_buf.drain(..size);
+                    let kind = *self.types.get(&obj).unwrap_or(&"unknown");
+                    let mut r = WireReader::new(&payload);
+                    match (kind, opcode) {
+                        ("wl_display", opcodes::WL_DISPLAY_SYNC) => {
+                            let cb = r.get_u32()?;
+                            let mut w = WireWriter::new();
+                            w.put_u32(1);
+                            self.send_event(cb, opcodes::WL_CALLBACK_EVT_DONE, &w.into_bytes())?;
+                        }
+                        ("wl_display", opcodes::WL_DISPLAY_GET_REGISTRY) => {
+                            let reg = r.get_u32()?;
+                            self.types.insert(reg, "wl_registry");
+                            self.send_global(reg, 1, "wl_compositor", 4)?;
+                            self.send_global(reg, 2, "wl_shm", 1)?;
+                            self.send_global(reg, 3, "xdg_wm_base", 2)?;
+                            self.send_global(reg, 4, "wl_seat", 7)?;
+                            self.send_global(reg, 5, "wl_output", 4)?;
+                            self.send_global(reg, 6, "ext_foreign_toplevel_list_v1", 1)?;
+                            self.send_global(reg, 7, "zcosmic_toplevel_info_v1", 3)?;
+                            self.send_global(reg, 8, "zcosmic_toplevel_manager_v1", 4)?;
+                        }
+                        ("wl_registry", opcodes::WL_REGISTRY_BIND) => {
+                            let _name = r.get_u32()?;
+                            let iface = r.get_string()?;
+                            let _ver = r.get_u32()?;
+                            let id = r.get_u32()?;
+                            let tag = match iface.as_str() {
+                                "wl_seat" => "wl_seat",
+                                "wl_output" => "wl_output",
+                                "ext_foreign_toplevel_list_v1" => "ext_list",
+                                "zcosmic_toplevel_info_v1" => "cosmic_info",
+                                "zcosmic_toplevel_manager_v1" => "cosmic_mgr",
+                                _ => "other",
+                            };
+                            self.types.insert(id, tag);
+                            let mut st = self.state.lock().unwrap();
+                            match tag {
+                                "wl_seat" => st.seat_id = Some(id),
+                                "wl_output" => st.output_id = Some(id),
+                                "ext_list" => st.list_id = Some(id),
+                                "cosmic_info" => st.info_id = Some(id),
+                                _ => {}
+                            }
+                        }
+                        ("cosmic_info", cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_GET_COSMIC_TOPLEVEL) => {
+                            let cid = r.get_u32()?;
+                            let fid = r.get_u32()?;
+                            self.state.lock().unwrap().cosmic_handles.push((cid, fid));
+                        }
+                        ("cosmic_mgr", cosmic_opcodes::ZCOSMIC_TOPLEVEL_MANAGER_ACTIVATE) => {
+                            let cid = r.get_u32()?;
+                            let sid = r.get_u32()?;
+                            self.state.lock().unwrap().activations.push((cid, sid));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let (srv, srv_state) = MiniCosmicServer::new(server_sock);
+        let srv = Arc::new(Mutex::new(srv));
+        let srv_bg = Arc::clone(&srv);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let jh = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = srv_bg.lock().unwrap().pump();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let proxy = WaylandProxyClient::from_stream(client_sock).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        jh.join().unwrap();
+
+        let focus_sock = std::env::temp_dir().join(format!(
+            "wc-cosmic-focus-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&focus_sock);
+        let focus_listener = UnixListener::bind(&focus_sock).unwrap();
+        let focus_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let focus_lines_bg = Arc::clone(&focus_lines);
+        let focus_stop = Arc::new(AtomicBool::new(false));
+        let focus_stop_bg = Arc::clone(&focus_stop);
+        focus_listener.set_nonblocking(true).unwrap();
+        let focus_thread = std::thread::spawn(move || {
+            use std::io::Read as _;
+            while !focus_stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = focus_listener.accept() {
+                    let mut buf = String::new();
+                    let _ = s.read_to_string(&mut buf);
+                    if !buf.is_empty() {
+                        focus_lines_bg.lock().unwrap().push(buf);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            Some(proxy),
+            MockMacWindowBackend::new(),
+            cap,
+        );
+        b.set_desktop_target("cosmic");
+        b.set_dictation_focus_socket(Some(focus_sock.clone()));
+        b.register_window(
+            77,
+            4242,
+            "com.apple.Notes",
+            "Notes",
+            None,
+            Rect::new(0, 0, 500, 300),
+        )
+        .unwrap();
+        srv.lock().unwrap().pump().unwrap();
+
+        let (list_id, info_id, output_id, seat_id) = {
+            let st = srv_state.lock().unwrap();
+            (
+                st.list_id.unwrap(),
+                st.info_id.unwrap(),
+                st.output_id.unwrap(),
+                st.seat_id.unwrap(),
+            )
+        };
+
+        // 1. COSMIC advertises macos-com.apple.Notes + native firefox foreign handles.
+        let mac_fid = 0xff00_0010u32;
+        let linux_fid = 0xff00_0011u32;
+        {
+            let s = srv.lock().unwrap();
+            for (fid, app_id, title) in [
+                (mac_fid, "macos-com.apple.Notes", "Notes"),
+                (linux_fid, "firefox", "Mozilla Firefox"),
+            ] {
+                let mut w = WireWriter::new();
+                w.put_u32(fid);
+                s.send_event(
+                    list_id,
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_LIST_EVT_TOPLEVEL,
+                    &w.into_bytes(),
+                )
+                .unwrap();
+                let mut aw = WireWriter::new();
+                aw.put_string(app_id);
+                s.send_event(
+                    fid,
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_APP_ID,
+                    &aw.into_bytes(),
+                )
+                .unwrap();
+                let mut tw = WireWriter::new();
+                tw.put_string(title);
+                s.send_event(
+                    fid,
+                    cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_TITLE,
+                    &tw.into_bytes(),
+                )
+                .unwrap();
+                s.send_event(fid, cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_DONE, &[])
+                    .unwrap();
+            }
+        }
+        let now = Instant::now();
+        b.step(now).unwrap();
+        srv.lock().unwrap().pump().unwrap();
+        let (mac_cid, linux_cid) = {
+            let st = srv_state.lock().unwrap();
+            assert_eq!(st.cosmic_handles.len(), 2);
+            (st.cosmic_handles[0].0, st.cosmic_handles[1].0)
+        };
+
+        // 2. COSMIC moves/resizes and activates macos-com.apple.Notes -> bridge reconciles rect & forwards focus!
+        {
+            let s = srv.lock().unwrap();
+            let mut gw = WireWriter::new();
+            gw.put_u32(output_id);
+            gw.put_i32(200);
+            gw.put_i32(120);
+            gw.put_i32(820);
+            gw.put_i32(540);
+            s.send_event(
+                mac_cid,
+                cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_GEOMETRY,
+                &gw.into_bytes(),
+            )
+            .unwrap();
+            let mut sw = WireWriter::new();
+            sw.put_array(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+            s.send_event(
+                mac_cid,
+                cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_STATE,
+                &sw.into_bytes(),
+            )
+            .unwrap();
+            s.send_event(info_id, cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_EVT_DONE, &[])
+                .unwrap();
+        }
+        b.step(now + Duration::from_millis(50)).unwrap();
+        let w = b.window(77).expect("window still tracked");
+        assert_eq!(w.kwin_rect, Rect::new(200, 120, 820, 540));
+        assert!(w.active);
+
+        // 3. COSMIC switches focus to native Linux Firefox -> bridge deactivates Notes & forwards is_mac_proxy=false!
+        {
+            let s = srv.lock().unwrap();
+            let mut empty = WireWriter::new();
+            empty.put_array(&[]);
+            s.send_event(
+                mac_cid,
+                cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_STATE,
+                &empty.into_bytes(),
+            )
+            .unwrap();
+            let mut act = WireWriter::new();
+            act.put_array(&cosmic_opcodes::ZCOSMIC_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+            s.send_event(
+                linux_cid,
+                cosmic_opcodes::ZCOSMIC_TOPLEVEL_HANDLE_EVT_STATE,
+                &act.into_bytes(),
+            )
+            .unwrap();
+            s.send_event(info_id, cosmic_opcodes::ZCOSMIC_TOPLEVEL_INFO_EVT_DONE, &[])
+                .unwrap();
+        }
+        b.step(now + Duration::from_millis(100)).unwrap();
+        assert!(!b.window(77).unwrap().active);
+
+        // 4. Native macOS AppActivated for Notes -> sends zcosmic_toplevel_manager_v1.activate(mac_cid, seat_id)!
+        b.handle_macos_event(
+            MacOsEvent::AppActivated {
+                host_pid: 4242,
+                bundle_id: "com.apple.Notes".into(),
+            },
+            &[],
+            &[],
+            now + Duration::from_millis(150),
+        )
+        .unwrap();
+        srv.lock().unwrap().pump().unwrap();
+        assert_eq!(srv_state.lock().unwrap().activations, vec![(mac_cid, seat_id)]);
+
+        // 5. COSMIC closes macos-com.apple.Notes -> bridge closes & unregisters window 77!
+        srv.lock()
+            .unwrap()
+            .send_event(
+                mac_fid,
+                cosmic_opcodes::EXT_FOREIGN_TOPLEVEL_HANDLE_EVT_CLOSED,
+                &[],
+            )
+            .unwrap();
+        b.step(now + Duration::from_millis(200)).unwrap();
+        assert!(b.window(77).is_none());
+
+        // Verify dictation focus socket received both mac proxy and Linux window focus transitions.
+        for _ in 0..40 {
+            if focus_lines.lock().unwrap().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        focus_stop.store(true, Ordering::Relaxed);
+        let _ = focus_thread.join();
+        let _ = std::fs::remove_file(&focus_sock);
+
+        let lines = focus_lines.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"app_id\":\"macos-com.apple.Notes\"") && l.contains("\"is_mac_proxy\":true")),
+            "expected mac proxy dictation focus line, got {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"app_id\":\"firefox\"") && l.contains("\"is_mac_proxy\":false")),
+            "expected Linux firefox dictation focus line, got {lines:?}"
+        );
     }
 }

@@ -30153,3 +30153,351 @@ diff --git a/src/syscall_net.c b/src/syscall_net.c
  
      int waitforone = (flags & HL_LINUX_MSG_WAITFORONE) != 0;
      int base_flags = flags & ~HL_LINUX_MSG_WAITFORONE;
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index 0e80b2e..e2519ec 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -458,4 +458,15 @@ typedef struct {
+ } __attribute__((packed)) linux_dirent64_t;
+
++static int is_dev_pts_dir(const char *path) {
++    if (!path || strncmp(path, "/dev/pts", 8) != 0) return 0;
++    const char *p = path + 8;
++    while (*p == '/') {
++        p++;
++        if (p[0] == '.' && (p[1] == '\0' || p[1] == '/'))
++            p++;
++    }
++    return *p == '\0';
++}
++
+ static int emulated_dirfd(int dirfd, const char *path, char *out, size_t cap) {
+     if (hl_container_resolve_dirfd(dirfd, path, out, cap)) return 1;
+@@ -465,6 +476,10 @@ static int emulated_dirfd(int dirfd, const char *path, char *out, size_t cap) {
+     if (fd_table[dirfd].type == FD_VIRTUAL_DIR) {
+         const char *base = hl_vdir_path(fd_table[dirfd].dir);
+-        if (base && proc_sys_dir(base))
+-            hit = (size_t)snprintf(out, cap, "%s/%s", base, path) < cap;
++        if (base && (proc_sys_dir(base) || is_dev_pts_dir(base))) {
++            if (strcmp(path, ".") == 0)
++                hit = (size_t)snprintf(out, cap, "%s", base) < cap;
++            else
++                hit = (size_t)snprintf(out, cap, "%s/%s", base, path) < cap;
++        }
+     }
+     pthread_mutex_unlock(&fd_lock);
+@@ -1100,5 +1115,5 @@ static uint64_t vdir_ino(const char *guest_path) {
+ static void vdir_init_stat(const char *guest_path, struct stat *st) {
+     memset(st, 0, sizeof(*st));
+-    st->st_mode  = S_IFDIR | 0555;
++    st->st_mode  = S_IFDIR | (is_dev_pts_dir(guest_path) ? 0755 : 0555);
+     st->st_nlink = 2;
+     st->st_uid   = getuid();
+@@ -1128,4 +1143,61 @@ static hl_vdir_t *vdir_create(const char *guest_abs) {
+ }
+
++static int cmp_int_asc(const void *a, const void *b) {
++    int ia = *(const int *)a;
++    int ib = *(const int *)b;
++    return (ia > ib) - (ia < ib);
++}
++
++/* Synthetic /dev/pts directory when macOS host /dev has no /dev/pts mount.
++ * Lists ptmx and active host /dev/ttysNNN slave numbers so opendir("/dev/pts")
++ * and glibc ttyname() fallback scans succeed. */
++static int64_t dev_pts_open_vdir(int dirfd, int linux_flags) {
++    if (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT))
++        return -LINUX_EISDIR;
++    hl_vdir_t *vd = calloc(1, sizeof(*vd));
++    if (!vd) return -LINUX_ENOMEM;
++    vd->refcount = 1;
++    snprintf(vd->guest_path, sizeof(vd->guest_path), "/dev/pts");
++    snprintf(vd->names[0], HL_VFS_NAME_MAX, "ptmx");
++    vd->types[0] = DT_CHR;
++    vd->n = 1;
++    vd->num_type = DT_CHR;
++
++    DIR *dev = opendir("/dev");
++    if (dev) {
++        int cap = 0;
++        struct dirent *de;
++        while ((de = readdir(dev)) != NULL) {
++            if (strncmp(de->d_name, "ttys", 4) == 0 &&
++                de->d_name[4] >= '0' && de->d_name[4] <= '9') {
++                char *end = NULL;
++                unsigned long n = strtoul(de->d_name + 4, &end, 10);
++                if (end && *end == '\0' && n <= (unsigned long)INT32_MAX) {
++                    if (vd->nnum == cap) {
++                        int ncap = cap ? cap * 2 : 32;
++                        int *nn = realloc(vd->nums, (size_t)ncap * sizeof(int));
++                        if (!nn) break;
++                        vd->nums = nn;
++                        cap = ncap;
++                    }
++                    vd->nums[vd->nnum++] = (int)n;
++                }
++            }
++        }
++        closedir(dev);
++        if (vd->nnum > 1)
++            qsort(vd->nums, (size_t)vd->nnum, sizeof(int), cmp_int_asc);
++    }
++
++    HL_FD_LIFECYCLE_SCOPE;
++    int guest_fd = fd_alloc(FD_VIRTUAL_DIR, -1);
++    if (guest_fd < 0) { free(vd->nums); free(vd); return -LINUX_EMFILE; }
++    fd_table[guest_fd].dir = vd;
++    fd_table[guest_fd].linux_flags = linux_flags;
++    hl_fd_lifecycle_end(&fd_lifecycle);
++    hl_container_record_fd_mnt(guest_fd, dirfd, "/dev/pts");
++    return guest_fd;
++}
++
+ /* /proc/{self,thread-self,PID}/{fd,fdinfo,task}: listings Linux fills from
+  * the process's own descriptor table and threads (closefrom fallbacks,
+@@ -1331,6 +1403,10 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+     } else if (hl_vfs_mode() == HL_FS_ROOTED) {
+         hl_vfs_resolve_t r;
++        r.guest_abs[0] = '\0';
+         int rc = hl_vfs_resolve_at(dirfd, path, follow_final, create_mode, &r);
+         if (rc < 0) {
++            if (rc == -LINUX_ENOENT && !create_mode && !confined &&
++                (is_dev_pts_dir(eff) || is_dev_pts_dir(r.guest_abs)))
++                return dev_pts_open_vdir(dirfd, linux_flags);
+             /* Absolute nix-store / loader paths often fall outside binds.
+              * Fall back to --sysroot basename resolution only on mount-select
+@@ -1377,4 +1453,6 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+                 return guest_fd;
+             }
++            if (!confined && is_dev_pts_dir(r.guest_abs))
++                return dev_pts_open_vdir(dirfd, linux_flags);
+             return -LINUX_ENOENT;
+         }
+@@ -1483,5 +1561,11 @@ do_open:
+         }
+     }
+-    if (host_fd < 0) { errno = open_errno; return linux_errno(); }
++    if (host_fd < 0) {
++        if (open_errno == ENOENT && !create_mode && !confined &&
++            (is_dev_pts_dir(eff) || is_dev_pts_dir(open_path)))
++            return dev_pts_open_vdir(dirfd, linux_flags);
++        errno = open_errno;
++        return linux_errno();
++    }
+     if (vowner_stamp_new)
+         vowner_stamp_new_fd(host_fd);
+@@ -1774,4 +1858,6 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+                 intercepted = proc_intercept_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
+             if (intercepted == -1) return linux_errno();
++            if (intercepted == 0 && S_ISCHR(mac_st.st_mode))
++                mac_st.st_rdev = host_chrdev_number(mac_st.st_rdev);
+             if (intercepted == -2) {
+                 char hostbuf[LINUX_PATH_MAX];
+@@ -1780,31 +1866,43 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+                 int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf,
+                                              sizeof(hostbuf), &stat_path, &stat_mnt);
+-                if (rr < 0) return rr;
+-                if (stat_mnt && (stat_mnt->flags & HL_MOUNT_VIRTUAL) &&
+-                    hl_vfs_is_synthetic_dir(stat_path)) {
+-                    /* Mount-ancestor directories ("/", "/run", "/run/user") exist
+-                     * only in the mount table and have no host directory to stat. */
+-                    vdir_init_stat(stat_path, &mac_st);
++                if (rr < 0) {
++                    if (rr == -LINUX_ENOENT && !confined && is_dev_pts_dir(eff)) {
++                        vdir_init_stat("/dev/pts", &mac_st);
++                    } else {
++                        return rr;
++                    }
++                } else if (stat_mnt && (stat_mnt->flags & HL_MOUNT_VIRTUAL) &&
++                    (hl_vfs_is_synthetic_dir(stat_path) || (!confined && is_dev_pts_dir(stat_path)))) {
++                    /* Mount-ancestor directories ("/", "/run", "/run/user") and
++                     * synthetic /dev/pts have no host directory to stat. */
++                    vdir_init_stat(is_dev_pts_dir(stat_path) ? "/dev/pts" : stat_path, &mac_st);
+                 } else {
+                     int use_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
+                         ? host_dirfd_for_resolved() : host_dirfd;
+                     int mac_flags = translate_at_flags(flags);
+-                    if (fstatat(use_dirfd, stat_path, &mac_st, mac_flags) < 0)
+-                        return linux_errno();
+-                    chrdev_stat_at(use_dirfd, stat_path, mac_flags, &mac_st);
+-                    if (hl_container_vcred_active() &&
+-                        !(stat_mnt && (stat_mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) &&
+-                        vowner_stat_eligible(&mac_st)) {
+-                        if (vowner_cache_lookup(&mac_st, &vowner_cached_uid, &vowner_cached_gid)) {
+-                            vowner_cached = 1;
++                    if (fstatat(use_dirfd, stat_path, &mac_st, mac_flags) < 0) {
++                        if (errno == ENOENT && !confined &&
++                            (is_dev_pts_dir(eff) || is_dev_pts_dir(stat_path))) {
++                            vdir_init_stat("/dev/pts", &mac_st);
+                         } else {
+-                            const char *full = vowner_make_host_path(
+-                                use_dirfd, stat_path, vowner_path_buf, sizeof(vowner_path_buf));
+-                            if (full && !vowner_path_skip(full)) {
+-                                if (full != vowner_path_buf) {
+-                                    snprintf(vowner_path_buf, sizeof(vowner_path_buf), "%s", full);
+-                                    vowner_path = vowner_path_buf;
+-                                } else {
+-                                    vowner_path = full;
++                            return linux_errno();
++                        }
++                    } else {
++                        chrdev_stat_at(use_dirfd, stat_path, mac_flags, &mac_st);
++                        if (hl_container_vcred_active() &&
++                            !(stat_mnt && (stat_mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) &&
++                            vowner_stat_eligible(&mac_st)) {
++                            if (vowner_cache_lookup(&mac_st, &vowner_cached_uid, &vowner_cached_gid)) {
++                                vowner_cached = 1;
++                            } else {
++                                const char *full = vowner_make_host_path(
++                                    use_dirfd, stat_path, vowner_path_buf, sizeof(vowner_path_buf));
++                                if (full && !vowner_path_skip(full)) {
++                                    if (full != vowner_path_buf) {
++                                        snprintf(vowner_path_buf, sizeof(vowner_path_buf), "%s", full);
++                                        vowner_path = vowner_path_buf;
++                                    } else {
++                                        vowner_path = full;
++                                    }
+                                 }
+                             }
+@@ -2022,13 +2120,13 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+      * macOS fstatat() doesn't support AT_EMPTY_PATH. */
+     if ((flags & LINUX_AT_EMPTY_PATH) && path[0] == '\0') {
+-        if (hl_container_fstat_meta(dirfd, &mac_st)) goto statx_have_stat;
++        if (hl_container_fstat_meta(dirfd, &mac_st)) {
++            if (S_ISCHR(mac_st.st_mode))
++                mac_st.st_rdev = host_chrdev_number(mac_st.st_rdev);
++            goto statx_have_stat;
++        }
+         /* Synthetic directories have no host fd at all. */
+         if (dirfd >= 0 && dirfd < FD_TABLE_SIZE &&
+             fd_table[dirfd].type == FD_VIRTUAL_DIR) {
+-            memset(&mac_st, 0, sizeof(mac_st));
+-            mac_st.st_mode = S_IFDIR | 0555;
+-            mac_st.st_nlink = 2;
+-            mac_st.st_size = 512;
+-            mac_st.st_ino = (ino_t)vdir_ino(hl_vdir_path(fd_table[dirfd].dir));
++            vdir_init_stat(hl_vdir_path(fd_table[dirfd].dir), &mac_st);
+             goto statx_have_stat;
+         }
+@@ -2091,5 +2189,9 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+             if (pi == -2) pi = proc_intercept_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
+             if (pi == -1) return linux_errno();
+-            if (pi == 0) goto statx_have_stat;
++            if (pi == 0) {
++                if (S_ISCHR(mac_st.st_mode))
++                    mac_st.st_rdev = host_chrdev_number(mac_st.st_rdev);
++                goto statx_have_stat;
++            }
+         }
+         char hostbuf[LINUX_PATH_MAX];
+@@ -2098,8 +2200,14 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+         int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf, sizeof(hostbuf),
+                                      &statx_path, &stat_mnt);
+-        if (rr < 0) return rr;
++        if (rr < 0) {
++            if (rr == -LINUX_ENOENT && !confined && is_dev_pts_dir(eff)) {
++                vdir_init_stat("/dev/pts", &mac_st);
++                goto statx_have_stat;
++            }
++            return rr;
++        }
+         if (stat_mnt && (stat_mnt->flags & HL_MOUNT_VIRTUAL) &&
+-            hl_vfs_is_synthetic_dir(statx_path)) {
+-            vdir_init_stat(statx_path, &mac_st);
++            (hl_vfs_is_synthetic_dir(statx_path) || (!confined && is_dev_pts_dir(statx_path)))) {
++            vdir_init_stat(is_dev_pts_dir(statx_path) ? "/dev/pts" : statx_path, &mac_st);
+             goto statx_have_stat;
+         }
+@@ -2107,6 +2215,12 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+             host_dirfd = host_dirfd_for_resolved();
+         int mac_flags = translate_at_flags(flags);
+-        if (fstatat(host_dirfd, statx_path, &mac_st, mac_flags) < 0)
++        if (fstatat(host_dirfd, statx_path, &mac_st, mac_flags) < 0) {
++            if (errno == ENOENT && !confined &&
++                (is_dev_pts_dir(eff) || is_dev_pts_dir(statx_path))) {
++                vdir_init_stat("/dev/pts", &mac_st);
++                goto statx_have_stat;
++            }
+             return linux_errno();
++        }
+         chrdev_stat_at(host_dirfd, statx_path, mac_flags, &mac_st);
+         if (hl_vfs_mode() == HL_FS_ROOTED && statx_path[0] == '/')
+@@ -2653,12 +2767,25 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+         size_t pos = 0;
+         uint8_t ent[280];
+-        /* "." and ".." first, then one entry per child mount component. */
+-        int total = vd->nums ? vd->nnum : vd->n;
++        /* "." and ".." first, then named entries, then numeric entries. */
++        int total = vd->n + (vd->nums ? vd->nnum : 0);
+         while (vd->pos < total + 2) {
+             char numname[16];
+-            if (vd->nums && vd->pos >= 2) snprintf(numname, sizeof(numname), "%d", vd->nums[vd->pos - 2]);
+-            const char *name = (vd->pos == 0) ? "."
+-                             : (vd->pos == 1) ? ".."
+-                             : vd->nums ? numname : vd->names[vd->pos - 2];
++            const char *name;
++            uint8_t dtype = DT_DIR;
++            if (vd->pos == 0) {
++                name = ".";
++            } else if (vd->pos == 1) {
++                name = "..";
++            } else {
++                int idx = vd->pos - 2;
++                if (idx < vd->n) {
++                    name = vd->names[idx];
++                    if (vd->types[idx]) dtype = vd->types[idx];
++                } else {
++                    snprintf(numname, sizeof(numname), "%d", vd->nums[idx - vd->n]);
++                    name = numname;
++                    dtype = vd->num_type;
++                }
++            }
+             size_t nl = strlen(name);
+             size_t reclen = (19 + nl + 1 + 7) & ~7ULL;
+@@ -2668,9 +2795,5 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+             lde.d_off    = (int64_t)(vd->pos + 1);
+             lde.d_reclen = (uint16_t)reclen;
+-            lde.d_type = DT_DIR;
+-            if (vd->pos >= 2) {
+-                if (vd->nums) lde.d_type = vd->num_type;
+-                else if (vd->types[vd->pos - 2]) lde.d_type = vd->types[vd->pos - 2];
+-            }
++            lde.d_type   = dtype;
+             memcpy(ent, &lde, sizeof(lde));
+             memcpy(ent + 19, name, nl + 1);
+@@ -3364,7 +3487,11 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
+     int rr = resolve_path_for_op_ex(dirfd, path, 0, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), hostbuf, sizeof(hostbuf),
+                                  &check_path, &acc_mnt);
+-    if (rr < 0) return rr;
++    if (rr < 0) {
++        if (rr == -LINUX_ENOENT && !confined && is_dev_pts_dir(eff_acc))
++            return (mode & W_OK) ? -LINUX_EACCES : 0;
++        return rr;
++    }
+     if (acc_mnt && (acc_mnt->flags & HL_MOUNT_VIRTUAL) &&
+-        hl_vfs_is_synthetic_dir(check_path))
++        (hl_vfs_is_synthetic_dir(check_path) || (!confined && is_dev_pts_dir(check_path))))
+         return (mode & W_OK) ? -LINUX_EACCES : 0;
+
+@@ -3388,8 +3515,19 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
+             }
+             close(rootfd);
+-            if (rc < 0) { errno = saved; return linux_errno(); }
++            if (rc < 0) {
++                if (saved == ENOENT && !confined &&
++                    (is_dev_pts_dir(eff_acc) || is_dev_pts_dir(check_path)))
++                    return (mode & W_OK) ? -LINUX_EACCES : 0;
++                errno = saved;
++                return linux_errno();
++            }
+         } else {
+             rc = faccessat(host_dirfd, check_path, mode, mac_flags);
+-            if (rc < 0) return linux_errno();
++            if (rc < 0) {
++                if (errno == ENOENT && !confined &&
++                    (is_dev_pts_dir(eff_acc) || is_dev_pts_dir(check_path)))
++                    return (mode & W_OK) ? -LINUX_EACCES : 0;
++                return linux_errno();
++            }
+         }
+     }
