@@ -350,6 +350,7 @@ let
         <allow send_destination="org.freedesktop.GeoClue2"/>
         <allow send_destination="org.freedesktop.login1"/>
         <allow send_destination="org.freedesktop.systemd1"/>
+        <allow send_destination="org.waycompose.Hardware"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -915,6 +916,45 @@ let
     Exec=/usr/bin/waycompose-macos-apps-manager
     Icon=utilities-system-monitor
     Categories=System;Utility;
+    EOF
+
+    mkdir -p "$out/usr/share/waycompose/hw-settings"
+    cp -r ${../../crates/wc-hl-container/assets/waycompose-hw-settings}/* "$out/usr/share/waycompose/hw-settings/"
+    cat > "$out/usr/bin/waycompose-macos-hw-settings" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    export WC_LOCALES_DIR="/usr/share/waycompose/locales"
+    exec ${guestApps.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-macos-hw-settings"
+    cat > "$out/usr/share/waycompose/applications/waycompose-macos-hw-settings.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=macOS Hardware Settings
+    Name[ar]=إعدادات عتاد macOS
+    Name[cs]=Nastavení hardwaru macOS
+    Name[de]=macOS-Hardwareeinstellungen
+    Name[es]=Ajustes de hardware de macOS
+    Name[fr]=Paramètres matériel macOS
+    Name[hi]=macOS हार्डवेयर सेटिंग्स
+    Name[it]=Impostazioni hardware macOS
+    Name[ja]=macOS ハードウェア設定
+    Name[ko]=macOS 하드웨어 설정
+    Name[nl]=macOS-hardware-instellingen
+    Name[pl]=Ustawienia sprzętu macOS
+    Name[pt_BR]=Configurações de hardware do macOS
+    Name[ru]=Настройки оборудования macOS
+    Name[sv]=macOS-hårdvaruinställningar
+    Name[th]=การตั้งค่าฮาร์ดแวร์ macOS
+    Name[tr]=macOS Donanım Ayarları
+    Name[uk]=Налаштування обладнання macOS
+    Name[vi]=Cài đặt phần cứng macOS
+    Name[zh_CN]=macOS 硬件设置
+    Name[zh_TW]=macOS 硬體設定
+    Comment=Configure Apple True Tone, Night Shift, Auto-Brightness, and Keyboard Backlight
+    Exec=/usr/bin/waycompose-macos-hw-settings
+    Icon=preferences-desktop-display
+    Categories=Settings;HardwareSettings;System;
+    Keywords=macos;waycompose;apple;true tone;night shift;auto-brightness;keyboard backlight;
     EOF
 
     cat > "$out/usr/share/waycompose/applications/waycompose-touchid-demo.desktop" <<'EOF'

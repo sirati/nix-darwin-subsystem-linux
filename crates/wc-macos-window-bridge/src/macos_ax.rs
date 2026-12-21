@@ -720,6 +720,68 @@ pub(crate) fn compositor_face_bundle_rank(target: &str, bundle_id: &str) -> Opti
     }
 }
 
+/// Maximum height in Quartz points of the native macOS titlebar / unified
+/// toolbar band inspected for draggable-region hit-testing.
+pub const MACOS_TITLEBAR_BAND_MAX_PT: f64 = 64.0;
+
+/// Classify an Accessibility (`AXUIElementCopyElementAtPosition`) hit inside a
+/// native macOS window at window-local `local_y` (in Quartz points).
+///
+/// Returns `true` only when the point lies in `0.0..=64.0` pt and hits a
+/// draggable native macOS chrome element (`AXWindow`, `AXToolbar`, non-clickable
+/// title `AXStaticText`, or empty `AXGroup` with no `AXPress` action).
+/// Interactive controls (traffic-light buttons, toolbar buttons, URL fields,
+/// tabs, web content) and points outside the titlebar band return `false` so
+/// clicks pass directly to the macOS app.
+pub fn classify_ax_titlebar_hit(
+    role: &str,
+    subrole: Option<&str>,
+    has_press_action: bool,
+    local_y: f64,
+) -> bool {
+    if !local_y.is_finite() || !(0.0..=MACOS_TITLEBAR_BAND_MAX_PT).contains(&local_y) {
+        return false;
+    }
+    if let Some(sr) = subrole
+        && matches!(
+            sr,
+            "AXCloseButton"
+                | "AXMinimizeButton"
+                | "AXFullScreenButton"
+                | "AXZoomButton"
+                | "AXToolbarButton"
+                | "AXSearchField"
+                | "AXTabButton"
+                | "AXDocumentIcon"
+        )
+    {
+        return false;
+    }
+    match role {
+        "AXWindow" | "AXToolbar" => true,
+        "AXStaticText" | "AXGroup" => !has_press_action,
+        "AXButton"
+        | "AXTextField"
+        | "AXTextArea"
+        | "AXComboBox"
+        | "AXPopUpButton"
+        | "AXMenuButton"
+        | "AXCheckBox"
+        | "AXRadioButton"
+        | "AXSlider"
+        | "AXSegmentedControl"
+        | "AXTabGroup"
+        | "AXLink"
+        | "AXWebArea"
+        | "AXScrollArea"
+        | "AXList"
+        | "AXOutline"
+        | "AXTable"
+        | "AXImage" => false,
+        _ => false,
+    }
+}
+
 /// Platform-independent interface for listing, observing, and driving native macOS windows.
 pub trait MacWindowBackend: Send {
     /// Attach to an already-running application even if it has no visible windows.
@@ -776,6 +838,19 @@ pub trait MacWindowBackend: Send {
         _host_pid: i32,
     ) -> Option<WindowSizeConstraints> {
         None
+    }
+
+    /// Return `true` when window-local `(local_x, local_y)` (in Quartz points
+    /// relative to the native macOS window's top-left corner) hits a draggable
+    /// native macOS titlebar/toolbar region rather than an interactive control.
+    fn is_draggable_titlebar_point(
+        &self,
+        _cg_window_id: u32,
+        _host_pid: i32,
+        _local_x: f64,
+        _local_y: f64,
+    ) -> bool {
+        false
     }
 
     /// Attach an event-driven `AXObserver` for `host_pid` on the backend's
@@ -1040,6 +1115,9 @@ pub enum MockMacCommand {
     },
 }
 
+/// Mock hit-test predicate for [`MacWindowBackend::is_draggable_titlebar_point`].
+pub type DraggableTitlebarChecker = Arc<dyn Fn(u32, i32, f64, f64) -> bool + Send + Sync>;
+
 /// In-memory mock backend for Linux unit and integration tests.
 pub struct MockMacWindowBackend {
     pub windows: HashMap<u32, NativeWindowInfo>,
@@ -1074,6 +1152,8 @@ pub struct MockMacWindowBackend {
     pub async_restart: bool,
     pub sidecar_connected: bool,
     pub pending_reconnect_ready: bool,
+    /// Optional mock hit-tester for [`MacWindowBackend::is_draggable_titlebar_point`].
+    pub draggable_titlebar_checker: Option<DraggableTitlebarChecker>,
 }
 
 impl Default for MockMacWindowBackend {
@@ -1113,6 +1193,7 @@ impl MockMacWindowBackend {
             async_restart: false,
             sidecar_connected: true,
             pending_reconnect_ready: false,
+            draggable_titlebar_checker: None,
         }
     }
 
@@ -1315,6 +1396,26 @@ impl MacWindowBackend for MockMacWindowBackend {
         self.windows
             .get(&cg_window_id)
             .map(NativeWindowInfo::size_constraints)
+    }
+
+    fn is_draggable_titlebar_point(
+        &self,
+        cg_window_id: u32,
+        host_pid: i32,
+        local_x: f64,
+        local_y: f64,
+    ) -> bool {
+        if !local_x.is_finite()
+            || !local_y.is_finite()
+            || local_x < 0.0
+            || !(0.0..=MACOS_TITLEBAR_BAND_MAX_PT).contains(&local_y)
+        {
+            return false;
+        }
+        if let Some(ref checker) = self.draggable_titlebar_checker {
+            return checker(cg_window_id, host_pid, local_x, local_y);
+        }
+        false
     }
 
     fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
@@ -2919,6 +3020,13 @@ mod macos_impl {
             settable: *mut u8,
         ) -> AXError;
         fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+        fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> AXError;
+        fn AXUIElementCopyElementAtPosition(
+            application: AXUIElementRef,
+            x: f32,
+            y: f32,
+            element: *mut AXUIElementRef,
+        ) -> AXError;
         fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
         fn AXValueGetValue(
             value: AXValueRef,
@@ -3085,6 +3193,48 @@ mod macos_impl {
         let pos = ax_copy_point(elem, "AXPosition")?;
         let sz = ax_copy_size(elem, "AXSize")?;
         Some(MacRect::new(pos.x, pos.y, sz.width, sz.height))
+    }
+
+    fn ax_has_action(elem: AXUIElementRef, target: &str) -> bool {
+        let mut arr_raw: CFArrayRef = std::ptr::null();
+        // SAFETY: `elem` is live through the call and CopyActionNames writes a +1 CFArray on success.
+        let err = unsafe { AXUIElementCopyActionNames(elem, &mut arr_raw) };
+        if err != K_AX_ERROR_SUCCESS {
+            return false;
+        }
+        // SAFETY: `arr_raw` is an owned CFArrayRef returned by AXUIElementCopyActionNames.
+        let Some(arr) = (unsafe { CfRef::<()>::from_owned(arr_raw.cast_mut()) }) else {
+            return false;
+        };
+        // SAFETY: `arr` is a retained CFArray of CFString action names.
+        let count = unsafe { CFArrayGetCount(arr.as_ptr()) };
+        for i in 0..count {
+            // SAFETY: `i` is in bounds and the element stays borrowed for this iteration.
+            let item = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), i) };
+            if cf_string_to_rust(item).as_deref() == Some(target) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cg_window_bounds(cg_window_id: u32) -> Option<MacRect> {
+        let dict = window_dictionaries(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, cg_window_id).next()?;
+        // SAFETY: The retained window dictionary owns the borrowed bounds value.
+        let bounds_dict = unsafe { CFDictionaryGetValue(dict.as_ptr(), kCGWindowBounds) };
+        let mut cg_rect = CGRect::default();
+        if bounds_dict.is_null()
+            // SAFETY: The bounds dictionary is non-null and `cg_rect` is writable.
+            || !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
+        {
+            return None;
+        }
+        Some(MacRect::new(
+            cg_rect.origin.x,
+            cg_rect.origin.y,
+            cg_rect.size.width,
+            cg_rect.size.height,
+        ))
     }
 
     fn ax_is_size_settable(elem: AXUIElementRef) -> Option<bool> {
@@ -4189,6 +4339,65 @@ mod macos_impl {
             out
         }
 
+        fn is_draggable_titlebar_point(
+            &self,
+            cg_window_id: u32,
+            host_pid: i32,
+            local_x: f64,
+            local_y: f64,
+        ) -> bool {
+            // Fast reject outside the native macOS titlebar/toolbar band with zero AX calls.
+            if host_pid <= 0
+                || !local_x.is_finite()
+                || !local_y.is_finite()
+                || local_x < 0.0
+                || !(0.0..=MACOS_TITLEBAR_BAND_MAX_PT).contains(&local_y)
+            {
+                return false;
+            }
+            if !ax::is_process_trusted() {
+                return false;
+            }
+            let win_rect = cg_window_bounds(cg_window_id).or_else(|| {
+                let mut found = None;
+                let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
+                    found = ax_copy_rect(win);
+                    Ok(())
+                });
+                found
+            });
+            let Some(rect) = win_rect else {
+                return false;
+            };
+            if local_x > rect.width || local_y > rect.height {
+                return false;
+            }
+            let Some(app) = AxElement::application(host_pid) else {
+                return false;
+            };
+            let qx = (rect.x + local_x) as f32;
+            let qy = (rect.y + local_y) as f32;
+            let mut hit_raw: AXUIElementRef = std::ptr::null_mut();
+            // SAFETY: `app` is a live AXUIElementRef and `hit_raw` receives a +1 reference on success.
+            let err = unsafe {
+                AXUIElementCopyElementAtPosition(app.as_ptr(), qx, qy, &mut hit_raw)
+            };
+            if err != K_AX_ERROR_SUCCESS {
+                return false;
+            }
+            // SAFETY: `hit_raw` is an owned AXUIElementRef returned by CopyElementAtPosition.
+            let Some(hit) = (unsafe { CfRef::<()>::from_owned(hit_raw.cast()) }) else {
+                return false;
+            };
+            let hit_elem = hit.as_ptr() as AXUIElementRef;
+            let Some(role) = ax_copy_string(hit_elem, "AXRole") else {
+                return false;
+            };
+            let subrole = ax_copy_string(hit_elem, "AXSubrole");
+            let has_press_action = ax_has_action(hit_elem, "AXPress");
+            classify_ax_titlebar_hit(&role, subrole.as_deref(), has_press_action, local_y)
+        }
+
         fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
             if let Some(sidecar) = &mut self.sidecar {
                 match sidecar.watch_pid(host_pid) {
@@ -5265,6 +5474,17 @@ mod macos_impl {
             self.ax.window_size_constraints(cg_window_id, host_pid)
         }
 
+        fn is_draggable_titlebar_point(
+            &self,
+            cg_window_id: u32,
+            host_pid: i32,
+            local_x: f64,
+            local_y: f64,
+        ) -> bool {
+            self.ax
+                .is_draggable_titlebar_point(cg_window_id, host_pid, local_x, local_y)
+        }
+
         fn watch_pid(&mut self, host_pid: i32) -> io::Result<()> {
             self.ax.watch_pid(host_pid)
         }
@@ -5816,5 +6036,61 @@ mod sidecar_ax_tests {
             compositor_face_bundle_rank("cosmic", "com.apple.Safari"),
             None
         );
+    }
+
+    #[test]
+    fn classify_ax_titlebar_hit_rules_and_mock_backend() {
+        // Draggable native macOS titlebar/toolbar hits inside 0..=64pt.
+        assert!(classify_ax_titlebar_hit("AXWindow", None, false, 12.0));
+        assert!(classify_ax_titlebar_hit("AXToolbar", None, false, 36.0));
+        assert!(classify_ax_titlebar_hit("AXStaticText", None, false, 16.0));
+        assert!(classify_ax_titlebar_hit("AXGroup", None, false, 24.0));
+        assert!(classify_ax_titlebar_hit("AXToolbar", None, false, 0.0));
+        assert!(classify_ax_titlebar_hit("AXToolbar", None, false, 64.0));
+
+        // Reject interactive controls (traffic lights, URL bar, tabs, toolbar buttons, content).
+        assert!(!classify_ax_titlebar_hit("AXButton", Some("AXCloseButton"), true, 14.0));
+        assert!(!classify_ax_titlebar_hit("AXButton", Some("AXMinimizeButton"), true, 14.0));
+        assert!(!classify_ax_titlebar_hit("AXButton", Some("AXFullScreenButton"), true, 14.0));
+        assert!(!classify_ax_titlebar_hit("AXButton", None, true, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXTextField", Some("AXSearchField"), false, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXTextField", None, false, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXRadioButton", Some("AXTabButton"), true, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXRadioButton", None, false, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXTabGroup", None, false, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXWebArea", None, false, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXScrollArea", None, false, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXSegmentedControl", None, false, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXPopUpButton", None, true, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXMenuButton", None, true, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXLink", None, true, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXImage", None, true, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXImage", None, false, 20.0));
+        // Interactive AXGroup / AXStaticText with AXPress action is NOT draggable.
+        assert!(!classify_ax_titlebar_hit("AXGroup", None, true, 20.0));
+        assert!(!classify_ax_titlebar_hit("AXStaticText", None, true, 20.0));
+        // Subrole override rejects interactive subrole even on AXGroup.
+        assert!(!classify_ax_titlebar_hit("AXGroup", Some("AXTabButton"), false, 20.0));
+
+        // Reject outside 0..=64pt titlebar band and non-finite coordinates.
+        assert!(!classify_ax_titlebar_hit("AXWindow", None, false, 64.1));
+        assert!(!classify_ax_titlebar_hit("AXToolbar", None, false, 100.0));
+        assert!(!classify_ax_titlebar_hit("AXWindow", None, false, -1.0));
+        assert!(!classify_ax_titlebar_hit("AXWindow", None, false, f64::NAN));
+
+        // MockMacWindowBackend supports pluggable draggable-region hit-testing and fast-rejects > 64pt.
+        let mut mock = MockMacWindowBackend::new();
+        assert!(!mock.is_draggable_titlebar_point(10, 42, 200.0, 14.0));
+        mock.draggable_titlebar_checker = Some(Arc::new(|_wid, _pid, lx, ly| {
+            // Traffic lights occupy x < 72; remaining top 38pt is AXToolbar.
+            if lx < 72.0 {
+                classify_ax_titlebar_hit("AXButton", Some("AXCloseButton"), true, ly)
+            } else {
+                classify_ax_titlebar_hit("AXToolbar", None, false, ly)
+            }
+        }));
+        assert!(!mock.is_draggable_titlebar_point(10, 42, 20.0, 14.0));
+        assert!(mock.is_draggable_titlebar_point(10, 42, 200.0, 14.0));
+        assert!(!mock.is_draggable_titlebar_point(10, 42, 200.0, 70.0));
     }
 }

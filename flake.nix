@@ -46,6 +46,7 @@
       darwin-subsystem-linux-prism = stack.darwin-subsystem-linux-prism;
       darwin-prism = stack.darwin-prism;
       darwin-subsystem-linux-lepton = stack.desktopContainer.leptonLauncher;
+      darwin-subsystem-linux-lepton-multiwindow = stack.desktopContainer.leptonMultiwindowLauncher;
       darwin-subsystem-linux-wine = stack.wineContainer.wineLauncher;
       darwin-subsystem-linux-neo-suite = stack.neoTestSuite;
     };

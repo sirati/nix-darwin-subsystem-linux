@@ -3617,8 +3617,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         self.poll_wayland_reconnect(now);
         self.poll_pending_window_discoveries(now);
 
+        let mac_backend = &self.mac_backend;
         let events = match self.proxy.as_mut() {
-            Some(proxy) => match proxy.poll_events() {
+            Some(proxy) => match proxy.poll_events_with_titlebar_hit_test(
+                |cg_id, host_pid, local_x, local_y| {
+                    mac_backend.is_draggable_titlebar_point(cg_id, host_pid, local_x, local_y)
+                },
+            ) {
                 Ok(evs) => evs,
                 Err(e) => {
                     if self.wayland_socket_path.is_some() {
@@ -7393,5 +7398,234 @@ mod policy_tests {
 
         bridge.reap_spawned_browsers();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_step_routes_native_macos_titlebar_drag_via_backend_hit_test() {
+        use crate::macos_ax::{MockMacWindowBackend, NativeWindowInfo, classify_ax_titlebar_hit};
+        use crate::screencapture::MockCaptureBackend;
+        use crate::wayland_wire::{
+            WL_DISPLAY_ID, WireReader, WireWriter, encode_frame, opcodes, recv_with_fds,
+            send_with_fds,
+        };
+        use std::collections::VecDeque;
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct WireLog {
+            wl_surfaces: Vec<u32>,
+            pointer_id: Option<u32>,
+            toplevel_moves: Vec<(u32, u32, u32)>,
+        }
+        struct SimpleComp {
+            stream: UnixStream,
+            rx_buf: Vec<u8>,
+            rx_fds: VecDeque<OwnedFd>,
+            types: HashMap<u32, &'static str>,
+            log: Arc<Mutex<WireLog>>,
+            serial: u32,
+        }
+        impl SimpleComp {
+            fn send_evt(&self, obj: u32, op: u16, payload: &[u8]) -> io::Result<()> {
+                let frame = encode_frame(obj, op, payload)?;
+                send_with_fds(self.stream.as_raw_fd(), &frame, &[])
+            }
+            fn pump(&mut self) -> io::Result<()> {
+                self.stream.set_nonblocking(true)?;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match recv_with_fds(self.stream.as_raw_fd(), &mut chunk, &mut self.rx_fds) {
+                        Ok(0) => break,
+                        Ok(n) => self.rx_buf.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                while self.rx_buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(self.rx_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(self.rx_buf[4..8].try_into().unwrap());
+                    let size = (w1 >> 16) as usize;
+                    let op = (w1 & 0xffff) as u16;
+                    if self.rx_buf.len() < size {
+                        break;
+                    }
+                    let payload = self.rx_buf[8..size].to_vec();
+                    self.rx_buf.drain(..size);
+                    let kind = *self.types.get(&obj).unwrap_or(&"unknown");
+                    let mut r = WireReader::new(&payload);
+                    match (kind, op) {
+                        ("wl_display", opcodes::WL_DISPLAY_SYNC) => {
+                            let cb = r.get_u32()?;
+                            let mut w = WireWriter::new();
+                            w.put_u32(1);
+                            self.send_evt(cb, opcodes::WL_CALLBACK_EVT_DONE, &w.into_bytes())?;
+                        }
+                        ("wl_display", opcodes::WL_DISPLAY_GET_REGISTRY) => {
+                            let reg = r.get_u32()?;
+                            self.types.insert(reg, "wl_registry");
+                            for (n, iface, ver) in [
+                                (1u32, "wl_compositor", 4u32),
+                                (2, "wl_shm", 1),
+                                (3, "xdg_wm_base", 2),
+                                (4, "wp_viewporter", 1),
+                                (5, "wp_single_pixel_buffer_manager_v1", 1),
+                                (6, "zxdg_decoration_manager_v1", 1),
+                                (7, "wl_seat", 7),
+                            ] {
+                                let mut w = WireWriter::new();
+                                w.put_u32(n);
+                                w.put_string(iface);
+                                w.put_u32(ver);
+                                self.send_evt(reg, opcodes::WL_REGISTRY_EVT_GLOBAL, &w.into_bytes())?;
+                            }
+                        }
+                        ("wl_registry", opcodes::WL_REGISTRY_BIND) => {
+                            let _ = r.get_u32()?;
+                            let iface = r.get_string()?;
+                            let _ = r.get_u32()?;
+                            let id = r.get_u32()?;
+                            let tag = match iface.as_str() {
+                                "wl_compositor" => "wl_compositor",
+                                "xdg_wm_base" => "xdg_wm_base",
+                                "wl_seat" => "wl_seat",
+                                _ => "other",
+                            };
+                            self.types.insert(id, tag);
+                            if tag == "wl_seat" {
+                                let mut w = WireWriter::new();
+                                w.put_u32(opcodes::WL_SEAT_CAPABILITY_POINTER);
+                                self.send_evt(
+                                    id,
+                                    opcodes::WL_SEAT_EVT_CAPABILITIES,
+                                    &w.into_bytes(),
+                                )?;
+                            }
+                        }
+                        ("wl_seat", opcodes::WL_SEAT_GET_POINTER) => {
+                            let pid = r.get_u32()?;
+                            self.log.lock().unwrap().pointer_id = Some(pid);
+                        }
+                        ("wl_compositor", opcodes::WL_COMPOSITOR_CREATE_SURFACE) => {
+                            let id = r.get_u32()?;
+                            self.log.lock().unwrap().wl_surfaces.push(id);
+                        }
+                        ("xdg_wm_base", opcodes::XDG_WM_BASE_GET_XDG_SURFACE) => {
+                            let id = r.get_u32()?;
+                            self.types.insert(id, "xdg_surface");
+                        }
+                        ("xdg_surface", opcodes::XDG_SURFACE_GET_TOPLEVEL) => {
+                            let id = r.get_u32()?;
+                            self.types.insert(id, "xdg_toplevel");
+                            let mut tw = WireWriter::new();
+                            tw.put_i32(0);
+                            tw.put_i32(0);
+                            tw.put_array(&[]);
+                            self.send_evt(id, opcodes::XDG_TOPLEVEL_EVT_CONFIGURE, &tw.into_bytes())?;
+                            self.serial += 1;
+                            let mut sw = WireWriter::new();
+                            sw.put_u32(self.serial);
+                            self.send_evt(obj, opcodes::XDG_SURFACE_EVT_CONFIGURE, &sw.into_bytes())?;
+                        }
+                        ("xdg_toplevel", opcodes::XDG_TOPLEVEL_MOVE) => {
+                            let seat = r.get_u32()?;
+                            let serial = r.get_u32()?;
+                            self.log.lock().unwrap().toplevel_moves.push((obj, seat, serial));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let log = Arc::new(Mutex::new(WireLog::default()));
+        let mut types = HashMap::new();
+        types.insert(WL_DISPLAY_ID, "wl_display");
+        let comp = Arc::new(Mutex::new(SimpleComp {
+            stream: server_sock,
+            rx_buf: Vec::new(),
+            rx_fds: VecDeque::new(),
+            types,
+            log: Arc::clone(&log),
+            serial: 1,
+        }));
+        let comp_bg = Arc::clone(&comp);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let jh = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = comp_bg.lock().unwrap().pump();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let proxy = WaylandProxyClient::from_stream(client_sock).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        jh.join().unwrap();
+
+        let mut mac = MockMacWindowBackend::new();
+        mac.insert_window(NativeWindowInfo {
+            cg_window_id: 77,
+            host_pid: 9001,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Safari".into(),
+            quartz_rect: MacRect::new(0.0, 0.0, 900.0, 650.0),
+            on_screen: true,
+            ..NativeWindowInfo::default()
+        });
+        mac.draggable_titlebar_checker = Some(Arc::new(|_wid, _pid, lx, ly| {
+            if lx < 72.0 {
+                classify_ax_titlebar_hit("AXButton", Some("AXCloseButton"), true, ly)
+            } else {
+                classify_ax_titlebar_hit("AXToolbar", None, false, ly)
+            }
+        }));
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 1080.0),
+            WindowReconciler::default(),
+            Some(proxy),
+            mac,
+            MockCaptureBackend::default(),
+        );
+        let now = Instant::now();
+        bridge.set_macos_decorations(false);
+        bridge.discover_pid(9001, now).unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        bridge.step(now).unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        let (surf_id, ptr_id) = {
+            let l = log.lock().unwrap();
+            (l.wl_surfaces[0], l.pointer_id.unwrap())
+        };
+
+        // Click on draggable titlebar via WindowBridge::step -> emits xdg_toplevel.move!
+        let mut ew = WireWriter::new();
+        ew.put_u32(1);
+        ew.put_u32(surf_id);
+        ew.put_fixed(250.0);
+        ew.put_fixed(18.0);
+        comp.lock()
+            .unwrap()
+            .send_evt(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &ew.into_bytes())
+            .unwrap();
+        let mut bw = WireWriter::new();
+        bw.put_u32(555);
+        bw.put_u32(1000);
+        bw.put_u32(opcodes::WL_POINTER_BUTTON_LEFT);
+        bw.put_u32(opcodes::WL_POINTER_BUTTON_STATE_PRESSED);
+        comp.lock()
+            .unwrap()
+            .send_evt(ptr_id, opcodes::WL_POINTER_EVT_BUTTON, &bw.into_bytes())
+            .unwrap();
+
+        bridge.step(now).unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        let moves = log.lock().unwrap().toplevel_moves.clone();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].2, 555);
     }
 }

@@ -122,13 +122,59 @@ fn bridge_watch_bundle(socket: &Path, bundle_id: &str, drm_hole_punch: bool) -> 
     Ok(())
 }
 
+/// Per-domain Binder broker locks so `/dev/binder`, `/dev/hwbinder`, and
+/// `/dev/vndbinder` never contend with each other or with `DaemonInner`
+/// (`/proc`, cgroup, vpid, eventfd, host-exec queries).
+struct BinderBrokers {
+    binder: Mutex<BinderBroker>,
+    hwbinder: Mutex<BinderBroker>,
+    vndbinder: Mutex<BinderBroker>,
+}
+
+impl BinderBrokers {
+    fn new() -> Self {
+        Self {
+            binder: Mutex::new(BinderBroker::default()),
+            hwbinder: Mutex::new(BinderBroker::default()),
+            vndbinder: Mutex::new(BinderBroker::default()),
+        }
+    }
+
+    fn domain(&self, domain: BinderDomain) -> &Mutex<BinderBroker> {
+        match domain {
+            BinderDomain::Binder => &self.binder,
+            BinderDomain::HwBinder => &self.hwbinder,
+            BinderDomain::VndBinder => &self.vndbinder,
+        }
+    }
+
+    fn close_all_for_vpid(&self, vpid: i32) {
+        for domain in [
+            BinderDomain::Binder,
+            BinderDomain::HwBinder,
+            BinderDomain::VndBinder,
+        ] {
+            self.domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close_all_for_vpid(vpid);
+        }
+    }
+
+    fn enable_android_media_stub(&self) {
+        self.binder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .enable_android_media_stub();
+    }
+}
+
 struct DaemonInner {
     bridge_sock: PathBuf,
     state: ContainerState,
     watchers: Vec<CgroupWatcher>,
     eventfds: BTreeMap<u64, CrossEventFd>,
     next_efd_id: u64,
-    binder: BinderBroker,
     launched_macos_apps: Vec<LaunchedMacApp>,
     #[cfg(not(target_os = "macos"))]
     next_mock_host_pid: i32,
@@ -142,7 +188,6 @@ impl DaemonInner {
             watchers: Vec::new(),
             eventfds: BTreeMap::new(),
             next_efd_id: 1,
-            binder: BinderBroker::default(),
             launched_macos_apps: Vec::new(),
             #[cfg(not(target_os = "macos"))]
             next_mock_host_pid: 900_000,
@@ -425,9 +470,7 @@ impl DaemonInner {
         &mut self,
         op: u16,
         dec: &mut Decoder<'_>,
-        in_fds: Vec<OwnedFd>,
         conn_vpid: &mut Option<i32>,
-        conn_binder_clients: &mut Vec<(BinderDomain, u64)>,
     ) -> Result<(Vec<u8>, Vec<OwnedFd>), i32> {
         let mut enc = Encoder::new();
         let mut out_fds: Vec<OwnedFd> = Vec::new();
@@ -465,7 +508,6 @@ impl DaemonInner {
             OP_EXIT => {
                 let vpid = dec.i32()?;
                 let wait_status = dec.i32()?;
-                self.binder.close_all_for_vpid(vpid);
                 let (parent, changes) = self.state.process_exit(vpid, wait_status)?;
                 self.notify_cgroup_changes(&changes);
                 if *conn_vpid == Some(vpid) {
@@ -690,271 +732,6 @@ impl DaemonInner {
                 out_fds.push(r_fd);
                 out_fds.push(w_fd);
             }
-            OP_BINDER_OPEN => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let vpid = dec.i32()?;
-                let (cid, wake_rfd) = self.binder.open_client(domain, vpid)?;
-                conn_binder_clients.push((domain, cid));
-                out_fds.push(wake_rfd);
-            }
-            OP_BINDER_CLOSE => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let vpid = dec.i32()?;
-                self.binder.close(domain, vpid);
-            }
-            OP_BINDER_SET_MAX_THREADS => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let vpid = dec.i32()?;
-                let max_threads = dec.u32()?;
-                self.binder.set_max_threads(domain, vpid, max_threads)?;
-            }
-            OP_BINDER_SET_CONTEXT_MGR => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let vpid = dec.i32()?;
-                self.binder.set_context_mgr(domain, vpid)?;
-            }
-            OP_BINDER_TRANSACT => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let sender_vpid = dec.i32()?;
-                let sender_uid = dec.u32()?;
-                let target_handle = dec.u32()?;
-                let code = dec.u32()?;
-                let flags = dec.u32()?;
-                let payload = dec.bytes()?.to_vec();
-                let noff = dec.u32()? as usize;
-                if noff > MAX_BINDER_OFFSETS {
-                    return Err(-libc::EINVAL);
-                }
-                let mut offsets = Vec::with_capacity(noff);
-                for _ in 0..noff {
-                    offsets.push(dec.u64()?);
-                }
-                let dst = self.binder.transact(
-                    domain,
-                    sender_vpid,
-                    sender_uid,
-                    target_handle,
-                    code,
-                    flags,
-                    payload,
-                    offsets,
-                    in_fds,
-                )?;
-                enc.i32(dst);
-            }
-            OP_BINDER_REPLY => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let sender_vpid = dec.i32()?;
-                let sender_uid = dec.u32()?;
-                let code = dec.u32()?;
-                let flags = dec.u32()?;
-                let payload = dec.bytes()?.to_vec();
-                let noff = dec.u32()? as usize;
-                if noff > MAX_BINDER_OFFSETS {
-                    return Err(-libc::EINVAL);
-                }
-                let mut offsets = Vec::with_capacity(noff);
-                for _ in 0..noff {
-                    offsets.push(dec.u64()?);
-                }
-                let dst = self.binder.reply(
-                    domain,
-                    sender_vpid,
-                    sender_uid,
-                    code,
-                    flags,
-                    payload,
-                    offsets,
-                    in_fds,
-                )?;
-                enc.i32(dst);
-            }
-            OP_BINDER_RECV => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let vpid = dec.i32()?;
-                match self.binder.pop_inbox(domain, vpid)? {
-                    None => {
-                        enc.u8(0);
-                    }
-                    Some(msg) => {
-                        enc.u8(1);
-                        enc.u8(u8::from(msg.is_reply));
-                        enc.i32(msg.sender_vpid);
-                        enc.u32(msg.sender_uid);
-                        enc.u64(msg.target_ptr);
-                        enc.u64(msg.cookie);
-                        enc.u32(msg.code);
-                        enc.u32(msg.flags);
-                        enc.bytes(&msg.payload);
-                        enc.u32(msg.offsets.len() as u32);
-                        for off in &msg.offsets {
-                            enc.u64(*off);
-                        }
-                        out_fds.extend(msg.fds);
-                    }
-                }
-            }
-            OP_BINDER_LOOPER => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let vpid = dec.i32()?;
-                let vtid = dec.i32()?;
-                let op = BinderLooperOp::from_u8(dec.u8()?)?;
-                self.binder.looper_ctl(domain, client_id, vpid, vtid, op)?;
-            }
-            OP_BINDER_REQUEST_DEATH => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let vpid = dec.i32()?;
-                let handle = dec.u32()?;
-                let cookie = dec.u64()?;
-                self.binder
-                    .request_death_notification(domain, client_id, vpid, handle, cookie)?;
-            }
-            OP_BINDER_CLEAR_DEATH => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let vpid = dec.i32()?;
-                let handle = dec.u32()?;
-                let cookie = dec.u64()?;
-                self.binder
-                    .clear_death_notification(domain, client_id, vpid, handle, cookie)?;
-            }
-            OP_BINDER_OPEN_V2 => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let vpid = dec.i32()?;
-                let (client_id, wake_rfd) = self.binder.open_client(domain, vpid)?;
-                conn_binder_clients.push((domain, client_id));
-                enc.u64(client_id);
-                out_fds.push(wake_rfd);
-            }
-            OP_BINDER_CLOSE_V2 => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                self.binder.close_client(domain, client_id);
-                conn_binder_clients.retain(|&(d, c)| !(d == domain && c == client_id));
-            }
-            OP_BINDER_SET_MAX_THREADS_V2 => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let vpid = dec.i32()?;
-                let max_threads = dec.u32()?;
-                self.binder
-                    .set_max_threads_client(domain, client_id, vpid, max_threads)?;
-            }
-            OP_BINDER_SET_CONTEXT_MGR_V2 => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let vpid = dec.i32()?;
-                self.binder
-                    .set_context_mgr_client(domain, client_id, vpid)?;
-            }
-            OP_BINDER_TRANSACT_V2 => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let sender_vpid = dec.i32()?;
-                let sender_vtid = dec.i32()?;
-                let sender_uid = dec.u32()?;
-                let target_handle = dec.u32()?;
-                let code = dec.u32()?;
-                let flags = dec.u32()?;
-                let payload = dec.bytes()?.to_vec();
-                let noff = dec.u32()? as usize;
-                if noff > MAX_BINDER_OFFSETS {
-                    return Err(-libc::EINVAL);
-                }
-                let mut offsets = Vec::with_capacity(noff);
-                for _ in 0..noff {
-                    offsets.push(dec.u64()?);
-                }
-                let sg_buf = dec.bytes()?.to_vec();
-                let dst = self.binder.transact_v2(
-                    domain,
-                    client_id,
-                    sender_vpid,
-                    sender_vtid,
-                    sender_uid,
-                    target_handle,
-                    code,
-                    flags,
-                    payload,
-                    offsets,
-                    sg_buf,
-                    in_fds,
-                )?;
-                enc.i32(dst);
-            }
-            OP_BINDER_REPLY_V2 => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let sender_vpid = dec.i32()?;
-                let sender_vtid = dec.i32()?;
-                let sender_uid = dec.u32()?;
-                let code = dec.u32()?;
-                let flags = dec.u32()?;
-                let payload = dec.bytes()?.to_vec();
-                let noff = dec.u32()? as usize;
-                if noff > MAX_BINDER_OFFSETS {
-                    return Err(-libc::EINVAL);
-                }
-                let mut offsets = Vec::with_capacity(noff);
-                for _ in 0..noff {
-                    offsets.push(dec.u64()?);
-                }
-                let sg_buf = dec.bytes()?.to_vec();
-                let dst = self.binder.reply_v2(
-                    domain,
-                    client_id,
-                    sender_vpid,
-                    sender_vtid,
-                    sender_uid,
-                    code,
-                    flags,
-                    payload,
-                    offsets,
-                    sg_buf,
-                    in_fds,
-                )?;
-                enc.i32(dst);
-            }
-            OP_BINDER_RECV_V2 => {
-                let domain = BinderDomain::from_u8(dec.u8()?)?;
-                let client_id = dec.u64()?;
-                let vpid = dec.i32()?;
-                let vtid = dec.i32()?;
-                match self.binder.recv_v2(domain, client_id, vpid, vtid)? {
-                    None => {
-                        enc.u8(0);
-                    }
-                    Some(msg) => {
-                        enc.u8(1);
-                        enc.u8(msg.kind as u8);
-                        enc.u8(u8::from(msg.is_reply));
-                        enc.u8(u8::from(msg.has_more));
-                        enc.u8(u8::from(msg.spawn_looper));
-                        enc.i32(msg.sender_vpid);
-                        enc.u32(msg.sender_uid);
-                        enc.u64(msg.target_ptr);
-                        enc.u64(msg.cookie);
-                        enc.u64(msg.death_cookie);
-                        enc.u32(msg.code);
-                        enc.u32(msg.flags);
-                        enc.bytes(&msg.payload);
-                        enc.u32(msg.offsets.len() as u32);
-                        for off in &msg.offsets {
-                            enc.u64(*off);
-                        }
-                        enc.bytes(&msg.sg_buf);
-                        enc.u32(msg.ref_events.len() as u32);
-                        for ev in &msg.ref_events {
-                            enc.u64(ev.binder_ptr);
-                            enc.u64(ev.cookie);
-                            enc.u8(u8::from(ev.strong));
-                        }
-                        out_fds.extend(msg.fds);
-                    }
-                }
-            }
             OP_HOST_EXEC_SET_CONFIG => {
                 let policy = HostExecPolicy::from_u32(dec.u32()?)?;
                 let allow_host_exec = dec.u8()? != 0;
@@ -1042,6 +819,7 @@ impl DaemonInner {
 pub struct ContainerDaemon {
     socket_path: PathBuf,
     inner: Arc<Mutex<DaemonInner>>,
+    binder: Arc<BinderBrokers>,
     drm: Arc<Mutex<DrmBroker>>,
     evdev: Arc<Mutex<EvdevBroker>>,
     uevent: Arc<Mutex<UeventBroker>>,
@@ -1097,11 +875,13 @@ impl ContainerDaemon {
         daemon_inner.bridge_sock = session_bridge(&socket_path);
         daemon_inner.state.set_host_exec_config(host_exec);
         let inner = Arc::new(Mutex::new(daemon_inner));
+        let binder = Arc::new(BinderBrokers::new());
         let drm = Arc::new(Mutex::new(DrmBroker::new()));
         let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
         let uevent = Arc::new(Mutex::new(UeventBroker::new()));
         let route = Arc::new(Mutex::new(RouteBroker::new()));
         let inner_bg = Arc::clone(&inner);
+        let binder_bg = Arc::clone(&binder);
         let drm_bg = Arc::clone(&drm);
         let evdev_bg = Arc::clone(&evdev);
         let uevent_bg = Arc::clone(&uevent);
@@ -1117,6 +897,7 @@ impl ContainerDaemon {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let inner_c = Arc::clone(&inner_bg);
+                            let binder_c = Arc::clone(&binder_bg);
                             let drm_c = Arc::clone(&drm_bg);
                             let evdev_c = Arc::clone(&evdev_bg);
                             let uevent_c = Arc::clone(&uevent_bg);
@@ -1126,6 +907,7 @@ impl ContainerDaemon {
                                 handle_client(
                                     stream,
                                     inner_c,
+                                    binder_c,
                                     drm_c,
                                     evdev_c,
                                     uevent_c,
@@ -1154,6 +936,7 @@ impl ContainerDaemon {
         Ok(Self {
             socket_path,
             inner,
+            binder,
             drm,
             evdev,
             uevent,
@@ -1254,8 +1037,7 @@ impl ContainerDaemon {
     /// Enable the built-in pure-Rust virtual `media.player` (`IMediaPlayerService`)
     /// binder responder on `/dev/binder`.
     pub fn enable_android_media_stub(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.binder.enable_android_media_stub();
+        self.binder.enable_android_media_stub();
     }
 
     pub fn stop(mut self) {
@@ -1514,9 +1296,366 @@ fn handle_app_launch(
     Ok((enc.finish(), Vec::new()))
 }
 
+fn is_binder_op(op: u16) -> bool {
+    matches!(
+        op,
+        OP_BINDER_OPEN
+            | OP_BINDER_CLOSE
+            | OP_BINDER_SET_MAX_THREADS
+            | OP_BINDER_SET_CONTEXT_MGR
+            | OP_BINDER_TRANSACT
+            | OP_BINDER_REPLY
+            | OP_BINDER_RECV
+            | OP_BINDER_LOOPER
+            | OP_BINDER_REQUEST_DEATH
+            | OP_BINDER_CLEAR_DEATH
+            | OP_BINDER_OPEN_V2
+            | OP_BINDER_CLOSE_V2
+            | OP_BINDER_SET_MAX_THREADS_V2
+            | OP_BINDER_SET_CONTEXT_MGR_V2
+            | OP_BINDER_TRANSACT_V2
+            | OP_BINDER_REPLY_V2
+            | OP_BINDER_RECV_V2
+    )
+}
+
+fn handle_binder_request(
+    binder: &BinderBrokers,
+    op: u16,
+    dec: &mut Decoder<'_>,
+    in_fds: Vec<OwnedFd>,
+    conn_binder_clients: &mut Vec<(BinderDomain, u64)>,
+) -> Result<(Vec<u8>, Vec<OwnedFd>), i32> {
+    let mut enc = Encoder::new();
+    let mut out_fds: Vec<OwnedFd> = Vec::new();
+    let domain = BinderDomain::from_u8(dec.u8()?)?;
+
+    match op {
+        OP_BINDER_OPEN => {
+            let vpid = dec.i32()?;
+            let (cid, wake_rfd) = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .open_client(domain, vpid)?;
+            conn_binder_clients.push((domain, cid));
+            out_fds.push(wake_rfd);
+        }
+        OP_BINDER_CLOSE => {
+            let vpid = dec.i32()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close(domain, vpid);
+        }
+        OP_BINDER_SET_MAX_THREADS => {
+            let vpid = dec.i32()?;
+            let max_threads = dec.u32()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_max_threads(domain, vpid, max_threads)?;
+        }
+        OP_BINDER_SET_CONTEXT_MGR => {
+            let vpid = dec.i32()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_context_mgr(domain, vpid)?;
+        }
+        OP_BINDER_TRANSACT => {
+            let sender_vpid = dec.i32()?;
+            let sender_uid = dec.u32()?;
+            let target_handle = dec.u32()?;
+            let code = dec.u32()?;
+            let flags = dec.u32()?;
+            let payload = dec.bytes()?.to_vec();
+            let noff = dec.u32()? as usize;
+            if noff > MAX_BINDER_OFFSETS {
+                return Err(-libc::EINVAL);
+            }
+            let mut offsets = Vec::with_capacity(noff);
+            for _ in 0..noff {
+                offsets.push(dec.u64()?);
+            }
+            let dst = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .transact(
+                    domain,
+                    sender_vpid,
+                    sender_uid,
+                    target_handle,
+                    code,
+                    flags,
+                    payload,
+                    offsets,
+                    in_fds,
+                )?;
+            enc.i32(dst);
+        }
+        OP_BINDER_REPLY => {
+            let sender_vpid = dec.i32()?;
+            let sender_uid = dec.u32()?;
+            let code = dec.u32()?;
+            let flags = dec.u32()?;
+            let payload = dec.bytes()?.to_vec();
+            let noff = dec.u32()? as usize;
+            if noff > MAX_BINDER_OFFSETS {
+                return Err(-libc::EINVAL);
+            }
+            let mut offsets = Vec::with_capacity(noff);
+            for _ in 0..noff {
+                offsets.push(dec.u64()?);
+            }
+            let dst = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reply(
+                    domain,
+                    sender_vpid,
+                    sender_uid,
+                    code,
+                    flags,
+                    payload,
+                    offsets,
+                    in_fds,
+                )?;
+            enc.i32(dst);
+        }
+        OP_BINDER_RECV => {
+            let vpid = dec.i32()?;
+            let msg = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_inbox(domain, vpid)?;
+            match msg {
+                None => {
+                    enc.u8(0);
+                }
+                Some(msg) => {
+                    enc.u8(1);
+                    enc.u8(u8::from(msg.is_reply));
+                    enc.i32(msg.sender_vpid);
+                    enc.u32(msg.sender_uid);
+                    enc.u64(msg.target_ptr);
+                    enc.u64(msg.cookie);
+                    enc.u32(msg.code);
+                    enc.u32(msg.flags);
+                    enc.bytes(&msg.payload);
+                    enc.u32(msg.offsets.len() as u32);
+                    for off in &msg.offsets {
+                        enc.u64(*off);
+                    }
+                    out_fds.extend(msg.fds);
+                }
+            }
+        }
+        OP_BINDER_LOOPER => {
+            let client_id = dec.u64()?;
+            let vpid = dec.i32()?;
+            let vtid = dec.i32()?;
+            let looper_op = BinderLooperOp::from_u8(dec.u8()?)?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .looper_ctl(domain, client_id, vpid, vtid, looper_op)?;
+        }
+        OP_BINDER_REQUEST_DEATH => {
+            let client_id = dec.u64()?;
+            let vpid = dec.i32()?;
+            let handle = dec.u32()?;
+            let cookie = dec.u64()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .request_death_notification(domain, client_id, vpid, handle, cookie)?;
+        }
+        OP_BINDER_CLEAR_DEATH => {
+            let client_id = dec.u64()?;
+            let vpid = dec.i32()?;
+            let handle = dec.u32()?;
+            let cookie = dec.u64()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_death_notification(domain, client_id, vpid, handle, cookie)?;
+        }
+        OP_BINDER_OPEN_V2 => {
+            let vpid = dec.i32()?;
+            let (client_id, wake_rfd) = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .open_client(domain, vpid)?;
+            conn_binder_clients.push((domain, client_id));
+            enc.u64(client_id);
+            out_fds.push(wake_rfd);
+        }
+        OP_BINDER_CLOSE_V2 => {
+            let client_id = dec.u64()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .close_client(domain, client_id);
+            conn_binder_clients.retain(|&(d, c)| !(d == domain && c == client_id));
+        }
+        OP_BINDER_SET_MAX_THREADS_V2 => {
+            let client_id = dec.u64()?;
+            let vpid = dec.i32()?;
+            let max_threads = dec.u32()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_max_threads_client(domain, client_id, vpid, max_threads)?;
+        }
+        OP_BINDER_SET_CONTEXT_MGR_V2 => {
+            let client_id = dec.u64()?;
+            let vpid = dec.i32()?;
+            binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_context_mgr_client(domain, client_id, vpid)?;
+        }
+        OP_BINDER_TRANSACT_V2 => {
+            let client_id = dec.u64()?;
+            let sender_vpid = dec.i32()?;
+            let sender_vtid = dec.i32()?;
+            let sender_uid = dec.u32()?;
+            let target_handle = dec.u32()?;
+            let code = dec.u32()?;
+            let flags = dec.u32()?;
+            let payload = dec.bytes()?.to_vec();
+            let noff = dec.u32()? as usize;
+            if noff > MAX_BINDER_OFFSETS {
+                return Err(-libc::EINVAL);
+            }
+            let mut offsets = Vec::with_capacity(noff);
+            for _ in 0..noff {
+                offsets.push(dec.u64()?);
+            }
+            let sg_buf = dec.bytes()?.to_vec();
+            let dst = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .transact_v2(
+                    domain,
+                    client_id,
+                    sender_vpid,
+                    sender_vtid,
+                    sender_uid,
+                    target_handle,
+                    code,
+                    flags,
+                    payload,
+                    offsets,
+                    sg_buf,
+                    in_fds,
+                )?;
+            enc.i32(dst);
+        }
+        OP_BINDER_REPLY_V2 => {
+            let client_id = dec.u64()?;
+            let sender_vpid = dec.i32()?;
+            let sender_vtid = dec.i32()?;
+            let sender_uid = dec.u32()?;
+            let code = dec.u32()?;
+            let flags = dec.u32()?;
+            let payload = dec.bytes()?.to_vec();
+            let noff = dec.u32()? as usize;
+            if noff > MAX_BINDER_OFFSETS {
+                return Err(-libc::EINVAL);
+            }
+            let mut offsets = Vec::with_capacity(noff);
+            for _ in 0..noff {
+                offsets.push(dec.u64()?);
+            }
+            let sg_buf = dec.bytes()?.to_vec();
+            let dst = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reply_v2(
+                    domain,
+                    client_id,
+                    sender_vpid,
+                    sender_vtid,
+                    sender_uid,
+                    code,
+                    flags,
+                    payload,
+                    offsets,
+                    sg_buf,
+                    in_fds,
+                )?;
+            enc.i32(dst);
+        }
+        OP_BINDER_RECV_V2 => {
+            let client_id = dec.u64()?;
+            let vpid = dec.i32()?;
+            let vtid = dec.i32()?;
+            let msg = binder
+                .domain(domain)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_v2(domain, client_id, vpid, vtid)?;
+            match msg {
+                None => {
+                    enc.u8(0);
+                }
+                Some(msg) => {
+                    enc.u8(1);
+                    enc.u8(msg.kind as u8);
+                    enc.u8(u8::from(msg.is_reply));
+                    enc.u8(u8::from(msg.has_more));
+                    enc.u8(u8::from(msg.spawn_looper));
+                    enc.i32(msg.sender_vpid);
+                    enc.u32(msg.sender_uid);
+                    enc.u64(msg.target_ptr);
+                    enc.u64(msg.cookie);
+                    enc.u64(msg.death_cookie);
+                    enc.u32(msg.code);
+                    enc.u32(msg.flags);
+                    enc.bytes(&msg.payload);
+                    enc.u32(msg.offsets.len() as u32);
+                    for off in &msg.offsets {
+                        enc.u64(*off);
+                    }
+                    enc.bytes(&msg.sg_buf);
+                    enc.u32(msg.ref_events.len() as u32);
+                    for ev in &msg.ref_events {
+                        enc.u64(ev.binder_ptr);
+                        enc.u64(ev.cookie);
+                        enc.u8(u8::from(ev.strong));
+                    }
+                    out_fds.extend(msg.fds);
+                }
+            }
+        }
+        _ => return Err(-libc::ENOSYS),
+    }
+
+    Ok((enc.finish(), out_fds))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_client(
     stream: UnixStream,
     inner: Arc<Mutex<DaemonInner>>,
+    binder: Arc<BinderBrokers>,
     drm: Arc<Mutex<DrmBroker>>,
     evdev: Arc<Mutex<EvdevBroker>>,
     uevent: Arc<Mutex<UeventBroker>>,
@@ -1539,6 +1678,22 @@ fn handle_client(
         let mut dec = Decoder::new(&payload);
         let reply = match dec.u16() {
             Ok(OP_MACOS_LAUNCH_APP) => handle_app_launch(&inner, &mut dec),
+            Ok(op) if is_binder_op(op) => {
+                handle_binder_request(&binder, op, &mut dec, in_fds, &mut conn_binder_clients)
+            }
+            Ok(OP_EXIT) => dec.i32().and_then(|vpid| {
+                let wait_status = dec.i32()?;
+                binder.close_all_for_vpid(vpid);
+                let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                let (parent, changes) = guard.state.process_exit(vpid, wait_status)?;
+                guard.notify_cgroup_changes(&changes);
+                if conn_vpid == Some(vpid) {
+                    conn_vpid = None;
+                }
+                let mut enc = Encoder::new();
+                enc.i32(parent);
+                Ok((enc.finish(), Vec::new()))
+            }),
             Ok(op @ (OP_DRM_OPEN..=OP_DRM_DUMB_MMAP | OP_DRM_TRANSFER_REF)) => {
                 handle_drm_request(&drm, op, &mut dec, in_fds, &mut conn_drm_fhs)
             }
@@ -1575,13 +1730,7 @@ fn handle_client(
             }),
             Ok(op) => {
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.handle_request(
-                    op,
-                    &mut dec,
-                    in_fds,
-                    &mut conn_vpid,
-                    &mut conn_binder_clients,
-                )
+                guard.handle_request(op, &mut dec, &mut conn_vpid)
             }
             Err(e) => Err(e),
         };
@@ -1621,16 +1770,18 @@ fn handle_client(
             let _ = broker.close(id);
         }
     }
-    if conn_vpid.is_some() || !conn_binder_clients.is_empty() {
+    for (domain, cid) in conn_binder_clients {
+        binder
+            .domain(domain)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_client(domain, cid);
+    }
+    if let Some(vpid) = conn_vpid {
+        binder.close_all_for_vpid(vpid);
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        for (domain, cid) in conn_binder_clients {
-            guard.binder.close_client(domain, cid);
-        }
-        if let Some(vpid) = conn_vpid {
-            guard.binder.close_all_for_vpid(vpid);
-            if let Ok((_parent, changes)) = guard.state.process_exit(vpid, 9) {
-                guard.notify_cgroup_changes(&changes);
-            }
+        if let Ok((_parent, changes)) = guard.state.process_exit(vpid, 9) {
+            guard.notify_cgroup_changes(&changes);
         }
     }
 }
@@ -1749,6 +1900,58 @@ mod manager_tests {
         drop(default_client);
         unreserved.stop();
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binder_domains_are_independent_of_daemon_inner_and_each_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-mgr-binder-split-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+
+        let sock = dir.join("binder-split.mgr.sock");
+        let daemon = ContainerDaemon::spawn("android".into(), sock.clone()).unwrap();
+
+        // 1. Holding DaemonInner must NEVER block binder operations on any domain.
+        {
+            let _inner_hold = daemon.inner.lock().unwrap();
+            let mut client = crate::client::ContainerClient::connect(&sock).unwrap();
+            for (domain, vpid) in [
+                (BinderDomain::Binder, 10),
+                (BinderDomain::HwBinder, 11),
+                (BinderDomain::VndBinder, 12),
+            ] {
+                let (cid, _wake) = client.binder_open_v2(domain, vpid).unwrap();
+                client.binder_set_context_mgr_v2(domain, cid, vpid).unwrap();
+                client
+                    .binder_transact_v2(domain, cid, vpid, vpid, 0, 0, 1, 0, b"hi", &[], &[], &[])
+                    .unwrap();
+                let msg = client
+                    .binder_recv_v2(domain, cid, vpid, vpid)
+                    .unwrap()
+                    .expect("expected binder message");
+                assert_eq!(msg.payload, b"hi");
+                client.binder_close_v2(domain, cid).unwrap();
+            }
+        }
+
+        // 2. Holding /dev/binder lock must NEVER block /dev/hwbinder,
+        //    /dev/vndbinder, or DaemonInner (/proc / ping) requests.
+        {
+            let _binder_hold = daemon.binder.domain(BinderDomain::Binder).lock().unwrap();
+            let mut client = crate::client::ContainerClient::connect(&sock).unwrap();
+            assert_eq!(client.ping().unwrap(), "android");
+            for (domain, vpid) in [(BinderDomain::HwBinder, 21), (BinderDomain::VndBinder, 22)] {
+                let (cid, _wake) = client.binder_open_v2(domain, vpid).unwrap();
+                client.binder_set_context_mgr_v2(domain, cid, vpid).unwrap();
+                client.binder_close_v2(domain, cid).unwrap();
+            }
+        }
+
+        daemon.stop();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

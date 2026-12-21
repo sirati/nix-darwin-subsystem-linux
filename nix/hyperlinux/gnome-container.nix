@@ -350,6 +350,7 @@ let
         <allow send_destination="net.reactivated.Fprint"/>
         <allow send_destination="org.freedesktop.GeoClue2"/>
         <allow send_destination="org.freedesktop.login1"/>
+        <allow send_destination="org.waycompose.Hardware"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -940,23 +941,158 @@ let
     EOF
     cp ${./gnome-bridge-extension/metadata.json} \
       "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org/metadata.json"
+    cp ${../../crates/wc-hl-container/assets/waycompose-hw-settings/gnome-extension/prefs.js} \
+      "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org/prefs.js"
     cat > "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org/extension.js" <<'EOF'
     // GNOME Shell 50 ESM extension (`waycompose-macos-bridge@waycompose.org`).
     //
     // 100% signal-driven (0 timers). Watches native macOS Wayland proxy windows
-    // (`macos-<sanitized_bundle_id>` or legacy `macos.<bundle_id>`) and speaks the
+    // (`macos-<sanitized_bundle_id>` or legacy `macos.<bundle_id>`), speaks the
     // `org.waycompose.MacWindowBridge` D-Bus protocol (WindowState, WindowClosed,
-    // and ActivateWindow).
+    // and ActivateWindow), and exposes native Quick Settings hardware toggles
+    // backed by `org.waycompose.Hardware` (True Tone, Night Shift, Auto-Brightness,
+    // Keyboard Backlight).
 
     import Gio from 'gi://Gio';
     import GLib from 'gi://GLib';
+    import GObject from 'gi://GObject';
     import Meta from 'gi://Meta';
     import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+    import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+    import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
     import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
     const DBUS_SERVICE = 'org.waycompose.MacWindowBridge';
     const DBUS_PATH = '/org/waycompose/MacWindowBridge';
     const DBUS_INTERFACE = 'org.waycompose.MacWindowBridge';
+
+    const HW_DBUS_SERVICE = 'org.waycompose.Hardware';
+    const HW_DBUS_PATH = '/org/waycompose/Hardware';
+    const HW_DBUS_IFACE = 'org.waycompose.Hardware.Display';
+
+    const WaycomposeHardwareToggle = GObject.registerClass(
+    class WaycomposeHardwareToggle extends QuickSettings.QuickMenuToggle {
+        _init(openPrefsCb) {
+            super._init({
+                title: 'macOS Hardware',
+                iconName: 'preferences-desktop-display-symbolic',
+                toggleMode: false,
+            });
+            this._syncing = false;
+            this._caps = {};
+            this.menu.setHeader('preferences-desktop-display-symbolic', 'macOS Hardware');
+
+            this._trueToneItem = new PopupMenu.PopupSwitchMenuItem('True Tone', false);
+            this._trueToneItem.connect('toggled', (_item, state) => {
+                if (!this._syncing)
+                    this._callHw('SetTrueTone', new GLib.Variant('(b)', [!!state]));
+            });
+            this.menu.addMenuItem(this._trueToneItem);
+
+            this._nightShiftItem = new PopupMenu.PopupSwitchMenuItem('Night Shift', false);
+            this._nightShiftItem.connect('toggled', (_item, state) => {
+                if (!this._syncing) {
+                    const strength = typeof this._caps.night_shift_strength === 'number'
+                        ? this._caps.night_shift_strength
+                        : 0.5;
+                    this._callHw('SetNightShift', new GLib.Variant('(bd)', [!!state, strength]));
+                }
+            });
+            this.menu.addMenuItem(this._nightShiftItem);
+
+            this._autoBrightnessItem = new PopupMenu.PopupSwitchMenuItem('Auto-Brightness', false);
+            this._autoBrightnessItem.connect('toggled', (_item, state) => {
+                if (!this._syncing)
+                    this._callHw('SetAutoBrightness', new GLib.Variant('(b)', [!!state]));
+            });
+            this.menu.addMenuItem(this._autoBrightnessItem);
+
+            this._kbdSubMenu = new PopupMenu.PopupSubMenuMenuItem('Keyboard Backlight');
+            for (const [label, level] of [['Off (0%)', 0.0], ['Low (25%)', 0.25], ['Medium (50%)', 0.5], ['High (75%)', 0.75], ['Max (100%)', 1.0]]) {
+                this._kbdSubMenu.menu.addAction(label, () => {
+                    this._callHw('SetKeyboardBacklight', new GLib.Variant('(d)', [level]));
+                });
+            }
+            this.menu.addMenuItem(this._kbdSubMenu);
+
+            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            this.menu.addAction('Hardware Settings…', () => {
+                try {
+                    Gio.Subprocess.new(['/usr/bin/waycompose-macos-hw-settings'], Gio.SubprocessFlags.NONE);
+                } catch (_err) {
+                    if (openPrefsCb)
+                        openPrefsCb();
+                }
+            });
+
+            this.connect('clicked', () => this.menu.open());
+            this.menu.connect('open-state-changed', (_menu, isOpen) => {
+                if (isOpen)
+                    this.refresh();
+            });
+            this.refresh();
+        }
+
+        _callHw(method, params, onOk) {
+            Gio.DBus.system.call(
+                HW_DBUS_SERVICE,
+                HW_DBUS_PATH,
+                HW_DBUS_IFACE,
+                method,
+                params,
+                null,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                null,
+                (conn, res) => {
+                    try {
+                        const reply = conn.call_finish(res);
+                        if (onOk)
+                            onOk(reply ? reply.deepUnpack() : []);
+                    } catch (_err) {
+                        // Service may not be ready yet; keep toggle non-fatal.
+                    }
+                },
+            );
+        }
+
+        refresh() {
+            this._callHw('GetHardwareCapabilities', null, ([rawJson]) => {
+                try {
+                    this._caps = JSON.parse(rawJson || '{}');
+                } catch (_err) {
+                    this._caps = {};
+                }
+                this._syncing = true;
+                try {
+                    this._trueToneItem.setSensitive(!!this._caps.true_tone_supported);
+                    this._trueToneItem.setToggleState(!!this._caps.true_tone_enabled);
+                    this._nightShiftItem.setSensitive(!!this._caps.night_shift_supported);
+                    this._nightShiftItem.setToggleState(!!this._caps.night_shift_enabled);
+                    this._autoBrightnessItem.setSensitive(!!this._caps.auto_brightness_supported);
+                    this._autoBrightnessItem.setToggleState(!!this._caps.auto_brightness_enabled);
+                    this._kbdSubMenu.setSensitive(!!this._caps.kbd_backlight_supported);
+                    this.checked = !!(this._caps.true_tone_enabled || this._caps.night_shift_enabled);
+                } finally {
+                    this._syncing = false;
+                }
+            });
+        }
+    });
+
+    const WaycomposeHardwareIndicator = GObject.registerClass(
+    class WaycomposeHardwareIndicator extends QuickSettings.SystemIndicator {
+        _init(openPrefsCb) {
+            super._init();
+            this._toggle = new WaycomposeHardwareToggle(openPrefsCb);
+            this.quickSettingsItems.push(this._toggle);
+        }
+
+        destroy() {
+            this.quickSettingsItems.forEach(item => item.destroy());
+            super.destroy();
+        }
+    });
 
     const WM_DBUS_NAME = 'org.waycompose.MacWindowBridge.WM';
     const WM_DBUS_PATH = '/org/waycompose/MacWindowBridge/WM';
@@ -1096,9 +1232,23 @@ let
                 if (win)
                     this._attachWindow(win);
             }
+
+            this._hwIndicator = null;
+            try {
+                if (Main.panel?.statusArea?.quickSettings) {
+                    this._hwIndicator = new WaycomposeHardwareIndicator(() => this.openPreferences());
+                    Main.panel.statusArea.quickSettings.addExternalIndicator(this._hwIndicator);
+                }
+            } catch (_err) {
+                this._hwIndicator = null;
+            }
         }
 
         disable() {
+            if (this._hwIndicator) {
+                this._hwIndicator.destroy();
+                this._hwIndicator = null;
+            }
             for (const [win, entry] of this._tracked.entries()) {
                 for (const id of entry.signalIds)
                     win.disconnect(id);
@@ -1392,6 +1542,44 @@ let
     Exec=/usr/bin/waycompose-macos-apps-manager
     Icon=utilities-system-monitor
     Categories=System;Utility;
+    EOF
+    mkdir -p "$out/usr/share/waycompose/hw-settings"
+    cp -r ${../../crates/wc-hl-container/assets/waycompose-hw-settings}/* "$out/usr/share/waycompose/hw-settings/"
+    cat > "$out/usr/bin/waycompose-macos-hw-settings" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    export WC_LOCALES_DIR="/usr/share/waycompose/locales"
+    exec ${guestApps.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-macos-hw-settings"
+    cat > "$out/usr/share/waycompose/applications/waycompose-macos-hw-settings.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=macOS Hardware Settings
+    Name[ar]=إعدادات عتاد macOS
+    Name[cs]=Nastavení hardwaru macOS
+    Name[de]=macOS-Hardwareeinstellungen
+    Name[es]=Ajustes de hardware de macOS
+    Name[fr]=Paramètres matériel macOS
+    Name[hi]=macOS हार्डवेयर सेटिंग्स
+    Name[it]=Impostazioni hardware macOS
+    Name[ja]=macOS ハードウェア設定
+    Name[ko]=macOS 하드웨어 설정
+    Name[nl]=macOS-hardware-instellingen
+    Name[pl]=Ustawienia sprzętu macOS
+    Name[pt_BR]=Configurações de hardware do macOS
+    Name[ru]=Настройки оборудования macOS
+    Name[sv]=macOS-hårdvaruinställningar
+    Name[th]=การตั้งค่าฮาร์ดแวร์ macOS
+    Name[tr]=macOS Donanım Ayarları
+    Name[uk]=Налаштування обладнання macOS
+    Name[vi]=Cài đặt phần cứng macOS
+    Name[zh_CN]=macOS 硬件设置
+    Name[zh_TW]=macOS 硬體設定
+    Comment=Configure Apple True Tone, Night Shift, Auto-Brightness, and Keyboard Backlight
+    Exec=/usr/bin/waycompose-macos-hw-settings
+    Icon=preferences-desktop-display
+    Categories=Settings;HardwareSettings;System;
+    Keywords=macos;waycompose;apple;true tone;night shift;auto-brightness;keyboard backlight;
     EOF
     cat > "$out/usr/share/waycompose/applications/waycompose-touchid-demo.desktop" <<'EOF'
     [Desktop Entry]

@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "KPackage/GenericQML",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Waycompose"
+            }
+        ],
+        "Description": "Configure Apple True Tone, Night Shift, Auto-Brightness, and Keyboard Backlight",
+        "Icon": "preferences-desktop-display",
+        "Id": "kcm_waycompose_macos",
+        "Name": "macOS Hardware (Waycompose)",
+        "Version": "1.0"
+    },
+    "X-KDE-Keywords": "macos,waycompose,apple,true tone,night shift,auto-brightness,keyboard backlight,display",
+    "X-KDE-System-Settings-Parent-Category": "hardware",
+    "X-KDE-Weight": 25
+}

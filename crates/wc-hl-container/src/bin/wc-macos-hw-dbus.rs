@@ -25,6 +25,8 @@ const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 const UPOWER_IFACE: &str = "org.freedesktop.UPower";
 const UPOWER_DISPLAY_DEVICE_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 const UPOWER_DEVICE_IFACE: &str = "org.freedesktop.UPower.Device";
+const UPOWER_KBD_BACKLIGHT_PATH: &str = "/org/freedesktop/UPower/KbdBacklight";
+const UPOWER_KBD_BACKLIGHT_IFACE: &str = "org.freedesktop.UPower.KbdBacklight";
 
 const UDISKS2_SERVICE: &str = "org.freedesktop.UDisks2";
 const UDISKS2_PATH: &str = "/org/freedesktop/UDisks2";
@@ -125,6 +127,86 @@ const UPOWER_ROOT_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedeskto
 </node>
 "#;
 
+const UPOWER_ROOT_INTROSPECT_WITH_KBD_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg type="s" name="machine_uuid" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg type="s" name="xml_data" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg type="s" name="interface_name" direction="in"/>
+      <arg type="s" name="property_name" direction="in"/>
+      <arg type="v" name="value" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg type="s" name="interface_name" direction="in"/>
+      <arg type="a{sv}" name="properties" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.UPower">
+    <method name="EnumerateDevices">
+      <arg type="ao" name="devices" direction="out"/>
+    </method>
+    <method name="GetDisplayDevice">
+      <arg type="o" name="device" direction="out"/>
+    </method>
+    <method name="GetCriticalAction">
+      <arg type="s" name="action" direction="out"/>
+    </method>
+    <property type="s" name="DaemonVersion" access="read"/>
+    <property type="b" name="OnBattery" access="read"/>
+    <property type="b" name="LidIsClosed" access="read"/>
+    <property type="b" name="LidIsPresent" access="read"/>
+  </interface>
+  <node name="devices"/>
+  <node name="KbdBacklight"/>
+</node>
+"#;
+
+const UPOWER_KBD_BACKLIGHT_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+    <method name="GetMachineId">
+      <arg type="s" name="machine_uuid" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg type="s" name="xml_data" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.UPower.KbdBacklight">
+    <method name="GetMaxBrightness">
+      <arg type="i" name="value" direction="out"/>
+    </method>
+    <method name="GetBrightness">
+      <arg type="i" name="value" direction="out"/>
+    </method>
+    <method name="SetBrightness">
+      <arg type="i" name="value" direction="in"/>
+    </method>
+    <signal name="BrightnessChanged">
+      <arg type="i" name="value"/>
+    </signal>
+    <signal name="BrightnessChangedWithSource">
+      <arg type="i" name="value"/>
+      <arg type="s" name="source"/>
+    </signal>
+  </interface>
+</node>
+"#;
+
 const UPOWER_DEVICE_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>
@@ -214,19 +296,41 @@ const UDISKS2_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//D
 </node>
 "#;
 
-struct UpowerStubService {
+struct UpowerStubService<H: br::AppleHardwareBackend> {
+    hardware: Arc<H>,
     next_serial: u32,
 }
 
-impl UpowerStubService {
-    fn new() -> Self {
-        Self { next_serial: 1 }
+impl<H: br::AppleHardwareBackend> UpowerStubService<H> {
+    fn new(hardware: Arc<H>) -> Self {
+        Self {
+            hardware,
+            next_serial: 1,
+        }
     }
 
     fn alloc_serial(&mut self) -> u32 {
         let s = self.next_serial;
         self.next_serial = self.next_serial.wrapping_add(1).max(1);
         s
+    }
+
+    fn kbd_backlight_signal(&mut self, member: &str, signature: &str, body: Vec<u8>) -> nm::DbusMessage {
+        nm::DbusMessage {
+            endian: nm::DbusEndian::Little,
+            msg_type: nm::MSG_TYPE_SIGNAL,
+            flags: 0,
+            serial: self.alloc_serial(),
+            path: Some(UPOWER_KBD_BACKLIGHT_PATH.to_string()),
+            interface: Some(UPOWER_KBD_BACKLIGHT_IFACE.to_string()),
+            member: Some(member.to_string()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: None,
+            signature: Some(signature.to_string()),
+            body,
+        }
     }
 
     fn put_manager_prop(w: &mut nm::DbusWriter, prop: &str) -> bool {
@@ -307,9 +411,19 @@ impl UpowerStubService {
                 dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
             }
             (nm::DBUS_INTROSPECT_IFACE, "Introspect") => {
+                let kbd_supported = self.hardware.capabilities().kbd_backlight_supported;
                 let xml = match path {
-                    UPOWER_PATH => UPOWER_ROOT_INTROSPECT_XML,
+                    UPOWER_PATH => {
+                        if kbd_supported {
+                            UPOWER_ROOT_INTROSPECT_WITH_KBD_XML
+                        } else {
+                            UPOWER_ROOT_INTROSPECT_XML
+                        }
+                    }
                     UPOWER_DISPLAY_DEVICE_PATH => UPOWER_DEVICE_INTROSPECT_XML,
+                    UPOWER_KBD_BACKLIGHT_PATH if kbd_supported => {
+                        UPOWER_KBD_BACKLIGHT_INTROSPECT_XML
+                    }
                     "/" => "<node><node name=\"org\"/></node>\n",
                     "/org" => "<node><node name=\"freedesktop\"/></node>\n",
                     "/org/freedesktop" => "<node><node name=\"UPower\"/></node>\n",
@@ -321,6 +435,86 @@ impl UpowerStubService {
                 let mut w = nm::DbusWriter::new_le();
                 w.put_str(xml);
                 dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            (UPOWER_KBD_BACKLIGHT_IFACE | "", "GetMaxBrightness")
+                if path == UPOWER_KBD_BACKLIGHT_PATH =>
+            {
+                if !self.hardware.capabilities().kbd_backlight_supported {
+                    dbus_error_reply(
+                        serial,
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.NotSupported",
+                        "Keyboard backlight is not available on this host",
+                    )
+                } else {
+                    let mut w = nm::DbusWriter::new_le();
+                    w.put_u32(br::KBD_BACKLIGHT_MAX_STEPS as u32);
+                    dbus_method_return(serial, msg.serial, dest, Some("i"), w.finish())
+                }
+            }
+            (UPOWER_KBD_BACKLIGHT_IFACE | "", "GetBrightness")
+                if path == UPOWER_KBD_BACKLIGHT_PATH =>
+            {
+                match self.hardware.get_keyboard_backlight() {
+                    Ok(Some(level)) => {
+                        let steps = br::kbd_float_to_steps(level, br::KBD_BACKLIGHT_MAX_STEPS);
+                        let mut w = nm::DbusWriter::new_le();
+                        w.put_u32(steps as u32);
+                        dbus_method_return(serial, msg.serial, dest, Some("i"), w.finish())
+                    }
+                    Ok(None) => dbus_error_reply(
+                        serial,
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.NotSupported",
+                        "Keyboard backlight is not available on this host",
+                    ),
+                    Err(err) => dbus_error_reply(
+                        serial,
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.Failed",
+                        &err.to_string(),
+                    ),
+                }
+            }
+            (UPOWER_KBD_BACKLIGHT_IFACE | "", "SetBrightness")
+                if path == UPOWER_KBD_BACKLIGHT_PATH =>
+            {
+                let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+                let requested = r.get_u32()? as i32;
+                let level = br::kbd_steps_to_float(requested, br::KBD_BACKLIGHT_MAX_STEPS);
+                match self.hardware.set_keyboard_backlight(level) {
+                    Ok(effective) => {
+                        let steps = br::kbd_float_to_steps(effective, br::KBD_BACKLIGHT_MAX_STEPS);
+                        let ret = dbus_method_return(serial, msg.serial, dest, None, Vec::new());
+                        let mut sig1_w = nm::DbusWriter::new_le();
+                        sig1_w.put_u32(steps as u32);
+                        let sig1 = self.kbd_backlight_signal(
+                            "BrightnessChanged",
+                            "i",
+                            sig1_w.finish(),
+                        );
+                        let mut sig2_w = nm::DbusWriter::new_le();
+                        sig2_w.put_u32(steps as u32);
+                        sig2_w.put_str("external");
+                        let sig2 = self.kbd_backlight_signal(
+                            "BrightnessChangedWithSource",
+                            "is",
+                            sig2_w.finish(),
+                        );
+                        return Ok(vec![ret.encode(), sig1.encode(), sig2.encode()]);
+                    }
+                    Err(err) => {
+                        let code = if err.kind() == io::ErrorKind::Unsupported {
+                            "org.freedesktop.DBus.Error.NotSupported"
+                        } else {
+                            "org.freedesktop.DBus.Error.Failed"
+                        };
+                        dbus_error_reply(serial, msg.serial, dest, code, &err.to_string())
+                    }
+                }
             }
             (UPOWER_IFACE, "EnumerateDevices") if path == UPOWER_PATH => {
                 let mut w = nm::DbusWriter::new_le();
@@ -761,6 +955,7 @@ enum ServiceSlot {
     Login1Mirror,
     Upower,
     Udisks2,
+    Hardware,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -771,6 +966,7 @@ fn serve<
     L: loc::LocationBackend,
     D: br::BrightnessBackend,
     S: br::sleep::SleepInhibitBackend,
+    H: br::AppleHardwareBackend,
 >(
     wifi_sock: Option<UnixStream>,
     bt_sock: Option<UnixStream>,
@@ -780,12 +976,14 @@ fn serve<
     login1_mirror_sock: Option<(UnixStream, String)>,
     upower_sock: Option<UnixStream>,
     udisks2_sock: Option<UnixStream>,
+    hw_sock: Option<UnixStream>,
     wifi: Arc<W>,
     bluetooth: Arc<B>,
     fingerprint: Arc<F>,
     location: Arc<L>,
     brightness: Arc<D>,
     sleep: Arc<S>,
+    hardware: Arc<H>,
 ) -> io::Result<()> {
     let (wake_rx, wake_tx_base) = UnixStream::pair()?;
     wake_rx.set_nonblocking(true)?;
@@ -798,15 +996,16 @@ fn serve<
     let loc_events: Arc<Mutex<VecDeque<loc::LocationEvent>>> =
         Arc::new(Mutex::new(VecDeque::new()));
 
-    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(8);
+    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(9);
     let mut network: Option<nm::NetworkManagerService<W>> = None;
     let mut bluez: Option<bt::BluezService<B>> = None;
     let mut fprintd: Option<fp::FprintdService<F>> = None;
     let mut geoclue: Option<loc::GeoClue2Service<L>> = None;
     let mut login1: Option<br::BrightnessService<D, S>> = None;
     let mut login1_mirror: Option<br::sleep::Login1InhibitMirror<S>> = None;
-    let mut upower: Option<UpowerStubService> = None;
+    let mut upower: Option<UpowerStubService<H>> = None;
     let mut udisks2: Option<Udisks2StubService> = None;
+    let mut hardware_svc: Option<br::HardwareDisplayService<H>> = None;
     let mut mirror_next_serial: u32 = 100;
     let mut mirror_pending_refresh_serial: Option<u32> = None;
 
@@ -907,13 +1106,18 @@ fn serve<
     }
 
     if let Some(sock) = upower_sock {
-        upower = Some(UpowerStubService::new());
+        upower = Some(UpowerStubService::new(Arc::clone(&hardware)));
         active_sockets.push((ServiceSlot::Upower, sock));
     }
 
     if let Some(sock) = udisks2_sock {
         udisks2 = Some(Udisks2StubService::new());
         active_sockets.push((ServiceSlot::Udisks2, sock));
+    }
+
+    if let Some(sock) = hw_sock {
+        hardware_svc = Some(br::HardwareDisplayService::new(hardware));
+        active_sockets.push((ServiceSlot::Hardware, sock));
     }
 
     drop(wake_tx_base);
@@ -1183,6 +1387,10 @@ fn serve<
                     None => Ok(Vec::new()),
                 },
                 ServiceSlot::Udisks2 => match udisks2.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Hardware => match hardware_svc.as_mut() {
                     Some(svc) => svc.handle_raw(&raw),
                     None => Ok(Vec::new()),
                 },
@@ -1507,7 +1715,7 @@ fn main() -> io::Result<()> {
     };
 
     #[cfg(target_os = "macos")]
-    let (wifi_base, bt_base, fingerprint, loc_base, brightness, sleep) = (
+    let (wifi_base, bt_base, fingerprint, loc_base, brightness, sleep, hardware) = (
         Arc::new(
             nm::macos::MacOsWifiBackend::new().map_err(|e| io::Error::other(format!("{e:?}")))?,
         ),
@@ -1519,15 +1727,17 @@ fn main() -> io::Result<()> {
         Arc::new(loc::macos::MacOsLocationBackend::new()),
         Arc::new(br::macos::MacOsBrightnessBackend::new()),
         Arc::new(br::sleep::macos::MacOsSleepInhibitBackend::new()),
+        Arc::new(br::macos::MacOsCoreBrightnessBackend::new()),
     );
     #[cfg(not(target_os = "macos"))]
-    let (wifi_base, bt_base, fingerprint, loc_base, brightness, sleep) = (
+    let (wifi_base, bt_base, fingerprint, loc_base, brightness, sleep, hardware) = (
         Arc::new(nm::MockWifiBackend::with_sample_environment()),
         Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
         Arc::new(fp::MockFingerprintBackend::new_touch_id()),
         Arc::new(loc::MockLocationBackend::with_sample_fix()),
         Arc::new(br::MockBrightnessBackend::default()),
         Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+        Arc::new(br::MockAppleHardwareBackend::new()),
     );
 
     let wifi = Arc::new(sidecar::SidecarWifiBackend::new(
@@ -1641,6 +1851,16 @@ fn main() -> io::Result<()> {
             None
         }
     };
+    let hw_sock = match register(path, br::HARDWARE_DBUS_SERVICE) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                br::HARDWARE_DBUS_SERVICE
+            );
+            None
+        }
+    };
 
     if wifi_sock.is_none()
         && bt_sock.is_none()
@@ -1650,6 +1870,7 @@ fn main() -> io::Result<()> {
         && login1_mirror_sock.is_none()
         && upower_sock.is_none()
         && udisks2_sock.is_none()
+        && hw_sock.is_none()
     {
         return Err(io::Error::other(
             "wc-macos-hw-dbus: failed to acquire any system D-Bus name",
@@ -1667,12 +1888,14 @@ fn main() -> io::Result<()> {
         login1_mirror_sock,
         upower_sock,
         udisks2_sock,
+        hw_sock,
         wifi,
         bluetooth,
         fingerprint,
         location,
         brightness,
         sleep,
+        hardware,
     )
 }
 
@@ -1760,12 +1983,14 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
                 brightness_bg,
                 Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
             )
         });
         for (path, iface, member, expected) in [
@@ -1922,12 +2147,14 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 wifi_bg,
                 bt_bg,
                 fp_bg,
                 loc_bg,
                 Arc::new(br::MockBrightnessBackend::default()),
                 Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
             )
         });
 
@@ -2131,12 +2358,14 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
                 Arc::new(br::MockBrightnessBackend::default()),
                 Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
             )
         });
         let ping = nm::DbusMessage::method_call(
@@ -2172,12 +2401,14 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
                 Arc::new(br::MockBrightnessBackend::default()),
                 Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
             )
         });
 
@@ -2413,12 +2644,14 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
                 Arc::new(br::MockBrightnessBackend::default()),
                 sleep_bg,
+                Arc::new(br::MockAppleHardwareBackend::new()),
             )
         });
 
@@ -2492,12 +2725,14 @@ mod tests {
                 Some((mirror_server, "sleep".to_string())),
                 None,
                 None,
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
                 Arc::new(br::MockBrightnessBackend::default()),
                 sleep_bg,
+                Arc::new(br::MockAppleHardwareBackend::new()),
             )
         });
 
@@ -2550,12 +2785,14 @@ mod tests {
                 None,
                 Some(upower_server),
                 Some(udisks2_server),
+                None,
                 Arc::new(nm::MockWifiBackend::with_sample_environment()),
                 Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
                 Arc::new(fp::MockFingerprintBackend::new_touch_id()),
                 Arc::new(loc::MockLocationBackend::with_sample_fix()),
                 Arc::new(br::MockBrightnessBackend::default()),
                 Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
             )
         });
 
@@ -2626,6 +2863,193 @@ mod tests {
         );
 
         drop(udisks2_client);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn hardware_display_and_upower_kbd_backlight_roundtrip() -> io::Result<()> {
+        let (mut upower_client, upower_server) = UnixStream::pair()?;
+        let (mut hw_client, hw_server) = UnixStream::pair()?;
+        for socket in [&upower_client, &hw_client] {
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        }
+        let hw_backend = Arc::new(br::MockAppleHardwareBackend::new().with_sole_wm(true));
+        let hw_bg = Arc::clone(&hw_backend);
+        let worker = thread::spawn(move || {
+            serve(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(upower_server),
+                None,
+                Some(hw_server),
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                hw_bg,
+            )
+        });
+
+        // 1. UPower.KbdBacklight GetMaxBrightness() -> 100 and GetBrightness() -> 40
+        let max_call = nm::DbusMessage::method_call(
+            1,
+            UPOWER_KBD_BACKLIGHT_PATH,
+            UPOWER_KBD_BACKLIGHT_IFACE,
+            "GetMaxBrightness",
+            None,
+            vec![],
+        );
+        upower_client.write_all(&max_call.encode())?;
+        let max_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(max_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(max_reply.signature.as_deref(), Some("i"));
+        assert_eq!(
+            nm::DbusReader::new(&max_reply.body, max_reply.endian).get_u32()? as i32,
+            br::KBD_BACKLIGHT_MAX_STEPS
+        );
+
+        let get_call = nm::DbusMessage::method_call(
+            2,
+            UPOWER_KBD_BACKLIGHT_PATH,
+            UPOWER_KBD_BACKLIGHT_IFACE,
+            "GetBrightness",
+            None,
+            vec![],
+        );
+        upower_client.write_all(&get_call.encode())?;
+        let get_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(
+            nm::DbusReader::new(&get_reply.body, get_reply.endian).get_u32()? as i32,
+            40
+        );
+
+        // 2. UPower.KbdBacklight SetBrightness(85) updates shared backend and emits signals
+        let mut set_w = nm::DbusWriter::new_le();
+        set_w.put_u32(85u32);
+        let set_call = nm::DbusMessage::method_call(
+            3,
+            UPOWER_KBD_BACKLIGHT_PATH,
+            UPOWER_KBD_BACKLIGHT_IFACE,
+            "SetBrightness",
+            Some("i"),
+            set_w.finish(),
+        );
+        upower_client.write_all(&set_call.encode())?;
+        let set_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(set_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        let sig1 = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(sig1.msg_type, nm::MSG_TYPE_SIGNAL);
+        assert_eq!(sig1.member.as_deref(), Some("BrightnessChanged"));
+        assert_eq!(
+            nm::DbusReader::new(&sig1.body, sig1.endian).get_u32()? as i32,
+            85
+        );
+        let sig2 = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(sig2.msg_type, nm::MSG_TYPE_SIGNAL);
+        assert_eq!(sig2.member.as_deref(), Some("BrightnessChangedWithSource"));
+
+        // 3. org.waycompose.Hardware.Display reflects updated 0.85 keyboard backlight
+        let caps_call = nm::DbusMessage::method_call(
+            4,
+            br::HARDWARE_DBUS_PATH,
+            br::HARDWARE_DISPLAY_IFACE,
+            "GetHardwareCapabilities",
+            None,
+            vec![],
+        );
+        hw_client.write_all(&caps_call.encode())?;
+        let caps_reply = nm::DbusMessage::decode(&frame(&hw_client)?)?;
+        let caps_json = nm::DbusReader::new(&caps_reply.body, caps_reply.endian).get_str()?;
+        assert!(
+            caps_json.contains("\"kbd_backlight_level\":0.8500"),
+            "unexpected caps json: {caps_json}"
+        );
+        assert!(caps_json.contains("\"display_config_scope\":\"permanent\""));
+
+        // 4. SetNightShift via org.waycompose.Hardware.Display
+        let mut ns_w = nm::DbusWriter::new_le();
+        ns_w.put_bool(true);
+        ns_w.put_f64(0.65);
+        let ns_call = nm::DbusMessage::method_call(
+            5,
+            br::HARDWARE_DBUS_PATH,
+            br::HARDWARE_DISPLAY_IFACE,
+            "SetNightShift",
+            Some("bd"),
+            ns_w.finish(),
+        );
+        hw_client.write_all(&ns_call.encode())?;
+        let ns_reply = nm::DbusMessage::decode(&frame(&hw_client)?)?;
+        assert_eq!(ns_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert!(nm::DbusReader::new(&ns_reply.body, ns_reply.endian).get_bool()?);
+        let ns_sig = nm::DbusMessage::decode(&frame(&hw_client)?)?;
+        assert_eq!(ns_sig.member.as_deref(), Some("PropertiesChanged"));
+
+        drop(hw_client);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn upower_kbd_backlight_unavailable_returns_not_supported() -> io::Result<()> {
+        let (mut upower_client, upower_server) = UnixStream::pair()?;
+        upower_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let worker = thread::spawn(move || {
+            serve(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(upower_server),
+                None,
+                None,
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::unavailable()),
+            )
+        });
+
+        let intro_call = nm::DbusMessage::method_call(
+            1,
+            UPOWER_PATH,
+            nm::DBUS_INTROSPECT_IFACE,
+            "Introspect",
+            None,
+            vec![],
+        );
+        upower_client.write_all(&intro_call.encode())?;
+        let intro_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        let xml = nm::DbusReader::new(&intro_reply.body, intro_reply.endian).get_str()?;
+        assert!(!xml.contains("KbdBacklight"));
+
+        let get_call = nm::DbusMessage::method_call(
+            2,
+            UPOWER_KBD_BACKLIGHT_PATH,
+            UPOWER_KBD_BACKLIGHT_IFACE,
+            "GetBrightness",
+            None,
+            vec![],
+        );
+        upower_client.write_all(&get_call.encode())?;
+        let get_reply = nm::DbusMessage::decode(&frame(&upower_client)?)?;
+        assert_eq!(get_reply.msg_type, nm::MSG_TYPE_ERROR);
+        assert_eq!(
+            get_reply.error_name.as_deref(),
+            Some("org.freedesktop.DBus.Error.NotSupported")
+        );
+
+        drop(upower_client);
         worker.join().unwrap()
     }
 }

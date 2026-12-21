@@ -500,6 +500,7 @@ let
         <allow send_destination="org.freedesktop.GeoClue2"/>
         <allow send_destination="org.freedesktop.login1"/>
         <allow send_destination="org.freedesktop.systemd1"/>
+        <allow send_destination="org.waycompose.Hardware"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
         <allow send_requested_reply="true" send_type="error"/>
@@ -514,6 +515,7 @@ let
         <allow own="org.freedesktop.GeoClue2"/>
         <allow own="org.freedesktop.login1"/>
         <allow own="org.freedesktop.systemd1"/>
+        <allow own="org.waycompose.Hardware"/>
         <allow send_type="method_call"/>
       </policy>
     </busconfig>
@@ -909,6 +911,52 @@ let
     Exec=/usr/bin/waycompose-macos-apps-manager
     Icon=utilities-system-monitor
     Categories=System;Utility;
+    EOF
+    mkdir -p "$out/usr/share/waycompose/hw-settings" \
+      "$out/usr/share/waycompose/plasma/systemsettings/externalmodules" \
+      "$out/usr/share/plasma/systemsettings/externalmodules"
+    cp -r ${../../crates/wc-hl-container/assets/waycompose-hw-settings}/* "$out/usr/share/waycompose/hw-settings/"
+    cat > "$out/usr/bin/waycompose-macos-hw-settings" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    export WC_LOCALES_DIR="/usr/share/waycompose/locales"
+    export PYTHONPATH="${guestApps.python3Packages.pyqt6}/${guestApps.python3.sitePackages}:${guestApps.python3Packages.pyqt6-sip}/${guestApps.python3.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+    exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-macos-hw-settings"
+    # Official Plasma 6 System Settings external module (unmodified systemsettings).
+    cp ${../../crates/wc-hl-container/assets/waycompose-hw-settings/kcm_waycompose_macos/kcm_waycompose_macos.desktop} \
+      "$out/usr/share/waycompose/plasma/systemsettings/externalmodules/kcm_waycompose_macos.desktop"
+    cp ${../../crates/wc-hl-container/assets/waycompose-hw-settings/kcm_waycompose_macos/kcm_waycompose_macos.desktop} \
+      "$out/usr/share/plasma/systemsettings/externalmodules/kcm_waycompose_macos.desktop"
+    cat > "$out/usr/share/waycompose/applications/waycompose-macos-hw-settings.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=macOS Hardware Settings
+    Name[ar]=إعدادات عتاد macOS
+    Name[cs]=Nastavení hardwaru macOS
+    Name[de]=macOS-Hardwareeinstellungen
+    Name[es]=Ajustes de hardware de macOS
+    Name[fr]=Paramètres matériel macOS
+    Name[hi]=macOS हार्डवेयर सेटिंग्स
+    Name[it]=Impostazioni hardware macOS
+    Name[ja]=macOS ハードウェア設定
+    Name[ko]=macOS 하드웨어 설정
+    Name[nl]=macOS-hardware-instellingen
+    Name[pl]=Ustawienia sprzętu macOS
+    Name[pt_BR]=Configurações de hardware do macOS
+    Name[ru]=Настройки оборудования macOS
+    Name[sv]=macOS-hårdvaruinställningar
+    Name[th]=การตั้งค่าฮาร์ดแวร์ macOS
+    Name[tr]=macOS Donanım Ayarları
+    Name[uk]=Налаштування обладнання macOS
+    Name[vi]=Cài đặt phần cứng macOS
+    Name[zh_CN]=macOS 硬件设置
+    Name[zh_TW]=macOS 硬體設定
+    Comment=Configure Apple True Tone, Night Shift, Auto-Brightness, and Keyboard Backlight
+    Exec=/usr/bin/waycompose-macos-hw-settings
+    Icon=preferences-desktop-display
+    Categories=Settings;HardwareSettings;System;
+    Keywords=macos;waycompose;apple;true tone;night shift;auto-brightness;keyboard backlight;
     EOF
     cat > "$out/usr/share/waycompose/applications/waycompose-touchid-demo.desktop" <<'EOF'
     [Desktop Entry]
@@ -3845,6 +3893,192 @@ EOF
       set -euo pipefail
       export HL_NET_ANDROID_ETH0=1
       ulimit -n 10240 2>/dev/null || ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
+
+      orig_args=("$@")
+
+      normalize_bool() {
+        case "''${1:-0}" in
+          1|true|TRUE|yes|YES|on|ON) echo 1 ;;
+          0|false|FALSE|no|NO|off|OFF|"") echo 0 ;;
+          *)
+            echo "darwin-subsystem-linux-lepton: invalid boolean value '$1'" >&2
+            exit 2
+            ;;
+        esac
+      }
+
+      validate_positive_int() {
+        local name="$1" val="$2"
+        if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
+          echo "darwin-subsystem-linux-lepton: $name must be a positive integer (got '$val')" >&2
+          exit 2
+        fi
+      }
+
+      print_usage() {
+        cat <<'EOF'
+      Usage:
+        darwin-subsystem-linux-lepton [OPTIONS] [-- INIT_ARGS...]
+        darwin-subsystem-linux-lepton-multiwindow [OPTIONS] [-- INIT_ARGS...]
+        darwin-subsystem-linux-lepton shell [CMD...]
+        darwin-subsystem-linux-lepton apps [--third-party|-3 | --all|-a]
+        darwin-subsystem-linux-lepton launch [--freeform|--fullscreen] <package|package/activity>
+        darwin-subsystem-linux-lepton rotate [toggle|portrait|landscape|0|1|2|3|auto|free]
+
+      Startup options:
+        --multi-windows, --multi-window   Enable per-app multi-window freeform mode (LEPTON_MULTI_WINDOWS=1)
+        --single-window                   Use single-window desktop mode (LEPTON_MULTI_WINDOWS=0, default)
+        --show-launcher                   Keep Launcher3 visible in multi-window mode (LEPTON_SHOW_LAUNCHER=1)
+        --hide-launcher                   Blacklist Launcher3 in multi-window mode (default)
+        --portrait                        Start in portrait orientation (500x800 single-window, 900x1440 multi-window)
+        --landscape                       Start in landscape orientation (800x500 single-window, 1440x900 multi-window)
+        --rotate <mode>                   Initial orientation or rotation (0|1|2|3|portrait|landscape|auto)
+        --width <px>                      Override persist.waydroid.width (LEPTON_WIDTH)
+        --height <px>                     Override persist.waydroid.height (LEPTON_HEIGHT)
+        -h, --help                        Show this help message
+      EOF
+      }
+
+      multi_windows=$(normalize_bool "''${LEPTON_MULTI_WINDOWS:-0}")
+      show_launcher=$(normalize_bool "''${LEPTON_SHOW_LAUNCHER:-0}")
+      auto_rotate=$(normalize_bool "''${LEPTON_AUTO_ROTATE:-1}")
+      orientation="''${LEPTON_ORIENTATION:-}"
+      rotate_arg="''${LEPTON_ROTATION:-}"
+      width_override="''${LEPTON_WIDTH:-}"
+      height_override="''${LEPTON_HEIGHT:-}"
+
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --multi-windows|--multi-window)
+            multi_windows=1
+            shift
+            ;;
+          --single-window)
+            multi_windows=0
+            shift
+            ;;
+          --show-launcher)
+            show_launcher=1
+            shift
+            ;;
+          --hide-launcher)
+            show_launcher=0
+            shift
+            ;;
+          --portrait)
+            orientation=portrait
+            shift
+            ;;
+          --landscape)
+            orientation=landscape
+            shift
+            ;;
+          --rotate)
+            [[ $# -ge 2 ]] || { echo "darwin-subsystem-linux-lepton: --rotate requires an argument" >&2; exit 2; }
+            rotate_arg="$2"
+            shift 2
+            ;;
+          --rotate=*)
+            rotate_arg="''${1#*=}"
+            shift
+            ;;
+          --width)
+            [[ $# -ge 2 ]] || { echo "darwin-subsystem-linux-lepton: --width requires an argument" >&2; exit 2; }
+            width_override="$2"
+            shift 2
+            ;;
+          --width=*)
+            width_override="''${1#*=}"
+            shift
+            ;;
+          --height)
+            [[ $# -ge 2 ]] || { echo "darwin-subsystem-linux-lepton: --height requires an argument" >&2; exit 2; }
+            height_override="$2"
+            shift 2
+            ;;
+          --height=*)
+            height_override="''${1#*=}"
+            shift
+            ;;
+          -h|--help)
+            print_usage
+            exit 0
+            ;;
+          --)
+            shift
+            break
+            ;;
+          -*)
+            echo "darwin-subsystem-linux-lepton: unknown option '$1' (try --help)" >&2
+            exit 2
+            ;;
+          *)
+            break
+            ;;
+        esac
+      done
+
+      if [[ "''${1:-}" == "help" ]]; then
+        print_usage
+        exit 0
+      fi
+
+      init_rotation=""
+      case "$rotate_arg" in
+        "") ;;
+        0|1|2|3)
+          init_rotation="$rotate_arg"
+          auto_rotate=0
+          ;;
+        portrait)
+          orientation=portrait
+          ;;
+        landscape)
+          orientation=landscape
+          ;;
+        auto|free)
+          init_rotation=""
+          auto_rotate=1
+          ;;
+        *)
+          echo "darwin-subsystem-linux-lepton: invalid --rotate value '$rotate_arg' (expected 0|1|2|3|portrait|landscape|auto)" >&2
+          exit 2
+          ;;
+      esac
+
+      if [[ "$multi_windows" == "1" ]]; then
+        default_w=1440
+        default_h=900
+      else
+        default_w=800
+        default_h=500
+      fi
+      android_width="''${width_override:-$default_w}"
+      android_height="''${height_override:-$default_h}"
+      validate_positive_int "width" "$android_width"
+      validate_positive_int "height" "$android_height"
+      case "$orientation" in
+        "") ;;
+        portrait)
+          if (( android_width > android_height )); then
+            tmp_dim="$android_width"
+            android_width="$android_height"
+            android_height="$tmp_dim"
+          fi
+          ;;
+        landscape)
+          if (( android_height > android_width )); then
+            tmp_dim="$android_width"
+            android_width="$android_height"
+            android_height="$tmp_dim"
+          fi
+          ;;
+        *)
+          echo "darwin-subsystem-linux-lepton: invalid orientation '$orientation' (expected portrait or landscape)" >&2
+          exit 2
+          ;;
+      esac
+
       uid=$(id -u)
       session="$HOME/Library/Caches/waycompose/session-$uid"
       android_base="''${HL_ANDROID_DIR:-$HOME/Library/Caches/waycompose/android-arm64}"
@@ -3902,8 +4136,7 @@ EOF
 
       ${androidVulkanSetup}
 
-      if [[ "''${1:-}" == "shell" ]]; then
-        shift
+      prepare_running_container_env() {
         [[ -S "$mgr_sock" && -S "$work/dev/socket/property_service" ]] || {
           echo "darwin-subsystem-linux-lepton: container not ready (missing $mgr_sock or $work/dev/socket/property_service)" >&2
           exit 1
@@ -3913,11 +4146,200 @@ EOF
         export HL_VIRTUAL_ROOT=1
         export HL_BINFMT_ARM32="''${HL_BINFMT_ARM32-qemu:${arm32Qemu}/bin/qemu-arm}"
         export PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin
+      }
+
+      if [[ "''${1:-}" == "shell" ]]; then
+        shift
+        prepare_running_container_env
         if [[ $# -eq 0 ]]; then
           exec ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh"
         else
           exec ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c "$*"
         fi
+      fi
+
+      if [[ "''${1:-}" == "apps" ]]; then
+        shift
+        apps_mode="launcher"
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            -3|--third-party)
+              apps_mode="third-party"
+              shift
+              ;;
+            -a|--all)
+              apps_mode="all"
+              shift
+              ;;
+            -h|--help)
+              echo "Usage: darwin-subsystem-linux-lepton apps [--third-party|-3 | --all|-a]"
+              exit 0
+              ;;
+            *)
+              echo "darwin-subsystem-linux-lepton apps: unknown argument '$1'" >&2
+              exit 2
+              ;;
+          esac
+        done
+        prepare_running_container_env
+        exec ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+          mode="$1"
+          case "$mode" in
+            all)
+              pm list packages | tr -d "\r" | sed "s/^package://" | sort
+              ;;
+            third-party)
+              for pkg in $(pm list packages -3 | tr -d "\r" | sed "s/^package://" | sort); do
+                comp=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$pkg" 2>/dev/null | tr -d "\r" | grep "/" | tail -n 1 || true)
+                if [ -n "$comp" ]; then
+                  printf "%s\t%s\n" "$pkg" "$comp"
+                else
+                  printf "%s\n" "$pkg"
+                fi
+              done
+              ;;
+            *)
+              out=$(cmd package query-activities --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null | tr -d "\r" | grep "/" | sort -u || true)
+              if [ -n "$out" ]; then
+                printf "%s\n" "$out"
+              else
+                for pkg in $(pm list packages -3 | tr -d "\r" | sed "s/^package://" | sort); do
+                  comp=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$pkg" 2>/dev/null | tr -d "\r" | grep "/" | tail -n 1 || true)
+                  [ -n "$comp" ] && printf "%s\n" "$comp" || printf "%s\n" "$pkg"
+                done
+              fi
+              ;;
+          esac
+        ' _ "$apps_mode"
+      fi
+
+      if [[ "''${1:-}" == "launch" ]]; then
+        shift
+        window_mode="auto"
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --freeform)
+              window_mode="freeform"
+              shift
+              ;;
+            --fullscreen)
+              window_mode="fullscreen"
+              shift
+              ;;
+            -h|--help)
+              echo "Usage: darwin-subsystem-linux-lepton launch [--freeform|--fullscreen] <package|package/activity>"
+              exit 0
+              ;;
+            --)
+              shift
+              break
+              ;;
+            -*)
+              echo "darwin-subsystem-linux-lepton launch: unknown option '$1'" >&2
+              exit 2
+              ;;
+            *)
+              break
+              ;;
+          esac
+        done
+        if [[ $# -lt 1 ]]; then
+          echo "Usage: darwin-subsystem-linux-lepton launch [--freeform|--fullscreen] <package|package/activity>" >&2
+          exit 2
+        fi
+        target="$1"
+        prepare_running_container_env
+        exec ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+          target="$1"
+          req_mode="$2"
+          pkg="''${target%%/*}"
+          mw=$(getprop persist.waydroid.multi_windows 2>/dev/null | tr -d "\r\n")
+          use_freeform=0
+          case "$req_mode" in
+            freeform) use_freeform=1 ;;
+            fullscreen) use_freeform=0 ;;
+            *)
+              [ "$mw" = "true" ] && use_freeform=1
+              ;;
+          esac
+          if [ "$mw" = "true" ]; then
+            settings put global enable_freeform_support 1 >/dev/null 2>&1 || true
+            settings put global force_resizable_activities 1 >/dev/null 2>&1 || true
+            setprop waydroid.active_apps "$pkg"
+          fi
+          case "$target" in
+            */*)
+              comp="$target"
+              ;;
+            *)
+              comp=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$target" 2>/dev/null | tr -d "\r" | grep "/" | tail -n 1 || true)
+              ;;
+          esac
+          if [ -n "$comp" ]; then
+            if [ "$use_freeform" = "1" ]; then
+              am start -W --windowingMode 5 -n "$comp" || am start -W -n "$comp"
+            else
+              am start -W -n "$comp"
+            fi
+          else
+            monkey -p "$target" -c android.intent.category.LAUNCHER 1
+          fi
+        ' _ "$target" "$window_mode"
+      fi
+
+      if [[ "''${1:-}" == "rotate" ]]; then
+        shift
+        rot_req="''${1:-toggle}"
+        if [[ "$rot_req" == "-h" || "$rot_req" == "--help" ]]; then
+          echo "Usage: darwin-subsystem-linux-lepton rotate [toggle|portrait|landscape|0|1|2|3|auto|free]"
+          exit 0
+        fi
+        case "$rot_req" in
+          toggle|portrait|landscape|0|1|2|3|auto|free) ;;
+          *)
+            echo "darwin-subsystem-linux-lepton rotate: invalid mode '$rot_req' (expected toggle|portrait|landscape|0|1|2|3|auto|free)" >&2
+            exit 2
+            ;;
+        esac
+        prepare_running_container_env
+        exec ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+          req="$1"
+          w=$(getprop persist.waydroid.width 2>/dev/null | tr -d "\r\n")
+          h=$(getprop persist.waydroid.height 2>/dev/null | tr -d "\r\n")
+          cur=$(settings get system user_rotation 2>/dev/null | tr -d "\r\n")
+          case "$cur" in
+            0|1|2|3) ;;
+            *) cur=0 ;;
+          esac
+          natural_landscape=1
+          if [ -n "$w" ] && [ -n "$h" ] && [ "$h" -gt "$w" ] 2>/dev/null; then
+            natural_landscape=0
+          fi
+          case "$req" in
+            auto|free)
+              settings put system accelerometer_rotation 1
+              wm user-rotation free >/dev/null 2>&1 || true
+              echo "Lepton rotation: auto (app-requested rotation enabled)"
+              exit 0
+              ;;
+            0|1|2|3)
+              target="$req"
+              ;;
+            landscape)
+              if [ "$natural_landscape" = "1" ]; then target=0; else target=1; fi
+              ;;
+            portrait)
+              if [ "$natural_landscape" = "1" ]; then target=1; else target=0; fi
+              ;;
+            toggle)
+              if [ "$cur" = "0" ] || [ "$cur" = "2" ]; then target=1; else target=0; fi
+              ;;
+          esac
+          settings put system accelerometer_rotation 0
+          settings put system user_rotation "$target"
+          wm user-rotation lock "$target" >/dev/null 2>&1 || true
+          echo "Lepton rotation: locked to user_rotation=$target (base ''${w:-?}x''${h:-?})"
+        ' _ "$rot_req"
       fi
 
       # Non-interactive shells set SIGINT=SIG_IGN on backgrounded commands, which
@@ -3929,7 +4351,7 @@ EOF
         [[ -x "$perl_bin" ]] || perl_bin=$(command -v perl 2>/dev/null || true)
         if [[ -n "$perl_bin" ]]; then
           export _WC_LEPTON_SIGINT_RESET=1
-          exec "$perl_bin" -e '$SIG{INT} = "DEFAULT"; exec @ARGV or exit 127;' -- "$0" "$@"
+          exec "$perl_bin" -e '$SIG{INT} = "DEFAULT"; exec @ARGV or exit 127;' -- "$0" "''${orig_args[@]}"
         fi
       fi
       trap - INT
@@ -3946,16 +4368,29 @@ EOF
       ANDROID_DNS2=8.8.8.8
       seed_android_ethernet_ipconfig "$data_dir" "$work/resolv.conf"
 
-      cat > "$work/bpfloader.rc" <<EOF
+      if [[ "$multi_windows" == "1" ]]; then
+        multi_windows_prop="true"
+        if [[ "$show_launcher" == "1" ]]; then
+          blacklist_prop=""
+        else
+          blacklist_prop="com.android.launcher3"
+        fi
+      else
+        multi_windows_prop="false"
+        blacklist_prop=""
+      fi
+
+      {
+        cat <<EOF
       on early-init
           setprop waydroid.xdg_runtime_dir /run/user/1000
           setprop waydroid.wayland_display wayland-0
           # hwcomposer.waydroid.so reads persist.waydroid.width/height (logical
-          # Wayland units, multiplied by display->scale). Using 800x500 yields
-          # 1600x1000 on 2x Retina (~4x fewer SwiftShader pixels than 3274x1924)
-          # and 800x500 at 1x, with auto-computed ro.sf.lcd_density = 180 * scale.
-          setprop persist.waydroid.width 800
-          setprop persist.waydroid.height 500
+          # Wayland units, multiplied by display->scale). Single-window defaults
+          # to 800x500 (1600x1000 on 2x Retina); multi-window defaults to 1440x900
+          # so freeform app windows are not clipped to 800x500.
+          setprop persist.waydroid.width $android_width
+          setprop persist.waydroid.height $android_height
           # Override /vendor/waydroid.prop's waydroid.host.uid=0: Waydroid's
           # libbinder.so IPCThreadState::getCallingUid() rewrites callers with
           # uid == waydroid.host.uid into AID_SYSTEM (1000), which breaks
@@ -3963,28 +4398,86 @@ EOF
           # (both strictly require ROOT_UID=0 or SHELL_UID=2000).
           setprop waydroid.host.uid 1000
           setprop waydroid.host.gid 1000
+          setprop persist.waydroid.multi_windows $multi_windows_prop
+      EOF
+        if [[ "$multi_windows" == "1" ]]; then
+          cat <<EOF
+          # Per-app multi-window mode: leave waydroid.active_apps dynamic/unset
+          # at boot so hwcomposer.waydroid.so creates individual per-app Wayland
+          # windows instead of a monolithic "Waydroid" surface.
+          setprop waydroid.blacklist_apps "$blacklist_prop"
+      EOF
+        else
+          cat <<EOF
           # Keep the single full-screen Android desktop window visible even
           # when only Launcher3 is active (/vendor/waydroid.prop blacklists
           # com.android.launcher3 and leaves waydroid.active_apps unset).
-          setprop persist.waydroid.multi_windows false
           setprop waydroid.active_apps Waydroid
           setprop waydroid.blacklist_apps ""
+      EOF
+        fi
+        cat <<EOF
           setprop logd.ready true
           setprop persist.sys.waydroid.dns1 $ANDROID_DNS1
           setprop net.dns1 $ANDROID_DNS1
           setprop net.dns2 $ANDROID_DNS2
 
+      # Re-apply persist.waydroid.* after load_persist_props so switching modes or
+      # orientation overrides values persisted in /data/property/persistent_properties.
+      on boot
+          setprop persist.waydroid.width $android_width
+          setprop persist.waydroid.height $android_height
+          setprop persist.waydroid.multi_windows $multi_windows_prop
+          setprop waydroid.blacklist_apps "$blacklist_prop"
+      EOF
+        if [[ "$multi_windows" == "0" ]]; then
+          cat <<EOF
+          setprop waydroid.active_apps Waydroid
+      EOF
+        fi
+        if [[ "$multi_windows" == "0" || "$show_launcher" == "1" ]]; then
+          cat <<'EOF'
+
       on property:waydroid.blacklist_apps=com.android.launcher3
           setprop waydroid.blacklist_apps ""
+      EOF
+        fi
+        cat <<EOF
 
       on property:sys.boot_completed=1
-          setprop waydroid.blacklist_apps ""
           setprop net.dns1 $ANDROID_DNS1
           setprop net.dns2 $ANDROID_DNS2
+      EOF
+        if [[ "$multi_windows" == "1" ]]; then
+          if [[ "$show_launcher" == "1" ]]; then
+            cat <<'EOF'
+          setprop waydroid.blacklist_apps ""
+          setprop waydroid.active_apps com.android.launcher3
+      EOF
+          else
+            cat <<'EOF'
+          setprop waydroid.blacklist_apps com.android.launcher3
+      EOF
+          fi
+          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 1; /system/bin/settings put global force_resizable_activities 1"
+        else
+          cat <<'EOF'
+          setprop waydroid.blacklist_apps ""
+      EOF
+          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 0"
+        fi
+        if [[ -n "$init_rotation" ]]; then
+          boot_settings_cmd="$boot_settings_cmd; /system/bin/settings put system accelerometer_rotation 0; /system/bin/settings put system user_rotation $init_rotation; /system/bin/wm user-rotation lock $init_rotation 2>/dev/null || true"
+        elif [[ "$auto_rotate" == "1" ]]; then
+          boot_settings_cmd="$boot_settings_cmd; /system/bin/settings put system accelerometer_rotation 1; /system/bin/wm user-rotation free 2>/dev/null || true"
+        fi
+        cat <<EOF
+          exec_background - root root -- /system/bin/sh -c "$boot_settings_cmd"
 
       on load_bpf_programs
           setprop bpf.progs_loaded 1
       EOF
+      } > "$work/bpfloader.rc"
 
       # Strip dead 32-bit android.hardware.media.omx HIDL HAL from VINTF manifest
       # so hwservicemanager returns NOT_FOUND immediately and MediaCodecList uses
@@ -4127,6 +4620,21 @@ EOF
 
       kmsg="''${HL_ANDROID_KMSG:-0}"
       echo "Starting ARM64 Android 13 (Lepton / GAPPS) on Waycompose..." >&2
+      if [[ "$multi_windows" == "1" ]]; then
+        if [[ "$show_launcher" == "1" ]]; then
+          launcher_state="Launcher3 visible"
+        else
+          launcher_state="Launcher3 hidden"
+        fi
+        echo "  Mode: per-app multi-window (''${android_width}x''${android_height} logical, $launcher_state)" >&2
+        echo "  Apps: darwin-subsystem-linux-lepton apps" >&2
+        echo "  Launch: darwin-subsystem-linux-lepton launch <package|package/activity>" >&2
+        echo "    e.g.: darwin-subsystem-linux-lepton launch com.android.settings" >&2
+        echo "          darwin-subsystem-linux-lepton launch com.android.vending" >&2
+      else
+        echo "  Mode: single-window (''${android_width}x''${android_height} logical)" >&2
+        echo "  Rotate: darwin-subsystem-linux-lepton rotate [toggle|portrait|landscape|auto]" >&2
+      fi
       echo "  Logs: $work/android.log" >&2
       echo "  Init log: $work/init.log (set HL_ANDROID_KMSG=1 for live kmsg on stderr)" >&2
       echo "  Shell: darwin-subsystem-linux-lepton shell" >&2
@@ -4161,10 +4669,25 @@ EOF
     '';
   };
 
-  leptonLauncher = pkgs.runCommand "darwin-subsystem-linux-lepton" { } ''
+  leptonLauncher = pkgs.runCommand "darwin-subsystem-linux-lepton" {
+    meta.mainProgram = "darwin-subsystem-linux-lepton";
+  } ''
     mkdir -p "$out/bin"
     cp ${leptonLauncherScript} "$out/bin/darwin-subsystem-linux-lepton"
     chmod +x "$out/bin/darwin-subsystem-linux-lepton"
+    cat > "$out/bin/darwin-subsystem-linux-lepton-multiwindow" <<EOF
+    #!${native.bashNonInteractive}/bin/bash
+    export LEPTON_MULTI_WINDOWS=1
+    exec "$out/bin/darwin-subsystem-linux-lepton" "\$@"
+    EOF
+    chmod +x "$out/bin/darwin-subsystem-linux-lepton-multiwindow"
+  '';
+
+  leptonMultiwindowLauncher = pkgs.runCommand "darwin-subsystem-linux-lepton-multiwindow" {
+    meta.mainProgram = "darwin-subsystem-linux-lepton-multiwindow";
+  } ''
+    mkdir -p "$out/bin"
+    ln -s ${leptonLauncher}/bin/darwin-subsystem-linux-lepton-multiwindow "$out/bin/darwin-subsystem-linux-lepton-multiwindow"
   '';
 in {
   inherit
@@ -4185,5 +4708,6 @@ in {
     testLinuxToMacAppsSeparation
     testLeptonAndroid13GappsApps
     desktopLauncher
-    leptonLauncher;
+    leptonLauncher
+    leptonMultiwindowLauncher;
 }

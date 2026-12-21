@@ -3198,6 +3198,15 @@ typedef struct binder_waiter {
     struct binder_waiter *next;
 } binder_waiter_t;
 
+#define BINDER_RECV_POOL_MAX 4
+
+typedef struct binder_recv_buf {
+    uint8_t *pl;
+    uint64_t *offs;
+    uint8_t *sg;
+    struct binder_recv_buf *next;
+} binder_recv_buf_t;
+
 typedef struct {
     uint8_t domain;
     int32_t vpid;
@@ -3215,9 +3224,8 @@ typedef struct {
     size_t ring_len;
     binder_ring_block_t *ring_blocks;
     binder_thread_pending_t pending_threads[BINDER_MAX_PENDING_THREADS];
-    uint8_t *recv_pl;
-    uint64_t *recv_offs;
-    uint8_t *recv_sg;
+    binder_recv_buf_t *recv_pool;
+    uint32_t recv_pool_count;
     pthread_mutex_t lock;
 } binder_dev_t;
 
@@ -3438,20 +3446,49 @@ static int binder_pending_drain_locked(binder_dev_t *b, int32_t vtid, guest_t *g
     return 0;
 }
 
-static int binder_ensure_recv_bufs_locked(binder_dev_t *b) {
-    if (!b->recv_pl) {
-        b->recv_pl = calloc(1, BINDER_MAX_PAYLOAD);
-        if (!b->recv_pl) return -LINUX_ENOMEM;
+static void binder_recv_buf_free(binder_recv_buf_t *rb) {
+    if (!rb) return;
+    free(rb->pl);
+    free(rb->offs);
+    free(rb->sg);
+    free(rb);
+}
+
+/* Acquire an exclusively owned receive scratch buffer set so threads can drop
+ * b->lock across blocking wc_hl_binder_recv_v2() IPC and thread_guest_enter()
+ * without racing on shared buffers or copying parcels twice. */
+static binder_recv_buf_t *binder_recv_buf_acquire_locked(binder_dev_t *b) {
+    if (b->recv_pool) {
+        binder_recv_buf_t *rb = b->recv_pool;
+        b->recv_pool = rb->next;
+        rb->next = NULL;
+        if (b->recv_pool_count > 0) b->recv_pool_count--;
+        return rb;
     }
-    if (!b->recv_offs) {
-        b->recv_offs = calloc(BINDER_MAX_OFFSETS, sizeof(uint64_t));
-        if (!b->recv_offs) return -LINUX_ENOMEM;
+    pthread_mutex_unlock(&b->lock);
+    binder_recv_buf_t *rb = calloc(1, sizeof(*rb));
+    if (rb) {
+        rb->pl = calloc(1, BINDER_MAX_PAYLOAD);
+        rb->offs = calloc(BINDER_MAX_OFFSETS, sizeof(uint64_t));
+        rb->sg = calloc(1, BINDER_MAX_SG_BUF);
+        if (!rb->pl || !rb->offs || !rb->sg) {
+            binder_recv_buf_free(rb);
+            rb = NULL;
+        }
     }
-    if (!b->recv_sg) {
-        b->recv_sg = calloc(1, BINDER_MAX_SG_BUF);
-        if (!b->recv_sg) return -LINUX_ENOMEM;
+    pthread_mutex_lock(&b->lock);
+    return rb;
+}
+
+static void binder_recv_buf_release_locked(binder_dev_t *b, binder_recv_buf_t *rb) {
+    if (!rb) return;
+    if (b->recv_pool_count < BINDER_RECV_POOL_MAX) {
+        rb->next = b->recv_pool;
+        b->recv_pool = rb;
+        b->recv_pool_count++;
+    } else {
+        binder_recv_buf_free(rb);
     }
-    return 0;
 }
 
 static void binder_close_temp_fds(const int32_t *fds, size_t n) {
@@ -3817,14 +3854,6 @@ static void binder_wake_next_waiter_locked(binder_dev_t *b, int need_work_check)
     }
 }
 
-static void binder_cleanup_u8(uint8_t **p) {
-    free(*p);
-}
-
-static void binder_cleanup_u64(uint64_t **p) {
-    free(*p);
-}
-
 static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_t cmd, uint64_t arg) {
     (void)host_fd;
     binder_dev_t *b = of->state;
@@ -3880,6 +3909,11 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
     uint32_t sender_uid = hl_container_sender_uid();
     uint64_t orig_wpos = bwr.write_consumed;
     uint64_t orig_rpos = bwr.read_consumed;
+    /* Immutable device identity fields; safe to use after releasing b->lock
+     * around blocking Unix socket IPC to wc-hl-manager. */
+    uint8_t domain = b->domain;
+    uint64_t client_id = b->client_id;
+    int32_t vpid = b->vpid;
 
     pthread_mutex_lock(&b->lock);
 
@@ -3919,22 +3953,23 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
                 binder_pending_push_locked(b, vtid, BR_FAILED_REPLY, 0, 0);
                 continue;
             }
+            /* Release b->lock across payload copying, fd packing, and blocking
+             * Unix socket IPC so concurrent threads in the same Android process
+             * are not serialized on b->lock during manager round trips. */
+            pthread_mutex_unlock(&b->lock);
             uint8_t *pl = td->data_size ? malloc((size_t)td->data_size) : NULL;
             size_t noff = (size_t)(td->offsets_size / 8ULL);
             uint64_t *offs = noff ? malloc(noff * sizeof(uint64_t)) : NULL;
             if ((td->data_size && !pl) || (noff && !offs)) {
                 free(pl); free(offs);
-                pthread_mutex_unlock(&b->lock);
                 return -LINUX_ENOMEM;
             }
             if (td->data_size && guest_read(g, td->data_ptr, pl, td->data_size) < 0) {
                 free(pl); free(offs);
-                pthread_mutex_unlock(&b->lock);
                 return -LINUX_EFAULT;
             }
             if (noff && guest_read(g, td->offsets_ptr, offs, td->offsets_size) < 0) {
                 free(pl); free(offs);
-                pthread_mutex_unlock(&b->lock);
                 return -LINUX_EFAULT;
             }
             uint8_t *sg_buf = NULL;
@@ -3948,21 +3983,23 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
             if (pack_err < 0) {
                 free(pl); free(offs);
                 /* Keep wpos advanced so mOut is consumed and reply with BR_FAILED_REPLY. */
+                pthread_mutex_lock(&b->lock);
                 binder_pending_push_locked(b, vtid, BR_FAILED_REPLY, 0, 0);
                 continue;
             }
             int32_t rc;
             if (!is_reply) {
-                rc = wc_hl_binder_transact_v2(b->domain, b->client_id, b->vpid, vtid, sender_uid,
+                rc = wc_hl_binder_transact_v2(domain, client_id, vpid, vtid, sender_uid,
                     (uint32_t)td->target, td->code, td->flags,
                     pl, (size_t)td->data_size, offs, noff, sg_buf, sg_len, send_fds, nfds);
             } else {
-                rc = wc_hl_binder_reply_v2(b->domain, b->client_id, b->vpid, vtid, sender_uid,
+                rc = wc_hl_binder_reply_v2(domain, client_id, vpid, vtid, sender_uid,
                     td->code, td->flags,
                     pl, (size_t)td->data_size, offs, noff, sg_buf, sg_len, send_fds, nfds);
             }
             binder_close_temp_fds(temp_fds, ntemp);
             free(pl); free(offs); free(sg_buf);
+            pthread_mutex_lock(&b->lock);
             if (rc >= 0) {
                 if (!is_reply && (td->flags & BINDER_TF_ONE_WAY) == 0) {
                     binder_thread_note_sync_send_locked(b, vtid);
@@ -3999,11 +4036,17 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
             if (bwr.write_size - wpos < 16U) { wpos -= 4; break; }
             wpos += 16;
         } else if (bcmd == BC_REGISTER_LOOPER) {
-            (void)wc_hl_binder_looper(b->domain, b->client_id, b->vpid, vtid, WC_HL_BINDER_LOOPER_REGISTER);
+            pthread_mutex_unlock(&b->lock);
+            (void)wc_hl_binder_looper(domain, client_id, vpid, vtid, WC_HL_BINDER_LOOPER_REGISTER);
+            pthread_mutex_lock(&b->lock);
         } else if (bcmd == BC_ENTER_LOOPER) {
-            (void)wc_hl_binder_looper(b->domain, b->client_id, b->vpid, vtid, WC_HL_BINDER_LOOPER_ENTER);
+            pthread_mutex_unlock(&b->lock);
+            (void)wc_hl_binder_looper(domain, client_id, vpid, vtid, WC_HL_BINDER_LOOPER_ENTER);
+            pthread_mutex_lock(&b->lock);
         } else if (bcmd == BC_EXIT_LOOPER) {
-            (void)wc_hl_binder_looper(b->domain, b->client_id, b->vpid, vtid, WC_HL_BINDER_LOOPER_EXIT);
+            pthread_mutex_unlock(&b->lock);
+            (void)wc_hl_binder_looper(domain, client_id, vpid, vtid, WC_HL_BINDER_LOOPER_EXIT);
+            pthread_mutex_lock(&b->lock);
         } else if (bcmd == BC_REQUEST_DEATH_NOTIFICATION || bcmd == BC_CLEAR_DEATH_NOTIFICATION) {
             if (bwr.write_size - wpos < sizeof(linux_binder_handle_cookie_t)) { wpos -= 4; break; }
             linux_binder_handle_cookie_t hc;
@@ -4013,9 +4056,13 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
             }
             wpos += sizeof(hc);
             if (bcmd == BC_REQUEST_DEATH_NOTIFICATION) {
-                (void)wc_hl_binder_request_death(b->domain, b->client_id, b->vpid, hc.handle, hc.cookie);
+                pthread_mutex_unlock(&b->lock);
+                (void)wc_hl_binder_request_death(domain, client_id, vpid, hc.handle, hc.cookie);
+                pthread_mutex_lock(&b->lock);
             } else {
-                int32_t drc = wc_hl_binder_clear_death(b->domain, b->client_id, b->vpid, hc.handle, hc.cookie);
+                pthread_mutex_unlock(&b->lock);
+                int32_t drc = wc_hl_binder_clear_death(domain, client_id, vpid, hc.handle, hc.cookie);
+                pthread_mutex_lock(&b->lock);
                 if (drc >= 0) {
                     binder_pending_push_locked(b, vtid, BR_CLEAR_DEATH_NOTIFICATION_DONE, hc.cookie, 0);
                 }
@@ -4045,37 +4092,34 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
     if (!has_pending_refs &&
         bwr.read_size - rpos >= min_read_need &&
         bwr.read_size - rpos - min_read_need >= pending_bytes) {
-        int buf_err = binder_ensure_recv_bufs_locked(b);
-        if (buf_err < 0) {
+        binder_recv_buf_t *rbuf = binder_recv_buf_acquire_locked(b);
+        if (!rbuf) {
             pthread_mutex_unlock(&b->lock);
-            return buf_err;
+            return -LINUX_ENOMEM;
         }
         wc_hl_binder_msg_v2 meta;
         memset(&meta, 0, sizeof(meta));
         int32_t recv_fds[WC_HL_BINDER_MAX_FDS];
         wc_hl_binder_ref_event ref_events[BINDER_MAX_REF_EVENTS];
-        uint8_t *use_pl = b->recv_pl;
-        uint64_t *use_offs = b->recv_offs;
-        uint8_t *use_sg = b->recv_sg;
-        uint8_t *owned_pl __attribute__((cleanup(binder_cleanup_u8))) = NULL;
-        uint64_t *owned_offs __attribute__((cleanup(binder_cleanup_u64))) = NULL;
-        uint8_t *owned_sg __attribute__((cleanup(binder_cleanup_u8))) = NULL;
-        uint8_t stack_pl[2048];
-        uint64_t stack_offs[32];
-        uint8_t stack_sg[512];
-        int32_t got = wc_hl_binder_recv_v2(b->domain, b->client_id, b->vpid, vtid, &meta,
-            b->recv_pl, BINDER_MAX_PAYLOAD,
-            b->recv_offs, BINDER_MAX_OFFSETS,
-            b->recv_sg, BINDER_MAX_SG_BUF,
+        uint8_t *use_pl = rbuf->pl;
+        uint64_t *use_offs = rbuf->offs;
+        uint8_t *use_sg = rbuf->sg;
+        uint64_t init_check_gen = b->wake_gen;
+        pthread_mutex_unlock(&b->lock);
+        int32_t got = wc_hl_binder_recv_v2(domain, client_id, vpid, vtid, &meta,
+            rbuf->pl, BINDER_MAX_PAYLOAD,
+            rbuf->offs, BINDER_MAX_OFFSETS,
+            rbuf->sg, BINDER_MAX_SG_BUF,
             recv_fds, WC_HL_BINDER_MAX_FDS,
             ref_events, BINDER_MAX_REF_EVENTS);
+        pthread_mutex_lock(&b->lock);
 
         if (got == 1) {
             if (meta.payload_len > BINDER_MAX_PAYLOAD) meta.payload_len = BINDER_MAX_PAYLOAD;
             if (meta.offsets_count > BINDER_MAX_OFFSETS) meta.offsets_count = BINDER_MAX_OFFSETS;
             if (meta.sg_len > BINDER_MAX_SG_BUF) meta.sg_len = BINDER_MAX_SG_BUF;
-            if (!meta.has_more) {
-                b->drained_gen = b->wake_gen;
+            if (!meta.has_more && init_check_gen > b->drained_gen) {
+                b->drained_gen = init_check_gen;
             }
         }
 
@@ -4083,7 +4127,7 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
             ((atomic_load(&of->status_flags) & LINUX_O_NONBLOCK) == 0)) {
             int wkq = b->wake_kq;
             int my_kq = (wkq >= 0) ? binder_get_thread_wait_kq() : -1;
-            uint64_t initial_gen = b->wake_gen;
+            uint64_t initial_gen = init_check_gen;
             int expecting_direct = binder_thread_expecting_direct_locked(b, vtid);
 
             /* Leave guest mode ONCE across the entire blocking wait so chained
@@ -4103,16 +4147,18 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
                 while (got == 0 && !binder_should_interrupt()) {
                     if (waiter.tried_gen < b->wake_gen && b->wake_gen > b->drained_gen) {
                         uint64_t check_gen = b->wake_gen;
-                        got = wc_hl_binder_recv_v2(b->domain, b->client_id, b->vpid, vtid, &meta,
-                            b->recv_pl, BINDER_MAX_PAYLOAD,
-                            b->recv_offs, BINDER_MAX_OFFSETS,
-                            b->recv_sg, BINDER_MAX_SG_BUF,
+                        pthread_mutex_unlock(&b->lock);
+                        got = wc_hl_binder_recv_v2(domain, client_id, vpid, vtid, &meta,
+                            rbuf->pl, BINDER_MAX_PAYLOAD,
+                            rbuf->offs, BINDER_MAX_OFFSETS,
+                            rbuf->sg, BINDER_MAX_SG_BUF,
                             recv_fds, WC_HL_BINDER_MAX_FDS,
                             ref_events, BINDER_MAX_REF_EVENTS);
+                        pthread_mutex_lock(&b->lock);
                         waiter.tried_gen = check_gen;
                         if (got == 1) {
-                            if (!meta.has_more) {
-                                b->drained_gen = b->wake_gen;
+                            if (!meta.has_more && check_gen > b->drained_gen) {
+                                b->drained_gen = check_gen;
                             }
                             binder_wake_next_waiter_locked(b, meta.has_more ? 1 : 0);
                             break;
@@ -4261,77 +4307,24 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
                         continue;
                     }
                     if (pr == 0) continue;
-                    got = wc_hl_binder_recv_v2(b->domain, b->client_id, b->vpid, vtid, &meta,
-                        b->recv_pl, BINDER_MAX_PAYLOAD,
-                        b->recv_offs, BINDER_MAX_OFFSETS,
-                        b->recv_sg, BINDER_MAX_SG_BUF,
+                    pthread_mutex_unlock(&b->lock);
+                    got = wc_hl_binder_recv_v2(domain, client_id, vpid, vtid, &meta,
+                        rbuf->pl, BINDER_MAX_PAYLOAD,
+                        rbuf->offs, BINDER_MAX_OFFSETS,
+                        rbuf->sg, BINDER_MAX_SG_BUF,
                         recv_fds, WC_HL_BINDER_MAX_FDS,
                         ref_events, BINDER_MAX_REF_EVENTS);
+                    pthread_mutex_lock(&b->lock);
                     if (got != 0) break;
                     if ((pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) break;
                 }
             }
 
-            /* Snapshot received payload/offsets/sg out of the device-wide shared
-             * b->recv_* scratch buffers BEFORE releasing b->lock for
-             * thread_guest_enter(). Otherwise any concurrent thread (including
-             * the waiter just woken by binder_wake_next_waiter_locked) can call
-             * wc_hl_binder_recv_v2() and overwrite b->recv_* in place while we
-             * re-enter guest mode, corrupting this thread's parcel. */
-            int copy_oom = 0;
-            if (got == 1) {
-                size_t pl_len = meta.payload_len <= BINDER_MAX_PAYLOAD
-                    ? meta.payload_len : BINDER_MAX_PAYLOAD;
-                size_t offs_cnt = meta.offsets_count <= BINDER_MAX_OFFSETS
-                    ? meta.offsets_count : BINDER_MAX_OFFSETS;
-                size_t sg_len = meta.sg_len <= BINDER_MAX_SG_BUF
-                    ? meta.sg_len : BINDER_MAX_SG_BUF;
-                meta.payload_len = pl_len;
-                meta.offsets_count = offs_cnt;
-                meta.sg_len = sg_len;
-
-                if (pl_len > 0) {
-                    if (pl_len <= sizeof(stack_pl)) {
-                        use_pl = stack_pl;
-                    } else {
-                        owned_pl = malloc(pl_len);
-                        if (!owned_pl) copy_oom = 1;
-                        else use_pl = owned_pl;
-                    }
-                    if (!copy_oom) memcpy(use_pl, b->recv_pl, pl_len);
-                }
-                if (!copy_oom && offs_cnt > 0) {
-                    if (offs_cnt <= (sizeof(stack_offs) / sizeof(stack_offs[0]))) {
-                        use_offs = stack_offs;
-                    } else {
-                        owned_offs = malloc(offs_cnt * sizeof(uint64_t));
-                        if (!owned_offs) copy_oom = 1;
-                        else use_offs = owned_offs;
-                    }
-                    if (!copy_oom) memcpy(use_offs, b->recv_offs, offs_cnt * sizeof(uint64_t));
-                }
-                if (!copy_oom && sg_len > 0) {
-                    if (sg_len <= sizeof(stack_sg)) {
-                        use_sg = stack_sg;
-                    } else {
-                        owned_sg = malloc(sg_len);
-                        if (!owned_sg) copy_oom = 1;
-                        else use_sg = owned_sg;
-                    }
-                    if (!copy_oom) memcpy(use_sg, b->recv_sg, sg_len);
-                }
-                if (copy_oom) {
-                    size_t close_n = meta.fds_count < WC_HL_BINDER_MAX_FDS
-                        ? meta.fds_count : WC_HL_BINDER_MAX_FDS;
-                    binder_close_temp_fds(recv_fds, close_n);
-                }
-            }
-
+            /* `rbuf` is exclusively owned by this thread until returned to
+             * `b->recv_pool`, so releasing `b->lock` for `thread_guest_enter()`
+             * is race-free without snapshotting the parcel. */
             pthread_mutex_unlock(&b->lock);
             thread_guest_enter();
-            if (copy_oom) {
-                return -LINUX_ENOMEM;
-            }
             pthread_mutex_lock(&b->lock);
         }
 
@@ -4393,6 +4386,7 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
                         size_t close_n = meta.fds_count < WC_HL_BINDER_MAX_FDS
                             ? meta.fds_count : WC_HL_BINDER_MAX_FDS;
                         binder_close_temp_fds(recv_fds, close_n);
+                        binder_recv_buf_release_locked(b, rbuf);
                         pthread_mutex_unlock(&b->lock);
                         return -LINUX_EFAULT;
                     }
@@ -4420,6 +4414,7 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
                     size_t close_n = meta.fds_count < WC_HL_BINDER_MAX_FDS
                         ? meta.fds_count : WC_HL_BINDER_MAX_FDS;
                     binder_close_temp_fds(recv_fds, close_n);
+                    binder_recv_buf_release_locked(b, rbuf);
                     pthread_mutex_unlock(&b->lock);
                     return drain_err;
                 }
@@ -4750,6 +4745,7 @@ static int64_t binder_ioctl(hl_open_file_t *of, int host_fd, guest_t *g, uint64_
         } else if (got == 0) {
             binder_pending_set_more_refs_locked(b, vtid, 0);
         }
+        binder_recv_buf_release_locked(b, rbuf);
     } else if (!has_pending_refs && bwr.read_size < 4 + sizeof(linux_binder_txn_data_t)) {
         binder_pending_set_more_refs_locked(b, vtid, 0);
     }
@@ -4775,9 +4771,14 @@ static void binder_destroy(hl_open_file_t *of) {
         (void)wc_hl_binder_close_v2(b->domain, b->client_id);
     }
     binder_ring_destroy_locked(b);
-    free(b->recv_pl);
-    free(b->recv_offs);
-    free(b->recv_sg);
+    binder_recv_buf_t *rb = b->recv_pool;
+    while (rb) {
+        binder_recv_buf_t *next = rb->next;
+        binder_recv_buf_free(rb);
+        rb = next;
+    }
+    b->recv_pool = NULL;
+    b->recv_pool_count = 0;
     if (b->ring_host && b->ring_len > 0) munmap(b->ring_host, b->ring_len);
     if (b->ring_fd >= 0) close(b->ring_fd);
     if (b->wake_kq >= 0) close(b->wake_kq);

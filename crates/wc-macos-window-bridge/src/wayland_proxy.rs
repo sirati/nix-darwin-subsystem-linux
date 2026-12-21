@@ -380,6 +380,15 @@ pub struct WaylandProxyClient {
     virtual_stage: Option<crate::macos_ax::VirtualStageBounds>,
     last_warped_cursor: Option<(f64, f64)>,
     warp_count: u64,
+    /// Last left-button press on a native macOS draggable titlebar region
+    /// (`!decorations_enabled`): `(cg_window_id, local_x, local_y, wl_time_ms, instant)`.
+    last_titlebar_click: Option<(u32, f64, f64, u32, std::time::Instant)>,
+    /// Set when a left-button press was intercepted as a native macOS titlebar
+    /// drag or double-click maximize so the matching release is not forwarded.
+    titlebar_press_suppressed: Option<u32>,
+    /// Counter and last forwarded native macOS mouse button event for observability & tests.
+    native_button_forward_count: u64,
+    last_forwarded_native_button: Option<(u32, u32, bool, f64, f64)>,
 }
 
 /// Parse `WC_MACOS_APP_DECORATIONS` environment value (default `true`;
@@ -705,6 +714,10 @@ impl WaylandProxyClient {
             virtual_stage: None,
             last_warped_cursor: None,
             warp_count: 0,
+            last_titlebar_click: None,
+            titlebar_press_suppressed: None,
+            native_button_forward_count: 0,
+            last_forwarded_native_button: None,
         };
 
         // Drain any initial seat capability events received during the roundtrip
@@ -1202,6 +1215,17 @@ impl WaylandProxyClient {
         self.warp_count
     }
 
+    /// Number of pointer button events forwarded to native macOS apps.
+    pub fn native_button_forward_count(&self) -> u64 {
+        self.native_button_forward_count
+    }
+
+    /// Last pointer button event forwarded to a native macOS app:
+    /// `(cg_window_id, linux_button, pressed, surface_x, surface_y)`.
+    pub fn last_forwarded_native_button(&self) -> Option<(u32, u32, bool, f64, f64)> {
+        self.last_forwarded_native_button
+    }
+
     fn warp_cursor_if_sole_wm(&mut self, x: f64, y: f64) -> bool {
         if !self.sole_wm_mode || !x.is_finite() || !y.is_finite() {
             return false;
@@ -1226,6 +1250,10 @@ impl WaylandProxyClient {
             return self.decorations_enabled;
         }
         self.decorations_enabled = enabled;
+        if enabled {
+            self.last_titlebar_click = None;
+            self.titlebar_press_suppressed = None;
+        }
         let wire_mode = if enabled {
             opcodes::ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
         } else {
@@ -1955,6 +1983,15 @@ impl WaylandProxyClient {
         }
         self.input_targets.remove(&cg_window_id);
         self.mouse_state.clear_window(cg_window_id);
+        if self
+            .last_titlebar_click
+            .is_some_and(|(wid, _, _, _, _)| wid == cg_window_id)
+        {
+            self.last_titlebar_click = None;
+        }
+        if self.titlebar_press_suppressed == Some(cg_window_id) {
+            self.titlebar_press_suppressed = None;
+        }
         let _ = self.conn.xdg_toplevel_destroy(surface.xdg_toplevel_id);
         let _ = self.conn.xdg_surface_destroy(surface.xdg_surface_id);
         if let Some(vp) = surface.viewport_id {
@@ -2149,8 +2186,141 @@ impl WaylandProxyClient {
         Ok(())
     }
 
+    /// Handle a left-button press/release on a native macOS window when extra
+    /// compositor decorations are disabled (`!self.decorations_enabled`).
+    ///
+    /// Returns `Ok(true)` if the event was consumed as a native titlebar
+    /// `xdg_toplevel.move`, double-click maximize toggle, or matching release
+    /// (so no conflicting synthetic mouse click should be posted to macOS).
+    fn try_handle_native_macos_titlebar_button<F>(
+        &mut self,
+        serial: u32,
+        time: u32,
+        button: u32,
+        state: u32,
+        is_draggable_titlebar: &mut F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(u32, i32, f64, f64) -> bool,
+    {
+        if self.decorations_enabled || button != opcodes::WL_POINTER_BUTTON_LEFT {
+            return Ok(false);
+        }
+        if state == opcodes::WL_POINTER_BUTTON_STATE_RELEASED {
+            if self.titlebar_press_suppressed.take().is_some() {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if state != opcodes::WL_POINTER_BUTTON_STATE_PRESSED {
+            return Ok(false);
+        }
+        let Some(wl_surface_id) = self.pointer_surface_id else {
+            return Ok(false);
+        };
+        let Some(&cg_id) = self.wl_surface_to_cg.get(&wl_surface_id) else {
+            return Ok(false);
+        };
+        // Never interrupt an active content-area mouse drag.
+        if self.mouse_state.dragging_window() == Some(cg_id) {
+            return Ok(false);
+        }
+        let Some(surf) = self.surfaces.get(&cg_id) else {
+            return Ok(false);
+        };
+        let (toplevel_id, resizable, maximized, surf_host_pid) = (
+            surf.xdg_toplevel_id,
+            surf.resizable,
+            surf.maximized,
+            surf.host_pid,
+        );
+        let (host_pid, local_x, local_y) = match self.input_targets.get(&cg_id) {
+            Some(&target) => {
+                let s = if target.scale.is_finite() && target.scale > 0.0 {
+                    target.scale
+                } else {
+                    1.0
+                };
+                (
+                    target.host_pid,
+                    self.pointer_x / s,
+                    (self.pointer_y - f64::from(target.csd_inset_y.max(0))) / s,
+                )
+            }
+            None => (surf_host_pid, self.pointer_x, self.pointer_y),
+        };
+        // Fast reject outside the native macOS titlebar/toolbar band.
+        if !local_x.is_finite()
+            || !local_y.is_finite()
+            || local_x < 0.0
+            || !(0.0..=crate::macos_ax::MACOS_TITLEBAR_BAND_MAX_PT).contains(&local_y)
+        {
+            self.last_titlebar_click = None;
+            return Ok(false);
+        }
+        if !is_draggable_titlebar(cg_id, host_pid, local_x, local_y) {
+            self.last_titlebar_click = None;
+            return Ok(false);
+        }
+
+        const DOUBLE_CLICK_MAX_MS: u32 = 400;
+        const DOUBLE_CLICK_MAX_DIST_SQ: f64 = 16.0; // <= 4.0px
+        let now = std::time::Instant::now();
+        let is_double_click = self.last_titlebar_click.is_some_and(
+            |(prev_wid, prev_x, prev_y, prev_time, prev_instant)| {
+                if prev_wid != cg_id {
+                    return false;
+                }
+                let dx = local_x - prev_x;
+                let dy = local_y - prev_y;
+                if dx * dx + dy * dy > DOUBLE_CLICK_MAX_DIST_SQ {
+                    return false;
+                }
+                if prev_time != 0 || time != 0 {
+                    time.wrapping_sub(prev_time) <= DOUBLE_CLICK_MAX_MS
+                } else {
+                    now.saturating_duration_since(prev_instant)
+                        <= std::time::Duration::from_millis(u64::from(DOUBLE_CLICK_MAX_MS))
+                }
+            },
+        );
+
+        self.titlebar_press_suppressed = Some(cg_id);
+        if is_double_click {
+            self.last_titlebar_click = None;
+            if resizable {
+                if maximized {
+                    self.conn.xdg_toplevel_unset_maximized(toplevel_id)?;
+                } else {
+                    self.conn.xdg_toplevel_set_maximized(toplevel_id)?;
+                }
+            }
+        } else {
+            self.last_titlebar_click = Some((cg_id, local_x, local_y, time, now));
+            if let Some(seat_id) = self.globals.seat_id {
+                self.conn.xdg_toplevel_move(toplevel_id, seat_id, serial)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Poll and dispatch any pending Wayland events from the compositor (non-blocking).
     pub fn poll_events(&mut self) -> io::Result<Vec<ProxyEvent>> {
+        self.poll_events_with_titlebar_hit_test(|_, _, _, _| false)
+    }
+
+    /// Like [`Self::poll_events`], querying `is_draggable_titlebar(cg_window_id,
+    /// host_pid, local_x, local_y)` on left-button presses when extra Linux
+    /// decorations are disabled (`!decorations_enabled`) so draggable native
+    /// macOS titlebar areas initiate `xdg_toplevel.move` (and double-click
+    /// maximize toggle) cleanly while interactive macOS controls pass through.
+    pub fn poll_events_with_titlebar_hit_test<F>(
+        &mut self,
+        mut is_draggable_titlebar: F,
+    ) -> io::Result<Vec<ProxyEvent>>
+    where
+        F: FnMut(u32, i32, f64, f64) -> bool,
+    {
         let messages = self.conn.drain_events_nonblocking()?;
         let mut out = Vec::new();
         let mut check_clipboard_on_focus = false;
@@ -2533,6 +2703,7 @@ impl WaylandProxyClient {
                     }
                     opcodes::WL_POINTER_EVT_LEAVE => {
                         let prev = self.pointer_surface_id.take();
+                        self.titlebar_press_suppressed = None;
                         if let Some(surf_id) = prev
                             && self
                                 .manager_surface
@@ -2622,7 +2793,7 @@ impl WaylandProxyClient {
                     opcodes::WL_POINTER_EVT_BUTTON => {
                         let mut r = WireReader::new(&msg.payload);
                         let serial = r.get_u32()?;
-                        let _time = r.get_u32()?;
+                        let time = r.get_u32()?;
                         let button = r.get_u32()?;
                         let state = r.get_u32()?;
                         if self.pointer_surface_id.is_some_and(|sid| {
@@ -2641,26 +2812,41 @@ impl WaylandProxyClient {
                             }
                             continue;
                         }
+                        if self.try_handle_native_macos_titlebar_button(
+                            serial,
+                            time,
+                            button,
+                            state,
+                            &mut is_draggable_titlebar,
+                        )? {
+                            continue;
+                        }
                         if let Some(id) = self.native_pointer_target(
                             self.pointer_surface_id,
                             self.pointer_x,
                             self.pointer_y,
                         ) {
-                            #[cfg(target_os = "macos")]
                             if let Some(&target) = self.input_targets.get(&id) {
-                                let flags = self.modifiers.cg_flags();
-                                native_input::post_mouse(
-                                    &mut self.mouse_state,
-                                    id,
-                                    target,
-                                    self.pointer_x,
-                                    self.pointer_y,
-                                    Some((button, state != 0)),
-                                    flags,
-                                );
+                                self.native_button_forward_count =
+                                    self.native_button_forward_count.saturating_add(1);
+                                self.last_forwarded_native_button =
+                                    Some((id, button, state != 0, self.pointer_x, self.pointer_y));
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let flags = self.modifiers.cg_flags();
+                                    native_input::post_mouse(
+                                        &mut self.mouse_state,
+                                        id,
+                                        target,
+                                        self.pointer_x,
+                                        self.pointer_y,
+                                        Some((button, state != 0)),
+                                        flags,
+                                    );
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = target;
                             }
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = (id, button, state);
                             continue;
                         }
                         self.handle_pointer_button(serial, button, state, &mut out)?;
@@ -3594,6 +3780,9 @@ mod decoration_toggle_tests {
         surface_commits: Vec<u32>,
         wl_surfaces: Vec<u32>,
         pointer_id: Option<u32>,
+        toplevel_moves: Vec<(u32, u32, u32)>,
+        set_maximized: Vec<u32>,
+        unset_maximized: Vec<u32>,
     }
 
     struct MiniCompositor {
@@ -3601,6 +3790,7 @@ mod decoration_toggle_tests {
         rx_buf: Vec<u8>,
         rx_fds: VecDeque<OwnedFd>,
         object_types: HashMap<u32, &'static str>,
+        toplevel_to_xdg_surface: HashMap<u32, u32>,
         state: Arc<Mutex<MiniState>>,
         next_serial: u32,
     }
@@ -3616,6 +3806,7 @@ mod decoration_toggle_tests {
                     rx_buf: Vec::new(),
                     rx_fds: VecDeque::new(),
                     object_types,
+                    toplevel_to_xdg_surface: HashMap::new(),
                     state: Arc::clone(&state),
                     next_serial: 1,
                 },
@@ -3727,6 +3918,7 @@ mod decoration_toggle_tests {
                 ("xdg_surface", opcodes::XDG_SURFACE_GET_TOPLEVEL) => {
                     let id = r.get_u32()?;
                     self.object_types.insert(id, "xdg_toplevel");
+                    self.toplevel_to_xdg_surface.insert(id, obj);
                     let mut tw = WireWriter::new();
                     tw.put_i32(0);
                     tw.put_i32(0);
@@ -3736,6 +3928,51 @@ mod decoration_toggle_tests {
                     let mut sw = WireWriter::new();
                     sw.put_u32(self.next_serial);
                     self.send_event(obj, opcodes::XDG_SURFACE_EVT_CONFIGURE, &sw.into_bytes())?;
+                }
+                ("xdg_toplevel", opcodes::XDG_TOPLEVEL_MOVE) => {
+                    let seat = r.get_u32()?;
+                    let serial = r.get_u32()?;
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .toplevel_moves
+                        .push((obj, seat, serial));
+                }
+                ("xdg_toplevel", opcodes::XDG_TOPLEVEL_SET_MAXIMIZED) => {
+                    self.state.lock().unwrap().set_maximized.push(obj);
+                    if let Some(&xdg_surf) = self.toplevel_to_xdg_surface.get(&obj) {
+                        let mut tw = WireWriter::new();
+                        tw.put_i32(1920);
+                        tw.put_i32(1080);
+                        tw.put_array(&opcodes::XDG_TOPLEVEL_STATE_MAXIMIZED.to_le_bytes());
+                        self.send_event(obj, opcodes::XDG_TOPLEVEL_EVT_CONFIGURE, &tw.into_bytes())?;
+                        self.next_serial += 1;
+                        let mut sw = WireWriter::new();
+                        sw.put_u32(self.next_serial);
+                        self.send_event(
+                            xdg_surf,
+                            opcodes::XDG_SURFACE_EVT_CONFIGURE,
+                            &sw.into_bytes(),
+                        )?;
+                    }
+                }
+                ("xdg_toplevel", opcodes::XDG_TOPLEVEL_UNSET_MAXIMIZED) => {
+                    self.state.lock().unwrap().unset_maximized.push(obj);
+                    if let Some(&xdg_surf) = self.toplevel_to_xdg_surface.get(&obj) {
+                        let mut tw = WireWriter::new();
+                        tw.put_i32(900);
+                        tw.put_i32(650);
+                        tw.put_array(&[]);
+                        self.send_event(obj, opcodes::XDG_TOPLEVEL_EVT_CONFIGURE, &tw.into_bytes())?;
+                        self.next_serial += 1;
+                        let mut sw = WireWriter::new();
+                        sw.put_u32(self.next_serial);
+                        self.send_event(
+                            xdg_surf,
+                            opcodes::XDG_SURFACE_EVT_CONFIGURE,
+                            &sw.into_bytes(),
+                        )?;
+                    }
                 }
                 ("zxdg_dec_mgr", opcodes::ZXDG_DECORATION_MANAGER_GET_TOPLEVEL_DECORATION) => {
                     let dec_id = r.get_u32()?;
@@ -4098,6 +4335,308 @@ mod decoration_toggle_tests {
         proxy.poll_events().unwrap();
         assert_eq!(proxy.warp_count(), 1);
         assert_eq!(proxy.last_warped_cursor(), Some((2094.0, 99.0)));
+    }
+
+    #[test]
+    fn native_macos_csd_draggable_titlebar_move_button_passthrough_and_double_click_maximize() {
+        use crate::geometry::MacRect;
+        use crate::macos_ax::classify_ax_titlebar_hit;
+
+        let (mut proxy, comp, state) = spawn_mini_proxy();
+        // Disable extra Linux decorations so native macOS CSD drag pass-through is active.
+        assert!(!proxy.set_decorations_enabled(false));
+
+        // Window 10: resizable Safari window; Window 20: non-resizable Preferences dialog.
+        proxy
+            .create_window(10, "macos-com.apple.Safari", "Safari", 900, 650)
+            .unwrap();
+        proxy
+            .create_window_with_constraints(
+                20,
+                "macos-com.apple.Safari",
+                "Settings",
+                500,
+                400,
+                ProxySizeConstraints {
+                    resizable: false,
+                    min_size: Some((500, 400)),
+                    max_size: Some((500, 400)),
+                },
+            )
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        let (surf10, surf20, ptr_id) = {
+            let st = state.lock().unwrap();
+            (
+                st.wl_surfaces[0],
+                st.wl_surfaces[1],
+                st.pointer_id.expect("wl_pointer bound"),
+            )
+        };
+        proxy.set_input_target(10, 4200, MacRect::new(0.0, 0.0, 900.0, 650.0), 0, 1.0);
+        proxy.set_input_target(20, 4200, MacRect::new(0.0, 0.0, 500.0, 400.0), 0, 1.0);
+
+        // Mock AX hit classifier: x < 72 is traffic-light AXButton; x in 80..120 is toolbar AXButton;
+        // x >= 120 in top 48pt is draggable AXToolbar; y > 48 is AXWebArea.
+        let mut hit_test = |_wid: u32, _pid: i32, lx: f64, ly: f64| -> bool {
+            if ly > 48.0 {
+                classify_ax_titlebar_hit("AXWebArea", None, false, ly)
+            } else if lx < 72.0 {
+                classify_ax_titlebar_hit("AXButton", Some("AXCloseButton"), true, ly)
+            } else if (80.0..=120.0).contains(&lx) {
+                classify_ax_titlebar_hit("AXButton", Some("AXToolbarButton"), true, ly)
+            } else {
+                classify_ax_titlebar_hit("AXToolbar", None, false, ly)
+            }
+        };
+
+        let send_enter = |comp: &Arc<Mutex<MiniCompositor>>, surf: u32, x: f64, y: f64| {
+            let mut w = WireWriter::new();
+            w.put_u32(1);
+            w.put_u32(surf);
+            w.put_fixed(x);
+            w.put_fixed(y);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &w.into_bytes())
+                .unwrap();
+        };
+        let send_motion = |comp: &Arc<Mutex<MiniCompositor>>, x: f64, y: f64| {
+            let mut w = WireWriter::new();
+            w.put_u32(1);
+            w.put_fixed(x);
+            w.put_fixed(y);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_MOTION, &w.into_bytes())
+                .unwrap();
+        };
+        let send_button =
+            |comp: &Arc<Mutex<MiniCompositor>>, serial: u32, time: u32, btn: u32, st: u32| {
+                let mut w = WireWriter::new();
+                w.put_u32(serial);
+                w.put_u32(time);
+                w.put_u32(btn);
+                w.put_u32(st);
+                comp.lock()
+                    .unwrap()
+                    .send_event(ptr_id, opcodes::WL_POINTER_EVT_BUTTON, &w.into_bytes())
+                    .unwrap();
+            };
+
+        // 1. Left-click on draggable titlebar point (300, 16) -> emits xdg_toplevel.move,
+        //    and does NOT forward a synthetic mouse click to macOS.
+        send_enter(&comp, surf10, 300.0, 16.0);
+        send_button(
+            &comp,
+            101,
+            1000,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            102,
+            1050,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        proxy
+            .poll_events_with_titlebar_hit_test(&mut hit_test)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(state.lock().unwrap().toplevel_moves.len(), 1);
+        assert_eq!(state.lock().unwrap().toplevel_moves[0].2, 101);
+        assert_eq!(proxy.native_button_forward_count(), 0);
+
+        // 2. Clicking a toolbar button at the SAME Y (100, 16) forwards straight to macOS
+        //    and does NOT emit xdg_toplevel.move.
+        send_motion(&comp, 100.0, 16.0);
+        send_button(
+            &comp,
+            103,
+            1100,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            104,
+            1120,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        proxy
+            .poll_events_with_titlebar_hit_test(&mut hit_test)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(state.lock().unwrap().toplevel_moves.len(), 1);
+        assert_eq!(proxy.native_button_forward_count(), 2);
+        assert_eq!(
+            proxy.last_forwarded_native_button(),
+            Some((10, opcodes::WL_POINTER_BUTTON_LEFT, false, 100.0, 16.0))
+        );
+
+        // 3. Double-click (<= 400ms, <= 4px) on draggable titlebar of resizable window 10
+        //    toggles set_maximized, then a second double-click toggles unset_maximized!
+        send_motion(&comp, 350.0, 16.0);
+        send_button(
+            &comp,
+            201,
+            2000,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        // Compositor sends wl_pointer.leave during move grab, then wl_pointer.enter before click 2.
+        comp.lock()
+            .unwrap()
+            .send_event(ptr_id, opcodes::WL_POINTER_EVT_LEAVE, &[])
+            .unwrap();
+        send_enter(&comp, surf10, 352.0, 17.0);
+        send_button(
+            &comp,
+            202,
+            2250,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            203,
+            2280,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        proxy
+            .poll_events_with_titlebar_hit_test(&mut hit_test)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        // Pump compositor's maximized configure reply back into proxy.
+        proxy
+            .poll_events_with_titlebar_hit_test(&mut hit_test)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(state.lock().unwrap().set_maximized.len(), 1);
+        assert_eq!(state.lock().unwrap().unset_maximized.len(), 0);
+        assert_eq!(proxy.native_button_forward_count(), 2);
+
+        // Second double-click on maximized window 10 unmaximizes it.
+        send_button(
+            &comp,
+            210,
+            3000,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            211,
+            3040,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        send_button(
+            &comp,
+            212,
+            3200,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            213,
+            3230,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        proxy
+            .poll_events_with_titlebar_hit_test(&mut hit_test)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(state.lock().unwrap().set_maximized.len(), 1);
+        assert_eq!(state.lock().unwrap().unset_maximized.len(), 1);
+        assert_eq!(proxy.native_button_forward_count(), 2);
+
+        // 4. Slow clicks (> 400ms apart) or clicks > 4px apart emit move, NOT maximize.
+        let moves_before = state.lock().unwrap().toplevel_moves.len();
+        send_button(
+            &comp,
+            220,
+            4000,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            221,
+            4020,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        send_button(
+            &comp,
+            222,
+            4500,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            223,
+            4520,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        proxy
+            .poll_events_with_titlebar_hit_test(&mut hit_test)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(state.lock().unwrap().toplevel_moves.len(), moves_before + 2);
+        assert_eq!(state.lock().unwrap().set_maximized.len(), 1);
+
+        // 5. Double-click on draggable titlebar of non-resizable window 20 does NOT maximize.
+        send_enter(&comp, surf20, 260.0, 16.0);
+        send_button(
+            &comp,
+            301,
+            5000,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            302,
+            5020,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        send_button(
+            &comp,
+            303,
+            5200,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_PRESSED,
+        );
+        send_button(
+            &comp,
+            304,
+            5220,
+            opcodes::WL_POINTER_BUTTON_LEFT,
+            opcodes::WL_POINTER_BUTTON_STATE_RELEASED,
+        );
+        proxy
+            .poll_events_with_titlebar_hit_test(&mut hit_test)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        assert_eq!(
+            state.lock().unwrap().set_maximized.len(),
+            1,
+            "non-resizable window must NOT emit xdg_toplevel.set_maximized on double-click"
+        );
+        assert_eq!(state.lock().unwrap().unset_maximized.len(), 1);
     }
 
     #[test]
