@@ -4710,8 +4710,8 @@ EOF
       init_pid=$!
       set +m
       if [[ "$multi_windows" == "0" ]]; then
-        if [[ "$android_rotation" =~ ^[0-3]$ ]]; then
-          send_waydroid_transform "$(rotation_to_transform_deg "$android_rotation")"
+        if [[ "''${init_rotation:-}" =~ ^[0-3]$ ]]; then
+          send_waydroid_transform "$(rotation_to_transform_deg "$init_rotation")"
         else
           send_waydroid_transform 0
         fi

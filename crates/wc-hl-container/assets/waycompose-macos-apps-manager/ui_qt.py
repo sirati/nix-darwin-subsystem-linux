@@ -135,8 +135,8 @@ def run_qt_app(
 
             self.setWindowTitle(i18n.tr("manager.title"))
             self.setWindowIcon(QtGui.QIcon.fromTheme("utilities-system-monitor"))
-            self.resize(DEFAULT_WIDTH, DEFAULT_HEIGHT)
-            self.setMinimumSize(680, 420)
+            self.resize(max(DEFAULT_WIDTH, 1080), DEFAULT_HEIGHT)
+            self.setMinimumSize(780, 420)
 
             self._tabs = QtWidgets.QTabWidget(self)
             self._tabs.addTab(
@@ -238,10 +238,12 @@ def run_qt_app(
             hdr.setSectionsClickable(True)
             hdr.setSortIndicatorShown(True)
             hdr.sectionClicked.connect(self._on_header_clicked)
-            hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+            hdr.setMinimumSectionSize(44)
+            hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Interactive)
+            self._table.setColumnWidth(0, 220)
             for idx in range(1, len(headers) - 1):
                 hdr.setSectionResizeMode(idx, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(len(headers) - 1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(len(headers) - 1, QtWidgets.QHeaderView.ResizeMode.Stretch)
             self._sync_sort_indicator()
             layout.addWidget(self._table, 1)
 

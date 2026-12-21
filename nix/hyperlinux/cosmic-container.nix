@@ -2912,6 +2912,7 @@ let
           "$bin_path" >"$T/app-$label.log" 2>&1 &
         app_pid=$!
         local found=0
+        local parent_exited=0
         for _ in $(seq 1 120); do
           if HL_TIMEOUT=10 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
             ${guestApps.coreutils}/bin/env WAYLAND_DISPLAY="$wl_disp" \
@@ -2919,19 +2920,37 @@ let
             found=1
             break
           fi
-          kill -0 "$app_pid" 2>/dev/null || break
+          if [[ "$parent_exited" == "0" ]] && ! kill -0 "$app_pid" 2>/dev/null; then
+            parent_exited=1
+            local app_rc=0
+            wait "$app_pid" 2>/dev/null || app_rc=$?
+            # COSMIC apps like cosmic-term fork/daemonize and exit 0 from the
+            # launcher process; only bail early on non-zero crash exit.
+            if [[ "$app_rc" -ne 0 ]]; then
+              break
+            fi
+          fi
           sleep 0.25
         done
-        kill -TERM "$app_pid" 2>/dev/null || true
-        for _ in $(seq 1 20); do
-          kill -0 "$app_pid" 2>/dev/null || break
-          sleep 0.1
-        done
-        kill -KILL "$app_pid" 2>/dev/null || true
-        wait "$app_pid" 2>/dev/null || true
+        if [[ "$parent_exited" == "0" ]]; then
+          kill -TERM "$app_pid" 2>/dev/null || true
+          for _ in $(seq 1 20); do
+            kill -0 "$app_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+          kill -KILL "$app_pid" 2>/dev/null || true
+          wait "$app_pid" 2>/dev/null || true
+        fi
+        pkill -TERM -f "$bin_path" 2>/dev/null || true
+        sleep 0.2
+        pkill -KILL -f "$bin_path" 2>/dev/null || true
         app_pid=
         if [[ "$found" != "1" ]]; then
           echo "COSMIC app $label ($app_id) did not appear in lswt --custom a" >&2
+          echo "--- lswt --custom a ---" >&2
+          HL_TIMEOUT=10 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+            ${guestApps.coreutils}/bin/env WAYLAND_DISPLAY="$wl_disp" \
+            ${guestApps.lswt}/bin/lswt --custom a 2>&1 || true
           [[ -f "$T/app-$label.log" ]] && { echo "--- app-$label.log ---"; tail -n 60 "$T/app-$label.log"; }
           return 1
         fi
