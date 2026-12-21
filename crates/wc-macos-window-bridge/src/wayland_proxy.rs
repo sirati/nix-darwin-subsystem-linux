@@ -1415,13 +1415,19 @@ impl WaylandProxyClient {
         &self,
         surf: &ProxySurface,
     ) -> ((i32, i32), (i32, i32)) {
-        let csd_h = if self.surface_draws_proxy_csd(surf) && !surf.fullscreen {
+        let proxy_csd = self.surface_draws_proxy_csd(surf) && !surf.fullscreen;
+        let csd_h = if proxy_csd && surf.render_mode == RenderMode::NoRenderPlane {
             CSD_HEADER_HEIGHT
         } else {
             0
         };
         if !surf.resizable {
-            let fixed = (surf.fixed_width.max(1), surf.fixed_height.max(1));
+            let fixed_h = if proxy_csd && surf.render_mode == RenderMode::ZeroCopyScreenRecord {
+                (surf.fixed_height - CSD_HEADER_HEIGHT).max(1)
+            } else {
+                surf.fixed_height.max(1)
+            };
+            let fixed = (surf.fixed_width.max(1), fixed_h);
             return (fixed, fixed);
         }
         let min = match surf.min_size {
@@ -1898,12 +1904,31 @@ impl WaylandProxyClient {
             }
         };
 
-        let (dest_w, dest_h) = match self.surfaces.get(&frame.cg_window_id) {
+        let (dest_w, dest_h, entering_capture) = match self.surfaces.get(&frame.cg_window_id) {
             Some(s) if viewport_id.is_some() && s.configured && s.width > 0 && s.height > 0 => {
-                (s.width, s.height)
+                // Zero-copy capture frames contain only the native macOS window pixels
+                // (no 38px proxy CSD headerbar), so subtract CSD_HEADER_HEIGHT from the
+                // proxy CSD surface height to avoid stretching or bottom black strips.
+                let csd_h = if self.surface_draws_proxy_csd(s) && !s.fullscreen {
+                    CSD_HEADER_HEIGHT
+                } else {
+                    0
+                };
+                (
+                    s.width,
+                    (s.height - csd_h).max(1),
+                    s.render_mode != RenderMode::ZeroCopyScreenRecord,
+                )
             }
-            _ => (w, h),
+            Some(s) => (w, h, s.render_mode != RenderMode::ZeroCopyScreenRecord),
+            None => (w, h, false),
         };
+        if entering_capture {
+            if let Some(surface) = self.surfaces.get_mut(&frame.cg_window_id) {
+                surface.render_mode = RenderMode::ZeroCopyScreenRecord;
+            }
+            self.apply_size_constraints(frame.cg_window_id)?;
+        }
         if let Some(vp) = viewport_id {
             self.conn.viewport_set_destination(vp, dest_w, dest_h)?;
         }
@@ -1919,8 +1944,10 @@ impl WaylandProxyClient {
             .get_mut(&frame.cg_window_id)
             .ok_or(io::ErrorKind::NotFound)?;
         surface.render_mode = RenderMode::ZeroCopyScreenRecord;
-        surface.width = dest_w;
-        surface.height = dest_h;
+        if !surface.configured {
+            surface.width = dest_w;
+            surface.height = dest_h;
+        }
         surface.attached_capture_frames += 1;
         if let Some(prev) = surface.active_capture_buffer.replace(live_buf) {
             self.retired_buffers.insert(prev.buffer_id, prev);
@@ -1931,15 +1958,19 @@ impl WaylandProxyClient {
     /// Immediately drop any live capture buffer and revert the proxy surface to
     /// [`RenderMode::NoRenderPlane`] (sentinel `#010201` / CSD).
     pub fn revert_to_no_render_plane(&mut self, cg_window_id: u32) -> io::Result<()> {
-        let prev = match self.surfaces.get_mut(&cg_window_id) {
+        let (prev, was_capture) = match self.surfaces.get_mut(&cg_window_id) {
             Some(s) => {
+                let was_capture = s.render_mode == RenderMode::ZeroCopyScreenRecord;
                 s.render_mode = RenderMode::NoRenderPlane;
                 // Force CSD re-attach when reverting from capture frames.
                 s.last_csd_paint = None;
-                s.active_capture_buffer.take()
+                (s.active_capture_buffer.take(), was_capture)
             }
             None => return Ok(()),
         };
+        if was_capture {
+            self.apply_size_constraints(cg_window_id)?;
+        }
         self.commit_no_render_plane(cg_window_id)?;
         if let Some(buf) = prev {
             self.retire_capture(buf);

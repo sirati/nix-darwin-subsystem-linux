@@ -159,6 +159,12 @@ impl MockCaptureBackend {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub fn capture_size(&self, cg_window_id: u32) -> Option<(i32, i32)> {
+        self.active
+            .get(&cg_window_id)
+            .map(|state| (state.width, state.height))
+    }
 }
 
 impl WindowCaptureBackend for MockCaptureBackend {

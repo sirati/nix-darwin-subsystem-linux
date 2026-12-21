@@ -128,6 +128,7 @@ let
     guestApps.cups
     guestApps.brightnessctl
     guestApps.socat
+    guestApps.inetutils
   ];
 
   upstreamPackages = gnomePackages ++ gnomeCliPackages;
@@ -2150,11 +2151,17 @@ let
     [Unit]
     ConditionPathExists=/dev/fuse
     EOF
-    # Upstream xdg-desktop-portal only installs a SIGHUP handler (not SIGTERM),
-    # so teardown/logout SIGTERM can be recorded as Failed with result 'signal'.
-    # Treat clean SIGTERM as success, bound stop time, and inherit stderr for logs.
+    # Wait for GNOME Shell's Wayland socket and org.gnome.Shell bus name before
+    # launching xdg-desktop-portal (prevents 3x early-boot SIGABRT races), auto-
+    # recover transient failures, treat clean SIGTERM as success, and inherit stderr.
     cat > "$out/etc/systemd/user/xdg-desktop-portal.service.d/10-waycompose.conf" <<'EOF'
+    [Unit]
+    After=graphical-session.target org.gnome.Shell@wayland.service xdg-desktop-portal-gnome.service xdg-desktop-portal-gtk.service
+
     [Service]
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ "$i" -lt 150 ]; do if [ -S "%t/wayland-0" ] && ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.gnome.Shell 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true"; then exit 0; fi; ${guestApps.coreutils}/bin/sleep 0.1; i=$((i + 1)); done; exit 0'
+    Restart=on-failure
+    RestartSec=1s
     StandardOutput=inherit
     StandardError=inherit
     TimeoutStopSec=3s

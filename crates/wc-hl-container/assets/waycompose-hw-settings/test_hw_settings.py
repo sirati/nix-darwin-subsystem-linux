@@ -16,12 +16,15 @@ if str(_THIS_DIR) not in sys.path:
 from core import (  # noqa: E402
     DesktopEnv,
     DisplayConfigScope,
+    HW_EN_FALLBACKS,
     HardwareCapabilities,
     I18n,
     UiBackend,
     choose_ui_backend,
     clamp_unit,
     detect_desktop_env,
+    escape_pango_markup,
+    escape_qt_mnemonic,
     parse_capabilities_json,
     parse_cli_args,
     percent_to_unit,
@@ -271,6 +274,27 @@ class TestLocalizationAndPackagingMetadata(unittest.TestCase):
         self.assertIn("SetNightShift", prefs_js)
         self.assertIn("SetAutoBrightness", prefs_js)
         self.assertIn("SetKeyboardBacklight", prefs_js)
+
+    def test_pango_and_qt_escaping_for_section_titles(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        session_title = HW_EN_FALLBACKS["hw.section.session"]
+        self.assertEqual(session_title, "Session & Integration")
+        self.assertEqual(escape_pango_markup(session_title), "Session &amp; Integration")
+        self.assertEqual(escape_pango_markup("A < B & C > D"), "A &lt; B &amp; C &gt; D")
+        self.assertEqual(escape_qt_mnemonic(session_title), "Session && Integration")
+
+        # Every English fallback string must be valid XML/Pango once escaped.
+        for key, value in HW_EN_FALLBACKS.items():
+            escaped = escape_pango_markup(value)
+            root = ET.fromstring(f"<markup>{escaped}</markup>")
+            self.assertEqual(root.text, value, f"roundtrip mismatch for {key}")
+
+        # Verify both GTK4/Adwaita and Qt6 frontends escape hw.section.session.
+        gtk_src = (_THIS_DIR / "ui_gtk.py").read_text(encoding="utf-8")
+        self.assertIn('escape_pango_markup(i18n.tr("hw.section.session"))', gtk_src)
+        qt_src = (_THIS_DIR / "ui_qt.py").read_text(encoding="utf-8")
+        self.assertIn('escape_qt_mnemonic(i18n.tr("hw.section.session"))', qt_src)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from core import (
     HardwareCapabilities,
     I18n,
     UiBackend,
+    escape_pango_markup,
     percent_to_unit,
     unit_to_percent,
 )
@@ -122,7 +123,10 @@ def run_gtk_app(
 
         def _make_switch_row(self, title: str, subtitle: str, on_toggled: Any) -> tuple[Any, Any]:
             if use_adw:
-                row = Adw.SwitchRow(title=title, subtitle=subtitle)
+                row = Adw.SwitchRow(
+                    title=escape_pango_markup(title),
+                    subtitle=escape_pango_markup(subtitle),
+                )
                 row.connect("notify::active", lambda r, _pspec: on_toggled(r.get_active()))
                 return row, row
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -156,7 +160,10 @@ def run_gtk_app(
             val_label.set_xalign(1.0)
             scale.connect("value-changed", lambda s: on_changed(s.get_value()))
             if use_adw:
-                row = Adw.ActionRow(title=title, subtitle=subtitle)
+                row = Adw.ActionRow(
+                    title=escape_pango_markup(title),
+                    subtitle=escape_pango_markup(subtitle),
+                )
                 row.add_suffix(scale)
                 row.add_suffix(val_label)
                 return row, scale, val_label
@@ -181,7 +188,7 @@ def run_gtk_app(
 
         def _set_row_subtitle(self, row: Any, text: str) -> None:
             if use_adw:
-                row.set_subtitle(text)
+                row.set_subtitle(escape_pango_markup(text))
             elif hasattr(row, "_subtitle_label"):
                 row._subtitle_label.set_text(text)
 
@@ -249,28 +256,34 @@ def run_gtk_app(
 
                 page = Adw.PreferencesPage()
 
-                display_grp = Adw.PreferencesGroup(title=i18n.tr("hw.section.display"))
+                display_grp = Adw.PreferencesGroup(
+                    title=escape_pango_markup(i18n.tr("hw.section.display"))
+                )
                 display_grp.add(self._tt_row)
                 display_grp.add(self._ns_row)
                 display_grp.add(self._ns_slider_row)
                 display_grp.add(self._ab_row)
                 page.add(display_grp)
 
-                kbd_grp = Adw.PreferencesGroup(title=i18n.tr("hw.section.keyboard"))
+                kbd_grp = Adw.PreferencesGroup(
+                    title=escape_pango_markup(i18n.tr("hw.section.keyboard"))
+                )
                 kbd_grp.add(self._kbd_row)
                 page.add(kbd_grp)
 
-                session_grp = Adw.PreferencesGroup(title=i18n.tr("hw.section.session"))
+                session_grp = Adw.PreferencesGroup(
+                    title=escape_pango_markup(i18n.tr("hw.section.session"))
+                )
                 self._scope_row = Adw.ActionRow(
-                    title=i18n.tr("hw.display_scope.title"),
-                    subtitle=i18n.tr("hw.display_scope.session_desc"),
+                    title=escape_pango_markup(i18n.tr("hw.display_scope.title")),
+                    subtitle=escape_pango_markup(i18n.tr("hw.display_scope.session_desc")),
                 )
                 self._scope_row.add_suffix(self._scope_badge)
                 session_grp.add(self._scope_row)
                 session_grp.add(self._deco_row)
                 perm_row = Adw.ActionRow(
-                    title=i18n.tr("hw.permissions.title"),
-                    subtitle=i18n.tr("hw.permissions.desc"),
+                    title=escape_pango_markup(i18n.tr("hw.permissions.title")),
+                    subtitle=escape_pango_markup(i18n.tr("hw.permissions.desc")),
                 )
                 perm_row.add_suffix(perm_btn)
                 session_grp.add(perm_row)

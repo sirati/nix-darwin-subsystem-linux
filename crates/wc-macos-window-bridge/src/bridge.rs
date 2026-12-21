@@ -1844,12 +1844,12 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         }
                         let policy = policies.get(&app.bundle_id).as_str();
                         json.push_str(&format!(
-                            "{{\"pid\":{},\"bundle_id\":\"{}\",\"name\":\"{}\",\"bundle_path\":{},\"active\":{},\"hidden\":{},\"window_count\":{},\"phys_footprint_bytes\":{},\"resident_bytes\":{},\"compressed_swap_bytes\":{},\"cpu_time_ns\":{},\"close_policy\":\"{}\"}}",
+                            "{{\"pid\":{},\"bundle_id\":{},\"name\":{},\"bundle_path\":{},\"active\":{},\"hidden\":{},\"window_count\":{},\"phys_footprint_bytes\":{},\"resident_bytes\":{},\"compressed_swap_bytes\":{},\"cpu_time_ns\":{},\"close_policy\":\"{}\"}}",
                             app.pid,
                             json_escape(&app.bundle_id),
                             json_escape(&app.name),
                             match app.bundle_path.as_deref() {
-                                Some(p) => format!("\"{}\"", json_escape(p)),
+                                Some(p) => json_escape(p),
                                 None => "null".to_string(),
                             },
                             app.active,
@@ -2664,15 +2664,21 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     }
 
     fn refresh_capture(&mut self, id: u32) -> io::Result<()> {
+        let csd_h = self.csd_header_height_for(id);
         let Some(w) = self.windows.get(&id) else {
             return Ok(());
         };
-        let size = (w.kwin_rect.width.max(1), w.kwin_rect.height.max(1));
+        // Capture only the native macOS window content (exclude the 38px GNOME
+        // proxy CSD headerbar so ScreenCaptureKit never letterboxes non-resizable
+        // windows like Calculator with a black bottom strip).
+        let size = (
+            w.kwin_rect.width.max(1),
+            (w.kwin_rect.height - csd_h).max(1),
+        );
         let host_pid = w.host_pid;
         let macos_rect = w.macos_rect;
         let visible_for_capture = !w.minimized && w.workspace_visible;
         let mode = self.render_mode(id);
-        let csd_h = self.csd_header_height_for(id);
         let wanted = mode == Some(RenderMode::ZeroCopyScreenCapture)
             && visible_for_capture
             && !self.capture_paused_errors.contains(&id);
@@ -7627,5 +7633,353 @@ mod policy_tests {
         let moves = log.lock().unwrap().toplevel_moves.clone();
         assert_eq!(moves.len(), 1);
         assert_eq!(moves[0].2, 555);
+    }
+
+    #[test]
+    fn dbus_list_running_apps_returns_valid_json_without_double_quotes() {
+        use crate::dbus_bridge::{DBUS_SERVICE_NAME, DbusReader, Endian};
+        use crate::kwin_ipc::JsonValue;
+        use crate::macos_ax::RunningAppInfo;
+
+        let mut mac = MockMacWindowBackend::new();
+        mac.running_apps.push(RunningAppInfo {
+            pid: 711,
+            bundle_id: "com.apple.Terminal".to_string(),
+            name: r#"Terminal "Pro" \ Main"#.to_string(),
+            bundle_path: Some(r#"/System/Applications/Utilities/My "Term"\App.app"#.to_string()),
+            active: true,
+            hidden: false,
+            window_count: 2,
+            phys_footprint_bytes: 64 * 1024 * 1024,
+            resident_bytes: 72 * 1024 * 1024,
+            compressed_swap_bytes: 4 * 1024 * 1024,
+            cpu_time_ns: 1_234_567,
+        });
+        mac.running_apps.push(RunningAppInfo {
+            pid: 712,
+            bundle_id: "com.apple.calculator".to_string(),
+            name: "Calculator".to_string(),
+            bundle_path: None,
+            active: false,
+            hidden: true,
+            window_count: 1,
+            phys_footprint_bytes: 20 * 1024 * 1024,
+            resident_bytes: 24 * 1024 * 1024,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 55_000,
+        });
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        let msg = DbusMessage::method_call(
+            1,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "ListRunningApps",
+            None,
+            Vec::new(),
+        );
+        let reply_body = match bridge.handle_dbus_ext_call(&msg, Instant::now()) {
+            Some(MenuDbusReply::Return {
+                signature: Some("s"),
+                body,
+            }) => body,
+            other => panic!("expected ListRunningApps string reply, got {other:?}"),
+        };
+        let mut reader = DbusReader::new(&reply_body, Endian::Little);
+        let raw_json = reader.get_string().expect("D-Bus string payload");
+        assert!(
+            !raw_json.contains("\"\"com.apple.Terminal\"\""),
+            "must not double-quote JSON strings: {raw_json}"
+        );
+
+        let parsed = parse_json(&raw_json)
+            .unwrap_or_else(|e| panic!("ListRunningApps returned invalid JSON ({e}): {raw_json}"));
+        let apps = match parsed {
+            JsonValue::Object(mut root) => match root.remove("apps") {
+                Some(JsonValue::Array(arr)) => arr,
+                other => panic!("expected apps array, got {other:?}"),
+            },
+            other => panic!("expected root JSON object, got {other:?}"),
+        };
+        assert_eq!(apps.len(), 2);
+
+        let JsonValue::Object(app0) = &apps[0] else {
+            panic!("expected first app object");
+        };
+        assert_eq!(
+            app0.get("bundle_id"),
+            Some(&JsonValue::String("com.apple.Terminal".to_string()))
+        );
+        assert_eq!(
+            app0.get("name"),
+            Some(&JsonValue::String(r#"Terminal "Pro" \ Main"#.to_string()))
+        );
+        assert_eq!(
+            app0.get("bundle_path"),
+            Some(&JsonValue::String(
+                r#"/System/Applications/Utilities/My "Term"\App.app"#.to_string()
+            ))
+        );
+
+        let JsonValue::Object(app1) = &apps[1] else {
+            panic!("expected second app object");
+        };
+        assert_eq!(
+            app1.get("bundle_id"),
+            Some(&JsonValue::String("com.apple.calculator".to_string()))
+        );
+        assert_eq!(
+            app1.get("name"),
+            Some(&JsonValue::String("Calculator".to_string()))
+        );
+        assert_eq!(app1.get("bundle_path"), Some(&JsonValue::Null));
+    }
+
+    #[test]
+    fn gnome_proxy_csd_non_resizable_capture_uses_content_height_without_black_strip() {
+        use crate::macos_ax::NativeWindowInfo;
+        use crate::wayland_wire::{
+            WL_DISPLAY_ID, WireReader, WireWriter, encode_frame, opcodes, recv_with_fds,
+            send_with_fds,
+        };
+        use std::collections::{HashMap, VecDeque};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct GnomeWireLog {
+            viewport_dests: Vec<(i32, i32)>,
+            window_geometries: Vec<(i32, i32, i32, i32)>,
+            min_sizes: Vec<(i32, i32)>,
+            max_sizes: Vec<(i32, i32)>,
+        }
+
+        struct GnomeComp {
+            stream: UnixStream,
+            rx_buf: Vec<u8>,
+            rx_fds: VecDeque<std::os::unix::io::OwnedFd>,
+            types: HashMap<u32, &'static str>,
+            log: Arc<Mutex<GnomeWireLog>>,
+            serial: u32,
+        }
+
+        impl GnomeComp {
+            fn send_evt(&self, obj: u32, op: u16, payload: &[u8]) -> io::Result<()> {
+                let frame = encode_frame(obj, op, payload)?;
+                send_with_fds(self.stream.as_raw_fd(), &frame, &[])
+            }
+
+            fn pump(&mut self) -> io::Result<()> {
+                self.stream.set_nonblocking(true)?;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match recv_with_fds(self.stream.as_raw_fd(), &mut chunk, &mut self.rx_fds) {
+                        Ok(0) => break,
+                        Ok(n) => self.rx_buf.extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                while self.rx_buf.len() >= 8 {
+                    let obj = u32::from_le_bytes(self.rx_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_le_bytes(self.rx_buf[4..8].try_into().unwrap());
+                    let size = (w1 >> 16) as usize;
+                    let op = (w1 & 0xffff) as u16;
+                    if self.rx_buf.len() < size {
+                        break;
+                    }
+                    let payload = self.rx_buf[8..size].to_vec();
+                    self.rx_buf.drain(..size);
+                    let ty = self.types.get(&obj).copied().unwrap_or("");
+                    let mut r = WireReader::new(&payload);
+                    match (ty, op) {
+                        ("wl_display", opcodes::WL_DISPLAY_GET_REGISTRY) => {
+                            let reg = r.get_u32()?;
+                            self.types.insert(reg, "wl_registry");
+                            // Advertise GNOME/Mutter globals (NO zxdg_decoration_manager_v1).
+                            for (name, iface, ver) in [
+                                (1u32, "wl_compositor", 4u32),
+                                (2, "wl_shm", 1),
+                                (3, "xdg_wm_base", 3),
+                                (4, "wp_viewporter", 1),
+                            ] {
+                                let mut w = WireWriter::new();
+                                w.put_u32(name);
+                                w.put_string(iface);
+                                w.put_u32(ver);
+                                self.send_evt(reg, opcodes::WL_REGISTRY_EVT_GLOBAL, &w.into_bytes())?;
+                            }
+                        }
+                        ("wl_display", opcodes::WL_DISPLAY_SYNC) => {
+                            let cb = r.get_u32()?;
+                            let mut w = WireWriter::new();
+                            w.put_u32(1);
+                            self.send_evt(cb, opcodes::WL_CALLBACK_EVT_DONE, &w.into_bytes())?;
+                        }
+                        ("wl_registry", opcodes::WL_REGISTRY_BIND) => {
+                            let _name = r.get_u32()?;
+                            let iface = r.get_string()?;
+                            let _ver = r.get_u32()?;
+                            let id = r.get_u32()?;
+                            let tag = match iface.as_str() {
+                                "wl_compositor" => "wl_compositor",
+                                "wl_shm" => "wl_shm",
+                                "xdg_wm_base" => "xdg_wm_base",
+                                "wp_viewporter" => "wp_viewporter",
+                                _ => "other",
+                            };
+                            self.types.insert(id, tag);
+                        }
+                        ("wl_compositor", opcodes::WL_COMPOSITOR_CREATE_SURFACE) => {
+                            let id = r.get_u32()?;
+                            self.types.insert(id, "wl_surface");
+                        }
+                        ("wp_viewporter", opcodes::WP_VIEWPORTER_GET_VIEWPORT) => {
+                            let id = r.get_u32()?;
+                            let _surf = r.get_u32()?;
+                            self.types.insert(id, "wp_viewport");
+                        }
+                        ("wp_viewport", opcodes::WP_VIEWPORT_SET_DESTINATION) => {
+                            let w = r.get_i32()?;
+                            let h = r.get_i32()?;
+                            self.log.lock().unwrap().viewport_dests.push((w, h));
+                        }
+                        ("xdg_wm_base", opcodes::XDG_WM_BASE_GET_XDG_SURFACE) => {
+                            let id = r.get_u32()?;
+                            let _surf = r.get_u32()?;
+                            self.types.insert(id, "xdg_surface");
+                        }
+                        ("xdg_surface", opcodes::XDG_SURFACE_GET_TOPLEVEL) => {
+                            let id = r.get_u32()?;
+                            self.types.insert(id, "xdg_toplevel");
+                            let mut tw = WireWriter::new();
+                            tw.put_i32(0);
+                            tw.put_i32(0);
+                            tw.put_array(&[]);
+                            self.send_evt(
+                                id,
+                                opcodes::XDG_TOPLEVEL_EVT_CONFIGURE,
+                                &tw.into_bytes(),
+                            )?;
+                            self.serial += 1;
+                            let mut sw = WireWriter::new();
+                            sw.put_u32(self.serial);
+                            self.send_evt(
+                                obj,
+                                opcodes::XDG_SURFACE_EVT_CONFIGURE,
+                                &sw.into_bytes(),
+                            )?;
+                        }
+                        ("xdg_surface", opcodes::XDG_SURFACE_SET_WINDOW_GEOMETRY) => {
+                            let x = r.get_i32()?;
+                            let y = r.get_i32()?;
+                            let w = r.get_i32()?;
+                            let h = r.get_i32()?;
+                            self.log
+                                .lock()
+                                .unwrap()
+                                .window_geometries
+                                .push((x, y, w, h));
+                        }
+                        ("xdg_toplevel", opcodes::XDG_TOPLEVEL_SET_MIN_SIZE) => {
+                            let w = r.get_i32()?;
+                            let h = r.get_i32()?;
+                            self.log.lock().unwrap().min_sizes.push((w, h));
+                        }
+                        ("xdg_toplevel", opcodes::XDG_TOPLEVEL_SET_MAX_SIZE) => {
+                            let w = r.get_i32()?;
+                            let h = r.get_i32()?;
+                            self.log.lock().unwrap().max_sizes.push((w, h));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let log = Arc::new(Mutex::new(GnomeWireLog::default()));
+        let mut types = HashMap::new();
+        types.insert(WL_DISPLAY_ID, "wl_display");
+        let comp = Arc::new(Mutex::new(GnomeComp {
+            stream: server_sock,
+            rx_buf: Vec::new(),
+            rx_fds: VecDeque::new(),
+            types,
+            log: Arc::clone(&log),
+            serial: 1,
+        }));
+        let comp_bg = Arc::clone(&comp);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let jh = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = comp_bg.lock().unwrap().pump();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let proxy = WaylandProxyClient::from_stream(client_sock).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        jh.join().unwrap();
+        assert!(proxy.will_draw_proxy_csd());
+
+        let mut mac = MockMacWindowBackend::new();
+        let calc = NativeWindowInfo {
+            cg_window_id: 404,
+            host_pid: 9404,
+            bundle_id: "com.apple.calculator".to_string(),
+            title: "Calculator".to_string(),
+            quartz_rect: MacRect::new(100.0, 100.0, 232.0, 322.0),
+            on_screen: true,
+            resizable: false,
+            ..NativeWindowInfo::default()
+        };
+        mac.insert_window(calc.clone());
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 1080.0),
+            WindowReconciler::default(),
+            Some(proxy),
+            mac,
+            MockCaptureBackend::new(),
+        );
+        let t0 = Instant::now();
+        bridge
+            .handle_macos_event(
+                MacOsEvent::WindowCreated { info: calc },
+                &[9404],
+                &[],
+                t0,
+            )
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        // Capture backend MUST be asked for Calculator's content height (322), NOT 322 + 38 (360).
+        assert_eq!(bridge.capture_backend().capture_size(404), Some((232, 322)));
+
+        // Step twice so two consecutive zero-copy capture frames are attached.
+        bridge.step(t0 + Duration::from_millis(16)).unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        bridge.step(t0 + Duration::from_millis(32)).unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        assert_eq!(bridge.proxy().unwrap().attached_capture_frames(404), 2);
+        let l = log.lock().unwrap();
+        // Both capture commits must target exact content height (322), with no vertical stretch
+        // and no cumulative shrinking across frames, and min/max constraints tightened to (232, 322).
+        assert_eq!(l.viewport_dests.last().copied(), Some((232, 322)));
+        assert_eq!(l.window_geometries.last().copied(), Some((0, 0, 232, 322)));
+        assert_eq!(l.min_sizes.last().copied(), Some((232, 322)));
+        assert_eq!(l.max_sizes.last().copied(), Some((232, 322)));
     }
 }

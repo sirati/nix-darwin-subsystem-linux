@@ -22,6 +22,7 @@ from core import (
     DisplayConfigScope,
     HardwareCapabilities,
     I18n,
+    escape_qt_mnemonic,
     percent_to_unit,
     unit_to_percent,
 )
@@ -114,25 +115,25 @@ def run_qt_app(
 
             refresh_btn = QtWidgets.QPushButton(
                 QtGui.QIcon.fromTheme("view-refresh"),
-                i18n.tr("hw.refresh"),
+                escape_qt_mnemonic(i18n.tr("hw.refresh")),
             )
             refresh_btn.clicked.connect(self._refresh_async)
             hdr.addWidget(refresh_btn)
             root.addLayout(hdr)
 
             # Display Hardware group
-            disp_group = QtWidgets.QGroupBox(i18n.tr("hw.section.display"))
+            disp_group = QtWidgets.QGroupBox(escape_qt_mnemonic(i18n.tr("hw.section.display")))
             disp_form = QtWidgets.QVBoxLayout(disp_group)
             disp_form.setSpacing(10)
 
-            self._tt_check = QtWidgets.QCheckBox(i18n.tr("hw.true_tone.title"))
+            self._tt_check = QtWidgets.QCheckBox(escape_qt_mnemonic(i18n.tr("hw.true_tone.title")))
             self._tt_desc = QtWidgets.QLabel(i18n.tr("hw.true_tone.desc"))
             self._tt_desc.setWordWrap(True)
             self._tt_check.toggled.connect(self._on_true_tone_toggled)
             disp_form.addWidget(self._tt_check)
             disp_form.addWidget(self._tt_desc)
 
-            self._ns_check = QtWidgets.QCheckBox(i18n.tr("hw.night_shift.title"))
+            self._ns_check = QtWidgets.QCheckBox(escape_qt_mnemonic(i18n.tr("hw.night_shift.title")))
             self._ns_desc = QtWidgets.QLabel(i18n.tr("hw.night_shift.desc"))
             self._ns_desc.setWordWrap(True)
             self._ns_check.toggled.connect(self._on_night_shift_toggled)
@@ -151,7 +152,9 @@ def run_qt_app(
             ns_row.addWidget(self._ns_val)
             disp_form.addLayout(ns_row)
 
-            self._ab_check = QtWidgets.QCheckBox(i18n.tr("hw.auto_brightness.title"))
+            self._ab_check = QtWidgets.QCheckBox(
+                escape_qt_mnemonic(i18n.tr("hw.auto_brightness.title"))
+            )
             self._ab_desc = QtWidgets.QLabel(i18n.tr("hw.auto_brightness.desc"))
             self._ab_desc.setWordWrap(True)
             self._ab_check.toggled.connect(self._on_auto_brightness_toggled)
@@ -160,7 +163,7 @@ def run_qt_app(
             root.addWidget(disp_group)
 
             # Keyboard group
-            kbd_group = QtWidgets.QGroupBox(i18n.tr("hw.section.keyboard"))
+            kbd_group = QtWidgets.QGroupBox(escape_qt_mnemonic(i18n.tr("hw.section.keyboard")))
             kbd_layout = QtWidgets.QVBoxLayout(kbd_group)
             self._kbd_desc = QtWidgets.QLabel(i18n.tr("hw.kbd_backlight.desc"))
             self._kbd_desc.setWordWrap(True)
@@ -179,7 +182,7 @@ def run_qt_app(
             root.addWidget(kbd_group)
 
             # Session & Bridge group
-            sess_group = QtWidgets.QGroupBox(i18n.tr("hw.section.session"))
+            sess_group = QtWidgets.QGroupBox(escape_qt_mnemonic(i18n.tr("hw.section.session")))
             sess_layout = QtWidgets.QVBoxLayout(sess_group)
             scope_row = QtWidgets.QHBoxLayout()
             scope_row.addWidget(QtWidgets.QLabel(i18n.tr("hw.display_scope.title")), 1)
@@ -190,7 +193,9 @@ def run_qt_app(
             self._scope_desc.setWordWrap(True)
             sess_layout.addWidget(self._scope_desc)
 
-            self._deco_check = QtWidgets.QCheckBox(i18n.tr("hw.extra_decorations.title"))
+            self._deco_check = QtWidgets.QCheckBox(
+                escape_qt_mnemonic(i18n.tr("hw.extra_decorations.title"))
+            )
             self._deco_check.toggled.connect(self._on_decorations_toggled)
             sess_layout.addWidget(self._deco_check)
 
@@ -199,7 +204,7 @@ def run_qt_app(
             perm_lbl.setWordWrap(True)
             perm_btn = QtWidgets.QPushButton(
                 QtGui.QIcon.fromTheme("security-high"),
-                i18n.tr("hw.permissions.open"),
+                escape_qt_mnemonic(i18n.tr("hw.permissions.open")),
             )
             perm_btn.clicked.connect(_launch_permissions_checklist)
             perm_row.addWidget(perm_lbl, 1)

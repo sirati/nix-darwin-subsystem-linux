@@ -144,7 +144,7 @@ export default class WaycomposeHardwarePrefs extends ExtensionPreferences {
         page.add(kbdGroup);
 
         const sessionGroup = new Adw.PreferencesGroup({
-            title: 'Session & Window Bridge',
+            title: GLib.markup_escape_text('Session & Window Bridge', -1),
         });
         const scopeLabel = new Gtk.Label({ label: 'Session-Only', valign: Gtk.Align.CENTER });
         const scopeRow = new Adw.ActionRow({

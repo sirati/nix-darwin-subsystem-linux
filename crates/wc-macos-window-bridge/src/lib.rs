@@ -2398,10 +2398,6 @@ mod tests {
                 )
                 .unwrap();
 
-            comp.lock().unwrap().pump_once().unwrap();
-            bridge.step(t0).unwrap();
-            comp.lock().unwrap().pump_once().unwrap();
-
             let csd_extra = if server_decorations {
                 0
             } else {
@@ -2409,7 +2405,30 @@ mod tests {
             };
             let expected_fixed_h = 260 + csd_extra;
 
-            // Initial size matches macOS Quartz size (+ CSD header when drawn).
+            comp.lock().unwrap().pump_once().unwrap();
+            {
+                let st = state.lock().unwrap();
+                assert_eq!(
+                    st.min_sizes.get(&st.xdg_toplevel_ids[0]),
+                    Some(&(420, expected_fixed_h)),
+                    "initial NoRenderPlane non-resizable min_size includes proxy CSD (ssd={server_decorations})"
+                );
+                assert_eq!(
+                    st.max_sizes.get(&st.xdg_toplevel_ids[0]),
+                    Some(&(420, expected_fixed_h)),
+                    "initial NoRenderPlane non-resizable max_size includes proxy CSD (ssd={server_decorations})"
+                );
+                assert_eq!(
+                    st.min_sizes.get(&st.xdg_toplevel_ids[1]),
+                    Some(&(300, 200 + csd_extra)),
+                    "initial NoRenderPlane resizable min_size includes proxy CSD (ssd={server_decorations})"
+                );
+            }
+
+            bridge.step(t0).unwrap();
+            comp.lock().unwrap().pump_once().unwrap();
+
+            // Initial outer kwin_rect matches macOS Quartz size (+ CSD header when drawn).
             assert_eq!(bridge.window(901).unwrap().kwin_rect.width, 420);
             assert_eq!(bridge.window(901).unwrap().kwin_rect.height, expected_fixed_h);
             assert_eq!(bridge.window(902).unwrap().kwin_rect.width, 640);
@@ -2423,22 +2442,25 @@ mod tests {
                 }
             );
 
+            // Once ZeroCopyScreenRecord frames attach (native macOS pixels without the
+            // 38px NoRenderPlane proxy CSD headerbar), wire min/max tighten to exact
+            // content height so Mutter never stretches or pads a bottom black strip.
             let (fixed_xdg, fixed_tl, fixed_wl, resiz_xdg, resiz_tl, ptr_id) = {
                 let st = state.lock().unwrap();
                 assert_eq!(
                     st.min_sizes.get(&st.xdg_toplevel_ids[0]),
-                    Some(&(420, expected_fixed_h)),
-                    "non-resizable window must send min_size == fixed size (ssd={server_decorations})"
+                    Some(&(420, 260)),
+                    "non-resizable capture window must tighten min_size to content height (ssd={server_decorations})"
                 );
                 assert_eq!(
                     st.max_sizes.get(&st.xdg_toplevel_ids[0]),
-                    Some(&(420, expected_fixed_h)),
-                    "non-resizable window must send max_size == fixed size (ssd={server_decorations})"
+                    Some(&(420, 260)),
+                    "non-resizable capture window must tighten max_size to content height (ssd={server_decorations})"
                 );
                 assert_eq!(
                     st.min_sizes.get(&st.xdg_toplevel_ids[1]),
-                    Some(&(300, 200 + csd_extra)),
-                    "resizable window must forward min_size (ssd={server_decorations})"
+                    Some(&(300, 200)),
+                    "resizable capture window must forward content min_size (ssd={server_decorations})"
                 );
                 assert_eq!(
                     st.max_sizes.get(&st.xdg_toplevel_ids[1]),

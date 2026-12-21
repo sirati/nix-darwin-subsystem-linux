@@ -45,6 +45,7 @@ pub const DRM_MODE_CURSOR2: u32 = 0xbb;
 pub const DRM_MODE_ATOMIC: u32 = 0xbc;
 pub const DRM_MODE_CREATEPROPBLOB: u32 = 0xbd;
 pub const DRM_MODE_DESTROYPROPBLOB: u32 = 0xbe;
+pub const DRM_MODE_LIST_LESSEES: u32 = 0xc7;
 pub const DRM_MODE_GETFB2: u32 = 0xce;
 pub const DRM_MODE_CLOSEFB: u32 = 0xd0;
 pub const DRM_SET_CLIENT_NAME: u32 = 0xd1;
@@ -183,6 +184,8 @@ pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 pub const PRIMARY_FORMATS: &[u32] = &[
     DRM_FORMAT_XRGB8888,
     DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_ABGR8888,
 ];
 
 pub const CURSOR_FORMATS: &[u32] = &[
@@ -264,6 +267,7 @@ pub const CLOSEFB_SIZE: usize = 8;
 pub const PAGE_FLIP_SIZE: usize = 24;
 pub const DIRTYFB_SIZE: usize = 24;
 pub const ATOMIC_SIZE: usize = 56;
+pub const LIST_LESSEES_SIZE: usize = 16;
 pub const CURSOR_SIZE: usize = 28;
 pub const CURSOR2_SIZE: usize = 36;
 pub const CRTC_GET_SEQ_SIZE: usize = 24;
@@ -827,7 +831,7 @@ fn build_properties() -> BTreeMap<u32, PropDef> {
     add(PropDef {
         id: PROP_MAX_BPC,
         name: "max bpc",
-        flags: DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE,
+        flags: DRM_MODE_PROP_RANGE,
         values: vec![MAX_BPC_RANGE_MIN, MAX_BPC_RANGE_MAX],
         enums: vec![],
     });
@@ -1776,6 +1780,12 @@ impl DrmCore {
                     }
                     cand.connector.link_status = value;
                 }
+                PROP_MAX_BPC => {
+                    if !(MAX_BPC_RANGE_MIN..=MAX_BPC_RANGE_MAX).contains(&value) {
+                        return Err(libc::EINVAL);
+                    }
+                    cand.connector.max_bpc = value;
+                }
                 _ => return Err(libc::EINVAL),
             },
             CRTC_ID => match prop_id {
@@ -2089,21 +2099,30 @@ mod tests {
         assert!(po_def.enums.contains(&(0, "Normal")));
         assert!(props.contains(&(PROP_PANEL_ORIENTATION, DRM_MODE_PANEL_ORIENTATION_NORMAL)));
 
-        // Max BPC: read-only range 8..=10, default 8
+        // Max BPC: mutable range 8..=10 (matching Linux drm_connector_attach_max_bpc_property),
+        // default 8, required mutable for KWin 6 atomic modeset commits.
         let bpc_def = core.props.get(&PROP_MAX_BPC).expect("max bpc prop");
         assert_eq!(bpc_def.name, "max bpc");
-        assert_eq!(bpc_def.flags, DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE);
+        assert_eq!(bpc_def.flags, DRM_MODE_PROP_RANGE);
         assert_eq!(bpc_def.values, vec![8, 10]);
         assert!(props.contains(&(PROP_MAX_BPC, 8)));
 
-        // Both properties reject writes (immutable)
+        // Panel orientation rejects writes (immutable), while max bpc accepts 8..=10 and rejects out-of-range.
         let mut cand = core.display.clone();
         assert_eq!(
             core.apply_prop(&mut cand, CONNECTOR_ID, PROP_PANEL_ORIENTATION, 1),
             Err(libc::EINVAL)
         );
+        assert_eq!(core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 10), Ok(()));
+        assert_eq!(cand.connector.max_bpc, 10);
+        assert_eq!(core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 8), Ok(()));
+        assert_eq!(cand.connector.max_bpc, 8);
         assert_eq!(
-            core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 10),
+            core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 6),
+            Err(libc::EINVAL)
+        );
+        assert_eq!(
+            core.apply_prop(&mut cand, CONNECTOR_ID, PROP_MAX_BPC, 12),
             Err(libc::EINVAL)
         );
 

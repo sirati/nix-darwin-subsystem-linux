@@ -3197,7 +3197,14 @@ where
             cmd.env("WAYLAND_DISPLAY", "/run/waycompose-host/wayland-0");
         }
     } else if !is_virtual_root && !is_host_wayland {
-        if is_unix_socket(&cosmic_runtime.join("wayland-0")) {
+        if let Some(wd) = existing_wayland
+            && wd.to_str().is_some_and(|s| !s.is_empty() && !s.contains('/'))
+            && is_unix_socket(&cosmic_runtime.join(&wd))
+        {
+            cmd.env("WAYLAND_DISPLAY", wd);
+        } else if is_unix_socket(&cosmic_runtime.join("wayland-1")) {
+            cmd.env("WAYLAND_DISPLAY", "wayland-1");
+        } else if is_unix_socket(&cosmic_runtime.join("wayland-0")) {
             cmd.env("WAYLAND_DISPLAY", "wayland-0");
         } else {
             cmd.env_remove("WAYLAND_DISPLAY");

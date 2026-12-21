@@ -15348,7 +15348,7 @@ diff -ruN a/src/syscall_inotify.c b/src/syscall_inotify.c
      if (pos > 0 && pos < inst->event_used) {
          memmove(inst->event_buf, inst->event_buf + pos,
                  inst->event_used - pos);
-@@ -616,24 +1187,55 @@
+@@ -616,24 +1187,76 @@
      }
  
      /* Drain self-pipe if buffer is now empty */
@@ -15403,6 +15403,27 @@ diff -ruN a/src/syscall_inotify.c b/src/syscall_inotify.c
 +    return pending;
 +}
 +
++int inotify_any_pending(void) {
++    return atomic_load_explicit(&inotify_pending_instances, memory_order_acquire) > 0;
++}
++
++int inotify_poll_ready(int guest_fd, int host_fd) {
++    pthread_mutex_lock(&inotify_lock);
++    int slot = inotify_find(guest_fd);
++    if (slot < 0 && host_fd >= 0)
++        slot = inotify_find_host(host_fd);
++    if (slot < 0) {
++        pthread_mutex_unlock(&inotify_lock);
++        return 0;
++    }
++    inotify_instance_t *inst = &inotify_state[slot];
++    if (inst->event_used == 0)
++        (void)collect_events(inst);
++    int ready = (inst->event_used > 0) ? 1 : 0;
++    pthread_mutex_unlock(&inotify_lock);
++    return ready;
++}
++
 +void inotify_close(int host_fd) {
 +    pthread_mutex_lock(&inotify_lock);
 +
@@ -15410,7 +15431,7 @@ diff -ruN a/src/syscall_inotify.c b/src/syscall_inotify.c
      if (slot < 0) {
          pthread_mutex_unlock(&inotify_lock);
          return;
-@@ -644,33 +1246,51 @@
+@@ -644,33 +1267,51 @@
      /* Snapshot state that needs cleanup, then mark slot free.
       * This prevents other threads from finding this instance. */
      int kq_fd = inst->kq_fd;
@@ -15484,7 +15505,7 @@ diff -ruN a/src/syscall_inotify.c b/src/syscall_inotify.c
 diff -ruN a/src/syscall_inotify.h b/src/syscall_inotify.h
 --- a/src/syscall_inotify.h	2026-12-17 01:11:32.439413323 +0100
 +++ b/src/syscall_inotify.h	2026-12-17 01:11:32.519025575 +0100
-@@ -37,8 +37,17 @@
+@@ -37,8 +37,24 @@
  int64_t inotify_read(int guest_fd, guest_t *g, uint64_t buf_gva,
                        uint64_t count);
  
@@ -15496,6 +15517,13 @@ diff -ruN a/src/syscall_inotify.h b/src/syscall_inotify.h
 +
 +/* Return 1 if the inotify instance has buffered unread events, 0 otherwise. */
 +int inotify_has_pending(int guest_fd);
++
++/* Fast atomic check for whether any inotify instance has buffered events. */
++int inotify_any_pending(void);
++
++/* Drain pending kqueue events into the instance buffer (non-blocking) and
++ * return 1 if at least one Linux inotify event is ready to read, 0 otherwise. */
++int inotify_poll_ready(int guest_fd, int host_fd);
 +
  /* Clean up inotify state when the guest closes the fd. Called from
   * sys_close(). */
@@ -29518,15 +29546,16 @@ diff --git a/src/syscall_poll.c b/src/syscall_poll.c
  #include "syscall_internal.h"
  #include "syscall_inotify.h"
  #include "syscall_signal.h"
-@@ -31,6 +32,7 @@
+@@ -31,6 +32,8 @@
  #include <stdatomic.h>
  #include <time.h>
  #include <sys/event.h>
 +#include <sys/ioctl.h>
++#include <sys/socket.h>
  #include <sys/stat.h>
  #include <poll.h>
  
-@@ -195,6 +197,26 @@
+@@ -195,6 +198,45 @@
  
  #define PPOLL_SMALL_NFDS 8U
  
@@ -29550,25 +29579,47 @@ diff --git a/src/syscall_poll.c b/src/syscall_poll.c
 +    return recovered;
 +}
 +
++static int poll_filter_inotify_spurious(struct pollfd *host_fds,
++                                        const linux_pollfd_t *guest_fds,
++                                        hl_fd_ref_t *refs,
++                                        uint32_t nfds, int *ret_inout) {
++    int filtered = 0;
++    if (*ret_inout <= 0) return 0;
++    for (uint32_t i = 0; i < nfds; i++) {
++        if (host_fds[i].fd < 0 || !(host_fds[i].revents & POLLIN)) continue;
++        if (hl_fd_kind(guest_fds[i].fd, &refs[i]) != FD_INOTIFY) continue;
++        if (!inotify_poll_ready(guest_fds[i].fd, host_fds[i].fd)) {
++            host_fds[i].revents &= (short)~POLLIN;
++            if (host_fds[i].revents == 0 && *ret_inout > 0)
++                --(*ret_inout);
++            filtered = 1;
++        }
++    }
++    return filtered;
++}
++
  static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
                                uint64_t timeout_gva, uint64_t sigmask_gva,
                                hl_fd_ref_t *held_refs, uint16_t *held_slots,
-@@ -364,6 +386,8 @@
+@@ -364,6 +406,10 @@
               * hv_vcpu_destroy/create thrash on already-ready fds under high
               * thread counts (e.g. 175-thread Android system_server). */
              ret = poll(host_fds, nfds, 0);
-+            if (ret > 0)
++            if (ret > 0) {
 +                (void)poll_filter_netlink_hup(host_fds, held.refs, nfds, &ret);
++                (void)poll_filter_inotify_spurious(host_fds, guest_fds, held.refs, nfds, &ret);
++            }
              if (ret > 0 || (ret < 0 && errno != EINTR))
                  break;
          }
-@@ -419,18 +443,24 @@
+@@ -419,18 +465,25 @@
              wake_fired = 1;
          }
  
 +        int nl_recovered = 0;
 +        if (ret > 0) {
 +            nl_recovered = poll_filter_netlink_hup(host_fds, held.refs, nfds, &ret);
++            nl_recovered |= poll_filter_inotify_spurious(host_fds, guest_fds, held.refs, nfds, &ret);
 +        }
 +
          if (ret == 0 && !force_immediate) {
@@ -29589,7 +29640,7 @@ diff --git a/src/syscall_poll.c b/src/syscall_poll.c
              }
              if (timeout_ms < 0 && !added_wakeup)
                  continue;
-@@ -463,6 +493,10 @@
+@@ -463,6 +516,10 @@
              continue;
          }
          uint16_t rev = (uint16_t)host_fds[i].revents;
@@ -29600,7 +29651,132 @@ diff --git a/src/syscall_poll.c b/src/syscall_poll.c
          if ((rev & POLLPRI) &&
              (suppress_pri[i] ||
               (guest_fds[i].fd >= 0 &&
-@@ -1468,8 +1502,16 @@
+@@ -764,21 +821,36 @@
+             --ret;
+             wake_fired = 1;
+         }
+
++        int inotify_filtered = 0;
++        if (ret > 0 && readfds_gva) {
++            for (int i = 0; i < nfds; i++) {
++                int hfd = mapped_host[i];
++                if (hfd < 0 || !FD_ISSET(hfd, &read_set)) continue;
++                if (hl_fd_kind(i, &held.refs[i]) != FD_INOTIFY) continue;
++                if (!inotify_poll_ready(i, hfd)) {
++                    FD_CLR(hfd, &read_set);
++                    if (ret > 0) --ret;
++                    inotify_filtered = 1;
++                }
++            }
++        }
++
+         if (ret == 0 && always_count == 0) {
+             if (poll_should_interrupt(lw_epoch)) {
+                 pure_wake = 1;
+                 break;
+             }
+-            if (wake_fired) {
++            if (wake_fired || inotify_filtered) {
+                 if (has_timeout) {
+                     int64_t rem = deadline - hl_seqpoll_now();
+                     if (rem <= 0) break;
+                     ts.tv_sec = rem / 1000000000LL;
+                     ts.tv_nsec = rem % 1000000000LL;
+                 }
+-                continue;
++                if (!has_timeout || ts.tv_sec > 0 || ts.tv_nsec > 0)
++                    continue;
+             }
+             if (!has_timeout && !added_wakeup)
+                 continue;
+         }
+@@ -905,6 +977,27 @@
+ static int epoll_tag_matches(uintptr_t tag, const epoll_reg_t *reg) {
+     return (tag >> 16) == (reg->generation & (((uint64_t)1 << 48) - 1));
+ }
+
++static uint32_t epoll_ev_eof_hup(const struct kevent *kev,
++                                 const epoll_reg_t *reg) {
++    /* XNU filt_sowrite sets EV_EOF on local shutdown(SHUT_WR) even while
++     * the read half is still open (SS_CANTSENDMORE only). On Linux,
++     * EPOLLHUP requires BOTH directions shut down; reporting EPOLLHUP on
++     * half-closed sockets poisons Tokio/mio's sticky READ_CLOSED state
++     * and causes 100% CPU recv(EAGAIN) spin loops (e.g. cosmic-session). */
++    if (kev->filter == EVFILT_WRITE &&
++        reg->of && reg->of->kind == FD_SOCKET && reg->host_fd >= 0) {
++        uint32_t bits = (kev->fflags != 0) ? LINUX_EPOLLERR : 0;
++        char peek = 0;
++        ssize_t pr = recv(reg->host_fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
++        if (pr == 0 ||
++            (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++            bits |= LINUX_EPOLLHUP;
++        }
++        return bits;
++    }
++    return LINUX_EPOLLHUP;
++}
++
+ static void epoll_reg_release(epoll_instance_t *inst, epoll_reg_t *reg) {
+     if (!reg) return;
+@@ -1365,10 +1458,11 @@
+         nready = 0;
+         int has_seqpacket = atomic_load_explicit(&inst->seqpacket_count, memory_order_acquire) > 0;
+-        if (has_seqpacket) {
++        int has_inotify_pending = inotify_any_pending();
++        if (has_seqpacket || has_inotify_pending) {
+             hl_fd_lifecycle_guard sample_life = hl_fd_lifecycle_enter();
+             pthread_mutex_lock(&epoll_state_lock);
+             struct timespec sample = {0};
+             nready = kevent(kq_fd, NULL, 0, kevents, cap, &sample);
+-            if (nready >= 0 &&
++            if (nready >= 0 && has_seqpacket &&
+                 atomic_load_explicit(&inst->seqpacket_count, memory_order_relaxed) > 0) {
+                 for (int fd = 0; fd < FD_TABLE_SIZE && nready < cap; fd++) {
+@@ -1390,27 +1484,41 @@
+                 }
+             }
++            if (nready >= 0 && has_inotify_pending) {
++                for (int fd = 0; fd < FD_TABLE_SIZE && nready < cap; fd++) {
++                    epoll_reg_t *reg = &inst->regs[fd];
++                    if (!reg->active || reg->oneshot_armed || !reg->of ||
++                        reg->of->kind != FD_INOTIFY ||
++                        !(reg->events & LINUX_EPOLLIN))
++                        continue;
++                    if (inotify_has_pending(fd)) {
++                        EV_SET(&kevents[nready], reg->host_fd, EVFILT_READ,
++                            0, 0, 0, (void *)epoll_tag(fd, reg));
++                        nready++;
++                    }
++                }
++            }
+             pthread_mutex_unlock(&epoll_state_lock);
+             hl_fd_lifecycle_end(&sample_life);
+         }
+         if (!nready) {
+             if (poll_should_interrupt(lw_epoch)) {
+                 nready = -1;
+                 errno = EINTR;
+                 break;
+             }
+-            if (timeout_ms > 0 && (iter > 0 || has_seqpacket)) {
++            if (timeout_ms > 0 && (iter > 0 || has_seqpacket || has_inotify_pending)) {
+                 int64_t remaining = deadline - hl_seqpoll_now();
+                 if (remaining <= 0) { nready = 0; break; }
+                 ts = (struct timespec){ remaining / 1000000000, remaining % 1000000000 };
+             }
+             int may_block = (!has_timeout || ts.tv_sec > 0 || ts.tv_nsec > 0);
+             int pmode = (has_timeout && ts.tv_sec == 0 && ts.tv_nsec < 50000000L) ? 1 : 2;
+             /* Under vCPU pool pressure, do a lock-free non-blocking kevent(0)
+              * BEFORE destroying our HVF vCPU so already-ready epoll fds never
+              * pay hv_vcpu_destroy + hv_vcpu_create + thread_lock convoy. When
+              * live_vcpu is below threshold (wineserver/Firefox), thread_would_park
+              * is 0 and we keep the single-kevent fast path. */
+-            if (may_block && !has_seqpacket && !left_guest && thread_would_park(pmode)) {
++            if (may_block && !has_seqpacket && !has_inotify_pending && !left_guest && thread_would_park(pmode)) {
+                 struct timespec sample = {0, 0};
+                 nready = kevent(kq_fd, NULL, 0, kevents, cap, &sample);
+                 if (nready != 0)
+@@ -1468,8 +1576,21 @@
                      !epoll_tag_matches(tag, &inst->regs[gfd])) {
                      kevents[i] = kevents[--nready]; i--; continue;
                  }
@@ -29614,28 +29790,35 @@ diff --git a/src/syscall_poll.c b/src/syscall_poll.c
 +                    }
 +                    kevents[i] = kevents[--nready]; i--; continue;
 +                }
++                if (kevents[i].filter == EVFILT_READ &&
++                    reg->of && reg->of->kind == FD_INOTIFY &&
++                    !inotify_poll_ready(gfd, reg->host_fd)) {
++                    kevents[i] = kevents[--nready]; i--; continue;
++                }
 +                if (kevents[i].filter != EVFILT_VNODE) continue;
                  uint32_t logical = epoll_seqpacket_logical_events(reg);
                  if (reg->events & LINUX_EPOLLET) logical &= ~reg->seq_et_reported;
                  if (!logical) { kevents[i] = kevents[--nready]; i--; }
-@@ -1588,7 +1630,8 @@
+@@ -1588,7 +1709,8 @@
                      out[j].events |= lbits;
                      out_seq_logical[j] |= lbits;
                  }
 -                if (kevents[i].flags & EV_EOF) {
+-                    out[j].events |= LINUX_EPOLLHUP;
 +                if ((kevents[i].flags & EV_EOF) &&
 +                    !(reg->of && hl_container_is_netlink(reg->of))) {
-                     out[j].events |= LINUX_EPOLLHUP;
++                    out[j].events |= epoll_ev_eof_hup(&kevents[i], reg);
                      if (kevents[i].filter == EVFILT_READ &&
                          (reg->events & LINUX_EPOLLRDHUP))
-@@ -1617,7 +1660,8 @@
+@@ -1617,7 +1739,8 @@
                  out[nout].events |= lbits;
                  out_seq_logical[nout] |= lbits;
              }
 -            if (kevents[i].flags & EV_EOF) {
+-                out[nout].events |= LINUX_EPOLLHUP;
 +            if ((kevents[i].flags & EV_EOF) &&
 +                !(reg->of && hl_container_is_netlink(reg->of))) {
-                 out[nout].events |= LINUX_EPOLLHUP;
++                out[nout].events |= epoll_ev_eof_hup(&kevents[i], reg);
                  if (kevents[i].filter == EVFILT_READ &&
                      (reg->events & LINUX_EPOLLRDHUP))
 diff --git a/src/syscall_proc.c b/src/syscall_proc.c

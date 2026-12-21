@@ -821,6 +821,11 @@ let
       if [[ -n "''${WAYLAND_DISPLAY:-}" && "$WAYLAND_DISPLAY" != /* ]]; then
         exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$sock_dir/$WAYLAND_DISPLAY" "$@"
       fi
+      if [[ -S "$sock_dir/wayland-1" ]]; then
+        exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$sock_dir/wayland-1" "$@"
+      elif [[ -S "$sock_dir/wayland-0" ]]; then
+        exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$sock_dir/wayland-0" "$@"
+      fi
       exec ${hlContainerTools}/bin/wc-webkit-browser --wayland-socket "$WC_HOST_COSMIC_SOCKET" "$@"
     fi
     exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
@@ -1510,13 +1515,20 @@ let
     # capture portal logs, and bound stop timeouts.
     cat > "$out/etc/systemd/user/xdg-desktop-portal.service.d/waycompose.conf" <<'EOF'
     [Unit]
-    After=dbus.socket dbus.service waycompose-pulse-env.service cosmic-session.target graphical-session.target
+    After=dbus.socket dbus.service waycompose-pulse-env.service cosmic-session.target graphical-session.target org.freedesktop.impl.portal.desktop.cosmic.service
+    Wants=org.freedesktop.impl.portal.desktop.cosmic.service
+    PartOf=graphical-session.target
+    Conflicts=shutdown.target
+    Before=shutdown.target
 
     [Service]
     StandardOutput=append:%t/hl-cosmic-xdg-portal.log
     StandardError=append:%t/hl-cosmic-xdg-portal.log
     Environment=XDG_CURRENT_DESKTOP=COSMIC
     Environment=XDG_SESSION_TYPE=wayland
+    ExecStart=
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'for _ in $(${guestApps.coreutils}/bin/seq 1 500); do wd=$(${guestApps.systemd}/bin/systemctl --user show-environment 2>/dev/null | ${guestApps.gnused}/bin/sed -n "s/^WAYLAND_DISPLAY=//p" | ${guestApps.coreutils}/bin/head -n 1); case "$wd" in wayland-[0-9]*) [ -S "%t/$wd" ] && export WAYLAND_DISPLAY="$wd" && break ;; esac; if [ -S "%t/wayland-1" ]; then export WAYLAND_DISPLAY=wayland-1; break; elif [ -S "%t/wayland-0" ]; then export WAYLAND_DISPLAY=wayland-0; break; fi; /bin/sleep 0.02; done; exec ${guestApps.xdg-desktop-portal}/libexec/xdg-desktop-portal'
+    SuccessExitStatus=SIGTERM
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=5s
@@ -1973,6 +1985,7 @@ let
       Environment=COSMIC_BACKEND=winit
       Environment=WINIT_UNIX_BACKEND=wayland
       Environment=WAYLAND_DISPLAY=/run/waycompose-host/wayland-0
+      Environment=allow_rgb10_configs=false
       EOF
       else
         cat > "$session_dropin_dir/10-waycompose-drm.conf" <<'EOF'
@@ -2114,17 +2127,13 @@ let
       for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; sleep 0.05; done
       [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager failed to open $mgr_sock" >&2; exit 1; }
 
-      unset DISPLAY XAUTHORITY
+      unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND
       export HL_CONTAINER_SOCKET="$mgr_sock"
-      if [[ "$kms_mode" == "0" && -S "$session/wayland-0" ]]; then
-        export COSMIC_BACKEND="''${COSMIC_BACKEND:-winit}"
-        export WINIT_UNIX_BACKEND=wayland
-        export WAYLAND_DISPLAY="/run/waycompose-host/wayland-0"
-        unset COSMIC_DISABLE_DIRECT_SCANOUT COSMIC_DISABLE_OVERLAY_SCANOUT
-      else
-        unset WAYLAND_DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND
+      if [[ "$kms_mode" == "1" ]]; then
         export COSMIC_DISABLE_DIRECT_SCANOUT=1
         export COSMIC_DISABLE_OVERLAY_SCANOUT=1
+      else
+        unset COSMIC_DISABLE_DIRECT_SCANOUT COSMIC_DISABLE_OVERLAY_SCANOUT
       fi
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
@@ -2356,7 +2365,7 @@ let
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
         "WC_SESSION_ID=$wc_session_id"
-        "WC_HOST_COSMIC_SOCKET=$cosmic_runtime/wayland-0"
+        "WC_HOST_COSMIC_SOCKET=$cosmic_runtime/wayland-1"
         "WC_HOLES_SOCKET=$session/wayland-0.holes"
         "WC_CONTROL_SOCKET=$session/wayland-0.control"
         "WC_BRIDGE_SOCKET=/run/user/$uid/cosmic-window-bridge.sock"
@@ -2455,23 +2464,36 @@ let
       fi
 
       # Background macOS window proxy bridge attaches once cosmic-comp exposes
-      # $cosmic_runtime/wayland-0 and speaks org.waycompose.MacWindowBridge over
-      # COSMIC's container session D-Bus ($cosmic_runtime/bus).
+      # $cosmic_runtime/wayland-1 (or wayland-0) and speaks org.waycompose.MacWindowBridge
+      # over COSMIC's container session D-Bus ($cosmic_runtime/bus). In winit mode,
+      # also ensure systemd --user and D-Bus activation environments point at
+      # cosmic-comp's nested Wayland socket (never /run/waycompose-host/wayland-0).
       if [[ "''${HL_COSMIC_HEADLESS:-0}" != "1" ]]; then
         (
           trap - EXIT INT TERM
           wl_sock=""
           for _ in $(seq 1 200); do
-            if [[ -S "$cosmic_runtime/wayland-0" ]]; then
-              wl_sock="$cosmic_runtime/wayland-0"
-              break
-            elif [[ -S "$cosmic_runtime/wayland-1" ]]; then
+            if [[ -S "$cosmic_runtime/wayland-1" ]]; then
               wl_sock="$cosmic_runtime/wayland-1"
+              break
+            elif [[ -S "$cosmic_runtime/wayland-0" ]]; then
+              wl_sock="$cosmic_runtime/wayland-0"
               break
             fi
             sleep 0.1
           done
           if [[ -n "$wl_sock" && -S "$wl_sock" ]]; then
+            if [[ "$kms_mode" == "0" ]]; then
+              wl_name="$(basename "$wl_sock")"
+              sync_vars=("WAYLAND_DISPLAY=$wl_name")
+              [[ -S "$cosmic_root/tmp/.X11-unix/X0" ]] && sync_vars+=("DISPLAY=:0")
+              ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+                ${guestApps.systemd}/bin/systemctl --user set-environment "''${sync_vars[@]}" \
+                >/dev/null 2>&1 || true
+              ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${sync_vars[@]}" \
+                >/dev/null 2>&1 || true
+            fi
             bridge_extra_args=()
             if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
               bridge_extra_args+=(--dictation-focus-socket "$cosmic_root/run/dictation-focus.sock")
@@ -2882,12 +2904,17 @@ let
         local app_id="$2"
         local label="$3"
         echo "Launching COSMIC app: $label ($app_id)..." >&2
-        WAYLAND_DISPLAY="$wl_disp" HL_TIMEOUT=45 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+        HL_TIMEOUT=45 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+          ${guestApps.coreutils}/bin/env \
+            WAYLAND_DISPLAY="$wl_disp" \
+            XDG_CURRENT_DESKTOP=COSMIC \
+            XDG_SESSION_TYPE=wayland \
           "$bin_path" >"$T/app-$label.log" 2>&1 &
         app_pid=$!
         local found=0
         for _ in $(seq 1 120); do
-          if WAYLAND_DISPLAY="$wl_disp" HL_TIMEOUT=10 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+          if HL_TIMEOUT=10 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+            ${guestApps.coreutils}/bin/env WAYLAND_DISPLAY="$wl_disp" \
             ${guestApps.lswt}/bin/lswt --custom a 2>/dev/null | grep -Fxq "$app_id"; then
             found=1
             break

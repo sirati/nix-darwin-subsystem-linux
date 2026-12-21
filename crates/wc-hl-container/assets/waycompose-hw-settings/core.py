@@ -70,6 +70,16 @@ HW_EN_FALLBACKS: dict[str, str] = {
 }
 
 
+def escape_pango_markup(text: str) -> str:
+    """Escape plain text for GTK4/libadwaita properties that parse Pango markup."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def escape_qt_mnemonic(text: str) -> str:
+    """Escape literal ampersands for Qt widgets that interpret `&` as mnemonics."""
+    return text.replace("&", "&&")
+
+
 class DesktopEnv(str, Enum):
     GNOME = "gnome"
     KDE = "kde"

@@ -37,7 +37,8 @@ use crate::kms::{
     DRM_MODE_DESTROY_DUMB, DRM_MODE_DESTROYPROPBLOB, DRM_MODE_DIRTYFB, DRM_MODE_ENCODER_VIRTUAL,
     DRM_MODE_GETCONNECTOR, DRM_MODE_GETCRTC, DRM_MODE_GETENCODER, DRM_MODE_GETFB, DRM_MODE_GETFB2,
     DRM_MODE_GETPLANE, DRM_MODE_GETPLANERESOURCES, DRM_MODE_GETPROPBLOB, DRM_MODE_GETPROPERTY,
-    DRM_MODE_GETRESOURCES, DRM_MODE_MAP_DUMB, DRM_MODE_OBJ_GETPROPERTIES, DRM_MODE_OBJ_SETPROPERTY,
+    DRM_MODE_GETRESOURCES, DRM_MODE_LIST_LESSEES, DRM_MODE_MAP_DUMB, DRM_MODE_OBJ_GETPROPERTIES,
+    DRM_MODE_OBJ_SETPROPERTY,
     DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_PAGE_FLIP, DRM_MODE_PAGE_FLIP_EVENT,
     DRM_MODE_PAGE_FLIP_FLAGS, DRM_MODE_RMFB, DRM_MODE_SETCRTC, DRM_MODE_SETPLANE,
     DRM_MODE_SETPROPERTY, DRM_MODE_SUBPIXEL_UNKNOWN, DRM_SET_CLIENT_NAME, DRM_SET_MASTER,
@@ -47,7 +48,7 @@ use crate::kms::{
     DrmModeInfo, DumbBufferInfo, ENCODER_ID, EventNotifier, FB_CMD_SIZE, FB_CMD2_SIZE,
     GET_BLOB_SIZE, GET_CONNECTOR_SIZE, GET_ENCODER_SIZE, GET_PLANE_RES_SIZE, GET_PLANE_SIZE,
     GET_PROPERTY_SIZE, GemBacking, GemObject, KmsCommitSink, KmsConfig, KmsScanoutCommit,
-    MAP_DUMB_SIZE, MAX_BLOB_SIZE, MAX_HEIGHT, MAX_WIDTH, MODEINFO_SIZE, OBJ_GET_PROPERTIES_SIZE,
+    LIST_LESSEES_SIZE, MAP_DUMB_SIZE, MAX_BLOB_SIZE, MAX_HEIGHT, MAX_WIDTH, MODEINFO_SIZE, OBJ_GET_PROPERTIES_SIZE,
     OBJ_SET_PROPERTY_SIZE, PAGE_FLIP_SIZE, PRIMARY_FORMATS, PRIMARY_PLANE_ID, PROPERTY_ENUM_SIZE,
     RMFB_SIZE, SET_CLIENT_NAME_SIZE, SET_PLANE_SIZE,
 };
@@ -1800,6 +1801,16 @@ impl<R: FdResolver> DrmNode<R> {
 
             DRM_MODE_ATOMIC => self.handle_atomic(a, data),
 
+            DRM_MODE_LIST_LESSEES => fixed(a, data, LIST_LESSEES_SIZE, true, |d| {
+                if read_u32(d, 4) != 0 {
+                    return Err(libc::EINVAL);
+                }
+                // Virtual KMS has zero active DRM leases.
+                let mut out = d.to_vec();
+                write_u32(&mut out, 0, 0);
+                Ok(out)
+            }),
+
             DRM_SET_CLIENT_NAME => fixed(a, data, SET_CLIENT_NAME_SIZE, true, |d| Ok(d.to_vec())),
 
             _ if (DRM_MODE_FIRST..=DRM_MODE_LAST).contains(&nr) => {
@@ -2188,6 +2199,7 @@ impl<R: FdResolver> Device for DrmNode<R> {
                 DRM_MODE_ATOMIC => Some(ATOMIC_SIZE),
                 DRM_MODE_CREATEPROPBLOB => Some(CREATE_BLOB_SIZE),
                 DRM_MODE_DESTROYPROPBLOB => Some(DESTROY_BLOB_SIZE),
+                DRM_MODE_LIST_LESSEES => Some(LIST_LESSEES_SIZE),
                 DRM_MODE_CLOSEFB => Some(CLOSEFB_SIZE),
                 DRM_SET_CLIENT_NAME => Some(SET_CLIENT_NAME_SIZE),
                 _ => None,
@@ -2908,6 +2920,8 @@ mod tests {
     const IOCTL_MODE_RMFB: u32 = drm_ioc(3, DRM_MODE_RMFB, RMFB_SIZE as u32);
     const IOCTL_MODE_PAGE_FLIP: u32 = drm_ioc(3, DRM_MODE_PAGE_FLIP, PAGE_FLIP_SIZE as u32);
     const IOCTL_MODE_ATOMIC: u32 = drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32);
+    const IOCTL_MODE_LIST_LESSEES: u32 =
+        drm_ioc(3, DRM_MODE_LIST_LESSEES, LIST_LESSEES_SIZE as u32);
 
     fn opened_primary<R: FdResolver>(r: R, pid: u32) -> (Server<DrmNode<R>>, u64) {
         let mut s = Server::new(
@@ -3307,7 +3321,7 @@ mod tests {
         let mut mb = UserMem::new(0x8000, gb);
         assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETPROPBLOB, 0, &mut mb).0, 0);
         let blob_len = u32_at(mb.st(), 4) as usize;
-        assert_eq!(blob_len, 56);
+        assert_eq!(blob_len, 64);
         let mut gb2 = vec![0u8; GET_BLOB_SIZE];
         write_u32(&mut gb2, 0, in_formats_blob_id);
         write_u32(&mut gb2, 4, blob_len as u32);
@@ -3316,10 +3330,10 @@ mod tests {
         mb2.add(0x9000, blob_len);
         assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETPROPBLOB, 0, &mut mb2).0, 0);
         assert_eq!(u32_at(mb2.region(1), 0), 1); // FORMAT_BLOB_CURRENT
-        assert_eq!(u32_at(mb2.region(1), 8), 2); // count_formats (XRGB8888, ARGB8888)
+        assert_eq!(u32_at(mb2.region(1), 8), 4); // count_formats (XRGB8888, ARGB8888, XBGR8888, ABGR8888)
         assert_eq!(u32_at(mb2.region(1), 16), 1); // count_modifiers
         let mod_off = u32_at(mb2.region(1), 20) as usize;
-        assert_eq!(u64_at(mb2.region(1), mod_off), 0b11);
+        assert_eq!(u64_at(mb2.region(1), mod_off), 0b1111);
         assert_eq!(u64_at(mb2.region(1), mod_off + 16), DRM_FORMAT_MOD_LINEAR);
 
         // 6) CREATEPROPBLOB with preferred mode.
@@ -3836,7 +3850,191 @@ mod tests {
         write_u32(&mut gp2, 16, PROP_MAX_BPC);
         let mut mgp2 = UserMem::new(0x8000, gp2);
         assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETPROPERTY, 0, &mut mgp2).0, 0);
-        assert_eq!(u32_at(mgp2.st(), 20), DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE);
+        assert_eq!(u32_at(mgp2.st(), 20), DRM_MODE_PROP_RANGE);
         assert!(mgp2.st()[24..56].starts_with(b"max bpc\0"));
+    }
+
+    #[test]
+    fn kms_list_lessees_ioctl_returns_zero_and_validates_pad() {
+        let (mut s, fh) = opened_primary(Table(HashMap::new()), 100);
+        // Zero lessees on virtual KMS (even if caller passes a non-zero initial count).
+        let mut st = vec![0u8; LIST_LESSEES_SIZE];
+        write_u32(&mut st, 0, 7);
+        write_u32(&mut st, 4, 0);
+        write_u64(&mut st, 8, 0x9000);
+        let mut m = UserMem::new(0x8000, st);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_LIST_LESSEES, 0, &mut m).0, 0);
+        assert_eq!(u32_at(m.st(), 0), 0);
+
+        // Non-zero pad must be rejected with EINVAL.
+        let mut bad = vec![0u8; LIST_LESSEES_SIZE];
+        write_u32(&mut bad, 4, 1);
+        let mut mb = UserMem::new(0x8000, bad);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_LIST_LESSEES, 0, &mut mb).0, -libc::EINVAL);
+
+        // Render node rejects KMS lease queries with EOPNOTSUPP.
+        let (mut rs, rfh) = opened(Table(HashMap::new()), 100);
+        let mut mr = UserMem::new(0x8000, vec![0u8; LIST_LESSEES_SIZE]);
+        assert_eq!(
+            drive(&mut rs, 100, rfh, IOCTL_MODE_LIST_LESSEES, 0, &mut mr).0,
+            -libc::EOPNOTSUPP
+        );
+    }
+
+    #[test]
+    fn kms_kwin_atomic_modeset_with_max_bpc_and_in_formats_modifiers() {
+        use crate::kms::{
+            DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888, DRM_MODE_OBJECT_CONNECTOR, PROP_IN_FORMATS,
+            PROP_MAX_BPC,
+        };
+
+        let (mut s, fh) = opened_primary(Table(HashMap::new()), 100);
+        // 1) DRM_CAP_ADDFB2_MODIFIERS must be advertised as 1.
+        let mut cap = vec![0u8; 16];
+        write_u64(&mut cap, 0, DRM_CAP_ADDFB2_MODIFIERS);
+        let mut mcap = UserMem::new(0x8000, cap);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_GET_CAP, 0, &mut mcap).0, 0);
+        assert_eq!(u64_at(mcap.st(), 8), 1);
+
+        // 2) Enable universal planes + atomic (KWin 6 init).
+        let mut cc = vec![0u8; 16];
+        write_u64(&mut cc, 0, DRM_CLIENT_CAP_UNIVERSAL_PLANES);
+        write_u64(&mut cc, 8, 1);
+        let mut mcc = UserMem::new(0x8000, cc);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_SET_CLIENT_CAP, 0, &mut mcc).0, 0);
+        let mut cc2 = vec![0u8; 16];
+        write_u64(&mut cc2, 0, DRM_CLIENT_CAP_ATOMIC);
+        write_u64(&mut cc2, 8, 1);
+        let mut mcc2 = UserMem::new(0x8000, cc2);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_SET_CLIENT_CAP, 0, &mut mcc2).0, 0);
+
+        // 3) Verify IN_FORMATS blob lists DRM_FORMAT_MOD_LINEAR for all four 8-bit formats.
+        let mut op = vec![0u8; OBJ_GET_PROPERTIES_SIZE];
+        write_u64(&mut op, 0, 0x9000);
+        write_u64(&mut op, 8, 0xa000);
+        write_u32(&mut op, 16, 16);
+        write_u32(&mut op, 20, PRIMARY_PLANE_ID);
+        write_u32(&mut op, 24, DRM_MODE_OBJECT_PLANE);
+        let mut mop = UserMem::new(0x8000, op);
+        mop.add(0x9000, 16 * 4);
+        mop.add(0xa000, 16 * 8);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_OBJ_GETPROPERTIES, 0, &mut mop).0, 0);
+        let n_props = u32_at(mop.st(), 16) as usize;
+        let in_formats_blob_id = (0..n_props)
+            .find_map(|i| {
+                (u32_at(mop.region(1), i * 4) == PROP_IN_FORMATS)
+                    .then(|| u64_at(mop.region(2), i * 8) as u32)
+            })
+            .expect("IN_FORMATS property");
+        let mut gb = vec![0u8; GET_BLOB_SIZE];
+        write_u32(&mut gb, 0, in_formats_blob_id);
+        write_u32(&mut gb, 4, 64);
+        write_u64(&mut gb, 8, 0x9000);
+        let mut mgb = UserMem::new(0x8000, gb);
+        mgb.add(0x9000, 64);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETPROPBLOB, 0, &mut mgb).0, 0);
+        let blob = mgb.region(1);
+        let fmt_count = u32_at(blob, 8) as usize;
+        let fmt_off = u32_at(blob, 12) as usize;
+        let mod_off = u32_at(blob, 20) as usize;
+        let fmts: Vec<u32> = (0..fmt_count).map(|i| u32_at(blob, fmt_off + i * 4)).collect();
+        assert_eq!(
+            fmts,
+            vec![DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888]
+        );
+        assert_eq!(u64_at(blob, mod_off), 0b1111);
+        assert_eq!(u64_at(blob, mod_off + 16), DRM_FORMAT_MOD_LINEAR);
+
+        // 4) Create preferred mode blob + linear FB, then run KWin 6 atomic TEST_ONLY + commit
+        //    including CONNECTOR PROP_MAX_BPC (which previously failed with EINVAL and forced
+        //    KWin into lowBandwidthFormats -> DRM_FORMAT_MOD_INVALID -> EGL_BAD_ALLOC).
+        let mode = DrmModeInfo::new(1280, 800, 60, true);
+        let mut cb = vec![0u8; CREATE_BLOB_SIZE];
+        write_u64(&mut cb, 0, 0x9000);
+        write_u32(&mut cb, 8, MODEINFO_SIZE as u32);
+        let mut mcb = UserMem::new(0x8000, cb);
+        mcb.regions.push((0x9000, mode.to_bytes().to_vec()));
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_CREATEPROPBLOB, 0, &mut mcb).0, 0);
+        let mode_blob_id = u32_at(mcb.st(), 12);
+
+        let (dumb_h, dumb_pitch, _) = create_dumb(&mut s, 100, fh, 1280, 800, 32);
+        let fb_id = add_linear_fb2(
+            &mut s, 100, fh, (1280, 800), DRM_FORMAT_XRGB8888, dumb_h, dumb_pitch,
+        );
+
+        let kwin_commit = |bpc: u64| {
+            [
+                (CONNECTOR_ID, vec![(PROP_CRTC_ID, CRTC_ID as u64), (PROP_MAX_BPC, bpc)]),
+                (CRTC_ID, vec![(PROP_ACTIVE, 1), (PROP_MODE_ID, mode_blob_id as u64)]),
+                (
+                    PRIMARY_PLANE_ID,
+                    vec![
+                        (PROP_CRTC_ID, CRTC_ID as u64),
+                        (PROP_FB_ID, fb_id as u64),
+                        (PROP_SRC_X, 0),
+                        (PROP_SRC_Y, 0),
+                        (PROP_SRC_W, 1280u64 << 16),
+                        (PROP_SRC_H, 800u64 << 16),
+                        (PROP_CRTC_X, 0),
+                        (PROP_CRTC_Y, 0),
+                        (PROP_CRTC_W, 1280),
+                        (PROP_CRTC_H, 800),
+                    ],
+                ),
+            ]
+        };
+        fn to_slices(v: &[(u32, Vec<(u32, u64)>)]) -> Vec<(u32, &[(u32, u64)])> {
+            v.iter().map(|(id, ps)| (*id, ps.as_slice())).collect()
+        }
+
+        // TEST_ONLY with max bpc = 8 and 10 must succeed; out-of-range 6 / 12 must fail EINVAL.
+        let c8 = kwin_commit(8);
+        assert_eq!(
+            run_atomic(
+                &mut s, 100, fh, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, 0,
+                &to_slices(&c8),
+            ),
+            0
+        );
+        let c10 = kwin_commit(10);
+        assert_eq!(
+            run_atomic(
+                &mut s, 100, fh, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, 0,
+                &to_slices(&c10),
+            ),
+            0
+        );
+        let c6 = kwin_commit(6);
+        assert_eq!(
+            run_atomic(
+                &mut s, 100, fh, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET, 0,
+                &to_slices(&c6),
+            ),
+            -libc::EINVAL
+        );
+
+        // Actual atomic modeset commit with max bpc = 10 persists on CONNECTOR_ID.
+        assert_eq!(
+            run_atomic(&mut s, 100, fh, DRM_MODE_ATOMIC_ALLOW_MODESET, 0, &to_slices(&c10)),
+            0
+        );
+        let mut cop = vec![0u8; OBJ_GET_PROPERTIES_SIZE];
+        write_u64(&mut cop, 0, 0x9000);
+        write_u64(&mut cop, 8, 0xa000);
+        write_u32(&mut cop, 16, 16);
+        write_u32(&mut cop, 20, CONNECTOR_ID);
+        write_u32(&mut cop, 24, DRM_MODE_OBJECT_CONNECTOR);
+        let mut mcop = UserMem::new(0x8000, cop);
+        mcop.add(0x9000, 16 * 4);
+        mcop.add(0xa000, 16 * 8);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_OBJ_GETPROPERTIES, 0, &mut mcop).0, 0);
+        let cn = u32_at(mcop.st(), 16) as usize;
+        let max_bpc_val = (0..cn)
+            .find_map(|i| {
+                (u32_at(mcop.region(1), i * 4) == PROP_MAX_BPC)
+                    .then(|| u64_at(mcop.region(2), i * 8))
+            })
+            .expect("PROP_MAX_BPC");
+        assert_eq!(max_bpc_val, 10);
     }
 }

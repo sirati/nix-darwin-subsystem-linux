@@ -603,6 +603,8 @@ let
       printf 'connected\n' > "$pci/drm/card0/$conn/status"
       printf 'enabled\n' > "$pci/drm/card0/$conn/enabled"
       printf 'On\n' > "$pci/drm/card0/$conn/dpms"
+      printf 'DEVTYPE=drm_connector\n' > "$pci/drm/card0/$conn/uevent"
+      ln -s .. "$pci/drm/card0/$conn/device"
       ln -s ../../../../../../class/drm "$pci/drm/card0/$conn/subsystem"
     done
     printf '226:128\n' > "$pci/drm/renderD128/dev"
@@ -4133,6 +4135,28 @@ EOF
       if [[ -f "$rootfs/vendor/etc/vintf/manifest.xml" ]]; then
         common_binds+=(--bind "$work/vintf-manifest.xml:/vendor/etc/vintf/manifest.xml:ro")
       fi
+      if [[ "$multi_windows" == "1" && -f "$rootfs/system/etc/hidden_xml/pc.xml" ]]; then
+        common_binds+=(--bind "$rootfs/system/etc/hidden_xml/pc.xml:/system/etc/permissions/pc.xml:ro")
+      fi
+
+      send_waydroid_transform() {
+        local deg="$1" holes="$session/wayland-0.holes"
+        [[ -S "$holes" ]] || return 0
+        /usr/bin/perl -MIO::Socket::UNIX -e '
+          my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $ARGV[0], Timeout => 2) or exit 0;
+          print $s "{\"cmd\":\"set-window-transform\",\"app_id\":\"waydroid\",\"degrees\":$ARGV[1]}\n";
+          my $_r = <$s>;
+          close $s;
+        ' "$holes" "$deg" >/dev/null 2>&1 || true
+      }
+      rotation_to_transform_deg() {
+        case "$1" in
+          1) echo 270 ;;
+          2) echo 180 ;;
+          3) echo 90 ;;
+          *) echo 0 ;;
+        esac
+      }
 
       ${androidVulkanSetup}
 
@@ -4302,8 +4326,9 @@ EOF
             ;;
         esac
         prepare_running_container_env
-        exec ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+        rot_out="$(${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
           req="$1"
+          mw=$(getprop persist.waydroid.multi_windows 2>/dev/null | tr -d "\r\n")
           w=$(getprop persist.waydroid.width 2>/dev/null | tr -d "\r\n")
           h=$(getprop persist.waydroid.height 2>/dev/null | tr -d "\r\n")
           cur=$(settings get system user_rotation 2>/dev/null | tr -d "\r\n")
@@ -4319,7 +4344,10 @@ EOF
             auto|free)
               settings put system accelerometer_rotation 1
               wm user-rotation free >/dev/null 2>&1 || true
+              cur_orient=$(dumpsys window displays 2>/dev/null | sed -n "s/.*mCurrentOrientation=\([0-3]\).*/\1/p" | head -n 1 || true)
+              case "$cur_orient" in 0|1|2|3) ;; *) cur_orient=0 ;; esac
               echo "Lepton rotation: auto (app-requested rotation enabled)"
+              echo "__WC_ROT_META__=$mw:$cur_orient"
               exit 0
               ;;
             0|1|2|3)
@@ -4339,7 +4367,17 @@ EOF
           settings put system user_rotation "$target"
           wm user-rotation lock "$target" >/dev/null 2>&1 || true
           echo "Lepton rotation: locked to user_rotation=$target (base ''${w:-?}x''${h:-?})"
-        ' _ "$rot_req"
+          echo "__WC_ROT_META__=$mw:$target"
+        ' _ "$rot_req")"
+        rot_rc=$?
+        printf '%s\n' "$rot_out" | grep -v '^__WC_ROT_META__=' || true
+        rot_meta="$(printf '%s\n' "$rot_out" | sed -n 's/^__WC_ROT_META__=//p' | tail -n 1)"
+        rot_mw="''${rot_meta%%:*}"
+        rot_val="''${rot_meta#*:}"
+        if [[ "$rot_rc" -eq 0 && "$rot_mw" != "true" && "$rot_val" =~ ^[0-3]$ ]]; then
+          send_waydroid_transform "$(rotation_to_transform_deg "$rot_val")"
+        fi
+        exit "$rot_rc"
       fi
 
       # Non-interactive shells set SIGINT=SIG_IGN on backgrounded commands, which
@@ -4422,9 +4460,10 @@ EOF
           setprop net.dns1 $ANDROID_DNS1
           setprop net.dns2 $ANDROID_DNS2
 
-      # Re-apply persist.waydroid.* after load_persist_props so switching modes or
+      # Re-apply persist.waydroid.* right after load_persist_props (before
+      # zygote-start / class_start hal / surfaceflinger) so switching modes or
       # orientation overrides values persisted in /data/property/persistent_properties.
-      on boot
+      on load_persist_props_action
           setprop persist.waydroid.width $android_width
           setprop persist.waydroid.height $android_height
           setprop persist.waydroid.multi_windows $multi_windows_prop
@@ -4557,6 +4596,7 @@ EOF
         >"$work/mgr.log" 2>&1 &
       mgr_pid=$!
       init_pid=
+      rot_watch_pid=
       cleaned=0
 
       stop_pids() {
@@ -4585,6 +4625,12 @@ EOF
         cleaned=1
         set +e
         trap - EXIT INT TERM
+        if [[ -n "$rot_watch_pid" ]]; then
+          stop_pids "-$rot_watch_pid" "$rot_watch_pid"
+        fi
+        if [[ "$multi_windows" == "0" ]]; then
+          send_waydroid_transform 0
+        fi
         if [[ -n "$init_pid" ]]; then
           stop_pids "-$init_pid" "$init_pid"
         fi
@@ -4663,6 +4709,46 @@ EOF
       fi
       init_pid=$!
       set +m
+      if [[ "$multi_windows" == "0" ]]; then
+        if [[ "$android_rotation" =~ ^[0-3]$ ]]; then
+          send_waydroid_transform "$(rotation_to_transform_deg "$android_rotation")"
+        else
+          send_waydroid_transform 0
+        fi
+        # Zero-polling host watcher: listen to wc-hl-manager's android.log for
+        # Android display orientation flips and rotate/resize the Wayland window.
+        touch "$work/android.log"
+        set -m
+        (
+          trap 'kill 0 2>/dev/null || true; exit 0' TERM INT EXIT
+          last_deg=""
+          tail -n 0 -F "$work/android.log" 2>/dev/null | while IFS= read -r line; do
+            case "$line" in
+              *"DisplayRotation"*|*"WindowManager"*|*"Screen frozen for"*|*"Setting rotation"*|*"setRotation"*)
+                rot=""
+                if [[ "$line" =~ rotation[[:space:]]*=[[:space:]]*([0-3]) ]]; then
+                  rot="''${BASH_REMATCH[1]}"
+                elif [[ "$line" =~ ROTATION_(0|90|180|270) ]]; then
+                  case "''${BASH_REMATCH[1]}" in
+                    0) rot=0 ;; 90) rot=1 ;; 180) rot=2 ;; 270) rot=3 ;;
+                  esac
+                elif [[ "$line" =~ mCurrentOrientation=([0-3]) ]]; then
+                  rot="''${BASH_REMATCH[1]}"
+                fi
+                if [[ -n "$rot" ]]; then
+                  deg="$(rotation_to_transform_deg "$rot")"
+                  if [[ "$deg" != "$last_deg" ]]; then
+                    last_deg="$deg"
+                    send_waydroid_transform "$deg"
+                  fi
+                fi
+                ;;
+            esac
+          done
+        ) &
+        rot_watch_pid=$!
+        set +m
+      fi
       rc=0
       wait "$init_pid" || rc=$?
       exit "$rc"
