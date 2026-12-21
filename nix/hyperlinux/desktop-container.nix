@@ -4129,14 +4129,6 @@ EOF
         --bind "${iptablesRestoreStub}/bin/iptables-restore-stub:/system/bin/ip6tables-restore:ro"
         --bind "${arm32Qemu}/bin/qemu-arm:/system/bin/qemu-arm:ro"
       )
-      # Mask non-applicable container background daemons (no physical MMC,
-      # Wi-Fi nl80211 radio, Android camera HAL, incident bugreports, or
-      # Perfetto tracing needed).
-      for masked_rc in storaged.rc wificond.rc incidentd.rc traced_perf.rc cameraserver.rc; do
-        if [[ -f "$rootfs/system/etc/init/$masked_rc" ]]; then
-          common_binds+=(--bind "$work/masked.rc:/system/etc/init/$masked_rc:ro")
-        fi
-      done
       if [[ -d "$apks" ]]; then
         common_binds+=(--bind "$apks:/apks:ro")
       fi
@@ -4174,7 +4166,6 @@ EOF
           exit 1
         }
         [[ -f "$work/resolv.conf" ]] || write_host_resolv_conf "$work/resolv.conf"
-        [[ -f "$work/masked.rc" ]] || : > "$work/masked.rc"
         export HL_CONTAINER_SOCKET="$mgr_sock"
         export HL_VIRTUAL_ROOT=1
         export HL_BINFMT_ARM32="''${HL_BINFMT_ARM32-qemu:${arm32Qemu}/bin/qemu-arm}"
@@ -4597,11 +4588,6 @@ EOF
       # Defining `service lmkd` with `disabled` still allows `init.rc`'s explicit
       # `start lmkd` to launch it without its control socket; masking the unit
       # makes that trigger a harmless no-op.
-      EOF
-
-      cat > "$work/masked.rc" <<'EOF'
-      # Masked non-applicable container background daemon (no physical MMC,
-      # Wi-Fi nl80211 radio, incident bugreports, or Perfetto tracing needed).
       EOF
 
       cat > "$work/adb_root.rc" <<'EOF'

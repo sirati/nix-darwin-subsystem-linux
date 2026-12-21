@@ -4703,7 +4703,7 @@ mod macos_impl {
                 let size_ok = e2 == K_AX_ERROR_SUCCESS
                     || (pos_ok
                         && (size_settable != Some(true)
-                            || matches!(e2, -25201 | -25205 | -25206 | -25208 | -25204)));
+                            || matches!(e2, -25200 | -25201 | -25204 | -25205 | -25206 | -25208)));
                 if !pos_ok || !size_ok {
                     return Err(io::Error::other(format!(
                         "AX set_geometry failed (pos1_err={e1}, size_err={e2}, pos2_err={e3})"
