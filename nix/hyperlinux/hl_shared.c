@@ -3,6 +3,10 @@
  * lock protects resolver readers; it is never held while acquiring shm_lock. */
 #ifdef HL_WC_SHARED_TEST
 #include "shared-test-platform.h"
+#include <sys/stat.h>
+#include <sys/param.h>
+#include <fcntl.h>
+#include <stdio.h>
 #else
 #include "hl_shared.h"
 #include "hl_seals.h"
@@ -11,6 +15,9 @@
 #include <sys/stat.h>
 #include <sys/param.h>
 #include <libkern/OSCacheControl.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 #include "wc_hyperlinux.h"
 #include "syscall.h"
 #include "syscall_internal.h"
@@ -31,6 +38,25 @@
 
 #define BLOCK (2ULL*1024*1024)
 #define HL_COW_COALESCE_MAX (64ULL*1024*1024)
+#define HL_RO_CACHE_MAX_BYTES (512ULL*1024*1024)
+
+#ifdef __APPLE__
+#define HL_STAT_MTIME_SEC(st)  ((st)->st_mtimespec.tv_sec)
+#define HL_STAT_MTIME_NSEC(st) ((st)->st_mtimespec.tv_nsec)
+#define HL_STAT_CTIME_SEC(st)  ((st)->st_ctimespec.tv_sec)
+#define HL_STAT_CTIME_NSEC(st) ((st)->st_ctimespec.tv_nsec)
+#else
+#define HL_STAT_MTIME_SEC(st)  ((st)->st_mtim.tv_sec)
+#define HL_STAT_MTIME_NSEC(st) ((st)->st_mtim.tv_nsec)
+#define HL_STAT_CTIME_SEC(st)  ((st)->st_ctim.tv_sec)
+#define HL_STAT_CTIME_NSEC(st) ((st)->st_ctim.tv_nsec)
+#endif
+
+#ifdef O_NOFOLLOW_ANY
+#define HL_RO_CACHE_NOFOLLOW O_NOFOLLOW_ANY
+#else
+#define HL_RO_CACHE_NOFOLLOW O_NOFOLLOW
+#endif
 typedef struct owner {
     wc_hl_backing *backing;
     wc_hl_mapping map;
@@ -807,15 +833,28 @@ int hl_wc_protect(guest_t *g, uint64_t lo, uint64_t len, int prot) {
     return rc;
 }
 
-#ifndef HL_WC_SHARED_TEST
-static void map_error(const char *stage, int64_t code) {
-    if (getenv("HL_WC_MAP_TRACE"))
-        fprintf(stderr, "hl: shared mmap stage=%s code=0x%llx\n",stage,(unsigned long long)code);
+uint64_t hl_wc_shared_file_min_bytes(void) {
+    static _Atomic uint64_t cached;
+    static _Atomic int initialized;
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+        uint64_t val = 16384ULL;
+        const char *env = getenv("HL_SHARED_FILE_MIN_BYTES");
+        if (env && env[0]) {
+            char *endp = NULL;
+            unsigned long long parsed = strtoull(env, &endp, 0);
+            if (endp && endp != env && *endp == '\0')
+                val = (uint64_t)parsed;
+        }
+        atomic_store_explicit(&cached, val, memory_order_relaxed);
+        atomic_store_explicit(&initialized, 1, memory_order_release);
+    }
+    return atomic_load_explicit(&cached, memory_order_relaxed);
 }
+
 /* Bounded direct-mapped negative cache for read-only inodes whose O_RDWR
- * admission reopen failed with EACCES/EROFS/EPERM and had no O_RDWR holder.
- * Keyed on (dev, ino, st_ctimespec) so any chmod/chown/ACL change on APFS
- * invalidates the entry automatically across all processes. */
+ * admission reopen failed with EACCES/EROFS/EPERM and had no O_RDWR holder
+ * or RO mirror cache entry. Keyed on (dev, ino, ctime) so any chmod/chown/ACL
+ * change invalidates the entry automatically across all processes. */
 #define ADM_NEG_CACHE_SIZE 256U
 typedef struct {
     dev_t dev;
@@ -841,8 +880,8 @@ static int adm_neg_lookup(const struct stat *st) {
     int hit = e->valid &&
               e->dev == st->st_dev &&
               e->ino == st->st_ino &&
-              e->ctime_sec == st->st_ctimespec.tv_sec &&
-              e->ctime_nsec == st->st_ctimespec.tv_nsec;
+              e->ctime_sec == HL_STAT_CTIME_SEC(st) &&
+              e->ctime_nsec == HL_STAT_CTIME_NSEC(st);
     pthread_mutex_unlock(&adm_neg_lock);
     return hit;
 }
@@ -854,11 +893,329 @@ static void adm_neg_record(const struct stat *st) {
     adm_neg_cache[slot] = (adm_neg_entry){
         .dev = st->st_dev,
         .ino = st->st_ino,
-        .ctime_sec = st->st_ctimespec.tv_sec,
-        .ctime_nsec = st->st_ctimespec.tv_nsec,
+        .ctime_sec = HL_STAT_CTIME_SEC(st),
+        .ctime_nsec = HL_STAT_CTIME_NSEC(st),
         .valid = 1,
     };
     pthread_mutex_unlock(&adm_neg_lock);
+}
+
+/* Shared read-only mirror cache for immutable read-only files (e.g. /nix/store
+ * shared libraries and resource bundles) whose O_RDWR reopen fails with
+ * EACCES/EPERM/EROFS. Populates a user-owned 0600 regular file in a private
+ * 0700 cache directory via fclonefileat() (APFS zero-copy clone on same volume)
+ * or bounded pread()/write() fallback, then publishes it with linkat()+unlinkat()
+ * so concurrent processes never replace an already-published canonical inode.
+ * Callers always map the returned O_RDWR fd with MAP_SHARED PROT_READ and
+ * Stage-2 HV_MEMORY_READ [| HV_MEMORY_EXEC] (never HV_MEMORY_WRITE, never host
+ * COW), preserving SPTM safety and sharing clean file pages across all hl VMs. */
+static pthread_mutex_t ro_cache_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+static int ro_cache_dir_state; /* 0 = uninit, 1 = ready, -1 = disabled/unavailable */
+static char ro_cache_dir_path[PATH_MAX];
+static _Atomic uint64_t ro_cache_tmp_seq;
+
+#ifdef HL_WC_SHARED_TEST
+static void ro_cache_reset_for_test(void) {
+    pthread_mutex_lock(&ro_cache_dir_lock);
+    ro_cache_dir_state = 0;
+    ro_cache_dir_path[0] = '\0';
+    pthread_mutex_unlock(&ro_cache_dir_lock);
+    pthread_mutex_lock(&adm_neg_lock);
+    memset(adm_neg_cache, 0, sizeof(adm_neg_cache));
+    pthread_mutex_unlock(&adm_neg_lock);
+}
+#endif
+
+static int ro_cache_mkdir_p(const char *path, mode_t mode) {
+    char buf[PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(buf)) { errno = ENAMETOOLONG; return -1; }
+    memcpy(buf, path, len + 1);
+    while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            struct stat st;
+            if (stat(buf, &st) != 0) {
+                if (mkdir(buf, mode) != 0 && errno != EEXIST) return -1;
+            } else if (!S_ISDIR(st.st_mode)) {
+                errno = ENOTDIR;
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    struct stat st;
+    if (stat(buf, &st) != 0) {
+        if (mkdir(buf, mode) != 0 && errno != EEXIST) return -1;
+    } else if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    return 0;
+}
+
+static int ro_cache_resolve_dir_locked(void) {
+    if (ro_cache_dir_state != 0)
+        return ro_cache_dir_state > 0 ? 0 : -1;
+
+    const char *disable = getenv("HL_RO_CACHE_DISABLE");
+    if (disable && disable[0] && strcmp(disable, "0") != 0) {
+        ro_cache_dir_state = -1;
+        return -1;
+    }
+
+    const char *env_dir = getenv("HL_RO_CACHE_DIR");
+    int n = -1;
+    if (env_dir && env_dir[0]) {
+        if (strcmp(env_dir, "0") == 0 || strcmp(env_dir, "off") == 0) {
+            ro_cache_dir_state = -1;
+            return -1;
+        }
+        n = snprintf(ro_cache_dir_path, sizeof(ro_cache_dir_path), "%s", env_dir);
+    } else {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            n = snprintf(ro_cache_dir_path, sizeof(ro_cache_dir_path),
+                         "%s/Library/Caches/waycompose/hl-ro-cache", home);
+        } else {
+            n = snprintf(ro_cache_dir_path, sizeof(ro_cache_dir_path),
+                         "/tmp/hl-ro-cache-%lu", (unsigned long)geteuid());
+        }
+    }
+    if (n <= 0 || (size_t)n >= sizeof(ro_cache_dir_path)) {
+        ro_cache_dir_state = -1;
+        return -1;
+    }
+    if (ro_cache_mkdir_p(ro_cache_dir_path, 0700) != 0) {
+        ro_cache_dir_state = -1;
+        return -1;
+    }
+    ro_cache_dir_state = 1;
+    return 0;
+}
+
+static int ro_cache_open_dir(void) {
+    char dir_path[PATH_MAX];
+    pthread_mutex_lock(&ro_cache_dir_lock);
+    int rc = ro_cache_resolve_dir_locked();
+    if (rc == 0)
+        memcpy(dir_path, ro_cache_dir_path, sizeof(dir_path));
+    pthread_mutex_unlock(&ro_cache_dir_lock);
+    if (rc != 0) return -1;
+
+    int dirfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0 && errno == ENOENT) {
+        if (ro_cache_mkdir_p(dir_path, 0700) == 0)
+            dirfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
+    if (dirfd < 0) return -1;
+
+    struct stat dst;
+    if (fstat(dirfd, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != geteuid()) {
+        close(dirfd);
+        return -1;
+    }
+    if ((dst.st_mode & 0022) != 0 && fchmod(dirfd, 0700) != 0) {
+        close(dirfd);
+        return -1;
+    }
+    return dirfd;
+}
+
+static int ro_cache_open_existing(int dirfd, const char *cache_name, off_t expected_size) {
+    int fd = openat(dirfd, cache_name,
+                    O_RDWR | HL_RO_CACHE_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat cst;
+    if (fstat(fd, &cst) != 0 || !S_ISREG(cst.st_mode) ||
+        cst.st_uid != geteuid() || cst.st_size != expected_size) {
+        close(fd);
+        errno = EIO;
+        return -1;
+    }
+    return fd;
+}
+
+static int ro_cache_copy_to_tmp(int hfd, int dirfd, const char *tmp_name, uint64_t size) {
+    int tfd = openat(dirfd, tmp_name,
+                     O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (tfd < 0) return -1;
+
+    uint8_t sbuf[4096];
+    size_t buf_sz = 65536;
+    uint8_t *hbuf = malloc(buf_sz);
+    uint8_t *buf = hbuf ? hbuf : sbuf;
+    if (!hbuf) buf_sz = sizeof(sbuf);
+
+    uint64_t off = 0;
+    int ok = 1;
+    while (off < size) {
+        size_t want = (size - off < buf_sz) ? (size - off) : buf_sz;
+        ssize_t nr;
+        do {
+            nr = pread(hfd, buf, want, (off_t)off);
+        } while (nr < 0 && errno == EINTR);
+        if (nr <= 0) { ok = 0; break; }
+        size_t woff = 0;
+        while (woff < (size_t)nr) {
+            ssize_t nw;
+            do {
+                nw = write(tfd, buf + woff, (size_t)nr - woff);
+            } while (nw < 0 && errno == EINTR);
+            if (nw <= 0) { ok = 0; break; }
+            woff += (size_t)nw;
+        }
+        if (!ok) break;
+        off += (uint64_t)nr;
+    }
+    free(hbuf);
+    if (!ok || fchmod(tfd, 0600) != 0) {
+        int saved = errno;
+        close(tfd);
+        (void)unlinkat(dirfd, tmp_name, 0);
+        errno = saved;
+        return -1;
+    }
+    (void)lseek(tfd, 0, SEEK_SET);
+    return tfd;
+}
+
+static int ro_cache_open(int hfd, const struct stat *identity) {
+    if (!identity || !S_ISREG(identity->st_mode) ||
+        identity->st_nlink == 0 || identity->st_size <= 0)
+        return -1;
+
+    uint64_t fsize = (uint64_t)identity->st_size;
+    uint64_t min_bytes = hl_wc_shared_file_min_bytes();
+    if (fsize < min_bytes || fsize > HL_RO_CACHE_MAX_BYTES)
+        return -1;
+
+    char cache_name[128];
+    int cn = snprintf(cache_name, sizeof(cache_name), "%llu-%llu-%llu-%lld-%ld.ro",
+                      (unsigned long long)identity->st_dev,
+                      (unsigned long long)identity->st_ino,
+                      (unsigned long long)fsize,
+                      (long long)HL_STAT_MTIME_SEC(identity),
+                      (long)HL_STAT_MTIME_NSEC(identity));
+    if (cn <= 0 || (size_t)cn >= sizeof(cache_name))
+        return -1;
+
+    int dirfd = ro_cache_open_dir();
+    if (dirfd < 0)
+        return -1;
+
+    /* Fast path: canonical cache file already exists. */
+    int fd = ro_cache_open_existing(dirfd, cache_name, identity->st_size);
+    if (fd >= 0) {
+        close(dirfd);
+        return fd;
+    }
+    if (errno != ENOENT) {
+        close(dirfd);
+        return -1;
+    }
+
+    /* Slow path: populate a unique temp file in the same directory, chmod 0600,
+     * then publish with linkat() + unlinkat(). */
+    char tmp_name[64];
+    int tfd = -1;
+    int populated = 0;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&ro_cache_tmp_seq, 1, memory_order_relaxed);
+        int tn = snprintf(tmp_name, sizeof(tmp_name), ".tmp-%ld-%llu.ro",
+                          (long)getpid(), (unsigned long long)seq);
+        if (tn <= 0 || (size_t)tn >= sizeof(tmp_name)) {
+            close(dirfd);
+            return -1;
+        }
+#ifdef __APPLE__
+        if (fclonefileat(hfd, dirfd, tmp_name, CLONE_NOOWNERCOPY) == 0) {
+            struct stat tst;
+            if (fchmodat(dirfd, tmp_name, 0600, 0) == 0 &&
+                fstatat(dirfd, tmp_name, &tst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISREG(tst.st_mode) && tst.st_size == identity->st_size) {
+                populated = 1;
+                break;
+            }
+            (void)unlinkat(dirfd, tmp_name, 0);
+        } else if (errno == EEXIST) {
+            continue;
+        }
+#endif
+        tfd = ro_cache_copy_to_tmp(hfd, dirfd, tmp_name, fsize);
+        if (tfd >= 0) {
+            populated = 1;
+            break;
+        }
+        if (errno != EEXIST)
+            break;
+    }
+
+    if (!populated) {
+        close(dirfd);
+        return -1;
+    }
+
+    /* Publish without replacing an existing canonical inode: if linkat() fails
+     * with EEXIST, another process won the race and we open its canonical inode. */
+    int linked = (linkat(dirfd, tmp_name, dirfd, cache_name, 0) == 0);
+    int link_err = linked ? 0 : errno;
+    (void)unlinkat(dirfd, tmp_name, 0);
+
+    if (linked) {
+        if (tfd >= 0) {
+            struct stat cst;
+            if (fstat(tfd, &cst) == 0 && S_ISREG(cst.st_mode) &&
+                cst.st_uid == geteuid() && cst.st_size == identity->st_size) {
+                close(dirfd);
+                return tfd;
+            }
+            close(tfd);
+            tfd = -1;
+        }
+        fd = ro_cache_open_existing(dirfd, cache_name, identity->st_size);
+        close(dirfd);
+        return fd;
+    }
+
+    if (tfd >= 0) close(tfd);
+    if (link_err == EEXIST) {
+        fd = ro_cache_open_existing(dirfd, cache_name, identity->st_size);
+        close(dirfd);
+        return fd;
+    }
+    close(dirfd);
+    return -1;
+}
+
+static int fd_get_path(int hfd, char *path, size_t path_sz) {
+#ifdef __APPLE__
+    if (path_sz < MAXPATHLEN) return -1;
+    return fcntl(hfd, F_GETPATH, path) == 0 ? 0 : -1;
+#else
+    char proc_fd[64];
+    snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", hfd);
+    ssize_t n = readlink(proc_fd, path, path_sz - 1);
+    if (n <= 0 || (size_t)n >= path_sz) return -1;
+    path[n] = '\0';
+    return 0;
+#endif
+}
+
+#ifdef HL_WC_SHARED_TEST
+static int reuse_active_backing_fd(const struct stat *identity) {
+    (void)identity;
+    return -1;
+}
+static int find_holder_fd(const struct stat *identity) {
+    (void)identity;
+    return -1;
+}
+#else
+static void map_error(const char *stage, int64_t code) {
+    if (getenv("HL_WC_MAP_TRACE"))
+        fprintf(stderr, "hl: shared mmap stage=%s code=0x%llx\n",stage,(unsigned long long)code);
 }
 
 /* Reuse an existing O_RDWR Backing fd if this process already maps the same
@@ -911,16 +1268,20 @@ static int find_holder_fd(const struct stat *identity) {
     pthread_mutex_unlock(&fd_lock);
     return holder;
 }
+#endif
 
 /* HVF admits a host view only when its maximum protection includes write; a
  * read-only MAP_SHARED view fails with HV_ERROR. A read-only guest mapping
  * therefore needs a descriptor with write access to the same inode: the guest
  * descriptor itself, an active mapping's backing, the same path reopened by
- * this user, or an O_RDWR descriptor this process already holds. Only host
- * authority changes. The host view, guest PTEs and Stage-2 stay read-only.
- * Private or copied views are never admitted: Stage-2 mapping of a COW file
- * page panics the host (SPTM). Sets *close_out=1 iff caller must close fd. */
-static int admission_fd(int hfd, int access, const struct stat *identity, int *close_out) {
+ * this user, an O_RDWR descriptor this process already holds, or (for eligible
+ * immutable read-only files when allow_ro_cache is set) a canonical shared RO
+ * mirror file in our private cache directory. Only host authority changes. The
+ * host view, guest PTEs and Stage-2 stay read-only. Private or copied host
+ * views are never admitted: Stage-2 mapping of a COW file page panics the host
+ * (SPTM). Sets *close_out=1 iff caller must close fd. */
+static int admission_fd(int hfd, int access, const struct stat *identity,
+                        int allow_ro_cache, int *close_out) {
     *close_out = 0;
     if ((access & O_ACCMODE) == O_RDWR) return hfd;
     if (!S_ISREG(identity->st_mode)) { errno = ENODEV; return -1; }
@@ -938,9 +1299,9 @@ static int admission_fd(int hfd, int access, const struct stat *identity, int *c
     int open_err = 0;
     /* The lstat narrows, but cannot close, the window in which a renamed
      * path could make this open reach a FIFO or device; fstat decides. */
-    if (fcntl(hfd, F_GETPATH, path) == 0 && lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+    if (fd_get_path(hfd, path, sizeof(path)) == 0 && lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_dev == identity->st_dev && st.st_ino == identity->st_ino) {
-        int fd = open(path, O_RDWR | O_NOFOLLOW_ANY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        int fd = open(path, O_RDWR | HL_RO_CACHE_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
         if (fd >= 0) {
             if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                 st.st_dev == identity->st_dev && st.st_ino == identity->st_ino) {
@@ -954,12 +1315,23 @@ static int admission_fd(int hfd, int access, const struct stat *identity, int *c
     }
     int holder = find_holder_fd(identity);
     if (holder >= 0) { *close_out = 1; return holder; }
+    if (allow_ro_cache &&
+        (open_err == EACCES || open_err == EROFS || open_err == EPERM)) {
+        int cached = ro_cache_open(hfd, identity);
+        if (cached >= 0) {
+            *close_out = 1;
+            return cached;
+        }
+    }
     if (open_err == EACCES || open_err == EROFS || open_err == EPERM) {
-        adm_neg_record(identity);
+        if (allow_ro_cache)
+            adm_neg_record(identity);
     }
     errno = ENODEV;
     return -1;
 }
+
+#ifndef HL_WC_SHARED_TEST
 static int cow_materialize_page_locked(guest_t *g, uint64_t page_va, int require_write, int target_prot) {
     page_va &= ~4095ULL;
     pthread_rwlock_rdlock(&lock);
@@ -1112,24 +1484,6 @@ int hl_wc_cow_prepare_write(guest_t *g, uint64_t va, uint64_t len) {
     }
     pthread_mutex_unlock(&mmap_lock);
     return rc;
-}
-
-uint64_t hl_wc_shared_file_min_bytes(void) {
-    static _Atomic uint64_t cached;
-    static _Atomic int initialized;
-    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
-        uint64_t val = 16384ULL;
-        const char *env = getenv("HL_SHARED_FILE_MIN_BYTES");
-        if (env && env[0]) {
-            char *endp = NULL;
-            unsigned long long parsed = strtoull(env, &endp, 0);
-            if (endp && endp != env && *endp == '\0')
-                val = (uint64_t)parsed;
-        }
-        atomic_store_explicit(&cached, val, memory_order_relaxed);
-        atomic_store_explicit(&initialized, 1, memory_order_release);
-    }
-    return atomic_load_explicit(&cached, memory_order_relaxed);
 }
 
 static void resolve_guest_path(int hfd, const char *override, char *out, size_t out_sz) {
@@ -1376,7 +1730,8 @@ static int64_t map_host(guest_t *g, uint64_t addr, uint64_t len, int prot,
         if (o->seal_id && o->seal_fd < 0) { hl_wc_seal_untrack(hfd, o->seal_id); wc_hl_prime_release(o->prime); free(o); free(v); return linux_errno(); }
     }
     int close_afd = 0;
-    int afd = admission_fd(hfd, access, &identity, &close_afd);
+    int allow_ro_cache = (is_cow || (!(prot & LINUX_PROT_WRITE) && !o->writable)) ? 1 : 0;
+    int afd = admission_fd(hfd, access, &identity, allow_ro_cache, &close_afd);
     /* Shared page tables still address the entire original owner, even
      * when the first surviving view starts in its middle. */
     int rc = afd < 0 ? -errno : wc_hl_backing_map(afd, owner_file_offset,
@@ -1880,7 +2235,8 @@ int hl_wc_fork_import_owner(guest_t *g, hl_wc_fork_import_ctx *ctx,
     }
 
     int close_afd = 0;
-    int afd = admission_fd(fd, access, &identity, &close_afd);
+    int allow_ro_cache = (o->is_cow_owner || !o->writable) ? 1 : 0;
+    int afd = admission_fd(fd, access, &identity, allow_ro_cache, &close_afd);
     int rc = afd < 0 ? -errno : wc_hl_backing_map(afd, in->file_offset,
         in->owner_len, o->writable, &o->backing, &o->map);
     if (close_afd && afd >= 0) close(afd);

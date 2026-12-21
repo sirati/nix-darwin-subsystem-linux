@@ -1,6 +1,7 @@
 /* Compile with -D_GNU_SOURCE -pthread. No HVF, guest or real Mac is used. */
 #define HL_WC_SHARED_TEST
 #include "hl_shared.c"
+#include <dirent.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -37,6 +38,240 @@ static void *reader(void *unused) {
     hl_wc_access_end(&scope);
     return NULL;
 }
+typedef struct {
+    int ro_fd;
+    struct stat st;
+    pthread_barrier_t *barrier;
+    dev_t got_dev;
+    ino_t got_ino;
+    int ok;
+} ro_race_arg;
+
+static void *ro_race_worker(void *argp) {
+    ro_race_arg *a = argp;
+    pthread_barrier_wait(a->barrier);
+    int close_out = 0;
+    int afd = admission_fd(a->ro_fd, O_RDONLY, &a->st, 1, &close_out);
+    if (afd >= 0 && close_out == 1) {
+        struct stat cst;
+        if (fstat(afd, &cst) == 0 && S_ISREG(cst.st_mode) &&
+            cst.st_uid == geteuid() && (cst.st_mode & 0777) == 0600 &&
+            cst.st_size == a->st.st_size &&
+            (fcntl(afd, F_GETFL) & O_ACCMODE) == O_RDWR) {
+            a->got_dev = cst.st_dev;
+            a->got_ino = cst.st_ino;
+            a->ok = 1;
+        }
+        close(afd);
+    }
+    return NULL;
+}
+
+static void create_ro_file(const char *path, size_t size, unsigned char seed) {
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    unsigned char *buf = malloc(size);
+    assert(buf != NULL);
+    for (size_t i = 0; i < size; i++)
+        buf[i] = (unsigned char)((i * 31u + seed) & 0xffu);
+    size_t off = 0;
+    while (off < size) {
+        ssize_t nw = write(fd, buf + off, size - off);
+        assert(nw > 0);
+        off += (size_t)nw;
+    }
+    free(buf);
+    assert(fchmod(fd, 0444) == 0);
+    assert(close(fd) == 0);
+}
+
+static void verify_file_contents(int fd, size_t size, unsigned char seed) {
+    unsigned char *buf = malloc(size);
+    assert(buf != NULL);
+    size_t off = 0;
+    while (off < size) {
+        ssize_t nr = pread(fd, buf + off, size - off, (off_t)off);
+        assert(nr > 0);
+        off += (size_t)nr;
+    }
+    for (size_t i = 0; i < size; i++)
+        assert(buf[i] == (unsigned char)((i * 31u + seed) & 0xffu));
+    free(buf);
+}
+
+static void assert_no_tmp_files(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    assert(d != NULL);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        assert(strncmp(de->d_name, ".tmp-", 5) != 0);
+    }
+    closedir(d);
+}
+
+static void cleanup_dir_entries(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *de;
+    char child[PATH_MAX];
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name);
+        (void)chmod(child, 0600);
+        (void)unlink(child);
+    }
+    closedir(d);
+    (void)rmdir(dir_path);
+}
+
+static void test_ro_cache(void) {
+    char tmp_root[] = "/tmp/hl-ro-cache-test-XXXXXX";
+    assert(mkdtemp(tmp_root) != NULL);
+
+    char cache_dir[PATH_MAX];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/nested/cache", tmp_root);
+    char src_path[PATH_MAX];
+    snprintf(src_path, sizeof(src_path), "%s/libfoo.so", tmp_root);
+    char race_path[PATH_MAX];
+    snprintf(race_path, sizeof(race_path), "%s/libbar.so", tmp_root);
+    char small_path[PATH_MAX];
+    snprintf(small_path, sizeof(small_path), "%s/tiny.ro", tmp_root);
+
+    const size_t file_sz = 32768;
+    create_ro_file(src_path, file_sz, 0x3au);
+    create_ro_file(race_path, file_sz, 0x7bu);
+    create_ro_file(small_path, 4096, 0x11u);
+
+    /* Sanity: non-root open(O_RDWR) on 0444 file must fail with EACCES. */
+    assert(geteuid() != 0);
+    errno = 0;
+    assert(open(src_path, O_RDWR) == -1 && errno == EACCES);
+
+    int ro_fd = open(src_path, O_RDONLY | O_CLOEXEC);
+    assert(ro_fd >= 0);
+    /* Advance seek offset to verify pread() copy never disturbs hfd offset. */
+    assert(lseek(ro_fd, 1234, SEEK_SET) == 1234);
+    struct stat src_st;
+    assert(fstat(ro_fd, &src_st) == 0);
+
+    assert(setenv("HL_RO_CACHE_DIR", cache_dir, 1) == 0);
+    assert(unsetenv("HL_RO_CACHE_DISABLE") == 0);
+    ro_cache_reset_for_test();
+
+    /* (0) allow_ro_cache=0 refuses without poisoning adm_neg_cache. */
+    int close_out = 0;
+    errno = 0;
+    assert(admission_fd(ro_fd, O_RDONLY, &src_st, 0, &close_out) == -1 && errno == ENODEV);
+    assert(!adm_neg_lookup(&src_st));
+
+    /* (a) Read-only 0444 file is admitted via the RO cache with O_RDWR + 0600. */
+    int afd1 = admission_fd(ro_fd, O_RDONLY, &src_st, 1, &close_out);
+    assert(afd1 >= 0 && close_out == 1);
+    assert((fcntl(afd1, F_GETFL) & O_ACCMODE) == O_RDWR);
+    assert(lseek(ro_fd, 0, SEEK_CUR) == 1234);
+    assert(!adm_neg_lookup(&src_st));
+    struct stat cst1;
+    assert(fstat(afd1, &cst1) == 0);
+    assert(S_ISREG(cst1.st_mode) && cst1.st_uid == geteuid());
+    assert((cst1.st_mode & 0777) == 0600 && cst1.st_size == (off_t)file_sz);
+    assert(cst1.st_ino != src_st.st_ino);
+    verify_file_contents(afd1, file_sz, 0x3au);
+    assert_no_tmp_files(cache_dir);
+
+    /* (b) Sequential admission returns the exact same canonical cache inode. */
+    int afd2 = admission_fd(ro_fd, O_RDONLY, &src_st, 1, &close_out);
+    assert(afd2 >= 0 && close_out == 1);
+    struct stat cst2;
+    assert(fstat(afd2, &cst2) == 0);
+    assert(cst2.st_dev == cst1.st_dev && cst2.st_ino == cst1.st_ino);
+    assert(close(afd2) == 0);
+
+    /* (c) link-race safety: existing canonical inode is never replaced. */
+    char cache_name[128];
+    snprintf(cache_name, sizeof(cache_name), "%llu-%llu-%llu-%lld-%ld.ro",
+             (unsigned long long)src_st.st_dev,
+             (unsigned long long)src_st.st_ino,
+             (unsigned long long)src_st.st_size,
+             (long long)HL_STAT_MTIME_SEC(&src_st),
+             (long)HL_STAT_MTIME_NSEC(&src_st));
+    int dirfd = open(cache_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(dirfd >= 0);
+    int rival = openat(dirfd, ".tmp-rival.ro", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(rival >= 0);
+    errno = 0;
+    assert(linkat(dirfd, ".tmp-rival.ro", dirfd, cache_name, 0) == -1 && errno == EEXIST);
+    assert(unlinkat(dirfd, ".tmp-rival.ro", 0) == 0);
+    assert(close(rival) == 0);
+    struct stat dir_entry_st;
+    assert(fstatat(dirfd, cache_name, &dir_entry_st, AT_SYMLINK_NOFOLLOW) == 0);
+    assert(dir_entry_st.st_dev == cst1.st_dev && dir_entry_st.st_ino == cst1.st_ino);
+    assert(close(dirfd) == 0);
+    assert(close(afd1) == 0);
+
+    /* (b+c) 8 concurrent threads racing on a cold cache entry all get one inode. */
+    int race_fd = open(race_path, O_RDONLY | O_CLOEXEC);
+    assert(race_fd >= 0);
+    struct stat race_st;
+    assert(fstat(race_fd, &race_st) == 0);
+    enum { NTHREADS = 8 };
+    pthread_t tids[NTHREADS];
+    ro_race_arg args[NTHREADS];
+    pthread_barrier_t barrier;
+    assert(pthread_barrier_init(&barrier, NULL, NTHREADS) == 0);
+    for (int i = 0; i < NTHREADS; i++) {
+        args[i] = (ro_race_arg){ .ro_fd = race_fd, .st = race_st, .barrier = &barrier };
+        assert(pthread_create(&tids[i], NULL, ro_race_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < NTHREADS; i++) {
+        assert(pthread_join(tids[i], NULL) == 0);
+        assert(args[i].ok == 1);
+        assert(args[i].got_dev == args[0].got_dev && args[i].got_ino == args[0].got_ino);
+    }
+    pthread_barrier_destroy(&barrier);
+    assert_no_tmp_files(cache_dir);
+    assert(close(race_fd) == 0);
+
+    /* Small file (< hl_wc_shared_file_min_bytes) is not cached. */
+    int small_fd = open(small_path, O_RDONLY | O_CLOEXEC);
+    assert(small_fd >= 0);
+    struct stat small_st;
+    assert(fstat(small_fd, &small_st) == 0);
+    errno = 0;
+    assert(admission_fd(small_fd, O_RDONLY, &small_st, 1, &close_out) == -1 && errno == ENODEV);
+    assert(close(small_fd) == 0);
+
+    /* (d) HL_RO_CACHE_DISABLE=1 disables RO cache cleanly. */
+    assert(setenv("HL_RO_CACHE_DISABLE", "1", 1) == 0);
+    ro_cache_reset_for_test();
+    errno = 0;
+    assert(admission_fd(ro_fd, O_RDONLY, &src_st, 1, &close_out) == -1 && errno == ENODEV);
+    assert(adm_neg_lookup(&src_st));
+
+    /* HL_RO_CACHE_DIR=off and =0 also disable cleanly. */
+    assert(unsetenv("HL_RO_CACHE_DISABLE") == 0);
+    assert(setenv("HL_RO_CACHE_DIR", "off", 1) == 0);
+    ro_cache_reset_for_test();
+    errno = 0;
+    assert(admission_fd(ro_fd, O_RDONLY, &src_st, 1, &close_out) == -1 && errno == ENODEV);
+
+    assert(setenv("HL_RO_CACHE_DIR", "0", 1) == 0);
+    ro_cache_reset_for_test();
+    errno = 0;
+    assert(admission_fd(ro_fd, O_RDONLY, &src_st, 1, &close_out) == -1 && errno == ENODEV);
+
+    assert(close(ro_fd) == 0);
+    assert(unsetenv("HL_RO_CACHE_DIR") == 0);
+    assert(unsetenv("HL_RO_CACHE_DISABLE") == 0);
+    ro_cache_reset_for_test();
+
+    cleanup_dir_entries(cache_dir);
+    char nested_dir[PATH_MAX];
+    snprintf(nested_dir, sizeof(nested_dir), "%s/nested", tmp_root);
+    (void)rmdir(nested_dir);
+    cleanup_dir_entries(tmp_root);
+    puts("shared-access-check: RO mirror cache admission, concurrent canonical inode sharing, link-race safety, and disable switches passed");
+}
+
 int main(void) {
     add_view(1,LINUX_PROT_READ|LINUX_PROT_WRITE,0x1000);
     assert(hl_wc_fault_matches(0x1000,0x201000));
@@ -75,4 +310,5 @@ int main(void) {
     assert(!hl_wc_unmap(&guest,0x5000,4096));assert(released==2);
     hl_wc_access_end(&scope);assert(released==3 && !retained);
     puts("shared-access-check: concurrent unmap/pinned completion and read-only/PROT_NONE denial passed");
+    test_ro_cache();
 }
