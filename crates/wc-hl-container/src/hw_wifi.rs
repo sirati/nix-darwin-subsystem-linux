@@ -284,6 +284,19 @@ impl WifiSecurity {
     }
 }
 
+/// Minimum Wi-Fi signal strength percentage delta (10% = 5 dBm) required before
+/// emitting an asynchronous `WifiEvent::LinkQualityChanged` update, suppressing
+/// 1-4 dBm RF jitter and instantaneous MCS `transmitRate` flicker during idle.
+pub const LINK_QUALITY_STRENGTH_DEADBAND: u8 = 10;
+
+/// Returns `true` when an asynchronous link-quality reading changed enough to notify clients.
+pub const fn should_emit_link_quality(prev_strength: Option<u8>, next_strength: u8) -> bool {
+    match prev_strength {
+        None => true,
+        Some(prev) => prev.abs_diff(next_strength) >= LINK_QUALITY_STRENGTH_DEADBAND,
+    }
+}
+
 /// Convert RSSI in dBm (`-100..-50 dBm`) to NetworkManager signal strength (`0..=100`).
 pub fn rssi_to_strength(rssi_dbm: i32) -> u8 {
     if rssi_dbm <= -100 {
@@ -1798,7 +1811,6 @@ pub mod macos {
     const CW_EVENT_BSSID_DID_CHANGE: isize = 3;
     const CW_EVENT_LINK_DID_CHANGE: isize = 5;
     const CW_EVENT_LINK_QUALITY_DID_CHANGE: isize = 6;
-    const CW_EVENT_SCAN_CACHE_UPDATED: isize = 8;
 
     // CWSecurity values from CoreWLAN/CoreWLANTypes.h
     const CW_SECURITY_NONE: isize = 0;
@@ -2511,6 +2523,7 @@ pub mod macos {
         wifi_bsd_name: Option<String>,
         cached_aps: Arc<Mutex<Vec<AccessPointInfo>>>,
         snapshot_cache: Arc<Mutex<Option<(Instant, WifiState)>>>,
+        last_link_strength: Mutex<Option<u8>>,
     }
 
     fn broadcast_wifi_event(
@@ -2567,6 +2580,9 @@ pub mod macos {
             *ctx.snapshot_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            *ctx.last_link_strength
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             let iface = ctx.api.default_interface();
             if !iface.is_null() {
                 let on = ctx.api.msg0_bool(iface, c"powerOn");
@@ -2583,6 +2599,9 @@ pub mod macos {
         // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
         dispatch_cw_event(this, |ctx| unsafe {
             *ctx.snapshot_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *ctx.last_link_strength
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             let iface = ctx.api.default_interface();
@@ -2644,11 +2663,21 @@ pub mod macos {
         transmit_rate: f64,
     ) {
         dispatch_cw_event(this, |ctx| {
+            let rssi_dbm = rssi as i32;
+            let strength = rssi_to_strength(rssi_dbm);
+            {
+                let mut prev = ctx
+                    .last_link_strength
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !should_emit_link_quality(*prev, strength) {
+                    return;
+                }
+                *prev = Some(strength);
+            }
             *ctx.snapshot_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
-            let rssi_dbm = rssi as i32;
-            let strength = rssi_to_strength(rssi_dbm);
             let bitrate_kbps = if transmit_rate.is_finite() && transmit_rate > 0.0 {
                 (transmit_rate * 1000.0).round() as u32
             } else {
@@ -2659,29 +2688,6 @@ pub mod macos {
                 strength,
                 bitrate_kbps,
             });
-        });
-    }
-
-    extern "C" fn cw_delegate_scan_cache_updated(
-        this: *mut c_void,
-        _cmd: *mut c_void,
-        _iface_name: *mut c_void,
-    ) {
-        // SAFETY: The delegate callback borrows the registered client and reads the current interface synchronously.
-        dispatch_cw_event(this, |ctx| unsafe {
-            *ctx.snapshot_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            let iface = ctx.api.default_interface();
-            if iface.is_null() {
-                return;
-            }
-            let aps = ctx.api.read_cached_scan_results(iface);
-            if aps.is_empty() {
-                return;
-            }
-            *ctx.cached_aps.lock().unwrap_or_else(|e| e.into_inner()) = aps.clone();
-            let _ = ctx.tx.send(WifiEvent::ScanCompleted(aps));
         });
     }
 
@@ -3446,12 +3452,19 @@ pub mod macos {
                         api.ns_string_to_rust(api.msg0_ptr(iface, c"interfaceName"))
                     };
 
+                    let initial_strength = if iface.is_null() {
+                        None
+                    } else {
+                        let rssi = api.msg0_isize(iface, c"rssiValue") as i32;
+                        (rssi < 0).then(|| rssi_to_strength(rssi))
+                    };
                     let ctx = Box::new(ObserverCtx {
                         api: Arc::clone(&api),
                         tx,
                         wifi_bsd_name,
                         cached_aps,
                         snapshot_cache,
+                        last_link_strength: Mutex::new(initial_strength),
                     });
                     let ctx_ptr = Box::into_raw(ctx);
 
@@ -3498,14 +3511,6 @@ pub mod macos {
                                 cw_delegate_link_quality_changed as *const c_void,
                                 c"v@:@qd".as_ptr(),
                             );
-                            (api.class_add_method)(
-                                cls,
-                                (api.sel_register_name)(
-                                    c"scanCacheUpdatedForWiFiInterfaceWithName:".as_ptr(),
-                                ),
-                                cw_delegate_scan_cache_updated as *const c_void,
-                                c"v@:@".as_ptr(),
-                            );
                             (api.objc_register_class_pair)(cls);
                         }
                     }
@@ -3536,7 +3541,6 @@ pub mod macos {
                                 CW_EVENT_BSSID_DID_CHANGE,
                                 CW_EVENT_LINK_DID_CHANGE,
                                 CW_EVENT_LINK_QUALITY_DID_CHANGE,
-                                CW_EVENT_SCAN_CACHE_UPDATED,
                             ] {
                                 let _ = start_mon(
                                     client,
@@ -4548,6 +4552,10 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         &self.state
     }
 
+    fn ap_last_seen_sec(&self) -> i32 {
+        self.last_scan_ms.clamp(1, i32::MAX as i64) as i32
+    }
+
     fn alloc_serial(&mut self) -> u32 {
         let s = self.next_serial;
         self.next_serial = self.next_serial.wrapping_add(1).max(1);
@@ -4839,7 +4847,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         // Sync AccessPoint paths and emit PropertiesChanged for retained APs whose properties changed.
         let mut new_keys = BTreeMap::new();
         let mut added_aps: Vec<(String, AccessPointInfo)> = Vec::new();
-        let mut updated_aps: Vec<(String, AccessPointInfo)> = Vec::new();
+        let mut updated_aps: Vec<(String, AccessPointInfo, AccessPointInfo)> = Vec::new();
         for ap in &self.state.access_points {
             let key = Self::ap_key(ap);
             if new_keys.contains_key(&key) {
@@ -4851,9 +4859,10 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                         || old_ap.ssid != ap.ssid
                         || old_ap.frequency_mhz != ap.frequency_mhz
                         || old_ap.max_bitrate_kbps != ap.max_bitrate_kbps
-                        || old_ap.security != ap.security)
+                        || old_ap.security != ap.security
+                        || old_ap.mode != ap.mode)
                 {
-                    updated_aps.push((existing.clone(), ap.clone()));
+                    updated_aps.push((existing.clone(), old_ap.clone(), ap.clone()));
                 }
                 existing.clone()
             } else if let Some(reused_path) = self
@@ -4890,10 +4899,31 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             signals.push(self.sig_ap_added(path));
             signals.push(self.sig_interfaces_added_ap(path, ap));
         }
-        for (path, ap) in &updated_aps {
+        for (path, old_ap, ap) in &updated_aps {
             let mut w = DbusWriter::new_le();
             w.put_str(NM_AP_IFACE);
-            Self::write_ap_props(&mut w, ap);
+            w.put_array(8, |w| {
+                if old_ap.ssid != ap.ssid {
+                    w.put_dict_entry_sv("Ssid", |w| w.put_variant_bytes(ap.ssid.as_bytes()));
+                }
+                if old_ap.strength != ap.strength {
+                    w.put_dict_entry_sv("Strength", |w| w.put_variant_u8(ap.strength));
+                }
+                if old_ap.frequency_mhz != ap.frequency_mhz {
+                    w.put_dict_entry_sv("Frequency", |w| w.put_variant_u32(ap.frequency_mhz));
+                }
+                if old_ap.max_bitrate_kbps != ap.max_bitrate_kbps {
+                    w.put_dict_entry_sv("MaxBitrate", |w| w.put_variant_u32(ap.max_bitrate_kbps));
+                }
+                if old_ap.security != ap.security {
+                    w.put_dict_entry_sv("Flags", |w| w.put_variant_u32(ap.flags));
+                    w.put_dict_entry_sv("WpaFlags", |w| w.put_variant_u32(ap.wpa_flags));
+                    w.put_dict_entry_sv("RsnFlags", |w| w.put_variant_u32(ap.rsn_flags));
+                }
+                if old_ap.mode != ap.mode {
+                    w.put_dict_entry_sv("Mode", |w| w.put_variant_u32(ap.mode));
+                }
+            });
             w.put_array(4, |_| {});
             signals.push(self.make_signal(
                 path,
@@ -5178,14 +5208,22 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
         }
 
-        // Emit wireless device PropertiesChanged if wireless state changed.
-        if old.device_state != self.state.device_state
-            || old.active_ssid != self.state.active_ssid
-            || old.active_bssid != self.state.active_bssid
-            || old.bitrate_kbps != self.state.bitrate_kbps
-            || old.access_points != self.state.access_points
-        {
-            signals.push(self.sig_wireless_props_changed());
+        // Emit wireless device PropertiesChanged with ONLY the properties that actually changed,
+        // so transient Bitrate fluctuations never falsely trigger AccessPoints/ActiveAccessPoint
+        // re-enumeration in clients like cosmic-applet-network.
+        let new_active_ap = self.active_ap_path();
+        let hw_addr_changed = old.hw_address != self.state.hw_address;
+        let bitrate_changed = old.bitrate_kbps != self.state.bitrate_kbps;
+        let ap_list_changed = !added_aps.is_empty() || !removed_paths.is_empty();
+        let active_ap_changed = old_active_ap != new_active_ap;
+        if hw_addr_changed || bitrate_changed || ap_list_changed || active_ap_changed {
+            signals.push(self.sig_wireless_props_changed_subset(
+                hw_addr_changed,
+                bitrate_changed,
+                ap_list_changed,
+                active_ap_changed,
+                false,
+            ));
         }
 
         signals
@@ -5251,13 +5289,8 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
         }
         let mut sigs = self.apply_state(next);
-        if is_scan_completed
-            && !sigs.iter().any(|s| {
-                s.path.as_deref() == Some(NM_WIFI_DEVICE_PATH)
-                    && s.member.as_deref() == Some("PropertiesChanged")
-            })
-        {
-            sigs.push(self.sig_wireless_props_changed());
+        if is_scan_completed {
+            sigs.push(self.sig_wireless_props_changed_subset(false, false, false, false, true));
         }
         sigs
     }
@@ -5391,12 +5424,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                         let mut next = self.state.clone();
                         next.access_points = aps;
                         let mut sigs = self.apply_state(next);
-                        if !sigs.iter().any(|s| {
-                            s.path.as_deref() == Some(NM_WIFI_DEVICE_PATH)
-                                && s.member.as_deref() == Some("PropertiesChanged")
-                        }) {
-                            sigs.push(self.sig_wireless_props_changed());
-                        }
+                        sigs.push(self.sig_wireless_props_changed_subset(
+                            false, false, false, false, true,
+                        ));
                         let mut res = self.reply_empty(msg);
                         res.append(&mut sigs);
                         res
@@ -5711,6 +5741,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Interface" | "IpInterface") => {
                 w.put_variant_str(&self.state.interface_name);
             }
+            (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "HwAddress") => {
+                w.put_variant_str(&self.state.hw_address);
+            }
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Driver") => w.put_variant_str("corewlan"),
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "DriverVersion") => w.put_variant_str("1.0"),
             (NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "Capabilities") => {
@@ -5847,6 +5880,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 }
             }
             (p, NM_AP_IFACE, prop) if p.starts_with("/org/freedesktop/NetworkManager/AccessPoint/") => {
+                let last_seen = self.ap_last_seen_sec();
                 let Some(ap) = self.find_ap_by_path(p) else {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
                 };
@@ -5860,6 +5894,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     "WpaFlags" => w.put_variant_u32(ap.wpa_flags),
                     "RsnFlags" => w.put_variant_u32(ap.rsn_flags),
                     "Mode" => w.put_variant_u32(ap.mode),
+                    "LastSeen" => w.put_variant_i32(last_seen),
                     _ => return self.reply_err(msg, ERR_UNKNOWN_PROPERTY, prop),
                 }
             }
@@ -5939,10 +5974,11 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 Self::write_settings_conn_props(&mut w);
             }
             (p, NM_AP_IFACE) if p.starts_with("/org/freedesktop/NetworkManager/AccessPoint/") => {
+                let last_seen = self.ap_last_seen_sec();
                 let Some(ap) = self.find_ap_by_path(p) else {
                     return self.reply_err(msg, ERR_UNKNOWN_OBJECT, p);
                 };
-                Self::write_ap_props(&mut w, ap);
+                Self::write_ap_props(&mut w, ap, last_seen);
             }
             (p, NM_ACTIVE_CONN_IFACE)
                 if p.starts_with("/org/freedesktop/NetworkManager/ActiveConnection/") =>
@@ -6076,6 +6112,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             });
             w.put_dict_entry_sv("Interface", |w| w.put_variant_str(&self.state.interface_name));
             w.put_dict_entry_sv("IpInterface", |w| w.put_variant_str(&self.state.interface_name));
+            w.put_dict_entry_sv("HwAddress", |w| w.put_variant_str(&self.state.hw_address));
             w.put_dict_entry_sv("Driver", |w| w.put_variant_str("corewlan"));
             w.put_dict_entry_sv("DriverVersion", |w| w.put_variant_str("1.0"));
             w.put_dict_entry_sv("Capabilities", |w| {
@@ -6119,6 +6156,14 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         match prop {
             "Udi" => w.put_variant_str(&format!("/sys/devices/virtual/net/{ifname}")),
             "Interface" | "IpInterface" => w.put_variant_str(ifname),
+            "HwAddress" => {
+                let addr = if dev_type == NM_DEVICE_TYPE_ETHERNET {
+                    "02:00:00:00:00:02"
+                } else {
+                    ""
+                };
+                w.put_variant_str(addr);
+            }
             "Driver" => w.put_variant_str(driver),
             "DriverVersion" => w.put_variant_str("1.0"),
             "Capabilities" => w.put_variant_u32(NM_DEVICE_CAP_NM_SUPPORTED),
@@ -6156,6 +6201,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                 "Udi",
                 "Interface",
                 "IpInterface",
+                "HwAddress",
                 "Driver",
                 "DriverVersion",
                 "Capabilities",
@@ -6294,7 +6340,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         });
     }
 
-    fn write_ap_props(w: &mut DbusWriter, ap: &AccessPointInfo) {
+    fn write_ap_props(w: &mut DbusWriter, ap: &AccessPointInfo, last_seen: i32) {
         w.put_array(8, |w| {
             w.put_dict_entry_sv("Ssid", |w| w.put_variant_bytes(ap.ssid.as_bytes()));
             w.put_dict_entry_sv("HwAddress", |w| w.put_variant_str(&ap.bssid));
@@ -6305,6 +6351,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.put_dict_entry_sv("WpaFlags", |w| w.put_variant_u32(ap.wpa_flags));
             w.put_dict_entry_sv("RsnFlags", |w| w.put_variant_u32(ap.rsn_flags));
             w.put_dict_entry_sv("Mode", |w| w.put_variant_u32(ap.mode));
+            w.put_dict_entry_sv("LastSeen", |w| w.put_variant_i32(last_seen));
         });
     }
 
@@ -6787,6 +6834,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             }
 
             // AccessPoints
+            let last_seen = self.ap_last_seen_sec();
             for ap in &self.state.access_points {
                 if let Some(path) = self.ap_paths.get(&Self::ap_key(ap)) {
                     w.align(8);
@@ -6794,7 +6842,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
                     w.put_array(8, |w| {
                         w.align(8);
                         w.put_str(NM_AP_IFACE);
-                        Self::write_ap_props(w, ap);
+                        Self::write_ap_props(w, ap, last_seen);
                     });
                 }
             }
@@ -6952,6 +7000,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
   <interface name="{NM_DEVICE_IFACE}">
     <method name="Disconnect"/>
     <property name="Interface" type="s" access="read"/>
+    <property name="HwAddress" type="s" access="read"/>
     <property name="DeviceType" type="u" access="read"/>
     <property name="State" type="u" access="read"/>
     <property name="Ip4Config" type="o" access="read"/>
@@ -6975,6 +7024,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
   <interface name="{NM_DEVICE_IFACE}">
     <method name="Disconnect"/>
     <property name="Interface" type="s" access="read"/>
+    <property name="HwAddress" type="s" access="read"/>
     <property name="DeviceType" type="u" access="read"/>
     <property name="State" type="u" access="read"/>
   </interface>
@@ -6991,6 +7041,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
   <interface name="{NM_DEVICE_IFACE}">
     <method name="Disconnect"/>
     <property name="Interface" type="s" access="read"/>
+    <property name="HwAddress" type="s" access="read"/>
     <property name="DeviceType" type="u" access="read"/>
     <property name="State" type="u" access="read"/>
   </interface>
@@ -7092,6 +7143,7 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     <property name="WpaFlags" type="u" access="read"/>
     <property name="RsnFlags" type="u" access="read"/>
     <property name="Mode" type="u" access="read"/>
+    <property name="LastSeen" type="i" access="read"/>
   </interface>
 </node>"#
                 )
@@ -7177,10 +7229,46 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         )
     }
 
-    fn sig_wireless_props_changed(&mut self) -> DbusMessage {
+    fn sig_wireless_props_changed_subset(
+        &mut self,
+        hw_addr: bool,
+        bitrate: bool,
+        access_points: bool,
+        active_ap: bool,
+        last_scan: bool,
+    ) -> DbusMessage {
+        let aps: Vec<String> = if access_points {
+            self.ap_paths.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let active_ap_path = if active_ap {
+            self.active_ap_path()
+        } else {
+            String::new()
+        };
         let mut w = DbusWriter::new_le();
         w.put_str(NM_WIRELESS_IFACE);
-        self.write_wireless_props(&mut w);
+        w.put_array(8, |w| {
+            if hw_addr {
+                w.put_dict_entry_sv("HwAddress", |w| w.put_variant_str(&self.state.hw_address));
+                w.put_dict_entry_sv("PermHwAddress", |w| w.put_variant_str(&self.state.hw_address));
+            }
+            if bitrate {
+                w.put_dict_entry_sv("Bitrate", |w| w.put_variant_u32(self.state.bitrate_kbps));
+            }
+            if access_points {
+                w.put_dict_entry_sv("AccessPoints", |w| w.put_variant_obj_path_array(&aps));
+            }
+            if active_ap {
+                w.put_dict_entry_sv("ActiveAccessPoint", |w| {
+                    w.put_variant_obj_path(&active_ap_path)
+                });
+            }
+            if last_scan {
+                w.put_dict_entry_sv("LastScan", |w| w.put_variant_i64(self.last_scan_ms));
+            }
+        });
         w.put_array(4, |_| {});
         self.make_signal(
             NM_WIFI_DEVICE_PATH,
@@ -7247,12 +7335,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     }
 
     fn sig_interfaces_added_ap(&mut self, path: &str, ap: &AccessPointInfo) -> DbusMessage {
+        let last_seen = self.ap_last_seen_sec();
         let mut w = DbusWriter::new_le();
         w.put_obj_path(path);
         w.put_array(8, |w| {
             w.align(8);
             w.put_str(NM_AP_IFACE);
-            Self::write_ap_props(w, ap);
+            Self::write_ap_props(w, ap, last_seen);
         });
         self.make_signal(
             "/org/freedesktop",
@@ -9347,5 +9436,143 @@ Preferred networks on en0:
         assert_eq!(bad_out[0].msg_type, MSG_TYPE_ERROR);
         assert_eq!(bad_out[0].error_name.as_deref(), Some(ERR_INVALID_ARGS));
         assert_eq!(backend.power_toggle_calls(), vec![false, true]);
+    }
+
+    #[test]
+    fn device_hw_address_and_ap_last_seen_are_exposed_and_bitrate_jitter_does_not_emit_access_points() {
+        let backend = Arc::new(MockWifiBackend::with_sample_environment());
+        backend.inject_connectivity(NetworkConnectivity::Full, true, true);
+        let mut svc = NetworkManagerService::new(Arc::clone(&backend));
+
+        let get_one = |svc: &mut NetworkManagerService<MockWifiBackend>,
+                       serial: u32,
+                       path: &str,
+                       iface: &str,
+                       prop: &str| {
+            let mut w = DbusWriter::new_le();
+            w.put_str(iface);
+            w.put_str(prop);
+            let out = svc.handle_message(&DbusMessage::method_call(
+                serial,
+                path,
+                DBUS_PROPS_IFACE,
+                "Get",
+                Some("ss"),
+                w.finish(),
+            ));
+            assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN, "Get {iface}.{prop} on {path}");
+            DbusReader::new(&out[0].body, out[0].endian).get_variant().unwrap()
+        };
+        let get_all = |svc: &mut NetworkManagerService<MockWifiBackend>,
+                       serial: u32,
+                       path: &str,
+                       iface: &str| {
+            let mut w = DbusWriter::new_le();
+            w.put_str(iface);
+            let out = svc.handle_message(&DbusMessage::method_call(
+                serial,
+                path,
+                DBUS_PROPS_IFACE,
+                "GetAll",
+                Some("s"),
+                w.finish(),
+            ));
+            assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN, "GetAll {iface} on {path}");
+            let DbusVal::Dict(d) = DbusReader::new(&out[0].body, out[0].endian)
+                .get_typed("a{sv}")
+                .unwrap()
+            else {
+                panic!("expected dict from GetAll");
+            };
+            d
+        };
+
+        // 1. org.freedesktop.NetworkManager.Device.HwAddress on Wi-Fi, Ethernet, and TUN.
+        assert_eq!(
+            get_one(&mut svc, 1, NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE, "HwAddress"),
+            DbusVal::Str("D0:11:22:33:44:55".to_string())
+        );
+        assert_eq!(
+            get_all(&mut svc, 2, NM_WIFI_DEVICE_PATH, NM_DEVICE_IFACE).get("HwAddress"),
+            Some(&DbusVal::Str("D0:11:22:33:44:55".to_string()))
+        );
+        assert_eq!(
+            get_one(&mut svc, 3, NM_ETH_DEVICE_PATH, NM_DEVICE_IFACE, "HwAddress"),
+            DbusVal::Str("02:00:00:00:00:02".to_string())
+        );
+        assert_eq!(
+            get_all(&mut svc, 4, NM_ETH_DEVICE_PATH, NM_DEVICE_IFACE).get("HwAddress"),
+            Some(&DbusVal::Str("02:00:00:00:00:02".to_string()))
+        );
+        assert_eq!(
+            get_one(&mut svc, 5, NM_VPN_DEVICE_PATH, NM_DEVICE_IFACE, "HwAddress"),
+            DbusVal::Str(String::new())
+        );
+        assert_eq!(
+            get_all(&mut svc, 6, NM_VPN_DEVICE_PATH, NM_DEVICE_IFACE).get("HwAddress"),
+            Some(&DbusVal::Str(String::new()))
+        );
+
+        // 2. org.freedesktop.NetworkManager.AccessPoint.LastSeen on Get and GetAll.
+        let ap_path = svc.active_ap_path();
+        assert_eq!(
+            get_one(&mut svc, 7, &ap_path, NM_AP_IFACE, "LastSeen"),
+            DbusVal::I32(1)
+        );
+        assert_eq!(
+            get_all(&mut svc, 8, &ap_path, NM_AP_IFACE).get("LastSeen"),
+            Some(&DbusVal::I32(1))
+        );
+
+        // 3. Bitrate-only jitter must NOT emit AccessPoints or ActiveAccessPoint on Device.Wireless
+        //    and must only emit changed keys on AccessPoint PropertiesChanged.
+        let mut next = svc.state().clone();
+        next.bitrate_kbps = 648_000;
+        next.access_points[0].max_bitrate_kbps = 648_000;
+        let sigs = svc.handle_backend_event(WifiEvent::StateChanged(Box::new(next)));
+
+        let wireless_sig = sigs
+            .iter()
+            .find(|s| {
+                s.path.as_deref() == Some(NM_WIFI_DEVICE_PATH)
+                    && s.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                    && s.member.as_deref() == Some("PropertiesChanged")
+            })
+            .expect("expected Device.Wireless PropertiesChanged on Bitrate update");
+        let mut wr = DbusReader::new(&wireless_sig.body, wireless_sig.endian);
+        assert_eq!(wr.get_str().unwrap(), NM_WIRELESS_IFACE);
+        let DbusVal::Dict(w_props) = wr.get_typed("a{sv}").unwrap() else {
+            panic!("expected dict");
+        };
+        assert_eq!(w_props.get("Bitrate"), Some(&DbusVal::U32(648_000)));
+        assert!(!w_props.contains_key("AccessPoints"));
+        assert!(!w_props.contains_key("ActiveAccessPoint"));
+
+        let ap_sig = sigs
+            .iter()
+            .find(|s| {
+                s.path.as_deref() == Some(ap_path.as_str())
+                    && s.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                    && s.member.as_deref() == Some("PropertiesChanged")
+            })
+            .expect("expected AccessPoint PropertiesChanged on MaxBitrate update");
+        let mut ar = DbusReader::new(&ap_sig.body, ap_sig.endian);
+        assert_eq!(ar.get_str().unwrap(), NM_AP_IFACE);
+        let DbusVal::Dict(a_props) = ar.get_typed("a{sv}").unwrap() else {
+            panic!("expected dict");
+        };
+        assert_eq!(a_props.get("MaxBitrate"), Some(&DbusVal::U32(648_000)));
+        assert!(!a_props.contains_key("Ssid"));
+        assert!(!a_props.contains_key("Strength"));
+    }
+
+    #[test]
+    fn link_quality_deadband_suppresses_small_rssi_and_bitrate_jitter() {
+        assert!(should_emit_link_quality(None, 70));
+        assert!(!should_emit_link_quality(Some(70), 70));
+        assert!(!should_emit_link_quality(Some(70), 72));
+        assert!(!should_emit_link_quality(Some(70), 62));
+        assert!(should_emit_link_quality(Some(70), 60));
+        assert!(should_emit_link_quality(Some(70), 80));
     }
 }

@@ -68,6 +68,9 @@ const APP_LAUNCH_COOLDOWN: Duration = Duration::from_secs(30);
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const SCAN_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const PENDING_POWER_TTL: Duration = Duration::from_secs(10);
+/// Short TTL cache for sidecar Wi-Fi and Bluetooth snapshots so bursts of D-Bus
+/// `Properties.Get`/`GetAll` enumeration coalesce into a single IPC round-trip.
+const SIDECAR_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
 
 // -------------------------------------------------- JSON encoding helpers ---
 
@@ -4864,6 +4867,7 @@ pub struct SidecarWifiBackend<F: WifiBackend + 'static> {
     client: Arc<HwSidecarClient>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<WifiEvent>>>>,
     scan_in_flight: Arc<AtomicBool>,
+    snapshot_cache: Arc<Mutex<Option<(Instant, WifiState)>>>,
 }
 
 impl<F: WifiBackend + 'static> SidecarWifiBackend<F> {
@@ -4879,7 +4883,17 @@ impl<F: WifiBackend + 'static> SidecarWifiBackend<F> {
             client,
             subscribers: Arc::new(Mutex::new(Vec::new())),
             scan_in_flight: Arc::new(AtomicBool::new(false)),
+            snapshot_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn invalidate_cache(&self) {
+        *self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn store_cache(&self, state: &WifiState) {
+        *self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), state.clone()));
     }
 
     fn merge_with_sidecar(&self, base: WifiState) -> WifiState {
@@ -4892,14 +4906,26 @@ impl<F: WifiBackend + 'static> SidecarWifiBackend<F> {
 
 impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
     fn snapshot(&self) -> WifiState {
+        {
+            let guard = self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, ref cached)) = *guard
+                && ts.elapsed() < SIDECAR_SNAPSHOT_CACHE_TTL
+            {
+                return cached.clone();
+            }
+        }
         let base = self.fallback.snapshot();
-        self.merge_with_sidecar(base)
+        let merged = self.merge_with_sidecar(base);
+        self.store_cache(&merged);
+        merged
     }
 
     fn request_scan(&self) -> Result<Vec<AccessPointInfo>, WifiError> {
+        self.invalidate_cache();
         match self.client.wifi_scan() {
             Ok((cw, aps)) => {
                 let st = merge_sidecar_wifi_reading(self.fallback.snapshot(), &cw, aps);
+                self.store_cache(&st);
                 Ok(st.access_points)
             }
             Err(_) => self.fallback.request_scan(),
@@ -4914,6 +4940,7 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
         let fallback = Arc::clone(&self.fallback);
         let subscribers = Arc::clone(&self.subscribers);
         let in_flight = Arc::clone(&self.scan_in_flight);
+        let snapshot_cache = Arc::clone(&self.snapshot_cache);
 
         let spawned = thread::Builder::new()
             .name("wc-sidecar-wifi-scan".to_string())
@@ -4928,12 +4955,15 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
                 match client.wifi_scan() {
                     Ok((cw, aps)) => {
                         let st = merge_sidecar_wifi_reading(fallback.snapshot(), &cw, aps);
+                        *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((Instant::now(), st.clone()));
                         let merged_aps = st.access_points.clone();
                         let mut subs = subscribers.lock().unwrap_or_else(|e| e.into_inner());
                         subs.retain(|tx| tx.send(WifiEvent::StateChanged(Box::new(st.clone()))).is_ok());
                         subs.retain(|tx| tx.send(WifiEvent::ScanCompleted(merged_aps.clone())).is_ok());
                     }
                     Err(_) => {
+                        *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         if let Ok(aps) = fallback.request_scan() {
                             let mut subs = subscribers.lock().unwrap_or_else(|e| e.into_inner());
                             subs.retain(|tx| tx.send(WifiEvent::ScanCompleted(aps.clone())).is_ok());
@@ -4949,11 +4979,13 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
     }
 
     fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, WifiError> {
+        self.invalidate_cache();
         let actual = self.fallback.set_wireless_enabled(enabled)?;
         if let Ok((cw, aps)) = self.client.wifi_snapshot()
             && cw.power_on == actual
         {
             let merged = merge_sidecar_wifi_reading(self.fallback.snapshot(), &cw, aps);
+            self.store_cache(&merged);
             let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             subs.retain(|tx| {
                 tx.send(WifiEvent::StateChanged(Box::new(merged.clone())))
@@ -4964,16 +4996,30 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
     }
 
     fn associate(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, WifiError> {
+        self.invalidate_cache();
         let state = self.fallback.associate(ssid, password)?;
-        Ok(self.merge_with_sidecar(state))
+        let merged = self.merge_with_sidecar(state);
+        self.store_cache(&merged);
+        Ok(merged)
     }
 
     fn disassociate(&self) -> Result<WifiState, WifiError> {
+        self.invalidate_cache();
         let state = self.fallback.disassociate()?;
-        Ok(self.merge_with_sidecar(state))
+        let merged = self.merge_with_sidecar(state);
+        self.store_cache(&merged);
+        Ok(merged)
     }
 
     fn saved_profiles(&self) -> Vec<SavedProfile> {
+        {
+            let guard = self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, ref cached)) = *guard
+                && ts.elapsed() < SIDECAR_SNAPSHOT_CACHE_TTL
+            {
+                return cached.saved_profiles.clone();
+            }
+        }
         let profiles = self.fallback.saved_profiles();
         match self.client.wifi_snapshot() {
             Ok((cw, aps)) => {
@@ -5002,6 +5048,7 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
         let thread_stop = Arc::clone(&stop_flag);
         let client = Arc::clone(&self.client);
         let fallback = Arc::clone(&self.fallback);
+        let snapshot_cache = Arc::clone(&self.snapshot_cache);
         thread::Builder::new()
             .name("wc-sidecar-wifi-obs".to_string())
             .spawn(move || {
@@ -5009,11 +5056,16 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
                     if thread_stop.load(Ordering::Acquire) {
                         break;
                     }
+                    *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let Some(clean_evt) =
                         filter_sidecar_wifi_event(&client, fallback.as_ref(), evt)
                     else {
                         continue;
                     };
+                    if let WifiEvent::StateChanged(ref st) = clean_evt {
+                        *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((Instant::now(), (**st).clone()));
+                    }
                     if tx.send(clean_evt).is_err() {
                         break;
                     }
@@ -5034,20 +5086,32 @@ impl<F: WifiBackend + 'static> WifiBackend for SidecarWifiBackend<F> {
 pub struct SidecarBluetoothBackend<F: BluetoothBackend + 'static> {
     fallback: Arc<F>,
     client: Arc<HwSidecarClient>,
-    pending_power: Mutex<Option<(bool, Instant)>>,
+    pending_power: Arc<Mutex<Option<(bool, Instant)>>>,
+    snapshot_cache: Arc<Mutex<Option<(Instant, BtSnapshot)>>>,
 }
 
 impl<F: BluetoothBackend + 'static> SidecarBluetoothBackend<F> {
     pub fn new(fallback: Arc<F>, client: Arc<HwSidecarClient>) -> Self {
+        #[cfg(target_os = "macos")]
+        if let Some(macos) = (&*fallback as &dyn std::any::Any)
+            .downcast_ref::<crate::hw_bluetooth::macos::MacOsBluetoothBackend>()
+        {
+            macos.set_sidecar_active(true);
+        }
         Self {
             fallback,
             client,
-            pending_power: Mutex::new(None),
+            pending_power: Arc::new(Mutex::new(None)),
+            snapshot_cache: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn active_pending_power(&self) -> Option<bool> {
-        let mut guard = self.pending_power.lock().unwrap_or_else(|e| e.into_inner());
+    fn invalidate_cache(&self) {
+        *self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn active_pending_power_slot(slot: &Mutex<Option<(bool, Instant)>>) -> Option<bool> {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((target, ts)) = *guard {
             if ts.elapsed() < PENDING_POWER_TTL {
                 return Some(target);
@@ -5056,58 +5120,131 @@ impl<F: BluetoothBackend + 'static> SidecarBluetoothBackend<F> {
         }
         None
     }
+
+    fn active_pending_power(&self) -> Option<bool> {
+        Self::active_pending_power_slot(&self.pending_power)
+    }
 }
 
 impl<F: BluetoothBackend + 'static> BluetoothBackend for SidecarBluetoothBackend<F> {
     fn snapshot(&self) -> BtSnapshot {
+        {
+            let guard = self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, ref cached)) = *guard
+                && ts.elapsed() < SIDECAR_SNAPSHOT_CACHE_TTL
+            {
+                return cached.clone();
+            }
+        }
         let base = self.fallback.snapshot();
         let pending = self.active_pending_power();
-        match self.client.bt_snapshot() {
+        let merged = match self.client.bt_snapshot() {
             Ok(sidecar_bt) => merge_bt_snapshots(Some(&sidecar_bt), Some(&base), &[], pending),
             Err(_) => base,
-        }
+        };
+        *self.snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), merged.clone()));
+        merged
     }
 
     fn set_powered(&self, powered: bool) -> Result<bool, BtError> {
+        self.invalidate_cache();
         *self.pending_power.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((powered, Instant::now()));
         self.fallback.set_powered(powered)
     }
 
     fn start_discovery(&self) -> Result<(), BtError> {
-        self.fallback.start_discovery()
+        let res = self.fallback.start_discovery();
+        if res.is_ok() {
+            self.invalidate_cache();
+        }
+        res
     }
 
     fn stop_discovery(&self) -> Result<(), BtError> {
+        self.invalidate_cache();
         self.fallback.stop_discovery()
     }
 
     fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+        self.invalidate_cache();
         self.fallback.pair_device(address)
     }
 
     fn remove_device(&self, address: &str) -> Result<(), BtError> {
+        self.invalidate_cache();
         self.fallback.remove_device(address)
     }
 
     fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+        self.invalidate_cache();
         self.fallback.connect_device(address)
     }
 
     fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+        self.invalidate_cache();
         self.fallback.disconnect_device(address)
     }
 
     fn set_trusted(&self, address: &str, trusted: bool) -> Result<BtDeviceInfo, BtError> {
+        self.invalidate_cache();
         self.fallback.set_trusted(address, trusted)
     }
 
     fn set_alias(&self, address: &str, alias: &str) -> Result<BtDeviceInfo, BtError> {
+        self.invalidate_cache();
         self.fallback.set_alias(address, alias)
     }
 
     fn start_observing(&self, tx: mpsc::Sender<BtEvent>) -> Result<BtObserverGuard, BtError> {
-        self.fallback.start_observing(tx)
+        let (inner_tx, inner_rx) = mpsc::channel::<BtEvent>();
+        let fallback_guard = self.fallback.start_observing(inner_tx)?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop_flag);
+        let client = Arc::clone(&self.client);
+        let pending_power = Arc::clone(&self.pending_power);
+        let snapshot_cache = Arc::clone(&self.snapshot_cache);
+        thread::Builder::new()
+            .name("wc-sidecar-bt-obs".to_string())
+            .spawn(move || {
+                while let Ok(evt) = inner_rx.recv() {
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let forwarded = match evt {
+                        BtEvent::SnapshotRefreshed(base_snap) => {
+                            let pending = Self::active_pending_power_slot(&pending_power);
+                            let merged = match client.bt_snapshot() {
+                                Ok(sidecar_bt) => merge_bt_snapshots(
+                                    Some(&sidecar_bt),
+                                    Some(&base_snap),
+                                    &[],
+                                    pending,
+                                ),
+                                Err(_) => *base_snap,
+                            };
+                            *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((Instant::now(), merged.clone()));
+                            BtEvent::SnapshotRefreshed(Box::new(merged))
+                        }
+                        other => {
+                            *snapshot_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            other
+                        }
+                    };
+                    if tx.send(forwarded).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| BtError::Failed(format!("spawn sidecar bt observer: {e}")))?;
+        Ok(BtObserverGuard::new(
+            stop_flag,
+            Box::new(move || {
+                drop(fallback_guard);
+            }),
+        ))
     }
 }
 
@@ -7043,5 +7180,208 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_file(helper_launch_lock_path(&sock_path));
         let _ = std::fs::remove_file(helper_pid_file_path(&sock_path));
+    }
+
+    #[test]
+    fn sidecar_wifi_and_bt_snapshot_caches_coalesce_bursts_and_invalidate_on_mutation() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProvider {
+            wifi_calls: Arc<AtomicUsize>,
+            bt_calls: Arc<AtomicUsize>,
+            loc: Arc<MockLocationBackend>,
+        }
+
+        impl SidecarProvider for CountingProvider {
+            fn bundle_id(&self) -> String {
+                HW_HELPER_BUNDLE_ID.to_string()
+            }
+            fn location_auth(&self) -> String {
+                "authorized_when_in_use".to_string()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.wifi_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    CwInterfaceReading {
+                        bsd_name: Some("en0".to_string()),
+                        hw_address: "aa:bb:cc:dd:ee:ff".to_string(),
+                        power_on: true,
+                        service_active: true,
+                        interface_mode: 1,
+                        has_wlan_channel: true,
+                        channel: 36,
+                        channel_band: Some(2),
+                        ssid: Some("CachedWifi".to_string()),
+                        bssid: Some("11:22:33:44:55:66".to_string()),
+                        rssi_dbm: -55,
+                        bitrate_kbps: 576_000,
+                        security: WifiSecurity::Wpa2Psk,
+                    },
+                    vec![AccessPointInfo::new(
+                        "CachedWifi",
+                        "11:22:33:44:55:66",
+                        -55,
+                        5180,
+                        576_000,
+                        WifiSecurity::Wpa2Psk,
+                    )],
+                ))
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.wifi_snapshot()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.bt_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(BtSnapshot {
+                    adapter: BtAdapterInfo {
+                        address: "00:11:22:33:44:55".to_string(),
+                        powered: true,
+                        ..BtAdapterInfo::default()
+                    },
+                    devices: Vec::new(),
+                })
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.loc.start_updates(tx).map_err(|e| e.to_string())
+            }
+            fn stop_location(&self) {
+                self.loc.stop_updates();
+            }
+            fn cached_location(&self) -> Option<LocationFix> {
+                self.loc.cached_fix()
+            }
+        }
+
+        let sock_path = temp_sock_path("snapshot-cache");
+        let wifi_calls = Arc::new(AtomicUsize::new(0));
+        let bt_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(CountingProvider {
+            wifi_calls: Arc::clone(&wifi_calls),
+            bt_calls: Arc::clone(&bt_calls),
+            loc: Arc::new(MockLocationBackend::with_sample_fix()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, provider).unwrap();
+        let client = Arc::new(HwSidecarClient::new(sock_path.clone()));
+
+        let wifi = SidecarWifiBackend::new(
+            Arc::new(MockWifiBackend::with_sample_environment()),
+            Arc::clone(&client),
+        );
+        for _ in 0..10 {
+            assert_eq!(wifi.snapshot().active_ssid.as_deref(), Some("CachedWifi"));
+        }
+        assert_eq!(wifi_calls.load(Ordering::SeqCst), 1);
+        let _ = wifi.request_scan().unwrap();
+        assert_eq!(wifi_calls.load(Ordering::SeqCst), 2);
+        // Subsequent snapshot uses cache populated by request_scan.
+        let _ = wifi.snapshot();
+        assert_eq!(wifi_calls.load(Ordering::SeqCst), 2);
+
+        let bt = SidecarBluetoothBackend::new(
+            Arc::new(MockBluetoothBackend::with_sample_devices()),
+            Arc::clone(&client),
+        );
+        for _ in 0..10 {
+            assert!(bt.snapshot().adapter.powered);
+        }
+        assert_eq!(bt_calls.load(Ordering::SeqCst), 1);
+        let _ = bt.set_powered(false).unwrap();
+        let _ = bt.snapshot();
+        assert_eq!(bt_calls.load(Ordering::SeqCst), 2);
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_bt_observer_merges_fallback_snapshot_refresh_without_dropping_sidecar_devices() {
+        struct PairedSidecarProvider {
+            loc: Arc<MockLocationBackend>,
+        }
+
+        impl SidecarProvider for PairedSidecarProvider {
+            fn bundle_id(&self) -> String {
+                HW_HELPER_BUNDLE_ID.to_string()
+            }
+            fn location_auth(&self) -> String {
+                "authorized_when_in_use".to_string()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".to_string())
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".to_string())
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                let mut dev = BtDeviceInfo::new("88:C9:E8:9F:AF:2A", "WH-1000XM5", 0x240404, 0);
+                dev.paired = true;
+                dev.trusted = true;
+                Ok(BtSnapshot {
+                    adapter: BtAdapterInfo {
+                        address: "00:00:00:00:00:00".to_string(),
+                        powered: false,
+                        ..BtAdapterInfo::default()
+                    },
+                    devices: vec![dev],
+                })
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.loc.start_updates(tx).map_err(|e| e.to_string())
+            }
+            fn stop_location(&self) {
+                self.loc.stop_updates();
+            }
+        }
+
+        let sock_path = temp_sock_path("bt-obs-merge");
+        let provider = Arc::new(PairedSidecarProvider {
+            loc: Arc::new(MockLocationBackend::with_sample_fix()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, provider).unwrap();
+        let client = Arc::new(HwSidecarClient::new(sock_path.clone()));
+
+        let fallback = Arc::new(MockBluetoothBackend::new(
+            BtAdapterInfo {
+                address: "00:00:00:00:00:00".to_string(),
+                name: "MTK_7932".to_string(),
+                alias: "MTK_7932".to_string(),
+                powered: false,
+                ..BtAdapterInfo::default()
+            },
+            Vec::new(),
+        ));
+        let bt = SidecarBluetoothBackend::new(Arc::clone(&fallback), Arc::clone(&client));
+        let (tx, rx) = mpsc::channel();
+        let _guard = bt.start_observing(tx).unwrap();
+
+        // Simulate fallback system_profiler refresh returning 0 devices while Bluetooth is Off.
+        fallback.inject_event(BtEvent::SnapshotRefreshed(Box::new(BtSnapshot {
+            adapter: BtAdapterInfo {
+                address: "00:00:00:00:00:00".to_string(),
+                name: "MTK_7932".to_string(),
+                alias: "MTK_7932".to_string(),
+                powered: false,
+                ..BtAdapterInfo::default()
+            },
+            devices: Vec::new(),
+        })));
+
+        let evt = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        match evt {
+            BtEvent::SnapshotRefreshed(snap) => {
+                assert_eq!(snap.adapter.name, "MTK_7932");
+                assert!(!snap.adapter.powered);
+                assert_eq!(snap.devices.len(), 1);
+                assert_eq!(snap.devices[0].address, "88:C9:E8:9F:AF:2A");
+            }
+            other => panic!("expected merged SnapshotRefreshed, got {other:?}"),
+        }
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

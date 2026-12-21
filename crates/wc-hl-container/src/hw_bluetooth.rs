@@ -528,6 +528,11 @@ impl MockBluetoothBackend {
         );
     }
 
+    pub fn inject_event(&self, evt: BtEvent) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::broadcast(&mut g, evt);
+    }
+
     fn broadcast(inner: &mut MockBtInner, evt: BtEvent) {
         inner.subscribers.retain(|tx| tx.send(evt.clone()).is_ok());
     }
@@ -2245,6 +2250,10 @@ pub mod macos {
         profiler_cache: Arc<Mutex<Option<(Instant, Option<BtSnapshot>)>>>,
         profiler_refresh_in_flight: Arc<AtomicBool>,
         pending_power: Arc<Mutex<Option<(bool, Instant)>>>,
+        /// When `SidecarBluetoothBackend` is active, avoid periodic 30s `system_profiler`
+        /// subprocess spawns at idle once an initial warm-up snapshot has been cached
+        /// (explicit mutations still call `mark_profiler_stale()`).
+        sidecar_active: Arc<AtomicBool>,
     }
 
     impl MacOsBluetoothBackend {
@@ -2271,9 +2280,14 @@ pub mod macos {
                 profiler_cache: Arc::new(Mutex::new(None)),
                 profiler_refresh_in_flight: Arc::new(AtomicBool::new(false)),
                 pending_power: Arc::new(Mutex::new(None)),
+                sidecar_active: Arc::new(AtomicBool::new(false)),
             };
             backend.spawn_profiler_refresh();
             Ok(backend)
+        }
+
+        pub fn set_sidecar_active(&self, active: bool) {
+            self.sidecar_active.store(active, Ordering::Release);
         }
 
         fn mark_profiler_stale(&self) {
@@ -2281,6 +2295,10 @@ pub mod macos {
                 .profiler_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if self.sidecar_active.load(Ordering::Acquire) {
+                *guard = None;
+                return;
+            }
             if let Some((ts, _)) = guard.as_mut() {
                 if let Some(expired) = Instant::now().checked_sub(PROFILER_CACHE_TTL) {
                     *ts = expired;
@@ -2308,7 +2326,14 @@ pub mod macos {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match *guard {
-                Some((ts, ref cached)) => (cached.clone(), ts.elapsed() >= PROFILER_CACHE_TTL),
+                Some((ts, ref cached)) => {
+                    let stale = if self.sidecar_active.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        ts.elapsed() >= PROFILER_CACHE_TTL
+                    };
+                    (cached.clone(), stale)
+                }
                 None => (None, true),
             }
         }
@@ -3995,6 +4020,12 @@ impl<B: BluetoothBackend> BluezService<B> {
                     res.append(&mut sigs);
                     res
                 }
+                // Upstream COSMIC 1.9.0 cosmic-applet-bluetooth (bluer) invokes
+                // StartDiscovery on startup even when Adapter1.Powered is false and
+                // retries every 1s on org.bluez.Error.NotReady. Acknowledge the
+                // passive discovery listener cleanly without setting Discovering=true
+                // so the applet sleeps on ObjectManager signals at 0% idle CPU.
+                Err(BtError::NotReady) => self.reply_empty(msg),
                 Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
             },
             "StopDiscovery" => match self.backend.stop_discovery() {
@@ -4044,6 +4075,11 @@ impl<B: BluetoothBackend> BluezService<B> {
         address: &str,
         member: &str,
     ) -> Vec<DbusMessage> {
+        if !self.adapter.powered
+            && matches!(member, "Connect" | "ConnectProfile" | "Pair")
+        {
+            return self.reply_err(msg, BLUEZ_ERR_NOT_READY, "adapter is not powered");
+        }
         let res = match member {
             "Connect" | "ConnectProfile" => self.backend.connect_device(address),
             "Disconnect" | "DisconnectProfile" => self.backend.disconnect_device(address),
@@ -5477,5 +5513,57 @@ mod tests {
         assert_eq!(bad_out[0].msg_type, MSG_TYPE_ERROR);
         assert_eq!(bad_out[0].error_name.as_deref(), Some(ERR_INVALID_ARGS));
         assert_eq!(backend.power_toggle_calls(), vec![false, true]);
+    }
+
+    #[test]
+    fn start_discovery_when_unpowered_acknowledges_passively_without_setting_discovering() {
+        let adapter = BtAdapterInfo {
+            powered: false,
+            discovering: false,
+            ..BtAdapterInfo::default()
+        };
+        let backend = Arc::new(MockBluetoothBackend::new(adapter, Vec::new()));
+        let mut svc = BluezService::new(Arc::clone(&backend));
+
+        let start_req = DbusMessage::method_call(
+            10,
+            BLUEZ_ADAPTER_PATH,
+            BLUEZ_ADAPTER_IFACE,
+            "StartDiscovery",
+            None,
+            vec![],
+        );
+        let out = svc.handle_message(&start_req);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert!(!svc.adapter().powered);
+        assert!(!svc.adapter().discovering);
+
+        // Connect/Pair while unpowered must fast-fail with NotReady without hitting IOBluetooth.
+        let mut dev = BtDeviceInfo::new("88:C9:E8:9F:AF:2A", "WH-1000XM5", 0x240404, 0);
+        dev.paired = true;
+        dev.trusted = true;
+        let backend2 = Arc::new(MockBluetoothBackend::new(
+            BtAdapterInfo {
+                powered: false,
+                ..BtAdapterInfo::default()
+            },
+            vec![dev],
+        ));
+        let mut svc2 = BluezService::new(backend2);
+        let dev_path = device_object_path(BLUEZ_ADAPTER_PATH, "88:C9:E8:9F:AF:2A");
+        for (serial, method) in [(11, "Connect"), (12, "ConnectProfile"), (13, "Pair")] {
+            let req = DbusMessage::method_call(
+                serial,
+                &dev_path,
+                BLUEZ_DEVICE_IFACE,
+                method,
+                None,
+                vec![],
+            );
+            let reply = svc2.handle_message(&req);
+            assert_eq!(reply[0].msg_type, MSG_TYPE_ERROR);
+            assert_eq!(reply[0].error_name.as_deref(), Some(BLUEZ_ERR_NOT_READY));
+        }
     }
 }
