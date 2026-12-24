@@ -44,6 +44,7 @@ struct CliArgs {
     kwin_origin_y: f64,
     kwin_origin_explicit: bool,
     scale: f64,
+    scale_explicit: bool,
     screen_height: Option<f64>,
     watch_bundles: Vec<String>,
     watch_pids: Vec<i32>,
@@ -93,6 +94,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut kwin_origin_y = 0.0f64;
     let mut kwin_origin_explicit = false;
     let mut scale = 1.0f64;
+    let mut scale_explicit = false;
     let mut screen_height: Option<f64> = None;
     let mut watch_bundles = Vec::new();
     let mut watch_pids = Vec::new();
@@ -147,6 +149,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--scale" => {
                 let v = it.next().ok_or("--scale requires a number")?;
                 scale = v.parse().map_err(|_| "invalid --scale value")?;
+                scale_explicit = true;
             }
             "--screen-height" => {
                 let v = it.next().ok_or("--screen-height requires a number")?;
@@ -209,6 +212,7 @@ fn parse_args() -> Result<CliArgs, String> {
         kwin_origin_y,
         kwin_origin_explicit,
         scale,
+        scale_explicit,
         screen_height,
         watch_bundles,
         watch_pids,
@@ -320,20 +324,37 @@ fn apply_host_origin_info<M: MacWindowBackend, C: WindowCaptureBackend>(
     bridge: &mut WindowBridge<M, C>,
     info: HostOriginInfo,
     explicit_origin: bool,
+    explicit_scale: bool,
     now: Instant,
 ) {
     if let Some(pid) = info.host_pid {
         bridge.set_host_compositor_pid(pid);
     }
-    if explicit_origin {
+    if explicit_origin && explicit_scale {
         return;
     }
     let cur = bridge.display();
+    let next_x = if explicit_origin { cur.kwin_origin_x } else { info.x };
+    let next_y = if explicit_origin { cur.kwin_origin_y } else { info.y };
+    let next_scale = if explicit_scale {
+        cur.scale
+    } else {
+        let output_logical = bridge.proxy().and_then(|p| p.primary_output_logical_size());
+        let output_scale = bridge.proxy().and_then(|p| p.primary_output_scale());
+        wc_macos_window_bridge::geometry::compute_effective_display_scale(
+            info.width,
+            info.height,
+            info.scale,
+            output_logical,
+            output_scale,
+            cur.scale,
+        )
+    };
     let next = DisplayGeometry::new(
-        info.x,
-        info.y,
-        cur.scale,
-        if info.screen_height > 0.0 {
+        next_x,
+        next_y,
+        next_scale,
+        if !explicit_origin && info.screen_height > 0.0 {
             info.screen_height
         } else {
             cur.primary_screen_height
@@ -346,13 +367,17 @@ fn refresh_host_origin<M: MacWindowBackend, C: WindowCaptureBackend>(
     bridge: &mut WindowBridge<M, C>,
     holes_client: &mut CompositorHolesClient,
     explicit_origin: bool,
+    explicit_scale: bool,
     now: Instant,
 ) {
-    if explicit_origin {
+    if explicit_origin && explicit_scale {
         return;
     }
     if let Some(info) = holes_client.query_host_rect() {
-        apply_host_origin_info(bridge, info, explicit_origin, now);
+        apply_host_origin_info(bridge, info, explicit_origin, explicit_scale, now);
+        return;
+    }
+    if explicit_origin {
         return;
     }
     let target = holes_client.target().to_string();
@@ -370,6 +395,7 @@ fn sync_holes_to_compositor<M: MacWindowBackend, C: WindowCaptureBackend>(
     bridge: &mut WindowBridge<M, C>,
     holes_client: &mut CompositorHolesClient,
     explicit_origin: bool,
+    explicit_scale: bool,
     force: bool,
     now: Instant,
 ) {
@@ -379,8 +405,9 @@ fn sync_holes_to_compositor<M: MacWindowBackend, C: WindowCaptureBackend>(
     }
     let current = bridge.current_holes();
     let hosted = bridge.hosted_pids();
-    if let Some(info) = holes_client.push_holes(&current, &hosted) {
-        apply_host_origin_info(bridge, info, explicit_origin, now);
+    let scale = bridge.display().scale;
+    if let Some(info) = holes_client.push_holes_scaled(&current, &hosted, scale) {
+        apply_host_origin_info(bridge, info, explicit_origin, explicit_scale, now);
     }
 }
 
@@ -694,6 +721,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     }
 
     let explicit_origin = args.kwin_origin_explicit;
+    let explicit_scale = args.scale_explicit;
     let mut holes_client = build_holes_client(&args);
     bridge.set_holes_available(holes_client.has_live_socket());
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
@@ -704,11 +732,18 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
     let handle = std::thread::spawn(move || {
-        refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, Instant::now());
+        refresh_host_origin(
+            &mut bridge,
+            &mut holes_client,
+            explicit_origin,
+            explicit_scale,
+            Instant::now(),
+        );
         sync_holes_to_compositor(
             &mut bridge,
             &mut holes_client,
             explicit_origin,
+            explicit_scale,
             true,
             Instant::now(),
         );
@@ -727,7 +762,13 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                             | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::WatchBundle { .. })
                             | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::SetDrmHolePunch { .. })
                     ) {
-                        refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                        refresh_host_origin(
+                            &mut bridge,
+                            &mut holes_client,
+                            explicit_origin,
+                            explicit_scale,
+                            now,
+                        );
                     }
                     bridge.handle_ipc(msg, now)
                 })
@@ -741,7 +782,13 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                         ev,
                         wc_macos_window_bridge::dbus_bridge::DbusBridgeEvent::ActiveWindowChanged { .. }
                     ) {
-                        refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                        refresh_host_origin(
+                            &mut bridge,
+                            &mut holes_client,
+                            explicit_origin,
+                            explicit_scale,
+                            now,
+                        );
                     }
                     let _ = bridge.handle_dbus_event(ev, now);
                     None
@@ -764,7 +811,13 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
             }
             let _ = bridge.drain_macos_events(&watch_pids, &watch_bundles, now);
             if bridge.take_host_origin_dirty() {
-                refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                refresh_host_origin(
+                    &mut bridge,
+                    &mut holes_client,
+                    explicit_origin,
+                    explicit_scale,
+                    now,
+                );
             }
             for app_id in bridge.drain_wm_activations() {
                 dbus.send_activate_window(&app_id);
@@ -785,6 +838,18 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                     break;
                 }
             }
+            if bridge
+                .proxy_mut()
+                .is_some_and(WaylandProxyClient::take_output_metrics_changed)
+            {
+                refresh_host_origin(
+                    &mut bridge,
+                    &mut holes_client,
+                    explicit_origin,
+                    explicit_scale,
+                    now,
+                );
+            }
             for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
                 if dbus.is_ready() {
                     let serial = dbus.next_serial();
@@ -799,6 +864,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                 &mut bridge,
                 &mut holes_client,
                 explicit_origin,
+                explicit_scale,
                 force_holes,
                 now,
             );
@@ -891,12 +957,19 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     }
 
     let explicit_origin = args.kwin_origin_explicit;
+    let explicit_scale = args.scale_explicit;
     let mut holes_client = build_holes_client(&args);
     bridge.set_holes_available(holes_client.has_live_socket());
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
     dbus.set_auto_register_session_services(true);
     let _keep_arc = Arc::new(());
-    refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, Instant::now());
+    refresh_host_origin(
+        &mut bridge,
+        &mut holes_client,
+        explicit_origin,
+        explicit_scale,
+        Instant::now(),
+    );
     while !STOP_FLAG.load(Ordering::Relaxed) {
         let now = Instant::now();
         let ipc_n = ipc
@@ -908,7 +981,13 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                         | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::WatchBundle { .. })
                         | Ok(wc_macos_window_bridge::kwin_ipc::IpcMessage::SetDrmHolePunch { .. })
                 ) {
-                    refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                    refresh_host_origin(
+                        &mut bridge,
+                        &mut holes_client,
+                        explicit_origin,
+                        explicit_scale,
+                        now,
+                    );
                 }
                 bridge.handle_ipc(msg, now)
             })
@@ -919,7 +998,13 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                     ev,
                     wc_macos_window_bridge::dbus_bridge::DbusBridgeEvent::ActiveWindowChanged { .. }
                 ) {
-                    refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+                    refresh_host_origin(
+                        &mut bridge,
+                        &mut holes_client,
+                        explicit_origin,
+                        explicit_scale,
+                        now,
+                    );
                 }
                 let _ = bridge.handle_dbus_event(ev, now);
                 None
@@ -939,7 +1024,13 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         }
         let _ = bridge.drain_macos_events(&args.watch_pids, &args.watch_bundles, now);
         if bridge.take_host_origin_dirty() {
-            refresh_host_origin(&mut bridge, &mut holes_client, explicit_origin, now);
+            refresh_host_origin(
+                &mut bridge,
+                &mut holes_client,
+                explicit_origin,
+                explicit_scale,
+                now,
+            );
         }
         for app_id in bridge.drain_wm_activations() {
             dbus.send_activate_window(&app_id);
@@ -959,6 +1050,18 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
                 break;
             }
         }
+        if bridge
+            .proxy_mut()
+            .is_some_and(WaylandProxyClient::take_output_metrics_changed)
+        {
+            refresh_host_origin(
+                &mut bridge,
+                &mut holes_client,
+                explicit_origin,
+                explicit_scale,
+                now,
+            );
+        }
         for (pid, bundle_id, app_name) in bridge.drain_pending_notify_asks() {
             if dbus.is_ready() {
                 let serial = dbus.next_serial();
@@ -973,6 +1076,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
             &mut bridge,
             &mut holes_client,
             explicit_origin,
+            explicit_scale,
             force_holes,
             now,
         );

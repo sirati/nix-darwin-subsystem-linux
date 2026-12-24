@@ -407,3 +407,51 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         z ^ (z >> 31)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_kernel_config_minimal_surface_guardrail() {
+        let jailed = KernelConfig::new(PathBuf::from("/tmp"));
+        assert!(
+            !jailed.allow_io_uring,
+            "KernelConfig::new must keep allow_io_uring == false by default"
+        );
+        assert!(
+            !jailed.allow_vulkan_unsafe,
+            "KernelConfig::new must keep allow_vulkan_unsafe == false by default"
+        );
+        assert!(jailed.no_net, "KernelConfig::new must deny networking by default");
+        assert!(jailed.fuse_broker.is_none());
+        assert!(jailed.virt_net.is_none());
+        assert_ne!(jailed.uid, 0, "default guest uid must be non-root");
+        assert_ne!(jailed.gid, 0, "default guest gid must be non-root");
+
+        let transparent = KernelConfig::transparent();
+        assert!(
+            !transparent.allow_io_uring,
+            "KernelConfig::transparent must keep allow_io_uring == false by default"
+        );
+        assert!(
+            !transparent.allow_vulkan_unsafe,
+            "KernelConfig::transparent must keep allow_vulkan_unsafe == false by default"
+        );
+        assert!(
+            transparent.no_net,
+            "KernelConfig::transparent must deny networking by default"
+        );
+        assert!(transparent.fuse_broker.is_none());
+        assert!(transparent.virt_net.is_none());
+        assert_ne!(transparent.uid, 0);
+        assert_ne!(transparent.gid, 0);
+
+        // Explicit opt-in enables the gated capabilities.
+        let mut opted_in = KernelConfig::new(PathBuf::from("/tmp"));
+        opted_in.allow_io_uring = true;
+        opted_in.allow_vulkan_unsafe = true;
+        assert!(opted_in.allow_io_uring);
+        assert!(opted_in.allow_vulkan_unsafe);
+    }
+}

@@ -64,7 +64,19 @@ pub fn is_protected_system_app(bundle_id: &str, name: &str) -> bool {
     let base_name = norm_name.strip_suffix(".app").unwrap_or(&norm_name);
     matches!(
         base_name,
-        "waycompose" | "waycomposehardwarehelper" | "wc-hl-face" | "sv-guest"
+        "waycompose"
+            | "waycomposehardwarehelper"
+            | "wc-hl-face"
+            | "sv-guest"
+            | "wc-macos-window-bridge"
+            | "wc-macos-hw-dbus"
+            | "wc-macos-hw-helper"
+            | "wc-hl-manager"
+            | "wc-broker"
+            | "wc-ui-agent"
+            | "wc-pulseaudio"
+            | "wc-pipewire"
+            | "wc-hl-compositor"
     )
 }
 

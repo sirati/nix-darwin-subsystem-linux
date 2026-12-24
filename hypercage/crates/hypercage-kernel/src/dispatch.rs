@@ -19,8 +19,8 @@ use hypercage_abi::syscall::{
     CLONE_THREAD, FIOCLEX, FIONBIO, FIONCLEX, LANDLOCK_ACCESS_FS_ALL_READ,
     LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_CREATE_RULESET_VERSION,
     LANDLOCK_RULE_PATH_BENEATH, LINUX_CAPABILITY_VERSION_3, MAP_ANONYMOUS, MAP_PRIVATE,
-    MSG_DONTWAIT, O_CLOEXEC, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_NO_NEW_PRIVS,
-    PR_GET_SECCOMP, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER,
+    MAP_SHARED, MSG_DONTWAIT, O_CLOEXEC, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_NO_NEW_PRIVS,
+    PR_GET_SECCOMP, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, PROT_WRITE, SECCOMP_MODE_FILTER,
     SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, SOCK_CLOEXEC,
     SOCK_NONBLOCK, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS, SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK,
     SYS_CAPGET, SYS_CAPSET, SYS_CHDIR, SYS_CHROOT, SYS_CLOCK_GETRES, SYS_CLOCK_GETTIME, SYS_CLONE,
@@ -36,7 +36,8 @@ use hypercage_abi::syscall::{
     SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_PRCTL, SYS_PREAD64, SYS_PRLIMIT64, SYS_PWRITE64,
     SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RENAME, SYS_RENAMEAT,
     SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN,
-    SYS_SCHED_YIELD, SYS_SECCOMP, SYS_SENDTO, SYS_SETSOCKOPT, SYS_SET_ROBUST_LIST,
+    SYS_SCHED_YIELD, SYS_SECCOMP, SYS_SENDTO, SYS_SETGID, SYS_SETREGID, SYS_SETRESGID,
+    SYS_SETRESUID, SYS_SETREUID, SYS_SETSOCKOPT, SYS_SETUID, SYS_SET_ROBUST_LIST,
     SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STAT,
     SYS_STATFS, SYS_STATX, SYS_SYMLINK, SYS_SYMLINKAT, SYS_TIME, SYS_UMASK, SYS_UMOUNT2,
     SYS_UNAME, SYS_UNLINK, SYS_UNLINKAT, SYS_VFORK, SYS_WAIT4, SYS_WRITE, SYS_WRITEV, TCGETS,
@@ -345,6 +346,48 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
         SYS_GETPPID => SyscallOutcome::Continue(i64::from(kernel.config.ppid)),
         SYS_GETUID | SYS_GETEUID => SyscallOutcome::Continue(i64::from(kernel.config.uid)),
         SYS_GETGID | SYS_GETEGID => SyscallOutcome::Continue(i64::from(kernel.config.gid)),
+        SYS_SETUID => SyscallOutcome::Continue(sys_set_id(
+            kernel,
+            SYS_SETUID,
+            kernel.config.uid,
+            &[args[0] as u32],
+            false,
+        )),
+        SYS_SETGID => SyscallOutcome::Continue(sys_set_id(
+            kernel,
+            SYS_SETGID,
+            kernel.config.gid,
+            &[args[0] as u32],
+            false,
+        )),
+        SYS_SETREUID => SyscallOutcome::Continue(sys_set_id(
+            kernel,
+            SYS_SETREUID,
+            kernel.config.uid,
+            &[args[0] as u32, args[1] as u32],
+            true,
+        )),
+        SYS_SETREGID => SyscallOutcome::Continue(sys_set_id(
+            kernel,
+            SYS_SETREGID,
+            kernel.config.gid,
+            &[args[0] as u32, args[1] as u32],
+            true,
+        )),
+        SYS_SETRESUID => SyscallOutcome::Continue(sys_set_id(
+            kernel,
+            SYS_SETRESUID,
+            kernel.config.uid,
+            &[args[0] as u32, args[1] as u32, args[2] as u32],
+            true,
+        )),
+        SYS_SETRESGID => SyscallOutcome::Continue(sys_set_id(
+            kernel,
+            SYS_SETRESGID,
+            kernel.config.gid,
+            &[args[0] as u32, args[1] as u32, args[2] as u32],
+            true,
+        )),
         SYS_GETRESUID => {
             let u = kernel.config.uid;
             let ok = (args[0] == 0 || mem.write_u32(args[0], u).is_ok())
@@ -1082,6 +1125,9 @@ fn sys_mmap<M: GuestMemory, R: PrivilegeRatchet>(
         }
         return gva;
     }
+    if (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 && !kernel.fs.fd_is_writable(fd) {
+        return errno::neg(EACCES);
+    }
     let label = kernel.fs.fd_virtual_path(fd);
     let read_len = (len as usize).min(MAX_MMAP_FILE_READ);
     match kernel.fs.read_file_at(fd, offset, read_len) {
@@ -1090,6 +1136,27 @@ fn sys_mmap<M: GuestMemory, R: PrivilegeRatchet>(
             .mmap(mem, addr, len, prot, flags, Some(&data), label.as_deref()),
         Err(e) => errno::neg(e),
     }
+}
+
+/// Enforce unprivileged UID/GID immutability: identity changes (e.g. `setuid(0)` /
+/// `setresuid(0, 0, 0)`) are rejected with `-EPERM` and recorded in audit telemetry.
+fn sys_set_id<R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    nr: u64,
+    current_id: u32,
+    requested: &[u32],
+    allow_unchanged_sentinel: bool,
+) -> i64 {
+    for &id in requested {
+        if allow_unchanged_sentinel && id == u32::MAX {
+            continue;
+        }
+        if id != current_id {
+            kernel.stats.record_denied(nr);
+            return errno::neg(EPERM);
+        }
+    }
+    0
 }
 
 fn sys_clock_gettime<M: GuestMemory, R: PrivilegeRatchet>(

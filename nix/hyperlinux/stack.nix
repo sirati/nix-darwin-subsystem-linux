@@ -1078,10 +1078,13 @@ PLIST
     '';
   };
   arm32Qemu = import ./arm32-exec.nix { inherit pkgs; };
+  appleGpuKsystemstats = import ./apple-gpu-ksystemstats { inherit pkgs guest guestApps; };
+  androidIme = import ./android-ime { inherit pkgs guest guestApps; };
   desktopContainer = import ./desktop-container.nix {
     inherit pkgs guest guestApps native hl hlContainerTools gpuFixtureTools
       kosmickrisp compositor guestIcd guestMesa guestFontsConf androidVulkanHal androidGrallocHal
-      waylandGpuClients waylandGpuController guestMacosAppLaunch arm32Qemu;
+      waylandGpuClients waylandGpuController guestMacosAppLaunch arm32Qemu
+      appleGpuKsystemstats androidIme;
     sessionServices = session.package;
   };
   wineContainer = import ./wine-container.nix {
@@ -1141,7 +1144,7 @@ PLIST
     '';
   };
 in {
-  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu;
+  inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu appleGpuKsystemstats androidIme;
   inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
   darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;

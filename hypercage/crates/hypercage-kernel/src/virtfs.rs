@@ -158,6 +158,37 @@ pub enum VirtualTarget {
     DevFull,
     /// Pluggable character device (e.g. `/dev/fuse`).
     CustomCharDevice(Arc<dyn VirtualDeviceFactory>),
+    /// Explicitly denied virtual path (e.g. `/proc/self/mem`, `/proc/<pid>/mem`,
+    /// `/proc/kcore`, `/proc/kmem`) that must never fall through to host procfs.
+    Denied(i32),
+}
+
+fn is_denied_proc_mem_path(path: &str) -> bool {
+    if matches!(
+        path,
+        "/proc/self/mem" | "/proc/thread-self/mem" | "/proc/kcore" | "/proc/kmem"
+    ) {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/proc/") {
+        let mut parts = rest.split('/');
+        let first = parts.next().unwrap_or("");
+        let first_ok = first == "self"
+            || first == "thread-self"
+            || (!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()));
+        if first_ok {
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some("mem"), None, _, _) => return true,
+                (Some("task"), Some(tid), Some("mem"), None)
+                    if !tid.is_empty() && tid.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Resolve a normalized virtual path against the built-in `/proc`, `/sys`, and `/dev`
@@ -172,6 +203,9 @@ pub fn lookup_virtual_path(
     }
 
     let s = vpath.to_str()?;
+    if is_denied_proc_mem_path(s) {
+        return Some(VirtualTarget::Denied(EACCES));
+    }
     let pid_str = proc_snap.pid.to_string();
 
     // Normalize `/proc/<own_pid>` and `/proc/<own_pid>/...` to `/proc/self...`
@@ -429,6 +463,7 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
         VirtualTarget::DevFull => char_dev_stat(304, 1, 7),
         VirtualTarget::DevUrandom => char_dev_stat(303, 1, 9),
         VirtualTarget::CustomCharDevice(_) => char_dev_stat(310, 10, 229), // misc/fuse minor
+        VirtualTarget::Denied(_) => LinuxStat::default(),
     }
 }
 

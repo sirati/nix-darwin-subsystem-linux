@@ -45,6 +45,600 @@ pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_FULL: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
 pub const OVERFLOW_ID: u32 = 65534;
 
+/// Base virtual PID offset for synthetic host macOS GUI applications surfaced
+/// inside `/proc/<vpid>` and `/sys/fs/cgroup/user.slice/.../app.slice/` so
+/// KDE Plasma System Monitor's Applications tab displays both Linux and macOS apps.
+pub const MACOS_PROC_VPID_BASE: i32 = 900_000;
+
+/// On-demand snapshot of host GPU telemetry exposed through standard Linux DRM
+/// sysfs nodes (`/sys/class/drm/card0/device/{gpu_busy_percent,mem_info_vram_used,
+/// mem_info_vram_total,product_name}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostGpuStats {
+    pub busy_percent: u32,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub product_name: String,
+}
+
+/// On-demand snapshot of host block-device I/O counters for `/proc/diskstats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostDiskIoStats {
+    pub reads_completed: u64,
+    pub sectors_read: u64,
+    pub read_time_ms: u64,
+    pub writes_completed: u64,
+    pub sectors_written: u64,
+    pub write_time_ms: u64,
+}
+
+/// On-demand host process CPU/memory metrics for `/proc/<pid>/{stat,statm,status}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostProcMetrics {
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    pub vsize_bytes: u64,
+    pub rss_bytes: u64,
+    pub comm: Option<String>,
+    pub exe: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+mod macos_telemetry {
+    use super::{HostDiskIoStats, HostGpuStats, HostProcMetrics};
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::mem;
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    const PROC_PIDTASKINFO: c_int = 4;
+    const PROC_PIDPATHINFO_MAXSIZE: u32 = 4096;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ProcTaskInfo {
+        pti_virtual_size: u64,
+        pti_resident_size: u64,
+        pti_total_user: u64,
+        pti_total_system: u64,
+        pti_threads_user: u64,
+        pti_threads_system: u64,
+        pti_policy: i32,
+        pti_faults: i32,
+        pti_pageins: i32,
+        pti_cow_faults: i32,
+        pti_messages_sent: i32,
+        pti_messages_received: i32,
+        pti_syscalls_mach: i32,
+        pti_syscalls_unix: i32,
+        pti_csw: i32,
+        pti_threadnum: i32,
+        pti_numrunning: i32,
+        pti_priority: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    unsafe extern "C" {
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    type IoMatchingFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type IoGetServicesFn = unsafe extern "C" fn(u32, *mut c_void, *mut u32) -> i32;
+    type IoIterNextFn = unsafe extern "C" fn(u32) -> u32;
+    type IoReleaseFn = unsafe extern "C" fn(u32) -> i32;
+    type IoCreatePropsFn =
+        unsafe extern "C" fn(u32, *mut *mut c_void, *const c_void, u32) -> i32;
+    type CfStringCreateFn =
+        unsafe extern "C" fn(*const c_void, *const c_char, u32) -> *const c_void;
+    type CfDictGetValueFn = unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void;
+    type CfGetTypeIdFn = unsafe extern "C" fn(*const c_void) -> usize;
+    type CfTypeIdFn = unsafe extern "C" fn() -> usize;
+    type CfNumberGetValueFn = unsafe extern "C" fn(*const c_void, isize, *mut c_void) -> u8;
+    type CfStringGetCStringFn =
+        unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> u8;
+    type CfReleaseFn = unsafe extern "C" fn(*const c_void);
+
+    struct IoKitFns {
+        io_matching: Option<IoMatchingFn>,
+        io_get_services: Option<IoGetServicesFn>,
+        io_iter_next: Option<IoIterNextFn>,
+        io_release: Option<IoReleaseFn>,
+        io_create_props: Option<IoCreatePropsFn>,
+        cf_string_create: Option<CfStringCreateFn>,
+        cf_dict_get_value: Option<CfDictGetValueFn>,
+        cf_get_type_id: Option<CfGetTypeIdFn>,
+        cf_dict_type_id: Option<CfTypeIdFn>,
+        cf_number_type_id: Option<CfTypeIdFn>,
+        cf_string_type_id: Option<CfTypeIdFn>,
+        cf_number_get_value: Option<CfNumberGetValueFn>,
+        cf_string_get_cstr: Option<CfStringGetCStringFn>,
+        cf_release: Option<CfReleaseFn>,
+    }
+
+    unsafe impl Send for IoKitFns {}
+    unsafe impl Sync for IoKitFns {}
+
+    fn open_lib(path: &[u8]) -> *mut c_void {
+        // SAFETY: `path` is NUL-terminated.
+        unsafe { libc::dlopen(path.as_ptr().cast::<c_char>(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }
+    }
+
+    unsafe fn sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
+        if lib.is_null() {
+            return None;
+        }
+        // SAFETY: `name` is NUL-terminated; caller ensures `T` matches symbol ABI.
+        let p = unsafe { libc::dlsym(lib, name.as_ptr().cast::<c_char>()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { mem::transmute_copy(&p) })
+        }
+    }
+
+    fn iokit() -> &'static IoKitFns {
+        static FNS: OnceLock<IoKitFns> = OnceLock::new();
+        FNS.get_or_init(|| {
+            let io = open_lib(b"/System/Library/Frameworks/IOKit.framework/IOKit\0");
+            let cf = open_lib(
+                b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0",
+            );
+            // SAFETY: Standard IOKit and CoreFoundation exported C functions.
+            unsafe {
+                IoKitFns {
+                    io_matching: sym(io, b"IOServiceMatching\0"),
+                    io_get_services: sym(io, b"IOServiceGetMatchingServices\0"),
+                    io_iter_next: sym(io, b"IOIteratorNext\0"),
+                    io_release: sym(io, b"IOObjectRelease\0"),
+                    io_create_props: sym(io, b"IORegistryEntryCreateCFProperties\0"),
+                    cf_string_create: sym(cf, b"CFStringCreateWithCString\0"),
+                    cf_dict_get_value: sym(cf, b"CFDictionaryGetValue\0"),
+                    cf_get_type_id: sym(cf, b"CFGetTypeID\0"),
+                    cf_dict_type_id: sym(cf, b"CFDictionaryGetTypeID\0"),
+                    cf_number_type_id: sym(cf, b"CFNumberGetTypeID\0"),
+                    cf_string_type_id: sym(cf, b"CFStringGetTypeID\0"),
+                    cf_number_get_value: sym(cf, b"CFNumberGetValue\0"),
+                    cf_string_get_cstr: sym(cf, b"CFStringGetCString\0"),
+                    cf_release: sym(cf, b"CFRelease\0"),
+                }
+            }
+        })
+    }
+
+    fn cf_dict_get(fns: &IoKitFns, dict: *const c_void, key_cstr: &[u8]) -> Option<*const c_void> {
+        let (cf_str, dict_get, cf_rel) =
+            (fns.cf_string_create?, fns.cf_dict_get_value?, fns.cf_release?);
+        if dict.is_null() {
+            return None;
+        }
+        // SAFETY: `key_cstr` is NUL-terminated UTF-8.
+        unsafe {
+            let key = cf_str(
+                ptr::null(),
+                key_cstr.as_ptr().cast::<c_char>(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if key.is_null() {
+                return None;
+            }
+            let val = dict_get(dict, key);
+            cf_rel(key);
+            if val.is_null() { None } else { Some(val) }
+        }
+    }
+
+    fn cf_number_u64(fns: &IoKitFns, val: *const c_void) -> Option<u64> {
+        let (get_tid, num_tid, get_val) =
+            (fns.cf_get_type_id?, fns.cf_number_type_id?, fns.cf_number_get_value?);
+        if val.is_null() {
+            return None;
+        }
+        // SAFETY: Type-checked against CFNumberGetTypeID before extracting value.
+        unsafe {
+            if get_tid(val) != num_tid() {
+                return None;
+            }
+            let mut iv: i64 = 0;
+            if get_val(val, K_CF_NUMBER_SINT64_TYPE, (&mut iv as *mut i64).cast()) != 0 {
+                return Some(iv.max(0) as u64);
+            }
+            let mut fv: f64 = 0.0;
+            if get_val(val, K_CF_NUMBER_FLOAT64_TYPE, (&mut fv as *mut f64).cast()) != 0
+                && fv.is_finite()
+                && fv >= 0.0
+            {
+                return Some(fv as u64);
+            }
+            None
+        }
+    }
+
+    fn cf_string_to_rust(fns: &IoKitFns, val: *const c_void) -> Option<String> {
+        let (get_tid, str_tid, get_cstr) =
+            (fns.cf_get_type_id?, fns.cf_string_type_id?, fns.cf_string_get_cstr?);
+        if val.is_null() {
+            return None;
+        }
+        // SAFETY: Type-checked against CFStringGetTypeID before copying UTF-8 bytes.
+        unsafe {
+            if get_tid(val) != str_tid() {
+                return None;
+            }
+            let mut buf = [0 as c_char; 256];
+            if get_cstr(
+                val,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            let s = CStr::from_ptr(buf.as_ptr()).to_string_lossy().trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        }
+    }
+
+    fn sysctl_u64(name: &[u8]) -> Option<u64> {
+        let mut val: u64 = 0;
+        let mut len = mem::size_of::<u64>();
+        // SAFETY: `name` is NUL-terminated.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr().cast::<c_char>(),
+                (&mut val as *mut u64).cast(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && len == mem::size_of::<u64>()).then_some(val)
+    }
+
+    fn sysctl_string(name: &[u8]) -> Option<String> {
+        let mut buf = [0u8; 256];
+        let mut len = buf.len();
+        // SAFETY: `name` is NUL-terminated.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr().cast::<c_char>(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return None;
+        }
+        let slice = &buf[..len.min(buf.len())];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let s = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    pub fn query_gpu_stats() -> HostGpuStats {
+        let total_mem = sysctl_u64(b"hw.memsize\0").unwrap_or(8 * 1024 * 1024 * 1024);
+        let fallback_name = sysctl_string(b"machdep.cpu.brand_string\0")
+            .unwrap_or_else(|| "Apple Silicon GPU".to_string());
+        let mut stats = HostGpuStats {
+            busy_percent: 0,
+            vram_used_bytes: 0,
+            vram_total_bytes: total_mem,
+            product_name: fallback_name,
+        };
+
+        let fns = iokit();
+        let (Some(matching_fn), Some(get_services), Some(iter_next), Some(io_rel), Some(create_props), Some(get_tid), Some(dict_tid), Some(cf_rel)) = (
+            fns.io_matching,
+            fns.io_get_services,
+            fns.io_iter_next,
+            fns.io_release,
+            fns.io_create_props,
+            fns.cf_get_type_id,
+            fns.cf_dict_type_id,
+            fns.cf_release,
+        ) else {
+            return stats;
+        };
+
+        // SAFETY: Standard IOKit IOAccelerator property lookup, strictly on demand.
+        unsafe {
+            let matching = matching_fn(b"IOAccelerator\0".as_ptr().cast::<c_char>());
+            if matching.is_null() {
+                return stats;
+            }
+            let mut iter: u32 = 0;
+            if get_services(0, matching, &mut iter) != 0 || iter == 0 {
+                return stats;
+            }
+            loop {
+                let svc = iter_next(iter);
+                if svc == 0 {
+                    break;
+                }
+                let mut props: *mut c_void = ptr::null_mut();
+                if create_props(svc, &mut props, ptr::null(), 0) == 0 && !props.is_null() {
+                    if let Some(model_val) = cf_dict_get(fns, props, b"model\0")
+                        && let Some(model) = cf_string_to_rust(fns, model_val)
+                    {
+                        stats.product_name = model;
+                    }
+                    if let Some(perf) = cf_dict_get(fns, props, b"PerformanceStatistics\0")
+                        && get_tid(perf) == dict_tid()
+                    {
+                        if let Some(util) = cf_dict_get(fns, perf, b"Device Utilization %\0")
+                            .and_then(|v| cf_number_u64(fns, v))
+                        {
+                            stats.busy_percent = (util.min(100)) as u32;
+                        } else if let Some(util) =
+                            cf_dict_get(fns, perf, b"GPU Activity(%)\0")
+                                .and_then(|v| cf_number_u64(fns, v))
+                        {
+                            stats.busy_percent = (util.min(100)) as u32;
+                        }
+                        if let Some(used) = cf_dict_get(fns, perf, b"In use system memory\0")
+                            .and_then(|v| cf_number_u64(fns, v))
+                            .or_else(|| {
+                                cf_dict_get(fns, perf, b"Alloc system memory\0")
+                                    .and_then(|v| cf_number_u64(fns, v))
+                            })
+                        {
+                            stats.vram_used_bytes = used;
+                        }
+                    }
+                    cf_rel(props);
+                    io_rel(svc);
+                    break;
+                }
+                io_rel(svc);
+            }
+            io_rel(iter);
+        }
+        stats
+    }
+
+    pub fn query_disk_io_stats() -> HostDiskIoStats {
+        let mut out = HostDiskIoStats::default();
+        let fns = iokit();
+        let (Some(matching_fn), Some(get_services), Some(iter_next), Some(io_rel), Some(create_props), Some(get_tid), Some(dict_tid), Some(cf_rel)) = (
+            fns.io_matching,
+            fns.io_get_services,
+            fns.io_iter_next,
+            fns.io_release,
+            fns.io_create_props,
+            fns.cf_get_type_id,
+            fns.cf_dict_type_id,
+            fns.cf_release,
+        ) else {
+            return out;
+        };
+
+        // SAFETY: Standard IOKit IOBlockStorageDriver statistics lookup, on demand.
+        unsafe {
+            let matching = matching_fn(b"IOBlockStorageDriver\0".as_ptr().cast::<c_char>());
+            if matching.is_null() {
+                return out;
+            }
+            let mut iter: u32 = 0;
+            if get_services(0, matching, &mut iter) != 0 || iter == 0 {
+                return out;
+            }
+            loop {
+                let svc = iter_next(iter);
+                if svc == 0 {
+                    break;
+                }
+                let mut props: *mut c_void = ptr::null_mut();
+                if create_props(svc, &mut props, ptr::null(), 0) == 0 && !props.is_null() {
+                    if let Some(st) = cf_dict_get(fns, props, b"Statistics\0")
+                        && get_tid(st) == dict_tid()
+                    {
+                        out.reads_completed = out.reads_completed.saturating_add(
+                            cf_dict_get(fns, st, b"Operations (Read)\0")
+                                .and_then(|v| cf_number_u64(fns, v))
+                                .unwrap_or(0),
+                        );
+                        out.sectors_read = out.sectors_read.saturating_add(
+                            cf_dict_get(fns, st, b"Bytes (Read)\0")
+                                .and_then(|v| cf_number_u64(fns, v))
+                                .unwrap_or(0)
+                                / 512,
+                        );
+                        out.read_time_ms = out.read_time_ms.saturating_add(
+                            cf_dict_get(fns, st, b"Total Time (Read)\0")
+                                .and_then(|v| cf_number_u64(fns, v))
+                                .unwrap_or(0)
+                                / 1_000_000,
+                        );
+                        out.writes_completed = out.writes_completed.saturating_add(
+                            cf_dict_get(fns, st, b"Operations (Write)\0")
+                                .and_then(|v| cf_number_u64(fns, v))
+                                .unwrap_or(0),
+                        );
+                        out.sectors_written = out.sectors_written.saturating_add(
+                            cf_dict_get(fns, st, b"Bytes (Write)\0")
+                                .and_then(|v| cf_number_u64(fns, v))
+                                .unwrap_or(0)
+                                / 512,
+                        );
+                        out.write_time_ms = out.write_time_ms.saturating_add(
+                            cf_dict_get(fns, st, b"Total Time (Write)\0")
+                                .and_then(|v| cf_number_u64(fns, v))
+                                .unwrap_or(0)
+                                / 1_000_000,
+                        );
+                    }
+                    cf_rel(props);
+                }
+                io_rel(svc);
+            }
+            io_rel(iter);
+        }
+        out
+    }
+
+    pub fn query_proc_metrics(host_pid: i32) -> Option<HostProcMetrics> {
+        if host_pid <= 0 {
+            return None;
+        }
+        let mut info = ProcTaskInfo::default();
+        let expected = mem::size_of::<ProcTaskInfo>() as c_int;
+        // SAFETY: Valid pid and properly sized ProcTaskInfo output buffer.
+        let got = unsafe {
+            proc_pidinfo(
+                host_pid as c_int,
+                PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut ProcTaskInfo).cast(),
+                expected,
+            )
+        };
+        if got < expected {
+            return None;
+        }
+        let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+        // SAFETY: Valid MachTimebaseInfo output buffer.
+        let _ = unsafe { mach_timebase_info(&mut tb) };
+        let denom = u128::from(tb.denom.max(1));
+        let numer = u128::from(tb.numer.max(1));
+        let user_ns = (u128::from(info.pti_total_user).saturating_mul(numer)) / denom;
+        let sys_ns = (u128::from(info.pti_total_system).saturating_mul(numer)) / denom;
+        // Linux USER_HZ = 100 Hz -> 10_000_000 ns per tick.
+        let utime_ticks = (user_ns / 10_000_000) as u64;
+        let stime_ticks = (sys_ns / 10_000_000) as u64;
+
+        let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: Valid buffer of PROC_PIDPATHINFO_MAXSIZE bytes.
+        let plen = unsafe {
+            proc_pidpath(
+                host_pid as c_int,
+                path_buf.as_mut_ptr().cast(),
+                PROC_PIDPATHINFO_MAXSIZE,
+            )
+        };
+        let exe = if plen > 0 {
+            let n = (plen as usize).min(path_buf.len());
+            let s = String::from_utf8_lossy(&path_buf[..n]).to_string();
+            if s.is_empty() { None } else { Some(s) }
+        } else {
+            None
+        };
+        let comm = exe.as_deref().and_then(|p| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            if base.is_empty() {
+                None
+            } else {
+                Some(base.chars().take(15).collect())
+            }
+        });
+        Some(HostProcMetrics {
+            utime_ticks,
+            stime_ticks,
+            vsize_bytes: info.pti_virtual_size,
+            rss_bytes: info.pti_resident_size,
+            comm,
+            exe,
+        })
+    }
+}
+
+/// Query live host GPU statistics on demand (0% idle CPU).
+pub fn query_host_gpu_stats() -> HostGpuStats {
+    #[cfg(target_os = "macos")]
+    {
+        macos_telemetry::query_gpu_stats()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        HostGpuStats {
+            busy_percent: 0,
+            vram_used_bytes: 0,
+            vram_total_bytes: 4 * 1024 * 1024 * 1024,
+            product_name: "Virtual GPU".to_string(),
+        }
+    }
+}
+
+/// Query live host disk I/O counters on demand (0% idle CPU).
+pub fn query_host_disk_io_stats() -> HostDiskIoStats {
+    #[cfg(target_os = "macos")]
+    {
+        macos_telemetry::query_disk_io_stats()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        HostDiskIoStats::default()
+    }
+}
+
+/// Query live host process metrics for `host_pid` on demand (0% idle CPU).
+pub fn query_host_proc_metrics(host_pid: i32) -> Option<HostProcMetrics> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_telemetry::query_proc_metrics(host_pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = host_pid;
+        None
+    }
+}
+
+/// Format the systemd scope unit name for a running host macOS GUI application
+/// under `/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/` so KDE
+/// `KSysGuard::ApplicationDataModel` matches `macos-<sanitized_bundle_id>.desktop`.
+pub fn macos_app_scope_name(sanitized_bundle_id: &str, host_pid: i32) -> String {
+    // systemd unit escaping encodes `-` as `\x2d` so ApplicationDataModel's
+    // regex extracts desktop ID `macos-<sanitized_bundle_id>` cleanly.
+    let escaped = format!("macos-{sanitized_bundle_id}").replace('-', "\\x2d");
+    format!("app-macos-{escaped}-{host_pid}.scope")
+}
+
+/// Extract a readable fallback command name from a macOS app scope cgroup path.
+fn comm_from_macos_scope_path(cg_path: &str) -> String {
+    let leaf = cg_path.rsplit('/').next().unwrap_or("macos-app");
+    let stripped = leaf
+        .strip_prefix("app-macos-")
+        .unwrap_or(leaf)
+        .strip_suffix(".scope")
+        .unwrap_or(leaf);
+    let without_pid = stripped.rsplit_once('-').map_or(stripped, |(prefix, _)| prefix);
+    let unescaped = without_pid.replace("\\x2d", "-");
+    let app_part = unescaped.strip_prefix("macos-").unwrap_or(&unescaped);
+    let short = app_part.rsplit('.').next().unwrap_or(app_part);
+    let clean: String = short.chars().take(15).collect();
+    if clean.is_empty() {
+        "macos-app".to_string()
+    } else {
+        clean
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdExtent {
     pub inside: u32,
@@ -1048,15 +1642,158 @@ impl ContainerState {
         Ok(())
     }
 
-    /// Synthesize `/proc` files for any process inside the container.
+    /// Synthesize standard Linux DRM sysfs telemetry files for `/sys/class/drm/card0/device/*`
+    /// and its canonical PCI device path `/sys/devices/pci0000:00/0000:00:02.0/*`.
+    pub fn sysfs_drm_read(&self, norm: &str) -> Option<Vec<u8>> {
+        let leaf = norm
+            .strip_prefix("/sys/class/drm/card0/device/")
+            .or_else(|| norm.strip_prefix("/sys/devices/pci0000:00/0000:00:02.0/"))?;
+        match leaf {
+            "gpu_busy_percent" => {
+                let stats = query_host_gpu_stats();
+                Some(format!("{}\n", stats.busy_percent.min(100)).into_bytes())
+            }
+            "mem_info_vram_used" => {
+                let stats = query_host_gpu_stats();
+                Some(format!("{}\n", stats.vram_used_bytes).into_bytes())
+            }
+            "mem_info_vram_total" => {
+                let stats = query_host_gpu_stats();
+                Some(format!("{}\n", stats.vram_total_bytes).into_bytes())
+            }
+            "product_name" => {
+                let stats = query_host_gpu_stats();
+                Some(format!("{}\n", stats.product_name).into_bytes())
+            }
+            _ => None,
+        }
+    }
+
+    fn synthetic_macos_app_vpids(&self) -> Vec<i32> {
+        let app_slice = format!(
+            "/user.slice/user-{}.slice/user@{}.service/app.slice",
+            self.native_uid, self.native_uid
+        );
+        let Ok(entries) = self.cgroups.readdir(&app_slice) else {
+            return Vec::new();
+        };
+        let mut out = BTreeSet::new();
+        for entry in entries {
+            if entry.kind != VfsEntryKind::Dir || !entry.name.starts_with("app-macos-") {
+                continue;
+            }
+            let procs_path = format!("{app_slice}/{}/cgroup.procs", entry.name);
+            if let Ok(bytes) = self.cgroups.read_file(&procs_path)
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                for line in text.lines() {
+                    if let Ok(vpid) = line.trim().parse::<i32>()
+                        && vpid >= MACOS_PROC_VPID_BASE
+                    {
+                        out.insert(vpid);
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    fn is_active_macos_vpid(&self, vpid: i32) -> bool {
+        if vpid < MACOS_PROC_VPID_BASE {
+            return false;
+        }
+        let cg = self.cgroups.cgroup_of_pid(vpid);
+        cg != "/" && cg.contains("/app-macos-")
+    }
+
+    fn proc_read_macos_vpid(&self, vpid: i32, rest: &str) -> Result<Vec<u8>, i32> {
+        if !self.is_active_macos_vpid(vpid) {
+            return Err(-libc::ENOENT);
+        }
+        let cg = self.cgroups.cgroup_of_pid(vpid);
+        let mac_pid = vpid - MACOS_PROC_VPID_BASE;
+        let metrics = query_host_proc_metrics(mac_pid);
+        let fallback_comm = comm_from_macos_scope_path(cg);
+        let comm = metrics
+            .as_ref()
+            .and_then(|m| m.comm.clone())
+            .unwrap_or(fallback_comm);
+        let exe = metrics
+            .as_ref()
+            .and_then(|m| m.exe.clone())
+            .unwrap_or_else(|| format!("/Applications/{comm}"));
+        let utime = metrics.as_ref().map_or(0, |m| m.utime_ticks);
+        let stime = metrics.as_ref().map_or(0, |m| m.stime_ticks);
+        let vsize = metrics.as_ref().map_or(0, |m| m.vsize_bytes);
+        let rss_bytes = metrics.as_ref().map_or(0, |m| m.rss_bytes);
+        let rss_pages = rss_bytes / 4096;
+        let vsize_pages = vsize / 4096;
+        let rss_kb = rss_bytes / 1024;
+        let vsize_kb = vsize / 1024;
+        let uid = self.native_uid;
+        let gid = self.native_gid;
+
+        match rest {
+            "cgroup" => Ok(format!("0::{cg}\n").into_bytes()),
+            "comm" => Ok(format!("{comm}\n").into_bytes()),
+            "cmdline" => {
+                let mut out = exe.into_bytes();
+                out.push(0);
+                Ok(out)
+            }
+            "statm" => Ok(format!("{vsize_pages} {rss_pages} 0 0 0 0 0\n").into_bytes()),
+            "io" => Ok(b"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n".to_vec()),
+            "stat" => Ok(format!(
+                "{vpid} ({comm}) S 1 {vpid} {vpid} 0 -1 4194304 0 0 0 0 {utime} {stime} 0 0 20 0 1 0 1 {vsize} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+            )
+            .into_bytes()),
+            "status" => Ok(format!(
+                "Name:\t{comm}\nState:\tS (sleeping)\nTgid:\t{vpid}\nPid:\t{vpid}\nPPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nNSpid:\t{vpid}\nVmPeak:\t{vsize_kb} kB\nVmSize:\t{vsize_kb} kB\nVmRSS:\t{rss_kb} kB\nThreads:\t1\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n"
+            )
+            .into_bytes()),
+            "environ" => Ok(b"container=macos-host\0".to_vec()),
+            "loginuid" => Ok(format!("{uid}\n").into_bytes()),
+            "sessionid" => Ok(b"1\n".to_vec()),
+            "oom_score_adj" => Ok(b"0\n".to_vec()),
+            "sched" => Ok(format!("{comm} ({vpid}, #threads: 1)\n").into_bytes()),
+            "mounts" => {
+                let mns = self.mnt_ns.get(&self.initial_ns.mnt).ok_or(-libc::ENOENT)?;
+                Ok(mns.format_mounts().into_bytes())
+            }
+            "mountinfo" => {
+                let mns = self.mnt_ns.get(&self.initial_ns.mnt).ok_or(-libc::ENOENT)?;
+                Ok(mns.format_mountinfo().into_bytes())
+            }
+            _ => Err(-libc::ENOENT),
+        }
+    }
+
+    /// Synthesize `/proc` files (and standard Linux DRM sysfs telemetry nodes)
+    /// for any process inside the container.
     pub fn proc_read(&self, caller_vpid: i32, path: &str) -> Result<Vec<u8>, i32> {
         let norm = CgroupTree::normalize(path)?;
+        if let Some(bytes) = self.sysfs_drm_read(&norm) {
+            return Ok(bytes);
+        }
         let rel = norm.strip_prefix("/proc").ok_or(-libc::ENOENT)?;
         let rel = rel.trim_start_matches('/');
         if rel.is_empty() {
             return Err(-libc::EISDIR);
         }
         match rel {
+            "diskstats" => {
+                let io = query_host_disk_io_stats();
+                return Ok(format!(
+                    "   8       1 disk0s1 {} 0 {} {} {} 0 {} {} 0 0 0 0 0 0 0\n",
+                    io.reads_completed,
+                    io.sectors_read,
+                    io.read_time_ms,
+                    io.writes_completed,
+                    io.sectors_written,
+                    io.write_time_ms,
+                )
+                .into_bytes());
+            }
             "filesystems" => {
                 return Ok(
                     b"nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tcgroup2\nnodev\tbinder\n\text4\n"
@@ -1121,6 +1858,19 @@ impl ContainerState {
         };
 
         let mut tid = target_vpid;
+        if target_vpid >= MACOS_PROC_VPID_BASE {
+            let leaf = if let Some(after_task) = rest.strip_prefix("task/") {
+                let mut tparts = after_task.splitn(2, '/');
+                let task_tid: i32 = tparts.next().unwrap_or("").parse().map_err(|_| -libc::ENOENT)?;
+                if task_tid != target_vpid {
+                    return Err(-libc::ENOENT);
+                }
+                tparts.next().unwrap_or("")
+            } else {
+                rest
+            };
+            return self.proc_read_macos_vpid(target_vpid, leaf);
+        }
         let target_vpid = self.proc_tgid(tid)?;
         let proc = self.procs.get(&target_vpid).ok_or(-libc::ESRCH)?;
         let user_ns = self.user_ns.get(&proc.ns.user);
@@ -1147,6 +1897,15 @@ impl ContainerState {
         let thread_count = || {
             1 + self.thread_groups.values().filter(|&&group| group == target_vpid).count()
         };
+        let live_metrics = || -> (u64, u64, u64, u64) {
+            if proc.state == ProcState::Running
+                && let Some(m) = query_host_proc_metrics(proc.host_pid)
+            {
+                (m.utime_ticks, m.stime_ticks, m.vsize_bytes, m.rss_bytes)
+            } else {
+                (0, 0, 0, 0)
+            }
+        };
         match rest {
             "cgroup" => {
                 let cg = self.cgroups.cgroup_of_pid(target_vpid);
@@ -1161,16 +1920,30 @@ impl ContainerState {
                 }
                 Ok(out)
             }
-            "statm" => Ok(b"0 0 0 0 0 0 0\n".to_vec()),
+            "statm" => {
+                let (_, _, vsize, rss) = live_metrics();
+                Ok(format!("{} {} 0 0 0 0 0\n", vsize / 4096, rss / 4096).into_bytes())
+            }
             "io" => Ok(b"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n".to_vec()),
             "stat" => {
                 let state_ch = match proc.state {
                     ProcState::Running => 'S',
                     ProcState::Zombie(_) => 'Z',
                 };
+                let (utime, stime, vsize, rss) = live_metrics();
                 Ok(format!(
-                    "{} ({}) {} {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {} 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-                    tid, proc.comm, state_ch, proc.vppid, proc.pgid, proc.sid, thread_count()
+                    "{} ({}) {} {} {} {} 0 -1 4194304 0 0 0 0 {} {} 0 0 20 0 {} 0 1 {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                    tid,
+                    proc.comm,
+                    state_ch,
+                    proc.vppid,
+                    proc.pgid,
+                    proc.sid,
+                    utime,
+                    stime,
+                    thread_count(),
+                    vsize,
+                    rss / 4096
                 )
                 .into_bytes())
             }
@@ -1179,6 +1952,9 @@ impl ContainerState {
                     ProcState::Running => "S (sleeping)",
                     ProcState::Zombie(_) => "Z (zombie)",
                 };
+                let (_, _, vsize, rss) = live_metrics();
+                let vsize_kb = vsize / 1024;
+                let rss_kb = rss / 1024;
                 let (ruid, euid, suid, fsuid, rgid, egid, sgid, fsgid) =
                     if let Some(vc) = proc.vcred {
                         (vc.ruid, vc.euid, vc.suid, vc.euid, vc.rgid, vc.egid, vc.sgid, vc.egid)
@@ -1186,7 +1962,7 @@ impl ContainerState {
                         (uid, uid, uid, uid, gid, gid, gid, gid)
                     };
                 let s = format!(
-                    "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{ruid}\t{euid}\t{suid}\t{fsuid}\nGid:\t{rgid}\t{egid}\t{sgid}\t{fsgid}\nNSpid:\t{}\nVmPeak:\t0 kB\nVmSize:\t0 kB\nVmRSS:\t0 kB\nThreads:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n",
+                    "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{ruid}\t{euid}\t{suid}\t{fsuid}\nGid:\t{rgid}\t{egid}\t{sgid}\t{fsgid}\nNSpid:\t{}\nVmPeak:\t{vsize_kb} kB\nVmSize:\t{vsize_kb} kB\nVmRSS:\t{rss_kb} kB\nThreads:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n",
                     proc.comm,
                     state_str,
                     proc.vpid,
@@ -1330,6 +2106,27 @@ impl ContainerState {
         } else {
             first.parse::<i32>().map_err(|_| -libc::ENOENT)?
         };
+        if target_vpid >= MACOS_PROC_VPID_BASE {
+            if !self.is_active_macos_vpid(target_vpid) {
+                return Err(-libc::ENOENT);
+            }
+            let cg = self.cgroups.cgroup_of_pid(target_vpid);
+            let mac_pid = target_vpid - MACOS_PROC_VPID_BASE;
+            return match rest {
+                "exe" => Ok(query_host_proc_metrics(mac_pid)
+                    .and_then(|m| m.exe)
+                    .unwrap_or_else(|| format!("/Applications/{}", comm_from_macos_scope_path(cg)))),
+                "ns/user" => Ok(format!("user:[{}]", self.initial_ns.user)),
+                "ns/pid" => Ok(format!("pid:[{}]", self.initial_ns.pid)),
+                "ns/pid_for_children" => Ok(format!("pid:[{}]", self.initial_ns.pid_for_children)),
+                "ns/mnt" => Ok(format!("mnt:[{}]", self.initial_ns.mnt)),
+                "ns/uts" => Ok(format!("uts:[{}]", self.initial_ns.uts)),
+                "ns/ipc" => Ok(format!("ipc:[{}]", self.initial_ns.ipc)),
+                "ns/net" => Ok(format!("net:[{}]", self.initial_ns.net)),
+                "ns/cgroup" => Ok(format!("cgroup:[{}]", self.initial_ns.cgroup)),
+                _ => Err(-libc::ENOENT),
+            };
+        }
         let proc = self.procs.get(&target_vpid).ok_or(-libc::ENOENT)?;
         match rest {
             "exe" => Ok(proc.exe.clone()),
@@ -1365,8 +2162,11 @@ impl ContainerState {
                 ("filesystems", 0x1000_0009u64),
                 ("cgroups", 0x1000_000au64),
                 ("version", 0x1000_000bu64),
+                ("diskstats", 0x1000_000cu64),
             ];
-            let mut entries = Vec::with_capacity(static_entries.len() + self.procs.len());
+            let macos_vpids = self.synthetic_macos_app_vpids();
+            let mut entries =
+                Vec::with_capacity(static_entries.len() + self.procs.len() + macos_vpids.len());
             for (name, ino) in static_entries {
                 entries.push(VfsDirEntry {
                     name: name.to_string(),
@@ -1381,11 +2181,30 @@ impl ContainerState {
                     kind: VfsEntryKind::Dir,
                 });
             }
+            for vpid in macos_vpids {
+                if !self.procs.contains_key(&vpid) {
+                    entries.push(VfsDirEntry {
+                        name: vpid.to_string(),
+                        ino: 0x2000_0000 + (vpid as u64),
+                        kind: VfsEntryKind::Dir,
+                    });
+                }
+            }
             return Ok(entries);
         }
         if let Some(rel) = norm.strip_prefix("/proc/") {
             if let Some(pid_str) = rel.strip_suffix("/task") {
                 let tid = pid_str.parse::<i32>().map_err(|_| -libc::ENOENT)?;
+                if tid >= MACOS_PROC_VPID_BASE {
+                    if !self.is_active_macos_vpid(tid) {
+                        return Err(-libc::ENOENT);
+                    }
+                    return Ok(vec![VfsDirEntry {
+                        name: tid.to_string(),
+                        ino: 0x2800_0000 + (tid as u64),
+                        kind: VfsEntryKind::Dir,
+                    }]);
+                }
                 let tgid = self.proc_tgid(tid)?;
                 let workers = self.thread_groups.iter().filter_map(|(&tid, &group)| {
                     (group == tgid).then_some(tid)
@@ -1401,7 +2220,13 @@ impl ContainerState {
             }
             if !rel.contains('/') {
                 let vpid = rel.parse::<i32>().map_err(|_| -libc::ENOENT)?;
-                self.proc_tgid(vpid)?;
+                if vpid >= MACOS_PROC_VPID_BASE {
+                    if !self.is_active_macos_vpid(vpid) {
+                        return Err(-libc::ENOENT);
+                    }
+                } else {
+                    self.proc_tgid(vpid)?;
+                }
                 let pid_entries = [
                     ("stat", VfsEntryKind::File),
                     ("status", VfsEntryKind::File),
@@ -1903,5 +2728,103 @@ mod tests {
         let stat = st.vfs_stat(p1, "/proc/sys/kernel/tainted").unwrap();
         assert_eq!(stat.kind, VfsEntryKind::File);
         assert_eq!(stat.size, 2);
+    }
+
+    #[test]
+    fn proc_diskstats_and_drm_sysfs_telemetry_return_standard_linux_formats() {
+        let mut st = ContainerState::new("sysmon".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(4001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+
+        let diskstats =
+            String::from_utf8(st.proc_read(p1, "/proc/diskstats").unwrap()).unwrap();
+        let fields: Vec<&str> = diskstats.split_whitespace().collect();
+        assert!(fields.len() >= 14, "diskstats line too short: {diskstats:?}");
+        assert_eq!(fields[0], "8");
+        assert_eq!(fields[1], "1");
+        assert_eq!(fields[2], "disk0s1");
+
+        let root_entries = st.proc_readdir("/proc").unwrap();
+        assert!(root_entries.iter().any(|e| e.name == "diskstats"));
+
+        for prefix in [
+            "/sys/class/drm/card0/device",
+            "/sys/devices/pci0000:00/0000:00:02.0",
+        ] {
+            let busy =
+                String::from_utf8(st.proc_read(p1, &format!("{prefix}/gpu_busy_percent")).unwrap())
+                    .unwrap();
+            let busy_val: u32 = busy.trim().parse().unwrap();
+            assert!(busy_val <= 100);
+
+            let used =
+                String::from_utf8(st.proc_read(p1, &format!("{prefix}/mem_info_vram_used")).unwrap())
+                    .unwrap();
+            let _: u64 = used.trim().parse().unwrap();
+
+            let total = String::from_utf8(
+                st.proc_read(p1, &format!("{prefix}/mem_info_vram_total"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let total_val: u64 = total.trim().parse().unwrap();
+            assert!(total_val > 0);
+
+            let name =
+                String::from_utf8(st.proc_read(p1, &format!("{prefix}/product_name")).unwrap())
+                    .unwrap();
+            assert!(!name.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn synthetic_macos_app_cgroup_scopes_and_proc_entries_work_for_system_monitor() {
+        let mut st = ContainerState::new("macapps".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(5001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+
+        st.cgroups.mkdir("/user.slice").unwrap();
+        st.cgroups.mkdir("/user.slice/user-501.slice").unwrap();
+        st.cgroups
+            .mkdir("/user.slice/user-501.slice/user@501.service")
+            .unwrap();
+        st.cgroups
+            .mkdir("/user.slice/user-501.slice/user@501.service/app.slice")
+            .unwrap();
+
+        let scope = macos_app_scope_name("com.apple.Safari", 4242);
+        assert_eq!(scope, "app-macos-macos\\x2dcom.apple.Safari-4242.scope");
+        let scope_path = format!("/user.slice/user-501.slice/user@501.service/app.slice/{scope}");
+        st.cgroups.mkdir(&scope_path).unwrap();
+        let vpid = MACOS_PROC_VPID_BASE + 4242;
+        st.cgroups.move_pid(vpid, &scope_path).unwrap();
+
+        let root_entries = st.proc_readdir("/proc").unwrap();
+        assert!(root_entries.iter().any(|e| e.name == vpid.to_string()));
+
+        let cg = String::from_utf8(st.proc_read(p1, &format!("/proc/{vpid}/cgroup")).unwrap())
+            .unwrap();
+        assert_eq!(cg, format!("0::{scope_path}\n"));
+
+        let comm =
+            String::from_utf8(st.proc_read(p1, &format!("/proc/{vpid}/comm")).unwrap()).unwrap();
+        assert_eq!(comm, "Safari\n");
+
+        let stat =
+            String::from_utf8(st.proc_read(p1, &format!("/proc/{vpid}/stat")).unwrap()).unwrap();
+        assert!(stat.starts_with(&format!("{vpid} (Safari) S 1 ")));
+
+        let status =
+            String::from_utf8(st.proc_read(p1, &format!("/proc/{vpid}/status")).unwrap()).unwrap();
+        assert!(status.contains("Name:\tSafari\n"));
+        assert!(status.contains("Uid:\t501\t501\t501\t501\n"));
+
+        let pid_entries = st.proc_readdir(&format!("/proc/{vpid}")).unwrap();
+        assert!(pid_entries.iter().any(|e| e.name == "cgroup"));
+        let task_entries = st.proc_readdir(&format!("/proc/{vpid}/task")).unwrap();
+        assert_eq!(task_entries.len(), 1);
+        assert_eq!(task_entries[0].name, vpid.to_string());
     }
 }

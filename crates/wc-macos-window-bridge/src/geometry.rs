@@ -177,6 +177,70 @@ impl DisplayGeometry {
     }
 }
 
+/// Compute the effective ratio of Linux compositor logical units per macOS
+/// Quartz point (`DisplayGeometry.scale`) from live host window dimensions
+/// (`wc-compositor` content rect in macOS points + backing scale) and the
+/// Linux compositor's `wl_output` / `zxdg_output_v1` logical workspace metrics.
+///
+/// Examples:
+/// - MacBook Neo Retina 2x (`1204x753` pt, `backing=2.0`) with KWin at 100%
+///   (`2408x1506` logical) -> `2.0` KWin units per macOS point.
+/// - MacBook Neo Retina 2x (`1204x753` pt, `backing=2.0`) with KWin at 150%
+///   (`1605x1004` logical) -> `4/3` (~`1.3333`) KWin units per macOS point.
+/// - MacBook Neo Retina 2x (`1204x753` pt, `backing=2.0`) with KWin at 200%
+///   (`1204x753` logical) -> `1.0` KWin unit per macOS point.
+/// - 1x display (`1280x800` pt, `backing=1.0`) with KWin at 100% -> `1.0`.
+pub fn compute_effective_display_scale(
+    host_width_pt: f64,
+    host_height_pt: f64,
+    host_backing_scale: f64,
+    output_logical_size: Option<(i32, i32)>,
+    output_scale: Option<f64>,
+    fallback_scale: f64,
+) -> f64 {
+    let safe_fallback = if fallback_scale.is_finite() && fallback_scale > 0.0 {
+        fallback_scale
+    } else {
+        1.0
+    };
+    if let Some((lw, lh)) = output_logical_size
+        && lw > 0
+        && lh > 0
+        && host_width_pt.is_finite()
+        && host_height_pt.is_finite()
+        && host_width_pt > 0.0
+        && host_height_pt > 0.0
+    {
+        let rx = f64::from(lw) / host_width_pt;
+        let ry = f64::from(lh) / host_height_pt;
+        if rx.is_finite()
+            && ry.is_finite()
+            && (0.25..=8.0).contains(&rx)
+            && (0.25..=8.0).contains(&ry)
+        {
+            let rel_diff = (rx - ry).abs() / rx.max(ry);
+            if rel_diff <= 0.05 {
+                let avg = 0.5 * (rx + ry);
+                // Snap within 0.002 to exact integer/half-integer ratios (1.0, 1.5, 2.0, etc.).
+                let half_snapped = (avg * 2.0).round() / 2.0;
+                if (avg - half_snapped).abs() <= 0.002 {
+                    return half_snapped;
+                }
+                return avg;
+            }
+        }
+    }
+    if let Some(s_wl) = output_scale
+        && s_wl.is_finite()
+        && s_wl > 0.0
+        && host_backing_scale.is_finite()
+        && host_backing_scale > 0.0
+    {
+        return (host_backing_scale / s_wl).clamp(0.25, 8.0);
+    }
+    safe_fallback
+}
+
 /// How the Wayland proxy surface inside KWin is backed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderMode {
@@ -708,5 +772,57 @@ mod tests {
             apply_crop_top_to_quartz(target, opted_in_crop),
             MacRect::new(200.0, 88.0, 960.0, 692.0)
         );
+    }
+
+    #[test]
+    fn effective_display_scale_and_hole_punch_coordinates_have_zero_drift() {
+        // 1x display at 100% KWin -> 1.0
+        assert_eq!(
+            compute_effective_display_scale(1280.0, 800.0, 1.0, Some((1280, 800)), Some(1.0), 1.0),
+            1.0
+        );
+        // MacBook Neo Retina 2x (1204x753 pt) with KWin at 100% (2408x1506 logical) -> 2.0
+        let s_retina_100 =
+            compute_effective_display_scale(1204.0, 753.0, 2.0, Some((2408, 1506)), Some(1.0), 1.0);
+        assert_eq!(s_retina_100, 2.0);
+        // MacBook Neo Retina 2x with KWin at 150% (1605x1004 logical) -> ~4/3
+        let s_retina_150 =
+            compute_effective_display_scale(1204.0, 753.0, 2.0, Some((1605, 1004)), Some(1.5), 1.0);
+        assert!((s_retina_150 - (4.0 / 3.0)).abs() < 0.002, "got {s_retina_150}");
+        // MacBook Neo Retina 2x with KWin at 200% (1204x753 logical) -> 1.0
+        assert_eq!(
+            compute_effective_display_scale(1204.0, 753.0, 2.0, Some((1204, 753)), Some(2.0), 1.0),
+            1.0
+        );
+        // Fallback when Wayland output metrics are unavailable preserves prior scale.
+        assert_eq!(
+            compute_effective_display_scale(1204.0, 753.0, 2.0, None, None, 1.0),
+            1.0
+        );
+
+        // Verify zero drift at top-left (0, 0), mid-screen, and bottom-right on 2x Retina:
+        // KWin window moves by (dx, dy) in KWin logical units -> macOS Quartz moves by (dx/2, dy/2),
+        // matching the exact screen position of KWin's rendered cutout inside wc-compositor!
+        let origin_x = 120.0;
+        let origin_y = 64.0;
+        let d2 = DisplayGeometry::new(origin_x, origin_y, s_retina_100, 900.0);
+        for (kx, ky, kw, kh) in [
+            (0, 0, 800, 600),
+            (600, 400, 800, 600),
+            (1400, 800, 800, 600),
+        ] {
+            let q = d2.kwin_to_quartz(Rect::new(kx, ky, kw, kh));
+            assert_eq!(q.x, origin_x + (kx as f64) / 2.0);
+            assert_eq!(q.y, origin_y + (ky as f64) / 2.0);
+            assert_eq!(q.width, (kw as f64) / 2.0);
+            assert_eq!(q.height, (kh as f64) / 2.0);
+            // Round-trip back to KWin is exact.
+            assert_eq!(d2.quartz_to_kwin(q), Rect::new(kx, ky, kw, kh));
+        }
+
+        // Verify 1x display has 1:1 mapping everywhere.
+        let d1 = DisplayGeometry::new(50.0, 30.0, 1.0, 900.0);
+        let q1 = d1.kwin_to_quartz(Rect::new(500, 320, 640, 480));
+        assert_eq!(q1, MacRect::new(550.0, 350.0, 640.0, 480.0));
     }
 }

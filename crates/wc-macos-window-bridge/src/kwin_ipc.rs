@@ -1055,12 +1055,32 @@ pub struct HostOriginInfo {
     pub host_pid: Option<i32>,
 }
 
-/// Format a `set_holes` JSON-line request for `wc-compositor`'s `<wayland>.holes` socket.
+/// Format a `set_holes` JSON-line request for `wc-compositor`'s `<wayland>.holes` socket
+/// (at 1:1 scale, equivalent to `format_set_holes_request_scaled(..., 1.0)`).
 pub fn format_set_holes_request(
     target: &str,
     updates: &[crate::geometry::HoleGeometryUpdate],
     hosted_pids: &[i32],
 ) -> String {
+    format_set_holes_request_scaled(target, updates, hosted_pids, 1.0)
+}
+
+/// Format a `set_holes` JSON-line request for `wc-compositor`'s `<wayland>.holes`
+/// socket, dividing KWin logical coordinates by `display_scale` (`kwin_units_per_mac_pt`)
+/// so cutout holes and occluders land in `wc-compositor`'s logical host-window
+/// coordinate space (`0..host_width_pt, 0..host_height_pt`) with zero HiDPI drift.
+pub fn format_set_holes_request_scaled(
+    target: &str,
+    updates: &[crate::geometry::HoleGeometryUpdate],
+    hosted_pids: &[i32],
+    display_scale: f64,
+) -> String {
+    let scale = if display_scale.is_finite() && display_scale > 0.0 {
+        display_scale
+    } else {
+        1.0
+    };
+    let unity = (scale - 1.0).abs() < 1e-6;
     let mut holes_parts = Vec::new();
     let mut occ_parts = Vec::new();
     for upd in updates {
@@ -1068,16 +1088,37 @@ pub fn format_set_holes_request(
             continue;
         }
         let r = upd.content_rect;
-        holes_parts.push(format!(
-            "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"r\":{:.2}}}",
-            r.x, r.y, r.width, r.height, upd.corner_radius.max(0.0)
-        ));
+        if unity {
+            holes_parts.push(format!(
+                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"r\":{:.2}}}",
+                r.x, r.y, r.width, r.height, upd.corner_radius.max(0.0)
+            ));
+        } else {
+            holes_parts.push(format!(
+                "{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2},\"r\":{:.2}}}",
+                f64::from(r.x) / scale,
+                f64::from(r.y) / scale,
+                f64::from(r.width) / scale,
+                f64::from(r.height) / scale,
+                f64::from(upd.corner_radius.max(0.0)) / scale,
+            ));
+        }
         for occ in &upd.occluders {
             if occ.has_positive_size() {
-                occ_parts.push(format!(
-                    "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
-                    occ.x, occ.y, occ.width, occ.height
-                ));
+                if unity {
+                    occ_parts.push(format!(
+                        "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                        occ.x, occ.y, occ.width, occ.height
+                    ));
+                } else {
+                    occ_parts.push(format!(
+                        "{{\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2}}}",
+                        f64::from(occ.x) / scale,
+                        f64::from(occ.y) / scale,
+                        f64::from(occ.width) / scale,
+                        f64::from(occ.height) / scale,
+                    ));
+                }
             }
         }
     }
@@ -1212,7 +1253,17 @@ impl CompositorHolesClient {
         updates: &[crate::geometry::HoleGeometryUpdate],
         hosted_pids: &[i32],
     ) -> Option<HostOriginInfo> {
-        let payload = format_set_holes_request(&self.target, updates, hosted_pids);
+        self.push_holes_scaled(updates, hosted_pids, 1.0)
+    }
+
+    pub fn push_holes_scaled(
+        &mut self,
+        updates: &[crate::geometry::HoleGeometryUpdate],
+        hosted_pids: &[i32],
+        display_scale: f64,
+    ) -> Option<HostOriginInfo> {
+        let payload =
+            format_set_holes_request_scaled(&self.target, updates, hosted_pids, display_scale);
         if self.last_sent_holes.as_deref() == Some(payload.as_str()) {
             return None;
         }
@@ -1348,5 +1399,36 @@ mod backdrop_ipc_tests {
         );
 
         assert!(IpcMessage::parse_line(r#"{"cmd":"update_backdrop","cg_window_id":42}"#).is_err());
+    }
+
+    #[test]
+    fn set_holes_request_scales_cutouts_and_occluders_for_hidpi() {
+        let updates = vec![crate::geometry::HoleGeometryUpdate {
+            app_id: "macos-org.waycompose.safari-webkit".to_string(),
+            content_rect: Rect::new(1200, 700, 1024, 720),
+            corner_radius: 12.0,
+            occluders: vec![Rect::new(0, 0, 2408, 72)],
+            visible: true,
+        }];
+        let req_2x = format_set_holes_request_scaled("kwin", &updates, &[42], 2.0);
+        let val = parse_json(req_2x.trim()).unwrap();
+        let holes = val.as_object().unwrap().get("holes").unwrap().as_array().unwrap();
+        assert_eq!(holes.len(), 1);
+        let h0 = holes[0].as_object().unwrap();
+        assert_eq!(h0.get("x").unwrap().as_f64(), Some(600.0));
+        assert_eq!(h0.get("y").unwrap().as_f64(), Some(350.0));
+        assert_eq!(h0.get("w").unwrap().as_f64(), Some(512.0));
+        assert_eq!(h0.get("h").unwrap().as_f64(), Some(360.0));
+        assert_eq!(h0.get("r").unwrap().as_f64(), Some(6.0));
+        let occs = val
+            .as_object()
+            .unwrap()
+            .get("occluders")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let o0 = occs[0].as_object().unwrap();
+        assert_eq!(o0.get("w").unwrap().as_f64(), Some(1204.0));
+        assert_eq!(o0.get("h").unwrap().as_f64(), Some(36.0));
     }
 }

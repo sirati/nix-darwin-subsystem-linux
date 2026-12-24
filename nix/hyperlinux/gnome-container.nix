@@ -376,6 +376,7 @@ let
       </policy>
       <policy user="root">
         <allow own="*"/>
+        <allow own="org.freedesktop.UDisks2"/>
         <allow own="org.freedesktop.GeoClue2"/>
         <allow own="org.freedesktop.login1"/>
         <allow own="org.freedesktop.locale1"/>

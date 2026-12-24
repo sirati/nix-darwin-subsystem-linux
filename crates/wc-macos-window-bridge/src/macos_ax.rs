@@ -3163,6 +3163,9 @@ mod macos_impl {
         fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> CFTypeRef;
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
         fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         fn CFRunLoopRun();
         fn CFRunLoopStop(rl: CFRunLoopRef);
@@ -3333,6 +3336,20 @@ mod macos_impl {
 
     fn dict_i32(dict: &CfDict, key: &str) -> Option<i32> {
         dict.integer(key)?.try_into().ok()
+    }
+
+    fn dict_f64(dict: &CfDict, key: &str) -> Option<f64> {
+        let k = cf_str(key).ok()?;
+        // SAFETY: `dict` is a live CFDictionary and `k` is a live CFString.
+        unsafe {
+            let v = CFDictionaryGetValue(dict.as_ptr(), k.as_ptr());
+            if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
+                return None;
+            }
+            let mut out = 0.0f64;
+            // kCFNumberFloat64Type = 6
+            (CFNumberGetValue(v, 6, (&raw mut out).cast::<c_void>()) != 0).then_some(out)
+        }
     }
 
     fn bundle_id_for_pid(pid: i32) -> Option<String> {
@@ -3736,6 +3753,16 @@ mod macos_impl {
                 });
             }
             "AXWindowCreated" => {
+                // Skip non-window auxiliary subroles (popovers, tooltips, Safari's internal
+                // AXUnknown helper windows) so they never spawn stray ghost proxy windows.
+                if let Some(subrole) = ax_copy_string(element, "AXSubrole")
+                    && !matches!(
+                        subrole.as_str(),
+                        "AXStandardWindow" | "AXDialog" | "AXSystemDialog" | "AXFloatingWindow"
+                    )
+                {
+                    return;
+                }
                 if let (Some(cg_window_id), Some(quartz_rect)) = (wid, ax_copy_rect(element)) {
                     let bundle_id = bundle_id_for_pid(pid).unwrap_or_default();
                     let title = ax_copy_string(element, "AXTitle")
@@ -4554,6 +4581,14 @@ mod macos_impl {
                     continue;
                 }
 
+                // Skip completely transparent (alpha == 0.0) auxiliary AppKit/Safari
+                // helper windows so they never spawn stray black proxy windows in KWin.
+                if let Some(alpha) = dict_f64(&dict, "kCGWindowAlpha")
+                    && alpha <= 0.0
+                {
+                    continue;
+                }
+
                 // SAFETY: The retained window dictionary owns the borrowed bounds value.
                 let bounds_dict = unsafe { CFDictionaryGetValue(dict.as_ptr(), kCGWindowBounds) };
                 let mut cg_rect = CGRect::default();
@@ -5001,6 +5036,14 @@ mod macos_impl {
                 if !is_candidate {
                     continue;
                 }
+                // Skip completely transparent (alpha == 0.0) auxiliary AppKit/Safari
+                // helper windows so they never spawn stray black proxy windows in KWin.
+                if let Some(alpha) = dict_f64(&dict, "kCGWindowAlpha")
+                    && alpha <= 0.0
+                {
+                    continue;
+                }
+
                 // SAFETY: The retained window dictionary owns the borrowed bounds value.
                 let bounds_dict = unsafe { CFDictionaryGetValue(dict.as_ptr(), kCGWindowBounds) };
                 let mut cg_rect = CGRect::default();

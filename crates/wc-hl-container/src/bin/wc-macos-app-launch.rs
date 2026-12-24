@@ -31,10 +31,143 @@ fn resolve_session_id(override_id: Option<&str>, env_id: Option<&str>) -> Option
         .map(str::to_string)
 }
 
+/// Returns `true` when `arg` begins with an RFC 3986 URI scheme (`<scheme>:`)
+/// other than `file:` (e.g. `mailto:`, `tel:`, `sms:`, `https:`, `http:`,
+/// `facetime:`, `webcal:`, `geo:`, `maps:`).
+fn is_non_file_uri(arg: &str) -> bool {
+    let Some((scheme, _rest)) = arg.split_once(':') else {
+        return false;
+    };
+    if scheme.is_empty() || scheme.len() > 64 || scheme.eq_ignore_ascii_case("file") {
+        return false;
+    }
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let b = ((hi << 4) | lo) as u8;
+            if b == 0 {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Translate a local `file://` URI (`file:///path` or `file://localhost/path`)
+/// into a POSIX path, percent-decoding UTF-8 bytes. Returns `None` for non-file
+/// URIs or non-local hostnames.
+fn decode_local_file_uri(arg: &str) -> Option<String> {
+    let prefix = arg.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let after_scheme = &arg[7..];
+    let raw_path = if after_scheme.starts_with('/') {
+        after_scheme
+    } else if after_scheme
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+    {
+        &after_scheme[9..]
+    } else {
+        return None;
+    };
+    percent_decode_utf8(raw_path).filter(|p| p.starts_with('/'))
+}
+
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Normalize arguments passed after `--` / `%U` before forwarding to macOS:
+/// - Drops empty/whitespace-only placeholders and unexpanded `%u`/`%U`/`%f`/`%F`.
+/// - Preserves non-file URIs (`mailto:`, `tel:`, `sms:`, `https:`, `webcal:`,
+///   `geo:`, etc.) verbatim without touching them as filesystem paths.
+/// - Converts local `file://` URIs into decoded POSIX paths.
+/// - Resolves existing relative filesystem paths against `cwd` when available,
+///   while leaving flags (`-...`) and non-existent opaque arguments untouched.
+fn normalize_launch_args(raw_args: Vec<String>, cwd: Option<&Path>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || matches!(trimmed, "%u" | "%U" | "%f" | "%F") {
+            continue;
+        }
+        if is_non_file_uri(&arg) {
+            out.push(arg);
+            continue;
+        }
+        if let Some(decoded) = decode_local_file_uri(&arg) {
+            out.push(decoded);
+            continue;
+        }
+        if !arg.starts_with('-')
+            && !arg.starts_with('/')
+            && let Some(base) = cwd
+        {
+            let candidate = base.join(&arg);
+            if candidate.exists() {
+                let resolved = std::fs::canonicalize(&candidate)
+                    .unwrap_or_else(|_| lexical_clean_path(&candidate));
+                out.push(resolved.to_string_lossy().into_owned());
+                continue;
+            }
+        }
+        out.push(arg);
+    }
+    out
+}
+
 /// Build `/usr/bin/open` arguments for launching a macOS `.app` bundle,
 /// propagating `WC_SESSION_ID` via `--env WC_SESSION_ID=<id>` when present.
+///
+/// URIs (`mailto:`, `tel:`, `https:`, etc.) and absolute paths are passed via
+/// `-- <targets...>` so LaunchServices delivers them through `application:openURLs:`;
+/// legacy relative/opaque arguments continue using `--args`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_macos_open_args(
+    app_path: &str,
+    session_id: Option<&str>,
+    app_args: &[String],
+) -> Vec<String> {
+    build_macos_open_args_with_bundle("", app_path, session_id, app_args)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_macos_open_args_with_bundle(
+    bundle_id: &str,
     app_path: &str,
     session_id: Option<&str>,
     app_args: &[String],
@@ -44,10 +177,22 @@ fn build_macos_open_args(
         out.push("--env".to_string());
         out.push(format!("{WC_SESSION_ID_ENV}={sid}"));
     }
-    out.push("-a".to_string());
-    out.push(app_path.to_string());
+    if !app_path.is_empty() {
+        out.push("-a".to_string());
+        out.push(app_path.to_string());
+    } else if !bundle_id.is_empty() {
+        out.push("-b".to_string());
+        out.push(bundle_id.to_string());
+    }
     if !app_args.is_empty() {
-        out.push("--args".to_string());
+        let pass_as_open_targets = app_args
+            .iter()
+            .any(|a| is_non_file_uri(a) || a.starts_with('/') || decode_local_file_uri(a).is_some());
+        if pass_as_open_targets {
+            out.push("--".to_string());
+        } else {
+            out.push("--args".to_string());
+        }
         out.extend(app_args.iter().cloned());
     }
     out
@@ -55,16 +200,22 @@ fn build_macos_open_args(
 
 #[cfg(target_os = "macos")]
 fn launch_via_macos_open(
+    bundle_id: &str,
     app_path: &str,
     session_id: Option<&str>,
     wayland_display: &str,
     app_args: &[String],
 ) -> std::io::Result<i32> {
     let mut cmd = std::process::Command::new("/usr/bin/open");
-    cmd.args(build_macos_open_args(app_path, session_id, app_args))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit());
+    cmd.args(build_macos_open_args_with_bundle(
+        bundle_id,
+        app_path,
+        session_id,
+        app_args,
+    ))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::inherit());
     if !wayland_display.is_empty() {
         cmd.env("WAYLAND_DISPLAY", wayland_display);
     }
@@ -206,11 +357,17 @@ fn parse_launch(mut args: impl Iterator<Item = String>) -> Result<Launch, &'stat
         }
     }
 
-    let Some(app_path) = app_path else {
-        eprintln!("wc-macos-app-launch: missing required --app-path");
-        usage();
+    let app_path = match app_path {
+        Some(p) => p,
+        None if direct && bundle_id.as_deref().is_some_and(|b| !b.is_empty()) => String::new(),
+        None => {
+            eprintln!("wc-macos-app-launch: missing required --app-path");
+            usage();
+        }
     };
     let mut bundle_id = bundle_id.unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
+    let app_args = normalize_launch_args(app_args, cwd.as_deref());
 
     // The existing protocol already carries both fields. Keep legacy
     // arguments opaque, including anything after the -- separator.
@@ -225,9 +382,6 @@ fn parse_launch(mut args: impl Iterator<Item = String>) -> Result<Launch, &'stat
             if app_path == "waycompose://webkit"
                 && bundle_id == "org.waycompose.safari-webkit" =>
         {
-            // Strip empty args produced by desktop launcher `%u` expansion so
-            // open_webkit defaults cleanly to its landing page instead of EINVAL.
-            app_args.retain(|a| !a.trim().is_empty());
             if app_args.len() > 1 {
                 return Err("invalid --mode or incompatible launch target");
             }
@@ -307,6 +461,7 @@ fn main() {
         #[cfg(target_os = "macos")]
         {
             match launch_via_macos_open(
+                &bundle_id,
                 &app_path,
                 session_id.as_deref(),
                 &wayland_display,
@@ -319,7 +474,12 @@ fn main() {
                     return;
                 }
                 Err(err) => {
-                    eprintln!("wc-macos-app-launch: failed to launch {app_path} via open: {err}");
+                    let target = if app_path.is_empty() {
+                        bundle_id.as_str()
+                    } else {
+                        app_path.as_str()
+                    };
+                    eprintln!("wc-macos-app-launch: failed to launch {target} via open: {err}");
                     std::process::exit(1);
                 }
             }
@@ -615,6 +775,117 @@ mod tests {
         )
         .unwrap();
         assert!(parsed.app_args.is_empty());
+    }
+
+    #[test]
+    fn preserves_url_schemes_verbatim_and_normalizes_file_uris_and_paths() {
+        let dir = make_temp_dir("uri-args");
+        let local_file = dir.join("notes.txt");
+        fs::write(&local_file, b"hello").unwrap();
+
+        let normalized = normalize_launch_args(
+            vec![
+                "".to_string(),
+                "   ".to_string(),
+                "%u".to_string(),
+                "%U".to_string(),
+                "mailto:user@example.com?subject=Hello%20World".to_string(),
+                "tel:+491234567".to_string(),
+                "sms:+15551234567".to_string(),
+                "facetime:alice@icloud.com".to_string(),
+                "https://example.com/path?a=1&b=2#top".to_string(),
+                "webcal://calendar.example.com/feed.ics".to_string(),
+                "geo:52.5200,13.4050".to_string(),
+                "file:///Users/alice/My%20Report%20%C3%BC.pdf".to_string(),
+                "file://localhost/tmp/test%20file.txt".to_string(),
+                "notes.txt".to_string(),
+            ],
+            Some(&dir),
+        );
+
+        let expected_local = fs::canonicalize(&local_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            normalized,
+            vec![
+                "mailto:user@example.com?subject=Hello%20World",
+                "tel:+491234567",
+                "sms:+15551234567",
+                "facetime:alice@icloud.com",
+                "https://example.com/path?a=1&b=2#top",
+                "webcal://calendar.example.com/feed.ics",
+                "geo:52.5200,13.4050",
+                "/Users/alice/My Report ü.pdf",
+                "/tmp/test file.txt",
+                expected_local.as_str(),
+            ]
+        );
+
+        // Parse through CLI entrypoint and verify URIs survive intact.
+        let mail = parse_launch(
+            [
+                "--bundle-id",
+                "com.apple.mail",
+                "--app-path",
+                "/System/Applications/Mail.app",
+                "--",
+                "mailto:user@example.com",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(mail.app_args, vec!["mailto:user@example.com"]);
+
+        let phone = parse_launch(
+            [
+                "--bundle-id",
+                "com.apple.FaceTime",
+                "--app-path",
+                "/System/Applications/FaceTime.app",
+                "--",
+                "tel:+491234567",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(phone.app_args, vec!["tel:+491234567"]);
+
+        // Direct macOS /usr/bin/open passes URIs after `--` (never `--args`) and supports `-b`.
+        assert_eq!(
+            build_macos_open_args(
+                "/System/Applications/Mail.app",
+                None,
+                &["mailto:user@example.com".to_string()],
+            ),
+            vec![
+                "-a",
+                "/System/Applications/Mail.app",
+                "--",
+                "mailto:user@example.com",
+            ]
+        );
+        assert_eq!(
+            build_macos_open_args_with_bundle(
+                "com.apple.FaceTime",
+                "",
+                Some("sess-7"),
+                &["tel:+491234567".to_string()],
+            ),
+            vec![
+                "--env",
+                "WC_SESSION_ID=sess-7",
+                "-b",
+                "com.apple.FaceTime",
+                "--",
+                "tel:+491234567",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

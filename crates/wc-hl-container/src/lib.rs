@@ -42,6 +42,7 @@ pub mod hw_locale_timedate;
 pub mod hw_location;
 pub mod hw_print;
 pub mod hw_sidecar;
+pub mod hw_udisks;
 pub mod hw_wifi;
 pub mod kms_presenter;
 pub mod linux_to_mac_apps;

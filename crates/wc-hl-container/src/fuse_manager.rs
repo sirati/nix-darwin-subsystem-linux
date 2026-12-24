@@ -1204,20 +1204,25 @@ impl FuseBrokerServer {
             .spawn(move || {
                 while !accept_stop.load(Ordering::Acquire) {
                     let mut entries = [wc_unix_ipc::PollEntry::new(listener.as_fd(), libc::POLLIN)];
-                    match wc_unix_ipc::poll_fds(&mut entries, 250) {
+                    match wc_unix_ipc::poll_fds(&mut entries, -1) {
                         Ok(0) => continue,
-                        Ok(_) => loop {
-                            match listener.accept() {
-                                Ok((stream, _)) => {
-                                    let st = Arc::clone(&accept_state);
-                                    let _ = thread::Builder::new()
-                                        .name("wc-fuse-client".into())
-                                        .spawn(move || handle_client(stream, st, expected_uid));
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(_) => break,
+                        Ok(_) => {
+                            if accept_stop.load(Ordering::Acquire) {
+                                break;
                             }
-                        },
+                            loop {
+                                match listener.accept() {
+                                    Ok((stream, _)) => {
+                                        let st = Arc::clone(&accept_state);
+                                        let _ = thread::Builder::new()
+                                            .name("wc-fuse-client".into())
+                                            .spawn(move || handle_client(stream, st, expected_uid));
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }

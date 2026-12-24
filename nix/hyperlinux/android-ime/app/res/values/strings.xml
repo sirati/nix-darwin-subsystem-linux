@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Waycompose IME</string>
+    <string name="ime_label">Waycompose Host IME</string>
+    <string name="subtype_label">Host Input Method</string>
+</resources>

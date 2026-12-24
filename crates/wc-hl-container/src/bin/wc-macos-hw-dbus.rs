@@ -7,6 +7,8 @@
 //! `NameOwnerChanged` disconnect tracking for `net.reactivated.Fprint` and
 //! `org.freedesktop.GeoClue2`.
 use std::collections::VecDeque;
+#[cfg(any(target_os = "macos", test))]
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -14,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(any(target_os = "macos", test))]
+use wc_hl_container::{client::ContainerClient, macos_apps, ns};
 use wc_hl_container::{
     hw_bluetooth as bt, hw_brightness as br, hw_dictation as dictation, hw_fingerprint as fp,
     hw_locale_timedate as lt, hw_location as loc, hw_print as print, hw_sidecar as sidecar,
-    hw_wifi as nm,
+    hw_udisks as udisks, hw_wifi as nm,
 };
 use wc_unix_ipc::{PollEntry, poll_fds};
 
@@ -28,9 +32,6 @@ const UPOWER_DISPLAY_DEVICE_PATH: &str = "/org/freedesktop/UPower/devices/Displa
 const UPOWER_DEVICE_IFACE: &str = "org.freedesktop.UPower.Device";
 const UPOWER_KBD_BACKLIGHT_PATH: &str = "/org/freedesktop/UPower/KbdBacklight";
 const UPOWER_KBD_BACKLIGHT_IFACE: &str = "org.freedesktop.UPower.KbdBacklight";
-
-const UDISKS2_SERVICE: &str = "org.freedesktop.UDisks2";
-const UDISKS2_PATH: &str = "/org/freedesktop/UDisks2";
 
 const MACHINE_ID_STUB: &str = "0123456789abcdef0123456789abcdef";
 
@@ -265,34 +266,6 @@ const UPOWER_DEVICE_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesk
     <property type="u" name="WarningLevel" access="read"/>
     <property type="u" name="BatteryLevel" access="read"/>
     <property type="s" name="IconName" access="read"/>
-  </interface>
-</node>
-"#;
-
-const UDISKS2_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
-<node>
-  <interface name="org.freedesktop.DBus.Peer">
-    <method name="Ping"/>
-    <method name="GetMachineId">
-      <arg type="s" name="machine_uuid" direction="out"/>
-    </method>
-  </interface>
-  <interface name="org.freedesktop.DBus.Introspectable">
-    <method name="Introspect">
-      <arg type="s" name="xml_data" direction="out"/>
-    </method>
-  </interface>
-  <interface name="org.freedesktop.DBus.Properties">
-    <method name="GetAll">
-      <arg type="s" name="interface_name" direction="in"/>
-      <arg type="a{sv}" name="properties" direction="out"/>
-    </method>
-  </interface>
-  <interface name="org.freedesktop.DBus.ObjectManager">
-    <method name="GetManagedObjects">
-      <arg type="a{oa{sa{sv}}}" name="object_paths_interfaces_and_properties" direction="out"/>
-    </method>
   </interface>
 </node>
 "#;
@@ -625,79 +598,147 @@ impl<H: br::AppleHardwareBackend> UpowerStubService<H> {
     }
 }
 
-struct Udisks2StubService {
-    next_serial: u32,
+#[cfg(any(target_os = "macos", test))]
+fn should_skip_macos_app_bundle(bundle_id: &str) -> bool {
+    let lower = bundle_id.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with("org.waycompose.")
+        || lower.starts_with("com.waycompose.")
 }
 
-impl Udisks2StubService {
-    fn new() -> Self {
-        Self { next_serial: 1 }
+#[cfg(any(target_os = "macos", test))]
+fn ensure_user_app_slice(client: &mut ContainerClient, uid: u32) -> String {
+    let user_slice = "/user.slice".to_string();
+    let uid_slice = format!("{user_slice}/user-{uid}.slice");
+    let user_svc = format!("{uid_slice}/user@{uid}.service");
+    let app_slice = format!("{user_svc}/app.slice");
+    for dir in [&user_slice, &uid_slice, &user_svc, &app_slice] {
+        let _ = client.cgroup_mkdir(dir);
     }
+    app_slice
+}
 
-    fn alloc_serial(&mut self) -> u32 {
-        let s = self.next_serial;
-        self.next_serial = self.next_serial.wrapping_add(1).max(1);
-        s
+#[cfg(any(target_os = "macos", test))]
+fn sync_macos_app_cgroup_add(
+    client: &mut ContainerClient,
+    uid: u32,
+    host_pid: i32,
+    bundle_id: &str,
+    tracked: &mut BTreeMap<i32, String>,
+) {
+    if host_pid <= 0 || should_skip_macos_app_bundle(bundle_id) {
+        return;
     }
-
-    fn handle_raw(&mut self, raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        let msg = nm::DbusMessage::decode(raw)?;
-        if msg.msg_type != nm::MSG_TYPE_METHOD_CALL {
-            return Ok(Vec::new());
-        }
-        let path = msg.path.as_deref().unwrap_or("");
-        let iface = msg.interface.as_deref().unwrap_or("");
-        let member = msg.member.as_deref().unwrap_or("");
-        let serial = self.alloc_serial();
-        let dest = msg.sender.as_deref();
-
-        let reply = match (iface, member) {
-            (nm::DBUS_PEER_IFACE, "Ping") => {
-                dbus_method_return(serial, msg.serial, dest, None, Vec::new())
-            }
-            (nm::DBUS_PEER_IFACE, "GetMachineId") => {
-                let mut w = nm::DbusWriter::new_le();
-                w.put_str(MACHINE_ID_STUB);
-                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
-            }
-            (nm::DBUS_INTROSPECT_IFACE, "Introspect") => {
-                let xml = match path {
-                    UDISKS2_PATH => UDISKS2_INTROSPECT_XML,
-                    "/" => "<node><node name=\"org\"/></node>\n",
-                    "/org" => "<node><node name=\"freedesktop\"/></node>\n",
-                    "/org/freedesktop" => "<node><node name=\"UDisks2\"/></node>\n",
-                    _ => "<node/>\n",
-                };
-                let mut w = nm::DbusWriter::new_le();
-                w.put_str(xml);
-                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
-            }
-            (bt::DBUS_OBJMGR_IFACE, "GetManagedObjects") if path == UDISKS2_PATH || path == "/" => {
-                let mut w = nm::DbusWriter::new_le();
-                w.put_array(8, |_| {});
-                dbus_method_return(
-                    serial,
-                    msg.serial,
-                    dest,
-                    Some("a{oa{sa{sv}}}"),
-                    w.finish(),
-                )
-            }
-            (nm::DBUS_PROPS_IFACE, "GetAll") => {
-                let mut w = nm::DbusWriter::new_le();
-                w.put_array(8, |_| {});
-                dbus_method_return(serial, msg.serial, dest, Some("a{sv}"), w.finish())
-            }
-            _ => dbus_error_reply(
-                serial,
-                msg.serial,
-                dest,
-                "org.freedesktop.DBus.Error.UnknownMethod",
-                &format!("unknown method {iface}.{member} on {path}"),
-            ),
-        };
-        Ok(vec![reply.encode()])
+    let Some(vpid) = ns::MACOS_PROC_VPID_BASE.checked_add(host_pid) else {
+        return;
+    };
+    let app_slice = ensure_user_app_slice(client, uid);
+    let sanitized = macos_apps::sanitize_bundle_id(bundle_id);
+    let scope = ns::macos_app_scope_name(&sanitized, host_pid);
+    let scope_path = format!("{app_slice}/{scope}");
+    if tracked.get(&host_pid).map(String::as_str) == Some(scope_path.as_str()) {
+        return;
     }
+    let _ = client.cgroup_mkdir(&scope_path);
+    let procs_file = format!("{scope_path}/cgroup.procs");
+    let payload = format!("{vpid}\n");
+    if client.cgroup_write(1, &procs_file, payload.as_bytes()).is_ok() {
+        tracked.insert(host_pid, scope_path);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sync_macos_app_cgroup_remove(
+    client: &mut ContainerClient,
+    host_pid: i32,
+    tracked: &mut BTreeMap<i32, String>,
+) {
+    let Some(scope_path) = tracked.remove(&host_pid) else {
+        return;
+    };
+    if let Some(vpid) = ns::MACOS_PROC_VPID_BASE.checked_add(host_pid) {
+        let payload = format!("{vpid}\n");
+        let _ = client.cgroup_write(1, "/cgroup.procs", payload.as_bytes());
+    }
+    let _ = client.cgroup_rmdir(&scope_path);
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_apps_cgroup_sync(
+    container_socket: PathBuf,
+    sidecar_client: Arc<sidecar::HwSidecarClient>,
+) {
+    let _ = thread::Builder::new()
+        .name("wc-macos-apps-cgroup-sync".to_string())
+        .spawn(move || {
+            // SAFETY: `getuid()` has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            let mut client = None;
+            for _ in 0..100 {
+                if let Ok(c) = ContainerClient::connect(&container_socket) {
+                    client = Some(c);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            let Some(mut client) = client else {
+                return;
+            };
+            let mut tracked: BTreeMap<i32, String> = BTreeMap::new();
+            let _ = ensure_user_app_slice(&mut client, uid);
+
+            // Wait briefly for the TCC/AppKit sidecar to become ready, then
+            // subscribe purely event-driven (0% idle CPU on rx.recv()).
+            let (tx, rx) = mpsc::channel::<sidecar::AxStreamEvent>();
+            let mut _guard = None;
+            for _ in 0..30 {
+                if let Ok(g) = sidecar_client.subscribe_ax(tx.clone()) {
+                    _guard = Some(g);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+
+            if let Ok(apps) = sidecar_client.ax_list_running_apps() {
+                for app in apps {
+                    sync_macos_app_cgroup_add(
+                        &mut client,
+                        uid,
+                        app.pid,
+                        &app.bundle_id,
+                        &mut tracked,
+                    );
+                }
+            }
+
+            if _guard.is_none() {
+                return;
+            }
+            while let Ok(ev) = rx.recv() {
+                match ev {
+                    sidecar::AxStreamEvent::AppLaunched {
+                        host_pid,
+                        bundle_id,
+                    }
+                    | sidecar::AxStreamEvent::AppActivated {
+                        host_pid,
+                        bundle_id,
+                    } => {
+                        sync_macos_app_cgroup_add(
+                            &mut client,
+                            uid,
+                            host_pid,
+                            &bundle_id,
+                            &mut tracked,
+                        );
+                    }
+                    sidecar::AxStreamEvent::AppTerminated { host_pid, .. } => {
+                        sync_macos_app_cgroup_remove(&mut client, host_pid, &mut tracked);
+                    }
+                    _ => {}
+                }
+            }
+        });
 }
 
 fn frame(mut socket: &UnixStream) -> io::Result<Vec<u8>> {
@@ -1058,7 +1099,7 @@ fn serve_with_locale_timedate<
     let mut login1: Option<br::BrightnessService<D, S>> = None;
     let mut login1_mirror: Option<br::sleep::Login1InhibitMirror<S>> = None;
     let mut upower: Option<UpowerStubService<H>> = None;
-    let mut udisks2: Option<Udisks2StubService> = None;
+    let mut udisks2: Option<udisks::Udisks2Service<udisks::HostUdisks2Backend>> = None;
     let mut hardware_svc: Option<br::HardwareDisplayService<H>> = None;
     let mut locale1: Option<lt::Locale1Service> = None;
     let mut timedate1: Option<lt::Timedate1Service> = None;
@@ -1167,7 +1208,9 @@ fn serve_with_locale_timedate<
     }
 
     if let Some(sock) = udisks2_sock {
-        udisks2 = Some(Udisks2StubService::new());
+        udisks2 = Some(udisks::Udisks2Service::new(Arc::new(
+            udisks::HostUdisks2Backend::new(),
+        )));
         active_sockets.push((ServiceSlot::Udisks2, sock));
     }
 
@@ -1511,6 +1554,7 @@ enum CliMode {
         dictation_host_endpoint: Option<PathBuf>,
         dictation_session_bus: Option<PathBuf>,
         dictation_focus_socket: Option<PathBuf>,
+        container_socket: Option<PathBuf>,
         no_login1: bool,
         upower_stub: bool,
     },
@@ -1519,7 +1563,7 @@ enum CliMode {
     },
 }
 
-const USAGE: &str = "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH] [--cups-socket PATH] [--dictation-endpoint DIR] [--dictation-host-endpoint PATH] [--dictation-session-bus PATH] [--dictation-focus-socket PATH] [--no-login1] [--upower-stub | --no-upower-stub]\n       wc-macos-hw-dbus --print-dialog PATH";
+const USAGE: &str = "usage: wc-macos-hw-dbus --system-bus PATH [--hw-helper-socket PATH] [--cups-socket PATH] [--dictation-endpoint DIR] [--dictation-host-endpoint PATH] [--dictation-session-bus PATH] [--dictation-focus-socket PATH] [--container-socket PATH] [--no-login1] [--upower-stub | --no-upower-stub]\n       wc-macos-hw-dbus --print-dialog PATH";
 
 fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let mut system_bus: Option<PathBuf> = None;
@@ -1529,6 +1573,7 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
     let mut dictation_host_endpoint: Option<PathBuf> = None;
     let mut dictation_session_bus: Option<PathBuf> = None;
     let mut dictation_focus_socket: Option<PathBuf> = None;
+    let mut container_socket: Option<PathBuf> = None;
     let mut print_dialog: Option<PathBuf> = None;
     let mut no_login1 = false;
     let mut upower_stub_override: Option<bool> = None;
@@ -1555,6 +1600,9 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
         } else if args[i] == "--dictation-focus-socket" && i + 1 < args.len() {
             dictation_focus_socket = Some(PathBuf::from(&args[i + 1]));
             i += 2;
+        } else if args[i] == "--container-socket" && i + 1 < args.len() {
+            container_socket = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
         } else if args[i] == "--no-login1" {
             no_login1 = true;
             i += 1;
@@ -1579,6 +1627,7 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
             || dictation_host_endpoint.is_some()
             || dictation_session_bus.is_some()
             || dictation_focus_socket.is_some()
+            || container_socket.is_some()
             || no_login1
             || upower_stub_override.is_some()
         {
@@ -1598,6 +1647,7 @@ fn parse_args_from(args: &[std::ffi::OsString]) -> io::Result<CliMode> {
         dictation_host_endpoint,
         dictation_session_bus,
         dictation_focus_socket,
+        container_socket,
         no_login1,
         upower_stub,
     })
@@ -1617,6 +1667,7 @@ fn main() -> io::Result<()> {
         dictation_host_endpoint,
         dictation_session_bus,
         dictation_focus_socket,
+        container_socket,
         no_login1,
         upower_stub,
     ) = match parse_args()? {
@@ -1642,6 +1693,7 @@ fn main() -> io::Result<()> {
             dictation_host_endpoint,
             dictation_session_bus,
             dictation_focus_socket,
+            container_socket,
             no_login1,
             upower_stub,
         } => (
@@ -1652,6 +1704,7 @@ fn main() -> io::Result<()> {
             dictation_host_endpoint,
             dictation_session_bus,
             dictation_focus_socket,
+            container_socket,
             no_login1,
             upower_stub,
         ),
@@ -1822,6 +1875,13 @@ fn main() -> io::Result<()> {
         bt_base,
         Arc::clone(&sidecar_client),
     ));
+    #[cfg(target_os = "macos")]
+    if let Some(container_sock) = container_socket {
+        spawn_macos_apps_cgroup_sync(container_sock, Arc::clone(&sidecar_client));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = container_socket;
+
     let location = Arc::new(sidecar::SidecarLocationBackend::new(
         loc_base,
         sidecar_client,
@@ -1915,12 +1975,12 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
-    let udisks2_sock = match register(path, UDISKS2_SERVICE) {
+    let udisks2_sock = match register(path, udisks::UDISKS2_SERVICE) {
         Ok(s) => Some(s),
         Err(err) => {
             eprintln!(
                 "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
-                UDISKS2_SERVICE
+                udisks::UDISKS2_SERVICE
             );
             None
         }
@@ -2565,6 +2625,8 @@ mod tests {
                 "/run/dbus/system_bus_socket",
                 "--cups-socket",
                 "/run/cups/cups.sock",
+                "--container-socket",
+                "/run/user/501/wc-hl-desktop.mgr.sock",
             ]))
             .unwrap(),
             CliMode::Serve {
@@ -2575,6 +2637,7 @@ mod tests {
                 dictation_host_endpoint: None,
                 dictation_session_bus: None,
                 dictation_focus_socket: None,
+                container_socket: Some(PathBuf::from("/run/user/501/wc-hl-desktop.mgr.sock")),
                 no_login1: false,
                 upower_stub: true,
             }
@@ -2604,6 +2667,7 @@ mod tests {
                 )),
                 dictation_session_bus: Some(PathBuf::from("/run/user/1000/bus")),
                 dictation_focus_socket: Some(PathBuf::from("/run/user/1000/dictation-focus.sock")),
+                container_socket: None,
                 no_login1: false,
                 upower_stub: true,
             }
@@ -2624,6 +2688,7 @@ mod tests {
                 dictation_host_endpoint: None,
                 dictation_session_bus: None,
                 dictation_focus_socket: None,
+                container_socket: None,
                 no_login1: true,
                 upower_stub: false,
             }
@@ -2645,6 +2710,7 @@ mod tests {
                 dictation_host_endpoint: None,
                 dictation_session_bus: None,
                 dictation_focus_socket: None,
+                container_socket: None,
                 no_login1: true,
                 upower_stub: true,
             }
@@ -2665,6 +2731,7 @@ mod tests {
                 dictation_host_endpoint: None,
                 dictation_session_bus: None,
                 dictation_focus_socket: None,
+                container_socket: None,
                 no_login1: false,
                 upower_stub: false,
             }
@@ -2945,7 +3012,7 @@ mod tests {
 
         let udisks_call = nm::DbusMessage::method_call(
             4,
-            UDISKS2_PATH,
+            udisks::UDISKS2_PATH,
             bt::DBUS_OBJMGR_IFACE,
             "GetManagedObjects",
             None,
@@ -2955,9 +3022,8 @@ mod tests {
         let udisks_reply = nm::DbusMessage::decode(&frame(&udisks2_client)?)?;
         assert_eq!(udisks_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
         assert_eq!(udisks_reply.signature.as_deref(), Some("a{oa{sa{sv}}}"));
-        assert_eq!(
-            nm::DbusReader::new(&udisks_reply.body, udisks_reply.endian).get_u32()?,
-            0
+        assert!(
+            nm::DbusReader::new(&udisks_reply.body, udisks_reply.endian).get_u32()? > 0
         );
 
         drop(udisks2_client);
@@ -3222,5 +3288,102 @@ mod tests {
         drop(locale_client);
         drop(td_client);
         worker.join().unwrap()
+    }
+
+    #[test]
+    fn serve_dispatches_udisks2_managed_objects_and_properties() -> io::Result<()> {
+        let (mut udisks_client, udisks_server) = UnixStream::pair()?;
+        udisks_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+
+        let worker = thread::spawn(move || {
+            serve(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(udisks_server),
+                None,
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
+            )
+        });
+
+        let call = nm::DbusMessage::method_call(
+            1,
+            udisks::UDISKS2_PATH,
+            bt::DBUS_OBJMGR_IFACE,
+            "GetManagedObjects",
+            None,
+            Vec::new(),
+        );
+        udisks_client.write_all(&call.encode())?;
+        let reply = nm::DbusMessage::decode(&frame(&udisks_client)?)?;
+        assert_eq!(reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(reply.signature.as_deref(), Some("a{oa{sa{sv}}}"));
+        for needle in [
+            udisks::DEFAULT_DRIVE_PATH,
+            udisks::DEFAULT_BLOCK_PATH,
+            "Apple Fabric SSD",
+            "Macintosh HD",
+            "/dev/disk0s1\0",
+        ] {
+            assert!(
+                reply
+                    .body
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes()),
+                "UDisks2 GetManagedObjects missing {needle:?}"
+            );
+        }
+
+        drop(udisks_client);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn macos_app_cgroup_sync_creates_and_removes_app_slice_scopes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wc-hw-dbus-macapps-cg-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let daemon = wc_hl_container::daemon::ContainerDaemon::spawn(
+            "macapps-sync".to_string(),
+            tmp.clone(),
+        )
+        .unwrap();
+        // SAFETY: `getuid()` has no preconditions.
+        let uid = unsafe { libc::getuid() };
+
+        let mut client = ContainerClient::connect(&tmp).unwrap();
+        let mut tracked = BTreeMap::new();
+
+        // Waycompose helper bundles are filtered out.
+        sync_macos_app_cgroup_add(&mut client, uid, 111, "org.waycompose.hardware-helper", &mut tracked);
+        assert!(tracked.is_empty());
+
+        // Regular macOS app creates scope under app.slice and populates /proc/<900000+pid>.
+        sync_macos_app_cgroup_add(&mut client, uid, 4242, "com.apple.Safari", &mut tracked);
+        assert_eq!(tracked.len(), 1);
+        let vpid = ns::MACOS_PROC_VPID_BASE + 4242;
+        let cg = String::from_utf8(client.proc_read(1, &format!("/proc/{vpid}/cgroup")).unwrap())
+            .unwrap();
+        assert!(cg.contains("app-macos-macos\\x2dcom.apple.Safari-4242.scope"));
+
+        sync_macos_app_cgroup_remove(&mut client, 4242, &mut tracked);
+        assert!(tracked.is_empty());
+        assert!(client.proc_read(1, &format!("/proc/{vpid}/cgroup")).is_err());
+
+        drop(client);
+        drop(daemon);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

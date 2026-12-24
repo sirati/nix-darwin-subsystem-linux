@@ -572,6 +572,7 @@ static int is_container_proc_path(const char *path) {
         strcmp(rest, "cgroups") == 0 ||
         strcmp(rest, "cmdline") == 0 ||
         strcmp(rest, "mounts") == 0 ||
+        strcmp(rest, "diskstats") == 0 ||
         strcmp(rest, "sys/kernel/random/boot_id") == 0 ||
         strcmp(rest, "sys/kernel/pid_max") == 0 ||
         strcmp(rest, "sys/fs/nr_open") == 0 ||
@@ -1383,6 +1384,83 @@ static int parse_backlight_u32(const uint8_t *buf, size_t len, uint32_t *out) {
     return 0;
 }
 
+/* =========================================================================
+ * Virtual DRM GPU sysfs (/sys/class/drm/card0/device/*) -> wc-hl-manager
+ * Exposed ONLY when the virtual GPU is attached (SV_SOCKET / SV_DRM_NODE).
+ * ========================================================================= */
+
+static int drm_gpu_attached(void) {
+    const char *sv_sock = getenv("SV_SOCKET");
+    if (sv_sock && sv_sock[0] != '\0') return 1;
+    const char *sv_drm = getenv("SV_DRM_NODE");
+    if (sv_drm && sv_drm[0] != '\0') return 1;
+    return 0;
+}
+
+static int drm_sysfs_classify_path(const char *norm) {
+    if (!norm || !g_active || !drm_gpu_attached()) return 0;
+    const char *leaf = NULL;
+    if (strncmp(norm, "/sys/class/drm/card0/device/", 28) == 0) {
+        leaf = norm + 28;
+    } else if (strncmp(norm, "/sys/devices/pci0000:00/0000:00:02.0/", 37) == 0) {
+        leaf = norm + 37;
+    } else {
+        return 0;
+    }
+    if (strcmp(leaf, "gpu_busy_percent") == 0) return 1;
+    if (strcmp(leaf, "mem_info_vram_used") == 0) return 2;
+    if (strcmp(leaf, "mem_info_vram_total") == 0) return 3;
+    if (strcmp(leaf, "product_name") == 0) return 4;
+    return 0;
+}
+
+static int drm_sysfs_vfs_stat(const char *norm, struct stat *st) {
+    int kind = drm_sysfs_classify_path(norm);
+    if (kind == 0) return -2;
+    uint8_t buf[256];
+    size_t len = 0;
+    int32_t rc = wc_hl_proc_read(g_vpid, norm, buf, sizeof(buf), &len);
+    if (rc < 0) {
+        errno = -rc;
+        return -1;
+    }
+    memset(st, 0, sizeof(*st));
+    st->st_ino = 0x53000100ULL + (uint64_t)kind;
+    st->st_dev = (dev_t)3;
+    st->st_mode = S_IFREG | 0444;
+    st->st_size = (off_t)len;
+    st->st_nlink = 1;
+    return 0;
+}
+
+static int64_t drm_sysfs_vfs_open(const char *norm, int linux_flags) {
+    int kind = drm_sysfs_classify_path(norm);
+    if (kind == 0) return INT64_MIN;
+    if (linux_flags & LINUX_O_DIRECTORY) return -LINUX_ENOTDIR;
+    if (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) return -LINUX_EACCES;
+    uint8_t buf[256];
+    size_t len = 0;
+    int32_t rc = wc_hl_proc_read(g_vpid, norm, buf, sizeof(buf), &len);
+    if (rc < 0) return host_err_to_linux(rc);
+    if (len > sizeof(buf)) len = sizeof(buf);
+    int host = make_synthetic_fd(buf, len);
+    if (host < 0) return linux_errno();
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { close(host); return -LINUX_ENOMEM; }
+    cf->is_dir = 0;
+    cf->is_sysfs = 1;
+    cf->file_size = len;
+    cf->ino = 0x53000100ULL + (uint64_t)kind;
+    snprintf(cf->path, sizeof(cf->path), "%s", norm);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, get_container_file_ops(),
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = linux_flags;
+    return gfd;
+}
+
 /* Normalize /proc paths: collapse duplicate slashes, strip trailing '/' and '/.'. */
 static int normalize_proc_path(const char *path, char *out, size_t cap) {
     if (!path || path[0] != '/' || cap < 2) return 0;
@@ -1890,7 +1968,8 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
             hl_vfs_cwd_copy(cwd, sizeof(cwd));
             if (cwd[0] == '/' &&
                 join_normalize_guest_path(cwd, rel_path, candidate, sizeof(candidate)) &&
-                backlight_classify_path(candidate) != 0) {
+                (backlight_classify_path(candidate) != 0 ||
+                 drm_sysfs_classify_path(candidate) != 0)) {
                 if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
                     return 1;
                 }
@@ -1929,7 +2008,8 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
         if (fcntl(ref.host_fd, F_GETPATH, hpath) == 0 &&
             hl_vfs_host_to_guest(hpath, base_gpath, sizeof(base_gpath)) == 0 &&
             join_normalize_guest_path(base_gpath, rel_path, candidate, sizeof(candidate)) &&
-            backlight_classify_path(candidate) != 0) {
+            (backlight_classify_path(candidate) != 0 ||
+             drm_sysfs_classify_path(candidate) != 0)) {
             if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
                 hit = 1;
             }
@@ -1997,6 +2077,10 @@ int hl_container_stat(const char *path, struct stat *st) {
     {
         int brc = backlight_vfs_stat(norm, st);
         if (brc != -2) return brc;
+    }
+    {
+        int drc = drm_sysfs_vfs_stat(norm, st);
+        if (drc != -2) return drc;
     }
     {
         int nrc = net_vfs_stat(norm, st);
@@ -2749,6 +2833,10 @@ int64_t hl_container_open(const char *path, int linux_flags) {
     {
         int64_t bl_fd = backlight_vfs_open(norm, linux_flags);
         if (bl_fd != INT64_MIN) return bl_fd;
+    }
+    {
+        int64_t drm_fd = drm_sysfs_vfs_open(norm, linux_flags);
+        if (drm_fd != INT64_MIN) return drm_fd;
     }
     {
         int64_t net_fd = net_vfs_open(norm, linux_flags);

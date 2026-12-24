@@ -4,7 +4,10 @@
 { pkgs, guest, guestApps, native, hl, hlContainerTools, gpuFixtureTools,
   kosmickrisp, compositor, sessionServices, guestIcd, guestMesa, androidVulkanHal, androidGrallocHal,
   guestFontsConf, waylandGpuClients, waylandGpuController, guestMacosAppLaunch,
-  arm32Qemu ? import ./arm32-exec.nix { inherit pkgs; } }:
+  arm32Qemu ? import ./arm32-exec.nix { inherit pkgs; },
+  appleGpuKsystemstats ? import ./apple-gpu-ksystemstats { inherit pkgs guest guestApps; },
+  kdeHardwareKcm ? import ./kde-hardware-kcm { inherit pkgs guest guestApps; },
+  androidIme ? null }:
 let
   lib = pkgs.lib;
 
@@ -141,6 +144,7 @@ let
     "${guestApps.kdePackages.plasma-workspace}/bin/plasmashell"
     "${guestApps.kdePackages.powerdevil}/libexec/org_kde_powerdevil"
     "${guestApps.kdePackages.kservice}/bin/kbuildsycoca6"
+    "${guestApps.kdePackages.ksystemstats}/bin/ksystemstats"
   ];
 
   plasmaEnv = pkgs.runCommand "waycompose-plasma-env" { preferLocalBuild = true; } ''
@@ -222,7 +226,15 @@ let
       icon_dirs+=("$d")
     }
 
-    # 1. Explicit desktop packages (preserve priority order).
+    # 1. Explicit desktop packages (preserve priority order; place generic DRM
+    # sysfs GPU ksystemstats plugin first so it registers before upstream gpu).
+    ${lib.optionalString (appleGpuKsystemstats != null) ''
+    add_plugin_path "${appleGpuKsystemstats}/lib/qt-6/plugins"
+    ''}
+    ${lib.optionalString (kdeHardwareKcm != null) ''
+    add_plugin_path "${kdeHardwareKcm}/lib/qt-6/plugins"
+    add_data_dir "${kdeHardwareKcm}/share"
+    ''}
     for pkg in ${lib.concatMapStringsSep " " (p: lib.escapeShellArg "${p}") plasmaDesktopPackages}; do
       add_data_dir "$pkg/share"
       add_config_dir "$pkg/etc/xdg"
@@ -929,11 +941,8 @@ let
     exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/hw-settings/waycompose-macos-hw-settings.py "$@"
     EOF
     chmod +x "$out/usr/bin/waycompose-macos-hw-settings"
-    # Official Plasma 6 System Settings external module (unmodified systemsettings).
-    cp ${../../crates/wc-hl-container/assets/waycompose-hw-settings/kcm_waycompose_macos/kcm_waycompose_macos.desktop} \
-      "$out/usr/share/waycompose/plasma/systemsettings/externalmodules/kcm_waycompose_macos.desktop"
-    cp ${../../crates/wc-hl-container/assets/waycompose-hw-settings/kcm_waycompose_macos/kcm_waycompose_macos.desktop} \
-      "$out/usr/share/plasma/systemsettings/externalmodules/kcm_waycompose_macos.desktop"
+    # Native inline Plasma 6 KQuickConfigModule (`kcm_waycompose_hardware.so`) is
+    # registered via QT_PLUGIN_PATH + XDG_DATA_DIRS (no externalmodules popup).
     cat > "$out/usr/share/waycompose/applications/waycompose-macos-hw-settings.desktop" <<'EOF'
     [Desktop Entry]
     Type=Application
@@ -1228,6 +1237,7 @@ let
     PLASMASHELL_BIN="$(resolve_unwrapped "${guestApps.kdePackages.plasma-workspace}/bin/plasmashell")"
     POWERDEVIL_BIN="$(resolve_unwrapped "${guestApps.kdePackages.powerdevil}/libexec/org_kde_powerdevil")"
     KBUILDSYCOCA_BIN="$(resolve_unwrapped "${guestApps.kdePackages.kservice}/bin/kbuildsycoca6")"
+    KSYSTEMSTATS_BIN="$(resolve_unwrapped "${guestApps.kdePackages.ksystemstats}/bin/ksystemstats")"
 
     cat > "$out/usr/bin/wc-logind-session.mjs" <<'EOF'
     import Gio from 'gi://Gio';
@@ -1922,12 +1932,18 @@ let
     RestartSec=1s
     TimeoutStopSec=5s
     EOF
-    for unit in xdg-permission-store.service plasma-ksystemstats.service app-org.kde.spectacle.service; do
+    for unit in xdg-permission-store.service app-org.kde.spectacle.service; do
       cat > "$out/etc/systemd/user/$unit.d/waycompose.conf" <<'EOF'
     [Service]
     TimeoutStopSec=5s
     EOF
     done
+    cat > "$out/etc/systemd/user/plasma-ksystemstats.service.d/waycompose.conf" <<EOF
+    [Service]
+    ExecStart=
+    ExecStart=@$KSYSTEMSTATS_BIN ${guestApps.kdePackages.ksystemstats}/bin/ksystemstats
+    TimeoutStopSec=5s
+    EOF
     cat > "$out/etc/systemd/user/waycompose-probe.service" <<'EOF'
     [Unit]
     Description=Waycompose systemd probe unit
@@ -3101,6 +3117,7 @@ let
           --dictation-endpoint "$kde_runtime/dictation-api"
           --dictation-session-bus "$kde_runtime/bus"
           --dictation-focus-socket "$kde_root/run/dictation-focus.sock"
+          --container-socket "$mgr_sock"
         )
         if [[ "$kwin_backend" == "drm" ]]; then
           hw_dbus_args+=(--no-login1 --upower-stub)
@@ -3177,8 +3194,14 @@ let
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${systemd_env_args[@]}" \
-        ${guestApps.systemd}/lib/systemd/systemd --user \
-        --unit=waycompose-desktop.target --log-level=info --log-target=console "$@" &
+        ${guestApps.bashNonInteractive}/bin/bash -c '
+          uid="$(${guestApps.coreutils}/bin/id -u)"
+          cg_dir="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service"
+          ${guestApps.coreutils}/bin/mkdir -p "$cg_dir" 2>/dev/null || true
+          printf "%s\n" "$$" > "$cg_dir/cgroup.procs" 2>/dev/null || true
+          exec ${guestApps.systemd}/lib/systemd/systemd --user \
+            --unit=waycompose-desktop.target --log-level=info --log-target=console "$@"
+        ' -- "$@" &
       child_pid=$!
       set +m
       rc=0
@@ -3996,6 +4019,8 @@ EOF
         --single-window                   Use single-window desktop mode (LEPTON_MULTI_WINDOWS=0, default)
         --show-launcher                   Keep Launcher3 visible in multi-window mode (LEPTON_SHOW_LAUNCHER=1)
         --hide-launcher                   Blacklist Launcher3 in multi-window mode (default)
+        --show-osk                        Allow Android on-screen touch keyboard with hardware keyboard (LEPTON_SHOW_OSK=1)
+        --hide-osk                        Treat laptop keyboard as hardware keyboard and suppress OSK (default)
         --portrait                        Start in portrait orientation (500x800 single-window, 900x1440 multi-window)
         --landscape                       Start in landscape orientation (800x500 single-window, 1440x900 multi-window)
         --rotate <mode>                   Initial orientation or rotation (0|1|2|3|portrait|landscape|auto)
@@ -4007,6 +4032,7 @@ EOF
 
       multi_windows=$(normalize_bool "''${LEPTON_MULTI_WINDOWS:-0}")
       show_launcher=$(normalize_bool "''${LEPTON_SHOW_LAUNCHER:-0}")
+      show_osk=$(normalize_bool "''${LEPTON_SHOW_OSK:-0}")
       auto_rotate=$(normalize_bool "''${LEPTON_AUTO_ROTATE:-1}")
       orientation="''${LEPTON_ORIENTATION:-}"
       rotate_arg="''${LEPTON_ROTATION:-}"
@@ -4029,6 +4055,14 @@ EOF
             ;;
           --hide-launcher)
             show_launcher=0
+            shift
+            ;;
+          --show-osk)
+            show_osk=1
+            shift
+            ;;
+          --hide-osk)
+            show_osk=0
             shift
             ;;
           --portrait)
@@ -4199,20 +4233,56 @@ EOF
       if [[ -f "$rootfs/vendor/etc/vintf/manifest.xml" ]]; then
         common_binds+=(--bind "$work/vintf-manifest.xml:/vendor/etc/vintf/manifest.xml:ro")
       fi
-      if [[ "$multi_windows" == "1" && -f "$rootfs/system/etc/hidden_xml/pc.xml" ]]; then
-        common_binds+=(--bind "$rootfs/system/etc/hidden_xml/pc.xml:/system/etc/permissions/pc.xml:ro")
+      # Do NOT bind /system/etc/hidden_xml/pc.xml into /system/etc/permissions/pc.xml
+      # in multi-window mode: pc.xml declares android.hardware.type.pc and forces
+      # Android's default display into PC floating-window mode with Android's own
+      # DecorCaptionView titlebars (duplicating macOS system decorations) and small
+      # centered floating boxes with empty borders. Instead, multi-window mode uses
+      # enable_freeform_support=1 + force_resizable_activities=1 with per-task sizing
+      # and content-cropped Wayland viewports so apps use ONLY macOS decorations.
+      ime_apk_host="''${LEPTON_IME_APK:-${if androidIme != null then "${androidIme.apk}/WaycomposeIME.apk" else ""}}"
+      if [[ -n "$ime_apk_host" && -f "$ime_apk_host" ]]; then
+        common_binds+=(--bind "$ime_apk_host:/tmp/waycompose-ime.apk:ro")
       fi
 
+      find_perl() {
+        if [[ -x /usr/bin/perl ]]; then
+          echo /usr/bin/perl
+        else
+          command -v perl 2>/dev/null || true
+        fi
+      }
+
       send_waydroid_transform() {
-        local deg="$1" holes="$session/wayland-0.holes"
+        local deg="$1" holes="$session/wayland-0.holes" perl_bin
         [[ -S "$holes" ]] || return 0
-        /usr/bin/perl -MIO::Socket::UNIX -e '
+        perl_bin="$(find_perl)"
+        [[ -n "$perl_bin" ]] || return 0
+        "$perl_bin" -MIO::Socket::UNIX -e '
           my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $ARGV[0], Timeout => 2) or exit 0;
           print $s "{\"cmd\":\"set-window-transform\",\"app_id\":\"waydroid\",\"degrees\":$ARGV[1]}\n";
           my $_r = <$s>;
           close $s;
         ' "$holes" "$deg" >/dev/null 2>&1 || true
       }
+
+      send_waydroid_crop() {
+        local app_id="$1" x="$2" y="$3" w="$4" h="$5" holes="$session/wayland-0.holes" perl_bin
+        [[ -S "$holes" ]] || return 0
+        [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ && "$w" =~ ^[1-9][0-9]*$ && "$h" =~ ^[1-9][0-9]*$ ]] || return 0
+        perl_bin="$(find_perl)"
+        [[ -n "$perl_bin" ]] || return 0
+        "$perl_bin" -MIO::Socket::UNIX -e '
+          my ($sock_path, $app, $x, $y, $w, $h) = @ARGV;
+          $app =~ s/\\/\\\\/g;
+          $app =~ s/"/\\"/g;
+          my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock_path, Timeout => 2) or exit 0;
+          print $s "{\"cmd\":\"set-window-crop\",\"app_id\":\"$app\",\"x\":$x,\"y\":$y,\"width\":$w,\"height\":$h}\n";
+          my $_r = <$s>;
+          close $s;
+        ' "$holes" "$app_id" "$x" "$y" "$w" "$h" >/dev/null 2>&1 || true
+      }
+
       rotation_to_transform_deg() {
         case "$1" in
           1) echo 270 ;;
@@ -4220,6 +4290,372 @@ EOF
           3) echo 90 ;;
           *) echo 0 ;;
         esac
+      }
+
+      lepton_apply_window_resize() {
+        local app_id="$1" req_w="$2" req_h="$3" req_scale="''${4:-0}" pkg="" out="" crop_meta=""
+        case "$app_id" in
+          waydroid.*|lepton.*) pkg="''${app_id#*.}" ;;
+          *) return 0 ;;
+        esac
+        pkg="''${pkg%.desktop}"
+        [[ "$pkg" =~ ^[A-Za-z0-9_.-]+$ ]] || return 0
+        case "$pkg" in
+          InputMethod|*inputmethod*|*latinime*|com.android.systemui) return 0 ;;
+        esac
+        [[ "$req_w" =~ ^[1-9][0-9]*$ && "$req_h" =~ ^[1-9][0-9]*$ ]] || return 0
+        [[ -S "$mgr_sock" && -S "$work/dev/socket/property_service" ]] || return 0
+
+        out="$(env \
+          HL_CONTAINER_SOCKET="$mgr_sock" \
+          HL_VIRTUAL_ROOT=1 \
+          HL_BINFMT_ARM32="''${HL_BINFMT_ARM32-qemu:${arm32Qemu}/bin/qemu-arm}" \
+          ANDROID_ROOT=/system \
+          ANDROID_DATA=/data \
+          ANDROID_I18N_ROOT=/apex/com.android.i18n \
+          ANDROID_TZDATA_ROOT=/apex/com.android.tzdata \
+          ANDROID_ART_ROOT=/apex/com.android.art \
+          PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin \
+          ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+            pkg="$1"
+            req_w="$2"
+            req_h="$3"
+            req_scale="$4"
+
+            wm_sz=$(wm size 2>/dev/null | tr -d "\r" | sed -n "s/.*size:[[:space:]]*\([0-9][0-9]*x[0-9][0-9]*\).*/\1/p" | tail -n 1)
+            disp_w=''${wm_sz%x*}
+            disp_h=''${wm_sz#*x}
+            prop_w=$(getprop persist.waydroid.width 2>/dev/null | tr -d "\r\n")
+            prop_h=$(getprop persist.waydroid.height 2>/dev/null | tr -d "\r\n")
+            case "$disp_w:$disp_h" in
+              *[!0-9:]*|""|:*|*:) disp_w=2880; disp_h=1800 ;;
+            esac
+            case "$prop_w:$prop_h" in
+              *[!0-9:]*|""|:*|*:) prop_w=1440; prop_h=900 ;;
+            esac
+
+            scale_m=0
+            case "$req_scale" in
+              ""|0|0.*)
+                if [ "$prop_w" -gt 0 ] 2>/dev/null; then
+                  scale_m=$(( (disp_w * 1000 + prop_w / 2) / prop_w ))
+                fi
+                ;;
+              *.*)
+                s_int=''${req_scale%%.*}
+                s_frac=''${req_scale#*.}
+                s_frac="''${s_frac}000"
+                s_frac=$(printf "%.3s" "$s_frac")
+                case "$s_int:$s_frac" in
+                  *[!0-9:]*) scale_m=2000 ;;
+                  *)
+                    s_frac=''${s_frac#0}
+                    s_frac=''${s_frac#0}
+                    [ -z "$s_frac" ] && s_frac=0
+                    scale_m=$(( s_int * 1000 + s_frac ))
+                    ;;
+                esac
+                ;;
+              *[!0-9]*)
+                scale_m=2000
+                ;;
+              *)
+                scale_m=$(( req_scale * 1000 ))
+                ;;
+            esac
+            [ "$scale_m" -lt 500 ] 2>/dev/null && scale_m=1000
+
+            nl=$(printf "\n_")
+            nl=''${nl%_}
+            old_ifs="$IFS"
+
+            tid=""
+            tmode=""
+            vis_tid=""
+            vis_mode=""
+            cur_tid=""
+            cur_mode=""
+            cur_vis=0
+            act_dump=$(dumpsys activity activities 2>/dev/null | tr -d "\r" | grep -E "Task\{|realActivity=|origActivity=|mActivityComponent=" || true)
+            IFS="$nl"
+            set -f
+            for line in $act_dump; do
+              case "$line" in
+                *"Task{"*" #"*)
+                  rest=''${line#* \#}
+                  cur_tid=''${rest%%[!0-9]*}
+                  cur_mode=""
+                  cur_vis=0
+                  case "$line" in
+                    *"mode=freeform"*) cur_mode="freeform" ;;
+                    *"mode=fullscreen"*) cur_mode="fullscreen" ;;
+                  esac
+                  case "$line" in
+                    *"visible=true"*) cur_vis=1 ;;
+                  esac
+                  case "$line" in
+                    *"A=''${pkg} "*|*"A=''${pkg}}"*|*":''${pkg} "*|*":''${pkg}}"*|*" ''${pkg}/"*)
+                      if [ -n "$cur_tid" ]; then
+                        [ -z "$tid" ] && tid="$cur_tid" && tmode="$cur_mode"
+                        [ "$cur_vis" = "1" ] && [ -z "$vis_tid" ] && vis_tid="$cur_tid" && vis_mode="$cur_mode"
+                      fi
+                      ;;
+                  esac
+                  ;;
+                *"realActivity=''${pkg}/"*|*"origActivity=''${pkg}/"*|*"mActivityComponent=''${pkg}/"*)
+                  if [ -n "$cur_tid" ]; then
+                    [ -z "$tid" ] && tid="$cur_tid" && tmode="$cur_mode"
+                    [ "$cur_vis" = "1" ] && [ -z "$vis_tid" ] && vis_tid="$cur_tid" && vis_mode="$cur_mode"
+                  fi
+                  ;;
+              esac
+            done
+            set +f
+            IFS="$old_ifs"
+            if [ -n "$vis_tid" ]; then
+              tid="$vis_tid"
+              tmode="$vis_mode"
+            fi
+
+            cap_px=0
+            in_pkg=0
+            win_dump=$(dumpsys window windows 2>/dev/null | tr -d "\r" | grep -E "Window #[0-9]|ITYPE_CAPTION_BAR" || true)
+            IFS="$nl"
+            set -f
+            for line in $win_dump; do
+              case "$line" in
+                *"Window #"*)
+                  case "$line" in
+                    *" ''${pkg}/"*|*" ''${pkg}}"*|*" ''${pkg}:"*) in_pkg=1 ;;
+                    *) in_pkg=0 ;;
+                  esac
+                  ;;
+                *"ITYPE_CAPTION_BAR"*"frame=["*"visible=true"*|*"ITYPE_CAPTION_BAR"*"visible=true"*"frame=["*)
+                  if [ "$in_pkg" = "1" ]; then
+                    frest=''${line#*frame=\[}
+                    lt=''${frest%%\]*}
+                    ft=''${lt#*,}
+                    rb_part=''${frest#*\[}
+                    rb=''${rb_part%%\]*}
+                    fb=''${rb#*,}
+                    case "$ft:$fb" in
+                      *[!0-9:]*|""|:*|*:) ;;
+                      *)
+                        ch=$(( fb - ft ))
+                        if [ "$ch" -gt 0 ] && [ "$ch" -le 240 ]; then
+                          cap_px="$ch"
+                        fi
+                        ;;
+                    esac
+                  fi
+                  ;;
+              esac
+            done
+            set +f
+            IFS="$old_ifs"
+
+            w_px=$(( (req_w * scale_m + 500) / 1000 ))
+            h_px=$(( (req_h * scale_m + 500) / 1000 ))
+            [ "$w_px" -lt 64 ] && w_px=64
+            [ "$h_px" -lt 64 ] && h_px=64
+            [ "$w_px" -gt "$disp_w" ] && w_px="$disp_w"
+
+            bottom_px=$(( h_px + cap_px ))
+            if [ "$bottom_px" -gt "$disp_h" ]; then
+              bottom_px="$disp_h"
+            fi
+            if [ "$bottom_px" -le "$cap_px" ]; then
+              cap_px=0
+              bottom_px="$disp_h"
+            fi
+
+            if [ -n "$tid" ]; then
+              cmd activity task resizeable "$tid" 3 >/dev/null 2>&1 || true
+              if ! cmd activity task resize "$tid" 0 0 "$w_px" "$bottom_px" >/dev/null 2>&1; then
+                if ! am task resize "$tid" 0 0 "$w_px" "$bottom_px" >/dev/null 2>&1; then
+                  if [ "$tmode" = "fullscreen" ]; then
+                    cap_px=0
+                    [ "$h_px" -gt "$disp_h" ] && h_px="$disp_h"
+                    bottom_px="$h_px"
+                    wm size "''${w_px}x''${h_px}" >/dev/null 2>&1 || true
+                  fi
+                fi
+              fi
+            fi
+
+            crop_y=$(( (cap_px * 1000 + scale_m - 1) / scale_m ))
+            crop_w=$(( (w_px * 1000 + 500) / scale_m ))
+            crop_h=$(( ((bottom_px - cap_px) * 1000 + 500) / scale_m ))
+            [ "$crop_w" -lt 1 ] && crop_w="$req_w"
+            [ "$crop_h" -lt 1 ] && crop_h="$req_h"
+            echo "__WC_MW_CROP__=0:''${crop_y}:''${crop_w}:''${crop_h}"
+          ' _ "$pkg" "$req_w" "$req_h" "$req_scale" 2>/dev/null || true)"
+
+        crop_meta="$(printf '%s\n' "$out" | sed -n 's/^__WC_MW_CROP__=//p' | tail -n 1)"
+        if [[ "$crop_meta" =~ ^([0-9]+):([0-9]+):([1-9][0-9]*):([1-9][0-9]*)$ ]]; then
+          send_waydroid_crop "$app_id" "''${BASH_REMATCH[1]}" "''${BASH_REMATCH[2]}" "''${BASH_REMATCH[3]}" "''${BASH_REMATCH[4]}"
+        fi
+      }
+
+      lepton_apply_ime_crop() {
+        local app_id="$1" req_scale="''${2:-0}" out="" crop_meta=""
+        [[ -S "$mgr_sock" && -S "$work/dev/socket/property_service" ]] || return 0
+        out="$(env \
+          HL_CONTAINER_SOCKET="$mgr_sock" \
+          HL_VIRTUAL_ROOT=1 \
+          HL_BINFMT_ARM32="''${HL_BINFMT_ARM32-qemu:${arm32Qemu}/bin/qemu-arm}" \
+          ANDROID_ROOT=/system \
+          ANDROID_DATA=/data \
+          ANDROID_I18N_ROOT=/apex/com.android.i18n \
+          ANDROID_TZDATA_ROOT=/apex/com.android.tzdata \
+          ANDROID_ART_ROOT=/apex/com.android.art \
+          PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin \
+          ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+            req_scale="$1"
+            wm_sz=$(wm size 2>/dev/null | tr -d "\r" | sed -n "s/.*size:[[:space:]]*\([0-9][0-9]*x[0-9][0-9]*\).*/\1/p" | tail -n 1)
+            disp_w=''${wm_sz%x*}
+            prop_w=$(getprop persist.waydroid.width 2>/dev/null | tr -d "\r\n")
+            case "$disp_w" in *[!0-9]*|"") disp_w=2880 ;; esac
+            case "$prop_w" in *[!0-9]*|"") prop_w=1440 ;; esac
+
+            scale_m=0
+            case "$req_scale" in
+              ""|0|0.*)
+                [ "$prop_w" -gt 0 ] 2>/dev/null && scale_m=$(( (disp_w * 1000 + prop_w / 2) / prop_w ))
+                ;;
+              *.*)
+                s_int=''${req_scale%%.*}
+                s_frac="''${req_scale#*.}000"
+                s_frac=$(printf "%.3s" "$s_frac")
+                case "$s_int:$s_frac" in
+                  *[!0-9:]*) scale_m=2000 ;;
+                  *)
+                    s_frac=''${s_frac#0}; s_frac=''${s_frac#0}; [ -z "$s_frac" ] && s_frac=0
+                    scale_m=$(( s_int * 1000 + s_frac ))
+                    ;;
+                esac
+                ;;
+              *[!0-9]*) scale_m=2000 ;;
+              *) scale_m=$(( req_scale * 1000 )) ;;
+            esac
+            [ "$scale_m" -lt 500 ] 2>/dev/null && scale_m=1000
+
+            nl=$(printf "\n_")
+            nl=''${nl%_}
+            old_ifs="$IFS"
+            in_ime=0
+            win_dump=$(dumpsys window windows 2>/dev/null | tr -d "\r" | grep -E "Window #[0-9]|mFrame=|Frames:" || true)
+            IFS="$nl"
+            set -f
+            for line in $win_dump; do
+              case "$line" in
+                *"Window #"*)
+                  case "$line" in
+                    *" InputMethod}"*|*" InputMethod:"*|*" inputmethod"*) in_ime=1 ;;
+                    *) in_ime=0 ;;
+                  esac
+                  ;;
+                *"mFrame=["*)
+                  if [ "$in_ime" = "1" ]; then
+                    frest=''${line#*mFrame=\[}
+                    lt=''${frest%%\]*}
+                    fl=''${lt%%,*}
+                    ft=''${lt#*,}
+                    rb_part=''${frest#*\[}
+                    rb=''${rb_part%%\]*}
+                    fr=''${rb%%,*}
+                    fb=''${rb#*,}
+                    case "$fl:$ft:$fr:$fb" in
+                      *[!0-9:]*|""|:*|*:) ;;
+                      *)
+                        fw=$(( fr - fl ))
+                        fh=$(( fb - ft ))
+                        if [ "$fw" -gt 64 ] && [ "$fh" -gt 32 ]; then
+                          cx=$(( (fl * 1000 + 500) / scale_m ))
+                          cy=$(( (ft * 1000 + 500) / scale_m ))
+                          cw=$(( (fw * 1000 + 500) / scale_m ))
+                          ch=$(( (fh * 1000 + 500) / scale_m ))
+                          echo "__WC_MW_CROP__=''${cx}:''${cy}:''${cw}:''${ch}"
+                          break
+                        fi
+                        ;;
+                    esac
+                  fi
+                  ;;
+              esac
+            done
+            set +f
+            IFS="$old_ifs"
+          ' _ "$req_scale" 2>/dev/null || true)"
+
+        crop_meta="$(printf '%s\n' "$out" | sed -n 's/^__WC_MW_CROP__=//p' | tail -n 1)"
+        if [[ "$crop_meta" =~ ^([0-9]+):([0-9]+):([1-9][0-9]*):([1-9][0-9]*)$ ]]; then
+          send_waydroid_crop "$app_id" "''${BASH_REMATCH[1]}" "''${BASH_REMATCH[2]}" "''${BASH_REMATCH[3]}" "''${BASH_REMATCH[4]}"
+        fi
+      }
+
+      lepton_apply_window_close() {
+        local app_id="$1" pkg=""
+        case "$app_id" in
+          waydroid.*|lepton.*) pkg="''${app_id#*.}" ;;
+          *) return 0 ;;
+        esac
+        pkg="''${pkg%.desktop}"
+        [[ "$pkg" =~ ^[A-Za-z0-9_.-]+$ ]] || return 0
+        case "$pkg" in
+          InputMethod|*inputmethod*|*latinime*|com.android.systemui|com.android.launcher3) return 0 ;;
+        esac
+        [[ -S "$mgr_sock" && -S "$work/dev/socket/property_service" ]] || return 0
+
+        env \
+          HL_CONTAINER_SOCKET="$mgr_sock" \
+          HL_VIRTUAL_ROOT=1 \
+          HL_BINFMT_ARM32="''${HL_BINFMT_ARM32-qemu:${arm32Qemu}/bin/qemu-arm}" \
+          ANDROID_ROOT=/system \
+          ANDROID_DATA=/data \
+          ANDROID_I18N_ROOT=/apex/com.android.i18n \
+          ANDROID_TZDATA_ROOT=/apex/com.android.tzdata \
+          ANDROID_ART_ROOT=/apex/com.android.art \
+          PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin \
+          ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+            pkg="$1"
+            nl=$(printf "\n_")
+            nl=''${nl%_}
+            old_ifs="$IFS"
+            tids=""
+            cur_tid=""
+            act_dump=$(dumpsys activity activities 2>/dev/null | tr -d "\r" | grep -E "Task\{|realActivity=|origActivity=|mActivityComponent=" || true)
+            IFS="$nl"
+            set -f
+            for line in $act_dump; do
+              case "$line" in
+                *"Task{"*" #"*)
+                  rest=''${line#* \#}
+                  cur_tid=''${rest%%[!0-9]*}
+                  case "$line" in
+                    *"A=''${pkg} "*|*"A=''${pkg}}"*|*":''${pkg} "*|*":''${pkg}}"*|*" ''${pkg}/"*)
+                      [ -n "$cur_tid" ] && tids="$tids $cur_tid"
+                      ;;
+                  esac
+                  ;;
+                *"realActivity=''${pkg}/"*|*"origActivity=''${pkg}/"*|*"mActivityComponent=''${pkg}/"*)
+                  [ -n "$cur_tid" ] && tids="$tids $cur_tid"
+                  ;;
+              esac
+            done
+            set +f
+            IFS="$old_ifs"
+
+            removed=0
+            for t in $tids; do
+              if cmd activity task remove "$t" >/dev/null 2>&1 || am task remove "$t" >/dev/null 2>&1; then
+                removed=1
+              fi
+            done
+            if [ "$removed" = "0" ]; then
+              am force-stop "$pkg" >/dev/null 2>&1 || true
+            fi
+          ' _ "$pkg" >/dev/null 2>&1 || true
       }
 
       ${androidVulkanSetup}
@@ -4341,10 +4777,14 @@ EOF
           exit 2
         fi
         target="$1"
+        host_path="$PATH"
         prepare_running_container_env
-        exec ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+        launch_rc=0
+        launch_out="$(${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
           target="$1"
           req_mode="$2"
+          init_w_req="$3"
+          init_h_req="$4"
           pkg="''${target%%/*}"
           mw=$(getprop persist.waydroid.multi_windows 2>/dev/null | tr -d "\r\n")
           use_freeform=0
@@ -4358,6 +4798,7 @@ EOF
           if [ "$mw" = "true" ]; then
             settings put global enable_freeform_support 1 >/dev/null 2>&1 || true
             settings put global force_resizable_activities 1 >/dev/null 2>&1 || true
+            settings put global force_desktop_mode_on_external_displays 0 >/dev/null 2>&1 || true
             setprop waydroid.active_apps "$pkg"
           else
             setprop waydroid.active_apps Waydroid
@@ -4374,12 +4815,39 @@ EOF
             if [ "$use_freeform" = "1" ]; then
               am start -W --windowingMode 5 -n "$comp" || am start -W -n "$comp"
             else
-              am start -W -n "$comp"
+              am start -W --windowingMode 1 -n "$comp" || am start -W -n "$comp"
             fi
           else
             monkey -p "$target" -c android.intent.category.LAUNCHER 1
           fi
-        ' _ "$target" "$window_mode"
+          if [ "$mw" = "true" ]; then
+            prop_w=$(getprop persist.waydroid.width 2>/dev/null | tr -d "\r\n")
+            prop_h=$(getprop persist.waydroid.height 2>/dev/null | tr -d "\r\n")
+            case "$prop_w" in *[!0-9]*|"") prop_w=1440 ;; esac
+            case "$prop_h" in *[!0-9]*|"") prop_h=900 ;; esac
+            if [ "$use_freeform" = "1" ]; then
+              lw="$init_w_req"
+              lh="$init_h_req"
+              case "$lw" in *[!0-9]*|""|0) lw=$(( prop_w < 1000 ? prop_w : 1000 )) ;; esac
+              case "$lh" in *[!0-9]*|""|0) lh=$(( prop_h < 700 ? prop_h : 700 )) ;; esac
+              echo "__WC_LAUNCH_RESIZE__=waydroid.''${pkg}:''${lw}:''${lh}"
+            else
+              echo "__WC_LAUNCH_CROP__=waydroid.''${pkg}:0:0:''${prop_w}:''${prop_h}"
+            fi
+          fi
+        ' _ "$target" "$window_mode" "''${LEPTON_LAUNCH_WIDTH:-}" "''${LEPTON_LAUNCH_HEIGHT:-}")" || launch_rc=$?
+        export PATH="$host_path"
+        printf '%s\n' "$launch_out" | grep -v -E '^__WC_LAUNCH_(RESIZE|CROP)__=' || true
+        if [[ "$launch_rc" -eq 0 ]]; then
+          launch_resize="$(printf '%s\n' "$launch_out" | sed -n 's/^__WC_LAUNCH_RESIZE__=//p' | tail -n 1)"
+          launch_crop="$(printf '%s\n' "$launch_out" | sed -n 's/^__WC_LAUNCH_CROP__=//p' | tail -n 1)"
+          if [[ "$launch_resize" =~ ^([^:]+):([1-9][0-9]*):([1-9][0-9]*)$ ]]; then
+            lepton_apply_window_resize "''${BASH_REMATCH[1]}" "''${BASH_REMATCH[2]}" "''${BASH_REMATCH[3]}" 0
+          elif [[ "$launch_crop" =~ ^([^:]+):([0-9]+):([0-9]+):([1-9][0-9]*):([1-9][0-9]*)$ ]]; then
+            send_waydroid_crop "''${BASH_REMATCH[1]}" "''${BASH_REMATCH[2]}" "''${BASH_REMATCH[3]}" "''${BASH_REMATCH[4]}" "''${BASH_REMATCH[5]}"
+          fi
+        fi
+        exit "$launch_rc"
       fi
 
       if [[ "''${1:-}" == "rotate" ]]; then
@@ -4521,8 +4989,11 @@ EOF
           cat <<EOF
           # Per-app multi-window mode: leave waydroid.active_apps dynamic/unset
           # at boot so hwcomposer.waydroid.so creates individual per-app Wayland
-          # windows instead of a monolithic "Waydroid" surface.
+          # windows instead of a monolithic "Waydroid" surface. Disable Android
+          # shell captions and desktop mode so macOS provides the sole decorations.
           setprop waydroid.blacklist_apps "$blacklist_prop"
+          setprop persist.wm.debug.caption_on_shell 0
+          setprop persist.wm.debug.desktop_mode 0
       EOF
         else
           cat <<EOF
@@ -4566,7 +5037,12 @@ EOF
           stop adbd
       EOF
         fi
-        if [[ "$multi_windows" == "0" ]]; then
+        if [[ "$multi_windows" == "1" ]]; then
+          cat <<EOF
+          setprop persist.wm.debug.caption_on_shell 0
+          setprop persist.wm.debug.desktop_mode 0
+      EOF
+        else
           cat <<EOF
           setprop waydroid.active_apps Waydroid
       EOF
@@ -4603,13 +5079,25 @@ EOF
           setprop waydroid.blacklist_apps com.android.launcher3
       EOF
           fi
-          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 1; /system/bin/settings put global force_resizable_activities 1"
+          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 1; /system/bin/settings put global force_resizable_activities 1; /system/bin/settings put global force_desktop_mode_on_external_displays 0"
         else
           cat <<'EOF'
           setprop waydroid.active_apps Waydroid
           setprop waydroid.blacklist_apps ""
       EOF
-          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 0; /system/bin/settings put global force_resizable_activities 0"
+          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 0; /system/bin/settings put global force_resizable_activities 0; /system/bin/settings put global force_desktop_mode_on_external_displays 0"
+        fi
+        # Treat the laptop keyboard as a hardware keyboard by default so Android
+        # does not pop up its touch on-screen keyboard on text fields (set
+        # LEPTON_SHOW_OSK=1 or --show-osk to opt in). When our Waycompose Android
+        # IME APK is present, auto-install, enable, and select it as default IME.
+        if [[ "$show_osk" == "1" ]]; then
+          boot_settings_cmd="$boot_settings_cmd; /system/bin/settings put secure show_ime_with_hard_keyboard 1"
+        else
+          boot_settings_cmd="$boot_settings_cmd; /system/bin/settings put secure show_ime_with_hard_keyboard 0"
+          if [[ "''${LEPTON_DISABLE_WAYCOMPOSE_IME:-0}" != "1" ]]; then
+            boot_settings_cmd="$boot_settings_cmd; if [ -f /tmp/waycompose-ime.apk ]; then /system/bin/pm install -r /tmp/waycompose-ime.apk >/dev/null 2>&1 || true; elif [ -f /apks/WaycomposeIME.apk ]; then /system/bin/pm install -r /apks/WaycomposeIME.apk >/dev/null 2>&1 || true; elif [ -f /apks/waycompose-ime.apk ]; then /system/bin/pm install -r /apks/waycompose-ime.apk >/dev/null 2>&1 || true; fi; if /system/bin/ime list -a -s 2>/dev/null | /system/bin/grep -qx org.waycompose.ime/.WaycomposeImeService; then /system/bin/ime enable org.waycompose.ime/.WaycomposeImeService >/dev/null 2>&1 || true; /system/bin/ime set org.waycompose.ime/.WaycomposeImeService >/dev/null 2>&1 || true; fi"
+          fi
         fi
         # Disable periodic container-incompatible radio/NTP polling: the guest
         # already shares the host macOS wall clock and has no Wi-Fi/BLE radio
@@ -4713,7 +5201,9 @@ EOF
         >"$work/mgr.log" 2>&1 &
       mgr_pid=$!
       init_pid=
+      ime_bridge_pid=
       rot_watch_pid=
+      mw_watch_pid=
       cleaned=0
 
       stop_pids() {
@@ -4742,9 +5232,16 @@ EOF
         cleaned=1
         set +e
         trap - EXIT INT TERM
+        if [[ -n "$mw_watch_pid" ]]; then
+          stop_pids "-$mw_watch_pid" "$mw_watch_pid"
+        fi
         if [[ -n "$rot_watch_pid" ]]; then
           stop_pids "-$rot_watch_pid" "$rot_watch_pid"
         fi
+        if [[ -n "$ime_bridge_pid" ]]; then
+          stop_pids "-$ime_bridge_pid" "$ime_bridge_pid"
+        fi
+        rm -f "$work/dev/socket/waycompose-ime" 2>/dev/null || true
         if [[ "$multi_windows" == "0" ]]; then
           send_waydroid_transform 0
         fi
@@ -4765,7 +5262,7 @@ EOF
         if (( ''${#leftovers[@]} )); then
           stop_pids "''${leftovers[@]}"
         fi
-        for pid in "$init_pid" "$mgr_pid"; do
+        for pid in "$init_pid" "$ime_bridge_pid" "$mgr_pid"; do
           if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
             wait "$pid" 2>/dev/null || true
           fi
@@ -4780,6 +5277,28 @@ EOF
         [[ -S "$mgr_sock" && -S "$work/dev/socket/logdw" && -S "$work/dev/socket/logdr" && -S "$work/dev/socket/lmkd" ]] && break
         sleep 0.05
       done
+
+      ${lib.optionalString (androidIme != null) ''
+      if [[ "''${LEPTON_DISABLE_WAYCOMPOSE_IME:-0}" != "1" ]]; then
+        mkdir -p "$work/dev/socket"
+        rm -f "$work/dev/socket/waycompose-ime"
+        set -m
+        env \
+          XDG_RUNTIME_DIR="/run/user/1000" \
+          WAYLAND_DISPLAY="wayland-0" \
+          ${hl}/bin/hl --audio-backend null \
+          --sysroot ${desktopSysroot} --fs-mode rooted --isolated \
+          --bind "/nix/store:/nix/store:ro" \
+          --bind "$work/dev:/dev" \
+          --bind "$session:/run/user/1000" \
+          ${androidIme.bridge}/bin/wc-android-ime-bridge \
+          --socket /dev/socket/waycompose-ime \
+          --holes-socket /run/user/1000/wayland-0.holes \
+          >"$work/ime-bridge.log" 2>&1 &
+        ime_bridge_pid=$!
+        set +m
+      fi
+      ''}
 
       kmsg="''${HL_ANDROID_KMSG:-0}"
       echo "Starting ARM64 Android 13 (Lepton / GAPPS) on Waycompose..." >&2
@@ -4826,6 +5345,177 @@ EOF
       fi
       init_pid=$!
       set +m
+      if [[ "$multi_windows" == "1" ]]; then
+        # Zero-polling host multi-window daemon: subscribe to wc-compositor's
+        # wayland-0.holes window-event stream, coalesce rapid drag resizes, resize
+        # the matching Android task to (0, 0, W_px, H_px + cap_px), crop out empty
+        # borders / Android DecorCaptionView via set-window-crop, and close tasks
+        # cleanly on system window close.
+        mw_perl="$(find_perl)"
+        if [[ -n "$mw_perl" ]]; then
+          set -m
+          (
+            trap 'kill 0 2>/dev/null || true; exit 0' TERM INT EXIT
+            "$mw_perl" -MIO::Socket::UNIX -MIO::Select -MTime::HiRes=time -MErrno -e '
+              use strict;
+              use warnings;
+              $| = 1;
+              $SIG{TERM} = $SIG{INT} = sub { exit 0; };
+              my ($holes, $mgr, $log_file) = @ARGV;
+
+              sub log_msg {
+                my ($msg) = @_;
+                if (open my $lf, ">>", $log_file) {
+                  print $lf "$msg\n";
+                  close $lf;
+                }
+              }
+
+              sub extract_str {
+                my ($line, $key) = @_;
+                if ($line =~ /"\Q$key\E"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
+                  my $v = $1;
+                  $v =~ s/\\(["\\\/])/$1/g;
+                  return $v;
+                }
+                return undef;
+              }
+
+              sub extract_num {
+                my ($line, $key) = @_;
+                if ($line =~ /"\Q$key\E"\s*:\s*(-?\d+(?:\.\d+)?)/) {
+                  return $1 + 0;
+                }
+                return undef;
+              }
+
+              my %last_sent;
+              while (-S $mgr) {
+                if (!-S $holes) {
+                  select(undef, undef, undef, 0.25);
+                  next;
+                }
+                my $sock = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $holes, Timeout => 5);
+                if (!$sock) {
+                  select(undef, undef, undef, 0.5);
+                  next;
+                }
+                print $sock "{\"cmd\":\"subscribe-window-events\"}\n" or do {
+                  close $sock;
+                  select(undef, undef, undef, 0.5);
+                  next;
+                };
+                my $sel = IO::Select->new($sock);
+                my %pending_resize;
+                my %pending_ime;
+                my $buf = "";
+                my $unsupported = 0;
+                my $last_flush = 0;
+
+                my $flush_pending = sub {
+                  for my $app (sort keys %pending_resize) {
+                    my ($wi, $hi, $sc) = @{$pending_resize{$app}};
+                    my $sig = "$wi:$hi:$sc";
+                    if (($last_sent{$app} // "") ne $sig) {
+                      $last_sent{$app} = $sig;
+                      print "resize\t$app\t$wi\t$hi\t$sc\n";
+                    }
+                  }
+                  %pending_resize = ();
+                  for my $app (sort keys %pending_ime) {
+                    my $sc = $pending_ime{$app};
+                    print "ime_crop\t$app\t$sc\n";
+                  }
+                  %pending_ime = ();
+                  $last_flush = time();
+                };
+
+                while (1) {
+                  my $has_pending = (%pending_resize || %pending_ime) ? 1 : 0;
+                  my $timeout = $has_pending ? 0.06 : undef;
+                  my @ready = $sel->can_read($timeout);
+                  if (@ready) {
+                    my $chunk = "";
+                    my $n = sysread($sock, $chunk, 8192);
+                    if (!defined($n)) {
+                      next if $!{EINTR};
+                      last;
+                    }
+                    last if $n == 0;
+                    $buf .= $chunk;
+                    while ($buf =~ s/\A([^\n]*)\n//) {
+                      my $line = $1;
+                      $line =~ s/\r\z//;
+                      next if $line eq "";
+                      if ($line =~ /"ok"\s*:\s*false/) {
+                        my $err = extract_str($line, "error") // "unknown error";
+                        log_msg("subscribe-window-events unavailable: $err");
+                        if ($err =~ /unknown|unsupported/i) {
+                          $unsupported = 1;
+                          last;
+                        }
+                        next;
+                      }
+                      my $ev = extract_str($line, "event") // extract_str($line, "type") // next;
+                      my $app = extract_str($line, "app_id") // extract_str($line, "target") // next;
+                      next unless $app =~ /^(?:waydroid|lepton)\./i;
+
+                      if ($ev eq "close" || $ev eq "closed" || $ev eq "destroyed") {
+                        delete $pending_resize{$app};
+                        delete $pending_ime{$app};
+                        delete $last_sent{$app};
+                        print "close\t$app\n";
+                        next;
+                      }
+                      if ($ev eq "resize" || $ev eq "resized" || $ev eq "configure" ||
+                          $ev eq "open" || $ev eq "opened" || $ev eq "created" ||
+                          $ev eq "mapped" || $ev eq "appear") {
+                        my $scale = extract_num($line, "scale") // 0;
+                        if ($app =~ /\.(?:InputMethod|.*inputmethod.*|.*latinime.*)$/i) {
+                          $pending_ime{$app} = $scale;
+                          next;
+                        }
+                        my $w = extract_num($line, "width") // extract_num($line, "w");
+                        my $h = extract_num($line, "height") // extract_num($line, "h");
+                        if (defined($w) && defined($h) && $w >= 64 && $h >= 64) {
+                          my $wi = int($w + 0.5);
+                          my $hi = int($h + 0.5);
+                          $pending_resize{$app} = [$wi, $hi, $scale];
+                        }
+                      }
+                    }
+                    last if $unsupported;
+                    if ((%pending_resize || %pending_ime) && (time() - $last_flush >= 0.12)) {
+                      $flush_pending->();
+                    }
+                  } else {
+                    $flush_pending->() if (%pending_resize || %pending_ime);
+                  }
+                }
+                close $sock;
+                exit 0 if $unsupported;
+                exit 0 unless -S $mgr;
+                select(undef, undef, undef, 1.0);
+              }
+            ' "$session/wayland-0.holes" "$mgr_sock" "$work/mw-watch.log" 2>>"$work/mw-watch.log" \
+              | while IFS=$'\t' read -r action a1 a2 a3 a4; do
+                case "$action" in
+                  resize)
+                    lepton_apply_window_resize "$a1" "$a2" "$a3" "$a4"
+                    ;;
+                  ime_crop)
+                    lepton_apply_ime_crop "$a1" "$a2"
+                    ;;
+                  close)
+                    lepton_apply_window_close "$a1"
+                    ;;
+                esac
+              done
+          ) &
+          mw_watch_pid=$!
+          set +m
+        fi
+      fi
       if [[ "$multi_windows" == "0" ]]; then
         if [[ "''${init_rotation:-}" =~ ^[0-3]$ ]]; then
           init_deg="$(rotation_to_transform_deg "$init_rotation")"

@@ -657,6 +657,238 @@ enum FocusTarget {
     Content,
 }
 
+/// AppKit `NSEventType` constants (`NSEvent.h`).
+const APPKIT_EVENT_LEFT_MOUSE_DOWN: usize = 1;
+const APPKIT_EVENT_LEFT_MOUSE_UP: usize = 2;
+const APPKIT_EVENT_RIGHT_MOUSE_DOWN: usize = 3;
+const APPKIT_EVENT_RIGHT_MOUSE_UP: usize = 4;
+const APPKIT_EVENT_MOUSE_MOVED: usize = 5;
+const APPKIT_EVENT_LEFT_MOUSE_DRAGGED: usize = 6;
+const APPKIT_EVENT_RIGHT_MOUSE_DRAGGED: usize = 7;
+
+/// AppKit `NSEventModifierFlags` bitmasks (`NSEvent.h`).
+const APPKIT_MOD_SHIFT: usize = 1 << 17;
+const APPKIT_MOD_CONTROL: usize = 1 << 18;
+const APPKIT_MOD_OPTION: usize = 1 << 19;
+const APPKIT_MOD_COMMAND: usize = 1 << 20;
+
+/// Linux evdev button codes used by `wl_pointer.button`.
+const LINUX_BTN_LEFT: u32 = 0x110;
+const LINUX_BTN_RIGHT: u32 = 0x111;
+
+fn key_modifiers_to_appkit_flags(mods: KeyModifiers) -> usize {
+    let mut flags = 0usize;
+    if mods.shift {
+        flags |= APPKIT_MOD_SHIFT;
+    }
+    if mods.ctrl {
+        flags |= APPKIT_MOD_CONTROL;
+    }
+    if mods.alt {
+        flags |= APPKIT_MOD_OPTION;
+    }
+    if mods.logo {
+        flags |= APPKIT_MOD_COMMAND;
+    }
+    flags
+}
+
+/// Pure, cross-platform description of a synthesized AppKit `NSEvent` mouse
+/// event in full `NSWindow` bottom-left coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AppKitMouseSpec {
+    target: FocusTarget,
+    event_type: usize,
+    button_number: isize,
+    location_in_window: (f64, f64),
+    modifier_flags: usize,
+    event_number: isize,
+    click_count: isize,
+    pressure: f32,
+}
+
+/// Convert a hit-tested Wayland `PointerTarget` into `NSWindow` bottom-left
+/// `locationInWindow` coordinates (in logical points).
+///
+/// `chrome_view` occupies `y = [window_height - chrome_height, window_height]`
+/// and `content_view` occupies `y = [0, window_height - chrome_height]`. Both
+/// views expect `NSEvent.locationInWindow` in full window coordinates so
+/// `-[NSView convertPoint:fromView:nil]` lands on the exact target pixel.
+fn pointer_target_to_appkit_window_point(
+    target: PointerTarget,
+    window_width: u32,
+    window_height: u32,
+    chrome_height: u32,
+) -> (f64, f64) {
+    let win_w = f64::from(window_width);
+    let win_h = f64::from(window_height);
+    let ch = f64::from(chrome_height.min(window_height));
+    let (surface_x, surface_y) = match target {
+        PointerTarget::Chrome { x, y } => (x, y),
+        PointerTarget::Content { x, y } => (x, ch + y),
+    };
+    let appkit_x = if surface_x.is_finite() {
+        surface_x.clamp(0.0, win_w)
+    } else {
+        0.0
+    };
+    let appkit_y = if surface_y.is_finite() {
+        (win_h - surface_y).clamp(0.0, win_h)
+    } else {
+        0.0
+    };
+    (appkit_x, appkit_y)
+}
+
+/// Tracks active mouse button presses, drag target lock, monotonically
+/// increasing event numbers, and multi-click count (single/double/triple click).
+#[derive(Debug, Default)]
+struct MouseInteractionState {
+    pressed_button: Option<(FocusTarget, u32)>,
+    last_click: Option<(FocusTarget, u32, f64, f64, std::time::Instant, isize)>,
+    next_event_number: isize,
+}
+
+impl MouseInteractionState {
+    fn alloc_event_number(&mut self) -> isize {
+        self.next_event_number = self.next_event_number.wrapping_add(1).max(1);
+        self.next_event_number
+    }
+
+    fn resolve_motion(
+        &mut self,
+        target: PointerTarget,
+        window_width: u32,
+        window_height: u32,
+        chrome_height: u32,
+        mods: KeyModifiers,
+    ) -> AppKitMouseSpec {
+        let loc =
+            pointer_target_to_appkit_window_point(target, window_width, window_height, chrome_height);
+        let modifier_flags = key_modifiers_to_appkit_flags(mods);
+        let event_number = self.alloc_event_number();
+        match self.pressed_button {
+            Some((drag_target, LINUX_BTN_LEFT)) => AppKitMouseSpec {
+                target: drag_target,
+                event_type: APPKIT_EVENT_LEFT_MOUSE_DRAGGED,
+                button_number: 0,
+                location_in_window: loc,
+                modifier_flags,
+                event_number,
+                click_count: 1,
+                pressure: 1.0,
+            },
+            Some((drag_target, LINUX_BTN_RIGHT)) => AppKitMouseSpec {
+                target: drag_target,
+                event_type: APPKIT_EVENT_RIGHT_MOUSE_DRAGGED,
+                button_number: 1,
+                location_in_window: loc,
+                modifier_flags,
+                event_number,
+                click_count: 1,
+                pressure: 1.0,
+            },
+            _ => {
+                let focus_target = match target {
+                    PointerTarget::Chrome { .. } => FocusTarget::Chrome,
+                    PointerTarget::Content { .. } => FocusTarget::Content,
+                };
+                AppKitMouseSpec {
+                    target: focus_target,
+                    event_type: APPKIT_EVENT_MOUSE_MOVED,
+                    button_number: 0,
+                    location_in_window: loc,
+                    modifier_flags,
+                    event_number,
+                    click_count: 0,
+                    pressure: 0.0,
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_button(
+        &mut self,
+        target: PointerTarget,
+        button: u32,
+        pressed: bool,
+        window_width: u32,
+        window_height: u32,
+        chrome_height: u32,
+        mods: KeyModifiers,
+        now: std::time::Instant,
+    ) -> Option<AppKitMouseSpec> {
+        let (button_number, down_type, up_type) = match button {
+            LINUX_BTN_LEFT => (0isize, APPKIT_EVENT_LEFT_MOUSE_DOWN, APPKIT_EVENT_LEFT_MOUSE_UP),
+            LINUX_BTN_RIGHT => (
+                1isize,
+                APPKIT_EVENT_RIGHT_MOUSE_DOWN,
+                APPKIT_EVENT_RIGHT_MOUSE_UP,
+            ),
+            _ => return None,
+        };
+        let hit_focus = match target {
+            PointerTarget::Chrome { .. } => FocusTarget::Chrome,
+            PointerTarget::Content { .. } => FocusTarget::Content,
+        };
+        let loc =
+            pointer_target_to_appkit_window_point(target, window_width, window_height, chrome_height);
+        let modifier_flags = key_modifiers_to_appkit_flags(mods);
+        let event_number = self.alloc_event_number();
+
+        if pressed {
+            let click_count = match self.last_click {
+                Some((prev_target, prev_btn, prev_x, prev_y, prev_at, prev_count))
+                    if prev_target == hit_focus
+                        && prev_btn == button
+                        && now.saturating_duration_since(prev_at)
+                            <= std::time::Duration::from_millis(500)
+                        && (loc.0 - prev_x).abs() <= 4.0
+                        && (loc.1 - prev_y).abs() <= 4.0 =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            };
+            self.last_click = Some((hit_focus, button, loc.0, loc.1, now, click_count));
+            self.pressed_button = Some((hit_focus, button));
+            Some(AppKitMouseSpec {
+                target: hit_focus,
+                event_type: down_type,
+                button_number,
+                location_in_window: loc,
+                modifier_flags,
+                event_number,
+                click_count,
+                pressure: 1.0,
+            })
+        } else {
+            let release_target = match self.pressed_button {
+                Some((pressed_target, pressed_btn)) if pressed_btn == button => {
+                    self.pressed_button = None;
+                    pressed_target
+                }
+                _ => hit_focus,
+            };
+            let click_count = self
+                .last_click
+                .filter(|(t, b, _, _, _, _)| *t == release_target && *b == button)
+                .map_or(1, |(_, _, _, _, _, c)| c);
+            Some(AppKitMouseSpec {
+                target: release_target,
+                event_type: up_type,
+                button_number,
+                location_in_window: loc,
+                modifier_flags,
+                event_number,
+                click_count,
+                pressure: 0.0,
+            })
+        }
+    }
+}
+
 /// Hit-test a surface-local Wayland pointer coordinate against chrome vs
 /// content areas, clamping coordinates to the window bounds and translating Y
 /// for the content view.
@@ -2146,6 +2378,10 @@ mod wayland {
             self.frame_cb_id.is_some()
         }
 
+        pub fn modifiers(&self) -> KeyModifiers {
+            self.mods
+        }
+
         fn alloc_id(&mut self) -> u32 {
             let id = self.next_id;
             self.next_id = self.next_id.checked_add(1).unwrap_or(2);
@@ -2964,11 +3200,14 @@ enum EngineEvent {
     },
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     FrameReady,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    RefreshPlane(FocusTarget),
 }
 
 trait BrowserEngine {
     fn apply_command(&mut self, cmd: &EngineCommand);
     fn resize(&mut self, width: u32, height: u32, chrome_height: u32, scale: u32);
+    fn set_modifiers(&mut self, _mods: KeyModifiers) {}
     fn dispatch_pointer_motion(&mut self, target: PointerTarget);
     fn dispatch_pointer_button(&mut self, target: PointerTarget, button: u32, pressed: bool);
     fn dispatch_scroll(&mut self, target: PointerTarget, dx: f64, dy: f64);
@@ -3221,10 +3460,174 @@ mod macos_webkit {
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
     use std::cell::RefCell;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
     use std::ptr::{null, null_mut};
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_allocateClassPair(
+            superclass: *mut c_void,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> *mut c_void;
+        fn objc_registerClassPair(cls: *mut c_void);
+        fn class_addMethod(
+            cls: *mut c_void,
+            sel: *mut c_void,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> u8;
+    }
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_time(when: u64, delta: i64) -> u64;
+        fn dispatch_after_f(
+            when: u64,
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    const DISPATCH_TIME_NOW: u64 = 0;
+
+    extern "C" fn objc_return_yes(_this: *mut AnyObject, _cmd: *mut c_void) -> u8 {
+        1
+    }
+
+    extern "C" fn objc_accepts_first_mouse(
+        _this: *mut AnyObject,
+        _cmd: *mut c_void,
+        _event: *mut AnyObject,
+    ) -> u8 {
+        1
+    }
+
+    extern "C" fn objc_suppress_offscreen_menu(
+        _this: *mut AnyObject,
+        _cmd: *mut c_void,
+        menu: *mut AnyObject,
+        _event: *mut AnyObject,
+    ) {
+        if !menu.is_null() {
+            // SAFETY: `menu` is a live `NSMenu` passed by AppKit to `willOpenMenu:withEvent:`.
+            // Clearing its items prevents macOS from popping up a stray native menu clamped to
+            // the wrong screen corner for our offscreen `(-32000, -32000)` NSWindow.
+            unsafe {
+                let _: () = msg_send![menu, removeAllItems];
+            }
+        }
+    }
+
+    fn headless_window_class() -> &'static objc2::runtime::AnyClass {
+        static CLS: OnceLock<usize> = OnceLock::new();
+        let raw = *CLS.get_or_init(|| {
+            // SAFETY: Registers `WcHeadlessBrowserWindow : NSWindow` once on the main thread
+            // with standard Objective-C runtime class registration calls.
+            unsafe {
+                let existing = objc_getClass(c"WcHeadlessBrowserWindow".as_ptr());
+                if !existing.is_null() {
+                    return existing as usize;
+                }
+                let super_cls = objc_getClass(c"NSWindow".as_ptr());
+                let cls = objc_allocateClassPair(
+                    super_cls,
+                    c"WcHeadlessBrowserWindow".as_ptr(),
+                    0,
+                );
+                if cls.is_null() {
+                    return super_cls as usize;
+                }
+                let _ = class_addMethod(
+                    cls,
+                    sel_registerName(c"canBecomeKeyWindow".as_ptr()),
+                    objc_return_yes as *const c_void,
+                    c"B@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    cls,
+                    sel_registerName(c"canBecomeMainWindow".as_ptr()),
+                    objc_return_yes as *const c_void,
+                    c"B@:".as_ptr(),
+                );
+                objc_registerClassPair(cls);
+                cls as usize
+            }
+        });
+        // SAFETY: `raw` points to a registered Objective-C Class living for the process lifetime.
+        unsafe { &*(raw as *const objc2::runtime::AnyClass) }
+    }
+
+    fn headless_webview_class() -> &'static objc2::runtime::AnyClass {
+        static CLS: OnceLock<usize> = OnceLock::new();
+        let raw = *CLS.get_or_init(|| {
+            // SAFETY: Registers `WcHeadlessWebView : WKWebView` once on the main thread
+            // overriding `acceptsFirstMouse:` and `willOpenMenu:withEvent:`.
+            unsafe {
+                let existing = objc_getClass(c"WcHeadlessWebView".as_ptr());
+                if !existing.is_null() {
+                    return existing as usize;
+                }
+                let super_cls = objc_getClass(c"WKWebView".as_ptr());
+                let cls =
+                    objc_allocateClassPair(super_cls, c"WcHeadlessWebView".as_ptr(), 0);
+                if cls.is_null() {
+                    return super_cls as usize;
+                }
+                let _ = class_addMethod(
+                    cls,
+                    sel_registerName(c"acceptsFirstMouse:".as_ptr()),
+                    objc_accepts_first_mouse as *const c_void,
+                    c"B@:@".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    cls,
+                    sel_registerName(c"willOpenMenu:withEvent:".as_ptr()),
+                    objc_suppress_offscreen_menu as *const c_void,
+                    c"v@:@@".as_ptr(),
+                );
+                objc_registerClassPair(cls);
+                cls as usize
+            }
+        });
+        // SAFETY: `raw` points to a registered Objective-C Class living for the process lifetime.
+        unsafe { &*(raw as *const objc2::runtime::AnyClass) }
+    }
+
+    fn appkit_uptime() -> f64 {
+        // SAFETY: `NSProcessInfo.processInfo.systemUptime` returns monotonic seconds since boot.
+        unsafe {
+            let info: *mut AnyObject = msg_send![objc2::class!(NSProcessInfo), processInfo];
+            if info.is_null() {
+                return 0.0;
+            }
+            msg_send![info, systemUptime]
+        }
+    }
+
+    struct DelayedRefreshCtx {
+        tx: mpsc::Sender<EngineEvent>,
+        target: FocusTarget,
+        pending: Arc<AtomicBool>,
+    }
+
+    extern "C" fn delayed_refresh_callback(raw: *mut c_void) {
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: Box was allocated in `schedule_delayed_refresh` and is consumed exactly once here.
+        let ctx = unsafe { Box::from_raw(raw.cast::<DelayedRefreshCtx>()) };
+        ctx.pending.store(false, Ordering::Release);
+        let _ = ctx.tx.send(EngineEvent::RefreshPlane(ctx.target));
+        wake_main_runloop();
+    }
 
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
@@ -3566,6 +3969,10 @@ mod macos_webkit {
         chrome_height: u32,
         scale: u32,
         composite_dirty: Rc<RefCell<bool>>,
+        mouse_state: MouseInteractionState,
+        modifiers: KeyModifiers,
+        pending_chrome_refresh: Arc<AtomicBool>,
+        pending_content_refresh: Arc<AtomicBool>,
     }
 
     impl MacOsWebKitEngine {
@@ -3594,7 +4001,7 @@ mod macos_webkit {
                     NSPoint::new(-32000.0, -32000.0),
                     NSSize::new(f64::from(width), f64::from(height)),
                 );
-                let win_alloc: Allocated<AnyObject> = msg_send![objc2::class!(NSWindow), alloc];
+                let win_alloc: Allocated<AnyObject> = msg_send![headless_window_class(), alloc];
                 let window: Retained<AnyObject> = msg_send![
                     win_alloc,
                     initWithContentRect: win_rect,
@@ -3604,7 +4011,7 @@ mod macos_webkit {
                 ];
                 let _: () = msg_send![&*window, setAlphaValue: 1.0f64];
                 let _: () = msg_send![&*window, setHasShadow: false];
-                let _: () = msg_send![&*window, setIgnoresMouseEvents: true];
+                let _: () = msg_send![&*window, setIgnoresMouseEvents: false];
                 let _: () = msg_send![&*window, setReleasedWhenClosed: false];
                 let _: () = msg_send![
                     &*window,
@@ -3645,7 +4052,7 @@ mod macos_webkit {
                     NSPoint::new(0.0, f64::from(height.saturating_sub(chrome_height))),
                     NSSize::new(f64::from(width), f64::from(chrome_height)),
                 );
-                let chrome_alloc: Allocated<AnyObject> = msg_send![objc2::class!(WKWebView), alloc];
+                let chrome_alloc: Allocated<AnyObject> = msg_send![headless_webview_class(), alloc];
                 let chrome_view: Retained<AnyObject> = msg_send![
                     chrome_alloc,
                     initWithFrame: chrome_rect,
@@ -3694,6 +4101,10 @@ mod macos_webkit {
                     chrome_height,
                     scale,
                     composite_dirty: Rc::new(RefCell::new(true)),
+                    mouse_state: MouseInteractionState::default(),
+                    modifiers: KeyModifiers::default(),
+                    pending_chrome_refresh: Arc::new(AtomicBool::new(false)),
+                    pending_content_refresh: Arc::new(AtomicBool::new(false)),
                 };
                 engine.schedule_snapshot_chrome();
                 Ok(engine)
@@ -3873,65 +4284,90 @@ mod macos_webkit {
             }
         }
 
-        fn send_mouse_event(
-            &self,
-            webview: &AnyObject,
-            local_x: f64,
-            local_y: f64,
-            view_h: f64,
-            event_type: usize,
-            selector_kind: MouseSelector,
-        ) {
-            let appkit_pt = NSPoint::new(local_x, (view_h - local_y).max(0.0));
-            // SAFETY: Synthesizes an `NSEvent` targeted at our offscreen window and delivers it
-            // directly to the hit `WKWebView`.
+        fn schedule_delayed_refresh(&self, target: FocusTarget, delay_ms: i64) {
+            let pending = match target {
+                FocusTarget::Chrome => Arc::clone(&self.pending_chrome_refresh),
+                FocusTarget::Content => Arc::clone(&self.pending_content_refresh),
+            };
+            if pending.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let ctx = Box::into_raw(Box::new(DelayedRefreshCtx {
+                tx: self.tx.clone(),
+                target,
+                pending,
+            }));
+            // SAFETY: Schedules a single one-shot GCD main-queue callback that consumes `ctx`.
+            unsafe {
+                let when = dispatch_time(DISPATCH_TIME_NOW, delay_ms.saturating_mul(1_000_000));
+                dispatch_after_f(
+                    when,
+                    &raw const _dispatch_main_q,
+                    ctx.cast::<c_void>(),
+                    delayed_refresh_callback,
+                );
+            }
+        }
+
+        fn send_mouse_spec(&self, spec: AppKitMouseSpec) {
+            let webview: &AnyObject = match spec.target {
+                FocusTarget::Chrome => &*self.chrome_view,
+                FocusTarget::Content => match self.active_webview() {
+                    Some(v) => v,
+                    None => return,
+                },
+            };
+            let appkit_pt = NSPoint::new(spec.location_in_window.0, spec.location_in_window.1);
+            let timestamp = appkit_uptime();
+            // SAFETY: Synthesizes an `NSEvent` with exact full-window AppKit coordinates and
+            // monotonic `systemUptime` timestamp and delivers it to the hit `WKWebView`.
             unsafe {
                 let win_num: isize = msg_send![&*self.window, windowNumber];
                 let ev: *mut AnyObject = msg_send![
                     objc2::class!(NSEvent),
-                    mouseEventWithType: event_type,
+                    mouseEventWithType: spec.event_type,
                     location: appkit_pt,
-                    modifierFlags: 0usize,
-                    timestamp: 0.0f64,
+                    modifierFlags: spec.modifier_flags,
+                    timestamp: timestamp,
                     windowNumber: win_num,
                     context: null_mut::<AnyObject>(),
-                    eventNumber: 0isize,
-                    clickCount: 1isize,
-                    pressure: 1.0f32
+                    eventNumber: spec.event_number,
+                    clickCount: spec.click_count,
+                    pressure: spec.pressure
                 ];
                 if ev.is_null() {
                     return;
                 }
-                match selector_kind {
-                    MouseSelector::Moved => {
+                match spec.event_type {
+                    APPKIT_EVENT_MOUSE_MOVED => {
                         let _: () = msg_send![webview, mouseMoved: ev];
                     }
-                    MouseSelector::LeftDown => {
+                    APPKIT_EVENT_LEFT_MOUSE_DOWN => {
+                        let _: () = msg_send![&*self.window, makeKeyWindow];
                         let _: bool = msg_send![&*self.window, makeFirstResponder: webview];
                         let _: () = msg_send![webview, mouseDown: ev];
                     }
-                    MouseSelector::LeftUp => {
+                    APPKIT_EVENT_LEFT_MOUSE_DRAGGED => {
+                        let _: () = msg_send![webview, mouseDragged: ev];
+                    }
+                    APPKIT_EVENT_LEFT_MOUSE_UP => {
                         let _: () = msg_send![webview, mouseUp: ev];
                     }
-                    MouseSelector::RightDown => {
+                    APPKIT_EVENT_RIGHT_MOUSE_DOWN => {
+                        let _: () = msg_send![&*self.window, makeKeyWindow];
                         let _: bool = msg_send![&*self.window, makeFirstResponder: webview];
                         let _: () = msg_send![webview, rightMouseDown: ev];
                     }
-                    MouseSelector::RightUp => {
+                    APPKIT_EVENT_RIGHT_MOUSE_DRAGGED => {
+                        let _: () = msg_send![webview, rightMouseDragged: ev];
+                    }
+                    APPKIT_EVENT_RIGHT_MOUSE_UP => {
                         let _: () = msg_send![webview, rightMouseUp: ev];
                     }
+                    _ => {}
                 }
             }
         }
-    }
-
-    #[derive(Clone, Copy)]
-    enum MouseSelector {
-        Moved,
-        LeftDown,
-        LeftUp,
-        RightDown,
-        RightUp,
     }
 
     fn rasterize_nsimage_argb8888(image: *mut AnyObject, w: u32, h: u32) -> Option<Vec<u8>> {
@@ -4057,7 +4493,8 @@ mod macos_webkit {
                         let delegate: Retained<TabNavDelegate> = msg_send![super(nav_alloc), init];
                         let cfg: Retained<AnyObject> =
                             msg_send![objc2::class!(WKWebViewConfiguration), new];
-                        let alloc: Allocated<AnyObject> = msg_send![objc2::class!(WKWebView), alloc];
+                        let alloc: Allocated<AnyObject> =
+                            msg_send![headless_webview_class(), alloc];
                         let view: Retained<AnyObject> = msg_send![
                             alloc,
                             initWithFrame: content_rect,
@@ -4193,44 +4630,50 @@ mod macos_webkit {
             self.relayout();
         }
 
+        fn set_modifiers(&mut self, mods: KeyModifiers) {
+            self.modifiers = mods;
+        }
+
         fn dispatch_pointer_motion(&mut self, target: PointerTarget) {
-            match target {
-                PointerTarget::Chrome { x, y } => {
-                    let h = f64::from(self.chrome_height.min(self.height));
-                    self.send_mouse_event(&self.chrome_view, x, y, h, 5, MouseSelector::Moved);
+            let spec = self.mouse_state.resolve_motion(
+                target,
+                self.width,
+                self.height,
+                self.chrome_height,
+                self.modifiers,
+            );
+            self.send_mouse_spec(spec);
+            if matches!(
+                spec.event_type,
+                APPKIT_EVENT_LEFT_MOUSE_DRAGGED | APPKIT_EVENT_RIGHT_MOUSE_DRAGGED
+            ) {
+                match spec.target {
+                    FocusTarget::Chrome => self.mark_chrome_dirty(),
+                    FocusTarget::Content => self.mark_content_dirty(),
                 }
-                PointerTarget::Content { x, y } => {
-                    if let Some(view) = self.active_webview() {
-                        let h = f64::from(self.height.saturating_sub(self.chrome_height).max(1));
-                        self.send_mouse_event(view, x, y, h, 5, MouseSelector::Moved);
-                    }
-                }
+                self.schedule_delayed_refresh(spec.target, 45);
             }
         }
 
         fn dispatch_pointer_button(&mut self, target: PointerTarget, button: u32, pressed: bool) {
-            // BTN_LEFT = 0x110, BTN_RIGHT = 0x111
-            let (ev_type, sel) = match (button, pressed) {
-                (0x110, true) => (1usize, MouseSelector::LeftDown),
-                (0x110, false) => (2usize, MouseSelector::LeftUp),
-                (0x111, true) => (3usize, MouseSelector::RightDown),
-                (0x111, false) => (4usize, MouseSelector::RightUp),
-                _ => return,
+            let Some(spec) = self.mouse_state.resolve_button(
+                target,
+                button,
+                pressed,
+                self.width,
+                self.height,
+                self.chrome_height,
+                self.modifiers,
+                std::time::Instant::now(),
+            ) else {
+                return;
             };
-            match target {
-                PointerTarget::Chrome { x, y } => {
-                    let h = f64::from(self.chrome_height.min(self.height));
-                    self.send_mouse_event(&self.chrome_view, x, y, h, ev_type, sel);
-                    self.mark_chrome_dirty();
-                }
-                PointerTarget::Content { x, y } => {
-                    if let Some(view) = self.active_webview() {
-                        let h = f64::from(self.height.saturating_sub(self.chrome_height).max(1));
-                        self.send_mouse_event(view, x, y, h, ev_type, sel);
-                        self.mark_content_dirty();
-                    }
-                }
+            self.send_mouse_spec(spec);
+            match spec.target {
+                FocusTarget::Chrome => self.mark_chrome_dirty(),
+                FocusTarget::Content => self.mark_content_dirty(),
             }
+            self.schedule_delayed_refresh(spec.target, 45);
         }
 
         fn dispatch_scroll(&mut self, target: PointerTarget, dx: f64, dy: f64) {
@@ -4281,20 +4724,9 @@ mod macos_webkit {
             };
             let (mac_code, chars) = evdev_to_macos_key(evdev_key, mods.shift);
             let ns_chars = NSString::from_str(&chars);
-            let mut flags = 0usize;
-            if mods.shift {
-                flags |= 1 << 17;
-            }
-            if mods.ctrl {
-                flags |= 1 << 18;
-            }
-            if mods.alt {
-                flags |= 1 << 19;
-            }
-            if mods.logo {
-                flags |= 1 << 20;
-            }
+            let flags = key_modifiers_to_appkit_flags(mods);
             let ev_type: usize = if pressed { 10 } else { 11 }; // NSKeyDown / NSKeyUp
+            let timestamp = appkit_uptime();
             // SAFETY: Synthesizes an `NSEvent` key event and delivers it to the focused `WKWebView`.
             unsafe {
                 let win_num: isize = msg_send![&*self.window, windowNumber];
@@ -4303,7 +4735,7 @@ mod macos_webkit {
                     keyEventWithType: ev_type,
                     location: NSPoint::new(0.0, 0.0),
                     modifierFlags: flags,
-                    timestamp: 0.0f64,
+                    timestamp: timestamp,
                     windowNumber: win_num,
                     context: null_mut::<AnyObject>(),
                     characters: &*ns_chars,
@@ -4323,6 +4755,7 @@ mod macos_webkit {
                 FocusTarget::Chrome => self.mark_chrome_dirty(),
                 FocusTarget::Content => self.mark_content_dirty(),
             }
+            self.schedule_delayed_refresh(focus, 45);
         }
 
         fn drain_events(&mut self) -> Vec<EngineEvent> {
@@ -4334,6 +4767,11 @@ mod macos_webkit {
                         && chrome.pixels.is_empty()
                     {
                         chrome.dirty = true;
+                    }
+                } else if let EngineEvent::RefreshPlane(target) = ev {
+                    match target {
+                        FocusTarget::Chrome => self.mark_chrome_dirty(),
+                        FocusTarget::Content => self.mark_content_dirty(),
                     }
                 } else if matches!(ev, EngineEvent::PageState { .. }) {
                     self.mark_both_dirty();
@@ -4459,6 +4897,7 @@ fn process_wayland_events(
             wayland::WaylandEvent::CloseRequested => return Ok(false),
             wayland::WaylandEvent::FrameDone | wayland::WaylandEvent::BufferReleased => {}
             wayland::WaylandEvent::PointerMotion { x, y } => {
+                engine.set_modifiers(wl.modifiers());
                 let target =
                     hit_test_pointer(x, y, wl.width(), wl.height(), controller.chrome_height);
                 engine.dispatch_pointer_motion(target);
@@ -4469,6 +4908,7 @@ fn process_wayland_events(
                 x,
                 y,
             } => {
+                engine.set_modifiers(wl.modifiers());
                 let target =
                     hit_test_pointer(x, y, wl.width(), wl.height(), controller.chrome_height);
                 if pressed {
@@ -4531,7 +4971,7 @@ fn process_engine_events(
                 let cmds = controller.on_page_state_update(tab_id, url, title, loading, nav_caps);
                 apply_commands(cmds, wl, engine, controller)?;
             }
-            EngineEvent::FrameReady => {}
+            EngineEvent::FrameReady | EngineEvent::RefreshPlane(_) => {}
         }
     }
     Ok(())
@@ -5849,5 +6289,145 @@ mod tests {
         );
         assert_eq!(resolved_env, gnome_sock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appkit_mouse_mapping_handles_left_right_drag_multiclick_and_full_window_y_flip() {
+        let mut state = MouseInteractionState::default();
+        let t0 = std::time::Instant::now();
+        let no_mods = KeyModifiers::default();
+
+        // 1. Clicking inside the top chrome omnibox (y=50 on a 1280x800 window with 76px chrome):
+        // locationInWindow MUST be (300, 800 - 50 = 750), NOT (300, 76 - 50 = 26)!
+        let chrome_hit = hit_test_pointer(300.0, 50.0, 1280, 800, 76);
+        assert_eq!(chrome_hit, PointerTarget::Chrome { x: 300.0, y: 50.0 });
+        let down = state
+            .resolve_button(chrome_hit, LINUX_BTN_LEFT, true, 1280, 800, 76, no_mods, t0)
+            .unwrap();
+        assert_eq!(down.target, FocusTarget::Chrome);
+        assert_eq!(down.event_type, APPKIT_EVENT_LEFT_MOUSE_DOWN);
+        assert_eq!(down.button_number, 0);
+        assert_eq!(down.modifier_flags, 0, "left click must never set stray Control flag");
+        assert_eq!(down.location_in_window, (300.0, 750.0));
+        assert_eq!(down.click_count, 1);
+        assert_eq!(down.pressure, 1.0);
+        assert!(down.event_number > 0);
+
+        // 2. Dragging while left button is held produces LeftMouseDragged (6), locked to Chrome.
+        let drag_hit = hit_test_pointer(420.0, 50.0, 1280, 800, 76);
+        let drag = state.resolve_motion(drag_hit, 1280, 800, 76, no_mods);
+        assert_eq!(drag.target, FocusTarget::Chrome);
+        assert_eq!(drag.event_type, APPKIT_EVENT_LEFT_MOUSE_DRAGGED);
+        assert_eq!(drag.button_number, 0);
+        assert_eq!(drag.location_in_window, (420.0, 750.0));
+        assert_eq!(drag.pressure, 1.0);
+
+        // 3. Releasing left button emits LeftMouseUp (2) with pressure 0.0.
+        let up = state
+            .resolve_button(drag_hit, LINUX_BTN_LEFT, false, 1280, 800, 76, no_mods, t0)
+            .unwrap();
+        assert_eq!(up.target, FocusTarget::Chrome);
+        assert_eq!(up.event_type, APPKIT_EVENT_LEFT_MOUSE_UP);
+        assert_eq!(up.button_number, 0);
+        assert_eq!(up.pressure, 0.0);
+        assert_eq!(up.click_count, 1);
+
+        // 4. Hovering in content area (surface y=200 -> content local y=124 -> appkit y=600).
+        let content_hit = hit_test_pointer(640.0, 200.0, 1280, 800, 76);
+        assert_eq!(content_hit, PointerTarget::Content { x: 640.0, y: 124.0 });
+        let hover = state.resolve_motion(content_hit, 1280, 800, 76, no_mods);
+        assert_eq!(hover.target, FocusTarget::Content);
+        assert_eq!(hover.event_type, APPKIT_EVENT_MOUSE_MOVED);
+        assert_eq!(hover.click_count, 0);
+        assert_eq!(hover.pressure, 0.0);
+        assert_eq!(hover.location_in_window, (640.0, 600.0));
+
+        // 5. Rapid double-click on content increments clickCount to 2 without stray modifiers.
+        let c1 = state
+            .resolve_button(content_hit, LINUX_BTN_LEFT, true, 1280, 800, 76, no_mods, t0)
+            .unwrap();
+        assert_eq!(c1.click_count, 1);
+        let _ = state.resolve_button(
+            content_hit,
+            LINUX_BTN_LEFT,
+            false,
+            1280,
+            800,
+            76,
+            no_mods,
+            t0 + std::time::Duration::from_millis(40),
+        );
+        let c2 = state
+            .resolve_button(
+                content_hit,
+                LINUX_BTN_LEFT,
+                true,
+                1280,
+                800,
+                76,
+                no_mods,
+                t0 + std::time::Duration::from_millis(120),
+            )
+            .unwrap();
+        assert_eq!(c2.click_count, 2);
+        assert_eq!(c2.event_type, APPKIT_EVENT_LEFT_MOUSE_DOWN);
+        assert_eq!(c2.modifier_flags, 0);
+        let _ = state.resolve_button(
+            content_hit,
+            LINUX_BTN_LEFT,
+            false,
+            1280,
+            800,
+            76,
+            no_mods,
+            t0 + std::time::Duration::from_millis(150),
+        );
+
+        // 6. Explicit right click (BTN_RIGHT = 0x111) maps to RightMouseDown (3) / button 1.
+        let rdown = state
+            .resolve_button(
+                content_hit,
+                LINUX_BTN_RIGHT,
+                true,
+                1280,
+                800,
+                76,
+                KeyModifiers {
+                    shift: true,
+                    ctrl: false,
+                    alt: false,
+                    logo: false,
+                },
+                t0 + std::time::Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(rdown.event_type, APPKIT_EVENT_RIGHT_MOUSE_DOWN);
+        assert_eq!(rdown.button_number, 1);
+        assert_eq!(rdown.modifier_flags, APPKIT_MOD_SHIFT);
+        assert_eq!(rdown.location_in_window, (640.0, 600.0));
+        assert_eq!(rdown.pressure, 1.0);
+        let rup = state
+            .resolve_button(
+                content_hit,
+                LINUX_BTN_RIGHT,
+                false,
+                1280,
+                800,
+                76,
+                no_mods,
+                t0 + std::time::Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(rup.event_type, APPKIT_EVENT_RIGHT_MOUSE_UP);
+        assert_eq!(rup.button_number, 1);
+        assert_eq!(rup.pressure, 0.0);
+
+        // 7. Dynamic chrome height (e.g., bookmarks + find bar = 144px) preserves exact window Y.
+        let expanded_chrome = hit_test_pointer(500.0, 120.0, 1280, 800, 144);
+        assert_eq!(expanded_chrome, PointerTarget::Chrome { x: 500.0, y: 120.0 });
+        assert_eq!(
+            pointer_target_to_appkit_window_point(expanded_chrome, 1280, 800, 144),
+            (500.0, 680.0)
+        );
     }
 }

@@ -149,6 +149,26 @@ pub fn resolve_webkit_browser_binary() -> PathBuf {
     resolve_webkit_browser_binary_with(exe.as_deref(), env_bin.as_deref())
 }
 
+/// Returns `true` for invisible, tiny, or placeholder auxiliary AppKit/Safari
+/// helper windows that MUST NOT be proxied into KWin/GNOME/COSMIC (for example
+/// Safari's internal ~100x100 `"Window"` helper that otherwise spawns a stray
+/// black `W...w` window inside KDE Plasma).
+pub fn should_ignore_aux_window(info: &crate::macos_ax::NativeWindowInfo) -> bool {
+    let w = info.quartz_rect.width;
+    let h = info.quartz_rect.height;
+    if !w.is_finite() || !h.is_finite() || w < 32.0 || h < 32.0 {
+        return true;
+    }
+    let trimmed_title = info.title.trim();
+    if info.bundle_id.eq_ignore_ascii_case("com.apple.Safari") && trimmed_title == "Window" {
+        return true;
+    }
+    if (trimmed_title.is_empty() || trimmed_title == "Window") && w <= 200.0 && h <= 200.0 {
+        return true;
+    }
+    false
+}
+
 /// Filter a parent environment down to clean host macOS GUI variables so spawned
 /// native macOS helpers (`wc-webkit-browser`) never inherit Linux container vars
 /// (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `LD_*`, etc.).
@@ -836,12 +856,17 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         if host_pid <= 0 || !self.window_eligible_for_focus_sync(cg_window_id) {
             return;
         }
+        let already_frontmost = self
+            .mac_backend
+            .frontmost_app_pid()
+            .is_none_or(|front| front == host_pid);
         if self.last_focused_hosted_pid == Some(host_pid)
             && self.last_focused_hosted_wid == Some(cg_window_id)
+            && already_frontmost
         {
             return;
         }
-        if self.last_focused_hosted_pid != Some(host_pid) {
+        if self.last_focused_hosted_pid != Some(host_pid) || !already_frontmost {
             let _ = self.mac_backend.activate_app(host_pid);
             self.mac_backend
                 .set_focus_sync_hosted_pid(host_pid, &self.desktop_target);
@@ -2511,9 +2536,10 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         display: DisplayGeometry,
         now: Instant,
     ) -> io::Result<bool> {
+        let scale_changed = (self.display.scale - display.scale).abs() > 0.001;
         let changed = (self.display.kwin_origin_x - display.kwin_origin_x).abs() > 0.25
             || (self.display.kwin_origin_y - display.kwin_origin_y).abs() > 0.25
-            || (self.display.scale - display.scale).abs() > 0.001
+            || scale_changed
             || (self.display.primary_screen_height - display.primary_screen_height).abs() > 0.25;
         if !changed {
             return Ok(false);
@@ -2571,6 +2597,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     proxy.set_input_target(id, host_pid, target_quartz, csd_h, self.display.scale);
                 }
             }
+        }
+        if scale_changed {
+            // Force SetHoles re-emission with the newly scaled host-window coordinates.
+            self.last_emitted_holes.clear();
+            self.emit_all_hole_updates_if_changed();
         }
         Ok(true)
     }
@@ -3550,7 +3581,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         for info in self.mac_backend.list_windows(&matching_pids, &filter)? {
             let matches = info.bundle_id.eq_ignore_ascii_case(bundle)
                 || matching_pids.contains(&info.host_pid);
-            if matches && info.on_screen {
+            if matches && info.on_screen && !should_ignore_aux_window(&info) {
                 self.handle_macos_event(
                     MacOsEvent::WindowCreated { info },
                     &matching_pids,
@@ -3568,7 +3599,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         }
         let pids = [host_pid];
         for info in self.mac_backend.list_windows(&pids, &[])? {
-            if info.host_pid == host_pid && info.on_screen {
+            if info.host_pid == host_pid && info.on_screen && !should_ignore_aux_window(&info) {
                 self.handle_macos_event(MacOsEvent::WindowCreated { info }, &pids, &[], now)?;
             }
         }
@@ -4405,6 +4436,21 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         let _ = self.handle_kwin_close(cg_window_id);
                     }
                 }
+                ProxyEvent::NativePointerActivated { cg_window_id } => {
+                    if let Some(host_pid) = self
+                        .windows
+                        .get(&cg_window_id)
+                        .filter(|w| !w.minimized)
+                        .map(|w| w.host_pid)
+                    {
+                        for (&wid, win) in &mut self.windows {
+                            win.active = wid == cg_window_id;
+                        }
+                        if self.window_eligible_for_focus_sync(cg_window_id) {
+                            self.sync_focus_to_hosted_window(cg_window_id, host_pid);
+                        }
+                    }
+                }
             }
         }
 
@@ -4792,6 +4838,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 Ok(None)
             }
             MacOsEvent::WindowCreated { mut info } => {
+                if should_ignore_aux_window(&info) {
+                    return Ok(None);
+                }
                 let matches_watch = self.is_launched_bundle(&info.bundle_id)
                     || self.watched_pids.contains(&info.host_pid)
                     || watch_pids.contains(&info.host_pid)
@@ -4872,7 +4921,25 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         win.crop_top = info.crop_top;
                     }
                     if was_launched || is_print_dialog {
-                        let _ = self.mac_backend.raise_and_focus(wid, pid);
+                        if !will_use_hole && self.is_window_staged(wid) {
+                            // Newly launched ZeroCopyScreenCapture window is already moved
+                            // onto the hidden virtual stage and capturing. Return macOS
+                            // frontmost activation to the host compositor face if the new app
+                            // stole focus on top of KDE/GNOME, and activate its KWin proxy
+                            // immediately so the user never has to click back-and-forth.
+                            if self.mac_backend.frontmost_app_pid() == Some(pid) {
+                                let _ = self
+                                    .mac_backend
+                                    .activate_compositor_face(&self.desktop_target);
+                            }
+                            if let Some(app_id) =
+                                self.windows.get(&wid).map(|w| w.app_id.clone())
+                            {
+                                self.enqueue_wm_activation(app_id);
+                            }
+                        } else {
+                            let _ = self.mac_backend.raise_and_focus(wid, pid);
+                        }
                     }
                 }
                 Ok(None)
@@ -4917,7 +4984,16 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 bundle_id,
             } => {
                 if let Some(host_comp_pid) = self.host_compositor_pid {
-                    self.forward_host_focus(host_pid == host_comp_pid);
+                    let is_compositor = host_pid == host_comp_pid;
+                    self.forward_host_focus(is_compositor);
+                    if is_compositor {
+                        // Clicking inside the host KDE/GNOME window activates wc-compositor on
+                        // macOS and deactivates the previously focused hosted macOS app; clear
+                        // the cached focus-sync PID so clicking or focusing a hosted window
+                        // re-activates it cleanly instead of leaving it visually inactive.
+                        self.last_focused_hosted_pid = None;
+                        self.last_focused_hosted_wid = None;
+                    }
                 }
                 let matches_watch = self.is_launched_bundle(&bundle_id)
                     || self.watched_pids.contains(&host_pid)
@@ -9095,5 +9171,195 @@ mod policy_tests {
         let _ = bridge.session_logout(false);
         assert!(!bridge.has_active_glass_backdrop(501));
         assert!(bridge.mac_backend().glass_backdrop_clears.len() > clears_before_logout);
+    }
+
+    #[test]
+    fn filters_stray_safari_and_tiny_aux_windows_while_keeping_real_windows() {
+        use crate::macos_ax::NativeWindowInfo;
+
+        let safari_ghost = NativeWindowInfo {
+            cg_window_id: 901,
+            host_pid: 4001,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Window".into(),
+            quartz_rect: MacRect::new(200.0, 200.0, 100.0, 100.0),
+            on_screen: true,
+            ..NativeWindowInfo::default()
+        };
+        assert!(should_ignore_aux_window(&safari_ghost));
+
+        let tiny_tracker = NativeWindowInfo {
+            cg_window_id: 902,
+            host_pid: 4002,
+            bundle_id: "com.apple.BluetoothFileExchange".into(),
+            title: "Tracker".into(),
+            quartz_rect: MacRect::new(0.0, 0.0, 16.0, 16.0),
+            on_screen: true,
+            ..NativeWindowInfo::default()
+        };
+        assert!(should_ignore_aux_window(&tiny_tracker));
+
+        let safari_real = NativeWindowInfo {
+            cg_window_id: 903,
+            host_pid: 4001,
+            bundle_id: "com.apple.Safari".into(),
+            title: "Start Page".into(),
+            quartz_rect: MacRect::new(100.0, 100.0, 1024.0, 720.0),
+            on_screen: true,
+            ..NativeWindowInfo::default()
+        };
+        assert!(!should_ignore_aux_window(&safari_real));
+
+        let bt_dialog = NativeWindowInfo {
+            cg_window_id: 904,
+            host_pid: 4002,
+            bundle_id: "com.apple.BluetoothFileExchange".into(),
+            title: "Select File to Send".into(),
+            quartz_rect: MacRect::new(120.0, 120.0, 760.0, 520.0),
+            on_screen: true,
+            ..NativeWindowInfo::default()
+        };
+        assert!(!should_ignore_aux_window(&bt_dialog));
+
+        // Verify WindowCreated drops Safari's stray `"Window"` and keeps `"Start Page"`.
+        let mut mac = MockMacWindowBackend::new();
+        mac.insert_window(safari_ghost.clone());
+        mac.insert_window(safari_real.clone());
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 2.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        let t0 = Instant::now();
+        let _ = b.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"watch_bundle","bundle_id":"com.apple.Safari","drm_hole_punch":true}"#,
+            ),
+            t0,
+        );
+        assert!(b.window(901).is_none(), "stray Safari Window helper must be ignored");
+        let real = b.window(903).expect("real Safari Start Page must be tracked");
+        assert_eq!(real.title, "Start Page");
+        // Verify 2x Retina scale maps Safari's 1024x720pt to 2048x1440 KWin logical units.
+        assert_eq!(real.kwin_rect, Rect::new(200, 200, 2048, 1440));
+    }
+
+    #[test]
+    fn launched_staged_window_hands_focus_back_and_reactivates_after_compositor_click() {
+        use crate::macos_ax::{MockMacCommand, NativeWindowInfo};
+
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(VirtualStageBounds {
+            display_id: 77,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        });
+        mac.set_frontmost_pid(Some(9100));
+        let bt_win = NativeWindowInfo {
+            cg_window_id: 777,
+            host_pid: 9100,
+            bundle_id: "com.apple.BluetoothFileExchange".into(),
+            title: "Select File to Send".into(),
+            quartz_rect: MacRect::new(140.0, 120.0, 760.0, 520.0),
+            on_screen: true,
+            ..NativeWindowInfo::default()
+        };
+        mac.insert_window(bt_win.clone());
+
+        let mut cap = MockCaptureBackend::new();
+        cap.permission = Some(true);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::new(0.0, 0.0, 1.0, 900.0),
+            WindowReconciler::default(),
+            None,
+            mac,
+            cap,
+        );
+        b.set_host_compositor_pid(5555);
+        b.set_desktop_target("kwin");
+        let t0 = Instant::now();
+
+        let _ = b.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"watch_bundle","bundle_id":"com.apple.BluetoothFileExchange"}"#,
+            ),
+            t0,
+        );
+        // Immediately staged on virtual display, capturing, and focus handed back to KDE!
+        assert!(b.is_window_staged(777));
+        assert!(b.capture_backend().status(777) == CaptureStatus::Active);
+        assert!(
+            b.mac_backend().activated_faces().contains(&"kwin".to_string()),
+            "newly launched staged app that stole macOS focus must hand focus back to compositor face"
+        );
+        let wm_acts = b.drain_wm_activations();
+        assert!(wm_acts.iter().any(|id| id == "macos-com.apple.BluetoothFileExchange"));
+
+        // Focusing in KWin activates the hosted macOS app so it renders active/selected.
+        b.mac_backend_mut().set_frontmost_pid(Some(5555));
+        b.apply_wm_window_state(
+            777,
+            Rect::new(200, 150, 760, 520),
+            None,
+            None,
+            Some(true),
+            None,
+            true,
+            false,
+            t0 + Duration::from_millis(50),
+        )
+        .unwrap();
+        let activate_count_1 = b
+            .mac_backend()
+            .commands
+            .iter()
+            .filter(|c| matches!(c, MockMacCommand::ActivateApp { pid: 9100 }))
+            .count();
+        assert_eq!(activate_count_1, 1);
+
+        // User clicks inside KDE Plasma window -> macOS activates wc-compositor (pid 5555).
+        b.mac_backend_mut().set_frontmost_pid(Some(5555));
+        b.handle_macos_event(
+            MacOsEvent::AppActivated {
+                host_pid: 5555,
+                bundle_id: "org.waycompose.kde".into(),
+            },
+            &[],
+            &[],
+            t0 + Duration::from_millis(100),
+        )
+        .unwrap();
+
+        // Next KWin active/focus event MUST re-activate pid 9100 (not short-circuit!) so
+        // the window never stays visually unselected/inactive.
+        b.apply_wm_window_state(
+            777,
+            Rect::new(200, 150, 760, 520),
+            None,
+            None,
+            Some(true),
+            None,
+            true,
+            false,
+            t0 + Duration::from_millis(150),
+        )
+        .unwrap();
+        let activate_count_2 = b
+            .mac_backend()
+            .commands
+            .iter()
+            .filter(|c| matches!(c, MockMacCommand::ActivateApp { pid: 9100 }))
+            .count();
+        assert_eq!(
+            activate_count_2, 2,
+            "hosted macOS app must re-activate after compositor temporarily became frontmost"
+        );
     }
 }

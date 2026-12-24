@@ -95,6 +95,18 @@ pub mod cosmic_opcodes {
     // wl_output
     pub const WL_OUTPUT_RELEASE: u16 = 0;
     pub const WL_OUTPUT_EVT_GEOMETRY: u16 = 0;
+    pub const WL_OUTPUT_EVT_MODE: u16 = 1;
+    pub const WL_OUTPUT_EVT_DONE: u16 = 2;
+    pub const WL_OUTPUT_EVT_SCALE: u16 = 3;
+    pub const WL_OUTPUT_MODE_CURRENT: u32 = 1;
+
+    // zxdg_output_manager_v1 / zxdg_output_v1
+    pub const ZXDG_OUTPUT_MANAGER_DESTROY: u16 = 0;
+    pub const ZXDG_OUTPUT_MANAGER_GET_XDG_OUTPUT: u16 = 1;
+    pub const ZXDG_OUTPUT_DESTROY: u16 = 0;
+    pub const ZXDG_OUTPUT_EVT_LOGICAL_POSITION: u16 = 0;
+    pub const ZXDG_OUTPUT_EVT_LOGICAL_SIZE: u16 = 1;
+    pub const ZXDG_OUTPUT_EVT_DONE: u16 = 2;
 }
 
 /// Decoded state flags from `zcosmic_toplevel_handle_v1.state(array<u32>)`.
@@ -193,6 +205,12 @@ pub enum ProxyEvent {
     ForeignToplevelClosed {
         app_id: String,
     },
+    /// User pressed a mouse button inside a forwarded native macOS window,
+    /// signalling that the bridge should immediately ensure macOS focus sync
+    /// so the window renders active and accepts keyboard/mouse input.
+    NativePointerActivated {
+        cg_window_id: u32,
+    },
 }
 
 /// Capabilities bound from the compositor's Wayland registry.
@@ -214,6 +232,7 @@ pub struct BoundGlobals {
     pub cosmic_toplevel_info_id: Option<u32>,
     pub cosmic_toplevel_info_version: u32,
     pub cosmic_toplevel_manager_id: Option<u32>,
+    pub xdg_output_manager_id: Option<u32>,
 }
 
 struct SentinelPixelBacking {
@@ -352,6 +371,63 @@ struct ForeignToplevelEntry {
     dirty: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OutputMetrics {
+    version: u32,
+    origin: (i32, i32),
+    mode_size: Option<(i32, i32)>,
+    int_scale: i32,
+    logical_size: Option<(i32, i32)>,
+    xdg_output_id: Option<u32>,
+}
+
+impl OutputMetrics {
+    fn new(version: u32) -> Self {
+        Self {
+            version,
+            origin: (0, 0),
+            mode_size: None,
+            int_scale: 1,
+            logical_size: None,
+            xdg_output_id: None,
+        }
+    }
+
+    fn effective_logical_size(&self) -> Option<(i32, i32)> {
+        if let Some((lw, lh)) = self.logical_size
+            && lw > 0
+            && lh > 0
+        {
+            return Some((lw, lh));
+        }
+        let (mw, mh) = self.mode_size?;
+        if mw <= 0 || mh <= 0 {
+            return None;
+        }
+        let s = self.int_scale.max(1);
+        Some(((mw + s - 1) / s, (mh + s - 1) / s))
+    }
+
+    fn effective_scale(&self) -> Option<f64> {
+        if let (Some((mw, mh)), Some((lw, lh))) = (self.mode_size, self.logical_size)
+            && mw > 0
+            && mh > 0
+            && lw > 0
+            && lh > 0
+        {
+            let sx = f64::from(mw) / f64::from(lw);
+            let sy = f64::from(mh) / f64::from(lh);
+            if sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 {
+                return Some(0.5 * (sx + sy));
+            }
+        }
+        if self.int_scale >= 1 && self.mode_size.is_some() {
+            return Some(f64::from(self.int_scale));
+        }
+        None
+    }
+}
+
 /// Wayland client owning all macOS proxy toplevels inside KWin 6, GNOME 50, or COSMIC.
 pub struct WaylandProxyClient {
     conn: WaylandConnection,
@@ -377,7 +453,9 @@ pub struct WaylandProxyClient {
     xdg_toplevel_to_cg: HashMap<u32, u32>,
     decoration_to_cg: HashMap<u32, u32>,
     retired_buffers: HashMap<u32, LiveCaptureBuffer>,
-    bound_outputs: HashMap<u32, (u32, (i32, i32))>,
+    bound_outputs: HashMap<u32, OutputMetrics>,
+    xdg_output_to_wl_output: HashMap<u32, u32>,
+    output_metrics_changed: bool,
     foreign_toplevels: HashMap<u32, ForeignToplevelEntry>,
     cosmic_to_foreign: HashMap<u32, u32>,
     cosmic_manager_caps: Vec<u32>,
@@ -597,14 +675,44 @@ impl WaylandProxyClient {
                 "wl_output" => {
                     advertised_outputs.push((name, version.min(4)));
                 }
+                "zxdg_output_manager_v1" if globals.xdg_output_manager_id.is_none() => {
+                    globals.xdg_output_manager_id = Some(conn.registry_bind(
+                        registry_id,
+                        name,
+                        &iface,
+                        version.min(3),
+                    )?);
+                }
                 _ => {}
             }
         }
 
-        // Bind COSMIC foreign toplevel protocols (and `wl_output` so `cosmic-comp`
-        // emits per-output `geometry` events) only when `zcosmic_toplevel_info_v1`
+        // Bind all advertised `wl_output` globals (and `zxdg_output_v1` when
+        // available) on KWin, GNOME, and COSMIC so the bridge always knows the
+        // compositor's exact logical workspace size & HiDPI scale factor.
+        let mut bound_outputs: HashMap<u32, OutputMetrics> = HashMap::new();
+        let mut xdg_output_to_wl_output: HashMap<u32, u32> = HashMap::new();
+        for (out_name, out_ver) in advertised_outputs {
+            let out_id = conn.registry_bind(registry_id, out_name, "wl_output", out_ver)?;
+            let mut metrics = OutputMetrics::new(out_ver);
+            if let Some(xdg_mgr) = globals.xdg_output_manager_id {
+                let xdg_id = conn.alloc_id();
+                let mut w = WireWriter::new();
+                w.put_u32(xdg_id);
+                w.put_u32(out_id);
+                conn.send(
+                    xdg_mgr,
+                    cosmic_opcodes::ZXDG_OUTPUT_MANAGER_GET_XDG_OUTPUT,
+                    &w.into_bytes(),
+                )?;
+                metrics.xdg_output_id = Some(xdg_id);
+                xdg_output_to_wl_output.insert(xdg_id, out_id);
+            }
+            bound_outputs.insert(out_id, metrics);
+        }
+
+        // Bind COSMIC foreign toplevel protocols only when `zcosmic_toplevel_info_v1`
         // is advertised; degrades cleanly to a complete no-op on KWin / GNOME.
-        let mut bound_outputs: HashMap<u32, (u32, (i32, i32))> = HashMap::new();
         if let Some((info_name, info_ver)) = cosmic_toplevel_info {
             if let Some((list_name, list_ver)) = ext_toplevel_list {
                 globals.foreign_toplevel_list_id = Some(conn.registry_bind(
@@ -629,10 +737,6 @@ impl WaylandProxyClient {
                         "zcosmic_toplevel_manager_v1",
                         mgr_ver,
                     )?);
-                }
-                for (out_name, out_ver) in advertised_outputs {
-                    let out_id = conn.registry_bind(registry_id, out_name, "wl_output", out_ver)?;
-                    bound_outputs.insert(out_id, (out_ver, (0, 0)));
                 }
             }
         }
@@ -716,6 +820,8 @@ impl WaylandProxyClient {
             decoration_to_cg: HashMap::new(),
             retired_buffers: HashMap::new(),
             bound_outputs,
+            xdg_output_to_wl_output,
+            output_metrics_changed: false,
             foreign_toplevels: HashMap::new(),
             cosmic_to_foreign: HashMap::new(),
             cosmic_manager_caps: Vec::new(),
@@ -1428,6 +1534,34 @@ impl WaylandProxyClient {
             .map_or(0, |s| s.attached_capture_frames)
     }
 
+    /// Return the primary compositor output's logical workspace size `(w, h)`
+    /// (from `zxdg_output_v1.logical_size`, falling back to `wl_output.mode / scale`).
+    pub fn primary_output_logical_size(&self) -> Option<(i32, i32)> {
+        self.select_primary_output()
+            .and_then(OutputMetrics::effective_logical_size)
+    }
+
+    /// Return the primary compositor output's scale factor (`mode / logical` or
+    /// `wl_output.scale`).
+    pub fn primary_output_scale(&self) -> Option<f64> {
+        self.select_primary_output()
+            .and_then(OutputMetrics::effective_scale)
+    }
+
+    /// Returns `true` once whenever `wl_output` / `zxdg_output_v1` reported a
+    /// mode, logical-size, or scale change since the last check.
+    pub fn take_output_metrics_changed(&mut self) -> bool {
+        std::mem::replace(&mut self.output_metrics_changed, false)
+    }
+
+    fn select_primary_output(&self) -> Option<&OutputMetrics> {
+        self.bound_outputs
+            .iter()
+            .filter(|(_, m)| m.effective_logical_size().is_some())
+            .min_by_key(|&(id, m)| (m.origin != (0, 0), m.origin.0, m.origin.1, *id))
+            .map(|(_, m)| m)
+    }
+
     /// Return the proxy surface's current logical `(width, height)`.
     pub fn surface_logical_size(&self, cg_window_id: u32) -> Option<(i32, i32)> {
         self.surfaces.get(&cg_window_id).map(|s| (s.width, s.height))
@@ -1510,10 +1644,21 @@ impl WaylandProxyClient {
             None => (0, 0),
         };
         let max = match surf.max_size {
-            Some((mw, mh)) => (
-                mw.max(0),
-                if mh > 0 { mh.saturating_add(csd_h) } else { 0 },
-            ),
+            Some((mw, mh)) => {
+                let raw_w = mw.max(0);
+                let raw_h = if mh > 0 { mh.saturating_add(csd_h) } else { 0 };
+                let clamped_w = if raw_w > 0 && min.0 > 0 {
+                    raw_w.max(min.0)
+                } else {
+                    raw_w
+                };
+                let clamped_h = if raw_h > 0 && min.1 > 0 {
+                    raw_h.max(min.1)
+                } else {
+                    raw_h
+                };
+                (clamped_w, clamped_h)
+            }
             None => (0, 0),
         };
         (min, max)
@@ -2494,10 +2639,7 @@ impl WaylandProxyClient {
                 continue;
             }
 
-            if msg.object_id == self.registry_id
-                && msg.opcode == opcodes::WL_REGISTRY_EVT_GLOBAL
-                && self.globals.cosmic_toplevel_info_id.is_some()
-            {
+            if msg.object_id == self.registry_id && msg.opcode == opcodes::WL_REGISTRY_EVT_GLOBAL {
                 let mut r = WireReader::new(&msg.payload);
                 if let (Ok(name), Ok(iface), Ok(version)) =
                     (r.get_u32(), r.get_string(), r.get_u32())
@@ -2508,18 +2650,90 @@ impl WaylandProxyClient {
                         self.conn
                             .registry_bind(self.registry_id, name, "wl_output", ver)
                     {
-                        self.bound_outputs.insert(out_id, (ver, (0, 0)));
+                        let mut metrics = OutputMetrics::new(ver);
+                        if let Some(xdg_mgr) = self.globals.xdg_output_manager_id {
+                            let xdg_id = self.conn.alloc_id();
+                            let mut w = WireWriter::new();
+                            w.put_u32(xdg_id);
+                            w.put_u32(out_id);
+                            if self
+                                .conn
+                                .send(
+                                    xdg_mgr,
+                                    cosmic_opcodes::ZXDG_OUTPUT_MANAGER_GET_XDG_OUTPUT,
+                                    &w.into_bytes(),
+                                )
+                                .is_ok()
+                            {
+                                metrics.xdg_output_id = Some(xdg_id);
+                                self.xdg_output_to_wl_output.insert(xdg_id, out_id);
+                            }
+                        }
+                        self.bound_outputs.insert(out_id, metrics);
+                    }
+                }
+                continue;
+            }
+
+            if let Some(&wl_out_id) = self.xdg_output_to_wl_output.get(&msg.object_id) {
+                if let Some(entry) = self.bound_outputs.get_mut(&wl_out_id) {
+                    match msg.opcode {
+                        cosmic_opcodes::ZXDG_OUTPUT_EVT_LOGICAL_POSITION => {
+                            let mut r = WireReader::new(&msg.payload);
+                            if let (Ok(x), Ok(y)) = (r.get_i32(), r.get_i32()) {
+                                entry.origin = (x, y);
+                            }
+                        }
+                        cosmic_opcodes::ZXDG_OUTPUT_EVT_LOGICAL_SIZE => {
+                            let mut r = WireReader::new(&msg.payload);
+                            if let (Ok(w), Ok(h)) = (r.get_i32(), r.get_i32())
+                                && w > 0
+                                && h > 0
+                                && entry.logical_size != Some((w, h))
+                            {
+                                entry.logical_size = Some((w, h));
+                                self.output_metrics_changed = true;
+                            }
+                        }
+                        cosmic_opcodes::ZXDG_OUTPUT_EVT_DONE => {}
+                        _ => {}
                     }
                 }
                 continue;
             }
 
             if let Some(entry) = self.bound_outputs.get_mut(&msg.object_id) {
-                if msg.opcode == cosmic_opcodes::WL_OUTPUT_EVT_GEOMETRY {
-                    let mut r = WireReader::new(&msg.payload);
-                    if let (Ok(x), Ok(y)) = (r.get_i32(), r.get_i32()) {
-                        entry.1 = (x, y);
+                match msg.opcode {
+                    cosmic_opcodes::WL_OUTPUT_EVT_GEOMETRY => {
+                        let mut r = WireReader::new(&msg.payload);
+                        if let (Ok(x), Ok(y)) = (r.get_i32(), r.get_i32()) {
+                            entry.origin = (x, y);
+                        }
                     }
+                    cosmic_opcodes::WL_OUTPUT_EVT_MODE => {
+                        let mut r = WireReader::new(&msg.payload);
+                        if let (Ok(flags), Ok(w), Ok(h)) = (r.get_u32(), r.get_i32(), r.get_i32())
+                            && (flags & cosmic_opcodes::WL_OUTPUT_MODE_CURRENT) != 0
+                            && w > 0
+                            && h > 0
+                            && entry.mode_size != Some((w, h))
+                        {
+                            entry.mode_size = Some((w, h));
+                            self.output_metrics_changed = true;
+                        }
+                    }
+                    cosmic_opcodes::WL_OUTPUT_EVT_SCALE => {
+                        let mut r = WireReader::new(&msg.payload);
+                        if let Ok(factor) = r.get_i32()
+                            && factor >= 1
+                            && entry.int_scale != factor
+                        {
+                            entry.int_scale = factor;
+                            self.output_metrics_changed = true;
+                        }
+                    }
+                    cosmic_opcodes::WL_OUTPUT_EVT_DONE => {}
+                    _ => {}
                 }
                 continue;
             }
@@ -2678,7 +2892,7 @@ impl WaylandProxyClient {
                         let (ox, oy) = self
                             .bound_outputs
                             .get(&output_id)
-                            .map_or((0, 0), |&(_, origin)| origin);
+                            .map_or((0, 0), |m| m.origin);
                         if let Some(entry) = self.foreign_toplevels.get_mut(&foreign_id) {
                             entry.pending_geometry = Some((x + ox, y + oy, width, height));
                             entry.dirty = true;
@@ -2841,11 +3055,17 @@ impl WaylandProxyClient {
                                 }
                                 #[cfg(target_os = "macos")]
                                 {
+                                    let surf_sz = self
+                                        .surfaces
+                                        .get(&id)
+                                        .filter(|s| s.render_mode == RenderMode::ZeroCopyScreenRecord)
+                                        .map(|s| (s.width, s.height));
                                     let flags = self.modifiers.cg_flags();
                                     native_input::post_mouse(
                                         &mut self.mouse_state,
                                         id,
                                         target,
+                                        surf_sz,
                                         sx,
                                         sy,
                                         None,
@@ -2928,11 +3148,17 @@ impl WaylandProxyClient {
                                 }
                                 #[cfg(target_os = "macos")]
                                 {
+                                    let surf_sz = self
+                                        .surfaces
+                                        .get(&id)
+                                        .filter(|s| s.render_mode == RenderMode::ZeroCopyScreenRecord)
+                                        .map(|s| (s.width, s.height));
                                     let flags = self.modifiers.cg_flags();
                                     native_input::post_mouse(
                                         &mut self.mouse_state,
                                         id,
                                         target,
+                                        surf_sz,
                                         sx,
                                         sy,
                                         None,
@@ -2989,13 +3215,24 @@ impl WaylandProxyClient {
                                     self.native_button_forward_count.saturating_add(1);
                                 self.last_forwarded_native_button =
                                     Some((id, button, state != 0, self.pointer_x, self.pointer_y));
+                                if state != 0 {
+                                    out.push(ProxyEvent::NativePointerActivated {
+                                        cg_window_id: id,
+                                    });
+                                }
                                 #[cfg(target_os = "macos")]
                                 {
+                                    let surf_sz = self
+                                        .surfaces
+                                        .get(&id)
+                                        .filter(|s| s.render_mode == RenderMode::ZeroCopyScreenRecord)
+                                        .map(|s| (s.width, s.height));
                                     let flags = self.modifiers.cg_flags();
                                     native_input::post_mouse(
                                         &mut self.mouse_state,
                                         id,
                                         target,
+                                        surf_sz,
                                         self.pointer_x,
                                         self.pointer_y,
                                         Some((button, state != 0)),
@@ -3031,9 +3268,16 @@ impl WaylandProxyClient {
                         ) {
                             #[cfg(target_os = "macos")]
                             if let Some(&target) = self.input_targets.get(&id) {
+                                let surf_sz = self
+                                    .surfaces
+                                    .get(&id)
+                                    .filter(|s| s.render_mode == RenderMode::ZeroCopyScreenRecord)
+                                    .map(|s| (s.width, s.height));
                                 let flags = self.modifiers.cg_flags();
                                 native_input::post_scroll(
+                                    id,
                                     target,
+                                    surf_sz,
                                     self.pointer_x,
                                     self.pointer_y,
                                     axis,
@@ -3417,10 +3661,18 @@ impl Drop for WaylandProxyClient {
                 &[],
             );
         }
-        for (out_id, (ver, _)) in self.bound_outputs.drain() {
-            if ver >= 3 {
+        for (out_id, metrics) in self.bound_outputs.drain() {
+            if let Some(xdg_id) = metrics.xdg_output_id {
+                let _ = self.conn.send(xdg_id, cosmic_opcodes::ZXDG_OUTPUT_DESTROY, &[]);
+            }
+            if metrics.version >= 3 {
                 let _ = self.conn.send(out_id, cosmic_opcodes::WL_OUTPUT_RELEASE, &[]);
             }
+        }
+        if let Some(xdg_mgr) = self.globals.xdg_output_manager_id.take() {
+            let _ = self
+                .conn
+                .send(xdg_mgr, cosmic_opcodes::ZXDG_OUTPUT_MANAGER_DESTROY, &[]);
         }
         let _ = self.conn.buffer_destroy(self.sentinel_backing.buffer_id);
         if let Some(pool) = self.sentinel_backing.shm_pool_id {
@@ -3477,8 +3729,16 @@ pub mod input_map {
     pub const CG_FLAG_ALTERNATE: u64 = 0x0008_0000;
     pub const CG_FLAG_COMMAND: u64 = 0x0010_0000;
 
+    /// `kCGMouseEventNumber` integer field ID (`0`).
+    pub const CG_MOUSE_EVENT_NUMBER_FIELD: u32 = 0;
+    /// `kCGEventTargetUnixProcessID` integer field ID (`41`).
+    pub const CG_EVENT_TARGET_UNIX_PROCESS_ID_FIELD: u32 = 41;
     /// `kCGEventSourceUserData` integer field ID (`42`).
     pub const CG_EVENT_SOURCE_USER_DATA_FIELD: u32 = 42;
+    /// `kCGMouseEventWindowUnderMousePointer` integer field ID (`91`).
+    pub const CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_FIELD: u32 = 91;
+    /// `kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent` integer field ID (`92`).
+    pub const CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_CAN_HANDLE_FIELD: u32 = 92;
     /// Synthetic event user-data tag (`"WCINPUT1"` = `0x5743_494E_5055_5431`),
     /// matching `wc_hl_container::hw_sidecar::WC_BRIDGE_SYNTHETIC_EVENT_TAG` so
     /// the hardware helper's `CGEventTap` ignores bridge-injected input.
@@ -3488,6 +3748,34 @@ pub mod input_map {
     /// `CGEvent` immediately before `CGEventPostToPid`.
     pub const fn synthetic_event_user_data_tag() -> (u32, i64) {
         (CG_EVENT_SOURCE_USER_DATA_FIELD, WC_BRIDGE_SYNTHETIC_EVENT_TAG)
+    }
+
+    /// Return the WindowServer routing fields stamped onto every synthetic
+    /// mouse / scroll `CGEvent` posted via `CGEventPostToPid` so AppKit routes
+    /// events directly to the targeted `NSWindow` even while staged on the
+    /// hidden `CGVirtualDisplay`.
+    pub const fn mouse_event_window_target_fields(
+        window_id: u32,
+        host_pid: i32,
+        event_number: i64,
+    ) -> [(u32, i64); 4] {
+        [
+            (CG_MOUSE_EVENT_NUMBER_FIELD, event_number),
+            (CG_EVENT_TARGET_UNIX_PROCESS_ID_FIELD, host_pid as i64),
+            (
+                CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_FIELD,
+                window_id as i64,
+            ),
+            (
+                CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_CAN_HANDLE_FIELD,
+                window_id as i64,
+            ),
+        ]
+    }
+
+    /// Return the target PID field stamped onto synthetic keyboard `CGEvent`s.
+    pub const fn keyboard_event_target_field(host_pid: i32) -> (u32, i64) {
+        (CG_EVENT_TARGET_UNIX_PROCESS_ID_FIELD, host_pid as i64)
     }
 
     pub const CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -3523,6 +3811,36 @@ pub mod input_map {
             target.quartz_rect.x + sx / s,
             target.quartz_rect.y + content_y / s,
         )
+    }
+
+    /// Like [`surface_to_quartz_point`], fitting `(sx, sy)` proportionally to
+    /// `target.quartz_rect` using the live Wayland proxy `surface_size` when
+    /// known (e.g. `ZeroCopyScreenRecord` windows scaled via `wp_viewport`),
+    /// guaranteeing 1:1 click accuracy even across dynamic HiDPI scale changes.
+    pub fn surface_to_quartz_point_for_surface(
+        target: InputTarget,
+        surface_size: Option<(i32, i32)>,
+        sx: f64,
+        sy: f64,
+    ) -> (f64, f64) {
+        if let Some((sw, sh)) = surface_size
+            && sw > 0
+            && sh > 0
+            && target.quartz_rect.width.is_finite()
+            && target.quartz_rect.height.is_finite()
+            && target.quartz_rect.width > 0.0
+            && target.quartz_rect.height > 0.0
+        {
+            let inset = target.csd_inset_y.max(0);
+            let content_w = f64::from(sw);
+            let content_h = f64::from((sh - inset).max(1));
+            let content_y = sy - f64::from(inset);
+            return (
+                target.quartz_rect.x + (sx / content_w) * target.quartz_rect.width,
+                target.quartz_rect.y + (content_y / content_h) * target.quartz_rect.height,
+            );
+        }
+        surface_to_quartz_point(target, sx, sy)
     }
 
     /// Compute the clamped virtual-stage cursor mirror target in global Quartz
@@ -3714,9 +4032,14 @@ pub mod input_map {
         active_window: Option<u32>,
         pressed_mask: u8,
         last_click: Option<(u32, u32, f64, f64, Instant, i64)>,
+        next_event_number: i64,
     }
 
     impl MouseStateTracker {
+        pub fn next_event_number(&mut self) -> i64 {
+            self.next_event_number = self.next_event_number.wrapping_add(1).max(1);
+            self.next_event_number
+        }
         pub fn dragging_window(&self) -> Option<u32> {
             (self.pressed_mask != 0).then_some(self.active_window?)
         }
@@ -3823,8 +4146,9 @@ pub mod input_map {
 #[cfg(target_os = "macos")]
 mod native_input {
     use super::input_map::{
-        InputTarget, MouseStateTracker, evdev_to_macos_keycode, scroll_axis_to_quartz_pixels,
-        surface_to_quartz_point, synthetic_event_user_data_tag,
+        InputTarget, MouseStateTracker, evdev_to_macos_keycode, keyboard_event_target_field,
+        mouse_event_window_target_fields, scroll_axis_to_quartz_pixels,
+        surface_to_quartz_point_for_surface, synthetic_event_user_data_tag,
     };
     use std::{ffi::c_void, ptr::null_mut, time::Instant};
     type Event = *mut c_void;
@@ -3871,28 +4195,33 @@ mod native_input {
         // SAFETY: each caller transfers one CGEventCreate result, possibly null.
         if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(event) } {
             let (tag_field, tag_value) = synthetic_event_user_data_tag();
+            let (pid_field, pid_value) = keyboard_event_target_field(pid);
             // SAFETY: the retained event lives through flags/tag update and synchronous post.
             unsafe {
                 CGEventSetFlags(event.as_ptr(), flags);
+                CGEventSetIntegerValueField(event.as_ptr(), pid_field, pid_value);
                 CGEventSetIntegerValueField(event.as_ptr(), tag_field, tag_value);
                 CGEventPostToPid(pid, event.as_ptr());
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn post_mouse(
         mouse_state: &mut MouseStateTracker,
         window_id: u32,
         target: InputTarget,
+        surface_size: Option<(i32, i32)>,
         sx: f64,
         sy: f64,
         button: Option<(u32, bool)>,
         flags: u64,
     ) {
-        let (qx, qy) = surface_to_quartz_point(target, sx, sy);
+        let (qx, qy) = surface_to_quartz_point_for_surface(target, surface_size, sx, sy);
         let Some(resolved) = mouse_state.resolve(window_id, qx, qy, button, Instant::now()) else {
             return;
         };
+        let event_num = mouse_state.next_event_number();
         let point = Point { x: qx, y: qy };
         // SAFETY: CoreGraphics accepts a null default source and valid event kind/point/button.
         let raw = unsafe {
@@ -3900,6 +4229,8 @@ mod native_input {
         };
         if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(raw) } {
             let (tag_field, tag_value) = synthetic_event_user_data_tag();
+            let target_fields =
+                mouse_event_window_target_fields(window_id, target.host_pid, event_num);
             // SAFETY: retained CGEvent lives through field updates and CGEventPostToPid.
             unsafe {
                 if resolved.click_count > 0 {
@@ -3909,6 +4240,9 @@ mod native_input {
                         resolved.click_count,
                     );
                 }
+                for (field, val) in target_fields {
+                    CGEventSetIntegerValueField(event.as_ptr(), field, val);
+                }
                 CGEventSetFlags(event.as_ptr(), flags);
                 CGEventSetIntegerValueField(event.as_ptr(), tag_field, tag_value);
                 CGEventPostToPid(target.host_pid, event.as_ptr());
@@ -3916,8 +4250,11 @@ mod native_input {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn post_scroll(
+        window_id: u32,
         target: InputTarget,
+        surface_size: Option<(i32, i32)>,
         sx: f64,
         sy: f64,
         axis: u32,
@@ -3928,14 +4265,18 @@ mod native_input {
         if v == 0 && h == 0 {
             return;
         }
-        let (qx, qy) = surface_to_quartz_point(target, sx, sy);
+        let (qx, qy) = surface_to_quartz_point_for_surface(target, surface_size, sx, sy);
         // SAFETY: The wheel count matches the supplied signed 32-bit pixel deltas.
         let raw = unsafe { CGEventCreateScrollWheelEvent(null_mut(), 0, 2, v, h) };
         if let Some(event) = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(raw) } {
             let (tag_field, tag_value) = synthetic_event_user_data_tag();
+            let target_fields = mouse_event_window_target_fields(window_id, target.host_pid, 0);
             // SAFETY: retained CGEvent lives through location/flags/tag updates and post.
             unsafe {
                 CGEventSetLocation(event.as_ptr(), Point { x: qx, y: qy });
+                for (field, val) in target_fields {
+                    CGEventSetIntegerValueField(event.as_ptr(), field, val);
+                }
                 CGEventSetFlags(event.as_ptr(), flags);
                 CGEventSetIntegerValueField(event.as_ptr(), tag_field, tag_value);
                 CGEventPostToPid(target.host_pid, event.as_ptr());
@@ -5248,5 +5589,186 @@ mod decoration_toggle_tests {
         );
         comp.lock().unwrap().pump().unwrap();
         assert_eq!(state.lock().unwrap().destroyed, vec![cosmic_id, foreign_id]);
+    }
+
+    #[test]
+    fn input_map_window_target_fields_and_proportional_surface_mapping() {
+        use super::input_map::*;
+        use crate::geometry::MacRect;
+
+        let fields = mouse_event_window_target_fields(777, 9100, 42);
+        assert_eq!(
+            fields,
+            [
+                (CG_MOUSE_EVENT_NUMBER_FIELD, 42),
+                (CG_EVENT_TARGET_UNIX_PROCESS_ID_FIELD, 9100),
+                (CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_FIELD, 777),
+                (CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_CAN_HANDLE_FIELD, 777),
+            ]
+        );
+        assert_eq!(
+            keyboard_event_target_field(9100),
+            (CG_EVENT_TARGET_UNIX_PROCESS_ID_FIELD, 9100)
+        );
+
+        // Staged macOS window (760x520pt at virtual stage origin 1920, 48) mapped onto a
+        // 2x Retina KWin logical surface (1520x1040). Midpoint (760, 520) hits exact center
+        // (1920 + 380, 48 + 260) regardless of scale field.
+        let target = InputTarget {
+            host_pid: 9100,
+            quartz_rect: MacRect::new(1920.0, 48.0, 760.0, 520.0),
+            csd_inset_y: 0,
+            scale: 2.0,
+        };
+        assert_eq!(
+            surface_to_quartz_point_for_surface(target, Some((1520, 1040)), 760.0, 520.0),
+            (2300.0, 308.0)
+        );
+        // Without explicit surface size, divides cleanly by target.scale (2.0).
+        assert_eq!(
+            surface_to_quartz_point_for_surface(target, None, 760.0, 520.0),
+            (2300.0, 308.0)
+        );
+    }
+
+    #[test]
+    fn binds_wl_output_and_xdg_output_for_hidpi_scale_discovery() {
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let (comp, _state) = MiniCompositor::new(b);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+
+        let srv_thread = std::thread::spawn(move || {
+            let mut c = comp;
+            let mut xdg_out_id = 0u32;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !done_srv.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                let mut tmp = [0u8; 4096];
+                let mut fds = VecDeque::new();
+                match recv_with_fds(c.stream.as_raw_fd(), &mut tmp, &mut fds) {
+                    Ok(n) if n > 0 => c.rx_buf.extend_from_slice(&tmp[..n]),
+                    Ok(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+                while c.rx_buf.len() >= 8 {
+                    let obj = u32::from_ne_bytes(c.rx_buf[0..4].try_into().unwrap());
+                    let w1 = u32::from_ne_bytes(c.rx_buf[4..8].try_into().unwrap());
+                    let size = (w1 >> 16) as usize;
+                    let opcode = (w1 & 0xffff) as u16;
+                    if c.rx_buf.len() < size {
+                        break;
+                    }
+                    let payload = c.rx_buf[8..size].to_vec();
+                    c.rx_buf.drain(..size);
+                    let kind = c.object_types.get(&obj).copied().unwrap_or("");
+                    match (kind, opcode) {
+                        ("wl_display", opcodes::WL_DISPLAY_GET_REGISTRY) => {
+                            let mut r = WireReader::new(&payload);
+                            let reg_id = r.get_u32().unwrap();
+                            c.object_types.insert(reg_id, "wl_registry");
+                            for (name, iface, ver) in [
+                                (1, "wl_compositor", 4),
+                                (2, "wl_shm", 1),
+                                (3, "xdg_wm_base", 2),
+                                (4, "wl_output", 4),
+                                (5, "zxdg_output_manager_v1", 3),
+                            ] {
+                                let mut w = WireWriter::new();
+                                w.put_u32(name);
+                                w.put_string(iface);
+                                w.put_u32(ver);
+                                let frame = encode_frame(
+                                    reg_id,
+                                    opcodes::WL_REGISTRY_EVT_GLOBAL,
+                                    &w.into_bytes(),
+                                )
+                                .unwrap();
+                                send_with_fds(c.stream.as_raw_fd(), &frame, &[]).unwrap();
+                            }
+                        }
+                        ("wl_display", opcodes::WL_DISPLAY_SYNC) => {
+                            let mut r = WireReader::new(&payload);
+                            let cb = r.get_u32().unwrap();
+                            let mut w = WireWriter::new();
+                            w.put_u32(0);
+                            let frame =
+                                encode_frame(cb, opcodes::WL_CALLBACK_EVT_DONE, &w.into_bytes())
+                                    .unwrap();
+                            send_with_fds(c.stream.as_raw_fd(), &frame, &[]).unwrap();
+                        }
+                        ("wl_registry", opcodes::WL_REGISTRY_BIND) => {
+                            let mut r = WireReader::new(&payload);
+                            let _name = r.get_u32().unwrap();
+                            let iface = r.get_string().unwrap();
+                            let _ver = r.get_u32().unwrap();
+                            let new_id = r.get_u32().unwrap();
+                            match iface.as_str() {
+                                "wl_output" => {
+                                    let out_id = new_id;
+                                    c.object_types.insert(new_id, "wl_output");
+                                    // Mode: 2408x1506 physical Retina pixels, CURRENT flag = 1.
+                                    let mut mw = WireWriter::new();
+                                    mw.put_u32(cosmic_opcodes::WL_OUTPUT_MODE_CURRENT);
+                                    mw.put_i32(2408);
+                                    mw.put_i32(1506);
+                                    mw.put_i32(60000);
+                                    let mframe = encode_frame(
+                                        out_id,
+                                        cosmic_opcodes::WL_OUTPUT_EVT_MODE,
+                                        &mw.into_bytes(),
+                                    )
+                                    .unwrap();
+                                    send_with_fds(c.stream.as_raw_fd(), &mframe, &[]).unwrap();
+                                    let mut sw = WireWriter::new();
+                                    sw.put_i32(2);
+                                    let sframe = encode_frame(
+                                        out_id,
+                                        cosmic_opcodes::WL_OUTPUT_EVT_SCALE,
+                                        &sw.into_bytes(),
+                                    )
+                                    .unwrap();
+                                    send_with_fds(c.stream.as_raw_fd(), &sframe, &[]).unwrap();
+                                }
+                                "zxdg_output_manager_v1" => {
+                                    c.object_types.insert(new_id, "zxdg_output_manager_v1");
+                                }
+                                _ => {}
+                            }
+                        }
+                        ("zxdg_output_manager_v1", cosmic_opcodes::ZXDG_OUTPUT_MANAGER_GET_XDG_OUTPUT) => {
+                            let mut r = WireReader::new(&payload);
+                            xdg_out_id = r.get_u32().unwrap();
+                            let _wl_out = r.get_u32().unwrap();
+                            // KWin at 150% fractional scale: logical size = 1605x1004.
+                            let mut lw = WireWriter::new();
+                            lw.put_i32(1605);
+                            lw.put_i32(1004);
+                            let lframe = encode_frame(
+                                xdg_out_id,
+                                cosmic_opcodes::ZXDG_OUTPUT_EVT_LOGICAL_SIZE,
+                                &lw.into_bytes(),
+                            )
+                            .unwrap();
+                            send_with_fds(c.stream.as_raw_fd(), &lframe, &[]).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_ne!(xdg_out_id, 0);
+        });
+
+        let mut proxy = WaylandProxyClient::from_stream(a).unwrap();
+        let _ = proxy.poll_events();
+        done.store(true, Ordering::Release);
+        srv_thread.join().unwrap();
+        assert_eq!(proxy.primary_output_logical_size(), Some((1605, 1004)));
+        let s = proxy.primary_output_scale().unwrap();
+        assert!((s - 1.5).abs() < 0.01, "expected ~1.5x fractional KWin scale, got {s}");
     }
 }

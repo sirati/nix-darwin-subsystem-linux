@@ -220,6 +220,11 @@ class TestModelsSortingAndProtection(unittest.TestCase):
         self.assertTrue(is_protected_system_app("", "WaycomposeHardwareHelper"))
         self.assertTrue(is_protected_system_app("", "wc-hl-face"))
         self.assertTrue(is_protected_system_app("", "sv-guest"))
+        self.assertTrue(is_protected_system_app("", "wc-macos-window-bridge"))
+        self.assertTrue(is_protected_system_app("", "wc-macos-hw-dbus"))
+        self.assertTrue(is_protected_system_app("", "wc-hl-manager"))
+        self.assertTrue(is_protected_system_app("", "wc-broker"))
+        self.assertFalse(is_protected_system_app("", "wc-webkit-browser"))
 
         self.assertFalse(is_protected_system_app("com.apple.Safari", "Safari"))
         self.assertFalse(is_protected_system_app("com.apple.finder", "Finder"))

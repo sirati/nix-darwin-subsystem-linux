@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/kcm/kcm_waycompose_hardware">
+    <file alias="main.qml">ui/main.qml</file>
+  </qresource>
+</RCC>

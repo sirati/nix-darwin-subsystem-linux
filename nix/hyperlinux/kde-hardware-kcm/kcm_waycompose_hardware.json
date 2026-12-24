@@ -1,0 +1,36 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Waycompose"
+            }
+        ],
+        "Description": "Configure Apple True Tone, Night Shift, Auto-Brightness, Keyboard Backlight, and macOS window integration",
+        "Icon": "preferences-desktop-display",
+        "Id": "kcm_waycompose_hardware",
+        "Name": "macOS Hardware (Waycompose)",
+        "Name[ar]": "عتاد macOS (Waycompose)",
+        "Name[cs]": "Hardware macOS (Waycompose)",
+        "Name[de]": "macOS-Hardware (Waycompose)",
+        "Name[es]": "Hardware de macOS (Waycompose)",
+        "Name[fr]": "Matériel macOS (Waycompose)",
+        "Name[hi]": "macOS हार्डवेयर (Waycompose)",
+        "Name[it]": "Hardware macOS (Waycompose)",
+        "Name[ja]": "macOS ハードウェア (Waycompose)",
+        "Name[ko]": "macOS 하드웨어 (Waycompose)",
+        "Name[nl]": "macOS-hardware (Waycompose)",
+        "Name[pl]": "Sprzęt macOS (Waycompose)",
+        "Name[pt_BR]": "Hardware do macOS (Waycompose)",
+        "Name[ru]": "Оборудование macOS (Waycompose)",
+        "Name[sv]": "macOS-hårdvara (Waycompose)",
+        "Name[th]": "ฮาร์ดแวร์ macOS (Waycompose)",
+        "Name[tr]": "macOS Donanımı (Waycompose)",
+        "Name[uk]": "Обладнання macOS (Waycompose)",
+        "Name[vi]": "Phần cứng macOS (Waycompose)",
+        "Name[zh_CN]": "macOS 硬件 (Waycompose)",
+        "Name[zh_TW]": "macOS 硬體 (Waycompose)"
+    },
+    "X-KDE-Keywords": "macos,waycompose,apple,true tone,night shift,auto-brightness,keyboard backlight,display,color temperature,decorations,full shell,permissions",
+    "X-KDE-System-Settings-Parent-Category": "hardware",
+    "X-KDE-Weight": 25
+}

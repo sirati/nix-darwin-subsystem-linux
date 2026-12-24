@@ -155,11 +155,12 @@ fn plist_value_to_app_info(root: PlistValue) -> Result<MacAppInfo, String> {
     let icon_file = dict_get_nonempty_str(dict, "CFBundleIconFile")
         .or_else(|| dict_get_nonempty_str(dict, "CFBundleIconName"));
 
-    let categories = dict_get_nonempty_str(dict, "LSApplicationCategoryType")
+    let mut categories = dict_get_nonempty_str(dict, "LSApplicationCategoryType")
         .map(|cat| map_macos_category_to_xdg(&cat))
         .unwrap_or_default();
 
-    let mime_types = extract_mime_types(dict);
+    let mut mime_types = extract_mime_types(dict);
+    enrich_app_metadata(&bundle_id, &mut categories, &mut mime_types);
 
     let ui_element = dict_get(dict, "LSUIElement").is_some_and(PlistValue::is_truthy);
     let bg_only = dict_get(dict, "LSBackgroundOnly").is_some_and(PlistValue::is_truthy);
@@ -211,30 +212,71 @@ fn uti_to_mime(uti: &str) -> Option<&'static str> {
             Some("text/plain")
         }
         "public.html" => Some("text/html"),
+        "public.xhtml" => Some("application/xhtml+xml"),
         "public.xml" => Some("application/xml"),
         "public.json" => Some("application/json"),
         "public.comma-separated-values-text" => Some("text/csv"),
+        "public.rtf" => Some("text/rtf"),
         "net.daringfireball.markdown" => Some("text/markdown"),
         "public.shell-script" => Some("application/x-sh"),
+        "com.apple.mail.email" | "public.email-message" | "com.apple.mail.emlx" => {
+            Some("message/rfc822")
+        }
+        "com.apple.ical.ics"
+        | "com.apple.ical.vcs"
+        | "public.calendar-event"
+        | "public.to-do-item" => Some("text/calendar"),
+        "public.vcard" => Some("text/vcard"),
         "com.adobe.pdf" => Some("application/pdf"),
         "public.png" => Some("image/png"),
         "public.jpeg" => Some("image/jpeg"),
         "com.compuserve.gif" => Some("image/gif"),
         "public.svg-image" => Some("image/svg+xml"),
         "public.tiff" => Some("image/tiff"),
-        "org.webmproject.webp" => Some("image/webp"),
+        "org.webmproject.webp" | "public.webp" => Some("image/webp"),
+        "com.microsoft.bmp" => Some("image/bmp"),
+        "public.heic" => Some("image/heic"),
+        "public.heif" => Some("image/heif"),
+        "public.avif" => Some("image/avif"),
+        "com.microsoft.ico" => Some("image/x-icon"),
         "public.image" => Some("image/*"),
         "public.mp3" => Some("audio/mpeg"),
-        "public.mpeg-4-audio" => Some("audio/mp4"),
+        "public.mpeg-4-audio" | "com.apple.m4a-audio" => Some("audio/mp4"),
+        "public.aac-audio" => Some("audio/aac"),
         "com.microsoft.waveform-audio" => Some("audio/wav"),
-        "org.xiph.flac" => Some("audio/flac"),
+        "org.xiph.flac" | "public.flac" => Some("audio/flac"),
+        "org.xiph.ogg-audio" | "org.xiph.oga" => Some("audio/ogg"),
+        "org.xiph.opus" => Some("audio/opus"),
+        "public.aiff-audio" | "public.aifc-audio" => Some("audio/aiff"),
         "public.audio" => Some("audio/*"),
-        "public.mpeg-4" => Some("video/mp4"),
+        "public.mpeg-4" | "com.apple.m4v-video" => Some("video/mp4"),
+        "org.webmproject.webm" => Some("video/webm"),
+        "org.matroska.mkv" | "com.matroska.mkv" => Some("video/x-matroska"),
         "com.apple.quicktime-movie" => Some("video/quicktime"),
-        "public.movie" | "public.video" => Some("video/*"),
-        "public.zip-archive" => Some("application/zip"),
+        "public.mpeg" => Some("video/mpeg"),
+        "public.avi" => Some("video/x-msvideo"),
+        "org.xiph.ogv" => Some("video/ogg"),
+        "public.movie" | "public.video" | "public.audiovisual-content" => Some("video/*"),
+        "public.zip-archive" | "com.pkware.zip-archive" => Some("application/zip"),
         "org.gnu.gnu-zip-archive" => Some("application/gzip"),
         "public.tar-archive" => Some("application/x-tar"),
+        "public.bzip2-archive" => Some("application/x-bzip2"),
+        "org.tukaani.xz-archive" => Some("application/x-xz"),
+        "org.7-zip.7-zip-archive" => Some("application/x-7z-compressed"),
+        "com.rarlab.rar-archive" => Some("application/vnd.rar"),
+        "com.microsoft.word.doc" => Some("application/msword"),
+        "org.openxmlformats.wordprocessingml.document" => {
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        }
+        "com.microsoft.excel.xls" => Some("application/vnd.ms-excel"),
+        "org.openxmlformats.spreadsheetml.sheet" => {
+            Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        }
+        "com.microsoft.powerpoint.ppt" => Some("application/vnd.ms-powerpoint"),
+        "org.openxmlformats.presentationml.presentation" => {
+            Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        }
+        "org.idpf.epub-container" => Some("application/epub+zip"),
         _ => None,
     }
 }
@@ -244,22 +286,89 @@ fn extension_to_mime(ext: &str) -> Option<&'static str> {
         "txt" | "text" | "log" => Some("text/plain"),
         "md" | "markdown" => Some("text/markdown"),
         "html" | "htm" => Some("text/html"),
+        "xhtml" | "xht" => Some("application/xhtml+xml"),
         "xml" => Some("application/xml"),
         "json" => Some("application/json"),
         "csv" => Some("text/csv"),
+        "rtf" => Some("text/rtf"),
+        "sh" => Some("application/x-sh"),
+        "eml" | "emlx" => Some("message/rfc822"),
+        "ics" | "ical" | "vcs" | "ifb" => Some("text/calendar"),
+        "vcf" | "vcard" => Some("text/vcard"),
         "pdf" => Some("application/pdf"),
         "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
+        "jpg" | "jpeg" | "jpe" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
-        "svg" => Some("image/svg+xml"),
+        "svg" | "svgz" => Some("image/svg+xml"),
         "webp" => Some("image/webp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "bmp" => Some("image/bmp"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "avif" => Some("image/avif"),
+        "ico" => Some("image/x-icon"),
         "mp3" => Some("audio/mpeg"),
-        "wav" => Some("audio/wav"),
+        "flac" => Some("audio/flac"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        "wav" | "wave" => Some("audio/wav"),
+        "m4a" | "m4b" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "aif" | "aiff" => Some("audio/aiff"),
         "mp4" | "m4v" => Some("video/mp4"),
-        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "mov" | "qt" => Some("video/quicktime"),
+        "mpg" | "mpeg" => Some("video/mpeg"),
+        "avi" => Some("video/x-msvideo"),
+        "ogv" => Some("video/ogg"),
         "zip" => Some("application/zip"),
+        "gz" | "gzip" => Some("application/gzip"),
+        "tar" => Some("application/x-tar"),
+        "bz2" => Some("application/x-bzip2"),
+        "xz" => Some("application/x-xz"),
+        "7z" => Some("application/x-7z-compressed"),
+        "rar" => Some("application/vnd.rar"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => {
+            Some("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        }
+        "epub" => Some("application/epub+zip"),
         _ => None,
     }
+}
+
+/// Validate and normalize an RFC 3986 URL scheme (`[a-z][a-z0-9+.-]*`) for
+/// freedesktop `x-scheme-handler/<scheme>` advertisement.
+fn sanitize_url_scheme(raw: &str) -> Option<String> {
+    let scheme = raw.trim().to_ascii_lowercase();
+    if scheme.is_empty() || scheme.len() > 64 {
+        return None;
+    }
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    if matches!(
+        scheme.as_str(),
+        "file" | "javascript" | "data" | "vbscript" | "about"
+    ) {
+        return None;
+    }
+    Some(scheme)
+}
+
+fn is_role_none(entry: &[(String, PlistValue)]) -> bool {
+    dict_get_nonempty_str(entry, "CFBundleTypeRole")
+        .is_some_and(|r| r.eq_ignore_ascii_case("none"))
 }
 
 fn extract_mime_types(dict: &[(String, PlistValue)]) -> Vec<String> {
@@ -272,38 +381,210 @@ fn extract_mime_types(dict: &[(String, PlistValue)]) -> Vec<String> {
         }
     };
 
-    let Some(doc_types) = dict_get(dict, "CFBundleDocumentTypes").and_then(PlistValue::as_array)
-    else {
-        return out;
-    };
-
-    for entry in doc_types {
-        let Some(doc) = entry.as_dict() else {
-            continue;
-        };
-        if let Some(mimes) = dict_get(doc, "CFBundleTypeMIMETypes").and_then(PlistValue::as_array) {
-            for m in mimes {
-                if let Some(s) = m.as_str() {
-                    push_mime(s);
+    if let Some(doc_types) =
+        dict_get(dict, "CFBundleDocumentTypes").and_then(PlistValue::as_array)
+    {
+        for entry in doc_types {
+            let Some(doc) = entry.as_dict() else {
+                continue;
+            };
+            if is_role_none(doc) {
+                continue;
+            }
+            if let Some(mimes) =
+                dict_get(doc, "CFBundleTypeMIMETypes").and_then(PlistValue::as_array)
+            {
+                for m in mimes {
+                    if let Some(s) = m.as_str() {
+                        push_mime(s);
+                    }
                 }
             }
-        }
-        if let Some(utis) = dict_get(doc, "LSItemContentTypes").and_then(PlistValue::as_array) {
-            for u in utis {
-                if let Some(s) = u.as_str().and_then(uti_to_mime) {
-                    push_mime(s);
+            if let Some(utis) = dict_get(doc, "LSItemContentTypes").and_then(PlistValue::as_array) {
+                for u in utis {
+                    if let Some(s) = u.as_str().and_then(uti_to_mime) {
+                        push_mime(s);
+                    }
                 }
             }
-        }
-        if let Some(exts) = dict_get(doc, "CFBundleTypeExtensions").and_then(PlistValue::as_array) {
-            for e in exts {
-                if let Some(s) = e.as_str().and_then(extension_to_mime) {
-                    push_mime(s);
+            if let Some(exts) =
+                dict_get(doc, "CFBundleTypeExtensions").and_then(PlistValue::as_array)
+            {
+                for e in exts {
+                    if let Some(s) = e.as_str().and_then(extension_to_mime) {
+                        push_mime(s);
+                    }
                 }
             }
         }
     }
+
+    if let Some(url_types) = dict_get(dict, "CFBundleURLTypes").and_then(PlistValue::as_array) {
+        for entry in url_types {
+            let Some(url_dict) = entry.as_dict() else {
+                continue;
+            };
+            if is_role_none(url_dict) {
+                continue;
+            }
+            match dict_get(url_dict, "CFBundleURLSchemes") {
+                Some(PlistValue::Array(schemes)) => {
+                    for s in schemes {
+                        if let Some(scheme) = s.as_str().and_then(sanitize_url_scheme) {
+                            push_mime(&format!("x-scheme-handler/{scheme}"));
+                        }
+                    }
+                }
+                Some(PlistValue::String(s)) => {
+                    if let Some(scheme) = sanitize_url_scheme(s) {
+                        push_mime(&format!("x-scheme-handler/{scheme}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     out
+}
+
+fn push_unique(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|existing| existing == item) {
+        list.push(item.to_string());
+    }
+}
+
+/// Enrich a macOS app's freedesktop `Categories=` and `MimeType=` metadata:
+/// 1. Built-in scheme/MIME/category enrichment for standard macOS system apps
+///    whose modern `Info.plist` delegates schemes to LaunchServices/extensions.
+/// 2. Category inference from advertised MIME types & URL scheme handlers so
+///    KDE System Settings and GNOME Settings Default Applications pickers list
+///    every matching macOS app (Mail, FaceTime, Messages, Safari, Calendar,
+///    Contacts, Maps, Thunderbird, Firefox, Chrome, etc.).
+fn enrich_app_metadata(
+    bundle_id: &str,
+    categories: &mut Vec<String>,
+    mime_types: &mut Vec<String>,
+) {
+    let bid_lower = bundle_id.trim().to_ascii_lowercase();
+    let (builtin_mimes, builtin_cats): (&[&str], &[&str]) = match bid_lower.as_str() {
+        "com.apple.mail" => (
+            &["x-scheme-handler/mailto", "message/rfc822"],
+            &["Network", "Email"],
+        ),
+        "com.apple.facetime" | "com.apple.phone" => (
+            &[
+                "x-scheme-handler/tel",
+                "x-scheme-handler/callto",
+                "x-scheme-handler/facetime",
+                "x-scheme-handler/facetime-audio",
+            ],
+            &["Network", "Telephony"],
+        ),
+        "com.apple.mobilesms" => (
+            &[
+                "x-scheme-handler/sms",
+                "x-scheme-handler/smsto",
+                "x-scheme-handler/imessage",
+            ],
+            &["Network", "InstantMessaging"],
+        ),
+        "com.apple.safari" => (
+            &[
+                "x-scheme-handler/http",
+                "x-scheme-handler/https",
+                "text/html",
+                "application/xhtml+xml",
+            ],
+            &["Network", "WebBrowser"],
+        ),
+        "com.apple.ical" => (
+            &["x-scheme-handler/webcal", "text/calendar"],
+            &["Office", "Calendar"],
+        ),
+        "com.apple.addressbook" => (
+            &["text/vcard", "text/x-vcard"],
+            &["Office", "ContactManagement"],
+        ),
+        "com.apple.maps" => (
+            &["x-scheme-handler/geo", "x-scheme-handler/maps"],
+            &["Utility", "Maps"],
+        ),
+        "com.apple.preview" => (
+            &[
+                "application/pdf",
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "image/gif",
+                "image/tiff",
+            ],
+            &["Graphics", "Viewer"],
+        ),
+        "com.apple.quicktimeplayerx" => (
+            &[
+                "video/mp4",
+                "video/quicktime",
+                "audio/mpeg",
+                "audio/mp4",
+                "audio/wav",
+            ],
+            &["AudioVideo", "Player"],
+        ),
+        "com.apple.music" => (
+            &["audio/mpeg", "audio/mp4", "audio/flac", "audio/wav"],
+            &["AudioVideo", "Audio", "Player"],
+        ),
+        _ => (&[], &[]),
+    };
+
+    for m in builtin_mimes {
+        push_unique(mime_types, m);
+    }
+    for c in builtin_cats {
+        push_unique(categories, c);
+    }
+
+    let has_mime = |needle: &str| mime_types.iter().any(|m| m.eq_ignore_ascii_case(needle));
+
+    if has_mime("x-scheme-handler/mailto") || has_mime("message/rfc822") {
+        push_unique(categories, "Network");
+        push_unique(categories, "Email");
+    }
+    if has_mime("x-scheme-handler/tel")
+        || has_mime("x-scheme-handler/callto")
+        || has_mime("x-scheme-handler/sip")
+    {
+        push_unique(categories, "Network");
+        push_unique(categories, "Telephony");
+    }
+    if has_mime("x-scheme-handler/sms") || has_mime("x-scheme-handler/smsto") {
+        push_unique(categories, "Network");
+        push_unique(categories, "InstantMessaging");
+    }
+    if has_mime("x-scheme-handler/http") && has_mime("x-scheme-handler/https") {
+        push_unique(categories, "Network");
+        push_unique(categories, "WebBrowser");
+    }
+    if has_mime("text/calendar") || has_mime("x-scheme-handler/webcal") {
+        push_unique(categories, "Office");
+        push_unique(categories, "Calendar");
+    }
+    if has_mime("text/vcard") || has_mime("text/x-vcard") {
+        push_unique(categories, "Office");
+        push_unique(categories, "ContactManagement");
+    }
+    if has_mime("x-scheme-handler/geo") {
+        push_unique(categories, "Utility");
+        push_unique(categories, "Maps");
+    }
+}
+
+fn effective_app_metadata(app: &MacAppInfo) -> (Vec<String>, Vec<String>) {
+    let mut categories = app.categories.clone();
+    let mut mime_types = app.mime_types.clone();
+    enrich_app_metadata(&app.bundle_id, &mut categories, &mut mime_types);
+    (categories, mime_types)
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,7 +1347,7 @@ fn sync_safari_entries(
             "[Desktop Entry]\nType=Application\nName={name}\nComment={comment}\n\
             Exec={launcher} --bundle-id {id} --app-path {target} --mode {mode} -- %u\n\
             Icon={icon}\nStartupWMClass=macos-{id}\nTerminal=false\nCategories=Network;WebBrowser;\n\
-            MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\n"
+            MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n"
         );
         let file = dir.join(format!("waycompose-safari-{mode}.desktop"));
         written += usize::from(atomic_write_if_changed(&file, entry.as_bytes())?);
@@ -1365,8 +1646,10 @@ pub fn format_desktop_entry(app: &MacAppInfo, launcher_bin: &str, icon_name: &st
     );
     out.push_str("Terminal=false\n");
 
+    let (categories, mime_types) = effective_app_metadata(app);
+
     let mut cats = String::new();
-    for c in &app.categories {
+    for c in &categories {
         let escaped = escape_desktop_string(c);
         if !escaped.is_empty() {
             cats.push_str(&escaped);
@@ -1376,9 +1659,9 @@ pub fn format_desktop_entry(app: &MacAppInfo, launcher_bin: &str, icon_name: &st
     cats.push_str("X-MacOS;");
     let _ = writeln!(out, "Categories={cats}");
 
-    if !app.mime_types.is_empty() {
+    if !mime_types.is_empty() {
         let mut mimes = String::new();
-        for m in &app.mime_types {
+        for m in &mime_types {
             let escaped = escape_desktop_string(m);
             if !escaped.is_empty() {
                 mimes.push_str(&escaped);
@@ -1514,7 +1797,442 @@ pub fn sync_desktop_entries(
         }
     }
 
+    sync_mime_caches(&apps_dir, &filtered_apps, &keep_desktops)?;
+
     Ok(stats)
+}
+
+// ---------------------------------------------------------------------------
+// Freedesktop `mimeinfo.cache` & non-destructive default `mimeapps.list`
+// ---------------------------------------------------------------------------
+
+const SAFARI_SYNTHETIC_DESKTOPS: &[&str] = &[
+    "waycompose-safari-passthrough.desktop",
+    "waycompose-safari-webkit.desktop",
+];
+
+const SAFARI_SYNTHETIC_MIMES: &[&str] = &[
+    "text/html",
+    "application/xhtml+xml",
+    "x-scheme-handler/http",
+    "x-scheme-handler/https",
+];
+
+/// URL schemes seeded non-destructively in `<xdg_data_dir>/applications/mimeapps.list`
+/// so links like `mailto:`, `tel:`, `sms:`, `webcal:`, and `geo:` dispatch to the
+/// user's macOS handler out of the box while respecting `~/.config/mimeapps.list`.
+const DEFAULT_SEEDED_SCHEMES: &[&str] = &[
+    "mailto",
+    "tel",
+    "callto",
+    "facetime",
+    "facetime-audio",
+    "sms",
+    "smsto",
+    "webcal",
+    "geo",
+    "maps",
+];
+
+const WAYCOMPOSE_MIMEAPPS_HEADER: &str =
+    "# Generated by Waycompose (non-destructive macOS default scheme handlers)";
+
+/// Query macOS LaunchServices (`LSCopyDefaultHandlerForURLScheme`) for the
+/// bundle identifier of the default handler for `scheme` (e.g. `"mailto"`).
+///
+/// Returns `None` on non-macOS targets (Linux builds/tests) or when no default
+/// handler is registered.
+#[cfg(target_os = "macos")]
+pub fn macos_default_url_scheme_handler(scheme: &str) -> Option<String> {
+    use std::ffi::c_void;
+    use wc_macos_abi::cf::CfString;
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSCopyDefaultHandlerForURLScheme(scheme: *const c_void) -> *mut c_void;
+    }
+
+    let cf_scheme = CfString::new(scheme)?;
+    // SAFETY: `cf_scheme` stays alive across the call; LaunchServices returns
+    // NULL or a newly retained (+1) CFStringRef adopted by `CfString::from_owned`.
+    let raw = unsafe { LSCopyDefaultHandlerForURLScheme(cf_scheme.as_ptr().cast()) };
+    // SAFETY: `raw` is either null or a +1 CFStringRef returned by LaunchServices.
+    let cf_bid = unsafe { CfString::from_owned(raw) }?;
+    cf_bid
+        .to_utf8()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Non-macOS stub returning `None` so callers fall back cleanly to installed
+/// macOS bundle metadata in Linux unit tests.
+#[cfg(not(target_os = "macos"))]
+pub fn macos_default_url_scheme_handler(_scheme: &str) -> Option<String> {
+    None
+}
+
+fn parse_desktop_file_mimes(contents: &str) -> Vec<String> {
+    let mut in_desktop_entry = false;
+    let mut hidden = false;
+    let mut mimes = Vec::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "Hidden" && val.eq_ignore_ascii_case("true") {
+                hidden = true;
+            } else if key == "MimeType" {
+                for item in val.split(';') {
+                    let m = item.trim();
+                    if !m.is_empty() && m.contains('/') {
+                        mimes.push(m.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if hidden { Vec::new() } else { mimes }
+}
+
+/// Format a freedesktop `[MIME Cache]` (`mimeinfo.cache`) payload from `apps`
+/// and any extra `.desktop` entries present in `apps_dir`.
+pub fn format_mimeinfo_cache(
+    apps_dir: &Path,
+    apps: &[&MacAppInfo],
+) -> String {
+    let mut by_mime: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut known_desktops: BTreeSet<String> = BTreeSet::new();
+
+    for app in apps {
+        if is_excluded_macos_app(app) {
+            continue;
+        }
+        let desktop_file = format!("macos-{}.desktop", sanitize_bundle_id(&app.bundle_id));
+        known_desktops.insert(desktop_file.clone());
+        let (_, mime_types) = effective_app_metadata(app);
+        for mime in mime_types {
+            let trimmed = mime.trim();
+            if !trimmed.is_empty() && trimmed.contains('/') {
+                by_mime
+                    .entry(trimmed.to_string())
+                    .or_default()
+                    .insert(desktop_file.clone());
+            }
+        }
+    }
+
+    for &desktop_file in SAFARI_SYNTHETIC_DESKTOPS {
+        if apps_dir.join(desktop_file).is_file() {
+            known_desktops.insert(desktop_file.to_string());
+            for &mime in SAFARI_SYNTHETIC_MIMES {
+                by_mime
+                    .entry(mime.to_string())
+                    .or_default()
+                    .insert(desktop_file.to_string());
+            }
+        }
+    }
+
+    // Include any non-managed `.desktop` files co-located in `apps_dir`.
+    if let Ok(rd) = fs::read_dir(apps_dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".desktop") || known_desktops.contains(name) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                for mime in parse_desktop_file_mimes(&text) {
+                    by_mime
+                        .entry(mime)
+                        .or_default()
+                        .insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut out = String::from("[MIME Cache]\n");
+    for (mime, desktops) in &by_mime {
+        let _ = write!(out, "{mime}=");
+        for desktop in desktops {
+            out.push_str(desktop);
+            out.push(';');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn fallback_bundle_ids_for_scheme(scheme: &str) -> &'static [&'static str] {
+    match scheme {
+        "mailto" => &["com.apple.mail"],
+        "tel" | "callto" | "facetime" | "facetime-audio" => {
+            &["com.apple.FaceTime", "com.apple.Phone"]
+        }
+        "sms" | "smsto" => &["com.apple.MobileSMS"],
+        "webcal" => &["com.apple.iCal"],
+        "geo" | "maps" => &["com.apple.Maps"],
+        _ => &[],
+    }
+}
+
+fn resolve_default_desktop_for_scheme<F>(
+    scheme: &str,
+    apps: &[&MacAppInfo],
+    resolve_bundle: &mut F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let visible: Vec<&MacAppInfo> = apps
+        .iter()
+        .copied()
+        .filter(|app| !app.no_display && !is_excluded_macos_app(app))
+        .collect();
+
+    // 1. Honor macOS LaunchServices default handler if installed & synced.
+    if let Some(default_bid) = resolve_bundle(scheme)
+        && let Some(app) = visible
+            .iter()
+            .find(|app| app.bundle_id.eq_ignore_ascii_case(default_bid.trim()))
+    {
+        return Some(format!(
+            "macos-{}.desktop",
+            sanitize_bundle_id(&app.bundle_id)
+        ));
+    }
+
+    // 2. Fallback to well-known macOS system bundle IDs for this scheme.
+    for &known_bid in fallback_bundle_ids_for_scheme(scheme) {
+        if let Some(app) = visible
+            .iter()
+            .find(|app| app.bundle_id.eq_ignore_ascii_case(known_bid))
+        {
+            return Some(format!(
+                "macos-{}.desktop",
+                sanitize_bundle_id(&app.bundle_id)
+            ));
+        }
+    }
+
+    // 3. Fallback to any synced visible macOS app advertising `x-scheme-handler/<scheme>`.
+    let target_mime = format!("x-scheme-handler/{scheme}");
+    let mut candidates: Vec<String> = visible
+        .iter()
+        .filter(|app| {
+            let (_, mimes) = effective_app_metadata(app);
+            mimes.iter().any(|m| m.eq_ignore_ascii_case(&target_mime))
+        })
+        .map(|app| format!("macos-{}.desktop", sanitize_bundle_id(&app.bundle_id)))
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+#[derive(Clone, Debug)]
+enum MimeAppsLine {
+    Entry { key: String, value: String },
+    Raw(String),
+}
+
+fn is_single_macos_desktop_value(val: &str) -> bool {
+    let entries: Vec<&str> = val
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    entries.len() == 1
+        && entries[0].starts_with("macos-")
+        && entries[0].ends_with(".desktop")
+}
+
+/// Non-destructively seed `<apps_dir>/mimeapps.list` with default macOS URL
+/// scheme handlers using `resolve_bundle` (which queries LaunchServices on
+/// macOS and can be mocked in unit tests).
+///
+/// - Never touches `~/.config/mimeapps.list` (user selections in KDE, GNOME,
+///   and COSMIC Settings always take precedence per the XDG MIME Apps spec).
+/// - If `<apps_dir>/mimeapps.list` already exists without Waycompose's header,
+///   all existing keys and sections are preserved untouched and only missing
+///   scheme keys are added.
+/// - Even in a Waycompose-generated `mimeapps.list`, any non-`macos-*.desktop`
+///   entry or extra section is preserved untouched.
+pub fn sync_default_mimeapps_with_resolver<F>(
+    apps_dir: &Path,
+    apps: &[&MacAppInfo],
+    keep_desktops: &BTreeSet<String>,
+    mut resolve_bundle: F,
+) -> io::Result<bool>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut desired: BTreeMap<String, String> = BTreeMap::new();
+    for &scheme in DEFAULT_SEEDED_SCHEMES {
+        if let Some(desktop) = resolve_default_desktop_for_scheme(scheme, apps, &mut resolve_bundle)
+            && keep_desktops.contains(&desktop)
+        {
+            desired.insert(format!("x-scheme-handler/{scheme}"), format!("{desktop};"));
+        }
+    }
+
+    let mimeapps_path = apps_dir.join("mimeapps.list");
+    let existing = match fs::read_to_string(&mimeapps_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    if existing.is_none() && desired.is_empty() {
+        return Ok(false);
+    }
+
+    let existing_text = existing.unwrap_or_default();
+    let is_waycompose_managed = existing_text.is_empty()
+        || existing_text
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim() == WAYCOMPOSE_MIMEAPPS_HEADER);
+
+    let mut preamble: Vec<String> = Vec::new();
+    let mut sections: Vec<(String, Vec<MimeAppsLine>)> = Vec::new();
+    let mut current_section: Option<usize> = None;
+
+    for raw_line in existing_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let name = trimmed[1..trimmed.len() - 1].to_string();
+            sections.push((name, Vec::new()));
+            current_section = Some(sections.len() - 1);
+            continue;
+        }
+        if let Some(idx) = current_section {
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && let Some((k, v)) = raw_line.split_once('=')
+            {
+                sections[idx].1.push(MimeAppsLine::Entry {
+                    key: k.trim().to_string(),
+                    value: v.trim().to_string(),
+                });
+            } else {
+                sections[idx].1.push(MimeAppsLine::Raw(raw_line.to_string()));
+            }
+        } else {
+            preamble.push(raw_line.to_string());
+        }
+    }
+
+    if existing_text.is_empty() {
+        preamble.push(WAYCOMPOSE_MIMEAPPS_HEADER.to_string());
+    }
+
+    let default_sec_idx = match sections
+        .iter()
+        .position(|(name, _)| name == "Default Applications")
+    {
+        Some(idx) => idx,
+        None => {
+            sections.insert(0, ("Default Applications".to_string(), Vec::new()));
+            0
+        }
+    };
+
+    let managed_keys: BTreeSet<String> = DEFAULT_SEEDED_SCHEMES
+        .iter()
+        .map(|s| format!("x-scheme-handler/{s}"))
+        .collect();
+
+    // Update or preserve existing entries in [Default Applications].
+    let mut present_keys: BTreeSet<String> = BTreeSet::new();
+    let lines = &mut sections[default_sec_idx].1;
+    let mut updated_lines: Vec<MimeAppsLine> = Vec::with_capacity(lines.len() + desired.len());
+
+    for line in lines.drain(..) {
+        match line {
+            MimeAppsLine::Entry { key, value } => {
+                if is_waycompose_managed
+                    && managed_keys.contains(&key)
+                    && is_single_macos_desktop_value(&value)
+                {
+                    if let Some(new_val) = desired.get(&key) {
+                        present_keys.insert(key.clone());
+                        updated_lines.push(MimeAppsLine::Entry {
+                            key,
+                            value: new_val.clone(),
+                        });
+                    }
+                    // Otherwise omit stale macOS default whose app was uninstalled.
+                } else {
+                    present_keys.insert(key.clone());
+                    updated_lines.push(MimeAppsLine::Entry { key, value });
+                }
+            }
+            MimeAppsLine::Raw(r) => updated_lines.push(MimeAppsLine::Raw(r)),
+        }
+    }
+
+    // Seed any missing scheme keys in deterministic order.
+    for (key, value) in &desired {
+        if !present_keys.contains(key) {
+            updated_lines.push(MimeAppsLine::Entry {
+                key: key.clone(),
+                value: value.clone(),
+            });
+        }
+    }
+    sections[default_sec_idx].1 = updated_lines;
+
+    let mut out = String::new();
+    for line in &preamble {
+        out.push_str(line);
+        out.push('\n');
+    }
+    for (sec_name, sec_lines) in &sections {
+        let _ = writeln!(out, "[{sec_name}]");
+        for line in sec_lines {
+            match line {
+                MimeAppsLine::Entry { key, value } => {
+                    let _ = writeln!(out, "{key}={value}");
+                }
+                MimeAppsLine::Raw(r) => {
+                    out.push_str(r);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    atomic_write_if_changed(&mimeapps_path, out.as_bytes())
+}
+
+fn sync_mime_caches(
+    apps_dir: &Path,
+    apps: &[&MacAppInfo],
+    keep_desktops: &BTreeSet<String>,
+) -> io::Result<()> {
+    let cache_text = format_mimeinfo_cache(apps_dir, apps);
+    atomic_write_if_changed(&apps_dir.join("mimeinfo.cache"), cache_text.as_bytes())?;
+    sync_default_mimeapps_with_resolver(
+        apps_dir,
+        apps,
+        keep_desktops,
+        macos_default_url_scheme_handler,
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1831,6 +2549,9 @@ impl MacAppSyncer {
                 sync_stats.removed_icons += 1;
             }
         }
+
+        let app_refs: Vec<&MacAppInfo> = apps.iter().collect();
+        sync_mime_caches(&apps_dir, &app_refs, &keep_desktops)?;
 
         self.last_dir_snapshot = Some(dir_snap);
 
@@ -2478,8 +3199,17 @@ mod tests {
         assert_eq!(info.display_name.as_deref(), Some("Safari — Web"));
         assert_eq!(info.executable.as_deref(), Some("Safari"));
         assert_eq!(info.icon_file.as_deref(), Some("compass.icns"));
-        assert_eq!(info.categories, vec!["Network"]);
-        assert_eq!(info.mime_types, vec!["text/html", "application/pdf"]);
+        assert_eq!(info.categories, vec!["Network", "WebBrowser"]);
+        assert_eq!(
+            info.mime_types,
+            vec![
+                "text/html",
+                "application/pdf",
+                "x-scheme-handler/http",
+                "x-scheme-handler/https",
+                "application/xhtml+xml",
+            ]
+        );
         assert!(!info.no_display);
     }
 
@@ -3025,6 +3755,336 @@ mod tests {
         assert_eq!(direct_stats.total_apps, 0);
         assert!(!apps_dir.join("macos-org.waycompose.hl-app.copyq.desktop").exists());
         assert!(apps_dir.join("waycompose-safari-webkit.desktop").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_cfbundle_url_types_and_expanded_document_types() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>org.mozilla.Thunderbird</string>
+    <key>CFBundleName</key><string>Thunderbird</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>MAILTO</string>
+                <string>tel</string>
+                <string>sms</string>
+                <string>webcal+ssl</string>
+                <string>123bad</string>
+                <string>bad scheme</string>
+                <string>javascript</string>
+                <string>file</string>
+                <string>data</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeRole</key><string>None</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>ignoredscheme</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.apple.mail.email</string>
+                <string>com.apple.ical.ics</string>
+                <string>public.vcard</string>
+                <string>org.webmproject.webm</string>
+                <string>org.matroska.mkv</string>
+                <string>org.xiph.ogg-audio</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>xhtml</string>
+                <string>flac</string>
+                <string>m4a</string>
+            </array>
+        </dict>
+    </array>
+</dict></plist>"#;
+
+        let info = parse_info_plist(xml.as_bytes()).unwrap();
+        assert!(info.mime_types.contains(&"x-scheme-handler/mailto".to_string()));
+        assert!(info.mime_types.contains(&"x-scheme-handler/tel".to_string()));
+        assert!(info.mime_types.contains(&"x-scheme-handler/sms".to_string()));
+        assert!(info.mime_types.contains(&"x-scheme-handler/webcal+ssl".to_string()));
+        assert!(!info.mime_types.iter().any(|m| m.contains("123bad")));
+        assert!(!info.mime_types.iter().any(|m| m.contains("bad scheme")));
+        assert!(!info.mime_types.iter().any(|m| m.contains("javascript")));
+        assert!(!info.mime_types.iter().any(|m| m.contains("x-scheme-handler/file")));
+        assert!(!info.mime_types.iter().any(|m| m.contains("x-scheme-handler/data")));
+        assert!(!info.mime_types.iter().any(|m| m.contains("ignoredscheme")));
+
+        // Expanded document UTIs and extensions.
+        for expected in [
+            "message/rfc822",
+            "text/calendar",
+            "text/vcard",
+            "video/webm",
+            "video/x-matroska",
+            "audio/ogg",
+            "application/xhtml+xml",
+            "audio/flac",
+            "audio/mp4",
+        ] {
+            assert!(
+                info.mime_types.iter().any(|m| m == expected),
+                "missing expected MIME type {expected} in {:?}",
+                info.mime_types
+            );
+        }
+
+        // Inferred KDE/GNOME Default Applications categories from URL schemes & MIME types.
+        for cat in [
+            "Network",
+            "Email",
+            "Telephony",
+            "InstantMessaging",
+            "Office",
+            "Calendar",
+            "ContactManagement",
+        ] {
+            assert!(
+                info.categories.iter().any(|c| c == cat),
+                "missing inferred category {cat} in {:?}",
+                info.categories
+            );
+        }
+
+        // Also verify third-party browser gets WebBrowser inferred from http+https.
+        let browser_xml = br#"<plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>org.mozilla.firefox</string>
+            <key>CFBundleName</key><string>Firefox</string>
+            <key>CFBundleURLTypes</key><array><dict>
+                <key>CFBundleURLSchemes</key><array>
+                    <string>http</string><string>https</string>
+                </array>
+            </dict></array>
+        </dict></plist>"#;
+        let browser = parse_info_plist(browser_xml).unwrap();
+        assert!(browser.mime_types.contains(&"x-scheme-handler/http".to_string()));
+        assert!(browser.mime_types.contains(&"x-scheme-handler/https".to_string()));
+        assert!(browser.categories.contains(&"Network".to_string()));
+        assert!(browser.categories.contains(&"WebBrowser".to_string()));
+    }
+
+    #[test]
+    fn builtin_macos_system_app_enrichment_for_kde_and_gnome_pickers() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "com.apple.mail",
+                &["x-scheme-handler/mailto", "message/rfc822"],
+                &["Network", "Email"],
+            ),
+            (
+                "com.apple.FaceTime",
+                &[
+                    "x-scheme-handler/tel",
+                    "x-scheme-handler/callto",
+                    "x-scheme-handler/facetime",
+                    "x-scheme-handler/facetime-audio",
+                ],
+                &["Network", "Telephony"],
+            ),
+            (
+                "com.apple.Phone",
+                &["x-scheme-handler/tel", "x-scheme-handler/callto"],
+                &["Network", "Telephony"],
+            ),
+            (
+                "com.apple.MobileSMS",
+                &[
+                    "x-scheme-handler/sms",
+                    "x-scheme-handler/smsto",
+                    "x-scheme-handler/imessage",
+                ],
+                &["Network", "InstantMessaging"],
+            ),
+            (
+                "com.apple.Safari",
+                &[
+                    "x-scheme-handler/http",
+                    "x-scheme-handler/https",
+                    "text/html",
+                    "application/xhtml+xml",
+                ],
+                &["Network", "WebBrowser"],
+            ),
+            (
+                "com.apple.iCal",
+                &["x-scheme-handler/webcal", "text/calendar"],
+                &["Office", "Calendar"],
+            ),
+            (
+                "com.apple.AddressBook",
+                &["text/vcard", "text/x-vcard"],
+                &["Office", "ContactManagement"],
+            ),
+            (
+                "com.apple.Maps",
+                &["x-scheme-handler/geo", "x-scheme-handler/maps"],
+                &["Utility", "Maps"],
+            ),
+        ];
+
+        for &(bundle_id, expected_mimes, expected_cats) in cases {
+            let plist = format!(
+                "<plist version=\"1.0\"><dict>\
+                 <key>CFBundleIdentifier</key><string>{bundle_id}</string>\
+                 <key>CFBundleName</key><string>{bundle_id}</string>\
+                 </dict></plist>"
+            );
+            let info = parse_info_plist(plist.as_bytes()).unwrap();
+            for &m in expected_mimes {
+                assert!(
+                    info.mime_types.iter().any(|x| x == m),
+                    "{bundle_id} missing MIME {m}: {:?}",
+                    info.mime_types
+                );
+            }
+            for &c in expected_cats {
+                assert!(
+                    info.categories.iter().any(|x| x == c),
+                    "{bundle_id} missing category {c}: {:?}",
+                    info.categories
+                );
+            }
+            let desktop = format_desktop_entry(&info, "wc-macos-app-launch", "icon");
+            for &m in expected_mimes {
+                assert!(desktop.contains(&format!("{m};")), "{bundle_id} desktop missing {m}");
+            }
+            for &c in expected_cats {
+                assert!(desktop.contains(&format!("{c};")), "{bundle_id} desktop missing {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn generates_mimeinfo_cache_and_non_destructive_mimeapps_list() {
+        let root = tmp_dir("mime-bridge");
+        let xdg = root.join("xdg");
+        let apps_dir = xdg.join("applications");
+
+        let make_app = |bundle_id: &str, name: &str| MacAppInfo {
+            bundle_id: bundle_id.to_string(),
+            name: name.to_string(),
+            display_name: None,
+            app_path: PathBuf::from(format!("/System/Applications/{name}.app")),
+            executable: Some(name.to_string()),
+            icon_file: None,
+            categories: Vec::new(),
+            mime_types: Vec::new(),
+            no_display: false,
+        };
+
+        let apps = vec![
+            make_app("com.apple.mail", "Mail"),
+            make_app("com.apple.FaceTime", "FaceTime"),
+            make_app("com.apple.MobileSMS", "Messages"),
+            make_app("com.apple.iCal", "Calendar"),
+            make_app("com.apple.Maps", "Maps"),
+            make_app("com.apple.Safari", "Safari"),
+            MacAppInfo {
+                bundle_id: "com.readdle.smartemail-Mac".to_string(),
+                name: "Spark".to_string(),
+                display_name: None,
+                app_path: PathBuf::from("/Applications/Spark.app"),
+                executable: Some("Spark".to_string()),
+                icon_file: None,
+                categories: Vec::new(),
+                mime_types: vec!["x-scheme-handler/mailto".to_string()],
+                no_display: false,
+            },
+        ];
+
+        sync_desktop_entries(&apps, &xdg, "/usr/bin/wc-macos-app-launch").unwrap();
+
+        // 1. Verify exact freedesktop [MIME Cache] format in mimeinfo.cache.
+        let cache = fs::read_to_string(apps_dir.join("mimeinfo.cache")).unwrap();
+        assert!(cache.starts_with("[MIME Cache]\n"));
+        assert!(cache.contains(
+            "x-scheme-handler/mailto=macos-com.apple.mail.desktop;macos-com.readdle.smartemail-Mac.desktop;\n"
+        ));
+        assert!(cache.contains("x-scheme-handler/tel=macos-com.apple.FaceTime.desktop;\n"));
+        assert!(cache.contains("x-scheme-handler/callto=macos-com.apple.FaceTime.desktop;\n"));
+        assert!(cache.contains("x-scheme-handler/facetime=macos-com.apple.FaceTime.desktop;\n"));
+        assert!(cache.contains("x-scheme-handler/sms=macos-com.apple.MobileSMS.desktop;\n"));
+        assert!(cache.contains("x-scheme-handler/webcal=macos-com.apple.iCal.desktop;\n"));
+        assert!(cache.contains("x-scheme-handler/geo=macos-com.apple.Maps.desktop;\n"));
+        assert!(cache.contains(
+            "x-scheme-handler/http=macos-com.apple.Safari.desktop;waycompose-safari-passthrough.desktop;waycompose-safari-webkit.desktop;\n"
+        ));
+
+        // 2. Verify default mimeapps.list seeded fallback macOS handlers.
+        let mimeapps = fs::read_to_string(apps_dir.join("mimeapps.list")).unwrap();
+        assert!(mimeapps.contains("[Default Applications]\n"));
+        assert!(mimeapps.contains("x-scheme-handler/mailto=macos-com.apple.mail.desktop;\n"));
+        assert!(mimeapps.contains("x-scheme-handler/tel=macos-com.apple.FaceTime.desktop;\n"));
+        assert!(mimeapps.contains("x-scheme-handler/callto=macos-com.apple.FaceTime.desktop;\n"));
+        assert!(mimeapps.contains("x-scheme-handler/facetime=macos-com.apple.FaceTime.desktop;\n"));
+        assert!(mimeapps.contains("x-scheme-handler/sms=macos-com.apple.MobileSMS.desktop;\n"));
+        assert!(mimeapps.contains("x-scheme-handler/webcal=macos-com.apple.iCal.desktop;\n"));
+        assert!(mimeapps.contains("x-scheme-handler/geo=macos-com.apple.Maps.desktop;\n"));
+        assert!(!mimeapps.contains("x-scheme-handler/http="));
+
+        // 3. Verify LaunchServices resolver picks user's macOS default mail app (Spark).
+        let app_refs: Vec<&MacAppInfo> = apps.iter().collect();
+        let keep: BTreeSet<String> = apps
+            .iter()
+            .map(|a| format!("macos-{}.desktop", sanitize_bundle_id(&a.bundle_id)))
+            .collect();
+        let changed = sync_default_mimeapps_with_resolver(&apps_dir, &app_refs, &keep, |scheme| {
+            if scheme == "mailto" {
+                Some("com.readdle.smartemail-Mac".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert!(changed);
+        let mimeapps_spark = fs::read_to_string(apps_dir.join("mimeapps.list")).unwrap();
+        assert!(mimeapps_spark
+            .contains("x-scheme-handler/mailto=macos-com.readdle.smartemail-Mac.desktop;\n"));
+        assert!(mimeapps_spark.contains("x-scheme-handler/tel=macos-com.apple.FaceTime.desktop;\n"));
+
+        // 4. Non-destructive check: pre-existing user/admin mimeapps.list entries are NEVER overwritten.
+        let user_dir = root.join("user-mimeapps");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(
+            user_dir.join("mimeapps.list"),
+            "[Default Applications]\n\
+             x-scheme-handler/mailto=org.mozilla.Thunderbird.desktop;\n\
+             x-scheme-handler/tel=org.kde.kdeconnect.handler.desktop;\n\
+             \n\
+             [Added Associations]\n\
+             application/pdf=okular.desktop;\n",
+        )
+        .unwrap();
+        sync_default_mimeapps_with_resolver(&user_dir, &app_refs, &keep, |scheme| match scheme {
+            "mailto" => Some("com.apple.mail".to_string()),
+            "tel" => Some("com.apple.FaceTime".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let preserved = fs::read_to_string(user_dir.join("mimeapps.list")).unwrap();
+        assert!(preserved.contains("x-scheme-handler/mailto=org.mozilla.Thunderbird.desktop;\n"));
+        assert!(preserved.contains("x-scheme-handler/tel=org.kde.kdeconnect.handler.desktop;\n"));
+        assert!(!preserved.contains("x-scheme-handler/mailto=macos-"));
+        assert!(!preserved.contains("x-scheme-handler/tel=macos-"));
+        // Missing schemes ARE seeded cleanly alongside preserved user entries & sections.
+        assert!(preserved.contains("x-scheme-handler/sms=macos-com.apple.MobileSMS.desktop;\n"));
+        assert!(preserved.contains("x-scheme-handler/webcal=macos-com.apple.iCal.desktop;\n"));
+        assert!(preserved.contains("x-scheme-handler/geo=macos-com.apple.Maps.desktop;\n"));
+        assert!(preserved.contains("[Added Associations]\napplication/pdf=okular.desktop;\n"));
 
         let _ = fs::remove_dir_all(&root);
     }

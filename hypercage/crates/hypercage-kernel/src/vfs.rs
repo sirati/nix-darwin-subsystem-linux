@@ -466,6 +466,16 @@ impl JailedFsCore {
         }
     }
 
+    pub fn fd_is_writable(&self, fd: i32) -> bool {
+        match self.fds.get(&fd).map(|s| &s.entry) {
+            Some(FdEntry::RegularFile { writable, .. })
+            | Some(FdEntry::FuseFile { writable, .. })
+            | Some(FdEntry::VirtualOomScoreAdj { writable, .. }) => *writable,
+            Some(FdEntry::Stdout | FdEntry::Stderr | FdEntry::VirtualDevNull) => true,
+            _ => false,
+        }
+    }
+
     fn next_rand_u64(&mut self) -> u64 {
         self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.rng_state;
@@ -833,6 +843,7 @@ impl JailedFsCore {
                     flags,
                 )
             }
+            VirtualTarget::Denied(err) => Err(err),
         }
     }
 
@@ -1653,6 +1664,9 @@ impl JailedFsCore {
     ) -> Result<LinuxStat, i32> {
         let vpath = self.normalize_at(dirfd, raw_path)?;
         if let Some(vt) = lookup_virtual_path(&vpath, proc_snap, &self.virt) {
+            if let VirtualTarget::Denied(err) = vt {
+                return Err(err);
+            }
             if !nofollow {
                 if let VirtualTarget::Symlink(ref sym) = vt {
                     if vpath == Path::new("/proc/self") {
@@ -1693,6 +1707,7 @@ impl JailedFsCore {
         if let Some(vt) = lookup_virtual_path(&vpath, proc_snap, &self.virt) {
             return match vt {
                 VirtualTarget::Symlink(target) => Ok(target),
+                VirtualTarget::Denied(err) => Err(err),
                 _ => Err(EINVAL),
             };
         }
@@ -2438,6 +2453,10 @@ impl JailedFs {
 
     pub fn fd_virtual_path(&self, fd: i32) -> Option<String> {
         self.inner.lock().unwrap().fd_virtual_path(fd)
+    }
+
+    pub fn fd_is_writable(&self, fd: i32) -> bool {
+        self.inner.lock().unwrap().fd_is_writable(fd)
     }
 
     pub fn resolve(&self, dirfd: i32, raw_path: &str) -> Result<(PathBuf, PathBuf, bool), i32> {
