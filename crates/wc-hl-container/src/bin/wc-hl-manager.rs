@@ -20,6 +20,7 @@ use std::time::Duration;
 use wc_hl_container::android_lmkd::AndroidLmkdListener;
 use wc_hl_container::android_logdw::AndroidLogdwListener;
 use wc_hl_container::daemon::ContainerDaemon;
+use wc_hl_container::fuse_manager::FuseBrokerServer;
 use wc_hl_container::host_exec::{HostExecConfig, HostExecPolicy};
 use wc_hl_container::hw_display::{full_shell_mode_from_env, sole_wm_mode_from_env};
 use wc_hl_container::kms_presenter::{
@@ -436,6 +437,10 @@ fn main() {
         eprintln!("wc-hl-manager: network broker startup failed: {e}");
         std::process::exit(1);
     });
+    let fuse_broker = FuseBrokerServer::start(&socket_path).unwrap_or_else(|e| {
+        eprintln!("wc-hl-manager: FUSE broker startup failed: {e}");
+        std::process::exit(1);
+    });
     let daemon = match ContainerDaemon::spawn_with_options(
         parsed.name.clone(),
         socket_path.clone(),
@@ -592,6 +597,7 @@ fn main() {
     if let Some(logdw) = logdw_listener {
         logdw.stop();
     }
+    fuse_broker.stop();
     daemon.terminate_container_processes();
     daemon.stop();
 }

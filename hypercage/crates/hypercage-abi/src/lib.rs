@@ -1,0 +1,89 @@
+#![forbid(unsafe_code)]
+
+//! Safe, zero-dependency Linux x86_64 ABI definitions, ELF64 parser,
+//! guest memory abstraction, and co-permission dropping trait.
+
+pub mod elf;
+pub mod errno;
+pub mod memory;
+pub mod ratchet;
+pub mod structs;
+pub mod syscall;
+pub mod vdso;
+
+pub use elf::{Elf64Header, Elf64ProgramHeader, ElfError, ParsedElf};
+pub use memory::{GuestMemory, MemoryError, PagePerms, SharedGuestMemory};
+pub use ratchet::{
+    FsPathRule, NoopPrivilegeRatchet, OuterSeccompTightening, PrivilegeRatchet, RatchetEvent,
+    RatchetSnapshot,
+};
+pub use structs::{
+    CapUserData, CapUserHeader, GuestRegs, LandlockPathBeneathAttr, LandlockRulesetAttr,
+    LinuxIovec, LinuxRlimit, LinuxStat, LinuxStatfs, LinuxTimespec, LinuxUtsname,
+};
+pub use vdso::{build_vdso_image, lookup_vdso_symbol, VdsoImage, VvarData};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syscall::{PROT_EXEC, PROT_READ, PROT_WRITE};
+
+    #[test]
+    fn wx_violation_rejected() {
+        assert_eq!(
+            PagePerms::from_linux_prot(PROT_READ | PROT_WRITE | PROT_EXEC),
+            Err(MemoryError::WxViolation)
+        );
+        assert_eq!(
+            PagePerms::from_linux_prot(PROT_READ | PROT_EXEC),
+            Ok(PagePerms::USER_RX)
+        );
+    }
+
+    #[test]
+    fn minimal_elf_roundtrip_parse() {
+        let code = [0x0F, 0x05];
+        let elf = elf::build_minimal_elf64(&code, 0x0040_0000);
+        let parsed = ParsedElf::parse(&elf).expect("minimal ELF should parse");
+        assert_eq!(parsed.header.e_entry, 0x0040_0000);
+        assert_eq!(parsed.load_segments().count(), 1);
+        assert!(parsed.interp.is_none());
+    }
+
+    #[test]
+    fn vdso_elf64_symbols_parse_and_resolve() {
+        let vdso = build_vdso_image();
+        let parsed = ParsedElf::parse(&vdso.bytes).expect("vDSO should be a valid ELF64");
+        assert!(parsed.is_pie());
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "__vdso_clock_gettime"),
+            Some(vdso.clock_gettime_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "clock_gettime"),
+            Some(vdso.clock_gettime_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "__vdso_gettimeofday"),
+            Some(vdso.gettimeofday_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "gettimeofday"),
+            Some(vdso.gettimeofday_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "__vdso_time"),
+            Some(vdso.time_off)
+        );
+        assert_eq!(lookup_vdso_symbol(&vdso.bytes, "time"), Some(vdso.time_off));
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "__vdso_getcpu"),
+            Some(vdso.getcpu_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "getcpu"),
+            Some(vdso.getcpu_off)
+        );
+        assert_eq!(lookup_vdso_symbol(&vdso.bytes, "nonexistent"), None);
+    }
+}

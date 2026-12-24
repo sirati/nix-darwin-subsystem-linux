@@ -1,0 +1,9 @@
+[package]
+name = "hypercage-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified 100% pure Rust FUSE 7.45-7.48 VFS kernel/broker for HyperLinux and HyperCage"
+
+[dependencies]

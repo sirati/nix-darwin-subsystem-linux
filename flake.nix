@@ -22,7 +22,7 @@
     packages = {
       hl = core.hl;
       darwin-subsystem-linux-runtime = core.hl;
-      inherit (core) darwin-subsystem-linux-podman darwin-subsystem-linux-podman-test;
+      inherit (core) darwin-subsystem-linux-podman darwin-subsystem-linux-podman-test darwin-subsystem-linux-syscall-test;
       darwin-subsystem-linux-bash = core.podmanContainer.bashLauncher;
       wc-hl-manager = core.hlContainerTools;
       wc-macos-hw-dbus = core.hlContainerTools;

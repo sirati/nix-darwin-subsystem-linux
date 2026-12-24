@@ -32138,3 +32138,4861 @@ index b1bd8b9..578d795 100644
  /* Register a child process in the process table.
   * Returns 0 on success, -1 if the table is full. */
  int proc_register_child(pid_t host_pid, int64_t guest_pid);
+diff --git a/src/fork_ipc.c b/src/fork_ipc.c
+index 7e20119..489aff6 100644
+--- a/src/fork_ipc.c
++++ b/src/fork_ipc.c
+@@ -2946,12 +2946,19 @@ static void *thread_create_and_run(void *arg) {
+     vcpu_run_loop(vcpu, vexit, g, verbose, 0, 0 /* worker */);
+ 
+     uint64_t clear_child_tid = t->clear_child_tid;
++    uint64_t robust_head = t->robust_list_head;
++    t->robust_list_head = 0;
++    t->robust_list_len = 0;
+     int64_t guest_tid = t->guest_tid;
+ 
+     /* The guest join must not complete while this worker still publishes a
+      * live HVF handle. An immediate exit_group would otherwise race
+      * hv_vcpus_exit against hv_vcpu_destroy. */
+     thread_retire_vcpu(t);
++    /* Mark any owned robust futexes FUTEX_OWNER_DIED and wake waiters BEFORE
++     * clearing clear_child_tid so joiners immediately observe EOWNERDEAD. */
++    if (robust_head != 0)
++        futex_exit_robust_list(g, robust_head, guest_tid);
+     /* Release files before clear_child_tid makes exit visible to joiners. */
+     hl_fd_put_table(t->files);
+     t->files = NULL;
+@@ -3213,10 +3220,16 @@ static void *vm_clone_thread_run(void *arg) {
+     int exit_code = vcpu_run_loop(vcpu, vexit, g, verbose, 0, 0 /* worker */);
+ 
+     uint64_t clear_child_tid = t->clear_child_tid;
++    uint64_t robust_head = t->robust_list_head;
++    t->robust_list_head = 0;
++    t->robust_list_len = 0;
++    int64_t vm_guest_tid = t->guest_tid;
+ 
+     /* Retire the handle before exposing child exit through clear_child_tid or
+      * wait4. The active slot remains reserved until the parent collects it. */
+     thread_retire_vcpu(t);
++    if (robust_head != 0)
++        futex_exit_robust_list(g, robust_head, vm_guest_tid);
+     /* Release files before clear_child_tid makes exit visible to joiners. */
+     hl_fd_put_table(t->files);
+     t->files = NULL;
+diff --git a/src/futex.c b/src/futex.c
+index 50fd46a..a51228a 100644
+--- a/src/futex.c
++++ b/src/futex.c
+@@ -1909,3 +1909,119 @@ int futex_wake_one(guest_t *g, uint64_t uaddr) {
+     (void)g;
+     return (int)futex_wake(uaddr, 1, FUTEX_BITSET_MATCH_ANY);
+ }
++
++/* ---------- Robust futex list (set_robust_list / owner-death cleanup) ---------- */
++
++#define ROBUST_FUTEX_WAITERS    0x80000000U
++#define ROBUST_FUTEX_OWNER_DIED 0x40000000U
++#define ROBUST_FUTEX_TID_MASK   0x3FFFFFFFU
++#define ROBUST_LIST_LIMIT       2048
++
++typedef struct {
++    uint64_t list_next;
++    int64_t  futex_offset;
++    uint64_t list_op_pending;
++} linux_robust_list_head_t;
++
++_Static_assert(sizeof(linux_robust_list_head_t) == 24,
++               "linux_robust_list_head_t must be 24 bytes");
++
++int64_t sys_set_robust_list(uint64_t head_gva, uint64_t len) {
++    if (len != sizeof(linux_robust_list_head_t))
++        return -LINUX_EINVAL;
++    if (!current_thread)
++        return -LINUX_ESRCH;
++    current_thread->robust_list_head = head_gva;
++    current_thread->robust_list_len  = len;
++    return 0;
++}
++
++int64_t sys_get_robust_list(guest_t *g, int pid,
++                            uint64_t head_ptr_gva, uint64_t len_ptr_gva) {
++    thread_entry_t *target = NULL;
++    if (pid == 0) {
++        target = current_thread;
++    } else if (pid > 0) {
++        target = thread_find((int64_t)pid);
++    } else {
++        return -LINUX_EINVAL;
++    }
++    if (!target) return -LINUX_ESRCH;
++    uint64_t head = target->robust_list_head;
++    uint64_t len  = target->robust_list_len;
++    if (guest_write(g, len_ptr_gva, &len, sizeof(len)) < 0)
++        return -LINUX_EFAULT;
++    if (guest_write(g, head_ptr_gva, &head, sizeof(head)) < 0)
++        return -LINUX_EFAULT;
++    return 0;
++}
++
++static void handle_futex_death(guest_t *g, uint64_t uaddr, uint32_t dying_tid) {
++    if (!uaddr || (uaddr & 3ULL) != 0) return;
++
++    int woke_needed = 0;
++    {
++        HL_WC_ACCESS_SCOPE;
++        uint64_t avail = 0;
++        uint32_t *uptr = (uint32_t *)guest_ptr_access(g, uaddr, &avail, 1);
++        if (!uptr || avail < sizeof(uint32_t)) return;
++
++        uint32_t uval = 0;
++        if (futex_atomic_load_u32(g, uptr, &uval) < 0) return;
++        for (;;) {
++            if ((uval & ROBUST_FUTEX_TID_MASK) != dying_tid)
++                return;
++            uint32_t mval = (uval & ROBUST_FUTEX_WAITERS) | ROBUST_FUTEX_OWNER_DIED;
++            int cas = futex_atomic_cas_u32(g, uptr, &uval, mval);
++            if (cas < 0) return;
++            if (cas == 1) {
++                woke_needed = 1;
++                break;
++            }
++        }
++    }
++
++    if (woke_needed) {
++        (void)futex_wake(uaddr, 1, FUTEX_BITSET_MATCH_ANY);
++        if (futex_is_shared_uaddr(uaddr))
++            (void)futex_wake_shared(g, uaddr, 1, FUTEX_BITSET_MATCH_ANY);
++    }
++}
++
++void futex_exit_robust_list(guest_t *g, uint64_t head_gva, int64_t guest_tid) {
++    if (!g || !head_gva || guest_tid <= 0) return;
++
++    linux_robust_list_head_t head;
++    if (guest_read(g, head_gva, &head, sizeof(head)) < 0)
++        return;
++
++    uint64_t entry        = head.list_next;
++    int64_t  futex_offset = head.futex_offset;
++    uint64_t pending_addr = head.list_op_pending & ~1ULL;
++    uint32_t dying_tid    = (uint32_t)((uint64_t)guest_tid & ROBUST_FUTEX_TID_MASK);
++    unsigned limit        = ROBUST_LIST_LIMIT;
++
++    while ((entry & ~1ULL) != head_gva) {
++        uint64_t entry_addr = entry & ~1ULL;
++        if (!entry_addr) break;
++
++        /* Fetch next pointer before marking the futex dead so a woken waiter
++         * cannot race and free/repurpose the list node before we advance. */
++        uint64_t next_entry = 0;
++        if (guest_read(g, entry_addr, &next_entry, sizeof(next_entry)) < 0)
++            break;
++
++        if (entry_addr != pending_addr) {
++            uint64_t futex_uaddr = (uint64_t)((int64_t)entry_addr + futex_offset);
++            handle_futex_death(g, futex_uaddr, dying_tid);
++        }
++
++        entry = next_entry;
++        if (!--limit) break;
++    }
++
++    if (pending_addr) {
++        uint64_t futex_uaddr = (uint64_t)((int64_t)pending_addr + futex_offset);
++        handle_futex_death(g, futex_uaddr, dying_tid);
++    }
++}
+diff --git a/src/futex.h b/src/futex.h
+index bd7ef79..e152c85 100644
+--- a/src/futex.h
++++ b/src/futex.h
+@@ -33,6 +33,11 @@ int64_t sys_futex(guest_t *g, uint64_t uaddr, int op, uint32_t val,
+  * CLONE_CHILD_CLEARTID cleanup. Returns number of waiters woken. */
+ int futex_wake_one(guest_t *g, uint64_t uaddr);
+ 
++/* Robust futex list registration and thread-exit owner-death cleanup. */
++int64_t sys_set_robust_list(uint64_t head_gva, uint64_t len);
++int64_t sys_get_robust_list(guest_t *g, int pid, uint64_t head_ptr_gva, uint64_t len_ptr_gva);
++void    futex_exit_robust_list(guest_t *g, uint64_t head_gva, int64_t guest_tid);
++
+ /* Interrupt broadcast as an epoch. Every indefinite wait samples
+  * futex_interrupt_epoch() BEFORE blocking and compares after waking; a
+  * change means "you were nudged". See the rationale in futex.c.
+diff --git a/src/guest.c b/src/guest.c
+index 33e4bbd..3c5e66f 100644
+--- a/src/guest.c
++++ b/src/guest.c
+@@ -1719,6 +1719,53 @@ const guest_region_t *guest_region_find(const guest_t *g, uint64_t addr) {
+     return NULL;
+ }
+ 
++int guest_low_va_range_mapped(const guest_t *g, uint64_t off, uint64_t len, int req_prot) {
++    if (!len) return 1;
++    if (off > g->guest_size || len > g->guest_size - off) return 0;
++    uint64_t page = off & ~4095ULL;
++    uint64_t end  = (off + len + 4095ULL) & ~4095ULL;
++    if (end < page) return 0;
++    while (page < end) {
++        if (hl_wc_contains(g->ipa_base + page)) {
++            page += 4096;
++            continue;
++        }
++        /* Public vvar/vDSO pages [0xe000, 0x10000) are read-only user mappings. */
++        if (req_prot != 0 && !(req_prot & ~1 /* LINUX_PROT_READ */) &&
++            page >= 0xe000 && page < 0x10000) {
++            page += 4096;
++            continue;
++        }
++        /* Find the last region with r->start < page + 4096. */
++        int lo = 0, hi = g->nregions - 1, hit = -1;
++        while (lo <= hi) {
++            int mid = (lo + hi) / 2;
++            if (g->regions[mid].start < page + 4096) {
++                hit = mid;
++                lo = mid + 1;
++            } else {
++                hi = mid - 1;
++            }
++        }
++        /* Walk backwards across any regions overlapping [page, page + 4096) in
++         * case a sub-page ELF segment shares the page with a neighbor. */
++        int found = 0;
++        uint64_t next_page = page + 4096;
++        for (int i = hit; i >= 0 && g->regions[i].end > page; i--) {
++            const guest_region_t *r = &g->regions[i];
++            if (r->display_va != 0) continue;
++            if (req_prot != 0 && (r->prot & req_prot) != req_prot) continue;
++            found = 1;
++            uint64_t r_end_aligned = (r->end + 4095ULL) & ~4095ULL;
++            if (r_end_aligned > next_page) next_page = r_end_aligned;
++            break;
++        }
++        if (!found) return 0;
++        page = (next_page < end) ? next_page : end;
++    }
++    return 1;
++}
++
+ void guest_region_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot) {
+     /* Walk regions overlapping [start, end), split at boundaries, update prot.
+      * Track the range of indices that were modified so we can merge afterward. */
+diff --git a/src/guest.h b/src/guest.h
+index 0cf5b69..2ce00d6 100644
+--- a/src/guest.h
++++ b/src/guest.h
+@@ -523,6 +523,11 @@ void guest_region_remove(guest_t *g, uint64_t start, uint64_t end);
+ /* Find the region containing addr. Returns a pointer to the region (inside
+  * the guest_t regions array) or NULL if addr is not in any tracked region. */
+ const guest_region_t *guest_region_find(const guest_t *g, uint64_t addr);
++/* Check whether every 4KB page overlapping [off, off + len) in the primary
++ * low-VA arena is backed by a tracked low-VA region (display_va == 0) whose
++ * protection satisfies req_prot (0 = any mapped region, including PROT_NONE).
++ * Caller must hold mmap_lock. Returns 1 if fully covered, 0 otherwise. */
++int guest_low_va_range_mapped(const guest_t *g, uint64_t off, uint64_t len, int req_prot);
+ 
+ /* Update protection bits for all region coverage in [start, end).
+  * Splits regions at boundaries as needed. */
+diff --git a/src/hl.c b/src/hl.c
+index 343ec0e..444358f 100644
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -41,6 +41,7 @@
+ #include "syscall_proc.h"
+ #include "hv_util.h"
+ #include "fork_ipc.h"
++#include "futex.h"
+ #include "stack.h"
+ #include "vdso.h"
+ #include "hl_shared.h"
+@@ -206,7 +207,9 @@ static void hl_host_sig_handler(int host_sig) {
+     case SIGQUIT:  linux_sig = 3; break;
+     case SIGUSR1:  linux_sig = 10; break;
+     case SIGTERM:  linux_sig = 15; break;
++    case SIGEMT:   linux_sig = 16; break;
+     case SIGWINCH: linux_sig = 28; break;
++    case SIGINFO:  linux_sig = 30; break;
+     default: return;
+     }
+     int fd = host_sig_pipe[1];
+@@ -229,7 +232,9 @@ static void *hl_host_sig_thread(void *arg) {
+     sigaddset(&mask, SIGQUIT);
+     sigaddset(&mask, SIGUSR1);
+     sigaddset(&mask, SIGTERM);
++    sigaddset(&mask, SIGEMT);
+     sigaddset(&mask, SIGWINCH);
++    sigaddset(&mask, SIGINFO);
+     pthread_sigmask(SIG_BLOCK, &mask, NULL);
+ 
+     uint8_t sig = 0;
+@@ -259,7 +264,9 @@ void hl_host_signal_install(int linux_sig) {
+     case 3:  host_sig = SIGQUIT; break;
+     case 10: host_sig = SIGUSR1; break;
+     case 15: host_sig = SIGTERM; break;
++    case 16: host_sig = SIGEMT; break;
+     case 28: host_sig = SIGWINCH; break;
++    case 30: host_sig = SIGINFO; break;
+     default: return;
+     }
+     struct sigaction sa;
+@@ -304,7 +311,7 @@ void hl_host_signals_init(void) {
+     signal(SIGTTIN, SIG_IGN);
+     signal(SIGTTOU, SIG_IGN);
+ 
+-    static const int sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGTERM, SIGWINCH };
++    static const int sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGTERM, SIGEMT, SIGWINCH, SIGINFO };
+     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+         struct sigaction old_sa;
+         if (sigaction(sigs[i], NULL, &old_sa) == 0 && old_sa.sa_handler == SIG_IGN)
+@@ -2029,6 +2036,12 @@ too_many_regions:
+     /* ---- Step 8: vCPU execution loop ---- */
+     hl_host_signals_init();
+     int exit_code = vcpu_run_loop(vcpu, vexit, &g, verbose, timeout_sec, 1 /* main */);
++    if (current_thread && current_thread->robust_list_head != 0) {
++        uint64_t rh = current_thread->robust_list_head;
++        current_thread->robust_list_head = 0;
++        current_thread->robust_list_len = 0;
++        futex_exit_robust_list(&g, rh, current_thread->guest_tid);
++    }
+     hl_container_exit(hl_status_current(exit_code));
+     hl_tty_cleanup_on_exit(exit_code);
+ 
+diff --git a/src/proc_emulation.c b/src/proc_emulation.c
+index 7cc28d3..d4c5661 100644
+--- a/src/proc_emulation.c
++++ b/src/proc_emulation.c
+@@ -34,6 +34,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
++#include <signal.h>
+ #include <dirent.h>
+ #include <pwd.h>
+ #include <grp.h>
+@@ -55,6 +56,7 @@ const char *proc_alias_own_pid(const char *path, char *buf, size_t cap) {
+     if (!path || strncmp(path, "/proc/", 6) != 0) return path;
+     if (!strcmp(path, "/proc/thread-self/mountinfo")) return "/proc/self/mountinfo";
+     if (strcmp(path, "/proc/thread-self/exe") == 0) return "/proc/self/exe";
++    if (!strcmp(path, "/proc/thread-self/oom_score_adj")) return "/proc/self/oom_score_adj";
+     char prefix[48];
+     int plen = snprintf(prefix, sizeof(prefix), "/proc/%lld/", (long long)proc_get_pid());
+     if (plen > 0 && strncmp(path, prefix, (size_t)plen) == 0) {
+@@ -248,6 +250,7 @@ static const struct {
+ } proc_sys[] = {
+     { "/proc/sys", NULL, FIXED },
+     { "/proc/sys/kernel", NULL, FIXED },
++    { "/proc/sys/kernel/tainted", "0\n", FIXED },
+     { "/proc/sys/kernel/cap_last_cap", "40\n", FIXED },
+     { "/proc/sys/kernel/pid_max", "4194304\n", FIXED },
+     { "/proc/sys/kernel/ngroups_max", "65536\n", FIXED },
+@@ -445,6 +448,177 @@ int proc_net_open(const char *path, int flags) {
+     return guest_fd < 0 ? -LINUX_EMFILE : guest_fd;
+ }
+ 
++/* ---------- /proc/<pid>/oom_score_adj emulation (standalone mode) ---------- */
++#define OOM_CAP_SYS_RESOURCE 24
++enum { OOM_OTHER_SLOTS = 32 };
++static struct {
++    int64_t pid;
++    int     adj;
++    int     min;
++} oom_other[OOM_OTHER_SLOTS];
++static unsigned oom_other_next;
++static int oom_self_adj = 0;
++static int oom_self_min = 0;
++static pthread_mutex_t oom_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static int oom_parse_path(const char *path, int64_t *out_pid) {
++    char alias[LINUX_PATH_MAX];
++    path = proc_alias_own_pid(path, alias, sizeof(alias));
++    if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
++    const char *p = path + 6;
++    int64_t pid = 0;
++    if (strncmp(p, "self/", 5) == 0) {
++        p += 5;
++        pid = 0;
++    } else if (strncmp(p, "thread-self/", 12) == 0) {
++        p += 12;
++        pid = 0;
++    } else {
++        if (*p < '1' || *p > '9') return 0;
++        char *end = NULL;
++        long v = strtol(p, &end, 10);
++        if (!end || *end != '/' || v <= 0 || v > INT32_MAX) return 0;
++        pid = (v == proc_get_pid()) ? 0 : (int64_t)v;
++        p = end + 1;
++    }
++    if (strncmp(p, "task/", 5) == 0) {
++        p += 5;
++        if (*p < '1' || *p > '9') return 0;
++        p += strspn(p, "0123456789");
++        if (*p++ != '/') return 0;
++    }
++    if (strcmp(p, "oom_score_adj") != 0) return 0;
++    if (out_pid) *out_pid = pid;
++    return 1;
++}
++
++static int oom_pid_exists(int64_t pid) {
++    if (pid == 0) return 1;
++    if (proc_signal_child(pid, 0) == 0) return 1;
++    if (pid > 0 && pid <= INT32_MAX &&
++        (kill((pid_t)pid, 0) == 0 || errno == EPERM))
++        return 1;
++    return 0;
++}
++
++int proc_is_oom_score_adj(const char *path) {
++    return oom_parse_path(path, NULL);
++}
++
++static int64_t oom_read(hl_open_file_t *of, int fd, guest_t *g,
++                        uint64_t addr, uint64_t count) {
++    if (of->status_flags & (LINUX_O_WRONLY | LINUX_O_PATH)) return -LINUX_EBADF;
++    int64_t pid = *(const int64_t *)of->state;
++    int val = 0;
++    pthread_mutex_lock(&oom_lock);
++    if (pid == 0) {
++        val = oom_self_adj;
++    } else {
++        for (unsigned i = 0; i < OOM_OTHER_SLOTS; ++i) {
++            if (oom_other[i].pid == pid) {
++                val = oom_other[i].adj;
++                break;
++            }
++        }
++    }
++    pthread_mutex_unlock(&oom_lock);
++    char buf[32];
++    int n = snprintf(buf, sizeof(buf), "%d\n", val);
++    if (n <= 0) return -LINUX_EIO;
++    size_t len = (size_t)n;
++    off_t pos = lseek(fd, 0, SEEK_CUR);
++    if (pos < 0) return linux_errno();
++    if ((uint64_t)pos >= len || !count) return 0;
++    len -= (size_t)pos;
++    if (count < len) len = count;
++    if (guest_write(g, addr, buf + pos, len) < 0) return -LINUX_EFAULT;
++    if (lseek(fd, (off_t)len, SEEK_CUR) < 0) return linux_errno();
++    return (int64_t)len;
++}
++
++static int64_t oom_write(hl_open_file_t *of, int fd, guest_t *g,
++                         uint64_t addr, uint64_t count) {
++    if (!(of->status_flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) ||
++        (of->status_flags & LINUX_O_PATH)) return -LINUX_EBADF;
++    if (!count) return 0;
++    if (count > 64) return -LINUX_EINVAL;
++    char buf[65];
++    if (guest_read(g, addr, buf, count) < 0) return -LINUX_EFAULT;
++    buf[count] = '\0';
++
++    const char *p = buf;
++    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
++    if (!*p) return -LINUX_EINVAL;
++    errno = 0;
++    char *end = NULL;
++    long val = strtol(p, &end, 10);
++    if (end == p || errno == ERANGE) return -LINUX_EINVAL;
++    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
++    if (*end != '\0') return -LINUX_EINVAL;
++    if (val < -1000 || val > 1000) return -LINUX_EINVAL;
++
++    int privileged = (hl_ns_capable(OOM_CAP_SYS_RESOURCE) || geteuid() == 0);
++    int64_t pid = *(const int64_t *)of->state;
++
++    pthread_mutex_lock(&oom_lock);
++    int *adj_p = &oom_self_adj;
++    int *min_p = &oom_self_min;
++    if (pid != 0) {
++        int found = -1;
++        for (unsigned i = 0; i < OOM_OTHER_SLOTS; ++i) {
++            if (oom_other[i].pid == pid) { found = (int)i; break; }
++        }
++        if (found < 0) {
++            found = (int)(oom_other_next++ % OOM_OTHER_SLOTS);
++            oom_other[found].pid = pid;
++            oom_other[found].adj = 0;
++            oom_other[found].min = 0;
++        }
++        adj_p = &oom_other[found].adj;
++        min_p = &oom_other[found].min;
++    }
++    if (val < *min_p && !privileged) {
++        pthread_mutex_unlock(&oom_lock);
++        return -LINUX_EACCES;
++    }
++    *adj_p = (int)val;
++    if (privileged) *min_p = (int)val;
++    pthread_mutex_unlock(&oom_lock);
++
++    (void)lseek(fd, (off_t)count, SEEK_CUR);
++    return (int64_t)count;
++}
++
++static void oom_destroy(hl_open_file_t *of) {
++    free(of->state);
++}
++
++static const hl_fd_ops_t oom_ops = {
++    .read = oom_read, .write = oom_write, .destroy = oom_destroy
++};
++
++int proc_oom_open(const char *path, int flags) {
++    int64_t pid = 0;
++    if (!oom_parse_path(path, &pid)) return -LINUX_ENOENT;
++    if (flags & LINUX_O_DIRECTORY) return -LINUX_ENOTDIR;
++    if (pid > 0 && !oom_pid_exists(pid)) return -LINUX_ENOENT;
++    int fd = proc_synthetic_fd("", 0);
++    if (fd < 0) return linux_errno();
++    if (fchmod(fd, 0644) < 0) {
++        int err = linux_errno();
++        close(fd);
++        return err;
++    }
++    int64_t *st = malloc(sizeof(*st));
++    if (!st) { close(fd); return -LINUX_ENOMEM; }
++    *st = pid;
++    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &oom_ops,
++        flags & ~LINUX_O_CLOEXEC, st);
++    if (!of) { free(st); close(fd); return -LINUX_ENOMEM; }
++    int guest_fd = hl_fd_install(of, fd, flags & LINUX_O_CLOEXEC);
++    return guest_fd < 0 ? -LINUX_EMFILE : guest_fd;
++}
++
+ int proc_sys_dir(const char *path) {
+     if (proc_net_sysctl(path) == NET_IFACE) return 1;
+     int i = sysctl_index(path);
+@@ -496,7 +670,6 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+ 
+     /* Uncontained fallbacks. Container process state takes precedence. */
+     if (!strcmp(path, "/proc/self/cgroup")) return proc_synthetic_fd("0::/\n", 5);
+-    if (!strcmp(path, "/proc/self/oom_score_adj")) return proc_synthetic_fd("0\n", 2);
+     if (!strcmp(path, "/proc/self/auxv")) {
+         /* AT_PAGESZ, AT_CLKTCK, AT_SECURE, AT_NULL (guest ELF64). */
+         static const uint64_t auxv[] = { 6, 4096, 17, 100, 23, 0, 0, 0 };
+@@ -1424,6 +1597,20 @@ int proc_intercept_stat(const char *path, int follow, struct stat *st) {
+         st->st_blksize = 4096;
+         return 0;
+     }
++    int64_t oom_pid = 0;
++    if (oom_parse_path(path, &oom_pid)) {
++        if (oom_pid > 0 && !oom_pid_exists(oom_pid)) {
++            errno = ENOENT;
++            return -1;
++        }
++        memset(st, 0, sizeof(*st));
++        st->st_mode = S_IFREG | 0644;
++        st->st_nlink = 1;
++        st->st_blksize = 4096;
++        st->st_uid = geteuid();
++        st->st_gid = getegid();
++        return 0;
++    }
+     int ns_rc = hl_ns_proc_stat(path, follow, st);
+     if (ns_rc != -2) return ns_rc;
+     int net_rc = net_sysctl_stat(path, st);
+diff --git a/src/proc_emulation.h b/src/proc_emulation.h
+index 824f649..860a3d2 100644
+--- a/src/proc_emulation.h
++++ b/src/proc_emulation.h
+@@ -21,6 +21,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+ 
+ int proc_net_sysctl(const char *path);
+ int proc_net_open(const char *path, int flags);
++int proc_is_oom_score_adj(const char *path);
++int proc_oom_open(const char *path, int flags);
+ int proc_sys_file(const char *path);
+ int proc_sys_dir(const char *path);
+ const char *proc_sys_child(const char *path, int *cursor, int *is_dir);
+diff --git a/src/syscall.c b/src/syscall.c
+index a64aea7..e153e8c 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -1632,6 +1632,13 @@ static int64_t sys_mmap(guest_t *g, uint64_t addr, uint64_t length,
+          * Skipping memset here preserves macOS demand paging and avoids
+          * faulting/zeroing huge anonymous arenas (ART 512MB heap, Firefox
+          * jemalloc/JS arenas, KWin) until actually touched. */
++    } else if (is_prot_none && !is_fixed) {
++        /* If this PROT_NONE allocation landed inside an already-mapped 2MB L2
++         * block (e.g. a 4KB guard page adjacent to an RW mapping), invalidate
++         * its Stage-1 PTEs so reads/writes fault instead of inheriting the
++         * enclosing block's RW permissions. Virgin unmapped 2MB blocks skip
++         * in O(1) inside guest_invalidate_ptes(). */
++        guest_invalidate_ptes(g, result_off, result_off + length);
+     }
+ 
+     /* For file-backed mmap, read file contents into the region.
+@@ -2324,15 +2331,50 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         if (mprot_len == 0) { result = -LINUX_EINVAL; break; }  /* overflow */
+         int mprot_prot = (int)x2;
+         if (mprot_addr > UINT64_MAX - mprot_len) {
+-            result = -LINUX_EINVAL;
++            result = -LINUX_ENOMEM;
+             break;
+         }
+         pthread_mutex_lock(&mmap_lock);
+         if (guest_control_va_overlap(g, mprot_addr, mprot_len)) {
+-            result = -LINUX_EPERM;
++            result = -LINUX_ENOMEM;
+             pthread_mutex_unlock(&mmap_lock);
+             break;
+         }
++        /* Linux returns ENOMEM when any page in [addr, addr + len) is unmapped
++         * or outside a valid user VMA. Check before mutating any PTEs/views. */
++        if (mprot_addr > GUEST_USER_VA_MAX) {
++            if (!g->kbuf_base || mprot_addr < KBUF_VA_BASE ||
++                mprot_addr + mprot_len > KBUF_VA_BASE + KBUF_SIZE) {
++                result = -LINUX_ENOMEM;
++                pthread_mutex_unlock(&mmap_lock);
++                break;
++            }
++        } else if (mprot_addr < g->ipa_base) {
++            result = -LINUX_ENOMEM;
++            pthread_mutex_unlock(&mmap_lock);
++            break;
++        } else if ((mprot_addr - g->ipa_base) + mprot_len <= g->guest_size) {
++            if (!guest_low_va_range_mapped(g, mprot_addr - g->ipa_base, mprot_len, 0)) {
++                result = -LINUX_ENOMEM;
++                pthread_mutex_unlock(&mmap_lock);
++                break;
++            }
++        } else {
++            uint64_t va_end = mprot_addr + mprot_len;
++            int unmapped = 0;
++            for (uint64_t va = mprot_addr; va < va_end; va += 4096) {
++                if (hl_wc_contains(va)) continue;
++                if (guest_private_backing_ptr(g, va, NULL) != NULL) continue;
++                if (guest_high_va_backing_gpa(g, va & ~(BLOCK_2MB - 1)) != UINT64_MAX) continue;
++                unmapped = 1;
++                break;
++            }
++            if (unmapped) {
++                result = -LINUX_ENOMEM;
++                pthread_mutex_unlock(&mmap_lock);
++                break;
++            }
++        }
+ 
+         result = hl_wc_protect(g, mprot_addr, mprot_len, mprot_prot);
+         if (result < 0) { pthread_mutex_unlock(&mmap_lock); break; }
+@@ -2653,9 +2695,10 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = 0; /* PER_LINUX */
+         break;
+     case SYS_set_robust_list:
+-        result = 0;  /* Stub: robust futex cleanup not implemented.
+-                       * Musl calls this during pthread_create; returning 0
+-                       * is safe as long as threads exit cleanly. */
++        result = sys_set_robust_list(x0, x1);
++        break;
++    case SYS_get_robust_list:
++        result = sys_get_robust_list(g, (int)x0, x1, x2);
+         break;
+     case SYS_sigaltstack:
+         result = signal_sigaltstack(g, x0, x1);
+@@ -2943,16 +2986,28 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         sync();
+         result = 0;
+         break;
+-    case SYS_fsync: {
+-        int fsync_fd = fd_to_host((int)x0);
+-        if (fsync_fd < 0) { result = -LINUX_EBADF; break; }
+-        result = (fsync(fsync_fd) < 0) ? linux_errno() : 0;
+-        break;
+-    }
++    case SYS_fsync:
+     case SYS_fdatasync: {
+-        /* macOS has no fdatasync; fsync is the closest equivalent */
+-        int fdsync_fd = fd_to_host((int)x0);
++        /* macOS has no fdatasync; fsync is the closest equivalent.
++         * Linux returns EINVAL for non-syncable special files (pipes, FIFOs,
++         * sockets, character devices, eventfd/signalfd/timerfd/epoll/inotify). */
++        hl_fd_ref_t sync_ref __attribute__((cleanup(hl_fd_put))) = {0};
++        if (hl_fd_get_pinned((int)x0, &sync_ref) < 0) { result = -LINUX_EBADF; break; }
++        if (sync_ref.kind == FD_PIPE || sync_ref.kind == FD_SOCKET ||
++            sync_ref.kind == FD_EPOLL || sync_ref.kind == FD_EVENTFD ||
++            sync_ref.kind == FD_SIGNALFD || sync_ref.kind == FD_TIMERFD ||
++            sync_ref.kind == FD_INOTIFY) {
++            result = -LINUX_EINVAL;
++            break;
++        }
++        int fdsync_fd = sync_ref.host_fd;
+         if (fdsync_fd < 0) { result = -LINUX_EBADF; break; }
++        struct stat st;
++        if (fstat(fdsync_fd, &st) == 0 &&
++            (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode))) {
++            result = -LINUX_EINVAL;
++            break;
++        }
+         result = (fsync(fdsync_fd) < 0) ? linux_errno() : 0;
+         break;
+     }
+diff --git a/src/syscall.h b/src/syscall.h
+index 8e087b2..b7174c1 100644
+--- a/src/syscall.h
++++ b/src/syscall.h
+@@ -81,6 +81,7 @@
+ #define SYS_set_tid_address 96
+ #define SYS_futex           98
+ #define SYS_set_robust_list 99
++#define SYS_get_robust_list 100
+ #define SYS_getitimer       102
+ #define SYS_setitimer       103
+ #define SYS_nanosleep       101
+diff --git a/src/syscall_exec.c b/src/syscall_exec.c
+index d839cd0..04be181 100644
+--- a/src/syscall_exec.c
++++ b/src/syscall_exec.c
+@@ -953,6 +953,8 @@ static int64_t exec_image(hv_vcpu_t vcpu, guest_t *g, int execfd,
+     if (current_thread) {
+         current_thread->compat_robust_head = 0;
+         current_thread->compat_robust_len = 0;
++        current_thread->robust_list_head = 0;
++        current_thread->robust_list_len = 0;
+     }
+ 
+     /* Step 5a: Reset global process flags.  After exec, the new image
+diff --git a/src/syscall_fd.c b/src/syscall_fd.c
+index 4e4bfb2..14ad225 100644
+--- a/src/syscall_fd.c
++++ b/src/syscall_fd.c
+@@ -23,6 +23,7 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <time.h>
++#include <poll.h>
+ #include <pthread.h>
+ #include <sys/event.h>
+ 
+@@ -762,9 +763,11 @@ void signalfd_close(int host_fd) {
+ 
+ int64_t sys_signalfd4(guest_t *g, int fd, uint64_t mask_gva,
+                        uint64_t sigsetsize, int flags) {
++    if (flags & ~(LINUX_SFD_NONBLOCK | LINUX_SFD_CLOEXEC))
++        return -LINUX_EINVAL;
+     /* Read the signal mask from guest memory */
+     uint64_t mask = 0;
+-    if (sigsetsize < 8) return -LINUX_EINVAL;
++    if (sigsetsize != 8) return -LINUX_EINVAL;
+     if (guest_read(g, mask_gva, &mask, 8) < 0)
+         return -LINUX_EFAULT;
+ 
+@@ -783,7 +786,11 @@ int64_t sys_signalfd4(guest_t *g, int fd, uint64_t mask_gva,
+     int pipefd[2];
+     if (pipe(pipefd) < 0) return linux_errno();
+ 
+-    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
++    /* Only set O_NONBLOCK on pipefd[0] when SFD_NONBLOCK was requested so
++     * fcntl(F_GETFL) matches Linux. Keep pipefd[1] non-blocking so
++     * signalfd_notify() never stalls. */
++    if (flags & LINUX_SFD_NONBLOCK)
++        fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+     fcntl(pipefd[1], F_SETFL, O_NONBLOCK);
+ 
+     if (flags & LINUX_SFD_CLOEXEC) {
+@@ -810,11 +817,33 @@ int64_t sys_signalfd4(guest_t *g, int fd, uint64_t mask_gva,
+     signalfd_state[slot].nonblock = (flags & LINUX_SFD_NONBLOCK) ? 1 : 0;
+     pthread_mutex_unlock(&sfd_lock);
+ 
+-    fd_table[gfd].linux_flags = (flags & LINUX_SFD_CLOEXEC) ? LINUX_O_CLOEXEC : 0;
++    fd_table[gfd].linux_flags =
++        ((flags & LINUX_SFD_CLOEXEC) ? LINUX_O_CLOEXEC : 0) |
++        ((flags & LINUX_SFD_NONBLOCK) ? LINUX_O_NONBLOCK : 0);
+ 
+     return gfd;
+ }
+ 
++int signalfd_get_nonblock(int guest_fd) {
++    pthread_mutex_lock(&sfd_lock);
++    int slot = signalfd_find(guest_fd);
++    int nb = (slot >= 0) ? signalfd_state[slot].nonblock : -1;
++    pthread_mutex_unlock(&sfd_lock);
++    return nb;
++}
++
++int signalfd_set_nonblock(int guest_fd, int nonblock) {
++    pthread_mutex_lock(&sfd_lock);
++    int slot = signalfd_find(guest_fd);
++    if (slot < 0) {
++        pthread_mutex_unlock(&sfd_lock);
++        return -1;
++    }
++    signalfd_state[slot].nonblock = nonblock ? 1 : 0;
++    pthread_mutex_unlock(&sfd_lock);
++    return 0;
++}
++
+ /* Read from signalfd: consume pending signals matching the mask.
+  * Each signal produces one signalfd_siginfo (128 bytes).
+  * Returns number of bytes read, or -EAGAIN if nothing pending. */
+@@ -847,12 +876,9 @@ int64_t signalfd_read(int guest_fd, guest_t *g, uint64_t buf_gva, uint64_t count
+         /* Blocking mode: wait for signalfd_notify() to write to the pipe.
+          * Re-validate slot after wake. */
+         uint8_t byte;
+-        /* pipe_rd is O_NONBLOCK — temporarily make it blocking for the wait */
+-        fcntl(pipe_rd, F_SETFL, 0);
+         thread_guest_leave();
+         ssize_t r = read(pipe_rd, &byte, 1);
+         { int wait_errno = errno; thread_guest_enter(); errno = wait_errno; }
+-        fcntl(pipe_rd, F_SETFL, O_NONBLOCK);
+         if (r <= 0) return -LINUX_EAGAIN;
+ 
+         /* Re-validate: slot may have been freed by signalfd_close() */
+@@ -891,11 +917,11 @@ int64_t signalfd_read(int guest_fd, guest_t *g, uint64_t buf_gva, uint64_t count
+         total++;
+     }
+ 
+-    /* Drain pipe: consume exactly one byte per signal read. If we
+-     * drain ALL bytes, we'd lose notifications for signals that
+-     * arrived between sfd_lock release and this drain. Draining
+-     * the consumed count preserves new notifications. */
++    /* Drain pipe: consume at most one available byte per signal read. Check
++     * readiness with poll(0) so draining never blocks when pipe_rd is blocking. */
+     for (size_t i = 0; i < total; i++) {
++        struct pollfd pfd = { .fd = pipe_rd, .events = POLLIN };
++        if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) break;
+         uint8_t drain;
+         if (read(pipe_rd, &drain, 1) <= 0) break;
+     }
+diff --git a/src/syscall_fd.h b/src/syscall_fd.h
+index cd65e6d..71969ff 100644
+--- a/src/syscall_fd.h
++++ b/src/syscall_fd.h
+@@ -51,5 +51,7 @@ void timerfd_close(int host_fd);
+ /* Notify signalfd pipes when a signal is queued. Called from
+  * signal_queue() — writes a byte to make poll/epoll see readability. */
+ void signalfd_notify(int signum);
++int signalfd_get_nonblock(int guest_fd);
++int signalfd_set_nonblock(int guest_fd, int nonblock);
+ 
+ #endif /* SYSCALL_FD_H */
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index 65a0ff2..f6211de 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -1358,6 +1358,11 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+         int64_t ns_fd = hl_ns_proc_open(eff, linux_flags);
+         if (ns_fd != INT64_MIN) return ns_fd;
+     }
++    if (!confined && proc_is_oom_score_adj(eff)) {
++        int oom_fd = proc_oom_open(eff, linux_flags);
++        if (oom_fd >= 0) hl_container_record_fd_mnt(oom_fd, dirfd, eff);
++        return oom_fd;
++    }
+     if (!confined && eff[0] == '/') {
+         int kind = proc_listing_kind(eff);
+         if (kind) {
+@@ -1952,6 +1957,34 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+     return 0;
+ }
+ 
++static void fill_synthetic_statfs(int64_t f_type, linux_statfs_t *lin_st) {
++    const char *backing = hl_vfs_sysroot();
++    if (!backing || !backing[0]) {
++        const hl_vfs_t *v = hl_vfs_get();
++        if (v) {
++            for (int i = 0; i < v->nmounts; i++) {
++                if (!(v->mounts[i].flags & (HL_MOUNT_VIRTUAL | HL_MOUNT_OLDROOT)) &&
++                    v->mounts[i].host_path[0]) {
++                    backing = v->mounts[i].host_path;
++                    break;
++                }
++            }
++        }
++    }
++    if (!backing || !backing[0]) backing = "/";
++    struct statfs mac_st;
++    if (statfs(backing, &mac_st) == 0 || statfs("/", &mac_st) == 0) {
++        translate_statfs(&mac_st, lin_st);
++        lin_st->f_type = f_type;
++    } else {
++        memset(lin_st, 0, sizeof(*lin_st));
++        lin_st->f_type = f_type;
++        lin_st->f_bsize = 4096;
++        lin_st->f_frsize = 4096;
++        lin_st->f_namelen = 255;
++    }
++}
++
+ int64_t sys_statfs(guest_t *g, uint64_t path_gva, uint64_t buf_gva) {
+     char path[LINUX_PATH_MAX];
+     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
+@@ -1974,11 +2007,8 @@ int64_t sys_statfs(guest_t *g, uint64_t path_gva, uint64_t buf_gva) {
+     if (rr == 0 && fs_mnt && (fs_mnt->flags & HL_MOUNT_VIRTUAL) &&
+         hl_vfs_is_synthetic_dir(fs_path)) {
+         linux_statfs_t lin_st;
+-        memset(&lin_st, 0, sizeof(lin_st));
+-        lin_st.f_type = has_ct_fstype ? (int64_t)ct_fstype : 0x01021994 /* TMPFS_MAGIC */;
+-        lin_st.f_bsize = 4096;
+-        lin_st.f_frsize = 4096;
+-        lin_st.f_namelen = 255;
++        fill_synthetic_statfs(has_ct_fstype ? (int64_t)ct_fstype : 0x01021994 /* TMPFS_MAGIC */,
++                              &lin_st);
+         if (guest_write(g, buf_gva, &lin_st, sizeof(lin_st)) < 0)
+             return -LINUX_EFAULT;
+         return 0;
+@@ -2020,11 +2050,15 @@ int64_t sys_fstatfs(guest_t *g, int fd, uint64_t buf_gva) {
+         else if (!vp || !hl_container_statfs(vp, &ct_fstype))
+             ct_fstype = 0x01021994ULL; /* TMPFS_MAGIC */
+         linux_statfs_t lin_st;
+-        memset(&lin_st, 0, sizeof(lin_st));
+-        lin_st.f_type = (int64_t)ct_fstype;
+-        lin_st.f_bsize = 4096;
+-        lin_st.f_frsize = 4096;
+-        lin_st.f_namelen = 255;
++        if (vp && hl_vfs_is_synthetic_dir(vp)) {
++            fill_synthetic_statfs((int64_t)ct_fstype, &lin_st);
++        } else {
++            memset(&lin_st, 0, sizeof(lin_st));
++            lin_st.f_type = (int64_t)ct_fstype;
++            lin_st.f_bsize = 4096;
++            lin_st.f_frsize = 4096;
++            lin_st.f_namelen = 255;
++        }
+         if (guest_write(g, buf_gva, &lin_st, sizeof(lin_st)) < 0) return -LINUX_EFAULT;
+         return 0;
+     }
+@@ -2645,6 +2679,11 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+     case 3: { /* F_GETFL */
+         int mac_fl = fcntl(host_fd, F_GETFL);
+         if (mac_fl < 0) return linux_errno();
++        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_SIGNALFD) {
++            int lfl = mac_to_linux_status_flags(mac_fl & ~O_NONBLOCK);
++            if (signalfd_get_nonblock(fd) > 0) lfl |= LINUX_O_NONBLOCK;
++            return lfl;
++        }
+         if (hl_wc_socket_seqpacket_of(of)) {
+             int lfl = mac_to_linux_status_flags(mac_fl & ~O_NONBLOCK);
+             if (hl_wc_socket_seqpacket_nonblock_get(of)) lfl |= LINUX_O_NONBLOCK;
+@@ -2653,6 +2692,21 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+         return mac_to_linux_status_flags(mac_fl);
+     }
+     case 4: /* F_SETFL */
++        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_SIGNALFD) {
++            int nb = !!((uint32_t)arg & LINUX_O_NONBLOCK);
++            if (fcntl(host_fd, F_SETFL, linux_to_mac_status_flags((int)arg)) < 0)
++                return linux_errno();
++            signalfd_set_nonblock(fd, nb);
++            if (nb) fd_table[fd].linux_flags |= LINUX_O_NONBLOCK;
++            else fd_table[fd].linux_flags &= ~LINUX_O_NONBLOCK;
++            if (of) {
++                const uint32_t accmode = 0003;
++                uint32_t cur = atomic_load(&of->status_flags);
++                atomic_store(&of->status_flags,
++                             (cur & accmode) | ((uint32_t)arg & ~accmode));
++            }
++            return 0;
++        }
+         if (hl_wc_socket_seqpacket_of(of)) {
+             int mac_fl = linux_to_mac_status_flags((int)arg) | O_NONBLOCK;
+             if (fcntl(host_fd, F_SETFL, mac_fl) < 0)
+@@ -3902,11 +3956,23 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
+         if (guest_read(g, times_gva, lts, sizeof(lts)) < 0)
+             return -LINUX_EFAULT;
+ 
+-        /* UTIME_NOW = 0x3FFFFFFF, UTIME_OMIT = 0x3FFFFFFE (same on macOS) */
+-        ts[0].tv_sec = lts[0].tv_sec;
+-        ts[0].tv_nsec = lts[0].tv_nsec;
+-        ts[1].tv_sec = lts[1].tv_sec;
+-        ts[1].tv_nsec = lts[1].tv_nsec;
++        /* Linux UTIME_NOW = 0x3FFFFFFF, UTIME_OMIT = 0x3FFFFFFE;
++         * macOS UTIME_NOW = -1, UTIME_OMIT = -2. Translate both and reject
++         * out-of-range tv_nsec with EINVAL. */
++        const int64_t LINUX_UTIME_NOW  = 0x3FFFFFFFLL;
++        const int64_t LINUX_UTIME_OMIT = 0x3FFFFFFELL;
++        for (int i = 0; i < 2; i++) {
++            ts[i].tv_sec = lts[i].tv_sec;
++            if (lts[i].tv_nsec == LINUX_UTIME_NOW) {
++                ts[i].tv_nsec = UTIME_NOW;
++            } else if (lts[i].tv_nsec == LINUX_UTIME_OMIT) {
++                ts[i].tv_nsec = UTIME_OMIT;
++            } else if (lts[i].tv_nsec < 0 || lts[i].tv_nsec >= 1000000000LL) {
++                return -LINUX_EINVAL;
++            } else {
++                ts[i].tv_nsec = lts[i].tv_nsec;
++            }
++        }
+     }
+ 
+     int mac_flags = 0;
+diff --git a/src/syscall_io.c b/src/syscall_io.c
+index 718b1b7..bbc2991 100644
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -37,6 +37,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <errno.h>
++#include <pthread.h>
+ #include <limits.h>
+ #include <spawn.h>
+ #include <sys/stat.h>
+@@ -662,26 +663,87 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+     return ret < 0 ? linux_errno() : ret;
+ }
+ 
++/* Validate that a guest buffer [va, va + len) is mapped and readable.
++ * Also verifies low-VA addresses against g->regions under mmap_lock so pages
++ * removed by munmap() (whose TTBR0 L2 block PTEs are intentionally retained)
++ * or marked PROT_NONE fail with -EFAULT instead of silently reading zeroes. */
++extern pthread_mutex_t mmap_lock;
++
++static int writev_validate_low_va(const guest_t *g, uint64_t va, uint64_t len) {
++    if (len == 0) return 0;
++    if (len - 1 > UINT64_MAX - va) return -LINUX_EFAULT;
++    if (va >= g->ipa_base && va - g->ipa_base < g->guest_size) {
++        uint64_t off = va - g->ipa_base;
++        if (len > g->guest_size - off) return -LINUX_EFAULT;
++        pthread_mutex_lock(&mmap_lock);
++        int ok = guest_low_va_range_mapped(g, off, len, LINUX_PROT_READ);
++        pthread_mutex_unlock(&mmap_lock);
++        if (!ok) return -LINUX_EFAULT;
++    }
++    return 0;
++}
++
++static int writev_validate_ptes(guest_t *g, uint64_t va, uint64_t len) {
++    uint64_t rem = len;
++    uint64_t cur = va;
++    while (rem > 0) {
++        uint64_t avail = 0;
++        void *ptr = guest_ptr_range_access(g, cur, rem, &avail, 0);
++        if (!ptr || !avail || avail > rem) return -LINUX_EFAULT;
++        cur += avail;
++        rem -= avail;
++    }
++    return 0;
++}
++
+ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+-    HL_WC_ACCESS_SCOPE;
+     hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
+     int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
+ 
++    if (iovcnt < 0 || iovcnt > 1024) return -LINUX_EINVAL;
++    if (iovcnt == 0) return 0;
++
++    linux_iovec_t guest_iov[1024];
++    if (guest_read(g, iov_gva, guest_iov, (size_t)iovcnt * sizeof(*guest_iov)) < 0)
++        return -LINUX_EFAULT;
++
++    /* Validate all iov lengths (negative or SSIZE_MAX sum overflow -> EINVAL)
++     * and preflight every non-zero guest buffer before writing anything so
++     * an invalid later iovec returns -EFAULT instead of a partial write.
++     * Check low-VA regions under mmap_lock BEFORE entering HL_WC_ACCESS_SCOPE
++     * to preserve lock order (mmap_lock -> hl_wc lock). */
++    uint64_t total_len = 0;
++    for (int i = 0; i < iovcnt; i++) {
++        if ((int64_t)guest_iov[i].iov_len < 0)
++            return -LINUX_EINVAL;
++        if (guest_iov[i].iov_len > (uint64_t)INT64_MAX - total_len)
++            return -LINUX_EINVAL;
++        total_len += guest_iov[i].iov_len;
++    }
++    for (int i = 0; i < iovcnt; i++) {
++        if (guest_iov[i].iov_len == 0) continue;
++        int vrc = writev_validate_low_va(g, guest_iov[i].iov_base,
++                                         guest_iov[i].iov_len);
++        if (vrc < 0) return vrc;
++    }
++
++    HL_WC_ACCESS_SCOPE;
++    for (int i = 0; i < iovcnt; i++) {
++        if (guest_iov[i].iov_len == 0) continue;
++        int vrc = writev_validate_ptes(g, guest_iov[i].iov_base,
++                                       guest_iov[i].iov_len);
++        if (vrc < 0) return vrc;
++    }
++
+     /* Special FD types: glibc may use writev() for eventfd wakeup writes.
+      * Delegate using the first iov entry.  Use giov.iov_len (not the
+      * sum of all iovs) — the data is at giov.iov_base which is only
+      * giov.iov_len bytes.  eventfd expects exactly 8 bytes. */
+     if (!record_socket && fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_EVENTFD) {
+-        if (iovcnt <= 0) return -LINUX_EINVAL;
+-        linux_iovec_t giov;
+-        if (guest_read(g, iov_gva, &giov, sizeof(giov)) < 0)
+-            return -LINUX_EFAULT;
+-        return eventfd_write(fd, g, giov.iov_base, giov.iov_len);
++        return eventfd_write(fd, g, guest_iov[0].iov_base, guest_iov[0].iov_len);
+     }
+ 
+-    if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
+-
+     /* Descriptor-backed fds must go through their write op, exactly as
+      * sys_write does. writev() previously fell through to the host fd,
+      * which for /dev/dsp is a dup() of the audio producer socketpair — so
+@@ -694,22 +756,16 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+             if (ref.of && ref.of->ops && ref.of->ops->write) {
+                 int64_t total = 0;
+                 for (int i = 0; i < iovcnt; i++) {
+-                    linux_iovec_t giov;
+-                    if (guest_read(g, iov_gva + (uint64_t)i * sizeof(giov),
+-                                   &giov, sizeof(giov)) < 0) {
+-                        hl_fd_put(&ref);
+-                        return total ? total : -LINUX_EFAULT;
+-                    }
+-                    if (giov.iov_len == 0) continue;
++                    if (guest_iov[i].iov_len == 0) continue;
+                     int64_t r = ref.of->ops->write(ref.of, ref.host_fd, g,
+-                                                   giov.iov_base,
+-                                                   giov.iov_len);
++                                                   guest_iov[i].iov_base,
++                                                   guest_iov[i].iov_len);
+                     if (r < 0) {
+                         hl_fd_put(&ref);
+                         return total ? total : r;
+                     }
+                     total += r;
+-                    if ((uint64_t)r < giov.iov_len) break;  /* short write */
++                    if ((uint64_t)r < guest_iov[i].iov_len) break;  /* short write */
+                 }
+                 hl_fd_put(&ref);
+                 return total;
+@@ -721,10 +777,20 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+     int host_fd = io_ref.host_fd;
+     if (host_fd < 0) return -LINUX_EBADF;
+ 
++    if (total_len == 0) return 0;
++
+     struct iovec *host_iov = alloca(HL_GUEST_IOV_MAX * sizeof(struct iovec));
+-    int host_count;
+-    int64_t err = build_host_iov(g, iov_gva, iovcnt, host_iov, &host_count, 0);
+-    if (err < 0) return err;
++    int host_count = 0;
++    uint64_t remaining_cap = UINT64_C(0x7ffff000); /* Linux MAX_RW_COUNT */
++    for (int i = 0; i < iovcnt && remaining_cap > 0; i++) {
++        uint64_t len = guest_iov[i].iov_len;
++        if (len == 0) continue;
++        if (len > remaining_cap) len = remaining_cap;
++        if (hl_guest_iov_append(g, guest_iov[i].iov_base, len,
++                                host_iov, &host_count, 0) < 0)
++            return linux_errno();
++        remaining_cap -= len;
++    }
+ 
+     if (!record_socket && hl_container_is_netlink(io_ref.of)) {
+         int64_t nl_rc = hl_container_netlink_send_iov(fd, host_iov, host_count);
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+index aa34f69..0283d7d 100644
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -557,6 +557,7 @@ static int proc_host_signal(int linux_sig) {
+     case 13: host_sig = SIGPIPE; break;
+     case 14: host_sig = SIGALRM; break;
+     case 15: host_sig = SIGTERM; break;
++    case 16: host_sig = SIGEMT; break;
+     case 17: host_sig = SIGCHLD; break;
+     case 18: host_sig = SIGCONT; break;
+     case 19: host_sig = SIGSTOP; break;
+@@ -570,6 +571,7 @@ static int proc_host_signal(int linux_sig) {
+     case 27: host_sig = SIGPROF; break;
+     case 28: host_sig = SIGWINCH; break;
+     case 29: host_sig = SIGIO; break;
++    case 30: host_sig = SIGINFO; break;
+     case 31: host_sig = SIGSYS; break;
+     default: return -LINUX_EINVAL;
+     }
+diff --git a/src/syscall_signal.c b/src/syscall_signal.c
+index 5e871c6..d3fdc45 100644
+--- a/src/syscall_signal.c
++++ b/src/syscall_signal.c
+@@ -1308,37 +1308,49 @@ int64_t signal_sigaltstack(guest_t *g, uint64_t ss_gva, uint64_t old_ss_gva) {
+     thread_entry_t *t = current_thread;
+     if (!t) return -LINUX_EFAULT;
+ 
+-    /* Return current per-thread altstack if requested */
+-    if (old_ss_gva) {
+-        linux_stack_t old_ss;
+-        old_ss.ss_sp    = t->altstack_sp;
+-        old_ss.ss_flags = t->altstack_flags;
+-        old_ss._pad     = 0;
+-        old_ss.ss_size  = t->altstack_size;
+-        if (t->on_altstack)
+-            old_ss.ss_flags |= LINUX_SS_ONSTACK;
+-        if (guest_write(g, old_ss_gva, &old_ss, sizeof(old_ss)) < 0)
++    linux_stack_t old_ss;
++    old_ss.ss_sp    = t->altstack_sp;
++    old_ss.ss_flags = t->altstack_flags;
++    old_ss._pad     = 0;
++    old_ss.ss_size  = t->altstack_size;
++    if (t->on_altstack)
++        old_ss.ss_flags |= LINUX_SS_ONSTACK;
++
++    linux_stack_t ss;
++    int has_new = 0;
++    if (ss_gva) {
++        if (guest_read(g, ss_gva, &ss, sizeof(ss)) < 0)
+             return -LINUX_EFAULT;
+-    }
+ 
+-    /* Install new altstack if provided */
+-    if (ss_gva) {
+         if (t->on_altstack)
+             return -LINUX_EPERM;
+ 
+-        linux_stack_t ss;
+-        if (guest_read(g, ss_gva, &ss, sizeof(ss)) < 0)
++        uint32_t uflags = (uint32_t)ss.ss_flags;
++        if (uflags & ~(LINUX_SS_DISABLE | LINUX_SS_AUTODISARM))
++            return -LINUX_EINVAL;
++
++        if (!(uflags & LINUX_SS_DISABLE) && ss.ss_size < LINUX_MINSIGSTKSZ)
++            return -LINUX_ENOMEM;
++
++        has_new = 1;
++    }
++
++    /* Return current per-thread altstack if requested */
++    if (old_ss_gva) {
++        if (guest_write(g, old_ss_gva, &old_ss, sizeof(old_ss)) < 0)
+             return -LINUX_EFAULT;
++    }
+ 
+-        if (ss.ss_flags & LINUX_SS_DISABLE) {
++    /* Install new altstack if provided */
++    if (has_new) {
++        uint32_t uflags = (uint32_t)ss.ss_flags;
++        if (uflags & LINUX_SS_DISABLE) {
+             t->altstack_sp    = 0;
+             t->altstack_flags = LINUX_SS_DISABLE;
+             t->altstack_size  = 0;
+         } else {
+-            if (ss.ss_size < LINUX_MINSIGSTKSZ)
+-                return -LINUX_ENOMEM;
+             t->altstack_sp    = ss.ss_sp;
+-            t->altstack_flags = 0;
++            t->altstack_flags = (int32_t)(uflags & LINUX_SS_AUTODISARM);
+             t->altstack_size  = ss.ss_size;
+         }
+     }
+@@ -1687,13 +1699,22 @@ static int signal_deliver_info(hv_vcpu_t vcpu, guest_t *g, int *exit_code,
+     *blocked &= ~(sig_bit(LINUX_SIGKILL) | sig_bit(LINUX_SIGSTOP));
+ 
+     /* 6. Track per-thread altstack usage */
+-    if (use_altstack && thr)
+-        thr->on_altstack = 1;
++    if (use_altstack && thr) {
++        if ((uint32_t)thr->altstack_flags & LINUX_SS_AUTODISARM) {
++            thr->altstack_sp    = 0;
++            thr->altstack_flags = LINUX_SS_DISABLE;
++            thr->altstack_size  = 0;
++            thr->on_altstack    = 0;
++        } else {
++            thr->on_altstack = 1;
++        }
++    }
+ 
+-    /* 7. Reset to SIG_DFL if SA_RESETHAND is set */
++    /* 7. Reset to SIG_DFL if SA_RESETHAND is set.
++     * Linux only resets sa_handler to SIG_DFL and preserves sa_flags
++     * (including SA_SIGINFO) for subsequent sigaction() queries. */
+     if (act->sa_flags & LINUX_SA_RESETHAND) {
+         act->sa_handler = LINUX_SIG_DFL;
+-        act->sa_flags &= ~LINUX_SA_SIGINFO;
+     }
+ 
+     pthread_mutex_unlock(&sig_lock);
+diff --git a/src/syscall_signal.h b/src/syscall_signal.h
+index 595ef6c..3f0fa6a 100644
+--- a/src/syscall_signal.h
++++ b/src/syscall_signal.h
+@@ -143,8 +143,9 @@ typedef struct {
+ } linux_sigcontext_t;
+ 
+ /* ---------- Linux stack_t and sigaltstack constants ---------- */
+-#define LINUX_SS_ONSTACK   1    /* Currently executing on altstack */
+-#define LINUX_SS_DISABLE   2    /* Altstack is disabled */
++#define LINUX_SS_ONSTACK    1    /* Currently executing on altstack */
++#define LINUX_SS_DISABLE    2    /* Altstack is disabled */
++#define LINUX_SS_AUTODISARM (1U << 31) /* Disarm altstack on signal delivery */
+ #define LINUX_MINSIGSTKSZ  5120 /* Minimum altstack size (aarch64, post-SVE) */
+ 
+ typedef struct {
+diff --git a/src/syscall_sys.c b/src/syscall_sys.c
+index 1149beb..061e3c8 100644
+--- a/src/syscall_sys.c
++++ b/src/syscall_sys.c
+@@ -168,15 +168,38 @@ int64_t sys_getgroups(guest_t *g, int size, uint64_t list_gva) {
+ 
+ int64_t sys_getrusage(guest_t *g, int who, uint64_t usage_gva) {
+     /* Linux RUSAGE_SELF=0, RUSAGE_CHILDREN=-1, RUSAGE_THREAD=1.
+-     * macOS has the same values. Reject unknown values early. */
++     * macOS getrusage() only supports RUSAGE_SELF and RUSAGE_CHILDREN;
++     * implement RUSAGE_THREAD via Mach thread_info(THREAD_BASIC_INFO). */
+     if (who != 0 && who != -1 && who != 1) return -LINUX_EINVAL;
+ 
++    linux_rusage_t lin_usage;
++    memset(&lin_usage, 0, sizeof(lin_usage));
++
++    if (who == 1) {
++        thread_basic_info_data_t info;
++        mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
++        mach_port_t th = mach_thread_self();
++        kern_return_t kr = thread_info(th, THREAD_BASIC_INFO,
++                                       (thread_info_t)&info, &count);
++        mach_port_deallocate(mach_task_self(), th);
++        if (kr != KERN_SUCCESS)
++            return -LINUX_EINVAL;
++        lin_usage.ru_utime.tv_sec  = info.user_time.seconds;
++        lin_usage.ru_utime.tv_usec = info.user_time.microseconds;
++        lin_usage.ru_stime.tv_sec  = info.system_time.seconds;
++        lin_usage.ru_stime.tv_usec = info.system_time.microseconds;
++        struct rusage self_usage;
++        if (getrusage(RUSAGE_SELF, &self_usage) == 0)
++            lin_usage.ru_maxrss = self_usage.ru_maxrss / 1024;
++        if (guest_write(g, usage_gva, &lin_usage, sizeof(lin_usage)) < 0)
++            return -LINUX_EFAULT;
++        return 0;
++    }
++
+     struct rusage mac_usage;
+     if (getrusage(who, &mac_usage) < 0)
+         return linux_errno();
+ 
+-    linux_rusage_t lin_usage;
+-    memset(&lin_usage, 0, sizeof(lin_usage));
+     lin_usage.ru_utime.tv_sec  = mac_usage.ru_utime.tv_sec;
+     lin_usage.ru_utime.tv_usec = mac_usage.ru_utime.tv_usec;
+     lin_usage.ru_stime.tv_sec  = mac_usage.ru_stime.tv_sec;
+diff --git a/src/thread.c b/src/thread.c
+index aeba0be..14df4f3 100644
+--- a/src/thread.c
++++ b/src/thread.c
+@@ -193,6 +193,8 @@ void thread_register_main(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+     t->vcpu_valid      = 1;
+     t->host_thread     = pthread_self();
+     t->clear_child_tid = 0;
++    t->robust_list_head = 0;
++    t->robust_list_len = 0;
+     t->sp_el1          = sp_el1;
+     atomic_store(&t->in_guest, 1);
+     t->active          = 1;
+diff --git a/src/thread.h b/src/thread.h
+index cbbd199..eb32d1c 100644
+--- a/src/thread.h
++++ b/src/thread.h
+@@ -146,6 +146,9 @@ typedef struct {
+     /* ---------- /dev/tango32 compat robust list ---------- */
+     uint32_t        compat_robust_head; /* 32-bit pointer to compat_robust_list_head */
+     uint32_t        compat_robust_len;  /* Size of compat_robust_list_head (12) */
++    /* ---------- 64-bit robust futex list (set_robust_list) ---------- */
++    uint64_t        robust_list_head;   /* GVA of struct robust_list_head (0=none) */
++    uint64_t        robust_list_len;    /* Expected size (24 on aarch64) */
+     /* ---------- prctl(PR_SET_TIMERSLACK / PR_GET_TIMERSLACK) ---------- */
+     uint64_t        timer_slack_ns;     /* Default 50000 ns (50 us) */
+ } thread_entry_t;
+diff --git a/src/vfs.c b/src/vfs.c
+index a78c579..20ca9ba 100644
+--- a/src/vfs.c
++++ b/src/vfs.c
+@@ -936,6 +936,27 @@ static int vfs_empty_root(const char *root, hl_vfs_resolve_t *out) {
+     return 0;
+ }
+ 
++/* True when guest_abs traverses through a known emulated character device
++ * (e.g. "/dev/null/invalid" or "/dev/null/"). Linux returns ENOTDIR for any
++ * path with a non-directory interior component, regardless of virtual mounts. */
++static int is_emulated_dev_nondir_traversal(const char *raw_path, const char *guest_abs) {
++    static const char *const dev_files[] = {
++        "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
++        "/dev/hw_random", "/dev/tty", "/dev/ptmx", "/dev/stdin", "/dev/stdout",
++        "/dev/stderr", NULL
++    };
++    for (int i = 0; dev_files[i]; i++) {
++        size_t n = strlen(dev_files[i]);
++        if (strncmp(guest_abs, dev_files[i], n) == 0 && guest_abs[n] == '/')
++            return 1;
++        /* Trailing slash on a non-directory device (e.g. "/dev/null/") is
++         * normalized away in guest_abs, so check raw_path too. */
++        if (raw_path && strncmp(raw_path, dev_files[i], n) == 0 && raw_path[n] == '/')
++            return 1;
++    }
++    return 0;
++}
++
+ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+                       int follow_final_symlink, int create_mode,
+                       hl_vfs_resolve_t *out) {
+@@ -992,6 +1013,10 @@ int hl_vfs_resolve_at(int dirfd_guest, const char *guest_path,
+ 
+     if (normalize_guest(base) < 0) return -LINUX_EINVAL;
+     snprintf(out->guest_abs, sizeof(out->guest_abs), "%s", base);
++    if (is_emulated_dev_nondir_traversal(guest_path, out->guest_abs)) {
++        out->phase = 3;
++        return -LINUX_ENOTDIR;
++    }
+ 
+     /* Symlink walk (bounded). For create_mode, do not require final exists. */
+     int links = 0;
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile	2026-12-24 09:22:50.634525786 +0100
++++ b/Makefile	2026-12-24 09:33:43.144096624 +0100
+@@ -87,7 +87,7 @@
+            fork_ipc.c syscall_signal.c syscall_net.c stack.c \
+            thread.c futex.c vdso.c crash_report.c rosetta.c \
+            gdb_stub.c trace.c syscall_stats.c fd_object.c vfs.c device.c \
+-           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c hl_ns.c hl_hvmap.c hl_fork_copy.c hl_container.c)
++           audio.c audio_oss.c audio_coreaudio.c app_open.c hl_shared.c hl_seals.c hl_drm.c hl_socket.c hl_seqpacket.c hl_copy.c hl_atomic.c hl_seccomp.c hl_seccomp_bpf.c hl_status.c hl_ns.c hl_hvmap.c hl_fork_copy.c hl_container.c hl_fuse_uring.c)
+ HL_HDRS := $(addprefix $(SRC_DIR)/,guest.h elf.h syscall.h \
+            syscall_internal.h syscall_fs.h syscall_io.h \
+            syscall_poll.h syscall_fd.h syscall_inotify.h \
+@@ -97,7 +97,7 @@
+            thread.h futex.h vdso.h crash_report.h rosetta.h \
+            gdb_stub.h trace.h syscall_stats.h fd_object.h vfs.h device.h \
+            audio.h audio_oss.h linux_oss_abi.h app_open.h fd_digest.h \
+-           aot_format.h)
++           aot_format.h hl_fuse_uring.h)
+ 
+ # ── Default target ─────────────────────────────────────────────────
+ .DEFAULT_GOAL := help
+diff -ruN a/src/device.c b/src/device.c
+--- a/src/device.c	2026-12-24 09:22:50.633141051 +0100
++++ b/src/device.c	2026-12-24 09:33:43.165096872 +0100
+@@ -10,6 +10,7 @@
+ #include "trace.h"
+ #include "audio_oss.h"
+ #include "hl_container.h"
++#include "hl_fuse_uring.h"
+ #include "tango32.h"
+ #include "guest.h"
+ #include "thread.h"
+@@ -790,6 +791,7 @@
+ 
+     hl_wc_drm_register();
+     hl_container_devices_register();
++    hl_fuse_devices_register();
+ 
+     /* OSS nodes registered from audio_oss_init */
+     hl_audio_oss_register_devices();
+diff -ruN a/src/fd_object.h b/src/fd_object.h
+--- a/src/fd_object.h	2026-12-24 09:22:50.632698436 +0100
++++ b/src/fd_object.h	2026-12-24 09:33:43.151096707 +0100
+@@ -47,6 +47,9 @@
+ #define FD_OSS_DSP      12
+ #define FD_OSS_MIXER    13
+ #define FD_DEVICE       14
++#define FD_FUSE         15
++#define FD_IO_URING     16
++#define FD_FUSE_FILE    17
+ 
+ typedef int hl_fd_kind_t;
+ 
+diff -ruN a/src/hl_fuse_uring.c b/src/hl_fuse_uring.c
+--- a/src/hl_fuse_uring.c	1970-01-01 01:00:00.000000000 +0100
++++ b/src/hl_fuse_uring.c	2026-12-24 09:32:46.749456981 +0100
+@@ -0,0 +1,3044 @@
++/* hl_fuse_uring.c — Unified Linux FUSE 7.45-7.48 (`/dev/fuse` + VFS routing)
++ * and general-purpose Linux `io_uring` (425/426/427) + `FUSE_OVER_IO_URING`
++ * for HyperLinux (`hl`) on macOS arm64.
++ *
++ * Architecture:
++ *  - `/dev/fuse` (misc char 10:229, `FD_FUSE`) connects to `wc-hl-manager`'s
++ *    companion `<HL_CONTAINER_SOCKET>.fuse` broker (`FuseBrokerServer`), which
++ *    hosts the unified `hypercage-fuse` 7.45-7.48 engine (`Arc<FuseBroker>`).
++ *  - Classic `/dev/fuse` reads use the `SCM_RIGHTS`-delivered stream socket so
++ *    `poll`/`epoll`/`kqueue` and `O_NONBLOCK` operate natively at 0% idle CPU.
++ *  - `FUSE_DEV_IOC_BACKING_OPEN` / `CREATE` pass the host backing fd over
++ *    `SCM_RIGHTS` for zero-roundtrip `FUSE_PASSTHROUGH`.
++ *  - `SYS_io_uring_setup` (425) / `SYS_io_uring_enter` (426) /
++ *    `SYS_io_uring_register` (427) map shared guest/host ring memory via
++ *    `hl_wc_mmap(MAP_SHARED)` (zero copy!), support `NOP`, `READ`/`WRITE`,
++ *    `READV`/`WRITEV`, `READ_FIXED`/`WRITE_FIXED`, `FSYNC`, `POLL_ADD`/
++ *    `POLL_REMOVE` (macOS `kqueue`), `TIMEOUT`/`TIMEOUT_REMOVE`, `OPENAT`,
++ *    `CLOSE`, `STATX`, `IOSQE_IO_LINK`/`IOSQE_FIXED_FILE`,
++ *    `IORING_SETUP_SQPOLL` (with idle sleep for 0% idle CPU), and
++ *    `IORING_OP_URING_CMD` routing `FUSE_OVER_IO_URING` directly to `/dev/fuse`.
++ */
++
++#include "hl_fuse_uring.h"
++#include "device.h"
++#include "fd_object.h"
++#include "guest.h"
++#include "hl_shared.h"
++#include "syscall.h"
++#include "syscall_fs.h"
++#include "syscall_internal.h"
++#include "syscall_io.h"
++#include "thread.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/event.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/uio.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++/* =========================================================================
++ * Constants: FUSE broker binary RPC opcodes (mirror `wc-hl-container/src/fuse.rs`)
++ * ========================================================================= */
++
++#define FUSE_RPC_SESSION_OPEN      1U
++#define FUSE_RPC_SESSION_CLOSE     2U
++#define FUSE_RPC_SESSION_CLONE     3U
++#define FUSE_RPC_MOUNT             4U
++#define FUSE_RPC_UMOUNT            5U
++#define FUSE_RPC_LIST_MOUNTS       6U
++#define FUSE_RPC_SYNC_INIT         7U
++#define FUSE_RPC_DEV_READ          8U
++#define FUSE_RPC_DEV_WRITE         9U
++#define FUSE_RPC_BACKING_OPEN      10U
++#define FUSE_RPC_BACKING_CLOSE     11U
++#define FUSE_RPC_BACKING_CREATE    12U
++#define FUSE_RPC_URING_CMD         13U
++#define FUSE_RPC_URING_COMMIT_ONLY 14U
++
++#define FUSE_RPC_VFS_RESOLVE       20U
++#define FUSE_RPC_VFS_STAT          21U
++#define FUSE_RPC_VFS_OPEN          22U
++#define FUSE_RPC_VFS_READ          23U
++#define FUSE_RPC_VFS_WRITE         24U
++#define FUSE_RPC_VFS_LSEEK         25U
++#define FUSE_RPC_VFS_FSTAT         26U
++#define FUSE_RPC_VFS_FSYNC         27U
++#define FUSE_RPC_VFS_CLOSE         28U
++#define FUSE_RPC_VFS_READDIR       29U
++#define FUSE_RPC_VFS_MKDIR         30U
++#define FUSE_RPC_VFS_UNLINK        31U
++#define FUSE_RPC_VFS_RENAME        32U
++#define FUSE_RPC_VFS_SYMLINK       33U
++#define FUSE_RPC_VFS_READLINK      34U
++#define FUSE_RPC_VFS_TRUNCATE      35U
++#define FUSE_RPC_VFS_STATFS        36U
++
++#define FUSE_SUPER_MAGIC_VAL       0x65735546ULL
++
++/* Linux `/dev/fuse` ioctl numbers (exact match with `hypercage-fuse/src/abi.rs`). */
++#define FUSE_DEV_IOC_CLONE          0x8004e500U
++#define FUSE_DEV_IOC_BACKING_OPEN   0x4010e501U
++#define FUSE_DEV_IOC_BACKING_CLOSE  0x4004e502U
++#define FUSE_DEV_IOC_SYNC_INIT      0x0000e503U
++#define FUSE_DEV_IOC_BACKING_CREATE 0x4010e504U
++
++#define FUSE_IO_URING_CMD_REGISTER         1U
++#define FUSE_IO_URING_CMD_COMMIT_AND_FETCH 2U
++#define FUSE_IO_URING_CMD_ADD_QUEUE        3U
++#define FUSE_URING_REQ_HEADER_SZ           288U
++
++#define LINUX_AT_REMOVEDIR_FUSE    0x200
++#define LINUX_ECANCELED_VAL        125
++#define LINUX_ETIME_VAL            62
++#define LINUX_FUSE_MAX_FRAME       (4U * 1024U * 1024U)
++
++typedef struct {
++    int32_t  fd;
++    uint32_t flags;
++    uint64_t padding;
++} linux_fuse_backing_map_t;
++
++typedef struct {
++    uint64_t flags;
++    uint64_t commit_id;
++    uint16_t qid;
++    uint8_t  padding[6];
++} linux_fuse_uring_cmd_req_t;
++
++typedef struct {
++    uint64_t ino;
++    uint64_t size;
++    uint64_t blocks;
++    uint64_t atime;
++    uint64_t mtime;
++    uint64_t ctime;
++    uint32_t atimensec;
++    uint32_t mtimensec;
++    uint32_t ctimensec;
++    uint32_t mode;
++    uint32_t nlink;
++    uint32_t uid;
++    uint32_t gid;
++    uint32_t rdev;
++    uint32_t blksize;
++} hl_fuse_attr_t;
++
++/* =========================================================================
++ * Wire encoder / decoder & Unix socket IPC to `wc-hl-manager`'s `.fuse` sock
++ * ========================================================================= */
++
++typedef struct {
++    uint8_t *buf;
++    size_t   len;
++    size_t   cap;
++} rpc_enc_t;
++
++typedef struct {
++    const uint8_t *buf;
++    size_t         len;
++    size_t         pos;
++} rpc_dec_t;
++
++static int enc_reserve(rpc_enc_t *e, size_t extra) {
++    if (e->len + extra <= e->cap) return 0;
++    size_t ncap = e->cap ? e->cap * 2 : 256;
++    while (ncap < e->len + extra) ncap *= 2;
++    uint8_t *nb = realloc(e->buf, ncap);
++    if (!nb) return -1;
++    e->buf = nb;
++    e->cap = ncap;
++    return 0;
++}
++
++static void enc_free(rpc_enc_t *e) {
++    free(e->buf);
++    e->buf = NULL;
++    e->len = 0;
++    e->cap = 0;
++}
++
++static int enc_u8(rpc_enc_t *e, uint8_t v) {
++    if (enc_reserve(e, 1) < 0) return -1;
++    e->buf[e->len++] = v;
++    return 0;
++}
++
++static int enc_u16(rpc_enc_t *e, uint16_t v) {
++    if (enc_reserve(e, 2) < 0) return -1;
++    memcpy(e->buf + e->len, &v, 2);
++    e->len += 2;
++    return 0;
++}
++
++static int enc_i32(rpc_enc_t *e, int32_t v) {
++    if (enc_reserve(e, 4) < 0) return -1;
++    memcpy(e->buf + e->len, &v, 4);
++    e->len += 4;
++    return 0;
++}
++
++static int enc_u32(rpc_enc_t *e, uint32_t v) {
++    if (enc_reserve(e, 4) < 0) return -1;
++    memcpy(e->buf + e->len, &v, 4);
++    e->len += 4;
++    return 0;
++}
++
++static int enc_u64(rpc_enc_t *e, uint64_t v) {
++    if (enc_reserve(e, 8) < 0) return -1;
++    memcpy(e->buf + e->len, &v, 8);
++    e->len += 8;
++    return 0;
++}
++
++static int enc_bytes(rpc_enc_t *e, const void *data, size_t n) {
++    if (n > LINUX_FUSE_MAX_FRAME) return -1;
++    if (enc_u32(e, (uint32_t)n) < 0) return -1;
++    if (n == 0) return 0;
++    if (enc_reserve(e, n) < 0) return -1;
++    memcpy(e->buf + e->len, data, n);
++    e->len += n;
++    return 0;
++}
++
++static int enc_str(rpc_enc_t *e, const char *s) {
++    if (!s) s = "";
++    return enc_bytes(e, s, strlen(s));
++}
++
++static int dec_take(rpc_dec_t *d, void *out, size_t n) {
++    if (d->len - d->pos < n) return -1;
++    memcpy(out, d->buf + d->pos, n);
++    d->pos += n;
++    return 0;
++}
++
++static int dec_u8(rpc_dec_t *d, uint8_t *v)   { return dec_take(d, v, 1); }
++static int dec_u16(rpc_dec_t *d, uint16_t *v) { return dec_take(d, v, 2); }
++static int dec_i32(rpc_dec_t *d, int32_t *v)  { return dec_take(d, v, 4); }
++static int dec_u32(rpc_dec_t *d, uint32_t *v) { return dec_take(d, v, 4); }
++static int dec_u64(rpc_dec_t *d, uint64_t *v) { return dec_take(d, v, 8); }
++
++static int dec_bytes_view(rpc_dec_t *d, const uint8_t **ptr, uint32_t *len_out) {
++    uint32_t n = 0;
++    if (dec_u32(d, &n) < 0) return -1;
++    if (d->len - d->pos < n) return -1;
++    *ptr = d->buf + d->pos;
++    *len_out = n;
++    d->pos += n;
++    return 0;
++}
++
++static int dec_attr(rpc_dec_t *d, hl_fuse_attr_t *a) {
++    if (dec_u64(d, &a->ino) < 0 || dec_u64(d, &a->size) < 0 ||
++        dec_u64(d, &a->blocks) < 0 || dec_u64(d, &a->atime) < 0 ||
++        dec_u64(d, &a->mtime) < 0 || dec_u64(d, &a->ctime) < 0 ||
++        dec_u32(d, &a->atimensec) < 0 || dec_u32(d, &a->mtimensec) < 0 ||
++        dec_u32(d, &a->ctimensec) < 0 || dec_u32(d, &a->mode) < 0 ||
++        dec_u32(d, &a->nlink) < 0 || dec_u32(d, &a->uid) < 0 ||
++        dec_u32(d, &a->gid) < 0 || dec_u32(d, &a->rdev) < 0 ||
++        dec_u32(d, &a->blksize) < 0) {
++        return -1;
++    }
++    return 0;
++}
++
++static void fuse_attr_to_host_stat(const hl_fuse_attr_t *a, struct stat *st) {
++    memset(st, 0, sizeof(*st));
++    st->st_ino = (ino_t)a->ino;
++    st->st_mode = (mode_t)a->mode;
++    st->st_nlink = (nlink_t)a->nlink;
++    st->st_uid = (uid_t)a->uid;
++    st->st_gid = (gid_t)a->gid;
++    st->st_rdev = (dev_t)a->rdev;
++    st->st_size = (off_t)a->size;
++    st->st_blocks = (blkcnt_t)a->blocks;
++    st->st_blksize = a->blksize ? (blksize_t)a->blksize : 4096;
++    st->st_atimespec.tv_sec = (time_t)a->atime;
++    st->st_atimespec.tv_nsec = (long)a->atimensec;
++    st->st_mtimespec.tv_sec = (time_t)a->mtime;
++    st->st_mtimespec.tv_nsec = (long)a->mtimensec;
++    st->st_ctimespec.tv_sec = (time_t)a->ctime;
++    st->st_ctimespec.tv_nsec = (long)a->ctimensec;
++}
++
++static void fuse_attr_to_linux_stat(const hl_fuse_attr_t *a, linux_stat_t *lin) {
++    memset(lin, 0, sizeof(*lin));
++    lin->st_dev = 0;
++    lin->st_ino = a->ino;
++    lin->st_mode = a->mode;
++    lin->st_nlink = a->nlink;
++    lin->st_uid = a->uid;
++    lin->st_gid = a->gid;
++    lin->st_rdev = a->rdev;
++    lin->st_size = (int64_t)a->size;
++    lin->st_blksize = a->blksize ? (int32_t)a->blksize : 4096;
++    lin->st_blocks = (int64_t)a->blocks;
++    lin->st_atime_sec = (int64_t)a->atime;
++    lin->st_atime_nsec = (int64_t)a->atimensec;
++    lin->st_mtime_sec = (int64_t)a->mtime;
++    lin->st_mtime_nsec = (int64_t)a->mtimensec;
++    lin->st_ctime_sec = (int64_t)a->ctime;
++    lin->st_ctime_nsec = (int64_t)a->ctimensec;
++}
++
++static int get_fuse_sock_path(char *out, size_t cap) {
++    const char *explicit_sock = getenv("HL_FUSE_SOCKET");
++    if (explicit_sock && explicit_sock[0] != '\0') {
++        int n = snprintf(out, cap, "%s", explicit_sock);
++        return (n > 0 && (size_t)n < cap) ? 0 : -1;
++    }
++    const char *mgr_sock = getenv("HL_CONTAINER_SOCKET");
++    if (!mgr_sock || mgr_sock[0] == '\0') return -1;
++    int n = snprintf(out, cap, "%s.fuse", mgr_sock);
++    return (n > 0 && (size_t)n < cap) ? 0 : -1;
++}
++
++static int fuse_connect_sock(void) {
++    char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
++    if (get_fuse_sock_path(path, sizeof(path)) < 0) return -1;
++    int s = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (s < 0) return -1;
++    (void)fcntl(s, F_SETFD, FD_CLOEXEC);
++    int one = 1;
++    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++    struct sockaddr_un sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sun_family = AF_UNIX;
++    size_t plen = strlen(path);
++    if (plen >= sizeof(sa.sun_path)) {
++        close(s);
++        return -1;
++    }
++    memcpy(sa.sun_path, path, plen + 1);
++    if (connect(s, (struct sockaddr *)&sa, (socklen_t)sizeof(sa)) < 0) {
++        close(s);
++        return -1;
++    }
++    return s;
++}
++
++static int send_frame_fd(int sock, const uint8_t *payload, size_t len, int send_fd) {
++    if (len > LINUX_FUSE_MAX_FRAME) return -1;
++    uint32_t hdr = (uint32_t)len;
++    struct iovec iov = { .iov_base = &hdr, .iov_len = 4 };
++    struct msghdr msg;
++    memset(&msg, 0, sizeof(msg));
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    char cbuf[CMSG_SPACE(sizeof(int))];
++    if (send_fd >= 0) {
++        memset(cbuf, 0, sizeof(cbuf));
++        msg.msg_control = cbuf;
++        msg.msg_controllen = sizeof(cbuf);
++        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
++        cm->cmsg_level = SOL_SOCKET;
++        cm->cmsg_type = SCM_RIGHTS;
++        cm->cmsg_len = CMSG_LEN(sizeof(int));
++        memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
++    }
++    for (;;) {
++        ssize_t n = sendmsg(sock, &msg, 0);
++        if (n < 0 && errno == EINTR) continue;
++        if (n != 4) return -1;
++        break;
++    }
++    size_t sent = 0;
++    while (sent < len) {
++        ssize_t n = send(sock, payload + sent, len - sent, 0);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) return -1;
++        sent += (size_t)n;
++    }
++    return 0;
++}
++
++static int recv_frame_fd(int sock, uint8_t **out_buf, size_t *out_len, int *recv_fd_out) {
++    if (recv_fd_out) *recv_fd_out = -1;
++    uint8_t hdr[4];
++    size_t got = 0;
++    while (got < 4) {
++        struct iovec iov = { .iov_base = hdr + got, .iov_len = 4 - got };
++        char cbuf[CMSG_SPACE(sizeof(int) * 4)];
++        struct msghdr msg;
++        memset(&msg, 0, sizeof(msg));
++        msg.msg_iov = &iov;
++        msg.msg_iovlen = 1;
++        msg.msg_control = cbuf;
++        msg.msg_controllen = sizeof(cbuf);
++        ssize_t n = recvmsg(sock, &msg, 0);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) return -1;
++        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
++            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
++                cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
++                int rfd = -1;
++                memcpy(&rfd, CMSG_DATA(cm), sizeof(int));
++                (void)fcntl(rfd, F_SETFD, FD_CLOEXEC);
++                if (recv_fd_out && *recv_fd_out < 0) {
++                    *recv_fd_out = rfd;
++                } else if (rfd >= 0) {
++                    close(rfd);
++                }
++            }
++        }
++        got += (size_t)n;
++    }
++    uint32_t total = 0;
++    memcpy(&total, hdr, 4);
++    if (total > LINUX_FUSE_MAX_FRAME) {
++        if (recv_fd_out && *recv_fd_out >= 0) { close(*recv_fd_out); *recv_fd_out = -1; }
++        return -1;
++    }
++    uint8_t *buf = malloc(total ? total : 1);
++    if (!buf) {
++        if (recv_fd_out && *recv_fd_out >= 0) { close(*recv_fd_out); *recv_fd_out = -1; }
++        return -1;
++    }
++    size_t pos = 0;
++    while (pos < total) {
++        ssize_t n = recv(sock, buf + pos, total - pos, 0);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) {
++            free(buf);
++            if (recv_fd_out && *recv_fd_out >= 0) { close(*recv_fd_out); *recv_fd_out = -1; }
++            return -1;
++        }
++        pos += (size_t)n;
++    }
++    *out_buf = buf;
++    *out_len = total;
++    return 0;
++}
++
++static int64_t fuse_rpc_on_sock(int sock, const rpc_enc_t *req, int send_fd,
++                                uint8_t **body_out, size_t *body_len_out, int *recv_fd_out) {
++    if (body_out) *body_out = NULL;
++    if (body_len_out) *body_len_out = 0;
++    if (recv_fd_out) *recv_fd_out = -1;
++    if (send_frame_fd(sock, req->buf, req->len, send_fd) < 0) return -LINUX_ENOTCONN;
++    uint8_t *raw = NULL;
++    size_t raw_len = 0;
++    int rfd = -1;
++    if (recv_frame_fd(sock, &raw, &raw_len, &rfd) < 0) return -LINUX_ENOTCONN;
++    rpc_dec_t dec = { .buf = raw, .len = raw_len, .pos = 0 };
++    int32_t status = 0;
++    const uint8_t *bptr = NULL;
++    uint32_t blen = 0;
++    if (dec_i32(&dec, &status) < 0 || dec_bytes_view(&dec, &bptr, &blen) < 0) {
++        free(raw);
++        if (rfd >= 0) close(rfd);
++        return -LINUX_EPROTO;
++    }
++    if (status != 0) {
++        free(raw);
++        if (rfd >= 0) close(rfd);
++        return status;
++    }
++    if (body_out && body_len_out) {
++        uint8_t *copy = malloc(blen ? blen : 1);
++        if (!copy) {
++            free(raw);
++            if (rfd >= 0) close(rfd);
++            return -LINUX_ENOMEM;
++        }
++        if (blen > 0) memcpy(copy, bptr, blen);
++        *body_out = copy;
++        *body_len_out = blen;
++    }
++    free(raw);
++    if (recv_fd_out) {
++        *recv_fd_out = rfd;
++    } else if (rfd >= 0) {
++        close(rfd);
++    }
++    return 0;
++}
++
++/* Ephemeral connection RPC (thread-safe, zero contention across concurrent threads). */
++static int64_t fuse_rpc_call(const rpc_enc_t *req, int send_fd,
++                             uint8_t **body_out, size_t *body_len_out, int *recv_fd_out) {
++    int s = fuse_connect_sock();
++    if (s < 0) return -LINUX_ENODEV;
++    int64_t rc = fuse_rpc_on_sock(s, req, send_fd, body_out, body_len_out, recv_fd_out);
++    close(s);
++    return rc;
++}
++
++/* =========================================================================
++ * Mountpoint prefix cache (zero-overhead fast path for non-FUSE paths)
++ * ========================================================================= */
++
++#define HL_FUSE_MAX_MOUNTS 64
++
++static pthread_mutex_t g_fuse_mnt_lock = PTHREAD_MUTEX_INITIALIZER;
++static char g_fuse_mounts[HL_FUSE_MAX_MOUNTS][LINUX_PATH_MAX];
++static int g_fuse_mount_count = 0;
++static uint64_t g_fuse_mount_last_refresh_ns = 0;
++static int g_fuse_broker_unavailable = 0;
++
++static uint64_t mono_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static void fuse_refresh_mounts_locked(int force) {
++    char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
++    if (get_fuse_sock_path(sock_path, sizeof(sock_path)) < 0) {
++        g_fuse_mount_count = 0;
++        return;
++    }
++    uint64_t now = mono_ns();
++    if (!force) {
++        uint64_t ttl = g_fuse_broker_unavailable ? 2000000000ULL : 25000000ULL; /* 2s / 25ms */
++        if (g_fuse_mount_last_refresh_ns != 0 &&
++            (now - g_fuse_mount_last_refresh_ns) < ttl) {
++            return;
++        }
++    }
++    g_fuse_mount_last_refresh_ns = now;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_LIST_MOUNTS) < 0) {
++        enc_free(&req);
++        return;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) {
++        g_fuse_broker_unavailable = 1;
++        g_fuse_mount_count = 0;
++        return;
++    }
++    g_fuse_broker_unavailable = 0;
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    uint32_t count = 0;
++    g_fuse_mount_count = 0;
++    if (dec_u32(&dec, &count) == 0) {
++        for (uint32_t i = 0; i < count && g_fuse_mount_count < HL_FUSE_MAX_MOUNTS; i++) {
++            const uint8_t *sp = NULL;
++            uint32_t slen = 0;
++            if (dec_bytes_view(&dec, &sp, &slen) < 0) break;
++            if (slen > 0 && slen < LINUX_PATH_MAX) {
++                memcpy(g_fuse_mounts[g_fuse_mount_count], sp, slen);
++                g_fuse_mounts[g_fuse_mount_count][slen] = '\0';
++                g_fuse_mount_count++;
++            }
++        }
++    }
++    free(body);
++}
++
++static int path_matches_mount(const char *path, const char *mp) {
++    size_t mlen = strlen(mp);
++    if (mlen == 0) return 0;
++    if (mlen == 1 && mp[0] == '/') return path[0] == '/';
++    if (strncmp(path, mp, mlen) != 0) return 0;
++    return path[mlen] == '\0' || path[mlen] == '/';
++}
++
++static int hl_fuse_path_is_mounted(const char *path) {
++    if (!path || path[0] != '/') return 0;
++    char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
++    if (get_fuse_sock_path(sock_path, sizeof(sock_path)) < 0) return 0;
++    pthread_mutex_lock(&g_fuse_mnt_lock);
++    fuse_refresh_mounts_locked(0);
++    int matched = 0;
++    for (int i = 0; i < g_fuse_mount_count; i++) {
++        if (path_matches_mount(path, g_fuse_mounts[i])) {
++            matched = 1;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&g_fuse_mnt_lock);
++    return matched;
++}
++
++static void hl_fuse_invalidate_mount_cache(void) {
++    pthread_mutex_lock(&g_fuse_mnt_lock);
++    fuse_refresh_mounts_locked(1);
++    pthread_mutex_unlock(&g_fuse_mnt_lock);
++}
++
++/* =========================================================================
++ * `/dev/fuse` character device (`FD_FUSE`, Linux misc 10:229)
++ * ========================================================================= */
++
++typedef struct {
++    uint64_t        session_id;
++    int             owner_sock; /* Kept open for daemon lifetime; EOF triggers auto-abort */
++    pthread_mutex_t read_lock;
++} hl_fuse_dev_state_t;
++
++static const hl_fd_ops_t fuse_dev_fd_ops;
++
++static int read_exact_stream(int fd, void *buf, size_t n, int nonblock) {
++    uint8_t *p = (uint8_t *)buf;
++    size_t got = 0;
++    while (got < n) {
++        if (nonblock && got == 0) {
++            ssize_t r = recv(fd, p, n, MSG_DONTWAIT);
++            if (r < 0) {
++                if (errno == EINTR) continue;
++                if (errno == EAGAIN || errno == EWOULDBLOCK) return -LINUX_EAGAIN;
++                return linux_errno();
++            }
++            if (r == 0) return -LINUX_ENODEV;
++            got += (size_t)r;
++            continue;
++        }
++        thread_guest_leave();
++        ssize_t r = recv(fd, p + got, n - got, 0);
++        int saved = errno;
++        thread_guest_enter();
++        if (r < 0) {
++            if (saved == EINTR) return -LINUX_EINTR;
++            errno = saved;
++            return linux_errno();
++        }
++        if (r == 0) return -LINUX_ENODEV;
++        got += (size_t)r;
++    }
++    return 0;
++}
++
++static int64_t fuse_dev_read_pkt(hl_open_file_t *of, int host_fd, uint8_t **pkt_out, uint32_t *len_out) {
++    hl_fuse_dev_state_t *st = (hl_fuse_dev_state_t *)of->state;
++    if (!st || host_fd < 0) return -LINUX_EBADF;
++    int nonblock = (atomic_load(&of->status_flags) & LINUX_O_NONBLOCK) != 0;
++    pthread_mutex_lock(&st->read_lock);
++    uint32_t pkt_len = 0;
++    int rc = read_exact_stream(host_fd, &pkt_len, 4, nonblock);
++    if (rc < 0) {
++        pthread_mutex_unlock(&st->read_lock);
++        return rc;
++    }
++    if (pkt_len == 0) {
++        pthread_mutex_unlock(&st->read_lock);
++        return -LINUX_ENODEV;
++    }
++    if (pkt_len > LINUX_FUSE_MAX_FRAME) {
++        pthread_mutex_unlock(&st->read_lock);
++        return -LINUX_EIO;
++    }
++    uint8_t *pkt = malloc(pkt_len);
++    if (!pkt) {
++        pthread_mutex_unlock(&st->read_lock);
++        return -LINUX_ENOMEM;
++    }
++    rc = read_exact_stream(host_fd, pkt, pkt_len, 0);
++    pthread_mutex_unlock(&st->read_lock);
++    if (rc < 0) {
++        free(pkt);
++        return rc;
++    }
++    *pkt_out = pkt;
++    *len_out = pkt_len;
++    return (int64_t)pkt_len;
++}
++
++static int64_t fuse_dev_read(hl_open_file_t *of, int host_fd,
++                             guest_t *g, uint64_t buf_gva, uint64_t count) {
++    uint8_t *pkt = NULL;
++    uint32_t pkt_len = 0;
++    int64_t rc = fuse_dev_read_pkt(of, host_fd, &pkt, &pkt_len);
++    if (rc < 0) return rc;
++    if (count < pkt_len) {
++        free(pkt);
++        return -LINUX_EINVAL;
++    }
++    if (guest_write(g, buf_gva, pkt, pkt_len) < 0) {
++        free(pkt);
++        return -LINUX_EFAULT;
++    }
++    free(pkt);
++    return (int64_t)pkt_len;
++}
++
++static int64_t fuse_dev_readv(hl_open_file_t *of, int host_fd,
++                              guest_t *g, uint64_t iov_gva, int iovcnt) {
++    if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
++    linux_iovec_t iovs[1024];
++    if (guest_read(g, iov_gva, iovs, (size_t)iovcnt * sizeof(linux_iovec_t)) < 0)
++        return -LINUX_EFAULT;
++    uint8_t *pkt = NULL;
++    uint32_t pkt_len = 0;
++    int64_t rc = fuse_dev_read_pkt(of, host_fd, &pkt, &pkt_len);
++    if (rc < 0) return rc;
++    size_t pos = 0;
++    for (int i = 0; i < iovcnt && pos < pkt_len; i++) {
++        if (iovs[i].iov_len == 0) continue;
++        size_t chunk = pkt_len - pos;
++        if (chunk > iovs[i].iov_len) chunk = (size_t)iovs[i].iov_len;
++        if (guest_write(g, iovs[i].iov_base, pkt + pos, chunk) < 0) {
++            free(pkt);
++            return -LINUX_EFAULT;
++        }
++        pos += chunk;
++    }
++    free(pkt);
++    if (pos < pkt_len) return -LINUX_EINVAL;
++    return (int64_t)pkt_len;
++}
++
++static int64_t fuse_dev_write_bytes(hl_fuse_dev_state_t *st, const uint8_t *data, size_t len) {
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_DEV_WRITE) < 0 ||
++        enc_u64(&req, st->session_id) < 0 ||
++        enc_bytes(&req, data, len) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) return rc;
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    uint32_t written = 0;
++    if (dec_u32(&dec, &written) < 0) {
++        free(body);
++        return -LINUX_EPROTO;
++    }
++    free(body);
++    return (int64_t)written;
++}
++
++static int64_t fuse_dev_write(hl_open_file_t *of, int host_fd,
++                              guest_t *g, uint64_t buf_gva, uint64_t count) {
++    (void)host_fd;
++    hl_fuse_dev_state_t *st = (hl_fuse_dev_state_t *)of->state;
++    if (!st) return -LINUX_EBADF;
++    if (count > LINUX_FUSE_MAX_FRAME) return -LINUX_EINVAL;
++    uint8_t *buf = malloc(count ? (size_t)count : 1);
++    if (!buf) return -LINUX_ENOMEM;
++    if (count > 0 && guest_read(g, buf_gva, buf, (size_t)count) < 0) {
++        free(buf);
++        return -LINUX_EFAULT;
++    }
++    int64_t rc = fuse_dev_write_bytes(st, buf, (size_t)count);
++    free(buf);
++    return rc;
++}
++
++static int64_t fuse_dev_writev(hl_open_file_t *of, int host_fd,
++                               guest_t *g, uint64_t iov_gva, int iovcnt) {
++    (void)host_fd;
++    hl_fuse_dev_state_t *st = (hl_fuse_dev_state_t *)of->state;
++    if (!st) return -LINUX_EBADF;
++    if (iovcnt <= 0 || iovcnt > 1024) return -LINUX_EINVAL;
++    linux_iovec_t iovs[1024];
++    if (guest_read(g, iov_gva, iovs, (size_t)iovcnt * sizeof(linux_iovec_t)) < 0)
++        return -LINUX_EFAULT;
++    size_t total = 0;
++    for (int i = 0; i < iovcnt; i++) {
++        if (iovs[i].iov_len > LINUX_FUSE_MAX_FRAME - total) return -LINUX_EINVAL;
++        total += (size_t)iovs[i].iov_len;
++    }
++    uint8_t *buf = malloc(total ? total : 1);
++    if (!buf) return -LINUX_ENOMEM;
++    size_t pos = 0;
++    for (int i = 0; i < iovcnt; i++) {
++        if (iovs[i].iov_len == 0) continue;
++        if (guest_read(g, iovs[i].iov_base, buf + pos, (size_t)iovs[i].iov_len) < 0) {
++            free(buf);
++            return -LINUX_EFAULT;
++        }
++        pos += (size_t)iovs[i].iov_len;
++    }
++    int64_t rc = fuse_dev_write_bytes(st, buf, total);
++    free(buf);
++    return rc;
++}
++
++static int64_t fuse_dev_ioctl(hl_open_file_t *of, int host_fd,
++                              guest_t *g, uint64_t request, uint64_t arg_gva) {
++    (void)host_fd;
++    hl_fuse_dev_state_t *st = (hl_fuse_dev_state_t *)of->state;
++    if (!st) return -LINUX_EBADF;
++
++    uint32_t req32 = (uint32_t)request;
++    switch (req32) {
++    case FUSE_DEV_IOC_BACKING_OPEN:
++    case FUSE_DEV_IOC_BACKING_CREATE: {
++        linux_fuse_backing_map_t bmap;
++        if (guest_read(g, arg_gva, &bmap, sizeof(bmap)) < 0) return -LINUX_EFAULT;
++        hl_fd_ref_t bref;
++        if (hl_fd_get_pinned(bmap.fd, &bref) < 0 || bref.host_fd < 0)
++            return -LINUX_EBADF;
++        rpc_enc_t req = {0};
++        uint16_t op = (req32 == FUSE_DEV_IOC_BACKING_CREATE)
++            ? FUSE_RPC_BACKING_CREATE : FUSE_RPC_BACKING_OPEN;
++        int enc_err = enc_u16(&req, op) < 0 || enc_u64(&req, st->session_id) < 0 ||
++                      enc_u32(&req, bmap.flags) < 0;
++        if (!enc_err && req32 == FUSE_DEV_IOC_BACKING_CREATE)
++            enc_err = enc_u32(&req, 1U) < 0; /* stack_depth = 1 */
++        if (enc_err) {
++            hl_fd_put(&bref);
++            enc_free(&req);
++            return -LINUX_ENOMEM;
++        }
++        uint8_t *body = NULL;
++        size_t body_len = 0;
++        int64_t rc = fuse_rpc_call(&req, bref.host_fd, &body, &body_len, NULL);
++        hl_fd_put(&bref);
++        enc_free(&req);
++        if (rc < 0) return rc;
++        rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++        int32_t backing_id = 0;
++        if (dec_i32(&dec, &backing_id) < 0) {
++            free(body);
++            return -LINUX_EPROTO;
++        }
++        free(body);
++        return (int64_t)backing_id;
++    }
++    case FUSE_DEV_IOC_BACKING_CLOSE: {
++        int32_t backing_id = 0;
++        if (guest_read(g, arg_gva, &backing_id, sizeof(backing_id)) < 0)
++            return -LINUX_EFAULT;
++        rpc_enc_t req = {0};
++        if (enc_u16(&req, FUSE_RPC_BACKING_CLOSE) < 0 ||
++            enc_u64(&req, st->session_id) < 0 ||
++            enc_i32(&req, backing_id) < 0) {
++            enc_free(&req);
++            return -LINUX_ENOMEM;
++        }
++        int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++        enc_free(&req);
++        return rc;
++    }
++    case FUSE_DEV_IOC_SYNC_INIT: {
++        rpc_enc_t req = {0};
++        if (enc_u16(&req, FUSE_RPC_SYNC_INIT) < 0 ||
++            enc_u64(&req, st->session_id) < 0 ||
++            enc_u32(&req, 5000U) < 0) {
++            enc_free(&req);
++            return -LINUX_ENOMEM;
++        }
++        int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++        enc_free(&req);
++        return rc;
++    }
++    case FUSE_DEV_IOC_CLONE: {
++        uint32_t old_fd = 0;
++        if (guest_read(g, arg_gva, &old_fd, sizeof(old_fd)) < 0) return -LINUX_EFAULT;
++        hl_fd_ref_t oref;
++        if (hl_fd_get_pinned((int)old_fd, &oref) < 0) return -LINUX_EBADF;
++        if (!oref.of || oref.of->kind != FD_FUSE || !oref.of->state) {
++            hl_fd_put(&oref);
++            return -LINUX_EINVAL;
++        }
++        uint64_t old_sid = ((hl_fuse_dev_state_t *)oref.of->state)->session_id;
++        hl_fd_put(&oref);
++        rpc_enc_t req = {0};
++        if (enc_u16(&req, FUSE_RPC_SESSION_CLONE) < 0 || enc_u64(&req, old_sid) < 0) {
++            enc_free(&req);
++            return -LINUX_ENOMEM;
++        }
++        int cloned_rx = -1;
++        int64_t rc = fuse_rpc_on_sock(st->owner_sock, &req, -1, NULL, NULL, &cloned_rx);
++        enc_free(&req);
++        if (rc < 0) return rc;
++        if (cloned_rx >= 0) close(cloned_rx);
++        st->session_id = old_sid;
++        return 0;
++    }
++    default:
++        return -LINUX_ENOTTY;
++    }
++}
++
++static void fuse_dev_destroy(hl_open_file_t *of) {
++    hl_fuse_dev_state_t *st = (hl_fuse_dev_state_t *)of->state;
++    if (!st) return;
++    if (st->owner_sock >= 0) {
++        rpc_enc_t req = {0};
++        if (enc_u16(&req, FUSE_RPC_SESSION_CLOSE) == 0 &&
++            enc_u64(&req, st->session_id) == 0) {
++            (void)fuse_rpc_on_sock(st->owner_sock, &req, -1, NULL, NULL, NULL);
++        }
++        enc_free(&req);
++        close(st->owner_sock);
++        st->owner_sock = -1;
++    }
++    pthread_mutex_destroy(&st->read_lock);
++    free(st);
++    of->state = NULL;
++    hl_fuse_invalidate_mount_cache();
++}
++
++static const hl_fd_ops_t fuse_dev_fd_ops = {
++    .read = fuse_dev_read,
++    .write = fuse_dev_write,
++    .readv = fuse_dev_readv,
++    .writev = fuse_dev_writev,
++    .ioctl = fuse_dev_ioctl,
++    .destroy = fuse_dev_destroy,
++};
++
++static int64_t dev_fuse_open(const char *name, int linux_flags, int mode) {
++    (void)name;
++    (void)mode;
++    int owner_sock = fuse_connect_sock();
++    if (owner_sock < 0) return -LINUX_ENODEV;
++
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_SESSION_OPEN) < 0 || enc_u8(&req, 1) < 0) {
++        enc_free(&req);
++        close(owner_sock);
++        return -LINUX_ENOMEM;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int rx_fd = -1;
++    int64_t rc = fuse_rpc_on_sock(owner_sock, &req, -1, &body, &body_len, &rx_fd);
++    enc_free(&req);
++    if (rc < 0 || rx_fd < 0) {
++        free(body);
++        if (rx_fd >= 0) close(rx_fd);
++        close(owner_sock);
++        return rc < 0 ? rc : -LINUX_EIO;
++    }
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    uint64_t session_id = 0;
++    if (dec_u64(&dec, &session_id) < 0) {
++        free(body);
++        close(rx_fd);
++        close(owner_sock);
++        return -LINUX_EPROTO;
++    }
++    free(body);
++
++    hl_fuse_dev_state_t *st = calloc(1, sizeof(*st));
++    if (!st) {
++        close(rx_fd);
++        close(owner_sock);
++        return -LINUX_ENOMEM;
++    }
++    st->session_id = session_id;
++    st->owner_sock = owner_sock;
++    pthread_mutex_init(&st->read_lock, NULL);
++
++    hl_open_file_t *of = hl_open_file_create(
++        FD_FUSE, &fuse_dev_fd_ops,
++        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), st);
++    if (!of) {
++        pthread_mutex_destroy(&st->read_lock);
++        free(st);
++        close(rx_fd);
++        close(owner_sock);
++        return -LINUX_ENOMEM;
++    }
++    int gfd = hl_fd_install(
++        of, rx_fd, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
++    if (gfd < 0) return -LINUX_EMFILE;
++    return gfd;
++}
++
++static const hl_device_ops_t ops_fuse = { .open = dev_fuse_open };
++
++void hl_fuse_devices_register(void) {
++    static const hl_device_node_t fuse_node = {
++        "fuse", &ops_fuse, S_IFCHR | 0666, 10, 229
++    };
++    hl_device_register(&fuse_node);
++}
++
++/* =========================================================================
++ * `mount("fuse" | "fuse.*")` and `umount2`
++ * ========================================================================= */
++
++static int parse_fuse_fd_opt(const char *data) {
++    if (!data) return -1;
++    const char *p = data;
++    while (*p) {
++        if (strncmp(p, "fd=", 3) == 0 && (p == data || p[-1] == ',')) {
++            char *end = NULL;
++            long v = strtol(p + 3, &end, 10);
++            if (end && end != p + 3 && (*end == '\0' || *end == ',') && v >= 0 && v < FD_TABLE_SIZE)
++                return (int)v;
++        }
++        p++;
++    }
++    return -1;
++}
++
++int64_t hl_fuse_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
++                      uint64_t fstype_gva, uint64_t flags, uint64_t data_gva) {
++    (void)src_gva;
++    if (fstype_gva == 0) return INT64_MIN;
++    char fstype[128];
++    if (guest_read_str(g, fstype_gva, fstype, sizeof(fstype)) < 0) return INT64_MIN;
++    if (strcmp(fstype, "fuse") != 0 && strncmp(fstype, "fuse.", 5) != 0)
++        return INT64_MIN;
++
++    char target[LINUX_PATH_MAX];
++    if (guest_read_str(g, dst_gva, target, sizeof(target)) < 0) return -LINUX_EFAULT;
++    char data[2048];
++    data[0] = '\0';
++    if (data_gva != 0 && guest_read_str(g, data_gva, data, sizeof(data)) < 0)
++        return -LINUX_EFAULT;
++
++    int fuse_gfd = parse_fuse_fd_opt(data);
++    if (fuse_gfd < 0) return -LINUX_EINVAL;
++
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fuse_gfd, &ref) < 0) return -LINUX_EBADF;
++    if (!ref.of || ref.of->kind != FD_FUSE || !ref.of->state) {
++        hl_fd_put(&ref);
++        return -LINUX_EINVAL;
++    }
++    uint64_t session_id = ((hl_fuse_dev_state_t *)ref.of->state)->session_id;
++    hl_fd_put(&ref);
++
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_MOUNT) < 0 ||
++        enc_u64(&req, session_id) < 0 ||
++        enc_str(&req, target) < 0 ||
++        enc_str(&req, fstype) < 0 ||
++        enc_u64(&req, flags) < 0 ||
++        enc_u8(&req, 0) < 0 /* async INIT so single-threaded daemons never deadlock */) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    if (rc == 0) hl_fuse_invalidate_mount_cache();
++    return rc;
++}
++
++int64_t hl_fuse_umount2(guest_t *g, uint64_t dst_gva, int flags) {
++    char target[LINUX_PATH_MAX];
++    if (guest_read_str(g, dst_gva, target, sizeof(target)) < 0) return -LINUX_EFAULT;
++    if (!hl_fuse_path_is_mounted(target)) return INT64_MIN;
++
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_UMOUNT) < 0 ||
++        enc_str(&req, target) < 0 ||
++        enc_i32(&req, (int32_t)flags) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    hl_fuse_invalidate_mount_cache();
++    return rc;
++}
++
++/* =========================================================================
++ * Multi-process VFS routing (`FD_FUSE_FILE`)
++ * ========================================================================= */
++
++typedef struct {
++    uint64_t handle_id;
++    int      is_dir;
++    int      owner_sock; /* Keeps handle alive; auto-released on crash */
++    char     guest_path[LINUX_PATH_MAX];
++} hl_fuse_file_state_t;
++
++static int64_t fuse_file_read_common(hl_fuse_file_state_t *st, guest_t *g,
++                                     uint64_t buf_gva, uint64_t count,
++                                     uint64_t offset, uint8_t use_cursor) {
++    if (count == 0) return 0;
++    uint32_t req_sz = count > (1024U * 1024U) ? (1024U * 1024U) : (uint32_t)count;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_READ) < 0 ||
++        enc_u64(&req, st->handle_id) < 0 ||
++        enc_u64(&req, offset) < 0 ||
++        enc_u32(&req, req_sz) < 0 ||
++        enc_u8(&req, use_cursor) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) return rc;
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    const uint8_t *data = NULL;
++    uint32_t dlen = 0;
++    if (dec_bytes_view(&dec, &data, &dlen) < 0) {
++        free(body);
++        return -LINUX_EPROTO;
++    }
++    if (dlen > 0 && guest_write(g, buf_gva, data, dlen) < 0) {
++        free(body);
++        return -LINUX_EFAULT;
++    }
++    free(body);
++    return (int64_t)dlen;
++}
++
++static int64_t fuse_file_write_common(hl_fuse_file_state_t *st, guest_t *g,
++                                      uint64_t buf_gva, uint64_t count,
++                                      uint64_t offset, uint8_t use_cursor) {
++    if (count == 0) return 0;
++    size_t chunk = count > (1024U * 1024U) ? (1024U * 1024U) : (size_t)count;
++    uint8_t *buf = malloc(chunk);
++    if (!buf) return -LINUX_ENOMEM;
++    if (guest_read(g, buf_gva, buf, chunk) < 0) {
++        free(buf);
++        return -LINUX_EFAULT;
++    }
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_WRITE) < 0 ||
++        enc_u64(&req, st->handle_id) < 0 ||
++        enc_u64(&req, offset) < 0 ||
++        enc_u8(&req, use_cursor) < 0 ||
++        enc_bytes(&req, buf, chunk) < 0) {
++        free(buf);
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    free(buf);
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) return rc;
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    uint32_t written = 0;
++    if (dec_u32(&dec, &written) < 0) {
++        free(body);
++        return -LINUX_EPROTO;
++    }
++    free(body);
++    return (int64_t)written;
++}
++
++static int64_t fuse_file_read(hl_open_file_t *of, int host_fd,
++                              guest_t *g, uint64_t buf_gva, uint64_t count) {
++    (void)host_fd;
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
++    if (!st) return -LINUX_EBADF;
++    return fuse_file_read_common(st, g, buf_gva, count, 0, 1);
++}
++
++static int64_t fuse_file_write(hl_open_file_t *of, int host_fd,
++                               guest_t *g, uint64_t buf_gva, uint64_t count) {
++    (void)host_fd;
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
++    if (!st) return -LINUX_EBADF;
++    return fuse_file_write_common(st, g, buf_gva, count, 0, 1);
++}
++
++static int64_t fuse_file_lseek(hl_open_file_t *of, int host_fd,
++                               int64_t offset, int whence) {
++    (void)host_fd;
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
++    if (!st) return -LINUX_EBADF;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_LSEEK) < 0 ||
++        enc_u64(&req, st->handle_id) < 0 ||
++        enc_u64(&req, (uint64_t)offset) < 0 ||
++        enc_u32(&req, (uint32_t)whence) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) return rc;
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    uint64_t pos = 0;
++    if (dec_u64(&dec, &pos) < 0) {
++        free(body);
++        return -LINUX_EPROTO;
++    }
++    free(body);
++    return (int64_t)pos;
++}
++
++static int64_t fuse_file_fstat_attr(hl_fuse_file_state_t *st, hl_fuse_attr_t *attr_out) {
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_FSTAT) < 0 || enc_u64(&req, st->handle_id) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) return rc;
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    if (dec_attr(&dec, attr_out) < 0) {
++        free(body);
++        return -LINUX_EPROTO;
++    }
++    free(body);
++    return 0;
++}
++
++static int64_t fuse_file_fstat(hl_open_file_t *of, int host_fd,
++                               guest_t *g, uint64_t stat_gva) {
++    (void)host_fd;
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
++    if (!st) return -LINUX_EBADF;
++    hl_fuse_attr_t attr;
++    int64_t rc = fuse_file_fstat_attr(st, &attr);
++    if (rc < 0) return rc;
++    linux_stat_t lin;
++    fuse_attr_to_linux_stat(&attr, &lin);
++    if (guest_write(g, stat_gva, &lin, sizeof(lin)) < 0) return -LINUX_EFAULT;
++    return 0;
++}
++
++static void fuse_file_destroy(hl_open_file_t *of) {
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)of->state;
++    if (!st) return;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_CLOSE) == 0 && enc_u64(&req, st->handle_id) == 0) {
++        if (st->owner_sock >= 0) {
++            (void)fuse_rpc_on_sock(st->owner_sock, &req, -1, NULL, NULL, NULL);
++        } else {
++            (void)fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++        }
++    }
++    enc_free(&req);
++    if (st->owner_sock >= 0) close(st->owner_sock);
++    free(st);
++    of->state = NULL;
++}
++
++static const hl_fd_ops_t fuse_file_fd_ops = {
++    .read = fuse_file_read,
++    .write = fuse_file_write,
++    .lseek = fuse_file_lseek,
++    .fstat = fuse_file_fstat,
++    .destroy = fuse_file_destroy,
++};
++
++static int resolve_fuse_dirfd_path(int dirfd, const char *path, char *out, size_t cap) {
++    if (!path) return 0;
++    if (path[0] == '/') {
++        snprintf(out, cap, "%s", path);
++        return hl_fuse_path_is_mounted(out);
++    }
++    if (dirfd >= 0 && dirfd != LINUX_AT_FDCWD) {
++        hl_fd_ref_t ref;
++        if (hl_fd_get_pinned(dirfd, &ref) == 0) {
++            int is_fuse = (ref.of && ref.of->kind == FD_FUSE_FILE && ref.of->state);
++            if (is_fuse) {
++                hl_fuse_file_state_t *dst = (hl_fuse_file_state_t *)ref.of->state;
++                snprintf(out, cap, "%s/%s", dst->guest_path, path);
++            }
++            hl_fd_put(&ref);
++            if (is_fuse) return 1;
++        }
++    }
++    return 0;
++}
++
++int64_t hl_fuse_openat(int dirfd, const char *path, int linux_flags, int mode) {
++    char resolved[LINUX_PATH_MAX];
++    if (!resolve_fuse_dirfd_path(dirfd, path, resolved, sizeof(resolved)))
++        return INT64_MIN;
++
++    int owner_sock = fuse_connect_sock();
++    if (owner_sock < 0) return -LINUX_ENOTCONN;
++
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_OPEN) < 0 ||
++        enc_str(&req, resolved) < 0 ||
++        enc_u32(&req, (uint32_t)linux_flags) < 0 ||
++        enc_u32(&req, (uint32_t)mode) < 0 ||
++        enc_u32(&req, 022U) < 0) {
++        enc_free(&req);
++        close(owner_sock);
++        return -LINUX_ENOMEM;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_on_sock(owner_sock, &req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) {
++        close(owner_sock);
++        return rc;
++    }
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    uint64_t handle_id = 0;
++    uint8_t is_dir = 0, is_pt = 0;
++    hl_fuse_attr_t attr;
++    if (dec_u64(&dec, &handle_id) < 0 || dec_u8(&dec, &is_dir) < 0 ||
++        dec_u8(&dec, &is_pt) < 0 || dec_attr(&dec, &attr) < 0) {
++        free(body);
++        close(owner_sock);
++        return -LINUX_EPROTO;
++    }
++    free(body);
++    (void)is_pt;
++
++    int hfd = open("/dev/null", O_RDWR | O_CLOEXEC);
++    if (hfd < 0) {
++        close(owner_sock);
++        return linux_errno();
++    }
++    hl_fuse_file_state_t *st = calloc(1, sizeof(*st));
++    if (!st) {
++        close(hfd);
++        close(owner_sock);
++        return -LINUX_ENOMEM;
++    }
++    st->handle_id = handle_id;
++    st->is_dir = is_dir ? 1 : 0;
++    st->owner_sock = owner_sock;
++    snprintf(st->guest_path, sizeof(st->guest_path), "%s", resolved);
++
++    hl_open_file_t *of = hl_open_file_create(
++        FD_FUSE_FILE, &fuse_file_fd_ops,
++        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), st);
++    if (!of) {
++        free(st);
++        close(hfd);
++        close(owner_sock);
++        return -LINUX_ENOMEM;
++    }
++    int gfd = hl_fd_install(
++        of, hfd, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
++    if (gfd < 0) return -LINUX_EMFILE;
++    return gfd;
++}
++
++int hl_fuse_stat(const char *path, int follow_symlinks, struct stat *st) {
++    if (!hl_fuse_path_is_mounted(path)) return -2;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_STAT) < 0 ||
++        enc_str(&req, path) < 0 ||
++        enc_u8(&req, follow_symlinks ? 1 : 0) < 0) {
++        enc_free(&req);
++        errno = ENOMEM;
++        return -1;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) {
++        errno = (int)(-rc);
++        return -1;
++    }
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    hl_fuse_attr_t attr;
++    if (dec_attr(&dec, &attr) < 0) {
++        free(body);
++        errno = EPROTO;
++        return -1;
++    }
++    free(body);
++    fuse_attr_to_host_stat(&attr, st);
++    return 0;
++}
++
++int hl_fuse_fstat_meta(int guest_fd, struct stat *st) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(guest_fd, &ref) < 0) return 0;
++    if (!ref.of || ref.of->kind != FD_FUSE_FILE || !ref.of->state) {
++        hl_fd_put(&ref);
++        return 0;
++    }
++    hl_fuse_attr_t attr;
++    int64_t rc = fuse_file_fstat_attr((hl_fuse_file_state_t *)ref.of->state, &attr);
++    hl_fd_put(&ref);
++    if (rc < 0) return 0;
++    fuse_attr_to_host_stat(&attr, st);
++    return 1;
++}
++
++int64_t hl_fuse_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
++    if (!ref.of || ref.of->kind != FD_FUSE_FILE || !ref.of->state) {
++        hl_fd_put(&ref);
++        return INT64_MIN;
++    }
++    hl_fuse_file_state_t *st = (hl_fuse_file_state_t *)ref.of->state;
++    if (!st->is_dir) {
++        hl_fd_put(&ref);
++        return -LINUX_ENOTDIR;
++    }
++    uint32_t max_b = count > 65536ULL ? 65536U : (uint32_t)count;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_READDIR) < 0 ||
++        enc_u64(&req, st->handle_id) < 0 ||
++        enc_u64(&req, 0) < 0 ||
++        enc_u32(&req, max_b) < 0 ||
++        enc_u8(&req, 1) < 0) {
++        hl_fd_put(&ref);
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    hl_fd_put(&ref);
++    enc_free(&req);
++    if (rc < 0) return rc;
++
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    uint32_t nent = 0;
++    if (dec_u32(&dec, &nent) < 0) {
++        free(body);
++        return -LINUX_EPROTO;
++    }
++    size_t out_pos = 0;
++    for (uint32_t i = 0; i < nent; i++) {
++        uint64_t ino = 0, off = 0;
++        uint32_t etype = 0;
++        const uint8_t *name = NULL;
++        uint32_t nlen = 0;
++        if (dec_u64(&dec, &ino) < 0 || dec_u64(&dec, &off) < 0 ||
++            dec_u32(&dec, &etype) < 0 || dec_bytes_view(&dec, &name, &nlen) < 0) {
++            break;
++        }
++        size_t reclen = (19U + (size_t)nlen + 1U + 7U) & ~(size_t)7U;
++        if (out_pos + reclen > count) break;
++        uint8_t rec[512];
++        if (reclen > sizeof(rec)) continue;
++        memset(rec, 0, reclen);
++        memcpy(rec + 0, &ino, 8);
++        memcpy(rec + 8, &off, 8);
++        uint16_t rl16 = (uint16_t)reclen;
++        memcpy(rec + 16, &rl16, 2);
++        rec[18] = (uint8_t)etype;
++        memcpy(rec + 19, name, nlen);
++        rec[19 + nlen] = '\0';
++        if (guest_write(g, buf_gva + out_pos, rec, reclen) < 0) {
++            free(body);
++            return -LINUX_EFAULT;
++        }
++        out_pos += reclen;
++    }
++    free(body);
++    return (int64_t)out_pos;
++}
++
++int64_t hl_fuse_lseek(int fd, int64_t offset, int whence) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
++    if (!ref.of || ref.of->kind != FD_FUSE_FILE || !ref.of->ops || !ref.of->ops->lseek) {
++        hl_fd_put(&ref);
++        return INT64_MIN;
++    }
++    int64_t r = ref.of->ops->lseek(ref.of, ref.host_fd, offset, whence);
++    hl_fd_put(&ref);
++    return r;
++}
++
++int64_t hl_fuse_pread64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count, int64_t offset) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
++    if (!ref.of || ref.of->kind != FD_FUSE_FILE || !ref.of->state) {
++        hl_fd_put(&ref);
++        return INT64_MIN;
++    }
++    if (offset < 0) {
++        hl_fd_put(&ref);
++        return -LINUX_EINVAL;
++    }
++    int64_t r = fuse_file_read_common((hl_fuse_file_state_t *)ref.of->state,
++                                      g, buf_gva, count, (uint64_t)offset, 0);
++    hl_fd_put(&ref);
++    return r;
++}
++
++int64_t hl_fuse_pwrite64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count, int64_t offset) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
++    if (!ref.of || ref.of->kind != FD_FUSE_FILE || !ref.of->state) {
++        hl_fd_put(&ref);
++        return INT64_MIN;
++    }
++    if (offset < 0) {
++        hl_fd_put(&ref);
++        return -LINUX_EINVAL;
++    }
++    int64_t r = fuse_file_write_common((hl_fuse_file_state_t *)ref.of->state,
++                                       g, buf_gva, count, (uint64_t)offset, 0);
++    hl_fd_put(&ref);
++    return r;
++}
++
++int64_t hl_fuse_fsync(int fd, int datasync) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
++    if (!ref.of || ref.of->kind != FD_FUSE_FILE || !ref.of->state) {
++        hl_fd_put(&ref);
++        return INT64_MIN;
++    }
++    uint64_t hid = ((hl_fuse_file_state_t *)ref.of->state)->handle_id;
++    hl_fd_put(&ref);
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_FSYNC) < 0 ||
++        enc_u64(&req, hid) < 0 ||
++        enc_u8(&req, datasync ? 1 : 0) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    return rc;
++}
++
++int64_t hl_fuse_mkdir(const char *path, int mode) {
++    if (!hl_fuse_path_is_mounted(path)) return INT64_MIN;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_MKDIR) < 0 ||
++        enc_str(&req, path) < 0 ||
++        enc_u32(&req, (uint32_t)mode) < 0 ||
++        enc_u32(&req, 022U) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    return rc;
++}
++
++int64_t hl_fuse_unlink(const char *path, int flags) {
++    if (!hl_fuse_path_is_mounted(path)) return INT64_MIN;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_UNLINK) < 0 ||
++        enc_str(&req, path) < 0 ||
++        enc_u8(&req, (flags & LINUX_AT_REMOVEDIR_FUSE) ? 1 : 0) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    return rc;
++}
++
++int64_t hl_fuse_rename(const char *oldpath, const char *newpath, int flags) {
++    int old_m = hl_fuse_path_is_mounted(oldpath);
++    int new_m = hl_fuse_path_is_mounted(newpath);
++    if (!old_m && !new_m) return INT64_MIN;
++    if (old_m != new_m) return -LINUX_EXDEV;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_RENAME) < 0 ||
++        enc_str(&req, oldpath) < 0 ||
++        enc_str(&req, newpath) < 0 ||
++        enc_u32(&req, (uint32_t)flags) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    return rc;
++}
++
++int64_t hl_fuse_symlink(const char *target, const char *linkpath) {
++    if (!hl_fuse_path_is_mounted(linkpath)) return INT64_MIN;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_SYMLINK) < 0 ||
++        enc_str(&req, target) < 0 ||
++        enc_str(&req, linkpath) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    return rc;
++}
++
++int hl_fuse_readlink(const char *path, char *buf, size_t bufsiz) {
++    if (!hl_fuse_path_is_mounted(path)) return -2;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_READLINK) < 0 || enc_str(&req, path) < 0) {
++        enc_free(&req);
++        errno = ENOMEM;
++        return -1;
++    }
++    uint8_t *body = NULL;
++    size_t body_len = 0;
++    int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++    enc_free(&req);
++    if (rc < 0) {
++        errno = (int)(-rc);
++        return -1;
++    }
++    rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++    const uint8_t *tptr = NULL;
++    uint32_t tlen = 0;
++    if (dec_bytes_view(&dec, &tptr, &tlen) < 0) {
++        free(body);
++        errno = EPROTO;
++        return -1;
++    }
++    size_t copy = tlen < bufsiz ? (size_t)tlen : bufsiz;
++    if (copy > 0) memcpy(buf, tptr, copy);
++    free(body);
++    return (int)copy;
++}
++
++int64_t hl_fuse_ftruncate(int fd, int64_t length) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
++    if (!ref.of || ref.of->kind != FD_FUSE_FILE || !ref.of->state) {
++        hl_fd_put(&ref);
++        return INT64_MIN;
++    }
++    if (length < 0) {
++        hl_fd_put(&ref);
++        return -LINUX_EINVAL;
++    }
++    uint64_t hid = ((hl_fuse_file_state_t *)ref.of->state)->handle_id;
++    hl_fd_put(&ref);
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_TRUNCATE) < 0 ||
++        enc_str(&req, "") < 0 ||
++        enc_u64(&req, hid) < 0 ||
++        enc_u64(&req, (uint64_t)length) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    return rc;
++}
++
++int64_t hl_fuse_truncate(const char *path, int64_t length) {
++    if (!hl_fuse_path_is_mounted(path)) return INT64_MIN;
++    if (length < 0) return -LINUX_EINVAL;
++    rpc_enc_t req = {0};
++    if (enc_u16(&req, FUSE_RPC_VFS_TRUNCATE) < 0 ||
++        enc_str(&req, path) < 0 ||
++        enc_u64(&req, 0) < 0 ||
++        enc_u64(&req, (uint64_t)length) < 0) {
++        enc_free(&req);
++        return -LINUX_ENOMEM;
++    }
++    int64_t rc = fuse_rpc_call(&req, -1, NULL, NULL, NULL);
++    enc_free(&req);
++    return rc;
++}
++
++int hl_fuse_statfs(const char *path, uint64_t *fs_type_out) {
++    if (!hl_fuse_path_is_mounted(path)) return 0;
++    if (fs_type_out) *fs_type_out = FUSE_SUPER_MAGIC_VAL;
++    return 1;
++}
++
++int hl_fuse_fstatfs(int guest_fd, uint64_t *fs_type_out) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(guest_fd, &ref) < 0) return 0;
++    int is_fuse = (ref.of && ref.of->kind == FD_FUSE_FILE);
++    hl_fd_put(&ref);
++    if (!is_fuse) return 0;
++    if (fs_type_out) *fs_type_out = FUSE_SUPER_MAGIC_VAL;
++    return 1;
++}
++
++/* =========================================================================
++ * Linux `io_uring` (syscalls 425 / 426 / 427) + `FUSE_OVER_IO_URING`
++ * ========================================================================= */
++
++#define IORING_OFF_SQ_RING          0ULL
++#define IORING_OFF_CQ_RING          0x8000000ULL
++#define IORING_OFF_SQES             0x10000000ULL
++
++#define IORING_SETUP_IOPOLL         (1U << 0)
++#define IORING_SETUP_SQPOLL         (1U << 1)
++#define IORING_SETUP_SQ_AFF         (1U << 2)
++#define IORING_SETUP_CQSIZE         (1U << 3)
++#define IORING_SETUP_CLAMP          (1U << 4)
++#define IORING_SETUP_SQE128         (1U << 10)
++#define IORING_SETUP_CQE32          (1U << 11)
++#define IORING_SETUP_SINGLE_ISSUER  (1U << 12)
++#define IORING_SETUP_DEFER_TASKRUN  (1U << 13)
++#define IORING_SETUP_COOP_TASKRUN   (1U << 8)
++#define IORING_SETUP_TASKRUN_FLAG   (1U << 9)
++#define IORING_SETUP_SUBMIT_ALL     (1U << 7)
++
++#define IORING_FEAT_SINGLE_MMAP     (1U << 0)
++#define IORING_FEAT_NODROP          (1U << 1)
++#define IORING_FEAT_SUBMIT_STABLE   (1U << 2)
++#define IORING_FEAT_RW_CUR_POS      (1U << 3)
++#define IORING_FEAT_FAST_POLL       (1U << 5)
++#define IORING_FEAT_POLL_32BITS     (1U << 6)
++#define IORING_FEAT_SQPOLL_NONFIXED (1U << 7)
++#define IORING_FEAT_EXT_ARG         (1U << 8)
++
++#define IORING_SQ_NEED_WAKEUP       (1U << 0)
++#define IORING_SQ_CQ_OVERFLOW       (1U << 1)
++
++#define IORING_ENTER_GETEVENTS      (1U << 0)
++#define IORING_ENTER_SQ_WAKEUP      (1U << 1)
++#define IORING_ENTER_SQ_WAIT        (1U << 2)
++#define IORING_ENTER_EXT_ARG        (1U << 3)
++
++#define IOSQE_FIXED_FILE_BIT        (1U << 0)
++#define IOSQE_IO_DRAIN_BIT          (1U << 1)
++#define IOSQE_IO_LINK_BIT           (1U << 2)
++#define IOSQE_IO_HARDLINK_BIT       (1U << 3)
++
++#define IORING_OP_NOP               0U
++#define IORING_OP_READV             1U
++#define IORING_OP_WRITEV            2U
++#define IORING_OP_FSYNC             3U
++#define IORING_OP_READ_FIXED        4U
++#define IORING_OP_WRITE_FIXED       5U
++#define IORING_OP_POLL_ADD          6U
++#define IORING_OP_POLL_REMOVE       7U
++#define IORING_OP_TIMEOUT           11U
++#define IORING_OP_TIMEOUT_REMOVE    12U
++#define IORING_OP_OPENAT            18U
++#define IORING_OP_CLOSE             19U
++#define IORING_OP_STATX             21U
++#define IORING_OP_READ              22U
++#define IORING_OP_WRITE             23U
++#define IORING_OP_URING_CMD         46U
++#define IORING_OP_LAST_SUPPORTED    47U
++
++#define IORING_REGISTER_BUFFERS         0U
++#define IORING_UNREGISTER_BUFFERS       1U
++#define IORING_REGISTER_FILES           2U
++#define IORING_UNREGISTER_FILES         3U
++#define IORING_REGISTER_EVENTFD         4U
++#define IORING_UNREGISTER_EVENTFD       5U
++#define IORING_REGISTER_FILES_UPDATE    6U
++#define IORING_REGISTER_EVENTFD_ASYNC   7U
++#define IORING_REGISTER_PROBE           8U
++#define IORING_REGISTER_FILES2          13U
++#define IORING_REGISTER_FILES_UPDATE2   14U
++#define IORING_REGISTER_IOWQ_MAX_WORKERS 19U
++#define IORING_REGISTER_RING_FDS        20U
++#define IORING_UNREGISTER_RING_FDS      21U
++
++#define IO_URING_OP_SUPPORTED       (1U << 0)
++#define IORING_TIMEOUT_ABS          (1U << 0)
++#define IORING_FSYNC_DATASYNC_VAL   (1U << 0)
++
++#define LINUX_POLLIN_VAL            0x0001U
++#define LINUX_POLLPRI_VAL           0x0002U
++#define LINUX_POLLOUT_VAL           0x0004U
++#define LINUX_POLLERR_VAL           0x0008U
++#define LINUX_POLLHUP_VAL           0x0010U
++#define LINUX_POLLNVAL_VAL          0x0020U
++
++#define HL_URING_MAX_POLLS          256
++#define HL_URING_MAX_TIMEOUTS       64
++#define HL_URING_MAX_FIXED_FILES    1024
++#define HL_URING_MAX_FIXED_BUFS     256
++
++typedef struct {
++    uint32_t head;
++    uint32_t tail;
++    uint32_t ring_mask;
++    uint32_t ring_entries;
++    uint32_t flags;
++    uint32_t dropped;
++    uint32_t array;
++    uint32_t resv1;
++    uint64_t user_addr;
++} linux_io_sqring_offsets_t;
++
++typedef struct {
++    uint32_t head;
++    uint32_t tail;
++    uint32_t ring_mask;
++    uint32_t ring_entries;
++    uint32_t overflow;
++    uint32_t cqes;
++    uint32_t flags;
++    uint32_t resv1;
++    uint64_t user_addr;
++} linux_io_cqring_offsets_t;
++
++typedef struct {
++    uint32_t sq_entries;
++    uint32_t cq_entries;
++    uint32_t flags;
++    uint32_t sq_thread_cpu;
++    uint32_t sq_thread_idle;
++    uint32_t features;
++    uint32_t wq_fd;
++    uint32_t resv[3];
++    linux_io_sqring_offsets_t sq_off;
++    linux_io_cqring_offsets_t cq_off;
++} linux_io_uring_params_t;
++
++_Static_assert(sizeof(linux_io_uring_params_t) == 120,
++               "linux_io_uring_params_t must be 120 bytes");
++
++typedef struct {
++    uint8_t  opcode;
++    uint8_t  flags;
++    uint16_t ioprio;
++    int32_t  fd;
++    uint64_t off;      /* off / addr2 / cmd_op (low 32) */
++    uint64_t addr;     /* addr / splice_off_in */
++    uint32_t len;
++    uint32_t op_flags; /* rw_flags / fsync_flags / poll32_events / timeout_flags / uring_cmd_flags */
++    uint64_t user_data;
++    uint16_t buf_index;
++    uint16_t personality;
++    int32_t  splice_fd_in;
++    uint64_t addr3;
++    uint64_t pad2;
++} linux_io_uring_sqe_t;
++
++_Static_assert(sizeof(linux_io_uring_sqe_t) == 64,
++               "linux_io_uring_sqe_t must be 64 bytes");
++
++typedef struct {
++    uint64_t user_data;
++    int32_t  res;
++    uint32_t flags;
++} linux_io_uring_cqe_t;
++
++_Static_assert(sizeof(linux_io_uring_cqe_t) == 16,
++               "linux_io_uring_cqe_t must be 16 bytes");
++
++typedef struct {
++    uint64_t sigmask;
++    uint64_t sigmask_sz;
++    uint32_t min_wait_usec;
++    uint32_t pad;
++    uint64_t ts;
++} linux_io_uring_getevents_arg_t;
++
++typedef struct {
++    uint8_t  op;
++    uint8_t  resv;
++    uint16_t flags;
++    uint32_t resv2;
++} linux_io_uring_probe_op_t;
++
++typedef struct {
++    uint8_t  last_op;
++    uint8_t  ops_len;
++    uint16_t resv;
++    uint32_t resv2[3];
++} linux_io_uring_probe_hdr_t;
++
++typedef struct {
++    uint32_t offset;
++    uint32_t resv;
++    uint64_t fds;
++} linux_io_uring_files_update_t;
++
++/* Header stored at offset 0 of `rings_host` (shared guest/host mmap). */
++typedef struct {
++    _Atomic uint32_t sq_head;
++    _Atomic uint32_t sq_tail;
++    uint32_t         sq_ring_mask;
++    uint32_t         sq_ring_entries;
++    _Atomic uint32_t sq_flags;
++    _Atomic uint32_t sq_dropped;
++    _Atomic uint32_t cq_head;
++    _Atomic uint32_t cq_tail;
++    uint32_t         cq_ring_mask;
++    uint32_t         cq_ring_entries;
++    _Atomic uint32_t cq_overflow;
++    _Atomic uint32_t cq_flags;
++    uint32_t         pad[4];
++} hl_uring_rings_hdr_t;
++
++_Static_assert(sizeof(hl_uring_rings_hdr_t) == 64,
++               "hl_uring_rings_hdr_t must be 64 bytes");
++
++typedef struct {
++    int      active;
++    uint64_t user_data;
++    int      guest_fd;
++    int      host_fd;
++    uint32_t events;
++    int      multishot;
++} hl_uring_poll_req_t;
++
++typedef struct {
++    int      active;
++    uint64_t user_data;
++    uint64_t deadline_ns; /* 0 = no time limit */
++    uint32_t target_cq_tail;
++    int      has_count;
++} hl_uring_timeout_req_t;
++
++typedef struct hl_uring_ctx {
++    guest_t        *guest;
++    uint32_t        setup_flags;
++    uint32_t        sq_entries;
++    uint32_t        cq_entries;
++    size_t          sqe_size;     /* 64 or 128 */
++    size_t          cqe_size;     /* 16 or 32 */
++    uint32_t        sq_array_off;
++    uint32_t        cqes_off;
++
++    int             rings_fd;
++    uint8_t        *rings_host;
++    size_t          rings_size;
++
++    int             sqes_fd;
++    uint8_t        *sqes_host;
++    size_t          sqes_size;
++
++    int             kq_fd;
++    int             wake_pipe[2];
++
++    pthread_mutex_t lock;
++    pthread_cond_t  sqpoll_cv;
++    pthread_t       sqpoll_tid;
++    int             sqpoll_enabled;
++    uint32_t        sq_thread_idle_ms;
++    _Atomic int     closing;
++    _Atomic uint32_t pending_async;
++
++    hl_uring_poll_req_t    polls[HL_URING_MAX_POLLS];
++    hl_uring_timeout_req_t timeouts[HL_URING_MAX_TIMEOUTS];
++
++    /* Registered files & fixed buffers (IORING_REGISTER_FILES / BUFFERS). */
++    int             fixed_files[HL_URING_MAX_FIXED_FILES];
++    uint32_t        nr_fixed_files;
++    linux_iovec_t   fixed_bufs[HL_URING_MAX_FIXED_BUFS];
++    uint32_t        nr_fixed_bufs;
++
++    int             eventfd_guest;
++} hl_uring_ctx_t;
++
++static int make_uring_backing_fd(size_t size) {
++    const char *tmp = getenv("TMPDIR");
++    if (!tmp || !tmp[0]) tmp = "/tmp";
++    char tmpl[512];
++    int n = snprintf(tmpl, sizeof(tmpl), "%s/hl-uring-XXXXXX", tmp);
++    if (n <= 0 || (size_t)n >= sizeof(tmpl)) return -1;
++    int fd = mkstemp(tmpl);
++    if (fd < 0) return -1;
++    (void)unlink(tmpl);
++    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
++    if (ftruncate(fd, (off_t)size) < 0) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++static uint32_t next_pow2_u32(uint32_t v) {
++    if (v <= 1U) return 1U;
++    if (v > 4096U) return 4096U;
++    v--;
++    v |= v >> 1;
++    v |= v >> 2;
++    v |= v >> 4;
++    v |= v >> 8;
++    v |= v >> 16;
++    return v + 1U;
++}
++
++static void uring_wake(hl_uring_ctx_t *ctx) {
++    uint8_t b = 1;
++    ssize_t unused = write(ctx->wake_pipe[1], &b, 1);
++    (void)unused;
++}
++
++static void uring_drain_wake(hl_uring_ctx_t *ctx) {
++    uint8_t buf[64];
++    while (read(ctx->wake_pipe[0], buf, sizeof(buf)) > 0) {}
++}
++
++static uint32_t uring_cq_ready(hl_uring_ctx_t *ctx) {
++    hl_uring_rings_hdr_t *hdr = (hl_uring_rings_hdr_t *)ctx->rings_host;
++    uint32_t tail = atomic_load_explicit(&hdr->cq_tail, memory_order_acquire);
++    uint32_t head = atomic_load_explicit(&hdr->cq_head, memory_order_acquire);
++    return tail - head;
++}
++
++static void uring_post_cqe_locked(hl_uring_ctx_t *ctx, uint64_t user_data,
++                                  int32_t res, uint32_t flags) {
++    hl_uring_rings_hdr_t *hdr = (hl_uring_rings_hdr_t *)ctx->rings_host;
++    uint32_t tail = atomic_load_explicit(&hdr->cq_tail, memory_order_relaxed);
++    uint32_t head = atomic_load_explicit(&hdr->cq_head, memory_order_acquire);
++    if ((tail - head) >= ctx->cq_entries) {
++        atomic_fetch_add_explicit(&hdr->cq_overflow, 1, memory_order_relaxed);
++        atomic_fetch_or_explicit(&hdr->sq_flags, IORING_SQ_CQ_OVERFLOW, memory_order_release);
++        return;
++    }
++    uint32_t idx = tail & hdr->cq_ring_mask;
++    uint8_t *slot = ctx->rings_host + ctx->cqes_off + (size_t)idx * ctx->cqe_size;
++    if (ctx->cqe_size > sizeof(linux_io_uring_cqe_t))
++        memset(slot, 0, ctx->cqe_size);
++    linux_io_uring_cqe_t cqe = { .user_data = user_data, .res = res, .flags = flags };
++    memcpy(slot, &cqe, sizeof(cqe));
++    atomic_store_explicit(&hdr->cq_tail, tail + 1U, memory_order_release);
++
++    /* Check count-based timeouts. */
++    uint32_t new_tail = tail + 1U;
++    for (int i = 0; i < HL_URING_MAX_TIMEOUTS; i++) {
++        if (ctx->timeouts[i].active && ctx->timeouts[i].has_count &&
++            (int32_t)(new_tail - ctx->timeouts[i].target_cq_tail) >= 0) {
++            ctx->timeouts[i].active = 0;
++            uint64_t tud = ctx->timeouts[i].user_data;
++            /* Post timeout completion with res = 0 (count reached). */
++            uint32_t t2 = atomic_load_explicit(&hdr->cq_tail, memory_order_relaxed);
++            uint32_t h2 = atomic_load_explicit(&hdr->cq_head, memory_order_acquire);
++            if ((t2 - h2) < ctx->cq_entries) {
++                uint32_t idx2 = t2 & hdr->cq_ring_mask;
++                uint8_t *s2 = ctx->rings_host + ctx->cqes_off + (size_t)idx2 * ctx->cqe_size;
++                if (ctx->cqe_size > sizeof(linux_io_uring_cqe_t))
++                    memset(s2, 0, ctx->cqe_size);
++                linux_io_uring_cqe_t tcqe = { .user_data = tud, .res = 0, .flags = 0 };
++                memcpy(s2, &tcqe, sizeof(tcqe));
++                atomic_store_explicit(&hdr->cq_tail, t2 + 1U, memory_order_release);
++            }
++        }
++    }
++    uring_wake(ctx);
++}
++
++static void uring_post_cqe(hl_uring_ctx_t *ctx, uint64_t user_data,
++                           int32_t res, uint32_t flags) {
++    pthread_mutex_lock(&ctx->lock);
++    uring_post_cqe_locked(ctx, user_data, res, flags);
++    pthread_mutex_unlock(&ctx->lock);
++}
++
++/* Async worker for blocking `FUSE_OVER_IO_URING` commands (`REGISTER` / `COMMIT_AND_FETCH`). */
++typedef struct {
++    hl_uring_ctx_t *ctx;
++    uint64_t        session_id;
++    uint32_t        cmd_op;
++    uint64_t        user_data;
++    uint64_t        hdr_gva;
++    uint64_t        payload_gva;
++    uint32_t        payload_cap;
++    linux_fuse_uring_cmd_req_t cmd_req;
++    uint8_t         hdr_in[FUSE_URING_REQ_HEADER_SZ];
++    uint8_t        *payload_in;
++    uint32_t        payload_in_len;
++} hl_fuse_uring_job_t;
++
++static void *fuse_uring_async_worker(void *arg) {
++    hl_fuse_uring_job_t *job = (hl_fuse_uring_job_t *)arg;
++    hl_uring_ctx_t *ctx = job->ctx;
++
++    rpc_enc_t req = {0};
++    int32_t cqe_res = -LINUX_ENOMEM;
++    if (enc_u16(&req, FUSE_RPC_URING_CMD) == 0 &&
++        enc_u64(&req, job->session_id) == 0 &&
++        enc_u32(&req, job->cmd_op) == 0 &&
++        enc_u16(&req, job->cmd_req.qid) == 0 &&
++        enc_u64(&req, job->cmd_req.commit_id) == 0 &&
++        enc_u64(&req, job->cmd_req.flags) == 0 &&
++        enc_bytes(&req, job->hdr_in, FUSE_URING_REQ_HEADER_SZ) == 0 &&
++        enc_bytes(&req, job->payload_in ? job->payload_in : (const uint8_t *)"", job->payload_in_len) == 0) {
++        uint8_t *body = NULL;
++        size_t body_len = 0;
++        int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++        if (rc < 0) {
++            cqe_res = (int32_t)rc;
++        } else {
++            rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++            uint16_t out_qid = 0;
++            uint64_t out_cid = 0, out_unique = 0;
++            uint32_t out_op = 0;
++            const uint8_t *out_hdr = NULL, *out_pl = NULL;
++            uint32_t out_hdr_len = 0, out_pl_len = 0;
++            if (dec_u16(&dec, &out_qid) == 0 && dec_u64(&dec, &out_cid) == 0 &&
++                dec_u64(&dec, &out_unique) == 0 && dec_u32(&dec, &out_op) == 0 &&
++                dec_bytes_view(&dec, &out_hdr, &out_hdr_len) == 0 &&
++                dec_bytes_view(&dec, &out_pl, &out_pl_len) == 0) {
++                (void)out_unique;
++                (void)out_op;
++                if (!atomic_load(&ctx->closing)) {
++                    if (job->hdr_gva != 0 && out_hdr_len >= FUSE_URING_REQ_HEADER_SZ) {
++                        (void)guest_write(ctx->guest, job->hdr_gva, out_hdr, FUSE_URING_REQ_HEADER_SZ);
++                    }
++                    if (job->payload_gva != 0 && out_pl_len > 0) {
++                        uint32_t copy_len = out_pl_len < job->payload_cap ? out_pl_len : job->payload_cap;
++                        (void)guest_write(ctx->guest, job->payload_gva, out_pl, copy_len);
++                    }
++                }
++                cqe_res = (job->cmd_op == FUSE_IO_URING_CMD_ADD_QUEUE) ? (int32_t)out_qid : 0;
++            } else {
++                cqe_res = -LINUX_EPROTO;
++            }
++            free(body);
++        }
++    }
++    enc_free(&req);
++
++    if (!atomic_load(&ctx->closing)) {
++        uring_post_cqe(ctx, job->user_data, cqe_res, 0);
++    }
++    atomic_fetch_sub(&ctx->pending_async, 1);
++    free(job->payload_in);
++    free(job);
++    return NULL;
++}
++
++static int uring_resolve_fd(hl_uring_ctx_t *ctx, int raw_fd, uint8_t sqe_flags) {
++    if (sqe_flags & IOSQE_FIXED_FILE_BIT) {
++        if (raw_fd < 0 || (uint32_t)raw_fd >= ctx->nr_fixed_files) return -1;
++        return ctx->fixed_files[raw_fd];
++    }
++    return raw_fd;
++}
++
++static void uring_register_kqueue_poll_locked(hl_uring_ctx_t *ctx, int slot_idx) {
++    hl_uring_poll_req_t *pr = &ctx->polls[slot_idx];
++    if (ctx->kq_fd < 0 || pr->host_fd < 0) return;
++    struct kevent evs[2];
++    int n = 0;
++    if (pr->events & (LINUX_POLLIN_VAL | LINUX_POLLPRI_VAL)) {
++        EV_SET(&evs[n], (uintptr_t)pr->host_fd, EVFILT_READ,
++               EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, (void *)(intptr_t)(slot_idx + 1));
++        n++;
++    }
++    if (pr->events & LINUX_POLLOUT_VAL) {
++        EV_SET(&evs[n], (uintptr_t)pr->host_fd, EVFILT_WRITE,
++               EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, (void *)(intptr_t)(slot_idx + 1));
++        n++;
++    }
++    if (n > 0) (void)kevent(ctx->kq_fd, evs, n, NULL, 0, NULL);
++}
++
++static void uring_poll_kqueue_and_timeouts(hl_uring_ctx_t *ctx, int wait_ms) {
++    uint64_t now = mono_ns();
++    int eff_ms = wait_ms;
++
++    pthread_mutex_lock(&ctx->lock);
++    for (int i = 0; i < HL_URING_MAX_TIMEOUTS; i++) {
++        if (!ctx->timeouts[i].active || ctx->timeouts[i].deadline_ns == 0) continue;
++        if (now >= ctx->timeouts[i].deadline_ns) {
++            ctx->timeouts[i].active = 0;
++            uring_post_cqe_locked(ctx, ctx->timeouts[i].user_data, -LINUX_ETIME_VAL, 0);
++            eff_ms = 0;
++        } else if (eff_ms != 0) {
++            uint64_t rem_ms = (ctx->timeouts[i].deadline_ns - now + 999999ULL) / 1000000ULL;
++            if (eff_ms < 0 || rem_ms < (uint64_t)eff_ms)
++                eff_ms = (int)(rem_ms > (uint64_t)INT_MAX ? (uint64_t)INT_MAX : rem_ms);
++        }
++    }
++    pthread_mutex_unlock(&ctx->lock);
++
++    if (ctx->kq_fd < 0) return;
++    struct timespec ts;
++    struct timespec *tsp = NULL;
++    if (eff_ms >= 0) {
++        ts.tv_sec = eff_ms / 1000;
++        ts.tv_nsec = (eff_ms % 1000) * 1000000L;
++        tsp = &ts;
++    }
++
++    struct kevent events[32];
++    int nev;
++    if (eff_ms != 0) {
++        thread_guest_leave();
++        nev = kevent(ctx->kq_fd, NULL, 0, events, 32, tsp);
++        thread_guest_enter();
++    } else {
++        nev = kevent(ctx->kq_fd, NULL, 0, events, 32, tsp);
++    }
++
++    pthread_mutex_lock(&ctx->lock);
++    for (int i = 0; i < nev; i++) {
++        if ((int)events[i].ident == ctx->wake_pipe[0]) {
++            uring_drain_wake(ctx);
++            continue;
++        }
++        intptr_t tag = (intptr_t)events[i].udata;
++        if (tag >= 1 && tag <= HL_URING_MAX_POLLS) {
++            int idx = (int)(tag - 1);
++            if (ctx->polls[idx].active) {
++                uint32_t revents = 0;
++                if (events[i].filter == EVFILT_READ) revents |= LINUX_POLLIN_VAL;
++                if (events[i].filter == EVFILT_WRITE) revents |= LINUX_POLLOUT_VAL;
++                if (events[i].flags & EV_EOF) revents |= LINUX_POLLHUP_VAL;
++                if (events[i].flags & EV_ERROR) revents |= LINUX_POLLERR_VAL;
++                uint64_t ud = ctx->polls[idx].user_data;
++                ctx->polls[idx].active = 0;
++                uring_post_cqe_locked(ctx, ud, (int32_t)revents, 0);
++            }
++        }
++    }
++    /* Re-check expired timeouts after kevent returns. */
++    now = mono_ns();
++    for (int i = 0; i < HL_URING_MAX_TIMEOUTS; i++) {
++        if (ctx->timeouts[i].active && ctx->timeouts[i].deadline_ns != 0 &&
++            now >= ctx->timeouts[i].deadline_ns) {
++            ctx->timeouts[i].active = 0;
++            uring_post_cqe_locked(ctx, ctx->timeouts[i].user_data, -LINUX_ETIME_VAL, 0);
++        }
++    }
++    pthread_mutex_unlock(&ctx->lock);
++}
++
++/* Execute a single SQE. Returns 1 if completed synchronously (setting *res_out),
++ * or 0 if queued asynchronously (POLL_ADD / TIMEOUT / FUSE_OVER_IO_URING). */
++static int uring_exec_sqe(hl_uring_ctx_t *ctx, const uint8_t *raw_sqe, int32_t *res_out) {
++    linux_io_uring_sqe_t sqe;
++    memcpy(&sqe, raw_sqe, sizeof(sqe));
++    guest_t *g = ctx->guest;
++    int fd = uring_resolve_fd(ctx, sqe.fd, sqe.flags);
++
++    switch (sqe.opcode) {
++    case IORING_OP_NOP:
++        *res_out = 0;
++        return 1;
++
++    case IORING_OP_READ: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        int64_t r = (sqe.off == UINT64_MAX)
++            ? sys_read(g, fd, sqe.addr, sqe.len)
++            : sys_pread64(g, fd, sqe.addr, sqe.len, (int64_t)sqe.off);
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_WRITE: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        int64_t r = (sqe.off == UINT64_MAX)
++            ? sys_write(g, fd, sqe.addr, sqe.len)
++            : sys_pwrite64(g, fd, sqe.addr, sqe.len, (int64_t)sqe.off);
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_READ_FIXED:
++    case IORING_OP_WRITE_FIXED: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        if (sqe.buf_index >= ctx->nr_fixed_bufs) { *res_out = -LINUX_EFAULT; return 1; }
++        linux_iovec_t biov = ctx->fixed_bufs[sqe.buf_index];
++        uint64_t base = sqe.addr ? sqe.addr : biov.iov_base;
++        if (base < biov.iov_base || base > biov.iov_base + biov.iov_len ||
++            sqe.len > (biov.iov_base + biov.iov_len) - base) {
++            *res_out = -LINUX_EFAULT;
++            return 1;
++        }
++        int64_t r;
++        if (sqe.opcode == IORING_OP_READ_FIXED) {
++            r = (sqe.off == UINT64_MAX)
++                ? sys_read(g, fd, base, sqe.len)
++                : sys_pread64(g, fd, base, sqe.len, (int64_t)sqe.off);
++        } else {
++            r = (sqe.off == UINT64_MAX)
++                ? sys_write(g, fd, base, sqe.len)
++                : sys_pwrite64(g, fd, base, sqe.len, (int64_t)sqe.off);
++        }
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_READV: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        int64_t r = (sqe.off == UINT64_MAX || sqe.off == 0)
++            ? sys_readv(g, fd, sqe.addr, (int)sqe.len)
++            : sys_preadv(g, fd, sqe.addr, (int)sqe.len, (int64_t)sqe.off);
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_WRITEV: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        int64_t r = (sqe.off == UINT64_MAX || sqe.off == 0)
++            ? sys_writev(g, fd, sqe.addr, (int)sqe.len)
++            : sys_pwritev(g, fd, sqe.addr, (int)sqe.len, (int64_t)sqe.off);
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_FSYNC: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        int64_t fr = hl_fuse_fsync(fd, (sqe.op_flags & IORING_FSYNC_DATASYNC_VAL) != 0);
++        if (fr != INT64_MIN) {
++            *res_out = (int32_t)fr;
++            return 1;
++        }
++        hl_fd_ref_t ref;
++        if (hl_fd_get_pinned(fd, &ref) < 0 || ref.host_fd < 0) {
++            *res_out = -LINUX_EBADF;
++            return 1;
++        }
++        int rc = fsync(ref.host_fd);
++        hl_fd_put(&ref);
++        *res_out = (rc < 0) ? (int32_t)linux_errno() : 0;
++        return 1;
++    }
++    case IORING_OP_OPENAT: {
++        int64_t r = sys_openat(g, fd, sqe.addr, (int)sqe.op_flags, (int)sqe.len);
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_CLOSE: {
++        int64_t r = sys_close(fd);
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_STATX: {
++        /* addr = path_gva, off = statxbuf_gva, len = mask, op_flags = flags */
++        int64_t r = sys_statx(g, fd, sqe.addr, (int)sqe.op_flags, sqe.len, sqe.off);
++        *res_out = (int32_t)r;
++        return 1;
++    }
++    case IORING_OP_POLL_ADD: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        hl_fd_ref_t ref;
++        if (hl_fd_get_pinned(fd, &ref) < 0 || ref.host_fd < 0) {
++            *res_out = -LINUX_EBADF;
++            return 1;
++        }
++        int hfd = ref.host_fd;
++        hl_fd_put(&ref);
++        uint32_t mask = sqe.op_flags;
++        /* Fast immediate poll check first so already-ready fds complete in 0 hops. */
++        struct pollfd pfd;
++        pfd.fd = hfd;
++        pfd.events = 0;
++        if (mask & (LINUX_POLLIN_VAL | LINUX_POLLPRI_VAL)) pfd.events |= POLLIN;
++        if (mask & LINUX_POLLOUT_VAL) pfd.events |= POLLOUT;
++        pfd.revents = 0;
++        if (poll(&pfd, 1, 0) > 0 && pfd.revents != 0) {
++            uint32_t rev = 0;
++            if (pfd.revents & POLLIN)  rev |= LINUX_POLLIN_VAL;
++            if (pfd.revents & POLLOUT) rev |= LINUX_POLLOUT_VAL;
++            if (pfd.revents & POLLHUP) rev |= LINUX_POLLHUP_VAL;
++            if (pfd.revents & POLLERR) rev |= LINUX_POLLERR_VAL;
++            if (pfd.revents & POLLNVAL) rev |= LINUX_POLLNVAL_VAL;
++            *res_out = (int32_t)rev;
++            return 1;
++        }
++        pthread_mutex_lock(&ctx->lock);
++        int slot = -1;
++        for (int i = 0; i < HL_URING_MAX_POLLS; i++) {
++            if (!ctx->polls[i].active) { slot = i; break; }
++        }
++        if (slot < 0) {
++            pthread_mutex_unlock(&ctx->lock);
++            *res_out = -LINUX_ENOMEM;
++            return 1;
++        }
++        ctx->polls[slot].active = 1;
++        ctx->polls[slot].user_data = sqe.user_data;
++        ctx->polls[slot].guest_fd = fd;
++        ctx->polls[slot].host_fd = hfd;
++        ctx->polls[slot].events = mask;
++        ctx->polls[slot].multishot = 0;
++        uring_register_kqueue_poll_locked(ctx, slot);
++        pthread_mutex_unlock(&ctx->lock);
++        return 0; /* async */
++    }
++    case IORING_OP_POLL_REMOVE: {
++        uint64_t target_ud = sqe.addr;
++        int found = 0;
++        pthread_mutex_lock(&ctx->lock);
++        for (int i = 0; i < HL_URING_MAX_POLLS; i++) {
++            if (ctx->polls[i].active && ctx->polls[i].user_data == target_ud) {
++                ctx->polls[i].active = 0;
++                uring_post_cqe_locked(ctx, target_ud, -LINUX_ECANCELED_VAL, 0);
++                found = 1;
++                break;
++            }
++        }
++        pthread_mutex_unlock(&ctx->lock);
++        *res_out = found ? 0 : -LINUX_ENOENT;
++        return 1;
++    }
++    case IORING_OP_TIMEOUT: {
++        linux_timespec_t ts;
++        if (guest_read(g, sqe.addr, &ts, sizeof(ts)) < 0) {
++            *res_out = -LINUX_EFAULT;
++            return 1;
++        }
++        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) {
++            *res_out = -LINUX_EINVAL;
++            return 1;
++        }
++        uint64_t dur_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++        uint64_t deadline = 0;
++        if (sqe.op_flags & IORING_TIMEOUT_ABS) {
++            deadline = dur_ns;
++        } else if (dur_ns > 0 || sqe.off == 0) {
++            deadline = mono_ns() + dur_ns;
++        }
++        if (deadline != 0 && mono_ns() >= deadline && sqe.off == 0) {
++            *res_out = -LINUX_ETIME_VAL;
++            return 1;
++        }
++        pthread_mutex_lock(&ctx->lock);
++        int slot = -1;
++        for (int i = 0; i < HL_URING_MAX_TIMEOUTS; i++) {
++            if (!ctx->timeouts[i].active) { slot = i; break; }
++        }
++        if (slot < 0) {
++            pthread_mutex_unlock(&ctx->lock);
++            *res_out = -LINUX_ENOMEM;
++            return 1;
++        }
++        hl_uring_rings_hdr_t *hdr = (hl_uring_rings_hdr_t *)ctx->rings_host;
++        uint32_t cur_tail = atomic_load_explicit(&hdr->cq_tail, memory_order_acquire);
++        ctx->timeouts[slot].active = 1;
++        ctx->timeouts[slot].user_data = sqe.user_data;
++        ctx->timeouts[slot].deadline_ns = deadline;
++        ctx->timeouts[slot].has_count = (sqe.off > 0) ? 1 : 0;
++        ctx->timeouts[slot].target_cq_tail = cur_tail + (uint32_t)sqe.off;
++        pthread_mutex_unlock(&ctx->lock);
++        return 0; /* async */
++    }
++    case IORING_OP_TIMEOUT_REMOVE: {
++        uint64_t target_ud = sqe.addr;
++        int found = 0;
++        pthread_mutex_lock(&ctx->lock);
++        for (int i = 0; i < HL_URING_MAX_TIMEOUTS; i++) {
++            if (ctx->timeouts[i].active && ctx->timeouts[i].user_data == target_ud) {
++                ctx->timeouts[i].active = 0;
++                uring_post_cqe_locked(ctx, target_ud, -LINUX_ECANCELED_VAL, 0);
++                found = 1;
++                break;
++            }
++        }
++        pthread_mutex_unlock(&ctx->lock);
++        *res_out = found ? 0 : -LINUX_ENOENT;
++        return 1;
++    }
++    case IORING_OP_URING_CMD: {
++        if (fd < 0) { *res_out = -LINUX_EBADF; return 1; }
++        hl_fd_ref_t ref;
++        if (hl_fd_get_pinned(fd, &ref) < 0) {
++            *res_out = -LINUX_EBADF;
++            return 1;
++        }
++        if (!ref.of || ref.of->kind != FD_FUSE || !ref.of->state) {
++            hl_fd_put(&ref);
++            *res_out = -LINUX_EOPNOTSUPP;
++            return 1;
++        }
++        uint64_t session_id = ((hl_fuse_dev_state_t *)ref.of->state)->session_id;
++        hl_fd_put(&ref);
++
++        uint32_t cmd_op = (uint32_t)(sqe.off & 0xFFFFFFFFULL);
++        linux_fuse_uring_cmd_req_t cmd_req;
++        memset(&cmd_req, 0, sizeof(cmd_req));
++        /* `cmd` lives at SQE byte offset 48 (24 bytes in SQE128, or 16 bytes in 64B SQE). */
++        size_t cmd_avail = ctx->sqe_size > 48U ? (ctx->sqe_size - 48U) : 0U;
++        size_t cmd_copy = cmd_avail < sizeof(cmd_req) ? cmd_avail : sizeof(cmd_req);
++        if (cmd_copy > 0) memcpy(&cmd_req, raw_sqe + 48U, cmd_copy);
++
++        /* Convention: sqe.addr points to guest `fuse_uring_req_header` (288B) followed
++         * optionally by payload bytes if sqe.len > 288 (or standalone header if sqe.len == 288). */
++        uint64_t hdr_gva = sqe.addr;
++        uint64_t payload_gva = (sqe.addr != 0 && sqe.len > FUSE_URING_REQ_HEADER_SZ)
++            ? (sqe.addr + FUSE_URING_REQ_HEADER_SZ) : 0;
++        uint32_t payload_cap = (sqe.len > FUSE_URING_REQ_HEADER_SZ)
++            ? (sqe.len - FUSE_URING_REQ_HEADER_SZ) : 0;
++
++        if (cmd_op == FUSE_IO_URING_CMD_ADD_QUEUE) {
++            rpc_enc_t req = {0};
++            uint8_t zero_hdr[FUSE_URING_REQ_HEADER_SZ];
++            memset(zero_hdr, 0, sizeof(zero_hdr));
++            if (enc_u16(&req, FUSE_RPC_URING_CMD) < 0 ||
++                enc_u64(&req, session_id) < 0 ||
++                enc_u32(&req, cmd_op) < 0 ||
++                enc_u16(&req, cmd_req.qid) < 0 ||
++                enc_u64(&req, cmd_req.commit_id) < 0 ||
++                enc_u64(&req, cmd_req.flags) < 0 ||
++                enc_bytes(&req, zero_hdr, sizeof(zero_hdr)) < 0 ||
++                enc_bytes(&req, "", 0) < 0) {
++                enc_free(&req);
++                *res_out = -LINUX_ENOMEM;
++                return 1;
++            }
++            uint8_t *body = NULL;
++            size_t body_len = 0;
++            int64_t rc = fuse_rpc_call(&req, -1, &body, &body_len, NULL);
++            enc_free(&req);
++            if (rc < 0) {
++                *res_out = (int32_t)rc;
++                return 1;
++            }
++            rpc_dec_t dec = { .buf = body, .len = body_len, .pos = 0 };
++            uint16_t out_qid = 0;
++            int32_t res = (dec_u16(&dec, &out_qid) == 0) ? (int32_t)out_qid : -LINUX_EPROTO;
++            free(body);
++            *res_out = res;
++            return 1;
++        }
++
++        if (cmd_op != FUSE_IO_URING_CMD_REGISTER &&
++            cmd_op != FUSE_IO_URING_CMD_COMMIT_AND_FETCH) {
++            *res_out = -LINUX_EINVAL;
++            return 1;
++        }
++
++        hl_fuse_uring_job_t *job = calloc(1, sizeof(*job));
++        if (!job) {
++            *res_out = -LINUX_ENOMEM;
++            return 1;
++        }
++        job->ctx = ctx;
++        job->session_id = session_id;
++        job->cmd_op = cmd_op;
++        job->user_data = sqe.user_data;
++        job->hdr_gva = hdr_gva;
++        job->payload_gva = payload_gva;
++        job->payload_cap = payload_cap;
++        job->cmd_req = cmd_req;
++        if (hdr_gva != 0 && guest_read(g, hdr_gva, job->hdr_in, FUSE_URING_REQ_HEADER_SZ) < 0) {
++            free(job);
++            *res_out = -LINUX_EFAULT;
++            return 1;
++        }
++        if (cmd_op == FUSE_IO_URING_CMD_COMMIT_AND_FETCH && payload_gva != 0 && payload_cap > 0) {
++            /* Extract `ring_ent_in_out.payload_sz` at byte offset 256 + 16 = 272. */
++            uint32_t psz = 0;
++            memcpy(&psz, job->hdr_in + 272U, 4);
++            if (psz > payload_cap) psz = payload_cap;
++            if (psz > 0) {
++                job->payload_in = malloc(psz);
++                if (!job->payload_in || guest_read(g, payload_gva, job->payload_in, psz) < 0) {
++                    free(job->payload_in);
++                    free(job);
++                    *res_out = -LINUX_EFAULT;
++                    return 1;
++                }
++                job->payload_in_len = psz;
++            }
++        }
++        atomic_fetch_add(&ctx->pending_async, 1);
++        pthread_t tid;
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++        if (pthread_create(&tid, &attr, fuse_uring_async_worker, job) != 0) {
++            pthread_attr_destroy(&attr);
++            atomic_fetch_sub(&ctx->pending_async, 1);
++            free(job->payload_in);
++            free(job);
++            *res_out = -LINUX_EAGAIN;
++            return 1;
++        }
++        pthread_attr_destroy(&attr);
++        return 0; /* async */
++    }
++    default:
++        *res_out = -LINUX_EINVAL;
++        return 1;
++    }
++}
++
++/* Consume up to `max_submit` SQEs from the shared ring (0 = all pending). */
++static uint32_t uring_drain_sq(hl_uring_ctx_t *ctx, uint32_t max_submit) {
++    hl_uring_rings_hdr_t *hdr = (hl_uring_rings_hdr_t *)ctx->rings_host;
++    uint32_t *sq_array = (uint32_t *)(ctx->rings_host + ctx->sq_array_off);
++    uint32_t submitted = 0;
++    int link_failed = 0;
++
++    for (;;) {
++        if (max_submit > 0 && submitted >= max_submit) break;
++        uint32_t head = atomic_load_explicit(&hdr->sq_head, memory_order_relaxed);
++        uint32_t tail = atomic_load_explicit(&hdr->sq_tail, memory_order_acquire);
++        if (head == tail) break;
++
++        uint32_t sqe_idx = sq_array[head & hdr->sq_ring_mask];
++        atomic_store_explicit(&hdr->sq_head, head + 1U, memory_order_release);
++        submitted++;
++
++        if (sqe_idx >= ctx->sq_entries) {
++            atomic_fetch_add_explicit(&hdr->sq_dropped, 1, memory_order_relaxed);
++            continue;
++        }
++        const uint8_t *raw_sqe = ctx->sqes_host + (size_t)sqe_idx * ctx->sqe_size;
++        linux_io_uring_sqe_t sqe_hdr;
++        memcpy(&sqe_hdr, raw_sqe, sizeof(sqe_hdr));
++        int is_link = (sqe_hdr.flags & IOSQE_IO_LINK_BIT) != 0;
++        int is_hardlink = (sqe_hdr.flags & IOSQE_IO_HARDLINK_BIT) != 0;
++
++        if (link_failed) {
++            uring_post_cqe(ctx, sqe_hdr.user_data, -LINUX_ECANCELED_VAL, 0);
++            if (!is_link && !is_hardlink) link_failed = 0;
++            continue;
++        }
++
++        int32_t res = 0;
++        if (uring_exec_sqe(ctx, raw_sqe, &res)) {
++            uring_post_cqe(ctx, sqe_hdr.user_data, res, 0);
++            if (is_link && !is_hardlink && res < 0) link_failed = 1;
++        }
++        if (!is_link && !is_hardlink) link_failed = 0;
++    }
++    return submitted;
++}
++
++static void *uring_sqpoll_loop(void *arg) {
++    hl_uring_ctx_t *ctx = (hl_uring_ctx_t *)arg;
++    hl_uring_rings_hdr_t *hdr = (hl_uring_rings_hdr_t *)ctx->rings_host;
++    uint64_t idle_ns = (uint64_t)(ctx->sq_thread_idle_ms ? ctx->sq_thread_idle_ms : 200U) * 1000000ULL;
++    uint64_t last_work = mono_ns();
++
++    while (!atomic_load(&ctx->closing)) {
++        uint32_t n = uring_drain_sq(ctx, 0);
++        if (n > 0) {
++            last_work = mono_ns();
++            continue;
++        }
++        if ((mono_ns() - last_work) < idle_ns) {
++            struct timespec short_nap = { .tv_sec = 0, .tv_nsec = 250000L }; /* 250us */
++            nanosleep(&short_nap, NULL);
++            continue;
++        }
++        /* Idle timeout elapsed: advertise NEED_WAKEUP and park with 0% CPU. */
++        pthread_mutex_lock(&ctx->lock);
++        atomic_fetch_or_explicit(&hdr->sq_flags, IORING_SQ_NEED_WAKEUP, memory_order_release);
++        uint32_t h = atomic_load_explicit(&hdr->sq_head, memory_order_acquire);
++        uint32_t t = atomic_load_explicit(&hdr->sq_tail, memory_order_acquire);
++        if (h == t && !atomic_load(&ctx->closing)) {
++            pthread_cond_wait(&ctx->sqpoll_cv, &ctx->lock);
++        }
++        atomic_fetch_and_explicit(&hdr->sq_flags, ~IORING_SQ_NEED_WAKEUP, memory_order_release);
++        pthread_mutex_unlock(&ctx->lock);
++        last_work = mono_ns();
++    }
++    return NULL;
++}
++
++static void uring_destroy(hl_open_file_t *of) {
++    hl_uring_ctx_t *ctx = (hl_uring_ctx_t *)of->state;
++    if (!ctx) return;
++    atomic_store(&ctx->closing, 1);
++    uring_wake(ctx);
++    if (ctx->sqpoll_enabled) {
++        pthread_mutex_lock(&ctx->lock);
++        pthread_cond_broadcast(&ctx->sqpoll_cv);
++        pthread_mutex_unlock(&ctx->lock);
++        pthread_join(ctx->sqpoll_tid, NULL);
++    }
++    /* Wait briefly for detached FUSE_OVER_IO_URING workers to observe closing. */
++    for (int i = 0; i < 100 && atomic_load(&ctx->pending_async) > 0; i++) {
++        struct timespec nap = { .tv_sec = 0, .tv_nsec = 1000000L };
++        nanosleep(&nap, NULL);
++    }
++    if (ctx->kq_fd >= 0) close(ctx->kq_fd);
++    if (ctx->wake_pipe[0] >= 0) close(ctx->wake_pipe[0]);
++    if (ctx->wake_pipe[1] >= 0) close(ctx->wake_pipe[1]);
++    if (ctx->rings_host && ctx->rings_host != MAP_FAILED)
++        munmap(ctx->rings_host, ctx->rings_size);
++    if (ctx->sqes_host && ctx->sqes_host != MAP_FAILED)
++        munmap(ctx->sqes_host, ctx->sqes_size);
++    if (ctx->rings_fd >= 0) close(ctx->rings_fd);
++    if (ctx->sqes_fd >= 0) close(ctx->sqes_fd);
++    pthread_cond_destroy(&ctx->sqpoll_cv);
++    pthread_mutex_destroy(&ctx->lock);
++    free(ctx);
++    of->state = NULL;
++}
++
++static const hl_fd_ops_t uring_fd_ops = {
++    .destroy = uring_destroy,
++};
++
++int64_t sys_io_uring_setup(guest_t *g, uint32_t entries, uint64_t params_gva) {
++    if (entries == 0 || entries > 4096U) return -LINUX_EINVAL;
++    linux_io_uring_params_t params;
++    if (guest_read(g, params_gva, &params, sizeof(params)) < 0)
++        return -LINUX_EFAULT;
++    if (params.resv[0] || params.resv[1] || params.resv[2])
++        return -LINUX_EINVAL;
++
++    uint32_t sq_entries = next_pow2_u32(entries);
++    uint32_t cq_entries = (params.flags & IORING_SETUP_CQSIZE)
++        ? next_pow2_u32(params.cq_entries < sq_entries ? sq_entries : params.cq_entries)
++        : (sq_entries * 2U);
++    if (cq_entries > 8192U) cq_entries = 8192U;
++
++    size_t sqe_size = (params.flags & IORING_SETUP_SQE128) ? 128U : 64U;
++    size_t cqe_size = (params.flags & IORING_SETUP_CQE32) ? 32U : 16U;
++
++    uint32_t sq_array_off = sizeof(hl_uring_rings_hdr_t);
++    uint32_t cqes_off = (sq_array_off + sq_entries * 4U + 63U) & ~63U;
++    size_t rings_raw = (size_t)cqes_off + (size_t)cq_entries * cqe_size;
++    size_t rings_size = (rings_raw + 16383U) & ~(size_t)16383U;
++    size_t sqes_raw = (size_t)sq_entries * sqe_size;
++    size_t sqes_size = (sqes_raw + 16383U) & ~(size_t)16383U;
++
++    int rings_fd = make_uring_backing_fd(rings_size);
++    if (rings_fd < 0) return -LINUX_ENOMEM;
++    int sqes_fd = make_uring_backing_fd(sqes_size);
++    if (sqes_fd < 0) { close(rings_fd); return -LINUX_ENOMEM; }
++
++    uint8_t *rings_host = mmap(NULL, rings_size, PROT_READ | PROT_WRITE, MAP_SHARED, rings_fd, 0);
++    if (rings_host == MAP_FAILED) { close(rings_fd); close(sqes_fd); return -LINUX_ENOMEM; }
++    uint8_t *sqes_host = mmap(NULL, sqes_size, PROT_READ | PROT_WRITE, MAP_SHARED, sqes_fd, 0);
++    if (sqes_host == MAP_FAILED) {
++        munmap(rings_host, rings_size);
++        close(rings_fd);
++        close(sqes_fd);
++        return -LINUX_ENOMEM;
++    }
++
++    int kq = kqueue();
++    int wpipe[2] = { -1, -1 };
++    if (kq < 0 || pipe(wpipe) < 0) {
++        if (kq >= 0) close(kq);
++        if (wpipe[0] >= 0) close(wpipe[0]);
++        if (wpipe[1] >= 0) close(wpipe[1]);
++        munmap(rings_host, rings_size);
++        munmap(sqes_host, sqes_size);
++        close(rings_fd);
++        close(sqes_fd);
++        return -LINUX_EMFILE;
++    }
++    (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
++    (void)fcntl(wpipe[0], F_SETFD, FD_CLOEXEC);
++    (void)fcntl(wpipe[1], F_SETFD, FD_CLOEXEC);
++    (void)fcntl(wpipe[0], F_SETFL, O_NONBLOCK);
++    (void)fcntl(wpipe[1], F_SETFL, O_NONBLOCK);
++
++    struct kevent wev;
++    EV_SET(&wev, (uintptr_t)wpipe[0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
++    (void)kevent(kq, &wev, 1, NULL, 0, NULL);
++
++    hl_uring_ctx_t *ctx = calloc(1, sizeof(*ctx));
++    if (!ctx) {
++        close(kq); close(wpipe[0]); close(wpipe[1]);
++        munmap(rings_host, rings_size); munmap(sqes_host, sqes_size);
++        close(rings_fd); close(sqes_fd);
++        return -LINUX_ENOMEM;
++    }
++    ctx->guest = g;
++    ctx->setup_flags = params.flags;
++    ctx->sq_entries = sq_entries;
++    ctx->cq_entries = cq_entries;
++    ctx->sqe_size = sqe_size;
++    ctx->cqe_size = cqe_size;
++    ctx->sq_array_off = sq_array_off;
++    ctx->cqes_off = cqes_off;
++    ctx->rings_fd = rings_fd;
++    ctx->rings_host = rings_host;
++    ctx->rings_size = rings_size;
++    ctx->sqes_fd = sqes_fd;
++    ctx->sqes_host = sqes_host;
++    ctx->sqes_size = sqes_size;
++    ctx->kq_fd = kq;
++    ctx->wake_pipe[0] = wpipe[0];
++    ctx->wake_pipe[1] = wpipe[1];
++    ctx->eventfd_guest = -1;
++    pthread_mutex_init(&ctx->lock, NULL);
++    pthread_cond_init(&ctx->sqpoll_cv, NULL);
++
++    /* Initialize shared ring header visible directly to guest EL0. */
++    hl_uring_rings_hdr_t *hdr = (hl_uring_rings_hdr_t *)rings_host;
++    memset(hdr, 0, sizeof(*hdr));
++    hdr->sq_ring_mask = sq_entries - 1U;
++    hdr->sq_ring_entries = sq_entries;
++    hdr->cq_ring_mask = cq_entries - 1U;
++    hdr->cq_ring_entries = cq_entries;
++
++    /* Fill Linux io_uring_params output offsets & features. */
++    params.sq_entries = sq_entries;
++    params.cq_entries = cq_entries;
++    params.features = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP |
++                      IORING_FEAT_SUBMIT_STABLE | IORING_FEAT_RW_CUR_POS |
++                      IORING_FEAT_FAST_POLL | IORING_FEAT_POLL_32BITS |
++                      IORING_FEAT_SQPOLL_NONFIXED | IORING_FEAT_EXT_ARG;
++    params.sq_off.head         = (uint32_t)offsetof(hl_uring_rings_hdr_t, sq_head);
++    params.sq_off.tail         = (uint32_t)offsetof(hl_uring_rings_hdr_t, sq_tail);
++    params.sq_off.ring_mask    = (uint32_t)offsetof(hl_uring_rings_hdr_t, sq_ring_mask);
++    params.sq_off.ring_entries = (uint32_t)offsetof(hl_uring_rings_hdr_t, sq_ring_entries);
++    params.sq_off.flags        = (uint32_t)offsetof(hl_uring_rings_hdr_t, sq_flags);
++    params.sq_off.dropped      = (uint32_t)offsetof(hl_uring_rings_hdr_t, sq_dropped);
++    params.sq_off.array        = sq_array_off;
++    params.sq_off.resv1        = 0;
++    params.sq_off.user_addr    = 0;
++
++    params.cq_off.head         = (uint32_t)offsetof(hl_uring_rings_hdr_t, cq_head);
++    params.cq_off.tail         = (uint32_t)offsetof(hl_uring_rings_hdr_t, cq_tail);
++    params.cq_off.ring_mask    = (uint32_t)offsetof(hl_uring_rings_hdr_t, cq_ring_mask);
++    params.cq_off.ring_entries = (uint32_t)offsetof(hl_uring_rings_hdr_t, cq_ring_entries);
++    params.cq_off.overflow     = (uint32_t)offsetof(hl_uring_rings_hdr_t, cq_overflow);
++    params.cq_off.cqes         = cqes_off;
++    params.cq_off.flags        = (uint32_t)offsetof(hl_uring_rings_hdr_t, cq_flags);
++    params.cq_off.resv1        = 0;
++    params.cq_off.user_addr    = 0;
++
++    if (guest_write(g, params_gva, &params, sizeof(params)) < 0) {
++        hl_open_file_t fake = { .state = ctx };
++        uring_destroy(&fake);
++        return -LINUX_EFAULT;
++    }
++
++    if (params.flags & IORING_SETUP_SQPOLL) {
++        ctx->sq_thread_idle_ms = params.sq_thread_idle ? params.sq_thread_idle : 200U;
++        if (pthread_create(&ctx->sqpoll_tid, NULL, uring_sqpoll_loop, ctx) == 0) {
++            ctx->sqpoll_enabled = 1;
++        }
++    }
++
++    int host_poll_fd = fcntl(kq, F_DUPFD_CLOEXEC, 0);
++    if (host_poll_fd < 0) host_poll_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
++    hl_open_file_t *of = hl_open_file_create(FD_IO_URING, &uring_fd_ops, LINUX_O_RDWR, ctx);
++    if (!of) {
++        if (host_poll_fd >= 0) close(host_poll_fd);
++        hl_open_file_t fake = { .state = ctx };
++        uring_destroy(&fake);
++        return -LINUX_ENOMEM;
++    }
++    int gfd = hl_fd_install(of, host_poll_fd, LINUX_O_CLOEXEC);
++    if (gfd < 0) return -LINUX_EMFILE;
++    return gfd;
++}
++
++int64_t hl_io_uring_mmap(guest_t *g, int fd, uint64_t addr, uint64_t length,
++                         int prot, int flags, int64_t offset) {
++    if (fd < 0 || fd >= FD_TABLE_SIZE) return INT64_MIN;
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned(fd, &ref) < 0) return INT64_MIN;
++    if (!ref.of || ref.of->kind != FD_IO_URING || !ref.of->state) {
++        hl_fd_put(&ref);
++        return INT64_MIN;
++    }
++    hl_uring_ctx_t *ctx = (hl_uring_ctx_t *)ref.of->state;
++    int backing_fd = -1;
++    size_t backing_sz = 0;
++    if ((uint64_t)offset == IORING_OFF_SQ_RING || (uint64_t)offset == IORING_OFF_CQ_RING) {
++        backing_fd = ctx->rings_fd;
++        backing_sz = ctx->rings_size;
++    } else if ((uint64_t)offset == IORING_OFF_SQES) {
++        backing_fd = ctx->sqes_fd;
++        backing_sz = ctx->sqes_size;
++    } else {
++        hl_fd_put(&ref);
++        return -LINUX_EINVAL;
++    }
++    if (length == 0 || length > backing_sz) {
++        /* Allow page-rounded up to backing_sz. */
++        if (length == 0 || ((length + 4095ULL) & ~4095ULL) > backing_sz) {
++            hl_fd_put(&ref);
++            return -LINUX_EINVAL;
++        }
++    }
++    size_t map_len = (size_t)((length + 4095ULL) & ~4095ULL);
++    int dup_fd = fcntl(backing_fd, F_DUPFD_CLOEXEC, 0);
++    hl_fd_put(&ref);
++    if (dup_fd < 0) return linux_errno();
++
++    hl_open_file_t *tmp_of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file, LINUX_O_RDWR, NULL);
++    hl_descriptor_t *tmp_desc = NULL;
++    int tmp_gfd = tmp_of ? hl_fd_install_retained(tmp_of, dup_fd, LINUX_O_CLOEXEC, &tmp_desc) : -1;
++    if (tmp_gfd < 0) {
++        if (!tmp_of) close(dup_fd);
++        return -LINUX_EMFILE;
++    }
++    int eff_prot = (prot & (LINUX_PROT_READ | LINUX_PROT_WRITE))
++        ? (prot & (LINUX_PROT_READ | LINUX_PROT_WRITE))
++        : (LINUX_PROT_READ | LINUX_PROT_WRITE);
++    int64_t gva = hl_wc_mmap(
++        g, addr, map_len, eff_prot,
++        LINUX_MAP_SHARED | (flags & (LINUX_MAP_FIXED | LINUX_MAP_FIXED_NOREPLACE)),
++        tmp_gfd, 0);
++    hl_fd_detached_t detached = {0};
++    if (hl_fd_remove_exact(tmp_gfd, tmp_desc, &detached) == 0)
++        hl_fd_detached_finish(&detached);
++    if (tmp_desc) hl_descriptor_release(tmp_desc);
++    return gva;
++}
++
++int64_t sys_io_uring_enter(guest_t *g, uint32_t fd, uint32_t to_submit,
++                           uint32_t min_complete, uint32_t flags,
++                           uint64_t argp_gva, uint64_t argsz) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned((int)fd, &ref) < 0) return -LINUX_EBADF;
++    if (!ref.of || ref.of->kind != FD_IO_URING || !ref.of->state) {
++        hl_fd_put(&ref);
++        return -LINUX_EBADF;
++    }
++    hl_uring_ctx_t *ctx = (hl_uring_ctx_t *)ref.of->state;
++
++    if (ctx->sqpoll_enabled && (flags & IORING_ENTER_SQ_WAKEUP)) {
++        pthread_mutex_lock(&ctx->lock);
++        pthread_cond_signal(&ctx->sqpoll_cv);
++        pthread_mutex_unlock(&ctx->lock);
++    }
++
++    uint32_t submitted = 0;
++    if (to_submit > 0 && !ctx->sqpoll_enabled) {
++        submitted = uring_drain_sq(ctx, to_submit);
++    } else if (ctx->sqpoll_enabled) {
++        submitted = to_submit;
++    }
++
++    if (flags & IORING_ENTER_GETEVENTS) {
++        uint64_t deadline_ns = 0;
++        if ((flags & IORING_ENTER_EXT_ARG) && argp_gva != 0 &&
++            argsz >= sizeof(linux_io_uring_getevents_arg_t)) {
++            linux_io_uring_getevents_arg_t earg;
++            if (guest_read(g, argp_gva, &earg, sizeof(earg)) == 0 && earg.ts != 0) {
++                linux_timespec_t ts;
++                if (guest_read(g, earg.ts, &ts, sizeof(ts)) == 0 &&
++                    ts.tv_sec >= 0 && ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000LL) {
++                    deadline_ns = mono_ns() +
++                        (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++                }
++            }
++        }
++        /* Reap any immediately ready events first. */
++        uring_poll_kqueue_and_timeouts(ctx, 0);
++        while (uring_cq_ready(ctx) < min_complete && !atomic_load(&ctx->closing)) {
++            int wait_ms = -1;
++            if (deadline_ns != 0) {
++                uint64_t now = mono_ns();
++                if (now >= deadline_ns) {
++                    hl_fd_put(&ref);
++                    return submitted > 0 ? (int64_t)submitted : -LINUX_ETIME_VAL;
++                }
++                uint64_t rem = (deadline_ns - now + 999999ULL) / 1000000ULL;
++                wait_ms = (int)(rem > (uint64_t)INT_MAX ? (uint64_t)INT_MAX : rem);
++            }
++            uring_poll_kqueue_and_timeouts(ctx, wait_ms);
++        }
++    }
++
++    hl_fd_put(&ref);
++    return (int64_t)submitted;
++}
++
++int64_t sys_io_uring_register(guest_t *g, uint32_t fd, uint32_t opcode,
++                              uint64_t arg_gva, uint32_t nr_args) {
++    hl_fd_ref_t ref;
++    if (hl_fd_get_pinned((int)fd, &ref) < 0) return -LINUX_EBADF;
++    if (!ref.of || ref.of->kind != FD_IO_URING || !ref.of->state) {
++        hl_fd_put(&ref);
++        return -LINUX_EBADF;
++    }
++    hl_uring_ctx_t *ctx = (hl_uring_ctx_t *)ref.of->state;
++    int64_t rc = 0;
++
++    pthread_mutex_lock(&ctx->lock);
++    switch (opcode) {
++    case IORING_REGISTER_BUFFERS: {
++        if (nr_args == 0 || nr_args > HL_URING_MAX_FIXED_BUFS) {
++            rc = -LINUX_EINVAL;
++            break;
++        }
++        if (guest_read(g, arg_gva, ctx->fixed_bufs,
++                       (size_t)nr_args * sizeof(linux_iovec_t)) < 0) {
++            rc = -LINUX_EFAULT;
++            break;
++        }
++        ctx->nr_fixed_bufs = nr_args;
++        break;
++    }
++    case IORING_UNREGISTER_BUFFERS:
++        ctx->nr_fixed_bufs = 0;
++        break;
++
++    case IORING_REGISTER_FILES:
++    case IORING_REGISTER_FILES2: {
++        if (nr_args == 0 || nr_args > HL_URING_MAX_FIXED_FILES) {
++            rc = -LINUX_EINVAL;
++            break;
++        }
++        if (guest_read(g, arg_gva, ctx->fixed_files,
++                       (size_t)nr_args * sizeof(int32_t)) < 0) {
++            rc = -LINUX_EFAULT;
++            break;
++        }
++        ctx->nr_fixed_files = nr_args;
++        break;
++    }
++    case IORING_UNREGISTER_FILES:
++        ctx->nr_fixed_files = 0;
++        break;
++
++    case IORING_REGISTER_FILES_UPDATE:
++    case IORING_REGISTER_FILES_UPDATE2: {
++        linux_io_uring_files_update_t upd;
++        if (guest_read(g, arg_gva, &upd, sizeof(upd)) < 0) {
++            rc = -LINUX_EFAULT;
++            break;
++        }
++        if (upd.offset >= ctx->nr_fixed_files ||
++            nr_args > ctx->nr_fixed_files - upd.offset) {
++            rc = -LINUX_EINVAL;
++            break;
++        }
++        if (guest_read(g, upd.fds, ctx->fixed_files + upd.offset,
++                       (size_t)nr_args * sizeof(int32_t)) < 0) {
++            rc = -LINUX_EFAULT;
++            break;
++        }
++        rc = (int64_t)nr_args;
++        break;
++    }
++    case IORING_REGISTER_EVENTFD:
++    case IORING_REGISTER_EVENTFD_ASYNC: {
++        int32_t efd = -1;
++        if (guest_read(g, arg_gva, &efd, sizeof(efd)) < 0) {
++            rc = -LINUX_EFAULT;
++            break;
++        }
++        ctx->eventfd_guest = efd;
++        break;
++    }
++    case IORING_UNREGISTER_EVENTFD:
++        ctx->eventfd_guest = -1;
++        break;
++
++    case IORING_REGISTER_PROBE: {
++        if (nr_args > 256U) { rc = -LINUX_EINVAL; break; }
++        linux_io_uring_probe_hdr_t phdr;
++        memset(&phdr, 0, sizeof(phdr));
++        phdr.last_op = IORING_OP_URING_CMD;
++        phdr.ops_len = (uint8_t)(nr_args > IORING_OP_LAST_SUPPORTED ? IORING_OP_LAST_SUPPORTED : nr_args);
++        if (guest_write(g, arg_gva, &phdr, sizeof(phdr)) < 0) {
++            rc = -LINUX_EFAULT;
++            break;
++        }
++        for (uint32_t i = 0; i < phdr.ops_len; i++) {
++            linux_io_uring_probe_op_t op_entry;
++            memset(&op_entry, 0, sizeof(op_entry));
++            op_entry.op = (uint8_t)i;
++            switch (i) {
++            case IORING_OP_NOP:
++            case IORING_OP_READV:
++            case IORING_OP_WRITEV:
++            case IORING_OP_FSYNC:
++            case IORING_OP_READ_FIXED:
++            case IORING_OP_WRITE_FIXED:
++            case IORING_OP_POLL_ADD:
++            case IORING_OP_POLL_REMOVE:
++            case IORING_OP_TIMEOUT:
++            case IORING_OP_TIMEOUT_REMOVE:
++            case IORING_OP_OPENAT:
++            case IORING_OP_CLOSE:
++            case IORING_OP_STATX:
++            case IORING_OP_READ:
++            case IORING_OP_WRITE:
++            case IORING_OP_URING_CMD:
++                op_entry.flags = IO_URING_OP_SUPPORTED;
++                break;
++            default:
++                op_entry.flags = 0;
++                break;
++            }
++            if (guest_write(g, arg_gva + sizeof(phdr) + i * sizeof(op_entry),
++                            &op_entry, sizeof(op_entry)) < 0) {
++                rc = -LINUX_EFAULT;
++                break;
++            }
++        }
++        break;
++    }
++    case IORING_REGISTER_IOWQ_MAX_WORKERS:
++    case IORING_REGISTER_RING_FDS:
++    case IORING_UNREGISTER_RING_FDS:
++        rc = 0;
++        break;
++    default:
++        rc = -LINUX_EINVAL;
++        break;
++    }
++    pthread_mutex_unlock(&ctx->lock);
++    hl_fd_put(&ref);
++    return rc;
++}
+diff -ruN a/src/hl_fuse_uring.h b/src/hl_fuse_uring.h
+--- a/src/hl_fuse_uring.h	1970-01-01 01:00:00.000000000 +0100
++++ b/src/hl_fuse_uring.h	2026-12-24 09:32:46.741456907 +0100
+@@ -0,0 +1,58 @@
++/* hl_fuse_uring.h — Unified Linux FUSE 7.45-7.48 (`/dev/fuse` + VFS routing)
++ * and Linux `io_uring` (syscalls 425/426/427 + `FUSE_OVER_IO_URING`) for `hl`.
++ */
++#ifndef HL_FUSE_URING_H
++#define HL_FUSE_URING_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <sys/stat.h>
++
++#include "guest.h"
++#include "fd_object.h"
++
++/* ---------- Device registration ---------- */
++void hl_fuse_devices_register(void);
++
++/* ---------- FUSE mount / umount2 ---------- */
++/* Returns INT64_MIN if fstype is not "fuse" / "fuse.*" or target is not a FUSE mount. */
++int64_t hl_fuse_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
++                      uint64_t fstype_gva, uint64_t flags, uint64_t data_gva);
++int64_t hl_fuse_umount2(guest_t *g, uint64_t dst_gva, int flags);
++
++/* ---------- FUSE VFS interception hooks ---------- */
++/* Return INT64_MIN when path/fd does not belong to an active FUSE mount. */
++int64_t hl_fuse_openat(int dirfd, const char *path, int linux_flags, int mode);
++/* Returns 0 on hit, -1 on error (setting host errno), -2 if not a FUSE mount. */
++int hl_fuse_stat(const char *path, int follow_symlinks, struct stat *st);
++/* Returns 1 if guest_fd is an open FUSE file/dir (filling st), 0 otherwise. */
++int hl_fuse_fstat_meta(int guest_fd, struct stat *st);
++int64_t hl_fuse_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count);
++int64_t hl_fuse_lseek(int fd, int64_t offset, int whence);
++int64_t hl_fuse_pread64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count, int64_t offset);
++int64_t hl_fuse_pwrite64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count, int64_t offset);
++int64_t hl_fuse_fsync(int fd, int datasync);
++int64_t hl_fuse_mkdir(const char *path, int mode);
++int64_t hl_fuse_unlink(const char *path, int flags);
++int64_t hl_fuse_rename(const char *oldpath, const char *newpath, int flags);
++int64_t hl_fuse_symlink(const char *target, const char *linkpath);
++/* Returns link length >= 0, -1 on error (with host errno), or -2 if not a FUSE mount. */
++int hl_fuse_readlink(const char *path, char *buf, size_t bufsiz);
++int64_t hl_fuse_ftruncate(int fd, int64_t length);
++int64_t hl_fuse_truncate(const char *path, int64_t length);
++/* Returns 1 if FUSE mount (filling *fs_type_out with FUSE_SUPER_MAGIC), 0 otherwise. */
++int hl_fuse_statfs(const char *path, uint64_t *fs_type_out);
++int hl_fuse_fstatfs(int guest_fd, uint64_t *fs_type_out);
++
++/* ---------- Linux io_uring (425 / 426 / 427) + mmap ---------- */
++int64_t sys_io_uring_setup(guest_t *g, uint32_t entries, uint64_t params_gva);
++int64_t sys_io_uring_enter(guest_t *g, uint32_t fd, uint32_t to_submit,
++                           uint32_t min_complete, uint32_t flags,
++                           uint64_t argp_gva, uint64_t argsz);
++int64_t sys_io_uring_register(guest_t *g, uint32_t fd, uint32_t opcode,
++                              uint64_t arg_gva, uint32_t nr_args);
++/* Returns INT64_MIN if fd is not an io_uring fd. */
++int64_t hl_io_uring_mmap(guest_t *g, int fd, uint64_t addr, uint64_t length,
++                         int prot, int flags, int64_t offset);
++
++#endif /* HL_FUSE_URING_H */
+diff -ruN a/src/syscall.c b/src/syscall.c
+--- a/src/syscall.c	2026-12-24 09:22:50.631617235 +0100
++++ b/src/syscall.c	2026-12-24 09:33:43.174096978 +0100
+@@ -20,6 +20,7 @@
+ #include "syscall.h"
+ #include "hl_ns.h"
+ #include "hl_container.h"
++#include "hl_fuse_uring.h"
+ #include "hl_drm.h"
+ #include "tango32.h"
+ #include "syscall_internal.h"
+@@ -1261,6 +1262,8 @@
+         if (bm != INT64_MIN) return bm;
+         int64_t dm = hl_wc_drm_mmap(g, fd, addr, length, prot, flags, offset);
+         if (dm != INT64_MIN) return dm;
++        int64_t um = hl_io_uring_mmap(g, fd, addr, length, prot, flags, offset);
++        if (um != INT64_MIN) return um;
+     }
+     if (!is_anon && (flags & LINUX_MAP_SHARED)) {
+         int64_t sr = hl_wc_mmap(g, addr, length, prot, flags, fd, offset);
+@@ -2046,6 +2049,9 @@
+ 
+     hl_ns_fs_sync();
+     if (x8 == SYS_mount || x8 == SYS_umount2) {
++        result = x8 == SYS_mount ? hl_fuse_mount(g, x0, x1, x2, x3, x4)
++                                 : hl_fuse_umount2(g, x0, (int)x1);
++        if (result != INT64_MIN) goto seccomp_denied;
+         result = x8 == SYS_mount ? hl_ns_mount(g, x0, x1, x3, 0)
+                                  : hl_ns_mount(g, 0, x0, x1, 1);
+         if (result != INT64_MIN) goto seccomp_denied;
+@@ -2502,10 +2508,24 @@
+         result = sys_bpf_device(g, (uint32_t)x0, x1, (uint32_t)x2);
+         break;
+     case SYS_mount:
+-        result = hl_container_mount(g, x0, x1, x2, x3, x4);
++        result = hl_fuse_mount(g, x0, x1, x2, x3, x4);
++        if (result == INT64_MIN)
++            result = hl_container_mount(g, x0, x1, x2, x3, x4);
+         break;
+     case SYS_umount2:
+-        result = hl_container_umount2(g, x0, (int)x1);
++        result = hl_fuse_umount2(g, x0, (int)x1);
++        if (result == INT64_MIN)
++            result = hl_container_umount2(g, x0, (int)x1);
++        break;
++    case SYS_io_uring_setup:
++        result = sys_io_uring_setup(g, (uint32_t)x0, x1);
++        break;
++    case SYS_io_uring_enter:
++        result = sys_io_uring_enter(g, (uint32_t)x0, (uint32_t)x1, (uint32_t)x2,
++                                    (uint32_t)x3, x4, x5);
++        break;
++    case SYS_io_uring_register:
++        result = sys_io_uring_register(g, (uint32_t)x0, (uint32_t)x1, x2, (uint32_t)x3);
+         break;
+     case SYS_pivot_root: {
+         char new_root[LINUX_PATH_MAX], put_old[LINUX_PATH_MAX];
+@@ -2988,6 +3008,8 @@
+         break;
+     case SYS_fsync:
+     case SYS_fdatasync: {
++        int64_t fuse_sync = hl_fuse_fsync((int)x0, x8 == SYS_fdatasync);
++        if (fuse_sync != INT64_MIN) { result = fuse_sync; break; }
+         /* macOS has no fdatasync; fsync is the closest equivalent.
+          * Linux returns EINVAL for non-syncable special files (pipes, FIFOs,
+          * sockets, character devices, eventfd/signalfd/timerfd/epoll/inotify). */
+diff -ruN a/src/syscall_fs.c b/src/syscall_fs.c
+--- a/src/syscall_fs.c	2026-12-24 09:22:50.632169581 +0100
++++ b/src/syscall_fs.c	2026-12-24 09:34:10.083413384 +0100
+@@ -34,6 +34,7 @@
+ #include "vfs.h"
+ #include "hl_ns.h"
+ #include "hl_container.h"
++#include "hl_fuse_uring.h"
+ #include "device.h"
+ #include "audio_oss.h"  /* hl_oss_fd_stat_meta */
+ #include "trace.h"
+@@ -1335,6 +1336,8 @@
+         (!strcmp(eff, "/proc/filesystems") ||
+          (proc_sys_file(eff) && strcmp(eff, "/proc/sys/kernel/random/boot_id")));
+     if (!confined && !prefer_proc && !proc_is_self_exe(eff)) {
++        int64_t fuse_fd = hl_fuse_openat(dirfd, eff, linux_flags, mode);
++        if (fuse_fd != INT64_MIN) return fuse_fd;
+         int64_t ct_fd = hl_container_open(eff, linux_flags);
+         if (ct_fd != INT64_MIN) {
+             if (ct_fd >= 0) {
+@@ -1878,9 +1881,11 @@
+             mac_st.st_rdev = (dev_t)rdev;
+             mac_st.st_nlink = 1;
+         } else {
+-            /* Try container + /proc interception first (macOS has no /proc or cgroupfs) */
+-            int intercepted = confined || proc_is_self_exe(eff) || proc_sys_dir(eff) ||
+-                proc_net_sysctl(eff) ? -2 : hl_container_stat(eff, &mac_st);
++            /* Try FUSE + container + /proc interception first (macOS has no /proc or cgroupfs) */
++            int intercepted = confined ? -2 : hl_fuse_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
++            if (intercepted == -2)
++                intercepted = confined || proc_is_self_exe(eff) || proc_sys_dir(eff) ||
++                    proc_net_sysctl(eff) ? -2 : hl_container_stat(eff, &mac_st);
+             if (intercepted == -2 && !confined)
+                 intercepted = hl_ns_proc_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
+             if (intercepted == -2 && !confined)
+@@ -1991,7 +1996,8 @@
+         return -LINUX_EFAULT;
+ 
+     uint64_t ct_fstype = 0;
+-    int has_ct_fstype = hl_vfs_emulates(path) && hl_container_statfs(path, &ct_fstype);
++    int has_ct_fstype = hl_fuse_statfs(path, &ct_fstype) ||
++        (hl_vfs_emulates(path) && hl_container_statfs(path, &ct_fstype));
+     if (!has_ct_fstype && hl_vfs_emulates(path) &&
+         (is_dev_pts_dir(path) ||
+          (strncmp(path, "/dev/pts/", 9) == 0 && path[9] >= '0' && path[9] <= '9'))) {
+@@ -2063,7 +2069,7 @@
+         return 0;
+     }
+ 
+-    int has_ct_fstype = hl_container_fstatfs(fd, &ct_fstype);
++    int has_ct_fstype = hl_fuse_fstatfs(fd, &ct_fstype) || hl_container_fstatfs(fd, &ct_fstype);
+ 
+     FS_FD_SCOPE;
+     int host_fd = fs_fd_pin(&fd_scope, fd);
+@@ -2190,6 +2196,8 @@
+     /* AT_EMPTY_PATH with empty path: stat the fd itself (fstat).
+      * macOS fstatat() doesn't support AT_EMPTY_PATH. */
+     if ((flags & LINUX_AT_EMPTY_PATH) && path[0] == '\0') {
++        if (hl_fuse_fstat_meta(dirfd, &mac_st))
++            goto statx_have_stat;
+         if (hl_container_fstat_meta(dirfd, &mac_st)) {
+             if (S_ISCHR(mac_st.st_mode))
+                 mac_st.st_rdev = host_chrdev_number(mac_st.st_rdev);
+@@ -2254,8 +2262,10 @@
+             goto statx_have_stat;
+         }
+         if (!confined) {
+-            int pi = proc_is_self_exe(eff) || proc_sys_dir(eff) ||
+-                proc_net_sysctl(eff) ? -2 : hl_container_stat(eff, &mac_st);
++            int pi = hl_fuse_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
++            if (pi == -2)
++                pi = proc_is_self_exe(eff) || proc_sys_dir(eff) ||
++                    proc_net_sysctl(eff) ? -2 : hl_container_stat(eff, &mac_st);
+             if (pi == -2) pi = hl_ns_proc_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
+             if (pi == -2) pi = proc_intercept_stat(eff, !(flags & LINUX_AT_SYMLINK_NOFOLLOW), &mac_st);
+             if (pi == -1) return linux_errno();
+@@ -2848,6 +2858,8 @@
+ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     if (fd < 0 || fd >= FD_TABLE_SIZE) return -LINUX_EBADF;
+     if (fd_table[fd].type == FD_CLOSED) return -LINUX_EBADF;
++    int64_t fuse_gd = hl_fuse_getdents64(g, fd, buf_gva, count);
++    if (fuse_gd != INT64_MIN) return fuse_gd;
+     int64_t ct_gd = hl_container_getdents64(g, fd, buf_gva, count);
+     if (ct_gd != INT64_MIN) return ct_gd;
+ 
+@@ -3074,6 +3086,8 @@
+     }
+ 
+     {
++        int64_t fuse_ls = hl_fuse_lseek(fd, offset, whence);
++        if (fuse_ls != INT64_MIN) return fuse_ls;
+         int64_t ct_ls = hl_container_lseek_dir(fd, offset, whence);
+         if (ct_ls != INT64_MIN) return ct_ls;
+     }
+@@ -3120,7 +3134,9 @@
+     int rl_confined = !emulate_at(dirfd, path);
+     const char *eff_rl = (!rl_confined && hl_container_resolve_dirfd(dirfd, path, ct_rlpath, sizeof(ct_rlpath)))
+                        ? ct_rlpath : path;
+-    int intercepted = rl_confined || proc_is_self_exe(eff_rl) ? -2 : hl_container_readlink(eff_rl, link, sizeof(link));
++    int intercepted = rl_confined ? -2 : hl_fuse_readlink(eff_rl, link, sizeof(link));
++    if (intercepted == -2)
++        intercepted = rl_confined || proc_is_self_exe(eff_rl) ? -2 : hl_container_readlink(eff_rl, link, sizeof(link));
+     if (intercepted == -2 && !rl_confined)
+         intercepted = proc_intercept_readlink(eff_rl, link, sizeof(link));
+     if (intercepted >= 0) {
+@@ -3186,6 +3202,8 @@
+ 
+     char ct_rmpath[LINUX_PATH_MAX];
+     const char *eff_rm = hl_container_resolve_dirfd(dirfd, path, ct_rmpath, sizeof(ct_rmpath)) ? ct_rmpath : path;
++    int64_t fuse_rm = hl_fuse_unlink(eff_rm, flags);
++    if (fuse_rm != INT64_MIN) return fuse_rm;
+     int64_t ct_rm = hl_vfs_emulates(eff_rm) ? hl_container_rmdir(eff_rm, flags) : INT64_MIN;
+     if (ct_rm != INT64_MIN) return ct_rm;
+     int64_t shared_rc = hl_wc_shm_unlink(path, flags);
+@@ -3231,6 +3249,8 @@
+         return -LINUX_EFAULT;
+     char ct_mkpath[LINUX_PATH_MAX];
+     const char *eff_mk = hl_container_resolve_dirfd(dirfd, path, ct_mkpath, sizeof(ct_mkpath)) ? ct_mkpath : path;
++    int64_t fuse_mk = hl_fuse_mkdir(eff_mk, mode);
++    if (fuse_mk != INT64_MIN) return fuse_mk;
+     int64_t ct_mk = hl_vfs_emulates(eff_mk) ? hl_container_mkdir(eff_mk) : INT64_MIN;
+     if (ct_mk != INT64_MIN) return ct_mk;
+ 
+@@ -3310,6 +3330,10 @@
+         return -LINUX_EFAULT;
+     if (guest_read_str(g, newpath_gva, newpath, sizeof(newpath)) < 0)
+         return -LINUX_EFAULT;
++    {
++        int64_t fuse_rn = hl_fuse_rename(oldpath, newpath, flags);
++        if (fuse_rn != INT64_MIN) return fuse_rn;
++    }
+ 
+     char oldhost[LINUX_PATH_MAX], newhost[LINUX_PATH_MAX];
+     const char *oh = oldpath, *nh = newpath;
+@@ -3430,6 +3454,10 @@
+         return -LINUX_EFAULT;
+     if (guest_read_str(g, linkpath_gva, linkpath, sizeof(linkpath)) < 0)
+         return -LINUX_EFAULT;
++    {
++        int64_t fuse_sl = hl_fuse_symlink(target, linkpath);
++        if (fuse_sl != INT64_MIN) return fuse_sl;
++    }
+ 
+     char hostbuf[LINUX_PATH_MAX];
+     const char *host_link = NULL;
+@@ -3564,7 +3592,8 @@
+     int proc_rc = confined ? -2 : proc_intercept_stat(eff_acc, 1, &dummy_st);
+     if (proc_rc == -1) return linux_errno();
+     if (proc_rc == 0 && !proc_is_self_exe(eff_acc) && !proc_net_sysctl(eff_acc)) return 0;
+-    if (proc_rc == 0 || (!confined && hl_container_stat(eff_acc, &dummy_st) == 0)) {
++    if (proc_rc == 0 || (!confined && hl_fuse_stat(eff_acc, 1, &dummy_st) == 0) ||
++        (!confined && hl_container_stat(eff_acc, &dummy_st) == 0)) {
+         if (mode == F_OK) return 0;
+         if ((mode & R_OK) && !(dummy_st.st_mode & 0444)) return -LINUX_EACCES;
+         if ((mode & W_OK) && !(dummy_st.st_mode & 0222)) return -LINUX_EACCES;
+@@ -3629,6 +3658,8 @@
+ /* ---------- truncate ---------- */
+ 
+ int64_t sys_ftruncate(int fd, int64_t length) {
++    int64_t fuse_ft = hl_fuse_ftruncate(fd, length);
++    if (fuse_ft != INT64_MIN) return fuse_ft;
+     hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     if (hl_fd_get_pinned(fd, &io_ref) < 0 || io_ref.host_fd < 0) return -LINUX_EBADF;
+     int host_fd = io_ref.host_fd;
+@@ -3641,6 +3672,10 @@
+     char path[LINUX_PATH_MAX];
+     if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
+         return -LINUX_EFAULT;
++    {
++        int64_t fuse_tr = hl_fuse_truncate(path, length);
++        if (fuse_tr != INT64_MIN) return fuse_tr;
++    }
+ 
+     char hostbuf[LINUX_PATH_MAX];
+     const char *trunc_path = NULL;
+diff -ruN a/src/syscall.h b/src/syscall.h
+--- a/src/syscall.h	2026-12-24 09:22:50.631594364 +0100
++++ b/src/syscall.h	2026-12-24 09:33:43.158096790 +0100
+@@ -218,6 +218,9 @@
+ #define SYS_eventfd2        19
+ #define SYS_signalfd4       74
+ #define SYS_rt_tgsigqueueinfo 240
++#define SYS_io_uring_setup    425
++#define SYS_io_uring_enter    426
++#define SYS_io_uring_register 427
+ #define SYS_clone3          435
+ #define SYS_close_range     436
+ #define SYS_fchmodat2       452
+diff -ruN a/src/syscall_io.c b/src/syscall_io.c
+--- a/src/syscall_io.c	2026-12-24 09:22:50.632093070 +0100
++++ b/src/syscall_io.c	2026-12-24 09:34:01.044307419 +0100
+@@ -1,6 +1,7 @@
+ #include "hl_guest_iov.h"
+ #include "hl_seqpacket.h"
+ #include "hl_container.h"
++#include "hl_fuse_uring.h"
+ #include "hl_shared.h"
+ /* syscall_io.c — Core I/O syscall handlers for hl
+  *
+@@ -497,6 +498,8 @@
+ 
+ int64_t sys_pread64(guest_t *g, int fd, uint64_t buf_gva,
+                     uint64_t count, int64_t offset) {
++    int64_t fuse_pr = hl_fuse_pread64(g, fd, buf_gva, count, offset);
++    if (fuse_pr != INT64_MIN) return fuse_pr;
+     HL_WC_ACCESS_SCOPE;
+     hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
+@@ -532,6 +535,8 @@
+ 
+ int64_t sys_pwrite64(guest_t *g, int fd, uint64_t buf_gva,
+                      uint64_t count, int64_t offset) {
++    int64_t fuse_pw = hl_fuse_pwrite64(g, fd, buf_gva, count, offset);
++    if (fuse_pw != INT64_MIN) return fuse_pw;
+     HL_WC_ACCESS_SCOPE;
+     hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     if (hl_fd_get_pinned(fd, &io_ref) < 0 || io_ref.host_fd < 0) return -LINUX_EBADF;
+@@ -609,6 +614,11 @@
+     if (!record_socket) {
+         hl_fd_ref_t ref;
+         if (hl_fd_get(fd, &ref) == 0) {
++            if (ref.of && ref.of->ops && ref.of->ops->readv) {
++                int64_t r = ref.of->ops->readv(ref.of, ref.host_fd, g, iov_gva, iovcnt);
++                hl_fd_put(&ref);
++                return r;
++            }
+             if (ref.of && ref.of->ops && ref.of->ops->read) {
+                 int64_t total = 0;
+                 for (int i = 0; i < iovcnt; i++) {
+@@ -753,6 +763,11 @@
+     if (!record_socket) {
+         hl_fd_ref_t ref;
+         if (hl_fd_get(fd, &ref) == 0) {
++            if (ref.of && ref.of->ops && ref.of->ops->writev) {
++                int64_t r = ref.of->ops->writev(ref.of, ref.host_fd, g, iov_gva, iovcnt);
++                hl_fd_put(&ref);
++                return r;
++            }
+             if (ref.of && ref.of->ops && ref.of->ops->write) {
+                 int64_t total = 0;
+                 for (int i = 0; i < iovcnt; i++) {

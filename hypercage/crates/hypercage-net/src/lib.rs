@@ -1,0 +1,60 @@
+//! Unified 100% pure-Rust userspace virtual networking and firewall engine for
+//! HyperCage (Linux `/dev/kvm`) and HyperLinux (macOS `Hypervisor.framework`).
+//!
+//! Virtual interfaces (`lo`, `eth0`, `veth`, `VirtBridge`), virtual network
+//! namespaces (`VirtNetNs`), L2/L3 packet switching (`VirtSwitch`), and virtual
+//! TCP/UDP socket channels (`VirtSocketRouter`) run completely inside userspace
+//! Rust without touching the host kernel network stack. Traffic crosses to a
+//! host OS socket or device only when `FirewallPolicy` returns
+//! `HostForwardDecision::Forward`.
+
+#![forbid(unsafe_code)]
+
+pub mod errno;
+pub mod firewall;
+pub mod iface;
+pub mod socket_broker;
+pub mod switch;
+
+pub use firewall::{
+    Action, Direction, FirewallPolicy, FirewallRule, HostForwardDecision, NatRule, PacketMeta,
+    PortRange, Protocol,
+};
+pub use iface::{
+    IfaceKind, IfaceStats, IpCidr, Ipv4AddrEntry, Ipv6AddrEntry, LinkState, MacAddr, NetNsId,
+    ProcSocketEntry, ProcSocketState, RouteEntry, VirtBridge, VirtIface, VirtNetNs,
+    INITIAL_NET_NS_ID,
+};
+pub use socket_broker::{
+    DenyHostGateway, HostForwardContext, HostGatewayCall, HostNetGateway, HostSocketHandle,
+    RecordingHostGateway, ShutdownHow, SockDomain, SockType, StdHostNetGateway, VirtDatagram,
+    VirtSockId, VirtSocketRouter, VirtStream,
+};
+pub use switch::{
+    AuditCounters, DeliveredPacket, Packet, PacketPayload, RouteOutcome, VirtSwitch,
+    VirtualRouteTarget,
+};
+
+/// Active host OS platform identifier for `#[cfg(target_os)]` bridge alignment.
+#[cfg(target_os = "linux")]
+pub const HOST_PLATFORM: &str = "linux";
+
+/// Active host OS platform identifier for `#[cfg(target_os)]` bridge alignment.
+#[cfg(target_os = "macos")]
+pub const HOST_PLATFORM: &str = "macos";
+
+/// Active host OS platform identifier for other targets.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const HOST_PLATFORM: &str = "other";
+
+/// Default host egress device label used by transparent host forwarding rules.
+#[cfg(target_os = "linux")]
+pub const DEFAULT_HOST_DEVICE: &str = "host-linux-socket";
+
+/// Default host egress device label used by transparent host forwarding rules.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_HOST_DEVICE: &str = "host-darwin-socket";
+
+/// Default host egress device label on other targets.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const DEFAULT_HOST_DEVICE: &str = "host-socket";

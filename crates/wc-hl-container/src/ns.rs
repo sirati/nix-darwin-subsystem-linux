@@ -40,6 +40,7 @@ pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SYS_CHROOT: u32 = 18;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_SYS_RESOURCE: u32 = 24;
 pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_FULL: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
 pub const OVERFLOW_ID: u32 = 65534;
@@ -349,6 +350,8 @@ pub struct ProcessEntry {
     pub seccomp_filters: u32,
     pub host_exec_caps: u64,
     pub is_native_child: bool,
+    pub oom_score_adj: i16,
+    pub oom_score_adj_min: i16,
 }
 
 /// Complete per-container kernel simulation state owned by `wc-hl-manager`.
@@ -465,44 +468,61 @@ impl ContainerState {
             return Ok((existing_vpid, Vec::new()));
         }
         let vpid = self.alloc_vpid();
-        let (vppid, pgid, sid, mut ns, caps, nnp, smode, sfilt, host_exec_caps, cgroup_path, vcred) =
-            if let Some(ppid) = parent_vpid {
-                let p = self.procs.get(&ppid).ok_or(-libc::ESRCH)?.clone();
-                let mut child_ns = p.ns;
-                child_ns.pid = child_ns.pid_for_children;
-                let effective_ppid = if (clone_flags & CLONE_PARENT) != 0 {
-                    p.vppid
-                } else {
-                    ppid
-                };
-                (
-                    effective_ppid,
-                    p.pgid,
-                    p.sid,
-                    child_ns,
-                    p.caps,
-                    p.no_new_privs,
-                    p.seccomp_mode,
-                    p.seccomp_filters,
-                    p.host_exec_caps,
-                    self.cgroups.cgroup_of_pid(ppid).to_string(),
-                    p.vcred,
-                )
+        let (
+            vppid,
+            pgid,
+            sid,
+            mut ns,
+            caps,
+            nnp,
+            smode,
+            sfilt,
+            host_exec_caps,
+            cgroup_path,
+            vcred,
+            oom_score_adj,
+            oom_score_adj_min,
+        ) = if let Some(ppid) = parent_vpid {
+            let p = self.procs.get(&ppid).ok_or(-libc::ESRCH)?.clone();
+            let mut child_ns = p.ns;
+            child_ns.pid = child_ns.pid_for_children;
+            let effective_ppid = if (clone_flags & CLONE_PARENT) != 0 {
+                p.vppid
             } else {
-                (
-                    0,
-                    vpid,
-                    vpid,
-                    self.initial_ns,
-                    Caps::full(),
-                    false,
-                    0,
-                    0,
-                    WC_HL_CAP_MACOS_EXEC,
-                    "/".to_string(),
-                    None,
-                )
+                ppid
             };
+            (
+                effective_ppid,
+                p.pgid,
+                p.sid,
+                child_ns,
+                p.caps,
+                p.no_new_privs,
+                p.seccomp_mode,
+                p.seccomp_filters,
+                p.host_exec_caps,
+                self.cgroups.cgroup_of_pid(ppid).to_string(),
+                p.vcred,
+                p.oom_score_adj,
+                p.oom_score_adj_min,
+            )
+        } else {
+            (
+                0,
+                vpid,
+                vpid,
+                self.initial_ns,
+                Caps::full(),
+                false,
+                0,
+                0,
+                WC_HL_CAP_MACOS_EXEC,
+                "/".to_string(),
+                None,
+                0,
+                0,
+            )
+        };
 
         if (clone_flags & CLONE_NEWNS_ANY) != 0 {
             self.apply_new_namespaces(&mut ns, clone_flags, true)?;
@@ -534,6 +554,8 @@ impl ContainerState {
             // Entering CLONE_NEWUSER never re-grants host-exec capability.
             host_exec_caps,
             is_native_child: false,
+            oom_score_adj,
+            oom_score_adj_min,
         };
 
         self.procs.insert(vpid, entry);
@@ -1062,6 +1084,9 @@ impl ContainerState {
             "sys/kernel/osrelease" => {
                 return Ok(b"6.12.0-waycompose\n".to_vec());
             }
+            "sys/kernel/tainted" => {
+                return Ok(b"0\n".to_vec());
+            }
             "sys/kernel/hostname" => {
                 let name = self
                     .procs
@@ -1199,7 +1224,7 @@ impl ContainerState {
             "environ" => Ok(b"container=waycompose\0PATH=/usr/bin:/bin\0".to_vec()),
             "loginuid" => Ok(b"4294967295\n".to_vec()),
             "sessionid" => Ok(b"4294967295\n".to_vec()),
-            "oom_score_adj" => Ok(b"0\n".to_vec()),
+            "oom_score_adj" => Ok(format!("{}\n", proc.oom_score_adj).into_bytes()),
             "sched" => Ok(format!("{} ({}, #threads: {})\n", proc.comm, tid, thread_count()).into_bytes()),
             "setgroups" => {
                 let denied = user_ns.is_some_and(|u| u.setgroups_denied);
@@ -1220,11 +1245,42 @@ impl ContainerState {
         } else {
             first.parse::<i32>().map_err(|_| -libc::ENOENT)?
         };
-        let user_ns_id = self.procs.get(&target_vpid).ok_or(-libc::ENOENT)?.ns.user;
+        let target_vpid = self.proc_tgid(target_vpid)?;
+        let rest = if let Some(after_task) = rest.strip_prefix("task/") {
+            let mut tparts = after_task.splitn(2, '/');
+            let tid: i32 = tparts.next().unwrap_or("").parse().map_err(|_| -libc::ENOENT)?;
+            if self.proc_tgid(tid)? != target_vpid {
+                return Err(-libc::ENOENT);
+            }
+            tparts.next().unwrap_or("")
+        } else {
+            rest
+        };
         let text = std::str::from_utf8(data).map_err(|_| -libc::EINVAL)?.trim();
+        if rest == "oom_score_adj" {
+            let val: i32 = text.parse().map_err(|_| -libc::EINVAL)?;
+            if !(-1000..=1000).contains(&val) {
+                return Err(-libc::EINVAL);
+            }
+            let val = val as i16;
+            let caller_tgid = self.proc_tgid(caller_vpid)?;
+            let caller = self.procs.get(&caller_tgid).ok_or(-libc::ESRCH)?;
+            let privileged = caller.caps.has_effective(CAP_SYS_RESOURCE)
+                && caller.vcred.is_none_or(|vc| vc.euid == 0);
+            let target = self.procs.get_mut(&target_vpid).ok_or(-libc::ENOENT)?;
+            if val < target.oom_score_adj_min && !privileged {
+                return Err(-libc::EACCES);
+            }
+            target.oom_score_adj = val;
+            if privileged {
+                target.oom_score_adj_min = val;
+            }
+            return Ok(());
+        }
+        let user_ns_id = self.procs.get(&target_vpid).ok_or(-libc::ENOENT)?.ns.user;
         let u = self.user_ns.get_mut(&user_ns_id).ok_or(-libc::ENOENT)?;
         match rest {
-            "oom_score_adj" | "loginuid" => Ok(()),
+            "loginuid" => Ok(()),
             "uid_map" => {
                 if u.uid_map.is_some() {
                     return Err(-libc::EPERM);
@@ -1762,5 +1818,90 @@ mod tests {
                 .unwrap()
                 .starts_with(&format!("{p2} (btop)"))
         );
+    }
+
+    #[test]
+    fn proc_oom_score_adj_persists_and_checks_privilege() {
+        let mut st = ContainerState::new("oom".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(2001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+
+        // Default value is 0.
+        assert_eq!(st.proc_read(p1, "/proc/self/oom_score_adj").unwrap(), b"0\n");
+        assert_eq!(
+            st.proc_read(p1, &format!("/proc/{p1}/oom_score_adj")).unwrap(),
+            b"0\n"
+        );
+
+        // Privileged process (CAP_SYS_RESOURCE + virtual root) can lower to -1000.
+        st.proc_write(p1, "/proc/self/oom_score_adj", b"-1000\n").unwrap();
+        assert_eq!(
+            st.proc_read(p1, "/proc/self/oom_score_adj").unwrap(),
+            b"-1000\n"
+        );
+
+        // Invalid values return -EINVAL without mutating state.
+        assert_eq!(
+            st.proc_write(p1, "/proc/self/oom_score_adj", b"-1001"),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(
+            st.proc_write(p1, "/proc/self/oom_score_adj", b"1001"),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(
+            st.proc_write(p1, "/proc/self/oom_score_adj", b"notanumber"),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(
+            st.proc_read(p1, "/proc/self/oom_score_adj").unwrap(),
+            b"-1000\n"
+        );
+
+        // Reset to 0, spawn an unprivileged child (non-zero euid, no CAP_SYS_RESOURCE).
+        st.proc_write(p1, "/proc/self/oom_score_adj", b"0").unwrap();
+        let (p2, _) = st
+            .register_process(2002, Some(p1), "ltp".into(), "/bin/ltp".into(), vec![], 0)
+            .unwrap();
+        st.set_cred(
+            p2,
+            VirtualCred {
+                ruid: 1000,
+                euid: 1000,
+                suid: 1000,
+                rgid: 1000,
+                egid: 1000,
+                sgid: 1000,
+            },
+        )
+        .unwrap();
+        st.procs.get_mut(&p2).unwrap().caps.effective &= !(1u64 << CAP_SYS_RESOURCE);
+
+        // Unprivileged lowering below oom_score_adj_min (0) returns -EACCES.
+        assert_eq!(
+            st.proc_write(p2, "/proc/self/oom_score_adj", b"-1000"),
+            Err(-libc::EACCES)
+        );
+        assert_eq!(st.proc_read(p2, "/proc/self/oom_score_adj").unwrap(), b"0\n");
+
+        // Unprivileged raising toward 1000 succeeds and persists.
+        st.proc_write(p2, "/proc/self/oom_score_adj", b"500\n").unwrap();
+        assert_eq!(
+            st.proc_read(p2, &format!("/proc/{p2}/oom_score_adj")).unwrap(),
+            b"500\n"
+        );
+    }
+
+    #[test]
+    fn proc_sys_kernel_tainted_returns_zero() {
+        let mut st = ContainerState::new("taint".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(3001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+        assert_eq!(st.proc_read(p1, "/proc/sys/kernel/tainted").unwrap(), b"0\n");
+        let stat = st.vfs_stat(p1, "/proc/sys/kernel/tainted").unwrap();
+        assert_eq!(stat.kind, VfsEntryKind::File);
+        assert_eq!(stat.size, 2);
     }
 }

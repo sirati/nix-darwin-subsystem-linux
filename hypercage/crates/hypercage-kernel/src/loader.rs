@@ -1,0 +1,459 @@
+//! Safe ELF64 loader (`ET_EXEC`, `ET_DYN` PIE, and `PT_INTERP` dynamic linkers),
+//! Ring-3 vDSO + `vvar` mapping, and Linux x86_64 initial user stack builder.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use hypercage_abi::elf::{ElfError, ParsedElf, PF_R, PF_W, PF_X, PT_PHDR};
+use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
+use hypercage_abi::syscall::{
+    AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL,
+    AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID,
+};
+use hypercage_abi::vdso::build_vdso_image;
+
+const PAGE_SIZE: u64 = 4096;
+const DEFAULT_PIE_BASE: u64 = 0x0040_0000;
+const STACK_GUARD_SIZE: u64 = PAGE_SIZE;
+
+#[derive(Debug)]
+pub enum LoadError {
+    Elf(ElfError),
+    Memory(MemoryError),
+    InterpreterReadFailed { path: String, detail: String },
+    AddressOverflow,
+    StackCollision,
+    SegmentWxViolation { vaddr: u64 },
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Elf(e) => write!(f, "ELF error: {e}"),
+            Self::Memory(e) => write!(f, "guest memory error: {e}"),
+            Self::InterpreterReadFailed { path, detail } => {
+                write!(f, "failed to load ELF interpreter '{path}': {detail}")
+            }
+            Self::AddressOverflow => write!(f, "ELF segment address overflow"),
+            Self::StackCollision => write!(f, "ELF image overlaps user stack region"),
+            Self::SegmentWxViolation { vaddr } => {
+                write!(f, "ELF segment at {vaddr:#x} violates W^X (PF_W | PF_X)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl From<ElfError> for LoadError {
+    fn from(e: ElfError) -> Self {
+        Self::Elf(e)
+    }
+}
+
+impl From<MemoryError> for LoadError {
+    fn from(e: MemoryError) -> Self {
+        Self::Memory(e)
+    }
+}
+
+/// A mapped initial memory region recorded for `/proc/self/maps`.
+#[derive(Debug, Clone)]
+pub struct InitialMapping {
+    pub start: u64,
+    pub len: u64,
+    pub perms: PagePerms,
+    pub label: String,
+}
+
+/// Entry state produced by `load_elf64` / `load_elf64_with_interp`.
+#[derive(Debug, Clone)]
+pub struct LoadedImage {
+    pub entry_rip: u64,
+    pub initial_rsp: u64,
+    pub brk_start: u64,
+    pub mmap_top: u64,
+    pub stack_bottom: u64,
+    pub stack_top: u64,
+    pub vvar_addr: u64,
+    pub vdso_addr: u64,
+    pub interp_base: Option<u64>,
+    pub initial_mappings: Vec<InitialMapping>,
+}
+
+fn page_down(x: u64) -> u64 {
+    x & !(PAGE_SIZE - 1)
+}
+
+fn page_up(x: u64) -> u64 {
+    (x + (PAGE_SIZE - 1)) & !(PAGE_SIZE - 1)
+}
+
+fn map_elf_segments<M: GuestMemory>(
+    mem: &mut M,
+    image: &[u8],
+    elf: &ParsedElf,
+    load_bias: u64,
+    max_addr: u64,
+    label: &str,
+    mappings_out: &mut Vec<InitialMapping>,
+) -> Result<(u64, u64), LoadError> {
+    let mut highest_end = load_bias;
+    let mut phdr_vaddr: u64 = 0;
+    let mut page_perms: BTreeMap<u64, PagePerms> = BTreeMap::new();
+
+    for ph in &elf.program_headers {
+        if ph.p_type == PT_PHDR {
+            phdr_vaddr = ph
+                .p_vaddr
+                .checked_add(load_bias)
+                .ok_or(LoadError::AddressOverflow)?;
+        }
+    }
+
+    for seg in elf.load_segments() {
+        let write = (seg.p_flags & PF_W) != 0;
+        let exec = (seg.p_flags & PF_X) != 0;
+        let read = (seg.p_flags & PF_R) != 0;
+        if write && exec {
+            return Err(LoadError::SegmentWxViolation { vaddr: seg.p_vaddr });
+        }
+
+        let vaddr = seg
+            .p_vaddr
+            .checked_add(load_bias)
+            .ok_or(LoadError::AddressOverflow)?;
+        let vend = vaddr
+            .checked_add(seg.p_memsz)
+            .ok_or(LoadError::AddressOverflow)?;
+        let map_start = page_down(vaddr);
+        let map_end = page_up(vend);
+        if map_end > max_addr {
+            return Err(LoadError::StackCollision);
+        }
+
+        let seg_perms = PagePerms {
+            read,
+            write,
+            exec,
+            user: true,
+        };
+
+        // Map pages individually when overlapping a boundary page so existing bytes are preserved.
+        let mut cur = map_start;
+        while cur < map_end {
+            if let Some(&prev) = page_perms.get(&cur) {
+                let merged = PagePerms {
+                    read: prev.read || seg_perms.read,
+                    write: prev.write || seg_perms.write,
+                    exec: prev.exec || seg_perms.exec,
+                    user: true,
+                };
+                if merged.write && merged.exec {
+                    return Err(LoadError::SegmentWxViolation { vaddr: cur });
+                }
+                mem.map_pages(cur, PAGE_SIZE, merged)?;
+                page_perms.insert(cur, merged);
+            } else {
+                mem.map_pages(cur, PAGE_SIZE, seg_perms)?;
+                mem.zero_bytes(cur, PAGE_SIZE as usize)?;
+                page_perms.insert(cur, seg_perms);
+            }
+            cur += PAGE_SIZE;
+        }
+
+        let file_start = seg.p_offset as usize;
+        let file_end = file_start + seg.p_filesz as usize;
+        mem.write_bytes(vaddr, &image[file_start..file_end])?;
+
+        if phdr_vaddr == 0
+            && seg.p_offset <= elf.header.e_phoff
+            && elf.header.e_phoff < seg.p_offset + seg.p_filesz
+        {
+            phdr_vaddr = vaddr + (elf.header.e_phoff - seg.p_offset);
+        }
+        if map_end > highest_end {
+            highest_end = map_end;
+        }
+        mappings_out.push(InitialMapping {
+            start: map_start,
+            len: map_end - map_start,
+            perms: seg_perms,
+            label: label.to_string(),
+        });
+    }
+
+    Ok((highest_end, phdr_vaddr))
+}
+
+/// Load a static or dynamically-linked x86_64 ELF64 binary into `mem` with strict
+/// W^X page permissions, Ring-3 `vvar` + `vdso` pages, optional `PT_INTERP` dynamic
+/// linker, and the Linux initial stack (`argc`, `argv`, `envp`, `auxv`).
+pub fn load_elf64_with_interp<M, F>(
+    mem: &mut M,
+    image: &[u8],
+    argv: &[String],
+    envp: &[String],
+    uid: u32,
+    gid: u32,
+    mut read_interp: F,
+) -> Result<LoadedImage, LoadError>
+where
+    M: GuestMemory,
+    F: FnMut(&str) -> Result<Vec<u8>, LoadError>,
+{
+    let elf = ParsedElf::parse(image)?;
+    let load_bias = if elf.is_pie() { DEFAULT_PIE_BASE } else { 0 };
+
+    let ram_size = mem.ram_size();
+    // Reserve top 4 pages:
+    //   [ram_size - 1*PAGE .. ram_size)          : top guard page (unmapped)
+    //   [ram_size - 2*PAGE .. ram_size - 1*PAGE) : vdso (USER_RX)
+    //   [ram_size - 3*PAGE .. ram_size - 2*PAGE) : vvar (USER_RO)
+    //   [ram_size - 4*PAGE .. ram_size - 3*PAGE) : guard page above stack (unmapped)
+    let vdso_addr = ram_size
+        .checked_sub(2 * PAGE_SIZE)
+        .ok_or(LoadError::StackCollision)?;
+    let vvar_addr = ram_size
+        .checked_sub(3 * PAGE_SIZE)
+        .ok_or(LoadError::StackCollision)?;
+    let stack_top = ram_size
+        .checked_sub(4 * PAGE_SIZE)
+        .ok_or(LoadError::StackCollision)?;
+    let user_stack_size: u64 = if ram_size >= 32 * 1024 * 1024 {
+        512 * 1024
+    } else {
+        256 * 1024
+    };
+    let stack_bottom = stack_top
+        .checked_sub(user_stack_size)
+        .ok_or(LoadError::StackCollision)?;
+
+    let mut initial_mappings = Vec::new();
+    let main_label = argv.first().cloned().unwrap_or_else(|| "/bin/guest".into());
+
+    // Map optional PT_INTERP dynamic linker right below the stack guard page.
+    let (entry_rip, at_base, interp_base, mmap_top, main_limit) =
+        if let Some(ref interp_path) = elf.interp {
+            let interp_bytes = read_interp(interp_path)?;
+            let interp_elf = ParsedElf::parse(&interp_bytes)?;
+            let mut min_va = u64::MAX;
+            let mut max_va = 0u64;
+            for seg in interp_elf.load_segments() {
+                min_va = min_va.min(page_down(seg.p_vaddr));
+                let end = seg
+                    .p_vaddr
+                    .checked_add(seg.p_memsz)
+                    .ok_or(LoadError::AddressOverflow)?;
+                max_va = max_va.max(page_up(end));
+            }
+            let interp_span = max_va.saturating_sub(min_va);
+            let interp_top = stack_bottom
+                .checked_sub(STACK_GUARD_SIZE + 64 * 1024)
+                .ok_or(LoadError::StackCollision)?;
+            let base = page_down(
+                interp_top
+                    .checked_sub(interp_span)
+                    .ok_or(LoadError::StackCollision)?,
+            );
+            let interp_bias = base.saturating_sub(min_va);
+            map_elf_segments(
+                mem,
+                &interp_bytes,
+                &interp_elf,
+                interp_bias,
+                stack_bottom - STACK_GUARD_SIZE,
+                interp_path,
+                &mut initial_mappings,
+            )?;
+            let interp_entry = interp_elf
+                .header
+                .e_entry
+                .checked_add(interp_bias)
+                .ok_or(LoadError::AddressOverflow)?;
+            let mmap_top = base.saturating_sub(PAGE_SIZE);
+            (interp_entry, interp_bias, Some(interp_bias), mmap_top, mmap_top)
+        } else {
+            let main_entry = elf
+                .header
+                .e_entry
+                .checked_add(load_bias)
+                .ok_or(LoadError::AddressOverflow)?;
+            let at_base = if elf.is_pie() { load_bias } else { 0 };
+            (
+                main_entry,
+                at_base,
+                None,
+                stack_bottom,
+                stack_bottom.saturating_sub(STACK_GUARD_SIZE),
+            )
+        };
+
+    let (highest_end, phdr_vaddr) = map_elf_segments(
+        mem,
+        image,
+        &elf,
+        load_bias,
+        main_limit,
+        &main_label,
+        &mut initial_mappings,
+    )?;
+
+    let main_entry = elf
+        .header
+        .e_entry
+        .checked_add(load_bias)
+        .ok_or(LoadError::AddressOverflow)?;
+
+    // Map Ring-3 stack (RW + NX).
+    mem.map_pages(stack_bottom, user_stack_size, PagePerms::USER_RW)?;
+    initial_mappings.push(InitialMapping {
+        start: stack_bottom,
+        len: user_stack_size,
+        perms: PagePerms::USER_RW,
+        label: "[stack]".to_string(),
+    });
+
+    // Map Ring-3 `vvar` (RO + NX) and `vdso` (RX) pages.
+    mem.map_pages(vvar_addr, PAGE_SIZE, PagePerms::USER_RO)?;
+    mem.zero_bytes(vvar_addr, PAGE_SIZE as usize)?;
+    initial_mappings.push(InitialMapping {
+        start: vvar_addr,
+        len: PAGE_SIZE,
+        perms: PagePerms::USER_RO,
+        label: "[vvar]".to_string(),
+    });
+
+    let vdso = build_vdso_image();
+    mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RX)?;
+    mem.write_bytes(vdso_addr, &vdso.bytes)?;
+    initial_mappings.push(InitialMapping {
+        start: vdso_addr,
+        len: PAGE_SIZE,
+        perms: PagePerms::USER_RX,
+        label: "[vdso]".to_string(),
+    });
+
+    // Build Linux x86_64 initial stack layout from top downward.
+    let mut sp = stack_top;
+
+    // 16 random bytes for AT_RANDOM.
+    sp -= 16;
+    let at_random_addr = sp;
+    let rand_seed: [u8; 16] = [
+        0x48, 0x79, 0x70, 0x65, 0x72, 0x43, 0x61, 0x67, 0x65, 0x52, 0x61, 0x6E, 0x64, 0x30, 0x31,
+        0x21,
+    ];
+    mem.write_bytes(at_random_addr, &rand_seed)?;
+
+    // Push envp strings.
+    let mut env_ptrs = Vec::with_capacity(envp.len());
+    for env in envp {
+        let bytes = env.as_bytes();
+        sp -= (bytes.len() + 1) as u64;
+        mem.write_bytes(sp, bytes)?;
+        mem.write_bytes(sp + bytes.len() as u64, &[0])?;
+        env_ptrs.push(sp);
+    }
+
+    // Push argv strings.
+    let mut arg_ptrs = Vec::with_capacity(argv.len());
+    for arg in argv {
+        let bytes = arg.as_bytes();
+        sp -= (bytes.len() + 1) as u64;
+        mem.write_bytes(sp, bytes)?;
+        mem.write_bytes(sp + bytes.len() as u64, &[0])?;
+        arg_ptrs.push(sp);
+    }
+    let at_execfn_addr = arg_ptrs.first().copied().unwrap_or(at_random_addr);
+
+    // Auxiliary vector (includes AT_SYSINFO_EHDR pointing to our 4 KiB Ring-3 vDSO!).
+    let auxv: [(u64, u64); 17] = [
+        (AT_PHDR, phdr_vaddr),
+        (AT_PHENT, u64::from(elf.header.e_phentsize)),
+        (AT_PHNUM, u64::from(elf.header.e_phnum)),
+        (AT_PAGESZ, PAGE_SIZE),
+        (AT_BASE, at_base),
+        (AT_FLAGS, 0),
+        (AT_ENTRY, main_entry),
+        (AT_UID, u64::from(uid)),
+        (AT_EUID, u64::from(uid)),
+        (AT_GID, u64::from(gid)),
+        (AT_EGID, u64::from(gid)),
+        (AT_HWCAP, 0x178B_FBFF), // Standard x86_64 baseline + SSE2 + FXSR + TSC
+        (AT_CLKTCK, 100),
+        (AT_SECURE, 0),
+        (AT_RANDOM, at_random_addr),
+        (AT_EXECFN, at_execfn_addr),
+        (AT_SYSINFO_EHDR, vdso_addr),
+    ];
+
+    let total_qwords = 1 /* argc */
+        + arg_ptrs.len() + 1 /* argv + NULL */
+        + env_ptrs.len() + 1 /* envp + NULL */
+        + (auxv.len() + 1) * 2; /* auxv + AT_NULL */
+
+    sp &= !0xF;
+    if total_qwords % 2 == 1 {
+        sp -= 8;
+    }
+
+    let push_u64 = |mem: &mut M, sp: &mut u64, val: u64| -> Result<(), MemoryError> {
+        *sp -= 8;
+        mem.write_u64(*sp, val)
+    };
+
+    // AT_NULL terminator + auxv entries in reverse.
+    push_u64(mem, &mut sp, 0)?;
+    push_u64(mem, &mut sp, AT_NULL)?;
+    for &(k, v) in auxv.iter().rev() {
+        push_u64(mem, &mut sp, v)?;
+        push_u64(mem, &mut sp, k)?;
+    }
+
+    // envp NULL + pointers in reverse.
+    push_u64(mem, &mut sp, 0)?;
+    for &p in env_ptrs.iter().rev() {
+        push_u64(mem, &mut sp, p)?;
+    }
+
+    // argv NULL + pointers in reverse.
+    push_u64(mem, &mut sp, 0)?;
+    for &p in arg_ptrs.iter().rev() {
+        push_u64(mem, &mut sp, p)?;
+    }
+
+    // argc at top of stack.
+    push_u64(mem, &mut sp, arg_ptrs.len() as u64)?;
+    debug_assert_eq!(sp % 16, 0);
+
+    Ok(LoadedImage {
+        entry_rip,
+        initial_rsp: sp,
+        brk_start: highest_end,
+        mmap_top,
+        stack_bottom,
+        stack_top,
+        vvar_addr,
+        vdso_addr,
+        interp_base,
+        initial_mappings,
+    })
+}
+
+/// Convenience loader reading any `PT_INTERP` directly from the host path.
+pub fn load_elf64<M: GuestMemory>(
+    mem: &mut M,
+    image: &[u8],
+    argv: &[String],
+    envp: &[String],
+    uid: u32,
+    gid: u32,
+) -> Result<LoadedImage, LoadError> {
+    load_elf64_with_interp(mem, image, argv, envp, uid, gid, |interp_path| {
+        std::fs::read(interp_path).map_err(|e| LoadError::InterpreterReadFailed {
+            path: interp_path.to_string(),
+            detail: e.to_string(),
+        })
+    })
+}

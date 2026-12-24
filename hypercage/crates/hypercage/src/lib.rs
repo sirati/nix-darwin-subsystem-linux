@@ -1,0 +1,710 @@
+#![forbid(unsafe_code)]
+
+//! High-level HyperCage sandbox runner wiring `hypercage-kvm`, `hypercage-kernel`,
+//! and `hypercage-host-security` into a single `#![forbid(unsafe_code)]` orchestrator.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hypercage_abi::elf::ParsedElf;
+use hypercage_abi::errno::{self, ECHILD, EFAULT, ENOENT, ENOEXEC};
+use hypercage_abi::memory::GuestMemory;
+use hypercage_abi::ratchet::{OuterSeccompTightening, PrivilegeRatchet, RatchetSnapshot};
+use hypercage_abi::syscall::{AT_FDCWD, WNOHANG};
+pub use hypercage_fuse;
+pub use hypercage_fuse::FuseBroker;
+use hypercage_host_security::HostPrivilegeRatchet;
+pub use hypercage_kernel::{KernelHostGateway, VirtNetContext};
+use hypercage_kernel::{
+    load_elf64_with_interp, AuditStats, GuestKernel, JailedFs, KernelConfig, LoadError, MountSpec,
+    StdioMode, SyscallOutcome, VirtualDeviceFactory,
+};
+pub use hypercage_net;
+pub use hypercage_uring;
+use hypercage_kvm::process::{
+    exit_child_process_now, fork_child_process, reap_host_pids_nonblocking, wait_any_child,
+    ChildStatusReader, ChildStatusWriter, ForkOutcome,
+};
+use hypercage_kvm::{KvmConfig, KvmError, KvmVm, VmExit};
+
+/// Configuration for executing an ELF64 binary inside HyperCage.
+#[derive(Clone)]
+pub struct SandboxConfig {
+    pub root_dir: PathBuf,
+    /// True when running in transparent-by-default host-root mode (`--root` omitted).
+    pub transparent_root: bool,
+    /// Initial virtual working directory inside the sandbox.
+    pub initial_cwd: PathBuf,
+    pub root_writable: bool,
+    pub ro_binds: Vec<MountSpec>,
+    pub no_net: bool,
+    /// Opt-in non-security-boundary Vulkan forwarding (`--allow-vulkan-unsafe`, default `false`).
+    pub allow_vulkan_unsafe: bool,
+    /// Opt-in general-purpose `io_uring` engine (`--allow-io-uring`, default `false`;
+    /// automatically enabled when `fuse_broker` is configured).
+    pub allow_io_uring: bool,
+    pub seccomp_vmm: bool,
+    pub apply_initial_host_landlock: bool,
+    pub ram_size: u64,
+    pub ro_shared_region: Option<Vec<u8>>,
+    pub stdio: StdioMode,
+    /// Skip synchronous `KvmVm` drop on one-shot CLI process exit (OS reclaims on exit).
+    pub leak_vm_for_fast_exit: bool,
+    /// Optional explicit executable path reported by `/proc/self/exe`.
+    pub exe_path: Option<String>,
+    /// Pluggable character device factories (e.g. `/dev/fuse`).
+    pub custom_devices: Vec<(PathBuf, Arc<dyn VirtualDeviceFactory>)>,
+    /// Shared FUSE 7.45-7.48 mount broker across processes in this HyperCage instance.
+    pub fuse_broker: Option<Arc<FuseBroker>>,
+    /// Virtual network namespace + userspace socket router + monotonic firewall policy.
+    pub virt_net: Option<VirtNetContext>,
+}
+
+impl fmt::Debug for SandboxConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxConfig")
+            .field("root_dir", &self.root_dir)
+            .field("transparent_root", &self.transparent_root)
+            .field("initial_cwd", &self.initial_cwd)
+            .field("root_writable", &self.root_writable)
+            .field("ro_binds", &self.ro_binds)
+            .field("no_net", &self.no_net)
+            .field("allow_vulkan_unsafe", &self.allow_vulkan_unsafe)
+            .field("allow_io_uring", &self.allow_io_uring)
+            .field("seccomp_vmm", &self.seccomp_vmm)
+            .field("apply_initial_host_landlock", &self.apply_initial_host_landlock)
+            .field("ram_size", &self.ram_size)
+            .field("stdio", &self.stdio)
+            .field("leak_vm_for_fast_exit", &self.leak_vm_for_fast_exit)
+            .field("exe_path", &self.exe_path)
+            .field("custom_devices_count", &self.custom_devices.len())
+            .field("has_fuse_broker", &self.fuse_broker.is_some())
+            .field("virt_net", &self.virt_net)
+            .finish()
+    }
+}
+
+impl SandboxConfig {
+    /// Jailed mode rooted at `root_dir` (`--root <dir>`).
+    pub fn new(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            transparent_root: false,
+            initial_cwd: PathBuf::from("/"),
+            root_writable: true,
+            ro_binds: Vec::new(),
+            no_net: true,
+            allow_vulkan_unsafe: false,
+            allow_io_uring: false,
+            seccomp_vmm: false,
+            apply_initial_host_landlock: false,
+            ram_size: 64 * 1024 * 1024,
+            ro_shared_region: None,
+            stdio: StdioMode::InheritHost,
+            leak_vm_for_fast_exit: false,
+            exe_path: None,
+            custom_devices: Vec::new(),
+            fuse_broker: None,
+            virt_net: None,
+        }
+    }
+
+    /// Transparent-by-default mode matching HyperLinux (`--root` omitted):
+    /// defaults to host `/` routed through safe-Rust syscall interpretation,
+    /// activating full privilege/namespace enforcement + co-permission dropping
+    /// as soon as the guest drops capabilities or installs Landlock/seccomp/chroot.
+    pub fn transparent() -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        Self {
+            root_dir: PathBuf::from("/"),
+            transparent_root: true,
+            initial_cwd: cwd,
+            root_writable: true,
+            ro_binds: Vec::new(),
+            no_net: true,
+            allow_vulkan_unsafe: false,
+            allow_io_uring: false,
+            seccomp_vmm: false,
+            apply_initial_host_landlock: false,
+            ram_size: 64 * 1024 * 1024,
+            ro_shared_region: None,
+            stdio: StdioMode::InheritHost,
+            leak_vm_for_fast_exit: false,
+            exe_path: None,
+            custom_devices: Vec::new(),
+            fuse_broker: None,
+            virt_net: None,
+        }
+    }
+}
+
+/// Execution telemetry and outputs returned after a sandbox run finishes.
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    pub exit_code: i32,
+    pub setup_duration: Duration,
+    pub exec_duration: Duration,
+    pub stats: AuditStats,
+    pub ratchet: RatchetSnapshot,
+    pub captured_stdout: Vec<u8>,
+    pub captured_stderr: Vec<u8>,
+    pub vvar_addr: u64,
+    pub vdso_addr: u64,
+    pub transparent_root: bool,
+    pub allow_vulkan_unsafe: bool,
+}
+
+#[derive(Debug)]
+pub enum SandboxError {
+    Io(std::io::Error),
+    Kvm(KvmError),
+    Load(LoadError),
+    HostSecurity(i32),
+    GuestFault {
+        vector: u8,
+        name: &'static str,
+        rip: u64,
+        cr2: u64,
+        error_code: u64,
+    },
+    UnexpectedHalt,
+}
+
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Kvm(e) => write!(f, "KVM error: {e}"),
+            Self::Load(e) => write!(f, "ELF load error: {e}"),
+            Self::HostSecurity(e) => write!(f, "host security enforcement failed (errno {e})"),
+            Self::GuestFault {
+                vector,
+                name,
+                rip,
+                cr2,
+                error_code,
+            } => write!(
+                f,
+                "guest CPU fault vector={vector} ({name}) rip={rip:#x} cr2={cr2:#x} err={error_code:#x}"
+            ),
+            Self::UnexpectedHalt => write!(f, "guest vCPU halted without calling exit"),
+        }
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+impl From<std::io::Error> for SandboxError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<KvmError> for SandboxError {
+    fn from(e: KvmError) -> Self {
+        Self::Kvm(e)
+    }
+}
+
+impl From<LoadError> for SandboxError {
+    fn from(e: LoadError) -> Self {
+        Self::Load(e)
+    }
+}
+
+fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig {
+    let mut kcfg = if config.transparent_root {
+        KernelConfig::transparent()
+    } else {
+        KernelConfig::new(config.root_dir.clone())
+    };
+    kcfg.root_dir = config.root_dir.clone();
+    kcfg.transparent_root = config.transparent_root;
+    kcfg.initial_cwd = config.initial_cwd.clone();
+    kcfg.root_writable = config.root_writable;
+    kcfg.ro_binds = config.ro_binds.clone();
+    kcfg.no_net = config.no_net;
+    kcfg.allow_vulkan_unsafe = config.allow_vulkan_unsafe;
+    kcfg.allow_io_uring = config.allow_io_uring;
+    kcfg.exe_path = config
+        .exe_path
+        .clone()
+        .or_else(|| argv.first().cloned())
+        .unwrap_or_else(|| "/bin/guest".to_string());
+    kcfg.argv = argv.to_vec();
+    kcfg.custom_devices = config.custom_devices.clone();
+    kcfg.fuse_broker = config.fuse_broker.clone();
+    kcfg.virt_net = config.virt_net.clone();
+    kcfg
+}
+
+fn read_interp_for_config(config: &SandboxConfig, interp_path: &str) -> Result<Vec<u8>, LoadError> {
+    let fs = JailedFs::new_with_cwd(
+        &config.root_dir,
+        config.root_writable,
+        &config.ro_binds,
+        config.initial_cwd.clone(),
+        config.stdio,
+    )
+    .map_err(|e| LoadError::InterpreterReadFailed {
+        path: interp_path.to_string(),
+        detail: e.to_string(),
+    })?;
+    let (_, host_path, _) =
+        fs.resolve(AT_FDCWD, interp_path)
+            .map_err(|e| LoadError::InterpreterReadFailed {
+                path: interp_path.to_string(),
+                detail: format!("resolve failed (errno {e})"),
+            })?;
+    std::fs::read(&host_path).map_err(|e| LoadError::InterpreterReadFailed {
+        path: interp_path.to_string(),
+        detail: e.to_string(),
+    })
+}
+
+fn execute_vm_loop<R: PrivilegeRatchet>(
+    vm: &mut KvmVm,
+    kernel: &mut GuestKernel<R>,
+    mut vvar_addr: u64,
+) -> Result<i32, SandboxError> {
+    let mut children: Vec<ChildStatusReader> = Vec::new();
+    let mut pending_reap_pids: Vec<i32> = Vec::new();
+    let mut parent_status_writer: Option<ChildStatusWriter> = None;
+
+    loop {
+        match vm.run_until_exit()? {
+            VmExit::Syscall(regs) => match kernel.handle_syscall(vm, &regs) {
+                SyscallOutcome::Continue(ret) => vm.complete_syscall(ret)?,
+                SyscallOutcome::Exit(code) => {
+                    kernel.fs.flush_stdio();
+                    kernel.fs.shutdown_all_io_urings();
+                    if let Some(writer) = parent_status_writer.take() {
+                        // Zero-wait async VM teardown:
+                        // 1) Close guest-visible FDs and flush stdio.
+                        kernel.fs.close_range(0, 1024);
+                        // 2) Notify parent's `wait4` BEFORE closing `vm_fd`!
+                        let wstatus = (code & 0xFF) << 8;
+                        writer.notify_exit_and_close(kernel.config.pid as i32, wstatus);
+                        // 3) Let the child host process close `vm_fd` asynchronously via `_exit(0)`
+                        //    while parent's `wait4` has already woken up!
+                        exit_child_process_now(0);
+                    }
+                    reap_host_pids_nonblocking(&mut pending_reap_pids);
+                    return Ok(code);
+                }
+                SyscallOutcome::Fork(req) => match fork_child_process(req.child_guest_pid) {
+                    Ok(ForkOutcome::Parent(reader)) => {
+                        if req.parent_tid_ptr != 0 {
+                            let _ = vm.write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
+                        }
+                        children.push(reader);
+                        vm.complete_syscall(i64::from(req.child_guest_pid))?;
+                    }
+                    Ok(ForkOutcome::Child(writer)) => {
+                        // Child process: snapshot COW user pages, drop parent's VM handle
+                        // (just a refcount decrement, ~10 us), create fresh KVM VM, restore!
+                        let snap = vm.snapshot_user_memory();
+                        let ro_copy = vm.ro_shared_copy();
+                        let mut child_vm = match KvmVm::new(KvmConfig {
+                            ram_size: snap.ram_size,
+                            ro_shared_region: ro_copy,
+                        }) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                writer.notify_exit_and_close(req.child_guest_pid, 9);
+                                exit_child_process_now(1);
+                            }
+                        };
+                        if child_vm.restore_user_memory(&snap).is_err() {
+                            writer.notify_exit_and_close(req.child_guest_pid, 9);
+                            exit_child_process_now(1);
+                        }
+                        // Replace `*vm` with `child_vm` (drops parent's VM fd in child).
+                        *vm = child_vm;
+                        children.clear();
+                        pending_reap_pids.clear();
+                        kernel.become_fork_child(&req);
+                        if req.set_child_tid && req.child_tid_ptr != 0 {
+                            let _ = vm.write_u32(req.child_tid_ptr, kernel.config.pid);
+                        }
+                        let _ = vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid);
+                        if vm.enter_ring3_with_regs(&req.child_regs).is_err() {
+                            writer.notify_exit_and_close(kernel.config.pid as i32, 9);
+                            exit_child_process_now(1);
+                        }
+                        parent_status_writer = Some(writer);
+                    }
+                    Err(e) => {
+                        vm.complete_syscall(errno::neg(e))?;
+                    }
+                },
+                SyscallOutcome::Execve(req) => {
+                    let elf_bytes = match std::fs::read(&req.host_path) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            vm.complete_syscall(errno::neg(ENOENT))?;
+                            continue;
+                        }
+                    };
+                    let parsed = match ParsedElf::parse(&elf_bytes) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            vm.complete_syscall(errno::neg(ENOEXEC))?;
+                            continue;
+                        }
+                    };
+                    let interp_bytes = if let Some(ref interp_path) = parsed.interp {
+                        let resolved = match kernel.fs.resolve(AT_FDCWD, interp_path) {
+                            Ok((_, hp, _)) => hp,
+                            Err(e) => {
+                                vm.complete_syscall(errno::neg(e))?;
+                                continue;
+                            }
+                        };
+                        match std::fs::read(&resolved) {
+                            Ok(b) => Some(b),
+                            Err(_) => {
+                                vm.complete_syscall(errno::neg(ENOENT))?;
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    kernel.fs.shutdown_all_io_urings();
+                    vm.reset()?;
+                    let mut interp_opt = interp_bytes;
+                    let argv = if req.argv.is_empty() {
+                        vec![req.virtual_path.clone()]
+                    } else {
+                        req.argv.clone()
+                    };
+                    let loaded = load_elf64_with_interp(
+                        vm,
+                        &elf_bytes,
+                        &argv,
+                        &req.envp,
+                        kernel.config.uid,
+                        kernel.config.gid,
+                        |p| {
+                            interp_opt.take().ok_or_else(|| LoadError::InterpreterReadFailed {
+                                path: p.to_string(),
+                                detail: "interpreter bytes missing".to_string(),
+                            })
+                        },
+                    )?;
+                    vvar_addr = loaded.vvar_addr;
+                    kernel.apply_execve_image(&loaded, req.virtual_path, argv);
+                    vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid)?;
+                    vm.enter_ring3(loaded.entry_rip, loaded.initial_rsp)?;
+                }
+                SyscallOutcome::Wait4(req) => {
+                    reap_host_pids_nonblocking(&mut pending_reap_pids);
+                    if children.is_empty() {
+                        vm.complete_syscall(errno::neg(ECHILD))?;
+                        continue;
+                    }
+                    let nonblocking = (req.options & WNOHANG) != 0;
+                    let result = if req.pid > 0 {
+                        let pos = children.iter().position(|c| c.guest_pid == req.pid);
+                        let Some(idx) = pos else {
+                            vm.complete_syscall(errno::neg(ECHILD))?;
+                            continue;
+                        };
+                        let waited = if nonblocking {
+                            children[idx].try_read_status()
+                        } else {
+                            children[idx].wait_status().map(Some)
+                        };
+                        match waited {
+                            Ok(Some((gpid, wstatus))) => {
+                                let actual_gpid = if gpid == 0 {
+                                    children[idx].guest_pid
+                                } else {
+                                    gpid
+                                };
+                                let removed = children.remove(idx);
+                                pending_reap_pids.push(removed.host_pid);
+                                Ok(Some((actual_gpid, wstatus)))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        match wait_any_child(&mut children, nonblocking) {
+                            Ok(Some((idx, gpid, wstatus))) => {
+                                let removed = children.remove(idx);
+                                pending_reap_pids.push(removed.host_pid);
+                                Ok(Some((gpid, wstatus)))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(e),
+                        }
+                    };
+
+                    reap_host_pids_nonblocking(&mut pending_reap_pids);
+                    match result {
+                        Ok(Some((gpid, wstatus))) => {
+                            if req.wstatus_ptr != 0
+                                && vm.write_u32(req.wstatus_ptr, wstatus as u32).is_err()
+                            {
+                                vm.complete_syscall(errno::neg(EFAULT))?;
+                                continue;
+                            }
+                            if req.rusage_ptr != 0 {
+                                let _ = vm.zero_bytes(req.rusage_ptr, 144);
+                            }
+                            vm.complete_syscall(i64::from(gpid))?;
+                        }
+                        Ok(None) => vm.complete_syscall(0)?,
+                        Err(e) => vm.complete_syscall(errno::neg(e))?,
+                    }
+                }
+            },
+            VmExit::GuestFault {
+                vector,
+                name,
+                rip,
+                cr2,
+                error_code,
+            } => {
+                if let Some(writer) = parent_status_writer.take() {
+                    writer.notify_exit_and_close(kernel.config.pid as i32, 11); // SIGSEGV
+                    exit_child_process_now(1);
+                }
+                return Err(SandboxError::GuestFault {
+                    vector,
+                    name,
+                    rip,
+                    cr2,
+                    error_code,
+                });
+            }
+            VmExit::Halted => {
+                if let Some(writer) = parent_status_writer.take() {
+                    writer.notify_exit_and_close(kernel.config.pid as i32, 9);
+                    exit_child_process_now(1);
+                }
+                return Err(SandboxError::UnexpectedHalt);
+            }
+        }
+    }
+}
+
+/// Run an unmodified Linux x86_64 ELF64 binary inside `/dev/kvm` Ring 3 using a
+/// caller-supplied `PrivilegeRatchet`.
+pub fn run_elf_with_ratchet<R: PrivilegeRatchet>(
+    elf_bytes: &[u8],
+    argv: &[String],
+    envp: &[String],
+    config: &SandboxConfig,
+    ratchet: R,
+) -> Result<RunReport, SandboxError> {
+    let t_setup = Instant::now();
+
+    let mut vm = KvmVm::new(KvmConfig {
+        ram_size: config.ram_size,
+        ro_shared_region: config.ro_shared_region.clone(),
+    })?;
+
+    let kcfg = build_kernel_config(config, argv);
+    let loaded = load_elf64_with_interp(
+        &mut vm,
+        elf_bytes,
+        argv,
+        envp,
+        kcfg.uid,
+        kcfg.gid,
+        |interp| read_interp_for_config(config, interp),
+    )?;
+    vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
+
+    let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+
+    if config.apply_initial_host_landlock {
+        kernel
+            .apply_initial_host_jail()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+    if config.no_net && config.seccomp_vmm {
+        kernel
+            .ratchet
+            .tighten_seccomp(OuterSeccompTightening::DenyNetwork)
+            .map_err(SandboxError::HostSecurity)?;
+    }
+
+    vm.enter_ring3(loaded.entry_rip, loaded.initial_rsp)?;
+    let setup_duration = t_setup.elapsed();
+
+    let t_exec = Instant::now();
+    let exit_code = execute_vm_loop(&mut vm, &mut kernel, loaded.vvar_addr)?;
+    let exec_duration = t_exec.elapsed();
+    if config.leak_vm_for_fast_exit {
+        std::mem::forget(vm);
+    }
+
+    Ok(RunReport {
+        exit_code,
+        setup_duration,
+        exec_duration,
+        stats: kernel.stats,
+        ratchet: kernel.ratchet.snapshot(),
+        captured_stdout: kernel.fs.take_captured_stdout(),
+        captured_stderr: kernel.fs.take_captured_stderr(),
+        vvar_addr: loaded.vvar_addr,
+        vdso_addr: loaded.vdso_addr,
+        transparent_root: config.transparent_root,
+        allow_vulkan_unsafe: config.allow_vulkan_unsafe,
+    })
+}
+
+/// Run an ELF64 binary with full live host co-permission dropping (`HostPrivilegeRatchet`)
+/// and optional `--seccomp-vmm` outer VMM allowlist hardening.
+pub fn run_elf_live(
+    elf_bytes: &[u8],
+    argv: &[String],
+    envp: &[String],
+    config: &SandboxConfig,
+) -> Result<RunReport, SandboxError> {
+    let mut ratchet = HostPrivilegeRatchet::new();
+    let t_setup = Instant::now();
+
+    let mut vm = KvmVm::new(KvmConfig {
+        ram_size: config.ram_size,
+        ro_shared_region: config.ro_shared_region.clone(),
+    })?;
+
+    let kcfg = build_kernel_config(config, argv);
+    let loaded = load_elf64_with_interp(
+        &mut vm,
+        elf_bytes,
+        argv,
+        envp,
+        kcfg.uid,
+        kcfg.gid,
+        |interp| read_interp_for_config(config, interp),
+    )?;
+    vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
+
+    if config.seccomp_vmm {
+        ratchet
+            .harden_vmm_baseline()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+
+    let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    if config.apply_initial_host_landlock {
+        kernel
+            .apply_initial_host_jail()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+
+    vm.enter_ring3(loaded.entry_rip, loaded.initial_rsp)?;
+    let setup_duration = t_setup.elapsed();
+
+    let t_exec = Instant::now();
+    let exit_code = execute_vm_loop(&mut vm, &mut kernel, loaded.vvar_addr)?;
+    let exec_duration = t_exec.elapsed();
+    if config.leak_vm_for_fast_exit {
+        std::mem::forget(vm);
+    }
+
+    Ok(RunReport {
+        exit_code,
+        setup_duration,
+        exec_duration,
+        stats: kernel.stats,
+        ratchet: kernel.ratchet.snapshot(),
+        captured_stdout: kernel.fs.take_captured_stdout(),
+        captured_stderr: kernel.fs.take_captured_stderr(),
+        vvar_addr: loaded.vvar_addr,
+        vdso_addr: loaded.vdso_addr,
+        transparent_root: config.transparent_root,
+        allow_vulkan_unsafe: config.allow_vulkan_unsafe,
+    })
+}
+
+/// Reusable warm KVM VM handle for daemon / container-runtime mode.
+/// Amortizes KVM VM/vCPU creation and eliminates per-invocation `kvm_destroy_vm`
+/// (`synchronize_srcu`) teardown latency via `KvmVm::reset()`.
+pub struct WarmVm {
+    vm: KvmVm,
+    needs_reset: bool,
+}
+
+impl WarmVm {
+    pub fn new(ram_size: u64, ro_shared_region: Option<Vec<u8>>) -> Result<Self, SandboxError> {
+        let vm = KvmVm::new(KvmConfig {
+            ram_size,
+            ro_shared_region,
+        })?;
+        Ok(Self {
+            vm,
+            needs_reset: false,
+        })
+    }
+
+    pub fn sync_regs_enabled(&self) -> bool {
+        self.vm.sync_regs_enabled()
+    }
+
+    /// Reset user state in place, load `elf_bytes`, and execute natively in Ring 3.
+    pub fn run_elf<R: PrivilegeRatchet>(
+        &mut self,
+        elf_bytes: &[u8],
+        argv: &[String],
+        envp: &[String],
+        config: &SandboxConfig,
+        ratchet: R,
+    ) -> Result<RunReport, SandboxError> {
+        let t_setup = Instant::now();
+        if self.needs_reset {
+            self.vm.reset()?;
+        }
+        self.needs_reset = true;
+
+        let kcfg = build_kernel_config(config, argv);
+        let loaded = load_elf64_with_interp(
+            &mut self.vm,
+            elf_bytes,
+            argv,
+            envp,
+            kcfg.uid,
+            kcfg.gid,
+            |interp| read_interp_for_config(config, interp),
+        )?;
+        self.vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
+
+        let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+
+        if config.apply_initial_host_landlock {
+            kernel
+                .apply_initial_host_jail()
+                .map_err(SandboxError::HostSecurity)?;
+        }
+
+        self.vm.enter_ring3(loaded.entry_rip, loaded.initial_rsp)?;
+        let setup_duration = t_setup.elapsed();
+
+        let t_exec = Instant::now();
+        let exit_code = execute_vm_loop(&mut self.vm, &mut kernel, loaded.vvar_addr)?;
+        let exec_duration = t_exec.elapsed();
+
+        Ok(RunReport {
+            exit_code,
+            setup_duration,
+            exec_duration,
+            stats: kernel.stats,
+            ratchet: kernel.ratchet.snapshot(),
+            captured_stdout: kernel.fs.take_captured_stdout(),
+            captured_stderr: kernel.fs.take_captured_stderr(),
+            vvar_addr: loaded.vvar_addr,
+            vdso_addr: loaded.vdso_addr,
+            transparent_root: config.transparent_root,
+            allow_vulkan_unsafe: config.allow_vulkan_unsafe,
+        })
+    }
+}

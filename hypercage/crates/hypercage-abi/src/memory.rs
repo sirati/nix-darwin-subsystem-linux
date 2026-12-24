@@ -1,0 +1,210 @@
+//! Safe, bounds-checked guest memory abstraction and W^X page permissions.
+
+use std::fmt;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// Page-level permissions for Ring-3 guest virtual memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagePerms {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+    pub user: bool,
+}
+
+impl PagePerms {
+    pub const USER_NONE: Self = Self {
+        read: false,
+        write: false,
+        exec: false,
+        user: true,
+    };
+    pub const USER_RO: Self = Self {
+        read: true,
+        write: false,
+        exec: false,
+        user: true,
+    };
+    pub const USER_RW: Self = Self {
+        read: true,
+        write: true,
+        exec: false,
+        user: true,
+    };
+    pub const USER_RX: Self = Self {
+        read: true,
+        write: false,
+        exec: true,
+        user: true,
+    };
+
+    /// Construct W^X-enforced user page permissions from Linux `PROT_*` bits.
+    /// Rejects simultaneous `PROT_WRITE | PROT_EXEC` unless explicitly disallowed.
+    pub fn from_linux_prot(prot: u32) -> Result<Self, MemoryError> {
+        let read = (prot & crate::syscall::PROT_READ) != 0;
+        let write = (prot & crate::syscall::PROT_WRITE) != 0;
+        let exec = (prot & crate::syscall::PROT_EXEC) != 0;
+        if write && exec {
+            return Err(MemoryError::WxViolation);
+        }
+        Ok(Self {
+            read,
+            write,
+            exec,
+            user: true,
+        })
+    }
+}
+
+/// Errors returned by bounds-checked guest memory operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryError {
+    OutOfBounds { addr: u64, len: usize },
+    ReadOnly { addr: u64 },
+    Unaligned { addr: u64 },
+    WxViolation,
+    StringTooLong,
+    InvalidUtf8,
+    PageTableExhausted,
+}
+
+impl fmt::Display for MemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfBounds { addr, len } => {
+                write!(f, "guest memory out of bounds: addr={addr:#x} len={len}")
+            }
+            Self::ReadOnly { addr } => write!(f, "write to read-only guest address {addr:#x}"),
+            Self::Unaligned { addr } => write!(f, "unaligned guest address {addr:#x}"),
+            Self::WxViolation => write!(f, "W^X policy violation: writable + executable page"),
+            Self::StringTooLong => write!(f, "unterminated or overly long guest C string"),
+            Self::InvalidUtf8 => write!(f, "invalid UTF-8 in guest string"),
+            Self::PageTableExhausted => write!(f, "guest page table pool exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for MemoryError {}
+
+/// Thread-safe shared view of live guest RAM for concurrent `io_uring` `SQPOLL`
+/// ring polling and async worker completion without holding `&mut GuestMemory`.
+pub trait SharedGuestMemory: Send + Sync {
+    /// Total writable guest RAM size in bytes.
+    fn ram_size(&self) -> u64;
+
+    /// Read bytes from guest virtual address `addr` (bounds-checked).
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError>;
+
+    /// Write bytes to guest virtual address `addr` (bounds-checked).
+    fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), MemoryError>;
+
+    /// Atomic `u32` load from a 4-byte aligned guest address.
+    fn atomic_load_u32(&self, addr: u64, order: Ordering) -> Result<u32, MemoryError>;
+
+    /// Atomic `u32` store to a 4-byte aligned guest address.
+    fn atomic_store_u32(&self, addr: u64, val: u32, order: Ordering) -> Result<(), MemoryError>;
+
+    /// Atomic bitwise-OR on a 4-byte aligned guest `u32` (e.g. `IORING_SQ_NEED_WAKEUP`).
+    fn atomic_fetch_or_u32(&self, addr: u64, val: u32, order: Ordering)
+        -> Result<u32, MemoryError>;
+
+    /// Atomic bitwise-AND on a 4-byte aligned guest `u32` (e.g. clearing `IORING_SQ_NEED_WAKEUP`).
+    fn atomic_fetch_and_u32(
+        &self,
+        addr: u64,
+        val: u32,
+        order: Ordering,
+    ) -> Result<u32, MemoryError>;
+}
+
+/// Safe interface through which `#![forbid(unsafe_code)]` `hypercage-kernel`
+/// accesses guest RAM and updates hardware page-table permissions.
+pub trait GuestMemory {
+    /// Total writable guest RAM size in bytes (starts at guest physical address 0).
+    fn ram_size(&self) -> u64;
+
+    /// Optional thread-safe shared view of guest RAM for background `io_uring` `SQPOLL`
+    /// and async worker threads.
+    fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {
+        None
+    }
+
+    /// Read `buf.len()` bytes from guest virtual address `addr`.
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError>;
+
+    /// Write `data` into guest virtual address `addr`.
+    fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError>;
+
+    /// Zero `len` bytes starting at guest virtual address `addr`.
+    fn zero_bytes(&mut self, addr: u64, len: usize) -> Result<(), MemoryError> {
+        let mut remaining = len;
+        let mut cur = addr;
+        let zeros = [0u8; 4096];
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len());
+            self.write_bytes(cur, &zeros[..chunk])?;
+            cur = cur
+                .checked_add(chunk as u64)
+                .ok_or(MemoryError::OutOfBounds { addr, len })?;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+
+    /// Map or update page permissions for `[addr, addr + len)` (page-aligned).
+    fn map_pages(&mut self, addr: u64, len: u64, perms: PagePerms) -> Result<(), MemoryError>;
+
+    /// Unmap pages in `[addr, addr + len)` (page-aligned).
+    fn unmap_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError>;
+
+    /// Set the guest vCPU `FS.base` (used by `arch_prctl(ARCH_SET_FS)`).
+    fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError>;
+
+    /// Read the guest vCPU `FS.base` (used by `arch_prctl(ARCH_GET_FS)`).
+    fn fs_base(&self) -> u64;
+
+    /// Read a little-endian `u32` from guest memory.
+    fn read_u32(&self, addr: u64) -> Result<u32, MemoryError> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Write a little-endian `u32` to guest memory.
+    fn write_u32(&mut self, addr: u64, val: u32) -> Result<(), MemoryError> {
+        self.write_bytes(addr, &val.to_le_bytes())
+    }
+
+    /// Read a little-endian `u64` from guest memory.
+    fn read_u64(&self, addr: u64) -> Result<u64, MemoryError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Write a little-endian `u64` to guest memory.
+    fn write_u64(&mut self, addr: u64, val: u64) -> Result<(), MemoryError> {
+        self.write_bytes(addr, &val.to_le_bytes())
+    }
+
+    /// Read a NUL-terminated UTF-8 string up to `max_len` bytes from guest memory.
+    fn read_cstr(&self, addr: u64, max_len: usize) -> Result<String, MemoryError> {
+        let mut out = Vec::with_capacity(max_len.min(256));
+        let mut chunk = [0u8; 64];
+        let mut cur = addr;
+        while out.len() < max_len {
+            let to_read = (max_len - out.len()).min(chunk.len());
+            self.read_bytes(cur, &mut chunk[..to_read])?;
+            if let Some(pos) = chunk[..to_read].iter().position(|&b| b == 0) {
+                out.extend_from_slice(&chunk[..pos]);
+                return String::from_utf8(out).map_err(|_| MemoryError::InvalidUtf8);
+            }
+            out.extend_from_slice(&chunk[..to_read]);
+            cur = cur
+                .checked_add(to_read as u64)
+                .ok_or(MemoryError::OutOfBounds { addr, len: max_len })?;
+        }
+        Err(MemoryError::StringTooLong)
+    }
+}

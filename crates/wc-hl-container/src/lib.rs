@@ -22,7 +22,14 @@ pub mod daemon;
 pub mod drm;
 pub mod evdev;
 pub mod eventfd;
+pub mod fuse;
+pub mod fuse_manager;
 pub mod host_exec;
+
+// Internal crate-root re-exports so `hypercage-fuse` (included via `#[path]`
+// inside `fuse::engine` with zero duplication) resolves its `crate::*` paths.
+#[doc(hidden)]
+pub use fuse::engine::{FuseError, FuseResult, abi, cache, errno, passthrough, transport};
 pub mod hw_bluetooth;
 pub mod hw_bridge;
 pub mod hw_brightness;

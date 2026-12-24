@@ -29,7 +29,7 @@ let
   lib = pkgs.lib;
   project = lib.fileset.toSource {
     root = ../..;
-    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../vendor ../../include ../../locales ];
+    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../vendor ../../include ../../locales ../../hypercage/crates/hypercage-fuse ];
   };
   rustEnv = {
     SDKROOT = "${t.sdk}";
@@ -1102,6 +1102,9 @@ PLIST
   podmanContainer = import ./podman-container.nix {
     inherit pkgs guestApps native hl hlContainerTools;
   };
+  syscallConformance = import ./syscall-conformance.nix {
+    inherit pkgs guest guestApps native hl;
+  };
   neoTestManifest = pkgs.writeText "darwin-subsystem-linux-neo-suite.manifest" ''
     # name	timeout_secs	risk	command
     hl-cross-box-eventfd-inotify	35	medium	${desktopContainer.testCrossBoxEventfdInotify}
@@ -1143,6 +1146,8 @@ in {
   darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;
   darwin-subsystem-linux-podman-test = podmanContainer.testPodmanNixosDaemon;
+  darwin-subsystem-linux-syscall-test = syscallConformance.package;
+  inherit syscallConformance;
   darwin-subsystem-linux-prism = prismLinux;
   darwin-subsystem-linux-prism-app = {
     type = "app";

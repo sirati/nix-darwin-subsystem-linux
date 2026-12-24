@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hypercage-abi",
+    "crates/hypercage-host-security",
+    "crates/hypercage-kvm",
+    "crates/hypercage-fuse",
+    "crates/hypercage-net",
+    "crates/hypercage-uring",
+    "crates/hypercage-kernel",
+    "crates/hypercage",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["HyperCage Contributors"]
+description = "100% Rust guest-kernel-less KVM container sandbox with co-permission dropping"

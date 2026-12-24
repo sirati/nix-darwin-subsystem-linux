@@ -1,0 +1,841 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Audited host Linux security boundary for HyperCage.
+//!
+//! Wraps Linux `PR_SET_NO_NEW_PRIVS`, Landlock LSM (`landlock_create_ruleset`,
+//! `landlock_add_rule`, `landlock_restrict_self`), seccomp-bpf
+//! (`SECCOMP_SET_MODE_FILTER`), and POSIX capabilities (`capget`/`capset`,
+//! `PR_CAPBSET_DROP`) with zero external crate dependencies.
+//!
+//! Every `unsafe` block is strictly confined to the raw Linux syscall boundary
+//! and carries an explicit `// SAFETY:` invariant.
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use hypercage_abi::errno::{self, EACCES, EINVAL, EPERM};
+use hypercage_abi::ratchet::{
+    FsPathRule, OuterSeccompTightening, PrivilegeRatchet, RatchetEvent, RatchetSnapshot,
+};
+use hypercage_abi::syscall::{
+    self, LANDLOCK_ACCESS_FS_ABI_V1, LANDLOCK_ACCESS_FS_ABI_V2, LANDLOCK_ACCESS_FS_ABI_V3,
+    LANDLOCK_ACCESS_FS_ABI_V5, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_IOCTL_DEV,
+    LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
+    LANDLOCK_CREATE_RULESET_VERSION, LANDLOCK_RULE_PATH_BENEATH, LINUX_CAPABILITY_VERSION_3,
+    O_CLOEXEC, O_CREAT, O_PATH, O_RDWR, O_TRUNC, O_WRONLY, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS,
+    SECCOMP_SET_MODE_FILTER, SYS_CAPGET, SYS_CAPSET, SYS_LANDLOCK_ADD_RULE,
+    SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF, SYS_SECCOMP,
+};
+
+extern "C" {
+    fn syscall(number: i64, ...) -> i64;
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    fn open(pathname: *const i8, flags: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+
+fn last_errno() -> i32 {
+    // SAFETY: `__errno_location` returns a valid thread-local pointer to `errno` in glibc.
+    unsafe { *__errno_location() }
+}
+
+/// Irrevocably enable `PR_SET_NO_NEW_PRIVS` on the current host thread/process.
+pub fn apply_no_new_privs() -> Result<(), i32> {
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes only scalar integers
+    // and cannot violate memory safety.
+    let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS as i32, 1, 0, 0, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(last_errno())
+    }
+}
+
+/// Read the kernel-reported `NoNewPrivs` status from `/proc/thread-self/status`
+/// (or `/proc/self/status` for process-wide check).
+pub fn read_no_new_privs() -> Result<bool, std::io::Error> {
+    read_no_new_privs_from("/proc/thread-self/status")
+        .or_else(|_| read_no_new_privs_from("/proc/self/status"))
+}
+
+/// Read `NoNewPrivs` specifically from `/proc/self/status` (main thread / TGID).
+pub fn read_process_no_new_privs() -> Result<bool, std::io::Error> {
+    read_no_new_privs_from("/proc/self/status")
+}
+
+fn read_no_new_privs_from(path: &str) -> Result<bool, std::io::Error> {
+    let status = std::fs::read_to_string(path)?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("NoNewPrivs:") {
+            return Ok(rest.trim() == "1");
+        }
+    }
+    Ok(false)
+}
+
+/// Read `(Seccomp mode, Seccomp_filters count)` from `/proc/thread-self/status`.
+pub fn read_seccomp_status() -> Result<(u32, u32), std::io::Error> {
+    read_seccomp_status_from("/proc/thread-self/status")
+        .or_else(|_| read_seccomp_status_from("/proc/self/status"))
+}
+
+/// Read `(Seccomp mode, Seccomp_filters count)` from `/proc/self/status` (main thread).
+pub fn read_process_seccomp_status() -> Result<(u32, u32), std::io::Error> {
+    read_seccomp_status_from("/proc/self/status")
+}
+
+fn read_seccomp_status_from(path: &str) -> Result<(u32, u32), std::io::Error> {
+    let status = std::fs::read_to_string(path)?;
+    let mut mode = 0u32;
+    let mut filters = 0u32;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Seccomp:") {
+            mode = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Seccomp_filters:") {
+            filters = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    Ok((mode, filters))
+}
+
+#[repr(C)]
+struct RawCapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RawCapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// Monotonically drop bounding and active capabilities on the current host thread.
+///
+/// Any capability bit already absent stays absent (monotonic intersection).
+pub fn drop_capabilities(
+    keep_effective: u64,
+    keep_permitted: u64,
+    keep_inheritable: u64,
+    drop_bounding: &[u32],
+) -> Result<(), i32> {
+    for &cap in drop_bounding {
+        // SAFETY: `prctl(PR_CAPBSET_DROP, cap, 0, 0, 0)` takes scalar integers only.
+        let rc = unsafe { prctl(PR_CAPBSET_DROP as i32, u64::from(cap), 0, 0, 0) };
+        if rc != 0 {
+            let err = last_errno();
+            // EPERM is expected for unprivileged processes that lack CAP_SETPCAP.
+            if err != EPERM {
+                return Err(err);
+            }
+        }
+    }
+
+    let mut hdr = RawCapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [RawCapData::default(); 2];
+    // SAFETY: `hdr` and `data` match Linux `_LINUX_CAPABILITY_VERSION_3` layout
+    // and live for the entire `capget` syscall.
+    let rc = unsafe {
+        syscall(
+            SYS_CAPGET as i64,
+            &mut hdr as *mut RawCapHeader,
+            data.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(last_errno());
+    }
+
+    let cur_eff = u64::from(data[0].effective) | (u64::from(data[1].effective) << 32);
+    let cur_prm = u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32);
+    let cur_inh = u64::from(data[0].inheritable) | (u64::from(data[1].inheritable) << 32);
+
+    let new_eff = cur_eff & keep_effective;
+    let new_prm = cur_prm & keep_permitted;
+    let new_inh = cur_inh & keep_inheritable;
+
+    data[0].effective = new_eff as u32;
+    data[1].effective = (new_eff >> 32) as u32;
+    data[0].permitted = new_prm as u32;
+    data[1].permitted = (new_prm >> 32) as u32;
+    data[0].inheritable = new_inh as u32;
+    data[1].inheritable = (new_inh >> 32) as u32;
+
+    // SAFETY: `hdr` and `data` match Linux `_LINUX_CAPABILITY_VERSION_3` layout
+    // and only clear bits from the current thread's capability sets.
+    let rc = unsafe {
+        syscall(
+            SYS_CAPSET as i64,
+            &mut hdr as *mut RawCapHeader,
+            data.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(last_errno())
+    }
+}
+
+/// Drop all effective, permitted, and inheritable capabilities on the current host thread.
+pub fn drop_all_caps() -> Result<(), i32> {
+    drop_capabilities(0, 0, 0, &[])
+}
+
+#[repr(C)]
+struct RawLandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[repr(C, packed)]
+struct RawLandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// Probe the running host Linux kernel's Landlock ABI version (1..N).
+pub fn probe_landlock_abi() -> Result<u32, i32> {
+    // SAFETY: Passing NULL attr, size 0, and LANDLOCK_CREATE_RULESET_VERSION queries
+    // the kernel's Landlock ABI version without dereferencing any pointer.
+    let ver = unsafe {
+        syscall(
+            SYS_LANDLOCK_CREATE_RULESET as i64,
+            0usize,
+            0usize,
+            u64::from(LANDLOCK_CREATE_RULESET_VERSION),
+        )
+    };
+    if ver < 0 {
+        Err(last_errno())
+    } else {
+        Ok(ver as u32)
+    }
+}
+
+/// Return the filesystem access mask supported by a given Landlock ABI version.
+pub const fn landlock_fs_mask_for_abi(abi: u32) -> u64 {
+    match abi {
+        0 => 0,
+        1 => LANDLOCK_ACCESS_FS_ABI_V1,
+        2 => LANDLOCK_ACCESS_FS_ABI_V2,
+        3 | 4 => LANDLOCK_ACCESS_FS_ABI_V3,
+        _ => LANDLOCK_ACCESS_FS_ABI_V5,
+    }
+}
+
+const LANDLOCK_FILE_ONLY_RIGHTS: u64 = LANDLOCK_ACCESS_FS_EXECUTE
+    | LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_READ_FILE
+    | LANDLOCK_ACCESS_FS_TRUNCATE
+    | LANDLOCK_ACCESS_FS_IOCTL_DEV;
+
+/// Safe RAII handle to a Linux Landlock ruleset descriptor.
+pub struct LandlockRuleset {
+    fd: i32,
+    handled_access_fs: u64,
+    abi_version: u32,
+}
+
+impl LandlockRuleset {
+    /// Create a new host Landlock ruleset handling `handled_access_fs`
+    /// (automatically clamped to the host kernel's supported Landlock ABI).
+    pub fn new(handled_access_fs: u64) -> Result<Self, i32> {
+        let abi_version = probe_landlock_abi()?;
+        let clamped = handled_access_fs & landlock_fs_mask_for_abi(abi_version);
+        if clamped == 0 {
+            return Err(EINVAL);
+        }
+
+        let attr = RawLandlockRulesetAttr {
+            handled_access_fs: clamped,
+        };
+        // SAFETY: `attr` is a valid 8-byte `landlock_ruleset_attr` prefix accepted by
+        // Linux Landlock ABI v1+ for filesystem rulesets.
+        let fd = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET as i64,
+                &attr as *const RawLandlockRulesetAttr,
+                std::mem::size_of::<RawLandlockRulesetAttr>(),
+                0u64,
+            )
+        };
+        if fd < 0 {
+            Err(last_errno())
+        } else {
+            Ok(Self {
+                fd: fd as i32,
+                handled_access_fs: clamped,
+                abi_version,
+            })
+        }
+    }
+
+    pub fn abi_version(&self) -> u32 {
+        self.abi_version
+    }
+
+    /// Grant `allowed_access` beneath `path` (automatically clamped to handled bits
+    /// and file-only bits when `path` is not a directory).
+    pub fn add_path_beneath(&self, path: &Path, allowed_access: u64) -> Result<(), i32> {
+        let is_dir = std::fs::metadata(path)
+            .map(|m| m.is_dir())
+            .map_err(|e| errno::from_io_error(&e))?;
+        let mut mask = allowed_access & self.handled_access_fs;
+        if !is_dir {
+            mask &= LANDLOCK_FILE_ONLY_RIGHTS;
+        }
+        if mask == 0 {
+            return Ok(());
+        }
+
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
+        // SAFETY: `c_path` is a valid NUL-terminated C string; `O_PATH | O_CLOEXEC`
+        // opens a path-only descriptor without reading/executing the file.
+        let parent_fd = unsafe { open(c_path.as_ptr(), O_PATH | O_CLOEXEC) };
+        if parent_fd < 0 {
+            return Err(last_errno());
+        }
+
+        let rule = RawLandlockPathBeneathAttr {
+            allowed_access: mask,
+            parent_fd,
+        };
+        // SAFETY: `self.fd` is an open Landlock ruleset fd and `rule` matches the packed
+        // 12-byte kernel `struct landlock_path_beneath_attr`.
+        let rc = unsafe {
+            syscall(
+                SYS_LANDLOCK_ADD_RULE as i64,
+                i64::from(self.fd),
+                u64::from(LANDLOCK_RULE_PATH_BENEATH),
+                &rule as *const RawLandlockPathBeneathAttr,
+                0u64,
+            )
+        };
+        let err = if rc < 0 { Some(last_errno()) } else { None };
+        // SAFETY: `parent_fd` was opened above and is not used after closing.
+        unsafe {
+            close(parent_fd);
+        }
+        if let Some(e) = err {
+            Err(e)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Irrevocably enforce this Landlock ruleset across all threads of the current
+    /// host process (using `LANDLOCK_RESTRICT_SELF_TSYNC` when supported, falling
+    /// back to current-thread restriction on older kernels).
+    pub fn restrict_self(self) -> Result<(), i32> {
+        apply_no_new_privs()?;
+        const LANDLOCK_RESTRICT_SELF_TSYNC: u64 = 1 << 3;
+        // SAFETY: `self.fd` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS`
+        // was just confirmed active.
+        let rc = unsafe {
+            syscall(
+                SYS_LANDLOCK_RESTRICT_SELF as i64,
+                i64::from(self.fd),
+                LANDLOCK_RESTRICT_SELF_TSYNC,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = last_errno();
+        if err == EINVAL {
+            // SAFETY: Fallback without TSYNC on kernels prior to Landlock TSYNC support.
+            let rc2 = unsafe {
+                syscall(
+                    SYS_LANDLOCK_RESTRICT_SELF as i64,
+                    i64::from(self.fd),
+                    0u64,
+                )
+            };
+            if rc2 == 0 {
+                return Ok(());
+            }
+            return Err(last_errno());
+        }
+        Err(err)
+    }
+}
+
+impl Drop for LandlockRuleset {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` is exclusively owned by this `LandlockRuleset`.
+            unsafe {
+                close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+// Classic BPF constants for seccomp-bpf on Linux x86_64.
+const BPF_LD: u16 = 0x00;
+const BPF_W: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_JMP: u16 = 0x05;
+const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
+const BPF_K: u16 = 0x00;
+const BPF_RET: u16 = 0x06;
+
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+
+const OFFSET_NR: u32 = 0;
+const OFFSET_ARCH: u32 = 4;
+const OFFSET_ARG1_LO: u32 = 24;
+const OFFSET_ARG2_LO: u32 = 32;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+/// Safe builder for Linux seccomp-bpf filters on x86_64.
+#[derive(Debug, Clone)]
+pub struct SeccompFilter {
+    insns: Vec<SockFilter>,
+}
+
+impl SeccompFilter {
+    fn arch_prologue() -> Vec<SockFilter> {
+        vec![
+            // A = seccomp_data.arch
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARCH,
+            },
+            // if A == AUDIT_ARCH_X86_64 skip kill
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: AUDIT_ARCH_X86_64,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_KILL_PROCESS,
+            },
+            // A = seccomp_data.nr
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_NR,
+            },
+        ]
+    }
+
+    /// Build a seccomp-bpf filter that returns `errno_val` for every syscall in
+    /// `denied` and allows all others (used to stack monotonic denials).
+    pub fn denylist(denied: &[u32], errno_val: u16) -> Self {
+        let mut insns = Self::arch_prologue();
+        let ret_deny = SECCOMP_RET_ERRNO | u32::from(errno_val);
+        for &nr in denied {
+            // If match, jump to deny instruction (next insn); else skip it.
+            insns.push(SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: nr,
+            });
+            insns.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_deny,
+            });
+        }
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+        Self { insns }
+    }
+
+    /// Build a strict allowlist seccomp-bpf filter: only syscalls in `allowed`
+    /// succeed; all other syscalls return `default_errno`.
+    pub fn allowlist(allowed: &[u32], default_errno: u16) -> Self {
+        let mut insns = Self::arch_prologue();
+        for &nr in allowed {
+            insns.push(SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: nr,
+            });
+            insns.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            });
+        }
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | u32::from(default_errno),
+        });
+        Self { insns }
+    }
+
+    /// Build a seccomp-bpf filter denying filesystem write/mutation syscalls,
+    /// including `openat`/`open` calls carrying write/create/truncate flags.
+    pub fn deny_fs_writes(errno_val: u16) -> Self {
+        let mut insns = Self::arch_prologue();
+        let ret_deny = SECCOMP_RET_ERRNO | u32::from(errno_val);
+        let write_flags = (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) as u32;
+
+        // Check `openat` (nr=257): arg2 is flags.
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 4,
+            k: syscall::SYS_OPENAT as u32,
+        });
+        insns.push(SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFFSET_ARG2_LO,
+        });
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: write_flags,
+        });
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: ret_deny,
+        });
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+
+        // Check `open` (nr=2): arg1 is flags.
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 4,
+            k: syscall::SYS_OPEN as u32,
+        });
+        insns.push(SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFFSET_ARG1_LO,
+        });
+        insns.push(SockFilter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: write_flags,
+        });
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: ret_deny,
+        });
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+
+        let denied_mutations = [
+            syscall::SYS_CREAT as u32,
+            syscall::SYS_MKDIR as u32,
+            syscall::SYS_MKDIRAT as u32,
+            syscall::SYS_RMDIR as u32,
+            syscall::SYS_UNLINK as u32,
+            syscall::SYS_UNLINKAT as u32,
+            syscall::SYS_RENAME as u32,
+            syscall::SYS_RENAMEAT as u32,
+            syscall::SYS_RENAMEAT2 as u32,
+            syscall::SYS_TRUNCATE as u32,
+            syscall::SYS_FTRUNCATE as u32,
+            syscall::SYS_CHMOD as u32,
+            syscall::SYS_FCHMOD as u32,
+        ];
+        for nr in denied_mutations {
+            insns.push(SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: nr,
+            });
+            insns.push(SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_deny,
+            });
+        }
+
+        insns.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+        Self { insns }
+    }
+
+    /// Minimal outer VMM allowlist (~33 syscalls) for `--seccomp-vmm` self-hardening.
+    pub fn vmm_baseline_allowlist() -> Self {
+        Self::allowlist(
+            &[
+                syscall::SYS_READ as u32,
+                syscall::SYS_WRITE as u32,
+                syscall::SYS_CLOSE as u32,
+                syscall::SYS_FSTAT as u32,
+                syscall::SYS_LSEEK as u32,
+                syscall::SYS_MMAP as u32,
+                syscall::SYS_MPROTECT as u32,
+                syscall::SYS_MUNMAP as u32,
+                syscall::SYS_BRK as u32,
+                syscall::SYS_RT_SIGACTION as u32,
+                syscall::SYS_RT_SIGPROCMASK as u32,
+                syscall::SYS_RT_SIGRETURN as u32,
+                syscall::SYS_IOCTL as u32,
+                syscall::SYS_PREAD64 as u32,
+                syscall::SYS_PWRITE64 as u32,
+                syscall::SYS_READV as u32,
+                syscall::SYS_WRITEV as u32,
+                syscall::SYS_SCHED_YIELD as u32,
+                syscall::SYS_MADVISE as u32,
+                syscall::SYS_GETPID as u32,
+                syscall::SYS_EXIT as u32,
+                syscall::SYS_FCNTL as u32,
+                syscall::SYS_GETCWD as u32,
+                syscall::SYS_CAPGET as u32,
+                syscall::SYS_CAPSET as u32,
+                syscall::SYS_SIGALTSTACK as u32,
+                syscall::SYS_PRCTL as u32,
+                syscall::SYS_GETTID as u32,
+                syscall::SYS_FUTEX as u32,
+                syscall::SYS_GETDENTS64 as u32,
+                syscall::SYS_CLOCK_GETTIME as u32,
+                syscall::SYS_EXIT_GROUP as u32,
+                syscall::SYS_OPENAT as u32,
+                syscall::SYS_NEWFSTATAT as u32,
+                syscall::SYS_READLINK as u32,
+                syscall::SYS_READLINKAT as u32,
+                syscall::SYS_STATX as u32,
+                syscall::SYS_SECCOMP as u32,
+                syscall::SYS_GETRANDOM as u32,
+                syscall::SYS_LANDLOCK_CREATE_RULESET as u32,
+                syscall::SYS_LANDLOCK_ADD_RULE as u32,
+                syscall::SYS_LANDLOCK_RESTRICT_SELF as u32,
+            ],
+            EPERM as u16,
+        )
+    }
+
+    /// Strict compute + KVM + already-open FD I/O allowlist (no `openat`, `socket`, `execve`).
+    pub fn strict_compute_allowlist() -> Self {
+        Self::allowlist(
+            &[
+                syscall::SYS_READ as u32,
+                syscall::SYS_WRITE as u32,
+                syscall::SYS_WRITEV as u32,
+                syscall::SYS_CLOSE as u32,
+                syscall::SYS_IOCTL as u32,
+                syscall::SYS_MMAP as u32,
+                syscall::SYS_MPROTECT as u32,
+                syscall::SYS_MUNMAP as u32,
+                syscall::SYS_BRK as u32,
+                syscall::SYS_RT_SIGRETURN as u32,
+                syscall::SYS_SIGALTSTACK as u32,
+                syscall::SYS_SCHED_YIELD as u32,
+                syscall::SYS_FUTEX as u32,
+                syscall::SYS_CLOCK_GETTIME as u32,
+                syscall::SYS_GETRANDOM as u32,
+                syscall::SYS_GETPID as u32,
+                syscall::SYS_GETTID as u32,
+                syscall::SYS_PRCTL as u32,
+                syscall::SYS_EXIT as u32,
+                syscall::SYS_EXIT_GROUP as u32,
+            ],
+            EPERM as u16,
+        )
+    }
+
+    /// Irrevocably install this BPF filter across all threads of the current host
+    /// process via `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC)`.
+    pub fn install(&self) -> Result<(), i32> {
+        if self.insns.is_empty() || self.insns.len() > usize::from(u16::MAX) {
+            return Err(EINVAL);
+        }
+        apply_no_new_privs()?;
+        let prog = SockFprog {
+            len: self.insns.len() as u16,
+            filter: self.insns.as_ptr(),
+        };
+        const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1 << 0;
+        // SAFETY: `prog` points to `self.insns` which stays alive for the syscall duration,
+        // and `PR_SET_NO_NEW_PRIVS` was enabled immediately before installation.
+        let rc = unsafe {
+            syscall(
+                SYS_SECCOMP as i64,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC,
+                &prog as *const SockFprog,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+}
+
+/// Live host implementation of `PrivilegeRatchet` enforcing every guest privilege drop
+/// irrevocably on the outer HyperCage VMM process via Linux kernel LSMs and seccomp.
+#[derive(Debug, Default)]
+pub struct HostPrivilegeRatchet {
+    state: RatchetSnapshot,
+}
+
+impl HostPrivilegeRatchet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install the outer VMM baseline seccomp-bpf allowlist (`--seccomp-vmm`).
+    pub fn harden_vmm_baseline(&mut self) -> Result<(), i32> {
+        SeccompFilter::vmm_baseline_allowlist().install()?;
+        self.state.no_new_privs = true;
+        self.state.seccomp_filters_applied += 1;
+        Ok(())
+    }
+}
+
+impl PrivilegeRatchet for HostPrivilegeRatchet {
+    fn set_no_new_privs(&mut self) -> Result<(), i32> {
+        apply_no_new_privs()?;
+        self.state.no_new_privs = true;
+        self.state.events.push(RatchetEvent::NoNewPrivs);
+        Ok(())
+    }
+
+    fn drop_capabilities(
+        &mut self,
+        effective: u64,
+        permitted: u64,
+        inheritable: u64,
+        drop_bounding: &[u32],
+    ) -> Result<(), i32> {
+        drop_capabilities(effective, permitted, inheritable, drop_bounding)?;
+        self.state.cap_drops_applied += 1;
+        self.state.events.push(RatchetEvent::CapabilitiesDropped {
+            effective,
+            permitted,
+            bounding_dropped: drop_bounding.to_vec(),
+        });
+        Ok(())
+    }
+
+    fn restrict_filesystem(&mut self, rules: &[FsPathRule], handled_access: u64) -> Result<(), i32> {
+        let ruleset = LandlockRuleset::new(handled_access)?;
+        for rule in rules {
+            ruleset.add_path_beneath(&rule.host_path, rule.allowed_access)?;
+        }
+        ruleset.restrict_self()?;
+        self.state.no_new_privs = true;
+        self.state.landlock_domains_applied += 1;
+        self.state.events.push(RatchetEvent::FilesystemRestricted {
+            handled_access,
+            rule_count: rules.len(),
+        });
+        Ok(())
+    }
+
+    fn tighten_seccomp(&mut self, policy: OuterSeccompTightening) -> Result<(), i32> {
+        let filter = match policy {
+            OuterSeccompTightening::DenyNetwork => SeccompFilter::denylist(
+                &[
+                    syscall::SYS_SOCKET as u32,
+                    syscall::SYS_CONNECT as u32,
+                    syscall::SYS_BIND as u32,
+                    syscall::SYS_LISTEN as u32,
+                    syscall::SYS_ACCEPT as u32,
+                    syscall::SYS_ACCEPT4 as u32,
+                    syscall::SYS_SENDTO as u32,
+                    syscall::SYS_RECVFROM as u32,
+                    syscall::SYS_SOCKETPAIR as u32,
+                ],
+                EPERM as u16,
+            ),
+            OuterSeccompTightening::DenyExec => SeccompFilter::denylist(
+                &[syscall::SYS_EXECVE as u32, syscall::SYS_EXECVEAT as u32],
+                EPERM as u16,
+            ),
+            OuterSeccompTightening::DenyFsWrites => SeccompFilter::deny_fs_writes(EACCES as u16),
+            OuterSeccompTightening::StrictComputeOnly => SeccompFilter::strict_compute_allowlist(),
+        };
+        filter.install()?;
+        self.state.no_new_privs = true;
+        self.state.seccomp_filters_applied += 1;
+        self.state
+            .events
+            .push(RatchetEvent::SeccompTightened(policy));
+        Ok(())
+    }
+
+    fn snapshot(&self) -> RatchetSnapshot {
+        self.state.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_host_landlock_and_status() {
+        let abi = probe_landlock_abi().expect("host Linux 6.x should expose Landlock ABI");
+        assert!(abi >= 1, "expected Landlock ABI >= 1, got {abi}");
+        let _ = read_no_new_privs().expect("/proc/self/status readable");
+        let _ = read_seccomp_status().expect("seccomp status readable");
+    }
+}

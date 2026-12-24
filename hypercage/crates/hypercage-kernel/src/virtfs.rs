@@ -1,0 +1,510 @@
+//! Pure-safe (`#![forbid(unsafe_code)]`) Rust-synthesized virtual `/proc`, `/sys`,
+//! and `/dev` overlay plus pluggable character-device registration (e.g. `/dev/fuse`).
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use hypercage_abi::errno::{EACCES, EINVAL, ENOTTY};
+use hypercage_abi::structs::LinuxStat;
+use hypercage_abi::syscall::CAP_SYS_RESOURCE;
+
+use crate::net::VirtNetContext;
+
+/// Pluggable virtual character device instance (e.g. `/dev/fuse`).
+pub trait VirtualCharDevice: Send {
+    fn name(&self) -> &str;
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32>;
+    fn write(&mut self, data: &[u8]) -> Result<usize, i32>;
+    fn ioctl(&mut self, _req: u64, _arg: u64) -> Result<i64, i32> {
+        Err(ENOTTY)
+    }
+    /// Optional downcast hook for kernel-integrated virtual devices (e.g. `/dev/fuse`).
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
+    /// Optional clone hook for `dup`/`dup2`/`fcntl(F_DUPFD)`.
+    fn try_clone_device(&self) -> Option<Box<dyn VirtualCharDevice>> {
+        None
+    }
+}
+
+/// Factory registered at a virtual path (e.g. `/dev/fuse`) to instantiate
+/// per-FD `VirtualCharDevice` handles when opened by the guest.
+pub trait VirtualDeviceFactory: Send + Sync {
+    fn open(&self, flags: i32) -> Result<Box<dyn VirtualCharDevice>, i32>;
+}
+
+/// Snapshot of process state used to synthesize `/proc/self/*` dynamically.
+#[derive(Debug, Clone)]
+pub struct ProcSnapshot {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub umask: u32,
+    pub exe_path: String,
+    pub comm: String,
+    pub cmdline: Vec<String>,
+    pub cap_effective: u64,
+    pub cap_permitted: u64,
+    pub cap_inheritable: u64,
+    pub cap_bounding: u64,
+    pub no_new_privs: bool,
+    pub seccomp_mode: u32,
+    pub seccomp_filters: usize,
+    pub fd_count: usize,
+    pub maps_text: String,
+    pub vm_size_kb: u64,
+}
+
+impl Default for ProcSnapshot {
+    fn default() -> Self {
+        Self {
+            pid: 1000,
+            ppid: 1,
+            uid: 1000,
+            gid: 1000,
+            umask: 0o022,
+            exe_path: "/bin/guest".to_string(),
+            comm: "guest".to_string(),
+            cmdline: vec!["guest".to_string()],
+            cap_effective: 0,
+            cap_permitted: 0,
+            cap_inheritable: 0,
+            cap_bounding: (1u64 << 41) - 1,
+            no_new_privs: false,
+            seccomp_mode: 0,
+            seccomp_filters: 0,
+            fd_count: 3,
+            maps_text: String::new(),
+            vm_size_kb: 4096,
+        }
+    }
+}
+
+/// Per-process mutable virtual `/proc` state (such as `oom_score_adj`) and
+/// registered character-device factories.
+#[derive(Default)]
+pub struct VirtualFsState {
+    pub oom_score_adj: i32,
+    pub oom_score_adj_min: i32,
+    pub custom_devices: BTreeMap<PathBuf, Arc<dyn VirtualDeviceFactory>>,
+    pub virt_net: Option<VirtNetContext>,
+}
+
+impl Clone for VirtualFsState {
+    fn clone(&self) -> Self {
+        Self {
+            oom_score_adj: self.oom_score_adj,
+            oom_score_adj_min: self.oom_score_adj_min,
+            custom_devices: self.custom_devices.clone(),
+            virt_net: self.virt_net.clone(),
+        }
+    }
+}
+
+impl VirtualFsState {
+    pub fn register_char_device(
+        &mut self,
+        guest_path: impl Into<PathBuf>,
+        factory: Arc<dyn VirtualDeviceFactory>,
+    ) {
+        self.custom_devices.insert(guest_path.into(), factory);
+    }
+
+    /// Write `/proc/self/oom_score_adj` enforcing real Linux `EACCES` on unprivileged
+    /// lowering below `oom_score_adj_min` (requires `CAP_SYS_RESOURCE`) and persistence.
+    pub fn write_oom_score_adj(&mut self, data: &[u8], cap_effective: u64) -> Result<usize, i32> {
+        let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+        if text.is_empty() {
+            return Err(EINVAL);
+        }
+        let val: i32 = text.parse().map_err(|_| EINVAL)?;
+        if !(-1000..=1000).contains(&val) {
+            return Err(EINVAL);
+        }
+        let has_sys_resource = (cap_effective & (1u64 << CAP_SYS_RESOURCE)) != 0;
+        if val < self.oom_score_adj_min && !has_sys_resource {
+            return Err(EACCES);
+        }
+        self.oom_score_adj = val;
+        if has_sys_resource || val > self.oom_score_adj_min {
+            self.oom_score_adj_min = val;
+        }
+        Ok(data.len())
+    }
+
+    pub fn read_oom_score_adj_bytes(&self) -> Vec<u8> {
+        format!("{}\n", self.oom_score_adj).into_bytes()
+    }
+}
+
+/// Classification of a virtual `/proc`, `/sys`, or `/dev` path.
+pub enum VirtualTarget {
+    /// Static or dynamically synthesized read-only file content.
+    ReadOnlyFile(Vec<u8>),
+    /// Writable `/proc/self/oom_score_adj`.
+    OomScoreAdj,
+    /// Symlink with target string (e.g. `/proc/self` -> `<pid>`, `/proc/self/exe` -> exe).
+    Symlink(String),
+    /// Virtual directory with listing `(ino, d_type, name)`.
+    Directory(Vec<(u64, u8, String)>),
+    /// Built-in character devices.
+    DevNull,
+    DevZero,
+    DevUrandom,
+    DevFull,
+    /// Pluggable character device (e.g. `/dev/fuse`).
+    CustomCharDevice(Arc<dyn VirtualDeviceFactory>),
+}
+
+/// Resolve a normalized virtual path against the built-in `/proc`, `/sys`, and `/dev`
+/// overlay. Returns `None` if the path is not intercepted by the virtual overlay.
+pub fn lookup_virtual_path(
+    vpath: &Path,
+    proc_snap: &ProcSnapshot,
+    vstate: &VirtualFsState,
+) -> Option<VirtualTarget> {
+    if let Some(factory) = vstate.custom_devices.get(vpath) {
+        return Some(VirtualTarget::CustomCharDevice(Arc::clone(factory)));
+    }
+
+    let s = vpath.to_str()?;
+    let pid_str = proc_snap.pid.to_string();
+
+    // Normalize `/proc/<own_pid>` and `/proc/<own_pid>/...` to `/proc/self...`
+    let normalized_proc: Option<String> = if s == format!("/proc/{pid_str}") {
+        Some("/proc/self_dir".to_string())
+    } else {
+        s.strip_prefix(&format!("/proc/{pid_str}/"))
+            .map(|rest| format!("/proc/self/{rest}"))
+    };
+    let key = normalized_proc.as_deref().unwrap_or(s);
+
+    match key {
+        "/proc" => {
+            let mut entries = vec![
+                (100, 4, ".".to_string()),
+                (1, 4, "..".to_string()),
+                (101, 10, "self".to_string()),
+                (102, 4, pid_str),
+                (103, 4, "sys".to_string()),
+                (104, 8, "cpuinfo".to_string()),
+            ];
+            if vstate.virt_net.is_some() {
+                entries.push((105, 4, "net".to_string()));
+            }
+            entries.sort_by(|a, b| a.2.cmp(&b.2));
+            Some(VirtualTarget::Directory(entries))
+        }
+        "/proc/net" => {
+            vstate.virt_net.as_ref()?;
+            Some(VirtualTarget::Directory(vec![
+                (105, 4, ".".to_string()),
+                (100, 4, "..".to_string()),
+                (150, 8, "dev".to_string()),
+                (151, 8, "route".to_string()),
+                (152, 8, "tcp".to_string()),
+                (153, 8, "udp".to_string()),
+                (154, 8, "ipv6_route".to_string()),
+                (155, 8, "if_inet6".to_string()),
+            ]))
+        }
+        "/proc/net/dev"
+        | "/proc/net/route"
+        | "/proc/net/tcp"
+        | "/proc/net/udp"
+        | "/proc/net/ipv6_route"
+        | "/proc/net/if_inet6" => {
+            let net = vstate.virt_net.as_ref()?;
+            let text = net.read_proc_or_sys(key).ok()?;
+            Some(VirtualTarget::ReadOnlyFile(text.into_bytes()))
+        }
+        "/proc/self" => Some(VirtualTarget::Symlink(pid_str)),
+        "/proc/self_dir" => Some(VirtualTarget::Directory(vec![
+            (102, 4, ".".to_string()),
+            (100, 4, "..".to_string()),
+            (110, 10, "exe".to_string()),
+            (111, 8, "cmdline".to_string()),
+            (112, 8, "status".to_string()),
+            (113, 8, "maps".to_string()),
+            (114, 8, "oom_score_adj".to_string()),
+        ])),
+        "/proc/self/exe" => Some(VirtualTarget::Symlink(proc_snap.exe_path.clone())),
+        "/proc/self/cmdline" => {
+            let mut out = Vec::new();
+            for arg in &proc_snap.cmdline {
+                out.extend_from_slice(arg.as_bytes());
+                out.push(0);
+            }
+            Some(VirtualTarget::ReadOnlyFile(out))
+        }
+        "/proc/self/status" => Some(VirtualTarget::ReadOnlyFile(
+            render_proc_status(proc_snap).into_bytes(),
+        )),
+        "/proc/self/maps" => Some(VirtualTarget::ReadOnlyFile(
+            proc_snap.maps_text.as_bytes().to_vec(),
+        )),
+        "/proc/self/oom_score_adj" => Some(VirtualTarget::OomScoreAdj),
+        "/proc/sys" => Some(VirtualTarget::Directory(vec![
+            (103, 4, ".".to_string()),
+            (100, 4, "..".to_string()),
+            (120, 4, "kernel".to_string()),
+        ])),
+        "/proc/sys/kernel" => Some(VirtualTarget::Directory(vec![
+            (120, 4, ".".to_string()),
+            (103, 4, "..".to_string()),
+            (121, 8, "tainted".to_string()),
+        ])),
+        "/proc/sys/kernel/tainted" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
+        "/proc/cpuinfo" => Some(VirtualTarget::ReadOnlyFile(
+            render_cpuinfo().into_bytes(),
+        )),
+        "/sys" => {
+            let mut entries = vec![
+                (200, 4, ".".to_string()),
+                (1, 4, "..".to_string()),
+                (201, 4, "devices".to_string()),
+            ];
+            if vstate.virt_net.is_some() {
+                entries.push((210, 4, "class".to_string()));
+            }
+            Some(VirtualTarget::Directory(entries))
+        }
+        "/sys/class" => {
+            vstate.virt_net.as_ref()?;
+            Some(VirtualTarget::Directory(vec![
+                (210, 4, ".".to_string()),
+                (200, 4, "..".to_string()),
+                (211, 4, "net".to_string()),
+            ]))
+        }
+        "/sys/class/net" => {
+            let net = vstate.virt_net.as_ref()?;
+            let mut entries = vec![(211, 4, ".".to_string()), (210, 4, "..".to_string())];
+            for (idx, ifname) in net.list_interfaces().into_iter().enumerate() {
+                entries.push((220 + idx as u64, 4, ifname));
+            }
+            Some(VirtualTarget::Directory(entries))
+        }
+        "/sys/devices" => Some(VirtualTarget::Directory(vec![
+            (201, 4, ".".to_string()),
+            (200, 4, "..".to_string()),
+            (202, 4, "system".to_string()),
+        ])),
+        "/sys/devices/system" => Some(VirtualTarget::Directory(vec![
+            (202, 4, ".".to_string()),
+            (201, 4, "..".to_string()),
+            (203, 4, "cpu".to_string()),
+        ])),
+        "/sys/devices/system/cpu" => Some(VirtualTarget::Directory(vec![
+            (203, 4, ".".to_string()),
+            (202, 4, "..".to_string()),
+            (204, 8, "online".to_string()),
+            (205, 8, "present".to_string()),
+        ])),
+        "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/present" => {
+            Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec()))
+        }
+        "/dev" => {
+            let mut entries = vec![
+                (300, 4, ".".to_string()),
+                (1, 4, "..".to_string()),
+                (301, 2, "null".to_string()),
+                (302, 2, "zero".to_string()),
+                (303, 2, "urandom".to_string()),
+                (304, 2, "full".to_string()),
+            ];
+            let mut ino = 310u64;
+            for path in vstate.custom_devices.keys() {
+                if path.parent() == Some(Path::new("/dev")) {
+                    if let Some(name) = path.file_name() {
+                        entries.push((ino, 2, name.to_string_lossy().into_owned()));
+                        ino += 1;
+                    }
+                }
+            }
+            Some(VirtualTarget::Directory(entries))
+        }
+        "/dev/null" => Some(VirtualTarget::DevNull),
+        "/dev/zero" => Some(VirtualTarget::DevZero),
+        "/dev/urandom" => Some(VirtualTarget::DevUrandom),
+        "/dev/full" => Some(VirtualTarget::DevFull),
+        _ => {
+            if let Some(rest) = key.strip_prefix("/sys/class/net/") {
+                let net = vstate.virt_net.as_ref()?;
+                if !rest.contains('/') {
+                    // `/sys/class/net/<iface>` directory
+                    if net.list_interfaces().iter().any(|name| name == rest) {
+                        return Some(VirtualTarget::Directory(vec![
+                            (230, 4, ".".to_string()),
+                            (211, 4, "..".to_string()),
+                            (231, 8, "address".to_string()),
+                            (232, 8, "mtu".to_string()),
+                            (233, 8, "operstate".to_string()),
+                            (234, 8, "flags".to_string()),
+                            (235, 8, "type".to_string()),
+                            (236, 8, "ifindex".to_string()),
+                            (237, 8, "iflink".to_string()),
+                            (238, 8, "carrier".to_string()),
+                            (239, 8, "addr_len".to_string()),
+                            (240, 8, "broadcast".to_string()),
+                            (241, 4, "statistics".to_string()),
+                        ]));
+                    }
+                    return None;
+                }
+                if let Some((ifname, "statistics")) = rest.split_once('/') {
+                    if net.list_interfaces().iter().any(|name| name == ifname) {
+                        return Some(VirtualTarget::Directory(vec![
+                            (241, 4, ".".to_string()),
+                            (230, 4, "..".to_string()),
+                            (242, 8, "rx_bytes".to_string()),
+                            (243, 8, "rx_packets".to_string()),
+                            (244, 8, "rx_errors".to_string()),
+                            (245, 8, "rx_dropped".to_string()),
+                            (246, 8, "tx_bytes".to_string()),
+                            (247, 8, "tx_packets".to_string()),
+                            (248, 8, "tx_errors".to_string()),
+                            (249, 8, "tx_dropped".to_string()),
+                        ]));
+                    }
+                    return None;
+                }
+                if let Ok(text) = net.read_proc_or_sys(key) {
+                    return Some(VirtualTarget::ReadOnlyFile(text.into_bytes()));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Build a synthetic `LinuxStat` for a virtual node.
+pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) -> LinuxStat {
+    match target {
+        VirtualTarget::ReadOnlyFile(data) => LinuxStat {
+            st_dev: 4,
+            st_ino: 1000,
+            st_nlink: 1,
+            st_mode: 0o100444, // S_IFREG | 0444
+            st_size: data.len() as i64,
+            st_blksize: 4096,
+            ..Default::default()
+        },
+        VirtualTarget::OomScoreAdj => {
+            let len = vstate.read_oom_score_adj_bytes().len() as i64;
+            LinuxStat {
+                st_dev: 4,
+                st_ino: 114,
+                st_nlink: 1,
+                st_mode: 0o100644, // S_IFREG | 0644
+                st_size: len,
+                st_blksize: 4096,
+                ..Default::default()
+            }
+        }
+        VirtualTarget::Symlink(target_str) => LinuxStat {
+            st_dev: 4,
+            st_ino: 110,
+            st_nlink: 1,
+            st_mode: 0o120777, // S_IFLNK | 0777
+            st_size: target_str.len() as i64,
+            st_blksize: 4096,
+            ..Default::default()
+        },
+        VirtualTarget::Directory(_) => LinuxStat {
+            st_dev: 4,
+            st_ino: 100,
+            st_nlink: 2,
+            st_mode: 0o040555, // S_IFDIR | 0555
+            st_size: 0,
+            st_blksize: 4096,
+            ..Default::default()
+        },
+        VirtualTarget::DevNull => char_dev_stat(301, 1, 3),
+        VirtualTarget::DevZero => char_dev_stat(302, 1, 5),
+        VirtualTarget::DevFull => char_dev_stat(304, 1, 7),
+        VirtualTarget::DevUrandom => char_dev_stat(303, 1, 9),
+        VirtualTarget::CustomCharDevice(_) => char_dev_stat(310, 10, 229), // misc/fuse minor
+    }
+}
+
+fn char_dev_stat(ino: u64, major: u64, minor: u64) -> LinuxStat {
+    LinuxStat {
+        st_dev: 5,
+        st_ino: ino,
+        st_nlink: 1,
+        st_mode: 0o020666, // S_IFCHR | 0666
+        st_rdev: (major << 8) | (minor & 0xFF),
+        st_blksize: 4096,
+        ..Default::default()
+    }
+}
+
+fn render_proc_status(p: &ProcSnapshot) -> String {
+    format!(
+        "Name:\t{comm}\n\
+         Umask:\t{umask:04o}\n\
+         State:\tR (running)\n\
+         Tgid:\t{pid}\n\
+         Ngid:\t0\n\
+         Pid:\t{pid}\n\
+         PPid:\t{ppid}\n\
+         TracerPid:\t0\n\
+         Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
+         Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n\
+         FDSize:\t{fdsize}\n\
+         Groups:\t{gid}\n\
+         VmSize:\t{vmsize} kB\n\
+         VmRSS:\t{vmsize} kB\n\
+         Threads:\t1\n\
+         CapInh:\t{cap_inh:016x}\n\
+         CapPrm:\t{cap_prm:016x}\n\
+         CapEff:\t{cap_eff:016x}\n\
+         CapBnd:\t{cap_bnd:016x}\n\
+         CapAmb:\t0000000000000000\n\
+         NoNewPrivs:\t{nnp}\n\
+         Seccomp:\t{seccomp}\n\
+         Seccomp_filters:\t{seccomp_filters}\n",
+        comm = p.comm,
+        umask = p.umask,
+        pid = p.pid,
+        ppid = p.ppid,
+        uid = p.uid,
+        gid = p.gid,
+        fdsize = p.fd_count.max(64),
+        vmsize = p.vm_size_kb,
+        cap_inh = p.cap_inheritable,
+        cap_prm = p.cap_permitted,
+        cap_eff = p.cap_effective,
+        cap_bnd = p.cap_bounding,
+        nnp = if p.no_new_privs { 1 } else { 0 },
+        seccomp = p.seccomp_mode,
+        seccomp_filters = p.seccomp_filters,
+    )
+}
+
+fn render_cpuinfo() -> String {
+    "processor\t: 0\n\
+     vendor_id\t: HyperCage\n\
+     cpu family\t: 6\n\
+     model\t\t: 1\n\
+     model name\t: HyperCage Virtual x86_64 CPU\n\
+     stepping\t: 0\n\
+     cpu MHz\t\t: 3000.000\n\
+     cache size\t: 16384 KB\n\
+     physical id\t: 0\n\
+     siblings\t: 1\n\
+     core id\t\t: 0\n\
+     cpu cores\t: 1\n\
+     fpu\t\t: yes\n\
+     fpu_exception\t: yes\n\
+     cpuid level\t: 13\n\
+     wp\t\t: yes\n\
+     flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 popcnt aes\n\
+     address sizes\t: 48 bits physical, 48 bits virtual\n\n"
+        .to_string()
+}

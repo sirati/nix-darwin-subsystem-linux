@@ -1,0 +1,1386 @@
+//! High-level POSIX VFS client (`FuseVfs`) and multi-process mount broker
+//! (`FuseMountTable` / `FuseBroker`).
+//!
+//! Automatically layers zero-roundtrip fast paths on top of [`FuseTransport`]:
+//! 1. Dentry, inode attribute, and symlink target caches (`FuseCache`).
+//! 2. `FUSE_PASSTHROUGH` (7.40) and `FUSE_PASSTHROUGH_V2` (7.47) direct backing I/O.
+//! 3. `FUSE_NO_OPEN_SUPPORT`, `FUSE_NO_OPENDIR_SUPPORT`, and 7.48 `FUSE_PER_INODE_NO_OPEN`.
+//! 4. 7.48 `FUSE_OPEN_ATOMIC` single-roundtrip lookup+open/create.
+//! 5. `FUSE_READDIRPLUS_AUTO` batch directory + child dentry/attr cache population.
+//! 6. `FUSE_WRITEBACK_CACHE` dirty extent coalescing.
+//! 7. `FUSE_OVER_IO_URING` (`COMMIT_AND_FETCH` + `FUSE_URING_ZERO_COPY`) when registered,
+//!    with transparent fallback to classic `/dev/fuse`.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::abi::{
+    decode_dirent_records, decode_direntplus_records, FuseAttr, FuseAttrOut, FuseCapabilities,
+    FuseCreateIn, FuseEntryOut, FuseFlushIn, FuseForgetIn, FuseFsyncIn, FuseGetattrIn, FuseInitIn,
+    FuseInitOut, FuseLseekIn, FuseLseekOut, FuseMkdirIn, FuseOpcode, FuseOpenAtomicIn,
+    FuseOpenAtomicOut, FuseOpenIn, FuseOpenOut, FuseReadIn, FuseReleaseIn, FuseRename2In,
+    FuseRenameIn, FuseSetattrIn, FuseStatfsOut, FuseSyncfsIn, FuseWriteIn, FuseWriteOut,
+    FATTR_SIZE, FOPEN_DIRECT_IO, FOPEN_IO_URING_ZERO_COPY, FOPEN_NOFLUSH, FOPEN_PASSTHROUGH,
+    FUSE_ABORT_ERROR, FUSE_CACHE_SYMLINKS, FUSE_DO_READDIRPLUS, FUSE_FSYNC_FDATASYNC,
+    FUSE_GETATTR_FH, FUSE_HAS_IO_URING_BUFPOOL, FUSE_HAS_SYNCFS, FUSE_KERNEL_MINOR_VERSION,
+    FUSE_KERNEL_VERSION, FUSE_NO_OPENDIR_SUPPORT, FUSE_NO_OPEN_SUPPORT, FUSE_OVER_IO_URING,
+    FUSE_PASSTHROUGH, FUSE_PASSTHROUGH_V2, FUSE_PER_INODE_NO_OPEN, FUSE_READDIRPLUS_AUTO,
+    FUSE_RELEASE_FLUSH, FUSE_REQUEST_TIMEOUT, FUSE_ROOT_ID, FUSE_URING_ZERO_COPY,
+    FUSE_WRITEBACK_CACHE, FUSE_WRITE_CACHE,
+};
+use crate::cache::{DentryLookup, FuseCache};
+use crate::passthrough::{BackingFile, PassthroughTable};
+use crate::transport::{FuseTransport, RoundTripSnapshot};
+use crate::{errno, FuseError, FuseResult};
+
+/// Linux `O_CREAT` flag (used for `open_atomic` fallback when daemon < 7.48).
+pub const O_CREAT: u32 = 0o100;
+
+/// Configuration for a [`FuseVfs`] session.
+#[derive(Debug, Clone)]
+pub struct FuseVfsConfig {
+    pub max_minor_version: u32,
+    pub max_readahead: u32,
+    pub max_write: u32,
+    pub max_pages: u16,
+    pub max_stack_depth: u32,
+    pub desired_capabilities: FuseCapabilities,
+    pub default_uid: u32,
+    pub default_gid: u32,
+    pub default_pid: u32,
+    /// Optional negative dentry cache TTL when a daemon returns `ENOENT` directly.
+    pub default_negative_ttl: Duration,
+}
+
+impl Default for FuseVfsConfig {
+    fn default() -> Self {
+        Self {
+            max_minor_version: FUSE_KERNEL_MINOR_VERSION,
+            max_readahead: 128 * 1024,
+            max_write: 128 * 1024,
+            max_pages: 32,
+            max_stack_depth: 2,
+            desired_capabilities: FuseCapabilities::full_748(),
+            default_uid: 0,
+            default_gid: 0,
+            default_pid: 1,
+            default_negative_ttl: Duration::ZERO,
+        }
+    }
+}
+
+/// Negotiated FUSE session parameters established by `FUSE_INIT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NegotiatedSession {
+    pub major: u32,
+    pub minor: u32,
+    pub capabilities: FuseCapabilities,
+    pub max_readahead: u32,
+    pub max_write: u32,
+    pub max_pages: u16,
+    pub time_gran: u32,
+    pub max_stack_depth: u32,
+    pub request_timeout: u16,
+    pub no_open_support: bool,
+    pub no_opendir_support: bool,
+    pub writeback_cache: bool,
+    pub cache_symlinks: bool,
+    pub do_readdirplus: bool,
+    pub readdirplus_auto: bool,
+    pub passthrough: bool,
+    pub passthrough_v2: bool,
+    pub over_io_uring: bool,
+    pub uring_bufpool: bool,
+    pub uring_zero_copy: bool,
+    pub has_syncfs: bool,
+    pub per_inode_no_open: bool,
+    pub open_atomic: bool,
+}
+
+/// Handle returned by [`FuseVfs::open`], [`FuseVfs::create`], or [`FuseVfs::open_atomic`].
+#[derive(Clone)]
+pub struct OpenFileHandle {
+    pub fh: u64,
+    pub ino: u64,
+    pub flags: u32,
+    pub open_flags: u32,
+    pub synthetic_no_open: bool,
+    passthrough: Option<(i32, Arc<dyn BackingFile>)>,
+}
+
+impl std::fmt::Debug for OpenFileHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenFileHandle")
+            .field("fh", &self.fh)
+            .field("ino", &self.ino)
+            .field("flags", &self.flags)
+            .field("open_flags", &self.open_flags)
+            .field("synthetic_no_open", &self.synthetic_no_open)
+            .field("passthrough_backing_id", &self.backing_id())
+            .finish()
+    }
+}
+
+impl OpenFileHandle {
+    pub fn is_passthrough(&self) -> bool {
+        self.passthrough.is_some()
+    }
+
+    pub fn backing_id(&self) -> Option<i32> {
+        self.passthrough.as_ref().map(|(id, _)| *id)
+    }
+
+    pub fn is_direct_io(&self) -> bool {
+        (self.open_flags & FOPEN_DIRECT_IO) != 0
+    }
+
+    pub fn is_uring_zero_copy(&self) -> bool {
+        (self.open_flags & FOPEN_IO_URING_ZERO_COPY) != 0
+    }
+}
+
+/// Handle returned by [`FuseVfs::opendir`].
+#[derive(Debug, Clone)]
+pub struct OpenDirHandle {
+    pub fh: u64,
+    pub ino: u64,
+    pub flags: u32,
+    pub open_flags: u32,
+    pub synthetic_no_opendir: bool,
+}
+
+/// Directory entry returned by [`FuseVfs::readdir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub ino: u64,
+    pub off: u64,
+    pub entry_type: u32,
+    pub name: String,
+    pub attr: Option<FuseAttr>,
+}
+
+/// High-level VFS-side FUSE mount session.
+pub struct FuseVfs {
+    transport: Arc<FuseTransport>,
+    passthrough: Arc<PassthroughTable>,
+    cache: Arc<FuseCache>,
+    config: FuseVfsConfig,
+    session: RwLock<Option<NegotiatedSession>>,
+    init_done: Mutex<bool>,
+    init_cv: Condvar,
+}
+
+impl std::fmt::Debug for FuseVfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuseVfs")
+            .field("session", &*self.session.read().unwrap())
+            .field("aborted", &self.transport.is_aborted())
+            .field("uring_queues", &self.transport.uring_queue_count())
+            .finish()
+    }
+}
+
+impl FuseVfs {
+    /// Create a new `FuseVfs` bound to the given transport, passthrough table, and config.
+    pub fn new(
+        transport: Arc<FuseTransport>,
+        passthrough: Arc<PassthroughTable>,
+        config: FuseVfsConfig,
+    ) -> Self {
+        Self {
+            transport,
+            passthrough,
+            cache: Arc::new(FuseCache::new()),
+            config,
+            session: RwLock::new(None),
+            init_done: Mutex::new(false),
+            init_cv: Condvar::new(),
+        }
+    }
+
+    /// Create a new `FuseVfs` with default config and a fresh [`PassthroughTable`].
+    pub fn with_defaults(transport: Arc<FuseTransport>) -> Self {
+        let config = FuseVfsConfig::default();
+        let passthrough = Arc::new(PassthroughTable::new(config.max_stack_depth));
+        Self::new(transport, passthrough, config)
+    }
+
+    pub fn transport(&self) -> &Arc<FuseTransport> {
+        &self.transport
+    }
+
+    pub fn passthrough(&self) -> &Arc<PassthroughTable> {
+        &self.passthrough
+    }
+
+    pub fn cache(&self) -> &Arc<FuseCache> {
+        &self.cache
+    }
+
+    pub fn metrics_snapshot(&self) -> RoundTripSnapshot {
+        self.transport.metrics_snapshot()
+    }
+
+    pub fn negotiated_session(&self) -> Option<NegotiatedSession> {
+        *self.session.read().unwrap()
+    }
+
+    /// Block until `FUSE_INIT` completes, the transport aborts, or `timeout` elapses.
+    pub fn wait_for_session(&self, timeout: Duration) -> FuseResult<NegotiatedSession> {
+        if let Some(s) = *self.session.read().unwrap() {
+            return Ok(s);
+        }
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.init_done.lock().unwrap();
+        loop {
+            if let Some(s) = *self.session.read().unwrap() {
+                return Ok(s);
+            }
+            if self.transport.is_aborted() {
+                return Err(FuseError::Aborted);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(FuseError::TimedOut);
+            }
+            let wait_dur = (deadline - now).min(Duration::from_millis(10));
+            let (g, _) = self.init_cv.wait_timeout(guard, wait_dur).unwrap();
+            guard = g;
+        }
+    }
+
+    fn require_session(&self) -> FuseResult<NegotiatedSession> {
+        self.session
+            .read()
+            .unwrap()
+            .ok_or(FuseError::Errno(errno::ENOTCONN))
+    }
+
+    fn submit_raw(&self, opcode: FuseOpcode, nodeid: u64, payload: Vec<u8>) -> FuseResult<Vec<u8>> {
+        self.transport.submit(
+            opcode,
+            nodeid,
+            self.config.default_uid,
+            self.config.default_gid,
+            self.config.default_pid,
+            payload,
+        )
+    }
+
+    /// Perform the `FUSE_INIT` version and 64-bit capability handshake (7.31-7.45-7.48).
+    pub fn init(&self) -> FuseResult<NegotiatedSession> {
+        // Wire daemon-initiated notifications straight into the VFS cache.
+        let cache_for_notify = Arc::clone(&self.cache);
+        self.transport.set_notify_handler(Arc::new(move |notif| {
+            cache_for_notify.apply_notification(&notif);
+        }));
+
+        let (flags, flags2) = self.config.desired_capabilities.to_wire();
+        let init_in = FuseInitIn {
+            major: FUSE_KERNEL_VERSION,
+            minor: self.config.max_minor_version,
+            max_readahead: self.config.max_readahead,
+            flags,
+            flags2,
+            unused: [0; 11],
+        };
+
+        let reply_bytes = self.submit_raw(FuseOpcode::Init, 0, init_in.to_bytes())?;
+        let init_out = FuseInitOut::decode(&reply_bytes)?;
+
+        if init_out.major != FUSE_KERNEL_VERSION {
+            return Err(FuseError::ProtocolMismatch(format!(
+                "unsupported FUSE major version {} (expected {})",
+                init_out.major, FUSE_KERNEL_VERSION
+            )));
+        }
+
+        let effective_minor = self.config.max_minor_version.min(init_out.minor);
+        let daemon_caps = FuseCapabilities::from_wire(init_out.flags, init_out.flags2);
+        let negotiated_caps = self.config.desired_capabilities.intersect(daemon_caps);
+
+        let max_readahead = if init_out.max_readahead > 0 {
+            self.config.max_readahead.min(init_out.max_readahead)
+        } else {
+            self.config.max_readahead
+        };
+        let max_write = if init_out.max_write > 0 {
+            init_out.max_write.max(4096)
+        } else {
+            self.config.max_write
+        };
+        let max_pages = if init_out.max_pages > 0 {
+            init_out.max_pages
+        } else {
+            self.config.max_pages
+        };
+        let max_stack_depth = if init_out.max_stack_depth > 0 {
+            init_out.max_stack_depth.min(self.config.max_stack_depth)
+        } else {
+            self.config.max_stack_depth
+        };
+
+        let session = NegotiatedSession {
+            major: FUSE_KERNEL_VERSION,
+            minor: effective_minor,
+            capabilities: negotiated_caps,
+            max_readahead,
+            max_write,
+            max_pages,
+            time_gran: if init_out.time_gran > 0 {
+                init_out.time_gran
+            } else {
+                1
+            },
+            max_stack_depth,
+            request_timeout: init_out.request_timeout,
+            no_open_support: negotiated_caps.contains(FUSE_NO_OPEN_SUPPORT),
+            no_opendir_support: negotiated_caps.contains(FUSE_NO_OPENDIR_SUPPORT),
+            writeback_cache: negotiated_caps.contains(FUSE_WRITEBACK_CACHE),
+            cache_symlinks: negotiated_caps.contains(FUSE_CACHE_SYMLINKS),
+            do_readdirplus: negotiated_caps.contains(FUSE_DO_READDIRPLUS),
+            readdirplus_auto: negotiated_caps.contains(FUSE_READDIRPLUS_AUTO),
+            passthrough: negotiated_caps.contains(FUSE_PASSTHROUGH),
+            passthrough_v2: effective_minor >= 47 && negotiated_caps.contains(FUSE_PASSTHROUGH_V2),
+            over_io_uring: negotiated_caps.contains(FUSE_OVER_IO_URING),
+            uring_bufpool: effective_minor >= 46
+                && negotiated_caps.contains(FUSE_HAS_IO_URING_BUFPOOL),
+            uring_zero_copy: effective_minor >= 46
+                && negotiated_caps.contains(FUSE_URING_ZERO_COPY),
+            has_syncfs: effective_minor >= 34 || negotiated_caps.contains(FUSE_HAS_SYNCFS),
+            per_inode_no_open: effective_minor >= 48
+                && negotiated_caps.contains(FUSE_PER_INODE_NO_OPEN),
+            open_atomic: effective_minor >= 48,
+        };
+
+        self.cache.set_symlink_caching(session.cache_symlinks);
+        self.passthrough.set_max_stack_depth(session.max_stack_depth);
+        self.transport
+            .set_abort_error_mode(negotiated_caps.contains(FUSE_ABORT_ERROR));
+        if negotiated_caps.contains(FUSE_REQUEST_TIMEOUT) && session.request_timeout > 0 {
+            self.transport
+                .set_request_timeout(Some(Duration::from_secs(session.request_timeout as u64)));
+        }
+
+        *self.session.write().unwrap() = Some(session);
+        *self.init_done.lock().unwrap() = true;
+        self.init_cv.notify_all();
+        Ok(session)
+    }
+
+    // -----------------------------------------------------------------------
+    // Lookup & Path Resolution (zero-roundtrip on dentry+attr cache hit)
+    // -----------------------------------------------------------------------
+
+    /// Look up a single child name under `parent` inode.
+    pub fn lookup(&self, parent: u64, name: &str) -> FuseResult<FuseEntryOut> {
+        let _ = self.require_session()?;
+
+        // Zero-roundtrip fast path: positive or negative dentry cache hit.
+        match self.cache.lookup_dentry(parent, name) {
+            DentryLookup::Positive { nodeid, generation } => {
+                if let Some((attr, attr_gen)) = self.cache.get_attr(nodeid) {
+                    if attr_gen == generation {
+                        self.transport
+                            .metrics()
+                            .cache_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(FuseEntryOut {
+                            nodeid,
+                            generation,
+                            entry_valid: 0,
+                            attr_valid: 0,
+                            entry_valid_nsec: 0,
+                            attr_valid_nsec: 0,
+                            attr,
+                        });
+                    }
+                }
+            }
+            DentryLookup::Negative => {
+                self.transport
+                    .metrics()
+                    .cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(FuseError::Errno(errno::ENOENT));
+            }
+            DentryLookup::Miss => {}
+        }
+
+        let mut payload = Vec::with_capacity(name.len() + 1);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        match self.submit_raw(FuseOpcode::Lookup, parent, payload) {
+            Ok(reply) => {
+                let entry = FuseEntryOut::decode(&reply)?;
+                self.cache.insert_entry(parent, name, &entry);
+                if entry.nodeid == 0 {
+                    return Err(FuseError::Errno(errno::ENOENT));
+                }
+                Ok(entry)
+            }
+            Err(FuseError::Errno(errno::ENOENT)) => {
+                if !self.config.default_negative_ttl.is_zero() {
+                    self.cache
+                        .insert_negative_dentry(parent, name, self.config.default_negative_ttl);
+                }
+                Err(FuseError::Errno(errno::ENOENT))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Resolve an absolute or relative path from `FUSE_ROOT_ID`.
+    pub fn lookup_path(&self, path: &str) -> FuseResult<FuseEntryOut> {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            let attr = self.getattr(FUSE_ROOT_ID, None)?;
+            return Ok(FuseEntryOut {
+                nodeid: FUSE_ROOT_ID,
+                generation: 0,
+                entry_valid: 0,
+                attr_valid: 0,
+                entry_valid_nsec: 0,
+                attr_valid_nsec: 0,
+                attr,
+            });
+        }
+
+        let mut current = FUSE_ROOT_ID;
+        let mut last_entry = None;
+        for component in trimmed.split('/').filter(|c| !c.is_empty() && *c != ".") {
+            let entry = self.lookup(current, component)?;
+            current = entry.nodeid;
+            last_entry = Some(entry);
+        }
+        last_entry.ok_or(FuseError::Errno(errno::ENOENT))
+    }
+
+    // -----------------------------------------------------------------------
+    // Attributes (`GETATTR` / `SETATTR`)
+    // -----------------------------------------------------------------------
+
+    /// Fetch inode attributes (0 round-trips on valid attribute cache hit).
+    pub fn getattr(&self, ino: u64, fh: Option<u64>) -> FuseResult<FuseAttr> {
+        let _ = self.require_session()?;
+
+        if let Some((attr, _)) = self.cache.get_attr(ino) {
+            self.transport
+                .metrics()
+                .cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(attr);
+        }
+
+        let req = FuseGetattrIn {
+            getattr_flags: if fh.is_some() { FUSE_GETATTR_FH } else { 0 },
+            dummy: 0,
+            fh: fh.unwrap_or(0),
+        };
+        let reply = self.submit_raw(FuseOpcode::Getattr, ino, req.to_bytes())?;
+        let out = FuseAttrOut::decode(&reply)?;
+        self.cache
+            .insert_attr(ino, 0, out.attr, out.attr_valid, out.attr_valid_nsec);
+        Ok(out.attr)
+    }
+
+    /// Modify inode attributes via `FUSE_SETATTR`, flushing writeback data if truncating.
+    pub fn setattr(&self, ino: u64, req: FuseSetattrIn) -> FuseResult<FuseAttr> {
+        let session = self.require_session()?;
+        if (req.valid & FATTR_SIZE) != 0 && self.cache.has_dirty_data(ino) {
+            self.flush_writeback_for_inode(ino, req.fh, session.max_write)?;
+        }
+        let reply = self.submit_raw(FuseOpcode::Setattr, ino, req.to_bytes())?;
+        let out = FuseAttrOut::decode(&reply)?;
+        self.cache
+            .insert_attr(ino, 0, out.attr, out.attr_valid, out.attr_valid_nsec);
+        Ok(out.attr)
+    }
+
+    // -----------------------------------------------------------------------
+    // File Open / Create / 7.48 OpenAtomic
+    // -----------------------------------------------------------------------
+
+    fn build_open_handle(
+        &self,
+        session: &NegotiatedSession,
+        ino: u64,
+        flags: u32,
+        open_out: FuseOpenOut,
+    ) -> FuseResult<OpenFileHandle> {
+        let passthrough = if (open_out.open_flags & FOPEN_PASSTHROUGH) != 0
+            && open_out.backing_id > 0
+            && (session.passthrough || session.passthrough_v2)
+        {
+            let file = self.passthrough.attach_open_file(open_out.backing_id)?;
+            Some((open_out.backing_id, file))
+        } else {
+            None
+        };
+
+        Ok(OpenFileHandle {
+            fh: open_out.fh,
+            ino,
+            flags,
+            open_flags: open_out.open_flags,
+            synthetic_no_open: false,
+            passthrough,
+        })
+    }
+
+    /// Open an existing inode.
+    ///
+    /// Executes with **0 round-trips** when `FUSE_NO_OPEN_SUPPORT` is active or when
+    /// 7.48 `FUSE_PER_INODE_NO_OPEN` is negotiated and the inode advertises `FUSE_ATTR_NO_OPEN`.
+    pub fn open(&self, ino: u64, flags: u32) -> FuseResult<OpenFileHandle> {
+        let session = self.require_session()?;
+
+        if session.no_open_support
+            || (session.per_inode_no_open && self.cache.has_per_inode_no_open(ino))
+        {
+            self.transport
+                .metrics()
+                .no_open_skips
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(OpenFileHandle {
+                fh: 0,
+                ino,
+                flags,
+                open_flags: 0,
+                synthetic_no_open: true,
+                passthrough: None,
+            });
+        }
+
+        let req = FuseOpenIn {
+            flags,
+            open_flags: 0,
+        };
+        match self.submit_raw(FuseOpcode::Open, ino, req.to_bytes()) {
+            Ok(reply) => {
+                let open_out = FuseOpenOut::decode(&reply)?;
+                self.build_open_handle(&session, ino, flags, open_out)
+            }
+            Err(FuseError::Errno(errno::ENOSYS))
+                if self
+                    .config
+                    .desired_capabilities
+                    .contains(FUSE_NO_OPEN_SUPPORT) =>
+            {
+                if let Some(ref mut s) = *self.session.write().unwrap() {
+                    s.no_open_support = true;
+                }
+                self.transport
+                    .metrics()
+                    .no_open_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(OpenFileHandle {
+                    fh: 0,
+                    ino,
+                    flags,
+                    open_flags: 0,
+                    synthetic_no_open: true,
+                    passthrough: None,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Create and open a file atomically via `FUSE_CREATE` (1 round-trip).
+    pub fn create(
+        &self,
+        parent: u64,
+        name: &str,
+        flags: u32,
+        mode: u32,
+        umask: u32,
+    ) -> FuseResult<(FuseEntryOut, OpenFileHandle)> {
+        let session = self.require_session()?;
+        let req = FuseCreateIn {
+            flags,
+            mode,
+            umask,
+            open_flags: 0,
+        };
+        let mut payload = Vec::with_capacity(FuseCreateIn::SIZE + name.len() + 1);
+        req.encode_into(&mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        let reply = self.submit_raw(FuseOpcode::Create, parent, payload)?;
+        if reply.len() < FuseEntryOut::SIZE + FuseOpenOut::SIZE {
+            return Err(FuseError::InvalidWire("truncated FUSE_CREATE reply"));
+        }
+        let entry = FuseEntryOut::decode(&reply[..FuseEntryOut::SIZE])?;
+        let open_out =
+            FuseOpenOut::decode(&reply[FuseEntryOut::SIZE..FuseEntryOut::SIZE + FuseOpenOut::SIZE])?;
+
+        self.cache.insert_entry(parent, name, &entry);
+        let handle = self.build_open_handle(&session, entry.nodeid, flags, open_out)?;
+        Ok((entry, handle))
+    }
+
+    /// 7.48 `FUSE_OPEN_ATOMIC`: perform lookup + open (or create) in **1 single round-trip**.
+    ///
+    /// Automatically falls back to `create` / `lookup` + `open` when talking to a pre-7.48 daemon.
+    pub fn open_atomic(
+        &self,
+        parent: u64,
+        name: &str,
+        flags: u32,
+        mode: u32,
+        umask: u32,
+    ) -> FuseResult<(FuseEntryOut, OpenFileHandle)> {
+        let session = self.require_session()?;
+        if !session.open_atomic {
+            if (flags & O_CREAT) != 0 {
+                return self.create(parent, name, flags, mode, umask);
+            }
+            let entry = self.lookup(parent, name)?;
+            let handle = self.open(entry.nodeid, flags)?;
+            return Ok((entry, handle));
+        }
+
+        let req = FuseOpenAtomicIn {
+            flags,
+            mode,
+            umask,
+            open_flags: 0,
+            backing_flags: 0,
+            padding: 0,
+        };
+        let mut payload = Vec::with_capacity(FuseOpenAtomicIn::SIZE + name.len() + 1);
+        req.encode_into(&mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        self.transport
+            .metrics()
+            .open_atomic_calls
+            .fetch_add(1, Ordering::Relaxed);
+        let reply = self.submit_raw(FuseOpcode::OpenAtomic, parent, payload)?;
+        let out = FuseOpenAtomicOut::decode(&reply)?;
+        self.cache.insert_entry(parent, name, &out.entry);
+        let handle = self.build_open_handle(&session, out.entry.nodeid, flags, out.open)?;
+        Ok((out.entry, handle))
+    }
+
+    // -----------------------------------------------------------------------
+    // File Data I/O (`READ`, `WRITE`, `LSEEK`, `FLUSH`, `FSYNC`, `RELEASE`)
+    // -----------------------------------------------------------------------
+
+    /// Read up to `size` bytes at `offset`.
+    ///
+    /// - `FUSE_PASSTHROUGH`: reads directly from backing file (**0 daemon round-trips**).
+    /// - Writeback / `NOTIFY_STORE` cache: returns cached data directly (**0 round-trips**).
+    /// - Otherwise sends `FUSE_READ` (via `FUSE_OVER_IO_URING` if registered, else `/dev/fuse`).
+    pub fn read(&self, handle: &OpenFileHandle, offset: u64, size: u32) -> FuseResult<Vec<u8>> {
+        let _ = self.require_session()?;
+
+        // Fast path 1: FUSE_PASSTHROUGH direct backing read (0 daemon round-trips).
+        if let Some((_, ref backing)) = handle.passthrough {
+            let mut buf = vec![0u8; size as usize];
+            let n = backing.read_at(offset, &mut buf)?;
+            buf.truncate(n);
+            self.transport
+                .metrics()
+                .passthrough_ops
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(buf);
+        }
+
+        // Fast path 2: Coherent writeback / stored page cache hit (0 daemon round-trips).
+        if !handle.is_direct_io() {
+            if let Some(cached) = self.cache.read_cached_full(handle.ino, offset, size as usize) {
+                self.transport
+                    .metrics()
+                    .cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(cached);
+            }
+        }
+
+        let req = FuseReadIn {
+            fh: handle.fh,
+            offset,
+            size,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: handle.flags,
+            padding: 0,
+        };
+        let mut data = self.submit_raw(FuseOpcode::Read, handle.ino, req.to_bytes())?;
+        if !handle.is_direct_io() {
+            self.cache
+                .overlay_writeback(handle.ino, offset, &mut data, size as usize);
+        }
+        Ok(data)
+    }
+
+    /// Write `data` at `offset`, returning bytes written.
+    ///
+    /// - `FUSE_PASSTHROUGH`: writes directly to backing file (**0 daemon round-trips**).
+    /// - `FUSE_WRITEBACK_CACHE`: buffers and coalesces dirty writes (**0 immediate round-trips**).
+    /// - Otherwise sends `FUSE_WRITE` chunked by negotiated `max_write`.
+    pub fn write(&self, handle: &OpenFileHandle, offset: u64, data: &[u8]) -> FuseResult<usize> {
+        let session = self.require_session()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+
+        // Fast path 1: FUSE_PASSTHROUGH direct backing write (0 daemon round-trips).
+        if let Some((_, ref backing)) = handle.passthrough {
+            let n = backing.write_at(offset, data)?;
+            self.transport
+                .metrics()
+                .passthrough_ops
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(n);
+        }
+
+        // Fast path 2: FUSE_WRITEBACK_CACHE coalescing (0 immediate round-trips).
+        if session.writeback_cache && !handle.is_direct_io() {
+            self.cache.writeback_write(handle.ino, offset, data);
+            self.transport
+                .metrics()
+                .writeback_buffered_writes
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(data.len());
+        }
+
+        self.send_write_chunks(handle.ino, handle.fh, handle.flags, 0, offset, data, session.max_write)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_write_chunks(
+        &self,
+        ino: u64,
+        fh: u64,
+        flags: u32,
+        write_flags: u32,
+        mut offset: u64,
+        mut remaining: &[u8],
+        max_write: u32,
+    ) -> FuseResult<usize> {
+        let chunk_limit = (max_write as usize).max(4096);
+        let mut total_written = 0usize;
+
+        while !remaining.is_empty() {
+            let chunk_len = remaining.len().min(chunk_limit);
+            let chunk = &remaining[..chunk_len];
+            let req = FuseWriteIn {
+                fh,
+                offset,
+                size: chunk_len as u32,
+                write_flags,
+                lock_owner: 0,
+                flags,
+                padding: 0,
+            };
+            let mut payload = Vec::with_capacity(FuseWriteIn::SIZE + chunk_len);
+            req.encode_into(&mut payload);
+            payload.extend_from_slice(chunk);
+
+            let reply = self.submit_raw(FuseOpcode::Write, ino, payload)?;
+            let out = FuseWriteOut::decode(&reply)?;
+            let written = (out.size as usize).min(chunk_len);
+            total_written += written;
+            offset = offset.saturating_add(written as u64);
+            remaining = &remaining[written..];
+            if written < chunk_len {
+                break;
+            }
+        }
+        // Invalidate stale cached attr size after unbuffered daemon write.
+        self.cache.invalidate_inode(ino, -1, 0);
+        Ok(total_written)
+    }
+
+    fn flush_writeback_for_inode(&self, ino: u64, fh: u64, max_write: u32) -> FuseResult<()> {
+        let chunks = self.cache.take_dirty_chunks(ino);
+        for (off, bytes) in chunks {
+            self.send_write_chunks(ino, fh, 0, FUSE_WRITE_CACHE, off, &bytes, max_write)?;
+        }
+        Ok(())
+    }
+
+    /// Seek on an open file (`FUSE_PASSTHROUGH` executes directly with 0 round-trips).
+    pub fn lseek(&self, handle: &OpenFileHandle, offset: i64, whence: u32) -> FuseResult<u64> {
+        let _ = self.require_session()?;
+        if let Some((_, ref backing)) = handle.passthrough {
+            let pos = backing.lseek(offset, whence)?;
+            self.transport
+                .metrics()
+                .passthrough_ops
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(pos);
+        }
+        let req = FuseLseekIn {
+            fh: handle.fh,
+            offset: offset as u64,
+            whence,
+            padding: 0,
+        };
+        let reply = self.submit_raw(FuseOpcode::Lseek, handle.ino, req.to_bytes())?;
+        Ok(FuseLseekOut::decode(&reply)?.offset)
+    }
+
+    /// Flush dirty writeback buffers and send `FUSE_FLUSH` (unless skipped by `FOPEN_NOFLUSH`
+    /// or `FUSE_NO_OPEN_SUPPORT`).
+    pub fn flush(&self, handle: &OpenFileHandle) -> FuseResult<()> {
+        let session = self.require_session()?;
+        if self.cache.has_dirty_data(handle.ino) {
+            self.flush_writeback_for_inode(handle.ino, handle.fh, session.max_write)?;
+        }
+        if handle.synthetic_no_open {
+            return Ok(());
+        }
+        if (handle.open_flags & FOPEN_NOFLUSH) != 0 && !session.writeback_cache {
+            return Ok(());
+        }
+        let req = FuseFlushIn {
+            fh: handle.fh,
+            unused: 0,
+            padding: 0,
+            lock_owner: 0,
+        };
+        match self.submit_raw(FuseOpcode::Flush, handle.ino, req.to_bytes()) {
+            Ok(_) | Err(FuseError::Errno(errno::ENOSYS)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Synchronize file data (`FUSE_PASSTHROUGH` / `FUSE_PASSTHROUGH_V2` executes directly
+    /// with 0 daemon round-trips).
+    pub fn fsync(&self, handle: &OpenFileHandle, datasync: bool) -> FuseResult<()> {
+        let session = self.require_session()?;
+        if self.cache.has_dirty_data(handle.ino) {
+            self.flush_writeback_for_inode(handle.ino, handle.fh, session.max_write)?;
+        }
+        if let Some((_, ref backing)) = handle.passthrough {
+            backing.fsync(datasync)?;
+            self.transport
+                .metrics()
+                .passthrough_ops
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let req = FuseFsyncIn {
+            fh: handle.fh,
+            fsync_flags: if datasync { FUSE_FSYNC_FDATASYNC } else { 0 },
+            padding: 0,
+        };
+        self.submit_raw(FuseOpcode::Fsync, handle.ino, req.to_bytes())?;
+        Ok(())
+    }
+
+    /// Close an open file handle: flushes dirty writeback data, detaches passthrough
+    /// reference count, and sends `FUSE_RELEASE` (unless synthetic no-open).
+    pub fn release(&self, handle: OpenFileHandle) -> FuseResult<()> {
+        let session = self.require_session()?;
+        if self.cache.has_dirty_data(handle.ino) {
+            self.flush_writeback_for_inode(handle.ino, handle.fh, session.max_write)?;
+        }
+        if let Some((backing_id, _)) = handle.passthrough {
+            self.passthrough.detach_open_file(backing_id);
+        }
+        if handle.synthetic_no_open {
+            return Ok(());
+        }
+        let req = FuseReleaseIn {
+            fh: handle.fh,
+            flags: handle.flags,
+            release_flags: FUSE_RELEASE_FLUSH,
+            lock_owner: 0,
+        };
+        self.submit_raw(FuseOpcode::Release, handle.ino, req.to_bytes())?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Directory Operations (`OPENDIR`, `READDIR` / `READDIRPLUS`, `RELEASEDIR`)
+    // -----------------------------------------------------------------------
+
+    /// Open a directory (0 round-trips when `FUSE_NO_OPENDIR_SUPPORT` is negotiated).
+    pub fn opendir(&self, ino: u64, flags: u32) -> FuseResult<OpenDirHandle> {
+        let session = self.require_session()?;
+        if session.no_opendir_support {
+            self.transport
+                .metrics()
+                .no_open_skips
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(OpenDirHandle {
+                fh: 0,
+                ino,
+                flags,
+                open_flags: 0,
+                synthetic_no_opendir: true,
+            });
+        }
+
+        let req = FuseOpenIn {
+            flags,
+            open_flags: 0,
+        };
+        match self.submit_raw(FuseOpcode::Opendir, ino, req.to_bytes()) {
+            Ok(reply) => {
+                let open_out = FuseOpenOut::decode(&reply)?;
+                Ok(OpenDirHandle {
+                    fh: open_out.fh,
+                    ino,
+                    flags,
+                    open_flags: open_out.open_flags,
+                    synthetic_no_opendir: false,
+                })
+            }
+            Err(FuseError::Errno(errno::ENOSYS))
+                if self
+                    .config
+                    .desired_capabilities
+                    .contains(FUSE_NO_OPENDIR_SUPPORT) =>
+            {
+                if let Some(ref mut s) = *self.session.write().unwrap() {
+                    s.no_opendir_support = true;
+                }
+                self.transport
+                    .metrics()
+                    .no_open_skips
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(OpenDirHandle {
+                    fh: 0,
+                    ino,
+                    flags,
+                    open_flags: 0,
+                    synthetic_no_opendir: true,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read directory entries.
+    ///
+    /// Automatically uses `FUSE_READDIRPLUS` when `FUSE_DO_READDIRPLUS` or
+    /// `FUSE_READDIRPLUS_AUTO` is negotiated, populating both dentry and attribute caches
+    /// for every child in 1 single round-trip.
+    pub fn readdir(
+        &self,
+        dir: &OpenDirHandle,
+        offset: u64,
+        max_bytes: u32,
+    ) -> FuseResult<Vec<DirEntry>> {
+        let session = self.require_session()?;
+        let req = FuseReadIn {
+            fh: dir.fh,
+            offset,
+            size: max_bytes,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: dir.flags,
+            padding: 0,
+        };
+
+        if session.do_readdirplus || session.readdirplus_auto {
+            let reply = self.submit_raw(FuseOpcode::Readdirplus, dir.ino, req.to_bytes())?;
+            let records = decode_direntplus_records(&reply)?;
+            self.cache.populate_from_readdirplus(dir.ino, &records);
+            return Ok(records
+                .into_iter()
+                .map(|(dp, name)| DirEntry {
+                    ino: dp.dirent.ino,
+                    off: dp.dirent.off,
+                    entry_type: dp.dirent.entry_type,
+                    name,
+                    attr: Some(dp.entry_out.attr),
+                })
+                .collect());
+        }
+
+        let reply = self.submit_raw(FuseOpcode::Readdir, dir.ino, req.to_bytes())?;
+        let records = decode_dirent_records(&reply)?;
+        Ok(records
+            .into_iter()
+            .map(|(d, name)| DirEntry {
+                ino: d.ino,
+                off: d.off,
+                entry_type: d.entry_type,
+                name,
+                attr: None,
+            })
+            .collect())
+    }
+
+    /// Close an open directory handle (0 round-trips when `FUSE_NO_OPENDIR_SUPPORT`).
+    pub fn releasedir(&self, dir: OpenDirHandle) -> FuseResult<()> {
+        let _ = self.require_session()?;
+        if dir.synthetic_no_opendir {
+            return Ok(());
+        }
+        let req = FuseReleaseIn {
+            fh: dir.fh,
+            flags: dir.flags,
+            release_flags: 0,
+            lock_owner: 0,
+        };
+        self.submit_raw(FuseOpcode::Releasedir, dir.ino, req.to_bytes())?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Namespace Mutations & Symlinks & Filesystem Ops
+    // -----------------------------------------------------------------------
+
+    /// Create a directory (`FUSE_MKDIR`) and populate the dentry/attr cache.
+    pub fn mkdir(&self, parent: u64, name: &str, mode: u32, umask: u32) -> FuseResult<FuseEntryOut> {
+        let _ = self.require_session()?;
+        let req = FuseMkdirIn { mode, umask };
+        let mut payload = Vec::with_capacity(FuseMkdirIn::SIZE + name.len() + 1);
+        req.encode_into(&mut payload);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        let reply = self.submit_raw(FuseOpcode::Mkdir, parent, payload)?;
+        let entry = FuseEntryOut::decode(&reply)?;
+        self.cache.insert_entry(parent, name, &entry);
+        self.cache.invalidate_inode(parent, -1, 0);
+        Ok(entry)
+    }
+
+    /// Remove a file (`FUSE_UNLINK`) and invalidate cached dentry/inode entries.
+    pub fn unlink(&self, parent: u64, name: &str) -> FuseResult<()> {
+        let _ = self.require_session()?;
+        let cached_child = match self.cache.lookup_dentry(parent, name) {
+            DentryLookup::Positive { nodeid, .. } => nodeid,
+            _ => 0,
+        };
+        let mut payload = Vec::with_capacity(name.len() + 1);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        self.submit_raw(FuseOpcode::Unlink, parent, payload)?;
+        self.cache.delete_entry(parent, cached_child, name);
+        self.cache.invalidate_inode(parent, -1, 0);
+        Ok(())
+    }
+
+    /// Remove an empty directory (`FUSE_RMDIR`) and invalidate cached dentry/inode entries.
+    pub fn rmdir(&self, parent: u64, name: &str) -> FuseResult<()> {
+        let _ = self.require_session()?;
+        let cached_child = match self.cache.lookup_dentry(parent, name) {
+            DentryLookup::Positive { nodeid, .. } => nodeid,
+            _ => 0,
+        };
+        let mut payload = Vec::with_capacity(name.len() + 1);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        self.submit_raw(FuseOpcode::Rmdir, parent, payload)?;
+        self.cache.delete_entry(parent, cached_child, name);
+        self.cache.invalidate_inode(parent, -1, 0);
+        Ok(())
+    }
+
+    /// Rename an entry (`FUSE_RENAME2` when `flags != 0` or minor >= 23, else `FUSE_RENAME`).
+    pub fn rename(
+        &self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+        flags: u32,
+    ) -> FuseResult<()> {
+        let session = self.require_session()?;
+        let mut payload = Vec::new();
+        let opcode = if flags != 0 || session.minor >= 23 {
+            let req = FuseRename2In {
+                newdir: new_parent,
+                flags,
+                padding: 0,
+            };
+            req.encode_into(&mut payload);
+            FuseOpcode::Rename2
+        } else {
+            let req = FuseRenameIn { newdir: new_parent };
+            req.encode_into(&mut payload);
+            FuseOpcode::Rename
+        };
+        payload.extend_from_slice(old_name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(new_name.as_bytes());
+        payload.push(0);
+
+        self.submit_raw(opcode, old_parent, payload)?;
+        self.cache.invalidate_entry(old_parent, old_name, false);
+        self.cache.invalidate_entry(new_parent, new_name, false);
+        self.cache.invalidate_inode(old_parent, -1, 0);
+        self.cache.invalidate_inode(new_parent, -1, 0);
+        Ok(())
+    }
+
+    /// Create a symbolic link (`FUSE_SYMLINK`) and cache its target if `FUSE_CACHE_SYMLINKS`.
+    pub fn symlink(&self, parent: u64, name: &str, target: &str) -> FuseResult<FuseEntryOut> {
+        let _ = self.require_session()?;
+        let mut payload = Vec::with_capacity(name.len() + target.len() + 2);
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(target.as_bytes());
+        payload.push(0);
+
+        let reply = self.submit_raw(FuseOpcode::Symlink, parent, payload)?;
+        let entry = FuseEntryOut::decode(&reply)?;
+        self.cache.insert_entry(parent, name, &entry);
+        self.cache.insert_symlink(entry.nodeid, target.to_owned());
+        Ok(entry)
+    }
+
+    /// Read a symbolic link target (`FUSE_READLINK`, 0 round-trips on `FUSE_CACHE_SYMLINKS` hit).
+    pub fn readlink(&self, ino: u64) -> FuseResult<String> {
+        let _ = self.require_session()?;
+        if let Some(target) = self.cache.get_symlink(ino) {
+            self.transport
+                .metrics()
+                .cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(target);
+        }
+        let reply = self.submit_raw(FuseOpcode::Readlink, ino, Vec::new())?;
+        let target = String::from_utf8_lossy(&reply)
+            .trim_end_matches('\0')
+            .to_owned();
+        self.cache.insert_symlink(ino, target.clone());
+        Ok(target)
+    }
+
+    /// Query filesystem statistics (`FUSE_STATFS`).
+    pub fn statfs(&self, ino: u64) -> FuseResult<FuseStatfsOut> {
+        let _ = self.require_session()?;
+        let reply = self.submit_raw(FuseOpcode::Statfs, ino, Vec::new())?;
+        FuseStatfsOut::decode(&reply)
+    }
+
+    /// Synchronize the entire filesystem (`FUSE_SYNCFS`).
+    pub fn syncfs(&self) -> FuseResult<()> {
+        let session = self.require_session()?;
+        if !session.has_syncfs {
+            return Err(FuseError::Errno(errno::ENOSYS));
+        }
+        let req = FuseSyncfsIn { padding: 0 };
+        self.submit_raw(FuseOpcode::Syncfs, FUSE_ROOT_ID, req.to_bytes())?;
+        Ok(())
+    }
+
+    /// Send fire-and-forget `FUSE_FORGET` for `ino`.
+    pub fn forget(&self, ino: u64, nlookup: u64) -> FuseResult<()> {
+        let req = FuseForgetIn { nlookup };
+        self.transport.submit_noreply(
+            FuseOpcode::Forget,
+            ino,
+            self.config.default_uid,
+            self.config.default_gid,
+            self.config.default_pid,
+            req.to_bytes(),
+        )
+    }
+
+    /// Cleanly unmount by sending `FUSE_DESTROY` and aborting the transport.
+    pub fn destroy(&self) -> FuseResult<()> {
+        let res = self.submit_raw(FuseOpcode::Destroy, 0, Vec::new());
+        self.transport.abort();
+        match res {
+            Ok(_) | Err(FuseError::Aborted) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-process Mount Table & Broker (`FuseMountTable` / `FuseBroker`)
+// ---------------------------------------------------------------------------
+
+fn normalize_mount_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_owned();
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if !seg.is_empty() && seg != "." {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Thread-safe FUSE mount table keyed by canonical mountpoint path.
+pub struct FuseMountTable {
+    mounts: RwLock<HashMap<String, Arc<FuseVfs>>>,
+}
+
+impl Default for FuseMountTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FuseMountTable {
+    pub fn new() -> Self {
+        Self {
+            mounts: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Register a mounted [`FuseVfs`] at `mountpoint`.
+    pub fn mount(&self, mountpoint: &str, vfs: Arc<FuseVfs>) -> FuseResult<()> {
+        let key = normalize_mount_path(mountpoint);
+        let mut mounts = self.mounts.write().unwrap();
+        if mounts.contains_key(&key) {
+            return Err(FuseError::Errno(errno::EBUSY));
+        }
+        mounts.insert(key, vfs);
+        Ok(())
+    }
+
+    /// Unmount `mountpoint`, aborting its transport so any waiters wake immediately.
+    pub fn unmount(&self, mountpoint: &str) -> FuseResult<Arc<FuseVfs>> {
+        let key = normalize_mount_path(mountpoint);
+        let vfs = self
+            .mounts
+            .write()
+            .unwrap()
+            .remove(&key)
+            .ok_or(FuseError::Errno(errno::ENOENT))?;
+        vfs.transport().abort();
+        Ok(vfs)
+    }
+
+    /// Retrieve the mount directly by canonical mountpoint.
+    pub fn get(&self, mountpoint: &str) -> Option<Arc<FuseVfs>> {
+        let key = normalize_mount_path(mountpoint);
+        self.mounts.read().unwrap().get(&key).cloned()
+    }
+
+    /// List all currently active mountpoints.
+    pub fn mountpoints(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.mounts.read().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// Resolve a full guest path (e.g. `"/mnt/app/dir/file.txt"`) to the longest-prefix
+    /// matching `(Arc<FuseVfs>, relative_path)` pair.
+    pub fn resolve(&self, full_path: &str) -> Option<(Arc<FuseVfs>, String)> {
+        let norm = normalize_mount_path(full_path);
+        let mounts = self.mounts.read().unwrap();
+        let mut best: Option<(&str, &Arc<FuseVfs>, String)> = None;
+
+        for (mp, vfs) in mounts.iter() {
+            let rel_opt = if mp == "/" {
+                Some(norm.clone())
+            } else if norm == *mp {
+                Some("/".to_owned())
+            } else if let Some(rest) = norm.strip_prefix(mp.as_str()) {
+                if rest.starts_with('/') {
+                    Some(rest.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(rel) = rel_opt {
+                let is_better = match best {
+                    None => true,
+                    Some((best_mp, _, _)) => mp.len() > best_mp.len(),
+                };
+                if is_better {
+                    best = Some((mp.as_str(), vfs, rel));
+                }
+            }
+        }
+
+        best.map(|(_, vfs, rel)| (Arc::clone(vfs), rel))
+    }
+
+    /// Signal daemon crash/exit for a single mountpoint: wakes all in-flight guest callers
+    /// immediately with [`FuseError::Aborted`] (`ENOTCONN`), with zero deadlock.
+    pub fn abort_mount(&self, mountpoint: &str) -> bool {
+        let key = normalize_mount_path(mountpoint);
+        if let Some(vfs) = self.mounts.read().unwrap().get(&key) {
+            vfs.transport().abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Abort every active mount cleanly (e.g., container shutdown).
+    pub fn abort_all(&self) {
+        let mounts = self.mounts.read().unwrap();
+        for vfs in mounts.values() {
+            vfs.transport().abort();
+        }
+    }
+}
+
+/// Multi-process VFS broker allowing any number of HyperLinux / HyperCage guest processes
+/// to share mounted FUSE daemons cleanly through a unified [`FuseMountTable`].
+pub struct FuseBroker {
+    table: FuseMountTable,
+}
+
+impl Default for FuseBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FuseBroker {
+    pub fn new() -> Self {
+        Self {
+            table: FuseMountTable::new(),
+        }
+    }
+
+    pub fn mount_table(&self) -> &FuseMountTable {
+        &self.table
+    }
+
+    pub fn mount(&self, mountpoint: &str, vfs: Arc<FuseVfs>) -> FuseResult<()> {
+        self.table.mount(mountpoint, vfs)
+    }
+
+    pub fn unmount(&self, mountpoint: &str) -> FuseResult<Arc<FuseVfs>> {
+        self.table.unmount(mountpoint)
+    }
+
+    /// Resolve a full guest path (e.g. `"/mnt/fuse/dir/file"`) to the longest-prefix
+    /// matching `(Arc<FuseVfs>, relative_path)` mount entry.
+    pub fn resolve_mount(&self, full_path: &str) -> Option<(Arc<FuseVfs>, String)> {
+        self.table.resolve(full_path)
+    }
+
+    /// Resolve `full_path` across all mounts and execute `lookup_path` on the target [`FuseVfs`].
+    pub fn lookup_path(&self, full_path: &str) -> FuseResult<(Arc<FuseVfs>, FuseEntryOut)> {
+        let (vfs, rel) = self
+            .table
+            .resolve(full_path)
+            .ok_or(FuseError::Errno(errno::ENOENT))?;
+        let entry = vfs.lookup_path(&rel)?;
+        Ok((vfs, entry))
+    }
+
+    /// Signal daemon death for `mountpoint`, immediately waking all concurrent client threads
+    /// with `ENOTCONN` (`FuseError::Aborted`).
+    pub fn notify_daemon_crashed(&self, mountpoint: &str) -> bool {
+        self.table.abort_mount(mountpoint)
+    }
+}

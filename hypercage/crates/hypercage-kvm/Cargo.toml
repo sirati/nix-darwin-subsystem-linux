@@ -1,0 +1,8 @@
+[package]
+name = "hypercage-kvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hypercage-abi = { path = "../hypercage-abi" }
