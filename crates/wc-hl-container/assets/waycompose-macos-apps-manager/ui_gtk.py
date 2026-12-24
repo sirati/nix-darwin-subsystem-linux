@@ -753,8 +753,6 @@ class MacAppsManagerWindow:
             self._apps_listbox.append(empty_lbl)
             return
 
-        tooltip_protected = protected_tooltip_text(self._i18n)
-
         for app in self._apps:
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             row.add_css_class("wc-app-row")
@@ -787,7 +785,7 @@ class MacAppsManagerWindow:
             title_row.append(name_lbl)
             if app.is_protected:
                 shield = Gtk.Image.new_from_icon_name("security-high-symbolic")
-                shield.set_tooltip_text(tooltip_protected)
+                shield.set_tooltip_text(protected_tooltip_text(self._i18n, app))
                 title_row.append(shield)
             name_box.append(title_row)
 
@@ -885,7 +883,7 @@ class MacAppsManagerWindow:
             if app.is_protected:
                 quit_btn.set_sensitive(False)
                 force_btn.set_sensitive(False)
-                quit_wrap.set_tooltip_text(tooltip_protected)
+                quit_wrap.set_tooltip_text(protected_tooltip_text(self._i18n, app))
             else:
                 quit_btn.connect("clicked", self._on_quit_clicked, app, False)
                 force_btn.connect("clicked", self._on_quit_clicked, app, True)
@@ -893,6 +891,13 @@ class MacAppsManagerWindow:
             quit_wrap.append(quit_btn)
             quit_wrap.append(force_btn)
             actions.append(quit_wrap)
+
+            if app.is_protected and app.effective_can_restart:
+                svc_id = app.effective_restart_service_id
+                if svc_id:
+                    restart_svc_btn = Gtk.Button(label=self._i18n.tr("manager.btn.restart"))
+                    restart_svc_btn.connect("clicked", self._on_restart_service_clicked, svc_id)
+                    actions.append(restart_svc_btn)
 
             row.append(actions)
             self._apps_listbox.append(row)
@@ -1065,6 +1070,63 @@ class MacAppsManagerWindow:
                 self._client.quit_app(app, force=force)
             except BridgeError:
                 pass
+            self._glib.idle_add(self._trigger_refresh)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_restart_service_clicked(self, _btn: Any, service_id: str) -> None:
+        title = self._i18n.tr_fmt("manager.service_restart_confirm_title", {"service": service_id})
+        body = self._i18n.tr_fmt("manager.service_restart_confirm_body", {"service": service_id})
+        cancel_lbl = self._i18n.tr("perm.btn.cancel")
+        confirm_lbl = self._i18n.tr("perm.btn.confirm_restart")
+
+        if self._use_adw:
+            dialog = self._adw.AlertDialog.new(title, body)
+            dialog.add_response("cancel", cancel_lbl)
+            dialog.add_response("restart", confirm_lbl)
+            dialog.set_response_appearance("restart", self._adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            dialog.connect("response", self._on_adw_restart_service_response, service_id)
+            dialog.present(self._win)
+        else:
+            dialog = self._gtk.AlertDialog()
+            dialog.set_message(title)
+            dialog.set_detail(body)
+            dialog.set_buttons([cancel_lbl, confirm_lbl])
+            dialog.set_cancel_button(0)
+            dialog.set_default_button(0)
+            dialog.choose(
+                self._win,
+                None,
+                lambda dlg, res, sid=service_id: self._on_gtk_restart_service_response(dlg, res, sid),
+            )
+
+    def _on_adw_restart_service_response(self, _dlg: Any, response: str, service_id: str) -> None:
+        if response == "restart":
+            self._perform_service_restart(service_id)
+
+    def _on_gtk_restart_service_response(self, dialog: Any, result: Any, service_id: str) -> None:
+        try:
+            idx = dialog.choose_finish(result)
+        except Exception:
+            return
+        if idx == 1:
+            self._perform_service_restart(service_id)
+
+    def _perform_service_restart(self, service_id: str) -> None:
+        if service_id == "WaycomposeHardwareHelper":
+            self._restart_state = HelperRestartState.RESTARTING
+            self._restart_error = ""
+            self._update_restart_status_ui()
+
+        def worker() -> None:
+            try:
+                self._client.restart_service(service_id)
+            except BridgeError as exc:
+                if service_id == "WaycomposeHardwareHelper":
+                    self._glib.idle_add(self._on_restart_failed, str(exc))
+                return
             self._glib.idle_add(self._trigger_refresh)
 
         threading.Thread(target=worker, daemon=True).start()

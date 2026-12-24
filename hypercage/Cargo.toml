@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/hypercage-abi",
     "crates/hypercage-host-security",
+    "crates/hypercage-hvf",
     "crates/hypercage-kvm",
     "crates/hypercage-fuse",
     "crates/hypercage-net",

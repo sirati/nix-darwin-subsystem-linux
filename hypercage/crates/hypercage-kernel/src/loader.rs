@@ -77,6 +77,7 @@ pub struct LoadedImage {
     pub stack_top: u64,
     pub vvar_addr: u64,
     pub vdso_addr: u64,
+    pub vdso_rt_sigreturn_addr: u64,
     pub interp_base: Option<u64>,
     pub initial_mappings: Vec<InitialMapping>,
 }
@@ -325,6 +326,7 @@ where
     });
 
     let vdso = build_vdso_image();
+    let vdso_rt_sigreturn_addr = vdso_addr + vdso.rt_sigreturn_off;
     mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RX)?;
     mem.write_bytes(vdso_addr, &vdso.bytes)?;
     initial_mappings.push(InitialMapping {
@@ -436,6 +438,7 @@ where
         stack_top,
         vvar_addr,
         vdso_addr,
+        vdso_rt_sigreturn_addr,
         interp_base,
         initial_mappings,
     })

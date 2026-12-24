@@ -5,6 +5,7 @@
 
 pub mod elf;
 pub mod errno;
+pub mod hypervisor;
 pub mod memory;
 pub mod ratchet;
 pub mod structs;
@@ -12,6 +13,9 @@ pub mod syscall;
 pub mod vdso;
 
 pub use elf::{Elf64Header, Elf64ProgramHeader, ElfError, ParsedElf};
+pub use hypervisor::{
+    Aarch64Regs, Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu, VcpuRegs,
+};
 pub use memory::{GuestMemory, MemoryError, PagePerms, SharedGuestMemory};
 pub use ratchet::{
     FsPathRule, NoopPrivilegeRatchet, OuterSeccompTightening, PrivilegeRatchet, RatchetEvent,
@@ -19,7 +23,9 @@ pub use ratchet::{
 };
 pub use structs::{
     CapUserData, CapUserHeader, GuestRegs, LandlockPathBeneathAttr, LandlockRulesetAttr,
-    LinuxIovec, LinuxRlimit, LinuxStat, LinuxStatfs, LinuxTimespec, LinuxUtsname,
+    LinuxEpollEvent, LinuxIovec, LinuxItimerspec, LinuxPollFd, LinuxRlimit, LinuxSigAction,
+    LinuxSigInfo, LinuxSignalfdSiginfo, LinuxStat, LinuxStatfs, LinuxTimespec, LinuxUcontextX86_64,
+    LinuxUtsname,
 };
 pub use vdso::{build_vdso_image, lookup_vdso_symbol, VdsoImage, VvarData};
 

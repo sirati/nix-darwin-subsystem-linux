@@ -444,7 +444,6 @@ def run_qt_app(
 
         def _populate_table(self) -> None:
             self._table.setRowCount(len(self._apps))
-            tooltip_protected = protected_tooltip_text(i18n)
 
             for row_idx, app in enumerate(self._apps):
                 self._table.setRowHeight(row_idx, 38)
@@ -501,12 +500,13 @@ def run_qt_app(
                 force_btn = QtWidgets.QPushButton(i18n.tr("manager.btn.force_quit"))
 
                 if app.is_protected:
+                    row_tooltip = protected_tooltip_text(i18n, app)
                     quit_btn.setEnabled(False)
                     force_btn.setEnabled(False)
                     quit_btn.setAttribute(QtCore.Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
                     force_btn.setAttribute(QtCore.Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
-                    quit_btn.setToolTip(tooltip_protected)
-                    force_btn.setToolTip(tooltip_protected)
+                    quit_btn.setToolTip(row_tooltip)
+                    force_btn.setToolTip(row_tooltip)
                 else:
                     quit_btn.clicked.connect(lambda _c=False, a=app: self._on_quit(a, False))
                     force_btn.clicked.connect(lambda _c=False, a=app: self._on_quit(a, True))
@@ -515,6 +515,14 @@ def run_qt_app(
                 actions_lay.addWidget(focus_btn)
                 actions_lay.addWidget(quit_btn)
                 actions_lay.addWidget(force_btn)
+                if app.is_protected and app.effective_can_restart:
+                    svc_id = app.effective_restart_service_id
+                    if svc_id:
+                        restart_svc_btn = QtWidgets.QPushButton(i18n.tr("manager.btn.restart"))
+                        restart_svc_btn.clicked.connect(
+                            lambda _c=False, sid=svc_id: self._on_restart_service_clicked(sid)
+                        )
+                        actions_lay.addWidget(restart_svc_btn)
                 self._table.setCellWidget(row_idx, 8, actions_w)
 
         def _on_cell_entered(self, row: int, _col: int) -> None:
@@ -626,6 +634,42 @@ def run_qt_app(
                 invoker.trigger_refresh_req.emit()
 
             threading.Thread(target=worker, daemon=True).start()
+
+        def _on_restart_service_clicked(self, service_id: str) -> None:
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+            box.setWindowTitle(
+                i18n.tr_fmt("manager.service_restart_confirm_title", {"service": service_id})
+            )
+            box.setText(
+                i18n.tr_fmt("manager.service_restart_confirm_body", {"service": service_id})
+            )
+            cancel_btn = box.addButton(
+                i18n.tr("perm.btn.cancel"),
+                QtWidgets.QMessageBox.ButtonRole.RejectRole,
+            )
+            confirm_btn = box.addButton(
+                i18n.tr("perm.btn.confirm_restart"),
+                QtWidgets.QMessageBox.ButtonRole.DestructiveRole,
+            )
+            box.setDefaultButton(cancel_btn)
+            box.exec()
+            if box.clickedButton() == confirm_btn:
+                if service_id == "WaycomposeHardwareHelper":
+                    self._restart_state = HelperRestartState.RESTARTING
+                    self._restart_error = ""
+                    self._update_restart_status_ui()
+
+                def worker() -> None:
+                    try:
+                        client.restart_service(service_id)
+                    except BridgeError as exc:
+                        if service_id == "WaycomposeHardwareHelper":
+                            invoker.restart_failed.emit(str(exc))
+                        return
+                    invoker.trigger_refresh_req.emit()
+
+                threading.Thread(target=worker, daemon=True).start()
 
         def _on_open_menu(self, app_info: RunningApp, anchor: Any) -> None:
             self._menu_anchor = anchor

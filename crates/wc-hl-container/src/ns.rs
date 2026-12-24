@@ -1669,6 +1669,133 @@ impl ContainerState {
         }
     }
 
+    fn rfkill_state_file_path() -> std::path::PathBuf {
+        if let Ok(p) = std::env::var("WC_RFKILL_STATE_FILE")
+            && !p.trim().is_empty()
+        {
+            return std::path::PathBuf::from(p);
+        }
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !dir.trim().is_empty()
+        {
+            return std::path::PathBuf::from(dir).join("waycompose-rfkill.json");
+        }
+        std::path::PathBuf::from("/run/waycompose-rfkill.json")
+    }
+
+    fn parse_rfkill_bool(text: &str, key: &str) -> Option<bool> {
+        let needle = format!("\"{key}\"");
+        let idx = text.find(&needle)?;
+        let rest = &text[idx + needle.len()..];
+        let colon = rest.find(':')?;
+        let val = rest[colon + 1..].trim_start();
+        if val.starts_with("true") {
+            Some(true)
+        } else if val.starts_with("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn read_rfkill_state() -> (bool, bool) {
+        let path = Self::rfkill_state_file_path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return (false, false);
+        };
+        let wifi = Self::parse_rfkill_bool(&text, "wifi_soft_blocked").unwrap_or(false);
+        let bt = Self::parse_rfkill_bool(&text, "bluetooth_soft_blocked").unwrap_or(false);
+        (wifi, bt)
+    }
+
+    fn write_rfkill_state(wifi_soft: bool, bt_soft: bool) -> Result<(), i32> {
+        let path = Self::rfkill_state_file_path();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_millis());
+        let json = format!(
+            "{{\"wifi_soft_blocked\":{wifi_soft},\"bluetooth_soft_blocked\":{bt_soft},\"updated_ms\":{now_ms}}}\n"
+        );
+        let pid = std::process::id();
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".tmp.{pid}.{now_ms}"));
+        let tmp_path = std::path::PathBuf::from(tmp);
+        std::fs::write(&tmp_path, json.as_bytes()).map_err(|e| {
+            -e.raw_os_error().unwrap_or(libc::EIO)
+        })?;
+        std::fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            -e.raw_os_error().unwrap_or(libc::EIO)
+        })
+    }
+
+    /// Synthesize `/sys/class/rfkill/rfkill{0,1}/{type,name,soft,hard,state}`
+    /// backed by the shared persistent JSON state file `$WC_RFKILL_STATE_FILE`.
+    pub fn sysfs_rfkill_read(&self, norm: &str) -> Option<Vec<u8>> {
+        let rel = norm.strip_prefix("/sys/class/rfkill/")?;
+        let (idx, leaf) = if let Some(l) = rel.strip_prefix("rfkill0/") {
+            (0usize, l)
+        } else {
+            let l = rel.strip_prefix("rfkill1/")?;
+            (1usize, l)
+        };
+        let (wifi_soft, bt_soft) = Self::read_rfkill_state();
+        let soft = if idx == 0 { wifi_soft } else { bt_soft };
+        match leaf {
+            "type" => Some(if idx == 0 { b"wlan\n".to_vec() } else { b"bluetooth\n".to_vec() }),
+            "name" => Some(if idx == 0 { b"phy0\n".to_vec() } else { b"hci0\n".to_vec() }),
+            "hard" => Some(b"0\n".to_vec()),
+            "soft" => Some(if soft { b"1\n".to_vec() } else { b"0\n".to_vec() }),
+            // Linux rfkill sysfs state: 0 = soft blocked, 1 = unblocked, 2 = hard blocked.
+            "state" => Some(if soft { b"0\n".to_vec() } else { b"1\n".to_vec() }),
+            _ => None,
+        }
+    }
+
+    pub fn sysfs_rfkill_write(&self, norm: &str, data: &[u8]) -> Option<Result<(), i32>> {
+        let rel = norm.strip_prefix("/sys/class/rfkill/")?;
+        let (idx, leaf) = if let Some(l) = rel.strip_prefix("rfkill0/") {
+            (0usize, l)
+        } else {
+            let l = rel.strip_prefix("rfkill1/")?;
+            (1usize, l)
+        };
+        let text = match std::str::from_utf8(data) {
+            Ok(s) => s.trim(),
+            Err(_) => return Some(Err(-libc::EINVAL)),
+        };
+        let val: i32 = match text.parse() {
+            Ok(v) => v,
+            Err(_) => return Some(Err(-libc::EINVAL)),
+        };
+        let new_soft = match leaf {
+            "soft" => match val {
+                0 => false,
+                1 => true,
+                _ => return Some(Err(-libc::EINVAL)),
+            },
+            "state" => match val {
+                0 => true,
+                1 => false,
+                _ => return Some(Err(-libc::EINVAL)),
+            },
+            "type" | "name" | "hard" => return Some(Err(-libc::EACCES)),
+            _ => return None,
+        };
+        let (mut wifi_soft, mut bt_soft) = Self::read_rfkill_state();
+        if idx == 0 {
+            wifi_soft = new_soft;
+        } else {
+            bt_soft = new_soft;
+        }
+        Some(Self::write_rfkill_state(wifi_soft, bt_soft))
+    }
+
     fn synthetic_macos_app_vpids(&self) -> Vec<i32> {
         let app_slice = format!(
             "/user.slice/user-{}.slice/user@{}.service/app.slice",
@@ -1775,6 +1902,9 @@ impl ContainerState {
         if let Some(bytes) = self.sysfs_drm_read(&norm) {
             return Ok(bytes);
         }
+        if let Some(bytes) = self.sysfs_rfkill_read(&norm) {
+            return Ok(bytes);
+        }
         let rel = norm.strip_prefix("/proc").ok_or(-libc::ENOENT)?;
         let rel = rel.trim_start_matches('/');
         if rel.is_empty() {
@@ -1817,6 +1947,24 @@ impl ContainerState {
             }
             "sys/fs/nr_open" => {
                 return Ok(b"1048576\n".to_vec());
+            }
+            "sys/fs/pipe-max-size" => {
+                return Ok(b"1048576\n".to_vec());
+            }
+            "sys/fs/inotify/max_queued_events" => {
+                return Ok(b"16384\n".to_vec());
+            }
+            "sys/kernel/core_pattern" => {
+                return Ok(b"core\n".to_vec());
+            }
+            "sys/kernel/shmmax" => {
+                return Ok(b"1073741824\n".to_vec());
+            }
+            "sysvipc/shm" => {
+                return Ok(
+                    b"       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime        rss       swap\n"
+                        .to_vec(),
+                );
             }
             "sys/kernel/osrelease" => {
                 return Ok(b"6.12.0-waycompose\n".to_vec());
@@ -2012,6 +2160,9 @@ impl ContainerState {
 
     pub fn proc_write(&mut self, caller_vpid: i32, path: &str, data: &[u8]) -> Result<(), i32> {
         let norm = CgroupTree::normalize(path)?;
+        if let Some(res) = self.sysfs_rfkill_write(&norm, data) {
+            return res;
+        }
         let rel = norm.strip_prefix("/proc").ok_or(-libc::ENOENT)?.trim_start_matches('/');
         let mut parts = rel.splitn(2, '/');
         let first = parts.next().unwrap_or("");
@@ -2149,6 +2300,54 @@ impl ContainerState {
 
     pub fn proc_readdir(&self, path: &str) -> Result<Vec<VfsDirEntry>, i32> {
         let norm = CgroupTree::normalize(path)?;
+        if norm == "/sys/class/rfkill" {
+            return Ok(vec![
+                VfsDirEntry {
+                    name: "rfkill0".to_string(),
+                    ino: 0x5400_0010,
+                    kind: VfsEntryKind::Dir,
+                },
+                VfsDirEntry {
+                    name: "rfkill1".to_string(),
+                    ino: 0x5400_0020,
+                    kind: VfsEntryKind::Dir,
+                },
+            ]);
+        }
+        if norm == "/sys/class/rfkill/rfkill0" || norm == "/sys/class/rfkill/rfkill1" {
+            let base = if norm.ends_with("0") {
+                0x5400_0010u64
+            } else {
+                0x5400_0020u64
+            };
+            return Ok(vec![
+                VfsDirEntry {
+                    name: "type".to_string(),
+                    ino: base + 1,
+                    kind: VfsEntryKind::File,
+                },
+                VfsDirEntry {
+                    name: "name".to_string(),
+                    ino: base + 2,
+                    kind: VfsEntryKind::File,
+                },
+                VfsDirEntry {
+                    name: "soft".to_string(),
+                    ino: base + 3,
+                    kind: VfsEntryKind::File,
+                },
+                VfsDirEntry {
+                    name: "hard".to_string(),
+                    ino: base + 4,
+                    kind: VfsEntryKind::File,
+                },
+                VfsDirEntry {
+                    name: "state".to_string(),
+                    ino: base + 5,
+                    kind: VfsEntryKind::File,
+                },
+            ]);
+        }
         if norm == "/proc" {
             let static_entries = [
                 ("self", 0x1000_0001u64),
@@ -2263,6 +2462,34 @@ impl ContainerState {
         if let Some(sub) = norm.strip_prefix("/sys/fs/cgroup") {
             let rel = if sub.is_empty() { "/" } else { sub };
             return self.cgroups.stat(rel);
+        }
+        if norm == "/sys/class/rfkill" {
+            return Ok(VfsStat {
+                ino: 0x5400_0001,
+                kind: VfsEntryKind::Dir,
+                mode: 0o040_555,
+                size: 0,
+                nlink: 4,
+            });
+        }
+        if norm == "/sys/class/rfkill/rfkill0" || norm == "/sys/class/rfkill/rfkill1" {
+            return Ok(VfsStat {
+                ino: if norm.ends_with("0") { 0x5400_0010 } else { 0x5400_0020 },
+                kind: VfsEntryKind::Dir,
+                mode: 0o040_555,
+                size: 0,
+                nlink: 2,
+            });
+        }
+        if let Some(bytes) = self.sysfs_rfkill_read(&norm) {
+            let writable = norm.ends_with("/soft") || norm.ends_with("/state");
+            return Ok(VfsStat {
+                ino: 0x5400_0100,
+                kind: VfsEntryKind::File,
+                mode: if writable { 0o100_644 } else { 0o100_444 },
+                size: bytes.len() as u64,
+                nlink: 1,
+            });
         }
         if norm == "/proc" {
             return Ok(VfsStat {
@@ -2826,5 +3053,62 @@ mod tests {
         let task_entries = st.proc_readdir(&format!("/proc/{vpid}/task")).unwrap();
         assert_eq!(task_entries.len(), 1);
         assert_eq!(task_entries[0].name, vpid.to_string());
+    }
+
+    #[test]
+    fn sysfs_rfkill_and_proc_sysctl_entries_roundtrip() {
+        let mut st = ContainerState::new("rfkill-test".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(6001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+
+        assert_eq!(
+            st.proc_read(p1, "/proc/sys/fs/pipe-max-size").unwrap(),
+            b"1048576\n"
+        );
+        assert_eq!(
+            st.proc_read(p1, "/proc/sys/kernel/core_pattern").unwrap(),
+            b"core\n"
+        );
+        let shm_hdr = String::from_utf8(st.proc_read(p1, "/proc/sysvipc/shm").unwrap()).unwrap();
+        assert!(shm_hdr.contains("shmid"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "wc-rfkill-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        // SAFETY: unit test runs scoped env mutation before reading/writing its own temp file.
+        unsafe {
+            std::env::set_var("WC_RFKILL_STATE_FILE", &tmp);
+        }
+
+        let dir = st.proc_readdir("/sys/class/rfkill").unwrap();
+        assert_eq!(dir.len(), 2);
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill0/type").unwrap(), b"wlan\n");
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill1/type").unwrap(), b"bluetooth\n");
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill0/soft").unwrap(), b"0\n");
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill0/state").unwrap(), b"1\n");
+
+        // Block wlan via `soft` = 1, verify `state` becomes 0 and bt stays unblocked.
+        st.proc_write(p1, "/sys/class/rfkill/rfkill0/soft", b"1\n").unwrap();
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill0/soft").unwrap(), b"1\n");
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill0/state").unwrap(), b"0\n");
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill1/soft").unwrap(), b"0\n");
+
+        // Block bluetooth via `state` = 0, verify `soft` becomes 1.
+        st.proc_write(p1, "/sys/class/rfkill/rfkill1/state", b"0\n").unwrap();
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill1/soft").unwrap(), b"1\n");
+        assert_eq!(st.proc_read(p1, "/sys/class/rfkill/rfkill1/state").unwrap(), b"0\n");
+
+        let json = std::fs::read_to_string(&tmp).unwrap();
+        assert!(json.contains("\"wifi_soft_blocked\":true"));
+        assert!(json.contains("\"bluetooth_soft_blocked\":true"));
+
+        let _ = std::fs::remove_file(&tmp);
+        // SAFETY: clean up test env var.
+        unsafe {
+            std::env::remove_var("WC_RFKILL_STATE_FILE");
+        }
     }
 }

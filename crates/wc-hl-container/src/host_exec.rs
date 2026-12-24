@@ -378,6 +378,36 @@ fn path_depth(path: &str) -> usize {
     }
 }
 
+/// Format optional resource limits as an SBPL comment directive parsed by
+/// `hl`'s `exec_native_macho()` pre-exec path before executing `sandbox-exec`.
+/// Returns `None` when no limits are configured.
+pub fn format_rlimit_comment(limits: &HostExecRlimits) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(v) = limits.max_open_files {
+        parts.push(format!("nofile={v}"));
+    }
+    if let Some(v) = limits.max_address_space {
+        parts.push(format!("as={v}"));
+    }
+    if let Some(v) = limits.max_processes {
+        parts.push(format!("nproc={v}"));
+    }
+    if let Some(v) = limits.max_cpu_seconds {
+        parts.push(format!("cpu={v}"));
+    }
+    if let Some(v) = limits.max_file_size {
+        parts.push(format!("fsize={v}"));
+    }
+    if let Some(v) = limits.max_core_size {
+        parts.push(format!("core={v}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("; wc-hl-rlimit: {}", parts.join(" ")))
+    }
+}
+
 /// Generate a macOS Seatbelt (SBPL v1) profile from the container's active
 /// restrictions.
 ///
@@ -402,6 +432,10 @@ pub fn generate_sbpl(req: &HostExecRequest) -> Result<String, i32> {
     sbpl.push_str("; Waycompose Hyper Linux Seatbelt profile for opt-in native Mach-O exec.\n");
     sbpl.push_str("; Inherited by XNU across fork/exec for all Mach-O descendants.\n");
     sbpl.push_str("; MUST ONLY be applied in the pre-exec Mach-O child path, NEVER on hl.\n");
+    if let Some(rlim_line) = format_rlimit_comment(&req.rlimits) {
+        sbpl.push_str(&rlim_line);
+        sbpl.push('\n');
+    }
 
     // Process & seccomp-derived restrictions
     sbpl.push_str("(allow process-info-pidinfo (target self))\n");
@@ -932,5 +966,30 @@ mod tests {
         assert_eq!(validate_mach_service_prefix(""), Err(-libc::EINVAL));
         assert_eq!(validate_mach_service_prefix("bad\0prefix"), Err(-libc::EINVAL));
         assert_eq!(validate_mach_service_prefix("bad prefix"), Err(-libc::EINVAL));
+    }
+
+    #[test]
+    fn sbpl_emits_rlimit_comment_when_configured() {
+        let req = HostExecRequest {
+            policy: HostExecPolicy::Sandboxed,
+            allow_host_exec: true,
+            rlimits: HostExecRlimits {
+                max_open_files: Some(128),
+                max_processes: Some(16),
+                max_cpu_seconds: Some(10),
+                ..HostExecRlimits::default()
+            },
+            ..Default::default()
+        };
+        let sbpl = generate_sbpl(&req).unwrap();
+        assert_balanced_sbpl(&sbpl);
+        assert!(sbpl.contains("; wc-hl-rlimit: nofile=128 nproc=16 cpu=10\n"));
+
+        let empty = HostExecRequest {
+            policy: HostExecPolicy::Sandboxed,
+            allow_host_exec: true,
+            ..Default::default()
+        };
+        assert!(!generate_sbpl(&empty).unwrap().contains("; wc-hl-rlimit:"));
     }
 }

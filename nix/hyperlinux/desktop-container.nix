@@ -442,6 +442,7 @@ let
     }
     context.modules = [
       { name = libpipewire-module-protocol-native }
+      { name = libpipewire-module-metadata }
       { name = libpipewire-module-access }
       { name = libpipewire-module-client-node }
       { name = libpipewire-module-adapter }
@@ -455,6 +456,10 @@ let
           audio.channels = 2
           node.name = "macos-coreaudio-sink"
           node.description = "macOS CoreAudio Output"
+          stream.props = {
+            device.icon-name = "audio-speakers"
+            device.form-factor = "speaker"
+          }
         }
       }
       {
@@ -468,6 +473,8 @@ let
           node.description = "macOS CoreAudio Input"
           stream.props = {
             node.passive = true
+            device.icon-name = "audio-input-microphone"
+            device.form-factor = "microphone"
           }
         }
       }
@@ -561,12 +568,15 @@ let
     mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" "$out/usr/share/terminfo" "$out/home/user" \
       "$out/Users" "$out/Applications" "$out/Volumes" \
       "$out/dev/dri/by-path" "$out/dev/input/by-path" "$out/dev/binderfs" \
-      "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/class/input" "$out/sys/class/backlight" "$out/sys/fs/cgroup" \
+      "$out/sys/dev/char" "$out/sys/class/drm" "$out/sys/class/input" "$out/sys/class/backlight" "$out/sys/class/misc" "$out/sys/class/rfkill" "$out/sys/fs/cgroup" \
       "$out/sys/bus/pci/devices" "$out/sys/bus/platform/devices" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-Virtual-1" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-eDP-1" \
       "$out/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl" \
+      "$out/sys/devices/virtual/misc/rfkill" \
+      "$out/sys/devices/virtual/rfkill/rfkill0" \
+      "$out/sys/devices/virtual/rfkill/rfkill1" \
       "$out/sys/devices/system/cpu" \
       "$out/sys/devices/platform/waycompose-input/input/input0/id" \
       "$out/sys/devices/platform/waycompose-input/input/input0/capabilities" \
@@ -712,6 +722,37 @@ let
     ln -s ../../../../../class/backlight "$bl/subsystem"
     ln -s ../../devices/platform/apple-panel-bl/backlight/apple-panel-bl "$out/sys/class/backlight/apple-panel-bl"
 
+    # Virtual /dev/rfkill misc char device (10:242) + /sys/class/rfkill sysfs
+    # matching hl's ns.rs synthesis so KDE Airplane Mode / Wi-Fi / BT rfkill stay in sync.
+    rfk_misc="$out/sys/devices/virtual/misc/rfkill"
+    printf '10:242\n' > "$rfk_misc/dev"
+    printf 'MAJOR=10\nMINOR=242\nDEVNAME=rfkill\n' > "$rfk_misc/uevent"
+    ln -s ../../../../class/misc "$rfk_misc/subsystem"
+    ln -s ../../devices/virtual/misc/rfkill "$out/sys/class/misc/rfkill"
+    ln -s ../../devices/virtual/misc/rfkill "$out/sys/dev/char/10:242"
+
+    rfk0="$out/sys/devices/virtual/rfkill/rfkill0"
+    printf 'waycompose-wlan\n' > "$rfk0/name"
+    printf 'wlan\n' > "$rfk0/type"
+    printf '0\n' > "$rfk0/index"
+    printf '0\n' > "$rfk0/soft"
+    printf '0\n' > "$rfk0/hard"
+    printf '1\n' > "$rfk0/state"
+    printf 'RFKILL_NAME=waycompose-wlan\nRFKILL_TYPE=wlan\nRFKILL_STATE=1\n' > "$rfk0/uevent"
+    ln -s ../../../../class/rfkill "$rfk0/subsystem"
+    ln -s ../../devices/virtual/rfkill/rfkill0 "$out/sys/class/rfkill/rfkill0"
+
+    rfk1="$out/sys/devices/virtual/rfkill/rfkill1"
+    printf 'waycompose-bluetooth\n' > "$rfk1/name"
+    printf 'bluetooth\n' > "$rfk1/type"
+    printf '1\n' > "$rfk1/index"
+    printf '0\n' > "$rfk1/soft"
+    printf '0\n' > "$rfk1/hard"
+    printf '1\n' > "$rfk1/state"
+    printf 'RFKILL_NAME=waycompose-bluetooth\nRFKILL_TYPE=bluetooth\nRFKILL_STATE=1\n' > "$rfk1/uevent"
+    ln -s ../../../../class/rfkill "$rfk1/subsystem"
+    ln -s ../../devices/virtual/rfkill/rfkill1 "$out/sys/class/rfkill/rfkill1"
+
     # Keep complete ARM64 Linux ELF closure referenced in the store.
     cp ${closure}/store-paths "$out/store-paths"
     ln -s ${guestApps.glibc}/lib/ld-linux-aarch64.so.1 "$out/lib/ld-linux-aarch64.so.1"
@@ -810,22 +851,264 @@ let
     exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
     EOF
     chmod +x "$out/usr/bin/wc-webkit-browser"
+    cat > "$out/usr/bin/wc-pw-audio-meta-sync" <<'EOF'
+    #!${guestApps.python3}/bin/python3
+    import json
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    PACTL = "${guestApps.pulseaudio}/bin/pactl"
+    PW_DUMP = "${guestApps.pipewire}/bin/pw-dump"
+    PW_METADATA = "${guestApps.pipewire}/bin/pw-metadata"
+
+    stop_requested = False
+
+    def _on_term(_sig, _frame):
+        global stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    def run_cmd(args, timeout=5):
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+            if r.returncode == 0:
+                return r.stdout
+        except Exception:
+            pass
+        return ""
+
+    def infer_meta(kind, props, fallback_desc):
+        icon = (props.get("device.icon_name") or props.get("device.icon-name") or "").strip()
+        ff = (props.get("device.form_factor") or props.get("device.form-factor") or "").strip()
+        desc = (props.get("device.description") or fallback_desc or "").strip()
+        bus = (props.get("device.bus") or "").strip()
+        low = desc.lower()
+        if not ff:
+            if kind == "source":
+                ff = "headset" if ("airpods" in low or "headset" in low) else "microphone"
+            elif "airpods" in low or "headset" in low:
+                ff = "headset"
+            elif "headphone" in low or "beats" in low or "wh-1000" in low:
+                ff = "headphone"
+            elif "hdmi" in low or "display" in low or "tv" in low:
+                ff = "tv"
+            else:
+                ff = "speaker"
+        if not icon or icon in ("audio-card", "audio-card-analog", "audio-card-pci"):
+            if kind == "source":
+                icon = "audio-headset" if ff == "headset" else "audio-input-microphone"
+            elif ff == "headset":
+                icon = "audio-headset"
+            elif ff == "headphone":
+                icon = "audio-headphones"
+            elif ff == "tv":
+                icon = "video-display"
+            else:
+                icon = "audio-speakers"
+        if not bus:
+            bus = "bluetooth" if ("bluetooth" in low or "airpods" in low) else "internal"
+        return {
+            "device.icon-name": icon,
+            "device.form-factor": ff,
+            "device.description": desc or ("macOS CoreAudio Output" if kind == "sink" else "macOS CoreAudio Input"),
+            "device.bus": bus,
+        }
+
+    def read_pulse_defaults():
+        info_txt = run_cmd([PACTL, "-f", "json", "info"])
+        def_sink = ""
+        def_source = ""
+        if info_txt:
+            try:
+                info = json.loads(info_txt)
+                def_sink = info.get("default_sink_name") or ""
+                def_source = info.get("default_source_name") or ""
+            except Exception:
+                pass
+        if not def_sink and not def_source:
+            for line in run_cmd([PACTL, "info"]).splitlines():
+                if line.startswith("Default Sink:"):
+                    def_sink = line.split(":", 1)[1].strip()
+                elif line.startswith("Default Source:"):
+                    def_source = line.split(":", 1)[1].strip()
+        result = {}
+        for kind, list_kind, default_name, node_name in (
+            ("sink", "sinks", def_sink, "macos-coreaudio-sink"),
+            ("source", "sources", def_source, "macos-coreaudio-source"),
+        ):
+            raw = run_cmd([PACTL, "-f", "json", "list", list_kind])
+            if not raw:
+                continue
+            try:
+                items = json.loads(raw)
+            except Exception:
+                continue
+            chosen = None
+            for it in items:
+                if it.get("name") == default_name:
+                    chosen = it
+                    break
+            if chosen is None and items:
+                chosen = items[0]
+            if chosen is not None:
+                result[node_name] = infer_meta(kind, chosen.get("properties") or {}, chosen.get("description") or "")
+        return result
+
+    def find_pw_node_ids():
+        raw = run_cmd([PW_DUMP])
+        if not raw:
+            return {}
+        try:
+            objs = json.loads(raw)
+        except Exception:
+            return {}
+        ids = {}
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            name = props.get("node.name")
+            if name in ("macos-coreaudio-sink", "macos-coreaudio-source"):
+                ids[name] = obj.get("id")
+        return ids
+
+    last_applied = {}
+
+    def sync_once():
+        meta_map = read_pulse_defaults()
+        if not meta_map:
+            return
+        node_ids = find_pw_node_ids()
+        for node_name, meta in meta_map.items():
+            nid = node_ids.get(node_name)
+            if nid is None:
+                continue
+            sig = (nid, tuple(sorted(meta.items())))
+            if last_applied.get(node_name) == sig:
+                continue
+            for k, v in meta.items():
+                run_cmd([PW_METADATA, "-n", "default", str(nid), k, v])
+            last_applied[node_name] = sig
+
+    def main():
+        # Wait briefly for PipeWire and PulseAudio sockets on initial session start.
+        for _ in range(40):
+            if stop_requested:
+                return 0
+            if find_pw_node_ids() and run_cmd([PACTL, "info"]):
+                break
+            time.sleep(0.25)
+        sync_once()
+        while not stop_requested:
+            try:
+                proc = subprocess.Popen(
+                    [PACTL, "subscribe"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except Exception:
+                time.sleep(2.0)
+                continue
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if stop_requested:
+                        break
+                    if any(tok in line for tok in ("on server", "on sink", "on source")):
+                        sync_once()
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if not stop_requested:
+                time.sleep(1.0)
+        return 0
+
+    if __name__ == "__main__":
+        sys.exit(main())
+    EOF
+    chmod +x "$out/usr/bin/wc-pw-audio-meta-sync"
     cat > "$out/usr/bin/waycompose-kde-logout" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
     set +e
+    mode="''${1:-logout}"
     uid=$(id -u)
     user="''${USER:-$(id -un 2>/dev/null || echo user)}"
     runtime="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
     bridge_sock="$runtime/kwin-window-bridge.sock"
+
+    send_veto_notification() {
+      local apps="$1"
+      local title="Logout cancelled — unsaved changes"
+      local body="Save or close unsaved macOS applications before logging out: $apps"
+      if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical -i dialog-warning "$title" "$body" >/dev/null 2>&1 || true
+      else
+        ${guestApps.dbus}/bin/dbus-send --session --type=method_call \
+          --dest=org.freedesktop.Notifications \
+          /org/freedesktop/Notifications \
+          org.freedesktop.Notifications.Notify \
+          string:"Waycompose" uint32:0 string:"dialog-warning" \
+          string:"$title" string:"$body" \
+          array:string: dict:string:variant: int32:8000 >/dev/null 2>&1 || true
+      fi
+    }
+
     if [[ -S "$bridge_sock" ]]; then
       if [[ -n "''${WC_SESSION_ID:-}" ]]; then
-        printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID" \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+        payload=$(printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID")
       else
-        printf '{"cmd":"session_logout"}\n' \
-          | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+        payload='{"cmd":"session_logout"}'
+      fi
+      reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_sock" 2>/dev/null || true)"
+      if [[ -n "$reply" ]]; then
+        blocked_apps="$(${guestApps.python3}/bin/python3 -c '
+    import json, sys
+    raw = sys.stdin.read().strip()
+    if not raw:
+        sys.exit(0)
+    line = raw.splitlines()[0]
+    try:
+        data = json.loads(line)
+    except Exception:
+        sys.exit(0)
+    if data.get("blocked") is True:
+        apps = []
+        for item in data.get("blocking_apps") or []:
+            if isinstance(item, dict):
+                label = (item.get("name") or item.get("bundle_id") or "").strip()
+                if label:
+                    apps.append(label)
+        print(", ".join(apps) if apps else "macOS applications")
+        sys.exit(42)
+    ' <<<"$reply")"
+        py_rc=$?
+        if [[ "$py_rc" == "42" ]]; then
+          echo "waycompose-kde-logout: logout vetoed by unsaved macOS apps: $blocked_apps" >&2
+          send_veto_notification "$blocked_apps"
+          if [[ "$mode" != "--post-exit" ]]; then
+            exit 1
+          fi
+        fi
       fi
     fi
+
+    if [[ "$mode" == "--check-only" ]]; then
+      exit 0
+    fi
+
     if [[ -e "/var/lib/systemd/linger/$user" ]]; then
       ${guestApps.systemd}/bin/systemctl --user --no-block stop graphical-session.target >/dev/null 2>&1 || true
     else
@@ -1376,6 +1659,34 @@ let
     const units = new Map();
     let mgrExported = null;
 
+    const HOST_POWER_DISABLED_MSG =
+      "Host power control is disabled; enable WC_ALLOW_HOST_POWER=1 or use Waycompose Hardware Settings to opt in";
+    const POWER_TARGETS = new Set([
+      "poweroff.target",
+      "halt.target",
+      "reboot.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+    ]);
+
+    function parseEnvBool(raw) {
+      if (raw === null || raw === undefined) return null;
+      const v = String(raw).trim().toLowerCase();
+      if (v === "1" || v === "true" || v === "yes" || v === "on") return true;
+      if (v === "0" || v === "false" || v === "no" || v === "off") return false;
+      return null;
+    }
+
+    function fallbackHostPowerAllowed() {
+      const explicit = parseEnvBool(GLib.getenv("WC_ALLOW_HOST_POWER"));
+      if (explicit !== null) return explicit;
+      return parseEnvBool(GLib.getenv("WC_MAC_SOLE_WM")) === true;
+    }
+
     function ensureUnit(name, active) {
       let u = units.get(name);
       if (u) {
@@ -1431,6 +1742,48 @@ let
       ResetFailed() {},
       ResetFailedUnit(_name) {},
       StartUnitAsync([name, _mode], invocation) {
+        if (POWER_TARGETS.has(name)) {
+          bus.call(
+            "org.waycompose.Hardware",
+            "/org/waycompose/Hardware",
+            "org.waycompose.Hardware.Power",
+            "Execute",
+            new GLib.Variant("(s)", [name]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            null,
+            (conn, res) => {
+              try {
+                conn.call_finish(res);
+                ensureUnit(name, true);
+                const jobId = nextJobId++;
+                const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
+                invocation.return_value(new GLib.Variant("(o)", [jobPath]));
+                emitJobDone(jobId, jobPath, name, null);
+              } catch (err) {
+                const remote = Gio.DBusError.is_remote_error(err)
+                  ? Gio.DBusError.get_remote_error(err)
+                  : "";
+                const msg = err && err.message ? err.message : HOST_POWER_DISABLED_MSG;
+                if (remote === "org.freedesktop.systemd1.AccessDenied") {
+                  invocation.return_dbus_error("org.freedesktop.systemd1.AccessDenied", msg);
+                } else if (!fallbackHostPowerAllowed()) {
+                  invocation.return_dbus_error(
+                    "org.freedesktop.systemd1.AccessDenied",
+                    HOST_POWER_DISABLED_MSG,
+                  );
+                } else {
+                  invocation.return_dbus_error(
+                    remote || "org.freedesktop.systemd1.Failed",
+                    msg,
+                  );
+                }
+              }
+            },
+          );
+          return;
+        }
         ensureUnit(name, true);
         const jobId = nextJobId++;
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
@@ -1653,7 +2006,40 @@ let
     [Unit]
     Description=Waycompose KDE Plasma 6 Desktop Session
     DefaultDependencies=no
-    Wants=basic.target dbus.socket dbus.service waycompose-pulse-env.service pipewire.service xwayland-satellite.service plasma-ksycoca.service plasma-kwin_wayland.service graphical-session.target plasma-kactivitymanagerd.service plasma-kded6.service plasma-powerdevil.service plasma-plasmashell.service
+    Wants=basic.target dbus.socket dbus.service waycompose-pulse-env.service pipewire.service waycompose-pw-audio-meta-sync.service xwayland-satellite.service plasma-ksycoca.service plasma-kwin_wayland.service graphical-session.target waycompose-kde-logout-guard.service plasma-kactivitymanagerd.service plasma-kded6.service plasma-powerdevil.service plasma-plasmashell.service
+    EOF
+    cat > "$out/etc/systemd/user/waycompose-pw-audio-meta-sync.service" <<'EOF'
+    [Unit]
+    Description=Sync macOS CoreAudio Device Icons & Form Factors into PipeWire
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service waycompose-pulse-env.service pipewire.service
+    PartOf=pipewire.service
+    Conflicts=shutdown.target
+    Before=shutdown.target
+    ConditionPathExists=!%t/.wc-host-pipewire
+    ConditionPathExists=%t/pulse/native
+
+    [Service]
+    Type=simple
+    ExecStart=/usr/bin/wc-pw-audio-meta-sync
+    Restart=on-failure
+    RestartSec=2s
+    TimeoutStopSec=2s
+    EOF
+    cat > "$out/etc/systemd/user/waycompose-kde-logout-guard.service" <<'EOF'
+    [Unit]
+    Description=Waycompose KDE Pre-Logout Unsaved macOS App Guard
+    DefaultDependencies=no
+    After=plasma-kwin_wayland.service plasma-plasmashell.service graphical-session.target
+    PartOf=waycompose-desktop.target graphical-session.target
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/true
+    ExecStop=/usr/bin/waycompose-kde-logout --check-only
+    TimeoutStopSec=8s
     EOF
     cat > "$out/etc/systemd/user/waycompose-pulse-env.service" <<'EOF'
     [Unit]
@@ -1666,7 +2052,7 @@ let
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api" "WAYLAND_DISPLAY=kwin-0" "DISPLAY=:0"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; if [ -s /run/waycompose-session-id ]; then sid="$(${guestApps.coreutils}/bin/tr -d "\r\n" < /run/waycompose-session-id)"; if [ -n "$sid" ]; then vars+=("XDG_SESSION_ID=$sid" "XDG_SEAT=seat0" "XDG_VTNR=0"); fi; else vars+=("XDG_SESSION_ID=1" "XDG_SEAT=seat0" "XDG_VTNR=1"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_KWIN_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api" "WAYLAND_DISPLAY=kwin-0" "DISPLAY=:0"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; if [ -s /run/waycompose-session-id ]; then sid="$(${guestApps.coreutils}/bin/tr -d "\r\n" < /run/waycompose-session-id)"; if [ -n "$sid" ]; then vars+=("XDG_SESSION_ID=$sid" "XDG_SEAT=seat0" "XDG_VTNR=0"); fi; else vars+=("XDG_SESSION_ID=1" "XDG_SEAT=seat0" "XDG_VTNR=1"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_KWIN_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_RFKILL_STATE_FILE; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
     EOF
     cat > "$out/etc/systemd/user/plasma-ksycoca.service" <<EOF
     [Unit]
@@ -1747,7 +2133,7 @@ let
     Environment=XCURSOR_THEME=breeze_cursors
     Environment=XCURSOR_SIZE=24
     ExecStart=@$KWIN_BIN ${guestApps.kdePackages.kwin}/bin/kwin_wayland --drm --socket kwin-0 --no-lockscreen --no-global-shortcuts
-    ExecStopPost=/usr/bin/waycompose-kde-logout
+    ExecStopPost=-/usr/bin/waycompose-kde-logout --post-exit
     Restart=no
     TimeoutStopSec=5s
     EOF
@@ -2783,6 +3169,7 @@ let
           --kms-app-id "org.waycompose.kwin"
         )
       fi
+      export WC_RFKILL_STATE_FILE="$kde_root/run/waycompose-rfkill.json"
       ${hlContainerTools}/bin/wc-hl-manager "''${mgr_args[@]}" >"$kde_root/hl-manager.log" 2>&1 &
       mgr_pid=$!
       echo "$mgr_pid" > "$kde_root/wc-hl-desktop.mgr.pid"
@@ -2889,6 +3276,7 @@ let
       }
       unset DISPLAY
       export HL_CONTAINER_SOCKET="$mgr_sock"
+      export WC_RFKILL_STATE_FILE="$kde_root/run/waycompose-rfkill.json"
       export WC_HL_COMPOSITOR_MODE=kwin
       export SYSTEMD_UNIT_PATH="/run/user/$uid/systemd/user:/etc/systemd/user"
       export USER="$user" LOGNAME="$user" SHELL=/bin/bash
@@ -2958,6 +3346,8 @@ let
 
         rm -f "$kde_root/run/waycompose-systemd1-ready" "$kde_root/run/waycompose-session-id"
         HL_VIRTUAL_ROOT=1 GI_TYPELIB_PATH="${gjsTypelibPath}" \
+          WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
+          WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
           ${containerRunner}/bin/wc-hl-container-runner "$session" \
           ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
           /run/waycompose-systemd1-ready \
@@ -3025,6 +3415,7 @@ let
         trap - EXIT INT TERM
         hw_dbus_env=(
           "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
+          "WC_RFKILL_STATE_FILE=$kde_root/run/waycompose-rfkill.json"
         )
         hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
         if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
@@ -3164,6 +3555,7 @@ let
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
         "WC_SESSION_ID=$wc_session_id"
+        "WC_RFKILL_STATE_FILE=/run/waycompose-rfkill.json"
         "WC_HOST_KWIN_SOCKET=$kde_runtime/kwin-0"
         "WC_HOLES_SOCKET=$session/wayland-0.holes"
         "WC_CONTROL_SOCKET=$session/wayland-0.control"
@@ -4283,6 +4675,174 @@ EOF
         ' "$holes" "$app_id" "$x" "$y" "$w" "$h" >/dev/null 2>&1 || true
       }
 
+      send_waydroid_min_size() {
+        local win_id="$1" app_id="$2" min_w="$3" min_h="$4" holes="$session/wayland-0.holes" perl_bin
+        [[ -S "$holes" ]] || return 0
+        [[ "$min_w" =~ ^[0-9]+$ && "$min_h" =~ ^[0-9]+$ ]] || return 0
+        perl_bin="$(find_perl)"
+        [[ -n "$perl_bin" ]] || return 0
+        "$perl_bin" -MIO::Socket::UNIX -e '
+          my ($sock_path, $wid, $app, $mw, $mh) = @ARGV;
+          $wid = $app if !defined($wid) || $wid eq "";
+          for ($wid, $app) {
+            s/\\/\\\\/g;
+            s/"/\\"/g;
+          }
+          my $s = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $sock_path, Timeout => 2) or exit 0;
+          print $s "{\"cmd\":\"set-window-min-size\",\"id\":\"$wid\",\"app_id\":\"$app\",\"min_width\":$mw,\"min_height\":$mh}\n";
+          my $_r = <$s>;
+          close $s;
+        ' "$holes" "$win_id" "$app_id" "$min_w" "$min_h" >/dev/null 2>&1 || true
+      }
+
+      lepton_apply_window_min_size() {
+        local win_id="$1" app_id="$2" req_scale="''${3:-0}" pkg="" out="" min_meta=""
+        case "$app_id" in
+          waydroid.*|lepton.*) pkg="''${app_id#*.}" ;;
+          *) return 0 ;;
+        esac
+        pkg="''${pkg%.desktop}"
+        [[ "$pkg" =~ ^[A-Za-z0-9_.-]+$ ]] || return 0
+        case "$pkg" in
+          InputMethod|*inputmethod*|*latinime*|com.android.systemui) return 0 ;;
+        esac
+        [[ -S "$mgr_sock" && -S "$work/dev/socket/property_service" ]] || return 0
+
+        out="$(env \
+          HL_CONTAINER_SOCKET="$mgr_sock" \
+          HL_VIRTUAL_ROOT=1 \
+          HL_BINFMT_ARM32="''${HL_BINFMT_ARM32-qemu:${arm32Qemu}/bin/qemu-arm}" \
+          ANDROID_ROOT=/system \
+          ANDROID_DATA=/data \
+          ANDROID_I18N_ROOT=/apex/com.android.i18n \
+          ANDROID_TZDATA_ROOT=/apex/com.android.tzdata \
+          ANDROID_ART_ROOT=/apex/com.android.art \
+          PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin \
+          ${hl}/bin/hl --audio-backend null "''${common_binds[@]}" "$rootfs/system/bin/sh" -c '
+            pkg="$1"
+            req_scale="$2"
+
+            dpi=$(wm density 2>/dev/null | tr -d "\r" | sed -n "s/.*density:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | tail -n 1)
+            case "$dpi" in *[!0-9]*|""|0) dpi=$(getprop ro.sf.lcd_density 2>/dev/null | tr -d "\r\n") ;; esac
+            case "$dpi" in *[!0-9]*|""|0) dpi=320 ;; esac
+
+            wm_sz=$(wm size 2>/dev/null | tr -d "\r" | sed -n "s/.*size:[[:space:]]*\([0-9][0-9]*x[0-9][0-9]*\).*/\1/p" | tail -n 1)
+            disp_w=''${wm_sz%x*}
+            prop_w=$(getprop persist.waydroid.width 2>/dev/null | tr -d "\r\n")
+            case "$disp_w" in *[!0-9]*|""|0) disp_w=2880 ;; esac
+            case "$prop_w" in *[!0-9]*|""|0) prop_w=1440 ;; esac
+
+            scale_m=0
+            case "$req_scale" in
+              ""|0|0.*)
+                if [ "$prop_w" -gt 0 ] 2>/dev/null; then
+                  scale_m=$(( (disp_w * 1000 + prop_w / 2) / prop_w ))
+                fi
+                ;;
+              *.*)
+                s_int=''${req_scale%%.*}
+                s_frac=''${req_scale#*.}
+                s_frac="''${s_frac}000"
+                s_frac=$(printf "%.3s" "$s_frac")
+                case "$s_int:$s_frac" in
+                  *[!0-9:]*) scale_m=2000 ;;
+                  *)
+                    s_frac=''${s_frac#0}
+                    s_frac=''${s_frac#0}
+                    [ -z "$s_frac" ] && s_frac=0
+                    scale_m=$(( s_int * 1000 + s_frac ))
+                    ;;
+                esac
+                ;;
+              *[!0-9]*) scale_m=2000 ;;
+              *) scale_m=$(( req_scale * 1000 )) ;;
+            esac
+            [ "$scale_m" -lt 500 ] 2>/dev/null && scale_m=1000
+
+            nl=$(printf "\n_")
+            nl=''${nl%_}
+            old_ifs="$IFS"
+            min_w_dp=""
+            min_h_dp=""
+            def_min_dp=""
+            in_pkg=0
+
+            act_dump=$(dumpsys activity activities 2>/dev/null | tr -d "\r" | grep -E "Task\{|ActivityRecord\{|realActivity=|origActivity=|mActivityComponent=|minWidth=|minHeight=|defaultMinSize=|windowLayout=" || true)
+            IFS="$nl"
+            set -f
+            for line in $act_dump; do
+              case "$line" in
+                *"Task{"*|*"ActivityRecord{"*)
+                  case "$line" in
+                    *"A=''${pkg} "*|*"A=''${pkg}}"*|*":''${pkg} "*|*":''${pkg}}"*|*" ''${pkg}/"*) in_pkg=1 ;;
+                    *) in_pkg=0 ;;
+                  esac
+                  ;;
+                *"realActivity=''${pkg}/"*|*"origActivity=''${pkg}/"*|*"mActivityComponent=''${pkg}/"*)
+                  in_pkg=1
+                  ;;
+              esac
+              if [ "$in_pkg" = "1" ]; then
+                case "$line" in
+                  *minWidth=*)
+                    v=''${line#*minWidth=}
+                    v=''${v%%[!0-9-]*}
+                    case "$v" in ""|*[!0-9-]*) ;; *) [ "$v" -gt 0 ] 2>/dev/null && min_w_dp="$v" ;; esac
+                    ;;
+                esac
+                case "$line" in
+                  *minHeight=*)
+                    v=''${line#*minHeight=}
+                    v=''${v%%[!0-9-]*}
+                    case "$v" in ""|*[!0-9-]*) ;; *) [ "$v" -gt 0 ] 2>/dev/null && min_h_dp="$v" ;; esac
+                    ;;
+                esac
+                case "$line" in
+                  *defaultMinSize=*)
+                    v=''${line#*defaultMinSize=}
+                    v=''${v%%[!0-9-]*}
+                    case "$v" in ""|*[!0-9-]*) ;; *) [ "$v" -gt 0 ] 2>/dev/null && def_min_dp="$v" ;; esac
+                    ;;
+                esac
+              fi
+            done
+            set +f
+            IFS="$old_ifs"
+
+            # Convert declared dp -> physical px via display density, then -> logical points.
+            # Never force an aspect ratio; fall back to a small sensible minimum (180x180)
+            # when the Android activity leaves minWidth/minHeight undeclared.
+            if [ -n "$min_w_dp" ] && [ "$min_w_dp" -gt 0 ] 2>/dev/null; then
+              mw_px=$(( (min_w_dp * dpi + 80) / 160 ))
+              min_w=$(( (mw_px * 1000 + scale_m / 2) / scale_m ))
+            elif [ -n "$def_min_dp" ] && [ "$def_min_dp" -gt 0 ] 2>/dev/null; then
+              mw_px=$(( (def_min_dp * dpi + 80) / 160 ))
+              min_w=$(( (mw_px * 1000 + scale_m / 2) / scale_m ))
+            else
+              min_w=180
+            fi
+            if [ -n "$min_h_dp" ] && [ "$min_h_dp" -gt 0 ] 2>/dev/null; then
+              mh_px=$(( (min_h_dp * dpi + 80) / 160 ))
+              min_h=$(( (mh_px * 1000 + scale_m / 2) / scale_m ))
+            elif [ -n "$def_min_dp" ] && [ "$def_min_dp" -gt 0 ] 2>/dev/null; then
+              mh_px=$(( (def_min_dp * dpi + 80) / 160 ))
+              min_h=$(( (mh_px * 1000 + scale_m / 2) / scale_m ))
+            else
+              min_h=180
+            fi
+            [ "$min_w" -lt 0 ] && min_w=0
+            [ "$min_h" -lt 0 ] && min_h=0
+            echo "__WC_MW_MINSIZE__=''${min_w}:''${min_h}"
+          ' _ "$pkg" "$req_scale" 2>/dev/null || true)"
+
+        min_meta="$(printf '%s\n' "$out" | sed -n 's/^__WC_MW_MINSIZE__=//p' | tail -n 1)"
+        if [[ "$min_meta" =~ ^([0-9]+):([0-9]+)$ ]]; then
+          send_waydroid_min_size "$win_id" "$app_id" "''${BASH_REMATCH[1]}" "''${BASH_REMATCH[2]}"
+        else
+          send_waydroid_min_size "$win_id" "$app_id" 180 180
+        fi
+      }
+
       rotation_to_transform_deg() {
         case "$1" in
           1) echo 270 ;;
@@ -5390,6 +5950,7 @@ EOF
               }
 
               my %last_sent;
+              my %min_size_sent;
               while (-S $mgr) {
                 if (!-S $holes) {
                   select(undef, undef, undef, 0.25);
@@ -5464,6 +6025,7 @@ EOF
                         delete $pending_resize{$app};
                         delete $pending_ime{$app};
                         delete $last_sent{$app};
+                        delete $min_size_sent{$app};
                         print "close\t$app\n";
                         next;
                       }
@@ -5474,6 +6036,15 @@ EOF
                         if ($app =~ /\.(?:InputMethod|.*inputmethod.*|.*latinime.*)$/i) {
                           $pending_ime{$app} = $scale;
                           next;
+                        }
+                        if (!$min_size_sent{$app}) {
+                          $min_size_sent{$app} = 1;
+                          my $wid = extract_str($line, "id");
+                          if (!defined($wid)) {
+                            my $num_id = extract_num($line, "id") // extract_num($line, "window_id");
+                            $wid = defined($num_id) ? "$num_id" : $app;
+                          }
+                          print "min_size\t$wid\t$app\t$scale\n";
                         }
                         my $w = extract_num($line, "width") // extract_num($line, "w");
                         my $h = extract_num($line, "height") // extract_num($line, "h");
@@ -5500,6 +6071,9 @@ EOF
             ' "$session/wayland-0.holes" "$mgr_sock" "$work/mw-watch.log" 2>>"$work/mw-watch.log" \
               | while IFS=$'\t' read -r action a1 a2 a3 a4; do
                 case "$action" in
+                  min_size)
+                    lepton_apply_window_min_size "$a1" "$a2" "$a3"
+                    ;;
                   resize)
                     lepton_apply_window_resize "$a1" "$a2" "$a3" "$a4"
                     ;;

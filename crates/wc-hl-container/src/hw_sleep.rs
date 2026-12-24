@@ -351,6 +351,93 @@ impl HostPowerBackend for MockHostPowerBackend {
     }
 }
 
+/// Error message returned when host power control is requested without opt-in.
+pub const HOST_POWER_DISABLED_MSG: &str = "Host power control is disabled; enable WC_ALLOW_HOST_POWER=1 or use Waycompose Hardware Settings to opt in";
+
+/// Map a systemd target unit name (e.g. `poweroff.target`, `reboot.target`,
+/// `suspend.target`, `hibernate.target`) to a [`HostPowerAction`].
+pub fn host_power_action_for_unit(unit: &str) -> Option<HostPowerAction> {
+    match unit.trim() {
+        "poweroff.target" | "halt.target" => Some(HostPowerAction::PowerOff),
+        "reboot.target" | "soft-reboot.target" | "kexec.target" => Some(HostPowerAction::Reboot),
+        "suspend.target"
+        | "hibernate.target"
+        | "hybrid-sleep.target"
+        | "suspend-then-hibernate.target" => Some(HostPowerAction::Suspend),
+        _ => None,
+    }
+}
+
+/// Parse either an action keyword (`poweroff`/`reboot`/`suspend`) or a systemd
+/// target unit name (`poweroff.target`/...) into a [`HostPowerAction`].
+pub fn parse_host_power_action(raw: &str) -> Option<HostPowerAction> {
+    if let Some(a) = host_power_action_for_unit(raw) {
+        return Some(a);
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "poweroff" | "shutdown" | "halt" => Some(HostPowerAction::PowerOff),
+        "reboot" | "restart" => Some(HostPowerAction::Reboot),
+        "suspend" | "sleep" | "hibernate" => Some(HostPowerAction::Suspend),
+        _ => None,
+    }
+}
+
+/// Policy-gated host power dispatcher used both by owned `org.freedesktop.login1`
+/// and by `org.waycompose.Hardware.Power` (which `wc-systemd1-shim.mjs` invokes
+/// in default DRM/KMS `--no-login1` mode).
+pub struct HostPowerDispatcher {
+    policy: HostPowerPolicy,
+    backend: Arc<dyn HostPowerBackend>,
+}
+
+impl HostPowerDispatcher {
+    pub fn new(policy: HostPowerPolicy, backend: Arc<dyn HostPowerBackend>) -> Self {
+        Self { policy, backend }
+    }
+
+    pub fn from_env_with_default_backend() -> Self {
+        Self::new(HostPowerPolicy::from_env(), default_host_power_backend())
+    }
+
+    pub const fn policy(&self) -> HostPowerPolicy {
+        self.policy
+    }
+
+    pub const fn is_allowed(&self) -> bool {
+        self.policy.is_allowed()
+    }
+
+    pub const fn can_power_off(&self) -> &'static str {
+        if self.policy.is_allowed() { "yes" } else { "no" }
+    }
+
+    pub const fn can_reboot(&self) -> &'static str {
+        if self.policy.is_allowed() { "yes" } else { "no" }
+    }
+
+    pub const fn can_suspend(&self) -> &'static str {
+        if self.policy.is_allowed() { "yes" } else { "no" }
+    }
+
+    /// Execute `action` if allowed by `self.policy`, returning `PermissionDenied`
+    /// with [`HOST_POWER_DISABLED_MSG`] when disabled.
+    pub fn execute_action(&self, action: HostPowerAction) -> io::Result<()> {
+        if !self.policy.is_allowed() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                HOST_POWER_DISABLED_MSG,
+            ));
+        }
+        self.backend.execute(action)
+    }
+
+    /// If `unit` is a host power/sleep systemd target, enforce policy and execute it.
+    /// Returns `None` for non-power units (e.g. `graphical.target`).
+    pub fn execute_unit(&self, unit: &str) -> Option<io::Result<()>> {
+        host_power_action_for_unit(unit).map(|action| self.execute_action(action))
+    }
+}
+
 /// Construct the platform-default [`HostPowerBackend`].
 pub fn default_host_power_backend() -> Arc<dyn HostPowerBackend> {
     #[cfg(target_os = "macos")]
@@ -1762,5 +1849,65 @@ mod tests {
         backend.set_forced_error(Some("simulated failure".to_string()));
         let err = backend.execute(HostPowerAction::PowerOff).unwrap_err();
         assert!(err.to_string().contains("simulated failure"));
+    }
+
+    #[test]
+    fn host_power_dispatcher_enforces_opt_in_policy_for_units_and_actions() {
+        let backend = Arc::new(MockHostPowerBackend::new());
+        let disabled = HostPowerDispatcher::new(HostPowerPolicy::disabled(), backend.clone());
+        assert!(!disabled.is_allowed());
+        assert_eq!(disabled.can_power_off(), "no");
+        assert_eq!(disabled.can_reboot(), "no");
+        assert_eq!(disabled.can_suspend(), "no");
+
+        for unit in [
+            "poweroff.target",
+            "halt.target",
+            "reboot.target",
+            "suspend.target",
+            "hibernate.target",
+        ] {
+            let err = disabled
+                .execute_unit(unit)
+                .expect("power target must be recognized")
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("WC_ALLOW_HOST_POWER=1"));
+        }
+        assert!(disabled.execute_unit("graphical.target").is_none());
+        assert!(backend.executed_actions().is_empty());
+
+        let enabled = HostPowerDispatcher::new(HostPowerPolicy::enabled(), backend.clone());
+        assert!(enabled.is_allowed());
+        assert_eq!(enabled.can_power_off(), "yes");
+        assert_eq!(enabled.can_reboot(), "yes");
+        assert_eq!(enabled.can_suspend(), "yes");
+
+        enabled.execute_unit("suspend.target").unwrap().unwrap();
+        enabled.execute_unit("hibernate.target").unwrap().unwrap();
+        enabled.execute_unit("reboot.target").unwrap().unwrap();
+        enabled.execute_unit("poweroff.target").unwrap().unwrap();
+        assert_eq!(
+            backend.executed_actions(),
+            vec![
+                HostPowerAction::Suspend,
+                HostPowerAction::Suspend,
+                HostPowerAction::Reboot,
+                HostPowerAction::PowerOff,
+            ]
+        );
+        assert_eq!(
+            parse_host_power_action("poweroff"),
+            Some(HostPowerAction::PowerOff)
+        );
+        assert_eq!(
+            parse_host_power_action("reboot.target"),
+            Some(HostPowerAction::Reboot)
+        );
+        assert_eq!(
+            parse_host_power_action("hibernate.target"),
+            Some(HostPowerAction::Suspend)
+        );
+        assert_eq!(parse_host_power_action("graphical.target"), None);
     }
 }

@@ -1,20 +1,28 @@
 #![forbid(unsafe_code)]
 
 //! HyperCage CLI:
-//! `hypercage run [--root <dir>] [--ro-root] [--ro-bind <host:guest>] [--no-net] [--allow-vulkan-unsafe] [--seccomp-vmm] [--ram-mb <N>] [--stats] -- <elf-binary> [args...]`
+//! `hypercage run [--daemon] [--socket <path>] [--root <dir>] [--ro-root] [--ro-bind <host:guest>] [--no-net] [--allow-vulkan-unsafe] [--seccomp-vmm] [--ram-mb <N>] [--stats] -- <elf-binary> [args...]`
+//! `hypercage daemon [--socket <path>] [--pool-size <N>] [--ram-mb <N>]`
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use hypercage::{run_elf_live, SandboxConfig};
+use hypercage::{
+    default_daemon_socket_path, run_elf_live, DaemonClient, DaemonConfig, DaemonRunRequest,
+    HyperCageDaemon, SandboxConfig,
+};
 use hypercage_abi::syscall::syscall_name;
 use hypercage_kernel::MountSpec;
 
 fn usage() -> &'static str {
     "Usage:
   hypercage run [OPTIONS] -- <elf-binary> [args...]
+  hypercage daemon [DAEMON OPTIONS]
 
-Options:
+Run options:
+  --daemon                Execute via running `hypercage daemon` warm-VM pool (<1 ms one-shot)
+  --socket <path>         Unix socket path for `--daemon` (default: $XDG_RUNTIME_DIR/hypercaged.sock)
   --root <dir>            Jail sandbox / to host directory (default: transparent host / with safe-Rust syscall interpretation)
   --ro-root               Mount sandbox / read-only
   --ro-bind <host:guest>  Add a read-only bind mount (repeatable)
@@ -25,7 +33,12 @@ Options:
   --ram-mb <N>            Guest RAM size in MiB (default: 64)
   --fast-exit             Skip explicit KVM VM drop on process exit (reclaimed by OS)
   --stats                 Print boot latency, syscall audit summary, and co-permission drops to stderr
-  -h, --help              Show this help message"
+  -h, --help              Show this help message
+
+Daemon options:
+  --socket <path>         Unix socket path to bind (default: $XDG_RUNTIME_DIR/hypercaged.sock)
+  --pool-size <N>         Number of pre-warmed VMs to maintain (default: 2)
+  --ram-mb <N>            Default guest RAM size in MiB (default: 64)"
 }
 
 fn main() -> ExitCode {
@@ -34,11 +47,81 @@ fn main() -> ExitCode {
         eprintln!("{}", usage());
         return ExitCode::SUCCESS;
     }
-    if args[0] != "run" {
-        eprintln!("hypercage: unknown subcommand '{}'\n\n{}", args[0], usage());
-        return ExitCode::from(2);
+    match args[0].as_str() {
+        "daemon" => run_daemon_subcommand(&args[1..]),
+        "run" => run_exec_subcommand(&args[1..]),
+        other => {
+            eprintln!("hypercage: unknown subcommand '{other}'\n\n{}", usage());
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_daemon_subcommand(args: &[String]) -> ExitCode {
+    let mut cfg = DaemonConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("hypercage daemon: --socket requires a path");
+                    return ExitCode::from(2);
+                }
+                cfg.socket_path = PathBuf::from(&args[i]);
+            }
+            "--pool-size" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("hypercage daemon: --pool-size requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i].parse::<usize>() {
+                    Ok(n) if (1..=32).contains(&n) => cfg.pool_size = n,
+                    _ => {
+                        eprintln!("hypercage daemon: --pool-size must be between 1 and 32");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--ram-mb" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("hypercage daemon: --ram-mb requires an integer");
+                    return ExitCode::from(2);
+                }
+                match args[i].parse::<u64>() {
+                    Ok(n) if (8..=256).contains(&n) => cfg.default_ram_size = n * 1024 * 1024,
+                    _ => {
+                        eprintln!("hypercage daemon: --ram-mb must be between 8 and 256");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                eprintln!("{}", usage());
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("hypercage daemon: unknown flag '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
     }
 
+    match HyperCageDaemon::run_foreground(cfg) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hypercage daemon: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_exec_subcommand(args: &[String]) -> ExitCode {
+    let mut use_daemon = false;
+    let mut socket_path: Option<PathBuf> = None;
     let mut root_dir: Option<PathBuf> = None;
     let mut root_writable = true;
     let mut ro_binds: Vec<MountSpec> = Vec::new();
@@ -50,7 +133,7 @@ fn main() -> ExitCode {
     let mut fast_exit = false;
     let mut show_stats = false;
 
-    let mut i = 1;
+    let mut i = 0;
     let mut guest_cmd: Vec<String> = Vec::new();
 
     while i < args.len() {
@@ -58,6 +141,15 @@ fn main() -> ExitCode {
             "--" => {
                 guest_cmd.extend_from_slice(&args[i + 1..]);
                 break;
+            }
+            "--daemon" => use_daemon = true,
+            "--socket" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("hypercage: --socket requires a path");
+                    return ExitCode::from(2);
+                }
+                socket_path = Some(PathBuf::from(&args[i]));
             }
             "--root" => {
                 i += 1;
@@ -125,6 +217,68 @@ fn main() -> ExitCode {
     }
 
     let elf_path = PathBuf::from(&guest_cmd[0]);
+    let canonical_elf = std::fs::canonicalize(&elf_path).unwrap_or_else(|_| elf_path.clone());
+    let transparent_root = root_dir.is_none();
+    let resolved_root = root_dir.unwrap_or_else(|| PathBuf::from("/"));
+    let initial_cwd = if transparent_root {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    } else {
+        PathBuf::from("/")
+    };
+    let envp: Vec<String> = if transparent_root {
+        std::env::vars()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect()
+    } else {
+        vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/".to_string()]
+    };
+
+    if use_daemon {
+        let sock = socket_path.unwrap_or_else(default_daemon_socket_path);
+        let req = DaemonRunRequest {
+            root_dir: resolved_root,
+            transparent_root,
+            initial_cwd,
+            root_writable,
+            ro_binds,
+            no_net,
+            allow_vulkan_unsafe,
+            seccomp_vmm,
+            apply_initial_host_landlock: landlock_root,
+            ram_size: ram_mb * 1024 * 1024,
+            exe_path: canonical_elf.to_string_lossy().into_owned(),
+            elf_path: Some(canonical_elf),
+            elf_bytes: Vec::new(),
+            argv: guest_cmd,
+            envp,
+        };
+        return match DaemonClient::run(&sock, &req) {
+            Ok(resp) => {
+                if !resp.stdout.is_empty() {
+                    let _ = std::io::stdout().write_all(&resp.stdout);
+                }
+                if !resp.stderr.is_empty() {
+                    let _ = std::io::stderr().write_all(&resp.stderr);
+                }
+                if show_stats {
+                    eprintln!(
+                        "[hypercage-daemon] exit_code={} vm_setup={:.3} ms  exec={:.3} ms  syscalls={}  denied={}",
+                        resp.exit_code,
+                        resp.setup_duration.as_secs_f64() * 1000.0,
+                        resp.exec_duration.as_secs_f64() * 1000.0,
+                        resp.total_syscalls,
+                        resp.total_denied,
+                    );
+                }
+                ExitCode::from((resp.exit_code & 0xFF) as u8)
+            }
+            Err(e) => {
+                eprintln!("hypercage --daemon: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let elf_bytes = match std::fs::read(&elf_path) {
         Ok(b) => b,
         Err(e) => {
@@ -133,10 +287,12 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut cfg = match root_dir {
-        Some(root) => SandboxConfig::new(root),
-        None => SandboxConfig::transparent(),
+    let mut cfg = if transparent_root {
+        SandboxConfig::transparent()
+    } else {
+        SandboxConfig::new(resolved_root)
     };
+    cfg.initial_cwd = initial_cwd;
     cfg.root_writable = root_writable;
     cfg.ro_binds = ro_binds;
     cfg.no_net = no_net;
@@ -145,20 +301,7 @@ fn main() -> ExitCode {
     cfg.apply_initial_host_landlock = landlock_root;
     cfg.ram_size = ram_mb * 1024 * 1024;
     cfg.leak_vm_for_fast_exit = fast_exit;
-    cfg.exe_path = Some(
-        std::fs::canonicalize(&elf_path)
-            .unwrap_or(elf_path)
-            .to_string_lossy()
-            .into_owned(),
-    );
-
-    let envp: Vec<String> = if cfg.transparent_root {
-        std::env::vars()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect()
-    } else {
-        vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/".to_string()]
-    };
+    cfg.exe_path = Some(canonical_elf.to_string_lossy().into_owned());
 
     match run_elf_live(&elf_bytes, &guest_cmd, &envp, &cfg) {
         Ok(report) => {

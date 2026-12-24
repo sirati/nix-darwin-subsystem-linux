@@ -51,6 +51,12 @@ pub const PROTECTED_SYSTEM_APP_TOOLTIP_KEY: &str = "manager.protected_system_app
 pub const PROTECTED_SYSTEM_APP_ERR: &str =
     "This is your window manager, display, and graphics stack. You cannot quit it.";
 
+/// Hover tooltip shown for protected Waycompose session infrastructure daemons
+/// (`wc-macos-window-bridge`, `WaycomposeHardwareHelper`, `wc-macos-hw-dbus`)
+/// that cannot be quit but expose a safe Restart button.
+pub const PROTECTED_SESSION_SERVICE_TOOLTIP: &str =
+    "Protected Waycompose session infrastructure service. You cannot quit it; use Restart to recover it safely.";
+
 /// Returns `true` if `(bundle_id, name)` belongs to Waycompose itself (the
 /// window manager, display compositor face, graphics stack, or hardware helper)
 /// and must NEVER be terminated from the Task Manager, IPC, D-Bus, or logout
@@ -66,6 +72,7 @@ pub fn is_protected_system_app(bundle_id: &str, name: &str) -> bool {
         base_name,
         "waycompose"
             | "waycomposehardwarehelper"
+            | "wc-compositor"
             | "wc-hl-face"
             | "sv-guest"
             | "wc-macos-window-bridge"
@@ -78,6 +85,109 @@ pub fn is_protected_system_app(bundle_id: &str, name: &str) -> bool {
             | "wc-pipewire"
             | "wc-hl-compositor"
     )
+}
+
+/// Returns the canonical restartable protected session-service identifier when
+/// `(bundle_id, name)` refers to a safely restartable session daemon
+/// (`"wc-macos-window-bridge"`, `"WaycomposeHardwareHelper"`, or
+/// `"wc-macos-hw-dbus"`).
+///
+/// Always returns `None` for the compositor/WM (`sv-guest`, `wc-compositor`,
+/// `wc-hl-compositor`, `wc-hl-face`, `Waycompose`, `org.waycompose.hl-app.*`)
+/// and for ordinary non-protected macOS apps.
+pub fn restartable_service_id(bundle_id: &str, name: &str) -> Option<&'static str> {
+    let norm_bundle = bundle_id.trim().to_ascii_lowercase();
+    let norm_name = name.trim().to_ascii_lowercase();
+    let base_name = norm_name.strip_suffix(".app").unwrap_or(&norm_name);
+
+    if base_name == "wc-macos-window-bridge"
+        || norm_bundle == "org.waycompose.macos-window-bridge"
+        || norm_bundle == "org.waycompose.window-bridge"
+        || norm_bundle == "org.waycompose.macwindowbridge"
+    {
+        return Some("wc-macos-window-bridge");
+    }
+    if base_name == "waycomposehardwarehelper"
+        || base_name == "wc-macos-hw-helper"
+        || norm_bundle == "org.waycompose.hardwarehelper"
+        || norm_bundle == "org.waycompose.hardware-helper"
+    {
+        return Some("WaycomposeHardwareHelper");
+    }
+    if base_name == "wc-macos-hw-dbus"
+        || norm_bundle == "org.waycompose.macos-hw-dbus"
+        || norm_bundle == "org.waycompose.hw-dbus"
+    {
+        return Some("wc-macos-hw-dbus");
+    }
+    None
+}
+
+/// Normalize an incoming `RestartService(service_id)` argument to one of the
+/// three canonical restartable session infrastructure service IDs.
+pub fn normalize_restart_service_id(service_id: &str) -> Option<&'static str> {
+    let trimmed = service_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    restartable_service_id(trimmed, trimmed)
+}
+
+/// Whether `(bundle_id, name)` identifies a macOS TCC permission sheet,
+/// Touch ID / Security authorization agent, or System Settings / System
+/// Preferences (used to avoid stealing macOS focus away from system prompts).
+pub fn is_macos_permission_or_settings_app(bundle_id: &str, name: &str) -> bool {
+    let bid = bundle_id.trim();
+    let n = name.trim();
+    bid.eq_ignore_ascii_case("com.apple.usernotificationcenter")
+        || bid.eq_ignore_ascii_case("com.apple.coreservicesuiagent")
+        || bid.eq_ignore_ascii_case("com.apple.securityagent")
+        || bid.eq_ignore_ascii_case("com.apple.universalaccessauthwarn")
+        || bid.eq_ignore_ascii_case("com.apple.localauthentication.uiagent")
+        || bid.eq_ignore_ascii_case("com.apple.localauthentication")
+        || bid.eq_ignore_ascii_case("com.apple.coreauthui")
+        || bid.eq_ignore_ascii_case("com.apple.systempreferences")
+        || bid.eq_ignore_ascii_case("com.apple.systemsettings")
+        || bid.eq_ignore_ascii_case("com.apple.controlcenter")
+        || bid.eq_ignore_ascii_case("com.apple.tcc")
+        || n.eq_ignore_ascii_case("UserNotificationCenter")
+        || n.eq_ignore_ascii_case("CoreServicesUIAgent")
+        || n.eq_ignore_ascii_case("SecurityAgent")
+        || n.eq_ignore_ascii_case("UniversalAccessAuthWarn")
+        || n.eq_ignore_ascii_case("LocalAuthentication.UIAgent")
+        || n.eq_ignore_ascii_case("LocalAuthenticationUIAgent")
+        || n.eq_ignore_ascii_case("LocalAuthentication")
+        || n.eq_ignore_ascii_case("CoreAuthUI")
+        || n.eq_ignore_ascii_case("System Settings")
+        || n.eq_ignore_ascii_case("System Preferences")
+        || n.eq_ignore_ascii_case("TCC")
+        || n.eq_ignore_ascii_case("TCCAccessAlert")
+        || n.eq_ignore_ascii_case("ControlCenter")
+}
+
+/// True for transient macOS TCC / Security / LocalAuthentication dialog agents
+/// (excluding long-lived System Settings and ControlCenter).
+pub fn is_macos_tcc_or_auth_agent(bundle_id: &str, name: &str) -> bool {
+    let bid = bundle_id.trim();
+    let n = name.trim();
+    bid.eq_ignore_ascii_case("com.apple.usernotificationcenter")
+        || bid.eq_ignore_ascii_case("com.apple.coreservicesuiagent")
+        || bid.eq_ignore_ascii_case("com.apple.securityagent")
+        || bid.eq_ignore_ascii_case("com.apple.universalaccessauthwarn")
+        || bid.eq_ignore_ascii_case("com.apple.localauthentication.uiagent")
+        || bid.eq_ignore_ascii_case("com.apple.localauthentication")
+        || bid.eq_ignore_ascii_case("com.apple.coreauthui")
+        || bid.eq_ignore_ascii_case("com.apple.tcc")
+        || n.eq_ignore_ascii_case("UserNotificationCenter")
+        || n.eq_ignore_ascii_case("CoreServicesUIAgent")
+        || n.eq_ignore_ascii_case("SecurityAgent")
+        || n.eq_ignore_ascii_case("UniversalAccessAuthWarn")
+        || n.eq_ignore_ascii_case("LocalAuthentication.UIAgent")
+        || n.eq_ignore_ascii_case("LocalAuthenticationUIAgent")
+        || n.eq_ignore_ascii_case("LocalAuthentication")
+        || n.eq_ignore_ascii_case("CoreAuthUI")
+        || n.eq_ignore_ascii_case("TCC")
+        || n.eq_ignore_ascii_case("TCCAccessAlert")
 }
 
 /// Per-bundle behavior when the last tracked proxy window of a macOS app closes
@@ -1602,5 +1712,63 @@ mod tests {
             MockMacCommand::QuitApp { pid, .. } | MockMacCommand::SignalPid { pid, .. }
                 if *pid == 5201 || *pid == 5202
         )));
+    }
+
+    #[test]
+    fn restartable_protected_services_exclude_compositor_and_normal_apps() {
+        assert!(is_protected_system_app("", "wc-compositor"));
+        assert!(is_protected_system_app("", "sv-guest"));
+        assert_eq!(restartable_service_id("", "wc-compositor"), None);
+        assert_eq!(restartable_service_id("", "sv-guest"), None);
+        assert_eq!(restartable_service_id("org.waycompose.hl-app.kwin", "KDE Plasma"), None);
+        assert_eq!(restartable_service_id("com.apple.Safari", "Safari"), None);
+
+        assert_eq!(
+            restartable_service_id("", "wc-macos-window-bridge"),
+            Some("wc-macos-window-bridge")
+        );
+        assert_eq!(
+            restartable_service_id("org.waycompose.hardware-helper", "WaycomposeHardwareHelper"),
+            Some("WaycomposeHardwareHelper")
+        );
+        assert_eq!(
+            restartable_service_id("", "WaycomposeHardwareHelper.app"),
+            Some("WaycomposeHardwareHelper")
+        );
+        assert_eq!(
+            restartable_service_id("", "wc-macos-hw-dbus"),
+            Some("wc-macos-hw-dbus")
+        );
+
+        assert_eq!(
+            normalize_restart_service_id("wc-macos-window-bridge"),
+            Some("wc-macos-window-bridge")
+        );
+        assert_eq!(
+            normalize_restart_service_id("WaycomposeHardwareHelper"),
+            Some("WaycomposeHardwareHelper")
+        );
+        assert_eq!(
+            normalize_restart_service_id("wc-macos-hw-dbus"),
+            Some("wc-macos-hw-dbus")
+        );
+        assert_eq!(normalize_restart_service_id("sv-guest"), None);
+        assert_eq!(normalize_restart_service_id("wc-compositor"), None);
+    }
+
+    #[test]
+    fn macos_permission_and_settings_app_detection() {
+        assert!(is_macos_permission_or_settings_app("com.apple.systempreferences", "System Settings"));
+        assert!(is_macos_permission_or_settings_app("com.apple.SystemSettings", ""));
+        assert!(is_macos_permission_or_settings_app("", "System Preferences"));
+        assert!(is_macos_permission_or_settings_app("com.apple.UserNotificationCenter", ""));
+        assert!(is_macos_permission_or_settings_app("", "LocalAuthentication"));
+        assert!(is_macos_permission_or_settings_app("", "TCC"));
+        assert!(is_macos_permission_or_settings_app("", "ControlCenter"));
+        assert!(!is_macos_permission_or_settings_app("com.apple.Safari", "Safari"));
+
+        assert!(is_macos_tcc_or_auth_agent("com.apple.UserNotificationCenter", ""));
+        assert!(is_macos_tcc_or_auth_agent("", "SecurityAgent"));
+        assert!(!is_macos_tcc_or_auth_agent("com.apple.systempreferences", "System Settings"));
     }
 }

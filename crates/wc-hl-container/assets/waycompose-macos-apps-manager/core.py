@@ -57,6 +57,11 @@ PROTECTED_SYSTEM_APP_TOOLTIP_KEY = "manager.protected_system_app_tooltip"
 PROTECTED_SYSTEM_APP_FALLBACK = (
     "This is your window manager, display, and graphics stack. You cannot quit it."
 )
+PROTECTED_SESSION_SERVICE_TOOLTIP_KEY = "manager.protected_session_service_tooltip"
+PROTECTED_SESSION_SERVICE_FALLBACK = (
+    "Protected Waycompose session infrastructure service. You cannot quit it; "
+    "use Restart to recover it safely."
+)
 
 # English fallbacks for keys not yet present in older locales/*.json catalogs.
 EXTRA_EN_FALLBACKS: dict[str, str] = {
@@ -71,6 +76,13 @@ EXTRA_EN_FALLBACKS: dict[str, str] = {
     "manager.extra_window_frame_off": "Extra Window Frame: OFF",
     "manager.full_shell_mode_label": "Full Shell Mode",
     "manager.protected_system_app_tooltip": PROTECTED_SYSTEM_APP_FALLBACK,
+    "manager.protected_session_service_tooltip": PROTECTED_SESSION_SERVICE_FALLBACK,
+    "manager.btn.restart": "Restart",
+    "manager.service_restart_confirm_title": "Restart {service}?",
+    "manager.service_restart_confirm_body": (
+        "Restart {service}? Restarting this session service may briefly flicker "
+        "bridged windows or interrupt active hardware/permission state. Continue?"
+    ),
     "manager.bridge_disconnected": "Waiting for macOS window bridge...",
     "manager.apps_rpc_unavailable": (
         "Live process list unavailable (bridge ListRunningApps RPC not yet active)."
@@ -376,6 +388,7 @@ def is_protected_system_app(bundle_id: str, name: str) -> bool:
     return norm_name in {
         "waycompose",
         "waycomposehardwarehelper",
+        "wc-compositor",
         "wc-hl-face",
         "sv-guest",
         "wc-macos-window-bridge",
@@ -390,7 +403,38 @@ def is_protected_system_app(bundle_id: str, name: str) -> bool:
     }
 
 
-def protected_tooltip_text(i18n: I18n) -> str:
+def restartable_service_id(bundle_id: str, name: str) -> str | None:
+    """Return the canonical restartable session-service ID if `(bundle_id, name)`
+    is a protected restartable daemon, or None for the compositor and normal apps."""
+    norm_bundle = (bundle_id or "").strip().lower()
+    norm_name = (name or "").strip().lower()
+    if norm_name.endswith(".app"):
+        norm_name = norm_name[:-4]
+    if norm_name == "wc-macos-window-bridge" or norm_bundle in {
+        "org.waycompose.macos-window-bridge",
+        "org.waycompose.window-bridge",
+        "org.waycompose.macwindowbridge",
+    }:
+        return "wc-macos-window-bridge"
+    if norm_name in {"waycomposehardwarehelper", "wc-macos-hw-helper"} or norm_bundle in {
+        "org.waycompose.hardwarehelper",
+        "org.waycompose.hardware-helper",
+    }:
+        return "WaycomposeHardwareHelper"
+    if norm_name == "wc-macos-hw-dbus" or norm_bundle in {
+        "org.waycompose.macos-hw-dbus",
+        "org.waycompose.hw-dbus",
+    }:
+        return "wc-macos-hw-dbus"
+    return None
+
+
+def protected_tooltip_text(i18n: I18n, app: "RunningApp | None" = None) -> str:
+    if app is not None and app.effective_can_restart:
+        return i18n.tr(
+            PROTECTED_SESSION_SERVICE_TOOLTIP_KEY,
+            fallback=PROTECTED_SESSION_SERVICE_FALLBACK,
+        )
     return i18n.tr(PROTECTED_SYSTEM_APP_TOOLTIP_KEY, fallback=PROTECTED_SYSTEM_APP_FALLBACK)
 
 
@@ -441,10 +485,26 @@ class RunningApp:
     compressed_swap_bytes: int = 0
     cpu_time_ns: int = 0
     close_policy: ClosePolicy = ClosePolicy.ASK
+    can_restart: bool = False
+    restart_service_id: str | None = None
 
     @property
     def is_protected(self) -> bool:
         return is_protected_system_app(self.bundle_id, self.name)
+
+    @property
+    def effective_restart_service_id(self) -> str | None:
+        if not self.is_protected:
+            return None
+        if self.restart_service_id:
+            return self.restart_service_id
+        return restartable_service_id(self.bundle_id, self.name)
+
+    @property
+    def effective_can_restart(self) -> bool:
+        return self.is_protected and (
+            self.can_restart or self.effective_restart_service_id is not None
+        )
 
     @property
     def status_mode_key(self) -> str:
@@ -468,10 +528,21 @@ class RunningApp:
 
     @classmethod
     def from_dict(cls, obj: Mapping[str, Any]) -> "RunningApp":
+        bundle_id = str(obj.get("bundle_id") or "")
+        name = str(obj.get("name") or bundle_id or "")
+        raw_svc = obj.get("restart_service_id")
+        svc_id = str(raw_svc).strip() if isinstance(raw_svc, str) and raw_svc.strip() else None
+        if svc_id is None and "restart_service_id" not in obj:
+            svc_id = restartable_service_id(bundle_id, name)
+        can_restart = (
+            bool(obj["can_restart"])
+            if "can_restart" in obj
+            else (svc_id is not None)
+        )
         return cls(
             pid=int(_safe_int(obj.get("pid"), 0)),
-            bundle_id=str(obj.get("bundle_id") or ""),
-            name=str(obj.get("name") or obj.get("bundle_id") or ""),
+            bundle_id=bundle_id,
+            name=name,
             bundle_path=str(obj["bundle_path"]) if obj.get("bundle_path") else None,
             active=bool(obj.get("active", False)),
             hidden=bool(obj.get("hidden", False)),
@@ -481,6 +552,8 @@ class RunningApp:
             compressed_swap_bytes=max(0, int(_safe_int(obj.get("compressed_swap_bytes"), 0))),
             cpu_time_ns=max(0, int(_safe_int(obj.get("cpu_time_ns"), 0))),
             close_policy=ClosePolicy.parse(obj.get("close_policy") or obj.get("policy")),
+            can_restart=can_restart,
+            restart_service_id=svc_id,
         )
 
 
@@ -936,6 +1009,8 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> AppConfig:
     )
     parser.add_argument(
         "--open-setting",
+        "--open-pane",
+        dest="open_setting",
         choices=list(CHECKLIST_PERMISSIONS),
         default=None,
         help="Immediately request macOS System Settings for the named permission on launch.",

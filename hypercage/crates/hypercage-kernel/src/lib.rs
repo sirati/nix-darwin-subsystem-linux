@@ -13,8 +13,10 @@
 
 pub mod dispatch;
 pub mod fuse_dev;
+pub mod ipc;
 pub mod loader;
 pub mod net;
+pub mod sync;
 pub mod uring;
 pub mod vfs;
 pub mod virtfs;
@@ -22,14 +24,15 @@ pub mod vma;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use hypercage_abi::ratchet::PrivilegeRatchet;
 use hypercage_abi::structs::GuestRegs;
 use hypercage_abi::syscall::{
-    LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE,
-    LANDLOCK_ACCESS_FS_REFER,
+    FUTEX_BITSET_MATCH_ANY, LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE,
+    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER,
 };
 use hypercage_abi::GuestMemory;
 
@@ -43,10 +46,11 @@ pub use hypercage_net::{
 pub use hypercage_uring;
 pub use loader::{load_elf64, load_elf64_with_interp, InitialMapping, LoadError, LoadedImage};
 pub use net::{KernelHostGateway, VirtNetContext};
+pub use sync::{EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
 pub use vfs::{JailedFs, MountSpec, StdioMode};
 pub use virtfs::{ProcSnapshot, VirtualCharDevice, VirtualDeviceFactory, VirtualFsState};
-pub use vma::MemoryManager;
+pub use vma::{MemoryManager, SharedMemoryManager};
 
 /// Configuration for the host-side `GuestKernel` syscall translator.
 #[derive(Clone)]
@@ -187,19 +191,37 @@ pub struct Wait4Request {
     pub rusage_ptr: u64,
 }
 
+/// Request returned by `GuestKernel` when the guest invokes `clone(CLONE_VM | CLONE_THREAD)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneThreadRequest {
+    pub child_tid: u32,
+    pub child_regs: GuestRegs,
+    pub child_tls: Option<u64>,
+    pub parent_tid_ptr: u64,
+    pub child_tid_ptr: u64,
+    pub set_child_tid: bool,
+    pub clear_child_tid: bool,
+}
+
 /// Result of dispatching a single Ring-3 guest syscall.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyscallOutcome {
     /// Resume Ring-3 guest execution with `RAX = ret`.
     Continue(i64),
-    /// Terminate the sandbox cleanly with process exit status `code`.
+    /// Terminate the entire thread group (`exit_group`) with exit status `code`.
     Exit(i32),
+    /// Terminate only the calling guest thread (`exit`), waking `clear_child_tid`.
+    ThreadExit(i32),
     /// Fork a new HyperCage child host process + fresh KVM VM.
     Fork(ForkRequest),
+    /// Spawn a new 1:1 host OS thread + hardware vCPU sharing VM memory, FDs, and signals.
+    CloneThread(CloneThreadRequest),
     /// Replace the current guest image in place (`execve`).
     Execve(ExecveRequest),
     /// Wait for a forked HyperCage child process (`wait4`).
     Wait4(Wait4Request),
+    /// Restore full Ring-3 register state after `rt_sigreturn`.
+    SigReturn(GuestRegs),
 }
 
 /// Security and performance telemetry collected by the host-side translator.
@@ -225,11 +247,18 @@ impl AuditStats {
     }
 }
 
-/// Host-side userspace syscall translator for a single Ring-3 guest process.
+/// Host-side userspace syscall translator for a Ring-3 guest thread (sharing
+/// `JailedFs`, `SharedMemoryManager`, `FutexTable`, and `SignalState` across peer threads).
 pub struct GuestKernel<R: PrivilegeRatchet> {
     pub config: KernelConfig,
+    pub tid: u32,
     pub fs: JailedFs,
-    pub vma: MemoryManager,
+    pub vma: SharedMemoryManager,
+    pub futex: Arc<FutexTable>,
+    pub signals: Arc<SignalState>,
+    pub next_tid: Arc<AtomicU32>,
+    pub exit_group_code: Arc<AtomicI32>,
+    pub vdso_rt_sigreturn_addr: u64,
     pub ratchet: R,
     pub stats: AuditStats,
     pub guest_no_new_privs: bool,
@@ -243,7 +272,6 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub robust_list_head: u64,
     pub umask: u32,
     pub sigmask: u64,
-    pub sigactions: BTreeMap<u32, [u8; 32]>,
     pub next_child_pid: i32,
     pub start_instant: Instant,
     rng_state: u64,
@@ -276,7 +304,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         for (path, factory) in &config.custom_devices {
             fs.register_char_device(path.clone(), Arc::clone(factory));
         }
-        let vma = MemoryManager::with_initial_mappings(
+        let vma = SharedMemoryManager::with_initial_mappings(
             loaded.brk_start,
             loaded.mmap_top,
             &loaded.initial_mappings,
@@ -285,12 +313,23 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let tid = config.pid;
         let next_child_pid = (config.pid as i32).saturating_add(1);
+        let next_tid = Arc::new(AtomicU32::new(config.pid.saturating_add(1)));
+        let event_bus = fs.event_bus();
+        let signals = Arc::new(SignalState::new(tid, event_bus));
+        let futex = Arc::new(FutexTable::new());
 
         Ok(Self {
             config,
+            tid,
             fs,
             vma,
+            futex,
+            signals,
+            next_tid,
+            exit_group_code: Arc::new(AtomicI32::new(-1)),
+            vdso_rt_sigreturn_addr: loaded.vdso_rt_sigreturn_addr,
             ratchet,
             stats: AuditStats::default(),
             guest_no_new_privs: false,
@@ -304,33 +343,128 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             robust_list_head: 0,
             umask: 0o022,
             sigmask: 0,
-            sigactions: BTreeMap::new(),
             next_child_pid,
             start_instant: Instant::now(),
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
         })
     }
 
+    /// Create a peer thread `GuestKernel` for `clone(CLONE_VM | CLONE_THREAD)` sharing
+    /// the same FD table (`JailedFs`), VMA table (`SharedMemoryManager`), `FutexTable`,
+    /// `SignalState`, and TID allocator, with its own `tid`, `sigmask`, and `clear_child_tid`.
+    pub fn clone_for_thread<R2: PrivilegeRatchet>(
+        &self,
+        child_tid: u32,
+        clear_child_tid: u64,
+        ratchet: R2,
+    ) -> GuestKernel<R2> {
+        self.signals.register_thread(child_tid);
+        GuestKernel {
+            config: self.config.clone(),
+            tid: child_tid,
+            fs: self.fs.clone(),
+            vma: self.vma.clone(),
+            futex: Arc::clone(&self.futex),
+            signals: Arc::clone(&self.signals),
+            next_tid: Arc::clone(&self.next_tid),
+            exit_group_code: Arc::clone(&self.exit_group_code),
+            vdso_rt_sigreturn_addr: self.vdso_rt_sigreturn_addr,
+            ratchet,
+            stats: AuditStats::default(),
+            guest_no_new_privs: self.guest_no_new_privs,
+            guest_seccomp_mode: self.guest_seccomp_mode,
+            guest_seccomp_filters: self.guest_seccomp_filters,
+            cap_effective: self.cap_effective,
+            cap_permitted: self.cap_permitted,
+            cap_inheritable: self.cap_inheritable,
+            cap_bounding: self.cap_bounding,
+            clear_child_tid,
+            robust_list_head: 0,
+            umask: self.umask,
+            sigmask: self.sigmask,
+            next_child_pid: self.next_child_pid,
+            start_instant: self.start_instant,
+            rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    /// Perform Linux thread-exit cleanup: zero `*clear_child_tid`, wake 1 futex waiter on
+    /// `clear_child_tid` (`pthread_join`), and unregister `self.tid` from `SignalState`.
+    pub fn handle_thread_exit<M: GuestMemory>(&mut self, mem: &mut M) {
+        if self.clear_child_tid != 0 {
+            let addr = self.clear_child_tid;
+            if let Some(shared) = mem.shared_memory() {
+                let _ = shared.atomic_store_u32(addr, 0, Ordering::Release);
+            } else {
+                let _ = mem.write_u32(addr, 0);
+            }
+            let _ = self.futex.wake(addr, 1, FUTEX_BITSET_MATCH_ANY);
+            self.clear_child_tid = 0;
+        }
+        self.signals.unregister_thread(self.tid);
+    }
+
+    /// Signal all threads in this process group that `exit_group(code)` was called.
+    pub fn signal_process_exit(&self, code: i32) {
+        let _ = self.exit_group_code.compare_exchange(
+            -1,
+            code & 0xFF,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.futex.wake_all_for_exit();
+        self.fs.event_bus().notify();
+    }
+
+    /// Check if any unblocked signal is pending for this thread and prepare a Ring-3
+    /// `rt_sigframe` delivery or default termination.
+    pub fn try_deliver_pending_signal<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        syscall_regs: &GuestRegs,
+        syscall_ret: i64,
+    ) -> Result<Option<SignalDelivery>, i32> {
+        let mut interrupted = *syscall_regs;
+        interrupted.rax = syscall_ret as u64;
+        let delivery = self.signals.try_deliver(
+            mem,
+            self.tid,
+            self.sigmask,
+            &interrupted,
+            self.vdso_rt_sigreturn_addr,
+        )?;
+        if let Some(SignalDelivery::InvokeHandler { new_sigmask, .. }) = delivery {
+            self.sigmask = new_sigmask;
+        }
+        Ok(delivery)
+    }
+
     /// Update kernel identity and VMA state in place after `execve` loads a new ELF.
     pub fn apply_execve_image(&mut self, loaded: &LoadedImage, exe_path: String, argv: Vec<String>) {
-        self.vma = MemoryManager::with_initial_mappings(
+        self.vma = SharedMemoryManager::with_initial_mappings(
             loaded.brk_start,
             loaded.mmap_top,
             &loaded.initial_mappings,
         );
+        self.vdso_rt_sigreturn_addr = loaded.vdso_rt_sigreturn_addr;
         self.fs.close_cloexec_fds();
         self.config.exe_path = exe_path;
         self.config.argv = argv;
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
-        self.sigactions.clear();
+        self.signals.clear_actions();
     }
 
     /// Update kernel PID/PPID/TID state inside a newly forked child process.
     pub fn become_fork_child(&mut self, req: &ForkRequest) {
         self.config.ppid = self.config.pid;
         self.config.pid = req.child_guest_pid as u32;
+        self.tid = self.config.pid;
         self.next_child_pid = req.child_guest_pid.saturating_add(100);
+        self.next_tid = Arc::new(AtomicU32::new(self.config.pid.saturating_add(1)));
+        self.futex = Arc::new(FutexTable::new());
+        self.exit_group_code = Arc::new(AtomicI32::new(-1));
+        self.signals = Arc::new(SignalState::new(self.tid, self.fs.event_bus()));
         if req.clear_child_tid {
             self.clear_child_tid = req.child_tid_ptr;
         }

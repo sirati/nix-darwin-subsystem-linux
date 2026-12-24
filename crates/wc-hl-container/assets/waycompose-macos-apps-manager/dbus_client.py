@@ -112,6 +112,21 @@ def spec_restart_hardware_helper() -> DbusCallSpec:
     )
 
 
+def spec_restart_service(service_id: str) -> DbusCallSpec:
+    sid = service_id.strip()
+    if not sid:
+        raise ValueError("service_id must be non-empty")
+    return DbusCallSpec(
+        service=DBUS_SERVICE,
+        path=DBUS_PATH,
+        interface=DBUS_INTERFACE,
+        method="RestartService",
+        signature="s",
+        args=(sid,),
+        reply_signature="",
+    )
+
+
 def spec_get_macos_decorations() -> DbusCallSpec:
     return DbusCallSpec(
         service=DBUS_SERVICE,
@@ -502,6 +517,16 @@ class BridgeClient:
             reply = unix_json_rpc(sock, {"cmd": "restart_helper"}, timeout_s=8.0)
             if not reply.get("ok"):
                 raise BridgeError(str(reply.get("error") or "restart_helper failed"))
+
+    def restart_service(self, service_id: str) -> None:
+        spec = spec_restart_service(service_id)
+        try:
+            self._transport.call(spec, timeout_ms=8000)
+        except BridgeError:
+            if service_id.strip() == "WaycomposeHardwareHelper":
+                self.restart_hardware_helper()
+            else:
+                raise
 
     def get_macos_decorations(self) -> bool:
         try:

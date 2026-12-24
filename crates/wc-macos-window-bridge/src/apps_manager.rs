@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use wc_unix_ipc::i18n;
 
 use crate::app_lifecycle::{
-    AppClosePolicyStore, PROTECTED_SYSTEM_APP_ERR, PROTECTED_SYSTEM_APP_TOOLTIP_KEY,
-    is_protected_system_app,
+    AppClosePolicyStore, PROTECTED_SESSION_SERVICE_TOOLTIP, PROTECTED_SYSTEM_APP_ERR,
+    PROTECTED_SYSTEM_APP_TOOLTIP_KEY, is_protected_system_app, restartable_service_id,
 };
 use crate::appmenu::{
     DBUS_INTROSPECT_IFACE, DBUS_PEER_IFACE, DBUS_PROPERTIES_IFACE, MenuDbusReply,
@@ -195,6 +195,19 @@ pub fn decorations_toggle_label(enabled: bool) -> String {
 /// manager, display, or graphics stack process cannot be quit.
 pub fn protected_app_tooltip_text() -> String {
     bitmap_tr_or(PROTECTED_SYSTEM_APP_TOOLTIP_KEY, PROTECTED_SYSTEM_APP_ERR)
+}
+
+/// Hover tooltip text tailored for either the compositor/WM or a protected
+/// restartable session infrastructure service.
+pub fn protected_app_tooltip_for(bundle_id: &str, name: &str) -> String {
+    if restartable_service_id(bundle_id, name).is_some() {
+        bitmap_tr_or(
+            "manager.protected_session_service_tooltip",
+            PROTECTED_SESSION_SERVICE_TOOLTIP,
+        )
+    } else {
+        protected_app_tooltip_text()
+    }
 }
 
 // -------------------------------------------------- Formatting helpers ---
@@ -1036,6 +1049,7 @@ impl SortDirection {
 pub enum RowButton {
     Menu,
     Open,
+    Restart,
     Policy,
     Quit,
     ForceQuit,
@@ -1087,6 +1101,7 @@ pub enum ManagerUiAction {
     ToggleMacosDecorations,
     OpenPermissionSettings { permission: String },
     RestartHelper,
+    RestartService { service_id: String },
     OpenAppMenu { pid: i32, app_name: String },
     PressMenuItem { pid: i32, path: Vec<u32> },
     ReopenApp { bundle_id: String },
@@ -1159,6 +1174,7 @@ pub struct AppsManagerUi {
     open: bool,
     active_tab: ManagerTab,
     confirm_restart_open: bool,
+    confirm_restart_service: Option<String>,
     restart_state: HelperRestartState,
     width: i32,
     height: i32,
@@ -1205,6 +1221,7 @@ impl AppsManagerUi {
             open: false,
             active_tab: ManagerTab::Apps,
             confirm_restart_open: false,
+            confirm_restart_service: None,
             restart_state: HelperRestartState::Idle,
             width: MANAGER_DEFAULT_WIDTH,
             height: MANAGER_DEFAULT_HEIGHT,
@@ -1251,6 +1268,7 @@ impl AppsManagerUi {
         self.active_tab = ManagerTab::Permissions;
         self.menu_popup = None;
         self.confirm_restart_open = false;
+        self.confirm_restart_service = None;
         self.dirty = true;
     }
 
@@ -1262,6 +1280,7 @@ impl AppsManagerUi {
         if self.active_tab != tab {
             self.active_tab = tab;
             self.confirm_restart_open = false;
+            self.confirm_restart_service = None;
             self.menu_popup = None;
             self.hovered_row = None;
             self.hovered_button = None;
@@ -1282,10 +1301,15 @@ impl AppsManagerUi {
     pub fn close_restart_confirm(&mut self) {
         if self.confirm_restart_open {
             self.confirm_restart_open = false;
+            self.confirm_restart_service = None;
             self.hovered_confirm_btn = false;
             self.hovered_cancel_btn = false;
             self.dirty = true;
         }
+    }
+
+    pub fn pending_restart_service(&self) -> Option<&str> {
+        self.confirm_restart_service.as_deref()
     }
 
     pub fn restart_state(&self) -> &HelperRestartState {
@@ -1302,6 +1326,7 @@ impl AppsManagerUi {
     pub fn close(&mut self) {
         self.open = false;
         self.confirm_restart_open = false;
+        self.confirm_restart_service = None;
         self.menu_popup = None;
         self.hovered_row = None;
         self.hovered_button = None;
@@ -1455,12 +1480,19 @@ impl AppsManagerUi {
             .is_some_and(|app| is_protected_system_app(&app.bundle_id, &app.name))
     }
 
+    pub fn row_restart_service_id(&self, idx: usize) -> Option<&'static str> {
+        self.apps
+            .get(idx)
+            .and_then(|app| restartable_service_id(&app.bundle_id, &app.name))
+    }
+
     /// Return the active hover tooltip text when pointing at a protected
     /// Waycompose row's disabled Quit / Force Quit buttons or action area.
     pub fn protected_hover_tooltip(&self) -> Option<String> {
         self.protected_tooltip_row
-            .filter(|&idx| self.is_row_protected(idx))
-            .map(|_| protected_app_tooltip_text())
+            .and_then(|idx| self.apps.get(idx))
+            .filter(|app| is_protected_system_app(&app.bundle_id, &app.name))
+            .map(|app| protected_app_tooltip_for(&app.bundle_id, &app.name))
     }
 
     pub fn menu_popup(&self) -> Option<&InlineMenuPopup> {
@@ -1920,6 +1952,17 @@ impl AppsManagerUi {
         ]
     }
 
+    fn row_button_rects_for_idx(&self, idx: usize, row: UiRect) -> [(RowButton, UiRect); 5] {
+        let mut btns = self.row_button_rects(row);
+        if self.row_restart_service_id(idx).is_some() {
+            // For protected restartable session daemons (bridge / hw-helper / hw-dbus),
+            // render a clean [Restart] button next to the disabled [Quit] and [Force]
+            // buttons while keeping [Quit] and [Force] strictly disabled.
+            btns[1].0 = RowButton::Restart;
+        }
+        btns
+    }
+
     fn popup_rect(&self, csd: bool) -> UiRect {
         let top = if csd { CSD_BAR_H } else { 0 };
         let pw = (self.width - 80).clamp(360, 620);
@@ -2066,7 +2109,7 @@ impl AppsManagerUi {
                     continue;
                 }
                 if row.contains(px, py) {
-                    for (btn, rect) in self.row_button_rects(row) {
+                    for (btn, rect) in self.row_button_rects_for_idx(idx, row) {
                         if rect.contains(px, py) {
                             return ManagerHit::RowButton(idx, btn);
                         }
@@ -2239,6 +2282,7 @@ impl AppsManagerUi {
             }
             ManagerHit::RestartHelperButton => {
                 if !matches!(self.restart_state, HelperRestartState::Restarting) {
+                    self.confirm_restart_service = None;
                     self.confirm_restart_open = true;
                     self.dirty = true;
                 }
@@ -2252,9 +2296,17 @@ impl AppsManagerUi {
                 self.confirm_restart_open = false;
                 self.hovered_confirm_btn = false;
                 self.hovered_cancel_btn = false;
-                self.restart_state = HelperRestartState::Restarting;
+                let pending_svc = self.confirm_restart_service.take();
                 self.dirty = true;
-                Some(ManagerUiAction::RestartHelper)
+                if let Some(service_id) = pending_svc {
+                    if service_id == "WaycomposeHardwareHelper" {
+                        self.restart_state = HelperRestartState::Restarting;
+                    }
+                    Some(ManagerUiAction::RestartService { service_id })
+                } else {
+                    self.restart_state = HelperRestartState::Restarting;
+                    Some(ManagerUiAction::RestartHelper)
+                }
             }
             ManagerHit::RowButton(idx, btn) => {
                 let app = self.apps.get(idx)?.clone();
@@ -2269,6 +2321,14 @@ impl AppsManagerUi {
                             bundle_id: app.bundle_id,
                         },
                     ),
+                    RowButton::Restart => {
+                        if let Some(service_id) = restartable_service_id(&app.bundle_id, &app.name) {
+                            self.confirm_restart_service = Some(service_id.to_string());
+                            self.confirm_restart_open = true;
+                            self.dirty = true;
+                        }
+                        None
+                    }
                     RowButton::Policy => (!app.bundle_id.is_empty()).then_some(
                         ManagerUiAction::CyclePolicy {
                             bundle_id: app.bundle_id,
@@ -2854,12 +2914,13 @@ impl AppsManagerUi {
                     content_bottom,
                 );
 
-                // Col 5 (Policy pill) + Right Actions ([Menu] [Focus] [Quit] [Force]).
-                let buttons = self.row_button_rects(row);
+                // Col 5 (Policy pill) + Right Actions ([Menu] [Focus|Restart] [Quit] [Force]).
+                let buttons = self.row_button_rects_for_idx(idx, row);
                 let protected = is_protected_system_app(&app.bundle_id, &app.name);
                 let pol_label = bitmap_tr(policies.get(&app.bundle_id).label_key());
                 let menu_label = bitmap_tr("manager.btn.menu");
                 let focus_label = bitmap_tr("manager.btn.focus");
+                let restart_label = bitmap_tr_or("manager.btn.restart_short", "Rst");
                 let quit_label = bitmap_tr("manager.btn.quit");
                 let force_label = bitmap_tr("manager.btn.force_short");
                 for (btn, rect) in buttons {
@@ -2876,6 +2937,11 @@ impl AppsManagerUi {
                             focus_label.as_str(),
                             if is_h { 0xFF10_B981 } else { 0xFF33_4155 },
                             0xFFF8_FAFC,
+                        ),
+                        RowButton::Restart => (
+                            restart_label.as_str(),
+                            if is_h { 0xFFEA_580C } else { 0xFFB4_5309 },
+                            0xFFFF_FFFF,
                         ),
                         RowButton::Policy => (
                             pol_label.as_str(),
@@ -2990,11 +3056,12 @@ impl AppsManagerUi {
         //     or the action area of a protected Waycompose system app row.
         if self.menu_popup.is_none()
             && let Some(tip_idx) = self.protected_tooltip_row
-            && self.is_row_protected(tip_idx)
+            && let Some(tip_app) = self.apps.get(tip_idx)
+            && is_protected_system_app(&tip_app.bundle_id, &tip_app.name)
         {
             let row = self.row_rect(tip_idx, csd);
             if row.y + row.h >= content_top && row.y < content_bottom {
-                let tooltip = protected_app_tooltip_text();
+                let tooltip = protected_app_tooltip_for(&tip_app.bundle_id, &tip_app.name);
                 let max_w = (self.width - PAD_X * 2).clamp(220, 520);
                 let pad_left = 14;
                 let pad_right = 10;
@@ -3213,7 +3280,149 @@ impl AppsManagerUi {
             }
         }
 
+        if self.confirm_restart_open {
+            self.render_restart_confirm_dialog(&mut px, w, h, csd, content_top);
+        }
+
         argb_u32_to_le_bytes(&px)
+    }
+
+    fn render_restart_confirm_dialog(
+        &self,
+        px: &mut [u32],
+        w: usize,
+        h: usize,
+        csd: bool,
+        top: i32,
+    ) {
+        for y in top.max(0) as usize..h {
+            for x in 0..w {
+                px[y * w + x] = darken_argb(px[y * w + x]);
+            }
+        }
+        let dlg = self.restart_confirm_dialog_rect(csd);
+        fill_rounded_rect(
+            px,
+            w,
+            h,
+            dlg.x - 1,
+            dlg.y - 1,
+            dlg.w + 2,
+            dlg.h + 2,
+            11,
+            0xFFD9_7706,
+        );
+        fill_rounded_rect(px, w, h, dlg.x, dlg.y, dlg.w, dlg.h, 10, 0xFF1E_2430);
+        fill_rounded_rect(
+            px,
+            w,
+            h,
+            dlg.x + 4,
+            dlg.y + 8,
+            4,
+            dlg.h - 16,
+            2,
+            0xFFF5_9E0B,
+        );
+
+        let (dlg_title, dlg_msg) = match self.confirm_restart_service.as_deref() {
+            Some(svc) => (
+                format!("Restart {svc}?"),
+                format!(
+                    "Restart {svc}? Restarting this session service may briefly flicker bridged windows or interrupt active hardware/permission state. Continue?"
+                ),
+            ),
+            None => (
+                bitmap_tr("perm.restart_confirm_title"),
+                bitmap_tr("perm.restart_confirm_msg"),
+            ),
+        };
+        draw_text(
+            px,
+            w,
+            h,
+            dlg.x + 18,
+            dlg.y + 14,
+            &dlg_title,
+            2,
+            0xFFFE_F3C7,
+            dlg.w - 32,
+        );
+
+        let max_chars = ((dlg.w - 36) / 6).max(24) as usize;
+        let lines = wrap_bitmap_text(&dlg_msg, max_chars);
+        for (li, line) in lines.iter().take(4).enumerate() {
+            draw_text(
+                px,
+                w,
+                h,
+                dlg.x + 18,
+                dlg.y + 42 + (li as i32) * 14,
+                line,
+                1,
+                0xFFE2_E8F0,
+                dlg.w - 32,
+            );
+        }
+
+        let (confirm_r, cancel_r) = self.restart_confirm_button_rects(csd);
+        let cancel_bg = if self.hovered_cancel_btn {
+            0xFF47_5569
+        } else {
+            0xFF33_4155
+        };
+        fill_rounded_rect(
+            px,
+            w,
+            h,
+            cancel_r.x,
+            cancel_r.y,
+            cancel_r.w,
+            cancel_r.h,
+            6,
+            cancel_bg,
+        );
+        let cancel_label = bitmap_tr("perm.btn.cancel");
+        draw_text(
+            px,
+            w,
+            h,
+            cancel_r.x + 14,
+            cancel_r.y + 10,
+            &cancel_label,
+            1,
+            0xFFF8_FAFC,
+            cancel_r.w - 20,
+        );
+
+        let confirm_bg = if self.hovered_confirm_btn {
+            0xFFEA_580C
+        } else {
+            0xFFD9_7706
+        };
+        fill_rounded_rect(
+            px,
+            w,
+            h,
+            confirm_r.x,
+            confirm_r.y,
+            confirm_r.w,
+            confirm_r.h,
+            6,
+            confirm_bg,
+        );
+        let confirm_label = bitmap_tr("perm.btn.confirm_restart");
+        draw_text(
+            px,
+            w,
+            h,
+            confirm_r.x + 14,
+            confirm_r.y + 10,
+            &confirm_label,
+            1,
+            0xFFFF_FFFF,
+            confirm_r.w - 20,
+        );
     }
 
     fn render_permissions_checklist(&self, px: &mut [u32], w: usize, h: usize, csd: bool) {
@@ -3595,124 +3804,7 @@ impl AppsManagerUi {
 
         // 5. Inline restart confirmation dialog overlay (when opened via [Restart Hardware Helper]).
         if self.confirm_restart_open {
-            for y in top.max(0) as usize..h {
-                for x in 0..w {
-                    px[y * w + x] = darken_argb(px[y * w + x]);
-                }
-            }
-            let dlg = self.restart_confirm_dialog_rect(csd);
-            fill_rounded_rect(
-                px,
-                w,
-                h,
-                dlg.x - 1,
-                dlg.y - 1,
-                dlg.w + 2,
-                dlg.h + 2,
-                11,
-                0xFFD9_7706,
-            );
-            fill_rounded_rect(px, w, h, dlg.x, dlg.y, dlg.w, dlg.h, 10, 0xFF1E_2430);
-            fill_rounded_rect(
-                px,
-                w,
-                h,
-                dlg.x + 4,
-                dlg.y + 8,
-                4,
-                dlg.h - 16,
-                2,
-                0xFFF5_9E0B,
-            );
-
-            let dlg_title = bitmap_tr("perm.restart_confirm_title");
-            draw_text(
-                px,
-                w,
-                h,
-                dlg.x + 18,
-                dlg.y + 14,
-                &dlg_title,
-                2,
-                0xFFFE_F3C7,
-                dlg.w - 32,
-            );
-
-            let dlg_msg = bitmap_tr("perm.restart_confirm_msg");
-            let max_chars = ((dlg.w - 36) / 6).max(24) as usize;
-            let lines = wrap_bitmap_text(&dlg_msg, max_chars);
-            for (li, line) in lines.iter().take(4).enumerate() {
-                draw_text(
-                    px,
-                    w,
-                    h,
-                    dlg.x + 18,
-                    dlg.y + 42 + (li as i32) * 14,
-                    line,
-                    1,
-                    0xFFE2_E8F0,
-                    dlg.w - 32,
-                );
-            }
-
-            let (confirm_r, cancel_r) = self.restart_confirm_button_rects(csd);
-            let cancel_bg = if self.hovered_cancel_btn {
-                0xFF47_5569
-            } else {
-                0xFF33_4155
-            };
-            fill_rounded_rect(
-                px,
-                w,
-                h,
-                cancel_r.x,
-                cancel_r.y,
-                cancel_r.w,
-                cancel_r.h,
-                6,
-                cancel_bg,
-            );
-            let cancel_label = bitmap_tr("perm.btn.cancel");
-            draw_text(
-                px,
-                w,
-                h,
-                cancel_r.x + 14,
-                cancel_r.y + 10,
-                &cancel_label,
-                1,
-                0xFFF8_FAFC,
-                cancel_r.w - 20,
-            );
-
-            let confirm_bg = if self.hovered_confirm_btn {
-                0xFFEA_580C
-            } else {
-                0xFFD9_7706
-            };
-            fill_rounded_rect(
-                px,
-                w,
-                h,
-                confirm_r.x,
-                confirm_r.y,
-                confirm_r.w,
-                confirm_r.h,
-                6,
-                confirm_bg,
-            );
-            let confirm_label = bitmap_tr("perm.btn.confirm_restart");
-            draw_text(
-                px,
-                w,
-                h,
-                confirm_r.x + 14,
-                confirm_r.y + 10,
-                &confirm_label,
-                1,
-                0xFFFF_FFFF,
-                confirm_r.w - 20,
-            );
+            self.render_restart_confirm_dialog(px, w, h, csd, top);
         }
     }
 }
@@ -5477,6 +5569,89 @@ mod tests {
         ui.update_permissions(TccPermissionsStatus::all_granted());
         ui.set_restart_state(HelperRestartState::Reconnected);
         let _ok_frame = ui.render_argb8888(&store, true);
+
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn protected_session_service_row_exposes_restart_button_and_confirmation_dialog() {
+        let store = temp_policy_store("protected-service-restart");
+        let mut ui = AppsManagerUi::with_icon_dirs(Vec::new());
+        ui.open();
+        let t0 = Instant::now();
+        let apps = vec![
+            RunningAppInfo {
+                pid: 7001,
+                bundle_id: "org.waycompose.hl-app.kwin".into(),
+                name: "wc-compositor".into(),
+                bundle_path: None,
+                active: true,
+                hidden: false,
+                window_count: 1,
+                phys_footprint_bytes: 500 * 1024 * 1024,
+                resident_bytes: 500 * 1024 * 1024,
+                compressed_swap_bytes: 0,
+                cpu_time_ns: 0,
+            },
+            RunningAppInfo {
+                pid: 7002,
+                bundle_id: String::new(),
+                name: "wc-macos-window-bridge".into(),
+                bundle_path: None,
+                active: false,
+                hidden: false,
+                window_count: 0,
+                phys_footprint_bytes: 100 * 1024 * 1024,
+                resident_bytes: 100 * 1024 * 1024,
+                compressed_swap_bytes: 0,
+                cpu_time_ns: 0,
+            },
+        ];
+        ui.update_apps(apps, t0);
+
+        // Row 0 = compositor (protected, NO Restart button).
+        assert!(ui.is_row_protected(0));
+        assert_eq!(ui.row_restart_service_id(0), None);
+        let row0 = ui.row_rect(0, true);
+        let btns0 = ui.row_button_rects_for_idx(0, row0);
+        assert!(btns0.iter().all(|(b, _)| *b != RowButton::Restart));
+
+        // Row 1 = wc-macos-window-bridge (protected, Quit/Force disabled, Restart button present).
+        assert!(ui.is_row_protected(1));
+        assert_eq!(ui.row_restart_service_id(1), Some("wc-macos-window-bridge"));
+        let row1 = ui.row_rect(1, true);
+        let btns1 = ui.row_button_rects_for_idx(1, row1);
+        let restart_rect = btns1.iter().find(|(b, _)| *b == RowButton::Restart).unwrap().1;
+        let quit_rect = btns1.iter().find(|(b, _)| *b == RowButton::Quit).unwrap().1;
+
+        // Quit stays disabled and shows the session-infrastructure tooltip on hover.
+        let qx = (quit_rect.x + quit_rect.w / 2) as f64;
+        let qy = (quit_rect.y + quit_rect.h / 2) as f64;
+        assert_eq!(ui.on_click(qx, qy, true), None);
+        assert!(ui.on_pointer_move(qx, qy, true));
+        assert_eq!(
+            ui.protected_hover_tooltip().as_deref(),
+            Some(PROTECTED_SESSION_SERVICE_TOOLTIP)
+        );
+
+        // Clicking [Restart] opens confirmation dialog, then Confirm emits RestartService.
+        let rx = (restart_rect.x + restart_rect.w / 2) as f64;
+        let ry = (restart_rect.y + restart_rect.h / 2) as f64;
+        assert_eq!(ui.on_click(rx, ry, true), None);
+        assert!(ui.is_restart_confirm_open());
+        assert_eq!(ui.pending_restart_service(), Some("wc-macos-window-bridge"));
+        let _dlg = ui.render_argb8888(&store, true);
+
+        let (confirm_r, _) = ui.restart_confirm_button_rects(true);
+        let cx = (confirm_r.x + confirm_r.w / 2) as f64;
+        let cy = (confirm_r.y + confirm_r.h / 2) as f64;
+        assert_eq!(
+            ui.on_click(cx, cy, true),
+            Some(ManagerUiAction::RestartService {
+                service_id: "wc-macos-window-bridge".to_string(),
+            })
+        );
+        assert!(!ui.is_restart_confirm_open());
 
         let _ = std::fs::remove_file(store.path());
     }

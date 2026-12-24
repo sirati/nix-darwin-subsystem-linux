@@ -33,6 +33,171 @@ const UPOWER_DEVICE_IFACE: &str = "org.freedesktop.UPower.Device";
 const UPOWER_KBD_BACKLIGHT_PATH: &str = "/org/freedesktop/UPower/KbdBacklight";
 const UPOWER_KBD_BACKLIGHT_IFACE: &str = "org.freedesktop.UPower.KbdBacklight";
 
+const HARDWARE_POWER_IFACE: &str = "org.waycompose.Hardware.Power";
+const SYSTEMD1_ERR_ACCESS_DENIED: &str = "org.freedesktop.systemd1.AccessDenied";
+
+struct HostPowerDbusHandler {
+    dispatcher: br::sleep::HostPowerDispatcher,
+    next_serial: u32,
+}
+
+impl HostPowerDbusHandler {
+    fn new(dispatcher: br::sleep::HostPowerDispatcher) -> Self {
+        Self {
+            dispatcher,
+            next_serial: 1,
+        }
+    }
+
+    fn alloc_serial(&mut self) -> u32 {
+        let s = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn put_prop(&self, w: &mut nm::DbusWriter, prop: &str) -> bool {
+        match prop {
+            "AllowHostPower" => {
+                w.put_variant_bool(self.dispatcher.is_allowed());
+                true
+            }
+            "CanPowerOff" => {
+                w.put_variant_str(self.dispatcher.can_power_off());
+                true
+            }
+            "CanReboot" => {
+                w.put_variant_str(self.dispatcher.can_reboot());
+                true
+            }
+            "CanSuspend" => {
+                w.put_variant_str(self.dispatcher.can_suspend());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Intercept `org.waycompose.Hardware.Power` method and property calls on
+    /// `/org/waycompose/Hardware`. Returns `Ok(None)` when the message belongs to
+    /// another interface (e.g. `org.waycompose.Hardware.Display`).
+    fn try_handle_raw(&mut self, raw: &[u8]) -> io::Result<Option<Vec<Vec<u8>>>> {
+        let msg = nm::DbusMessage::decode(raw)?;
+        if msg.msg_type != nm::MSG_TYPE_METHOD_CALL {
+            return Ok(None);
+        }
+        let path = msg.path.as_deref().unwrap_or("");
+        if path != br::HARDWARE_DBUS_PATH {
+            return Ok(None);
+        }
+        let iface = msg.interface.as_deref().unwrap_or("");
+        let member = msg.member.as_deref().unwrap_or("");
+        let dest = msg.sender.as_deref();
+
+        if iface == nm::DBUS_PROPS_IFACE && matches!(member, "Get" | "GetAll") {
+            let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+            let target_iface = r.get_str()?;
+            if target_iface != HARDWARE_POWER_IFACE {
+                return Ok(None);
+            }
+            let serial = self.alloc_serial();
+            let reply = if member == "Get" {
+                let prop = r.get_str()?;
+                let mut w = nm::DbusWriter::new_le();
+                if self.put_prop(&mut w, &prop) {
+                    dbus_method_return(serial, msg.serial, dest, Some("v"), w.finish())
+                } else {
+                    dbus_error_reply(
+                        serial,
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.UnknownProperty",
+                        &format!("unknown property {HARDWARE_POWER_IFACE}.{prop}"),
+                    )
+                }
+            } else {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_array(8, |w| {
+                    for key in ["AllowHostPower", "CanPowerOff", "CanReboot", "CanSuspend"] {
+                        w.put_dict_entry_sv(key, |w| {
+                            let _ = self.put_prop(w, key);
+                        });
+                    }
+                });
+                dbus_method_return(serial, msg.serial, dest, Some("a{sv}"), w.finish())
+            };
+            return Ok(Some(vec![reply.encode()]));
+        }
+
+        if iface != HARDWARE_POWER_IFACE {
+            return Ok(None);
+        }
+
+        let serial = self.alloc_serial();
+        let reply = match member {
+            "GetPolicy" => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_bool(self.dispatcher.is_allowed());
+                dbus_method_return(serial, msg.serial, dest, Some("b"), w.finish())
+            }
+            "CanPowerOff" => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str(self.dispatcher.can_power_off());
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            "CanReboot" => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str(self.dispatcher.can_reboot());
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            "CanSuspend" => {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_str(self.dispatcher.can_suspend());
+                dbus_method_return(serial, msg.serial, dest, Some("s"), w.finish())
+            }
+            "Execute" => {
+                let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+                let requested = r.get_str()?;
+                match br::sleep::parse_host_power_action(&requested) {
+                    Some(action) => match self.dispatcher.execute_action(action) {
+                        Ok(()) => dbus_method_return(serial, msg.serial, dest, None, Vec::new()),
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            dbus_error_reply(
+                                serial,
+                                msg.serial,
+                                dest,
+                                SYSTEMD1_ERR_ACCESS_DENIED,
+                                &err.to_string(),
+                            )
+                        }
+                        Err(err) => dbus_error_reply(
+                            serial,
+                            msg.serial,
+                            dest,
+                            "org.freedesktop.DBus.Error.Failed",
+                            &err.to_string(),
+                        ),
+                    },
+                    None => dbus_error_reply(
+                        serial,
+                        msg.serial,
+                        dest,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &format!("unsupported host power action or unit: {requested}"),
+                    ),
+                }
+            }
+            _ => dbus_error_reply(
+                serial,
+                msg.serial,
+                dest,
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                &format!("unknown method {HARDWARE_POWER_IFACE}.{member}"),
+            ),
+        };
+        Ok(Some(vec![reply.encode()]))
+    }
+}
+
 const MACHINE_ID_STUB: &str = "0123456789abcdef0123456789abcdef";
 
 fn dbus_method_return(
@@ -1005,7 +1170,7 @@ enum ServiceSlot {
 #[allow(clippy::too_many_arguments, dead_code)]
 fn serve<
     W: nm::WifiBackend,
-    B: bt::BluetoothBackend,
+    B: bt::BluetoothBackend + 'static,
     F: fp::FingerprintBackend,
     L: loc::LocationBackend,
     D: br::BrightnessBackend,
@@ -1054,7 +1219,7 @@ fn serve<
 #[allow(clippy::too_many_arguments)]
 fn serve_with_locale_timedate<
     W: nm::WifiBackend,
-    B: bt::BluetoothBackend,
+    B: bt::BluetoothBackend + 'static,
     F: fp::FingerprintBackend,
     L: loc::LocationBackend,
     D: br::BrightnessBackend,
@@ -1101,6 +1266,8 @@ fn serve_with_locale_timedate<
     let mut upower: Option<UpowerStubService<H>> = None;
     let mut udisks2: Option<udisks::Udisks2Service<udisks::HostUdisks2Backend>> = None;
     let mut hardware_svc: Option<br::HardwareDisplayService<H>> = None;
+    let mut host_power_svc =
+        HostPowerDbusHandler::new(br::sleep::HostPowerDispatcher::from_env_with_default_backend());
     let mut locale1: Option<lt::Locale1Service> = None;
     let mut timedate1: Option<lt::Timedate1Service> = None;
     let mut mirror_next_serial: u32 = 100;
@@ -1112,9 +1279,16 @@ fn serve_with_locale_timedate<
     if let Some(sock) = wifi_sock {
         let init_nm = || nm::NetworkManagerService::new(wifi.clone());
         #[cfg(target_os = "macos")]
-        let svc = objc2::rc::autoreleasepool(|_| init_nm());
+        let mut svc = objc2::rc::autoreleasepool(|_| init_nm());
         #[cfg(not(target_os = "macos"))]
-        let svc = init_nm();
+        let mut svc = init_nm();
+        let bt_for_rfkill = Arc::clone(&bluetooth);
+        svc.set_bluetooth_power_hook(Arc::new(move |enabled| {
+            bt_for_rfkill
+                .set_powered(enabled)
+                .map(|_| ())
+                .map_err(|e| io::Error::other(e.to_string()))
+        }));
         network = Some(svc);
 
         let (wifi_tx, wifi_rx) = mpsc::channel();
@@ -1499,9 +1673,12 @@ fn serve_with_locale_timedate<
                     Some(svc) => svc.handle_raw(&raw),
                     None => Ok(Vec::new()),
                 },
-                ServiceSlot::Hardware => match hardware_svc.as_mut() {
-                    Some(svc) => svc.handle_raw(&raw),
-                    None => Ok(Vec::new()),
+                ServiceSlot::Hardware => match host_power_svc.try_handle_raw(&raw)? {
+                    Some(replies) => Ok(replies),
+                    None => match hardware_svc.as_mut() {
+                        Some(svc) => svc.handle_raw(&raw),
+                        None => Ok(Vec::new()),
+                    },
                 },
                 ServiceSlot::Locale1 => match locale1.as_mut() {
                     Some(svc) => svc.handle_raw(&raw),
@@ -3385,5 +3562,87 @@ mod tests {
         drop(client);
         drop(daemon);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn hardware_power_dbus_interface_enforces_policy_and_delegates_to_backend() {
+        let mock_power = Arc::new(br::sleep::MockHostPowerBackend::new());
+        let mut disabled = HostPowerDbusHandler::new(br::sleep::HostPowerDispatcher::new(
+            br::sleep::HostPowerPolicy::disabled(),
+            mock_power.clone(),
+        ));
+
+        let get_policy = nm::DbusMessage::method_call(
+            1,
+            br::HARDWARE_DBUS_PATH,
+            HARDWARE_POWER_IFACE,
+            "GetPolicy",
+            None,
+            Vec::new(),
+        );
+        let raw_reply = disabled
+            .try_handle_raw(&get_policy.encode())
+            .unwrap()
+            .expect("handled by power handler");
+        let reply = nm::DbusMessage::decode(&raw_reply[0]).unwrap();
+        assert_eq!(reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert!(
+            !nm::DbusReader::new(&reply.body, reply.endian)
+                .get_bool()
+                .unwrap()
+        );
+
+        let mut exec_w = nm::DbusWriter::new_le();
+        exec_w.put_str("poweroff.target");
+        let exec_call = nm::DbusMessage::method_call(
+            2,
+            br::HARDWARE_DBUS_PATH,
+            HARDWARE_POWER_IFACE,
+            "Execute",
+            Some("s"),
+            exec_w.finish(),
+        );
+        let raw_err = disabled
+            .try_handle_raw(&exec_call.encode())
+            .unwrap()
+            .expect("handled by power handler");
+        let err_reply = nm::DbusMessage::decode(&raw_err[0]).unwrap();
+        assert_eq!(err_reply.msg_type, nm::MSG_TYPE_ERROR);
+        assert_eq!(
+            err_reply.error_name.as_deref(),
+            Some(SYSTEMD1_ERR_ACCESS_DENIED)
+        );
+        assert!(mock_power.executed_actions().is_empty());
+
+        let mut enabled = HostPowerDbusHandler::new(br::sleep::HostPowerDispatcher::new(
+            br::sleep::HostPowerPolicy::enabled(),
+            mock_power.clone(),
+        ));
+        let raw_ok = enabled
+            .try_handle_raw(&exec_call.encode())
+            .unwrap()
+            .expect("handled by power handler");
+        let ok_reply = nm::DbusMessage::decode(&raw_ok[0]).unwrap();
+        assert_eq!(ok_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(
+            mock_power.executed_actions(),
+            vec![br::sleep::HostPowerAction::PowerOff]
+        );
+
+        // Non-Power interface calls fall through cleanly to HardwareDisplayService.
+        let display_call = nm::DbusMessage::method_call(
+            3,
+            br::HARDWARE_DBUS_PATH,
+            br::HARDWARE_DISPLAY_IFACE,
+            "GetState",
+            None,
+            Vec::new(),
+        );
+        assert!(
+            enabled
+                .try_handle_raw(&display_call.encode())
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -39,6 +39,7 @@
 #include <inttypes.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <sys/resource.h>
 #ifdef __APPLE__
 #include <net/if_mib.h>
 #include <net/route.h>
@@ -779,6 +780,85 @@ int hl_container_host_exec_prepare(const char *host_path, char *sbpl_out, size_t
     return -LINUX_EPERM;
 }
 
+static const char *find_rlimit_directive(const char *sbpl) {
+    if (!sbpl) return NULL;
+    static const char prefix[] = "; wc-hl-rlimit:";
+    const size_t plen = sizeof(prefix) - 1;
+    const char *p = sbpl;
+    while (*p) {
+        if (strncmp(p, prefix, plen) == 0)
+            return p + plen;
+        while (*p && *p != '\n') p++;
+        if (*p == '\n') p++;
+    }
+    return NULL;
+}
+
+int hl_container_host_exec_has_rlimits(const char *sbpl);
+void hl_container_apply_host_exec_rlimits(const char *sbpl);
+
+int hl_container_host_exec_has_rlimits(const char *sbpl) {
+    return find_rlimit_directive(sbpl) != NULL;
+}
+
+static void apply_one_host_rlimit(int resource, uint64_t val) {
+    struct rlimit cur;
+    rlim_t clamped = (rlim_t)val;
+    if (getrlimit(resource, &cur) == 0 &&
+        cur.rlim_max != RLIM_INFINITY &&
+        clamped > cur.rlim_max) {
+        clamped = cur.rlim_max;
+    }
+    struct rlimit rl;
+    rl.rlim_cur = clamped;
+    rl.rlim_max = clamped;
+    (void)setrlimit(resource, &rl);
+}
+
+/* Async-signal-safe: parses `; wc-hl-rlimit: ...` from SBPL and applies
+ * POSIX setrlimit() caps inside the pre-exec native Mach-O child process. */
+void hl_container_apply_host_exec_rlimits(const char *sbpl) {
+    const char *p = find_rlimit_directive(sbpl);
+    if (!p) return;
+    while (*p && *p != '\n') {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '\n') break;
+        const char *kstart = p;
+        while (*p && *p != '=' && *p != ' ' && *p != '\t' && *p != '\n') p++;
+        size_t klen = (size_t)(p - kstart);
+        if (*p != '=') {
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+            continue;
+        }
+        p++; /* skip '=' */
+        uint64_t val = 0;
+        int any_digit = 0;
+        while (*p >= '0' && *p <= '9') {
+            uint64_t d = (uint64_t)(*p - '0');
+            if (val <= (UINT64_MAX - d) / 10ULL)
+                val = val * 10ULL + d;
+            else
+                val = UINT64_MAX;
+            any_digit = 1;
+            p++;
+        }
+        if (!any_digit) continue;
+        if (klen == 6 && strncmp(kstart, "nofile", 6) == 0) {
+            apply_one_host_rlimit(RLIMIT_NOFILE, val);
+        } else if (klen == 2 && strncmp(kstart, "as", 2) == 0) {
+            apply_one_host_rlimit(RLIMIT_AS, val);
+        } else if (klen == 5 && strncmp(kstart, "nproc", 5) == 0) {
+            apply_one_host_rlimit(RLIMIT_NPROC, val);
+        } else if (klen == 3 && strncmp(kstart, "cpu", 3) == 0) {
+            apply_one_host_rlimit(RLIMIT_CPU, val);
+        } else if (klen == 5 && strncmp(kstart, "fsize", 5) == 0) {
+            apply_one_host_rlimit(RLIMIT_FSIZE, val);
+        } else if (klen == 4 && strncmp(kstart, "core", 4) == 0) {
+            apply_one_host_rlimit(RLIMIT_CORE, val);
+        }
+    }
+}
+
 void hl_container_exit(int wait_status) {
     if (g_active && g_vpid > 0) {
         (void)wc_hl_container_exit(g_vpid, wait_status);
@@ -1184,6 +1264,9 @@ typedef struct {
     int is_sysfs;
     int is_net_sink;
     int is_backlight;
+    int is_rfkill;
+    int rfkill_idx;
+    char rfkill_leaf[16];
     size_t file_size;
     uint64_t ino;
     uid_t uid;
@@ -1461,6 +1544,142 @@ static int64_t drm_sysfs_vfs_open(const char *norm, int linux_flags) {
     return gfd;
 }
 
+/* =========================================================================
+ * Virtual /sys/class/rfkill/rfkill{0,1}/{type,name,soft,hard,state}
+ * Backed by shared persistent JSON state ($WC_RFKILL_STATE_FILE).
+ * ========================================================================= */
+extern int hl_rfkill_sysfs_read(int idx, const char *leaf, char *buf, size_t cap);
+extern int hl_rfkill_sysfs_write(int idx, const char *leaf, const char *data, size_t len);
+
+/* Returns: 0 = not rfkill, 1 = /sys/class/rfkill dir, 2 = rfkill0 dir,
+ * 3 = rfkill1 dir, 10..14 = rfkill0 leaf, 20..24 = rfkill1 leaf. */
+static int rfkill_sysfs_classify_path(const char *norm, int *idx_out, const char **leaf_out) {
+    if (!norm || strncmp(norm, "/sys/class/rfkill", 17) != 0) return 0;
+    const char *rest = norm + 17;
+    if (*rest == '\0') return 1;
+    if (*rest != '/') return 0;
+    rest++;
+    int idx = -1;
+    if (strncmp(rest, "rfkill0", 7) == 0) {
+        idx = 0;
+        rest += 7;
+    } else if (strncmp(rest, "rfkill1", 7) == 0) {
+        idx = 1;
+        rest += 7;
+    } else {
+        return 0;
+    }
+    if (idx_out) *idx_out = idx;
+    if (*rest == '\0') return idx == 0 ? 2 : 3;
+    if (*rest != '/') return 0;
+    rest++;
+    if (leaf_out) *leaf_out = rest;
+    int base = idx == 0 ? 10 : 20;
+    if (strcmp(rest, "type") == 0) return base + 0;
+    if (strcmp(rest, "name") == 0) return base + 1;
+    if (strcmp(rest, "soft") == 0) return base + 2;
+    if (strcmp(rest, "hard") == 0) return base + 3;
+    if (strcmp(rest, "state") == 0) return base + 4;
+    return 0;
+}
+
+static int rfkill_sysfs_vfs_stat(const char *norm, struct stat *st) {
+    int idx = 0;
+    const char *leaf = NULL;
+    int kind = rfkill_sysfs_classify_path(norm, &idx, &leaf);
+    if (kind == 0) return -2;
+    memset(st, 0, sizeof(*st));
+    st->st_dev = (dev_t)3;
+    if (kind <= 3) {
+        st->st_ino = 0x54000000ULL + (uint64_t)kind;
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = (kind == 1) ? 4 : 2;
+        return 0;
+    }
+    char buf[64];
+    int n = hl_rfkill_sysfs_read(idx, leaf, buf, sizeof(buf));
+    if (n < 0) { errno = -n; return -1; }
+    int writable = (strcmp(leaf, "soft") == 0 || strcmp(leaf, "state") == 0);
+    st->st_ino = 0x54000100ULL + (uint64_t)kind;
+    st->st_mode = S_IFREG | (writable ? 0644 : 0444);
+    st->st_size = (off_t)n;
+    st->st_nlink = 1;
+    return 0;
+}
+
+static int64_t rfkill_sysfs_vfs_open(const char *norm, int linux_flags) {
+    int idx = 0;
+    const char *leaf = NULL;
+    int kind = rfkill_sysfs_classify_path(norm, &idx, &leaf);
+    if (kind == 0) return INT64_MIN;
+    const hl_fd_ops_t *cf_ops = get_container_file_ops();
+    if (kind <= 3) {
+        if ((linux_flags & 3) != 0 && !(linux_flags & LINUX_O_PATH))
+            return -LINUX_EISDIR;
+        wc_hl_dir_entry *ents = calloc(8, sizeof(*ents));
+        if (!ents) return -LINUX_ENOMEM;
+        size_t cnt = 0;
+        if (kind == 1) {
+            ents[0].ino = 0x54000002ULL; ents[0].is_dir = 1; snprintf(ents[0].name, sizeof(ents[0].name), "rfkill0");
+            ents[1].ino = 0x54000003ULL; ents[1].is_dir = 1; snprintf(ents[1].name, sizeof(ents[1].name), "rfkill1");
+            cnt = 2;
+        } else {
+            static const char *const names[5] = { "type", "name", "soft", "hard", "state" };
+            uint64_t base = (kind == 2) ? 0x5400010aULL : 0x54000114ULL;
+            for (size_t i = 0; i < 5; i++) {
+                ents[i].ino = base + i;
+                ents[i].is_dir = 0;
+                snprintf(ents[i].name, sizeof(ents[i].name), "%s", names[i]);
+            }
+            cnt = 5;
+        }
+        int host = make_synthetic_fd(NULL, 0);
+        if (host < 0) { free(ents); return linux_errno(); }
+        container_file_t *cf = container_file_alloc();
+        if (!cf) { free(ents); close(host); return -LINUX_ENOMEM; }
+        cf->is_dir = 1;
+        cf->is_sysfs = 1;
+        cf->ino = 0x54000000ULL + (uint64_t)kind;
+        cf->count = cnt;
+        cf->pos = 0;
+        cf->entries = ents;
+        snprintf(cf->path, sizeof(cf->path), "%s", norm);
+        hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+            (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+        if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+        int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+        if (gfd < 0) return -LINUX_EMFILE;
+        fd_table[gfd].linux_flags = linux_flags;
+        return gfd;
+    }
+    if (linux_flags & LINUX_O_DIRECTORY) return -LINUX_ENOTDIR;
+    int writable = (strcmp(leaf, "soft") == 0 || strcmp(leaf, "state") == 0);
+    if (!writable && (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR)))
+        return -LINUX_EACCES;
+    char buf[64];
+    int n = hl_rfkill_sysfs_read(idx, leaf, buf, sizeof(buf));
+    if (n < 0) return n;
+    int host = make_synthetic_fd((const uint8_t *)buf, (size_t)n);
+    if (host < 0) return linux_errno();
+    container_file_t *cf = container_file_alloc();
+    if (!cf) { close(host); return -LINUX_ENOMEM; }
+    cf->is_dir = 0;
+    cf->is_sysfs = 1;
+    cf->is_rfkill = 1;
+    cf->rfkill_idx = idx;
+    snprintf(cf->rfkill_leaf, sizeof(cf->rfkill_leaf), "%s", leaf);
+    cf->file_size = (size_t)n;
+    cf->ino = 0x54000100ULL + (uint64_t)kind;
+    snprintf(cf->path, sizeof(cf->path), "%s", norm);
+    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, cf_ops,
+        (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), cf);
+    if (!of) { container_file_free(cf); close(host); return -LINUX_ENOMEM; }
+    int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
+    if (gfd < 0) return -LINUX_EMFILE;
+    fd_table[gfd].linux_flags = linux_flags;
+    return gfd;
+}
+
 /* Normalize /proc paths: collapse duplicate slashes, strip trailing '/' and '/.'. */
 static int normalize_proc_path(const char *path, char *out, size_t cap) {
     if (!path || path[0] != '/' || cap < 2) return 0;
@@ -1486,12 +1705,18 @@ static int normalize_proc_path(const char *path, char *out, size_t cap) {
     return 1;
 }
 
-/* Parse "/proc/<pid>[/<rest>]" where <pid> is strictly positive digits.
+/* Parse "/proc/<pid>[/<rest>]" (and exact "/proc/self" or "/proc/thread-self"
+ * directory paths) where <pid> is strictly positive digits.
  * Returns 1 on match with *pid_out > 0 and *rest_out pointing to "" or suffix
  * after the slash (without leading '/'). */
 static int parse_proc_pid_path(const char *norm, int32_t *pid_out, const char **rest_out) {
     if (!norm || strncmp(norm, "/proc/", 6) != 0) return 0;
     const char *p = norm + 6;
+    if (strcmp(p, "self") == 0 || strcmp(p, "thread-self") == 0) {
+        *pid_out = (g_active && g_vpid > 0) ? g_vpid : (int32_t)getpid();
+        *rest_out = "";
+        return 1;
+    }
     if (p[0] < '1' || p[0] > '9') return 0;
     char *end = NULL;
     long v = strtol(p, &end, 10);
@@ -1934,6 +2159,21 @@ static int64_t container_file_write(hl_open_file_t *of, int host_fd, guest_t *g,
         }
         return (int64_t)count;
     }
+    if (cf->is_rfkill) {
+        int rc = hl_rfkill_sysfs_write(cf->rfkill_idx, cf->rfkill_leaf,
+                                       (const char *)kbuf, (size_t)count);
+        if (rc < 0) return rc;
+        char updated[64];
+        int n = hl_rfkill_sysfs_read(cf->rfkill_idx, cf->rfkill_leaf, updated, sizeof(updated));
+        if (host_fd >= 0 && n > 0 && (size_t)n < sizeof(updated)) {
+            if (lseek(host_fd, 0, SEEK_SET) == 0 && ftruncate(host_fd, 0) == 0) {
+                (void)write(host_fd, updated, (size_t)n);
+                (void)lseek(host_fd, 0, SEEK_SET);
+                cf->file_size = (size_t)n;
+            }
+        }
+        return (int64_t)count;
+    }
     if (cf->is_cgroup) {
         int32_t kill_pids[64];
         size_t kill_count = 0;
@@ -1969,7 +2209,8 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
             if (cwd[0] == '/' &&
                 join_normalize_guest_path(cwd, rel_path, candidate, sizeof(candidate)) &&
                 (backlight_classify_path(candidate) != 0 ||
-                 drm_sysfs_classify_path(candidate) != 0)) {
+                 drm_sysfs_classify_path(candidate) != 0 ||
+                 rfkill_sysfs_classify_path(candidate, NULL, NULL) != 0)) {
                 if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
                     return 1;
                 }
@@ -2009,7 +2250,8 @@ int hl_container_resolve_dirfd(int dirfd, const char *rel_path, char *out_path, 
             hl_vfs_host_to_guest(hpath, base_gpath, sizeof(base_gpath)) == 0 &&
             join_normalize_guest_path(base_gpath, rel_path, candidate, sizeof(candidate)) &&
             (backlight_classify_path(candidate) != 0 ||
-             drm_sysfs_classify_path(candidate) != 0)) {
+             drm_sysfs_classify_path(candidate) != 0 ||
+             rfkill_sysfs_classify_path(candidate, NULL, NULL) != 0)) {
             if ((size_t)snprintf(out_path, out_cap, "%s", candidate) < out_cap) {
                 hit = 1;
             }
@@ -2081,6 +2323,10 @@ int hl_container_stat(const char *path, struct stat *st) {
     {
         int drc = drm_sysfs_vfs_stat(norm, st);
         if (drc != -2) return drc;
+    }
+    {
+        int rrc = rfkill_sysfs_vfs_stat(norm, st);
+        if (rrc != -2) return rrc;
     }
     {
         int nrc = net_vfs_stat(norm, st);
@@ -2837,6 +3083,10 @@ int64_t hl_container_open(const char *path, int linux_flags) {
     {
         int64_t drm_fd = drm_sysfs_vfs_open(norm, linux_flags);
         if (drm_fd != INT64_MIN) return drm_fd;
+    }
+    {
+        int64_t rf_fd = rfkill_sysfs_vfs_open(norm, linux_flags);
+        if (rf_fd != INT64_MIN) return rf_fd;
     }
     {
         int64_t net_fd = net_vfs_open(norm, linux_flags);
@@ -8655,6 +8905,12 @@ int64_t hl_container_pidfd_open(int64_t pid, uint32_t flags) {
     if (pid <= 0) return -LINUX_EINVAL;
     /* Accept PIDFD_NONBLOCK (0x800) and PIDFD_THREAD (0x80). */
     if (flags & ~(uint32_t)(0x800U | 0x80U)) return -LINUX_EINVAL;
+    int64_t our_pid = proc_get_pid();
+    if (pid != our_pid) {
+        int alive = ((flags & 0x80U) && thread_tid_alive(pid));
+        if (!alive && proc_signal_child(pid, 0) < 0)
+            return -LINUX_ESRCH;
+    }
     int gfd = pidfd_install_for_pid(pid, flags, 1, NULL);
     return gfd < 0 ? linux_errno() : gfd;
 }

@@ -66,11 +66,245 @@ pub struct LinuxTimespec {
 impl LinuxTimespec {
     pub const SIZE: usize = 16;
 
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            tv_sec: i64::from_le_bytes(b[0..8].try_into().unwrap()),
+            tv_nsec: i64::from_le_bytes(b[8..16].try_into().unwrap()),
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut out = [0u8; Self::SIZE];
         out[0..8].copy_from_slice(&self.tv_sec.to_le_bytes());
         out[8..16].copy_from_slice(&self.tv_nsec.to_le_bytes());
         out
+    }
+}
+
+/// Linux `struct itimerspec` (32 bytes: `it_interval` + `it_value`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxItimerspec {
+    pub it_interval: LinuxTimespec,
+    pub it_value: LinuxTimespec,
+}
+
+impl LinuxItimerspec {
+    pub const SIZE: usize = 32;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            it_interval: LinuxTimespec::from_bytes(b[0..16].try_into().unwrap()),
+            it_value: LinuxTimespec::from_bytes(b[16..32].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..16].copy_from_slice(&self.it_interval.to_bytes());
+        out[16..32].copy_from_slice(&self.it_value.to_bytes());
+        out
+    }
+}
+
+/// Linux `struct pollfd` (8 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxPollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+impl LinuxPollFd {
+    pub const SIZE: usize = 8;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            fd: i32::from_le_bytes(b[0..4].try_into().unwrap()),
+            events: i16::from_le_bytes(b[4..6].try_into().unwrap()),
+            revents: i16::from_le_bytes(b[6..8].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.fd.to_le_bytes());
+        out[4..6].copy_from_slice(&self.events.to_le_bytes());
+        out[6..8].copy_from_slice(&self.revents.to_le_bytes());
+        out
+    }
+}
+
+/// Linux x86_64 packed `struct epoll_event` (12 bytes: `events: u32`, `data: u64`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxEpollEvent {
+    pub events: u32,
+    pub data: u64,
+}
+
+impl LinuxEpollEvent {
+    pub const SIZE: usize = 12;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            events: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            data: u64::from_le_bytes(b[4..12].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.events.to_le_bytes());
+        out[4..12].copy_from_slice(&self.data.to_le_bytes());
+        out
+    }
+}
+
+/// Linux x86_64 `struct kernel_sigaction` (32 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxSigAction {
+    pub sa_handler: u64,
+    pub sa_flags: u64,
+    pub sa_restorer: u64,
+    pub sa_mask: u64,
+}
+
+impl LinuxSigAction {
+    pub const SIZE: usize = 32;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            sa_handler: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            sa_flags: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            sa_restorer: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            sa_mask: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.sa_handler.to_le_bytes());
+        out[8..16].copy_from_slice(&self.sa_flags.to_le_bytes());
+        out[16..24].copy_from_slice(&self.sa_restorer.to_le_bytes());
+        out[24..32].copy_from_slice(&self.sa_mask.to_le_bytes());
+        out
+    }
+}
+
+/// Linux x86_64 `siginfo_t` (128 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxSigInfo {
+    pub si_signo: i32,
+    pub si_errno: i32,
+    pub si_code: i32,
+    pub si_pid: i32,
+    pub si_uid: u32,
+}
+
+impl LinuxSigInfo {
+    pub const SIZE: usize = 128;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.si_signo.to_le_bytes());
+        out[4..8].copy_from_slice(&self.si_errno.to_le_bytes());
+        out[8..12].copy_from_slice(&self.si_code.to_le_bytes());
+        // 12..16: x86_64 padding before _sifields union
+        out[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
+        out[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
+        out
+    }
+}
+
+/// Linux `struct signalfd_siginfo` (128 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxSignalfdSiginfo {
+    pub ssi_signo: u32,
+    pub ssi_errno: i32,
+    pub ssi_code: i32,
+    pub ssi_pid: u32,
+    pub ssi_uid: u32,
+}
+
+impl LinuxSignalfdSiginfo {
+    pub const SIZE: usize = 128;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.ssi_signo.to_le_bytes());
+        out[4..8].copy_from_slice(&self.ssi_errno.to_le_bytes());
+        out[8..12].copy_from_slice(&self.ssi_code.to_le_bytes());
+        out[12..16].copy_from_slice(&self.ssi_pid.to_le_bytes());
+        out[16..20].copy_from_slice(&self.ssi_uid.to_le_bytes());
+        out
+    }
+}
+
+/// Linux x86_64 `struct ucontext` (304 bytes matching `arch/x86/include/uapi/asm/ucontext.h`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxUcontextX86_64 {
+    pub regs: GuestRegs,
+    pub oldmask: u64,
+}
+
+impl LinuxUcontextX86_64 {
+    pub const SIZE: usize = 304;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        // uc_flags (0..8), uc_link (8..16), uc_stack (16..40) = 0
+        // uc_mcontext (sigcontext) at offset 40:
+        b[40..48].copy_from_slice(&self.regs.r8.to_le_bytes());
+        b[48..56].copy_from_slice(&self.regs.r9.to_le_bytes());
+        b[56..64].copy_from_slice(&self.regs.r10.to_le_bytes());
+        b[64..72].copy_from_slice(&self.regs.r11.to_le_bytes());
+        b[72..80].copy_from_slice(&self.regs.r12.to_le_bytes());
+        b[80..88].copy_from_slice(&self.regs.r13.to_le_bytes());
+        b[88..96].copy_from_slice(&self.regs.r14.to_le_bytes());
+        b[96..104].copy_from_slice(&self.regs.r15.to_le_bytes());
+        b[104..112].copy_from_slice(&self.regs.rdi.to_le_bytes());
+        b[112..120].copy_from_slice(&self.regs.rsi.to_le_bytes());
+        b[120..128].copy_from_slice(&self.regs.rbp.to_le_bytes());
+        b[128..136].copy_from_slice(&self.regs.rbx.to_le_bytes());
+        b[136..144].copy_from_slice(&self.regs.rdx.to_le_bytes());
+        b[144..152].copy_from_slice(&self.regs.rax.to_le_bytes());
+        b[152..160].copy_from_slice(&self.regs.rcx.to_le_bytes());
+        b[160..168].copy_from_slice(&self.regs.rsp.to_le_bytes());
+        b[168..176].copy_from_slice(&self.regs.rip.to_le_bytes());
+        b[176..184].copy_from_slice(&self.regs.rflags.to_le_bytes());
+        // cs=0x2b, gs=0, fs=0, ss=0x23
+        b[184..186].copy_from_slice(&0x002Bu16.to_le_bytes());
+        b[190..192].copy_from_slice(&0x0023u16.to_le_bytes());
+        // oldmask at 208..216
+        b[208..216].copy_from_slice(&self.oldmask.to_le_bytes());
+        // uc_sigmask at 296..304
+        b[296..304].copy_from_slice(&self.oldmask.to_le_bytes());
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let regs = GuestRegs {
+            r8: u64_at(40),
+            r9: u64_at(48),
+            r10: u64_at(56),
+            r11: u64_at(64),
+            r12: u64_at(72),
+            r13: u64_at(80),
+            r14: u64_at(88),
+            r15: u64_at(96),
+            rdi: u64_at(104),
+            rsi: u64_at(112),
+            rbp: u64_at(120),
+            rbx: u64_at(128),
+            rdx: u64_at(136),
+            rax: u64_at(144),
+            rcx: u64_at(152),
+            rsp: u64_at(160),
+            rip: u64_at(168),
+            rflags: u64_at(176),
+        };
+        let oldmask = u64_at(296);
+        Self { regs, oldmask }
     }
 }
 

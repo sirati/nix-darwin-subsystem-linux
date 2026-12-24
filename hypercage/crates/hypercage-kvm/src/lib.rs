@@ -4,8 +4,8 @@
 //!
 //! Runs unmodified Linux user-space ELFs natively in hardware Ring 3 with ZERO
 //! guest kernel code, 4-level W^X page tables, optional `KVM_MEM_READONLY`
-//! shared mappings, and a ~40-byte `global_asm!` Ring-0 `SYSCALL`/`SYSRETQ`
-//! trap stub.
+//! shared mappings, multi-vCPU support (`KVM_CREATE_VCPU` per guest thread),
+//! and a ~40-byte `global_asm!` Ring-0 `SYSCALL`/`SYSRETQ`/`IRETQ` trap stub.
 
 pub mod kvm_sys;
 pub mod page_tables;
@@ -15,9 +15,10 @@ pub mod trampoline;
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use hypercage_abi::hypervisor::{Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu, VcpuRegs};
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms, SharedGuestMemory};
 use hypercage_abi::structs::GuestRegs;
 use hypercage_abi::vdso::{VvarData, VVAR_FLAG_TSC_VALID};
@@ -35,8 +36,8 @@ use crate::kvm_sys::{
     O_RDWR, PROT_READ, PROT_WRITE,
 };
 use crate::page_tables::{
-    write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, RO_SHARED_GPA,
-    TRAMPOLINE_GPA, TSS_GPA, USER_MIN_ADDR,
+    write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, RING0_STACK_BOTTOM,
+    RO_SHARED_GPA, TRAMPOLINE_GPA, TSS_GPA, USER_MIN_ADDR,
 };
 use crate::trampoline::{
     trampoline_image, PORT_FAULT_DE, PORT_FAULT_DF, PORT_FAULT_GP, PORT_FAULT_OTHER, PORT_FAULT_PF,
@@ -126,6 +127,12 @@ struct MmapRegion {
     len: usize,
 }
 
+// SAFETY: `MmapRegion` owns an anonymous or KVM `mmap` allocation exclusively; transferring
+// ownership between threads (or sharing read-only `ro_shared` across threads) is sound.
+unsafe impl Send for MmapRegion {}
+// SAFETY: Shared references only read immutable regions (e.g. `ro_shared`).
+unsafe impl Sync for MmapRegion {}
+
 impl MmapRegion {
     fn alloc_anon(len: usize) -> Result<Self, KvmError> {
         // SAFETY: `mmap` with `MAP_PRIVATE | MAP_ANONYMOUS` and `fd = -1` allocates
@@ -211,8 +218,9 @@ impl Drop for OwnedFd {
 }
 
 /// Thread-safe handle to KVM guest physical RAM (`slot 0`), enabling zero-VM-exit
-/// concurrent `io_uring` `SQPOLL` polling and async worker completion over `[USER_MIN_ADDR, len)`
-/// while keeping supervisor memory `[0, USER_MIN_ADDR)` strictly disjoint.
+/// concurrent `io_uring` `SQPOLL` polling, multi-vCPU shared memory, and async worker
+/// completion over `[USER_MIN_ADDR, len)` while keeping supervisor memory `[0, USER_MIN_ADDR)`
+/// strictly serialized under `KvmVmShared::pt_state`.
 struct SharedKvmRam {
     region: MmapRegion,
 }
@@ -220,9 +228,9 @@ struct SharedKvmRam {
 // SAFETY: `SharedKvmRam` owns an anonymous `MAP_PRIVATE` mmap region kept alive by `Arc`.
 // Concurrent cross-thread accesses are strictly restricted to `[USER_MIN_ADDR, region.len)`
 // through atomic operations (`AtomicU8` / `AtomicU32`), while `[0, USER_MIN_ADDR)` is only
-// accessed exclusively by `&mut KvmVm`.
+// accessed while holding `KvmVmShared::pt_state` mutex.
 unsafe impl Send for SharedKvmRam {}
-// SAFETY: See `Send` invariant above; all shared accesses to `[USER_MIN_ADDR, len)` use atomics.
+// SAFETY: See `Send` invariant above.
 unsafe impl Sync for SharedKvmRam {}
 
 impl SharedKvmRam {
@@ -233,7 +241,8 @@ impl SharedKvmRam {
     /// Run `f` with an exclusive mutable slice of supervisor-only memory `[0, USER_MIN_ADDR)`.
     ///
     /// # Safety
-    /// Caller must hold `&mut KvmVm` so no other thread concurrently accesses `[0, USER_MIN_ADDR)`.
+    /// Caller MUST hold `KvmVmShared::pt_state` mutex so no other thread concurrently
+    /// accesses `[0, USER_MIN_ADDR)`.
     unsafe fn with_supervisor_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
         let n = (USER_MIN_ADDR as usize).min(self.region.len);
         // SAFETY: `region.ptr` is valid for `region.len >= n` bytes, and `[0, USER_MIN_ADDR)`
@@ -243,10 +252,12 @@ impl SharedKvmRam {
     }
 
     /// Shared read-only view of supervisor-only memory `[0, USER_MIN_ADDR)`.
-    fn supervisor_slice(&self) -> &[u8] {
+    ///
+    /// # Safety
+    /// Caller MUST hold `KvmVmShared::pt_state` mutex.
+    unsafe fn supervisor_slice(&self) -> &[u8] {
         let n = (USER_MIN_ADDR as usize).min(self.region.len);
-        // SAFETY: `region.ptr` is valid for `region.len >= n` bytes and `[0, USER_MIN_ADDR)` is
-        // only mutated via `&mut KvmVm`.
+        // SAFETY: `region.ptr` is valid for `region.len >= n` bytes and serialized by `pt_state`.
         unsafe { std::slice::from_raw_parts(self.region.ptr, n) }
     }
 
@@ -293,7 +304,9 @@ impl SharedKvmRam {
         if clamped_start >= clamped_end {
             return;
         }
-        if let Ok(slice) = self.user_atomic_bytes(clamped_start, (clamped_end - clamped_start) as usize) {
+        if let Ok(slice) =
+            self.user_atomic_bytes(clamped_start, (clamped_end - clamped_start) as usize)
+        {
             for b in slice {
                 b.store(0, Ordering::Relaxed);
             }
@@ -356,128 +369,39 @@ impl SharedGuestMemory for SharedKvmRam {
     }
 }
 
-/// Live x86_64 `/dev/kvm` micro-VM running Ring-3 user code with zero guest kernel.
+struct PageTableState {
+    pt: PageTableManager,
+    mapped_user_ranges: Vec<(u64, u64)>,
+}
+
+/// Shared VM-level KVM resources held via `Arc` by every `KvmVcpu` thread.
 ///
 /// Field declaration order guarantees safe teardown:
-/// `vcpu_run` unmaps before `vcpu_fd` closes, `vcpu_fd` closes before `_vm_fd`,
-/// `_vm_fd` closes before guest `ram`/`ro_shared` unmap, and `_kvm_fd` closes last.
-pub struct KvmVm {
-    vcpu_run: MmapRegion,
-    vcpu_fd: OwnedFd,
-    _vm_fd: OwnedFd,
+/// All `KvmVcpu`s drop their `vcpu_run` and `vcpu_fd` before `Arc<KvmVmShared>` drops;
+/// then `vm_fd` closes before `ram`/`ro_shared` unmap, and `kvm_fd` closes last.
+struct KvmVmShared {
+    vm_fd: OwnedFd,
     ram: Arc<SharedKvmRam>,
     ro_shared: Option<MmapRegion>,
     _kvm_fd: OwnedFd,
-    pt: PageTableManager,
-    sregs: KvmSregs,
-    last_regs: KvmRegs,
-    sregs_dirty: bool,
+    pt_state: Mutex<PageTableState>,
+    pt_generation: AtomicU64,
+    pml4_gpa: u64,
+    vcpu_mmap_size: usize,
     sync_regs_enabled: bool,
-    mapped_user_ranges: Vec<(u64, u64)>,
     entry_trampoline_gpa: u64,
+    iret_trampoline_gpa: u64,
+    lstar: u64,
+    cpuid: Option<KvmCpuid2Fixed<128>>,
+    next_vcpu_id: AtomicU32,
 }
 
-impl KvmVm {
-    /// Open `/dev/kvm`, create a 1-vCPU VM, build supervisor/user 4-level page tables,
-    /// install the Ring-0 `SYSCALL`/`SYSRETQ` trampoline, and configure long mode.
-    pub fn new(config: KvmConfig) -> Result<Self, KvmError> {
-        if config.ram_size < 8 * 1024 * 1024 || (config.ram_size & 0xFFF) != 0 {
-            return Err(KvmError::InvalidConfig(
-                "ram_size must be page-aligned and >= 8 MiB",
-            ));
-        }
-        if config.ram_size > RO_SHARED_GPA {
-            return Err(KvmError::InvalidConfig(
-                "ram_size must be <= 256 MiB (below RO_SHARED_GPA)",
-            ));
-        }
+impl KvmVmShared {
+    fn create_vcpu(self: &Arc<Self>) -> Result<KvmVcpu, KvmError> {
+        let vcpu_id = self.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
 
-        let dev_kvm = CString::new("/dev/kvm").unwrap();
-        // SAFETY: `dev_kvm` is a NUL-terminated path literal.
-        let kvm_raw = unsafe { open(dev_kvm.as_ptr(), O_RDWR | O_CLOEXEC) };
-        if kvm_raw < 0 {
-            return Err(KvmError::OpenKvmFailed(last_errno()));
-        }
-        let kvm_fd = OwnedFd(kvm_raw);
-
-        // SAFETY: `KVM_GET_API_VERSION` takes no pointer arguments.
-        let api = unsafe { ioctl(kvm_fd.0, KVM_GET_API_VERSION, 0u64) };
-        if api != KVM_API_VERSION {
-            return Err(KvmError::UnsupportedApiVersion(api));
-        }
-
-        // Check if host KVM supports KVM_SYNC_X86_REGS so hot syscalls avoid
-        // KVM_GET_REGS + KVM_SET_REGS ioctls (1 ioctl per syscall instead of 3).
-        // SAFETY: `KVM_CHECK_EXTENSION` takes only a scalar capability ID.
-        let sync_caps = unsafe { ioctl(kvm_fd.0, KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS) };
-        let sync_regs_enabled = sync_caps > 0 && ((sync_caps as u64) & KVM_SYNC_X86_REGS) != 0;
-
-        // SAFETY: `KVM_CREATE_VM` creates a new VM fd from a valid `/dev/kvm` fd.
-        let vm_raw = unsafe { ioctl(kvm_fd.0, KVM_CREATE_VM, 0u64) };
-        if vm_raw < 0 {
-            return Err(KvmError::IoctlFailed {
-                op: "KVM_CREATE_VM",
-                errno: last_errno(),
-            });
-        }
-        let vm_fd = OwnedFd(vm_raw);
-
-        let mut ram = MmapRegion::alloc_anon(config.ram_size as usize)?;
-        let mem_slot0 = KvmUserspaceMemoryRegion {
-            slot: 0,
-            flags: 0,
-            guest_phys_addr: 0,
-            memory_size: config.ram_size,
-            userspace_addr: ram.ptr as u64,
-        };
-        // SAFETY: `KvmVm` field drop order closes `_vm_fd` before unmapping `ram`,
-        // so the registered userspace memory region stays valid for the VM's entire lifetime.
-        let rc = unsafe {
-            ioctl(
-                vm_fd.0,
-                KVM_SET_USER_MEMORY_REGION,
-                &mem_slot0 as *const KvmUserspaceMemoryRegion,
-            )
-        };
-        if rc < 0 {
-            return Err(KvmError::IoctlFailed {
-                op: "KVM_SET_USER_MEMORY_REGION(slot0)",
-                errno: last_errno(),
-            });
-        }
-
-        // Optional Slot 1: `KVM_MEM_READONLY` shared read-only region at 0x1000_0000.
-        let ro_shared = if let Some(ref data) = config.ro_shared_region {
-            let region = MmapRegion::alloc_readonly_copy(data)?;
-            let mem_slot1 = KvmUserspaceMemoryRegion {
-                slot: 1,
-                flags: KVM_MEM_READONLY,
-                guest_phys_addr: RO_SHARED_GPA,
-                memory_size: region.len as u64,
-                userspace_addr: region.ptr as u64,
-            };
-            // SAFETY: `region` is registered as `KVM_MEM_READONLY` and dropped after `_vm_fd`.
-            let rc = unsafe {
-                ioctl(
-                    vm_fd.0,
-                    KVM_SET_USER_MEMORY_REGION,
-                    &mem_slot1 as *const KvmUserspaceMemoryRegion,
-                )
-            };
-            if rc < 0 {
-                return Err(KvmError::IoctlFailed {
-                    op: "KVM_SET_USER_MEMORY_REGION(slot1_ro)",
-                    errno: last_errno(),
-                });
-            }
-            Some(region)
-        } else {
-            None
-        };
-
-        // Create vCPU 0 and map its `kvm_run` shared page.
-        // SAFETY: `KVM_CREATE_VCPU` creates vCPU 0 on a valid VM fd.
-        let vcpu_raw = unsafe { ioctl(vm_fd.0, KVM_CREATE_VCPU, 0u64) };
+        // SAFETY: `KVM_CREATE_VCPU` creates a new vCPU with unique `vcpu_id` on a live VM fd.
+        let vcpu_raw = unsafe { ioctl(self.vm_fd.0, KVM_CREATE_VCPU, u64::from(vcpu_id)) };
         if vcpu_raw < 0 {
             return Err(KvmError::IoctlFailed {
                 op: "KVM_CREATE_VCPU",
@@ -485,42 +409,18 @@ impl KvmVm {
             });
         }
         let vcpu_fd = OwnedFd(vcpu_raw);
+        let vcpu_run = MmapRegion::map_vcpu_run(vcpu_fd.0, self.vcpu_mmap_size)?;
 
-        // SAFETY: `KVM_GET_VCPU_MMAP_SIZE` takes no pointer arguments.
-        let mmap_size = unsafe { ioctl(kvm_fd.0, KVM_GET_VCPU_MMAP_SIZE, 0u64) };
-        if mmap_size <= 0 {
-            return Err(KvmError::IoctlFailed {
-                op: "KVM_GET_VCPU_MMAP_SIZE",
-                errno: last_errno(),
-            });
-        }
-        let vcpu_run = MmapRegion::map_vcpu_run(vcpu_fd.0, mmap_size as usize)?;
-
-        // Configure host-supported CPUID so SYSCALL/SYSRET, NX, LM, and SSE work cleanly.
-        let mut cpuid = KvmCpuid2Fixed::<128> {
-            nent: 128,
-            padding: 0,
-            entries: [kvm_sys::KvmCpuidEntry2::default(); 128],
-        };
-        // SAFETY: `cpuid` has space for 128 entries matching `cpuid.nent`.
-        let rc = unsafe {
-            ioctl(
-                kvm_fd.0,
-                KVM_GET_SUPPORTED_CPUID,
-                &mut cpuid as *mut KvmCpuid2Fixed<128>,
-            )
-        };
-        if rc == 0 {
-            sanitize_cpuid(&mut cpuid);
+        if let Some(ref cpuid) = self.cpuid {
             // SAFETY: `cpuid.nent` was populated by `KVM_GET_SUPPORTED_CPUID` (<= 128).
-            let rc2 = unsafe {
+            let rc = unsafe {
                 ioctl(
                     vcpu_fd.0,
                     KVM_SET_CPUID2,
-                    &cpuid as *const KvmCpuid2Fixed<128>,
+                    cpuid as *const KvmCpuid2Fixed<128>,
                 )
             };
-            if rc2 < 0 {
+            if rc < 0 {
                 return Err(KvmError::IoctlFailed {
                     op: "KVM_SET_CPUID2",
                     errno: last_errno(),
@@ -528,29 +428,6 @@ impl KvmVm {
             }
         }
 
-        // Write Ring-0 trampoline, GDT, TSS64, IDT, and supervisor page tables.
-        let (tramp_bytes, tramp_layout) = trampoline_image();
-        assert!(tramp_bytes.len() <= PAGE_SIZE as usize);
-        let tramp_off = TRAMPOLINE_GPA as usize;
-        ram.as_mut_slice()[tramp_off..tramp_off + tramp_bytes.len()].copy_from_slice(tramp_bytes);
-        write_descriptor_tables(ram.as_mut_slice(), &tramp_layout)?;
-        let mut pt = PageTableManager::init(ram.as_mut_slice())?;
-
-        // If a `KVM_MEM_READONLY` shared region is present, map it user-readable RO+NX.
-        if let Some(ref ro) = ro_shared {
-            let mut off = 0u64;
-            while off < ro.len as u64 {
-                pt.map_page(
-                    ram.as_mut_slice(),
-                    RO_SHARED_GPA + off,
-                    RO_SHARED_GPA + off,
-                    PagePerms::USER_RO,
-                )?;
-                off += PAGE_SIZE;
-            }
-        }
-
-        // Configure 64-bit long mode `sregs`.
         let mut sregs = KvmSregs::default();
         // SAFETY: `KVM_GET_SREGS` populates `sregs` from a valid vCPU fd.
         let rc = unsafe { ioctl(vcpu_fd.0, KVM_GET_SREGS, &mut sregs as *mut KvmSregs) };
@@ -565,12 +442,12 @@ impl KvmVm {
             base: 0,
             limit: 0xFFFF_FFFF,
             selector: 0x08,
-            type_: 0xB, // Execute/Read, Accessed
+            type_: 0xB,
             present: 1,
             dpl: 0,
             db: 0,
             s: 1,
-            l: 1, // 64-bit mode
+            l: 1,
             g: 1,
             avl: 0,
             unusable: 0,
@@ -580,7 +457,7 @@ impl KvmVm {
             base: 0,
             limit: 0xFFFF_FFFF,
             selector: 0x10,
-            type_: 0x3, // Read/Write, Accessed
+            type_: 0x3,
             present: 1,
             dpl: 0,
             db: 1,
@@ -600,7 +477,7 @@ impl KvmVm {
             base: TSS_GPA,
             limit: 103,
             selector: 0x30,
-            type_: 0xB, // Busy 64-bit TSS
+            type_: 0xB,
             present: 1,
             dpl: 0,
             db: 0,
@@ -625,13 +502,10 @@ impl KvmVm {
             limit: 4095,
             padding: [0; 3],
         };
-        sregs.cr3 = pt.pml4_gpa;
-        // CR0: PE | MP | ET | NE | WP | PG
-        sregs.cr0 = 0x8001_0033;
-        // CR4: PAE | OSFXSR | OSXMMEXCPT (enables SSE/XMM instructions in Ring 3)
-        sregs.cr4 = 0x0620;
-        // EFER: SCE | LME | LMA | NXE
-        sregs.efer = 0x0D01;
+        sregs.cr3 = self.pml4_gpa;
+        sregs.cr0 = 0x8001_0033; // PE | MP | ET | NE | WP | PG
+        sregs.cr4 = 0x0620; // PAE | OSFXSR | OSXMMEXCPT
+        sregs.efer = 0x0D01; // SCE | LME | LMA | NXE
 
         // SAFETY: `sregs` is a valid long-mode x86_64 configuration.
         let rc = unsafe { ioctl(vcpu_fd.0, KVM_SET_SREGS, &sregs as *const KvmSregs) };
@@ -642,12 +516,8 @@ impl KvmVm {
             });
         }
 
-        // Program SYSCALL/SYSRET MSRs:
-        // STAR[47:32] = 0x0008 -> SYSCALL CS=0x08, SS=0x10
-        // STAR[63:48] = 0x001B -> SYSRETQ SS=0x23, CS=0x2B (Ring 3)
         let star: u64 = (0x001Bu64 << 48) | (0x0008u64 << 32);
-        let lstar: u64 = TRAMPOLINE_GPA + tramp_layout.syscall_handler_off;
-        let fmask: u64 = 0x0000_0000_0000_0700; // Clear TF, IF, DF on syscall entry
+        let fmask: u64 = 0x0000_0000_0000_0700;
         let msrs = KvmMsrsFixed {
             nmsrs: 5,
             pad: 0,
@@ -665,12 +535,12 @@ impl KvmVm {
                 KvmMsrEntry {
                     index: MSR_LSTAR,
                     reserved: 0,
-                    data: lstar,
+                    data: self.lstar,
                 },
                 KvmMsrEntry {
                     index: MSR_CSTAR,
                     reserved: 0,
-                    data: lstar,
+                    data: self.lstar,
                 },
                 KvmMsrEntry {
                     index: MSR_FMASK,
@@ -688,81 +558,71 @@ impl KvmVm {
             });
         }
 
-        Ok(Self {
+        let seen_pt_generation = self.pt_generation.load(Ordering::Acquire);
+        Ok(KvmVcpu {
             vcpu_run,
             vcpu_fd,
-            _vm_fd: vm_fd,
-            ram: Arc::new(SharedKvmRam { region: ram }),
-            ro_shared,
-            _kvm_fd: kvm_fd,
-            pt,
+            shared: Arc::clone(self),
+            vcpu_id,
             sregs,
             last_regs: KvmRegs::default(),
             sregs_dirty: false,
-            sync_regs_enabled,
-            mapped_user_ranges: Vec::new(),
-            entry_trampoline_gpa: TRAMPOLINE_GPA + tramp_layout.entry_to_ring3_off,
+            seen_pt_generation,
         })
     }
+}
 
-    /// Returns true if `KVM_SYNC_X86_REGS` fast-path is active (1 ioctl per syscall).
+/// Single hardware KVM vCPU bound 1:1 to a host OS thread, sharing guest RAM and
+/// 4-level W^X page tables with peer vCPUs inside the same `KvmVm`.
+///
+/// Field declaration order ensures `vcpu_run` unmaps before `vcpu_fd` closes,
+/// and `vcpu_fd` closes before `shared` (`vm_fd` + guest RAM) drops.
+pub struct KvmVcpu {
+    vcpu_run: MmapRegion,
+    vcpu_fd: OwnedFd,
+    shared: Arc<KvmVmShared>,
+    vcpu_id: u32,
+    sregs: KvmSregs,
+    last_regs: KvmRegs,
+    sregs_dirty: bool,
+    seen_pt_generation: u64,
+}
+
+// SAFETY: `KvmVcpu` owns its `vcpu_run` and `vcpu_fd` exclusively and shares `KvmVmShared`
+// via `Arc`. Moving a `KvmVcpu` to a dedicated host `std::thread` for 1:1 execution is sound.
+unsafe impl Send for KvmVcpu {}
+
+impl KvmVcpu {
+    pub fn vcpu_id(&self) -> u32 {
+        self.vcpu_id
+    }
+
     pub fn sync_regs_enabled(&self) -> bool {
-        self.sync_regs_enabled
+        self.shared.sync_regs_enabled
     }
 
-    /// Reset user virtual memory and vCPU execution state in place for warm VM reuse
-    /// without destroying or recreating the KVM VM/vCPU or re-faulting host EPT pages.
-    pub fn reset(&mut self) -> Result<(), KvmError> {
-        let ranges = std::mem::take(&mut self.mapped_user_ranges);
-        let ram_len = self.ram.len() as u64;
-        // SAFETY: `&mut self` grants exclusive access to supervisor page-table RAM `[0, USER_MIN_ADDR)`.
-        unsafe {
-            self.ram.with_supervisor_mut(|sup| -> Result<(), KvmError> {
-                for (start, len) in ranges {
-                    let end = start.saturating_add(len).min(ram_len);
-                    let mut cur = start;
-                    while cur < end {
-                        self.pt.unmap_page(sup, cur)?;
-                        cur += PAGE_SIZE;
-                    }
-                    self.ram.zero_user_range(start, end);
-                }
-                Ok(())
-            })?;
-        }
-        self.sregs.fs.base = 0;
-        self.sregs.cr2 = 0;
-        self.sregs_dirty = true;
-        self.last_regs = KvmRegs::default();
-        // SAFETY: `self.vcpu_run.ptr` points to the exclusively owned `KvmRun` mapping.
-        unsafe {
-            let run = &mut *(self.vcpu_run.ptr as *mut KvmRun);
-            run.kvm_dirty_regs = 0;
-            run.kvm_valid_regs = if self.sync_regs_enabled {
-                KVM_SYNC_X86_REGS
-            } else {
-                0
-            };
-        }
-        Ok(())
+    /// Spawn a peer hardware vCPU inside the same KVM VM sharing guest RAM and page tables.
+    pub fn spawn_vcpu(&self) -> Result<KvmVcpu, KvmError> {
+        self.shared.create_vcpu()
     }
 
-    /// Return the base guest virtual address of the optional `KVM_MEM_READONLY` region.
     pub fn ro_shared_addr(&self) -> Option<(u64, u64)> {
-        self.ro_shared
+        self.shared
+            .ro_shared
             .as_ref()
             .map(|r| (RO_SHARED_GPA, r.len as u64))
     }
 
-    /// Return a copy of the optional `KVM_MEM_READONLY` region bytes (for `fork()` child setup).
     pub fn ro_shared_copy(&self) -> Option<Vec<u8>> {
-        self.ro_shared.as_ref().map(|r| r.as_slice().to_vec())
+        self.shared
+            .ro_shared
+            .as_ref()
+            .map(|r| r.as_slice().to_vec())
     }
 
-    /// Query the vCPU's TSC frequency in kHz via `KVM_GET_TSC_KHZ`, falling back to
-    /// host `clock_gettime(CLOCK_MONOTONIC)` + `rdtsc` calibration if unavailable.
+    /// Query the vCPU's TSC frequency in kHz via `KVM_GET_TSC_KHZ`.
     pub fn tsc_khz(&self) -> u64 {
-        // SAFETY: `KVM_GET_TSC_KHZ` takes no pointer arguments and returns kHz (>0) on success.
+        // SAFETY: `KVM_GET_TSC_KHZ` takes no pointer arguments.
         let khz = unsafe { ioctl(self.vcpu_fd.0, KVM_GET_TSC_KHZ, 0u64) };
         if khz > 0 {
             return khz as u64;
@@ -790,8 +650,7 @@ impl KvmVm {
         }
     }
 
-    /// Populate the Ring-3 read-only `vvar` page at `vvar_addr` with calibrated
-    /// monotonic/realtime bases, initial guest `rdtsc`, `tsc_mult`/`tsc_shift`, `pid`, and `tid`.
+    /// Populate the Ring-3 read-only `vvar` page at `vvar_addr`.
     pub fn populate_vvar(
         &mut self,
         vvar_addr: u64,
@@ -810,7 +669,7 @@ impl KvmVm {
             seq: 0,
             pid,
             tid,
-            cpu_id: 0,
+            cpu_id: self.vcpu_id,
             node_id: 0,
             tsc_shift,
             tsc_mult,
@@ -826,13 +685,56 @@ impl KvmVm {
         Ok(vvar)
     }
 
-    /// Snapshot all currently mapped user virtual pages, their live page-table permissions,
-    /// and `FS.base` so a forked child host process can reconstruct an identical KVM VM.
+    /// Reset user virtual memory and vCPU execution state in place for warm VM reuse.
+    pub fn reset(&mut self) -> Result<(), KvmError> {
+        let ram_len = self.shared.ram.len() as u64;
+        {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            let ranges = std::mem::take(&mut st.mapped_user_ranges);
+            // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM access.
+            unsafe {
+                self.shared
+                    .ram
+                    .with_supervisor_mut(|sup| -> Result<(), KvmError> {
+                        for (start, len) in ranges {
+                            let end = start.saturating_add(len).min(ram_len);
+                            let mut cur = start;
+                            while cur < end {
+                                st.pt.unmap_page(sup, cur)?;
+                                cur += PAGE_SIZE;
+                            }
+                            self.shared.ram.zero_user_range(start, end);
+                        }
+                        Ok(())
+                    })?;
+            }
+        }
+        self.shared.pt_generation.fetch_add(1, Ordering::Release);
+        self.sregs.fs.base = 0;
+        self.sregs.cr2 = 0;
+        self.sregs_dirty = true;
+        self.last_regs = KvmRegs::default();
+        // SAFETY: `self.vcpu_run.ptr` points to our exclusively owned `KvmRun` mapping.
+        unsafe {
+            let run = &mut *(self.vcpu_run.ptr as *mut KvmRun);
+            run.kvm_dirty_regs = 0;
+            run.kvm_valid_regs = if self.shared.sync_regs_enabled {
+                KVM_SYNC_X86_REGS
+            } else {
+                0
+            };
+        }
+        Ok(())
+    }
+
+    /// Snapshot all mapped user virtual pages, live page-table permissions, and `FS.base`.
     pub fn snapshot_user_memory(&self) -> VmMemorySnapshot {
-        let sup = self.ram.supervisor_slice();
-        let ram_len = self.ram.len() as u64;
+        let ram_len = self.shared.ram.len() as u64;
+        let st = self.shared.pt_state.lock().unwrap();
+        // SAFETY: Holding `pt_state` mutex serializes supervisor RAM reads.
+        let sup = unsafe { self.shared.ram.supervisor_slice() };
         let mut unique_pages = BTreeSet::new();
-        for &(start, len) in &self.mapped_user_ranges {
+        for &(start, len) in &st.mapped_user_ranges {
             let end = start.saturating_add(len).min(ram_len);
             let mut cur = start;
             while cur < end {
@@ -842,9 +744,9 @@ impl KvmVm {
         }
         let mut pages = Vec::with_capacity(unique_pages.len());
         for va in unique_pages {
-            if let Some(perms) = self.pt.lookup_page(sup, va) {
+            if let Some(perms) = st.pt.lookup_page(sup, va) {
                 let mut data = vec![0u8; PAGE_SIZE as usize];
-                if self.ram.read_bytes(va, &mut data).is_ok() {
+                if self.shared.ram.read_bytes(va, &mut data).is_ok() {
                     pages.push(SnapshotPage { va, perms, data });
                 }
             }
@@ -856,7 +758,7 @@ impl KvmVm {
         }
     }
 
-    /// Restore a `VmMemorySnapshot` into a freshly created `KvmVm`.
+    /// Restore a `VmMemorySnapshot` into a freshly created VM.
     pub fn restore_user_memory(&mut self, snap: &VmMemorySnapshot) -> Result<(), KvmError> {
         for page in &snap.pages {
             self.map_pages(page.va, PAGE_SIZE, page.perms)?;
@@ -866,8 +768,8 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Arm the vCPU to drop into Ring 3 with a full `GuestRegs` register state
-    /// (used by `fork()` child resume: `rcx` = return RIP, `r11` = RFLAGS, `rax` = 0).
+    /// Arm the vCPU to drop into Ring 3 via `sysretq` with full `GuestRegs`
+    /// (`rcx` = return RIP, `r11` = RFLAGS).
     pub fn enter_ring3_with_regs(&mut self, guest_regs: &GuestRegs) -> Result<(), KvmError> {
         if guest_regs.rcx >= 0x0000_8000_0000_0000 {
             return Err(KvmError::NonCanonicalReturnRip(guest_regs.rcx));
@@ -889,11 +791,83 @@ impl KvmVm {
             r13: guest_regs.r13,
             r14: guest_regs.r14,
             r15: guest_regs.r15,
-            rip: self.entry_trampoline_gpa,
+            rip: self.shared.entry_trampoline_gpa,
             rflags: 0x0000_0000_0000_0002,
         };
+        self.commit_regs(regs, "KVM_SET_REGS(enter_ring3_with_regs)")
+    }
+
+    /// Restore ALL 16 x86_64 GPRs (including `RCX` and `R11`), `RSP`, `RIP`, and `RFLAGS`
+    /// cleanly into Ring 3 via our per-vCPU `iretq` trampoline (used by `rt_sigreturn`).
+    pub fn resume_from_sigreturn(&mut self, restored: &GuestRegs) -> Result<(), KvmError> {
+        if restored.rip >= 0x0000_8000_0000_0000 {
+            return Err(KvmError::NonCanonicalReturnRip(restored.rip));
+        }
+        // Per-vCPU 64-byte Ring-0 iret frame slot in `[RING0_STACK_BOTTOM .. RING0_STACK_BOTTOM + 4096)`.
+        let slot_idx = u64::from(self.vcpu_id % 64);
+        let frame_gpa = RING0_STACK_BOTTOM + slot_idx * 64;
+        let frame: [u64; 5] = [
+            restored.rip,
+            0x002B, // User 64-bit CS (DPL 3)
+            (restored.rflags & 0x003F_FFFF) | 0x202,
+            restored.rsp,
+            0x0023, // User SS (DPL 3)
+        ];
+        {
+            let _guard = self.shared.pt_state.lock().unwrap();
+            // SAFETY: Holding `pt_state` serializes supervisor RAM writes; `frame_gpa..+40` is
+            // within mapped Ring-0 stack `[0x4000..0x5000)` well below `TSS.RSP0 = 0x6000`.
+            unsafe {
+                self.shared.ram.with_supervisor_mut(|sup| {
+                    let off = frame_gpa as usize;
+                    for (i, word) in frame.iter().enumerate() {
+                        sup[off + i * 8..off + (i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+                    }
+                });
+            }
+        }
+        let regs = KvmRegs {
+            rax: restored.rax,
+            rbx: restored.rbx,
+            rcx: restored.rcx,
+            rdx: restored.rdx,
+            rsi: restored.rsi,
+            rdi: restored.rdi,
+            rsp: frame_gpa,
+            rbp: restored.rbp,
+            r8: restored.r8,
+            r9: restored.r9,
+            r10: restored.r10,
+            r11: restored.r11,
+            r12: restored.r12,
+            r13: restored.r13,
+            r14: restored.r14,
+            r15: restored.r15,
+            rip: self.shared.iret_trampoline_gpa,
+            rflags: 0x0000_0000_0000_0002,
+        };
+        self.commit_regs(regs, "KVM_SET_REGS(resume_from_sigreturn)")
+    }
+
+    /// Arm the vCPU to drop into Ring 3 at `(entry_rip, initial_rsp)` on the first `run()`.
+    pub fn enter_ring3(&mut self, entry_rip: u64, initial_rsp: u64) -> Result<(), KvmError> {
+        if entry_rip >= 0x0000_8000_0000_0000 {
+            return Err(KvmError::NonCanonicalReturnRip(entry_rip));
+        }
+        let regs = KvmRegs {
+            rip: self.shared.entry_trampoline_gpa,
+            rcx: entry_rip,
+            r11: 0x0000_0000_0000_0202,
+            rsp: initial_rsp,
+            rflags: 0x0000_0000_0000_0002,
+            ..Default::default()
+        };
+        self.commit_regs(regs, "KVM_SET_REGS(enter_ring3)")
+    }
+
+    fn commit_regs(&mut self, regs: KvmRegs, op: &'static str) -> Result<(), KvmError> {
         self.last_regs = regs;
-        if self.sync_regs_enabled {
+        if self.shared.sync_regs_enabled {
             // SAFETY: `self.vcpu_run.ptr` points to our exclusively owned `KvmRun` mapping.
             unsafe {
                 let run = &mut *(self.vcpu_run.ptr as *mut KvmRun);
@@ -906,43 +880,7 @@ impl KvmVm {
             let rc = unsafe { ioctl(self.vcpu_fd.0, KVM_SET_REGS, &regs as *const KvmRegs) };
             if rc < 0 {
                 return Err(KvmError::IoctlFailed {
-                    op: "KVM_SET_REGS(enter_ring3_with_regs)",
-                    errno: last_errno(),
-                });
-            }
-        }
-        self.flush_sregs_if_dirty()
-    }
-
-    /// Arm the vCPU to drop into Ring 3 at `(entry_rip, initial_rsp)` on the first `run()`.
-    pub fn enter_ring3(&mut self, entry_rip: u64, initial_rsp: u64) -> Result<(), KvmError> {
-        if entry_rip >= 0x0000_8000_0000_0000 {
-            return Err(KvmError::NonCanonicalReturnRip(entry_rip));
-        }
-        let regs = KvmRegs {
-            rip: self.entry_trampoline_gpa,
-            rcx: entry_rip,
-            r11: 0x0000_0000_0000_0202, // IF=1, IOPL=0, reserved bit 1=1
-            rsp: initial_rsp,
-            rflags: 0x0000_0000_0000_0002,
-            ..Default::default()
-        };
-        self.last_regs = regs;
-        if self.sync_regs_enabled {
-            // SAFETY: `self.vcpu_run.ptr` points to our exclusively owned `KvmRun` mapping
-            // (size >= size_of::<KvmRun>()), and `KVM_SYNC_X86_REGS` is supported.
-            unsafe {
-                let run = &mut *(self.vcpu_run.ptr as *mut KvmRun);
-                run.s.regs.regs = regs;
-                run.kvm_dirty_regs = KVM_SYNC_X86_REGS;
-                run.kvm_valid_regs = KVM_SYNC_X86_REGS;
-            }
-        } else {
-            // SAFETY: `regs` is a valid `kvm_regs` struct passed to `KVM_SET_REGS`.
-            let rc = unsafe { ioctl(self.vcpu_fd.0, KVM_SET_REGS, &regs as *const KvmRegs) };
-            if rc < 0 {
-                return Err(KvmError::IoctlFailed {
-                    op: "KVM_SET_REGS(enter_ring3)",
+                    op,
                     errno: last_errno(),
                 });
             }
@@ -953,9 +891,7 @@ impl KvmVm {
     /// Resume Ring-3 execution after completing a syscall with return value `ret`.
     pub fn complete_syscall(&mut self, ret: i64) -> Result<(), KvmError> {
         self.last_regs.rax = ret as u64;
-        if self.sync_regs_enabled {
-            // Zero-ioctl register commit via `KVM_SYNC_X86_REGS`: KVM applies `s.regs.regs`
-            // on the very next `KVM_RUN`!
+        if self.shared.sync_regs_enabled {
             // SAFETY: `self.vcpu_run.ptr` points to our exclusively owned `KvmRun` mapping.
             unsafe {
                 let run = &mut *(self.vcpu_run.ptr as *mut KvmRun);
@@ -964,7 +900,7 @@ impl KvmVm {
                 run.kvm_valid_regs = KVM_SYNC_X86_REGS;
             }
         } else {
-            // SAFETY: `self.last_regs` holds the guest GPR state updated with the syscall return value.
+            // SAFETY: `self.last_regs` holds the updated guest GPR state.
             let rc = unsafe {
                 ioctl(
                     self.vcpu_fd.0,
@@ -983,6 +919,11 @@ impl KvmVm {
     }
 
     fn flush_sregs_if_dirty(&mut self) -> Result<(), KvmError> {
+        let cur_gen = self.shared.pt_generation.load(Ordering::Acquire);
+        if cur_gen != self.seen_pt_generation {
+            self.sregs_dirty = true;
+            self.seen_pt_generation = cur_gen;
+        }
         if !self.sregs_dirty {
             return Ok(());
         }
@@ -1015,8 +956,7 @@ impl KvmVm {
                 });
             }
 
-            // SAFETY: `self.vcpu_run.ptr` points to the kernel-mapped `struct kvm_run`
-            // of at least `size_of::<KvmRun>()` bytes.
+            // SAFETY: `self.vcpu_run.ptr` points to the kernel-mapped `struct kvm_run`.
             let (exit_reason, io_port, io_dir, fail_reason, internal_sub) = unsafe {
                 let run = &*(self.vcpu_run.ptr as *const KvmRun);
                 (
@@ -1031,10 +971,8 @@ impl KvmVm {
             match exit_reason {
                 KVM_EXIT_INTR => continue,
                 KVM_EXIT_IO if io_dir == KVM_EXIT_IO_OUT && io_port == PORT_SYSCALL => {
-                    let regs = if self.sync_regs_enabled {
-                        // Fast path: KVM already synced GPRs into `kvm_run.s.regs.regs`!
-                        // SAFETY: `KVM_SYNC_X86_REGS` was requested via `kvm_valid_regs`
-                        // before `KVM_RUN` and KVM populated `s.regs.regs` before returning.
+                    let regs = if self.shared.sync_regs_enabled {
+                        // SAFETY: `KVM_SYNC_X86_REGS` was requested via `kvm_valid_regs`.
                         unsafe {
                             let run = &*(self.vcpu_run.ptr as *const KvmRun);
                             run.s.regs.regs
@@ -1052,7 +990,6 @@ impl KvmVm {
                         }
                         regs
                     };
-                    // Guard against non-canonical SYSRETQ RIP attacks.
                     if regs.rcx >= 0x0000_8000_0000_0000 {
                         return Err(KvmError::NonCanonicalReturnRip(regs.rcx));
                     }
@@ -1081,7 +1018,6 @@ impl KvmVm {
                         let _ = ioctl(self.vcpu_fd.0, KVM_GET_REGS, &mut regs as *mut KvmRegs);
                         let _ = ioctl(self.vcpu_fd.0, KVM_GET_SREGS, &mut sregs as *mut KvmSregs);
                     }
-                    // Extract faulting RIP and optional error code pushed onto Ring-0 stack.
                     let (error_code, fault_rip) = if has_err_code {
                         let err = self.read_raw_u64(regs.rsp).unwrap_or(0);
                         let rip = self.read_raw_u64(regs.rsp.saturating_add(8)).unwrap_or(regs.rip);
@@ -1130,33 +1066,34 @@ impl KvmVm {
     fn read_raw_u64(&self, addr: u64) -> Option<u64> {
         let off = addr as usize;
         if addr < USER_MIN_ADDR {
-            let sup = self.ram.supervisor_slice();
+            let _guard = self.shared.pt_state.lock().unwrap();
+            // SAFETY: Holding `pt_state` serializes supervisor RAM reads.
+            let sup = unsafe { self.shared.ram.supervisor_slice() };
             if off.checked_add(8)? <= sup.len() {
                 return Some(u64::from_le_bytes(sup[off..off + 8].try_into().ok()?));
             }
             return None;
         }
         let mut buf = [0u8; 8];
-        self.ram.read_bytes(addr, &mut buf).ok()?;
+        self.shared.ram.read_bytes(addr, &mut buf).ok()?;
         Some(u64::from_le_bytes(buf))
     }
 }
 
-impl GuestMemory for KvmVm {
+impl GuestMemory for KvmVcpu {
     fn ram_size(&self) -> u64 {
-        self.ram.len() as u64
+        self.shared.ram.len() as u64
     }
 
     fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {
-        Some(Arc::clone(&self.ram) as Arc<dyn SharedGuestMemory>)
+        Some(Arc::clone(&self.shared.ram) as Arc<dyn SharedGuestMemory>)
     }
 
     fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
         if buf.is_empty() {
             return Ok(());
         }
-        // Allow reads from the optional `KVM_MEM_READONLY` region.
-        if let Some(ref ro) = self.ro_shared {
+        if let Some(ref ro) = self.shared.ro_shared {
             if addr >= RO_SHARED_GPA {
                 let rel = (addr - RO_SHARED_GPA) as usize;
                 let end = rel
@@ -1168,19 +1105,19 @@ impl GuestMemory for KvmVm {
                 }
             }
         }
-        self.ram.read_bytes(addr, buf)
+        self.shared.ram.read_bytes(addr, buf)
     }
 
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
         if data.is_empty() {
             return Ok(());
         }
-        if let Some(ref ro) = self.ro_shared {
+        if let Some(ref ro) = self.shared.ro_shared {
             if addr >= RO_SHARED_GPA && addr < RO_SHARED_GPA + ro.len as u64 {
                 return Err(MemoryError::ReadOnly { addr });
             }
         }
-        self.ram.write_bytes(addr, data)
+        self.shared.ram.write_bytes(addr, data)
     }
 
     fn map_pages(&mut self, addr: u64, len: u64, perms: PagePerms) -> Result<(), MemoryError> {
@@ -1191,24 +1128,31 @@ impl GuestMemory for KvmVm {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.ram.len() as u64 {
+        if addr < USER_MIN_ADDR || end > self.shared.ram.len() as u64 {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
-        // SAFETY: `&mut self` grants exclusive access to supervisor page-table RAM `[0, USER_MIN_ADDR)`.
-        unsafe {
-            self.ram.with_supervisor_mut(|sup| -> Result<(), MemoryError> {
-                let mut cur = addr;
-                while cur < end {
-                    self.pt.map_page(sup, cur, cur, perms)?;
-                    cur += PAGE_SIZE;
-                }
-                Ok(())
-            })?;
+        {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
+            unsafe {
+                self.shared
+                    .ram
+                    .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
+                        let mut cur = addr;
+                        while cur < end {
+                            st.pt.map_page(sup, cur, cur, perms)?;
+                            cur += PAGE_SIZE;
+                        }
+                        Ok(())
+                    })?;
+            }
+            st.mapped_user_ranges.push((addr, len));
         }
-        self.mapped_user_ranges.push((addr, len));
+        let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
+        self.seen_pt_generation = next_gen;
         self.sregs_dirty = true;
         Ok(())
     }
@@ -1221,23 +1165,30 @@ impl GuestMemory for KvmVm {
             addr,
             len: len as usize,
         })?;
-        if addr < USER_MIN_ADDR || end > self.ram.len() as u64 {
+        if addr < USER_MIN_ADDR || end > self.shared.ram.len() as u64 {
             return Err(MemoryError::OutOfBounds {
                 addr,
                 len: len as usize,
             });
         }
-        // SAFETY: `&mut self` grants exclusive access to supervisor page-table RAM `[0, USER_MIN_ADDR)`.
-        unsafe {
-            self.ram.with_supervisor_mut(|sup| -> Result<(), MemoryError> {
-                let mut cur = addr;
-                while cur < end {
-                    self.pt.unmap_page(sup, cur)?;
-                    cur += PAGE_SIZE;
-                }
-                Ok(())
-            })?;
+        {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
+            unsafe {
+                self.shared
+                    .ram
+                    .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
+                        let mut cur = addr;
+                        while cur < end {
+                            st.pt.unmap_page(sup, cur)?;
+                            cur += PAGE_SIZE;
+                        }
+                        Ok(())
+                    })?;
+            }
         }
+        let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
+        self.seen_pt_generation = next_gen;
         self.sregs_dirty = true;
         Ok(())
     }
@@ -1250,6 +1201,374 @@ impl GuestMemory for KvmVm {
 
     fn fs_base(&self) -> u64 {
         self.sregs.fs.base
+    }
+}
+
+impl HypervisorVcpu for KvmVcpu {
+    fn arch(&self) -> Arch {
+        Arch::X86_64
+    }
+
+    fn vcpu_id(&self) -> u32 {
+        self.vcpu_id
+    }
+
+    fn enter_user(&mut self, entry_pc: u64, initial_sp: u64) -> Result<(), String> {
+        self.enter_ring3(entry_pc, initial_sp)
+            .map_err(|e| e.to_string())
+    }
+
+    fn enter_user_with_regs(&mut self, regs: &VcpuRegs) -> Result<(), String> {
+        match regs {
+            VcpuRegs::X86_64(r) => self.enter_ring3_with_regs(r).map_err(|e| e.to_string()),
+            VcpuRegs::Aarch64(_) => Err("KvmVcpu requires x86_64 VcpuRegs".to_string()),
+        }
+    }
+
+    fn run_until_exit(&mut self) -> Result<HypervisorExit, String> {
+        match KvmVcpu::run_until_exit(self).map_err(|e| e.to_string())? {
+            VmExit::Syscall(r) => Ok(HypervisorExit::Syscall(VcpuRegs::X86_64(r))),
+            VmExit::GuestFault {
+                vector,
+                name,
+                rip,
+                cr2,
+                error_code,
+            } => Ok(HypervisorExit::GuestFault {
+                vector,
+                name,
+                pc: rip,
+                fault_addr: cr2,
+                error_code,
+            }),
+            VmExit::Halted => Ok(HypervisorExit::Halted),
+        }
+    }
+
+    fn complete_syscall(&mut self, ret: i64) -> Result<(), String> {
+        KvmVcpu::complete_syscall(self, ret).map_err(|e| e.to_string())
+    }
+}
+
+/// Live x86_64 `/dev/kvm` micro-VM running Ring-3 user code with zero guest kernel.
+/// Owns primary vCPU 0 and can spawn additional 1:1 hardware vCPUs via `spawn_vcpu()`.
+pub struct KvmVm {
+    vcpu0: KvmVcpu,
+}
+
+impl KvmVm {
+    /// Open `/dev/kvm`, create a VM + vCPU 0, build supervisor/user 4-level page tables,
+    /// install the Ring-0 `SYSCALL`/`SYSRETQ`/`IRETQ` trampoline, and configure long mode.
+    pub fn new(config: KvmConfig) -> Result<Self, KvmError> {
+        if config.ram_size < 8 * 1024 * 1024 || (config.ram_size & 0xFFF) != 0 {
+            return Err(KvmError::InvalidConfig(
+                "ram_size must be page-aligned and >= 8 MiB",
+            ));
+        }
+        if config.ram_size > RO_SHARED_GPA {
+            return Err(KvmError::InvalidConfig(
+                "ram_size must be <= 256 MiB (below RO_SHARED_GPA)",
+            ));
+        }
+
+        let dev_kvm = CString::new("/dev/kvm").unwrap();
+        // SAFETY: `dev_kvm` is a NUL-terminated path literal.
+        let kvm_raw = unsafe { open(dev_kvm.as_ptr(), O_RDWR | O_CLOEXEC) };
+        if kvm_raw < 0 {
+            return Err(KvmError::OpenKvmFailed(last_errno()));
+        }
+        let kvm_fd = OwnedFd(kvm_raw);
+
+        // SAFETY: `KVM_GET_API_VERSION` takes no pointer arguments.
+        let api = unsafe { ioctl(kvm_fd.0, KVM_GET_API_VERSION, 0u64) };
+        if api != KVM_API_VERSION {
+            return Err(KvmError::UnsupportedApiVersion(api));
+        }
+
+        // SAFETY: `KVM_CHECK_EXTENSION` takes only a scalar capability ID.
+        let sync_caps = unsafe { ioctl(kvm_fd.0, KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS) };
+        let sync_regs_enabled = sync_caps > 0 && ((sync_caps as u64) & KVM_SYNC_X86_REGS) != 0;
+
+        // SAFETY: `KVM_CREATE_VM` creates a new VM fd from a valid `/dev/kvm` fd.
+        let vm_raw = unsafe { ioctl(kvm_fd.0, KVM_CREATE_VM, 0u64) };
+        if vm_raw < 0 {
+            return Err(KvmError::IoctlFailed {
+                op: "KVM_CREATE_VM",
+                errno: last_errno(),
+            });
+        }
+        let vm_fd = OwnedFd(vm_raw);
+
+        let mut ram = MmapRegion::alloc_anon(config.ram_size as usize)?;
+        let mem_slot0 = KvmUserspaceMemoryRegion {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: 0,
+            memory_size: config.ram_size,
+            userspace_addr: ram.ptr as u64,
+        };
+        // SAFETY: `KvmVmShared` field drop order closes `vm_fd` before unmapping `ram`.
+        let rc = unsafe {
+            ioctl(
+                vm_fd.0,
+                KVM_SET_USER_MEMORY_REGION,
+                &mem_slot0 as *const KvmUserspaceMemoryRegion,
+            )
+        };
+        if rc < 0 {
+            return Err(KvmError::IoctlFailed {
+                op: "KVM_SET_USER_MEMORY_REGION(slot0)",
+                errno: last_errno(),
+            });
+        }
+
+        let ro_shared = if let Some(ref data) = config.ro_shared_region {
+            let region = MmapRegion::alloc_readonly_copy(data)?;
+            let mem_slot1 = KvmUserspaceMemoryRegion {
+                slot: 1,
+                flags: KVM_MEM_READONLY,
+                guest_phys_addr: RO_SHARED_GPA,
+                memory_size: region.len as u64,
+                userspace_addr: region.ptr as u64,
+            };
+            // SAFETY: `region` is registered as `KVM_MEM_READONLY` and dropped after `vm_fd`.
+            let rc = unsafe {
+                ioctl(
+                    vm_fd.0,
+                    KVM_SET_USER_MEMORY_REGION,
+                    &mem_slot1 as *const KvmUserspaceMemoryRegion,
+                )
+            };
+            if rc < 0 {
+                return Err(KvmError::IoctlFailed {
+                    op: "KVM_SET_USER_MEMORY_REGION(slot1_ro)",
+                    errno: last_errno(),
+                });
+            }
+            Some(region)
+        } else {
+            None
+        };
+
+        // SAFETY: `KVM_GET_VCPU_MMAP_SIZE` takes no pointer arguments.
+        let mmap_size = unsafe { ioctl(kvm_fd.0, KVM_GET_VCPU_MMAP_SIZE, 0u64) };
+        if mmap_size <= 0 {
+            return Err(KvmError::IoctlFailed {
+                op: "KVM_GET_VCPU_MMAP_SIZE",
+                errno: last_errno(),
+            });
+        }
+
+        let mut cpuid_buf = KvmCpuid2Fixed::<128> {
+            nent: 128,
+            padding: 0,
+            entries: [kvm_sys::KvmCpuidEntry2::default(); 128],
+        };
+        // SAFETY: `cpuid_buf` has space for 128 entries matching `cpuid_buf.nent`.
+        let cpuid = if unsafe {
+            ioctl(
+                kvm_fd.0,
+                KVM_GET_SUPPORTED_CPUID,
+                &mut cpuid_buf as *mut KvmCpuid2Fixed<128>,
+            )
+        } == 0
+        {
+            sanitize_cpuid(&mut cpuid_buf);
+            Some(cpuid_buf)
+        } else {
+            None
+        };
+
+        // Write Ring-0 trampoline, GDT, TSS64, IDT, and supervisor page tables.
+        let (tramp_bytes, tramp_layout) = trampoline_image();
+        assert!(tramp_bytes.len() <= PAGE_SIZE as usize);
+        let tramp_off = TRAMPOLINE_GPA as usize;
+        ram.as_mut_slice()[tramp_off..tramp_off + tramp_bytes.len()].copy_from_slice(tramp_bytes);
+        write_descriptor_tables(ram.as_mut_slice(), &tramp_layout)?;
+        let mut pt = PageTableManager::init(ram.as_mut_slice())?;
+
+        if let Some(ref ro) = ro_shared {
+            let mut off = 0u64;
+            while off < ro.len as u64 {
+                pt.map_page(
+                    ram.as_mut_slice(),
+                    RO_SHARED_GPA + off,
+                    RO_SHARED_GPA + off,
+                    PagePerms::USER_RO,
+                )?;
+                off += PAGE_SIZE;
+            }
+        }
+
+        let pml4_gpa = pt.pml4_gpa;
+        let shared = Arc::new(KvmVmShared {
+            vm_fd,
+            ram: Arc::new(SharedKvmRam { region: ram }),
+            ro_shared,
+            _kvm_fd: kvm_fd,
+            pt_state: Mutex::new(PageTableState {
+                pt,
+                mapped_user_ranges: Vec::new(),
+            }),
+            pt_generation: AtomicU64::new(0),
+            pml4_gpa,
+            vcpu_mmap_size: mmap_size as usize,
+            sync_regs_enabled,
+            entry_trampoline_gpa: TRAMPOLINE_GPA + tramp_layout.entry_to_ring3_off,
+            iret_trampoline_gpa: TRAMPOLINE_GPA + tramp_layout.iret_to_ring3_off,
+            lstar: TRAMPOLINE_GPA + tramp_layout.syscall_handler_off,
+            cpuid,
+            next_vcpu_id: AtomicU32::new(0),
+        });
+
+        let vcpu0 = shared.create_vcpu()?;
+        Ok(Self { vcpu0 })
+    }
+
+    pub fn vcpu0(&self) -> &KvmVcpu {
+        &self.vcpu0
+    }
+
+    pub fn vcpu0_mut(&mut self) -> &mut KvmVcpu {
+        &mut self.vcpu0
+    }
+
+    /// Spawn a new hardware vCPU sharing this VM's guest RAM and 4-level W^X page tables.
+    pub fn spawn_vcpu(&self) -> Result<KvmVcpu, KvmError> {
+        self.vcpu0.spawn_vcpu()
+    }
+
+    pub fn sync_regs_enabled(&self) -> bool {
+        self.vcpu0.sync_regs_enabled()
+    }
+
+    pub fn reset(&mut self) -> Result<(), KvmError> {
+        self.vcpu0.reset()
+    }
+
+    pub fn ro_shared_addr(&self) -> Option<(u64, u64)> {
+        self.vcpu0.ro_shared_addr()
+    }
+
+    pub fn ro_shared_copy(&self) -> Option<Vec<u8>> {
+        self.vcpu0.ro_shared_copy()
+    }
+
+    pub fn tsc_khz(&self) -> u64 {
+        self.vcpu0.tsc_khz()
+    }
+
+    pub fn read_guest_tsc(&self) -> Option<u64> {
+        self.vcpu0.read_guest_tsc()
+    }
+
+    pub fn populate_vvar(
+        &mut self,
+        vvar_addr: u64,
+        pid: u32,
+        tid: u32,
+    ) -> Result<VvarData, KvmError> {
+        self.vcpu0.populate_vvar(vvar_addr, pid, tid)
+    }
+
+    pub fn snapshot_user_memory(&self) -> VmMemorySnapshot {
+        self.vcpu0.snapshot_user_memory()
+    }
+
+    pub fn restore_user_memory(&mut self, snap: &VmMemorySnapshot) -> Result<(), KvmError> {
+        self.vcpu0.restore_user_memory(snap)
+    }
+
+    pub fn enter_ring3_with_regs(&mut self, guest_regs: &GuestRegs) -> Result<(), KvmError> {
+        self.vcpu0.enter_ring3_with_regs(guest_regs)
+    }
+
+    pub fn resume_from_sigreturn(&mut self, restored: &GuestRegs) -> Result<(), KvmError> {
+        self.vcpu0.resume_from_sigreturn(restored)
+    }
+
+    pub fn enter_ring3(&mut self, entry_rip: u64, initial_rsp: u64) -> Result<(), KvmError> {
+        self.vcpu0.enter_ring3(entry_rip, initial_rsp)
+    }
+
+    pub fn complete_syscall(&mut self, ret: i64) -> Result<(), KvmError> {
+        self.vcpu0.complete_syscall(ret)
+    }
+
+    pub fn run_until_exit(&mut self) -> Result<VmExit, KvmError> {
+        self.vcpu0.run_until_exit()
+    }
+}
+
+impl GuestMemory for KvmVm {
+    fn ram_size(&self) -> u64 {
+        self.vcpu0.ram_size()
+    }
+
+    fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {
+        self.vcpu0.shared_memory()
+    }
+
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+        self.vcpu0.read_bytes(addr, buf)
+    }
+
+    fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+        self.vcpu0.write_bytes(addr, data)
+    }
+
+    fn map_pages(&mut self, addr: u64, len: u64, perms: PagePerms) -> Result<(), MemoryError> {
+        self.vcpu0.map_pages(addr, len, perms)
+    }
+
+    fn unmap_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        self.vcpu0.unmap_pages(addr, len)
+    }
+
+    fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+        self.vcpu0.set_fs_base(base)
+    }
+
+    fn fs_base(&self) -> u64 {
+        self.vcpu0.fs_base()
+    }
+}
+
+impl HypervisorVcpu for KvmVm {
+    fn arch(&self) -> Arch {
+        self.vcpu0.arch()
+    }
+
+    fn vcpu_id(&self) -> u32 {
+        self.vcpu0.vcpu_id()
+    }
+
+    fn enter_user(&mut self, entry_pc: u64, initial_sp: u64) -> Result<(), String> {
+        self.vcpu0.enter_user(entry_pc, initial_sp)
+    }
+
+    fn enter_user_with_regs(&mut self, regs: &VcpuRegs) -> Result<(), String> {
+        self.vcpu0.enter_user_with_regs(regs)
+    }
+
+    fn run_until_exit(&mut self) -> Result<HypervisorExit, String> {
+        HypervisorVcpu::run_until_exit(&mut self.vcpu0)
+    }
+
+    fn complete_syscall(&mut self, ret: i64) -> Result<(), String> {
+        HypervisorVcpu::complete_syscall(&mut self.vcpu0, ret)
+    }
+}
+
+impl HypervisorBackend for KvmVm {
+    type Vcpu = KvmVcpu;
+
+    fn arch(&self) -> Arch {
+        Arch::X86_64
+    }
+
+    fn create_vcpu(&self) -> Result<Self::Vcpu, String> {
+        self.spawn_vcpu().map_err(|e| e.to_string())
     }
 }
 
@@ -1292,15 +1611,11 @@ pub struct VmMemorySnapshot {
     pub pages: Vec<SnapshotPage>,
 }
 
-/// Mask extended CPUID feature bits that require XCR0 / OSXSAVE / PKU / CET / FSGSBASE
-/// configuration not enabled in our minimal CR4=PAE|OSFXSR|OSXMMEXCPT setup, so
-/// glibc `ld-linux-x86-64.so.2` IFUNC selection stays on SSE/SSE2/SSE4.2 cleanly.
 fn sanitize_cpuid<const N: usize>(cpuid: &mut KvmCpuid2Fixed<N>) {
     let n = (cpuid.nent as usize).min(N);
     for entry in &mut cpuid.entries[..n] {
         match entry.function {
             0x0000_0001 => {
-                // Clear FMA (12), XSAVE (26), OSXSAVE (27), AVX (28), F16C (29).
                 let clear_ecx = (1u32 << 12)
                     | (1u32 << 26)
                     | (1u32 << 27)
@@ -1309,7 +1624,6 @@ fn sanitize_cpuid<const N: usize>(cpuid: &mut KvmCpuid2Fixed<N>) {
                 entry.ecx &= !clear_ecx;
             }
             0x0000_0007 if entry.index == 0 => {
-                // Clear FSGSBASE (0), AVX2 (5), MPX (14), AVX512* (16,17,21,26,27,28,30,31).
                 let clear_ebx = (1u32 << 0)
                     | (1u32 << 5)
                     | (1u32 << 14)
@@ -1322,8 +1636,6 @@ fn sanitize_cpuid<const N: usize>(cpuid: &mut KvmCpuid2Fixed<N>) {
                     | (1u32 << 30)
                     | (1u32 << 31);
                 entry.ebx &= !clear_ebx;
-                // Clear AVX512* (1,6,11,12,14), PKU (3), OSPKE (4), CET_SS (7),
-                // VAES (9), VPCLMULQDQ (10).
                 let clear_ecx = (1u32 << 1)
                     | (1u32 << 3)
                     | (1u32 << 4)
@@ -1335,7 +1647,6 @@ fn sanitize_cpuid<const N: usize>(cpuid: &mut KvmCpuid2Fixed<N>) {
                     | (1u32 << 12)
                     | (1u32 << 14);
                 entry.ecx &= !clear_ecx;
-                // Clear AVX512* (2,3,8,23), CET_IBT (20), AMX (22,24,25).
                 let clear_edx = (1u32 << 2)
                     | (1u32 << 3)
                     | (1u32 << 8)
@@ -1357,7 +1668,6 @@ fn sanitize_cpuid<const N: usize>(cpuid: &mut KvmCpuid2Fixed<N>) {
     }
 }
 
-/// Fallback host TSC frequency calibration via `clock_gettime(CLOCK_MONOTONIC)` + `rdtsc`.
 fn calibrate_host_tsc_khz() -> u64 {
     static CACHED_KHZ: OnceLock<u64> = OnceLock::new();
     *CACHED_KHZ.get_or_init(|| {
@@ -1373,7 +1683,7 @@ fn calibrate_host_tsc_khz() -> u64 {
         if dt_ns > 0 && dt_tsc > 0 {
             ((u128::from(dt_tsc) * 1_000_000u128) / (dt_ns as u128)) as u64
         } else {
-            2_500_000 // Safe 2.5 GHz fallback
+            2_500_000
         }
     })
 }

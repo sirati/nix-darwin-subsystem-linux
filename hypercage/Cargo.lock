@@ -31,6 +31,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypercage-hvf"
+version = "0.1.0"
+dependencies = [
+ "hypercage-abi",
+]
+
+[[package]]
 name = "hypercage-kernel"
 version = "0.1.0"
 dependencies = [

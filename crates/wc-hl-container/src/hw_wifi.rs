@@ -17,11 +17,135 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RETIRED_AP_GRACE_TTL: Duration = Duration::from_secs(30);
+
+/// Environment variable pointing to the shared Waycompose rfkill JSON state file.
+pub const RFKILL_STATE_FILE_ENV: &str = "WC_RFKILL_STATE_FILE";
+/// Default shared rfkill state path inside a container session.
+pub const DEFAULT_RFKILL_STATE_PATH: &str = "/run/waycompose-rfkill.json";
+
+/// Shared JSON state synchronized between Linux `/dev/rfkill` + `/sys/class/rfkill`
+/// and `org.freedesktop.NetworkManager` (`WirelessEnabled` / `NetworkingEnabled` / `Enable`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RfkillState {
+    pub wifi_soft_blocked: bool,
+    pub bluetooth_soft_blocked: bool,
+    pub updated_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn env_flag_true(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Returns `true` when live radio power hooks should be skipped in favour of
+/// state-file-only dry-run updates (e.g. headless/CI tests).
+pub fn is_rfkill_dry_run_env() -> bool {
+    env_flag_true("WC_HEADLESS_TEST") || env_flag_true("WC_RFKILL_DRY_RUN")
+}
+
+/// Resolve the shared rfkill JSON state path (`WC_RFKILL_STATE_FILE`, else
+/// `$XDG_RUNTIME_DIR/waycompose-rfkill.json`, else `/run/waycompose-rfkill.json`).
+pub fn rfkill_state_file_path() -> PathBuf {
+    if let Some(raw) = std::env::var_os(RFKILL_STATE_FILE_ENV)
+        && !raw.is_empty()
+    {
+        return PathBuf::from(raw);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("waycompose-rfkill.json");
+    }
+    PathBuf::from(DEFAULT_RFKILL_STATE_PATH)
+}
+
+fn json_extract_bool(raw: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn json_extract_u64(raw: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+/// Parse `{"wifi_soft_blocked":false,"bluetooth_soft_blocked":false,"updated_ms":0}`.
+pub fn parse_rfkill_state_json(raw: &str) -> Option<RfkillState> {
+    let wifi_soft_blocked = json_extract_bool(raw, "wifi_soft_blocked")?;
+    let bluetooth_soft_blocked = json_extract_bool(raw, "bluetooth_soft_blocked").unwrap_or(false);
+    let updated_ms = json_extract_u64(raw, "updated_ms").unwrap_or(0);
+    Some(RfkillState {
+        wifi_soft_blocked,
+        bluetooth_soft_blocked,
+        updated_ms,
+    })
+}
+
+/// Format [`RfkillState`] in the canonical shared JSON schema.
+pub fn format_rfkill_state_json(state: RfkillState) -> String {
+    format!(
+        "{{\"wifi_soft_blocked\":{},\"bluetooth_soft_blocked\":{},\"updated_ms\":{}}}\n",
+        state.wifi_soft_blocked, state.bluetooth_soft_blocked, state.updated_ms
+    )
+}
+
+/// Read [`RfkillState`] from `path`, returning `None` if missing or malformed.
+pub fn read_rfkill_state(path: &Path) -> Option<RfkillState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_rfkill_state_json(&raw)
+}
+
+/// Atomically persist [`RfkillState`] to `path`.
+pub fn write_rfkill_state(path: &Path, state: RfkillState) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = format_rfkill_state_json(state);
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, payload.as_bytes()).is_ok()
+        && std::fs::rename(&tmp, path).is_ok()
+    {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, payload.as_bytes())
+}
 
 // ------------------------------------------------ NetworkManager constants ---
 
@@ -4521,11 +4645,27 @@ pub struct NetworkManagerService<B: WifiBackend> {
     ip4_config_published: bool,
     /// Monotonic scan timestamp exposed as `Device.Wireless.LastScan`.
     last_scan_ms: i64,
+    /// Writable `org.freedesktop.NetworkManager.NetworkingEnabled` state (Airplane Mode).
+    networking_enabled: bool,
+    /// Last known Bluetooth soft-block bit persisted alongside Wi-Fi in the rfkill state file.
+    bluetooth_soft_blocked: bool,
+    /// Shared rfkill JSON state file path (`WC_RFKILL_STATE_FILE`).
+    rfkill_state_path: Option<PathBuf>,
+    /// Last `updated_ms` observed or written in `rfkill_state_path`.
+    last_rfkill_updated_ms: u64,
+    /// Optional dry-run override for unit tests (`None` reads `WC_HEADLESS_TEST` / `WC_RFKILL_DRY_RUN`).
+    rfkill_dry_run_override: Option<bool>,
+    /// Optional host Bluetooth power toggle callback invoked when Airplane Mode (`Enable(bool)`) changes.
+    bt_power_hook: Option<Arc<dyn Fn(bool) -> io::Result<()> + Send + Sync>>,
 }
 
 impl<B: WifiBackend> NetworkManagerService<B> {
     pub fn new(backend: Arc<B>) -> Self {
         let state = backend.snapshot();
+        let rfkill_state_path = std::env::var_os(RFKILL_STATE_FILE_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| (!cfg!(test)).then(rfkill_state_file_path));
         let mut svc = Self {
             backend,
             state: WifiState::default(),
@@ -4543,9 +4683,118 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             active_vpn_conn_path: None,
             ip4_config_published: false,
             last_scan_ms: 0,
+            networking_enabled: true,
+            bluetooth_soft_blocked: false,
+            rfkill_state_path,
+            last_rfkill_updated_ms: 0,
+            rfkill_dry_run_override: None,
+            bt_power_hook: None,
         };
         let _ = svc.apply_state(state);
+        let _ = svc.sync_from_rfkill_file();
         svc
+    }
+
+    pub fn set_rfkill_state_path(&mut self, path: Option<PathBuf>) {
+        self.rfkill_state_path = path;
+        self.last_rfkill_updated_ms = 0;
+        let _ = self.sync_from_rfkill_file();
+    }
+
+    pub fn set_rfkill_dry_run(&mut self, dry_run: Option<bool>) {
+        self.rfkill_dry_run_override = dry_run;
+    }
+
+    pub fn set_bluetooth_power_hook(
+        &mut self,
+        hook: Arc<dyn Fn(bool) -> io::Result<()> + Send + Sync>,
+    ) {
+        self.bt_power_hook = Some(hook);
+    }
+
+    pub const fn networking_enabled(&self) -> bool {
+        self.networking_enabled
+    }
+
+    fn is_dry_run(&self) -> bool {
+        self.rfkill_dry_run_override
+            .unwrap_or_else(is_rfkill_dry_run_env)
+    }
+
+    fn persist_rfkill_state(&mut self, wifi_soft_blocked: bool, bluetooth_soft_blocked: bool) {
+        self.bluetooth_soft_blocked = bluetooth_soft_blocked;
+        let ts = now_epoch_ms().max(self.last_rfkill_updated_ms.saturating_add(1));
+        self.last_rfkill_updated_ms = ts;
+        if let Some(ref path) = self.rfkill_state_path {
+            let _ = write_rfkill_state(
+                path,
+                RfkillState {
+                    wifi_soft_blocked,
+                    bluetooth_soft_blocked,
+                    updated_ms: ts,
+                },
+            );
+        }
+    }
+
+    /// Re-read the shared rfkill JSON state file if it changed externally
+    /// (e.g. via `/dev/rfkill` or `/sys/class/rfkill` Airplane Mode toggle),
+    /// returning any `PropertiesChanged` / `StateChanged` signals to emit.
+    pub fn sync_from_rfkill_file(&mut self) -> Vec<DbusMessage> {
+        let Some(ref path) = self.rfkill_state_path else {
+            return Vec::new();
+        };
+        let Some(rf) = read_rfkill_state(path) else {
+            return Vec::new();
+        };
+        if rf.updated_ms != 0 && rf.updated_ms <= self.last_rfkill_updated_ms {
+            return Vec::new();
+        }
+        let next_wifi = !rf.wifi_soft_blocked;
+        let next_net = !(rf.wifi_soft_blocked && rf.bluetooth_soft_blocked);
+        if rf.updated_ms == 0
+            && next_wifi == self.state.wireless_enabled
+            && next_net == self.networking_enabled
+            && rf.bluetooth_soft_blocked == self.bluetooth_soft_blocked
+        {
+            return Vec::new();
+        }
+        self.last_rfkill_updated_ms = rf.updated_ms;
+        self.bluetooth_soft_blocked = rf.bluetooth_soft_blocked;
+
+        let prev_net = self.networking_enabled;
+        let prev_wifi = self.state.wireless_enabled;
+        self.networking_enabled = next_net;
+
+        if !self.is_dry_run() {
+            if next_wifi != prev_wifi {
+                let _ = self.backend.set_wifi_power(next_wifi);
+            }
+            if let Some(ref hook) = self.bt_power_hook {
+                let _ = hook(!rf.bluetooth_soft_blocked);
+            }
+        }
+
+        let mut next = self.state.clone();
+        next.wireless_enabled = next_wifi;
+        next.recompute_derived_states();
+        if !self.networking_enabled {
+            next.nm_state = NmState::Asleep;
+            next.connectivity = NetworkConnectivity::None;
+        }
+        let mut sigs = self.apply_state(next);
+        if prev_net != self.networking_enabled && !Self::has_manager_props_changed(&sigs) {
+            sigs.push(self.sig_manager_props_changed());
+        }
+        sigs
+    }
+
+    fn has_manager_props_changed(sigs: &[DbusMessage]) -> bool {
+        sigs.iter().any(|s| {
+            s.path.as_deref() == Some(NM_PATH)
+                && s.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                && s.member.as_deref() == Some("PropertiesChanged")
+        })
     }
 
     pub fn state(&self) -> &WifiState {
@@ -4734,6 +4983,12 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     /// Synchronize internal object paths against a new [`WifiState`] and emit signals.
     fn apply_state(&mut self, mut new_state: WifiState) -> Vec<DbusMessage> {
         new_state.recompute_derived_states();
+        if !self.networking_enabled {
+            new_state.wireless_enabled = false;
+            new_state.recompute_derived_states();
+            new_state.nm_state = NmState::Asleep;
+            new_state.connectivity = NetworkConnectivity::None;
+        }
         // Strip synthetic fallback labels ("Android Hotspot (en0)", "Connected Wi-Fi (en0)")
         // whenever Wi-Fi is disconnected or associated with a real unredacted SSID.
         let keep_synthetic = new_state
@@ -5232,18 +5487,31 @@ impl<B: WifiBackend> NetworkManagerService<B> {
     /// Process a raw D-Bus wire frame and return encoded reply + signal frames.
     pub fn handle_raw(&mut self, raw: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let msg = DbusMessage::decode(raw)?;
-        let mut out = match msg.member.as_deref() {
+        let mut out = self.sync_from_rfkill_file();
+        if matches!(
+            msg.member.as_deref(),
             Some(
                 "GetManagedObjects"
-                | "Get"
-                | "GetAll"
-                | "GetDevices"
-                | "GetAllDevices"
-                | "GetAccessPoints"
-                | "GetAllAccessPoints",
-            ) => self.apply_state(self.backend.snapshot()),
-            _ => Vec::new(),
-        };
+                    | "Get"
+                    | "GetAll"
+                    | "GetDevices"
+                    | "GetAllDevices"
+                    | "GetAccessPoints"
+                    | "GetAllAccessPoints",
+            )
+        ) {
+            let mut snap = self.backend.snapshot();
+            if !self.networking_enabled {
+                snap.wireless_enabled = false;
+                snap.recompute_derived_states();
+                snap.nm_state = NmState::Asleep;
+                snap.connectivity = NetworkConnectivity::None;
+            } else if self.is_dry_run() && self.last_rfkill_updated_ms > 0 {
+                snap.wireless_enabled = self.state.wireless_enabled;
+                snap.recompute_derived_states();
+            }
+            out.extend(self.apply_state(snap));
+        }
         out.extend(self.handle_message(&msg));
         Ok(out.into_iter().map(|m| m.encode()).collect())
     }
@@ -5408,7 +5676,14 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_PATH, NM_IFACE | "", "DeactivateConnection") => {
                 self.handle_deactivate_connection(msg)
             }
-            (NM_PATH, NM_IFACE | "", "Enable" | "Sleep" | "Reload" | "SetLogging") => {
+            (NM_PATH, NM_IFACE | "", "Enable") => {
+                let mut r = DbusReader::new(&msg.body, msg.endian);
+                let Ok(enabled) = r.get_bool() else {
+                    return self.reply_err(msg, ERR_INVALID_ARGS, "Enable requires boolean");
+                };
+                self.handle_set_networking_enabled(msg, enabled)
+            }
+            (NM_PATH, NM_IFACE | "", "Sleep" | "Reload" | "SetLogging") => {
                 self.reply_empty(msg)
             }
             (NM_PATH, NM_IFACE | "", "GetLogging") => {
@@ -5698,7 +5973,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             (NM_PATH, NM_IFACE, "WirelessHardwareEnabled") => {
                 w.put_variant_bool(self.state.wireless_hardware_enabled)
             }
-            (NM_PATH, NM_IFACE, "NetworkingEnabled") => w.put_variant_bool(true),
+            (NM_PATH, NM_IFACE, "NetworkingEnabled") => {
+                w.put_variant_bool(self.networking_enabled)
+            }
             (NM_PATH, NM_IFACE, "WwanEnabled" | "WwanHardwareEnabled" | "Startup") => {
                 w.put_variant_bool(false)
             }
@@ -6001,6 +6278,49 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         self.reply_ok(msg, "a{sv}", w.finish())
     }
 
+    fn handle_set_networking_enabled(
+        &mut self,
+        msg: &DbusMessage,
+        enabled: bool,
+    ) -> Vec<DbusMessage> {
+        if !self.is_dry_run() {
+            if let Err(e) = self.backend.set_wifi_power(enabled) {
+                let err_name = match e.kind() {
+                    io::ErrorKind::PermissionDenied => ERR_PERMISSION_DENIED,
+                    io::ErrorKind::InvalidInput => ERR_INVALID_ARGS,
+                    _ => ERR_FAILED,
+                };
+                return self.reply_err(msg, err_name, &e.to_string());
+            }
+            if let Some(ref hook) = self.bt_power_hook {
+                let _ = hook(enabled);
+            }
+        }
+        let prev_net = self.networking_enabled;
+        self.networking_enabled = enabled;
+        self.persist_rfkill_state(!enabled, !enabled);
+
+        let mut st = if self.is_dry_run() {
+            self.state.clone()
+        } else {
+            self.backend.snapshot()
+        };
+        st.wireless_enabled = enabled;
+        st.wireless_hardware_enabled = true;
+        st.recompute_derived_states();
+        if !enabled {
+            st.nm_state = NmState::Asleep;
+            st.connectivity = NetworkConnectivity::None;
+        }
+        let mut sigs = self.apply_state(st);
+        if prev_net != self.networking_enabled && !Self::has_manager_props_changed(&sigs) {
+            sigs.push(self.sig_manager_props_changed());
+        }
+        let mut res = self.reply_empty(msg);
+        res.append(&mut sigs);
+        res
+    }
+
     fn handle_props_set(&mut self, msg: &DbusMessage, path: &str) -> Vec<DbusMessage> {
         let mut r = DbusReader::new(&msg.body, msg.endian);
         let (Ok(iface), Ok(prop), Ok(val)) = (r.get_str(), r.get_str(), r.get_variant()) else {
@@ -6008,29 +6328,47 @@ impl<B: WifiBackend> NetworkManagerService<B> {
         };
         match (path, iface.as_str(), prop.as_str(), val) {
             (NM_PATH, NM_IFACE, "WirelessEnabled", DbusVal::Bool(enabled)) => {
-                match self.backend.set_wifi_power(enabled) {
-                    Ok(()) => {
-                        let mut st = self.backend.snapshot();
-                        st.wireless_enabled = enabled;
-                        st.wireless_hardware_enabled = true;
-                        st.recompute_derived_states();
-                        let mut sigs = self.apply_state(st);
-                        let mut res = self.reply_empty(msg);
-                        res.append(&mut sigs);
-                        res
-                    }
-                    Err(e) => {
-                        let err_name = match e.kind() {
-                            io::ErrorKind::PermissionDenied => ERR_PERMISSION_DENIED,
-                            io::ErrorKind::InvalidInput => ERR_INVALID_ARGS,
-                            _ => ERR_FAILED,
-                        };
-                        self.reply_err(msg, err_name, &e.to_string())
-                    }
+                if !self.is_dry_run()
+                    && let Err(e) = self.backend.set_wifi_power(enabled)
+                {
+                    let err_name = match e.kind() {
+                        io::ErrorKind::PermissionDenied => ERR_PERMISSION_DENIED,
+                        io::ErrorKind::InvalidInput => ERR_INVALID_ARGS,
+                        _ => ERR_FAILED,
+                    };
+                    return self.reply_err(msg, err_name, &e.to_string());
                 }
+                let prev_net = self.networking_enabled;
+                if enabled {
+                    self.networking_enabled = true;
+                }
+                let bt_blocked = self.bluetooth_soft_blocked;
+                self.persist_rfkill_state(!enabled, bt_blocked);
+
+                let mut st = if self.is_dry_run() {
+                    self.state.clone()
+                } else {
+                    self.backend.snapshot()
+                };
+                st.wireless_enabled = enabled;
+                st.wireless_hardware_enabled = true;
+                st.recompute_derived_states();
+                let mut sigs = self.apply_state(st);
+                if prev_net != self.networking_enabled && !Self::has_manager_props_changed(&sigs) {
+                    sigs.push(self.sig_manager_props_changed());
+                }
+                let mut res = self.reply_empty(msg);
+                res.append(&mut sigs);
+                res
             }
             (NM_PATH, NM_IFACE, "WirelessEnabled", _) => {
                 self.reply_err(msg, ERR_INVALID_ARGS, "WirelessEnabled requires boolean")
+            }
+            (NM_PATH, NM_IFACE, "NetworkingEnabled", DbusVal::Bool(enabled)) => {
+                self.handle_set_networking_enabled(msg, enabled)
+            }
+            (NM_PATH, NM_IFACE, "NetworkingEnabled", _) => {
+                self.reply_err(msg, ERR_INVALID_ARGS, "NetworkingEnabled requires boolean")
             }
             _ => self.reply_err(msg, ERR_PROPERTY_READ_ONLY, &prop),
         }
@@ -6074,7 +6412,9 @@ impl<B: WifiBackend> NetworkManagerService<B> {
             w.put_dict_entry_sv("WirelessHardwareEnabled", |w| {
                 w.put_variant_bool(self.state.wireless_hardware_enabled)
             });
-            w.put_dict_entry_sv("NetworkingEnabled", |w| w.put_variant_bool(true));
+            w.put_dict_entry_sv("NetworkingEnabled", |w| {
+                w.put_variant_bool(self.networking_enabled)
+            });
             w.put_dict_entry_sv("WwanEnabled", |w| w.put_variant_bool(false));
             w.put_dict_entry_sv("WwanHardwareEnabled", |w| w.put_variant_bool(false));
             w.put_dict_entry_sv("WimaxEnabled", |w| w.put_variant_bool(false));
@@ -6970,12 +7310,13 @@ impl<B: WifiBackend> NetworkManagerService<B> {
       <arg name="active_connection" type="o" direction="out"/>
       <arg name="result" type="a{{sv}}" direction="out"/>
     </method>
+    <method name="Enable"><arg name="enable" type="b" direction="in"/></method>
     <method name="DeactivateConnection"><arg name="active_connection" type="o" direction="in"/></method>
     <method name="CheckConnectivity"><arg name="connectivity" type="u" direction="out"/></method>
     <method name="state"><arg name="state" type="u" direction="out"/></method>
     <property name="WirelessEnabled" type="b" access="readwrite"/>
     <property name="WirelessHardwareEnabled" type="b" access="read"/>
-    <property name="NetworkingEnabled" type="b" access="read"/>
+    <property name="NetworkingEnabled" type="b" access="readwrite"/>
     <property name="State" type="u" access="read"/>
     <property name="Connectivity" type="u" access="read"/>
     <property name="Devices" type="ao" access="read"/>
@@ -9574,5 +9915,106 @@ Preferred networks on en0:
         assert!(!should_emit_link_quality(Some(70), 62));
         assert!(should_emit_link_quality(Some(70), 60));
         assert!(should_emit_link_quality(Some(70), 80));
+    }
+
+    #[test]
+    fn airplane_mode_enable_and_rfkill_state_file_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wc-hw-wifi-rfkill-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let backend = Arc::new(MockWifiBackend::with_sample_environment());
+        let bt_calls = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let bt_calls_clone = Arc::clone(&bt_calls);
+
+        let mut svc = NetworkManagerService::new(backend.clone());
+        svc.set_rfkill_dry_run(Some(false));
+        svc.set_rfkill_state_path(Some(tmp.clone()));
+        svc.set_bluetooth_power_hook(Arc::new(move |on| {
+            bt_calls_clone.lock().unwrap().push(on);
+            Ok(())
+        }));
+
+        // Enable(false) -> Airplane Mode ON: NetworkingEnabled=false, WirelessEnabled=false,
+        // rfkill JSON written with both soft-blocked, PropertiesChanged emitted, BT hook called.
+        let mut w = DbusWriter::new_le();
+        w.put_bool(false);
+        let disable_call = DbusMessage::method_call(
+            10,
+            NM_PATH,
+            NM_IFACE,
+            "Enable",
+            Some("b"),
+            w.finish(),
+        );
+        let frames = svc.handle_message(&disable_call);
+        assert_eq!(frames[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert!(
+            frames.iter().any(|m| {
+                m.path.as_deref() == Some(NM_PATH)
+                    && m.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                    && m.member.as_deref() == Some("PropertiesChanged")
+            }),
+            "expected org.freedesktop.NetworkManager PropertiesChanged signal"
+        );
+        assert!(!svc.networking_enabled());
+        assert!(!svc.state().wireless_enabled);
+        assert_eq!(svc.state().nm_state, NmState::Asleep);
+        assert_eq!(*bt_calls.lock().unwrap(), vec![false]);
+
+        let persisted = read_rfkill_state(&tmp).expect("rfkill state file should be written");
+        assert!(persisted.wifi_soft_blocked);
+        assert!(persisted.bluetooth_soft_blocked);
+        assert!(persisted.updated_ms > 0);
+
+        // Dry-run mode updates state & rfkill file WITHOUT invoking host radio hooks.
+        svc.set_rfkill_dry_run(Some(true));
+        let prev_power_calls = backend.power_toggle_calls().len();
+        let mut w_on = DbusWriter::new_le();
+        w_on.put_bool(true);
+        let enable_call = DbusMessage::method_call(
+            11,
+            NM_PATH,
+            NM_IFACE,
+            "Enable",
+            Some("b"),
+            w_on.finish(),
+        );
+        let frames_on = svc.handle_message(&enable_call);
+        assert_eq!(frames_on[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        assert!(svc.networking_enabled());
+        assert!(svc.state().wireless_enabled);
+        assert_eq!(backend.power_toggle_calls().len(), prev_power_calls);
+        assert_eq!(*bt_calls.lock().unwrap(), vec![false]);
+
+        let persisted_on = read_rfkill_state(&tmp).expect("rfkill state file should update");
+        assert!(!persisted_on.wifi_soft_blocked);
+        assert!(!persisted_on.bluetooth_soft_blocked);
+
+        // External write to rfkill JSON (simulating /dev/rfkill Airplane Mode) syncs back into NM.
+        write_rfkill_state(
+            &tmp,
+            RfkillState {
+                wifi_soft_blocked: true,
+                bluetooth_soft_blocked: true,
+                updated_ms: persisted_on.updated_ms + 50,
+            },
+        )
+        .unwrap();
+        let sync_sigs = svc.sync_from_rfkill_file();
+        assert!(!svc.networking_enabled());
+        assert!(!svc.state().wireless_enabled);
+        assert!(
+            sync_sigs.iter().any(|m| {
+                m.path.as_deref() == Some(NM_PATH)
+                    && m.interface.as_deref() == Some(DBUS_PROPS_IFACE)
+                    && m.member.as_deref() == Some("PropertiesChanged")
+            }),
+            "expected PropertiesChanged after external rfkill sync"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

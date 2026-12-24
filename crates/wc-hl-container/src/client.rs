@@ -794,6 +794,7 @@ impl ContainerClient {
             }
             e.str_list(&config.allowed_unix_sockets);
             e.str_list(&config.allowed_mach_service_prefixes);
+            e.host_exec_rlimits(&config.rlimits);
         })?;
         Ok(())
     }
@@ -817,12 +818,14 @@ impl ContainerClient {
         let mut dec = Decoder::new(&body);
         let policy = HostExecPolicy::from_u32(dec.u32()?)?;
         let sbpl = dec.str()?;
+        let rlimits = if dec.has_remaining() {
+            dec.host_exec_rlimits()?
+        } else {
+            HostExecRlimits::default()
+        };
         match policy {
             HostExecPolicy::Unrestricted => Ok(HostExecDecision::AllowUnrestricted),
-            HostExecPolicy::Sandboxed => Ok(HostExecDecision::AllowSandboxed {
-                sbpl,
-                rlimits: HostExecRlimits::default(),
-            }),
+            HostExecPolicy::Sandboxed => Ok(HostExecDecision::AllowSandboxed { sbpl, rlimits }),
             HostExecPolicy::Denied => Err(-libc::EPERM),
         }
     }

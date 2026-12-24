@@ -450,6 +450,10 @@ let
           audio.channels = 2
           node.name = "macos-coreaudio-sink"
           node.description = "macOS CoreAudio Output"
+          stream.props = {
+            device.icon-name = "audio-speakers"
+            device.form-factor = "speaker"
+          }
         }
       }
       {
@@ -463,6 +467,8 @@ let
           node.description = "macOS CoreAudio Input"
           stream.props = {
             node.passive = true
+            device.icon-name = "audio-input-microphone"
+            device.form-factor = "microphone"
           }
         }
       }
@@ -896,12 +902,218 @@ let
     exec ${hlContainerTools}/bin/wc-webkit-browser "$@"
     EOF
     chmod +x "$out/usr/bin/wc-webkit-browser"
+    cat > "$out/usr/bin/wc-pw-audio-meta-sync" <<'EOF'
+    #!${guestApps.python3}/bin/python3
+    import json
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    PACTL = "${guestApps.pulseaudio}/bin/pactl"
+    PW_DUMP = "${guestApps.pipewire}/bin/pw-dump"
+    PW_METADATA = "${guestApps.pipewire}/bin/pw-metadata"
+
+    stop_requested = False
+
+    def _on_term(_sig, _frame):
+        global stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    def run_cmd(args, timeout=5):
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+            if r.returncode == 0:
+                return r.stdout
+        except Exception:
+            pass
+        return ""
+
+    def infer_meta(kind, props, fallback_desc):
+        icon = (props.get("device.icon_name") or props.get("device.icon-name") or "").strip()
+        ff = (props.get("device.form_factor") or props.get("device.form-factor") or "").strip()
+        desc = (props.get("device.description") or fallback_desc or "").strip()
+        bus = (props.get("device.bus") or "").strip()
+        low = desc.lower()
+        if not ff:
+            if kind == "source":
+                ff = "headset" if ("airpods" in low or "headset" in low) else "microphone"
+            elif "airpods" in low or "headset" in low:
+                ff = "headset"
+            elif "headphone" in low or "beats" in low or "wh-1000" in low:
+                ff = "headphone"
+            elif "hdmi" in low or "display" in low or "tv" in low:
+                ff = "tv"
+            else:
+                ff = "speaker"
+        if not icon or icon in ("audio-card", "audio-card-analog", "audio-card-pci"):
+            if kind == "source":
+                icon = "audio-headset" if ff == "headset" else "audio-input-microphone"
+            elif ff == "headset":
+                icon = "audio-headset"
+            elif ff == "headphone":
+                icon = "audio-headphones"
+            elif ff == "tv":
+                icon = "video-display"
+            else:
+                icon = "audio-speakers"
+        if not bus:
+            bus = "bluetooth" if ("bluetooth" in low or "airpods" in low) else "internal"
+        return {
+            "device.icon-name": icon,
+            "device.form-factor": ff,
+            "device.description": desc or ("macOS CoreAudio Output" if kind == "sink" else "macOS CoreAudio Input"),
+            "device.bus": bus,
+        }
+
+    def read_pulse_defaults():
+        info_txt = run_cmd([PACTL, "-f", "json", "info"])
+        def_sink = ""
+        def_source = ""
+        if info_txt:
+            try:
+                info = json.loads(info_txt)
+                def_sink = info.get("default_sink_name") or ""
+                def_source = info.get("default_source_name") or ""
+            except Exception:
+                pass
+        if not def_sink and not def_source:
+            for line in run_cmd([PACTL, "info"]).splitlines():
+                if line.startswith("Default Sink:"):
+                    def_sink = line.split(":", 1)[1].strip()
+                elif line.startswith("Default Source:"):
+                    def_source = line.split(":", 1)[1].strip()
+        result = {}
+        for kind, list_kind, default_name, node_name in (
+            ("sink", "sinks", def_sink, "macos-coreaudio-sink"),
+            ("source", "sources", def_source, "macos-coreaudio-source"),
+        ):
+            raw = run_cmd([PACTL, "-f", "json", "list", list_kind])
+            if not raw:
+                continue
+            try:
+                items = json.loads(raw)
+            except Exception:
+                continue
+            chosen = None
+            for it in items:
+                if it.get("name") == default_name:
+                    chosen = it
+                    break
+            if chosen is None and items:
+                chosen = items[0]
+            if chosen is not None:
+                result[node_name] = infer_meta(kind, chosen.get("properties") or {}, chosen.get("description") or "")
+        return result
+
+    def find_pw_node_ids():
+        raw = run_cmd([PW_DUMP])
+        if not raw:
+            return {}
+        try:
+            objs = json.loads(raw)
+        except Exception:
+            return {}
+        ids = {}
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            name = props.get("node.name")
+            if name in ("macos-coreaudio-sink", "macos-coreaudio-source"):
+                ids[name] = obj.get("id")
+        return ids
+
+    last_applied = {}
+
+    def sync_once():
+        meta_map = read_pulse_defaults()
+        if not meta_map:
+            return
+        node_ids = find_pw_node_ids()
+        for node_name, meta in meta_map.items():
+            nid = node_ids.get(node_name)
+            if nid is None:
+                continue
+            sig = (nid, tuple(sorted(meta.items())))
+            if last_applied.get(node_name) == sig:
+                continue
+            for k, v in meta.items():
+                run_cmd([PW_METADATA, "-n", "default", str(nid), k, v])
+            last_applied[node_name] = sig
+
+    def main():
+        for _ in range(40):
+            if stop_requested:
+                return 0
+            if find_pw_node_ids() and run_cmd([PACTL, "info"]):
+                break
+            time.sleep(0.25)
+        sync_once()
+        while not stop_requested:
+            try:
+                proc = subprocess.Popen(
+                    [PACTL, "subscribe"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except Exception:
+                time.sleep(2.0)
+                continue
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if stop_requested:
+                        break
+                    if any(tok in line for tok in ("on server", "on sink", "on source")):
+                        sync_once()
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if not stop_requested:
+                time.sleep(1.0)
+        return 0
+
+    if __name__ == "__main__":
+        sys.exit(main())
+    EOF
+    chmod +x "$out/usr/bin/wc-pw-audio-meta-sync"
     cat > "$out/usr/bin/waycompose-gnome-logout" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
     set +e
+    mode="''${1:-logout}"
     uid=$(id -u)
     user="''${USER:-$(id -un 2>/dev/null || echo user)}"
     runtime="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
+
+    send_veto_notification() {
+      local apps="$1"
+      local title="Logout cancelled — unsaved changes"
+      local body="Save or close unsaved macOS applications before logging out: $apps"
+      if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical -i dialog-warning "$title" "$body" >/dev/null 2>&1 || true
+      else
+        ${guestApps.dbus}/bin/dbus-send --session --type=method_call \
+          --dest=org.freedesktop.Notifications \
+          /org/freedesktop/Notifications \
+          org.freedesktop.Notifications.Notify \
+          string:"Waycompose" uint32:0 string:"dialog-warning" \
+          string:"$title" string:"$body" \
+          array:string: dict:string:variant: int32:8000 >/dev/null 2>&1 || true
+      fi
+    }
+
     for bridge_sock in \
       "''${WC_BRIDGE_SOCKET:-}" \
       "/run/waycompose-host/gnome-window-bridge.sock" \
@@ -909,15 +1121,49 @@ let
       "$HOME/Library/Caches/waycompose/session-$uid/gnome/gnome-window-bridge.sock"; do
       if [[ -n "$bridge_sock" && -S "$bridge_sock" ]]; then
         if [[ -n "''${WC_SESSION_ID:-}" ]]; then
-          printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID" \
-            | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+          payload=$(printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID")
         else
-          printf '{"cmd":"session_logout"}\n' \
-            | ${guestApps.socat}/bin/socat -t 2 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+          payload='{"cmd":"session_logout"}'
+        fi
+        reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_sock" 2>/dev/null || true)"
+        if [[ -n "$reply" ]]; then
+          blocked_apps="$(${guestApps.python3}/bin/python3 -c '
+    import json, sys
+    raw = sys.stdin.read().strip()
+    if not raw:
+        sys.exit(0)
+    line = raw.splitlines()[0]
+    try:
+        data = json.loads(line)
+    except Exception:
+        sys.exit(0)
+    if data.get("blocked") is True:
+        apps = []
+        for item in data.get("blocking_apps") or []:
+            if isinstance(item, dict):
+                label = (item.get("name") or item.get("bundle_id") or "").strip()
+                if label:
+                    apps.append(label)
+        print(", ".join(apps) if apps else "macOS applications")
+        sys.exit(42)
+    ' <<<"$reply")"
+          py_rc=$?
+          if [[ "$py_rc" == "42" ]]; then
+            echo "waycompose-gnome-logout: logout vetoed by unsaved macOS apps: $blocked_apps" >&2
+            send_veto_notification "$blocked_apps"
+            if [[ "$mode" != "--post-exit" ]]; then
+              exit 1
+            fi
+          fi
         fi
         break
       fi
     done
+
+    if [[ "$mode" == "--check-only" ]]; then
+      exit 0
+    fi
+
     if [[ -e "/var/lib/systemd/linger/$user" ]]; then
       ${guestApps.systemd}/bin/systemctl --user --no-block stop graphical-session.target >/dev/null 2>&1 || true
     else
@@ -2161,13 +2407,51 @@ let
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_GNOME_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_GNOME_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET WC_RFKILL_STATE_FILE; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    EOF
+
+    cat > "$out/usr/lib/systemd/user/waycompose-pw-audio-meta-sync.service" <<'EOF'
+    [Unit]
+    Description=Sync macOS CoreAudio Device Icons & Form Factors into PipeWire
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service waycompose-pulse-env.service pipewire.service
+    PartOf=pipewire.service
+    Conflicts=shutdown.target
+    Before=shutdown.target
+    ConditionPathExists=!%t/.wc-host-pipewire
+    ConditionPathExists=%t/pulse/native
+
+    [Service]
+    Type=simple
+    ExecStart=/usr/bin/wc-pw-audio-meta-sync
+    Restart=on-failure
+    RestartSec=2s
+    TimeoutStopSec=2s
+    EOF
+
+    cat > "$out/usr/lib/systemd/user/waycompose-gnome-logout-guard.service" <<'EOF'
+    [Unit]
+    Description=Waycompose GNOME Pre-Logout Unsaved macOS App Guard
+    DefaultDependencies=no
+    After=org.gnome.Shell@wayland.service graphical-session.target
+    PartOf=gnome-session.target graphical-session.target
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/true
+    ExecStop=/usr/bin/waycompose-gnome-logout --check-only
+    TimeoutStopSec=8s
     EOF
 
     # Enable core user session sockets, PulseAudio env propagation, and WirePlumber.
     ln -sf /usr/lib/systemd/user/dbus.socket "$out/etc/systemd/user/sockets.target.wants/dbus.socket"
     ln -sf /usr/lib/systemd/user/dbus.service "$out/etc/systemd/user/default.target.wants/dbus.service"
     ln -sf /usr/lib/systemd/user/waycompose-pulse-env.service "$out/etc/systemd/user/default.target.wants/waycompose-pulse-env.service"
+    ln -sf /usr/lib/systemd/user/waycompose-pw-audio-meta-sync.service "$out/etc/systemd/user/pipewire.service.wants/waycompose-pw-audio-meta-sync.service"
+    ln -sf /usr/lib/systemd/user/waycompose-pw-audio-meta-sync.service "$out/etc/systemd/user/default.target.wants/waycompose-pw-audio-meta-sync.service"
+    ln -sf /usr/lib/systemd/user/waycompose-gnome-logout-guard.service "$out/etc/systemd/user/default.target.wants/waycompose-gnome-logout-guard.service"
     if [ -e "$out/usr/lib/systemd/user/pipewire.socket" ]; then
       ln -sf /usr/lib/systemd/user/pipewire.socket "$out/etc/systemd/user/sockets.target.wants/pipewire.socket"
     fi
@@ -2230,11 +2514,11 @@ let
     [Service]
     ExecStart=
     ExecStart=${guestApps.gnome-shell}/bin/gnome-shell --mode=waycompose
-    ExecStopPost=-/usr/bin/waycompose-gnome-logout
+    ExecStopPost=-/usr/bin/waycompose-gnome-logout --post-exit
     EOF
     cat > "$out/etc/systemd/user/org.gnome.Shell@wayland.service.d/01-waycompose-logout.conf" <<'EOF'
     [Service]
-    ExecStopPost=-/usr/bin/waycompose-gnome-logout
+    ExecStopPost=-/usr/bin/waycompose-gnome-logout --post-exit
     EOF
 
     cat > "$out/usr/bin/wc-logind-session.mjs" <<'EOF'
@@ -2374,6 +2658,34 @@ let
     const units = new Map();
     let mgrExported = null;
 
+    const HOST_POWER_DISABLED_MSG =
+      "Host power control is disabled; enable WC_ALLOW_HOST_POWER=1 or use Waycompose Hardware Settings to opt in";
+    const POWER_TARGETS = new Set([
+      "poweroff.target",
+      "halt.target",
+      "reboot.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+    ]);
+
+    function parseEnvBool(raw) {
+      if (raw === null || raw === undefined) return null;
+      const v = String(raw).trim().toLowerCase();
+      if (v === "1" || v === "true" || v === "yes" || v === "on") return true;
+      if (v === "0" || v === "false" || v === "no" || v === "off") return false;
+      return null;
+    }
+
+    function fallbackHostPowerAllowed() {
+      const explicit = parseEnvBool(GLib.getenv("WC_ALLOW_HOST_POWER"));
+      if (explicit !== null) return explicit;
+      return parseEnvBool(GLib.getenv("WC_MAC_SOLE_WM")) === true;
+    }
+
     function ensureUnit(name, active) {
       let u = units.get(name);
       if (u) {
@@ -2429,6 +2741,48 @@ let
       ResetFailed() {},
       ResetFailedUnit(_name) {},
       StartUnitAsync([name, _mode], invocation) {
+        if (POWER_TARGETS.has(name)) {
+          bus.call(
+            "org.waycompose.Hardware",
+            "/org/waycompose/Hardware",
+            "org.waycompose.Hardware.Power",
+            "Execute",
+            new GLib.Variant("(s)", [name]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            null,
+            (conn, res) => {
+              try {
+                conn.call_finish(res);
+                ensureUnit(name, true);
+                const jobId = nextJobId++;
+                const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
+                invocation.return_value(new GLib.Variant("(o)", [jobPath]));
+                emitJobDone(jobId, jobPath, name, null);
+              } catch (err) {
+                const remote = Gio.DBusError.is_remote_error(err)
+                  ? Gio.DBusError.get_remote_error(err)
+                  : "";
+                const msg = err && err.message ? err.message : HOST_POWER_DISABLED_MSG;
+                if (remote === "org.freedesktop.systemd1.AccessDenied") {
+                  invocation.return_dbus_error("org.freedesktop.systemd1.AccessDenied", msg);
+                } else if (!fallbackHostPowerAllowed()) {
+                  invocation.return_dbus_error(
+                    "org.freedesktop.systemd1.AccessDenied",
+                    HOST_POWER_DISABLED_MSG,
+                  );
+                } else {
+                  invocation.return_dbus_error(
+                    remote || "org.freedesktop.systemd1.Failed",
+                    msg,
+                  );
+                }
+              }
+            },
+          );
+          return;
+        }
         ensureUnit(name, true);
         const jobId = nextJobId++;
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
@@ -2702,6 +3056,7 @@ let
         )
       fi
 
+      export WC_RFKILL_STATE_FILE="$gnome_root/run/waycompose-rfkill.json"
       ${hlContainerTools}/bin/wc-hl-manager "''${mgr_args[@]}" \
         >"$gnome_root/hl-gnome-manager.log" 2>&1 &
       mgr_pid=$!
@@ -2765,6 +3120,7 @@ let
 
       unset DISPLAY XAUTHORITY
       export HL_CONTAINER_SOCKET="$mgr_sock"
+      export WC_RFKILL_STATE_FILE="$gnome_root/run/waycompose-rfkill.json"
       if [[ "$kms_mode" == "0" && -S "$session/wayland-0" ]]; then
         export WAYLAND_DISPLAY="/run/waycompose-host/wayland-0"
       else
@@ -2822,7 +3178,10 @@ let
       #     (user-runtime-dir@.service, user@.service, session-*.scope) and
       #     power/sleep target LoadState queries succeed cleanly without PID 1 systemd.
       rm -f "$gnome_root/run/waycompose-systemd1-ready"
-      HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
+      HL_VIRTUAL_ROOT=1 \
+        WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
+        WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
+        ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
         /run/waycompose-systemd1-ready \
         >"$gnome_root/hl-gnome-systemd1.log" 2>&1 &
@@ -2878,6 +3237,7 @@ let
       # instead of ad-hoc `cdhash`, preserving TCC grants permanently across updates.
       hw_dbus_env=(
         "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
+        "WC_RFKILL_STATE_FILE=$gnome_root/run/waycompose-rfkill.json"
       )
       hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
       if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
@@ -3010,6 +3370,7 @@ let
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
         "WC_SESSION_ID=$wc_session_id"
+        "WC_RFKILL_STATE_FILE=/run/waycompose-rfkill.json"
         "WC_HOST_GNOME_SOCKET=$gnome_runtime/wayland-0"
         "WC_HOLES_SOCKET=$session/wayland-0.holes"
         "WC_CONTROL_SOCKET=$session/wayland-0.control"

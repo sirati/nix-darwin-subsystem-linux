@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 
 use hypercage_abi::errno::{self, EACCES, EEXIST, EINVAL, ENOMEM};
 use hypercage_abi::memory::{GuestMemory, PagePerms};
@@ -358,5 +359,69 @@ impl MemoryManager {
                 },
             );
         }
+    }
+}
+
+/// Thread-safe shared wrapper around `MemoryManager` so `clone(CLONE_VM | CLONE_THREAD)`
+/// guest threads share a single synchronized VMA table and `brk`/`mmap` allocator.
+#[derive(Debug, Clone)]
+pub struct SharedMemoryManager {
+    inner: Arc<Mutex<MemoryManager>>,
+}
+
+impl SharedMemoryManager {
+    pub fn new(brk_start: u64, mmap_top: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MemoryManager::new(brk_start, mmap_top))),
+        }
+    }
+
+    pub fn with_initial_mappings(
+        brk_start: u64,
+        mmap_top: u64,
+        initial: &[InitialMapping],
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MemoryManager::with_initial_mappings(
+                brk_start, mmap_top, initial,
+            ))),
+        }
+    }
+
+    pub fn brk<M: GuestMemory>(&self, mem: &mut M, requested: u64) -> u64 {
+        self.inner.lock().unwrap().brk(mem, requested)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        addr_hint: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+        initial_data: Option<&[u8]>,
+        label: Option<&str>,
+    ) -> i64 {
+        self.inner
+            .lock()
+            .unwrap()
+            .mmap(mem, addr_hint, len, prot, flags, initial_data, label)
+    }
+
+    pub fn munmap<M: GuestMemory>(&self, mem: &mut M, addr: u64, len: u64) -> i64 {
+        self.inner.lock().unwrap().munmap(mem, addr, len)
+    }
+
+    pub fn mprotect<M: GuestMemory>(&self, mem: &mut M, addr: u64, len: u64, prot: u32) -> i64 {
+        self.inner.lock().unwrap().mprotect(mem, addr, len, prot)
+    }
+
+    pub fn render_proc_maps(&self) -> String {
+        self.inner.lock().unwrap().render_proc_maps()
+    }
+
+    pub fn total_mapped_kb(&self) -> u64 {
+        self.inner.lock().unwrap().total_mapped_kb()
     }
 }

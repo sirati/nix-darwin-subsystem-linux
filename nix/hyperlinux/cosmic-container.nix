@@ -447,6 +447,10 @@ let
           audio.channels = 2
           node.name = "macos-coreaudio-sink"
           node.description = "macOS CoreAudio Output"
+          stream.props = {
+            device.icon-name = "audio-speakers"
+            device.form-factor = "speaker"
+          }
         }
       }
       {
@@ -460,6 +464,8 @@ let
           node.description = "macOS CoreAudio Input"
           stream.props = {
             node.passive = true
+            device.icon-name = "audio-input-microphone"
+            device.form-factor = "microphone"
           }
         }
       }
@@ -847,27 +853,268 @@ let
     EOF
     chmod +x "$out/usr/bin/wc-webkit-browser"
 
+    cat > "$out/usr/bin/wc-pw-audio-meta-sync" <<'EOF'
+    #!${guestApps.python3}/bin/python3
+    import json
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    PACTL = "${guestApps.pulseaudio}/bin/pactl"
+    PW_DUMP = "${guestApps.pipewire}/bin/pw-dump"
+    PW_METADATA = "${guestApps.pipewire}/bin/pw-metadata"
+
+    stop_requested = False
+
+    def _on_term(_sig, _frame):
+        global stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    def run_cmd(args, timeout=5):
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+            if r.returncode == 0:
+                return r.stdout
+        except Exception:
+            pass
+        return ""
+
+    def infer_meta(kind, props, fallback_desc):
+        icon = (props.get("device.icon_name") or props.get("device.icon-name") or "").strip()
+        ff = (props.get("device.form_factor") or props.get("device.form-factor") or "").strip()
+        desc = (props.get("device.description") or fallback_desc or "").strip()
+        bus = (props.get("device.bus") or "").strip()
+        low = desc.lower()
+        if not ff:
+            if kind == "source":
+                ff = "headset" if ("airpods" in low or "headset" in low) else "microphone"
+            elif "airpods" in low or "headset" in low:
+                ff = "headset"
+            elif "headphone" in low or "beats" in low or "wh-1000" in low:
+                ff = "headphone"
+            elif "hdmi" in low or "display" in low or "tv" in low:
+                ff = "tv"
+            else:
+                ff = "speaker"
+        if not icon or icon in ("audio-card", "audio-card-analog", "audio-card-pci"):
+            if kind == "source":
+                icon = "audio-headset" if ff == "headset" else "audio-input-microphone"
+            elif ff == "headset":
+                icon = "audio-headset"
+            elif ff == "headphone":
+                icon = "audio-headphones"
+            elif ff == "tv":
+                icon = "video-display"
+            else:
+                icon = "audio-speakers"
+        if not bus:
+            bus = "bluetooth" if ("bluetooth" in low or "airpods" in low) else "internal"
+        return {
+            "device.icon-name": icon,
+            "device.form-factor": ff,
+            "device.description": desc or ("macOS CoreAudio Output" if kind == "sink" else "macOS CoreAudio Input"),
+            "device.bus": bus,
+        }
+
+    def read_pulse_defaults():
+        info_txt = run_cmd([PACTL, "-f", "json", "info"])
+        def_sink = ""
+        def_source = ""
+        if info_txt:
+            try:
+                info = json.loads(info_txt)
+                def_sink = info.get("default_sink_name") or ""
+                def_source = info.get("default_source_name") or ""
+            except Exception:
+                pass
+        if not def_sink and not def_source:
+            for line in run_cmd([PACTL, "info"]).splitlines():
+                if line.startswith("Default Sink:"):
+                    def_sink = line.split(":", 1)[1].strip()
+                elif line.startswith("Default Source:"):
+                    def_source = line.split(":", 1)[1].strip()
+        result = {}
+        for kind, list_kind, default_name, node_name in (
+            ("sink", "sinks", def_sink, "macos-coreaudio-sink"),
+            ("source", "sources", def_source, "macos-coreaudio-source"),
+        ):
+            raw = run_cmd([PACTL, "-f", "json", "list", list_kind])
+            if not raw:
+                continue
+            try:
+                items = json.loads(raw)
+            except Exception:
+                continue
+            chosen = None
+            for it in items:
+                if it.get("name") == default_name:
+                    chosen = it
+                    break
+            if chosen is None and items:
+                chosen = items[0]
+            if chosen is not None:
+                result[node_name] = infer_meta(kind, chosen.get("properties") or {}, chosen.get("description") or "")
+        return result
+
+    def find_pw_node_ids():
+        raw = run_cmd([PW_DUMP])
+        if not raw:
+            return {}
+        try:
+            objs = json.loads(raw)
+        except Exception:
+            return {}
+        ids = {}
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            name = props.get("node.name")
+            if name in ("macos-coreaudio-sink", "macos-coreaudio-source"):
+                ids[name] = obj.get("id")
+        return ids
+
+    last_applied = {}
+
+    def sync_once():
+        meta_map = read_pulse_defaults()
+        if not meta_map:
+            return
+        node_ids = find_pw_node_ids()
+        for node_name, meta in meta_map.items():
+            nid = node_ids.get(node_name)
+            if nid is None:
+                continue
+            sig = (nid, tuple(sorted(meta.items())))
+            if last_applied.get(node_name) == sig:
+                continue
+            for k, v in meta.items():
+                run_cmd([PW_METADATA, "-n", "default", str(nid), k, v])
+            last_applied[node_name] = sig
+
+    def main():
+        for _ in range(40):
+            if stop_requested:
+                return 0
+            if find_pw_node_ids() and run_cmd([PACTL, "info"]):
+                break
+            time.sleep(0.25)
+        sync_once()
+        while not stop_requested:
+            try:
+                proc = subprocess.Popen(
+                    [PACTL, "subscribe"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except Exception:
+                time.sleep(2.0)
+                continue
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if stop_requested:
+                        break
+                    if any(tok in line for tok in ("on server", "on sink", "on source")):
+                        sync_once()
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if not stop_requested:
+                time.sleep(1.0)
+        return 0
+
+    if __name__ == "__main__":
+        sys.exit(main())
+    EOF
+    chmod +x "$out/usr/bin/wc-pw-audio-meta-sync"
+
     cat > "$out/usr/bin/waycompose-cosmic-logout" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
     set +e
+    mode="''${1:-logout}"
     uid=$(id -u)
     user="''${USER:-$(id -un 2>/dev/null || echo user)}"
     runtime="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
+
+    send_veto_notification() {
+      local apps="$1"
+      local title="Logout cancelled — unsaved changes"
+      local body="Save or close unsaved macOS applications before logging out: $apps"
+      if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical -i dialog-warning "$title" "$body" >/dev/null 2>&1 || true
+      else
+        ${guestApps.dbus}/bin/dbus-send --session --type=method_call \
+          --dest=org.freedesktop.Notifications \
+          /org/freedesktop/Notifications \
+          org.freedesktop.Notifications.Notify \
+          string:"Waycompose" uint32:0 string:"dialog-warning" \
+          string:"$title" string:"$body" \
+          array:string: dict:string:variant: int32:8000 >/dev/null 2>&1 || true
+      fi
+    }
+
     for bridge_sock in \
       "''${WC_BRIDGE_SOCKET:-}" \
       "$runtime/cosmic-window-bridge.sock" \
       "$HOME/Library/Caches/waycompose/session-$uid/cosmic/runtime/cosmic-window-bridge.sock"; do
       if [[ -n "$bridge_sock" && -S "$bridge_sock" ]]; then
         if [[ -n "''${WC_SESSION_ID:-}" ]]; then
-          printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID" \
-            | ${guestApps.socat}/bin/socat -T 1 -t 1 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+          payload=$(printf '{"cmd":"session_logout","session_id":"%s"}\n' "$WC_SESSION_ID")
         else
-          printf '{"cmd":"session_logout"}\n' \
-            | ${guestApps.socat}/bin/socat -T 1 -t 1 - "UNIX-CONNECT:$bridge_sock" >/dev/null 2>&1 || true
+          payload='{"cmd":"session_logout"}'
+        fi
+        reply="$(printf '%s\n' "$payload" | ${guestApps.socat}/bin/socat -T 5 -t 5 - "UNIX-CONNECT:$bridge_sock" 2>/dev/null || true)"
+        if [[ -n "$reply" ]]; then
+          blocked_apps="$(${guestApps.python3}/bin/python3 -c '
+    import json, sys
+    raw = sys.stdin.read().strip()
+    if not raw:
+        sys.exit(0)
+    line = raw.splitlines()[0]
+    try:
+        data = json.loads(line)
+    except Exception:
+        sys.exit(0)
+    if data.get("blocked") is True:
+        apps = []
+        for item in data.get("blocking_apps") or []:
+            if isinstance(item, dict):
+                label = (item.get("name") or item.get("bundle_id") or "").strip()
+                if label:
+                    apps.append(label)
+        print(", ".join(apps) if apps else "macOS applications")
+        sys.exit(42)
+    ' <<<"$reply")"
+          py_rc=$?
+          if [[ "$py_rc" == "42" ]]; then
+            echo "waycompose-cosmic-logout: logout vetoed by unsaved macOS apps: $blocked_apps" >&2
+            send_veto_notification "$blocked_apps"
+            if [[ "$mode" != "--post-exit" ]]; then
+              exit 1
+            fi
+          fi
         fi
         break
       fi
     done
+
+    if [[ "$mode" == "--check-only" ]]; then
+      exit 0
+    fi
+
     if [[ -e "/var/lib/systemd/linger/$user" ]]; then
       ${guestApps.systemd}/bin/systemctl --user --no-block stop cosmic-session.target graphical-session.target >/dev/null 2>&1 || true
     else
@@ -877,6 +1124,181 @@ let
     exit 0
     EOF
     chmod +x "$out/usr/bin/waycompose-cosmic-logout"
+
+    # Lightweight 0%-idle-CPU COSMIC top-panel StatusNotifierItem quick-launch
+    # applet for 1-click access to macOS Hardware Settings, Apps Manager,
+    # Full-Shell Mode, and macOS Window Decorations.
+    cat > "$out/usr/bin/waycompose-cosmic-hw-tray.mjs" <<'EOF'
+    import Gio from 'gi://Gio';
+    import GLib from 'gi://GLib';
+    import GLibUnix from 'gi://GLibUnix';
+
+    const SNI_XML = `
+    <node>
+      <interface name="org.kde.StatusNotifierItem">
+        <method name="Activate">
+          <arg type="i" name="x" direction="in"/>
+          <arg type="i" name="y" direction="in"/>
+        </method>
+        <method name="SecondaryActivate">
+          <arg type="i" name="x" direction="in"/>
+          <arg type="i" name="y" direction="in"/>
+        </method>
+        <method name="ContextMenu">
+          <arg type="i" name="x" direction="in"/>
+          <arg type="i" name="y" direction="in"/>
+        </method>
+        <method name="Scroll">
+          <arg type="i" name="delta" direction="in"/>
+          <arg type="s" name="orientation" direction="in"/>
+        </method>
+        <property name="Category" type="s" access="read"/>
+        <property name="Id" type="s" access="read"/>
+        <property name="Title" type="s" access="read"/>
+        <property name="Status" type="s" access="read"/>
+        <property name="IconName" type="s" access="read"/>
+        <property name="Menu" type="o" access="read"/>
+        <property name="ItemIsMenu" type="b" access="read"/>
+      </interface>
+    </node>`;
+
+    const MENU_XML = `
+    <node>
+      <interface name="com.canonical.dbusmenu">
+        <method name="GetLayout">
+          <arg type="i" name="parentId" direction="in"/>
+          <arg type="i" name="recursionDepth" direction="in"/>
+          <arg type="as" name="propertyNames" direction="in"/>
+          <arg type="u" name="revision" direction="out"/>
+          <arg type="(ia{sv}av)" name="layout" direction="out"/>
+        </method>
+        <method name="GetGroupProperties">
+          <arg type="ai" name="ids" direction="in"/>
+          <arg type="as" name="propertyNames" direction="in"/>
+          <arg type="a(ia{sv})" name="properties" direction="out"/>
+        </method>
+        <method name="Event">
+          <arg type="i" name="id" direction="in"/>
+          <arg type="s" name="eventId" direction="in"/>
+          <arg type="v" name="data" direction="in"/>
+          <arg type="u" name="timestamp" direction="in"/>
+        </method>
+        <method name="AboutToShow">
+          <arg type="i" name="id" direction="in"/>
+          <arg type="b" name="needUpdate" direction="out"/>
+        </method>
+        <property name="Version" type="u" access="read"/>
+        <property name="Status" type="s" access="read"/>
+      </interface>
+    </node>`;
+
+    const ITEMS = [
+      { id: 1, label: "macOS Hardware Settings...", cmd: ["/usr/bin/waycompose-macos-hw-settings"] },
+      { id: 2, label: "macOS Apps Manager...", cmd: ["/usr/bin/waycompose-macos-apps-manager"] },
+      { id: 3, label: "Toggle Full-Shell Mode", cmd: ["/usr/bin/waycompose-toggle-full-shell", "toggle"] },
+      { id: 4, label: "Toggle macOS Window Decorations", cmd: ["/usr/bin/waycompose-toggle-macos-decorations", "toggle"] },
+    ];
+
+    function spawnCmd(argv) {
+      try {
+        GLib.spawn_async(null, argv, null, GLib.SpawnFlags.SEARCH_PATH, null);
+      } catch (_e) {}
+    }
+
+    const bus = Gio.bus_get_sync(Gio.BusType.SESSION, null);
+    const busName = "org.waycompose.CosmicHardwareTray";
+
+    const sniObj = Gio.DBusExportedObject.wrapJSObject(SNI_XML, {
+      get Category() { return "Hardware"; },
+      get Id() { return "waycompose-macos-hw-settings"; },
+      get Title() { return "macOS Hardware Settings"; },
+      get Status() { return "Active"; },
+      get IconName() { return "preferences-desktop-display"; },
+      get Menu() { return "/MenuBar"; },
+      get ItemIsMenu() { return false; },
+      Activate(_x, _y) { spawnCmd(["/usr/bin/waycompose-macos-hw-settings"]); },
+      SecondaryActivate(_x, _y) { spawnCmd(["/usr/bin/waycompose-macos-apps-manager"]); },
+      ContextMenu(_x, _y) {},
+      Scroll(_delta, _orientation) {},
+    });
+    sniObj.export(bus, "/StatusNotifierItem");
+
+    function itemVariant(it) {
+      return new GLib.Variant("(ia{sv}av)", [
+        it.id,
+        {
+          label: new GLib.Variant("s", it.label),
+          enabled: new GLib.Variant("b", true),
+          visible: new GLib.Variant("b", true),
+        },
+        [],
+      ]);
+    }
+
+    const menuObj = Gio.DBusExportedObject.wrapJSObject(MENU_XML, {
+      get Version() { return 3; },
+      get Status() { return "normal"; },
+      GetLayout(_parentId, _depth, _props) {
+        return [1, [0, { "children-display": new GLib.Variant("s", "submenu") }, ITEMS.map(itemVariant)]];
+      },
+      GetGroupProperties(ids, _props) {
+        const wanted = new Set(ids);
+        return ITEMS.filter((it) => wanted.has(it.id)).map((it) => [
+          it.id,
+          {
+            label: new GLib.Variant("s", it.label),
+            enabled: new GLib.Variant("b", true),
+            visible: new GLib.Variant("b", true),
+          },
+        ]);
+      },
+      Event(id, eventId, _data, _ts) {
+        if (eventId !== "clicked") return;
+        const found = ITEMS.find((it) => it.id === id);
+        if (found) spawnCmd(found.cmd);
+      },
+      AboutToShow(_id) { return false; },
+    });
+    menuObj.export(bus, "/MenuBar");
+
+    function registerWatcher(dest) {
+      bus.call(
+        dest,
+        "/StatusNotifierWatcher",
+        "org.kde.StatusNotifierWatcher",
+        "RegisterStatusNotifierItem",
+        new GLib.Variant("(s)", [busName]),
+        null,
+        Gio.DBusCallFlags.NONE,
+        3000,
+        null,
+        () => {},
+      );
+    }
+
+    const loop = new GLib.MainLoop(null, false);
+    Gio.bus_own_name_on_connection(
+      bus,
+      busName,
+      Gio.BusNameOwnerFlags.NONE,
+      () => {
+        registerWatcher("com.system76.CosmicStatusNotifierWatcher");
+        registerWatcher("org.kde.StatusNotifierWatcher");
+      },
+      () => {},
+    );
+    Gio.bus_watch_name_on_connection(
+      bus,
+      "com.system76.CosmicStatusNotifierWatcher",
+      Gio.BusNameWatcherFlags.NONE,
+      () => registerWatcher("com.system76.CosmicStatusNotifierWatcher"),
+      () => {},
+    );
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 15, () => { loop.quit(); return false; });
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, 2, () => { loop.quit(); return false; });
+    loop.run();
+    EOF
+    chmod +x "$out/usr/bin/waycompose-cosmic-hw-tray.mjs"
 
     cat > "$out/usr/bin/waycompose-touchid-demo" <<'EOF'
     #!${guestApps.bashInteractive}/bin/bash
@@ -935,7 +1357,8 @@ let
     Comment=View, manage, and quit running or background macOS applications
     Exec=/usr/bin/waycompose-macos-apps-manager
     Icon=utilities-system-monitor
-    Categories=System;Utility;
+    Categories=Settings;HardwareSettings;System;X-COSMIC-Settings;Utility;
+    Keywords=macos;waycompose;apple;apps;manager;quit;processes;
     EOF
 
     mkdir -p "$out/usr/share/waycompose/hw-settings"
@@ -970,11 +1393,24 @@ let
     Name[vi]=Cài đặt phần cứng macOS
     Name[zh_CN]=macOS 硬件设置
     Name[zh_TW]=macOS 硬體設定
-    Comment=Configure Apple True Tone, Night Shift, Auto-Brightness, and Keyboard Backlight
+    Comment=Configure Apple True Tone, Night Shift, Auto-Brightness, Keyboard Backlight, Permissions, Full-Shell, and Window Decorations
     Exec=/usr/bin/waycompose-macos-hw-settings
     Icon=preferences-desktop-display
-    Categories=Settings;HardwareSettings;System;
-    Keywords=macos;waycompose;apple;true tone;night shift;auto-brightness;keyboard backlight;
+    Categories=Settings;HardwareSettings;System;X-COSMIC-Settings;
+    Keywords=macos;waycompose;apple;true tone;night shift;auto-brightness;keyboard backlight;permissions;full shell;decorations;hardware;
+    EOF
+
+    # Default COSMIC Dock favorites pinning macOS Hardware Settings & Apps Manager
+    # alongside COSMIC core utilities for immediate 1-click access.
+    mkdir -p "$out/usr/share/waycompose/cosmic/com.system76.CosmicAppList/v1"
+    cat > "$out/usr/share/waycompose/cosmic/com.system76.CosmicAppList/v1/favorites" <<'EOF'
+    [
+        "com.system76.CosmicFiles",
+        "com.system76.CosmicTerm",
+        "com.system76.CosmicSettings",
+        "waycompose-macos-hw-settings",
+        "waycompose-macos-apps-manager",
+    ]
     EOF
 
     cat > "$out/usr/share/waycompose/applications/waycompose-touchid-demo.desktop" <<'EOF'
@@ -1464,7 +1900,60 @@ let
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_COSMIC_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_COSMIC_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET WC_RFKILL_STATE_FILE; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    EOF
+
+    cat > "$out/usr/lib/systemd/user/waycompose-pw-audio-meta-sync.service" <<'EOF'
+    [Unit]
+    Description=Sync macOS CoreAudio Device Icons & Form Factors into PipeWire
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service waycompose-pulse-env.service pipewire.service
+    PartOf=pipewire.service
+    Conflicts=shutdown.target
+    Before=shutdown.target
+    ConditionPathExists=!%t/.wc-host-pipewire
+    ConditionPathExists=%t/pulse/native
+
+    [Service]
+    Type=simple
+    ExecStart=/usr/bin/wc-pw-audio-meta-sync
+    Restart=on-failure
+    RestartSec=2s
+    TimeoutStopSec=2s
+    EOF
+
+    cat > "$out/usr/lib/systemd/user/waycompose-cosmic-logout-guard.service" <<'EOF'
+    [Unit]
+    Description=Waycompose COSMIC Pre-Logout Unsaved macOS App Guard
+    DefaultDependencies=no
+    After=waycompose-cosmic-session.service cosmic-session.target graphical-session.target
+    PartOf=cosmic-session.target graphical-session.target
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/true
+    ExecStop=/usr/bin/waycompose-cosmic-logout --check-only
+    TimeoutStopSec=8s
+    EOF
+
+    cat > "$out/usr/lib/systemd/user/waycompose-cosmic-hw-tray.service" <<'EOF'
+    [Unit]
+    Description=Waycompose COSMIC Panel Quick-Launch Tray for macOS Hardware & Apps
+    DefaultDependencies=no
+    Requires=dbus.socket
+    After=dbus.socket dbus.service cosmic-session.target graphical-session.target
+    PartOf=graphical-session.target
+    Conflicts=shutdown.target
+    Before=shutdown.target
+
+    [Service]
+    Type=simple
+    ExecStart=${guestApps.gjs}/bin/gjs -m /usr/bin/waycompose-cosmic-hw-tray.mjs
+    Restart=on-failure
+    RestartSec=2s
+    TimeoutStopSec=2s
     EOF
 
     # Launch unmodified upstream cosmic-session directly under systemd --user.
@@ -1482,7 +1971,7 @@ let
     StandardOutput=append:%t/hl-cosmic.log
     StandardError=append:%t/hl-cosmic.log
     ExecStart=${guestApps.cosmic-session}/bin/cosmic-session
-    ExecStopPost=-/usr/bin/waycompose-cosmic-logout
+    ExecStopPost=-/usr/bin/waycompose-cosmic-logout --post-exit
     TimeoutStopSec=2s
     EOF
 
@@ -1490,6 +1979,10 @@ let
     ln -sf /usr/lib/systemd/user/dbus.socket "$out/etc/systemd/user/sockets.target.wants/dbus.socket"
     ln -sf /usr/lib/systemd/user/dbus.service "$out/etc/systemd/user/default.target.wants/dbus.service"
     ln -sf /usr/lib/systemd/user/waycompose-pulse-env.service "$out/etc/systemd/user/default.target.wants/waycompose-pulse-env.service"
+    ln -sf /usr/lib/systemd/user/waycompose-pw-audio-meta-sync.service "$out/etc/systemd/user/pipewire.service.wants/waycompose-pw-audio-meta-sync.service"
+    ln -sf /usr/lib/systemd/user/waycompose-pw-audio-meta-sync.service "$out/etc/systemd/user/default.target.wants/waycompose-pw-audio-meta-sync.service"
+    ln -sf /usr/lib/systemd/user/waycompose-cosmic-logout-guard.service "$out/etc/systemd/user/default.target.wants/waycompose-cosmic-logout-guard.service"
+    ln -sf /usr/lib/systemd/user/waycompose-cosmic-hw-tray.service "$out/etc/systemd/user/default.target.wants/waycompose-cosmic-hw-tray.service"
     if [ -e "$out/usr/lib/systemd/user/pipewire.socket" ]; then
       ln -sf /usr/lib/systemd/user/pipewire.socket "$out/etc/systemd/user/sockets.target.wants/pipewire.socket"
     fi
@@ -1705,6 +2198,34 @@ let
     const units = new Map();
     let mgrExported = null;
 
+    const HOST_POWER_DISABLED_MSG =
+      "Host power control is disabled; enable WC_ALLOW_HOST_POWER=1 or use Waycompose Hardware Settings to opt in";
+    const POWER_TARGETS = new Set([
+      "poweroff.target",
+      "halt.target",
+      "reboot.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+    ]);
+
+    function parseEnvBool(raw) {
+      if (raw === null || raw === undefined) return null;
+      const v = String(raw).trim().toLowerCase();
+      if (v === "1" || v === "true" || v === "yes" || v === "on") return true;
+      if (v === "0" || v === "false" || v === "no" || v === "off") return false;
+      return null;
+    }
+
+    function fallbackHostPowerAllowed() {
+      const explicit = parseEnvBool(GLib.getenv("WC_ALLOW_HOST_POWER"));
+      if (explicit !== null) return explicit;
+      return parseEnvBool(GLib.getenv("WC_MAC_SOLE_WM")) === true;
+    }
+
     function ensureUnit(name, active) {
       let u = units.get(name);
       if (u) {
@@ -1760,6 +2281,48 @@ let
       ResetFailed() {},
       ResetFailedUnit(_name) {},
       StartUnitAsync([name, _mode], invocation) {
+        if (POWER_TARGETS.has(name)) {
+          bus.call(
+            "org.waycompose.Hardware",
+            "/org/waycompose/Hardware",
+            "org.waycompose.Hardware.Power",
+            "Execute",
+            new GLib.Variant("(s)", [name]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            null,
+            (conn, res) => {
+              try {
+                conn.call_finish(res);
+                ensureUnit(name, true);
+                const jobId = nextJobId++;
+                const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
+                invocation.return_value(new GLib.Variant("(o)", [jobPath]));
+                emitJobDone(jobId, jobPath, name, null);
+              } catch (err) {
+                const remote = Gio.DBusError.is_remote_error(err)
+                  ? Gio.DBusError.get_remote_error(err)
+                  : "";
+                const msg = err && err.message ? err.message : HOST_POWER_DISABLED_MSG;
+                if (remote === "org.freedesktop.systemd1.AccessDenied") {
+                  invocation.return_dbus_error("org.freedesktop.systemd1.AccessDenied", msg);
+                } else if (!fallbackHostPowerAllowed()) {
+                  invocation.return_dbus_error(
+                    "org.freedesktop.systemd1.AccessDenied",
+                    HOST_POWER_DISABLED_MSG,
+                  );
+                } else {
+                  invocation.return_dbus_error(
+                    remote || "org.freedesktop.systemd1.Failed",
+                    msg,
+                  );
+                }
+              }
+            },
+          );
+          return;
+        }
         ensureUnit(name, true);
         const jobId = nextJobId++;
         const jobPath = "/org/freedesktop/systemd1/job/" + jobId;
@@ -2016,6 +2579,20 @@ let
         fi
       fi
       mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons" "$HOME/.config"
+      cosmic_fav_dir="$HOME/.config/cosmic/com.system76.CosmicAppList/v1"
+      cosmic_fav_file="$cosmic_fav_dir/favorites"
+      if [[ ! -f "$cosmic_fav_file" ]]; then
+        mkdir -p "$cosmic_fav_dir"
+        cat > "$cosmic_fav_file" <<'COSMIC_FAV_EOF'
+      [
+          "com.system76.CosmicFiles",
+          "com.system76.CosmicTerm",
+          "com.system76.CosmicSettings",
+          "waycompose-macos-hw-settings",
+          "waycompose-macos-apps-manager",
+      ]
+      COSMIC_FAV_EOF
+      fi
       mkdir -p "$cosmic_root"/{run/dbus,run/cups,run/log/journal,tmp,shm,runtime,var/lib,var/log,binfmt} \
                "$cosmic_runtime/dictation-api" \
                "$cosmic_runtime/systemd/user/waycompose-cosmic-session.service.d"
@@ -2090,6 +2667,7 @@ let
         )
       fi
 
+      export WC_RFKILL_STATE_FILE="$cosmic_root/run/waycompose-rfkill.json"
       ${hlContainerTools}/bin/wc-hl-manager "''${mgr_args[@]}" \
         >"$cosmic_root/hl-cosmic-manager.log" 2>&1 &
       mgr_pid=$!
@@ -2188,6 +2766,7 @@ let
 
       unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND
       export HL_CONTAINER_SOCKET="$mgr_sock"
+      export WC_RFKILL_STATE_FILE="$cosmic_root/run/waycompose-rfkill.json"
       if [[ "$kms_mode" == "1" ]]; then
         export COSMIC_DISABLE_DIRECT_SCANOUT=1
         export COSMIC_DISABLE_OVERLAY_SCANOUT=1
@@ -2245,7 +2824,10 @@ let
       #     unmodified systemd-logind's StartUnit / StartTransientUnit calls
       #     succeed cleanly without a PID 1 systemd.
       rm -f "$cosmic_root/run/waycompose-systemd1-ready"
-      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+      HL_VIRTUAL_ROOT=1 \
+        WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
+        WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
+        ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
         /run/waycompose-systemd1-ready \
         >"$cosmic_root/hl-cosmic-systemd1.log" 2>&1 &
@@ -2325,6 +2907,7 @@ let
       # instead of ad-hoc `cdhash`, preserving TCC grants permanently across updates.
       hw_dbus_env=(
         "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
+        "WC_RFKILL_STATE_FILE=$cosmic_root/run/waycompose-rfkill.json"
       )
       hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
       if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
@@ -2428,6 +3011,7 @@ let
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
         "WC_SESSION_ID=$wc_session_id"
+        "WC_RFKILL_STATE_FILE=/run/waycompose-rfkill.json"
         "WC_HOST_COSMIC_SOCKET=$cosmic_runtime/wayland-1"
         "WC_HOLES_SOCKET=$session/wayland-0.holes"
         "WC_CONTROL_SOCKET=$session/wayland-0.control"

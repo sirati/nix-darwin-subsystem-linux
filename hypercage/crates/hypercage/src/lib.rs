@@ -3,23 +3,33 @@
 //! High-level HyperCage sandbox runner wiring `hypercage-kvm`, `hypercage-kernel`,
 //! and `hypercage-host-security` into a single `#![forbid(unsafe_code)]` orchestrator.
 
+pub mod daemon;
+
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hypercage_abi::elf::ParsedElf;
-use hypercage_abi::errno::{self, ECHILD, EFAULT, ENOENT, ENOEXEC};
+use hypercage_abi::errno::{self, ECHILD, EFAULT, ENOENT, ENOEXEC, ENOSYS};
 use hypercage_abi::memory::GuestMemory;
-use hypercage_abi::ratchet::{OuterSeccompTightening, PrivilegeRatchet, RatchetSnapshot};
+use hypercage_abi::ratchet::{
+    NoopPrivilegeRatchet, OuterSeccompTightening, PrivilegeRatchet, RatchetSnapshot,
+};
 use hypercage_abi::syscall::{AT_FDCWD, WNOHANG};
+pub use daemon::{
+    default_daemon_socket_path, DaemonClient, DaemonConfig, DaemonRunRequest, DaemonRunResponse,
+    HyperCageDaemon, VmReaper, WarmVmPool,
+};
 pub use hypercage_fuse;
 pub use hypercage_fuse::FuseBroker;
 use hypercage_host_security::HostPrivilegeRatchet;
 pub use hypercage_kernel::{KernelHostGateway, VirtNetContext};
 use hypercage_kernel::{
-    load_elf64_with_interp, AuditStats, GuestKernel, JailedFs, KernelConfig, LoadError, MountSpec,
-    StdioMode, SyscallOutcome, VirtualDeviceFactory,
+    load_elf64_with_interp, AuditStats, CloneThreadRequest, GuestKernel, JailedFs, KernelConfig,
+    LoadError, MountSpec, SignalDelivery, StdioMode, SyscallOutcome, VirtualDeviceFactory,
 };
 pub use hypercage_net;
 pub use hypercage_uring;
@@ -27,7 +37,7 @@ use hypercage_kvm::process::{
     exit_child_process_now, fork_child_process, reap_host_pids_nonblocking, wait_any_child,
     ChildStatusReader, ChildStatusWriter, ForkOutcome,
 };
-use hypercage_kvm::{KvmConfig, KvmError, KvmVm, VmExit};
+use hypercage_kvm::{KvmConfig, KvmError, KvmVcpu, KvmVm, VmExit};
 
 /// Configuration for executing an ELF64 binary inside HyperCage.
 #[derive(Clone)]
@@ -264,6 +274,148 @@ fn read_interp_for_config(config: &SandboxConfig, interp_path: &str) -> Result<V
     })
 }
 
+fn spawn_guest_thread<R: PrivilegeRatchet>(
+    parent_vcpu: &KvmVcpu,
+    parent_kernel: &GuestKernel<R>,
+    req: &CloneThreadRequest,
+    worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>,
+) -> Result<(), i32> {
+    let mut child_vcpu = parent_vcpu.spawn_vcpu().map_err(|_| hypercage_abi::errno::ENOMEM)?;
+    if req.parent_tid_ptr != 0 {
+        let _ = child_vcpu.write_u32(req.parent_tid_ptr, req.child_tid);
+    }
+    if req.set_child_tid && req.child_tid_ptr != 0 {
+        let _ = child_vcpu.write_u32(req.child_tid_ptr, req.child_tid);
+    }
+    if let Some(tls) = req.child_tls {
+        let _ = child_vcpu.set_fs_base(tls);
+    } else {
+        let _ = child_vcpu.set_fs_base(parent_vcpu.fs_base());
+    }
+    let clear_ctid = if req.clear_child_tid {
+        req.child_tid_ptr
+    } else {
+        0
+    };
+    let child_kernel =
+        parent_kernel.clone_for_thread(req.child_tid, clear_ctid, NoopPrivilegeRatchet::default());
+    child_vcpu
+        .enter_ring3_with_regs(&req.child_regs)
+        .map_err(|_| hypercage_abi::errno::EINVAL)?;
+
+    let handles_bg = Arc::clone(worker_handles);
+    let handle = std::thread::Builder::new()
+        .name(format!("hypercage-vcpu-{}", req.child_tid))
+        .spawn(move || {
+            run_worker_vcpu_loop(child_vcpu, child_kernel, handles_bg);
+        })
+        .map_err(|_| hypercage_abi::errno::EAGAIN)?;
+    worker_handles.lock().unwrap().push(handle);
+    Ok(())
+}
+
+fn run_worker_vcpu_loop(
+    mut vcpu: KvmVcpu,
+    mut kernel: GuestKernel<NoopPrivilegeRatchet>,
+    worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+) {
+    loop {
+        if kernel.futex.is_exiting() {
+            kernel.handle_thread_exit(&mut vcpu);
+            return;
+        }
+        match vcpu.run_until_exit() {
+            Ok(VmExit::Syscall(regs)) => {
+                if kernel.futex.is_exiting() {
+                    kernel.handle_thread_exit(&mut vcpu);
+                    return;
+                }
+                match kernel.handle_syscall(&mut vcpu, &regs) {
+                    SyscallOutcome::Continue(ret) => {
+                        match kernel.try_deliver_pending_signal(&mut vcpu, &regs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                kernel.signal_process_exit(code);
+                                kernel.handle_thread_exit(&mut vcpu);
+                                return;
+                            }
+                            _ => {
+                                if vcpu.complete_syscall(ret).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    SyscallOutcome::SigReturn(restored) => {
+                        if vcpu.resume_from_sigreturn(&restored).is_err() {
+                            kernel.handle_thread_exit(&mut vcpu);
+                            return;
+                        }
+                    }
+                    SyscallOutcome::ThreadExit(_) => {
+                        kernel.handle_thread_exit(&mut vcpu);
+                        return;
+                    }
+                    SyscallOutcome::Exit(code) => {
+                        kernel.signal_process_exit(code);
+                        kernel.handle_thread_exit(&mut vcpu);
+                        return;
+                    }
+                    SyscallOutcome::CloneThread(req) => {
+                        match spawn_guest_thread(&vcpu, &kernel, &req, &worker_handles) {
+                            Ok(()) => {
+                                if vcpu.complete_syscall(i64::from(req.child_tid)).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                if vcpu.complete_syscall(errno::neg(e)).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    SyscallOutcome::Fork(_)
+                    | SyscallOutcome::Execve(_)
+                    | SyscallOutcome::Wait4(_) => {
+                        if vcpu.complete_syscall(errno::neg(ENOSYS)).is_err() {
+                            kernel.handle_thread_exit(&mut vcpu);
+                            return;
+                        }
+                    }
+                }
+            }
+            Ok(VmExit::GuestFault { .. }) | Ok(VmExit::Halted) | Err(_) => {
+                kernel.handle_thread_exit(&mut vcpu);
+                return;
+            }
+        }
+    }
+}
+
+fn join_all_workers(worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>) {
+    loop {
+        let batch: Vec<JoinHandle<()>> = {
+            let mut g = worker_handles.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for h in batch {
+            let _ = h.join();
+        }
+    }
+}
+
 fn execute_vm_loop<R: PrivilegeRatchet>(
     vm: &mut KvmVm,
     kernel: &mut GuestKernel<R>,
@@ -272,27 +424,83 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
     let mut children: Vec<ChildStatusReader> = Vec::new();
     let mut pending_reap_pids: Vec<i32> = Vec::new();
     let mut parent_status_writer: Option<ChildStatusWriter> = None;
+    let worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let finish_exit = |code: i32,
+                       vm: &mut KvmVm,
+                       kernel: &mut GuestKernel<R>,
+                       parent_status_writer: &mut Option<ChildStatusWriter>,
+                       pending_reap_pids: &mut Vec<i32>,
+                       worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>|
+     -> i32 {
+        kernel.signal_process_exit(code);
+        kernel.handle_thread_exit(vm);
+        join_all_workers(worker_handles);
+        kernel.fs.flush_stdio();
+        kernel.fs.shutdown_all_io_urings();
+        if let Some(writer) = parent_status_writer.take() {
+            kernel.fs.close_range(0, 1024);
+            let wstatus = (code & 0xFF) << 8;
+            writer.notify_exit_and_close(kernel.config.pid as i32, wstatus);
+            exit_child_process_now(0);
+        }
+        reap_host_pids_nonblocking(pending_reap_pids);
+        code
+    };
 
     loop {
         match vm.run_until_exit()? {
             VmExit::Syscall(regs) => match kernel.handle_syscall(vm, &regs) {
-                SyscallOutcome::Continue(ret) => vm.complete_syscall(ret)?,
-                SyscallOutcome::Exit(code) => {
-                    kernel.fs.flush_stdio();
-                    kernel.fs.shutdown_all_io_urings();
-                    if let Some(writer) = parent_status_writer.take() {
-                        // Zero-wait async VM teardown:
-                        // 1) Close guest-visible FDs and flush stdio.
-                        kernel.fs.close_range(0, 1024);
-                        // 2) Notify parent's `wait4` BEFORE closing `vm_fd`!
-                        let wstatus = (code & 0xFF) << 8;
-                        writer.notify_exit_and_close(kernel.config.pid as i32, wstatus);
-                        // 3) Let the child host process close `vm_fd` asynchronously via `_exit(0)`
-                        //    while parent's `wait4` has already woken up!
-                        exit_child_process_now(0);
+                SyscallOutcome::Continue(ret) => {
+                    match kernel.try_deliver_pending_signal(vm, &regs, ret) {
+                        Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                            vm.enter_ring3_with_regs(&handler_regs)?;
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            return Ok(finish_exit(
+                                code,
+                                vm,
+                                kernel,
+                                &mut parent_status_writer,
+                                &mut pending_reap_pids,
+                                &worker_handles,
+                            ));
+                        }
+                        _ => vm.complete_syscall(ret)?,
                     }
-                    reap_host_pids_nonblocking(&mut pending_reap_pids);
-                    return Ok(code);
+                }
+                SyscallOutcome::SigReturn(restored) => {
+                    vm.resume_from_sigreturn(&restored)?;
+                }
+                SyscallOutcome::ThreadExit(code) => {
+                    kernel.handle_thread_exit(vm);
+                    join_all_workers(&worker_handles);
+                    let group_code = kernel.exit_group_code.load(Ordering::Acquire);
+                    let final_code = if group_code >= 0 { group_code } else { code };
+                    return Ok(finish_exit(
+                        final_code,
+                        vm,
+                        kernel,
+                        &mut parent_status_writer,
+                        &mut pending_reap_pids,
+                        &worker_handles,
+                    ));
+                }
+                SyscallOutcome::Exit(code) => {
+                    return Ok(finish_exit(
+                        code,
+                        vm,
+                        kernel,
+                        &mut parent_status_writer,
+                        &mut pending_reap_pids,
+                        &worker_handles,
+                    ));
+                }
+                SyscallOutcome::CloneThread(req) => {
+                    match spawn_guest_thread(vm.vcpu0(), kernel, &req, &worker_handles) {
+                        Ok(()) => vm.complete_syscall(i64::from(req.child_tid))?,
+                        Err(e) => vm.complete_syscall(errno::neg(e))?,
+                    }
                 }
                 SyscallOutcome::Fork(req) => match fork_child_process(req.child_guest_pid) {
                     Ok(ForkOutcome::Parent(reader)) => {
@@ -649,6 +857,15 @@ impl WarmVm {
 
     pub fn sync_regs_enabled(&self) -> bool {
         self.vm.sync_regs_enabled()
+    }
+
+    /// Explicitly reset the underlying `KvmVm` in place so the next `run_elf` has zero reset cost.
+    pub fn reset_now(&mut self) -> Result<(), SandboxError> {
+        if self.needs_reset {
+            self.vm.reset()?;
+            self.needs_reset = false;
+        }
+        Ok(())
     }
 
     /// Reset user state in place, load `elf_bytes`, and execute natively in Ring 3.

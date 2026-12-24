@@ -112,6 +112,9 @@ const INTROSPECT_XML: &str = concat!(
     "    <method name=\"ShowAppsManager\"/>\n",
     "    <method name=\"OpenPermissionsChecklist\"/>\n",
     "    <method name=\"RestartHardwareHelper\"/>\n",
+    "    <method name=\"RestartService\">\n",
+    "      <arg name=\"service_id\" type=\"s\" direction=\"in\"/>\n",
+    "    </method>\n",
     "    <method name=\"GetPermissionsStatus\">\n",
     "      <arg name=\"status_json\" type=\"s\" direction=\"out\"/>\n",
     "    </method>\n",
@@ -2337,6 +2340,148 @@ impl DbusBridge {
 
 // ------------------------------------------------------------------ Tests ---
 
+/// Build an `org.freedesktop.systemd1.Manager.StartTransientUnit` D-Bus method
+/// call to launch a one-shot guest process (such as
+/// `/usr/bin/waycompose-macos-apps-manager --tab permissions`) inside the
+/// container's `systemd --user` session with native desktop environment
+/// variables (`XDG_CURRENT_DESKTOP`, `WAYLAND_DISPLAY`, Qt6/GTK4 theme).
+pub fn build_systemd_start_transient_unit_call(
+    serial: u32,
+    unit_name: &str,
+    exec_path: &str,
+    argv: &[&str],
+) -> DbusMessage {
+    let mut body = DbusWriter::new_le();
+    body.put_string(unit_name);
+    body.put_string("replace");
+    body.put_array(8, |props| {
+        props.put_struct(|p| {
+            p.put_string("ExecStart");
+            p.put_variant("a(sasb)", |v| {
+                v.put_array(8, |execs| {
+                    execs.put_struct(|e| {
+                        e.put_string(exec_path);
+                        e.put_string_array(argv);
+                        e.put_bool(false);
+                    });
+                });
+            });
+        });
+        props.put_struct(|p| {
+            p.put_string("CollectMode");
+            p.put_variant_string("inactive-or-failed");
+        });
+    });
+    // Empty `aux` array: `a(sa(sv))`.
+    body.put_array(8, |_| {});
+
+    DbusMessage::method_call(
+        serial,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        Some("ssa(sv)a(sa(sv))"),
+        body.into_bytes(),
+    )
+}
+
+/// Synchronously connect to a session D-Bus Unix socket, perform `EXTERNAL`
+/// SASL auth + `Hello`, and invoke `org.freedesktop.systemd1.Manager.StartTransientUnit`
+/// to launch a guest executable inside the active desktop session.
+pub fn call_systemd_start_transient_unit(
+    dbus_socket: &Path,
+    unit_name: &str,
+    exec_path: &str,
+    argv: &[&str],
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut stream = UnixStream::connect(dbus_socket)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+
+    let uid = current_euid();
+    stream.write_all(&format_external_auth(uid))?;
+    stream.flush()?;
+
+    let mut line_buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte)?;
+        line_buf.push(byte[0]);
+        if line_buf.ends_with(b"\r\n") || line_buf.len() >= 1024 {
+            break;
+        }
+    }
+    let line = String::from_utf8_lossy(&line_buf);
+    match parse_sasl_line(&line) {
+        SaslResponse::Ok(_) => {}
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("session D-Bus SASL failed: {other:?}"),
+            ));
+        }
+    }
+    stream.write_all(b"BEGIN\r\n")?;
+
+    let hello = DbusMessage::method_call(
+        1,
+        DBUS_DAEMON_DEST,
+        DBUS_DAEMON_PATH,
+        DBUS_DAEMON_IFACE,
+        "Hello",
+        None,
+        Vec::new(),
+    );
+    let start = build_systemd_start_transient_unit_call(2, unit_name, exec_path, argv);
+    stream.write_all(&hello.encode())?;
+    stream.write_all(&start.encode())?;
+    stream.flush()?;
+
+    let deadline = Instant::now() + timeout;
+    let mut rx = Vec::with_capacity(512);
+    let mut chunk = [0u8; 4096];
+    while Instant::now() < deadline {
+        loop {
+            match DbusMessage::try_decode(&rx)? {
+                Some((msg, consumed)) => {
+                    rx.drain(..consumed);
+                    if msg.reply_serial == Some(2) {
+                        return match msg.msg_type {
+                            MSG_TYPE_METHOD_RETURN => Ok(()),
+                            MSG_TYPE_ERROR => {
+                                let err_name = msg
+                                    .error_name
+                                    .unwrap_or_else(|| "org.freedesktop.DBus.Error.Failed".into());
+                                Err(io::Error::other(format!(
+                                    "StartTransientUnit error: {err_name}"
+                                )))
+                            }
+                            other => Err(io::Error::other(format!(
+                                "unexpected StartTransientUnit reply type {other}"
+                            ))),
+                        };
+                    }
+                }
+                None => break,
+            }
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "session D-Bus closed before StartTransientUnit reply",
+            ));
+        }
+        rx.extend_from_slice(&chunk[..n]);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for StartTransientUnit reply",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -3293,5 +3438,66 @@ mod tests {
         assert_eq!(dec.member.as_deref(), Some("LaunchWebKitBrowser"));
         let mut r = DbusReader::new(&dec.body, dec.endian);
         assert_eq!(r.get_string().unwrap(), "https://example.org");
+    }
+
+    #[test]
+    fn introspect_xml_exposes_restart_service_and_transient_unit_call_encodes() {
+        assert!(
+            INTROSPECT_XML.contains("<method name=\"RestartService\">"),
+            "D-Bus introspection XML must advertise RestartService"
+        );
+        let msg = build_systemd_start_transient_unit_call(
+            9,
+            "waycompose-apps-manager-1.service",
+            "/usr/bin/waycompose-macos-apps-manager",
+            &[
+                "/usr/bin/waycompose-macos-apps-manager",
+                "--tab",
+                "permissions",
+                "--open-pane",
+                "screen_recording",
+            ],
+        );
+        let (dec, consumed) = DbusMessage::try_decode(&msg.encode()).unwrap().unwrap();
+        assert_eq!(consumed, msg.encode().len());
+        assert_eq!(dec.destination.as_deref(), Some("org.freedesktop.systemd1"));
+        assert_eq!(dec.member.as_deref(), Some("StartTransientUnit"));
+        assert_eq!(dec.signature.as_deref(), Some("ssa(sv)a(sa(sv))"));
+
+        let mut r = DbusReader::new(&dec.body, dec.endian);
+        assert_eq!(r.get_string().unwrap(), "waycompose-apps-manager-1.service");
+        assert_eq!(r.get_string().unwrap(), "replace");
+        let props_len = r.get_u32().unwrap() as usize;
+        r.align(8).unwrap();
+        let props_end = r.position() + props_len;
+        // First property: ExecStart
+        r.align(8).unwrap();
+        assert_eq!(r.get_string().unwrap(), "ExecStart");
+        assert_eq!(r.get_signature().unwrap(), "a(sasb)");
+        let execs_len = r.get_u32().unwrap() as usize;
+        r.align(8).unwrap();
+        let execs_end = r.position() + execs_len;
+        r.align(8).unwrap();
+        assert_eq!(r.get_string().unwrap(), "/usr/bin/waycompose-macos-apps-manager");
+        assert_eq!(
+            r.get_string_array().unwrap(),
+            vec![
+                "/usr/bin/waycompose-macos-apps-manager",
+                "--tab",
+                "permissions",
+                "--open-pane",
+                "screen_recording",
+            ]
+        );
+        assert!(!r.get_bool().unwrap());
+        assert_eq!(r.position(), execs_end);
+        // Second property: CollectMode
+        r.align(8).unwrap();
+        assert_eq!(r.get_string().unwrap(), "CollectMode");
+        assert_eq!(r.get_signature().unwrap(), "s");
+        assert_eq!(r.get_string().unwrap(), "inactive-or-failed");
+        assert_eq!(r.position(), props_end);
+        // Empty aux array
+        assert_eq!(r.get_u32().unwrap(), 0);
     }
 }

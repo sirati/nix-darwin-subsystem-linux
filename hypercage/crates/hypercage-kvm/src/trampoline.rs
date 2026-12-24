@@ -13,6 +13,11 @@ core::arch::global_asm!(
     ".global hypercage_entry_to_ring3",
     "hypercage_entry_to_ring3:",
     "sysretq",
+    // Exact Ring-0 -> Ring-3 transition via `iretq` (restores all 16 GPRs including RCX/R11 for rt_sigreturn).
+    ".balign 8",
+    ".global hypercage_iret_to_ring3",
+    "hypercage_iret_to_ring3:",
+    "iretq",
     // LSTAR target for Ring-3 `syscall`:
     // `out 0x10, al` causes KVM_EXIT_IO without clobbering any GPR or RFLAGS.
     // On KVM_RUN resume, CPU executes `sysretq` directly back to Ring 3.
@@ -68,6 +73,7 @@ pub const PORT_FAULT_OTHER: u16 = 0x2F;
 extern "C" {
     static hypercage_trampoline_start: u8;
     static hypercage_entry_to_ring3: u8;
+    static hypercage_iret_to_ring3: u8;
     static hypercage_syscall_handler: u8;
     static hypercage_fault_de: u8;
     static hypercage_fault_ud: u8;
@@ -82,6 +88,7 @@ extern "C" {
 #[derive(Debug, Clone, Copy)]
 pub struct TrampolineLayout {
     pub entry_to_ring3_off: u64,
+    pub iret_to_ring3_off: u64,
     pub syscall_handler_off: u64,
     pub fault_de_off: u64,
     pub fault_ud_off: u64,
@@ -103,6 +110,7 @@ pub fn trampoline_image() -> (&'static [u8], TrampolineLayout) {
         let bytes = std::slice::from_raw_parts(&hypercage_trampoline_start as *const u8, size);
         let layout = TrampolineLayout {
             entry_to_ring3_off: (&hypercage_entry_to_ring3 as *const u8 as usize - start) as u64,
+            iret_to_ring3_off: (&hypercage_iret_to_ring3 as *const u8 as usize - start) as u64,
             syscall_handler_off: (&hypercage_syscall_handler as *const u8 as usize - start) as u64,
             fault_de_off: (&hypercage_fault_de as *const u8 as usize - start) as u64,
             fault_ud_off: (&hypercage_fault_ud as *const u8 as usize - start) as u64,

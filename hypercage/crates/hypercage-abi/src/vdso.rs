@@ -13,7 +13,7 @@
 use crate::elf::{ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_X86_64, ET_DYN, PF_R, PF_X, PT_DYNAMIC, PT_LOAD};
 use crate::syscall::{
     CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME,
-    CLOCK_REALTIME_COARSE, SYS_CLOCK_GETTIME, SYS_GETTIMEOFDAY, SYS_TIME,
+    CLOCK_REALTIME_COARSE, SYS_CLOCK_GETTIME, SYS_GETTIMEOFDAY, SYS_RT_SIGRETURN, SYS_TIME,
 };
 
 pub const VDSO_PAGE_SIZE: usize = 4096;
@@ -103,6 +103,8 @@ pub struct VdsoImage {
     pub gettimeofday_off: u64,
     pub time_off: u64,
     pub getcpu_off: u64,
+    /// Offset of the W^X-safe Ring-3 `rt_sigreturn` restorer stub (`mov eax, 15; syscall`).
+    pub rt_sigreturn_off: u64,
 }
 
 // Dynamic section tags
@@ -378,6 +380,13 @@ pub fn build_vdso_image() -> VdsoImage {
     asm.emit(&[0x31, 0xC0, 0xC3]);
     let getcpu_size = (asm.cur_off() as u64) - getcpu_off;
 
+    // === 5. W^X-safe Ring-3 rt_sigreturn restorer stub (`mov eax, 15; syscall`) ===
+    asm.align16();
+    let rt_sigreturn_off = asm.cur_off() as u64;
+    asm.emit(&[0xB8]);
+    asm.emit(&(SYS_RT_SIGRETURN as u32).to_le_bytes());
+    asm.emit(&[0x0F, 0x05]);
+
     assert!(
         CODE_BASE + asm.buf.len() <= VDSO_PAGE_SIZE,
         "vDSO code exceeded 4 KiB page"
@@ -614,6 +623,7 @@ pub fn build_vdso_image() -> VdsoImage {
         gettimeofday_off,
         time_off,
         getcpu_off,
+        rt_sigreturn_off,
     }
 }
 

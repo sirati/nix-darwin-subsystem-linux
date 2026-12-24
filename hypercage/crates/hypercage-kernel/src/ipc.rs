@@ -1,0 +1,1024 @@
+//! Pure-safe (`#![forbid(unsafe_code)]`) Linux IPC and event-multiplexing FD objects:
+//! `pipe2`, `eventfd2`, `timerfd`, `signalfd4`, `socketpair(AF_UNIX)`, `inotify`, and `epoll`.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use hypercage_abi::errno::{
+    EAGAIN, EBADF, EEXIST, EINVAL, ENOENT, EPIPE,
+};
+use hypercage_abi::structs::{LinuxItimerspec, LinuxSignalfdSiginfo, LinuxTimespec};
+use hypercage_abi::syscall::{
+    CLOCK_MONOTONIC, CLOCK_REALTIME, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLOUT,
+    POLLERR, POLLHUP, POLLIN, POLLOUT, TFD_TIMER_ABSTIME,
+};
+
+use crate::sync::{EventBus, SignalState};
+
+const PIPE_CAPACITY: usize = 65_536;
+const UNIX_SOCK_CAPACITY: usize = 65_536;
+
+// ============================================================================
+// 1. Pipe (`pipe` / `pipe2`)
+// ============================================================================
+
+struct PipeState {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+pub struct PipeCore {
+    state: Mutex<PipeState>,
+    cvar: Condvar,
+    bus: Arc<EventBus>,
+}
+
+/// Read end of an in-sandbox pipe (reference-counted so `dup` and `Drop` track EOF/EPIPE).
+pub struct PipeReader {
+    core: Arc<PipeCore>,
+}
+
+/// Write end of an in-sandbox pipe.
+pub struct PipeWriter {
+    core: Arc<PipeCore>,
+}
+
+pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
+    let core = Arc::new(PipeCore {
+        state: Mutex::new(PipeState {
+            buf: VecDeque::with_capacity(4096),
+            readers: 1,
+            writers: 1,
+        }),
+        cvar: Condvar::new(),
+        bus,
+    });
+    (
+        PipeReader {
+            core: Arc::clone(&core),
+        },
+        PipeWriter { core },
+    )
+}
+
+impl PipeReader {
+    pub fn try_clone(&self) -> Self {
+        self.core.state.lock().unwrap().readers += 1;
+        Self {
+            core: Arc::clone(&self.core),
+        }
+    }
+
+    pub fn read(&self, out: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.core.state.lock().unwrap();
+        while st.buf.is_empty() {
+            if st.writers == 0 {
+                return Ok(0); // EOF
+            }
+            if nonblocking {
+                return Err(EAGAIN);
+            }
+            st = self.core.cvar.wait(st).unwrap();
+        }
+        let n = out.len().min(st.buf.len());
+        for dst in &mut out[..n] {
+            *dst = st.buf.pop_front().unwrap();
+        }
+        self.core.cvar.notify_all();
+        drop(st);
+        self.core.bus.notify();
+        Ok(n)
+    }
+
+    pub fn poll_readiness(&self) -> u32 {
+        let st = self.core.state.lock().unwrap();
+        let mut mask = 0u32;
+        if !st.buf.is_empty() {
+            mask |= POLLIN;
+        }
+        if st.writers == 0 {
+            mask |= POLLHUP;
+        }
+        mask
+    }
+}
+
+impl Drop for PipeReader {
+    fn drop(&mut self) {
+        let mut st = self.core.state.lock().unwrap();
+        st.readers = st.readers.saturating_sub(1);
+        self.core.cvar.notify_all();
+        drop(st);
+        self.core.bus.notify();
+    }
+}
+
+impl PipeWriter {
+    pub fn try_clone(&self) -> Self {
+        self.core.state.lock().unwrap().writers += 1;
+        Self {
+            core: Arc::clone(&self.core),
+        }
+    }
+
+    pub fn write(&self, data: &[u8], nonblocking: bool) -> Result<usize, i32> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.core.state.lock().unwrap();
+        while st.buf.len() >= PIPE_CAPACITY {
+            if st.readers == 0 {
+                return Err(EPIPE);
+            }
+            if nonblocking {
+                return Err(EAGAIN);
+            }
+            st = self.core.cvar.wait(st).unwrap();
+        }
+        if st.readers == 0 {
+            return Err(EPIPE);
+        }
+        let space = PIPE_CAPACITY - st.buf.len();
+        let n = data.len().min(space);
+        st.buf.extend(&data[..n]);
+        self.core.cvar.notify_all();
+        drop(st);
+        self.core.bus.notify();
+        Ok(n)
+    }
+
+    pub fn poll_readiness(&self) -> u32 {
+        let st = self.core.state.lock().unwrap();
+        let mut mask = 0u32;
+        if st.readers == 0 {
+            mask |= POLLERR;
+        } else if st.buf.len() < PIPE_CAPACITY {
+            mask |= POLLOUT;
+        }
+        mask
+    }
+}
+
+impl Drop for PipeWriter {
+    fn drop(&mut self) {
+        let mut st = self.core.state.lock().unwrap();
+        st.writers = st.writers.saturating_sub(1);
+        self.core.cvar.notify_all();
+        drop(st);
+        self.core.bus.notify();
+    }
+}
+
+// ============================================================================
+// 2. EventFd (`eventfd` / `eventfd2`)
+// ============================================================================
+
+struct EventFdState {
+    counter: u64,
+    semaphore: bool,
+}
+
+pub struct EventFd {
+    state: Mutex<EventFdState>,
+    cvar: Condvar,
+    bus: Arc<EventBus>,
+}
+
+impl EventFd {
+    pub fn new(initval: u32, semaphore: bool, bus: Arc<EventBus>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(EventFdState {
+                counter: u64::from(initval),
+                semaphore,
+            }),
+            cvar: Condvar::new(),
+            bus,
+        })
+    }
+
+    pub fn read(&self, buf: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        if buf.len() < 8 {
+            return Err(EINVAL);
+        }
+        let mut st = self.state.lock().unwrap();
+        while st.counter == 0 {
+            if nonblocking {
+                return Err(EAGAIN);
+            }
+            st = self.cvar.wait(st).unwrap();
+        }
+        let val = if st.semaphore {
+            st.counter -= 1;
+            1u64
+        } else {
+            let v = st.counter;
+            st.counter = 0;
+            v
+        };
+        buf[..8].copy_from_slice(&val.to_le_bytes());
+        self.cvar.notify_all();
+        drop(st);
+        self.bus.notify();
+        Ok(8)
+    }
+
+    pub fn write(&self, data: &[u8], nonblocking: bool) -> Result<usize, i32> {
+        if data.len() < 8 {
+            return Err(EINVAL);
+        }
+        let add = u64::from_le_bytes(data[..8].try_into().unwrap());
+        if add == u64::MAX {
+            return Err(EINVAL);
+        }
+        let mut st = self.state.lock().unwrap();
+        while st.counter.checked_add(add).is_none_or(|sum| sum == u64::MAX) {
+            if nonblocking {
+                return Err(EAGAIN);
+            }
+            st = self.cvar.wait(st).unwrap();
+        }
+        st.counter += add;
+        self.cvar.notify_all();
+        drop(st);
+        self.bus.notify();
+        Ok(8)
+    }
+
+    pub fn poll_readiness(&self) -> u32 {
+        let st = self.state.lock().unwrap();
+        let mut mask = 0u32;
+        if st.counter > 0 {
+            mask |= POLLIN;
+        }
+        if st.counter < u64::MAX - 1 {
+            mask |= POLLOUT;
+        }
+        mask
+    }
+}
+
+// ============================================================================
+// 3. TimerFd (`timerfd_create` / `timerfd_settime` / `timerfd_gettime`)
+// ============================================================================
+
+struct TimerFdState {
+    clock_id: i32,
+    next_expiry: Option<Instant>,
+    interval: Duration,
+    expirations: u64,
+}
+
+impl TimerFdState {
+    fn refresh(&mut self, now: Instant) {
+        if let Some(exp) = self.next_expiry {
+            if now >= exp {
+                if self.interval.is_zero() {
+                    self.expirations = self.expirations.saturating_add(1);
+                    self.next_expiry = None;
+                } else {
+                    let elapsed = now.duration_since(exp);
+                    let steps = (elapsed.as_nanos() / self.interval.as_nanos()) as u64 + 1;
+                    self.expirations = self.expirations.saturating_add(steps);
+                    let advance_ns = steps.saturating_mul(self.interval.as_nanos() as u64);
+                    self.next_expiry = Some(exp + Duration::from_nanos(advance_ns));
+                }
+            }
+        }
+    }
+
+    fn current_spec(&mut self, now: Instant) -> LinuxItimerspec {
+        self.refresh(now);
+        let rem = self
+            .next_expiry
+            .map(|e| e.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+        LinuxItimerspec {
+            it_interval: duration_to_timespec(self.interval),
+            it_value: duration_to_timespec(rem),
+        }
+    }
+}
+
+pub struct TimerFd {
+    state: Mutex<TimerFdState>,
+    bus: Arc<EventBus>,
+}
+
+impl TimerFd {
+    pub fn new(clock_id: i32, bus: Arc<EventBus>) -> Result<Arc<Self>, i32> {
+        if clock_id != CLOCK_MONOTONIC && clock_id != CLOCK_REALTIME {
+            return Err(EINVAL);
+        }
+        Ok(Arc::new(Self {
+            state: Mutex::new(TimerFdState {
+                clock_id,
+                next_expiry: None,
+                interval: Duration::ZERO,
+                expirations: 0,
+            }),
+            bus,
+        }))
+    }
+
+    pub fn settime(
+        &self,
+        flags: i32,
+        new_spec: &LinuxItimerspec,
+        mono_origin: Instant,
+    ) -> Result<LinuxItimerspec, i32> {
+        let interval = timespec_to_duration(&new_spec.it_interval)?;
+        let value = timespec_to_duration(&new_spec.it_value)?;
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap();
+        let old = st.current_spec(now);
+        st.expirations = 0;
+        st.interval = interval;
+        if value.is_zero() {
+            st.next_expiry = None;
+        } else if (flags & TFD_TIMER_ABSTIME) != 0 {
+            let target = if st.clock_id == CLOCK_REALTIME {
+                let sys_now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                if value <= sys_now {
+                    now
+                } else {
+                    now + (value - sys_now)
+                }
+            } else {
+                let mono_now = now.saturating_duration_since(mono_origin);
+                if value <= mono_now {
+                    now
+                } else {
+                    now + (value - mono_now)
+                }
+            };
+            st.next_expiry = Some(target);
+        } else {
+            st.next_expiry = Some(now + value);
+        }
+        drop(st);
+        self.bus.notify();
+        Ok(old)
+    }
+
+    pub fn gettime(&self) -> LinuxItimerspec {
+        let mut st = self.state.lock().unwrap();
+        st.current_spec(Instant::now())
+    }
+
+    pub fn read(&self, buf: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        if buf.len() < 8 {
+            return Err(EINVAL);
+        }
+        loop {
+            let sleep_dur = {
+                let mut st = self.state.lock().unwrap();
+                let now = Instant::now();
+                st.refresh(now);
+                if st.expirations > 0 {
+                    let count = st.expirations;
+                    st.expirations = 0;
+                    buf[..8].copy_from_slice(&count.to_le_bytes());
+                    return Ok(8);
+                }
+                if nonblocking {
+                    return Err(EAGAIN);
+                }
+                match st.next_expiry {
+                    Some(exp) => exp.saturating_duration_since(now),
+                    None => return Err(EAGAIN),
+                }
+            };
+            let gen = self.bus.snapshot();
+            self.bus
+                .wait_until(gen, Some(Instant::now() + sleep_dur.max(Duration::from_micros(50))));
+        }
+    }
+
+    pub fn poll_readiness(&self) -> (u32, Option<Instant>) {
+        let mut st = self.state.lock().unwrap();
+        let now = Instant::now();
+        st.refresh(now);
+        if st.expirations > 0 {
+            (POLLIN, None)
+        } else {
+            (0, st.next_expiry)
+        }
+    }
+}
+
+pub fn timespec_to_duration(ts: &LinuxTimespec) -> Result<Duration, i32> {
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    Ok(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
+fn duration_to_timespec(d: Duration) -> LinuxTimespec {
+    LinuxTimespec {
+        tv_sec: d.as_secs() as i64,
+        tv_nsec: i64::from(d.subsec_nanos()),
+    }
+}
+
+// ============================================================================
+// 4. SignalFd (`signalfd` / `signalfd4`)
+// ============================================================================
+
+pub struct SignalFd {
+    mask: Mutex<u64>,
+    signals: Arc<SignalState>,
+    bus: Arc<EventBus>,
+}
+
+impl SignalFd {
+    pub fn new(mask: u64, signals: Arc<SignalState>, bus: Arc<EventBus>) -> Arc<Self> {
+        Arc::new(Self {
+            mask: Mutex::new(SignalState::sanitize_mask(mask)),
+            signals,
+            bus,
+        })
+    }
+
+    pub fn set_mask(&self, mask: u64) {
+        *self.mask.lock().unwrap() = SignalState::sanitize_mask(mask);
+        self.bus.notify();
+    }
+
+    pub fn read(&self, tid: u32, buf: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        if buf.len() < LinuxSignalfdSiginfo::SIZE {
+            return Err(EINVAL);
+        }
+        loop {
+            let mask = *self.mask.lock().unwrap();
+            if let Some(sig) = self.signals.pop_matching_for_signalfd(tid, mask) {
+                let info = LinuxSignalfdSiginfo {
+                    ssi_signo: sig.signum,
+                    ssi_errno: 0,
+                    ssi_code: sig.si_code,
+                    ssi_pid: sig.si_pid as u32,
+                    ssi_uid: sig.si_uid,
+                };
+                buf[..LinuxSignalfdSiginfo::SIZE].copy_from_slice(&info.to_bytes());
+                return Ok(LinuxSignalfdSiginfo::SIZE);
+            }
+            if nonblocking {
+                return Err(EAGAIN);
+            }
+            let gen = self.bus.snapshot();
+            self.bus
+                .wait_until(gen, Some(Instant::now() + Duration::from_millis(25)));
+        }
+    }
+
+    pub fn poll_readiness(&self, tid: u32) -> u32 {
+        let mask = *self.mask.lock().unwrap();
+        if self.signals.has_matching_pending(tid, mask) {
+            POLLIN
+        } else {
+            0
+        }
+    }
+}
+
+// ============================================================================
+// 5. Local UNIX Socket Pair (`socketpair(AF_UNIX, SOCK_STREAM | SOCK_DGRAM)`)
+// ============================================================================
+
+enum UnixQueue {
+    Stream(VecDeque<u8>),
+    Dgram(VecDeque<Vec<u8>>),
+}
+
+struct UnixChannelState {
+    queue: UnixQueue,
+    writer_closed: bool,
+    reader_closed: bool,
+}
+
+struct UnixChannel {
+    state: Mutex<UnixChannelState>,
+    cvar: Condvar,
+    bus: Arc<EventBus>,
+}
+
+impl UnixChannel {
+    fn new(is_dgram: bool, bus: Arc<EventBus>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(UnixChannelState {
+                queue: if is_dgram {
+                    UnixQueue::Dgram(VecDeque::new())
+                } else {
+                    UnixQueue::Stream(VecDeque::with_capacity(4096))
+                },
+                writer_closed: false,
+                reader_closed: false,
+            }),
+            cvar: Condvar::new(),
+            bus,
+        })
+    }
+}
+
+struct UnixEndInner {
+    rx: Arc<UnixChannel>,
+    tx: Arc<UnixChannel>,
+    refs: Mutex<usize>,
+}
+
+pub struct UnixSocketEnd {
+    inner: Arc<UnixEndInner>,
+}
+
+pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocketEnd, UnixSocketEnd) {
+    let a_to_b = UnixChannel::new(is_dgram, Arc::clone(&bus));
+    let b_to_a = UnixChannel::new(is_dgram, bus);
+    let end_a = UnixSocketEnd {
+        inner: Arc::new(UnixEndInner {
+            rx: Arc::clone(&b_to_a),
+            tx: Arc::clone(&a_to_b),
+            refs: Mutex::new(1),
+        }),
+    };
+    let end_b = UnixSocketEnd {
+        inner: Arc::new(UnixEndInner {
+            rx: a_to_b,
+            tx: b_to_a,
+            refs: Mutex::new(1),
+        }),
+    };
+    (end_a, end_b)
+}
+
+impl UnixSocketEnd {
+    pub fn try_clone(&self) -> Self {
+        *self.inner.refs.lock().unwrap() += 1;
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub fn read(&self, out: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        let mut st = self.inner.rx.state.lock().unwrap();
+        loop {
+            match &mut st.queue {
+                UnixQueue::Stream(q) if !q.is_empty() => {
+                    let n = out.len().min(q.len());
+                    for b in &mut out[..n] {
+                        *b = q.pop_front().unwrap();
+                    }
+                    self.inner.rx.cvar.notify_all();
+                    drop(st);
+                    self.inner.rx.bus.notify();
+                    return Ok(n);
+                }
+                UnixQueue::Dgram(q) if !q.is_empty() => {
+                    let pkt = q.pop_front().unwrap();
+                    let n = out.len().min(pkt.len());
+                    out[..n].copy_from_slice(&pkt[..n]);
+                    self.inner.rx.cvar.notify_all();
+                    drop(st);
+                    self.inner.rx.bus.notify();
+                    return Ok(n);
+                }
+                _ => {
+                    if st.writer_closed || st.reader_closed {
+                        return Ok(0);
+                    }
+                    if nonblocking {
+                        return Err(EAGAIN);
+                    }
+                    st = self.inner.rx.cvar.wait(st).unwrap();
+                }
+            }
+        }
+    }
+
+    pub fn write(&self, data: &[u8], nonblocking: bool) -> Result<usize, i32> {
+        let mut st = self.inner.tx.state.lock().unwrap();
+        loop {
+            if st.reader_closed || st.writer_closed {
+                return Err(EPIPE);
+            }
+            match &mut st.queue {
+                UnixQueue::Stream(q) => {
+                    if q.len() < UNIX_SOCK_CAPACITY {
+                        let space = UNIX_SOCK_CAPACITY - q.len();
+                        let n = data.len().min(space);
+                        q.extend(&data[..n]);
+                        self.inner.tx.cvar.notify_all();
+                        drop(st);
+                        self.inner.tx.bus.notify();
+                        return Ok(n);
+                    }
+                }
+                UnixQueue::Dgram(q) => {
+                    if q.len() < 256 {
+                        q.push_back(data.to_vec());
+                        self.inner.tx.cvar.notify_all();
+                        drop(st);
+                        self.inner.tx.bus.notify();
+                        return Ok(data.len());
+                    }
+                }
+            }
+            if nonblocking {
+                return Err(EAGAIN);
+            }
+            st = self.inner.tx.cvar.wait(st).unwrap();
+        }
+    }
+
+    pub fn shutdown(&self, how: i32) -> Result<(), i32> {
+        match how {
+            0 => {
+                // SHUT_RD
+                self.inner.rx.state.lock().unwrap().reader_closed = true;
+                self.inner.rx.cvar.notify_all();
+                self.inner.rx.bus.notify();
+            }
+            1 => {
+                // SHUT_WR
+                self.inner.tx.state.lock().unwrap().writer_closed = true;
+                self.inner.tx.cvar.notify_all();
+                self.inner.tx.bus.notify();
+            }
+            2 => {
+                // SHUT_RDWR
+                self.inner.rx.state.lock().unwrap().reader_closed = true;
+                self.inner.rx.cvar.notify_all();
+                self.inner.tx.state.lock().unwrap().writer_closed = true;
+                self.inner.tx.cvar.notify_all();
+                self.inner.rx.bus.notify();
+            }
+            _ => return Err(EINVAL),
+        }
+        Ok(())
+    }
+
+    pub fn poll_readiness(&self) -> u32 {
+        let mut mask = 0u32;
+        {
+            let rx = self.inner.rx.state.lock().unwrap();
+            let has_data = match &rx.queue {
+                UnixQueue::Stream(q) => !q.is_empty(),
+                UnixQueue::Dgram(q) => !q.is_empty(),
+            };
+            if has_data {
+                mask |= POLLIN;
+            }
+            if rx.writer_closed {
+                mask |= POLLHUP;
+            }
+        }
+        {
+            let tx = self.inner.tx.state.lock().unwrap();
+            if tx.reader_closed {
+                mask |= POLLERR | POLLHUP;
+            } else {
+                let writable = match &tx.queue {
+                    UnixQueue::Stream(q) => q.len() < UNIX_SOCK_CAPACITY,
+                    UnixQueue::Dgram(q) => q.len() < 256,
+                };
+                if writable {
+                    mask |= POLLOUT;
+                }
+            }
+        }
+        mask
+    }
+}
+
+impl Drop for UnixSocketEnd {
+    fn drop(&mut self) {
+        let mut refs = self.inner.refs.lock().unwrap();
+        *refs = refs.saturating_sub(1);
+        if *refs == 0 {
+            self.inner.tx.state.lock().unwrap().writer_closed = true;
+            self.inner.tx.cvar.notify_all();
+            self.inner.rx.state.lock().unwrap().reader_closed = true;
+            self.inner.rx.cvar.notify_all();
+            self.inner.rx.bus.notify();
+        }
+    }
+}
+
+// ============================================================================
+// 6. Inotify (`inotify_init1` / `inotify_add_watch` / `inotify_rm_watch`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct InotifyWatch {
+    vpath: PathBuf,
+    mask: u32,
+}
+
+#[derive(Debug, Clone)]
+struct InotifyEventRecord {
+    wd: i32,
+    mask: u32,
+    cookie: u32,
+    name: String,
+}
+
+impl InotifyEventRecord {
+    fn encode(&self) -> Vec<u8> {
+        let name_bytes = self.name.as_bytes();
+        let padded_name_len = if name_bytes.is_empty() {
+            0usize
+        } else {
+            // Must include NUL terminator and be padded to a multiple of 4 (or 16).
+            ((name_bytes.len() + 1) + 3) & !3
+        };
+        let mut out = vec![0u8; 16 + padded_name_len];
+        out[0..4].copy_from_slice(&self.wd.to_le_bytes());
+        out[4..8].copy_from_slice(&self.mask.to_le_bytes());
+        out[8..12].copy_from_slice(&self.cookie.to_le_bytes());
+        out[12..16].copy_from_slice(&(padded_name_len as u32).to_le_bytes());
+        if !name_bytes.is_empty() {
+            out[16..16 + name_bytes.len()].copy_from_slice(name_bytes);
+        }
+        out
+    }
+}
+
+struct InotifyState {
+    next_wd: i32,
+    watches: BTreeMap<i32, InotifyWatch>,
+    events: VecDeque<InotifyEventRecord>,
+}
+
+pub struct InotifyInstance {
+    state: Mutex<InotifyState>,
+    bus: Arc<EventBus>,
+}
+
+impl InotifyInstance {
+    pub fn new(bus: Arc<EventBus>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(InotifyState {
+                next_wd: 1,
+                watches: BTreeMap::new(),
+                events: VecDeque::new(),
+            }),
+            bus,
+        })
+    }
+
+    pub fn add_watch(&self, vpath: PathBuf, mask: u32) -> Result<i32, i32> {
+        if mask == 0 {
+            return Err(EINVAL);
+        }
+        let mut st = self.state.lock().unwrap();
+        // Linux updates an existing watch for the same path if already present.
+        for (&wd, w) in st.watches.iter_mut() {
+            if w.vpath == vpath {
+                w.mask = mask;
+                return Ok(wd);
+            }
+        }
+        let wd = st.next_wd;
+        st.next_wd = st.next_wd.saturating_add(1);
+        st.watches.insert(wd, InotifyWatch { vpath, mask });
+        Ok(wd)
+    }
+
+    pub fn rm_watch(&self, wd: i32) -> Result<(), i32> {
+        let mut st = self.state.lock().unwrap();
+        if st.watches.remove(&wd).is_some() {
+            Ok(())
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    /// Emit a filesystem mutation event to any matching watches on this instance.
+    pub fn emit(&self, target_vpath: &Path, event_mask: u32, cookie: u32) {
+        let mut st = self.state.lock().unwrap();
+        let mut new_events = Vec::new();
+        for (&wd, w) in &st.watches {
+            if (w.mask & event_mask) == 0 {
+                continue;
+            }
+            if w.vpath == target_vpath {
+                new_events.push(InotifyEventRecord {
+                    wd,
+                    mask: event_mask,
+                    cookie,
+                    name: String::new(),
+                });
+            } else if target_vpath.parent() == Some(w.vpath.as_path()) {
+                let name = target_vpath
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                new_events.push(InotifyEventRecord {
+                    wd,
+                    mask: event_mask,
+                    cookie,
+                    name,
+                });
+            }
+        }
+        if !new_events.is_empty() {
+            st.events.extend(new_events);
+            drop(st);
+            self.bus.notify();
+        }
+    }
+
+    pub fn read(&self, out: &mut [u8], nonblocking: bool) -> Result<usize, i32> {
+        loop {
+            {
+                let mut st = self.state.lock().unwrap();
+                if let Some(front) = st.events.front() {
+                    let encoded = front.encode();
+                    if encoded.len() > out.len() {
+                        return Err(EINVAL);
+                    }
+                    let mut written = 0usize;
+                    while let Some(ev) = st.events.front() {
+                        let enc = ev.encode();
+                        if written + enc.len() > out.len() {
+                            break;
+                        }
+                        out[written..written + enc.len()].copy_from_slice(&enc);
+                        written += enc.len();
+                        st.events.pop_front();
+                    }
+                    return Ok(written);
+                }
+            }
+            if nonblocking {
+                return Err(EAGAIN);
+            }
+            let gen = self.bus.snapshot();
+            self.bus
+                .wait_until(gen, Some(Instant::now() + Duration::from_millis(25)));
+        }
+    }
+
+    pub fn poll_readiness(&self) -> u32 {
+        let st = self.state.lock().unwrap();
+        if !st.events.is_empty() {
+            POLLIN
+        } else {
+            0
+        }
+    }
+}
+
+// ============================================================================
+// 7. Epoll (`epoll_create1` / `epoll_ctl` / `epoll_wait` / `epoll_pwait`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct EpollInterest {
+    pub events: u32,
+    pub data: u64,
+    pub edge_triggered: bool,
+    pub oneshot: bool,
+    pub armed: bool,
+    pub last_ready: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct EpollInstance {
+    interests: Mutex<BTreeMap<i32, EpollInterest>>,
+}
+
+impl EpollInstance {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn add(&self, fd: i32, events: u32, data: u64) -> Result<(), i32> {
+        let mut map = self.interests.lock().unwrap();
+        if map.contains_key(&fd) {
+            return Err(EEXIST);
+        }
+        map.insert(
+            fd,
+            EpollInterest {
+                events: events & !(EPOLLET | EPOLLONESHOT),
+                data,
+                edge_triggered: (events & EPOLLET) != 0,
+                oneshot: (events & EPOLLONESHOT) != 0,
+                armed: true,
+                last_ready: 0,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn modify(&self, fd: i32, events: u32, data: u64) -> Result<(), i32> {
+        let mut map = self.interests.lock().unwrap();
+        let Some(slot) = map.get_mut(&fd) else {
+            return Err(ENOENT);
+        };
+        slot.events = events & !(EPOLLET | EPOLLONESHOT);
+        slot.data = data;
+        slot.edge_triggered = (events & EPOLLET) != 0;
+        slot.oneshot = (events & EPOLLONESHOT) != 0;
+        slot.armed = true;
+        slot.last_ready = 0;
+        Ok(())
+    }
+
+    pub fn delete(&self, fd: i32) -> Result<(), i32> {
+        let mut map = self.interests.lock().unwrap();
+        if map.remove(&fd).is_some() {
+            Ok(())
+        } else {
+            Err(ENOENT)
+        }
+    }
+
+    pub fn remove_closed_fd(&self, fd: i32) {
+        self.interests.lock().unwrap().remove(&fd);
+    }
+
+    /// Evaluate all watched FDs using caller-provided `probe(fd) -> Option<(readiness, Option<Instant>)>`,
+    /// returning `(ready_events: Vec<(u32, u64)>, earliest_timer_deadline)`.
+    pub fn scan_ready<F>(
+        &self,
+        max_events: usize,
+        mut probe: F,
+    ) -> (Vec<(u32, u64)>, Option<Instant>)
+    where
+        F: FnMut(i32) -> Option<(u32, Option<Instant>)>,
+    {
+        let mut map = self.interests.lock().unwrap();
+        let mut out = Vec::new();
+        let mut earliest: Option<Instant> = None;
+        let mut stale_fds = Vec::new();
+
+        for (&fd, interest) in map.iter_mut() {
+            if !interest.armed {
+                continue;
+            }
+            let Some((raw_ready, dl)) = probe(fd) else {
+                stale_fds.push(fd);
+                continue;
+            };
+            if let Some(d) = dl {
+                earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+            }
+            let filter = interest.events | EPOLLERR | EPOLLHUP;
+            let matched = raw_ready & filter;
+            let should_fire = if interest.edge_triggered {
+                let rising = matched & !interest.last_ready;
+                interest.last_ready = matched;
+                rising != 0
+            } else {
+                interest.last_ready = matched;
+                matched != 0
+            };
+
+            if should_fire && out.len() < max_events {
+                out.push((matched, interest.data));
+                if interest.oneshot {
+                    interest.armed = false;
+                }
+            }
+        }
+
+        for fd in stale_fds {
+            map.remove(&fd);
+        }
+        (out, earliest)
+    }
+}
+
+/// Convert `POLL*` bitmask to `EPOLL*` (identical low bits on Linux).
+pub const fn poll_to_epoll(poll_mask: u32) -> u32 {
+    let mut out = 0u32;
+    if (poll_mask & POLLIN) != 0 {
+        out |= EPOLLIN;
+    }
+    if (poll_mask & POLLOUT) != 0 {
+        out |= EPOLLOUT;
+    }
+    if (poll_mask & POLLERR) != 0 {
+        out |= EPOLLERR;
+    }
+    if (poll_mask & POLLHUP) != 0 {
+        out |= EPOLLHUP;
+    }
+    out
+}
+
+pub fn validate_epoll_fd(is_epoll: bool) -> Result<(), i32> {
+    if is_epoll {
+        Ok(())
+    } else {
+        Err(EBADF)
+    }
+}

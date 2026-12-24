@@ -21,7 +21,7 @@ use wc_hl_container::android_lmkd::AndroidLmkdListener;
 use wc_hl_container::android_logdw::AndroidLogdwListener;
 use wc_hl_container::daemon::ContainerDaemon;
 use wc_hl_container::fuse_manager::FuseBrokerServer;
-use wc_hl_container::host_exec::{HostExecConfig, HostExecPolicy};
+use wc_hl_container::host_exec::{HostExecConfig, HostExecPolicy, HostExecRlimits};
 use wc_hl_container::hw_display::{full_shell_mode_from_env, sole_wm_mode_from_env};
 use wc_hl_container::kms_presenter::{
     DEFAULT_KMS_APP_ID, DEFAULT_KMS_HEIGHT, DEFAULT_KMS_TITLE, DEFAULT_KMS_WIDTH, KmsPresenter,
@@ -39,6 +39,9 @@ static SIG_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
 const USAGE: &str = "usage: wc-hl-manager --socket <path> [--name <container-id>] [--reserve-vpid1] \
     [--sync-macos-apps <xdg_data_dir>] [--launcher-bin <path>] \
     [--host-exec-policy <denied|sandboxed|unrestricted>] \
+    [--host-exec-rlimit-nofile <N>] [--host-exec-rlimit-nproc <N>] \
+    [--host-exec-rlimit-as <bytes>] [--host-exec-rlimit-fsize <bytes>] \
+    [--host-exec-rlimit-cpu <secs>] [--host-exec-rlimit-core <bytes>] \
     [--sync-linux-apps <mac_apps_dir>] [--sync-linux-apps-once [<mac_apps_dir>]] \
     [--face-bin <path>] [--linux-desktop-dirs <colon-separated-dirs>] \
     [--linux-icon-dirs <colon-separated-dirs>] [--host-launcher <app-id>=<path>] \
@@ -56,6 +59,7 @@ struct ManagerArgs {
     sync_macos_apps: Option<PathBuf>,
     launcher_bin: String,
     host_exec_policy: Option<HostExecPolicy>,
+    host_exec_rlimits: HostExecRlimits,
     sync_linux_apps: Option<PathBuf>,
     sync_linux_apps_once: Option<PathBuf>,
     face_bin: Option<String>,
@@ -99,6 +103,7 @@ fn resolve_host_exec_config(parsed: &ManagerArgs) -> HostExecConfig {
             policy: HostExecPolicy::Sandboxed,
             allow_host_exec: true,
             network_isolated: false,
+            rlimits: parsed.host_exec_rlimits,
             ..HostExecConfig::default()
         },
         HostExecPolicy::Unrestricted => HostExecConfig {
@@ -121,6 +126,7 @@ where
     let mut sync_macos_apps: Option<PathBuf> = None;
     let mut launcher_bin = String::from("wc-macos-app-launch");
     let mut host_exec_policy: Option<HostExecPolicy> = None;
+    let mut host_exec_rlimits = HostExecRlimits::default();
     let mut sync_linux_apps: Option<PathBuf> = None;
     let mut sync_linux_apps_once: Option<PathBuf> = None;
     let mut face_bin: Option<String> = None;
@@ -163,6 +169,60 @@ where
                     );
                 };
                 host_exec_policy = Some(parse_host_exec_policy(&raw)?);
+            }
+            "--host-exec-rlimit-nofile" => {
+                let raw = args
+                    .next()
+                    .ok_or("--host-exec-rlimit-nofile requires a numeric argument")?;
+                host_exec_rlimits.max_open_files = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --host-exec-rlimit-nofile value {raw:?}"))?,
+                );
+            }
+            "--host-exec-rlimit-nproc" => {
+                let raw = args
+                    .next()
+                    .ok_or("--host-exec-rlimit-nproc requires a numeric argument")?;
+                host_exec_rlimits.max_processes = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --host-exec-rlimit-nproc value {raw:?}"))?,
+                );
+            }
+            "--host-exec-rlimit-as" => {
+                let raw = args
+                    .next()
+                    .ok_or("--host-exec-rlimit-as requires a numeric argument")?;
+                host_exec_rlimits.max_address_space = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --host-exec-rlimit-as value {raw:?}"))?,
+                );
+            }
+            "--host-exec-rlimit-fsize" => {
+                let raw = args
+                    .next()
+                    .ok_or("--host-exec-rlimit-fsize requires a numeric argument")?;
+                host_exec_rlimits.max_file_size = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --host-exec-rlimit-fsize value {raw:?}"))?,
+                );
+            }
+            "--host-exec-rlimit-cpu" => {
+                let raw = args
+                    .next()
+                    .ok_or("--host-exec-rlimit-cpu requires a numeric argument")?;
+                host_exec_rlimits.max_cpu_seconds = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --host-exec-rlimit-cpu value {raw:?}"))?,
+                );
+            }
+            "--host-exec-rlimit-core" => {
+                let raw = args
+                    .next()
+                    .ok_or("--host-exec-rlimit-core requires a numeric argument")?;
+                host_exec_rlimits.max_core_size = Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| format!("invalid --host-exec-rlimit-core value {raw:?}"))?,
+                );
             }
             "--sync-linux-apps" => {
                 let Some(dir) = args.next() else {
@@ -288,6 +348,7 @@ where
         sync_macos_apps,
         launcher_bin,
         host_exec_policy,
+        host_exec_rlimits,
         sync_linux_apps,
         sync_linux_apps_once,
         face_bin,

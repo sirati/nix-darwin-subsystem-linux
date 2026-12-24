@@ -755,6 +755,11 @@ impl DaemonInner {
                 }
                 let allowed_unix_sockets = dec.str_list()?;
                 let allowed_mach_service_prefixes = dec.str_list()?;
+                let rlimits = if dec.has_remaining() {
+                    dec.host_exec_rlimits()?
+                } else {
+                    HostExecRlimits::default()
+                };
                 self.state.set_host_exec_config(HostExecConfig {
                     policy,
                     allow_host_exec,
@@ -762,7 +767,7 @@ impl DaemonInner {
                     network_isolated,
                     allowed_unix_sockets,
                     allowed_mach_service_prefixes,
-                    rlimits: HostExecRlimits::default(),
+                    rlimits,
                 });
             }
             OP_HOST_EXEC_DROP_CAP => {
@@ -781,10 +786,12 @@ impl DaemonInner {
                     HostExecDecision::AllowUnrestricted => {
                         enc.u32(HostExecPolicy::Unrestricted as u32);
                         enc.str("");
+                        enc.host_exec_rlimits(&HostExecRlimits::default());
                     }
-                    HostExecDecision::AllowSandboxed { sbpl, .. } => {
+                    HostExecDecision::AllowSandboxed { sbpl, rlimits } => {
                         enc.u32(HostExecPolicy::Sandboxed as u32);
                         enc.str(&sbpl);
+                        enc.host_exec_rlimits(&rlimits);
                     }
                 }
             }
@@ -1951,6 +1958,51 @@ mod manager_tests {
             }
         }
 
+        daemon.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn host_exec_eval_roundtrips_rlimits() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-mgr-rlimits-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let sock = dir.join("rlimits.mgr.sock");
+        let daemon = ContainerDaemon::spawn("rlim".into(), sock.clone()).unwrap();
+        let mut client = crate::client::ContainerClient::connect(&sock).unwrap();
+        let vpid = client
+            .register_process(4100, None, 0, "app", "/usr/bin/app", &[])
+            .unwrap();
+        let expected = HostExecRlimits {
+            max_open_files: Some(256),
+            max_address_space: Some(512 * 1024 * 1024),
+            max_processes: Some(32),
+            max_cpu_seconds: Some(60),
+            max_file_size: Some(16 * 1024 * 1024),
+            max_core_size: Some(0),
+        };
+        client
+            .set_host_exec_config(&HostExecConfig {
+                policy: HostExecPolicy::Sandboxed,
+                allow_host_exec: true,
+                rlimits: expected,
+                ..HostExecConfig::default()
+            })
+            .unwrap();
+        let decision = client
+            .evaluate_host_exec(vpid, Some("/usr/bin/true"))
+            .unwrap();
+        match decision {
+            HostExecDecision::AllowSandboxed { sbpl, rlimits } => {
+                assert_eq!(rlimits, expected);
+                assert!(sbpl.contains("; wc-hl-rlimit: nofile=256 as=536870912 nproc=32 cpu=60 fsize=16777216 core=0"));
+            }
+            other => panic!("expected AllowSandboxed, got {other:?}"),
+        }
+        drop(client);
         daemon.stop();
         std::fs::remove_dir_all(dir).unwrap();
     }

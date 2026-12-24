@@ -10,6 +10,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 
 use crate::cgroup::{VfsDirEntry, VfsEntryKind, VfsStat};
+use crate::host_exec::HostExecRlimits;
 
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 pub const MAX_FDS_PER_MSG: usize = 64;
@@ -121,6 +122,25 @@ impl Encoder {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    pub fn opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            Some(val) => {
+                self.u8(1);
+                self.u64(val);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    pub fn host_exec_rlimits(&mut self, limits: &HostExecRlimits) {
+        self.opt_u64(limits.max_open_files);
+        self.opt_u64(limits.max_address_space);
+        self.opt_u64(limits.max_processes);
+        self.opt_u64(limits.max_cpu_seconds);
+        self.opt_u64(limits.max_file_size);
+        self.opt_u64(limits.max_core_size);
+    }
+
     pub fn bytes(&mut self, b: &[u8]) {
         self.u32(b.len() as u32);
         self.buf.extend_from_slice(b);
@@ -175,6 +195,10 @@ impl<'a> Decoder<'a> {
         Self { buf, pos: 0 }
     }
 
+    pub fn has_remaining(&self) -> bool {
+        self.pos < self.buf.len()
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], i32> {
         if self.buf.len().saturating_sub(self.pos) < n {
             return Err(-libc::EINVAL);
@@ -210,6 +234,25 @@ impl<'a> Decoder<'a> {
         Ok(u64::from_le_bytes(
             self.take(8)?.try_into().map_err(|_| -libc::EINVAL)?,
         ))
+    }
+
+    pub fn opt_u64(&mut self) -> Result<Option<u64>, i32> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u64()?)),
+            _ => Err(-libc::EINVAL),
+        }
+    }
+
+    pub fn host_exec_rlimits(&mut self) -> Result<HostExecRlimits, i32> {
+        Ok(HostExecRlimits {
+            max_open_files: self.opt_u64()?,
+            max_address_space: self.opt_u64()?,
+            max_processes: self.opt_u64()?,
+            max_cpu_seconds: self.opt_u64()?,
+            max_file_size: self.opt_u64()?,
+            max_core_size: self.opt_u64()?,
+        })
     }
 
     pub fn bytes(&mut self) -> Result<&'a [u8], i32> {
