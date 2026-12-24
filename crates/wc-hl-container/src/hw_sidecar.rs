@@ -5398,13 +5398,28 @@ impl<F: BluetoothBackend + 'static> BluetoothBackend for SidecarBluetoothBackend
     }
 
     fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
-        self.invalidate_cache();
-        self.fallback.connect_device(address)
+        let norm = crate::hw_bluetooth::normalize_bt_address(address);
+        if let Some(dev) = self
+            .snapshot()
+            .devices
+            .into_iter()
+            .find(|d| crate::hw_bluetooth::normalize_bt_address(&d.address) == norm && d.connected)
+        {
+            return Ok(dev);
+        }
+        let res = self.fallback.connect_device(address);
+        if res.is_ok() {
+            self.invalidate_cache();
+        }
+        res
     }
 
     fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
-        self.invalidate_cache();
-        self.fallback.disconnect_device(address)
+        let res = self.fallback.disconnect_device(address);
+        if res.is_ok() {
+            self.invalidate_cache();
+        }
+        res
     }
 
     fn set_trusted(&self, address: &str, trusted: bool) -> Result<BtDeviceInfo, BtError> {
@@ -7755,6 +7770,119 @@ mod tests {
 
         assert_eq!(provider.updates.lock().unwrap().as_slice(), &[upd]);
         assert_eq!(provider.clears.lock().unwrap().as_slice(), &[303]);
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_bt_connect_already_connected_short_circuits_without_fallback_open_connection() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ConnectedSidecarProvider {
+            bt_calls: Arc<AtomicUsize>,
+        }
+
+        impl SidecarProvider for ConnectedSidecarProvider {
+            fn bundle_id(&self) -> String {
+                HW_HELPER_BUNDLE_ID.to_string()
+            }
+            fn location_auth(&self) -> String {
+                "authorized".to_string()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".to_string())
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                Err("unused".to_string())
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.bt_calls.fetch_add(1, Ordering::SeqCst);
+                let mut xm5 = BtDeviceInfo::new("AC:80:0A:11:22:33", "WH-1000XM5", 0x240404, 0);
+                xm5.paired = true;
+                xm5.trusted = true;
+                xm5.connected = true;
+                Ok(BtSnapshot {
+                    adapter: BtAdapterInfo {
+                        address: "7C:D1:AD:55:D2:6A".to_string(),
+                        powered: true,
+                        ..BtAdapterInfo::default()
+                    },
+                    devices: vec![xm5],
+                })
+            }
+            fn start_location(&self, _tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_location(&self) {}
+        }
+
+        struct FailingFallbackBt {
+            connect_calls: Arc<AtomicUsize>,
+        }
+
+        impl BluetoothBackend for FailingFallbackBt {
+            fn snapshot(&self) -> BtSnapshot {
+                BtSnapshot::default()
+            }
+            fn set_powered(&self, powered: bool) -> Result<bool, BtError> {
+                Ok(powered)
+            }
+            fn start_discovery(&self) -> Result<(), BtError> {
+                Ok(())
+            }
+            fn stop_discovery(&self) -> Result<(), BtError> {
+                Ok(())
+            }
+            fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn remove_device(&self, address: &str) -> Result<(), BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn connect_device(&self, _address: &str) -> Result<BtDeviceInfo, BtError> {
+                self.connect_calls.fetch_add(1, Ordering::SeqCst);
+                Err(BtError::Failed(
+                    "IOBluetoothDevice openConnection failed: IOReturn -536870212".to_string(),
+                ))
+            }
+            fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn set_trusted(&self, address: &str, _trusted: bool) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn set_alias(&self, address: &str, _alias: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn start_observing(&self, _tx: mpsc::Sender<BtEvent>) -> Result<BtObserverGuard, BtError> {
+                Ok(BtObserverGuard::noop())
+            }
+        }
+
+        let sock_path = temp_sock_path("bt-already-connected");
+        let bt_calls = Arc::new(AtomicUsize::new(0));
+        let connect_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(ConnectedSidecarProvider {
+            bt_calls: Arc::clone(&bt_calls),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, provider).unwrap();
+        let client = Arc::new(HwSidecarClient::new(sock_path.clone()));
+        let fallback = Arc::new(FailingFallbackBt {
+            connect_calls: Arc::clone(&connect_calls),
+        });
+        let bt = SidecarBluetoothBackend::new(fallback, client);
+
+        let connected = bt.connect_device("AC:80:0A:11:22:33").unwrap();
+        assert!(connected.connected);
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 0);
+        // Second call hits snapshot cache without another sidecar IPC round-trip.
+        let connected2 = bt.connect_device("ac-80-0a-11-22-33").unwrap();
+        assert!(connected2.connected);
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(bt_calls.load(Ordering::SeqCst), 1);
 
         shutdown.shutdown();
         join.join().unwrap().unwrap();

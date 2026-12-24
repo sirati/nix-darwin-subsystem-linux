@@ -16,7 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use wc_hl_container::{
     hw_bluetooth as bt, hw_brightness as br, hw_dictation as dictation, hw_fingerprint as fp,
-    hw_location as loc, hw_print as print, hw_sidecar as sidecar, hw_wifi as nm,
+    hw_locale_timedate as lt, hw_location as loc, hw_print as print, hw_sidecar as sidecar,
+    hw_wifi as nm,
 };
 use wc_unix_ipc::{PollEntry, poll_fds};
 
@@ -956,9 +957,11 @@ enum ServiceSlot {
     Upower,
     Udisks2,
     Hardware,
+    Locale1,
+    Timedate1,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn serve<
     W: nm::WifiBackend,
     B: bt::BluetoothBackend,
@@ -985,6 +988,57 @@ fn serve<
     sleep: Arc<S>,
     hardware: Arc<H>,
 ) -> io::Result<()> {
+    serve_with_locale_timedate(
+        wifi_sock,
+        bt_sock,
+        fp_sock,
+        loc_sock,
+        login1_sock,
+        login1_mirror_sock,
+        upower_sock,
+        udisks2_sock,
+        hw_sock,
+        None,
+        None,
+        wifi,
+        bluetooth,
+        fingerprint,
+        location,
+        brightness,
+        sleep,
+        hardware,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_with_locale_timedate<
+    W: nm::WifiBackend,
+    B: bt::BluetoothBackend,
+    F: fp::FingerprintBackend,
+    L: loc::LocationBackend,
+    D: br::BrightnessBackend,
+    S: br::sleep::SleepInhibitBackend,
+    H: br::AppleHardwareBackend,
+>(
+    wifi_sock: Option<UnixStream>,
+    bt_sock: Option<UnixStream>,
+    fp_sock: Option<UnixStream>,
+    loc_sock: Option<UnixStream>,
+    login1_sock: Option<UnixStream>,
+    login1_mirror_sock: Option<(UnixStream, String)>,
+    upower_sock: Option<UnixStream>,
+    udisks2_sock: Option<UnixStream>,
+    hw_sock: Option<UnixStream>,
+    locale1_sock: Option<UnixStream>,
+    timedate1_sock: Option<UnixStream>,
+    wifi: Arc<W>,
+    bluetooth: Arc<B>,
+    fingerprint: Arc<F>,
+    location: Arc<L>,
+    brightness: Arc<D>,
+    sleep: Arc<S>,
+    hardware: Arc<H>,
+) -> io::Result<()> {
     let (wake_rx, wake_tx_base) = UnixStream::pair()?;
     wake_rx.set_nonblocking(true)?;
     wake_tx_base.set_nonblocking(true)?;
@@ -996,7 +1050,7 @@ fn serve<
     let loc_events: Arc<Mutex<VecDeque<loc::LocationEvent>>> =
         Arc::new(Mutex::new(VecDeque::new()));
 
-    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(9);
+    let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(11);
     let mut network: Option<nm::NetworkManagerService<W>> = None;
     let mut bluez: Option<bt::BluezService<B>> = None;
     let mut fprintd: Option<fp::FprintdService<F>> = None;
@@ -1006,6 +1060,8 @@ fn serve<
     let mut upower: Option<UpowerStubService<H>> = None;
     let mut udisks2: Option<Udisks2StubService> = None;
     let mut hardware_svc: Option<br::HardwareDisplayService<H>> = None;
+    let mut locale1: Option<lt::Locale1Service> = None;
+    let mut timedate1: Option<lt::Timedate1Service> = None;
     let mut mirror_next_serial: u32 = 100;
     let mut mirror_pending_refresh_serial: Option<u32> = None;
 
@@ -1118,6 +1174,16 @@ fn serve<
     if let Some(sock) = hw_sock {
         hardware_svc = Some(br::HardwareDisplayService::new(hardware));
         active_sockets.push((ServiceSlot::Hardware, sock));
+    }
+
+    if let Some(sock) = locale1_sock {
+        locale1 = Some(lt::Locale1Service::new());
+        active_sockets.push((ServiceSlot::Locale1, sock));
+    }
+
+    if let Some(sock) = timedate1_sock {
+        timedate1 = Some(lt::Timedate1Service::new());
+        active_sockets.push((ServiceSlot::Timedate1, sock));
     }
 
     drop(wake_tx_base);
@@ -1391,6 +1457,14 @@ fn serve<
                     None => Ok(Vec::new()),
                 },
                 ServiceSlot::Hardware => match hardware_svc.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Locale1 => match locale1.as_mut() {
+                    Some(svc) => svc.handle_raw(&raw),
+                    None => Ok(Vec::new()),
+                },
+                ServiceSlot::Timedate1 => match timedate1.as_mut() {
                     Some(svc) => svc.handle_raw(&raw),
                     None => Ok(Vec::new()),
                 },
@@ -1861,6 +1935,26 @@ fn main() -> io::Result<()> {
             None
         }
     };
+    let locale1_sock = match register(path, lt::LOCALE1_SERVICE) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                lt::LOCALE1_SERVICE
+            );
+            None
+        }
+    };
+    let timedate1_sock = match register(path, lt::TIMEDATE1_SERVICE) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            eprintln!(
+                "wc-macos-hw-dbus: warning: failed to acquire {}: {err}",
+                lt::TIMEDATE1_SERVICE
+            );
+            None
+        }
+    };
 
     if wifi_sock.is_none()
         && bt_sock.is_none()
@@ -1871,6 +1965,8 @@ fn main() -> io::Result<()> {
         && upower_sock.is_none()
         && udisks2_sock.is_none()
         && hw_sock.is_none()
+        && locale1_sock.is_none()
+        && timedate1_sock.is_none()
     {
         return Err(io::Error::other(
             "wc-macos-hw-dbus: failed to acquire any system D-Bus name",
@@ -1879,7 +1975,7 @@ fn main() -> io::Result<()> {
 
     let _ = std::fs::write(path.with_file_name(".hw-dbus-ready"), b"ready\n");
     println!("ready");
-    serve(
+    serve_with_locale_timedate(
         wifi_sock,
         bt_sock,
         fp_sock,
@@ -1889,6 +1985,8 @@ fn main() -> io::Result<()> {
         upower_sock,
         udisks2_sock,
         hw_sock,
+        locale1_sock,
+        timedate1_sock,
         wifi,
         bluetooth,
         fingerprint,
@@ -3050,6 +3148,79 @@ mod tests {
         );
 
         drop(upower_client);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn serve_dispatches_locale1_and_timedate1_on_separate_bus_sockets() -> io::Result<()> {
+        let (mut locale_client, locale_server) = UnixStream::pair()?;
+        let (mut td_client, td_server) = UnixStream::pair()?;
+        locale_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+        td_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+
+        let worker = thread::spawn(move || {
+            serve_with_locale_timedate(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(locale_server),
+                Some(td_server),
+                Arc::new(nm::MockWifiBackend::with_sample_environment()),
+                Arc::new(bt::MockBluetoothBackend::with_sample_devices()),
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
+            )
+        });
+
+        let mut loc_w = nm::DbusWriter::new_le();
+        loc_w.put_str(lt::LOCALE1_IFACE);
+        loc_w.put_str("X11Layout");
+        let loc_call = nm::DbusMessage::method_call(
+            1,
+            lt::LOCALE1_PATH,
+            nm::DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            loc_w.finish(),
+        );
+        locale_client.write_all(&loc_call.encode())?;
+        let loc_reply = nm::DbusMessage::decode(&frame(&locale_client)?)?;
+        assert_eq!(loc_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(
+            nm::DbusReader::new(&loc_reply.body, loc_reply.endian).get_variant()?,
+            nm::DbusVal::Str("us".to_string())
+        );
+
+        let mut td_w = nm::DbusWriter::new_le();
+        td_w.put_str(lt::TIMEDATE1_IFACE);
+        td_w.put_str("NTP");
+        let td_call = nm::DbusMessage::method_call(
+            2,
+            lt::TIMEDATE1_PATH,
+            nm::DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            td_w.finish(),
+        );
+        td_client.write_all(&td_call.encode())?;
+        let td_reply = nm::DbusMessage::decode(&frame(&td_client)?)?;
+        assert_eq!(td_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(
+            nm::DbusReader::new(&td_reply.body, td_reply.endian).get_variant()?,
+            nm::DbusVal::Bool(true)
+        );
+
+        drop(locale_client);
+        drop(td_client);
         worker.join().unwrap()
     }
 }

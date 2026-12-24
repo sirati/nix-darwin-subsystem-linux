@@ -31,6 +31,7 @@ pub mod hw_dictation;
 pub mod hw_display;
 pub mod hw_fingerprint;
 pub mod hw_keyring;
+pub mod hw_locale_timedate;
 pub mod hw_location;
 pub mod hw_print;
 pub mod hw_sidecar;

@@ -79,8 +79,19 @@ pub const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
 pub const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
 pub const DRM_CAP_SYNCOBJ: u64 = 0x13;
 pub const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
+pub const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 0x15;
 pub const DRM_PRIME_CAP_IMPORT: u64 = 0x1;
 pub const DRM_PRIME_CAP_EXPORT: u64 = 0x2;
+
+/// DRM syncobj ioctls (`DRM_IOCTL_SYNCOBJ_*`: 0xBF..=0xC5, 0xCA..=0xCD, 0xCF).
+/// `sv-drm` advertises `DRM_CAP_SYNCOBJ = 0` and `DRM_CAP_SYNCOBJ_TIMELINE = 0`,
+/// matching Linux's `drivers/gpu/drm/drm_syncobj.c` `-EOPNOTSUPP` contract.
+/// Compositors such as Smithay/cosmic-comp probe `SYNCOBJ_CREATE` (0xBF) and
+/// `SYNCOBJ_EVENTFD` (0xCF) unconditionally because no `DRM_CAP` exists for
+/// `SYNCOBJ_EVENTFD`, so handle them cleanly without noisy warning spam.
+pub const fn is_syncobj_ioctl(nr: u32) -> bool {
+    matches!(nr, 0xbf..=0xc5 | 0xca..=0xcd | 0xcf)
+}
 
 pub const NAME: &str = "svdrm";
 pub const DATE: &str = "20261019";
@@ -122,7 +133,11 @@ pub fn cap_value_for(kind: DrmNodeKind, cap: u64) -> Option<u64> {
     match kind {
         DrmNodeKind::Render => match cap {
             DRM_CAP_PRIME => Some(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT),
-            DRM_CAP_SYNCOBJ | DRM_CAP_SYNCOBJ_TIMELINE | DRM_CAP_DUMB_BUFFER | DRM_CAP_ADDFB2_MODIFIERS => Some(0),
+            DRM_CAP_SYNCOBJ
+            | DRM_CAP_SYNCOBJ_TIMELINE
+            | DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP
+            | DRM_CAP_DUMB_BUFFER
+            | DRM_CAP_ADDFB2_MODIFIERS => Some(0),
             DRM_CAP_TIMESTAMP_MONOTONIC => Some(1),
             _ => None,
         },
@@ -139,7 +154,7 @@ pub fn cap_value_for(kind: DrmNodeKind, cap: u64) -> Option<u64> {
             DRM_CAP_ADDFB2_MODIFIERS => Some(1),
             DRM_CAP_PAGE_FLIP_TARGET => Some(0),
             DRM_CAP_CRTC_IN_VBLANK_EVENT => Some(1),
-            DRM_CAP_SYNCOBJ | DRM_CAP_SYNCOBJ_TIMELINE => Some(0),
+            DRM_CAP_SYNCOBJ | DRM_CAP_SYNCOBJ_TIMELINE | DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => Some(0),
             _ => None,
         },
     }
@@ -2618,6 +2633,7 @@ impl<R: FdResolver> Device for DrmNode<R> {
                 }
                 reply
             }
+            nr if is_syncobj_ioctl(nr) => IoctlReply::Error(libc::EOPNOTSUPP),
             _ if kind == DrmNodeKind::Primary => self.handle_primary_ioctl(hdr, a, data),
             DRM_GET_MAGIC | DRM_AUTH_MAGIC | DRM_SET_MASTER | DRM_DROP_MASTER => {
                 IoctlReply::Error(libc::EACCES)
@@ -2655,6 +2671,7 @@ mod tests {
     const IOCTL_HANDLE_TO_FD: u32 = drm_ioc(3, DRM_PRIME_HANDLE_TO_FD, 12);
     const IOCTL_MODE_GETRESOURCES: u32 = drm_ioc(3, 0xa0, 64);
     const IOCTL_SYNCOBJ_CREATE: u32 = drm_ioc(3, 0xbf, 16); // in the 0xA0..=0xCF range
+    const IOCTL_SYNCOBJ_EVENTFD: u32 = drm_ioc(3, 0xcf, 24);
     const IOCTL_I915_GETPARAM: u32 = drm_ioc(3, 0x46, 16);
 
     #[test]
@@ -2674,6 +2691,10 @@ mod tests {
         assert_eq!(cap_value(DRM_CAP_PRIME), Some(3));
         assert_eq!(cap_value(DRM_CAP_SYNCOBJ), Some(0));
         assert_eq!(cap_value(DRM_CAP_SYNCOBJ_TIMELINE), Some(0));
+        assert_eq!(cap_value(DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP), Some(0));
+        assert_eq!(cap_value_for(DrmNodeKind::Primary, DRM_CAP_SYNCOBJ), Some(0));
+        assert_eq!(cap_value_for(DrmNodeKind::Primary, DRM_CAP_SYNCOBJ_TIMELINE), Some(0));
+        assert_eq!(cap_value_for(DrmNodeKind::Primary, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP), Some(0));
         assert_eq!(cap_value(DRM_CAP_DUMB_BUFFER), Some(0));
         assert_eq!(cap_value(DRM_CAP_TIMESTAMP_MONOTONIC), Some(1));
         assert_eq!(cap_value(DRM_CAP_ADDFB2_MODIFIERS), Some(0));
@@ -2896,6 +2917,7 @@ mod tests {
             (IOCTL_HANDLE_TO_FD, libc::ENOSYS),
             (IOCTL_MODE_GETRESOURCES, libc::EOPNOTSUPP),
             (IOCTL_SYNCOBJ_CREATE, libc::EOPNOTSUPP),
+            (IOCTL_SYNCOBJ_EVENTFD, libc::EOPNOTSUPP),
             (IOCTL_I915_GETPARAM, libc::EINVAL),
             (drm_ioc(3, 0xd0, 8), libc::EINVAL),
             (0x5401, libc::ENOTTY), // TCGETS
@@ -4638,5 +4660,24 @@ mod tests {
         let mut mgc2 = UserMem::new(0x8000, gc);
         assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETCONNECTOR, 0, &mut mgc2).0, 0);
         assert_eq!(u32_at(mgc2.st(), 60), DRM_MODE_CONNECTED);
+    }
+
+    #[test]
+    fn syncobj_ioctls_refused_silently_on_primary_and_render() {
+        for (mut s, fh) in [opened(Table(HashMap::new()), 42), opened_primary(Table(HashMap::new()), 42)] {
+            for (nr, size) in [
+                (0xbf, 8),  // DRM_IOCTL_SYNCOBJ_CREATE
+                (0xc0, 8),  // DRM_IOCTL_SYNCOBJ_DESTROY
+                (0xc5, 16), // DRM_IOCTL_SYNCOBJ_SIGNAL
+                (0xca, 48), // DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT
+                (0xcf, 24), // DRM_IOCTL_SYNCOBJ_EVENTFD
+            ] {
+                let cmd = drm_ioc(3, nr, size);
+                let mut m = UserMem::new(0x8000, vec![0; 64]);
+                assert_eq!(drive(&mut s, 42, fh, cmd, 0, &mut m), (-libc::EOPNOTSUPP, 1), "nr {nr:#x}");
+            }
+            // Known-unsupported syncobj probes must not spam `logged` warnings.
+            assert!(s.dev.logged.is_empty(), "unexpected logged ioctls: {:?}", s.dev.logged);
+        }
     }
 }

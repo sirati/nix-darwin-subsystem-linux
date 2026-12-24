@@ -7814,13 +7814,14 @@ diff -ruN a/src/syscall.c b/src/syscall.c
  #include "syscall_internal.h"
  #include "syscall_shm.h"
  #include "hl_shared.h"
-@@ -79,14 +82,129 @@
+@@ -79,14 +82,130 @@
   * assembled in fork_ipc.c, not hl.c. */
  int hl_watchdog_timeout_sec = 0;
  
 +/* Per-process prctl(PR_SET_DUMPABLE / PR_SET_PDEATHSIG) state. */
 +static _Atomic int g_prctl_dumpable = 1;
 +static _Atomic int32_t g_prctl_pdeathsig = 0;
++static _Atomic uint64_t g_prctl_timerslack = 50000ULL;
 +
 +void hl_prctl_reset_exec(void) {
 +    hl_abort_vma_reset();
@@ -9252,7 +9253,7 @@ diff -ruN a/src/syscall.c b/src/syscall.c
                  result = -LINUX_EFAULT;
              else
                  result = 0;
-@@ -1888,10 +2599,15 @@
+@@ -1888,10 +2599,31 @@
              result = hl_seccomp_prctl(g,x0,x1,x2,x3,x4);
              break;
          case LINUX_PR_SET_DUMPABLE:
@@ -9268,6 +9269,22 @@ diff -ruN a/src/syscall.c b/src/syscall.c
 -            result = 1;  /* Report as dumpable (default Linux behavior) */
 +            result = atomic_load(&g_prctl_dumpable);
              break;
++        case LINUX_PR_SET_TIMERSLACK: {
++            uint64_t slack = ((int64_t)x1 <= 0) ? 50000ULL : x1;
++            if (current_thread)
++                current_thread->timer_slack_ns = slack;
++            else
++                atomic_store(&g_prctl_timerslack, slack);
++            result = 0;
++            break;
++        }
++        case LINUX_PR_GET_TIMERSLACK: {
++            uint64_t slack = current_thread
++                ? (current_thread->timer_slack_ns ? current_thread->timer_slack_ns : 50000ULL)
++                : atomic_load(&g_prctl_timerslack);
++            result = (int64_t)slack;
++            break;
++        }
          case LINUX_PR_SET_MEM_MODEL: {
              /* PR_SET_MEM_MODEL: set per-thread memory ordering model.
 @@ -1930,8 +2646,10 @@
@@ -11530,7 +11547,7 @@ diff -ruN a/src/syscall_fs.c b/src/syscall_fs.c
          *leaf = relbuf;
          return rootfd;
      }
-@@ -317,8 +673,118 @@
+@@ -317,8 +673,144 @@
   * block unmount and needs no read permission on the target, matching the prior
   * sys_inotify_add_watch behavior. Returns a host fd (caller fstats/closes it)
   * or a negative Linux errno. */
@@ -11632,19 +11649,45 @@ diff -ruN a/src/syscall_fs.c b/src/syscall_fs.c
 +    int proc_gfd = parse_proc_self_fd_path(guest_path);
 +    if (proc_gfd >= 0) {
 +        char host_path[LINUX_PATH_MAX];
++        if (o_path_sock_get(proc_gfd, host_path, sizeof(host_path))) {
++            int fd = open(host_path, O_EVTONLY | O_CLOEXEC);
++            return fd < 0 ? linux_errno() : fd;
++        }
 +        int is_symlink = 0;
 +        int prc = resolve_guest_fd_host_path(proc_gfd, host_path,
 +                                             sizeof(host_path), &is_symlink);
-+        if (prc < 0) return prc;
-+        /* When the guest FD itself was opened with O_PATH | O_NOFOLLOW on a
-+         * symlink (e.g. systemd watching /etc/localtime), watch the symlink
-+         * vnode directly with O_SYMLINK so dangling/container-absolute targets
-+         * do not fail with ENOENT on the host. */
-+        int oflags = O_EVTONLY | O_CLOEXEC | (is_symlink ? O_SYMLINK : 0);
-+        int fd = open(host_path, oflags);
-+        if (fd < 0 && is_symlink)
-+            fd = open(host_path, O_EVTONLY | O_CLOEXEC);
-+        return fd < 0 ? linux_errno() : fd;
++        if (prc == 0) {
++            /* When the guest FD itself was opened with O_PATH | O_NOFOLLOW on a
++             * symlink (e.g. systemd watching /etc/localtime), watch the symlink
++             * vnode directly with O_SYMLINK so dangling/container-absolute targets
++             * do not fail with ENOENT on the host. */
++            int oflags = O_EVTONLY | O_CLOEXEC | (is_symlink ? O_SYMLINK : 0);
++            int fd = open(host_path, oflags);
++            if (fd < 0 && is_symlink)
++                fd = open(host_path, O_EVTONLY | O_CLOEXEC);
++            if (fd >= 0)
++                return fd;
++            if (errno != ENOENT)
++                return linux_errno();
++        } else if (prc != -LINUX_ENOENT) {
++            return prc;
++        }
++        /* Unlinked or synthetic host vnode (e.g. proc_synthetic_fd for
++         * /var/run/utmp or a file unlinked after O_PATH open): F_GETPATH or
++         * open(host_path) fails with ENOENT, whereas on Linux /proc/self/fd/<fd>
++         * resolves directly to the open inode. Dup the pinned host vnode fd so
++         * kqueue EVFILT_VNODE watches it directly instead of failing with ENOENT
++         * (which systemd's inotify_add_watch_fd translates to EBADF). */
++        hl_fd_ref_t ref __attribute__((cleanup(hl_fd_put))) = {0};
++        if (hl_fd_get_pinned(proc_gfd, &ref) < 0 || ref.host_fd < 0)
++            return -LINUX_EBADF;
++        struct stat st;
++        if (fstat(ref.host_fd, &st) < 0)
++            return linux_errno();
++        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
++            return -LINUX_EINVAL;
++        int dup_fd = fcntl(ref.host_fd, F_DUPFD_CLOEXEC, 0);
++        return dup_fd < 0 ? linux_errno() : dup_fd;
 +    }
      if (hl_vfs_mode() != HL_FS_ROOTED) {
          int fd = open(guest_path, O_EVTONLY);
@@ -14075,7 +14118,16 @@ diff -ruN a/src/syscall.h b/src/syscall.h
  
  /* ---------- Linux AT_* constants ---------- */
  #define LINUX_AT_FDCWD             (-100)
-@@ -419,6 +439,8 @@
+@@ -359,6 +379,8 @@
+ #define LINUX_PR_SET_DUMPABLE   4
+ #define LINUX_PR_SET_NAME      15
+ #define LINUX_PR_GET_NAME      16
++#define LINUX_PR_SET_TIMERSLACK 29
++#define LINUX_PR_GET_TIMERSLACK 30
+ #define LINUX_PR_SET_NO_NEW_PRIVS 38
+ #define LINUX_PR_GET_NO_NEW_PRIVS 39
+ /* PR_SET_MEM_MODEL / PR_GET_MEM_MODEL: per-thread memory ordering control.
+@@ -419,6 +441,8 @@
      char domainname[LINUX_UTSNAME_LEN];
  } linux_utsname_t;
 
@@ -14084,7 +14136,7 @@ diff -ruN a/src/syscall.h b/src/syscall.h
  /* ---------- Linux struct timespec ---------- */
  typedef struct {
      int64_t tv_sec;
-@@ -583,7 +605,7 @@
+@@ -583,7 +607,7 @@
  #define STATX_BTIME       0x0800U
  
  /* ---------- FD table ---------- */
@@ -14093,7 +14145,7 @@ diff -ruN a/src/syscall.h b/src/syscall.h
  
  #define FD_CLOSED   0
  #define FD_STDIO    1
-@@ -612,6 +634,7 @@
+@@ -612,6 +636,7 @@
      void *dir;         /* DIR* for FD_DIR / epoll instance (legacy) */
      struct hl_open_file  *of;   /* Shared open-file description (may be NULL) */
      struct hl_descriptor *desc; /* Per-descriptor object (may be NULL) */
@@ -14101,7 +14153,7 @@ diff -ruN a/src/syscall.h b/src/syscall.h
  } fd_entry_t;
  
  /* ---------- API ---------- */
-@@ -622,6 +645,10 @@
+@@ -622,6 +647,10 @@
  /* Reset mmap gap-finder hints after execve. */
  void mmap_reset_hints(void);
  
@@ -21713,11 +21765,12 @@ diff -ruN a/src/thread.c b/src/thread.c
      current_thread = NULL;
      pthread_mutex_unlock(&thread_lock);
  }
-@@ -74,6 +185,7 @@
+@@ -74,6 +185,8 @@
      pthread_mutex_lock(&thread_lock);
  
      thread_entry_t *t = &thread_table[0];
 +    t->files = hl_fd_current();
++    t->timer_slack_ns = 50000ULL;
      t->guest_tid       = tid;
      t->vcpu            = vcpu;
      t->vexit           = vexit;
@@ -21748,7 +21801,7 @@ diff -ruN a/src/thread.c b/src/thread.c
  
      pthread_mutex_unlock(&thread_lock);
  
-@@ -121,8 +241,9 @@
+@@ -121,8 +242,11 @@
                  t->seccomp_filter = current_thread->seccomp_filter;
                  hl_seccomp_retain(t->seccomp_filter);
              }
@@ -21756,6 +21809,8 @@ diff -ruN a/src/thread.c b/src/thread.c
 +            atomic_store(&t->in_guest, 0); /* worker enters guest once vCPU is ready */
              t->active    = 1;
 +            atomic_fetch_add(&active_thread_count, 1);
++            t->timer_slack_ns = (current_thread && current_thread->timer_slack_ns)
++                ? current_thread->timer_slack_ns : 50000ULL;
              t->altstack_flags = 2; /* LINUX_SS_DISABLE */
              thread_ptrace_init(t);
              result = t;
@@ -22203,7 +22258,7 @@ diff -ruN a/src/thread.h b/src/thread.h
      uint64_t      blocked;         /* Signal mask for this thread */
      uint64_t      saved_blocked;   /* Original mask saved by sigsuspend */
      int           saved_blocked_valid;
-@@ -96,6 +140,10 @@
+@@ -96,6 +140,12 @@
      int             exit_signal;      /* Signal on exit (usually SIGCHLD) */
      int             vm_exited;        /* Child has exited */
      int             vm_exit_status;   /* Wait-format exit status */
@@ -22211,6 +22266,8 @@ diff -ruN a/src/thread.h b/src/thread.h
 +    /* ---------- /dev/tango32 compat robust list ---------- */
 +    uint32_t        compat_robust_head; /* 32-bit pointer to compat_robust_list_head */
 +    uint32_t        compat_robust_len;  /* Size of compat_robust_list_head (12) */
++    /* ---------- prctl(PR_SET_TIMERSLACK / PR_GET_TIMERSLACK) ---------- */
++    uint64_t        timer_slack_ns;     /* Default 50000 ns (50 us) */
  } thread_entry_t;
  
  /* Current thread pointer — set once per host pthread at thread start.

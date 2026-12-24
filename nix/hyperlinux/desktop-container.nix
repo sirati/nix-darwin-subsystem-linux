@@ -500,6 +500,8 @@ let
         <allow send_destination="org.freedesktop.GeoClue2"/>
         <allow send_destination="org.freedesktop.login1"/>
         <allow send_destination="org.freedesktop.systemd1"/>
+        <allow send_destination="org.freedesktop.locale1"/>
+        <allow send_destination="org.freedesktop.timedate1"/>
         <allow send_destination="org.waycompose.Hardware"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
@@ -515,6 +517,8 @@ let
         <allow own="org.freedesktop.GeoClue2"/>
         <allow own="org.freedesktop.login1"/>
         <allow own="org.freedesktop.systemd1"/>
+        <allow own="org.freedesktop.locale1"/>
+        <allow own="org.freedesktop.timedate1"/>
         <allow own="org.waycompose.Hardware"/>
         <allow send_type="method_call"/>
       </policy>
@@ -1300,6 +1304,9 @@ let
           <arg type="s" name="name" direction="in"/>
           <arg type="o" name="unit" direction="out"/>
         </method>
+        <method name="ListUnits">
+          <arg type="a(ssssssouso)" name="units" direction="out"/>
+        </method>
         <method name="RefUnit">
           <arg type="s" name="name" direction="in"/>
         </method>
@@ -1329,6 +1336,7 @@ let
     <node>
       <interface name="org.freedesktop.systemd1.Unit">
         <property name="Id" type="s" access="read"/>
+        <property name="Description" type="s" access="read"/>
         <property name="LoadState" type="s" access="read"/>
         <property name="ActiveState" type="s" access="read"/>
         <property name="SubState" type="s" access="read"/>
@@ -1368,9 +1376,10 @@ let
       u = { name, path, active, exports: [] };
       const unitObj = Gio.DBusExportedObject.wrapJSObject(UNIT_XML, {
         get Id() { return u.name; },
+        get Description() { return u.name; },
         get LoadState() { return "loaded"; },
         get ActiveState() { return u.active ? "active" : "inactive"; },
-        get SubState() { return u.active ? "running" : "dead"; },
+        get SubState() { return u.active ? (u.name.endsWith(".target") ? "active" : "running") : "dead"; },
       });
       unitObj.export(bus, path);
       u.exports.push(unitObj);
@@ -1448,10 +1457,43 @@ let
         const ensured = ensureUnit(name, u ? u.active : false);
         invocation.return_value(new GLib.Variant("(o)", [ensured.path]));
       },
+      ListUnitsAsync(_params, invocation) {
+        const list = [];
+        for (const u of units.values()) {
+          const activeState = u.active ? "active" : "inactive";
+          const subState = u.active ? (u.name.endsWith(".target") ? "active" : "running") : "dead";
+          list.push([u.name, u.name, "loaded", activeState, subState, "", u.path, 0, "", "/"]);
+        }
+        invocation.return_value(new GLib.Variant("(a(ssssssouso))", [list]));
+      },
     };
 
     mgrExported = Gio.DBusExportedObject.wrapJSObject(MANAGER_XML, mgrImpl);
     mgrExported.export(bus, "/org/freedesktop/systemd1");
+
+    // Pre-export standard systemd power/sleep/boot target units before owning
+    // org.freedesktop.systemd1 so systemd-logind's direct Properties.Get calls
+    // on /org/freedesktop/systemd1/unit/<escaped> (LoadState / ActiveState)
+    // succeed cleanly without "Object does not exist" errors.
+    for (const target of [
+      "poweroff.target",
+      "reboot.target",
+      "halt.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+      "sleep.target",
+      "shutdown.target",
+      "exit.target",
+    ]) {
+      ensureUnit(target, false);
+    }
+    for (const target of ["graphical.target", "multi-user.target"]) {
+      ensureUnit(target, true);
+    }
 
     const loop = new GLib.MainLoop(null, false);
     Gio.bus_own_name_on_connection(
@@ -3068,6 +3110,11 @@ let
           "''${hw_dbus_args[@]}"
       ) >"$hw_log" 2>&1 &
       hw_dbus_pid=$!
+      for _ in $(seq 1 40); do
+        grep -qx ready "$hw_log" && break
+        kill -0 "$hw_dbus_pid" 2>/dev/null || break
+        sleep 0.05
+      done
 
       # Background macOS window proxy bridge attaches once KWin exposes kwin-0,
       # and connects to KDE's isolated container session D-Bus for KWin's

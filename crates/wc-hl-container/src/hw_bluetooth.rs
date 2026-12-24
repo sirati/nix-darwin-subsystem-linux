@@ -21,6 +21,7 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 // --------------------------------------------------------- BlueZ constants ---
 
@@ -404,6 +405,102 @@ impl Drop for BtObserverGuard {
         if let Some(f) = self.stop_fn.take() {
             f();
         }
+    }
+}
+
+/// Cooldown window after an `IOBluetoothDeviceInquiry` failure (e.g. missing
+/// macOS Bluetooth TCC in the CLI daemon) to prevent 1 Hz inquiry alloc/dealloc storms.
+pub const BT_INQUIRY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Minimum RSSI delta (in dBm) required to emit a `Device1` `PropertiesChanged`
+/// signal when no other device property changed, preventing idle signal churn on
+/// connected audio devices.
+pub const BT_RSSI_SIGNAL_DEADBAND_DBM: u16 = 6;
+
+/// Cooldown tracker that latches `IOBluetoothDeviceInquiry` failures for a window
+/// so repeated `StartDiscovery` calls cannot hammer inquiry allocation at 1 Hz.
+pub struct BtInquiryCooldown {
+    cooldown: Duration,
+    blocked_until: Mutex<Option<Instant>>,
+}
+
+impl BtInquiryCooldown {
+    pub fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            blocked_until: Mutex::new(None),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.is_active_at(Instant::now())
+    }
+
+    pub fn is_active_at(&self, now: Instant) -> bool {
+        let mut guard = self
+            .blocked_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(until) if now < until => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn record_failure(&self) {
+        self.record_failure_at(Instant::now());
+    }
+
+    pub fn record_failure_at(&self, now: Instant) {
+        let mut guard = self
+            .blocked_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(now.checked_add(self.cooldown).unwrap_or(now));
+    }
+
+    pub fn clear(&self) {
+        *self
+            .blocked_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Compare two [`BtDeviceInfo`] snapshots for meaningful `org.bluez.Device1` changes,
+/// applying an RSSI deadband so 1-5 dBm radio jitter on connected devices does not
+/// cause idle `PropertiesChanged` storms.
+fn merge_device_with_rssi_deadband(
+    old: &BtDeviceInfo,
+    mut incoming: BtDeviceInfo,
+) -> (BtDeviceInfo, bool) {
+    let non_rssi_changed = old.address != incoming.address
+        || old.address_type != incoming.address_type
+        || old.name != incoming.name
+        || old.alias != incoming.alias
+        || old.class != incoming.class
+        || old.appearance != incoming.appearance
+        || old.icon != incoming.icon
+        || old.paired != incoming.paired
+        || old.bonded != incoming.bonded
+        || old.trusted != incoming.trusted
+        || old.blocked != incoming.blocked
+        || old.connected != incoming.connected
+        || old.effective_uuids() != incoming.effective_uuids();
+    if non_rssi_changed {
+        return (incoming, true);
+    }
+    match (old.rssi, incoming.rssi) {
+        (Some(a), Some(b)) if a.abs_diff(b) < BT_RSSI_SIGNAL_DEADBAND_DBM => {
+            incoming.rssi = Some(a);
+            (incoming, false)
+        }
+        (a, b) if a == b => (incoming, false),
+        _ => (incoming, true),
     }
 }
 
@@ -1287,7 +1384,8 @@ pub fn merge_bt_snapshots(
 
     if let Some(io) = io_bt {
         adapter.power_control_supported = io.adapter.power_control_supported;
-        adapter.discovering = io.adapter.discovering;
+        adapter.discovering =
+            io.adapter.discovering || profiler.is_some_and(|p| p.adapter.discovering);
         if io.adapter.class != 0 {
             adapter.class = io.adapter.class;
         }
@@ -1413,7 +1511,6 @@ pub mod macos {
     use std::process::{Command, Stdio};
     use std::ptr;
     use std::thread;
-    use std::time::{Duration, Instant};
 
     const RTLD_LAZY: c_int = 0x1;
     const RTLD_LOCAL: c_int = 0x4;
@@ -1439,6 +1536,7 @@ pub mod macos {
     const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
     const K_IO_MAIN_PORT_DEFAULT: u32 = 0;
     const K_BT_HCI_POWER_STATE_ON: c_int = 1;
+    const K_IO_RETURN_NOT_PERMITTED: i32 = -536_870_207; // 0xe00002c1
 
     unsafe fn open_lib(path: &CStr) -> *mut c_void {
         // SAFETY: The caller supplies a trusted framework path as a NUL-terminated C string.
@@ -2254,6 +2352,9 @@ pub mod macos {
         /// subprocess spawns at idle once an initial warm-up snapshot has been cached
         /// (explicit mutations still call `mark_profiler_stale()`).
         sidecar_active: Arc<AtomicBool>,
+        /// Cooldown latched after `IOBluetoothDeviceInquiry` fails (e.g. missing Bluetooth
+        /// TCC in the CLI bridge) so `StartDiscovery` never loops at 1 Hz.
+        inquiry_cooldown: Arc<BtInquiryCooldown>,
     }
 
     impl MacOsBluetoothBackend {
@@ -2281,6 +2382,7 @@ pub mod macos {
                 profiler_refresh_in_flight: Arc::new(AtomicBool::new(false)),
                 pending_power: Arc::new(Mutex::new(None)),
                 sidecar_active: Arc::new(AtomicBool::new(false)),
+                inquiry_cooldown: Arc::new(BtInquiryCooldown::new(BT_INQUIRY_FAILURE_COOLDOWN)),
             };
             backend.spawn_profiler_refresh();
             Ok(backend)
@@ -2530,6 +2632,9 @@ pub mod macos {
                         .to_string(),
                 ));
             };
+            if powered {
+                self.inquiry_cooldown.clear();
+            }
             if !powered && self.discovering.load(Ordering::Acquire) {
                 let _ = self.stop_discovery();
             }
@@ -2567,6 +2672,11 @@ pub mod macos {
             if !self.read_adapter().powered {
                 return Err(BtError::NotReady);
             }
+            if self.inquiry_cooldown.is_active() {
+                return Err(BtError::NotPermitted(
+                    "IOBluetoothDeviceInquiry unavailable (cooldown active)".to_string(),
+                ));
+            }
             if self
                 .discovering
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2580,6 +2690,7 @@ pub mod macos {
             let subscribers = Arc::clone(&self.subscribers);
             let discovering = Arc::clone(&self.discovering);
             let discovery_rl = Arc::clone(&self.discovery_rl);
+            let inquiry_cooldown = Arc::clone(&self.inquiry_cooldown);
             let (start_tx, start_rx) = mpsc::sync_channel::<Result<(), BtError>>(1);
 
             let spawned = thread::Builder::new()
@@ -2625,6 +2736,7 @@ pub mod macos {
 
                     let inq_cls = (api.objc_get_class)(c"IOBluetoothDeviceInquiry".as_ptr());
                     if del_cls.is_null() || inq_cls.is_null() {
+                        inquiry_cooldown.record_failure();
                         discovering.store(false, Ordering::Release);
                         *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                         let _ = start_tx.send(Err(BtError::NotSupported(
@@ -2644,10 +2756,11 @@ pub mod macos {
 
                     let delegate_obj = api.msg0_ptr(api.msg0_ptr(del_cls, c"alloc"), c"init");
                     if delegate_obj.is_null() {
+                        inquiry_cooldown.record_failure();
                         discovering.store(false, Ordering::Release);
                         *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                         drop(Box::from_raw(ctx_ptr));
-                        let _ = start_tx.send(Err(BtError::Failed(
+                        let _ = start_tx.send(Err(BtError::NotPermitted(
                             "failed to allocate inquiry delegate".to_string(),
                         )));
                         return;
@@ -2661,11 +2774,12 @@ pub mod macos {
 
                     let inq = api.msg1_ptr(inq_cls, c"inquiryWithDelegate:", delegate_obj);
                     if inq.is_null() {
+                        inquiry_cooldown.record_failure();
                         api.msg0_void(delegate_obj, c"release");
                         discovering.store(false, Ordering::Release);
                         *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                         drop(Box::from_raw(ctx_ptr));
-                        let _ = start_tx.send(Err(BtError::Failed(
+                        let _ = start_tx.send(Err(BtError::NotPermitted(
                             "inquiryWithDelegate: returned nil".to_string(),
                         )));
                         return;
@@ -2676,18 +2790,20 @@ pub mod macos {
 
                     let rc = api.msg0_i32(inq, c"start");
                     if rc != 0 {
+                        inquiry_cooldown.record_failure();
                         let _ = api.msg1_ptr(inq, c"setDelegate:", ptr::null_mut());
                         api.msg0_void(inq, c"release");
                         api.msg0_void(delegate_obj, c"release");
                         discovering.store(false, Ordering::Release);
                         *discovery_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                         drop(Box::from_raw(ctx_ptr));
-                        let _ = start_tx.send(Err(BtError::Failed(format!(
+                        let _ = start_tx.send(Err(BtError::NotPermitted(format!(
                             "IOBluetoothDeviceInquiry start failed: IOReturn {rc}"
                         ))));
                         return;
                     }
 
+                    inquiry_cooldown.clear();
                     let _ = start_tx.send(Ok(()));
                     broadcast_bt_event(&subscribers, BtEvent::DiscoveryChanged(true));
 
@@ -2824,18 +2940,38 @@ pub mod macos {
 
         fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
             let norm = normalize_bt_address(address);
+            if let Some(found) = self
+                .snapshot()
+                .devices
+                .into_iter()
+                .find(|d| normalize_bt_address(&d.address) == norm && d.connected)
+            {
+                return Ok(found);
+            }
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
                 let dev = self.api.device_for_address(&norm);
                 if dev.is_null() {
                     return Err(BtError::DoesNotExist(norm));
                 }
+                if self.api.msg0_bool(dev, c"isConnected") {
+                    let batteries = self.api.read_hid_batteries();
+                    let mut info = self
+                        .api
+                        .parse_io_bt_device(dev, &batteries)
+                        .unwrap_or_else(|| BtDeviceInfo::new(&norm, &norm, 0, 0));
+                    info.connected = true;
+                    return Ok(info);
+                }
                 // `openConnection` hands off A2DP/HFP natively to macOS CoreAudio.
                 let rc = self.api.msg0_i32(dev, c"openConnection");
                 if rc != 0 {
-                    return Err(BtError::Failed(format!(
-                        "IOBluetoothDevice openConnection failed: IOReturn {rc}"
-                    )));
+                    let detail = format!("IOBluetoothDevice openConnection failed: IOReturn {rc}");
+                    return Err(if rc == K_IO_RETURN_NOT_PERMITTED {
+                        BtError::NotPermitted(detail)
+                    } else {
+                        BtError::Failed(detail)
+                    });
                 }
                 self.api.pump_run_loop(0.05);
                 update_profiler_cache_connected(&self.profiler_cache, &norm, true);
@@ -3731,17 +3867,20 @@ impl<B: BluetoothBackend> BluezService<B> {
                 Some(old) if old != dev => {
                     let old_bat = old.battery_percentage;
                     let new_bat = dev.battery_percentage;
-                    self.devices.insert(key, dev.clone());
-                    sigs.push(self.sig_device_props_changed(&dev));
+                    let (merged_dev, device1_changed) = merge_device_with_rssi_deadband(&old, dev);
+                    self.devices.insert(key, merged_dev.clone());
+                    if device1_changed {
+                        sigs.push(self.sig_device_props_changed(&merged_dev));
+                    }
                     if old_bat.is_none() && new_bat.is_some() {
-                        sigs.push(self.sig_interfaces_added_battery(&dev));
+                        sigs.push(self.sig_interfaces_added_battery(&merged_dev));
                     } else if old_bat.is_some() && new_bat.is_none() {
-                        let p = dev.object_path(&self.adapter.path);
+                        let p = merged_dev.object_path(&self.adapter.path);
                         sigs.push(self.sig_interfaces_removed(&p, &[BLUEZ_BATTERY_IFACE]));
                     } else if old_bat != new_bat
                         && let Some(pct) = new_bat
                     {
-                        let p = dev.object_path(&self.adapter.path);
+                        let p = merged_dev.object_path(&self.adapter.path);
                         sigs.push(self.sig_battery_props_changed(&p, pct));
                     }
                 }
@@ -3790,8 +3929,10 @@ impl<B: BluetoothBackend> BluezService<B> {
         let mut sigs = Vec::new();
         match evt {
             BtEvent::AdapterChanged(a) => {
-                self.adapter = a;
-                sigs.push(self.sig_adapter_props_changed());
+                if self.adapter != a {
+                    self.adapter = a;
+                    sigs.push(self.sig_adapter_props_changed());
+                }
             }
             BtEvent::DiscoveryChanged(discovering) => {
                 if self.adapter.discovering != discovering {
@@ -3810,22 +3951,29 @@ impl<B: BluetoothBackend> BluezService<B> {
             }
             BtEvent::DeviceChanged(dev) => {
                 let key = normalize_bt_address(&dev.address);
-                let old = self.devices.insert(key, dev.clone());
-                match old {
-                    None => sigs.push(self.sig_interfaces_added_device(&dev)),
+                match self.devices.get(&key).cloned() {
+                    None => {
+                        self.devices.insert(key, dev.clone());
+                        sigs.push(self.sig_interfaces_added_device(&dev));
+                    }
                     Some(prev) => {
-                        sigs.push(self.sig_device_props_changed(&dev));
-                        if prev.battery_percentage.is_none() && dev.battery_percentage.is_some() {
-                            sigs.push(self.sig_interfaces_added_battery(&dev));
-                        } else if prev.battery_percentage.is_some()
-                            && dev.battery_percentage.is_none()
-                        {
-                            let p = dev.object_path(&self.adapter.path);
+                        let old_bat = prev.battery_percentage;
+                        let new_bat = dev.battery_percentage;
+                        let (merged_dev, device1_changed) =
+                            merge_device_with_rssi_deadband(&prev, dev);
+                        self.devices.insert(key, merged_dev.clone());
+                        if device1_changed {
+                            sigs.push(self.sig_device_props_changed(&merged_dev));
+                        }
+                        if old_bat.is_none() && new_bat.is_some() {
+                            sigs.push(self.sig_interfaces_added_battery(&merged_dev));
+                        } else if old_bat.is_some() && new_bat.is_none() {
+                            let p = merged_dev.object_path(&self.adapter.path);
                             sigs.push(self.sig_interfaces_removed(&p, &[BLUEZ_BATTERY_IFACE]));
-                        } else if prev.battery_percentage != dev.battery_percentage
-                            && let Some(pct) = dev.battery_percentage
+                        } else if old_bat != new_bat
+                            && let Some(pct) = new_bat
                         {
-                            let p = dev.object_path(&self.adapter.path);
+                            let p = merged_dev.object_path(&self.adapter.path);
                             sigs.push(self.sig_battery_props_changed(&p, pct));
                         }
                     }
@@ -4020,12 +4168,15 @@ impl<B: BluetoothBackend> BluezService<B> {
                     res.append(&mut sigs);
                     res
                 }
-                // Upstream COSMIC 1.9.0 cosmic-applet-bluetooth (bluer) invokes
-                // StartDiscovery on startup even when Adapter1.Powered is false and
-                // retries every 1s on org.bluez.Error.NotReady. Acknowledge the
-                // passive discovery listener cleanly without setting Discovering=true
-                // so the applet sleeps on ObjectManager signals at 0% idle CPU.
-                Err(BtError::NotReady) => self.reply_empty(msg),
+                // Upstream COSMIC cosmic-applet-bluetooth (bluer) invokes StartDiscovery
+                // on startup even when Adapter1.Powered is false, or when the CLI bridge
+                // lacks macOS Bluetooth TCC for IOBluetoothDeviceInquiry, and retries
+                // every 1s on any D-Bus error. Acknowledge the passive discovery listener
+                // cleanly without setting Discovering=true so the applet sleeps on
+                // ObjectManager signals at 0% idle CPU.
+                Err(BtError::NotReady | BtError::NotPermitted(_) | BtError::NotSupported(_)) => {
+                    self.reply_empty(msg)
+                }
                 Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
             },
             "StopDiscovery" => match self.backend.stop_discovery() {
@@ -4080,6 +4231,12 @@ impl<B: BluetoothBackend> BluezService<B> {
         {
             return self.reply_err(msg, BLUEZ_ERR_NOT_READY, "adapter is not powered");
         }
+        let norm = normalize_bt_address(address);
+        if matches!(member, "Connect" | "ConnectProfile")
+            && self.devices.get(&norm).is_some_and(|d| d.connected)
+        {
+            return self.reply_empty(msg);
+        }
         let res = match member {
             "Connect" | "ConnectProfile" => self.backend.connect_device(address),
             "Disconnect" | "DisconnectProfile" => self.backend.disconnect_device(address),
@@ -4093,6 +4250,9 @@ impl<B: BluetoothBackend> BluezService<B> {
                 let mut out = self.reply_empty(msg);
                 out.append(&mut sigs);
                 out
+            }
+            Err(BtError::AlreadyConnected) if matches!(member, "Connect" | "ConnectProfile") => {
+                self.reply_empty(msg)
             }
             Err(e) => self.reply_err(msg, e.dbus_error_name(), &e.to_string()),
         }
@@ -5565,5 +5725,232 @@ mod tests {
             assert_eq!(reply[0].msg_type, MSG_TYPE_ERROR);
             assert_eq!(reply[0].error_name.as_deref(), Some(BLUEZ_ERR_NOT_READY));
         }
+    }
+
+    #[test]
+    fn inquiry_cooldown_latches_failure_and_expires_after_window() {
+        let cd = BtInquiryCooldown::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(!cd.is_active_at(t0));
+
+        cd.record_failure_at(t0);
+        assert!(cd.is_active_at(t0));
+        assert!(cd.is_active_at(t0 + Duration::from_secs(59)));
+        assert!(!cd.is_active_at(t0 + Duration::from_secs(60)));
+
+        // Re-record and verify explicit clear resets cooldown immediately.
+        cd.record_failure_at(t0);
+        assert!(cd.is_active_at(t0 + Duration::from_secs(10)));
+        cd.clear();
+        assert!(!cd.is_active_at(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn start_discovery_passive_ack_on_not_permitted_and_cooldown_prevents_1hz_storm() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct NoTccBtBackend {
+            adapter: BtAdapterInfo,
+            cooldown: BtInquiryCooldown,
+            inquiry_attempts: AtomicUsize,
+        }
+
+        impl BluetoothBackend for NoTccBtBackend {
+            fn snapshot(&self) -> BtSnapshot {
+                BtSnapshot {
+                    adapter: self.adapter.clone(),
+                    devices: Vec::new(),
+                }
+            }
+            fn set_powered(&self, powered: bool) -> Result<bool, BtError> {
+                Ok(powered)
+            }
+            fn start_discovery(&self) -> Result<(), BtError> {
+                if self.cooldown.is_active() {
+                    return Err(BtError::NotPermitted("cooldown active".to_string()));
+                }
+                self.inquiry_attempts.fetch_add(1, Ordering::SeqCst);
+                self.cooldown.record_failure();
+                Err(BtError::NotPermitted(
+                    "IOBluetoothDeviceInquiry start failed: IOReturn -536870212".to_string(),
+                ))
+            }
+            fn stop_discovery(&self) -> Result<(), BtError> {
+                Ok(())
+            }
+            fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn remove_device(&self, address: &str) -> Result<(), BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn connect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn set_trusted(&self, address: &str, _trusted: bool) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn set_alias(&self, address: &str, _alias: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn start_observing(&self, _tx: mpsc::Sender<BtEvent>) -> Result<BtObserverGuard, BtError> {
+                Ok(BtObserverGuard::noop())
+            }
+        }
+
+        let backend = Arc::new(NoTccBtBackend {
+            adapter: BtAdapterInfo {
+                powered: true,
+                discovering: false,
+                ..BtAdapterInfo::default()
+            },
+            cooldown: BtInquiryCooldown::new(BT_INQUIRY_FAILURE_COOLDOWN),
+            inquiry_attempts: AtomicUsize::new(0),
+        });
+        let mut svc = BluezService::new(Arc::clone(&backend));
+
+        // Multiple StartDiscovery calls while powered ON without BT TCC must return
+        // passive METHOD_RETURN (Discovering=false) and only touch inquiry once.
+        for serial in 1..=5 {
+            let req = DbusMessage::method_call(
+                serial,
+                BLUEZ_ADAPTER_PATH,
+                BLUEZ_ADAPTER_IFACE,
+                "StartDiscovery",
+                None,
+                vec![],
+            );
+            let out = svc.handle_message(&req);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+            assert!(!svc.adapter().discovering);
+        }
+        assert_eq!(backend.inquiry_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn connect_on_already_connected_device_short_circuits_without_backend_call() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingConnectBackend {
+            snap: BtSnapshot,
+            connect_calls: AtomicUsize,
+        }
+
+        impl BluetoothBackend for CountingConnectBackend {
+            fn snapshot(&self) -> BtSnapshot {
+                self.snap.clone()
+            }
+            fn set_powered(&self, powered: bool) -> Result<bool, BtError> {
+                Ok(powered)
+            }
+            fn start_discovery(&self) -> Result<(), BtError> {
+                Ok(())
+            }
+            fn stop_discovery(&self) -> Result<(), BtError> {
+                Ok(())
+            }
+            fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn remove_device(&self, address: &str) -> Result<(), BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn connect_device(&self, _address: &str) -> Result<BtDeviceInfo, BtError> {
+                self.connect_calls.fetch_add(1, Ordering::SeqCst);
+                Err(BtError::Failed(
+                    "IOBluetoothDevice openConnection failed: IOReturn -536870212".to_string(),
+                ))
+            }
+            fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn set_trusted(&self, address: &str, _trusted: bool) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn set_alias(&self, address: &str, _alias: &str) -> Result<BtDeviceInfo, BtError> {
+                Err(BtError::DoesNotExist(address.to_string()))
+            }
+            fn start_observing(&self, _tx: mpsc::Sender<BtEvent>) -> Result<BtObserverGuard, BtError> {
+                Ok(BtObserverGuard::noop())
+            }
+        }
+
+        let mut xm5 = BtDeviceInfo::new("AC:80:0A:11:22:33", "WH-1000XM5", 0x240404, 0);
+        xm5.paired = true;
+        xm5.bonded = true;
+        xm5.trusted = true;
+        xm5.connected = true;
+        let backend = Arc::new(CountingConnectBackend {
+            snap: BtSnapshot {
+                adapter: BtAdapterInfo {
+                    powered: true,
+                    ..BtAdapterInfo::default()
+                },
+                devices: vec![xm5],
+            },
+            connect_calls: AtomicUsize::new(0),
+        });
+        let mut svc = BluezService::new(Arc::clone(&backend));
+        let dev_path = device_object_path(BLUEZ_ADAPTER_PATH, "AC:80:0A:11:22:33");
+
+        for (serial, method) in [(1, "Connect"), (2, "ConnectProfile")] {
+            let req = DbusMessage::method_call(
+                serial,
+                &dev_path,
+                BLUEZ_DEVICE_IFACE,
+                method,
+                None,
+                vec![],
+            );
+            let out = svc.handle_message(&req);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].msg_type, MSG_TYPE_METHOD_RETURN);
+        }
+        assert_eq!(backend.connect_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn apply_snapshot_suppresses_small_rssi_jitter_and_duplicate_events() {
+        let mut xm5 = BtDeviceInfo::new("AC:80:0A:11:22:33", "WH-1000XM5", 0x240404, 0);
+        xm5.paired = true;
+        xm5.trusted = true;
+        xm5.connected = true;
+        xm5.rssi = Some(-47);
+        xm5.battery_percentage = Some(90);
+
+        let adapter = BtAdapterInfo {
+            address: "7C:D1:AD:55:D2:6A".to_string(),
+            powered: true,
+            ..BtAdapterInfo::default()
+        };
+        let backend = Arc::new(MockBluetoothBackend::new(adapter.clone(), vec![xm5.clone()]));
+        let mut svc = BluezService::new(backend);
+
+        // 1. Small RSSI jitter (-47 -> -50, delta 3 < 6 dBm) emits 0 signals.
+        let mut jitter = xm5.clone();
+        jitter.rssi = Some(-50);
+        let sigs_jitter = svc.handle_backend_event(BtEvent::SnapshotRefreshed(Box::new(BtSnapshot {
+            adapter: adapter.clone(),
+            devices: vec![jitter],
+        })));
+        assert!(sigs_jitter.is_empty());
+
+        // 2. Identical AdapterChanged emits 0 signals.
+        let sigs_adapter = svc.handle_backend_event(BtEvent::AdapterChanged(adapter.clone()));
+        assert!(sigs_adapter.is_empty());
+
+        // 3. Large RSSI jump (-47 -> -60, delta 13 >= 6 dBm) emits Device1 PropertiesChanged.
+        let mut big_rssi = xm5.clone();
+        big_rssi.rssi = Some(-60);
+        let sigs_rssi = svc.handle_backend_event(BtEvent::SnapshotRefreshed(Box::new(BtSnapshot {
+            adapter,
+            devices: vec![big_rssi],
+        })));
+        assert_eq!(sigs_rssi.len(), 1);
+        assert_eq!(sigs_rssi[0].member.as_deref(), Some("PropertiesChanged"));
     }
 }

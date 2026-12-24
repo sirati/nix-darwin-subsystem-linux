@@ -209,13 +209,20 @@ let
     guestApps.at-spi2-core
   ];
 
-  # Packages that ship system D-Bus policies and activation services.
+  # Packages that ship system D-Bus policies and polkit actions.
   dbusSystemServicePackages = [
     guestApps.systemd
     guestApps.accountsservice
     guestApps.upower
     guestApps.polkit.out
   ];
+
+  # Exclude guestApps.systemd from <servicedir> because its system-services/*.service
+  # files all use Exec=.../bin/false (systemd-only activation), which would cause
+  # dbus-daemon (without --systemd-activation) to fork /bin/false and fail with exit 1
+  # on calls to unowned names like org.freedesktop.home1. Its system.d policies and
+  # polkit actions remain included via dbusSystemServicePackages.
+  dbusSystemActivationPackages = lib.filter (p: p != guestApps.systemd) dbusSystemServicePackages;
 
   # Minimal compiled GSettings overrides for GTK apps running under COSMIC.
   cosmicGSettingsOverrides = pkgs.runCommand "waycompose-cosmic-gsettings-overrides" { preferLocalBuild = true; } ''
@@ -334,7 +341,7 @@ let
       <auth>EXTERNAL</auth>
       <listen>unix:path=/run/dbus/system_bus_socket</listen>
       <standard_system_servicedirs/>
-      ${lib.concatMapStringsSep "\n      " (p: "<servicedir>${p}/share/dbus-1/system-services</servicedir>") dbusSystemServicePackages}
+      ${lib.concatMapStringsSep "\n      " (p: "<servicedir>${p}/share/dbus-1/system-services</servicedir>") dbusSystemActivationPackages}
       <policy context="default">
         <allow user="*"/>
         <deny own="*"/>
@@ -350,6 +357,8 @@ let
         <allow send_destination="org.freedesktop.GeoClue2"/>
         <allow send_destination="org.freedesktop.login1"/>
         <allow send_destination="org.freedesktop.systemd1"/>
+        <allow send_destination="org.freedesktop.locale1"/>
+        <allow send_destination="org.freedesktop.timedate1"/>
         <allow send_destination="org.waycompose.Hardware"/>
         <allow send_type="signal"/>
         <allow send_requested_reply="true" send_type="method_return"/>
@@ -367,6 +376,8 @@ let
         <allow own="*"/>
         <allow own="org.freedesktop.GeoClue2"/>
         <allow own="org.freedesktop.login1"/>
+        <allow own="org.freedesktop.locale1"/>
+        <allow own="org.freedesktop.timedate1"/>
         <allow send_type="method_call"/>
       </policy>
       ${lib.concatMapStringsSep "\n      " (p: "<includedir>${p}/share/dbus-1/system.d</includedir>") dbusSystemServicePackages}
@@ -532,6 +543,7 @@ let
     mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" "$out/usr/share/terminfo" \
       "$out/usr/share/icons" "$out/usr/share/backgrounds" \
       "$out/usr/share/polkit-1/actions" "$out/usr/share/polkit-1/rules.d" \
+      "$out/usr/share/accountsservice/interfaces" \
       "$out/usr/share/waycompose/applications" "$out/usr/share/waycompose/dbus-1/services" \
       "$out/usr/lib/systemd/user" "$out/usr/lib/tmpfiles.d" \
       "$out/home/user" "$out/Users" "$out/Applications" "$out/Volumes" \
@@ -1630,6 +1642,9 @@ let
           <arg type="s" name="name" direction="in"/>
           <arg type="o" name="unit" direction="out"/>
         </method>
+        <method name="ListUnits">
+          <arg type="a(ssssssouso)" name="units" direction="out"/>
+        </method>
         <method name="RefUnit">
           <arg type="s" name="name" direction="in"/>
         </method>
@@ -1659,6 +1674,7 @@ let
     <node>
       <interface name="org.freedesktop.systemd1.Unit">
         <property name="Id" type="s" access="read"/>
+        <property name="Description" type="s" access="read"/>
         <property name="LoadState" type="s" access="read"/>
         <property name="ActiveState" type="s" access="read"/>
         <property name="SubState" type="s" access="read"/>
@@ -1698,9 +1714,10 @@ let
       u = { name, path, active, exports: [] };
       const unitObj = Gio.DBusExportedObject.wrapJSObject(UNIT_XML, {
         get Id() { return u.name; },
+        get Description() { return u.name; },
         get LoadState() { return "loaded"; },
         get ActiveState() { return u.active ? "active" : "inactive"; },
-        get SubState() { return u.active ? "running" : "dead"; },
+        get SubState() { return u.active ? (u.name.endsWith(".target") ? "active" : "running") : "dead"; },
       });
       unitObj.export(bus, path);
       u.exports.push(unitObj);
@@ -1778,10 +1795,43 @@ let
         const ensured = ensureUnit(name, u ? u.active : false);
         invocation.return_value(new GLib.Variant("(o)", [ensured.path]));
       },
+      ListUnitsAsync(_params, invocation) {
+        const list = [];
+        for (const u of units.values()) {
+          const activeState = u.active ? "active" : "inactive";
+          const subState = u.active ? (u.name.endsWith(".target") ? "active" : "running") : "dead";
+          list.push([u.name, u.name, "loaded", activeState, subState, "", u.path, 0, "", "/"]);
+        }
+        invocation.return_value(new GLib.Variant("(a(ssssssouso))", [list]));
+      },
     };
 
     mgrExported = Gio.DBusExportedObject.wrapJSObject(MANAGER_XML, mgrImpl);
     mgrExported.export(bus, "/org/freedesktop/systemd1");
+
+    // Pre-export standard systemd power/sleep/boot target units before owning
+    // org.freedesktop.systemd1 so systemd-logind's direct Properties.Get calls
+    // on /org/freedesktop/systemd1/unit/<escaped> (LoadState / ActiveState)
+    // succeed cleanly without "Object does not exist" errors.
+    for (const target of [
+      "poweroff.target",
+      "reboot.target",
+      "halt.target",
+      "kexec.target",
+      "soft-reboot.target",
+      "suspend.target",
+      "hibernate.target",
+      "hybrid-sleep.target",
+      "suspend-then-hibernate.target",
+      "sleep.target",
+      "shutdown.target",
+      "exit.target",
+    ]) {
+      ensureUnit(target, false);
+    }
+    for (const target of ["graphical.target", "multi-user.target"]) {
+      ensureUnit(target, true);
+    }
 
     const loop = new GLib.MainLoop(null, false);
     Gio.bus_own_name_on_connection(
@@ -1968,6 +2018,7 @@ let
       mkdir -p "$cosmic_root"/{run/dbus,run/cups,run/log/journal,tmp,shm,runtime,var/lib,var/log,binfmt} \
                "$cosmic_runtime/dictation-api" \
                "$cosmic_runtime/systemd/user/waycompose-cosmic-session.service.d"
+      touch "$cosmic_root/var/log/wtmp"
       chmod 700 "$cosmic_runtime" "$cosmic_runtime/dictation-api" 2>/dev/null || true
 
       kms_mode=1
@@ -2212,7 +2263,11 @@ let
         >"$cosmic_root/hl-cosmic-logind.log" 2>&1 &
       logind_pid=$!
 
+      # Scope XDG_DATA_DIRS to /usr/share so accounts-daemon only watches
+      # /usr/share/accountsservice/interfaces via inotify instead of falling
+      # back to GPollFileMonitor across dozens of Nix store data dirs.
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+        ${guestApps.coreutils}/bin/env XDG_DATA_DIRS=/usr/share \
         ${guestApps.accountsservice}/libexec/accounts-daemon \
         >"$cosmic_root/hl-cosmic-accounts.log" 2>&1 &
       accounts_pid=$!
@@ -2733,7 +2788,7 @@ let
           fi
         fi
         if [[ $status -ne 0 ]]; then
-          for f in broker comp mgr tmpfiles sysdbus hw-dbus systemd1 logind session-leader systemd-user csess; do
+          for f in broker comp mgr tmpfiles sysdbus hw-dbus systemd1 logind accounts session-leader systemd-user csess; do
             [[ -f "$T/$f.log" ]] && { echo "--- $f.log ---"; tail -n 60 "$T/$f.log"; }
           done
           if [[ -f "$T/run/cosmic/runtime/hl-cosmic.log" ]]; then
@@ -2754,6 +2809,7 @@ let
       mkdir -p "$cosmic_root"/{run/dbus,run/cups,run/log/journal,tmp,shm,runtime,var/lib,var/log,binfmt} \
                "$cosmic_runtime/dictation-api" \
                "$cosmic_runtime/systemd/user/waycompose-cosmic-session.service.d"
+      touch "$cosmic_root/var/log/wtmp"
       chmod 700 "$cosmic_runtime" "$cosmic_runtime/dictation-api"
 
       # Isolated virtual GPU + Wayland compositor endpoint for Virtual KMS.
@@ -2824,10 +2880,23 @@ let
         sleep 0.05
       done
       [[ -f "$cosmic_root/run/waycompose-systemd1-ready" ]] || { echo "wc-systemd1-shim did not become ready" >&2; exit 1; }
+      for unit_path in \
+        /org/freedesktop/systemd1/unit/poweroff_2etarget \
+        /org/freedesktop/systemd1/unit/reboot_2etarget \
+        /org/freedesktop/systemd1/unit/suspend_2etarget; do
+        HL_TIMEOUT=10 HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+          ${guestApps.dbus}/bin/dbus-send --system --print-reply \
+          --dest=org.freedesktop.systemd1 "$unit_path" \
+          org.freedesktop.DBus.Properties.Get \
+          string:org.freedesktop.systemd1.Unit string:LoadState 2>/dev/null \
+          | grep -q '"loaded"' \
+          || { echo "wc-systemd1-shim missing LoadState=loaded on $unit_path" >&2; exit 1; }
+      done
 
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.systemd}/lib/systemd/systemd-logind >"$T/logind.log" 2>&1 & logind=$!
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+        ${guestApps.coreutils}/bin/env XDG_DATA_DIRS=/usr/share \
         ${guestApps.accountsservice}/libexec/accounts-daemon >"$T/accounts.log" 2>&1 & accounts=$!
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.upower}/libexec/upowerd >"$T/upower.log" 2>&1 & upower=$!
@@ -2871,6 +2940,14 @@ let
         grep -qx ready "$T/hw-dbus.log" && break
         kill -0 "$hw_dbus" 2>/dev/null || break
         sleep 0.05
+      done
+      grep -qx ready "$T/hw-dbus.log" || { echo "wc-macos-hw-dbus did not become ready" >&2; exit 1; }
+      for sys_bus_name in org.freedesktop.locale1 org.freedesktop.timedate1; do
+        HL_TIMEOUT=10 HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+          ${guestApps.dbus}/bin/dbus-send --system --print-reply \
+          --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+          "string:$sys_bus_name" 2>/dev/null | grep -q 'boolean true' \
+          || { echo "$sys_bus_name did not register on system bus" >&2; exit 1; }
       done
 
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
