@@ -1,5 +1,5 @@
 # A complete ARM64 Darwin launcher closure, assembled and cross-built on Linux.
-{ inputs, graphics ? { } }:
+{ inputs, sessionPackage ? null }:
 let
   runtimeInputs = import ./runtime-inputs.nix;
   t = import ./cross-toolchain.nix { inherit inputs; };
@@ -29,7 +29,7 @@ let
   lib = pkgs.lib;
   project = lib.fileset.toSource {
     root = ../..;
-    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../include ../../locales ];
+    fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ../../vendor ../../include ../../locales ];
   };
   rustEnv = {
     SDKROOT = "${t.sdk}";
@@ -37,6 +37,10 @@ let
     CC_aarch64_apple_darwin = "${t.compiler}/bin/aarch64-apple-darwin-cc";
     CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "${t.compiler}/bin/aarch64-apple-darwin-cc";
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.stdenv.cc}/bin/cc";
+    VK_XML = "${pkgs.vulkan-headers}/share/vulkan/registry/vk.xml";
+    PKG_CONFIG_ALLOW_CROSS = "1";
+    PKG_CONFIG_PATH = "${native.libxkbcommon.dev}/lib/pkgconfig";
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = "-L native=${native.libxkbcommon}/lib";
   };
   backend = t.rustPlatform.buildRustPackage {
     pname = "darwin-subsystem-linux-backend"; version = "0.1.0";
@@ -51,7 +55,45 @@ let
       ${pkgs.rcodesign}/bin/rcodesign sign "$out/bin/wc-hl-shared-peer"
     '';
   };
-  inherit (graphics) hostTools gpuFixtureTools kosmickrisp guestIcd session;
+  hostTools = t.rustPlatform.buildRustPackage {
+    pname = "darwin-subsystem-linux-native"; version = "0.1.0";
+    src = project; cargoLock.lockFile = ../../Cargo.lock;
+    cargoBuildFlags = [ "-p" "sv-guest" "--bin" "sv-guest" ];
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    env = rustEnv; doCheck = false; dontStrip = true;
+    postFixup = ''
+      ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$out/bin/sv-guest"
+      ${pkgs.rcodesign}/bin/rcodesign sign "$out/bin/sv-guest"
+    '';
+  };
+  # Bounded headless GPU fixtures: the same compositor/GPU binary, a private
+  # broker instance and a windowless face that reads back presented frames.
+  gpuFixtureTools = t.rustPlatform.buildRustPackage {
+    pname = "darwin-subsystem-linux-gpu-fixture"; version = "0.1.0";
+    src = project; cargoLock.lockFile = ../../Cargo.lock;
+    cargoBuildFlags = [ "-p" "sv-guest" "--bin" "sv-guest" "-p" "wc-broker" "--bin" "wc-broker"
+      "-p" "wc-compositor" "--example" "hl-headless-face" ];
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    env = rustEnv; doCheck = false; dontStrip = true;
+    installPhase = ''
+      mkdir -p "$out/bin"
+      release=target/aarch64-apple-darwin/release
+      cp $release/sv-guest $release/wc-broker $release/examples/hl-headless-face "$out/bin/"
+      for program in "$out"/bin/*; do
+        ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$program"
+        ${pkgs.rcodesign}/bin/rcodesign sign "$program"
+      done
+    '';
+  };
+  # Shipped native KosmicKrisp (driver/kosmickrisp) with MTLTexture + LINEAR
+  # input-attachment + sRGB view + NV12 import support, built from its own
+  # pinned inputs. Separate from the unmodified Linux Mesa Zink/VA package.
+  kosmickrisp = let
+    lock = builtins.fromJSON (builtins.readFile ../../driver/kosmickrisp/flake.lock);
+    pinned = name: builtins.fetchTree lock.nodes.${lock.nodes.root.inputs.${name}}.locked;
+  in (import ../../driver/kosmickrisp/default.nix {
+    inputs = { nixpkgs = pinned "nixpkgs"; rust-overlay = pinned "rust-overlay"; };
+  }).kosmickrisp;
   hl = t.stdenv.mkDerivation {
     pname = "darwin-subsystem-linux-runtime"; version = "0.3.0-rc2";
     src = import ./source.nix;
@@ -87,6 +129,30 @@ let
       ${pkgs.removeReferencesTo}/bin/remove-references-to -t ${t.rust} "$out/bin/hl"
       ${pkgs.rcodesign}/bin/rcodesign sign --entitlements-xml-file entitlements.plist "$out/bin/hl"
     '';
+  };
+  macosPipewire = import ../macos-pipewire.nix {
+    pkgs = native;
+    buildPkgs = pkgs;
+    sdk = t.sdk;
+  };
+  baseSession = if sessionPackage != null then { package = sessionPackage; } else
+    import ../macos-session-package.nix {
+      pkgs = native; buildPkgs = pkgs; rustToolchain = t.rust; sdk = t.sdk;
+      trayProgram = "${hostTools}/bin/sv-guest";
+    };
+  sessionPackageWithPipewire = pkgs.runCommand "wc-macos-session-services-0.1.0-pw" { } ''
+    mkdir -p "$out/bin" "$out/libexec" "$out/share"
+    ln -s ${baseSession.package}/libexec/waycompose "$out/libexec/waycompose"
+    ln -s ${baseSession.package}/share/xdg-desktop-portal "$out/share/xdg-desktop-portal"
+    sed \
+      -e "s|^export WC_SESSION_PROGRAM=.*|export WC_PIPEWIRE_BIN=\"\''${WC_PIPEWIRE_BIN:-${macosPipewire}/bin/pipewire}\"\nexport WC_SESSION_PROGRAM=$out/bin/wc-macos-session-services|" \
+      ${baseSession.package}/bin/wc-macos-session-services \
+      > "$out/bin/wc-macos-session-services"
+    chmod +x "$out/bin/wc-macos-session-services"
+  '';
+  session = baseSession // {
+    package = sessionPackageWithPipewire;
+    pipewire = macosPipewire;
   };
   compositor = import ./compositor.nix {
     inherit pkgs;
@@ -332,6 +398,9 @@ let
       </config>
     </fontconfig>
   '';
+  guestIcd = guest.callPackage ./icd.nix { };
+  androidVulkanHal = pkgs.callPackage ./icd.nix { androidIcd = true; };
+  androidGrallocHal = pkgs.callPackage ./android-gralloc.nix { };
   guestMesa = guest.callPackage ./mesa-zink-va.nix { };
   mkApp = import ./mk-app.nix {
     inherit pkgs hl hlContainerTools hostTools compositor;
@@ -488,11 +557,9 @@ let
       export PRISM_JDK25="${nativeRuntime.jdk25}"
       export PRISMLAUNCHER_JAVA_PATHS="${nativeRuntime.jdk25}/bin/java:${nativeRuntime.jdk21}/bin/java''${PRISMLAUNCHER_JAVA_PATHS:+:$PRISMLAUNCHER_JAVA_PATHS}"
       export PATH="${nativeRuntime.jdk25}/bin:${nativeRuntime.jdk21}/bin:$PATH"
-      ${lib.optionalString (kosmickrisp != null) ''
       export VK_DRIVER_FILES="''${VK_DRIVER_FILES:-${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json}"
       export VK_ICD_FILENAMES="''${VK_ICD_FILENAMES:-$VK_DRIVER_FILES}"
       export DYLD_FALLBACK_LIBRARY_PATH="${native.vulkan-loader}/lib:${kosmickrisp}/lib''${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-      ''}
       has_dir_arg=0
       for arg in "$@"; do
         case "$arg" in
@@ -1013,12 +1080,13 @@ PLIST
   arm32Qemu = import ./arm32-exec.nix { inherit pkgs; };
   desktopContainer = import ./desktop-container.nix {
     inherit pkgs guest guestApps native hl hlContainerTools gpuFixtureTools
-      kosmickrisp compositor guestIcd guestMesa guestFontsConf
+      kosmickrisp compositor guestIcd guestMesa guestFontsConf androidVulkanHal androidGrallocHal
       waylandGpuClients waylandGpuController guestMacosAppLaunch arm32Qemu;
     sessionServices = session.package;
   };
   wineContainer = import ./wine-container.nix {
-    inherit pkgs guestApps native hl hlContainerTools compositor guestIcd guestMesa guestFontsConf;
+    inherit pkgs guestApps native hl hlContainerTools gpuFixtureTools
+      kosmickrisp compositor guestIcd guestMesa guestFontsConf;
     sessionServices = session.package;
   };
   gnomeContainer = import ./gnome-container.nix {
@@ -1071,7 +1139,8 @@ PLIST
   };
 in {
   inherit socketClient nativeFaultClients waylandGpuFixtureRunner waylandGpuController hvmapClassifyCheck hvmapGuardCheck forkSafetyCheck hlContainerTools neoTestRunnerUi vmLimitProbe cgroupSystemdClient neoTestManifest neoTestSuite desktopContainer wineContainer gnomeContainer cosmicContainer podmanContainer arm32Qemu;
-  inherit hl backend hostTools kosmickrisp session compositor firefox copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
+  inherit hl backend hostTools kosmickrisp session macosPipewire compositor firefox copyq probe accessClient zinkClient seccompClient controlClient controlLifecycleClient externalFaultClient seqpacketClient forkSnapshotClient namespaceClient auxvClient shmSmallClient memfdRoClient scmManyClient guestFontsConf seqpacketCleanupClient seqpacketAliasClient dcZvaClient primaryOutputClient ptracePstateClient asyncFaultClient fatalBusWaitClient probeRunner gpuFixtureTools waylandGpuClients waylandGpuFixtureRoot stockVkmark stockGlmark2 stockLibvaUtils guestIcd guestMesa;
+  darwinRcodesign = native.rcodesign;
   darwin-subsystem-linux-podman = podmanContainer.podmanLauncher;
   darwin-subsystem-linux-podman-test = podmanContainer.testPodmanNixosDaemon;
   darwin-subsystem-linux-prism = prismLinux;

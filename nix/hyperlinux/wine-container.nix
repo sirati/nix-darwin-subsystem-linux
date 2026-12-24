@@ -5,6 +5,8 @@
 { pkgs, guestApps, native, hl, compositor, sessionServices,
   guestIcd, guestMesa, guestFontsConf,
   hlContainerTools ? null,
+  gpuFixtureTools ? null,
+  kosmickrisp ? null,
   wineFex ? import ./wine-fex-dlls.nix { inherit pkgs guestApps; },
   winePkg ? wineFex.wineArm64ec,
   fexWineDlls ? wineFex.fexDlls,
@@ -683,19 +685,81 @@ let
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
       T=$(mktemp -d /tmp/hl-wine-test.XXXXXXXX)
-      mkdir -p "$T"/{home,run,prefix}
+      mkdir -p "$T"/{home,run,prefix,keys}
       chmod 700 "$T/run"
+      broker=
+      comp=
       cleanup() {
         local status=$?
+        set +e
+        trap - EXIT INT TERM
+        HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=10 \
+          WAYLAND_DISPLAY=__disabled__ \
+          ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wineserver -k </dev/null >/dev/null 2>&1 || true
+        for p in "$comp" "$broker"; do
+          [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
+        done
+        for _ in $(seq 1 20); do
+          alive=0
+          for p in "$comp" "$broker"; do
+            [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null && alive=1
+          done
+          (( alive == 0 )) && break
+          sleep 0.05
+        done
+        for p in "$comp" "$broker"; do
+          [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
+          [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+        done
+        if [[ "$status" -ne 0 ]]; then
+          for f in broker.log comp.log ver.err probe-i386.err probe-x86_64.err; do
+            if [[ -s "$T/$f" ]]; then
+              echo "=== $f (tail) ===" >&2
+              tail -n 30 "$T/$f" >&2 || true
+            fi
+          done
+        fi
         rm -rf -- "$T"
         exit "$status"
       }
       trap cleanup EXIT
-      export HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=60
-      ver=$(${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine --version)
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+
+      ${lib.optionalString (gpuFixtureTools != null && kosmickrisp != null) ''
+      # Start isolated headless KosmicKrisp sv-gpu so Wine's Mesa Zink / EGL
+      # initializes cleanly without opening any macOS window (WAYLAND_DISPLAY=__disabled__).
+      ${gpuFixtureTools}/bin/wc-broker serve --socket "$T/broker.sock" --keys "$T/keys" --no-default-devices >"$T/broker.log" 2>&1 & broker=$!
+      for _ in $(seq 1 50); do [[ -S "$T/broker.sock" ]] && break; kill -0 "$broker" 2>/dev/null || break; sleep 0.1; done
+      [[ -S "$T/broker.sock" ]] || { echo "wc-broker did not become ready" >&2; exit 1; }
+      (
+        export TMPDIR="$T" WC_MAC_ROLE=main WC_MAC_ROUTER_NO_EXIT=1 WC_HL_MACOS_APP_SEPARATION=0 WC_BROKER="$T/broker.sock"
+        export WC_MAC_MACH_SERVICE="org.waycompose.hlwinetest.$$.main"
+        export WC_GPU_SECTIONS="org.waycompose.hlwinetest.$$.sections" XDG_RUNTIME_DIR="$T/run"
+        export SV_VULKAN_LOADER="${native.vulkan-loader}/lib/libvulkan.1.dylib"
+        export VK_DRIVER_FILES="${kosmickrisp}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"
+        export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+        exec ${gpuFixtureTools}/bin/sv-guest wayland --socket wayland-0 --timeout 150 --with-gpu hl-local \
+          --runtime "$T/run" --socket "$T/run/sv-gpu" --bell "$T/run/sv-gpu.bell"
+      ) >"$T/comp.log" 2>&1 & comp=$!
+      for _ in $(seq 1 120); do
+        [[ -S "$T/run/sv-gpu" && -S "$T/run/sv-gpu.relay" ]] && break
+        kill -0 "$comp" 2>/dev/null || break
+        sleep 0.1
+      done
+      [[ -S "$T/run/sv-gpu" && -S "$T/run/sv-gpu.relay" ]] || {
+        echo "sv-guest did not create sv-gpu + sv-gpu.relay" >&2
+        exit 1
+      }
+      ''}
+
+      export HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=60 WAYLAND_DISPLAY=__disabled__
+      ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine --version </dev/null >"$T/version.out"
+      ver=$(tr -d '\r' <"$T/version.out")
       echo "Wine version: $ver"
       grep -q 'wine-11' <<<"$ver"
-      out=$(${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine cmd /c ver | tr -d '\r')
+      ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine cmd /c ver </dev/null >"$T/ver.out" 2>"$T/ver.err"
+      out=$(tr -d '\r' <"$T/ver.out")
       echo "cmd /c ver: $out"
       grep -qi 'Microsoft Windows' <<<"$out"
       ${lib.optionalString (wineTestExes != null) ''
@@ -708,7 +772,7 @@ let
         local rc=0
         ${wineRunner}/bin/wc-hl-wine-runner "$T/run" \
           ${winePkg}/bin/wine "$exe" --auto-exit-ms 500 \
-          >"$stdout_log" 2>"$stderr_log" || rc=$?
+          </dev/null >"$stdout_log" 2>"$stderr_log" || rc=$?
         local clean_out
         clean_out=$(tr -d '\r' <"$stdout_log")
         echo "probe-$arch (rc=$rc): $clean_out"
