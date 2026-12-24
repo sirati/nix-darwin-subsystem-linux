@@ -1517,6 +1517,16 @@ impl KmsOutputState {
     }
 }
 
+/// A `DRM_EVENT_FLIP_COMPLETE` event held until the active display presenter
+/// finishes presenting its scanout commit (aligned with the host frame clock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingFlipEvent {
+    pub fh: u64,
+    pub crtc_id: u32,
+    pub commit_seq: u64,
+    pub user_data: u64,
+}
+
 /// Complete shared device state for a virtual DRM device (shared across
 /// `/dev/dri/card0` primary opens and `/dev/dri/renderD128` render opens).
 pub(crate) struct DrmCore {
@@ -1549,6 +1559,12 @@ pub(crate) struct DrmCore {
     pub epoch_mono_ns: u64,
     pub last_vblank_seq: u32,
     pub commit_seq: u64,
+    /// When `true` and a `commit_sink` is attached, active primary commits with
+    /// backing hold `DRM_EVENT_FLIP_COMPLETE` until the presenter finishes the
+    /// frame (preventing compositors from overwriting frontbuffers mid-scanout).
+    pub presenter_paced_flips: bool,
+    /// Deferred page-flip completion events awaiting presenter completion.
+    pub pending_flips: VecDeque<PendingFlipEvent>,
     /// Per-open DRM event queues (each item is a serialized 32-byte `drm_event_*`).
     pub event_queues: HashMap<u64, VecDeque<Vec<u8>>>,
     /// Optional scanout commit callback for Waycompose.
@@ -1743,6 +1759,8 @@ impl DrmCore {
             epoch_mono_ns: monotonic_ns(),
             last_vblank_seq: 0,
             commit_seq: 0,
+            presenter_paced_flips: false,
+            pending_flips: VecDeque::new(),
             event_queues: HashMap::new(),
             commit_sink: None,
             event_notifier: None,
@@ -1980,6 +1998,7 @@ impl DrmCore {
         }
         self.authenticated_fhs.remove(&fh);
         self.magic_to_fh.retain(|_, v| *v != fh);
+        self.pending_flips.retain(|p| p.fh != fh);
         self.event_queues.remove(&fh);
 
         let active_mode_ids: Vec<u32> = self
@@ -2097,6 +2116,78 @@ impl DrmCore {
         } else {
             false
         }
+    }
+
+    /// Enqueue `DRM_EVENT_FLIP_COMPLETE` for all pending flips matching the
+    /// optional `crtc_id` and `up_to_commit_seq` filter, stamped with the
+    /// current monotonic vblank time. Returns `(completed_count, notify_fhs)`.
+    pub fn complete_pending_flips(
+        &mut self,
+        crtc_id: Option<u32>,
+        up_to_commit_seq: Option<u64>,
+    ) -> (usize, Vec<u64>) {
+        if self.pending_flips.is_empty() {
+            return (0, Vec::new());
+        }
+        let mut ready = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_flips.len());
+        while let Some(flip) = self.pending_flips.pop_front() {
+            let crtc_match = crtc_id.is_none_or(|id| flip.crtc_id == id);
+            let seq_match = up_to_commit_seq.is_none_or(|seq| flip.commit_seq <= seq);
+            if crtc_match && seq_match {
+                ready.push(flip);
+            } else {
+                remaining.push_back(flip);
+            }
+        }
+        self.pending_flips = remaining;
+        if ready.is_empty() {
+            return (0, Vec::new());
+        }
+        let mut completed = 0usize;
+        let mut notify_fhs = Vec::new();
+        for flip in ready {
+            let idx = self.output_index_by_crtc(flip.crtc_id).unwrap_or(0);
+            let (vseq, sec, usec, _) = self.vblank_now_for(idx, true);
+            let ev = DrmEventVblank {
+                event_type: DRM_EVENT_FLIP_COMPLETE,
+                user_data: flip.user_data,
+                tv_sec: sec,
+                tv_usec: usec,
+                sequence: vseq,
+                crtc_id: flip.crtc_id,
+            };
+            if self.enqueue_event(flip.fh, ev.to_bytes().to_vec()) {
+                completed += 1;
+                if !notify_fhs.contains(&flip.fh) {
+                    notify_fhs.push(flip.fh);
+                }
+            }
+        }
+        (completed, notify_fhs)
+    }
+
+    /// Toggle connection state on one virtual output slot and update its EDID
+    /// blob + hotplug sequence. Returns `true` if connectivity changed.
+    pub fn set_connector_connected(&mut self, output_idx: usize, connected: bool) -> bool {
+        let Some(out) = self.outputs.get_mut(output_idx) else {
+            return false;
+        };
+        if out.connected == connected {
+            return false;
+        }
+        out.connected = connected;
+        if connected {
+            self.refresh_edid_blob_for(output_idx);
+        } else {
+            let old_edid = out.connector.edid_blob_id;
+            out.connector.edid_blob_id = 0;
+            if old_edid != 0 {
+                self.blobs.remove(&old_edid);
+            }
+        }
+        self.hotplug_seq = self.hotplug_seq.wrapping_add(1);
+        true
     }
 
     pub fn read_events(&mut self, fh: u64, max_bytes: usize) -> Result<Vec<u8>, i32> {

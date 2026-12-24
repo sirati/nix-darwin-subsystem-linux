@@ -31272,3 +31272,812 @@ index d884fd4..a78c579 100644
  int hl_vfs_host_to_guest(const char *host_path, char *guest_out, size_t out_sz) {
      if (!host_path || !guest_out || out_sz == 0) return -1;
      hl_vfs_t *v = hl_vfs_get();
+diff --git a/src/device.c b/src/device.c
+index 39e395e..974f98b 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -29,13 +29,86 @@
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ 
+ #define HL_DEVICE_MAX 64
++#define HL_PTMX_TRACK_MAX 1024u
+ 
+ static hl_device_node_t g_nodes[HL_DEVICE_MAX];
+ static int g_nnodes = 0;
+ static pthread_mutex_t dev_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int g_inited = 0;
++static _Atomic uint64_t g_ptmx_seen_open[HL_PTMX_TRACK_MAX / 64u];
++
++static int ptmx_host_pty_num(int host_fd) {
++    if (host_fd < 0) return -1;
++    char name[128] = {0};
++    if (ioctl(host_fd, TIOCPTYGNAME, name) < 0) return -1;
++    if (strncmp(name, "/dev/ttys", 9) != 0 || name[9] < '0' || name[9] > '9')
++        return -1;
++    char *end = NULL;
++    unsigned long num = strtoul(name + 9, &end, 10);
++    if (!end || *end != '\0' || num >= HL_PTMX_TRACK_MAX) return -1;
++    return (int)num;
++}
++
++int hl_device_is_ptmx_node(const void *node_ptr) {
++    const hl_device_node_t *n = node_ptr;
++    return (n && n->name && strcmp(n->name, "ptmx") == 0) ? 1 : 0;
++}
++
++int hl_fd_is_ptmx(int guest_fd) {
++    if (guest_fd < 0 || guest_fd >= FD_TABLE_SIZE) return 0;
++    pthread_mutex_lock(&fd_lock);
++    int res = (fd_table[guest_fd].type == FD_DEVICE &&
++               hl_device_is_ptmx_node(fd_table[guest_fd].dir));
++    pthread_mutex_unlock(&fd_lock);
++    return res;
++}
++
++void hl_ptmx_mark_opened_fresh(unsigned pty_num) {
++    if (pty_num >= HL_PTMX_TRACK_MAX) return;
++    atomic_fetch_and_explicit(&g_ptmx_seen_open[pty_num >> 6],
++                              ~(1ULL << (pty_num & 63u)),
++                              memory_order_release);
++}
++
++void hl_ptmx_mark_slave_seen(unsigned pty_num) {
++    if (pty_num >= HL_PTMX_TRACK_MAX) return;
++    atomic_fetch_or_explicit(&g_ptmx_seen_open[pty_num >> 6],
++                             1ULL << (pty_num & 63u),
++                             memory_order_release);
++}
++
++void hl_ptmx_mark_fd_slave_seen(int host_fd) {
++    int pnum = ptmx_host_pty_num(host_fd);
++    if (pnum >= 0)
++        hl_ptmx_mark_slave_seen((unsigned)pnum);
++}
++
++int hl_ptmx_is_pre_slave(int host_fd) {
++    int pnum = ptmx_host_pty_num(host_fd);
++    if (pnum < 0) return 0;
++    uint64_t word = atomic_load_explicit(&g_ptmx_seen_open[(unsigned)pnum >> 6],
++                                         memory_order_acquire);
++    if (word & (1ULL << ((unsigned)pnum & 63u)))
++        return 0;
++    /* Probe Darwin ptmx readiness without blocking:
++     * - pr == 0 (no POLLHUP): TS_ISOPEN is now set (slave has been opened).
++     * - POLLIN | POLLPRI set: slave opened and wrote data/packet.
++     * - pure POLLHUP (no POLLIN/POLLPRI/POLLERR/POLLNVAL): slave not yet opened. */
++    struct pollfd pfd = { .fd = host_fd, .events = POLLIN | POLLPRI, .revents = 0 };
++    int pr = poll(&pfd, 1, 0);
++    if (pr == 0 || (pr > 0 && (pfd.revents & (POLLIN | POLLPRI)))) {
++        hl_ptmx_mark_slave_seen((unsigned)pnum);
++        return 0;
++    }
++    if (pr > 0 && (pfd.revents & POLLHUP) &&
++        !(pfd.revents & (POLLIN | POLLPRI | POLLERR | POLLNVAL))) {
++        return 1;
++    }
++    return 0;
++}
+ 
+ /* Find a registered node by its bare name ("null", not "/dev/null"). */
+ static const hl_device_node_t *node_by_name(const char *name) {
+@@ -72,6 +145,11 @@ static int64_t open_host_dev(const char *host_path, int linux_flags,
+             close(hfd);
+             return err;
+         }
++        if (hfd >= 0) {
++            int pnum = ptmx_host_pty_num(hfd);
++            if (pnum >= 0)
++                hl_ptmx_mark_opened_fresh((unsigned)pnum);
++        }
+     } else {
+         /* A registry node already exists. Never create or truncate a host path. */
+         if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -LINUX_EEXIST;
+diff --git a/src/device.h b/src/device.h
+index 5ab337f..8417f9f 100644
+--- a/src/device.h
++++ b/src/device.h
+@@ -81,4 +81,14 @@ _Static_assert(offsetof(hl_rfkill_event_t, hard) == 7, "hard offset");
+ int hl_device_is_rfkill(const hl_open_file_t *of);
+ int hl_rfkill_restore_fd(int gfd, int linux_flags);
+ 
++/* /dev/ptmx pre-slave tracking: Darwin's ptmx master returns POLLHUP / EV_EOF
++ * and read()==0 before any slave (/dev/pts/N) has been opened, whereas Linux
++ * reports 0 / -EAGAIN until a slave is opened and subsequently closed. */
++int hl_device_is_ptmx_node(const void *node_ptr);
++int hl_fd_is_ptmx(int guest_fd);
++void hl_ptmx_mark_opened_fresh(unsigned pty_num);
++void hl_ptmx_mark_slave_seen(unsigned pty_num);
++void hl_ptmx_mark_fd_slave_seen(int host_fd);
++int hl_ptmx_is_pre_slave(int host_fd);
++
+ #endif /* HL_DEVICE_H */
+diff --git a/src/hl.c b/src/hl.c
+index 78c5a28..343ec0e 100644
+--- a/src/hl.c
++++ b/src/hl.c
+@@ -296,6 +296,14 @@ void hl_host_signals_init(void) {
+         return;
+     }
+ 
++    /* Ignore host job-control stop signals (SIGTTIN/SIGTTOU) so macOS XNU tty
++     * ioctls (tcsetattr/tcsetpgrp/TIOCSWINSZ) from guest shells/emulators
++     * never suspend the hl hypervisor process in T state. Guest-level SIGTTIN
++     * and SIGTTOU are emulated by syscall_signal.c, and exec_native_macho()
++     * restores default dispositions via POSIX_SPAWN_SETSIGDEF. */
++    signal(SIGTTIN, SIG_IGN);
++    signal(SIGTTOU, SIG_IGN);
++
+     static const int sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGTERM, SIGWINCH };
+     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+         struct sigaction old_sa;
+diff --git a/src/syscall.c b/src/syscall.c
+index 727ff93..b3c8ad1 100644
+--- a/src/syscall.c
++++ b/src/syscall.c
+@@ -2695,9 +2695,33 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+     case SYS_getcpu:
+         result = sys_getcpu(g, x0, x1, x2);
+         break;
+-    case SYS_getpgid:
+-        result = proc_get_pid();
++    case SYS_getpgid: {
++        int32_t pid = (int32_t)x0;
++        if (pid < 0) {
++            result = -LINUX_EINVAL;
++        } else if (pid == 0 || pid == (int32_t)proc_get_pid()) {
++            result = proc_get_pid();
++        } else if (hl_container_active()) {
++            int32_t pg = hl_container_get_pgid(pid);
++            result = (pg > 0) ? pg : (hl_container_resolve_pid(pid) > 0 ? pid : -LINUX_ESRCH);
++        } else {
++            result = proc_get_pid();
++        }
+         break;
++    }
++    case SYS_getsid: {
++        int32_t pid = (int32_t)x0;
++        if (pid < 0) {
++            result = -LINUX_EINVAL;
++        } else if (pid == 0 || pid == (int32_t)proc_get_pid()) {
++            result = proc_get_pid();
++        } else if (hl_container_active()) {
++            result = (hl_container_resolve_pid(pid) > 0) ? pid : -LINUX_ESRCH;
++        } else {
++            result = proc_get_pid();
++        }
++        break;
++    }
+     case SYS_getgroups:
+         result = hl_ns_getgroups(g, (int)x0, x1);
+         break;
+@@ -3145,9 +3169,19 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = ret;
+         break;
+     }
+-    case SYS_setpgid:
+-        result = 0;  /* Stub: process groups not meaningful */
++    case SYS_setpgid: {
++        int32_t pid = (int32_t)x0;
++        int32_t pgid = (int32_t)x1;
++        if (pid < 0 || pgid < 0) {
++            result = -LINUX_EINVAL;
++        } else {
++            int64_t self = proc_get_pid();
++            if ((pid == 0 || pid == self) && (pgid == 0 || pgid == self))
++                (void)setpgid(0, 0);
++            result = 0;
++        }
+         break;
++    }
+     case SYS_setsid:
+         /* Create a real Darwin session when possible so a subsequent
+          * ioctl(pty_slave, TIOCSCTTY, 0) attaches the controlling terminal
+diff --git a/src/syscall.h b/src/syscall.h
+index cfb3102..478105f 100644
+--- a/src/syscall.h
++++ b/src/syscall.h
+@@ -122,6 +122,7 @@
+ #define SYS_getresgid       150
+ #define SYS_setpgid         154
+ #define SYS_getpgid         155
++#define SYS_getsid          156
+ #define SYS_setsid          157
+ #define SYS_getgroups       158
+ #define SYS_uname           160
+diff --git a/src/syscall_fs.c b/src/syscall_fs.c
+index 7781fe9..bc58537 100644
+--- a/src/syscall_fs.c
++++ b/src/syscall_fs.c
+@@ -46,6 +46,7 @@
+ #include <errno.h>
+ #include <dirent.h>
+ #include <sys/stat.h>
++#include <sys/ioctl.h>
+ #include <sys/mount.h>
+ #include <sys/xattr.h>
+ #include <pthread.h>
+@@ -1310,7 +1311,22 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+     if (!confined && !prefer_proc && !proc_is_self_exe(eff)) {
+         int64_t ct_fd = hl_container_open(eff, linux_flags);
+         if (ct_fd != INT64_MIN) {
+-            if (ct_fd >= 0) hl_container_record_fd_mnt((int)ct_fd, dirfd, eff);
++            if (ct_fd >= 0) {
++                hl_container_record_fd_mnt((int)ct_fd, dirfd, eff);
++                if (strncmp(eff, "/dev/pts/", 9) == 0 &&
++                    eff[9] >= '0' && eff[9] <= '9') {
++                    char *end = NULL;
++                    unsigned long pnum = strtoul(eff + 9, &end, 10);
++                    if (end && *end == '\0' && pnum <= UINT32_MAX) {
++                        hl_ptmx_mark_slave_seen((unsigned)pnum);
++                        if (!(linux_flags & LINUX_O_NOCTTY)) {
++                            int shost = fd_to_host((int)ct_fd);
++                            if (shost >= 0 && ioctl(shost, TIOCSCTTY, 0) == 0)
++                                (void)tcsetpgrp(shost, getpgrp());
++                        }
++                    }
++                }
++            }
+             return ct_fd;
+         }
+         int64_t ns_fd = hl_ns_proc_open(eff, linux_flags);
+@@ -1917,6 +1933,12 @@ int64_t sys_statfs(guest_t *g, uint64_t path_gva, uint64_t buf_gva) {
+ 
+     uint64_t ct_fstype = 0;
+     int has_ct_fstype = hl_vfs_emulates(path) && hl_container_statfs(path, &ct_fstype);
++    if (!has_ct_fstype && hl_vfs_emulates(path) &&
++        (is_dev_pts_dir(path) ||
++         (strncmp(path, "/dev/pts/", 9) == 0 && path[9] >= '0' && path[9] <= '9'))) {
++        ct_fstype = 0x1cd1ULL; /* DEVPTS_SUPER_MAGIC */
++        has_ct_fstype = 1;
++    }
+ 
+     char hostbuf[LINUX_PATH_MAX];
+     const char *fs_path = NULL;
+@@ -1967,7 +1989,9 @@ int64_t sys_fstatfs(guest_t *g, int fd, uint64_t buf_gva) {
+     uint64_t ct_fstype = 0;
+     if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_VIRTUAL_DIR) {
+         const char *vp = hl_vdir_path(fd_table[fd].dir);
+-        if (!vp || !hl_container_statfs(vp, &ct_fstype))
++        if (vp && is_dev_pts_dir(vp))
++            ct_fstype = 0x1cd1ULL; /* DEVPTS_SUPER_MAGIC */
++        else if (!vp || !hl_container_statfs(vp, &ct_fstype))
+             ct_fstype = 0x01021994ULL; /* TMPFS_MAGIC */
+         linux_statfs_t lin_st;
+         memset(&lin_st, 0, sizeof(lin_st));
+@@ -1991,10 +2015,15 @@ int64_t sys_fstatfs(guest_t *g, int fd, uint64_t buf_gva) {
+         if (hl_vfs_mode() == HL_FS_ROOTED) {
+             char hpath[LINUX_PATH_MAX];
+             char gpath[LINUX_PATH_MAX];
+-            if (fcntl(host_fd, F_GETPATH, hpath) == 0 &&
+-                hl_vfs_host_to_guest(hpath, gpath, sizeof(gpath)) == 0) {
+-                has_ct_fstype = hl_vfs_emulates(gpath) &&
+-                                hl_container_statfs(gpath, &ct_fstype);
++            if (fcntl(host_fd, F_GETPATH, hpath) == 0) {
++                if (strncmp(hpath, "/dev/ttys", 9) == 0 &&
++                    hpath[9] >= '0' && hpath[9] <= '9') {
++                    ct_fstype = 0x1cd1ULL; /* DEVPTS_SUPER_MAGIC */
++                    has_ct_fstype = 1;
++                } else if (hl_vfs_host_to_guest(hpath, gpath, sizeof(gpath)) == 0) {
++                    has_ct_fstype = hl_vfs_emulates(gpath) &&
++                                    hl_container_statfs(gpath, &ct_fstype);
++                }
+             }
+         }
+         struct statfs mac_st;
+diff --git a/src/syscall_io.c b/src/syscall_io.c
+index 2c035d5..718b1b7 100644
+--- a/src/syscall_io.c
++++ b/src/syscall_io.c
+@@ -14,6 +14,7 @@
+  * Special FD types (eventfd, signalfd, timerfd) are in syscall_fd.c.
+  */
+ #include "syscall_io.h"
++#include "device.h"
+ #include "thread.h"
+ #include "syscall_fd.h"
+ #include "syscall_inotify.h"
+@@ -483,6 +484,13 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+     } else {
+         ret = read(host_fd, buf, count);
+     }
++    if (ret == 0 && hl_fd_is_ptmx(fd) && hl_ptmx_is_pre_slave(host_fd)) {
++        int fl = fcntl(host_fd, F_GETFL);
++        if (fl >= 0 && (fl & O_NONBLOCK))
++            return -LINUX_EAGAIN;
++    }
++    if (ret > 0 && hl_fd_is_ptmx(fd))
++        hl_ptmx_mark_fd_slave_seen(host_fd);
+     return ret < 0 ? linux_errno() : ret;
+ }
+ 
+@@ -1542,6 +1550,7 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+     }
+ 
+     case 0x40045431 /* LINUX_TIOCSPTLCK */:
++    case 0x80045439 /* LINUX_TIOCGPTLCK */:
+     case 0x5441     /* LINUX_TIOCGPTPEER */:
+     case 0x80045430 /* LINUX_TIOCGPTN */: {
+         /* Darwin ptsname() uses shared storage. Query the pinned master
+@@ -1554,6 +1563,11 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+             /* Darwin masters are already granted and unlocked at open. */
+             return lock ? -LINUX_EOPNOTSUPP : 0;
+         }
++        if (request == 0x80045439) {
++            int32_t lock = 0;
++            if (guest_write(g, arg, &lock, sizeof(lock)) < 0) return -LINUX_EFAULT;
++            return 0;
++        }
+         if (strncmp(name, "/dev/ttys", 9) || name[9] < '0' || name[9] > '9')
+             return -LINUX_ENOTTY;
+         char *end;
+@@ -1562,13 +1576,32 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+         if (request == 0x5441) {
+             char peer[32];
+             snprintf(peer, sizeof(peer), "/dev/pts/%lu", num);
+-            return hl_container_open(peer, (int)arg);
++            int64_t sfd = hl_container_open(peer, (int)arg);
++            if (sfd >= 0) {
++                hl_ptmx_mark_slave_seen((unsigned)num);
++                if (!((int)arg & LINUX_O_NOCTTY)) {
++                    int shost = fd_to_host((int)sfd);
++                    if (shost >= 0 && ioctl(shost, TIOCSCTTY, 0) == 0)
++                        (void)tcsetpgrp(shost, getpgrp());
++                }
++            }
++            return sfd;
+         }
+         uint32_t ptn = (uint32_t)num;
+         if (guest_write(g, arg, &ptn, sizeof(ptn)) < 0) return -LINUX_EFAULT;
+         return 0;
+     }
+ 
++    case 0x5411 /* LINUX_TIOCOUTQ */: {
++        int outq = 0;
++        if (ioctl(host_fd, TIOCOUTQ, &outq) < 0)
++            return linux_errno();
++        int32_t val = (int32_t)outq;
++        if (guest_write(g, arg, &val, sizeof(val)) < 0)
++            return -LINUX_EFAULT;
++        return 0;
++    }
++
+     case 0x802c542a /* LINUX_TCGETS2 */:
+     case LINUX_TCGETS: {
+         /* Get terminal attributes.
+@@ -1674,14 +1707,21 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+     }
+ 
+     case LINUX_TIOCGPGRP: {
+-        /* Get foreground process group. When this hl process IS in the host
+-         * terminal's foreground process group, report our guest pgid
+-         * (proc_get_pid()) so interactive shells (bash/zsh) see
+-         * shell_pgrp == terminal_pgrp instead of thinking they are in the
+-         * background. */
++        /* Get foreground process group. Map our host pgrp -> guest PID,
++         * Darwin's NO_PID (100000) -> 0 (Linux unset pgrp), and registered
++         * child host PIDs -> guest PIDs so interactive shells (bash/zsh) and
++         * terminal emulators (Konsole/kgx) see consistent Linux PGIDs. */
+         pid_t pgrp = tcgetpgrp(host_fd);
+         if (pgrp < 0) return -LINUX_ENOTTY;
+-        int32_t val = (pgrp == getpgrp()) ? (int32_t)proc_get_pid() : (int32_t)pgrp;
++        int32_t val;
++        if (pgrp == 100000) {
++            val = 0;
++        } else if (pgrp == getpgrp()) {
++            val = (int32_t)proc_get_pid();
++        } else {
++            int64_t gpid = proc_host_to_guest_pid(pgrp);
++            val = (gpid > 0) ? (int32_t)gpid : (int32_t)pgrp;
++        }
+         if (guest_write(g, arg, &val, sizeof(val)) < 0)
+             return -LINUX_EFAULT;
+         return 0;
+@@ -1694,18 +1734,21 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+             return -LINUX_EFAULT;
+         if (isatty(host_fd) != 1)
+             return -LINUX_ENOTTY;
+-        if (req_pgrp == (int32_t)proc_get_pid())
++        if (req_pgrp == (int32_t)proc_get_pid() || req_pgrp == 0)
+             (void)tcsetpgrp(host_fd, getpgrp());
+         return 0;
+     }
+ 
+     case LINUX_TIOCSCTTY: {
+-        /* Acquire controlling terminal on Darwin so tcgetpgrp/tcsetpgrp and
+-         * interactive shell job control work inside PTY emulators. */
++        /* Acquire controlling terminal on Darwin and attach our host pgrp as
++         * the foreground process group to match Linux TIOCSCTTY semantics
++         * (libvte relies on TIOCSCTTY setting tty->pgrp without calling
++         * tcsetpgrp(), and passes slave_fd as arg). */
+         if (isatty(host_fd) != 1)
+             return -LINUX_ENOTTY;
+-        if (ioctl(host_fd, TIOCSCTTY, (int)arg) < 0 && errno == ENOTTY)
++        if (ioctl(host_fd, TIOCSCTTY, 0) < 0 && errno == ENOTTY)
+             return -LINUX_ENOTTY;
++        (void)tcsetpgrp(host_fd, getpgrp());
+         return 0;
+     }
+ 
+diff --git a/src/syscall_poll.c b/src/syscall_poll.c
+index 2b2cc48..5418ec3 100644
+--- a/src/syscall_poll.c
++++ b/src/syscall_poll.c
+@@ -237,12 +237,39 @@ static int poll_filter_inotify_spurious(struct pollfd *host_fds,
+     return filtered;
+ }
+ 
++static int poll_filter_ptmx_pre_slave(struct pollfd *host_fds,
++                                      const linux_pollfd_t *guest_fds,
++                                      hl_fd_ref_t *refs,
++                                      uint32_t nfds, int *ret_inout) {
++    int filtered = 0;
++    if (*ret_inout <= 0) return 0;
++    for (uint32_t i = 0; i < nfds; i++) {
++        if (host_fds[i].fd < 0 || host_fds[i].revents == 0) continue;
++        if (hl_fd_kind(guest_fds[i].fd, &refs[i]) != FD_DEVICE) continue;
++        if (!hl_fd_is_ptmx(guest_fds[i].fd)) continue;
++        if (host_fds[i].revents & (POLLIN | POLLPRI)) {
++            hl_ptmx_mark_fd_slave_seen(host_fds[i].fd);
++            continue;
++        }
++        if ((host_fds[i].revents & POLLHUP) &&
++            !(host_fds[i].revents & (POLLERR | POLLNVAL)) &&
++            hl_ptmx_is_pre_slave(host_fds[i].fd)) {
++            host_fds[i].revents &= (short)~POLLHUP;
++            if (host_fds[i].revents == 0 && *ret_inout > 0)
++                --(*ret_inout);
++            filtered = 1;
++        }
++    }
++    return filtered;
++}
++
+ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+                               uint64_t timeout_gva, uint64_t sigmask_gva,
+                               hl_fd_ref_t *held_refs, uint16_t *held_slots,
+                               hl_open_file_t **seq_options,
+                               linux_pollfd_t *guest_fds, struct pollfd *host_fds,
+-                              uint8_t *suppress_pri, uint32_t cap) {
++                              uint8_t *suppress_pri, int *ptmx_orig_fds,
++                              uint32_t cap) {
+     hl_seqpoll_refs held __attribute__((cleanup(hl_seqpoll_refs_end))) = {
+         .refs = held_refs, .slots = held_slots, .count = 0, .capacity = cap
+     };
+@@ -258,6 +285,7 @@ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+      * Linux: gfd < 0 is ignored; gfd >= 0 but not open → POLLNVAL. */
+     int nval_count = 0;
+     int ready_now_count = 0;   /* open fds with no host alias: always ready */
++    int ptmx_pre_count = 0;    /* /dev/ptmx masters awaiting initial slave open */
+     int any_input_revents = 0;
+     for (uint32_t i = 0; i < nfds; i++) {
+         int gfd = guest_fds[i].fd;
+@@ -267,6 +295,7 @@ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+         host_fds[i].revents = 0;
+         guest_fds[i].revents = 0;
+         suppress_pri[i] = 0;
++        ptmx_orig_fds[i] = -1;
+         if (gfd < 0) {
+             host_fds[i].fd = -1; /* deliberately ignored */
+         } else if (hl_seqpoll_pin(&held, gfd, (size_t)i) < 0) {
+@@ -294,6 +323,16 @@ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+                     (uint16_t)(guest_fds[i].events & (POLLIN | POLLOUT));
+                 if (guest_fds[i].revents != 0)
+                     ready_now_count++;
++            } else if (hl_fd_kind(gfd, &held.refs[i]) == FD_DEVICE &&
++                       hl_fd_is_ptmx(gfd) &&
++                       hl_ptmx_is_pre_slave(host_fds[i].fd)) {
++                /* Darwin returns POLLHUP immediately on a /dev/ptmx master
++                 * before the slave is opened (breaking libvte/kgx). Mask it
++                 * out during blocking waits and probe every 10ms until the
++                 * child opens /dev/pts/N, then resume 0% CPU kernel poll(). */
++                ptmx_orig_fds[i] = host_fds[i].fd;
++                host_fds[i].fd = -1;
++                ptmx_pre_count++;
+             } else if ((guest_fds[i].events & POLLIN) &&
+                        hl_fd_kind(gfd, &held.refs[i]) == FD_INOTIFY &&
+                        inotify_has_pending(gfd)) {
+@@ -409,10 +448,15 @@ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+             if (ret > 0) {
+                 (void)poll_filter_netlink_hup(host_fds, held.refs, nfds, &ret);
+                 (void)poll_filter_inotify_spurious(host_fds, guest_fds, held.refs, nfds, &ret);
++                (void)poll_filter_ptmx_pre_slave(host_fds, guest_fds, held.refs, nfds, &ret);
+             }
+             if (ret > 0 || (ret < 0 && errno != EINTR))
+                 break;
+         }
++        int iter_timeout = host_timeout;
++        if (ptmx_pre_count > 0 && !force_immediate &&
++            (iter_timeout < 0 || iter_timeout > 10))
++            iter_timeout = 10;
+         int held_vcpu = 0;
+         if (may_block) {
+             thread_guest_leave_ex(pmode);
+@@ -430,8 +474,8 @@ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+             }
+         }
+         ret = have_seq_options
+-            ? hl_seqpoll_wait(host_fds, nfds + added_wakeup, seq_options, host_timeout)
+-            : poll(host_fds, nfds + added_wakeup, host_timeout);
++            ? hl_seqpoll_wait(host_fds, nfds + added_wakeup, seq_options, iter_timeout)
++            : poll(host_fds, nfds + added_wakeup, iter_timeout);
+         if (held_vcpu)
+             atomic_fetch_sub_explicit(&poll_waiters_with_vcpu, 1, memory_order_seq_cst);
+ 
+@@ -469,6 +513,37 @@ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+         if (ret > 0) {
+             nl_recovered = poll_filter_netlink_hup(host_fds, held.refs, nfds, &ret);
+             nl_recovered |= poll_filter_inotify_spurious(host_fds, guest_fds, held.refs, nfds, &ret);
++            nl_recovered |= poll_filter_ptmx_pre_slave(host_fds, guest_fds, held.refs, nfds, &ret);
++        }
++
++        int ptmx_retry = 0;
++        if (ptmx_pre_count > 0 && ret >= 0) {
++            for (uint32_t i = 0; i < nfds; i++) {
++                if (ptmx_orig_fds[i] < 0) continue;
++                struct pollfd tp = {
++                    .fd = ptmx_orig_fds[i],
++                    .events = guest_fds[i].events,
++                    .revents = 0,
++                };
++                int tpr = poll(&tp, 1, 0);
++                int still_pre = (tpr > 0 && (tp.revents & POLLHUP) &&
++                                 !(tp.revents & (POLLIN | POLLPRI | POLLERR | POLLNVAL)) &&
++                                 hl_ptmx_is_pre_slave(ptmx_orig_fds[i]));
++                if (!still_pre) {
++                    hl_ptmx_mark_fd_slave_seen(ptmx_orig_fds[i]);
++                    host_fds[i].fd = ptmx_orig_fds[i];
++                    ptmx_orig_fds[i] = -1;
++                    ptmx_pre_count--;
++                    if (tpr > 0 && tp.revents != 0) {
++                        host_fds[i].revents = tp.revents;
++                        ret++;
++                    } else if (ret == 0) {
++                        ptmx_retry = 1;
++                    }
++                } else {
++                    ptmx_retry = 1;
++                }
++            }
+         }
+ 
+         if (ret == 0 && !force_immediate) {
+@@ -476,7 +551,7 @@ static int64_t sys_ppoll_impl(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+                 pure_wake = 1;
+                 break;
+             }
+-            if (wake_fired || nl_recovered) {
++            if (wake_fired || nl_recovered || ptmx_retry) {
+                 if (timeout_ms > 0) {
+                     int64_t rem = deadline - hl_seqpoll_now();
+                     if (rem <= 0) break;
+@@ -555,9 +630,10 @@ static int64_t sys_ppoll_large(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+     linux_pollfd_t guest_fds[256];
+     struct pollfd host_fds[257];
+     uint8_t suppress_pri[256];
++    int ptmx_orig_fds[256];
+     return sys_ppoll_impl(g, fds_gva, nfds, timeout_gva, sigmask_gva,
+                           held_refs, held_slots, seq_options,
+-                          guest_fds, host_fds, suppress_pri, 256);
++                          guest_fds, host_fds, suppress_pri, ptmx_orig_fds, 256);
+ }
+ 
+ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+@@ -571,9 +647,11 @@ int64_t sys_ppoll(guest_t *g, uint64_t fds_gva, uint32_t nfds,
+     linux_pollfd_t guest_fds[PPOLL_SMALL_NFDS];
+     struct pollfd host_fds[PPOLL_SMALL_NFDS + 1];
+     uint8_t suppress_pri[PPOLL_SMALL_NFDS];
++    int ptmx_orig_fds[PPOLL_SMALL_NFDS];
+     return sys_ppoll_impl(g, fds_gva, nfds, timeout_gva, sigmask_gva,
+                           held_refs, held_slots, seq_options,
+-                          guest_fds, host_fds, suppress_pri, PPOLL_SMALL_NFDS);
++                          guest_fds, host_fds, suppress_pri, ptmx_orig_fds,
++                          PPOLL_SMALL_NFDS);
+ }
+ 
+ int64_t sys_pselect6(guest_t *g, int nfds, uint64_t readfds_gva,
+@@ -949,6 +1027,8 @@ typedef struct {
+     uint64_t data;          /* User data to return in epoll_wait */
+     int      active;        /* 1 if registered in this instance */
+     int      is_seqpacket;  /* 1 if registered fd is a SOCK_SEQPACKET socket */
++    int      is_ptmx;       /* 1 if registered fd is a /dev/ptmx master */
++    int      ptmx_pre_slave;/* 1 while EVFILT_READ is deferred until slave opens */
+     int      oneshot_armed; /* 1 if EPOLLONESHOT and event already fired,
+                              * waiting for EPOLL_CTL_MOD re-arm.
+                              * kqueue removed the event, so we prevent
+@@ -967,6 +1047,7 @@ typedef struct {
+ typedef struct {
+     unsigned refs;
+     _Atomic int seqpacket_count; /* active SOCK_SEQPACKET registrations */
++    _Atomic int ptmx_pre_count;  /* active pre-slave /dev/ptmx registrations */
+     epoll_reg_t regs[FD_TABLE_SIZE];
+ } epoll_instance_t;
+ static pthread_mutex_t epoll_state_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+@@ -1008,6 +1089,11 @@ static void epoll_reg_release(epoll_instance_t *inst, epoll_reg_t *reg) {
+         if (prev > 0)
+             atomic_store_explicit(&inst->seqpacket_count, prev - 1, memory_order_release);
+     }
++    if (reg->active && reg->ptmx_pre_slave && inst) {
++        int prev = atomic_load_explicit(&inst->ptmx_pre_count, memory_order_relaxed);
++        if (prev > 0)
++            atomic_store_explicit(&inst->ptmx_pre_count, prev - 1, memory_order_release);
++    }
+     if (reg->state_watch >= 0) {
+         hl_wc_socket_native_close(reg->state_watch);
+         reg->state_watch = -1;
+@@ -1016,6 +1102,8 @@ static void epoll_reg_release(epoll_instance_t *inst, epoll_reg_t *reg) {
+     reg->host_fd = -1;
+     reg->active = 0;
+     reg->is_seqpacket = 0;
++    reg->is_ptmx = 0;
++    reg->ptmx_pre_slave = 0;
+     reg->oneshot_armed = 0;
+     reg->seq_et_reported = 0;
+ }
+@@ -1096,7 +1184,7 @@ static int64_t epoll_add_filters(int kq_fd, int guest_fd, epoll_reg_t *reg,
+     if (events & LINUX_EPOLLONESHOT) kflags |= EV_ONESHOT;
+ 
+     void *udata = (void *)epoll_tag(guest_fd, reg);
+-    if (events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) {
++    if ((events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) && !reg->ptmx_pre_slave) {
+         EV_SET(&changes[nchanges], reg->host_fd, EVFILT_READ,
+                kflags, 0, 0, udata);
+         nchanges++;
+@@ -1240,6 +1328,10 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
+     fresh.data = ev.data;
+     fresh.active = 1;
+     fresh.is_seqpacket = is_seq;
++    fresh.is_ptmx = (new_ref.kind == FD_DEVICE && hl_fd_is_ptmx(fd)) ? 1 : 0;
++    fresh.ptmx_pre_slave = (fresh.is_ptmx &&
++                            (ev.events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) &&
++                            hl_ptmx_is_pre_slave(fresh.host_fd)) ? 1 : 0;
+     fresh.generation = ++epoll_generation;
+     if (op == LINUX_EPOLL_CTL_MOD && (reg->active || reg->oneshot_armed)) {
+         if (reg->active)
+@@ -1272,6 +1364,10 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd,
+         int prev = atomic_load_explicit(&inst->seqpacket_count, memory_order_relaxed);
+         atomic_store_explicit(&inst->seqpacket_count, prev + 1, memory_order_release);
+     }
++    if (reg->ptmx_pre_slave) {
++        int prev = atomic_load_explicit(&inst->ptmx_pre_count, memory_order_relaxed);
++        atomic_store_explicit(&inst->ptmx_pre_count, prev + 1, memory_order_release);
++    }
+     return 0;
+ }
+ 
+@@ -1349,6 +1445,10 @@ int hl_epoll_fork_import(int epfd, const hl_epoll_fork_reg_t *regs,
+         reg->data = regs[i].data;
+         reg->active = 1;
+         reg->is_seqpacket = (reg->of && hl_wc_socket_seqpacket_of(reg->of)) ? 1 : 0;
++        reg->is_ptmx = (ref.kind == FD_DEVICE && hl_fd_is_ptmx(fd)) ? 1 : 0;
++        reg->ptmx_pre_slave = (reg->is_ptmx &&
++                               (reg->events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) &&
++                               hl_ptmx_is_pre_slave(reg->host_fd)) ? 1 : 0;
+         reg->oneshot_armed = regs[i].oneshot_fired != 0;
+ 
+         /* EV_ONESHOT removes the host filter after delivery.  Preserve that
+@@ -1363,6 +1463,10 @@ int hl_epoll_fork_import(int epfd, const hl_epoll_fork_reg_t *regs,
+             int prev = atomic_load_explicit(&inst->seqpacket_count, memory_order_relaxed);
+             atomic_store_explicit(&inst->seqpacket_count, prev + 1, memory_order_release);
+         }
++        if (reg->ptmx_pre_slave) {
++            int prev = atomic_load_explicit(&inst->ptmx_pre_count, memory_order_relaxed);
++            atomic_store_explicit(&inst->ptmx_pre_count, prev + 1, memory_order_release);
++        }
+     }
+     return 0;
+ }
+@@ -1459,6 +1563,30 @@ int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
+     if (want_wakeup) atomic_fetch_add(&poll_waiters, 1);
+     do {
+         nready = 0;
++        int has_ptmx_pre = atomic_load_explicit(&inst->ptmx_pre_count, memory_order_acquire) > 0;
++        if (has_ptmx_pre) {
++            hl_fd_lifecycle_guard p_life = hl_fd_lifecycle_enter();
++            pthread_mutex_lock(&epoll_state_lock);
++            int remaining_pre = 0;
++            for (int fd = 0; fd < FD_TABLE_SIZE; fd++) {
++                epoll_reg_t *reg = &inst->regs[fd];
++                if (!reg->active || reg->oneshot_armed || !reg->ptmx_pre_slave)
++                    continue;
++                if (reg->host_fd < 0 || !hl_ptmx_is_pre_slave(reg->host_fd)) {
++                    reg->ptmx_pre_slave = 0;
++                    int prev = atomic_load_explicit(&inst->ptmx_pre_count, memory_order_relaxed);
++                    if (prev > 0)
++                        atomic_store_explicit(&inst->ptmx_pre_count, prev - 1, memory_order_release);
++                    if (reg->host_fd >= 0)
++                        (void)epoll_add_filters(kq_fd, fd, reg, reg->events);
++                } else {
++                    remaining_pre++;
++                }
++            }
++            has_ptmx_pre = (remaining_pre > 0);
++            pthread_mutex_unlock(&epoll_state_lock);
++            hl_fd_lifecycle_end(&p_life);
++        }
+         int has_seqpacket = atomic_load_explicit(&inst->seqpacket_count, memory_order_acquire) > 0;
+         int has_inotify_pending = inotify_any_pending();
+         if (has_seqpacket || has_inotify_pending) {
+@@ -1552,8 +1680,16 @@ int64_t sys_epoll_pwait(guest_t *g, int epfd, uint64_t events_gva,
+                     }
+                 }
+             }
+-            nready = kevent(kq_fd, changelist, nchanges, kevents, cap,
+-                            has_timeout ? &ts : (want_wakeup ? NULL : &poll_ts));
++            struct timespec wait_ts = has_timeout ? ts : poll_ts;
++            const struct timespec *wait_tsp = has_timeout ? &wait_ts : (want_wakeup ? NULL : &poll_ts);
++            if (has_ptmx_pre && may_block) {
++                if (!wait_tsp || wait_ts.tv_sec > 0 || wait_ts.tv_nsec > 10000000L) {
++                    wait_ts.tv_sec = 0;
++                    wait_ts.tv_nsec = 10000000L; /* 10ms re-probe until slave opens */
++                    wait_tsp = &wait_ts;
++                }
++            }
++            nready = kevent(kq_fd, changelist, nchanges, kevents, cap, wait_tsp);
+             if (held_vcpu)
+                 atomic_fetch_sub_explicit(&poll_waiters_with_vcpu, 1, memory_order_seq_cst);
+             if (nchanges > 0) {
+@@ -1590,6 +1726,22 @@ epoll_post_kevent:
+                     !inotify_poll_ready(gfd, reg->host_fd)) {
+                     kevents[i] = kevents[--nready]; i--; continue;
+                 }
++                if (kevents[i].filter == EVFILT_READ && reg->is_ptmx && reg->host_fd >= 0) {
++                    if ((kevents[i].flags & EV_EOF) && kevents[i].data == 0 &&
++                        hl_ptmx_is_pre_slave(reg->host_fd)) {
++                        if (!reg->ptmx_pre_slave) {
++                            struct kevent del;
++                            EV_SET(&del, reg->host_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
++                            (void)kevent(kq_fd, &del, 1, NULL, 0, NULL);
++                            reg->ptmx_pre_slave = 1;
++                            int prev = atomic_load_explicit(&inst->ptmx_pre_count, memory_order_relaxed);
++                            atomic_store_explicit(&inst->ptmx_pre_count, prev + 1, memory_order_release);
++                        }
++                        kevents[i] = kevents[--nready]; i--; continue;
++                    }
++                    if (kevents[i].data > 0)
++                        hl_ptmx_mark_fd_slave_seen(reg->host_fd);
++                }
+                 if (kevents[i].filter != EVFILT_VNODE) continue;
+                 uint32_t logical = epoll_seqpacket_logical_events(reg);
+                 if (reg->events & LINUX_EPOLLET) logical &= ~reg->seq_et_reported;
+diff --git a/src/syscall_proc.c b/src/syscall_proc.c
+index bf6d348..aa34f69 100644
+--- a/src/syscall_proc.c
++++ b/src/syscall_proc.c
+@@ -483,6 +483,20 @@ static int proc_ensure_child_watcher_unlocked(void) {
+     return 0;
+ }
+ 
++int64_t proc_host_to_guest_pid(pid_t host_pid) {
++    if (host_pid <= 0) return 0;
++    pthread_mutex_lock(&pid_lock);
++    int64_t found = 0;
++    for (int i = 0; i < PROC_TABLE_SIZE; i++) {
++        if (proc_table[i].active && proc_table[i].host_pid == host_pid) {
++            found = proc_table[i].guest_pid;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&pid_lock);
++    return found;
++}
++
+ int proc_register_child(pid_t host_pid,int64_t guest_pid_val) {
+     return proc_register_child_status(host_pid,guest_pid_val,-1);
+ }
+diff --git a/src/syscall_proc.h b/src/syscall_proc.h
+index b1bd8b9..578d795 100644
+--- a/src/syscall_proc.h
++++ b/src/syscall_proc.h
+@@ -112,6 +112,9 @@ typedef struct {
+ 
+ void proc_set_subreaper(int32_t vpid);
+ 
++/* Map a registered child host PID back to its guest PID (0 if unknown). */
++int64_t proc_host_to_guest_pid(pid_t host_pid);
++
+ /* Register a child process in the process table.
+  * Returns 0 on success, -1 if the table is full. */
+ int proc_register_child(pid_t host_pid, int64_t guest_pid);

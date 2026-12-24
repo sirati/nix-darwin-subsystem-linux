@@ -33,19 +33,28 @@
 #include <stdio.h>
 #endif
 
+#include <dirent.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 
 #define BLOCK (2ULL*1024*1024)
 #define HL_COW_COALESCE_MAX (64ULL*1024*1024)
 #define HL_RO_CACHE_MAX_BYTES (512ULL*1024*1024)
+#define HL_RO_CACHE_DEFAULT_BUDGET_BYTES (512ULL*1024*1024)
+#define HL_RO_CACHE_DEFAULT_MAX_AGE_SEC  (14LL * 24 * 3600)
+#define HL_RO_CACHE_DEFAULT_PRUNE_INTERVAL_SEC 30LL
+#define HL_RO_CACHE_TMP_STALE_SEC        3600LL
+#define HL_RO_CACHE_SAME_VOL_PARENT      "/nix/var/cache/waycompose"
 
 #ifdef __APPLE__
+#define HL_STAT_ATIME_SEC(st)  ((st)->st_atimespec.tv_sec)
 #define HL_STAT_MTIME_SEC(st)  ((st)->st_mtimespec.tv_sec)
 #define HL_STAT_MTIME_NSEC(st) ((st)->st_mtimespec.tv_nsec)
 #define HL_STAT_CTIME_SEC(st)  ((st)->st_ctimespec.tv_sec)
 #define HL_STAT_CTIME_NSEC(st) ((st)->st_ctimespec.tv_nsec)
 #else
+#define HL_STAT_ATIME_SEC(st)  ((st)->st_atim.tv_sec)
 #define HL_STAT_MTIME_SEC(st)  ((st)->st_mtim.tv_sec)
 #define HL_STAT_MTIME_NSEC(st) ((st)->st_mtim.tv_nsec)
 #define HL_STAT_CTIME_SEC(st)  ((st)->st_ctim.tv_sec)
@@ -913,13 +922,44 @@ static pthread_mutex_t ro_cache_dir_lock = PTHREAD_MUTEX_INITIALIZER;
 static int ro_cache_dir_state; /* 0 = uninit, 1 = ready, -1 = disabled/unavailable */
 static char ro_cache_dir_path[PATH_MAX];
 static _Atomic uint64_t ro_cache_tmp_seq;
+static pthread_mutex_t ro_cache_prune_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int64_t ro_cache_last_prune_sec;
 
 #ifdef HL_WC_SHARED_TEST
+static const char *ro_cache_test_same_vol_parent;
+static uint64_t ro_cache_test_budget_bytes = HL_RO_CACHE_DEFAULT_BUDGET_BYTES;
+static int64_t ro_cache_test_max_age_sec = HL_RO_CACHE_DEFAULT_MAX_AGE_SEC;
+static int64_t ro_cache_test_prune_interval_sec = HL_RO_CACHE_DEFAULT_PRUNE_INTERVAL_SEC;
+
+static void ro_cache_set_same_vol_parent_for_test(const char *path) {
+    pthread_mutex_lock(&ro_cache_dir_lock);
+    ro_cache_test_same_vol_parent = path;
+    pthread_mutex_unlock(&ro_cache_dir_lock);
+}
+
+static void ro_cache_set_limits_for_test(uint64_t budget_bytes,
+                                         int64_t max_age_sec,
+                                         int64_t prune_interval_sec) {
+    pthread_mutex_lock(&ro_cache_prune_lock);
+    ro_cache_test_budget_bytes = budget_bytes;
+    ro_cache_test_max_age_sec = max_age_sec;
+    ro_cache_test_prune_interval_sec = prune_interval_sec;
+    atomic_store_explicit(&ro_cache_last_prune_sec, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&ro_cache_prune_lock);
+}
+
+static const char *ro_cache_resolved_dir_for_test(void) {
+    return ro_cache_dir_path;
+}
+
 static void ro_cache_reset_for_test(void) {
     pthread_mutex_lock(&ro_cache_dir_lock);
     ro_cache_dir_state = 0;
     ro_cache_dir_path[0] = '\0';
     pthread_mutex_unlock(&ro_cache_dir_lock);
+    pthread_mutex_lock(&ro_cache_prune_lock);
+    atomic_store_explicit(&ro_cache_last_prune_sec, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&ro_cache_prune_lock);
     pthread_mutex_lock(&adm_neg_lock);
     memset(adm_neg_cache, 0, sizeof(adm_neg_cache));
     pthread_mutex_unlock(&adm_neg_lock);
@@ -955,6 +995,38 @@ static int ro_cache_mkdir_p(const char *path, mode_t mode) {
     return 0;
 }
 
+static int ro_cache_try_same_vol_locked(void) {
+    const char *parent = HL_RO_CACHE_SAME_VOL_PARENT;
+#ifdef HL_WC_SHARED_TEST
+    if (ro_cache_test_same_vol_parent)
+        parent = ro_cache_test_same_vol_parent;
+#endif
+    if (!parent || !parent[0]) return -1;
+    struct stat pst;
+    if (stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode))
+        return -1;
+    if (access(parent, W_OK | X_OK) != 0)
+        return -1;
+
+    char candidate[PATH_MAX];
+    int n = snprintf(candidate, sizeof(candidate), "%s/hl-ro-cache-%lu",
+                     parent, (unsigned long)geteuid());
+    if (n <= 0 || (size_t)n >= sizeof(candidate))
+        return -1;
+    if (ro_cache_mkdir_p(candidate, 0700) != 0)
+        return -1;
+
+    struct stat cst;
+    if (stat(candidate, &cst) != 0 || !S_ISDIR(cst.st_mode) || cst.st_uid != geteuid())
+        return -1;
+    if ((cst.st_mode & 0022) != 0 && chmod(candidate, 0700) != 0)
+        return -1;
+
+    memcpy(ro_cache_dir_path, candidate, (size_t)n + 1);
+    ro_cache_dir_state = 1;
+    return 0;
+}
+
 static int ro_cache_resolve_dir_locked(void) {
     if (ro_cache_dir_state != 0)
         return ro_cache_dir_state > 0 ? 0 : -1;
@@ -974,6 +1046,11 @@ static int ro_cache_resolve_dir_locked(void) {
         }
         n = snprintf(ro_cache_dir_path, sizeof(ro_cache_dir_path), "%s", env_dir);
     } else {
+        /* Prefer a pre-existing user-writable directory on the /nix APFS volume
+         * so fclonefileat() is 0-block same-volume CoW rather than copying across
+         * volumes into ~/Library/Caches. */
+        if (ro_cache_try_same_vol_locked() == 0)
+            return 0;
         const char *home = getenv("HOME");
         if (home && home[0]) {
             n = snprintf(ro_cache_dir_path, sizeof(ro_cache_dir_path),
@@ -993,6 +1070,153 @@ static int ro_cache_resolve_dir_locked(void) {
     }
     ro_cache_dir_state = 1;
     return 0;
+}
+
+typedef struct {
+    char name[128];
+    uint64_t size;
+    int64_t last_use;
+    int64_t mtime;
+} ro_cache_entry_t;
+
+static int ro_cache_entry_cmp_oldest(const void *a, const void *b) {
+    const ro_cache_entry_t *ea = a;
+    const ro_cache_entry_t *eb = b;
+    if (ea->last_use < eb->last_use) return -1;
+    if (ea->last_use > eb->last_use) return 1;
+    if (ea->mtime < eb->mtime) return -1;
+    if (ea->mtime > eb->mtime) return 1;
+    return strcmp(ea->name, eb->name);
+}
+
+static void ro_cache_maybe_prune(int dirfd, const char *keep_name) {
+    uint64_t budget_bytes = HL_RO_CACHE_DEFAULT_BUDGET_BYTES;
+    int64_t max_age_sec = HL_RO_CACHE_DEFAULT_MAX_AGE_SEC;
+    int64_t prune_interval_sec = HL_RO_CACHE_DEFAULT_PRUNE_INTERVAL_SEC;
+#ifdef HL_WC_SHARED_TEST
+    budget_bytes = ro_cache_test_budget_bytes;
+    max_age_sec = ro_cache_test_max_age_sec;
+    prune_interval_sec = ro_cache_test_prune_interval_sec;
+#else
+    const char *budget_mb_env = getenv("HL_RO_CACHE_BUDGET_MB");
+    if (budget_mb_env && budget_mb_env[0]) {
+        char *end = NULL;
+        unsigned long long mb = strtoull(budget_mb_env, &end, 10);
+        if (end && *end == '\0' && mb > 0 && mb <= (UINT64_MAX >> 20))
+            budget_bytes = (uint64_t)mb << 20;
+    }
+#endif
+    int64_t now = (int64_t)time(NULL);
+    if (prune_interval_sec > 0) {
+        int64_t last = atomic_load_explicit(&ro_cache_last_prune_sec, memory_order_relaxed);
+        if (last > 0 && now >= last && (now - last) < prune_interval_sec)
+            return;
+    }
+
+    /* Non-blocking trylock: concurrent cache misses never wait on pruning. */
+    if (pthread_mutex_trylock(&ro_cache_prune_lock) != 0)
+        return;
+
+    if (prune_interval_sec > 0) {
+        int64_t last = atomic_load_explicit(&ro_cache_last_prune_sec, memory_order_relaxed);
+        if (last > 0 && now >= last && (now - last) < prune_interval_sec) {
+            pthread_mutex_unlock(&ro_cache_prune_lock);
+            return;
+        }
+    }
+    atomic_store_explicit(&ro_cache_last_prune_sec, now, memory_order_relaxed);
+
+    int scan_fd = dup(dirfd);
+    if (scan_fd < 0) {
+        pthread_mutex_unlock(&ro_cache_prune_lock);
+        return;
+    }
+    DIR *dir = fdopendir(scan_fd);
+    if (!dir) {
+        close(scan_fd);
+        pthread_mutex_unlock(&ro_cache_prune_lock);
+        return;
+    }
+
+    uid_t uid = geteuid();
+    size_t cap = 0, count = 0;
+    ro_cache_entry_t *entries = NULL;
+    uint64_t total_bytes = 0;
+
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *name = de->d_name;
+        if (name[0] == '.') {
+            if (strncmp(name, ".tmp-", 5) == 0) {
+                struct stat tst;
+                if (fstatat(dirfd, name, &tst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    S_ISREG(tst.st_mode) && tst.st_uid == uid) {
+                    int64_t tm = (int64_t)HL_STAT_MTIME_SEC(&tst);
+                    if (now > tm && (now - tm) > HL_RO_CACHE_TMP_STALE_SEC)
+                        (void)unlinkat(dirfd, name, 0);
+                }
+            }
+            continue;
+        }
+        size_t len = strlen(name);
+        if (len < 4 || len >= sizeof(entries[0].name) ||
+            strcmp(name + len - 3, ".ro") != 0)
+            continue;
+
+        struct stat st;
+        if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(st.st_mode) || st.st_uid != uid || st.st_size < 0)
+            continue;
+
+        int64_t atime = (int64_t)HL_STAT_ATIME_SEC(&st);
+        int64_t mtime = (int64_t)HL_STAT_MTIME_SEC(&st);
+        int64_t last_use = (atime > mtime) ? atime : mtime;
+        int is_keep = (keep_name && strcmp(name, keep_name) == 0);
+
+        if (!is_keep && max_age_sec > 0 && now > last_use &&
+            (now - last_use) > max_age_sec) {
+            (void)unlinkat(dirfd, name, 0);
+            continue;
+        }
+
+        if (count < 65536) {
+            if (count == cap) {
+                size_t ncap = cap ? cap * 2 : 64;
+                if (ncap > 65536) ncap = 65536;
+                ro_cache_entry_t *ne = realloc(entries, ncap * sizeof(*ne));
+                if (!ne) break;
+                entries = ne;
+                cap = ncap;
+            }
+            memcpy(entries[count].name, name, len + 1);
+            entries[count].size = (uint64_t)st.st_size;
+            entries[count].last_use = last_use;
+            entries[count].mtime = mtime;
+            count++;
+        }
+        if ((uint64_t)st.st_size <= UINT64_MAX - total_bytes)
+            total_bytes += (uint64_t)st.st_size;
+        else
+            total_bytes = UINT64_MAX;
+    }
+    closedir(dir);
+
+    if (budget_bytes > 0 && total_bytes > budget_bytes && count > 0) {
+        qsort(entries, count, sizeof(*entries), ro_cache_entry_cmp_oldest);
+        for (size_t i = 0; i < count && total_bytes > budget_bytes; i++) {
+            if (keep_name && strcmp(entries[i].name, keep_name) == 0)
+                continue;
+            if (unlinkat(dirfd, entries[i].name, 0) == 0 || errno == ENOENT) {
+                if (total_bytes >= entries[i].size)
+                    total_bytes -= entries[i].size;
+                else
+                    total_bytes = 0;
+            }
+        }
+    }
+
+    free(entries);
+    pthread_mutex_unlock(&ro_cache_prune_lock);
 }
 
 static int ro_cache_open_dir(void) {
@@ -1164,6 +1388,9 @@ static int ro_cache_open(int hfd, const struct stat *identity) {
     (void)unlinkat(dirfd, tmp_name, 0);
 
     if (linked) {
+        /* Bound total disk usage lazily on cache-miss creation without blocking
+         * concurrent threads or disturbing live open/mapped descriptors. */
+        ro_cache_maybe_prune(dirfd, cache_name);
         if (tfd >= 0) {
             struct stat cst;
             if (fstat(tfd, &cst) == 0 && S_ISREG(cst.st_mode) &&

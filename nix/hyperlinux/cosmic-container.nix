@@ -2414,9 +2414,24 @@ let
           "COSMIC_DISABLE_OVERLAY_SCANOUT=1"
         )
       fi
+      systemd_unset_args=()
+      if [[ "$kms_mode" == "0" ]]; then
+        # Prevent wc-hl-cosmic-runner's host winit WAYLAND_DISPLAY / COSMIC_BACKEND
+        # from leaking into systemd --user's manager environment (portals, D-Bus
+        # services, and applets must connect to cosmic-comp's nested Wayland socket,
+        # never /run/waycompose-host/wayland-0). Only waycompose-cosmic-session.service
+        # receives them via 10-waycompose-winit.conf.
+        systemd_unset_args=(
+          -u WAYLAND_DISPLAY
+          -u DISPLAY
+          -u COSMIC_BACKEND
+          -u WINIT_UNIX_BACKEND
+        )
+      fi
       set -m
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.coreutils}/bin/env \
+          "''${systemd_unset_args[@]}" \
           "''${systemd_env_args[@]}" \
         ${guestApps.systemd}/lib/systemd/systemd --user \
         --log-level=info --log-target=console \
@@ -2456,6 +2471,12 @@ let
         kill -0 "$systemd_pid" 2>/dev/null || break
         sleep 0.05
       done
+      if [[ "$kms_mode" == "0" ]]; then
+        ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+          ${guestApps.systemd}/bin/systemctl --user unset-environment \
+            WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND \
+          >/dev/null 2>&1 || true
+      fi
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.systemd}/bin/systemctl --user import-environment TZ \
         >/dev/null 2>&1 || true
@@ -2479,21 +2500,34 @@ let
         (
           trap - EXIT INT TERM
           wl_sock=""
+          wl0_seen=0
           for _ in $(seq 1 200); do
             if [[ -S "$cosmic_runtime/wayland-1" ]]; then
               wl_sock="$cosmic_runtime/wayland-1"
               break
             elif [[ -S "$cosmic_runtime/wayland-0" ]]; then
-              wl_sock="$cosmic_runtime/wayland-0"
-              break
+              # cosmic-comp creates wayland-0 first and its public wayland-1
+              # socket right after; give wayland-1 up to 2s before falling back.
+              wl0_seen=$((wl0_seen + 1))
+              if (( wl0_seen >= 20 )); then
+                wl_sock="$cosmic_runtime/wayland-0"
+                break
+              fi
             fi
             sleep 0.1
           done
+          if [[ -z "$wl_sock" && -S "$cosmic_runtime/wayland-0" ]]; then
+            wl_sock="$cosmic_runtime/wayland-0"
+          fi
           if [[ -n "$wl_sock" && -S "$wl_sock" ]]; then
             if [[ "$kms_mode" == "0" ]]; then
               wl_name="$(basename "$wl_sock")"
               sync_vars=("WAYLAND_DISPLAY=$wl_name")
               [[ -S "$cosmic_root/tmp/.X11-unix/X0" ]] && sync_vars+=("DISPLAY=:0")
+              ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+                ${guestApps.systemd}/bin/systemctl --user unset-environment \
+                  COSMIC_BACKEND WINIT_UNIX_BACKEND \
+                >/dev/null 2>&1 || true
               ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
                 ${guestApps.systemd}/bin/systemctl --user set-environment "''${sync_vars[@]}" \
                 >/dev/null 2>&1 || true

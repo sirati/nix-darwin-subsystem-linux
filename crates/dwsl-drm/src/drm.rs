@@ -41,7 +41,8 @@ use crate::kms::{
     DRM_MODE_MAP_DUMB, DRM_MODE_OBJ_GETPROPERTIES, DRM_MODE_OBJ_SETPROPERTY,
     DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_PAGE_FLIP, DRM_MODE_PAGE_FLIP_EVENT,
     DRM_MODE_PAGE_FLIP_FLAGS, DRM_MODE_RMFB, DRM_MODE_SETCRTC, DRM_MODE_SETPLANE,
-    DRM_MODE_SETPROPERTY, DRM_MODE_SUBPIXEL_UNKNOWN, DRM_SET_CLIENT_NAME, DRM_SET_MASTER,
+    DRM_MODE_SETPROPERTY, DRM_MODE_SUBPIXEL_UNKNOWN, DRM_MODE_TYPE_PREFERRED,
+    DRM_SET_CLIENT_NAME, DRM_SET_MASTER,
     DRM_VBLANK_EVENT, DRM_VBLANK_HIGH_CRTC_MASK, DRM_VBLANK_HIGH_CRTC_SHIFT,
     DRM_VBLANK_NEXTONMISS, DRM_VBLANK_RELATIVE, DRM_VBLANK_SECONDARY, DRM_VBLANK_SIGNAL,
     DRM_VBLANK_TYPES_MASK, DRM_WAIT_VBLANK, DrmCore, DrmEventCrtcSequence, DrmEventVblank,
@@ -51,7 +52,7 @@ use crate::kms::{
     KmsModesetRequest, KmsModesetSink, KmsOutputDesc, KmsOutputSnapshot, KmsScanoutCommit,
     LIST_LESSEES_SIZE, MAP_DUMB_SIZE, MAX_BLOB_SIZE, MAX_HEIGHT, MAX_WIDTH, MODEINFO_SIZE,
     OBJ_GET_PROPERTIES_SIZE, OBJ_SET_PROPERTY_SIZE, PAGE_FLIP_SIZE, PRIMARY_FORMATS,
-    PROPERTY_ENUM_SIZE, RMFB_SIZE, SET_CLIENT_NAME_SIZE, SET_PLANE_SIZE,
+    PROPERTY_ENUM_SIZE, PendingFlipEvent, RMFB_SIZE, SET_CLIENT_NAME_SIZE, SET_PLANE_SIZE,
 };
 use crate::relay_api::{self as relay, Relay};
 use crate::token_wire::Token;
@@ -565,12 +566,105 @@ impl SharedDrm {
         if !modes.is_empty()
             && let Ok(mut c) = self.0.lock()
         {
+            let preferred = modes
+                .iter()
+                .find(|m| m.type_flags & DRM_MODE_TYPE_PREFERRED != 0)
+                .or_else(|| modes.first())
+                .cloned();
             c.config.modes = modes.clone();
             if let Some(slot0) = c.outputs.first_mut() {
                 slot0.modes = modes;
+                slot0.current_mode = preferred;
             }
+            c.hotplug_seq = c.hotplug_seq.wrapping_add(1);
             c.refresh_edid_blob();
         }
+    }
+
+    /// Toggle connection state on output slot `output_idx` (e.g. to issue a
+    /// disconnect/reconnect hotplug pulse for compositors whose connector
+    /// scanner ignores in-place `Connected -> Connected` mode updates).
+    pub fn set_connector_connected(&self, output_idx: usize, connected: bool) -> bool {
+        let (changed, notifier) = match self.0.lock() {
+            Ok(mut c) => {
+                let changed = c.set_connector_connected(output_idx, connected);
+                let notifier = if changed { c.hotplug_notifier.clone() } else { None };
+                (changed, notifier)
+            }
+            Err(_) => (false, None),
+        };
+        if let Some(n) = notifier {
+            n.on_hotplug();
+        }
+        changed
+    }
+
+    /// Enable or disable presenter-paced `DRM_EVENT_FLIP_COMPLETE` delivery.
+    ///
+    /// When enabled (and a `commit_sink` is registered), active primary commits
+    /// with backing defer `DRM_EVENT_FLIP_COMPLETE` until the presenter calls
+    /// [`Self::complete_page_flips`] after host presentation finishes, preventing
+    /// guest compositors from recycling frontbuffers mid-scanout. Disabling
+    /// immediately flushes any pending flip completions.
+    pub fn set_presenter_paced_flips(&self, enabled: bool) {
+        let (notifier, notify_fhs) = match self.0.lock() {
+            Ok(mut c) => {
+                c.presenter_paced_flips = enabled;
+                if !enabled {
+                    let (_, fhs) = c.complete_pending_flips(None, None);
+                    (c.event_notifier.clone(), fhs)
+                } else {
+                    (None, Vec::new())
+                }
+            }
+            Err(_) => (None, Vec::new()),
+        };
+        if let Some(n) = notifier {
+            for fh in notify_fhs {
+                n.on_events_ready(fh);
+            }
+        }
+    }
+
+    /// Complete deferred `DRM_EVENT_FLIP_COMPLETE` events for `crtc_id` with
+    /// `commit_seq <= up_to_commit_seq`, stamping fresh vblank timing and waking
+    /// any registered [`EventNotifier`].
+    pub fn complete_page_flips(&self, crtc_id: u32, up_to_commit_seq: u64) -> usize {
+        let (completed, notifier, notify_fhs) = match self.0.lock() {
+            Ok(mut c) => {
+                let (n, fhs) = c.complete_pending_flips(Some(crtc_id), Some(up_to_commit_seq));
+                (n, c.event_notifier.clone(), fhs)
+            }
+            Err(_) => (0, None, Vec::new()),
+        };
+        if let Some(n) = notifier {
+            for fh in notify_fhs {
+                n.on_events_ready(fh);
+            }
+        }
+        completed
+    }
+
+    /// Complete all deferred `DRM_EVENT_FLIP_COMPLETE` events across all CRTCs.
+    pub fn complete_all_page_flips(&self) -> usize {
+        let (completed, notifier, notify_fhs) = match self.0.lock() {
+            Ok(mut c) => {
+                let (n, fhs) = c.complete_pending_flips(None, None);
+                (n, c.event_notifier.clone(), fhs)
+            }
+            Err(_) => (0, None, Vec::new()),
+        };
+        if let Some(n) = notifier {
+            for fh in notify_fhs {
+                n.on_events_ready(fh);
+            }
+        }
+        completed
+    }
+
+    /// Number of deferred `DRM_EVENT_FLIP_COMPLETE` events awaiting presenter completion.
+    pub fn pending_page_flip_count(&self) -> usize {
+        self.0.lock().map(|c| c.pending_flips.len()).unwrap_or(0)
     }
 
     /// Update the connector's physical panel dimensions in millimeters and
@@ -1896,16 +1990,29 @@ impl<R: FdResolver> DrmNode<R> {
                     let commit = core.record_commit_for(idx, vseq, false);
                     let mut notify_fh = None;
                     if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
-                        let ev = DrmEventVblank {
-                            event_type: DRM_EVENT_FLIP_COMPLETE,
-                            user_data,
-                            tv_sec: sec,
-                            tv_usec: usec,
-                            sequence: vseq,
-                            crtc_id,
-                        };
-                        core.enqueue_event(fh, ev.to_bytes().to_vec());
-                        notify_fh = Some(fh);
+                        if core.presenter_paced_flips
+                            && core.commit_sink.is_some()
+                            && commit.active
+                            && commit.backing.is_some()
+                        {
+                            core.pending_flips.push_back(PendingFlipEvent {
+                                fh,
+                                crtc_id,
+                                commit_seq: commit.commit_seq,
+                                user_data,
+                            });
+                        } else {
+                            let ev = DrmEventVblank {
+                                event_type: DRM_EVENT_FLIP_COMPLETE,
+                                user_data,
+                                tv_sec: sec,
+                                tv_usec: usec,
+                                sequence: vseq,
+                                crtc_id,
+                            };
+                            core.enqueue_event(fh, ev.to_bytes().to_vec());
+                            notify_fh = Some(fh);
+                        }
                     }
                     post = Some((
                         core.commit_sink.clone(),
@@ -2258,16 +2365,30 @@ impl<R: FdResolver> DrmNode<R> {
                 if flags & DRM_MODE_PAGE_FLIP_EVENT != 0
                     && (was_active[i] || core.outputs[i].crtc.active)
                 {
-                    let ev = DrmEventVblank {
-                        event_type: DRM_EVENT_FLIP_COMPLETE,
-                        user_data,
-                        tv_sec: sec,
-                        tv_usec: usec,
-                        sequence: vseq,
-                        crtc_id: core.outputs[i].crtc_id,
-                    };
-                    core.enqueue_event(fh, ev.to_bytes().to_vec());
-                    notify_fh = Some(fh);
+                    let crtc_id = core.outputs[i].crtc_id;
+                    if core.presenter_paced_flips
+                        && core.commit_sink.is_some()
+                        && commit.active
+                        && commit.backing.is_some()
+                    {
+                        core.pending_flips.push_back(PendingFlipEvent {
+                            fh,
+                            crtc_id,
+                            commit_seq: commit.commit_seq,
+                            user_data,
+                        });
+                    } else {
+                        let ev = DrmEventVblank {
+                            event_type: DRM_EVENT_FLIP_COMPLETE,
+                            user_data,
+                            tv_sec: sec,
+                            tv_usec: usec,
+                            sequence: vseq,
+                            crtc_id,
+                        };
+                        core.enqueue_event(fh, ev.to_bytes().to_vec());
+                        notify_fh = Some(fh);
+                    }
                 }
                 commits.push(commit);
             }
@@ -4415,5 +4536,107 @@ mod tests {
         assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETCONNECTOR, 0, &mut mgc_disc).0, 0);
         assert_eq!(u32_at(mgc_disc.st(), 60), DRM_MODE_DISCONNECTED);
         assert_eq!(u32_at(mgc_disc.st(), 32), 0);
+    }
+
+    #[test]
+    fn presenter_paced_flips_defer_until_completed_and_toggle_connector() {
+        let (mut s, fh) = opened_primary(Table(HashMap::new()), 100);
+        assert_eq!(set_client_cap(&mut s, 100, fh, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1), 0);
+        assert_eq!(set_client_cap(&mut s, 100, fh, DRM_CLIENT_CAP_ATOMIC, 1), 0);
+
+        let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notified_cb = Arc::clone(&notified);
+        s.dev.shared().set_event_notifier(Some(Arc::new(move |_fh| {
+            notified_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        s.dev.shared().set_commit_sink(Some(Arc::new(|_commit: &KmsScanoutCommit| {})));
+        s.dev.shared().set_presenter_paced_flips(true);
+
+        let mode = DrmModeInfo::new(1280, 800, 60, true);
+        let mut cb = vec![0u8; CREATE_BLOB_SIZE];
+        write_u64(&mut cb, 0, 0x9000);
+        write_u32(&mut cb, 8, MODEINFO_SIZE as u32);
+        let mut mcb = UserMem::new(0x8000, cb);
+        mcb.regions.push((0x9000, mode.to_bytes().to_vec()));
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_CREATEPROPBLOB, 0, &mut mcb).0, 0);
+        let blob_id = u32_at(mcb.st(), 12);
+
+        let (h0, p0, _) = create_dumb(&mut s, 100, fh, 1280, 800, 32);
+        let fb0 = add_linear_fb2(&mut s, 100, fh, (1280, 800), DRM_FORMAT_XRGB8888, h0, p0);
+
+        let rc = run_atomic(
+            &mut s,
+            100,
+            fh,
+            DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT,
+            0x1234_5678,
+            &[
+                (CONNECTOR_ID, &[(PROP_CRTC_ID, CRTC_ID as u64)]),
+                (CRTC_ID, &[(PROP_ACTIVE, 1), (PROP_MODE_ID, blob_id as u64)]),
+                (
+                    PRIMARY_PLANE_ID,
+                    &[
+                        (PROP_FB_ID, fb0 as u64),
+                        (PROP_CRTC_ID, CRTC_ID as u64),
+                        (PROP_SRC_W, 1280u64 << 16),
+                        (PROP_SRC_H, 800u64 << 16),
+                        (PROP_CRTC_W, 1280),
+                        (PROP_CRTC_H, 800),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(rc, 0);
+
+        // Flip event must be held back until the presenter signals completion.
+        assert_eq!(s.dev.shared().pending_page_flip_count(), 1);
+        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(read_fh(&mut s, 10, 100, fh, 64), Err(libc::EAGAIN));
+
+        let commits = s.dev.drain_commits();
+        assert_eq!(commits.len(), 1);
+        let completed = s
+            .dev
+            .shared()
+            .complete_page_flips(CRTC_ID, commits[0].commit_seq);
+        assert_eq!(completed, 1);
+        assert_eq!(s.dev.shared().pending_page_flip_count(), 0);
+        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let ev_bytes = read_fh(&mut s, 11, 100, fh, 64).unwrap();
+        let ev = DrmEventVblank::from_bytes(&ev_bytes).unwrap();
+        assert_eq!((ev.event_type, ev.crtc_id, ev.user_data), (DRM_EVENT_FLIP_COMPLETE, CRTC_ID, 0x1234_5678));
+
+        // Disabling presenter-paced flips flushes any still-pending flip events.
+        let mut pf = vec![0u8; PAGE_FLIP_SIZE];
+        write_u32(&mut pf, 0, CRTC_ID);
+        write_u32(&mut pf, 4, fb0);
+        write_u32(&mut pf, 8, DRM_MODE_PAGE_FLIP_EVENT);
+        write_u64(&mut pf, 16, 0xdead_beef);
+        let mut mpf = UserMem::new(0x8000, pf);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_PAGE_FLIP, 0, &mut mpf).0, 0);
+        assert_eq!(s.dev.shared().pending_page_flip_count(), 1);
+        assert_eq!(read_fh(&mut s, 12, 100, fh, 64), Err(libc::EAGAIN));
+
+        s.dev.shared().set_presenter_paced_flips(false);
+        assert_eq!(s.dev.shared().pending_page_flip_count(), 0);
+        let ev2_bytes = read_fh(&mut s, 13, 100, fh, 64).unwrap();
+        let ev2 = DrmEventVblank::from_bytes(&ev2_bytes).unwrap();
+        assert_eq!(ev2.user_data, 0xdead_beef);
+
+        // Connector disconnect/reconnect pulse updates GETCONNECTOR + hotplug_seq.
+        let seq_before = s.dev.shared().hotplug_seq();
+        assert!(s.dev.shared().set_connector_connected(0, false));
+        assert!(s.dev.shared().hotplug_seq() > seq_before);
+        let mut gc = vec![0u8; GET_CONNECTOR_SIZE];
+        write_u32(&mut gc, 48, CONNECTOR_ID);
+        let mut mgc = UserMem::new(0x8000, gc.clone());
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETCONNECTOR, 0, &mut mgc).0, 0);
+        assert_eq!(u32_at(mgc.st(), 60), DRM_MODE_DISCONNECTED);
+
+        assert!(s.dev.shared().set_connector_connected(0, true));
+        let mut mgc2 = UserMem::new(0x8000, gc);
+        assert_eq!(drive(&mut s, 100, fh, IOCTL_MODE_GETCONNECTOR, 0, &mut mgc2).0, 0);
+        assert_eq!(u32_at(mgc2.st(), 60), DRM_MODE_CONNECTED);
     }
 }

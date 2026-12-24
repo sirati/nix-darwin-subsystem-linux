@@ -1431,7 +1431,10 @@ impl MacWindowBackend for MockMacWindowBackend {
             .filter(|w| {
                 let pid_ok = filter_pids.is_empty() || filter_pids.contains(&w.host_pid);
                 let bundle_ok =
-                    filter_bundles.is_empty() || filter_bundles.iter().any(|b| b == &w.bundle_id);
+                    filter_bundles.is_empty()
+                        || filter_bundles
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&w.bundle_id));
                 if filter_pids.is_empty() && filter_bundles.is_empty() {
                     true
                 } else if !filter_pids.is_empty() && !filter_bundles.is_empty() {
@@ -2727,6 +2730,13 @@ impl<F: MacWindowBackend> SidecarMacWindowBackend<F> {
 
 impl<F: MacWindowBackend> MacWindowBackend for SidecarMacWindowBackend<F> {
     fn watch_bundle(&mut self, bundle: &str) {
+        if let Ok(apps) = self.sidecar.list_running_apps() {
+            for app in apps {
+                if app.pid > 0 && app.bundle_id.eq_ignore_ascii_case(bundle) {
+                    let _ = self.sidecar.watch_pid(app.pid);
+                }
+            }
+        }
         self.fallback.watch_bundle(bundle);
     }
 
@@ -4454,6 +4464,13 @@ mod macos_impl {
 
     impl MacWindowBackend for MacOsAxBackend {
         fn watch_bundle(&mut self, bundle: &str) {
+            if let Ok(running) = self.list_running_apps() {
+                for app in running {
+                    if app.pid > 0 && app.bundle_id.eq_ignore_ascii_case(bundle) {
+                        let _ = self.watch_pid(app.pid);
+                    }
+                }
+            }
             let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
                 &NSString::from_str(bundle),
             );
@@ -4526,7 +4543,10 @@ mod macos_impl {
                     .unwrap_or_else(|| dict.string("kCGWindowOwnerName").unwrap_or_default());
 
                 let bundle_match =
-                    !filter_bundles.is_empty() && filter_bundles.iter().any(|b| b == &bundle_id);
+                    !filter_bundles.is_empty()
+                        && filter_bundles
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&bundle_id));
                 if (!filter_pids.is_empty() || !filter_bundles.is_empty())
                     && !pid_match
                     && !bundle_match
@@ -4795,6 +4815,16 @@ mod macos_impl {
             cg_window_id: u32,
             host_pid: i32,
         ) -> Option<WindowSizeConstraints> {
+            if let Some(sidecar) = &self.sidecar
+                && host_pid > 0
+                && let Ok(wins) = sidecar.list_windows(&[host_pid], &[])
+                && let Some(info) = wins.into_iter().find(|w| w.cg_window_id == cg_window_id)
+            {
+                let c = info.size_constraints();
+                if !c.resizable || c.min_size.is_some() || c.max_size.is_some() {
+                    return Some(c);
+                }
+            }
             let mut out = None;
             let _ = self.with_ax_window(host_pid, cg_window_id, |win| {
                 out = Some(ax_query_size_constraints(win));
@@ -4820,7 +4850,14 @@ mod macos_impl {
                 return false;
             }
             if !ax::is_process_trusted() {
-                return false;
+                // When Accessibility TCC is held exclusively by WaycomposeHardwareHelper.app,
+                // fall back to safe geometric titlebar band hit-testing strictly right of the
+                // three macOS traffic-light buttons (0..72pt).
+                let within_width = cg_window_bounds(cg_window_id)
+                    .map_or(true, |r| local_x <= (r.width - 8.0).max(72.0));
+                return local_y <= crate::geometry::DEFAULT_MACOS_TITLEBAR_PT
+                    && local_x >= 72.0
+                    && within_width;
             }
             let win_rect = cg_window_bounds(cg_window_id).or_else(|| {
                 let mut found = None;
@@ -5954,15 +5991,7 @@ mod macos_impl {
 
     impl MacWindowBackend for HybridMacBackend {
         fn watch_bundle(&mut self, bundle: &str) {
-            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-                &NSString::from_str(bundle),
-            );
-            for app in apps.iter() {
-                let pid = app.processIdentifier();
-                if pid > 0 {
-                    let _ = self.ax.watch_pid(pid);
-                }
-            }
+            self.ax.watch_bundle(bundle);
         }
 
         fn open_webkit(

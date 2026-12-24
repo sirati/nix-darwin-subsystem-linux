@@ -416,23 +416,67 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from("/tmp/waycompose-webkit-browser")
 }
 
-fn resolve_wayland_socket(
+fn resolve_wayland_socket_with_env(
     cli_override: Option<&Path>,
     wayland_display: Option<&str>,
     xdg_runtime_dir: Option<&str>,
+    host_sockets: &[Option<&str>],
+    home_dir: Option<&str>,
+    uid: u32,
 ) -> PathBuf {
-    if let Some(p) = cli_override {
+    if let Some(p) = cli_override.filter(|p| !p.as_os_str().is_empty()) {
         return p.to_path_buf();
+    }
+    for cand in host_sockets.iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.exists() {
+                return p;
+            }
+        }
     }
     let display = wayland_display
         .filter(|s| !s.is_empty())
         .unwrap_or("wayland-0");
     let display_path = Path::new(display);
-    if display_path.is_absolute() {
-        return display_path.to_path_buf();
+    let primary = if display_path.is_absolute() {
+        display_path.to_path_buf()
+    } else {
+        let base = xdg_runtime_dir.filter(|s| !s.is_empty()).unwrap_or("/tmp");
+        Path::new(base).join(display)
+    };
+    if primary.exists() {
+        return primary;
     }
-    let base = xdg_runtime_dir.filter(|s| !s.is_empty()).unwrap_or("/tmp");
-    Path::new(base).join(display)
+    // When launched on host macOS from inside a Linux desktop session whose
+    // XDG_RUNTIME_DIR is a container-local path (/run/user/<uid>), fall back to
+    // the active Waycompose host session socket under ~/Library/Caches/waycompose.
+    if let Some(home) = home_dir.filter(|s| !s.is_empty()) {
+        let session_root = Path::new(home)
+            .join("Library")
+            .join("Caches")
+            .join("waycompose")
+            .join(format!("session-{uid}"));
+        for rel in [
+            "gnome/runtime/wayland-0",
+            "kde/runtime/kwin-0",
+            "cosmic/runtime/wayland-1",
+            "cosmic/runtime/wayland-0",
+        ] {
+            let candidate = session_root.join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    for cand in host_sockets.iter().flatten() {
+        let trimmed = cand.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    primary
 }
 
 fn parse_cli(args: impl Iterator<Item = String>) -> Result<CliConfig, String> {
@@ -445,12 +489,20 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<CliConfig, String> {
 
     let mut iter = args;
     while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--wayland-socket=") {
+            if !val.trim().is_empty() {
+                wayland_socket = Some(PathBuf::from(val));
+            }
+            continue;
+        }
         match arg.as_str() {
             "--wayland-socket" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --wayland-socket".to_string())?;
-                wayland_socket = Some(PathBuf::from(val));
+                if !val.trim().is_empty() {
+                    wayland_socket = Some(PathBuf::from(val));
+                }
             }
             "--width" => {
                 let val = iter
@@ -499,7 +551,9 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<CliConfig, String> {
                 return Err(format!("unknown option: {other}"));
             }
             positional => {
-                if url_arg.is_none() {
+                // Ignore empty strings produced by desktop launcher `%u` expansion
+                // when launched without a URL argument.
+                if url_arg.is_none() && !positional.trim().is_empty() {
                     url_arg = Some(positional.to_string());
                 }
             }
@@ -3435,6 +3489,14 @@ mod macos_webkit {
 
     impl TabNavDelegate {
         fn emit_snapshot(&self, webview: &AnyObject, loading: bool, progress: f64) {
+            if self.ivars().tab_id == 0 {
+                // Chrome WKWebView finished or committed loading HTML; request a fresh snapshot.
+                if let Ok(tx) = self.ivars().tx.lock() {
+                    let _ = tx.send(EngineEvent::FrameReady);
+                }
+                wake_main_runloop();
+                return;
+            }
             // SAFETY: `webview` is a live `WKWebView` on the main thread.
             let (url, title, can_back, can_fwd) = unsafe {
                 let ns_url: *mut AnyObject = msg_send![webview, URL];
@@ -3492,6 +3554,7 @@ mod macos_webkit {
         root_view: Retained<AnyObject>,
         chrome_view: Retained<AnyObject>,
         _chrome_handler: Retained<ChromeScriptHandler>,
+        _chrome_nav_delegate: Retained<TabNavDelegate>,
         tabs: HashMap<u64, TabWebView>,
         active_tab: Option<u64>,
         tx: mpsc::Sender<EngineEvent>,
@@ -3519,9 +3582,14 @@ mod macos_webkit {
                     app,
                     setActivationPolicy: NS_APP_ACTIVATION_POLICY_PROHIBITED
                 ];
+                // Complete AppKit launch handshake so WebKit WebContent XPC and
+                // offscreen backing-store snapshots bootstrap reliably on macOS.
+                let _: () = msg_send![app, finishLaunching];
 
-                // Hidden offscreen backing window so WebContent GPU process renders frames
-                // without ever appearing on any macOS display.
+                // Hidden offscreen backing window placed far outside all displays so
+                // WebContent GPU process renders crisp frames (alpha=1.0 prevents
+                // WindowServer from culling backing stores) without ever appearing
+                // on any macOS display.
                 let win_rect = NSRect::new(
                     NSPoint::new(-32000.0, -32000.0),
                     NSSize::new(f64::from(width), f64::from(height)),
@@ -3534,7 +3602,8 @@ mod macos_webkit {
                     backing: 2usize,
                     defer: false
                 ];
-                let _: () = msg_send![&*window, setAlphaValue: 0.0f64];
+                let _: () = msg_send![&*window, setAlphaValue: 1.0f64];
+                let _: () = msg_send![&*window, setHasShadow: false];
                 let _: () = msg_send![&*window, setIgnoresMouseEvents: true];
                 let _: () = msg_send![&*window, setReleasedWhenClosed: false];
                 let _: () = msg_send![
@@ -3582,7 +3651,14 @@ mod macos_webkit {
                     initWithFrame: chrome_rect,
                     configuration: &*chrome_cfg
                 ];
+                let chrome_nav_alloc = TabNavDelegate::alloc().set_ivars(NavDelegateIvars {
+                    tab_id: 0,
+                    tx: Mutex::new(tx.clone()),
+                });
+                let chrome_nav_delegate: Retained<TabNavDelegate> =
+                    msg_send![super(chrome_nav_alloc), init];
                 let _: () = msg_send![&*chrome_view, setWantsLayer: true];
+                let _: () = msg_send![&*chrome_view, setNavigationDelegate: &*chrome_nav_delegate];
                 let _: () = msg_send![&*root_view, addSubview: &*chrome_view];
 
                 let html = NSString::from_str(CHROME_HTML);
@@ -3606,6 +3682,7 @@ mod macos_webkit {
                     root_view,
                     chrome_view,
                     _chrome_handler: chrome_handler,
+                    _chrome_nav_delegate: chrome_nav_delegate,
                     tabs: HashMap::new(),
                     active_tab: None,
                     tx,
@@ -3743,6 +3820,9 @@ mod macos_webkit {
                         guard.width = target_pw;
                         guard.height = target_ph;
                         guard.pixels = pixels;
+                    } else if guard.pixels.is_empty() {
+                        // Retry on next navigation/event if initial snapshot arrived before WebContent drew.
+                        guard.dirty = true;
                     }
                 }
                 let _ = tx.send(EngineEvent::FrameReady);
@@ -4250,6 +4330,11 @@ mod macos_webkit {
             while let Ok(ev) = self.rx.try_recv() {
                 if matches!(ev, EngineEvent::FrameReady) {
                     *self.composite_dirty.borrow_mut() = true;
+                    if let Ok(mut chrome) = self.chrome_plane.lock()
+                        && chrome.pixels.is_empty()
+                    {
+                        chrome.dirty = true;
+                    }
                 } else if matches!(ev, EngineEvent::PageState { .. }) {
                     self.mark_both_dirty();
                 }
@@ -4504,10 +4589,22 @@ fn connect_wayland_with_retry(
 fn run(cfg: CliConfig) -> io::Result<()> {
     let wayland_display = env::var("WAYLAND_DISPLAY").ok();
     let xdg_runtime = env::var("XDG_RUNTIME_DIR").ok();
-    let socket_path = resolve_wayland_socket(
+    let host_gnome = env::var("WC_HOST_GNOME_SOCKET").ok();
+    let host_kwin = env::var("WC_HOST_KWIN_SOCKET").ok();
+    let host_cosmic = env::var("WC_HOST_COSMIC_SOCKET").ok();
+    let home = env::var("HOME").ok();
+    let host_sockets = [
+        host_gnome.as_deref(),
+        host_kwin.as_deref(),
+        host_cosmic.as_deref(),
+    ];
+    let socket_path = resolve_wayland_socket_with_env(
         cfg.wayland_socket.as_deref(),
         wayland_display.as_deref(),
         xdg_runtime.as_deref(),
+        &host_sockets,
+        home.as_deref(),
+        wc_unix_ipc::current_euid(),
     );
 
     let mut wl = connect_wayland_with_retry(&socket_path, cfg.width, cfg.height, cfg.scale)?;
@@ -5697,5 +5794,60 @@ mod tests {
         }
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn cli_supports_equals_socket_ignores_empty_url_and_resolves_host_gnome_socket() {
+        let cfg = parse_cli(
+            [
+                "--wayland-socket=/tmp/custom-wayland-0",
+                "   ",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.wayland_socket.as_deref(),
+            Some(Path::new("/tmp/custom-wayland-0"))
+        );
+        assert_eq!(cfg.initial_url, DEFAULT_HOME_URL);
+
+        let dir = env::temp_dir().join(format!(
+            "wc-webkit-sock-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let gnome_sock = dir
+            .join("Library/Caches/waycompose/session-501/gnome/runtime/wayland-0");
+        fs::create_dir_all(gnome_sock.parent().unwrap()).unwrap();
+        fs::write(&gnome_sock, b"").unwrap();
+
+        // When container XDG_RUNTIME_DIR/wayland-0 does not exist on macOS host,
+        // fallback discovers ~/Library/Caches/waycompose/session-<uid>/gnome/runtime/wayland-0.
+        let resolved = resolve_wayland_socket_with_env(
+            None,
+            Some("wayland-0"),
+            Some("/nonexistent/run/user/501"),
+            &[None, None, None],
+            Some(dir.to_str().unwrap()),
+            501,
+        );
+        assert_eq!(resolved, gnome_sock);
+
+        // Explicit WC_HOST_GNOME_SOCKET takes precedence over container XDG_RUNTIME_DIR.
+        let resolved_env = resolve_wayland_socket_with_env(
+            None,
+            Some("wayland-0"),
+            Some("/nonexistent/run/user/501"),
+            &[Some(gnome_sock.to_str().unwrap())],
+            None,
+            501,
+        );
+        assert_eq!(resolved_env, gnome_sock);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

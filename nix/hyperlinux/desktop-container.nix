@@ -1485,6 +1485,7 @@ let
     DefaultEnvironment="XDG_CURRENT_DESKTOP=KDE"
     DefaultEnvironment="XDG_MENU_PREFIX=plasma-"
     DefaultEnvironment="QT_QPA_PLATFORM=wayland"
+    DefaultEnvironment="QT_WAYLAND_RECONNECT=1"
     DefaultEnvironment="QT_QPA_PLATFORMTHEME=kde"
     DefaultEnvironment="QT_PLUGIN_PATH=$PLASMA_PLUGIN_PATHS"
     DefaultEnvironment="QML_IMPORT_PATH=$PLASMA_QML_PATHS"
@@ -1726,6 +1727,7 @@ let
     StandardError=append:%t/hl-kactivitymanagerd.log
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=QT_QPA_PLATFORM=wayland
+    Environment=QT_WAYLAND_RECONNECT=1
     ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 750 ]; do [ -S "%t/kwin-0" ] && exit 0; /bin/sleep 0.02; i=\$((i+1)); done; exit 1'
     ExecStart=@$KACTIVITYMANAGERD_BIN ${guestApps.kdePackages.kactivitymanagerd}/libexec/kactivitymanagerd
     Restart=on-failure
@@ -1743,11 +1745,16 @@ let
     Before=shutdown.target
 
     [Service]
+    Type=dbus
+    BusName=org.kde.kded6
+    TimeoutStartSec=30s
     StandardOutput=append:%t/hl-kded6.log
     StandardError=append:%t/hl-kded6.log
     Environment=WAYLAND_DISPLAY=kwin-0
+    Environment=QT_QPA_PLATFORM=wayland
+    Environment=QT_WAYLAND_RECONNECT=1
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 750 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && exit 0; /bin/sleep 0.02; i=\$((i+1)); done; exit 0'
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 1000 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; i=0; while [ \$i -lt 1000 ]; do if ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.KWin 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true"; then break; fi; /bin/sleep 0.02; i=\$((i+1)); done; ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.KWin 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true" || exit 1; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && exit 0; /bin/sleep 0.02; i=\$((i+1)); done; exit 0'
     ExecStart=@$KDED_BIN ${guestApps.kdePackages.kded}/bin/kded6
     Restart=on-failure
     RestartSec=1s
@@ -1770,6 +1777,7 @@ let
     StandardError=append:%t/hl-powerdevil.log
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=QT_QPA_PLATFORM=wayland
+    Environment=QT_WAYLAND_RECONNECT=1
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
     ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 750 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && exit 0; /bin/sleep 0.02; i=\$((i+1)); done; exit 0'
     ExecStart=@$POWERDEVIL_BIN ${guestApps.kdePackages.powerdevil}/libexec/org_kde_powerdevil
@@ -1786,6 +1794,8 @@ let
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
+    StartLimitIntervalSec=60s
+    StartLimitBurst=10
 
     [Service]
     Type=dbus
@@ -1803,7 +1813,7 @@ let
     Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
     Environment=SHELL=/bin/bash
     Environment="PATH=${guestPath}"
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 1000 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; i=0; while [ \$i -lt 250 ]; do if ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.KWin 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true"; then break; fi; /bin/sleep 0.02; i=\$((i+1)); done; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && break; /bin/sleep 0.02; i=\$((i+1)); done; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY USER LOGNAME TZ || true'
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ \$i -lt 1000 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=\$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; kwin_ready=0; i=0; while [ \$i -lt 1000 ]; do if ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.KWin 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true"; then kwin_ready=1; break; fi; /bin/sleep 0.02; i=\$((i+1)); done; [ "\$kwin_ready" = "1" ] || exit 1; i=0; while [ \$i -lt 150 ]; do [ -f /run/dbus/.hw-dbus-ready ] && break; /bin/sleep 0.02; i=\$((i+1)); done; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY USER LOGNAME TZ || true'
     ExecStart=@$PLASMASHELL_BIN ${guestApps.kdePackages.plasma-workspace}/bin/plasmashell --no-respawn
     Restart=on-failure
     RestartSec=1s
@@ -1832,23 +1842,29 @@ let
              "$out/etc/systemd/user/app-org.kde.spectacle.service.d"
     cat > "$out/etc/systemd/user/plasma-xdg-desktop-portal-kde.service.d/waycompose.conf" <<'EOF'
     [Unit]
-    After=dbus.socket dbus.service waycompose-pulse-env.service plasma-kwin_wayland.service
+    Requires=dbus.socket
+    After=dbus.socket dbus.service waycompose-pulse-env.service plasma-kwin_wayland.service graphical-session.target
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
     Before=shutdown.target
+    StartLimitIntervalSec=60s
+    StartLimitBurst=10
 
     [Service]
     StandardOutput=append:%t/hl-portal-kde.log
     StandardError=append:%t/hl-portal-kde.log
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=QT_QPA_PLATFORM=wayland
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 750 ]; do [ -S "%t/kwin-0" ] && exit 0; /bin/sleep 0.02; i=$((i+1)); done; exit 1'
+    Environment=QT_WAYLAND_RECONNECT=1
+    Environment=HL_CONTAINER_SOCKET=%t/wc-hl-desktop.mgr.sock
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 1000 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; kwin_ready=0; i=0; while [ $i -lt 1000 ]; do if ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.KWin 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true"; then kwin_ready=1; break; fi; /bin/sleep 0.02; i=$((i+1)); done; [ "$kwin_ready" = "1" ] || exit 1'
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=5s
     EOF
     cat > "$out/etc/systemd/user/xdg-desktop-portal.service.d/waycompose.conf" <<'EOF'
     [Unit]
+    Requires=dbus.socket
     After=dbus.socket dbus.service waycompose-pulse-env.service plasma-kwin_wayland.service graphical-session.target
     PartOf=plasma-kwin_wayland.service
     Conflicts=shutdown.target
@@ -1859,6 +1875,7 @@ let
     StandardError=append:%t/hl-portal.log
     Environment=WAYLAND_DISPLAY=kwin-0
     Environment=XDG_CURRENT_DESKTOP=KDE
+    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ $i -lt 1000 ]; do [ -S "%t/kwin-0" ] && break; /bin/sleep 0.02; i=$((i+1)); done; [ -S "%t/kwin-0" ] || exit 1; kwin_ready=0; i=0; while [ $i -lt 1000 ]; do if ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.kde.KWin 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true"; then kwin_ready=1; break; fi; /bin/sleep 0.02; i=$((i+1)); done; [ "$kwin_ready" = "1" ] || exit 1'
     Restart=on-failure
     RestartSec=1s
     TimeoutStopSec=5s
@@ -4295,6 +4312,8 @@ EOF
             settings put global enable_freeform_support 1 >/dev/null 2>&1 || true
             settings put global force_resizable_activities 1 >/dev/null 2>&1 || true
             setprop waydroid.active_apps "$pkg"
+          else
+            setprop waydroid.active_apps Waydroid
           fi
           case "$target" in
             */*)
@@ -4351,10 +4370,16 @@ EOF
             auto|free)
               settings put system accelerometer_rotation 1
               wm user-rotation free >/dev/null 2>&1 || true
-              cur_orient=$(dumpsys window displays 2>/dev/null | sed -n "s/.*mCurrentOrientation=\([0-3]\).*/\1/p" | head -n 1 || true)
-              case "$cur_orient" in 0|1|2|3) ;; *) cur_orient=0 ;; esac
+              cur_rot=$(dumpsys window displays 2>/dev/null | sed -n \
+                -e "s/.*mCurrentRotation=ROTATION_0[^0-9].*/0/p" \
+                -e "s/.*mCurrentRotation=ROTATION_0$/0/p" \
+                -e "s/.*mCurrentRotation=ROTATION_90.*/1/p" \
+                -e "s/.*mCurrentRotation=ROTATION_180.*/2/p" \
+                -e "s/.*mCurrentRotation=ROTATION_270.*/3/p" \
+                -e "s/.*mRotation=\([0-3]\).*/\1/p" | head -n 1 || true)
+              case "$cur_rot" in 0|1|2|3) ;; *) cur_rot=0 ;; esac
               echo "Lepton rotation: auto (app-requested rotation enabled)"
-              echo "__WC_ROT_META__=$mw:$cur_orient"
+              echo "__WC_ROT_META__=$mw:$cur_rot"
               exit 0
               ;;
             0|1|2|3)
@@ -4534,9 +4559,10 @@ EOF
           boot_settings_cmd="/system/bin/settings put global enable_freeform_support 1; /system/bin/settings put global force_resizable_activities 1"
         else
           cat <<'EOF'
+          setprop waydroid.active_apps Waydroid
           setprop waydroid.blacklist_apps ""
       EOF
-          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 0"
+          boot_settings_cmd="/system/bin/settings put global enable_freeform_support 0; /system/bin/settings put global force_resizable_activities 0"
         fi
         # Disable periodic container-incompatible radio/NTP polling: the guest
         # already shares the host macOS wall clock and has no Wi-Fi/BLE radio
@@ -4755,41 +4781,40 @@ EOF
       set +m
       if [[ "$multi_windows" == "0" ]]; then
         if [[ "''${init_rotation:-}" =~ ^[0-3]$ ]]; then
-          send_waydroid_transform "$(rotation_to_transform_deg "$init_rotation")"
+          init_deg="$(rotation_to_transform_deg "$init_rotation")"
         else
-          send_waydroid_transform 0
+          init_deg=0
         fi
+        send_waydroid_transform "$init_deg"
         # Zero-polling host watcher: listen to wc-hl-manager's android.log for
-        # Android display orientation flips and rotate/resize the Wayland window.
+        # committed Android display rotations (Surface.ROTATION_0..3) and rotate
+        # the Wayland window. Never match Configuration.mCurrentOrientation
+        # (1=PORTRAIT, 2=LANDSCAPE) or arbitrary WindowManager dump lines.
         touch "$work/android.log"
         set -m
         (
           trap 'kill 0 2>/dev/null || true; exit 0' TERM INT EXIT
-          last_deg=""
+          last_deg="$init_deg"
           tail -n 0 -f "$work/android.log" 2>/dev/null \
-            | grep --line-buffered -E 'DisplayRotation|WindowManager|Screen frozen for|Setting rotation|setRotation' 2>/dev/null \
+            | grep --line-buffered -E 'Setting rotation to [0-3]|DisplayRotation.*(mCurrentRotation=ROTATION_|mRotation=[0-3]|setRotation)' 2>/dev/null \
             | while IFS= read -r line; do
-            case "$line" in
-              *"DisplayRotation"*|*"WindowManager"*|*"Screen frozen for"*|*"Setting rotation"*|*"setRotation"*)
-                rot=""
-                if [[ "$line" =~ rotation[[:space:]]*=[[:space:]]*([0-3]) ]]; then
-                  rot="''${BASH_REMATCH[1]}"
-                elif [[ "$line" =~ ROTATION_(0|90|180|270) ]]; then
-                  case "''${BASH_REMATCH[1]}" in
-                    0) rot=0 ;; 90) rot=1 ;; 180) rot=2 ;; 270) rot=3 ;;
-                  esac
-                elif [[ "$line" =~ mCurrentOrientation=([0-3]) ]]; then
-                  rot="''${BASH_REMATCH[1]}"
-                fi
-                if [[ -n "$rot" ]]; then
-                  deg="$(rotation_to_transform_deg "$rot")"
-                  if [[ "$deg" != "$last_deg" ]]; then
-                    last_deg="$deg"
-                    send_waydroid_transform "$deg"
-                  fi
-                fi
-                ;;
-            esac
+            rot=""
+            if [[ "$line" =~ Setting[[:space:]]+rotation[[:space:]]+to[[:space:]]+([0-3])([^0-9]|$) ]]; then
+              rot="''${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ DisplayRotation.*mCurrentRotation=ROTATION_(0|90|180|270) ]]; then
+              case "''${BASH_REMATCH[1]}" in
+                0) rot=0 ;; 90) rot=1 ;; 180) rot=2 ;; 270) rot=3 ;;
+              esac
+            elif [[ "$line" =~ DisplayRotation.*(mRotation=|setRotation.*to[[:space:]]+)([0-3])([^0-9]|$) ]]; then
+              rot="''${BASH_REMATCH[2]}"
+            fi
+            if [[ -n "$rot" ]]; then
+              deg="$(rotation_to_transform_deg "$rot")"
+              if [[ "$deg" != "$last_deg" ]]; then
+                last_deg="$deg"
+                send_waydroid_transform "$deg"
+              fi
+            fi
           done
         ) &
         rot_watch_pid=$!

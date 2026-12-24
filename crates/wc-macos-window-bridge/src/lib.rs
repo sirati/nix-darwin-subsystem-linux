@@ -2425,14 +2425,21 @@ mod tests {
                 );
             }
 
-            bridge.step(t0).unwrap();
-            comp.lock().unwrap().pump_once().unwrap();
-
-            // Initial outer kwin_rect matches macOS Quartz size (+ CSD header when drawn).
+            // Initial outer kwin_rect matches macOS Quartz size (+ CSD header before capture).
             assert_eq!(bridge.window(901).unwrap().kwin_rect.width, 420);
             assert_eq!(bridge.window(901).unwrap().kwin_rect.height, expected_fixed_h);
             assert_eq!(bridge.window(902).unwrap().kwin_rect.width, 640);
             assert_eq!(bridge.window(902).unwrap().kwin_rect.height, 480 + csd_extra);
+
+            bridge.step(t0).unwrap();
+            comp.lock().unwrap().pump_once().unwrap();
+
+            // Once ZeroCopyScreenRecord attaches native macOS pixels (without the 38px
+            // NoRenderPlane proxy CSD headerbar), kwin_rect aligns to exact content size.
+            assert_eq!(bridge.window(901).unwrap().kwin_rect.width, 420);
+            assert_eq!(bridge.window(901).unwrap().kwin_rect.height, 260);
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.width, 640);
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.height, 480);
             assert_eq!(
                 bridge.window_size_constraints(901),
                 WindowSizeConstraints {
@@ -2487,7 +2494,7 @@ mod tests {
             comp.lock().unwrap().pump_once().unwrap();
 
             assert_eq!(bridge.window(901).unwrap().kwin_rect.width, 420);
-            assert_eq!(bridge.window(901).unwrap().kwin_rect.height, expected_fixed_h);
+            assert_eq!(bridge.window(901).unwrap().kwin_rect.height, 260);
             assert!(
                 !bridge.mac_backend().commands.iter().any(|c| matches!(
                     c,
@@ -2552,14 +2559,30 @@ mod tests {
                 );
             }
 
+            // Mutter echoing the committed ZeroCopyScreenRecord content geometry
+            // (640x480) on focus/activation MUST NOT shrink the window by 38px or
+            // restart capture!
+            let frames_before_echo = bridge.proxy().unwrap().attached_capture_frames(902);
+            comp.lock()
+                .unwrap()
+                .send_toplevel_configure(resiz_tl, resiz_xdg, 640, 480, true)
+                .unwrap();
+            bridge.step(t0 + Duration::from_millis(100)).unwrap();
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.width, 640);
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.height, 480);
+            assert!(
+                bridge.proxy().unwrap().attached_capture_frames(902) >= frames_before_echo,
+                "repeated Mutter configure echo must never drop capture or shrink by 38px"
+            );
+
             // Resizable window STILL accepts compositor resizes normally!
             comp.lock()
                 .unwrap()
-                .send_toplevel_configure(resiz_tl, resiz_xdg, 800, 600 + csd_extra, true)
+                .send_toplevel_configure(resiz_tl, resiz_xdg, 800, 600, true)
                 .unwrap();
             bridge.step(t0 + Duration::from_millis(120)).unwrap();
             assert_eq!(bridge.window(902).unwrap().kwin_rect.width, 800);
-            assert_eq!(bridge.window(902).unwrap().kwin_rect.height, 600 + csd_extra);
+            assert_eq!(bridge.window(902).unwrap().kwin_rect.height, 600);
             assert!(
                 (bridge.mac_backend().window(902).unwrap().quartz_rect.width - 800.0).abs() < 1.0
             );

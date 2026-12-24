@@ -315,6 +315,15 @@ struct PendingToplevelConfigure {
 struct ClipboardState {
     device_id: u32,
     active_source_id: Option<u32>,
+    /// Data-control source IDs we already replaced or cancelled locally while
+    /// awaiting `wl_display.delete_id`. Any late `DATA_CONTROL_SOURCE_EVT_SEND`
+    /// for these IDs MUST still drain `take_rx_fd()` so the pipe fd closes
+    /// cleanly (immediate EOF) and `rx_fds` stays aligned with the wire stream.
+    retired_source_ids: HashSet<u32>,
+    /// True after `sync_host_clipboard` calls `set_selection`, so the immediate
+    /// compositor selection echo for our own offer is destroyed without calling
+    /// `receive()` (which would deadlock waiting 160 ms on our own `SEND`).
+    awaiting_own_selection_echo: bool,
     offered_utf8: Option<String>,
     pending_offers: HashMap<u32, Vec<String>>,
     last_host_change_count: i64,
@@ -475,7 +484,9 @@ impl WaylandProxyClient {
     }
 
     fn surface_draws_proxy_csd(&self, surf: &ProxySurface) -> bool {
-        self.decorations_enabled && surf.decoration_mode == DecorationMode::ClientSide
+        self.decorations_enabled
+            && surf.decoration_mode == DecorationMode::ClientSide
+            && surf.render_mode == RenderMode::NoRenderPlane
     }
 
     /// Connect to the Linux compositor Wayland socket (e.g. `$session/kwin-0`
@@ -666,6 +677,8 @@ impl WaylandProxyClient {
                 Some(ClipboardState {
                     device_id,
                     active_source_id: None,
+                    retired_source_ids: HashSet::new(),
+                    awaiting_own_selection_echo: false,
                     offered_utf8: None,
                     pending_offers: HashMap::new(),
                     last_host_change_count: initial_count,
@@ -1354,6 +1367,9 @@ impl WaylandProxyClient {
         };
 
         if let Some(old_src) = prev_source {
+            if let Some(cb) = self.clipboard.as_mut() {
+                cb.retired_source_ids.insert(old_src);
+            }
             let _ = self.conn.data_control_source_destroy(old_src);
         }
 
@@ -1366,6 +1382,7 @@ impl WaylandProxyClient {
 
         if let Some(cb) = self.clipboard.as_mut() {
             cb.active_source_id = Some(src_id);
+            cb.awaiting_own_selection_echo = true;
             cb.offered_utf8 = Some(new_text);
         }
         Ok(true)
@@ -1411,18 +1428,73 @@ impl WaylandProxyClient {
             .map_or(0, |s| s.attached_capture_frames)
     }
 
+    /// Return the proxy surface's current logical `(width, height)`.
+    pub fn surface_logical_size(&self, cg_window_id: u32) -> Option<(i32, i32)> {
+        self.surfaces.get(&cg_window_id).map(|s| (s.width, s.height))
+    }
+
+    /// Dynamically update resizability and min/max constraints for an existing
+    /// proxy surface (e.g. when runtime AX/CGWindow clamping discovers a fixed-size
+    /// macOS window or minimum/maximum bounds) and publish them immediately via
+    /// `xdg_toplevel.set_min_size` / `set_max_size`.
+    pub fn update_size_constraints(
+        &mut self,
+        cg_window_id: u32,
+        constraints: ProxySizeConstraints,
+        fixed_content_width: i32,
+        fixed_content_height: i32,
+    ) -> io::Result<()> {
+        let wl_surface_id = {
+            let Some(surf) = self.surfaces.get_mut(&cg_window_id) else {
+                return Ok(());
+            };
+            let has_proxy_csd_chrome = self.decorations_enabled
+                && surf.decoration_mode == DecorationMode::ClientSide
+                && !surf.fullscreen;
+            surf.resizable = constraints.resizable;
+            surf.min_size = constraints.min_size;
+            surf.max_size = constraints.max_size;
+            let cw = fixed_content_width.max(1);
+            let ch = fixed_content_height.max(1);
+            surf.fixed_width = cw;
+            surf.fixed_height = if has_proxy_csd_chrome {
+                ch.saturating_add(CSD_HEADER_HEIGHT)
+            } else {
+                ch
+            };
+            if !surf.resizable {
+                surf.width = cw;
+                surf.height = if has_proxy_csd_chrome
+                    && surf.render_mode == RenderMode::NoRenderPlane
+                {
+                    surf.fixed_height
+                } else {
+                    ch
+                };
+                surf.maximized = false;
+                surf.fullscreen = false;
+            }
+            surf.wl_surface_id
+        };
+        self.apply_size_constraints(cg_window_id)?;
+        self.conn.surface_commit(wl_surface_id)?;
+        Ok(())
+    }
+
     fn compute_wire_size_constraints(
         &self,
         surf: &ProxySurface,
     ) -> ((i32, i32), (i32, i32)) {
-        let proxy_csd = self.surface_draws_proxy_csd(surf) && !surf.fullscreen;
-        let csd_h = if proxy_csd && surf.render_mode == RenderMode::NoRenderPlane {
+        let has_proxy_csd_chrome = self.decorations_enabled
+            && surf.decoration_mode == DecorationMode::ClientSide
+            && !surf.fullscreen;
+        let csd_h = if has_proxy_csd_chrome && surf.render_mode == RenderMode::NoRenderPlane {
             CSD_HEADER_HEIGHT
         } else {
             0
         };
         if !surf.resizable {
-            let fixed_h = if proxy_csd && surf.render_mode == RenderMode::ZeroCopyScreenRecord {
+            let fixed_h = if has_proxy_csd_chrome && surf.render_mode == RenderMode::ZeroCopyScreenRecord {
                 (surf.fixed_height - CSD_HEADER_HEIGHT).max(1)
             } else {
                 surf.fixed_height.max(1)
@@ -1906,32 +1978,50 @@ impl WaylandProxyClient {
 
         let (dest_w, dest_h, entering_capture) = match self.surfaces.get(&frame.cg_window_id) {
             Some(s) if viewport_id.is_some() && s.configured && s.width > 0 && s.height > 0 => {
+                let entering = s.render_mode != RenderMode::ZeroCopyScreenRecord;
                 // Zero-copy capture frames contain only the native macOS window pixels
-                // (no 38px proxy CSD headerbar), so subtract CSD_HEADER_HEIGHT from the
-                // proxy CSD surface height to avoid stretching or bottom black strips.
-                let csd_h = if self.surface_draws_proxy_csd(s) && !s.fullscreen {
+                // (no 38px proxy CSD headerbar). Subtract CSD_HEADER_HEIGHT strictly ONCE
+                // on the NoRenderPlane -> ZeroCopyScreenRecord transition so subsequent
+                // frames and Mutter xdg_toplevel.configure echoes never shrink repeatedly.
+                let csd_h = if entering && self.surface_draws_proxy_csd(s) && !s.fullscreen {
                     CSD_HEADER_HEIGHT
                 } else {
                     0
                 };
-                (
-                    s.width,
-                    (s.height - csd_h).max(1),
-                    s.render_mode != RenderMode::ZeroCopyScreenRecord,
-                )
+                (s.width, (s.height - csd_h).max(1), entering)
             }
             Some(s) => (w, h, s.render_mode != RenderMode::ZeroCopyScreenRecord),
             None => (w, h, false),
         };
         if entering_capture {
-            if let Some(surface) = self.surfaces.get_mut(&frame.cg_window_id) {
+            let old_csd = if let Some(surface) = self.surfaces.get_mut(&frame.cg_window_id) {
                 surface.render_mode = RenderMode::ZeroCopyScreenRecord;
+                surface.width = dest_w;
+                surface.height = dest_h;
+                surface.hovered_button = None;
+                surface.pressed_button = None;
+                surface.active_csd_buffer.take()
+            } else {
+                None
+            };
+            if let Some(csd_buf) = old_csd {
+                self.retired_buffers.insert(
+                    csd_buf.buffer_id,
+                    LiveCaptureBuffer {
+                        buffer_id: csd_buf.buffer_id,
+                        shm_pool_id: Some(csd_buf.shm_pool_id),
+                        _backing_fd: Some(csd_buf._shm_fd),
+                    },
+                );
             }
             self.apply_size_constraints(frame.cg_window_id)?;
         }
         if let Some(vp) = viewport_id {
             self.conn.viewport_set_destination(vp, dest_w, dest_h)?;
         }
+        // Clear any prior NoRenderPlane opaque region so Mutter respects macOS
+        // rounded window corners (alpha == 0) cleanly without corner artifacts.
+        self.set_opaque_rect(wl_surface_id, 0, 0, 0, 0)?;
         self.conn
             .xdg_surface_set_window_geometry(xdg_surface_id, 0, 0, dest_w, dest_h)?;
         self.conn
@@ -1944,10 +2034,8 @@ impl WaylandProxyClient {
             .get_mut(&frame.cg_window_id)
             .ok_or(io::ErrorKind::NotFound)?;
         surface.render_mode = RenderMode::ZeroCopyScreenRecord;
-        if !surface.configured {
-            surface.width = dest_w;
-            surface.height = dest_h;
-        }
+        surface.width = dest_w;
+        surface.height = dest_h;
         surface.attached_capture_frames += 1;
         if let Some(prev) = surface.active_capture_buffer.replace(live_buf) {
             self.retired_buffers.insert(prev.buffer_id, prev);
@@ -1962,6 +2050,17 @@ impl WaylandProxyClient {
             Some(s) => {
                 let was_capture = s.render_mode == RenderMode::ZeroCopyScreenRecord;
                 s.render_mode = RenderMode::NoRenderPlane;
+                if was_capture
+                    && self.decorations_enabled
+                    && s.decoration_mode == DecorationMode::ClientSide
+                    && !s.fullscreen
+                {
+                    s.height = if !s.resizable {
+                        s.fixed_height
+                    } else {
+                        s.height.saturating_add(CSD_HEADER_HEIGHT)
+                    };
+                }
                 // Force CSD re-attach when reverting from capture frames.
                 s.last_csd_paint = None;
                 (s.active_capture_buffer.take(), was_capture)
@@ -2160,7 +2259,17 @@ impl WaylandProxyClient {
                 return Ok(());
             };
             let mimes = cb.pending_offers.remove(&offer_id).unwrap_or_default();
-            if mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
+            // Skip our own selection echo so we don't call `receive()` on our
+            // own source and stall synchronously waiting for ourselves to reply.
+            if cb.active_source_id.is_some()
+                && cb.awaiting_own_selection_echo
+                && mimes.len() == 2
+                && mimes.iter().any(|m| m == "text/plain;charset=utf-8")
+                && mimes.iter().any(|m| m == "text/plain")
+            {
+                cb.awaiting_own_selection_echo = false;
+                None
+            } else if mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
                 Some("text/plain;charset=utf-8".to_string())
             } else if mimes.iter().any(|m| m == "text/plain") {
                 Some("text/plain".to_string())
@@ -2234,7 +2343,7 @@ impl WaylandProxyClient {
     where
         F: FnMut(u32, i32, f64, f64) -> bool,
     {
-        if self.decorations_enabled || button != opcodes::WL_POINTER_BUTTON_LEFT {
+        if button != opcodes::WL_POINTER_BUTTON_LEFT {
             return Ok(false);
         }
         if state == opcodes::WL_POINTER_BUTTON_STATE_RELEASED {
@@ -2259,6 +2368,15 @@ impl WaylandProxyClient {
         let Some(surf) = self.surfaces.get(&cg_id) else {
             return Ok(false);
         };
+        // Allow native macOS titlebar drag when extra compositor decorations are
+        // disabled OR when GNOME ZeroCopyScreenRecord renders native macOS pixels
+        // directly (without a proxy CSD headerbar or KWin SSD frame).
+        let has_native_only_titlebar = !self.decorations_enabled
+            || (surf.decoration_mode == DecorationMode::ClientSide
+                && surf.render_mode == RenderMode::ZeroCopyScreenRecord);
+        if !has_native_only_titlebar {
+            return Ok(false);
+        }
         let (toplevel_id, resizable, maximized, surf_host_pid) = (
             surf.xdg_toplevel_id,
             surf.resizable,
@@ -2365,6 +2483,15 @@ impl WaylandProxyClient {
                 return Err(io::Error::other(format!(
                     "Wayland wl_display error on obj {obj} code {code}: {text}"
                 )));
+            }
+            if msg.object_id == WL_DISPLAY_ID && msg.opcode == opcodes::WL_DISPLAY_EVT_DELETE_ID {
+                let mut r = WireReader::new(&msg.payload);
+                if let Ok(deleted_id) = r.get_u32()
+                    && let Some(cb) = self.clipboard.as_mut()
+                {
+                    cb.retired_source_ids.remove(&deleted_id);
+                }
+                continue;
             }
 
             if msg.object_id == self.registry_id
@@ -2938,7 +3065,10 @@ impl WaylandProxyClient {
                             self.handle_data_control_selection(offer_id)?;
                         }
                         opcodes::DATA_CONTROL_DEVICE_EVT_FINISHED => {
-                            cb.active_source_id = None;
+                            if let Some(old) = cb.active_source_id.take() {
+                                cb.retired_source_ids.insert(old);
+                            }
+                            cb.awaiting_own_selection_echo = false;
                         }
                         _ => {}
                     }
@@ -2960,9 +3090,26 @@ impl WaylandProxyClient {
                         }
                         opcodes::DATA_CONTROL_SOURCE_EVT_CANCELLED => {
                             if let Some(src) = cb.active_source_id.take() {
+                                cb.retired_source_ids.insert(src);
+                                cb.awaiting_own_selection_echo = false;
                                 let _ = self.conn.data_control_source_destroy(src);
                             }
                         }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if cb.retired_source_ids.contains(&msg.object_id) {
+                    match msg.opcode {
+                        opcodes::DATA_CONTROL_SOURCE_EVT_SEND => {
+                            let mut r = WireReader::new(&msg.payload);
+                            let _mime = r.get_string()?;
+                            // Drain and immediately close the pipe write fd so
+                            // the peer sees EOF without stalling and rx_fds
+                            // stays synchronized with subsequent SEND events.
+                            drop(self.conn.take_rx_fd());
+                        }
+                        opcodes::DATA_CONTROL_SOURCE_EVT_CANCELLED => {}
                         _ => {}
                     }
                     continue;
@@ -3159,8 +3306,17 @@ impl WaylandProxyClient {
                         surf.maximized = pending.maximized;
                         surf.fullscreen = pending.fullscreen;
                     } else {
+                        let has_proxy_csd_chrome = self.decorations_enabled
+                            && surf.decoration_mode == DecorationMode::ClientSide
+                            && !surf.fullscreen;
                         surf.width = surf.fixed_width;
-                        surf.height = surf.fixed_height;
+                        surf.height = if has_proxy_csd_chrome
+                            && surf.render_mode == RenderMode::ZeroCopyScreenRecord
+                        {
+                            (surf.fixed_height - CSD_HEADER_HEIGHT).max(1)
+                        } else {
+                            surf.fixed_height
+                        };
                         surf.maximized = false;
                         surf.fullscreen = false;
                     }

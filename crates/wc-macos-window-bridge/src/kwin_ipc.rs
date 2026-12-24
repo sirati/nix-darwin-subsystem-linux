@@ -1165,6 +1165,11 @@ impl CompositorHolesClient {
         &self.target
     }
 
+    /// True if a compositor `.holes` Unix socket is connected or exists on disk.
+    pub fn has_live_socket(&self) -> bool {
+        self.stream.is_some() || self.candidates.iter().any(|p| p.exists())
+    }
+
     fn send_rpc(&mut self, payload: &str) -> Option<String> {
         for attempt in 0..2 {
             if self.stream.is_none() {

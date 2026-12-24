@@ -223,8 +223,15 @@ fn parse_launch(mut args: impl Iterator<Item = String>) -> Result<Launch, &'stat
         }
         Some("webkit")
             if app_path == "waycompose://webkit"
-                && bundle_id == "org.waycompose.safari-webkit"
-                && app_args.len() <= 1 => {}
+                && bundle_id == "org.waycompose.safari-webkit" =>
+        {
+            // Strip empty args produced by desktop launcher `%u` expansion so
+            // open_webkit defaults cleanly to its landing page instead of EINVAL.
+            app_args.retain(|a| !a.trim().is_empty());
+            if app_args.len() > 1 {
+                return Err("invalid --mode or incompatible launch target");
+            }
+        }
         _ => return Err("invalid --mode or incompatible launch target"),
     }
     Ok(Launch {
@@ -588,6 +595,26 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.session_id_override.as_deref(), Some("sess-99"));
         assert!(parsed.direct);
+    }
+
+    #[test]
+    fn webkit_mode_strips_empty_desktop_url_arg() {
+        let parsed = parse_launch(
+            [
+                "--bundle-id",
+                "org.waycompose.safari-webkit",
+                "--app-path",
+                "waycompose://webkit",
+                "--mode",
+                "webkit",
+                "--",
+                "",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(parsed.app_args.is_empty());
     }
 
     #[cfg(unix)]

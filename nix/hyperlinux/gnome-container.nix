@@ -1156,6 +1156,7 @@ let
             this._overviewSignals = [];
             this._stageSignals = [];
             this._layoutSignals = [];
+            this._stageLayoutIdleId = 0;
             this._dbusSubId = 0;
             this._wmExport = null;
             this._wmNameId = 0;
@@ -1275,6 +1276,14 @@ let
             for (const id of this._layoutSignals)
                 Main.layoutManager.disconnect(id);
             this._layoutSignals = [];
+
+            if (this._stageLayoutIdleId) {
+                GLib.source_remove(this._stageLayoutIdleId);
+                this._stageLayoutIdleId = 0;
+                const uiGroup = Main.layoutManager?.uiGroup;
+                if (uiGroup && typeof uiGroup.set_no_layout === 'function')
+                    uiGroup.set_no_layout(true);
+            }
 
             if (this._dbusSubId) {
                 Gio.DBus.session.signal_unsubscribe(this._dbusSubId);
@@ -1436,12 +1445,40 @@ let
         }
 
         _syncStageLayout() {
-            if (Main.layoutManager?.uiGroup)
-                Main.layoutManager.uiGroup.queue_relayout();
+            const stage = global.stage;
+            const uiGroup = Main.layoutManager?.uiGroup;
+            const w = stage?.width ?? 0;
+            const h = stage?.height ?? 0;
+            if (uiGroup && w > 0 && h > 0) {
+                // GNOME Shell 50 marks uiGroup with set_no_layout(true), which
+                // causes global.stage to skip reallocating uiGroup on dynamic
+                // KMS resizes even after queue_relayout(), leaving #overviewGroup
+                // stuck at the boot resolution (dark top-left box + un-cleared
+                // overview trails outside it). Temporarily allow layout and set
+                // explicit size so global.stage allocates uiGroup & its bound
+                // children to the new stage dimensions, then restore no_layout.
+                if (typeof uiGroup.set_no_layout === 'function')
+                    uiGroup.set_no_layout(false);
+                uiGroup.set_position(0, 0);
+                uiGroup.set_size(w, h);
+                uiGroup.queue_relayout();
+                if (this._stageLayoutIdleId)
+                    GLib.source_remove(this._stageLayoutIdleId);
+                this._stageLayoutIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    this._stageLayoutIdleId = 0;
+                    const curUi = Main.layoutManager?.uiGroup;
+                    if (curUi && typeof curUi.set_no_layout === 'function')
+                        curUi.set_no_layout(true);
+                    return GLib.SOURCE_REMOVE;
+                });
+            } else if (uiGroup) {
+                uiGroup.queue_relayout();
+            }
             Main.layoutManager?.overviewGroup?.queue_relayout();
             Main.layoutManager?.screenShieldGroup?.queue_relayout();
             Main.layoutManager?.screenTransition?.queue_relayout();
-            global.stage?.queue_relayout();
+            stage?.queue_relayout();
+            stage?.queue_redraw();
         }
 
         _activateWindow(appId) {

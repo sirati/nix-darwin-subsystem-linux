@@ -695,6 +695,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
 
     let explicit_origin = args.kwin_origin_explicit;
     let mut holes_client = build_holes_client(&args);
+    bridge.set_holes_available(holes_client.has_live_socket());
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
     dbus.set_auto_register_session_services(true);
 
@@ -891,6 +892,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
 
     let explicit_origin = args.kwin_origin_explicit;
     let mut holes_client = build_holes_client(&args);
+    bridge.set_holes_available(holes_client.has_live_socket());
     let mut dbus = DbusBridge::new(args.dbus_socket.clone());
     dbus.set_auto_register_session_services(true);
     let _keep_arc = Arc::new(());

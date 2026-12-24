@@ -149,6 +149,17 @@ pub const DEFAULT_KMS_HEIGHT: u32 = 800;
 pub const DEFAULT_KMS_TITLE: &str = "Waycompose Hyper Linux";
 pub const DEFAULT_KMS_APP_ID: &str = "org.waycompose.kms";
 pub const DEFAULT_KMS_RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Safety timeout for completing a deferred `DRM_EVENT_FLIP_COMPLETE` if the
+/// host Wayland compositor pauses frame callbacks (e.g. minimized/occluded).
+const FRAME_CB_FLIP_TIMEOUT: Duration = Duration::from_millis(50);
+/// Wait window after an in-place `Connected -> Connected` resize hotplug before
+/// falling back to a disconnect/reconnect pulse for compositors whose connector
+/// scanner ignores in-place mode updates (such as Smithay's `DrmScanner` in
+/// `cosmic-comp`).
+const RESIZE_HOTPLUG_FALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
+/// Brief disconnected interval during the adaptive hotplug pulse so the guest
+/// compositor observes `DRM_MODE_DISCONNECTED` before `DRM_MODE_CONNECTED`.
+const RESIZE_HOTPLUG_DISCONNECT_PULSE: Duration = Duration::from_millis(50);
 
 /// Configuration for [`KmsPresenter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,6 +432,26 @@ impl KmsCommitSink for WakeCommitSink {
     }
 }
 
+/// Adaptive hotplug state machine for virtual connector resizes.
+///
+/// Most compositors (Mutter, KWin) handle `HOTPLUG_MODE_UPDATE=1` with a single
+/// `Connected -> Connected` uevent. Compositors using Smithay's `DrmScanner`
+/// (e.g. `cosmic-comp`) only emit output events on `Disconnected <-> Connected`
+/// transitions; if the guest does not modeset to `target` within
+/// [`RESIZE_HOTPLUG_FALLBACK_TIMEOUT`], we issue a single brief
+/// disconnect/reconnect pulse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeHotplugFallback {
+    AwaitingModeset {
+        target: (u32, u32),
+        deadline: Instant,
+    },
+    DisconnectPulse {
+        target: (u32, u32),
+        reconnect_at: Instant,
+    },
+}
+
 /// Dedicated borderless Wayland surface + xdg toplevel presenting one
 /// secondary physical CRTC (`output_index >= 1`) in Full-Shell mode.
 struct SecondaryOutputSurface {
@@ -434,6 +465,8 @@ struct SecondaryOutputSurface {
     logical_size: (u32, u32),
     current_mode: (u32, u32),
     frame_cb_id: Option<u32>,
+    in_flight_commit_seq: Option<u64>,
+    frame_cb_sent_at: Option<Instant>,
     pending_commit: Option<KmsScanoutCommit>,
     attached_primary_buf: Option<u32>,
 }
@@ -604,6 +637,7 @@ struct PresenterState {
     conn: WaylandConn,
     config: KmsPresenterConfig,
     drm: Arc<Mutex<DrmBroker>>,
+    shared_drm: dwsl_drm::drm::SharedDrm,
     evdev: Arc<Mutex<EvdevBroker>>,
     uevent: Arc<Mutex<UeventBroker>>,
     display_backend: Option<Arc<dyn HostDisplayBackend>>,
@@ -641,9 +675,13 @@ struct PresenterState {
     output_scale: u32,
     has_preferred_buffer_scale: bool,
     logical_size: (u32, u32),
+    presented_logical_size: Option<(u32, u32)>,
     current_mode: (u32, u32),
     pending_resize: Option<(u32, u32, Instant)>,
+    resize_hotplug_fallback: Option<ResizeHotplugFallback>,
     frame_cb_id: Option<u32>,
+    in_flight_commit_seq: Option<u64>,
+    frame_cb_sent_at: Option<Instant>,
     pending_commit: Option<KmsScanoutCommit>,
     last_presented_commit: Option<KmsScanoutCommit>,
 
@@ -692,10 +730,12 @@ impl PresenterState {
         display_backend: Option<Arc<dyn HostDisplayBackend>>,
     ) -> Self {
         let initial_size = (config.initial_width, config.initial_height);
+        let shared_drm = drm.lock().unwrap_or_else(|e| e.into_inner()).shared();
         Self {
             conn,
             config,
             drm,
+            shared_drm,
             evdev,
             uevent,
             display_backend,
@@ -729,9 +769,13 @@ impl PresenterState {
             output_scale: 1,
             has_preferred_buffer_scale: false,
             logical_size: initial_size,
+            presented_logical_size: None,
             current_mode: initial_size,
             pending_resize: None,
+            resize_hotplug_fallback: None,
             frame_cb_id: None,
+            in_flight_commit_seq: None,
+            frame_cb_sent_at: None,
             pending_commit: None,
             last_presented_commit: None,
             prime_reg_stream: None,
@@ -973,16 +1017,21 @@ impl PresenterState {
                             self.init_sync_id = None;
                         }
                         let cleared_frame_cb = self.frame_cb_id == Some(id);
-                        if cleared_frame_cb {
+                        let completed_primary_seq = if cleared_frame_cb {
                             self.frame_cb_id = None;
-                        }
-                        let cleared_sec_crtc = self
+                            self.frame_cb_sent_at = None;
+                            self.in_flight_commit_seq.take()
+                        } else {
+                            None
+                        };
+                        let cleared_sec = self
                             .secondary_surfaces
                             .iter_mut()
                             .find_map(|(&crtc_id, sec)| {
                                 if sec.frame_cb_id == Some(id) {
                                     sec.frame_cb_id = None;
-                                    Some(crtc_id)
+                                    sec.frame_cb_sent_at = None;
+                                    Some((crtc_id, sec.in_flight_commit_seq.take()))
                                 } else {
                                     None
                                 }
@@ -990,10 +1039,16 @@ impl PresenterState {
                         if self.live_ids.remove(&id) {
                             self.free_ids.push_back(id);
                         }
+                        if let Some(seq) = completed_primary_seq {
+                            self.complete_page_flips(CRTC_ID, seq);
+                        }
                         if cleared_frame_cb {
                             self.try_present_pending()?;
                         }
-                        if let Some(crtc_id) = cleared_sec_crtc {
+                        if let Some((crtc_id, sec_seq)) = cleared_sec {
+                            if let Some(seq) = sec_seq {
+                                self.complete_page_flips(crtc_id, seq);
+                            }
                             self.try_present_pending_secondary(crtc_id)?;
                         }
                     }
@@ -1325,6 +1380,10 @@ impl PresenterState {
             }
         } else if Some(obj) == self.frame_cb_id && opcode == EVT_CALLBACK_DONE {
             self.frame_cb_id = None;
+            self.frame_cb_sent_at = None;
+            if let Some(seq) = self.in_flight_commit_seq.take() {
+                self.complete_page_flips(CRTC_ID, seq);
+            }
             self.try_present_pending()?;
         } else if self.dispatch_secondary_event(obj, opcode, r)? {
             // Handled by a secondary Full-Shell output surface.
@@ -1347,12 +1406,16 @@ impl PresenterState {
             let matched = self.secondary_surfaces.iter_mut().find_map(|(&crtc_id, sec)| {
                 if sec.frame_cb_id == Some(obj) {
                     sec.frame_cb_id = None;
-                    Some(crtc_id)
+                    sec.frame_cb_sent_at = None;
+                    Some((crtc_id, sec.in_flight_commit_seq.take()))
                 } else {
                     None
                 }
             });
-            if let Some(crtc_id) = matched {
+            if let Some((crtc_id, sec_seq)) = matched {
+                if let Some(seq) = sec_seq {
+                    self.complete_page_flips(crtc_id, seq);
+                }
                 self.try_present_pending_secondary(crtc_id)?;
                 return Ok(true);
             }
@@ -1593,6 +1656,11 @@ impl PresenterState {
         }
     }
 
+    fn complete_page_flips(&self, crtc_id: u32, up_to_commit_seq: u64) {
+        self.shared_drm
+            .complete_page_flips(crtc_id, up_to_commit_seq);
+    }
+
     fn apply_resize_mode(&mut self, new_mode: (u32, u32)) {
         if new_mode == self.current_mode {
             return;
@@ -1605,6 +1673,7 @@ impl PresenterState {
             let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
             drm.shared().set_physical_mm(mm_w, mm_h);
             drm.set_modes(modes);
+            drm.shared().set_connector_connected(0, true);
         }
         let delivered = {
             self.uevent
@@ -1612,6 +1681,15 @@ impl PresenterState {
                 .unwrap_or_else(|e| e.into_inner())
                 .broadcast_drm_hotplug()
         };
+        let needs_modeset = self.logged_first_frame
+            && self
+                .last_presented_commit
+                .as_ref()
+                .is_some_and(|c| c.active && (c.width, c.height) != new_mode);
+        self.resize_hotplug_fallback = needs_modeset.then(|| ResizeHotplugFallback::AwaitingModeset {
+            target: new_mode,
+            deadline: Instant::now() + RESIZE_HOTPLUG_FALLBACK_TIMEOUT,
+        });
         eprintln!(
             "wc-kms-presenter: resize {}x{} -> {}x{} (logical={}x{}, scale={}, mm={}x{}, hotplug_delivered={delivered})",
             old_mode.0,
@@ -1627,20 +1705,149 @@ impl PresenterState {
     }
 
     fn flush_pending_resize(&mut self, now: Instant) -> bool {
+        let mut acted = false;
         if let Some((w, h, deadline)) = self.pending_resize
             && now >= deadline
         {
             self.pending_resize = None;
             self.apply_resize_mode((w, h));
-            return true;
+            acted = true;
         }
-        false
+        match self.resize_hotplug_fallback {
+            Some(ResizeHotplugFallback::AwaitingModeset { target, deadline })
+                if now >= deadline =>
+            {
+                let still_stale = target == self.current_mode
+                    && self
+                        .last_presented_commit
+                        .as_ref()
+                        .is_none_or(|c| !c.active || (c.width, c.height) != target);
+                if still_stale {
+                    {
+                        let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+                        drm.shared().set_connector_connected(0, false);
+                    }
+                    let delivered = self
+                        .uevent
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .broadcast_drm_hotplug();
+                    self.resize_hotplug_fallback = Some(ResizeHotplugFallback::DisconnectPulse {
+                        target,
+                        reconnect_at: now + RESIZE_HOTPLUG_DISCONNECT_PULSE,
+                    });
+                    eprintln!(
+                        "wc-kms-presenter: resize {}x{} not applied in-place; pulsing connector disconnect (hotplug_delivered={delivered})",
+                        target.0, target.1,
+                    );
+                    acted = true;
+                } else {
+                    self.resize_hotplug_fallback = None;
+                }
+            }
+            Some(ResizeHotplugFallback::DisconnectPulse {
+                target,
+                reconnect_at,
+            }) if now >= reconnect_at => {
+                self.resize_hotplug_fallback = None;
+                let mode = self.current_mode;
+                let (mm_w, mm_h) =
+                    physical_mm_for_logical_size(self.logical_size.0, self.logical_size.1);
+                let modes = build_mode_list(mode.0, mode.1);
+                {
+                    let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+                    drm.shared().set_physical_mm(mm_w, mm_h);
+                    drm.set_modes(modes);
+                    drm.shared().set_connector_connected(0, true);
+                }
+                let delivered = self
+                    .uevent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .broadcast_drm_hotplug();
+                eprintln!(
+                    "wc-kms-presenter: reconnected connector at {}x{} after disconnect pulse (target={}x{}, hotplug_delivered={delivered})",
+                    mode.0, mode.1, target.0, target.1,
+                );
+                acted = true;
+            }
+            _ => {}
+        }
+        acted
+    }
+
+    fn flush_timed_out_flips(&mut self, now: Instant) -> io::Result<()> {
+        if self.frame_cb_id.is_some()
+            && self
+                .frame_cb_sent_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= FRAME_CB_FLIP_TIMEOUT)
+        {
+            self.frame_cb_id = None;
+            self.frame_cb_sent_at = None;
+            if let Some(seq) = self.in_flight_commit_seq.take() {
+                self.complete_page_flips(CRTC_ID, seq);
+            }
+            self.try_present_pending()?;
+        }
+        let timed_out_sec: Vec<(u32, Option<u64>)> = self
+            .secondary_surfaces
+            .iter_mut()
+            .filter_map(|(&crtc_id, sec)| {
+                if sec.frame_cb_id.is_some()
+                    && sec
+                        .frame_cb_sent_at
+                        .is_some_and(|at| now.saturating_duration_since(at) >= FRAME_CB_FLIP_TIMEOUT)
+                {
+                    sec.frame_cb_id = None;
+                    sec.frame_cb_sent_at = None;
+                    Some((crtc_id, sec.in_flight_commit_seq.take()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (crtc_id, sec_seq) in timed_out_sec {
+            if let Some(seq) = sec_seq {
+                self.complete_page_flips(crtc_id, seq);
+            }
+            self.try_present_pending_secondary(crtc_id)?;
+        }
+        Ok(())
     }
 
     fn poll_timeout_ms(&self, now: Instant) -> i32 {
-        match self.pending_resize {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |deadline: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(deadline),
+                None => deadline,
+            });
+        };
+        if let Some((_, _, deadline)) = self.pending_resize {
+            consider(deadline);
+        }
+        match self.resize_hotplug_fallback {
+            Some(ResizeHotplugFallback::AwaitingModeset { deadline, .. }) => consider(deadline),
+            Some(ResizeHotplugFallback::DisconnectPulse { reconnect_at, .. }) => {
+                consider(reconnect_at)
+            }
+            None => {}
+        }
+        if self.frame_cb_id.is_some()
+            && let Some(sent_at) = self.frame_cb_sent_at
+        {
+            consider(sent_at + FRAME_CB_FLIP_TIMEOUT);
+        }
+        for sec in self.secondary_surfaces.values() {
+            if sec.frame_cb_id.is_some()
+                && let Some(sent_at) = sec.frame_cb_sent_at
+            {
+                consider(sent_at + FRAME_CB_FLIP_TIMEOUT);
+            }
+        }
+        match earliest {
             None => -1,
-            Some((_, _, deadline)) => {
+            Some(deadline) => {
                 let rem = deadline.saturating_duration_since(now);
                 let ms = rem.as_millis().min(i32::MAX as u128) as i32;
                 ms.max(1)
@@ -1649,8 +1856,13 @@ impl PresenterState {
     }
 
     fn scale_pointer_fixed(&self, sx_fixed: i32, sy_fixed: i32) -> (i32, i32) {
-        let win_w = self.logical_size.0.max(1) as f64;
-        let win_h = self.logical_size.1.max(1) as f64;
+        // Map pointer coordinates against the actual presented surface logical
+        // dimensions (falling back to the host window's logical size before the
+        // first frame) so clicks stay aligned even when the guest FB lags behind
+        // a window resize.
+        let (surf_w, surf_h) = self.presented_logical_size.unwrap_or(self.logical_size);
+        let win_w = surf_w.max(1) as f64;
+        let win_h = surf_h.max(1) as f64;
         let sx = (f64::from(sx_fixed) / 256.0).clamp(0.0, win_w);
         let sy = (f64::from(sy_fixed) / 256.0).clamp(0.0, win_h);
         let abs_x = ((sx / win_w) * 65535.0).round() as i32;
@@ -1725,13 +1937,35 @@ impl PresenterState {
             self.forward_modeset_requests();
         }
         if commit.crtc_id == CRTC_ID {
-            self.pending_commit = Some(commit);
+            if commit.active
+                && commit.backing.is_some()
+                && let Some(ResizeHotplugFallback::AwaitingModeset { target, .. }) =
+                    self.resize_hotplug_fallback
+                && (commit.width, commit.height) == target
+            {
+                self.resize_hotplug_fallback = None;
+            }
+            let replaced = self.pending_commit.replace(commit);
+            if let Some(prev) = replaced
+                && self.frame_cb_id.is_none()
+            {
+                self.complete_page_flips(CRTC_ID, prev.commit_seq);
+            }
             self.try_present_pending()?;
         } else {
             let crtc_id = commit.crtc_id;
+            let commit_seq = commit.commit_seq;
             if let Some(sec) = self.secondary_surfaces.get_mut(&crtc_id) {
-                sec.pending_commit = Some(commit);
+                let no_frame = sec.frame_cb_id.is_none();
+                let replaced = sec.pending_commit.replace(commit);
+                if let Some(prev) = replaced
+                    && no_frame
+                {
+                    self.complete_page_flips(crtc_id, prev.commit_seq);
+                }
                 self.try_present_pending_secondary(crtc_id)?;
+            } else {
+                self.complete_page_flips(crtc_id, commit_seq);
             }
         }
         Ok(())
@@ -1909,6 +2143,8 @@ impl PresenterState {
                     logical_size: logical,
                     current_mode: mode_dims,
                     frame_cb_id: None,
+                    in_flight_commit_seq: None,
+                    frame_cb_sent_at: None,
                     pending_commit: None,
                     attached_primary_buf: None,
                 },
@@ -2084,8 +2320,12 @@ impl PresenterState {
             if let Some(sec) = self.secondary_surfaces.get_mut(&crtc_id) {
                 sec.attached_primary_buf = Some(buf_id);
                 sec.frame_cb_id = Some(cb_id);
+                sec.in_flight_commit_seq = Some(commit.commit_seq);
+                sec.frame_cb_sent_at = Some(Instant::now());
             }
             committed = true;
+        } else {
+            self.complete_page_flips(crtc_id, commit.commit_seq);
         }
         self.prune_dead_buffers()?;
         Ok(committed)
@@ -2308,8 +2548,7 @@ impl PresenterState {
             return 1;
         }
         if (buf_w, buf_h) == self.current_mode
-            || buf_w > self.logical_size.0
-            || buf_h > self.logical_size.1
+            || (buf_w > self.logical_size.0 && buf_h > self.logical_size.1)
         {
             scale
         } else {
@@ -2402,6 +2641,12 @@ impl PresenterState {
             self.conn.send(&out, &[])?;
             self.attached_primary_buf = Some(buf_id);
             self.frame_cb_id = Some(cb_id);
+            self.in_flight_commit_seq = Some(commit.commit_seq);
+            self.frame_cb_sent_at = Some(Instant::now());
+            self.presented_logical_size = Some((
+                commit.width.div_ceil(buf_scale).max(1),
+                commit.height.div_ceil(buf_scale).max(1),
+            ));
             committed = true;
             if !self.logged_first_frame {
                 self.logged_first_frame = true;
@@ -2420,6 +2665,8 @@ impl PresenterState {
                     commit.modifier,
                 );
             }
+        } else {
+            self.complete_page_flips(commit.crtc_id, commit.commit_seq);
         }
 
         self.prune_dead_buffers()?;
@@ -2871,6 +3118,7 @@ impl KmsPresenter {
                 guard.set_modes(initial_modes);
             }
             guard.set_commit_sink(Some(sink));
+            guard.shared().set_presenter_paced_flips(true);
         }
 
         state.send_hello()?;
@@ -2900,10 +3148,9 @@ impl KmsPresenter {
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
         {
-            self.drm
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_commit_sink(None);
+            let guard = self.drm.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shared().set_presenter_paced_flips(false);
+            guard.set_commit_sink(None);
         }
         if let Some(ref wfd) = self.stop_wake_wfd {
             signal_wake_pipe(wfd.as_raw_fd());
@@ -2939,6 +3186,10 @@ fn run_presenter_loop(
     while !stop.load(Ordering::Acquire) && !state.closed {
         let now = Instant::now();
         state.flush_pending_resize(now);
+        if let Err(e) = state.flush_timed_out_flips(now) {
+            eprintln!("wc-kms-presenter: flip timeout flush error: {e}");
+            break;
+        }
         let timeout_ms = state.poll_timeout_ms(now);
         let (socket, commit, shutdown, hotplug) = if let Some(ref watch) = hotplug_watch {
             let mut pfds = [
@@ -3025,6 +3276,7 @@ fn run_presenter_loop(
             }
         }
     }
+    state.shared_drm.set_presenter_paced_flips(false);
 }
 
 #[cfg(test)]
@@ -6283,7 +6535,8 @@ mod tests {
             u64::from(h),
         ];
         let mut atom = vec![0u8; ATOMIC_SIZE];
-        atom[0..4].copy_from_slice(&DRM_MODE_ATOMIC_ALLOW_MODESET.to_ne_bytes());
+        let flags = DRM_MODE_ATOMIC_ALLOW_MODESET | dwsl_drm::kms::DRM_MODE_PAGE_FLIP_EVENT;
+        atom[0..4].copy_from_slice(&flags.to_ne_bytes());
         atom[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
         atom[8..16].copy_from_slice(&0x2000u64.to_ne_bytes());
         atom[16..24].copy_from_slice(&0x3000u64.to_ne_bytes());
@@ -6571,5 +6824,176 @@ mod tests {
         assert_eq!(applied2[0].scope, DisplayConfigScope::ForSession);
         assert_eq!(applied2[0].cg_configure_option, K_CG_CONFIGURE_FOR_SESSION);
         p2.stop();
+    }
+
+    #[test]
+    fn presenter_paced_flips_complete_on_frame_callback_and_adaptive_hotplug_pulses() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let udev_rx = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut srv = MockWlServer::new(server_stream);
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                initial_width: 1280,
+                initial_height: 800,
+                resize_debounce: Duration::from_millis(10),
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let _ = srv.advertise_globals_and_handshake_opts(
+            6,
+            false,
+            Some(SEAT_CAP_POINTER),
+            None,
+            None,
+        );
+        let surface_id = srv.surface_id.unwrap();
+        let toplevel_id = srv.toplevel_id.unwrap();
+        let xdg_surface_id = srv.xdg_surface_id.unwrap();
+        let pointer_id = srv.pointer_id.unwrap();
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 1000, 501).unwrap();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut cap_buf = vec![0u8; 16];
+            cap_buf[0..8].copy_from_slice(&cap.to_ne_bytes());
+            cap_buf[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let _ = drm
+                .lock()
+                .unwrap()
+                .ioctl(
+                    fh,
+                    1000,
+                    501,
+                    drm_ioc(1, DRM_SET_CLIENT_CAP, 16),
+                    0x1000,
+                    0,
+                    &cap_buf,
+                    &[],
+                    None,
+                )
+                .unwrap();
+        }
+
+        // 1) Atomic modeset with PAGE_FLIP_EVENT: flip completion must wait for
+        //    wl_callback.done on the primary wl_surface.frame callback.
+        commit_dumb_frame_on_output(&drm, fh, 0, 1280, 800, 60);
+        let msgs = srv.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+        let frame_cb_id = msgs
+            .iter()
+            .find_map(|(obj, op, body, _)| {
+                (*obj == surface_id && *op == REQ_SURFACE_FRAME && body.len() >= 4)
+                    .then(|| u32::from_ne_bytes(body[0..4].try_into().unwrap()))
+            })
+            .expect("expected wl_surface.frame callback");
+
+        // Before wl_callback.done (within <50ms timeout), flip is still held.
+        let shared = drm.lock().unwrap().shared();
+        assert_eq!(
+            shared.pending_page_flip_count(),
+            1,
+            "expected deferred flip to be pending before wl_callback.done"
+        );
+        assert_eq!(shared.read_events(fh, 64), Err(libc::EAGAIN));
+        srv.send(&wl_msg(frame_cb_id, EVT_CALLBACK_DONE, &[16]));
+        srv.send(&wl_msg(WL_DISPLAY, EVT_DISPLAY_DELETE_ID, &[frame_cb_id]));
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let ev_bytes = loop {
+            match shared.read_events(fh, 64) {
+                Ok(b) => break b,
+                Err(libc::EAGAIN) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("unexpected read_events error: {e}"),
+            }
+        };
+        assert_eq!(ev_bytes.len(), dwsl_drm::kms::DRM_EVENT_VBLANK_SIZE);
+
+        // 2) Host window resizes to 1600x1000 while guest keeps rendering 1280x800:
+        //    - pointer at (640, 400) on the 1280x800 displayed surface maps to
+        //      exact center (~32768, ~32768) instead of being skewed by 1600x1000.
+        //    - after the in-place hotplug isn't applied by the guest, the presenter
+        //      emits a disconnect + reconnect hotplug pulse (3 HOTPLUG=1 uevents total).
+        srv.send(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1600, 1000, 0]));
+        srv.send(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[42]));
+
+        let (ptr_open_id, _ptr_wake_rfd, _ptr_meta) =
+            evdev.lock().unwrap().open(EvdevKind::Pointer).unwrap();
+        let half_x = 640i32 * 256;
+        let half_y = 400i32 * 256;
+        srv.send(&wl_msg(
+            pointer_id,
+            EVT_POINTER_ENTER,
+            &[10, surface_id, half_x as u32, half_y as u32],
+        ));
+        let wm = srv.wm_base_id.unwrap();
+        srv.send(&wl_msg(wm, EVT_WM_BASE_PING, &[9001]));
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == wm
+                && op == REQ_WM_BASE_PONG
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 9001
+        });
+        let raw_ev = evdev.lock().unwrap().read(ptr_open_id, 256).unwrap();
+        let mut saw_center_x = false;
+        let mut saw_center_y = false;
+        for chunk in raw_ev.chunks_exact(24) {
+            let ev = LinuxInputEvent::from_bytes(chunk).unwrap();
+            if ev.type_ == EV_ABS && ev.code == ABS_X && (ev.value - 32768).abs() <= 1 {
+                saw_center_x = true;
+            }
+            if ev.type_ == EV_ABS && ev.code == ABS_Y && (ev.value - 32768).abs() <= 1 {
+                saw_center_y = true;
+            }
+        }
+        assert!(
+            saw_center_x && saw_center_y,
+            "pointer must map against presented 1280x800 surface logical size"
+        );
+
+        let mut hotplug_events = 0usize;
+        let mut saw_disconnected = false;
+        let pulse_deadline = Instant::now() + Duration::from_secs(2);
+        let mut ubuf = [0u8; 4096];
+        while hotplug_events < 3 && Instant::now() < pulse_deadline {
+            let mut pfd = [wc_unix_ipc::PollEntry::new(udev_rx.as_fd(), libc::POLLIN)];
+            if wc_unix_ipc::poll_fds(&mut pfd, 50).unwrap() > 0 {
+                let (n, _) = wc_unix_ipc::recv_with_fds(udev_rx.as_fd(), &mut ubuf, 0).unwrap();
+                if n > UDEV_MONITOR_HEADER_SIZE
+                    && String::from_utf8_lossy(&ubuf[UDEV_MONITOR_HEADER_SIZE..n])
+                        .contains("HOTPLUG=1")
+                {
+                    hotplug_events += 1;
+                    let snaps = drm.lock().unwrap().shared().outputs_snapshot();
+                    if !snaps[0].connected {
+                        saw_disconnected = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            hotplug_events, 3,
+            "expected in-place + disconnect + reconnect HOTPLUG=1 uevents"
+        );
+        assert!(
+            saw_disconnected,
+            "connector must briefly transition to DRM_MODE_DISCONNECTED during pulse"
+        );
+        let final_snaps = drm.lock().unwrap().shared().outputs_snapshot();
+        assert!(final_snaps[0].connected);
+        assert_eq!(final_snaps[0].modes[0].hdisplay, 1600);
+        assert_eq!(final_snaps[0].modes[0].vdisplay, 1000);
+
+        presenter.stop();
     }
 }

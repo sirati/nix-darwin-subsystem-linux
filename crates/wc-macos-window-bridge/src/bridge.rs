@@ -85,7 +85,8 @@ struct PendingWindowDiscovery {
     step_index: usize,
 }
 
-const DISCOVERY_GRACE_DELAYS_MS: &[u64] = &[75, 150, 250, 400];
+const DISCOVERY_GRACE_DELAYS_MS: &[u64] = &[75, 150, 250, 400, 600, 900, 1200, 1500, 2000, 3000];
+const CAPTURE_RETRY_DELAYS_MS: &[u64] = &[150, 400, 1000, 2000, 4000];
 const WAYLAND_RECONNECT_BASE_MS: u64 = 200;
 const WAYLAND_RECONNECT_MAX_MS: u64 = 2000;
 const GLASS_BACKDROP_MIN_INTERVAL_MS: u64 = 33;
@@ -192,7 +193,9 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     drm_hole_punch_windows: HashSet<u32>,
     drm_hole_punch_pids: HashSet<i32>,
     capture_paused_errors: HashSet<u32>,
+    pending_capture_retries: HashMap<u32, (usize, Instant)>,
     capturing: HashMap<u32, (i32, i32)>,
+    holes_available: bool,
     recording_active: bool,
     overview_active: bool,
     proxy: Option<WaylandProxyClient>,
@@ -301,7 +304,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             drm_hole_punch_windows: Default::default(),
             drm_hole_punch_pids: Default::default(),
             capture_paused_errors: Default::default(),
+            pending_capture_retries: HashMap::new(),
             capturing: Default::default(),
+            holes_available: true,
             recording_active: false,
             overview_active: false,
             proxy,
@@ -369,6 +374,32 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     pub fn desktop_target(&self) -> &str {
         &self.desktop_target
+    }
+
+    /// Record whether a compositor `.holes` Unix socket is reachable.
+    ///
+    /// When `false`, windows that would otherwise use DRM hole-punching or an
+    /// embedded hole-punched `WKWebView` automatically render via
+    /// [`RenderMode::ZeroCopyScreenCapture`] so they remain visible inside the
+    /// Wayland desktop instead of showing an opaque black placeholder.
+    pub fn set_holes_available(&mut self, available: bool) {
+        if self.holes_available == available {
+            return;
+        }
+        self.holes_available = available;
+        let _ = self.reapply_presentation_for_all();
+    }
+
+    pub fn holes_available(&self) -> bool {
+        self.holes_available
+    }
+
+    fn is_launched_bundle(&self, bundle_id: &str) -> bool {
+        !bundle_id.is_empty()
+            && self
+                .launched
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(bundle_id))
     }
 
     /// Override or inspect the active Wayland compositor socket path used for
@@ -1364,6 +1395,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         for pending in &self.pending_window_discoveries {
             merge(pending.next_check.saturating_duration_since(now));
         }
+        for &(_, retry_at) in self.pending_capture_retries.values() {
+            merge(retry_at.saturating_duration_since(now));
+        }
         earliest
     }
 
@@ -1464,7 +1498,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     fn has_tracked_window_for(&self, bundle_id: Option<&str>, host_pid: Option<i32>) -> bool {
         self.windows.values().any(|w| {
             host_pid.is_some_and(|p| p > 0 && w.host_pid == p)
-                || bundle_id.is_some_and(|b| !b.is_empty() && w.bundle_id == b)
+                || bundle_id.is_some_and(|b| !b.is_empty() && w.bundle_id.eq_ignore_ascii_case(b))
         })
     }
 
@@ -1482,11 +1516,14 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         if self.has_tracked_window_for(bundle_id.as_deref(), host_pid) {
             return;
         }
-        if let Some(existing) = self
-            .pending_window_discoveries
-            .iter_mut()
-            .find(|p| p.bundle_id == bundle_id && p.host_pid == host_pid)
-        {
+        if let Some(existing) = self.pending_window_discoveries.iter_mut().find(|p| {
+            p.host_pid == host_pid
+                && match (&p.bundle_id, &bundle_id) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }) {
             existing.step_index = 0;
             existing.next_check = now + Duration::from_millis(DISCOVERY_GRACE_DELAYS_MS[0]);
             return;
@@ -1505,9 +1542,59 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             let bundle_match = p
                 .bundle_id
                 .as_deref()
-                .is_some_and(|b| !b.is_empty() && b == bundle_id);
+                .is_some_and(|b| !b.is_empty() && b.eq_ignore_ascii_case(bundle_id));
             !(pid_match || bundle_match)
         });
+    }
+
+    fn schedule_capture_retry(&mut self, cg_window_id: u32, now: Instant) {
+        let next_step = self
+            .pending_capture_retries
+            .get(&cg_window_id)
+            .map_or(0, |(step, _)| step.saturating_add(1));
+        if let Some(&delay_ms) = CAPTURE_RETRY_DELAYS_MS.get(next_step) {
+            self.pending_capture_retries
+                .insert(cg_window_id, (next_step, now + Duration::from_millis(delay_ms)));
+        } else {
+            self.pending_capture_retries.remove(&cg_window_id);
+        }
+    }
+
+    fn poll_pending_capture_retries(&mut self, now: Instant) {
+        if self.pending_capture_retries.is_empty() {
+            return;
+        }
+        let due: Vec<u32> = self
+            .pending_capture_retries
+            .iter()
+            .filter_map(|(&id, &(_, at))| (now >= at).then_some(id))
+            .collect();
+        for id in due {
+            if !self.windows.contains_key(&id) {
+                self.pending_capture_retries.remove(&id);
+                continue;
+            }
+            if self.capture_backend.status(id) == CaptureStatus::PermissionDenied {
+                self.pending_capture_retries.remove(&id);
+                continue;
+            }
+            let can_retry = self.windows.get(&id).is_some_and(|w| !w.minimized && w.workspace_visible)
+                && self.render_mode(id) == Some(RenderMode::ZeroCopyScreenCapture);
+            if !can_retry {
+                self.pending_capture_retries.remove(&id);
+                continue;
+            }
+            // Keep the current step index until the first frame actually attaches
+            // (or another error advances it), pushing the deadline far out while active.
+            if let Some(entry) = self.pending_capture_retries.get_mut(&id) {
+                entry.1 = now + Duration::from_secs(3600);
+            }
+            self.capture_paused_errors.remove(&id);
+            let _ = self.refresh_capture(id);
+            if !self.capturing.contains_key(&id) {
+                self.schedule_capture_retry(id, now);
+            }
+        }
     }
 
     fn poll_pending_window_discoveries(&mut self, now: Instant) {
@@ -2840,6 +2927,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         self.window_constraints.remove(&cg_window_id);
         self.drm_hole_punch_windows.remove(&cg_window_id);
         self.capture_paused_errors.remove(&cg_window_id);
+        self.pending_capture_retries.remove(&cg_window_id);
         self.capturing.remove(&cg_window_id);
 
         // Emit a final hidden hole update so `wc-compositor` immediately punches
@@ -2936,6 +3024,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     fn reapply_presentation_for_all(&mut self) -> io::Result<()> {
         self.capture_paused_errors.clear();
+        self.pending_capture_retries.clear();
         for id in self.windows.keys().copied().collect::<Vec<_>>() {
             self.sync_window_stage_placement(id);
             self.refresh_capture(id)?;
@@ -2948,6 +3037,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     /// before releasing the virtual display (used during daemon shutdown).
     pub fn stop_all_captures(&mut self) -> io::Result<()> {
         self.capture_backend.stop_all()?;
+        self.pending_capture_retries.clear();
         let ids: Vec<u32> = self.capturing.drain().map(|(id, _)| id).collect();
         for id in ids {
             if let Some(w) = self.windows.get_mut(&id) {
@@ -2963,7 +3053,17 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
 
     pub fn render_mode(&self, id: u32) -> Option<RenderMode> {
         let w = self.windows.get(&id)?;
-        Some(RenderMode::route(&w.bundle_id, self.is_drm_hole_punch(id)))
+        let routed = RenderMode::route(&w.bundle_id, self.is_drm_hole_punch(id));
+        if !self.holes_available
+            && matches!(
+                routed,
+                RenderMode::HolePunchDirect | RenderMode::EmbeddedWebView
+            )
+        {
+            Some(RenderMode::ZeroCopyScreenCapture)
+        } else {
+            Some(routed)
+        }
     }
 
     fn effective_mode_label(&self, id: u32) -> Option<&'static str> {
@@ -3240,6 +3340,95 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     }
                     return Err(err);
                 }
+                // Runtime non-resizable / min-size / max-size detection: if the
+                // compositor proposed a size change > 4pt on a window without prior
+                // AX constraints, check macOS's actual post-resize bounds and publish
+                // any enforced fixed/min/max constraints back via xdg_toplevel.
+                let req_dw = target_quartz.width - prev_macos_rect.width;
+                let req_dh = target_quartz.height - prev_macos_rect.height;
+                if resizable
+                    && prev_macos_rect.width >= 1.0
+                    && prev_macos_rect.height >= 1.0
+                    && (req_dw.abs() > 4.0 || req_dh.abs() > 4.0)
+                    && let Ok(observed) =
+                        self.mac_backend
+                            .query_tracked_windows(&[cg_window_id], &[], &[])
+                    && let Some(actual_info) = observed
+                        .into_iter()
+                        .find(|w| w.cg_window_id == cg_window_id)
+                {
+                    let actual = actual_info.quartz_rect;
+                    if actual.width >= 1.0 && actual.height >= 1.0 {
+                        let stayed_fixed = (actual.width - prev_macos_rect.width).abs() <= 2.0
+                            && (actual.height - prev_macos_rect.height).abs() <= 2.0;
+                        let mut updated_constraints = self.window_size_constraints(cg_window_id);
+                        let mut constraints_changed = false;
+                        if stayed_fixed {
+                            updated_constraints.resizable = false;
+                            constraints_changed = true;
+                        } else {
+                            if req_dw < -4.0 && actual.width > target_quartz.width + 2.0 {
+                                let prev_min = updated_constraints.min_size.unwrap_or((0.0, 0.0));
+                                updated_constraints.min_size =
+                                    Some((prev_min.0.max(actual.width), prev_min.1));
+                                constraints_changed = true;
+                            }
+                            if req_dh < -4.0 && actual.height > target_quartz.height + 2.0 {
+                                let prev_min = updated_constraints.min_size.unwrap_or((0.0, 0.0));
+                                updated_constraints.min_size =
+                                    Some((prev_min.0, prev_min.1.max(actual.height)));
+                                constraints_changed = true;
+                            }
+                            if req_dw > 4.0 && actual.width < target_quartz.width - 2.0 {
+                                let prev_max = updated_constraints.max_size.unwrap_or((0.0, 0.0));
+                                let mw = if prev_max.0 > 0.0 {
+                                    prev_max.0.min(actual.width)
+                                } else {
+                                    actual.width
+                                };
+                                updated_constraints.max_size = Some((mw, prev_max.1));
+                                constraints_changed = true;
+                            }
+                            if req_dh > 4.0 && actual.height < target_quartz.height - 2.0 {
+                                let prev_max = updated_constraints.max_size.unwrap_or((0.0, 0.0));
+                                let mh = if prev_max.1 > 0.0 {
+                                    prev_max.1.min(actual.height)
+                                } else {
+                                    actual.height
+                                };
+                                updated_constraints.max_size = Some((prev_max.0, mh));
+                                constraints_changed = true;
+                            }
+                        }
+                        if constraints_changed {
+                            self.window_constraints.insert(cg_window_id, updated_constraints);
+                            let s = if self.display.scale.is_finite() && self.display.scale > 0.0 {
+                                self.display.scale
+                            } else {
+                                1.0
+                            };
+                            let logical_w = (actual.width * s).round().max(1.0) as i32;
+                            let logical_h = (actual.height * s).round().max(1.0) as i32;
+                            let proxy_constraints = self.logical_constraints(updated_constraints);
+                            if let Some(proxy) = self.proxy.as_mut() {
+                                let _ = proxy.update_size_constraints(
+                                    cg_window_id,
+                                    proxy_constraints,
+                                    logical_w,
+                                    logical_h,
+                                );
+                            }
+                            let eff_csd = self.csd_header_height_for(cg_window_id);
+                            if let Some(win) = self.windows.get_mut(&cg_window_id) {
+                                win.macos_rect = actual;
+                                win.client_rect.width = logical_w;
+                                win.client_rect.height = logical_h.saturating_add(eff_csd);
+                                win.kwin_rect.width = logical_w;
+                                win.kwin_rect.height = logical_h.saturating_add(eff_csd);
+                            }
+                        }
+                    }
+                }
             }
             if minimized_changed {
                 self.mac_backend
@@ -3347,10 +3536,27 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     }
 
     fn discover_bundle(&mut self, bundle: &str, now: Instant) -> io::Result<()> {
+        self.mac_backend.watch_bundle(bundle);
+        let mut matching_pids = Vec::new();
+        if let Ok(apps) = self.mac_backend.list_running_apps() {
+            for app in apps {
+                if app.pid > 0 && app.bundle_id.eq_ignore_ascii_case(bundle) {
+                    let _ = self.mac_backend.watch_pid(app.pid);
+                    matching_pids.push(app.pid);
+                }
+            }
+        }
         let filter = [bundle.to_owned()];
-        for info in self.mac_backend.list_windows(&[], &filter)? {
-            if info.bundle_id == bundle && info.on_screen {
-                self.handle_macos_event(MacOsEvent::WindowCreated { info }, &[], &filter, now)?;
+        for info in self.mac_backend.list_windows(&matching_pids, &filter)? {
+            let matches = info.bundle_id.eq_ignore_ascii_case(bundle)
+                || matching_pids.contains(&info.host_pid);
+            if matches && info.on_screen {
+                self.handle_macos_event(
+                    MacOsEvent::WindowCreated { info },
+                    &matching_pids,
+                    &filter,
+                    now,
+                )?;
             }
         }
         Ok(())
@@ -3525,6 +3731,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 let res = self.discover_bundle(&bundle_id, now);
                 if !self.has_tracked_window_for(Some(&bundle_id), None) {
                     self.schedule_window_discovery(Some(bundle_id), None, now);
+                } else if let Some(app_id) = self
+                    .windows
+                    .values()
+                    .find(|w| w.bundle_id.eq_ignore_ascii_case(&bundle_id))
+                    .map(|w| w.app_id.clone())
+                {
+                    self.enqueue_wm_activation(app_id);
                 }
                 match res {
                     Ok(()) => format_ok_reply(""),
@@ -4016,6 +4229,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         self.reap_spawned_browsers();
         self.poll_wayland_reconnect(now);
         self.poll_pending_window_discoveries(now);
+        self.poll_pending_capture_retries(now);
 
         let mac_backend = &self.mac_backend;
         let events = match self.proxy.as_mut() {
@@ -4232,7 +4446,28 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 Ok(Some(frame)) => {
                     if let Some(proxy) = self.proxy.as_mut() {
                         match proxy.attach_capture_frame(frame) {
-                            Ok(()) => false,
+                            Ok(()) => {
+                                self.pending_capture_retries.remove(&id);
+                                if let Some((sw, sh)) = proxy.surface_logical_size(id)
+                                    && let Some(win) = self.windows.get_mut(&id)
+                                {
+                                    let csd_h = proxy.csd_header_height(id);
+                                    if win.kwin_rect.width != sw || win.kwin_rect.height != sh {
+                                        win.kwin_rect.width = sw;
+                                        win.kwin_rect.height = sh;
+                                        win.client_rect.width = sw;
+                                        win.client_rect.height = sh;
+                                    }
+                                    proxy.set_input_target(
+                                        id,
+                                        win.host_pid,
+                                        win.macos_rect,
+                                        csd_h,
+                                        self.display.scale,
+                                    );
+                                }
+                                false
+                            }
                             Err(e) if e.kind() == io::ErrorKind::Unsupported => true,
                             Err(e) => {
                                 if self.wayland_socket_path.is_some() {
@@ -4243,13 +4478,18 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                             }
                         }
                     } else {
+                        self.pending_capture_retries.remove(&id);
                         false
                     }
                 }
             };
             if fail {
                 // Stop the broken capture stream cleanly without ever turning on
-                // hole-punching for a ZeroCopyScreenCapture window.
+                // hole-punching for a ZeroCopyScreenCapture window, and schedule a
+                // bounded backoff retry so transient blank/startup frames recover
+                // automatically instead of leaving the Wayland window permanently black.
+                let perm_denied =
+                    self.capture_backend.status(id) == CaptureStatus::PermissionDenied;
                 self.capture_paused_errors.insert(id);
                 self.refresh_capture(id)?;
                 self.emit_hole_update_if_changed(id);
@@ -4257,6 +4497,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     self.pending_helper_reconnect.get_or_insert(now);
                     self.helper_reconnect_earliest
                         .get_or_insert(now + Duration::from_millis(200));
+                } else if !perm_denied {
+                    self.schedule_capture_retry(id, now);
                 }
             }
         }
@@ -4550,11 +4792,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 Ok(None)
             }
             MacOsEvent::WindowCreated { mut info } => {
-                let matches_watch = self.launched.contains(&info.bundle_id)
+                let matches_watch = self.is_launched_bundle(&info.bundle_id)
                     || self.watched_pids.contains(&info.host_pid)
                     || watch_pids.contains(&info.host_pid)
                     || (!watch_bundles.is_empty()
-                        && watch_bundles.iter().any(|b| b == &info.bundle_id))
+                        && watch_bundles
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&info.bundle_id)))
                     || self.windows.values().any(|w| w.host_pid == info.host_pid);
                 if matches_watch && !self.windows.contains_key(&info.cg_window_id) {
                     let is_print_dialog = self.print_dialog_pids.contains(&info.host_pid);
@@ -4566,7 +4810,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                             info.title = "Print via macOS".to_string();
                         }
                     }
-                    let was_launched = self.launched.contains(&info.bundle_id);
+                    let was_launched = self.is_launched_bundle(&info.bundle_id);
                     let will_use_hole = matches!(
                         RenderMode::route(
                             &info.bundle_id,
@@ -4645,8 +4889,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             } => {
                 let matches_watch = (!watch_pids.is_empty() && watch_pids.contains(&host_pid))
                     || self.watched_pids.contains(&host_pid)
-                    || (!watch_bundles.is_empty() && watch_bundles.iter().any(|b| b == &bundle_id));
-                if (matches_watch || self.launched.contains(&bundle_id)) && host_pid > 0 {
+                    || (!watch_bundles.is_empty()
+                        && watch_bundles
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&bundle_id)));
+                if (matches_watch || self.is_launched_bundle(&bundle_id)) && host_pid > 0 {
                     let _ = self.mac_backend.watch_pid(host_pid);
                     self.discover_pid(host_pid, now)?;
                     if !bundle_id.is_empty() {
@@ -4672,10 +4919,13 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 if let Some(host_comp_pid) = self.host_compositor_pid {
                     self.forward_host_focus(host_pid == host_comp_pid);
                 }
-                let matches_watch = self.launched.contains(&bundle_id)
+                let matches_watch = self.is_launched_bundle(&bundle_id)
                     || self.watched_pids.contains(&host_pid)
                     || (!watch_pids.is_empty() && watch_pids.contains(&host_pid))
-                    || (!watch_bundles.is_empty() && watch_bundles.iter().any(|b| b == &bundle_id));
+                    || (!watch_bundles.is_empty()
+                        && watch_bundles
+                            .iter()
+                            .any(|b| b.eq_ignore_ascii_case(&bundle_id)));
                 if matches_watch {
                     if host_pid > 0 {
                         let _ = self.mac_backend.watch_pid(host_pid);
@@ -4686,7 +4936,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     }
                 }
                 if let Some(win) = self.windows.values().find(|w| {
-                    w.host_pid == host_pid || (!bundle_id.is_empty() && w.bundle_id == bundle_id)
+                    w.host_pid == host_pid
+                        || (!bundle_id.is_empty() && w.bundle_id.eq_ignore_ascii_case(&bundle_id))
                 }) {
                     let app_id = win.app_id.clone();
                     self.enqueue_wm_activation(app_id);
@@ -7701,15 +7952,133 @@ mod policy_tests {
                 .time_until_manager_refresh(t0 + Duration::from_secs(1))
                 .is_some()
         );
-        for offset_ms in [1100u64, 1300, 1600, 2100] {
-            bridge.step(t0 + Duration::from_millis(offset_ms)).unwrap();
+        let mut elapsed_ms = 1000u64;
+        for &delay_ms in DISCOVERY_GRACE_DELAYS_MS {
+            elapsed_ms += delay_ms + 50;
+            bridge.step(t0 + Duration::from_millis(elapsed_ms)).unwrap();
         }
         assert!(
             bridge
-                .time_until_manager_refresh(t0 + Duration::from_millis(2100))
+                .time_until_manager_refresh(t0 + Duration::from_millis(elapsed_ms))
                 .is_none(),
             "post-launch discovery grace checks must expire cleanly with zero idle polling"
         );
+    }
+
+    #[test]
+    fn slow_cold_launch_discovers_bluetooth_exchange_at_2500ms_and_recovers_blank_capture() {
+        let mut capture = MockCaptureBackend::new();
+        capture.blank = true;
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            MockMacWindowBackend::new(),
+            capture,
+        );
+        let t0 = Instant::now();
+
+        // Watch bundle (case-insensitive) before the app spawns its window.
+        let reply = bridge.handle_ipc(
+            IpcMessage::parse_line(
+                r#"{"cmd":"watch_bundle","bundle_id":"com.apple.BluetoothFileExchange"}"#,
+            ),
+            t0,
+        );
+        assert!(reply.contains("\"ok\":true"), "{reply}");
+        assert_eq!(bridge.tracked_window_count(), 0);
+
+        // Advance past the old 875ms cutoff (~2.5s cold start).
+        let mut elapsed = 0u64;
+        for &delay_ms in &DISCOVERY_GRACE_DELAYS_MS[..6] {
+            elapsed += delay_ms + 10;
+            bridge.step(t0 + Duration::from_millis(elapsed)).unwrap();
+        }
+        assert!(elapsed >= 2000, "elapsed={elapsed}ms");
+        assert_eq!(bridge.tracked_window_count(), 0);
+
+        // Bluetooth File Exchange maps its window at ~2.5s (with lowercase bundle variant).
+        bridge.mac_backend_mut().windows.insert(
+            707,
+            crate::macos_ax::NativeWindowInfo {
+                cg_window_id: 707,
+                host_pid: 9912,
+                bundle_id: "com.apple.bluetoothfileexchange".into(),
+                title: "Select File to Send".into(),
+                quartz_rect: MacRect::new(100.0, 120.0, 540.0, 400.0),
+                crop_top: 28.0,
+                on_screen: true,
+                minimized: false,
+                active: true,
+                resizable: false,
+                min_size: None,
+                max_size: None,
+            },
+        );
+
+        // Next grace step discovers the window automatically with zero focus cycling.
+        elapsed += DISCOVERY_GRACE_DELAYS_MS[6] + 10;
+        let t_disc = t0 + Duration::from_millis(elapsed);
+        bridge.step(t_disc).unwrap();
+        assert!(
+            bridge.window(707).is_some(),
+            "slow cold-launch macOS window must be discovered automatically"
+        );
+        assert!(!bridge.window_size_constraints(707).resizable);
+
+        // First poll encounters SCFrameStatusBlank -> pauses capture and schedules bounded retry.
+        assert!(bridge.time_until_manager_refresh(t_disc).is_some());
+        assert_eq!(bridge.capture_backend().active_capture_count(), 0);
+
+        // Clear transient blank condition; retry restores live capture automatically!
+        bridge.capture_backend_mut().blank = false;
+        bridge
+            .step(t_disc + Duration::from_millis(CAPTURE_RETRY_DELAYS_MS[0] + 10))
+            .unwrap();
+        assert_eq!(
+            bridge.capture_backend().active_capture_count(),
+            1,
+            "transient SCFrameStatusBlank must recover automatically instead of staying black"
+        );
+    }
+
+    #[test]
+    fn missing_holes_socket_routes_drm_and_webkit_to_zero_copy_capture() {
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            MockMacWindowBackend::new(),
+            MockCaptureBackend::new(),
+        );
+        bridge.set_holes_available(false);
+        bridge
+            .set_drm_hole_punch_bundle("com.apple.Safari", true)
+            .unwrap();
+        bridge
+            .register_window(
+                810,
+                9100,
+                "com.apple.Safari",
+                "Safari Pass-Through",
+                None,
+                Rect::new(40, 40, 1024, 700),
+            )
+            .unwrap();
+        bridge
+            .register_window(
+                811,
+                9101,
+                crate::macos_ax::WEBKIT_ID,
+                "Safari WebKit (Embedded)",
+                None,
+                Rect::new(60, 60, 1024, 720),
+            )
+            .unwrap();
+        assert_eq!(bridge.render_mode(810), Some(RenderMode::ZeroCopyScreenCapture));
+        assert_eq!(bridge.render_mode(811), Some(RenderMode::ZeroCopyScreenCapture));
+        assert_eq!(bridge.capture_backend().active_capture_count(), 2);
     }
 
     #[test]
