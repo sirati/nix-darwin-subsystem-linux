@@ -13,6 +13,7 @@ import { ExtensionPreferences } from 'resource:///org/gnome/Shell/Extensions/js/
 const HW_SERVICE = 'org.waycompose.Hardware';
 const HW_PATH = '/org/waycompose/Hardware';
 const HW_IFACE = 'org.waycompose.Hardware.Display';
+const HW_POWER_IFACE = 'org.waycompose.Hardware.Power';
 
 const BRIDGE_SERVICE = 'org.waycompose.MacWindowBridge';
 const BRIDGE_PATH = '/org/waycompose/MacWindowBridge';
@@ -27,11 +28,11 @@ function clampUnit(value) {
     return num;
 }
 
-function callSystemHardware(method, params, onSuccess, onError) {
+function callSystemHardwareIface(iface, method, params, onSuccess, onError) {
     Gio.DBus.system.call(
         HW_SERVICE,
         HW_PATH,
-        HW_IFACE,
+        iface,
         method,
         params,
         null,
@@ -49,6 +50,10 @@ function callSystemHardware(method, params, onSuccess, onError) {
             }
         },
     );
+}
+
+function callSystemHardware(method, params, onSuccess, onError) {
+    callSystemHardwareIface(HW_IFACE, method, params, onSuccess, onError);
 }
 
 function callSessionBridge(method, params, onSuccess, onError) {
@@ -154,6 +159,14 @@ export default class WaycomposeHardwarePrefs extends ExtensionPreferences {
         scopeRow.add_suffix(scopeLabel);
         sessionGroup.add(scopeRow);
 
+        const hostPowerLabel = new Gtk.Label({ label: 'Unavailable', valign: Gtk.Align.CENTER });
+        const hostPowerRow = new Adw.ActionRow({
+            title: 'Host Power Control',
+            subtitle: 'Host shutdown, reboot, and sleep forwarding policy',
+        });
+        hostPowerRow.add_suffix(hostPowerLabel);
+        sessionGroup.add(hostPowerRow);
+
         const decoRow = new Adw.SwitchRow({
             title: 'Extra Window Decorations',
             subtitle: 'Show extra Linux compositor frame around macOS apps',
@@ -166,8 +179,10 @@ export default class WaycomposeHardwarePrefs extends ExtensionPreferences {
         });
         permBtn.connect('clicked', () => {
             try {
+                const exe = GLib.find_program_in_path('waycompose-macos-apps-manager')
+                    || '/usr/bin/waycompose-macos-apps-manager';
                 Gio.Subprocess.new(
-                    ['/usr/bin/waycompose-macos-apps-manager', '--tab', 'permissions'],
+                    [exe, '--tab', 'permissions'],
                     Gio.SubprocessFlags.NONE,
                 );
             } catch (_err) {
@@ -237,7 +252,26 @@ export default class WaycomposeHardwarePrefs extends ExtensionPreferences {
             if (syncing)
                 return;
             const mode = decoRow.active ? 'on' : 'off';
-            callSessionBridge('SetMacosDecorations', new GLib.Variant('(s)', [mode]));
+            callSystemHardwareIface(
+            HW_POWER_IFACE,
+            'GetPolicy',
+            null,
+            ([allowed]) => {
+                if (allowed) {
+                    hostPowerLabel.set_label('Enabled (Host Allowed)');
+                    hostPowerRow.set_subtitle('Container shutdown, reboot, and sleep actions forward to macOS');
+                } else {
+                    hostPowerLabel.set_label('Container-Only (Blocked)');
+                    hostPowerRow.set_subtitle('Host shutdown, reboot, and sleep forwarding is disabled');
+                }
+            },
+            () => {
+                hostPowerLabel.set_label('Unavailable');
+                hostPowerRow.set_sensitive(false);
+            },
+        );
+
+        callSessionBridge('SetMacosDecorations', new GLib.Variant('(s)', [mode]));
         });
 
         window.connect('close-request', () => {
@@ -312,6 +346,25 @@ export default class WaycomposeHardwarePrefs extends ExtensionPreferences {
                 nsStrengthRow.set_sensitive(false);
                 abRow.set_sensitive(false);
                 kbdRow.set_sensitive(false);
+            },
+        );
+
+        callSystemHardwareIface(
+            HW_POWER_IFACE,
+            'GetPolicy',
+            null,
+            ([allowed]) => {
+                if (allowed) {
+                    hostPowerLabel.set_label('Enabled (Host Allowed)');
+                    hostPowerRow.set_subtitle('Container shutdown, reboot, and sleep actions forward to macOS');
+                } else {
+                    hostPowerLabel.set_label('Container-Only (Blocked)');
+                    hostPowerRow.set_subtitle('Host shutdown, reboot, and sleep forwarding is disabled');
+                }
+            },
+            () => {
+                hostPowerLabel.set_label('Unavailable');
+                hostPowerRow.set_sensitive(false);
             },
         );
 

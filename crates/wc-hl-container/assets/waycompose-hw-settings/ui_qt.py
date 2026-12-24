@@ -83,7 +83,7 @@ def run_qt_app(
     Signal = getattr(QtCore, "Signal", None) or getattr(QtCore, "pyqtSignal")
 
     class _Invoker(QtCore.QObject):
-        snapshot_ready = Signal(object, object, object)
+        snapshot_ready = Signal(object, object, object, object)
         status_ready = Signal(str)
 
     invoker = _Invoker()
@@ -193,6 +193,15 @@ def run_qt_app(
             self._scope_desc.setWordWrap(True)
             sess_layout.addWidget(self._scope_desc)
 
+            hp_row = QtWidgets.QHBoxLayout()
+            hp_row.addWidget(QtWidgets.QLabel(i18n.tr("hw.host_power.title")), 1)
+            self._host_power_value = QtWidgets.QLabel(i18n.tr("hw.host_power.unavailable"))
+            hp_row.addWidget(self._host_power_value)
+            sess_layout.addLayout(hp_row)
+            self._host_power_desc = QtWidgets.QLabel(i18n.tr("hw.host_power.blocked_desc"))
+            self._host_power_desc.setWordWrap(True)
+            sess_layout.addWidget(self._host_power_desc)
+
             self._deco_check = QtWidgets.QCheckBox(
                 escape_qt_mnemonic(i18n.tr("hw.extra_decorations.title"))
             )
@@ -242,7 +251,8 @@ def run_qt_app(
                 except HardwareClientError as exc:
                     err = str(exc)
                 decos = client.get_macos_decorations()
-                invoker.snapshot_ready.emit(caps, decos, err)
+                host_power = client.get_host_power_policy()
+                invoker.snapshot_ready.emit(caps, decos, host_power, err)
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -250,6 +260,7 @@ def run_qt_app(
             self,
             caps: HardwareCapabilities | None,
             decos: bool | None,
+            host_power: bool | None,
             err: str | None,
         ) -> None:
             self._syncing = True
@@ -303,6 +314,16 @@ def run_qt_app(
                 else:
                     self._scope_value.setText(i18n.tr("hw.display_scope.session"))
                     self._scope_desc.setText(i18n.tr("hw.display_scope.session_desc"))
+
+                if host_power is True:
+                    self._host_power_value.setText(i18n.tr("hw.host_power.allowed"))
+                    self._host_power_desc.setText(i18n.tr("hw.host_power.allowed_desc"))
+                elif host_power is False:
+                    self._host_power_value.setText(i18n.tr("hw.host_power.blocked"))
+                    self._host_power_desc.setText(i18n.tr("hw.host_power.blocked_desc"))
+                else:
+                    self._host_power_value.setText(i18n.tr("hw.host_power.unavailable"))
+                    self._host_power_desc.setText(i18n.tr("hw.host_power.blocked_desc"))
 
                 self._deco_check.setEnabled(decos is not None)
                 if decos is not None:

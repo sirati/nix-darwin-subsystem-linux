@@ -2443,28 +2443,23 @@ pub fn call_systemd_start_transient_unit(
     let mut rx = Vec::with_capacity(512);
     let mut chunk = [0u8; 4096];
     while Instant::now() < deadline {
-        loop {
-            match DbusMessage::try_decode(&rx)? {
-                Some((msg, consumed)) => {
-                    rx.drain(..consumed);
-                    if msg.reply_serial == Some(2) {
-                        return match msg.msg_type {
-                            MSG_TYPE_METHOD_RETURN => Ok(()),
-                            MSG_TYPE_ERROR => {
-                                let err_name = msg
-                                    .error_name
-                                    .unwrap_or_else(|| "org.freedesktop.DBus.Error.Failed".into());
-                                Err(io::Error::other(format!(
-                                    "StartTransientUnit error: {err_name}"
-                                )))
-                            }
-                            other => Err(io::Error::other(format!(
-                                "unexpected StartTransientUnit reply type {other}"
-                            ))),
-                        };
+        while let Some((msg, consumed)) = DbusMessage::try_decode(&rx)? {
+            rx.drain(..consumed);
+            if msg.reply_serial == Some(2) {
+                return match msg.msg_type {
+                    MSG_TYPE_METHOD_RETURN => Ok(()),
+                    MSG_TYPE_ERROR => {
+                        let err_name = msg
+                            .error_name
+                            .unwrap_or_else(|| "org.freedesktop.DBus.Error.Failed".into());
+                        Err(io::Error::other(format!(
+                            "StartTransientUnit error: {err_name}"
+                        )))
                     }
-                }
-                None => break,
+                    other => Err(io::Error::other(format!(
+                        "unexpected StartTransientUnit reply type {other}"
+                    ))),
+                };
             }
         }
         let n = stream.read(&mut chunk)?;

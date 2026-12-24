@@ -11,6 +11,7 @@
 //! `capset`, `landlock_*`, `seccomp`, `chroot`) are enforced virtually AND
 //! mirrored irrevocably onto the outer host VMM process via `PrivilegeRatchet`.
 
+pub mod caps;
 pub mod dispatch;
 pub mod fuse_dev;
 pub mod ipc;
@@ -36,6 +37,7 @@ use hypercage_abi::syscall::{
 };
 use hypercage_abi::GuestMemory;
 
+pub use caps::{parse_dbus_unix_path, CapabilityPolicy, PortalClass};
 pub use fuse_dev::{FuseCharDevice, FuseDeviceFactory, IoUringInstance};
 pub use hypercage_fuse::{FuseBroker, FuseVfs};
 pub use hypercage_net::{
@@ -69,12 +71,16 @@ pub struct KernelConfig {
     pub no_net: bool,
     /// Opt-in non-security-boundary Vulkan forwarding capability (`--allow-vulkan-unsafe`).
     pub allow_vulkan_unsafe: bool,
+    /// Capability-gated host portal forwarding policy (Vulkan, Audio, Wayland, D-Bus).
+    pub capability_policy: CapabilityPolicy,
     /// Enable general-purpose `io_uring` syscalls (`io_uring_setup` / `enter` / `register`).
     /// Also enabled automatically whenever `fuse_broker` is configured for `FUSE_OVER_IO_URING`.
     pub allow_io_uring: bool,
-    /// Virtual PID/PPID/UID/GID reported to the guest.
+    /// Virtual PID/PPID/PGID/SID/UID/GID reported to the guest.
     pub pid: u32,
     pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
     pub uid: u32,
     pub gid: u32,
     /// Initial executable path (reported by `/proc/self/exe`).
@@ -100,9 +106,12 @@ impl std::fmt::Debug for KernelConfig {
             .field("ro_binds", &self.ro_binds)
             .field("no_net", &self.no_net)
             .field("allow_vulkan_unsafe", &self.allow_vulkan_unsafe)
+            .field("capability_policy", &self.capability_policy)
             .field("allow_io_uring", &self.allow_io_uring)
             .field("pid", &self.pid)
             .field("ppid", &self.ppid)
+            .field("pgid", &self.pgid)
+            .field("sid", &self.sid)
             .field("uid", &self.uid)
             .field("gid", &self.gid)
             .field("exe_path", &self.exe_path)
@@ -123,9 +132,12 @@ impl KernelConfig {
             ro_binds: Vec::new(),
             no_net: true,
             allow_vulkan_unsafe: false,
+            capability_policy: CapabilityPolicy::sandbox_default(),
             allow_io_uring: false,
             pid: 1000,
             ppid: 1,
+            pgid: 1000,
+            sid: 1000,
             uid: 1000,
             gid: 1000,
             exe_path: "/bin/guest".to_string(),
@@ -148,9 +160,12 @@ impl KernelConfig {
             ro_binds: Vec::new(),
             no_net: true,
             allow_vulkan_unsafe: false,
+            capability_policy: CapabilityPolicy::transparent_default(),
             allow_io_uring: false,
             pid: 1000,
             ppid: 1,
+            pgid: 1000,
+            sid: 1000,
             uid: 1000,
             gid: 1000,
             exe_path: "/bin/guest".to_string(),
@@ -191,6 +206,16 @@ pub struct Wait4Request {
     pub rusage_ptr: u64,
 }
 
+/// Request returned by `GuestKernel` when the guest invokes `waitid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitIdRequest {
+    pub idtype: i32,
+    pub id: i32,
+    pub infop: u64,
+    pub options: i32,
+    pub rusage_ptr: u64,
+}
+
 /// Request returned by `GuestKernel` when the guest invokes `clone(CLONE_VM | CLONE_THREAD)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneThreadRequest {
@@ -220,6 +245,8 @@ pub enum SyscallOutcome {
     Execve(ExecveRequest),
     /// Wait for a forked HyperCage child process (`wait4`).
     Wait4(Wait4Request),
+    /// Wait for a forked HyperCage child process (`waitid`).
+    WaitId(WaitIdRequest),
     /// Restore full Ring-3 register state after `rt_sigreturn`.
     SigReturn(GuestRegs),
 }
@@ -291,6 +318,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             config.initial_cwd.clone(),
             stdio,
         )?;
+        let mut cap_policy = config.capability_policy.clone();
+        if config.allow_vulkan_unsafe {
+            cap_policy.allow_vulkan_unsafe = true;
+        }
+        fs.set_capability_policy(cap_policy);
         if let Some(ref broker) = config.fuse_broker {
             fs.set_fuse_broker(Arc::clone(broker));
             fs.register_char_device(
@@ -498,8 +530,20 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         }
     }
 
+    /// Apply initial irrevocable `PR_SET_NO_NEW_PRIVS` + capability drop on BOTH
+    /// guest state and outer host VMM (`--drop-caps` / `--sandbox`).
+    pub fn apply_initial_cap_drop(&mut self) -> Result<(), i32> {
+        self.ratchet.set_no_new_privs()?;
+        self.guest_no_new_privs = true;
+        self.cap_effective = 0;
+        self.cap_permitted = 0;
+        self.cap_inheritable = 0;
+        self.ratchet.drop_capabilities(0, 0, 0, &[])
+    }
+
     /// Apply initial host-side Landlock confinement matching the configured jail
-    /// root and read-only binds before starting the guest.
+    /// root, read-only binds, and any explicitly granted host portal paths before
+    /// starting the guest.
     pub fn apply_initial_host_jail(&mut self) -> Result<(), i32> {
         let mut rules = Vec::new();
         let root_access = if self.config.root_writable {
@@ -518,6 +562,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             rules.push(hypercage_abi::FsPathRule {
                 host_path: m.host_path.clone(),
                 allowed_access: LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_EXECUTE,
+            });
+        }
+        for portal_path in self.fs.capability_policy().granted_host_portal_paths() {
+            rules.push(hypercage_abi::FsPathRule {
+                host_path: portal_path,
+                allowed_access: LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_ALL_WRITE,
             });
         }
         let handled = LANDLOCK_ACCESS_FS_ALL_READ

@@ -1827,6 +1827,19 @@ void _start(void) {
     cfg.ram_size = 16 * 1024 * 1024;
     cfg.leak_vm_for_fast_exit = true;
 
+    // Measure one real synchronous KvmVm teardown under current host load so the
+    // async-teardown assertion compares apples-to-apples instead of flaking at load 90+.
+    let sync_drop_start = std::time::Instant::now();
+    {
+        let probe_vm = hypercage_kvm::KvmVm::new(hypercage_kvm::KvmConfig {
+            ram_size: 16 * 1024 * 1024,
+            ro_shared_region: None,
+        })
+        .expect("probe KvmVm::new should succeed");
+        drop(probe_vm);
+    }
+    let sync_one_ms = sync_drop_start.elapsed().as_secs_f64() * 1000.0;
+
     let report = run_elf_with_ratchet(
         &parent_bytes,
         &["/parent.elf".into()],
@@ -1838,13 +1851,14 @@ void _start(void) {
 
     assert_eq!(report.exit_code, 0, "parent failed verifying 5 child exit codes");
     let exec_ms = report.exec_duration.as_secs_f64() * 1000.0;
+    let sync_five_ms = (sync_one_ms * 5.0).max(50.0);
     eprintln!(
-        "[HYPERCAGE FORK/EXEC/WAIT BENCH] 5 sequential HyperCage children (fork+execve+wait4, codes 11..55): total={exec_ms:.2} ms ({:.2} ms/child; sync kvm_destroy_vm would be ~90+ ms)",
+        "[HYPERCAGE FORK/EXEC/WAIT BENCH] 5 sequential HyperCage children (fork+execve+wait4, codes 11..55): total={exec_ms:.2} ms ({:.2} ms/child; 1 sync KvmVm drop={sync_one_ms:.2} ms, 5x sync≈{sync_five_ms:.2} ms)",
         exec_ms / 5.0
     );
     assert!(
-        exec_ms < 50.0,
-        "5 sequential children took {exec_ms:.2} ms — expected far below 5 * 18 ms (90 ms) with async VM teardown!"
+        exec_ms < sync_five_ms,
+        "5 sequential children took {exec_ms:.2} ms — expected faster than 5 synchronous VM teardowns ({sync_five_ms:.2} ms)!"
     );
 }
 

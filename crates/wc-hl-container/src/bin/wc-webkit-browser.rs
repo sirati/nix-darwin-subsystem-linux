@@ -658,24 +658,38 @@ enum FocusTarget {
 }
 
 /// AppKit `NSEventType` constants (`NSEvent.h`).
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_EVENT_LEFT_MOUSE_DOWN: usize = 1;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_EVENT_LEFT_MOUSE_UP: usize = 2;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_EVENT_RIGHT_MOUSE_DOWN: usize = 3;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_EVENT_RIGHT_MOUSE_UP: usize = 4;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_EVENT_MOUSE_MOVED: usize = 5;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_EVENT_LEFT_MOUSE_DRAGGED: usize = 6;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_EVENT_RIGHT_MOUSE_DRAGGED: usize = 7;
 
 /// AppKit `NSEventModifierFlags` bitmasks (`NSEvent.h`).
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_MOD_SHIFT: usize = 1 << 17;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_MOD_CONTROL: usize = 1 << 18;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_MOD_OPTION: usize = 1 << 19;
+#[cfg(any(target_os = "macos", test))]
 const APPKIT_MOD_COMMAND: usize = 1 << 20;
 
 /// Linux evdev button codes used by `wl_pointer.button`.
+#[cfg(any(target_os = "macos", test))]
 const LINUX_BTN_LEFT: u32 = 0x110;
+#[cfg(any(target_os = "macos", test))]
 const LINUX_BTN_RIGHT: u32 = 0x111;
 
+#[cfg(any(target_os = "macos", test))]
 fn key_modifiers_to_appkit_flags(mods: KeyModifiers) -> usize {
     let mut flags = 0usize;
     if mods.shift {
@@ -695,6 +709,7 @@ fn key_modifiers_to_appkit_flags(mods: KeyModifiers) -> usize {
 
 /// Pure, cross-platform description of a synthesized AppKit `NSEvent` mouse
 /// event in full `NSWindow` bottom-left coordinates.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct AppKitMouseSpec {
     target: FocusTarget,
@@ -714,6 +729,7 @@ struct AppKitMouseSpec {
 /// and `content_view` occupies `y = [0, window_height - chrome_height]`. Both
 /// views expect `NSEvent.locationInWindow` in full window coordinates so
 /// `-[NSView convertPoint:fromView:nil]` lands on the exact target pixel.
+#[cfg(any(target_os = "macos", test))]
 fn pointer_target_to_appkit_window_point(
     target: PointerTarget,
     window_width: u32,
@@ -742,6 +758,7 @@ fn pointer_target_to_appkit_window_point(
 
 /// Tracks active mouse button presses, drag target lock, monotonically
 /// increasing event numbers, and multi-click count (single/double/triple click).
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default)]
 struct MouseInteractionState {
     pressed_button: Option<(FocusTarget, u32)>,
@@ -749,6 +766,7 @@ struct MouseInteractionState {
     next_event_number: isize,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl MouseInteractionState {
     fn alloc_event_number(&mut self) -> isize {
         self.next_event_number = self.next_event_number.wrapping_add(1).max(1);

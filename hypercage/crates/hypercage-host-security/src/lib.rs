@@ -86,6 +86,69 @@ pub fn read_process_seccomp_status() -> Result<(u32, u32), std::io::Error> {
     read_seccomp_status_from("/proc/self/status")
 }
 
+/// Parsed privilege/seccomp fields from Linux `/proc/self/status` or `/proc/thread-self/status`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostProcStatus {
+    pub no_new_privs: u32,
+    pub cap_inh: u64,
+    pub cap_prm: u64,
+    pub cap_eff: u64,
+    pub cap_bnd: u64,
+    pub seccomp: u32,
+    pub seccomp_filters: u32,
+}
+
+/// Parse `/proc/self/status` text into `HostProcStatus`.
+pub fn parse_proc_status(status: &str) -> HostProcStatus {
+    let mut out = HostProcStatus::default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("NoNewPrivs:") {
+            out.no_new_privs = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("CapInh:") {
+            out.cap_inh = u64::from_str_radix(rest.trim(), 16).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("CapPrm:") {
+            out.cap_prm = u64::from_str_radix(rest.trim(), 16).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("CapEff:") {
+            out.cap_eff = u64::from_str_radix(rest.trim(), 16).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("CapBnd:") {
+            out.cap_bnd = u64::from_str_radix(rest.trim(), 16).unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Seccomp:") {
+            out.seccomp = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("Seccomp_filters:") {
+            out.seccomp_filters = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    out
+}
+
+/// Read `HostProcStatus` from `/proc/thread-self/status` (falling back to `/proc/self/status`).
+pub fn read_proc_status() -> Result<HostProcStatus, std::io::Error> {
+    let text = std::fs::read_to_string("/proc/thread-self/status")
+        .or_else(|_| std::fs::read_to_string("/proc/self/status"))?;
+    Ok(parse_proc_status(&text))
+}
+
+/// Read `HostProcStatus` specifically from `/proc/self/status` (main thread / TGID).
+pub fn read_process_proc_status() -> Result<HostProcStatus, std::io::Error> {
+    let text = std::fs::read_to_string("/proc/self/status")?;
+    Ok(parse_proc_status(&text))
+}
+
+/// Read `HostProcStatus` from an already-open `/proc/self/status` file handle
+/// (seeking back to offset 0 so it works even after Landlock blocks fresh `/proc` opens).
+pub fn read_proc_status_from_file(file: &mut std::fs::File) -> Result<(HostProcStatus, String), std::io::Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok((parse_proc_status(&text), text))
+}
+
+/// Read the effective capability mask (`CapEff`) from `/proc/thread-self/status`.
+pub fn read_cap_eff() -> Result<u64, std::io::Error> {
+    Ok(read_proc_status()?.cap_eff)
+}
+
 fn read_seccomp_status_from(path: &str) -> Result<(u32, u32), std::io::Error> {
     let status = std::fs::read_to_string(path)?;
     let mut mode = 0u32;

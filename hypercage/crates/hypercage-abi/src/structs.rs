@@ -56,6 +56,47 @@ impl LinuxIovec {
     }
 }
 
+/// Linux x86_64 `struct msghdr` (56 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxMsghdr {
+    pub msg_name: u64,
+    pub msg_namelen: u32,
+    pub msg_iov: u64,
+    pub msg_iovlen: u64,
+    pub msg_control: u64,
+    pub msg_controllen: u64,
+    pub msg_flags: i32,
+}
+
+impl LinuxMsghdr {
+    pub const SIZE: usize = 56;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            msg_name: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            msg_namelen: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            // 12..16 padding
+            msg_iov: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            msg_iovlen: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+            msg_control: u64::from_le_bytes(b[32..40].try_into().unwrap()),
+            msg_controllen: u64::from_le_bytes(b[40..48].try_into().unwrap()),
+            msg_flags: i32::from_le_bytes(b[48..52].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.msg_name.to_le_bytes());
+        out[8..12].copy_from_slice(&self.msg_namelen.to_le_bytes());
+        out[16..24].copy_from_slice(&self.msg_iov.to_le_bytes());
+        out[24..32].copy_from_slice(&self.msg_iovlen.to_le_bytes());
+        out[32..40].copy_from_slice(&self.msg_control.to_le_bytes());
+        out[40..48].copy_from_slice(&self.msg_controllen.to_le_bytes());
+        out[48..52].copy_from_slice(&self.msg_flags.to_le_bytes());
+        out
+    }
+}
+
 /// Linux `struct timespec` (16 bytes on x86_64).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LinuxTimespec {
@@ -198,6 +239,7 @@ pub struct LinuxSigInfo {
     pub si_code: i32,
     pub si_pid: i32,
     pub si_uid: u32,
+    pub si_status: i32,
 }
 
 impl LinuxSigInfo {
@@ -211,6 +253,7 @@ impl LinuxSigInfo {
         // 12..16: x86_64 padding before _sifields union
         out[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
         out[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
+        out[24..28].copy_from_slice(&self.si_status.to_le_bytes());
         out
     }
 }

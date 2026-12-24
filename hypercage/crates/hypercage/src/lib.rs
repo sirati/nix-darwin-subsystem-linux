@@ -13,12 +13,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hypercage_abi::elf::ParsedElf;
-use hypercage_abi::errno::{self, ECHILD, EFAULT, ENOENT, ENOEXEC, ENOSYS};
+use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOSYS};
 use hypercage_abi::memory::GuestMemory;
 use hypercage_abi::ratchet::{
     NoopPrivilegeRatchet, OuterSeccompTightening, PrivilegeRatchet, RatchetSnapshot,
 };
-use hypercage_abi::syscall::{AT_FDCWD, WNOHANG};
+use hypercage_abi::structs::LinuxSigInfo;
+use hypercage_abi::syscall::{
+    AT_FDCWD, CLD_EXITED, CLD_KILLED, P_ALL, P_PGID, P_PID, SIGCHLD, WEXITED, WNOHANG,
+};
 pub use daemon::{
     default_daemon_socket_path, DaemonClient, DaemonConfig, DaemonRunRequest, DaemonRunResponse,
     HyperCageDaemon, VmReaper, WarmVmPool,
@@ -26,7 +29,7 @@ pub use daemon::{
 pub use hypercage_fuse;
 pub use hypercage_fuse::FuseBroker;
 use hypercage_host_security::HostPrivilegeRatchet;
-pub use hypercage_kernel::{KernelHostGateway, VirtNetContext};
+pub use hypercage_kernel::{CapabilityPolicy, KernelHostGateway, PortalClass, VirtNetContext};
 use hypercage_kernel::{
     load_elf64_with_interp, AuditStats, CloneThreadRequest, GuestKernel, JailedFs, KernelConfig,
     LoadError, MountSpec, SignalDelivery, StdioMode, SyscallOutcome, VirtualDeviceFactory,
@@ -50,8 +53,21 @@ pub struct SandboxConfig {
     pub root_writable: bool,
     pub ro_binds: Vec<MountSpec>,
     pub no_net: bool,
+    /// Enforce capability-gated host portal forwarding (true in jailed/`--sandbox` mode).
+    pub enforce_portals: bool,
     /// Opt-in non-security-boundary Vulkan forwarding (`--allow-vulkan-unsafe`, default `false`).
+    /// WARNING: GPU/Vulkan passthrough is NOT a security boundary.
     pub allow_vulkan_unsafe: bool,
+    /// Opt-in PipeWire (`pipewire-0`) and PulseAudio (`pulse/native`) forwarding (`--allow-audio`, default `false`).
+    pub allow_audio: bool,
+    /// Opt-in Wayland (`$WAYLAND_DISPLAY`) socket forwarding (`--allow-wayland`, default `false`).
+    pub allow_wayland: bool,
+    /// Opt-in D-Bus (`$DBUS_SESSION_BUS_ADDRESS` / `/run/dbus/system_bus_socket`) forwarding (`--allow-dbus`, default `false`).
+    pub allow_dbus: bool,
+    /// Optional explicit `CapabilityPolicy` override (for deterministic portal paths in tests).
+    pub capability_policy_override: Option<CapabilityPolicy>,
+    /// Proactively drop `PR_SET_NO_NEW_PRIVS` + all capabilities on guest and outer host VMM before entry (`--drop-caps`).
+    pub drop_caps: bool,
     /// Opt-in general-purpose `io_uring` engine (`--allow-io-uring`, default `false`;
     /// automatically enabled when `fuse_broker` is configured).
     pub allow_io_uring: bool,
@@ -81,7 +97,12 @@ impl fmt::Debug for SandboxConfig {
             .field("root_writable", &self.root_writable)
             .field("ro_binds", &self.ro_binds)
             .field("no_net", &self.no_net)
+            .field("enforce_portals", &self.enforce_portals)
             .field("allow_vulkan_unsafe", &self.allow_vulkan_unsafe)
+            .field("allow_audio", &self.allow_audio)
+            .field("allow_wayland", &self.allow_wayland)
+            .field("allow_dbus", &self.allow_dbus)
+            .field("drop_caps", &self.drop_caps)
             .field("allow_io_uring", &self.allow_io_uring)
             .field("seccomp_vmm", &self.seccomp_vmm)
             .field("apply_initial_host_landlock", &self.apply_initial_host_landlock)
@@ -106,7 +127,13 @@ impl SandboxConfig {
             root_writable: true,
             ro_binds: Vec::new(),
             no_net: true,
+            enforce_portals: true,
             allow_vulkan_unsafe: false,
+            allow_audio: false,
+            allow_wayland: false,
+            allow_dbus: false,
+            capability_policy_override: None,
+            drop_caps: false,
             allow_io_uring: false,
             seccomp_vmm: false,
             apply_initial_host_landlock: false,
@@ -119,6 +146,17 @@ impl SandboxConfig {
             fuse_broker: None,
             virt_net: None,
         }
+    }
+
+    /// Strict sandbox mode (`--sandbox <dir>`): jails `/` to `root_dir`, enforces
+    /// default-deny host portal policy, drops capabilities (`NoNewPrivs` + `capset`),
+    /// and applies initial outer host Landlock confinement.
+    pub fn sandbox(root_dir: PathBuf) -> Self {
+        let mut cfg = Self::new(root_dir);
+        cfg.enforce_portals = true;
+        cfg.drop_caps = true;
+        cfg.apply_initial_host_landlock = true;
+        cfg
     }
 
     /// Transparent-by-default mode matching HyperLinux (`--root` omitted):
@@ -134,7 +172,13 @@ impl SandboxConfig {
             root_writable: true,
             ro_binds: Vec::new(),
             no_net: true,
+            enforce_portals: false,
             allow_vulkan_unsafe: false,
+            allow_audio: false,
+            allow_wayland: false,
+            allow_dbus: false,
+            capability_policy_override: None,
+            drop_caps: false,
             allow_io_uring: false,
             seccomp_vmm: false,
             apply_initial_host_landlock: false,
@@ -237,6 +281,27 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.ro_binds = config.ro_binds.clone();
     kcfg.no_net = config.no_net;
     kcfg.allow_vulkan_unsafe = config.allow_vulkan_unsafe;
+    let mut cap_policy = config.capability_policy_override.clone().unwrap_or_else(|| {
+        if config.enforce_portals {
+            CapabilityPolicy::sandbox_default()
+        } else {
+            CapabilityPolicy::transparent_default()
+        }
+    });
+    cap_policy.enforce_portals = config.enforce_portals;
+    if config.allow_vulkan_unsafe {
+        cap_policy.allow_vulkan_unsafe = true;
+    }
+    if config.allow_audio {
+        cap_policy.allow_audio = true;
+    }
+    if config.allow_wayland {
+        cap_policy.allow_wayland = true;
+    }
+    if config.allow_dbus {
+        cap_policy.allow_dbus = true;
+    }
+    kcfg.capability_policy = cap_policy;
     kcfg.allow_io_uring = config.allow_io_uring;
     kcfg.exe_path = config
         .exe_path
@@ -256,7 +321,7 @@ fn read_interp_for_config(config: &SandboxConfig, interp_path: &str) -> Result<V
         config.root_writable,
         &config.ro_binds,
         config.initial_cwd.clone(),
-        config.stdio,
+        StdioMode::InheritHost,
     )
     .map_err(|e| LoadError::InterpreterReadFailed {
         path: interp_path.to_string(),
@@ -385,7 +450,8 @@ fn run_worker_vcpu_loop(
                     }
                     SyscallOutcome::Fork(_)
                     | SyscallOutcome::Execve(_)
-                    | SyscallOutcome::Wait4(_) => {
+                    | SyscallOutcome::Wait4(_)
+                    | SyscallOutcome::WaitId(_) => {
                         if vcpu.complete_syscall(errno::neg(ENOSYS)).is_err() {
                             kernel.handle_thread_exit(&mut vcpu);
                             return;
@@ -502,7 +568,9 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         Err(e) => vm.complete_syscall(errno::neg(e))?,
                     }
                 }
-                SyscallOutcome::Fork(req) => match fork_child_process(req.child_guest_pid) {
+                SyscallOutcome::Fork(req) => {
+                    kernel.fs.prepare_capture_for_fork();
+                    match fork_child_process(req.child_guest_pid) {
                     Ok(ForkOutcome::Parent(reader)) => {
                         if req.parent_tid_ptr != 0 {
                             let _ = vm.write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
@@ -547,7 +615,8 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                     Err(e) => {
                         vm.complete_syscall(errno::neg(e))?;
                     }
-                },
+                    }
+                }
                 SyscallOutcome::Execve(req) => {
                     let elf_bytes = match std::fs::read(&req.host_path) {
                         Ok(b) => b,
@@ -671,6 +740,92 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         Err(e) => vm.complete_syscall(errno::neg(e))?,
                     }
                 }
+                SyscallOutcome::WaitId(req) => {
+                    reap_host_pids_nonblocking(&mut pending_reap_pids);
+                    if (req.options & WEXITED) == 0 {
+                        vm.complete_syscall(errno::neg(EINVAL))?;
+                        continue;
+                    }
+                    if children.is_empty() {
+                        vm.complete_syscall(errno::neg(ECHILD))?;
+                        continue;
+                    }
+                    let nonblocking = (req.options & WNOHANG) != 0;
+                    let result = match req.idtype {
+                        P_PID => {
+                            let Some(idx) = children.iter().position(|c| c.guest_pid == req.id) else {
+                                vm.complete_syscall(errno::neg(ECHILD))?;
+                                continue;
+                            };
+                            let waited = if nonblocking {
+                                children[idx].try_read_status()
+                            } else {
+                                children[idx].wait_status().map(Some)
+                            };
+                            match waited {
+                                Ok(Some((gpid, wstatus))) => {
+                                    let actual_gpid = if gpid == 0 {
+                                        children[idx].guest_pid
+                                    } else {
+                                        gpid
+                                    };
+                                    let removed = children.remove(idx);
+                                    pending_reap_pids.push(removed.host_pid);
+                                    Ok(Some((actual_gpid, wstatus)))
+                                }
+                                Ok(None) => Ok(None),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        P_ALL | P_PGID => match wait_any_child(&mut children, nonblocking) {
+                            Ok(Some((idx, gpid, wstatus))) => {
+                                let removed = children.remove(idx);
+                                pending_reap_pids.push(removed.host_pid);
+                                Ok(Some((gpid, wstatus)))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(e),
+                        },
+                        _ => Err(EINVAL),
+                    };
+
+                    reap_host_pids_nonblocking(&mut pending_reap_pids);
+                    match result {
+                        Ok(Some((gpid, wstatus))) => {
+                            if req.infop != 0 {
+                                let sig = wstatus & 0x7F;
+                                let (si_code, si_status) = if sig == 0 {
+                                    (CLD_EXITED, (wstatus >> 8) & 0xFF)
+                                } else {
+                                    (CLD_KILLED, sig)
+                                };
+                                let si = LinuxSigInfo {
+                                    si_signo: SIGCHLD as i32,
+                                    si_errno: 0,
+                                    si_code,
+                                    si_pid: gpid,
+                                    si_uid: kernel.config.uid,
+                                    si_status,
+                                };
+                                if vm.write_bytes(req.infop, &si.to_bytes()).is_err() {
+                                    vm.complete_syscall(errno::neg(EFAULT))?;
+                                    continue;
+                                }
+                            }
+                            if req.rusage_ptr != 0 {
+                                let _ = vm.zero_bytes(req.rusage_ptr, 144);
+                            }
+                            vm.complete_syscall(0)?;
+                        }
+                        Ok(None) => {
+                            if req.infop != 0 {
+                                let _ = vm.zero_bytes(req.infop, LinuxSigInfo::SIZE);
+                            }
+                            vm.complete_syscall(0)?;
+                        }
+                        Err(e) => vm.complete_syscall(errno::neg(e))?,
+                    }
+                }
             },
             VmExit::GuestFault {
                 vector,
@@ -732,6 +887,11 @@ pub fn run_elf_with_ratchet<R: PrivilegeRatchet>(
 
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
 
+    if config.drop_caps {
+        kernel
+            .apply_initial_cap_drop()
+            .map_err(SandboxError::HostSecurity)?;
+    }
     if config.apply_initial_host_landlock {
         kernel
             .apply_initial_host_jail()
@@ -777,7 +937,7 @@ pub fn run_elf_live(
     envp: &[String],
     config: &SandboxConfig,
 ) -> Result<RunReport, SandboxError> {
-    let mut ratchet = HostPrivilegeRatchet::new();
+    let ratchet = HostPrivilegeRatchet::new();
     let t_setup = Instant::now();
 
     let mut vm = KvmVm::new(KvmConfig {
@@ -797,16 +957,21 @@ pub fn run_elf_live(
     )?;
     vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
 
-    if config.seccomp_vmm {
-        ratchet
-            .harden_vmm_baseline()
+    let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    if config.drop_caps {
+        kernel
+            .apply_initial_cap_drop()
             .map_err(SandboxError::HostSecurity)?;
     }
-
-    let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
     if config.apply_initial_host_landlock {
         kernel
             .apply_initial_host_jail()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+    if config.seccomp_vmm {
+        kernel
+            .ratchet
+            .harden_vmm_baseline()
             .map_err(SandboxError::HostSecurity)?;
     }
 
@@ -897,6 +1062,11 @@ impl WarmVm {
 
         let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
 
+        if config.drop_caps {
+            kernel
+                .apply_initial_cap_drop()
+                .map_err(SandboxError::HostSecurity)?;
+        }
         if config.apply_initial_host_landlock {
             kernel
                 .apply_initial_host_jail()

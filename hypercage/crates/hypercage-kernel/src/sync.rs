@@ -579,6 +579,7 @@ impl SignalState {
                 si_code: sig.si_code,
                 si_pid: sig.si_pid,
                 si_uid: sig.si_uid,
+                si_status: 0,
             };
 
             mem.write_u64(frame_base, pretcode).map_err(|_| EFAULT)?;

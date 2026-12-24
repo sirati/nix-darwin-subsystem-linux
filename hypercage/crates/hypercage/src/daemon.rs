@@ -231,6 +231,10 @@ pub struct DaemonRunRequest {
     pub ro_binds: Vec<MountSpec>,
     pub no_net: bool,
     pub allow_vulkan_unsafe: bool,
+    pub allow_audio: bool,
+    pub allow_wayland: bool,
+    pub allow_dbus: bool,
+    pub drop_caps: bool,
     pub seccomp_vmm: bool,
     pub apply_initial_host_landlock: bool,
     pub ram_size: u64,
@@ -391,6 +395,10 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
     cfg.ro_binds = req.ro_binds;
     cfg.no_net = req.no_net;
     cfg.allow_vulkan_unsafe = req.allow_vulkan_unsafe;
+    cfg.allow_audio = req.allow_audio;
+    cfg.allow_wayland = req.allow_wayland;
+    cfg.allow_dbus = req.allow_dbus;
+    cfg.drop_caps = req.drop_caps;
     cfg.seccomp_vmm = req.seccomp_vmm;
     cfg.apply_initial_host_landlock = req.apply_initial_host_landlock;
     cfg.ram_size = req.ram_size;
@@ -610,6 +618,18 @@ fn encode_request(req: &DaemonRunRequest) -> Vec<u8> {
     if req.apply_initial_host_landlock {
         flags |= 1 << 5;
     }
+    if req.allow_audio {
+        flags |= 1 << 6;
+    }
+    if req.allow_wayland {
+        flags |= 1 << 7;
+    }
+    if req.allow_dbus {
+        flags |= 1 << 8;
+    }
+    if req.drop_caps {
+        flags |= 1 << 9;
+    }
     push_u32(&mut out, flags);
     push_u64(&mut out, req.ram_size);
     push_str(&mut out, &req.root_dir.to_string_lossy());
@@ -668,6 +688,10 @@ fn decode_request(buf: &[u8]) -> Result<DaemonRunRequest, String> {
         ro_binds,
         no_net: (flags & (1 << 2)) != 0,
         allow_vulkan_unsafe: (flags & (1 << 3)) != 0,
+        allow_audio: (flags & (1 << 6)) != 0,
+        allow_wayland: (flags & (1 << 7)) != 0,
+        allow_dbus: (flags & (1 << 8)) != 0,
+        drop_caps: (flags & (1 << 9)) != 0,
         seccomp_vmm: (flags & (1 << 4)) != 0,
         apply_initial_host_landlock: (flags & (1 << 5)) != 0,
         ram_size,

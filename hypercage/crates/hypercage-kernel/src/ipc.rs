@@ -2,12 +2,15 @@
 //! `pipe2`, `eventfd2`, `timerfd`, `signalfd4`, `socketpair(AF_UNIX)`, `inotify`, and `epoll`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::errno::{
-    EAGAIN, EBADF, EEXIST, EINVAL, ENOENT, EPIPE,
+    self, EAGAIN, EBADF, EEXIST, EINVAL, ENOENT, EPIPE,
 };
 use hypercage_abi::structs::{LinuxItimerspec, LinuxSignalfdSiginfo, LinuxTimespec};
 use hypercage_abi::syscall::{
@@ -22,6 +25,10 @@ const UNIX_SOCK_CAPACITY: usize = 65_536;
 
 // ============================================================================
 // 1. Pipe (`pipe` / `pipe2`)
+//    Backed by a real OS `UnixStream::pair()` so pipes work transparently across
+//    `fork()` + `execve()` shell pipelines (e.g. `echo ... | cat`) AND multi-threaded
+//    `poll`/`epoll`/`FIONREAD`, with automatic in-memory fallback when host
+//    `socketpair` is blocked by an already-installed `DenyNetwork` seccomp filter.
 // ============================================================================
 
 struct PipeState {
@@ -36,17 +43,93 @@ pub struct PipeCore {
     bus: Arc<EventBus>,
 }
 
-/// Read end of an in-sandbox pipe (reference-counted so `dup` and `Drop` track EOF/EPIPE).
-pub struct PipeReader {
-    core: Arc<PipeCore>,
+struct OsPipeReader {
+    stream: UnixStream,
+    peek_buf: Mutex<VecDeque<u8>>,
+    eof: AtomicBool,
+    bus: Arc<EventBus>,
 }
 
-/// Write end of an in-sandbox pipe.
+impl OsPipeReader {
+    fn probe_into_peek(&self) -> (usize, bool) {
+        let mut q = self.peek_buf.lock().unwrap();
+        if q.len() < 4096 && !self.eof.load(Ordering::Acquire) {
+            let mut tmp = [0u8; 4096];
+            match (&self.stream).read(&mut tmp) {
+                Ok(0) => {
+                    self.eof.store(true, Ordering::Release);
+                }
+                Ok(n) => {
+                    q.extend(&tmp[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    self.eof.store(true, Ordering::Release);
+                }
+            }
+        }
+        (q.len(), self.eof.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for OsPipeReader {
+    fn drop(&mut self) {
+        self.bus.notify();
+    }
+}
+
+struct OsPipeWriter {
+    stream: UnixStream,
+    bus: Arc<EventBus>,
+}
+
+impl Drop for OsPipeWriter {
+    fn drop(&mut self) {
+        self.bus.notify();
+    }
+}
+
+enum PipeReaderKind {
+    Os(Arc<OsPipeReader>),
+    InMem(Arc<PipeCore>),
+}
+
+enum PipeWriterKind {
+    Os(Arc<OsPipeWriter>),
+    InMem(Arc<PipeCore>),
+}
+
+/// Read end of a pipe (reference-counted across `dup` and OS-shared across `fork`).
+pub struct PipeReader {
+    kind: PipeReaderKind,
+}
+
+/// Write end of a pipe (reference-counted across `dup` and OS-shared across `fork`).
 pub struct PipeWriter {
-    core: Arc<PipeCore>,
+    kind: PipeWriterKind,
 }
 
 pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
+    if let Ok((r_sock, w_sock)) = UnixStream::pair() {
+        if r_sock.set_nonblocking(true).is_ok() && w_sock.set_nonblocking(true).is_ok() {
+            let reader = PipeReader {
+                kind: PipeReaderKind::Os(Arc::new(OsPipeReader {
+                    stream: r_sock,
+                    peek_buf: Mutex::new(VecDeque::new()),
+                    eof: AtomicBool::new(false),
+                    bus: Arc::clone(&bus),
+                })),
+            };
+            let writer = PipeWriter {
+                kind: PipeWriterKind::Os(Arc::new(OsPipeWriter {
+                    stream: w_sock,
+                    bus,
+                })),
+            };
+            return (reader, writer);
+        }
+    }
+
     let core = Arc::new(PipeCore {
         state: Mutex::new(PipeState {
             buf: VecDeque::with_capacity(4096),
@@ -58,17 +141,26 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
     });
     (
         PipeReader {
-            core: Arc::clone(&core),
+            kind: PipeReaderKind::InMem(Arc::clone(&core)),
         },
-        PipeWriter { core },
+        PipeWriter {
+            kind: PipeWriterKind::InMem(core),
+        },
     )
 }
 
 impl PipeReader {
     pub fn try_clone(&self) -> Self {
-        self.core.state.lock().unwrap().readers += 1;
-        Self {
-            core: Arc::clone(&self.core),
+        match &self.kind {
+            PipeReaderKind::Os(r) => Self {
+                kind: PipeReaderKind::Os(Arc::clone(r)),
+            },
+            PipeReaderKind::InMem(core) => {
+                core.state.lock().unwrap().readers += 1;
+                Self {
+                    kind: PipeReaderKind::InMem(Arc::clone(core)),
+                }
+            }
         }
     }
 
@@ -76,54 +168,135 @@ impl PipeReader {
         if out.is_empty() {
             return Ok(0);
         }
-        let mut st = self.core.state.lock().unwrap();
-        while st.buf.is_empty() {
-            if st.writers == 0 {
-                return Ok(0); // EOF
+        match &self.kind {
+            PipeReaderKind::Os(r) => {
+                let mut spins = 0u32;
+                loop {
+                    {
+                        let mut q = r.peek_buf.lock().unwrap();
+                        if !q.is_empty() {
+                            let n = out.len().min(q.len());
+                            for dst in &mut out[..n] {
+                                *dst = q.pop_front().unwrap();
+                            }
+                            drop(q);
+                            r.bus.notify();
+                            return Ok(n);
+                        }
+                    }
+                    if r.eof.load(Ordering::Acquire) {
+                        return Ok(0);
+                    }
+                    let gen = r.bus.snapshot();
+                    match (&r.stream).read(out) {
+                        Ok(0) => {
+                            r.eof.store(true, Ordering::Release);
+                            r.bus.notify();
+                            return Ok(0);
+                        }
+                        Ok(n) => {
+                            r.bus.notify();
+                            return Ok(n);
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            if nonblocking {
+                                return Err(EAGAIN);
+                            }
+                            if spins < 16 {
+                                spins += 1;
+                                std::thread::yield_now();
+                            } else {
+                                r.bus
+                                    .wait_until(gen, Some(Instant::now() + Duration::from_millis(1)));
+                            }
+                        }
+                        Err(e) => return Err(errno::from_io_error(&e)),
+                    }
+                }
             }
-            if nonblocking {
-                return Err(EAGAIN);
+            PipeReaderKind::InMem(core) => {
+                let mut st = core.state.lock().unwrap();
+                while st.buf.is_empty() {
+                    if st.writers == 0 {
+                        return Ok(0); // EOF
+                    }
+                    if nonblocking {
+                        return Err(EAGAIN);
+                    }
+                    st = core.cvar.wait(st).unwrap();
+                }
+                let n = out.len().min(st.buf.len());
+                for dst in &mut out[..n] {
+                    *dst = st.buf.pop_front().unwrap();
+                }
+                core.cvar.notify_all();
+                drop(st);
+                core.bus.notify();
+                Ok(n)
             }
-            st = self.core.cvar.wait(st).unwrap();
         }
-        let n = out.len().min(st.buf.len());
-        for dst in &mut out[..n] {
-            *dst = st.buf.pop_front().unwrap();
+    }
+
+    pub fn readable_bytes(&self) -> usize {
+        match &self.kind {
+            PipeReaderKind::Os(r) => r.probe_into_peek().0,
+            PipeReaderKind::InMem(core) => core.state.lock().unwrap().buf.len(),
         }
-        self.core.cvar.notify_all();
-        drop(st);
-        self.core.bus.notify();
-        Ok(n)
     }
 
     pub fn poll_readiness(&self) -> u32 {
-        let st = self.core.state.lock().unwrap();
-        let mut mask = 0u32;
-        if !st.buf.is_empty() {
-            mask |= POLLIN;
+        match &self.kind {
+            PipeReaderKind::Os(r) => {
+                let (len, eof) = r.probe_into_peek();
+                let mut mask = 0u32;
+                if len > 0 {
+                    mask |= POLLIN;
+                }
+                if eof {
+                    mask |= POLLHUP;
+                }
+                mask
+            }
+            PipeReaderKind::InMem(core) => {
+                let st = core.state.lock().unwrap();
+                let mut mask = 0u32;
+                if !st.buf.is_empty() {
+                    mask |= POLLIN;
+                }
+                if st.writers == 0 {
+                    mask |= POLLHUP;
+                }
+                mask
+            }
         }
-        if st.writers == 0 {
-            mask |= POLLHUP;
-        }
-        mask
     }
 }
 
 impl Drop for PipeReader {
     fn drop(&mut self) {
-        let mut st = self.core.state.lock().unwrap();
-        st.readers = st.readers.saturating_sub(1);
-        self.core.cvar.notify_all();
-        drop(st);
-        self.core.bus.notify();
+        if let PipeReaderKind::InMem(core) = &self.kind {
+            let mut st = core.state.lock().unwrap();
+            st.readers = st.readers.saturating_sub(1);
+            core.cvar.notify_all();
+            drop(st);
+            core.bus.notify();
+        }
     }
 }
 
 impl PipeWriter {
     pub fn try_clone(&self) -> Self {
-        self.core.state.lock().unwrap().writers += 1;
-        Self {
-            core: Arc::clone(&self.core),
+        match &self.kind {
+            PipeWriterKind::Os(w) => Self {
+                kind: PipeWriterKind::Os(Arc::clone(w)),
+            },
+            PipeWriterKind::InMem(core) => {
+                core.state.lock().unwrap().writers += 1;
+                Self {
+                    kind: PipeWriterKind::InMem(Arc::clone(core)),
+                }
+            }
         }
     }
 
@@ -131,47 +304,99 @@ impl PipeWriter {
         if data.is_empty() {
             return Ok(0);
         }
-        let mut st = self.core.state.lock().unwrap();
-        while st.buf.len() >= PIPE_CAPACITY {
-            if st.readers == 0 {
-                return Err(EPIPE);
+        match &self.kind {
+            PipeWriterKind::Os(w) => {
+                let mut spins = 0u32;
+                loop {
+                    let gen = w.bus.snapshot();
+                    match (&w.stream).write(data) {
+                        Ok(n) => {
+                            w.bus.notify();
+                            return Ok(n);
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == ErrorKind::BrokenPipe => return Err(EPIPE),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            if nonblocking {
+                                return Err(EAGAIN);
+                            }
+                            if spins < 16 {
+                                spins += 1;
+                                std::thread::yield_now();
+                            } else {
+                                w.bus
+                                    .wait_until(gen, Some(Instant::now() + Duration::from_millis(1)));
+                            }
+                        }
+                        Err(e) => return Err(errno::from_io_error(&e)),
+                    }
+                }
             }
-            if nonblocking {
-                return Err(EAGAIN);
+            PipeWriterKind::InMem(core) => {
+                let mut st = core.state.lock().unwrap();
+                while st.buf.len() >= PIPE_CAPACITY {
+                    if st.readers == 0 {
+                        return Err(EPIPE);
+                    }
+                    if nonblocking {
+                        return Err(EAGAIN);
+                    }
+                    st = core.cvar.wait(st).unwrap();
+                }
+                if st.readers == 0 {
+                    return Err(EPIPE);
+                }
+                let space = PIPE_CAPACITY - st.buf.len();
+                let n = data.len().min(space);
+                st.buf.extend(&data[..n]);
+                core.cvar.notify_all();
+                drop(st);
+                core.bus.notify();
+                Ok(n)
             }
-            st = self.core.cvar.wait(st).unwrap();
         }
-        if st.readers == 0 {
-            return Err(EPIPE);
-        }
-        let space = PIPE_CAPACITY - st.buf.len();
-        let n = data.len().min(space);
-        st.buf.extend(&data[..n]);
-        self.core.cvar.notify_all();
-        drop(st);
-        self.core.bus.notify();
-        Ok(n)
     }
 
     pub fn poll_readiness(&self) -> u32 {
-        let st = self.core.state.lock().unwrap();
-        let mut mask = 0u32;
-        if st.readers == 0 {
-            mask |= POLLERR;
-        } else if st.buf.len() < PIPE_CAPACITY {
-            mask |= POLLOUT;
+        match &self.kind {
+            PipeWriterKind::Os(w) => {
+                let mut b = [0u8; 1];
+                match (&w.stream).read(&mut b) {
+                    Ok(0) => POLLERR,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        POLLERR
+                    }
+                    _ => POLLOUT,
+                }
+            }
+            PipeWriterKind::InMem(core) => {
+                let st = core.state.lock().unwrap();
+                let mut mask = 0u32;
+                if st.readers == 0 {
+                    mask |= POLLERR;
+                } else if st.buf.len() < PIPE_CAPACITY {
+                    mask |= POLLOUT;
+                }
+                mask
+            }
         }
-        mask
     }
 }
 
 impl Drop for PipeWriter {
     fn drop(&mut self) {
-        let mut st = self.core.state.lock().unwrap();
-        st.writers = st.writers.saturating_sub(1);
-        self.core.cvar.notify_all();
-        drop(st);
-        self.core.bus.notify();
+        if let PipeWriterKind::InMem(core) = &self.kind {
+            let mut st = core.state.lock().unwrap();
+            st.writers = st.writers.saturating_sub(1);
+            core.cvar.notify_all();
+            drop(st);
+            core.bus.notify();
+        }
     }
 }
 
@@ -661,6 +886,14 @@ impl UnixSocketEnd {
             _ => return Err(EINVAL),
         }
         Ok(())
+    }
+
+    pub fn readable_bytes(&self) -> usize {
+        let rx = self.inner.rx.state.lock().unwrap();
+        match &rx.queue {
+            UnixQueue::Stream(q) => q.len(),
+            UnixQueue::Dgram(q) => q.front().map_or(0, Vec::len),
+        }
     }
 
     pub fn poll_readiness(&self) -> u32 {

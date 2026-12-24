@@ -236,6 +236,9 @@ def run_gtk_app(
             self._scope_badge = Gtk.Label(label=i18n.tr("hw.display_scope.session"))
             self._scope_badge.set_valign(Gtk.Align.CENTER)
 
+            self._host_power_badge = Gtk.Label(label=i18n.tr("hw.host_power.unavailable"))
+            self._host_power_badge.set_valign(Gtk.Align.CENTER)
+
             perm_btn = Gtk.Button(label=i18n.tr("hw.permissions.open"))
             perm_btn.set_valign(Gtk.Align.CENTER)
             perm_btn.connect("clicked", lambda _b: _launch_permissions_checklist())
@@ -280,6 +283,12 @@ def run_gtk_app(
                 )
                 self._scope_row.add_suffix(self._scope_badge)
                 session_grp.add(self._scope_row)
+                self._host_power_row = Adw.ActionRow(
+                    title=escape_pango_markup(i18n.tr("hw.host_power.title")),
+                    subtitle=escape_pango_markup(i18n.tr("hw.host_power.blocked_desc")),
+                )
+                self._host_power_row.add_suffix(self._host_power_badge)
+                session_grp.add(self._host_power_row)
                 session_grp.add(self._deco_row)
                 perm_row = Adw.ActionRow(
                     title=escape_pango_markup(i18n.tr("hw.permissions.title")),
@@ -341,6 +350,21 @@ def run_gtk_app(
                 self._scope_row.append(self._scope_badge)
                 self._scope_row._subtitle_label = scope_sub
 
+                self._host_power_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                self._host_power_row.set_margin_top(8)
+                self._host_power_row.set_margin_bottom(8)
+                self._host_power_row.set_margin_start(12)
+                self._host_power_row.set_margin_end(12)
+                hp_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                hp_txt.set_hexpand(True)
+                hp_txt.append(Gtk.Label(label=i18n.tr("hw.host_power.title"), xalign=0.0))
+                hp_sub = Gtk.Label(label=i18n.tr("hw.host_power.blocked_desc"), xalign=0.0)
+                hp_sub.add_css_class("dim-label")
+                hp_txt.append(hp_sub)
+                self._host_power_row.append(hp_txt)
+                self._host_power_row.append(self._host_power_badge)
+                self._host_power_row._subtitle_label = hp_sub
+
                 perm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
                 perm_row.set_margin_top(8)
                 perm_row.set_margin_bottom(8)
@@ -368,13 +392,24 @@ def run_gtk_app(
                 content.append(
                     _section(
                         i18n.tr("hw.section.session"),
-                        [self._scope_row, self._deco_row, perm_row],
+                        [self._scope_row, self._host_power_row, self._deco_row, perm_row],
                     )
                 )
                 scroller.set_child(content)
                 root.append(scroller)
                 root.append(self._status_label)
                 self._win.set_child(root)
+
+            self._win.connect("close-request", self._on_close_request)
+
+        def _on_close_request(self, _win: Any) -> bool:
+            if self._ns_timer_id:
+                GLib.source_remove(self._ns_timer_id)
+                self._ns_timer_id = 0
+            if self._kbd_timer_id:
+                GLib.source_remove(self._kbd_timer_id)
+                self._kbd_timer_id = 0
+            return False
 
         def _refresh_async(self) -> None:
             def worker() -> None:
@@ -385,7 +420,8 @@ def run_gtk_app(
                 except HardwareClientError as exc:
                     err = str(exc)
                 decos = client.get_macos_decorations()
-                GLib.idle_add(self._apply_snapshot, caps, decos, err)
+                host_power = client.get_host_power_policy()
+                GLib.idle_add(self._apply_snapshot, caps, decos, host_power, err)
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -393,6 +429,7 @@ def run_gtk_app(
             self,
             caps: HardwareCapabilities | None,
             decos: bool | None,
+            host_power: bool | None,
             err: str | None,
         ) -> bool:
             self._syncing = True
@@ -448,6 +485,16 @@ def run_gtk_app(
                 else:
                     self._scope_badge.set_text(i18n.tr("hw.display_scope.session"))
                     self._set_row_subtitle(self._scope_row, i18n.tr("hw.display_scope.session_desc"))
+
+                if host_power is True:
+                    self._host_power_badge.set_text(i18n.tr("hw.host_power.allowed"))
+                    self._set_row_subtitle(self._host_power_row, i18n.tr("hw.host_power.allowed_desc"))
+                elif host_power is False:
+                    self._host_power_badge.set_text(i18n.tr("hw.host_power.blocked"))
+                    self._set_row_subtitle(self._host_power_row, i18n.tr("hw.host_power.blocked_desc"))
+                else:
+                    self._host_power_badge.set_text(i18n.tr("hw.host_power.unavailable"))
+                    self._set_row_subtitle(self._host_power_row, i18n.tr("hw.host_power.blocked_desc"))
 
                 self._decorations = decos
                 self._deco_row.set_sensitive(decos is not None)

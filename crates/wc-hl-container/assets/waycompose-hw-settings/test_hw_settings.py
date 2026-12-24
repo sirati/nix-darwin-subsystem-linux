@@ -38,6 +38,7 @@ from dbus_client import (  # noqa: E402
     DbusCallSpec,
     HARDWARE_DISPLAY_IFACE,
     HARDWARE_PATH,
+    HARDWARE_POWER_IFACE,
     HARDWARE_SERVICE,
     HardwareClient,
     HardwareClientError,
@@ -236,6 +237,24 @@ class TestMockDbusClient(unittest.TestCase):
         client = HardwareClient(transport)
         self.assertIsNone(client.get_macos_decorations())
 
+    def test_host_power_policy_and_graceful_none(self) -> None:
+        transport = MockTransport({"GetPolicy": (True,)})
+        client = HardwareClient(transport)
+        self.assertTrue(client.get_host_power_policy())
+        spec, is_sys = transport.calls[0]
+        self.assertTrue(is_sys)
+        self.assertEqual(spec.service, HARDWARE_SERVICE)
+        self.assertEqual(spec.path, HARDWARE_PATH)
+        self.assertEqual(spec.interface, HARDWARE_POWER_IFACE)
+        self.assertEqual(spec.method, "GetPolicy")
+
+        transport_false = MockTransport({"GetPolicy": (False,)})
+        self.assertFalse(HardwareClient(transport_false).get_host_power_policy())
+
+        transport_err = MockTransport()
+        transport_err.fail_methods.add("GetPolicy")
+        self.assertIsNone(HardwareClient(transport_err).get_host_power_policy())
+
 
 class TestLocalizationAndPackagingMetadata(unittest.TestCase):
     def test_i18n_fallbacks_and_rtl(self) -> None:
@@ -269,11 +288,21 @@ class TestLocalizationAndPackagingMetadata(unittest.TestCase):
 
         prefs_js = (_THIS_DIR / "gnome-extension" / "prefs.js").read_text(encoding="utf-8")
         self.assertIn("org.waycompose.Hardware", prefs_js)
+        self.assertIn("org.waycompose.Hardware.Display", prefs_js)
+        self.assertIn("org.waycompose.Hardware.Power", prefs_js)
         self.assertIn("GetHardwareCapabilities", prefs_js)
+        self.assertIn("GetPolicy", prefs_js)
         self.assertIn("SetTrueTone", prefs_js)
         self.assertIn("SetNightShift", prefs_js)
         self.assertIn("SetAutoBrightness", prefs_js)
         self.assertIn("SetKeyboardBacklight", prefs_js)
+        self.assertIn("GetMacosDecorations", prefs_js)
+        self.assertIn("SetMacosDecorations", prefs_js)
+        self.assertIn("waycompose-macos-apps-manager", prefs_js)
+        self.assertIn("'--tab', 'permissions'", prefs_js)
+
+        gtk_src = (_THIS_DIR / "ui_gtk.py").read_text(encoding="utf-8")
+        self.assertIn('connect("close-request", self._on_close_request)', gtk_src)
 
     def test_pango_and_qt_escaping_for_section_titles(self) -> None:
         import xml.etree.ElementTree as ET

@@ -156,7 +156,7 @@ fn normalize_launch_args(raw_args: Vec<String>, cwd: Option<&Path>) -> Vec<Strin
 /// URIs (`mailto:`, `tel:`, `https:`, etc.) and absolute paths are passed via
 /// `-- <targets...>` so LaunchServices delivers them through `application:openURLs:`;
 /// legacy relative/opaque arguments continue using `--args`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(test)]
 fn build_macos_open_args(
     app_path: &str,
     session_id: Option<&str>,

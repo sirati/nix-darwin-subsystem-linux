@@ -2,30 +2,32 @@
 //! Rust-synthesized `/proc`/`/sys`/`/dev` overlay, and stacked virtual Landlock enforcement.
 
 use std::collections::BTreeMap;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use hypercage_abi::errno::{
-    self, EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOSPC, ENOSYS, ENOTDIR, EROFS,
-    ESPIPE, EXDEV,
+    self, EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTTY,
+    EROFS, ESPIPE, EXDEV,
 };
 use hypercage_abi::ratchet::FsPathRule;
 use hypercage_abi::structs::{LinuxItimerspec, LinuxStat};
 use hypercage_abi::syscall::{
-    AT_FDCWD, AT_REMOVEDIR, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD,
-    EPOLL_CTL_DEL, EPOLL_CTL_MOD, FD_CLOEXEC, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD,
-    F_SETFL, IN_CLOEXEC, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM,
-    IN_MOVED_TO, IN_NONBLOCK, LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE,
-    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_REG,
-    LANDLOCK_ACCESS_FS_MAKE_SYM, LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE,
-    LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
-    LANDLOCK_ACCESS_FS_WRITE_FILE, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL,
-    O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLIN, POLLOUT, SEEK_CUR, SEEK_END,
-    SEEK_SET, SFD_CLOEXEC, SFD_NONBLOCK, TFD_CLOEXEC, TFD_NONBLOCK,
+    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
+    EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, FD_CLOEXEC, F_DUPFD,
+    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, IN_CLOEXEC, IN_CLOSE_WRITE, IN_CREATE,
+    IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_NONBLOCK,
+    LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE,
+    LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_MAKE_SYM,
+    LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_REMOVE_DIR,
+    LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_PATH, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY, POLLIN, POLLOUT, R_OK, SEEK_CUR, SEEK_END, SEEK_SET, SFD_CLOEXEC,
+    SFD_NONBLOCK, TFD_CLOEXEC, TFD_NONBLOCK, W_OK, X_OK,
 };
 use hypercage_fuse::abi::{FuseSetattrIn, FATTR_SIZE, FUSE_ROOT_ID};
 use hypercage_fuse::{
@@ -34,6 +36,8 @@ use hypercage_fuse::{
 };
 use hypercage_net::VirtSockId;
 use hypercage_uring::{IoUringEngine, IoUringParams, UringBackend};
+
+use crate::caps::CapabilityPolicy;
 
 use crate::fuse_dev::{
     fuse_attr_to_linux_stat, parse_fuse_mount_fd, split_fuse_parent, FuseCharDevice,
@@ -345,6 +349,7 @@ pub(crate) struct JailedFsCore {
     fds: BTreeMap<i32, FdSlot>,
     next_fd: i32,
     landlock_domains: Vec<EnforcedLandlockDomain>,
+    capability_policy: CapabilityPolicy,
     stdio_mode: StdioMode,
     pub virt: VirtualFsState,
     fuse_broker: Option<Arc<FuseBroker>>,
@@ -352,9 +357,32 @@ pub(crate) struct JailedFsCore {
     rng_state: u64,
     pub captured_stdout: Vec<u8>,
     pub captured_stderr: Vec<u8>,
+    capture_stdout_file: Option<File>,
+    capture_stderr_file: Option<File>,
     event_bus: Arc<EventBus>,
     inotify_instances: Vec<Weak<InotifyInstance>>,
     inotify_cookie: u32,
+}
+
+fn open_anonymous_capture_file(tag: &str) -> Option<File> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "hypercage_cap_{}_{}_{}",
+        std::process::id(),
+        tag,
+        n
+    ));
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    if std::fs::remove_file(&path).is_err() {
+        return None;
+    }
+    Some(file)
 }
 
 impl JailedFsCore {
@@ -408,6 +436,7 @@ impl JailedFsCore {
             fds,
             next_fd: 3,
             landlock_domains: Vec::new(),
+            capability_policy: CapabilityPolicy::transparent_default(),
             stdio_mode,
             virt: VirtualFsState::default(),
             fuse_broker: None,
@@ -415,10 +444,47 @@ impl JailedFsCore {
             rng_state: seed ^ 0xD1B5_4A32_D192_ED03,
             captured_stdout: Vec::new(),
             captured_stderr: Vec::new(),
+            capture_stdout_file: None,
+            capture_stderr_file: None,
             event_bus: EventBus::new(),
             inotify_instances: Vec::new(),
             inotify_cookie: 1,
         })
+    }
+
+    /// Upgrade in-memory `StdioMode::Capture` buffers to shared unlinked OS files
+    /// lazily right before `fork()` so non-forking one-shot/daemon runs pay zero
+    /// filesystem overhead while forked shell pipelines capture all child output.
+    pub fn prepare_capture_for_fork(&mut self) {
+        if self.stdio_mode != StdioMode::Capture {
+            return;
+        }
+        if self.capture_stdout_file.is_none() {
+            if let Some(f) = open_anonymous_capture_file("out") {
+                if !self.captured_stdout.is_empty() {
+                    let _ = (&f).write_all(&self.captured_stdout);
+                    self.captured_stdout.clear();
+                }
+                self.capture_stdout_file = Some(f);
+            }
+        }
+        if self.capture_stderr_file.is_none() {
+            if let Some(f) = open_anonymous_capture_file("err") {
+                if !self.captured_stderr.is_empty() {
+                    let _ = (&f).write_all(&self.captured_stderr);
+                    self.captured_stderr.clear();
+                }
+                self.capture_stderr_file = Some(f);
+            }
+        }
+    }
+
+    pub fn set_capability_policy(&mut self, policy: CapabilityPolicy) {
+        self.capability_policy = policy;
+    }
+
+    pub fn capability_policy(&self) -> &CapabilityPolicy {
+        &self.capability_policy
     }
 
     pub fn event_bus(&self) -> Arc<EventBus> {
@@ -592,6 +658,9 @@ impl JailedFsCore {
         vpath: &Path,
         nofollow_leaf: bool,
     ) -> Result<(PathBuf, PathBuf, bool), i32> {
+        // Enforce capability-gated host portal policy before any path access.
+        self.capability_policy.check_path(vpath)?;
+
         // Check RO bind mounts (longest prefix match).
         let mut best_bind: Option<&MountSpec> = None;
         for bind in &self.ro_binds {
@@ -620,6 +689,17 @@ impl JailedFsCore {
         } else {
             jail_host_base.join(rel)
         };
+
+        // If a portal path was explicitly granted by CapabilityPolicy in jailed mode
+        // and does not exist inside the jail root, forward to the matching host portal path.
+        if !candidate.exists()
+            && self.capability_policy.enforce_portals
+            && self.capability_policy.classify_portal_path(vpath).is_some()
+            && self.root_dir != Path::new("/")
+            && vpath.exists()
+        {
+            return Ok((vpath.to_path_buf(), vpath.to_path_buf(), true));
+        }
 
         if nofollow_leaf {
             if let Some(parent) = candidate.parent() {
@@ -1287,9 +1367,31 @@ impl JailedFsCore {
                 let slot = self.fds.get_mut(&fd).ok_or(EBADF)?;
                 let acc = slot.status_flags & O_ACCMODE;
                 slot.status_flags = acc | ((arg as i32) & !O_ACCMODE);
+                if let FdEntry::VirtSocket { nonblocking, .. } = &mut slot.entry {
+                    *nonblocking = (slot.status_flags & O_NONBLOCK) != 0;
+                }
                 Ok(0)
             }
             _ => Ok(0),
+        }
+    }
+
+    pub fn fionread(&self, fd: i32) -> Result<i32, i32> {
+        let slot = self.fds.get(&fd).ok_or(EBADF)?;
+        match &slot.entry {
+            FdEntry::PipeRead(r) => Ok(r.readable_bytes().min(i32::MAX as usize) as i32),
+            FdEntry::UnixSocket(u) => Ok(u.readable_bytes().min(i32::MAX as usize) as i32),
+            FdEntry::RegularFile { file, .. } => {
+                let mut f = &**file;
+                let pos = f.stream_position().unwrap_or(0);
+                let len = file.metadata().map(|m| m.len()).unwrap_or(pos);
+                Ok(len.saturating_sub(pos).min(i32::MAX as u64) as i32)
+            }
+            FdEntry::VirtualReadOnly { content, cursor, .. } => {
+                Ok(content.len().saturating_sub(*cursor).min(i32::MAX as usize) as i32)
+            }
+            FdEntry::Stdin | FdEntry::VirtualDevNull => Ok(0),
+            _ => Err(ENOTTY),
         }
     }
 
@@ -1436,27 +1538,40 @@ impl JailedFsCore {
 
         let stdio_mode = self.stdio_mode;
         let mut modified_path: Option<PathBuf> = None;
-        let res = match &mut self.fds.get_mut(&fd).ok_or(EBADF)?.entry {
-            FdEntry::Stdout => match stdio_mode {
+        let slot_kind = self.fds.get(&fd).ok_or(EBADF)?;
+        if matches!(slot_kind.entry, FdEntry::Stdout) {
+            return match stdio_mode {
                 StdioMode::InheritHost => {
                     let mut out = io::stdout().lock();
                     out.write(data).map_err(|e| errno::from_io_error(&e))
                 }
                 StdioMode::Capture => {
-                    self.captured_stdout.extend_from_slice(data);
-                    Ok(data.len())
+                    if let Some(ref f) = self.capture_stdout_file {
+                        (&*f).write(data).map_err(|e| errno::from_io_error(&e))
+                    } else {
+                        self.captured_stdout.extend_from_slice(data);
+                        Ok(data.len())
+                    }
                 }
-            },
-            FdEntry::Stderr => match stdio_mode {
+            };
+        }
+        if matches!(slot_kind.entry, FdEntry::Stderr) {
+            return match stdio_mode {
                 StdioMode::InheritHost => {
                     let mut err = io::stderr().lock();
                     err.write(data).map_err(|e| errno::from_io_error(&e))
                 }
                 StdioMode::Capture => {
-                    self.captured_stderr.extend_from_slice(data);
-                    Ok(data.len())
+                    if let Some(ref f) = self.capture_stderr_file {
+                        (&*f).write(data).map_err(|e| errno::from_io_error(&e))
+                    } else {
+                        self.captured_stderr.extend_from_slice(data);
+                        Ok(data.len())
+                    }
                 }
-            },
+            };
+        }
+        let res = match &mut self.fds.get_mut(&fd).ok_or(EBADF)?.entry {
             FdEntry::RegularFile {
                 file,
                 virtual_path,
@@ -1842,6 +1957,7 @@ impl JailedFsCore {
 
     pub fn chdir(&mut self, raw_path: &str, proc_snap: &ProcSnapshot) -> Result<(), i32> {
         let vpath = self.normalize_at(AT_FDCWD, raw_path)?;
+        self.capability_policy.check_path(&vpath)?;
         if let Some(VirtualTarget::Directory(_)) = lookup_virtual_path(&vpath, proc_snap, &self.virt)
         {
             self.cwd = vpath;
@@ -1865,6 +1981,202 @@ impl JailedFsCore {
         }
         self.cwd = vpath;
         Ok(())
+    }
+
+    pub fn fchdir(&mut self, fd: i32) -> Result<(), i32> {
+        let vpath = match self.fds.get(&fd).map(|s| &s.entry) {
+            Some(FdEntry::Directory { virtual_path, .. })
+            | Some(FdEntry::VirtualDirectory { virtual_path, .. })
+            | Some(FdEntry::FuseDirectory { virtual_path, .. }) => virtual_path.clone(),
+            Some(FdEntry::PathOnly {
+                virtual_path,
+                host_path,
+            }) => {
+                let meta = std::fs::metadata(host_path).map_err(|e| errno::from_io_error(&e))?;
+                if !meta.is_dir() {
+                    return Err(ENOTDIR);
+                }
+                virtual_path.clone()
+            }
+            Some(_) => return Err(ENOTDIR),
+            None => return Err(EBADF),
+        };
+        self.cwd = vpath;
+        Ok(())
+    }
+
+    pub fn access(
+        &self,
+        dirfd: i32,
+        raw_path: &str,
+        mode: i32,
+        proc_snap: &ProcSnapshot,
+    ) -> Result<(), i32> {
+        if (mode & !(R_OK | W_OK | X_OK)) != 0 {
+            return Err(EINVAL);
+        }
+        let vpath = self.normalize_at(dirfd, raw_path)?;
+        self.capability_policy.check_path(&vpath)?;
+        let st = self.stat_path_ex(dirfd, raw_path, false, proc_snap)?;
+        if mode == 0 {
+            return Ok(());
+        }
+        let mut req_ll = 0u64;
+        if (mode & R_OK) != 0 {
+            req_ll |= LANDLOCK_ACCESS_FS_READ_FILE;
+        }
+        if (mode & W_OK) != 0 {
+            req_ll |= LANDLOCK_ACCESS_FS_WRITE_FILE;
+            if let Ok((_, _, writable)) = self.resolve_vpath(&vpath, false) {
+                if !writable {
+                    return Err(EROFS);
+                }
+            }
+        }
+        if (mode & X_OK) != 0 {
+            req_ll |= LANDLOCK_ACCESS_FS_EXECUTE;
+            let file_type = st.st_mode & 0o170000;
+            if file_type != 0o040000 && (st.st_mode & 0o111) == 0 {
+                return Err(EACCES);
+            }
+        }
+        if req_ll != 0 {
+            self.check_landlock(&vpath, req_ll)?;
+        }
+        Ok(())
+    }
+
+    pub fn fchmod(&mut self, fd: i32, mode: u32) -> Result<(), i32> {
+        let (vpath, host_path) = match self.fds.get(&fd).map(|s| &s.entry) {
+            Some(FdEntry::RegularFile {
+                virtual_path,
+                host_path,
+                writable,
+                ..
+            }) => {
+                if !*writable {
+                    // On Linux fchmod works on O_RDONLY fds if mount is writable; check mount.
+                    let (_, _, mount_w) = self.resolve_vpath(virtual_path, false)?;
+                    if !mount_w {
+                        return Err(EROFS);
+                    }
+                }
+                (virtual_path.clone(), host_path.clone())
+            }
+            Some(FdEntry::Directory {
+                virtual_path,
+                host_path,
+                ..
+            }) => {
+                let (_, _, mount_w) = self.resolve_vpath(virtual_path, false)?;
+                if !mount_w {
+                    return Err(EROFS);
+                }
+                (virtual_path.clone(), host_path.clone())
+            }
+            Some(_) => return Err(EINVAL),
+            None => return Err(EBADF),
+        };
+        self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_WRITE_FILE)?;
+        std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(mode & 0o7777))
+            .map_err(|e| errno::from_io_error(&e))
+    }
+
+    pub fn fchmodat(
+        &mut self,
+        dirfd: i32,
+        raw_path: &str,
+        mode: u32,
+        flags: i32,
+    ) -> Result<(), i32> {
+        let nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
+        let vpath = self.normalize_at(dirfd, raw_path)?;
+        self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_WRITE_FILE)?;
+        let (_vpath, host_path, writable) = self.resolve_vpath(&vpath, nofollow)?;
+        if !writable {
+            return Err(EROFS);
+        }
+        std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(mode & 0o7777))
+            .map_err(|e| errno::from_io_error(&e))
+    }
+
+    pub fn truncate_path(&mut self, dirfd: i32, raw_path: &str, length: u64) -> Result<(), i32> {
+        let vpath = self.normalize_at(dirfd, raw_path)?;
+        self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_TRUNCATE)?;
+        let (_vpath, host_path, writable) = self.resolve_vpath(&vpath, false)?;
+        if !writable {
+            return Err(EROFS);
+        }
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&host_path)
+            .map_err(|e| errno::from_io_error(&e))?;
+        f.set_len(length).map_err(|e| errno::from_io_error(&e))
+    }
+
+    pub fn utimensat(
+        &mut self,
+        dirfd: i32,
+        raw_path: Option<&str>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        nofollow: bool,
+    ) -> Result<(), i32> {
+        let mut times = FileTimes::new();
+        if let Some(a) = atime {
+            times = times.set_accessed(a);
+        }
+        if let Some(m) = mtime {
+            times = times.set_modified(m);
+        }
+        if let Some(path) = raw_path {
+            let vpath = self.normalize_at(dirfd, path)?;
+            self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_WRITE_FILE)?;
+            let (_vpath, host_path, writable) = self.resolve_vpath(&vpath, nofollow)?;
+            if !writable {
+                return Err(EROFS);
+            }
+            let f = OpenOptions::new()
+                .write(true)
+                .open(&host_path)
+                .or_else(|_| OpenOptions::new().read(true).open(&host_path))
+                .map_err(|e| errno::from_io_error(&e))?;
+            f.set_times(times).map_err(|e| errno::from_io_error(&e))
+        } else {
+            let (vpath, file_opt, host_path) = match self.fds.get(&dirfd).map(|s| &s.entry) {
+                Some(FdEntry::RegularFile {
+                    file,
+                    virtual_path,
+                    host_path,
+                    ..
+                }) => (virtual_path.clone(), Some(Arc::clone(file)), host_path.clone()),
+                Some(FdEntry::Directory {
+                    virtual_path,
+                    host_path,
+                    ..
+                }) => (virtual_path.clone(), None, host_path.clone()),
+                Some(_) => return Err(EINVAL),
+                None => return Err(EBADF),
+            };
+            self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_WRITE_FILE)?;
+            let (_, _, writable) = self.resolve_vpath(&vpath, false)?;
+            if !writable {
+                return Err(EROFS);
+            }
+            if let Some(file) = file_opt {
+                file.set_times(times).map_err(|e| errno::from_io_error(&e))
+            } else {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .open(&host_path)
+                    .map_err(|e| errno::from_io_error(&e))?;
+                f.set_times(times).map_err(|e| errno::from_io_error(&e))
+            }
+        }
+    }
+
+    pub fn is_unix_socket(&self, fd: i32) -> bool {
+        matches!(self.fds.get(&fd).map(|s| &s.entry), Some(FdEntry::UnixSocket(_)))
     }
 
     /// Narrow the virtual root to `subpath` inside the current jail and return
@@ -2791,12 +3103,42 @@ impl JailedFs {
         self.inner.lock().unwrap().flush_stdio();
     }
 
+    pub fn set_capability_policy(&mut self, policy: CapabilityPolicy) {
+        self.inner.lock().unwrap().set_capability_policy(policy);
+    }
+
+    pub fn capability_policy(&self) -> CapabilityPolicy {
+        self.inner.lock().unwrap().capability_policy().clone()
+    }
+
+    pub fn prepare_capture_for_fork(&mut self) {
+        self.inner.lock().unwrap().prepare_capture_for_fork();
+    }
+
     pub fn take_captured_stdout(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.inner.lock().unwrap().captured_stdout)
+        let mut g = self.inner.lock().unwrap();
+        if let Some(ref f) = g.capture_stdout_file {
+            let mut buf = Vec::new();
+            let _ = (&*f).seek(SeekFrom::Start(0));
+            let _ = (&*f).read_to_end(&mut buf);
+            let _ = f.set_len(0);
+            buf
+        } else {
+            std::mem::take(&mut g.captured_stdout)
+        }
     }
 
     pub fn take_captured_stderr(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.inner.lock().unwrap().captured_stderr)
+        let mut g = self.inner.lock().unwrap();
+        if let Some(ref f) = g.capture_stderr_file {
+            let mut buf = Vec::new();
+            let _ = (&*f).seek(SeekFrom::Start(0));
+            let _ = (&*f).read_to_end(&mut buf);
+            let _ = f.set_len(0);
+            buf
+        } else {
+            std::mem::take(&mut g.captured_stderr)
+        }
     }
 
     pub fn shutdown_all_io_urings(&self) {
@@ -2914,6 +3256,14 @@ impl JailedFs {
 
     pub fn fcntl(&mut self, fd: i32, cmd: u64, arg: u64) -> Result<i64, i32> {
         self.inner.lock().unwrap().fcntl(fd, cmd, arg)
+    }
+
+    pub fn fionread(&self, fd: i32) -> Result<i32, i32> {
+        self.inner.lock().unwrap().fionread(fd)
+    }
+
+    pub fn is_unix_socket(&self, fd: i32) -> bool {
+        self.inner.lock().unwrap().is_unix_socket(fd)
     }
 
     pub fn set_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), i32> {
@@ -3140,6 +3490,61 @@ impl JailedFs {
 
     pub fn chdir(&mut self, raw_path: &str, proc_snap: &ProcSnapshot) -> Result<(), i32> {
         self.inner.lock().unwrap().chdir(raw_path, proc_snap)
+    }
+
+    pub fn fchdir(&mut self, fd: i32) -> Result<(), i32> {
+        self.inner.lock().unwrap().fchdir(fd)
+    }
+
+    pub fn access(
+        &self,
+        dirfd: i32,
+        raw_path: &str,
+        mode: i32,
+        proc_snap: &ProcSnapshot,
+    ) -> Result<(), i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .access(dirfd, raw_path, mode, proc_snap)
+    }
+
+    pub fn fchmod(&mut self, fd: i32, mode: u32) -> Result<(), i32> {
+        self.inner.lock().unwrap().fchmod(fd, mode)
+    }
+
+    pub fn fchmodat(
+        &mut self,
+        dirfd: i32,
+        raw_path: &str,
+        mode: u32,
+        flags: i32,
+    ) -> Result<(), i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .fchmodat(dirfd, raw_path, mode, flags)
+    }
+
+    pub fn truncate_path(&mut self, dirfd: i32, raw_path: &str, length: u64) -> Result<(), i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .truncate_path(dirfd, raw_path, length)
+    }
+
+    pub fn utimensat(
+        &mut self,
+        dirfd: i32,
+        raw_path: Option<&str>,
+        atime: Option<SystemTime>,
+        mtime: Option<SystemTime>,
+        nofollow: bool,
+    ) -> Result<(), i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .utimensat(dirfd, raw_path, atime, mtime, nofollow)
     }
 
     pub fn chroot(&mut self, raw_path: &str) -> Result<FsPathRule, i32> {

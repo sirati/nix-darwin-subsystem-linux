@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! HyperCage CLI:
-//! `hypercage run [--daemon] [--socket <path>] [--root <dir>] [--ro-root] [--ro-bind <host:guest>] [--no-net] [--allow-vulkan-unsafe] [--seccomp-vmm] [--ram-mb <N>] [--stats] -- <elf-binary> [args...]`
+//! `hypercage run [--daemon] [--socket <path>] [--root <dir> | --sandbox <dir>] [--ro-root] [--ro-bind <host:guest>] [--no-net] [--drop-caps] [--allow-vulkan-unsafe] [--allow-audio] [--allow-wayland] [--allow-dbus] [--seccomp-vmm] [--ram-mb <N>] [--stats] -- <elf-binary> [args...]`
 //! `hypercage daemon [--socket <path>] [--pool-size <N>] [--ram-mb <N>]`
 
 use std::io::Write;
@@ -24,10 +24,15 @@ Run options:
   --daemon                Execute via running `hypercage daemon` warm-VM pool (<1 ms one-shot)
   --socket <path>         Unix socket path for `--daemon` (default: $XDG_RUNTIME_DIR/hypercaged.sock)
   --root <dir>            Jail sandbox / to host directory (default: transparent host / with safe-Rust syscall interpretation)
+  --sandbox <dir>         Strict sandbox rooted at <dir> (default-deny host portals, --drop-caps, and initial host Landlock)
   --ro-root               Mount sandbox / read-only
   --ro-bind <host:guest>  Add a read-only bind mount (repeatable)
   --no-net                Deny networking syscalls (enabled by default)
-  --allow-vulkan-unsafe   Opt-in non-security-boundary Vulkan forwarding (default: disabled; NOT a security boundary)
+  --drop-caps             Drop PR_SET_NO_NEW_PRIVS + all capabilities on guest and outer host VMM before entry
+  --allow-vulkan-unsafe   Opt-in non-security-boundary Vulkan forwarding (/dev/dri/renderD* + Vulkan sockets; NOT a security boundary)
+  --allow-audio           Grant PipeWire (pipewire-0) and PulseAudio (pulse/native) runtime socket paths
+  --allow-wayland         Grant $WAYLAND_DISPLAY runtime socket path
+  --allow-dbus            Grant $DBUS_SESSION_BUS_ADDRESS and /run/dbus/system_bus_socket paths
   --seccomp-vmm           Lock outer host VMM process to its minimal seccomp-bpf allowlist
   --landlock-root         Apply initial host Landlock confinement to --root before guest entry
   --ram-mb <N>            Guest RAM size in MiB (default: 64)
@@ -126,7 +131,11 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     let mut root_writable = true;
     let mut ro_binds: Vec<MountSpec> = Vec::new();
     let mut no_net = true;
+    let mut drop_caps = false;
     let mut allow_vulkan_unsafe = false;
+    let mut allow_audio = false;
+    let mut allow_wayland = false;
+    let mut allow_dbus = false;
     let mut seccomp_vmm = false;
     let mut landlock_root = false;
     let mut ram_mb: u64 = 64;
@@ -159,6 +168,16 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                 }
                 root_dir = Some(PathBuf::from(&args[i]));
             }
+            "--sandbox" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("hypercage: --sandbox requires a path");
+                    return ExitCode::from(2);
+                }
+                root_dir = Some(PathBuf::from(&args[i]));
+                landlock_root = true;
+                drop_caps = true;
+            }
             "--ro-root" => root_writable = false,
             "--ro-bind" => {
                 i += 1;
@@ -176,7 +195,11 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                 });
             }
             "--no-net" => no_net = true,
+            "--drop-caps" => drop_caps = true,
             "--allow-vulkan-unsafe" => allow_vulkan_unsafe = true,
+            "--allow-audio" => allow_audio = true,
+            "--allow-wayland" => allow_wayland = true,
+            "--allow-dbus" => allow_dbus = true,
             "--seccomp-vmm" => seccomp_vmm = true,
             "--landlock-root" => landlock_root = true,
             "--ram-mb" => {
@@ -233,6 +256,12 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
         vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/".to_string()]
     };
 
+    if allow_vulkan_unsafe {
+        eprintln!(
+            "[hypercage] WARNING: --allow-vulkan-unsafe enabled; Vulkan/GPU passthrough is NOT a security boundary"
+        );
+    }
+
     if use_daemon {
         let sock = socket_path.unwrap_or_else(default_daemon_socket_path);
         let req = DaemonRunRequest {
@@ -243,6 +272,10 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             ro_binds,
             no_net,
             allow_vulkan_unsafe,
+            allow_audio,
+            allow_wayland,
+            allow_dbus,
+            drop_caps,
             seccomp_vmm,
             apply_initial_host_landlock: landlock_root,
             ram_size: ram_mb * 1024 * 1024,
@@ -296,7 +329,11 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     cfg.root_writable = root_writable;
     cfg.ro_binds = ro_binds;
     cfg.no_net = no_net;
+    cfg.drop_caps = drop_caps;
     cfg.allow_vulkan_unsafe = allow_vulkan_unsafe;
+    cfg.allow_audio = allow_audio;
+    cfg.allow_wayland = allow_wayland;
+    cfg.allow_dbus = allow_dbus;
     cfg.seccomp_vmm = seccomp_vmm;
     cfg.apply_initial_host_landlock = landlock_root;
     cfg.ram_size = ram_mb * 1024 * 1024;
@@ -312,8 +349,12 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                     "jailed"
                 };
                 eprintln!(
-                    "[hypercage] exit_code={} mode={mode} allow_vulkan_unsafe={}",
-                    report.exit_code, report.allow_vulkan_unsafe
+                    "[hypercage] exit_code={} mode={mode} allow_vulkan_unsafe={} allow_audio={} allow_wayland={} allow_dbus={}",
+                    report.exit_code,
+                    report.allow_vulkan_unsafe,
+                    allow_audio,
+                    allow_wayland,
+                    allow_dbus
                 );
                 eprintln!(
                     "[hypercage] vm_setup={:.3} ms  exec={:.3} ms  syscalls={}  denied={}",

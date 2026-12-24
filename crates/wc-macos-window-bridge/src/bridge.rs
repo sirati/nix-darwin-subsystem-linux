@@ -5181,27 +5181,27 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     {
                         win.crop_top = info.crop_top;
                     }
-                    if was_launched || is_print_dialog {
-                        if !self.is_macos_permission_or_settings_active() {
-                            if !will_use_hole && self.is_window_staged(wid) {
-                                // Newly launched ZeroCopyScreenCapture window is already moved
-                                // onto the hidden virtual stage and capturing. Return macOS
-                                // frontmost activation to the host compositor face if the new app
-                                // stole focus on top of KDE/GNOME, and activate its KWin proxy
-                                // immediately so the user never has to click back-and-forth.
-                                if self.mac_backend.frontmost_app_pid() == Some(pid) {
-                                    let _ = self
-                                        .mac_backend
-                                        .activate_compositor_face(&self.desktop_target);
-                                }
-                                if let Some(app_id) =
-                                    self.windows.get(&wid).map(|w| w.app_id.clone())
-                                {
-                                    self.enqueue_wm_activation(app_id);
-                                }
-                            } else {
-                                let _ = self.mac_backend.raise_and_focus(wid, pid);
+                    if (was_launched || is_print_dialog)
+                        && !self.is_macos_permission_or_settings_active()
+                    {
+                        if !will_use_hole && self.is_window_staged(wid) {
+                            // Newly launched ZeroCopyScreenCapture window is already moved
+                            // onto the hidden virtual stage and capturing. Return macOS
+                            // frontmost activation to the host compositor face if the new app
+                            // stole focus on top of KDE/GNOME, and activate its KWin proxy
+                            // immediately so the user never has to click back-and-forth.
+                            if self.mac_backend.frontmost_app_pid() == Some(pid) {
+                                let _ = self
+                                    .mac_backend
+                                    .activate_compositor_face(&self.desktop_target);
                             }
+                            if let Some(app_id) =
+                                self.windows.get(&wid).map(|w| w.app_id.clone())
+                            {
+                                self.enqueue_wm_activation(app_id);
+                            }
+                        } else {
+                            let _ = self.mac_backend.raise_and_focus(wid, pid);
                         }
                     }
                 }

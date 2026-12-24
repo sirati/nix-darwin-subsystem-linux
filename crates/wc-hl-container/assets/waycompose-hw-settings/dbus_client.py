@@ -22,6 +22,7 @@ from core import HardwareCapabilities, clamp_unit, parse_capabilities_json
 HARDWARE_SERVICE = "org.waycompose.Hardware"
 HARDWARE_PATH = "/org/waycompose/Hardware"
 HARDWARE_DISPLAY_IFACE = "org.waycompose.Hardware.Display"
+HARDWARE_POWER_IFACE = "org.waycompose.Hardware.Power"
 
 BRIDGE_SERVICE = "org.waycompose.MacWindowBridge"
 BRIDGE_PATH = "/org/waycompose/MacWindowBridge"
@@ -113,6 +114,18 @@ def spec_set_keyboard_backlight(level: float) -> DbusCallSpec:
         signature="d",
         args=(clamp_unit(level),),
         reply_signature="d",
+    )
+
+
+def spec_get_host_power_policy() -> DbusCallSpec:
+    return DbusCallSpec(
+        service=HARDWARE_SERVICE,
+        path=HARDWARE_PATH,
+        interface=HARDWARE_POWER_IFACE,
+        method="GetPolicy",
+        signature="",
+        args=(),
+        reply_signature="b",
     )
 
 
@@ -289,6 +302,17 @@ class HardwareClient:
     def set_keyboard_backlight(self, level: float) -> float:
         (effective,) = self._transport.call(spec_set_keyboard_backlight(level), system_bus=True)
         return clamp_unit(effective)
+
+    def get_host_power_policy(self) -> bool | None:
+        try:
+            (allowed,) = self._transport.call(
+                spec_get_host_power_policy(),
+                system_bus=True,
+                timeout_ms=1500,
+            )
+            return bool(allowed)
+        except HardwareClientError:
+            return None
 
     def get_macos_decorations(self) -> bool | None:
         try:
