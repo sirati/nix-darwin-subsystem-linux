@@ -240,6 +240,8 @@ pub struct LinuxSigInfo {
     pub si_pid: i32,
     pub si_uid: u32,
     pub si_status: i32,
+    /// Faulting address (`_sifields._sigfault.si_addr`, bytes 16..24) for `SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`.
+    pub si_addr: Option<u64>,
 }
 
 impl LinuxSigInfo {
@@ -251,9 +253,13 @@ impl LinuxSigInfo {
         out[4..8].copy_from_slice(&self.si_errno.to_le_bytes());
         out[8..12].copy_from_slice(&self.si_code.to_le_bytes());
         // 12..16: x86_64 padding before _sifields union
-        out[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
-        out[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
-        out[24..28].copy_from_slice(&self.si_status.to_le_bytes());
+        if let Some(addr) = self.si_addr {
+            out[16..24].copy_from_slice(&addr.to_le_bytes());
+        } else {
+            out[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
+            out[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
+            out[24..28].copy_from_slice(&self.si_status.to_le_bytes());
+        }
         out
     }
 }
@@ -286,7 +292,10 @@ impl LinuxSignalfdSiginfo {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LinuxUcontextX86_64 {
     pub regs: GuestRegs,
+    pub err: u64,
+    pub trapno: u64,
     pub oldmask: u64,
+    pub cr2: u64,
 }
 
 impl LinuxUcontextX86_64 {
@@ -317,8 +326,11 @@ impl LinuxUcontextX86_64 {
         // cs=0x2b, gs=0, fs=0, ss=0x23
         b[184..186].copy_from_slice(&0x002Bu16.to_le_bytes());
         b[190..192].copy_from_slice(&0x0023u16.to_le_bytes());
-        // oldmask at 208..216
+        // err (192..200), trapno (200..208), oldmask (208..216), cr2 (216..224)
+        b[192..200].copy_from_slice(&self.err.to_le_bytes());
+        b[200..208].copy_from_slice(&self.trapno.to_le_bytes());
         b[208..216].copy_from_slice(&self.oldmask.to_le_bytes());
+        b[216..224].copy_from_slice(&self.cr2.to_le_bytes());
         // uc_sigmask at 296..304
         b[296..304].copy_from_slice(&self.oldmask.to_le_bytes());
         b
@@ -346,8 +358,13 @@ impl LinuxUcontextX86_64 {
             rip: u64_at(168),
             rflags: u64_at(176),
         };
-        let oldmask = u64_at(296);
-        Self { regs, oldmask }
+        Self {
+            regs,
+            err: u64_at(192),
+            trapno: u64_at(200),
+            oldmask: u64_at(296),
+            cr2: u64_at(216),
+        }
     }
 }
 

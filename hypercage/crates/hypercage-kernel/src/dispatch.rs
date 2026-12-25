@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::errno::{
-    self, EACCES, EAFNOSUPPORT, EBADF, EFAULT, EINTR, EINVAL, ENOSYS, ENOTTY, EPERM, ERANGE, ESRCH,
+    self, EACCES, EAFNOSUPPORT, EBADF, EFAULT, EINTR, EINVAL, ENOMEM, ENOSYS, ENOTTY, EPERM, EPIPE,
+    ERANGE, ESRCH,
 };
 use hypercage_abi::memory::GuestMemory;
 use hypercage_abi::ratchet::{OuterSeccompTightening, PrivilegeRatchet};
 use hypercage_abi::structs::{
     CapUserData, CapUserHeader, GuestRegs, LandlockPathBeneathAttr, LandlockRulesetAttr,
     LinuxEpollEvent, LinuxFlock, LinuxIovec, LinuxItimerspec, LinuxMsghdr, LinuxPollFd,
-    LinuxRlimit, LinuxSigAction, LinuxStatfs, LinuxSysinfo, LinuxTimespec, LinuxUtsname,
+    LinuxRlimit, LinuxSigAction, LinuxSysinfo, LinuxTimespec, LinuxUtsname,
 };
 use hypercage_abi::syscall::{
     AF_UNIX, ARCH_GET_FS, ARCH_SET_FS, AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW,
@@ -27,9 +28,11 @@ use hypercage_abi::syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MSG_DONTWAIT, O_CLOEXEC, O_CREAT, O_TRUNC, O_WRONLY,
     POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PR_CAPBSET_DROP, PR_CAPBSET_READ,
     PR_GET_NO_NEW_PRIVS, PR_GET_SECCOMP, PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, PROT_WRITE,
-    RLIM_NLIMITS, SECCOMP_MODE_FILTER, SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER,
-    SECCOMP_SET_MODE_STRICT, SIGKILL, SIGSTOP, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SI_TKILL,
-    SI_USER, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SYS_ACCEPT, SYS_ACCEPT4,
+    RLIMIT_AS, RLIMIT_DATA, RLIMIT_NOFILE, RLIM_NLIMITS, SECCOMP_MODE_FILTER, SECCOMP_MODE_STRICT,
+    SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, SIGKILL, SIGPIPE, SIGSTOP, SIG_BLOCK,
+    SIG_SETMASK, SIG_UNBLOCK, SI_TKILL,
+    SI_USER, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SS_DISABLE,
+    SS_ONSTACK, SYS_ACCEPT, SYS_ACCEPT4,
     SYS_ACCESS, SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK, SYS_CAPGET, SYS_CAPSET, SYS_CHDIR, SYS_CHMOD,
     SYS_CHOWN, SYS_CHROOT, SYS_CLOCK_GETRES, SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE,
     SYS_CLONE3, SYS_CLOSE, SYS_CLOSE_RANGE, SYS_CONNECT, SYS_COPY_FILE_RANGE, SYS_CREAT, SYS_DUP,
@@ -47,11 +50,14 @@ use hypercage_abi::syscall::{
     SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF, SYS_LCHOWN,
     SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LSEEK, SYS_LSTAT, SYS_MADVISE, SYS_MKDIR, SYS_MKDIRAT,
     SYS_MMAP, SYS_MOUNT, SYS_MPROTECT, SYS_MREMAP, SYS_MSYNC, SYS_MUNMAP, SYS_NANOSLEEP,
-    SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_OPENAT2, SYS_PIPE, SYS_PIPE2, SYS_POLL, SYS_PPOLL,
+    SYS_NEWFSTATAT, SYS_OPEN, SYS_OPENAT, SYS_OPENAT2, SYS_PIPE, SYS_PIPE2, SYS_PKEY_ALLOC,
+    SYS_PKEY_FREE, SYS_PKEY_MPROTECT, SYS_POLL, SYS_PPOLL,
     SYS_PRCTL, SYS_PREAD64, SYS_PREADV, SYS_PREADV2, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64,
     SYS_PWRITEV, SYS_PWRITEV2, SYS_READ, SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM,
     SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ, SYS_RT_SIGACTION,
-    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_YIELD, SYS_SECCOMP,
+    SYS_RT_SIGPROCMASK, SYS_RT_SIGRETURN, SYS_SCHED_GETAFFINITY, SYS_SCHED_GETPARAM,
+    SYS_SCHED_GETSCHEDULER, SYS_SCHED_GET_PRIORITY_MAX, SYS_SCHED_GET_PRIORITY_MIN,
+    SYS_SCHED_YIELD, SYS_SECCOMP,
     SYS_SELECT, SYS_SENDFILE, SYS_SENDMSG, SYS_SENDTO, SYS_SETGID, SYS_SETPGID, SYS_SETREGID,
     SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID, SYS_SETSOCKOPT,
     SYS_SETUID, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGALTSTACK,
@@ -80,7 +86,7 @@ use crate::{
 };
 
 const MAX_IO_CHUNK: usize = 4 * 1024 * 1024;
-const MAX_MMAP_FILE_READ: usize = 32 * 1024 * 1024;
+const MAX_MMAP_FILE_READ: usize = 512 * 1024 * 1024;
 const MAX_PATH_LEN: usize = 4096;
 const MAX_EXEC_STR_LEN: usize = 131_072;
 const MAX_EXEC_ARGS: usize = 4096;
@@ -155,23 +161,41 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
             args[2],
             args[3],
         )),
-        SYS_PREADV | SYS_PREADV2 => SyscallOutcome::Continue(sys_preadv(
+        SYS_PREADV => SyscallOutcome::Continue(sys_preadv(
             kernel,
             mem,
             args[0] as i32,
             args[1],
             args[2],
             args[3],
-            args[4],
+            false,
         )),
-        SYS_PWRITEV | SYS_PWRITEV2 => SyscallOutcome::Continue(sys_pwritev(
+        SYS_PREADV2 => SyscallOutcome::Continue(sys_preadv(
             kernel,
             mem,
             args[0] as i32,
             args[1],
             args[2],
             args[3],
-            args[4],
+            true,
+        )),
+        SYS_PWRITEV => SyscallOutcome::Continue(sys_pwritev(
+            kernel,
+            mem,
+            args[0] as i32,
+            args[1],
+            args[2],
+            args[3],
+            false,
+        )),
+        SYS_PWRITEV2 => SyscallOutcome::Continue(sys_pwritev(
+            kernel,
+            mem,
+            args[0] as i32,
+            args[1],
+            args[2],
+            args[3],
+            true,
         )),
         SYS_SENDFILE => SyscallOutcome::Continue(sys_sendfile(
             kernel,
@@ -244,7 +268,7 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
             let oldfd = args[0] as i32;
             let newfd = args[1] as i32;
             let flags = args[2] as i32;
-            if oldfd == newfd {
+            if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
                 SyscallOutcome::Continue(errno::neg(EINVAL))
             } else {
                 match kernel.fs.dup2(oldfd, newfd, (flags & O_CLOEXEC) != 0) {
@@ -287,16 +311,14 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
         )),
         SYS_STATFS => SyscallOutcome::Continue(sys_statfs(kernel, mem, args[0], args[1])),
         SYS_FSTATFS => {
-            if !kernel.fs.is_valid_fd(args[0] as i32) {
-                SyscallOutcome::Continue(errno::neg(EBADF))
-            } else {
-                let sfs = LinuxStatfs::hypercage_default().to_bytes();
-                let ret = match mem.write_bytes(args[1], &sfs) {
+            let ret = match kernel.fs.fstatfs(args[0] as i32) {
+                Ok(sfs) => match mem.write_bytes(args[1], &sfs.to_bytes()) {
                     Ok(()) => 0,
                     Err(_) => errno::neg(EFAULT),
-                };
-                SyscallOutcome::Continue(ret)
-            }
+                },
+                Err(e) => errno::neg(e),
+            };
+            SyscallOutcome::Continue(ret)
         }
         SYS_GETCWD => SyscallOutcome::Continue(sys_getcwd(kernel, mem, args[0], args[1])),
         SYS_CHDIR => SyscallOutcome::Continue(sys_chdir(kernel, mem, args[0])),
@@ -520,7 +542,12 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
         SYS_MPROTECT => {
             SyscallOutcome::Continue(kernel.vma.mprotect(mem, args[0], args[1], args[2] as u32))
         }
-        SYS_MADVISE => SyscallOutcome::Continue(0),
+        SYS_MADVISE => {
+            SyscallOutcome::Continue(kernel.vma.madvise(mem, args[0], args[1], args[2] as i32))
+        }
+        SYS_PKEY_ALLOC | SYS_PKEY_FREE | SYS_PKEY_MPROTECT => {
+            SyscallOutcome::Continue(errno::neg(ENOSYS))
+        }
 
         // === Core Linux process, identity, time, TLS, signals, entropy ===
         SYS_UNAME => {
@@ -707,6 +734,45 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
             args[1] as usize,
             args[2],
         )),
+        SYS_SCHED_GETPARAM => {
+            let pid = args[0] as i32;
+            let param_addr = args[1];
+            if pid < 0 || param_addr == 0 {
+                SyscallOutcome::Continue(errno::neg(EINVAL))
+            } else if pid != 0
+                && pid != kernel.config.pid as i32
+                && !kernel.signals.has_thread(pid as u32)
+            {
+                SyscallOutcome::Continue(errno::neg(ESRCH))
+            } else if mem.write_u32(param_addr, 0).is_err() {
+                SyscallOutcome::Continue(errno::neg(EFAULT))
+            } else {
+                SyscallOutcome::Continue(0)
+            }
+        }
+        SYS_SCHED_GETSCHEDULER => {
+            let pid = args[0] as i32;
+            if pid < 0 {
+                SyscallOutcome::Continue(errno::neg(EINVAL))
+            } else if pid != 0
+                && pid != kernel.config.pid as i32
+                && !kernel.signals.has_thread(pid as u32)
+            {
+                SyscallOutcome::Continue(errno::neg(ESRCH))
+            } else {
+                SyscallOutcome::Continue(0) // SCHED_OTHER
+            }
+        }
+        SYS_SCHED_GET_PRIORITY_MAX => match args[0] as i32 {
+            0 | 3 | 5 => SyscallOutcome::Continue(0), // SCHED_OTHER / BATCH / IDLE
+            1 | 2 => SyscallOutcome::Continue(99),    // SCHED_FIFO / SCHED_RR
+            _ => SyscallOutcome::Continue(errno::neg(EINVAL)),
+        },
+        SYS_SCHED_GET_PRIORITY_MIN => match args[0] as i32 {
+            0 | 3 | 5 => SyscallOutcome::Continue(0), // SCHED_OTHER / BATCH / IDLE
+            1 | 2 => SyscallOutcome::Continue(1),     // SCHED_FIFO / SCHED_RR
+            _ => SyscallOutcome::Continue(errno::neg(EINVAL)),
+        },
         SYS_GETTIMEOFDAY => SyscallOutcome::Continue(sys_gettimeofday(mem, args[0])),
         SYS_TIME => {
             let secs = SystemTime::now()
@@ -787,10 +853,9 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
             args[1] as i32,
             args[2] as u32,
         )),
-        SYS_SIGALTSTACK | SYS_SCHED_YIELD => {
-            if nr == SYS_SCHED_YIELD {
-                std::thread::yield_now();
-            }
+        SYS_SIGALTSTACK => SyscallOutcome::Continue(sys_sigaltstack(kernel, mem, args[0], args[1])),
+        SYS_SCHED_YIELD => {
+            std::thread::yield_now();
             SyscallOutcome::Continue(0)
         }
         SYS_FUTEX => SyscallOutcome::Continue(sys_futex(kernel, mem, args)),
@@ -1049,15 +1114,49 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
         }
         SYS_GETSOCKOPT => {
             let fd = args[0] as i32;
-            if kernel.fs.is_unix_socket(fd)
-                || (kernel.fs.virt_net().is_some() && kernel.fs.virt_socket_info(fd).is_some())
+            let level = args[1] as i32;
+            let optname = args[2] as i32;
+            let optval_ptr = args[3];
+            let optlen_ptr = args[4];
+            let sock_meta: Option<(u32, u32)> = if let Some(is_dgram) = kernel.fs.unix_socket_is_dgram(fd) {
+                Some((
+                    u32::from(AF_UNIX),
+                    if is_dgram { SOCK_DGRAM } else { SOCK_STREAM } as u32,
+                ))
+            } else if let (Some(net), Some((sock_id, _))) =
+                (kernel.fs.virt_net(), kernel.fs.virt_socket_info(fd))
             {
-                // Return 0 (e.g. SO_ERROR == 0) into optval if provided.
-                if args[3] != 0 && args[4] != 0 {
-                    if let Ok(len) = mem.read_u32(args[4]) {
+                let info = net.router.lock().unwrap().socket_info(sock_id);
+                info.map(|(dom, ty)| {
+                    let d = match dom {
+                        hypercage_net::SockDomain::Inet => u32::from(hypercage_abi::syscall::AF_INET),
+                        hypercage_net::SockDomain::Inet6 => u32::from(hypercage_abi::syscall::AF_INET6),
+                    };
+                    let t = match ty {
+                        hypercage_net::SockType::Stream => SOCK_STREAM as u32,
+                        hypercage_net::SockType::Dgram => SOCK_DGRAM as u32,
+                    };
+                    (d, t)
+                })
+            } else {
+                None
+            };
+            if let Some((domain, sock_type)) = sock_meta {
+                let val: u32 = if level == 1 /* SOL_SOCKET */ {
+                    match optname {
+                        3 /* SO_TYPE */ => sock_type,
+                        7 | 8 /* SO_SNDBUF | SO_RCVBUF */ => 65_536,
+                        39 /* SO_DOMAIN */ => domain,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                if optval_ptr != 0 && optlen_ptr != 0 {
+                    if let Ok(len) = mem.read_u32(optlen_ptr) {
                         if len >= 4 {
-                            let _ = mem.write_u32(args[3], 0);
-                            let _ = mem.write_u32(args[4], 4);
+                            let _ = mem.write_u32(optval_ptr, val);
+                            let _ = mem.write_u32(optlen_ptr, 4);
                         }
                     }
                 }
@@ -1128,8 +1227,7 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
             clear_child_tid: (clone_flags & CLONE_CHILD_CLEARTID) != 0,
         });
     }
-    let child_pid = kernel.next_child_pid;
-    kernel.next_child_pid = kernel.next_child_pid.saturating_add(1);
+    let child_pid = kernel.next_child_pid.fetch_add(1, Ordering::SeqCst);
 
     let mut child_regs = *regs;
     child_regs.rax = 0; // Child sees 0 from fork/clone!
@@ -1216,7 +1314,13 @@ fn sys_read<M: GuestMemory, R: PrivilegeRatchet>(
 ) -> i64 {
     let len = (count as usize).min(MAX_IO_CHUNK);
     let mut tmp = vec![0u8; len];
-    match kernel.fs.read_with_tid(fd, kernel.tid, &mut tmp) {
+    let tid = kernel.tid;
+    let sigmask = kernel.sigmask;
+    let futex = Arc::clone(&kernel.futex);
+    let signals = Arc::clone(&kernel.signals);
+    match kernel.fs.read_interruptible(fd, tid, &mut tmp, || {
+        futex.is_exiting() || signals.has_unblocked_pending(tid, sigmask)
+    }) {
         Ok(n) => {
             if mem.write_bytes(buf_addr, &tmp[..n]).is_err() {
                 errno::neg(EFAULT)
@@ -1240,9 +1344,31 @@ fn sys_write<M: GuestMemory, R: PrivilegeRatchet>(
     if mem.read_bytes(buf_addr, &mut tmp).is_err() {
         return errno::neg(EFAULT);
     }
-    match kernel.fs.write(fd, &tmp, kernel.cap_effective) {
+    let tid = kernel.tid;
+    let sigmask = kernel.sigmask;
+    let futex = Arc::clone(&kernel.futex);
+    let signals = Arc::clone(&kernel.signals);
+    match kernel
+        .fs
+        .write_interruptible(fd, &tmp, kernel.cap_effective, || {
+            futex.is_exiting() || signals.has_unblocked_pending(tid, sigmask)
+        })
+    {
         Ok(n) => n as i64,
-        Err(e) => errno::neg(e),
+        Err(e) => {
+            if e == EPIPE {
+                let _ = kernel.signals.queue_to_thread(
+                    kernel.tid,
+                    PendingSignal {
+                        signum: SIGPIPE,
+                        si_code: SI_USER,
+                        si_pid: kernel.config.pid as i32,
+                        si_uid: kernel.config.uid,
+                    },
+                );
+            }
+            errno::neg(e)
+        }
     }
 }
 
@@ -1360,20 +1486,20 @@ fn sys_preadv<M: GuestMemory, R: PrivilegeRatchet>(
     iov_addr: u64,
     iovcnt: u64,
     pos_l: u64,
-    pos_h: u64,
+    allow_neg_one_cur_pos: bool,
 ) -> i64 {
     if iovcnt > 1024 {
         return errno::neg(EINVAL);
     }
-    let raw_off = ((pos_h & 0xFFFF_FFFF) << 32) | (pos_l & 0xFFFF_FFFF);
-    let signed_off = raw_off as i64;
-    if signed_off == -1 {
+    // On x86_64 Linux (`BITS_PER_LONG == 64`), `pos_from_hilo` uses the full 64-bit `pos_l`.
+    let signed_off = pos_l as i64;
+    if allow_neg_one_cur_pos && signed_off == -1 {
         return sys_readv(kernel, mem, fd, iov_addr, iovcnt);
     }
     if signed_off < 0 {
         return errno::neg(EINVAL);
     }
-    let mut cur_off = raw_off;
+    let mut cur_off = pos_l;
     let mut total: i64 = 0;
     for i in 0..iovcnt {
         let mut raw = [0u8; LinuxIovec::SIZE];
@@ -1407,20 +1533,20 @@ fn sys_pwritev<M: GuestMemory, R: PrivilegeRatchet>(
     iov_addr: u64,
     iovcnt: u64,
     pos_l: u64,
-    pos_h: u64,
+    allow_neg_one_cur_pos: bool,
 ) -> i64 {
     if iovcnt > 1024 {
         return errno::neg(EINVAL);
     }
-    let raw_off = ((pos_h & 0xFFFF_FFFF) << 32) | (pos_l & 0xFFFF_FFFF);
-    let signed_off = raw_off as i64;
-    if signed_off == -1 {
+    // On x86_64 Linux (`BITS_PER_LONG == 64`), `pos_from_hilo` uses the full 64-bit `pos_l`.
+    let signed_off = pos_l as i64;
+    if allow_neg_one_cur_pos && signed_off == -1 {
         return sys_writev(kernel, mem, fd, iov_addr, iovcnt);
     }
     if signed_off < 0 {
         return errno::neg(EINVAL);
     }
-    let mut cur_off = raw_off;
+    let mut cur_off = pos_l;
     let mut total: i64 = 0;
     for i in 0..iovcnt {
         let mut raw = [0u8; LinuxIovec::SIZE];
@@ -1593,10 +1719,10 @@ fn sys_statfs<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(EFAULT);
     };
     let snap = kernel.proc_snapshot();
-    if let Err(e) = kernel.fs.stat_path_ex(AT_FDCWD, &path, false, &snap) {
-        return errno::neg(e);
-    }
-    let sfs = LinuxStatfs::hypercage_default().to_bytes();
+    let sfs = match kernel.fs.statfs_path(AT_FDCWD, &path, &snap) {
+        Ok(s) => s.to_bytes(),
+        Err(e) => return errno::neg(e),
+    };
     if mem.write_bytes(buf_addr, &sfs).is_err() {
         errno::neg(EFAULT)
     } else {
@@ -2016,7 +2142,9 @@ fn sys_mmap<M: GuestMemory, R: PrivilegeRatchet>(
         None
     };
     let label = kernel.fs.fd_virtual_path(fd);
-    let read_len = (len as usize).min(MAX_MMAP_FILE_READ);
+    let read_len = (len as usize)
+        .min(MAX_MMAP_FILE_READ)
+        .min(mem.ram_size() as usize);
     match kernel.fs.read_file_at(fd, offset, read_len) {
         Ok(data) => kernel.vma.mmap_with_backing(
             mem,
@@ -2323,6 +2451,12 @@ fn sys_prlimit64<M: GuestMemory, R: PrivilegeRatchet>(
             return errno::neg(EPERM);
         }
         kernel.rlimits[idx] = next;
+        match resource {
+            RLIMIT_NOFILE => kernel.fs.set_nofile_limit(next.rlim_cur),
+            RLIMIT_AS => kernel.vma.set_rlimit_as(next.rlim_cur),
+            RLIMIT_DATA => kernel.vma.set_rlimit_data(next.rlim_cur),
+            _ => {}
+        }
     }
     0
 }
@@ -2427,7 +2561,15 @@ fn sys_ioctl<M: GuestMemory, R: PrivilegeRatchet>(
             }
             Err(e) => errno::neg(e),
         },
-        FIONBIO => 0,
+        FIONBIO => {
+            let Ok(val) = mem.read_u32(arg) else {
+                return errno::neg(EFAULT);
+            };
+            match kernel.fs.set_nonblocking(fd, val != 0) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
         FIOCLEX => match kernel.fs.set_cloexec(fd, true) {
             Ok(()) => 0,
             Err(e) => errno::neg(e),
@@ -2492,6 +2634,46 @@ fn sys_rt_sigprocmask<M: GuestMemory, R: PrivilegeRatchet>(
             _ => return errno::neg(EINVAL),
         };
         kernel.sigmask = SignalState::sanitize_mask(next);
+    }
+    0
+}
+
+fn sys_sigaltstack<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    ss_addr: u64,
+    old_ss_addr: u64,
+) -> i64 {
+    // Linux x86_64 `stack_t` (24 bytes): { void *ss_sp (0..8), int ss_flags (8..12), pad (12..16), size_t ss_size (16..24) }.
+    if old_ss_addr != 0 {
+        let (sp, size, flags) = kernel.sigaltstack;
+        let mut out = [0u8; 24];
+        out[0..8].copy_from_slice(&sp.to_le_bytes());
+        out[8..12].copy_from_slice(&flags.to_le_bytes());
+        out[16..24].copy_from_slice(&size.to_le_bytes());
+        if mem.write_bytes(old_ss_addr, &out).is_err() {
+            return errno::neg(EFAULT);
+        }
+    }
+    if ss_addr != 0 {
+        let mut raw = [0u8; 24];
+        if mem.read_bytes(ss_addr, &mut raw).is_err() {
+            return errno::neg(EFAULT);
+        }
+        let sp = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let flags = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let size = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        if (flags & !(SS_DISABLE | SS_ONSTACK)) != 0 {
+            return errno::neg(EINVAL);
+        }
+        if (flags & SS_DISABLE) != 0 {
+            kernel.sigaltstack = (0, 0, SS_DISABLE);
+        } else {
+            if size < 2048 {
+                return errno::neg(ENOMEM);
+            }
+            kernel.sigaltstack = (sp, size, flags & !SS_ONSTACK);
+        }
     }
     0
 }
@@ -2992,11 +3174,12 @@ fn sys_select<M: GuestMemory, R: PrivilegeRatchet>(
                 return 0;
             }
         }
+        let poll_cap = Instant::now() + Duration::from_millis(2);
         let wait_dl = match (deadline, earliest_timer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => Some(Instant::now() + Duration::from_millis(2)),
+            (Some(a), Some(b)) => Some(a.min(b).min(poll_cap)),
+            (Some(a), None) => Some(a.min(poll_cap)),
+            (None, Some(b)) => Some(b.min(poll_cap)),
+            (None, None) => Some(poll_cap),
         };
         bus.wait_until(gen, wait_dl);
     }
@@ -3132,11 +3315,12 @@ fn sys_poll_inner<M: GuestMemory, R: PrivilegeRatchet>(
                 return 0;
             }
         }
+        let poll_cap = Instant::now() + Duration::from_millis(2);
         let wait_dl = match (deadline, earliest_timer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => Some(Instant::now() + Duration::from_millis(2)),
+            (Some(a), Some(b)) => Some(a.min(b).min(poll_cap)),
+            (Some(a), None) => Some(a.min(poll_cap)),
+            (None, Some(b)) => Some(b.min(poll_cap)),
+            (None, None) => Some(poll_cap),
         };
         bus.wait_until(gen, wait_dl);
     }
@@ -3247,11 +3431,12 @@ fn sys_epoll_pwait<M: GuestMemory, R: PrivilegeRatchet>(
                 return 0;
             }
         }
+        let poll_cap = Instant::now() + Duration::from_millis(2);
         let wait_dl = match (deadline, earliest_timer) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => Some(Instant::now() + Duration::from_millis(2)),
+            (Some(a), Some(b)) => Some(a.min(b).min(poll_cap)),
+            (Some(a), None) => Some(a.min(poll_cap)),
+            (None, Some(b)) => Some(b.min(poll_cap)),
+            (None, None) => Some(poll_cap),
         };
         bus.wait_until(gen, wait_dl);
     }
@@ -3313,7 +3498,7 @@ fn sys_socketpair<M: GuestMemory, R: PrivilegeRatchet>(
     }
     let base_ty = ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
     let is_dgram = match base_ty {
-        SOCK_STREAM => false,
+        SOCK_STREAM | SOCK_SEQPACKET => false,
         SOCK_DGRAM => true,
         _ => return errno::neg(EINVAL),
     };

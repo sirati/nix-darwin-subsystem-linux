@@ -1258,6 +1258,12 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         Ok(mask)
     }
 
+    /// Return the domain and socket type (`SO_DOMAIN` / `SO_TYPE`).
+    pub fn socket_info(&self, sock_id: VirtSockId) -> Option<(SockDomain, SockType)> {
+        let sock = self.sockets.get(&sock_id)?;
+        Some((sock.domain, sock.sock_type))
+    }
+
     /// Return the local socket address (`getsockname(2)`).
     pub fn getsockname(&self, sock_id: VirtSockId) -> Result<SocketAddr, i32> {
         let sock = self.sockets.get(&sock_id).ok_or(EBADF)?;

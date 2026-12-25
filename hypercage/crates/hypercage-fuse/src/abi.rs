@@ -889,6 +889,26 @@ impl FuseKstatfs {
         let ffree = r.read_u64()?;
         let bsize = r.read_u32()?;
         let namelen = r.read_u32()?;
+        if src.len() < Self::SIZE {
+            // Accept Linux FUSE_COMPAT_STATFS_SIZE (48 bytes) replies from older daemons.
+            let frsize = if src.len() >= FUSE_COMPAT_STATFS_SIZE + 4 {
+                r.read_u32()?
+            } else {
+                bsize
+            };
+            return Ok(Self {
+                blocks,
+                bfree,
+                bavail,
+                files,
+                ffree,
+                bsize,
+                namelen,
+                frsize,
+                padding: 0,
+                spare: [0; 6],
+            });
+        }
         let frsize = r.read_u32()?;
         let padding = r.read_u32()?;
         let mut spare = [0u32; 6];

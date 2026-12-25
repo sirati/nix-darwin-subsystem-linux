@@ -12,7 +12,7 @@
 //!    with transparent fallback to classic `/dev/fuse`.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,10 @@ use crate::passthrough::{BackingFile, PassthroughTable};
 use crate::transport::{FuseTransport, RoundTripSnapshot};
 use crate::{errno, FuseError, FuseResult};
 
-/// Linux `O_CREAT` flag (used for `open_atomic` fallback when daemon < 7.48).
+/// Linux `O_CREAT` flag (used for `open_atomic` fallback when daemon < 7.48 or returns `ENOSYS`).
 pub const O_CREAT: u32 = 0o100;
+/// Linux `O_EXCL` flag (used for `open_atomic` fallback disambiguation when `O_CREAT` is set).
+pub const O_EXCL: u32 = 0o200;
 
 /// Configuration for a [`FuseVfs`] session.
 #[derive(Debug, Clone)]
@@ -168,6 +170,7 @@ pub struct FuseVfs {
     cache: Arc<FuseCache>,
     config: FuseVfsConfig,
     session: RwLock<Option<NegotiatedSession>>,
+    open_atomic_disabled: AtomicBool,
     init_done: Mutex<bool>,
     init_cv: Condvar,
 }
@@ -195,6 +198,7 @@ impl FuseVfs {
             cache: Arc::new(FuseCache::new()),
             config,
             session: RwLock::new(None),
+            open_atomic_disabled: AtomicBool::new(false),
             init_done: Mutex::new(false),
             init_cv: Condvar::new(),
         }
@@ -225,6 +229,11 @@ impl FuseVfs {
 
     pub fn negotiated_session(&self) -> Option<NegotiatedSession> {
         *self.session.read().unwrap()
+    }
+
+    /// Returns `true` once a daemon has returned `ENOSYS` for `FUSE_OPEN_ATOMIC` on this mount.
+    pub fn is_open_atomic_disabled(&self) -> bool {
+        self.open_atomic_disabled.load(Ordering::Acquire)
     }
 
     /// Block until `FUSE_INIT` completes, the transport aborts, or `timeout` elapses.
@@ -364,6 +373,7 @@ impl FuseVfs {
                 .set_request_timeout(Some(Duration::from_secs(session.request_timeout as u64)));
         }
 
+        self.open_atomic_disabled.store(false, Ordering::Release);
         *self.session.write().unwrap() = Some(session);
         *self.init_done.lock().unwrap() = true;
         self.init_cv.notify_all();
@@ -624,9 +634,39 @@ impl FuseVfs {
         Ok((entry, handle))
     }
 
+    fn open_atomic_fallback(
+        &self,
+        parent: u64,
+        name: &str,
+        flags: u32,
+        mode: u32,
+        umask: u32,
+    ) -> FuseResult<(FuseEntryOut, OpenFileHandle)> {
+        if (flags & O_CREAT) != 0 {
+            match self.lookup(parent, name) {
+                Ok(existing) => {
+                    if (flags & O_EXCL) != 0 {
+                        return Err(FuseError::Errno(errno::EEXIST));
+                    }
+                    let handle = self.open(existing.nodeid, flags)?;
+                    return Ok((existing, handle));
+                }
+                Err(FuseError::Errno(errno::ENOENT)) => {
+                    return self.create(parent, name, flags, mode, umask);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let entry = self.lookup(parent, name)?;
+        let handle = self.open(entry.nodeid, flags)?;
+        Ok((entry, handle))
+    }
+
     /// 7.48 `FUSE_OPEN_ATOMIC`: perform lookup + open (or create) in **1 single round-trip**.
     ///
-    /// Automatically falls back to `create` / `lookup` + `open` when talking to a pre-7.48 daemon.
+    /// Automatically falls back to `create` / `lookup` + `open` when talking to a pre-7.48 daemon
+    /// or when a 7.48+ daemon returns `-ENOSYS` (latching `open_atomic_disabled` permanently for
+    /// this mount so `FUSE_OPEN_ATOMIC` is never sent again).
     pub fn open_atomic(
         &self,
         parent: u64,
@@ -636,13 +676,8 @@ impl FuseVfs {
         umask: u32,
     ) -> FuseResult<(FuseEntryOut, OpenFileHandle)> {
         let session = self.require_session()?;
-        if !session.open_atomic {
-            if (flags & O_CREAT) != 0 {
-                return self.create(parent, name, flags, mode, umask);
-            }
-            let entry = self.lookup(parent, name)?;
-            let handle = self.open(entry.nodeid, flags)?;
-            return Ok((entry, handle));
+        if !session.open_atomic || self.open_atomic_disabled.load(Ordering::Acquire) {
+            return self.open_atomic_fallback(parent, name, flags, mode, umask);
         }
 
         let req = FuseOpenAtomicIn {
@@ -662,11 +697,22 @@ impl FuseVfs {
             .metrics()
             .open_atomic_calls
             .fetch_add(1, Ordering::Relaxed);
-        let reply = self.submit_raw(FuseOpcode::OpenAtomic, parent, payload)?;
-        let out = FuseOpenAtomicOut::decode(&reply)?;
-        self.cache.insert_entry(parent, name, &out.entry);
-        let handle = self.build_open_handle(&session, out.entry.nodeid, flags, out.open)?;
-        Ok((out.entry, handle))
+        match self.submit_raw(FuseOpcode::OpenAtomic, parent, payload) {
+            Ok(reply) => {
+                let out = FuseOpenAtomicOut::decode(&reply)?;
+                self.cache.insert_entry(parent, name, &out.entry);
+                let handle = self.build_open_handle(&session, out.entry.nodeid, flags, out.open)?;
+                Ok((out.entry, handle))
+            }
+            Err(FuseError::Errno(errno::ENOSYS)) => {
+                self.open_atomic_disabled.store(true, Ordering::Release);
+                if let Some(ref mut s) = *self.session.write().unwrap() {
+                    s.open_atomic = false;
+                }
+                self.open_atomic_fallback(parent, name, flags, mode, umask)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     // -----------------------------------------------------------------------

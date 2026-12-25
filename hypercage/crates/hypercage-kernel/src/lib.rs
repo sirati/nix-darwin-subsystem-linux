@@ -33,8 +33,10 @@ use hypercage_abi::ratchet::PrivilegeRatchet;
 use hypercage_abi::structs::{GuestRegs, LinuxRlimit};
 use hypercage_abi::syscall::{
     FUTEX_BITSET_MATCH_ANY, LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE,
-    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER, RLIMIT_NOFILE, RLIMIT_STACK,
-    RLIM_NLIMITS,
+    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER, RLIMIT_AS, RLIMIT_DATA, RLIMIT_NOFILE,
+    RLIMIT_STACK, RLIM_NLIMITS, SYS_ACCEPT, SYS_ACCEPT4, SYS_FLOCK, SYS_FUTEX, SYS_READ, SYS_READV,
+    SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_WAIT4, SYS_WAITID, SYS_WRITE,
+    SYS_WRITEV,
 };
 use hypercage_abi::GuestMemory;
 
@@ -90,6 +92,8 @@ pub struct KernelConfig {
     pub argv: Vec<String>,
     /// Pluggable character device factories (e.g. `/dev/fuse`).
     pub custom_devices: Vec<(PathBuf, Arc<dyn VirtualDeviceFactory>)>,
+    /// Opt-in Hardware W^X Page-Flipping for JIT runtimes (default `false`: strict `-EACCES`).
+    pub allow_jit_wx: bool,
     /// Shared FUSE 7.45-7.48 mount broker enabling `/dev/fuse`, `mount("fuse")`,
     /// `FUSE_PASSTHROUGH`, `FUSE_OVER_IO_URING`, and multi-process FUSE VFS routing.
     pub fuse_broker: Option<Arc<FuseBroker>>,
@@ -135,6 +139,7 @@ impl KernelConfig {
             allow_vulkan_unsafe: false,
             capability_policy: CapabilityPolicy::sandbox_default(),
             allow_io_uring: false,
+            allow_jit_wx: false,
             pid: 1000,
             ppid: 1,
             pgid: 1000,
@@ -163,6 +168,7 @@ impl KernelConfig {
             allow_vulkan_unsafe: false,
             capability_policy: CapabilityPolicy::transparent_default(),
             allow_io_uring: false,
+            allow_jit_wx: false,
             pid: 1000,
             ppid: 1,
             pgid: 1000,
@@ -300,8 +306,10 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub robust_list_head: u64,
     pub umask: u32,
     pub sigmask: u64,
+    /// Per-thread alternate signal stack `(ss_sp, ss_size, ss_flags)`.
+    pub sigaltstack: (u64, u64, u32),
     pub rlimits: [LinuxRlimit; RLIM_NLIMITS],
-    pub next_child_pid: i32,
+    pub next_child_pid: Arc<AtomicI32>,
     pub start_instant: Instant,
     /// Host `CLOCK_MONOTONIC` duration captured at `start_instant` (synchronized with vDSO `vvar`).
     pub mono_base: Duration,
@@ -361,12 +369,13 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             loaded.mmap_top,
             &loaded.initial_mappings,
         );
+        vma.set_allow_jit_wx(config.allow_jit_wx);
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x9E37_79B9_7F4A_7C15);
         let tid = config.pid;
-        let next_child_pid = (config.pid as i32).saturating_add(1);
+        let next_child_pid = Arc::new(AtomicI32::new((config.pid as i32).saturating_add(1)));
         let next_tid = Arc::new(AtomicU32::new(config.pid.saturating_add(1)));
         let event_bus = fs.event_bus();
         let signals = Arc::new(SignalState::new(tid, event_bus));
@@ -395,6 +404,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             robust_list_head: 0,
             umask: 0o022,
             sigmask: 0,
+            sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: default_rlimits(),
             next_child_pid,
             start_instant: Instant::now(),
@@ -436,8 +446,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             robust_list_head: 0,
             umask: self.umask,
             sigmask: self.sigmask,
+            sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: self.rlimits,
-            next_child_pid: self.next_child_pid,
+            next_child_pid: Arc::clone(&self.next_child_pid),
             start_instant: self.start_instant,
             mono_base: self.mono_base,
             rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
@@ -480,6 +491,15 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         syscall_regs: &GuestRegs,
         syscall_ret: i64,
     ) -> Result<Option<SignalDelivery>, i32> {
+        let orig_nr = syscall_regs.rax;
+        let restartable = match orig_nr {
+            SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_WAIT4 | SYS_WAITID
+            | SYS_ACCEPT | SYS_ACCEPT4 | SYS_RECVFROM | SYS_RECVMSG | SYS_SENDTO | SYS_SENDMSG
+            | SYS_FLOCK => Some(orig_nr),
+            // `futex` without a timeout is restartable under `SA_RESTART`.
+            SYS_FUTEX if syscall_regs.r10 == 0 => Some(orig_nr),
+            _ => None,
+        };
         let mut interrupted = *syscall_regs;
         interrupted.rax = syscall_ret as u64;
         let delivery = self.signals.try_deliver(
@@ -488,6 +508,33 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             self.sigmask,
             &interrupted,
             self.vdso_rt_sigreturn_addr,
+            restartable,
+        )?;
+        if let Some(SignalDelivery::InvokeHandler { new_sigmask, .. }) = delivery {
+            self.sigmask = new_sigmask;
+        }
+        Ok(delivery)
+    }
+
+    /// Attempt to deliver a synchronous hardware CPU fault (`#PF`/`#GP`/`#UD`/`#DE`/`#BP`)
+    /// to a registered guest signal handler with full `ucontext_t` (`cr2`/`err`/`trapno`).
+    pub fn try_deliver_fault_signal<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        vector: u8,
+        cr2: u64,
+        error_code: u64,
+        fault_regs: &GuestRegs,
+    ) -> Result<Option<SignalDelivery>, i32> {
+        let delivery = self.signals.try_deliver_fault(
+            mem,
+            vector,
+            cr2,
+            error_code,
+            self.sigmask,
+            fault_regs,
+            self.vdso_rt_sigreturn_addr,
+            self.sigaltstack,
         )?;
         if let Some(SignalDelivery::InvokeHandler { new_sigmask, .. }) = delivery {
             self.sigmask = new_sigmask;
@@ -502,6 +549,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             loaded.mmap_top,
             &loaded.initial_mappings,
         );
+        self.vma.set_allow_jit_wx(self.config.allow_jit_wx);
+        self.sigaltstack = (0, 0, hypercage_abi::syscall::SS_DISABLE);
+        self.vma
+            .set_rlimit_as(self.rlimits[RLIMIT_AS as usize].rlim_cur);
+        self.vma
+            .set_rlimit_data(self.rlimits[RLIMIT_DATA as usize].rlim_cur);
         self.vdso_rt_sigreturn_addr = loaded.vdso_rt_sigreturn_addr;
         self.fs.close_cloexec_fds();
         self.config.exe_path = exe_path;
@@ -516,10 +569,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.config.ppid = self.config.pid;
         self.config.pid = req.child_guest_pid as u32;
         self.tid = self.config.pid;
-        self.next_child_pid = req.child_guest_pid.saturating_add(100);
+        self.next_child_pid = Arc::new(AtomicI32::new(req.child_guest_pid.saturating_add(100)));
         self.next_tid = Arc::new(AtomicU32::new(self.config.pid.saturating_add(1)));
         self.futex = Arc::new(FutexTable::new());
         self.exit_group_code = Arc::new(AtomicI32::new(-1));
+        self.fs.reset_after_fork();
         self.signals = Arc::new(self.signals.fork_child(self.tid, self.fs.event_bus()));
         if req.clear_child_tid {
             self.clear_child_tid = req.child_tid_ptr;

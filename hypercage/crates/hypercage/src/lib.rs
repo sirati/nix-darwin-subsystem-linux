@@ -8,7 +8,7 @@ pub mod daemon;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,8 @@ use hypercage_host_security::HostPrivilegeRatchet;
 pub use hypercage_kernel::{CapabilityPolicy, KernelHostGateway, PortalClass, VirtNetContext};
 use hypercage_kernel::{
     load_elf64_with_interp, AuditStats, CloneThreadRequest, GuestKernel, JailedFs, KernelConfig,
-    LoadError, MountSpec, SignalDelivery, StdioMode, SyscallOutcome, VirtualDeviceFactory,
+    LoadError, MountSpec, PendingSignal, SignalDelivery, SignalState, StdioMode, SyscallOutcome,
+    VirtualDeviceFactory, Wait4Request, WaitIdRequest,
 };
 pub use hypercage_net;
 pub use hypercage_uring;
@@ -71,6 +72,10 @@ pub struct SandboxConfig {
     /// Opt-in general-purpose `io_uring` engine (`--allow-io-uring`, default `false`;
     /// automatically enabled when `fuse_broker` is configured).
     pub allow_io_uring: bool,
+    /// Opt-in Hardware W^X Page-Flipping for JIT runtimes such as V8 (`--allow-jit`, default `false`).
+    /// Preserves strict hardware W^X (zero PTEs are ever writable+executable simultaneously) by
+    /// lazily flipping individual 4 KiB pages between `USER_RW` and `USER_RX` on `#PF`.
+    pub allow_jit_wx: bool,
     pub seccomp_vmm: bool,
     pub apply_initial_host_landlock: bool,
     pub ram_size: u64,
@@ -135,6 +140,7 @@ impl SandboxConfig {
             capability_policy_override: None,
             drop_caps: false,
             allow_io_uring: false,
+            allow_jit_wx: false,
             seccomp_vmm: false,
             apply_initial_host_landlock: false,
             ram_size: 64 * 1024 * 1024,
@@ -180,6 +186,7 @@ impl SandboxConfig {
             capability_policy_override: None,
             drop_caps: false,
             allow_io_uring: false,
+            allow_jit_wx: false,
             seccomp_vmm: false,
             apply_initial_host_landlock: false,
             ram_size: 64 * 1024 * 1024,
@@ -303,6 +310,7 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     }
     kcfg.capability_policy = cap_policy;
     kcfg.allow_io_uring = config.allow_io_uring;
+    kcfg.allow_jit_wx = config.allow_jit_wx;
     kcfg.exe_path = config
         .exe_path
         .clone()
@@ -339,11 +347,302 @@ fn read_interp_for_config(config: &SandboxConfig, interp_path: &str) -> Result<V
     })
 }
 
+struct ChildrenInner {
+    running: Vec<ChildStatusReader>,
+    exited: Vec<(i32, i32, i32)>, // (guest_pid, host_pid, wstatus)
+    pending_reap_pids: Vec<i32>,
+    watcher_started: bool,
+    shutdown: bool,
+}
+
+struct SharedChildrenState {
+    inner: Mutex<ChildrenInner>,
+    cvar: Condvar,
+    watcher_handle: Mutex<Option<JoinHandle<()>>>,
+    signals: Arc<SignalState>,
+    uid: u32,
+}
+
+impl SharedChildrenState {
+    fn new(signals: Arc<SignalState>, uid: u32) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ChildrenInner {
+                running: Vec::new(),
+                exited: Vec::new(),
+                pending_reap_pids: Vec::new(),
+                watcher_started: false,
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+            watcher_handle: Mutex::new(None),
+            signals,
+            uid,
+        })
+    }
+
+    fn push_child(self: &Arc<Self>, reader: ChildStatusReader) {
+        let should_spawn = {
+            let mut g = self.inner.lock().unwrap();
+            g.running.push(reader);
+            if !g.watcher_started {
+                g.watcher_started = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let state = Arc::clone(self);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("hypercage-sigchld".to_string())
+                .spawn(move || state.watcher_loop())
+            {
+                *self.watcher_handle.lock().unwrap() = Some(handle);
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    fn watcher_loop(&self) {
+        loop {
+            let mut newly_exited: Vec<(i32, i32)> = Vec::new();
+            {
+                let mut g = self.inner.lock().unwrap();
+                while g.running.is_empty() && !g.shutdown {
+                    g = self.cvar.wait(g).unwrap();
+                }
+                if g.shutdown {
+                    return;
+                }
+                let mut i = 0usize;
+                while i < g.running.len() {
+                    match g.running[i].try_read_status() {
+                        Ok(Some((gpid, wstatus))) => {
+                            let actual_gpid = if gpid == 0 {
+                                g.running[i].guest_pid
+                            } else {
+                                gpid
+                            };
+                            let removed = g.running.remove(i);
+                            g.exited.push((actual_gpid, removed.host_pid, wstatus));
+                            newly_exited.push((actual_gpid, wstatus));
+                        }
+                        Ok(None) => {
+                            i += 1;
+                        }
+                        Err(_) => {
+                            let removed = g.running.remove(i);
+                            g.exited.push((removed.guest_pid, removed.host_pid, 9));
+                            newly_exited.push((removed.guest_pid, 9));
+                        }
+                    }
+                }
+            }
+            if !newly_exited.is_empty() {
+                for (gpid, wstatus) in newly_exited {
+                    let sig = wstatus & 0x7F;
+                    let si_code = if sig == 0 { CLD_EXITED } else { CLD_KILLED };
+                    self.signals.queue_to_process(PendingSignal {
+                        signum: SIGCHLD,
+                        si_code,
+                        si_pid: gpid,
+                        si_uid: self.uid,
+                    });
+                }
+                self.cvar.notify_all();
+            } else {
+                let g = self.inner.lock().unwrap();
+                if g.shutdown {
+                    return;
+                }
+                let _ = self
+                    .cvar
+                    .wait_timeout(g, Duration::from_millis(1))
+                    .unwrap();
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.shutdown = true;
+        }
+        self.cvar.notify_all();
+        if let Some(h) = self.watcher_handle.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+
+    fn reap_pending(&self) {
+        let mut g = self.inner.lock().unwrap();
+        reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+    }
+
+    /// Reap a child matching `target_pid` (`Some(pid)` for specific guest pid, `None` for any).
+    fn wait_for_child(
+        &self,
+        target_pid: Option<i32>,
+        nonblocking: bool,
+        should_abort: impl Fn() -> bool,
+    ) -> Result<Option<(i32, i32)>, i32> {
+        loop {
+            let mut g = self.inner.lock().unwrap();
+            reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+
+            // 1. Check already-exited children first (populated immediately by SIGCHLD watcher).
+            if let Some(want_pid) = target_pid {
+                if let Some(pos) = g.exited.iter().position(|&(gp, _, _)| gp == want_pid) {
+                    let (gpid, host_pid, wstatus) = g.exited.remove(pos);
+                    g.pending_reap_pids.push(host_pid);
+                    reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+                    return Ok(Some((gpid, wstatus)));
+                }
+            } else if !g.exited.is_empty() {
+                let (gpid, host_pid, wstatus) = g.exited.remove(0);
+                g.pending_reap_pids.push(host_pid);
+                reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+                return Ok(Some((gpid, wstatus)));
+            }
+
+            if g.running.is_empty() {
+                return Err(ECHILD);
+            }
+
+            // 2. Poll running children directly in case a child exited before the watcher ticked.
+            if let Some(want_pid) = target_pid {
+                let Some(idx) = g.running.iter().position(|c| c.guest_pid == want_pid) else {
+                    return Err(ECHILD);
+                };
+                match g.running[idx].try_read_status() {
+                    Ok(Some((gpid, wstatus))) => {
+                        let actual_gpid = if gpid == 0 {
+                            g.running[idx].guest_pid
+                        } else {
+                            gpid
+                        };
+                        let removed = g.running.remove(idx);
+                        g.pending_reap_pids.push(removed.host_pid);
+                        reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+                        return Ok(Some((actual_gpid, wstatus)));
+                    }
+                    Ok(None) => {
+                        if nonblocking {
+                            return Ok(None);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                match wait_any_child(&mut g.running, true) {
+                    Ok(Some((idx, gpid, wstatus))) => {
+                        let removed = g.running.remove(idx);
+                        g.pending_reap_pids.push(removed.host_pid);
+                        reap_host_pids_nonblocking(&mut g.pending_reap_pids);
+                        return Ok(Some((gpid, wstatus)));
+                    }
+                    Ok(None) => {
+                        if nonblocking {
+                            return Ok(None);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            if should_abort() {
+                return Err(hypercage_abi::errno::EINTR);
+            }
+            let _ = self
+                .cvar
+                .wait_timeout(g, Duration::from_millis(5))
+                .unwrap();
+        }
+    }
+}
+
+fn handle_wait4_outcome<M: GuestMemory, R: PrivilegeRatchet>(
+    mem: &mut M,
+    kernel: &GuestKernel<R>,
+    shared_children: &SharedChildrenState,
+    req: Wait4Request,
+) -> i64 {
+    let nonblocking = (req.options & WNOHANG) != 0;
+    let target = if req.pid > 0 { Some(req.pid) } else { None };
+    match shared_children.wait_for_child(target, nonblocking, || kernel.futex.is_exiting()) {
+        Ok(Some((gpid, wstatus))) => {
+            if req.wstatus_ptr != 0 && mem.write_u32(req.wstatus_ptr, wstatus as u32).is_err() {
+                return errno::neg(EFAULT);
+            }
+            if req.rusage_ptr != 0 {
+                let _ = mem.zero_bytes(req.rusage_ptr, 144);
+            }
+            i64::from(gpid)
+        }
+        Ok(None) => 0,
+        Err(e) => errno::neg(e),
+    }
+}
+
+fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
+    mem: &mut M,
+    kernel: &GuestKernel<R>,
+    shared_children: &SharedChildrenState,
+    req: WaitIdRequest,
+) -> i64 {
+    if (req.options & WEXITED) == 0 {
+        return errno::neg(EINVAL);
+    }
+    let nonblocking = (req.options & WNOHANG) != 0;
+    let target = match req.idtype {
+        P_PID => Some(req.id),
+        P_ALL | P_PGID => None,
+        _ => return errno::neg(EINVAL),
+    };
+    match shared_children.wait_for_child(target, nonblocking, || kernel.futex.is_exiting()) {
+        Ok(Some((gpid, wstatus))) => {
+            if req.infop != 0 {
+                let sig = wstatus & 0x7F;
+                let (si_code, si_status) = if sig == 0 {
+                    (CLD_EXITED, (wstatus >> 8) & 0xFF)
+                } else {
+                    (CLD_KILLED, sig)
+                };
+                let si = LinuxSigInfo {
+                    si_signo: SIGCHLD as i32,
+                    si_errno: 0,
+                    si_code,
+                    si_pid: gpid,
+                    si_uid: kernel.config.uid,
+                    si_status,
+                    si_addr: None,
+                };
+                if mem.write_bytes(req.infop, &si.to_bytes()).is_err() {
+                    return errno::neg(EFAULT);
+                }
+            }
+            if req.rusage_ptr != 0 {
+                let _ = mem.zero_bytes(req.rusage_ptr, 144);
+            }
+            0
+        }
+        Ok(None) => {
+            if req.infop != 0 {
+                let _ = mem.zero_bytes(req.infop, LinuxSigInfo::SIZE);
+            }
+            0
+        }
+        Err(e) => errno::neg(e),
+    }
+}
+
 fn spawn_guest_thread<R: PrivilegeRatchet>(
     parent_vcpu: &KvmVcpu,
     parent_kernel: &GuestKernel<R>,
     req: &CloneThreadRequest,
     worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>,
+    shared_children: &Arc<SharedChildrenState>,
+    vvar_addr: u64,
 ) -> Result<(), i32> {
     let mut child_vcpu = parent_vcpu.spawn_vcpu().map_err(|_| hypercage_abi::errno::ENOMEM)?;
     if req.parent_tid_ptr != 0 {
@@ -369,10 +668,11 @@ fn spawn_guest_thread<R: PrivilegeRatchet>(
         .map_err(|_| hypercage_abi::errno::EINVAL)?;
 
     let handles_bg = Arc::clone(worker_handles);
+    let children_bg = Arc::clone(shared_children);
     let handle = std::thread::Builder::new()
         .name(format!("hypercage-vcpu-{}", req.child_tid))
         .spawn(move || {
-            run_worker_vcpu_loop(child_vcpu, child_kernel, handles_bg);
+            run_worker_vcpu_loop(child_vcpu, child_kernel, handles_bg, children_bg, vvar_addr);
         })
         .map_err(|_| hypercage_abi::errno::EAGAIN)?;
     worker_handles.lock().unwrap().push(handle);
@@ -383,6 +683,8 @@ fn run_worker_vcpu_loop(
     mut vcpu: KvmVcpu,
     mut kernel: GuestKernel<NoopPrivilegeRatchet>,
     worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    shared_children: Arc<SharedChildrenState>,
+    vvar_addr: u64,
 ) {
     loop {
         if kernel.futex.is_exiting() {
@@ -433,7 +735,14 @@ fn run_worker_vcpu_loop(
                         return;
                     }
                     SyscallOutcome::CloneThread(req) => {
-                        match spawn_guest_thread(&vcpu, &kernel, &req, &worker_handles) {
+                        match spawn_guest_thread(
+                            &vcpu,
+                            &kernel,
+                            &req,
+                            &worker_handles,
+                            &shared_children,
+                            vvar_addr,
+                        ) {
                             Ok(()) => {
                                 if vcpu.complete_syscall(i64::from(req.child_tid)).is_err() {
                                     kernel.handle_thread_exit(&mut vcpu);
@@ -448,10 +757,102 @@ fn run_worker_vcpu_loop(
                             }
                         }
                     }
-                    SyscallOutcome::Fork(_)
-                    | SyscallOutcome::Execve(_)
-                    | SyscallOutcome::Wait4(_)
-                    | SyscallOutcome::WaitId(_) => {
+                    SyscallOutcome::Wait4(req) => {
+                        let ret = handle_wait4_outcome(&mut vcpu, &kernel, &shared_children, req);
+                        if vcpu.complete_syscall(ret).is_err() {
+                            kernel.handle_thread_exit(&mut vcpu);
+                            return;
+                        }
+                    }
+                    SyscallOutcome::WaitId(req) => {
+                        let ret = handle_waitid_outcome(&mut vcpu, &kernel, &shared_children, req);
+                        if vcpu.complete_syscall(ret).is_err() {
+                            kernel.handle_thread_exit(&mut vcpu);
+                            return;
+                        }
+                    }
+                    SyscallOutcome::Fork(req) => {
+                        let fork_res = kernel.fs.with_fork_quiesce(|| {
+                            kernel.vma.with_locked(|| {
+                                vcpu.with_pt_locked(|| {
+                                    kernel.signals.with_actions_locked(|| {
+                                        fork_child_process(req.child_guest_pid)
+                                    })
+                                })
+                            })
+                        });
+                        match fork_res {
+                            Ok(ForkOutcome::Parent(reader)) => {
+                                if req.parent_tid_ptr != 0 {
+                                    let _ = vcpu
+                                        .write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
+                                }
+                                shared_children.push_child(reader);
+                                if vcpu.complete_syscall(i64::from(req.child_guest_pid)).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                            Ok(ForkOutcome::Child(writer)) => {
+                                // In the forked child process only this calling thread survives:
+                                // snapshot COW user memory, create a fresh KVM VM, and take over
+                                // as the child's main process loop until exit/execve.
+                                let snap = vcpu.snapshot_user_memory();
+                                let ro_copy = vcpu.ro_shared_copy();
+                                let mut child_vm = match KvmVm::new(KvmConfig {
+                                    ram_size: snap.ram_size,
+                                    ro_shared_region: ro_copy,
+                                }) {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        writer.notify_exit_and_close(req.child_guest_pid, 9);
+                                        exit_child_process_now(1);
+                                    }
+                                };
+                                if child_vm.restore_user_memory(&snap).is_err() {
+                                    writer.notify_exit_and_close(req.child_guest_pid, 9);
+                                    exit_child_process_now(1);
+                                }
+                                // Forget parent's thread handles & children state without locking.
+                                std::mem::forget(worker_handles);
+                                std::mem::forget(shared_children);
+                                // Forget parent vCPU handle so we don't contend on vanished parent state.
+                                std::mem::forget(vcpu);
+                                kernel.become_fork_child(&req);
+                                if req.set_child_tid && req.child_tid_ptr != 0 {
+                                    let _ = child_vm.write_u32(req.child_tid_ptr, kernel.config.pid);
+                                }
+                                if let Ok(vvar) = child_vm.populate_vvar(
+                                    vvar_addr,
+                                    kernel.config.pid,
+                                    kernel.config.pid,
+                                ) {
+                                    kernel.set_monotonic_base(Duration::new(
+                                        vvar.mono_sec.max(0) as u64,
+                                        vvar.mono_nsec.max(0) as u32,
+                                    ));
+                                }
+                                if child_vm.enter_ring3_with_regs(&req.child_regs).is_err() {
+                                    writer.notify_exit_and_close(kernel.config.pid as i32, 9);
+                                    exit_child_process_now(1);
+                                }
+                                let _ = execute_vm_loop_inner(
+                                    &mut child_vm,
+                                    &mut kernel,
+                                    vvar_addr,
+                                    Some(writer),
+                                );
+                                exit_child_process_now(0);
+                            }
+                            Err(e) => {
+                                if vcpu.complete_syscall(errno::neg(e)).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    SyscallOutcome::Execve(_) => {
                         if vcpu.complete_syscall(errno::neg(ENOSYS)).is_err() {
                             kernel.handle_thread_exit(&mut vcpu);
                             return;
@@ -459,7 +860,40 @@ fn run_worker_vcpu_loop(
                     }
                 }
             }
-            Ok(VmExit::GuestFault { .. }) | Ok(VmExit::Halted) | Err(_) => {
+            Ok(VmExit::GuestFault {
+                vector,
+                cr2,
+                error_code,
+                regs,
+                ..
+            }) => {
+                if vector == 14 && kernel.vma.handle_wx_page_fault(&mut vcpu, cr2, error_code) {
+                    if vcpu.resume_from_sigreturn(&regs).is_err() {
+                        kernel.handle_thread_exit(&mut vcpu);
+                        return;
+                    }
+                    continue;
+                }
+                if let Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) =
+                    kernel.try_deliver_fault_signal(&mut vcpu, vector, cr2, error_code, &regs)
+                {
+                    if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
+                        kernel.handle_thread_exit(&mut vcpu);
+                        return;
+                    }
+                    continue;
+                }
+                let fault_sig = match vector {
+                    0 => 8,  // SIGFPE
+                    3 => 5,  // SIGTRAP
+                    6 => 4,  // SIGILL
+                    _ => 11, // SIGSEGV
+                };
+                kernel.signal_process_exit(128 + fault_sig);
+                kernel.handle_thread_exit(&mut vcpu);
+                return;
+            }
+            Ok(VmExit::Halted) | Err(_) => {
                 kernel.handle_thread_exit(&mut vcpu);
                 return;
             }
@@ -518,23 +952,31 @@ fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
 fn execute_vm_loop<R: PrivilegeRatchet>(
     vm: &mut KvmVm,
     kernel: &mut GuestKernel<R>,
-    mut vvar_addr: u64,
+    vvar_addr: u64,
 ) -> Result<i32, SandboxError> {
-    let mut children: Vec<ChildStatusReader> = Vec::new();
-    let mut pending_reap_pids: Vec<i32> = Vec::new();
-    let mut parent_status_writer: Option<ChildStatusWriter> = None;
-    let worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    execute_vm_loop_inner(vm, kernel, vvar_addr, None)
+}
+
+fn execute_vm_loop_inner<R: PrivilegeRatchet>(
+    vm: &mut KvmVm,
+    kernel: &mut GuestKernel<R>,
+    mut vvar_addr: u64,
+    mut parent_status_writer: Option<ChildStatusWriter>,
+) -> Result<i32, SandboxError> {
+    let mut shared_children = SharedChildrenState::new(Arc::clone(&kernel.signals), kernel.config.uid);
+    let mut worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
     let finish_exit = |code: i32,
                        vm: &mut KvmVm,
                        kernel: &mut GuestKernel<R>,
                        parent_status_writer: &mut Option<ChildStatusWriter>,
-                       pending_reap_pids: &mut Vec<i32>,
+                       shared_children: &SharedChildrenState,
                        worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>|
      -> i32 {
         kernel.signal_process_exit(code);
         kernel.handle_thread_exit(vm);
         join_all_workers(worker_handles);
+        shared_children.shutdown();
         kernel.flush_shared_mappings(vm);
         kernel.fs.flush_stdio();
         kernel.fs.shutdown_all_io_urings();
@@ -544,14 +986,36 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
             writer.notify_exit_and_close(kernel.config.pid as i32, wstatus);
             exit_child_process_now(0);
         }
-        reap_host_pids_nonblocking(pending_reap_pids);
+        shared_children.reap_pending();
         code
     };
 
     loop {
+        if kernel.futex.is_exiting() {
+            let group_code = kernel.exit_group_code.load(Ordering::Acquire).max(0);
+            return Ok(finish_exit(
+                group_code,
+                vm,
+                kernel,
+                &mut parent_status_writer,
+                &shared_children,
+                &worker_handles,
+            ));
+        }
         match vm.run_until_exit()? {
             VmExit::Syscall(regs) => match kernel.handle_syscall(vm, &regs) {
                 SyscallOutcome::Continue(ret) => {
+                    if kernel.futex.is_exiting() {
+                        let group_code = kernel.exit_group_code.load(Ordering::Acquire).max(0);
+                        return Ok(finish_exit(
+                            group_code,
+                            vm,
+                            kernel,
+                            &mut parent_status_writer,
+                            &shared_children,
+                            &worker_handles,
+                        ));
+                    }
                     match kernel.try_deliver_pending_signal(vm, &regs, ret) {
                         Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
                             vm.enter_ring3_with_regs(&handler_regs)?;
@@ -562,7 +1026,7 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                                 vm,
                                 kernel,
                                 &mut parent_status_writer,
-                                &mut pending_reap_pids,
+                                &shared_children,
                                 &worker_handles,
                             ));
                         }
@@ -582,7 +1046,7 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         vm,
                         kernel,
                         &mut parent_status_writer,
-                        &mut pending_reap_pids,
+                        &shared_children,
                         &worker_handles,
                     ));
                 }
@@ -592,24 +1056,39 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         vm,
                         kernel,
                         &mut parent_status_writer,
-                        &mut pending_reap_pids,
+                        &shared_children,
                         &worker_handles,
                     ));
                 }
                 SyscallOutcome::CloneThread(req) => {
-                    match spawn_guest_thread(vm.vcpu0(), kernel, &req, &worker_handles) {
+                    match spawn_guest_thread(
+                        vm.vcpu0(),
+                        kernel,
+                        &req,
+                        &worker_handles,
+                        &shared_children,
+                        vvar_addr,
+                    ) {
                         Ok(()) => vm.complete_syscall(i64::from(req.child_tid))?,
                         Err(e) => vm.complete_syscall(errno::neg(e))?,
                     }
                 }
                 SyscallOutcome::Fork(req) => {
-                    kernel.fs.prepare_capture_for_fork();
-                    match fork_child_process(req.child_guest_pid) {
+                    let fork_res = kernel.fs.with_fork_quiesce(|| {
+                        kernel.vma.with_locked(|| {
+                            vm.with_pt_locked(|| {
+                                kernel
+                                    .signals
+                                    .with_actions_locked(|| fork_child_process(req.child_guest_pid))
+                            })
+                        })
+                    });
+                    match fork_res {
                     Ok(ForkOutcome::Parent(reader)) => {
                         if req.parent_tid_ptr != 0 {
                             let _ = vm.write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
                         }
-                        children.push(reader);
+                        shared_children.push_child(reader);
                         vm.complete_syscall(i64::from(req.child_guest_pid))?;
                     }
                     Ok(ForkOutcome::Child(writer)) => {
@@ -633,9 +1112,20 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         }
                         // Replace `*vm` with `child_vm` (drops parent's VM fd in child).
                         *vm = child_vm;
-                        children.clear();
-                        pending_reap_pids.clear();
+                        // Parent worker threads do not exist in the forked child process:
+                        // detach/forget their `JoinHandle`s and replace `shared_children`
+                        // without locking or calling `pthread_join` on vanished parent tids!
+                        let old_workers = std::mem::replace(
+                            &mut worker_handles,
+                            Arc::new(Mutex::new(Vec::new())),
+                        );
+                        std::mem::forget(old_workers);
                         kernel.become_fork_child(&req);
+                        let old_children = std::mem::replace(
+                            &mut shared_children,
+                            SharedChildrenState::new(Arc::clone(&kernel.signals), kernel.config.uid),
+                        );
+                        std::mem::forget(old_children);
                         if req.set_child_tid && req.child_tid_ptr != 0 {
                             let _ = vm.write_u32(req.child_tid_ptr, kernel.config.pid);
                         }
@@ -768,152 +1258,12 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                     vm.enter_ring3(loaded.entry_rip, loaded.initial_rsp)?;
                 }
                 SyscallOutcome::Wait4(req) => {
-                    reap_host_pids_nonblocking(&mut pending_reap_pids);
-                    if children.is_empty() {
-                        vm.complete_syscall(errno::neg(ECHILD))?;
-                        continue;
-                    }
-                    let nonblocking = (req.options & WNOHANG) != 0;
-                    let result = if req.pid > 0 {
-                        let pos = children.iter().position(|c| c.guest_pid == req.pid);
-                        let Some(idx) = pos else {
-                            vm.complete_syscall(errno::neg(ECHILD))?;
-                            continue;
-                        };
-                        let waited = if nonblocking {
-                            children[idx].try_read_status()
-                        } else {
-                            children[idx].wait_status().map(Some)
-                        };
-                        match waited {
-                            Ok(Some((gpid, wstatus))) => {
-                                let actual_gpid = if gpid == 0 {
-                                    children[idx].guest_pid
-                                } else {
-                                    gpid
-                                };
-                                let removed = children.remove(idx);
-                                pending_reap_pids.push(removed.host_pid);
-                                Ok(Some((actual_gpid, wstatus)))
-                            }
-                            Ok(None) => Ok(None),
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        match wait_any_child(&mut children, nonblocking) {
-                            Ok(Some((idx, gpid, wstatus))) => {
-                                let removed = children.remove(idx);
-                                pending_reap_pids.push(removed.host_pid);
-                                Ok(Some((gpid, wstatus)))
-                            }
-                            Ok(None) => Ok(None),
-                            Err(e) => Err(e),
-                        }
-                    };
-
-                    reap_host_pids_nonblocking(&mut pending_reap_pids);
-                    match result {
-                        Ok(Some((gpid, wstatus))) => {
-                            if req.wstatus_ptr != 0
-                                && vm.write_u32(req.wstatus_ptr, wstatus as u32).is_err()
-                            {
-                                vm.complete_syscall(errno::neg(EFAULT))?;
-                                continue;
-                            }
-                            if req.rusage_ptr != 0 {
-                                let _ = vm.zero_bytes(req.rusage_ptr, 144);
-                            }
-                            vm.complete_syscall(i64::from(gpid))?;
-                        }
-                        Ok(None) => vm.complete_syscall(0)?,
-                        Err(e) => vm.complete_syscall(errno::neg(e))?,
-                    }
+                    let ret = handle_wait4_outcome(vm, kernel, &shared_children, req);
+                    vm.complete_syscall(ret)?;
                 }
                 SyscallOutcome::WaitId(req) => {
-                    reap_host_pids_nonblocking(&mut pending_reap_pids);
-                    if (req.options & WEXITED) == 0 {
-                        vm.complete_syscall(errno::neg(EINVAL))?;
-                        continue;
-                    }
-                    if children.is_empty() {
-                        vm.complete_syscall(errno::neg(ECHILD))?;
-                        continue;
-                    }
-                    let nonblocking = (req.options & WNOHANG) != 0;
-                    let result = match req.idtype {
-                        P_PID => {
-                            let Some(idx) = children.iter().position(|c| c.guest_pid == req.id) else {
-                                vm.complete_syscall(errno::neg(ECHILD))?;
-                                continue;
-                            };
-                            let waited = if nonblocking {
-                                children[idx].try_read_status()
-                            } else {
-                                children[idx].wait_status().map(Some)
-                            };
-                            match waited {
-                                Ok(Some((gpid, wstatus))) => {
-                                    let actual_gpid = if gpid == 0 {
-                                        children[idx].guest_pid
-                                    } else {
-                                        gpid
-                                    };
-                                    let removed = children.remove(idx);
-                                    pending_reap_pids.push(removed.host_pid);
-                                    Ok(Some((actual_gpid, wstatus)))
-                                }
-                                Ok(None) => Ok(None),
-                                Err(e) => Err(e),
-                            }
-                        }
-                        P_ALL | P_PGID => match wait_any_child(&mut children, nonblocking) {
-                            Ok(Some((idx, gpid, wstatus))) => {
-                                let removed = children.remove(idx);
-                                pending_reap_pids.push(removed.host_pid);
-                                Ok(Some((gpid, wstatus)))
-                            }
-                            Ok(None) => Ok(None),
-                            Err(e) => Err(e),
-                        },
-                        _ => Err(EINVAL),
-                    };
-
-                    reap_host_pids_nonblocking(&mut pending_reap_pids);
-                    match result {
-                        Ok(Some((gpid, wstatus))) => {
-                            if req.infop != 0 {
-                                let sig = wstatus & 0x7F;
-                                let (si_code, si_status) = if sig == 0 {
-                                    (CLD_EXITED, (wstatus >> 8) & 0xFF)
-                                } else {
-                                    (CLD_KILLED, sig)
-                                };
-                                let si = LinuxSigInfo {
-                                    si_signo: SIGCHLD as i32,
-                                    si_errno: 0,
-                                    si_code,
-                                    si_pid: gpid,
-                                    si_uid: kernel.config.uid,
-                                    si_status,
-                                };
-                                if vm.write_bytes(req.infop, &si.to_bytes()).is_err() {
-                                    vm.complete_syscall(errno::neg(EFAULT))?;
-                                    continue;
-                                }
-                            }
-                            if req.rusage_ptr != 0 {
-                                let _ = vm.zero_bytes(req.rusage_ptr, 144);
-                            }
-                            vm.complete_syscall(0)?;
-                        }
-                        Ok(None) => {
-                            if req.infop != 0 {
-                                let _ = vm.zero_bytes(req.infop, LinuxSigInfo::SIZE);
-                            }
-                            vm.complete_syscall(0)?;
-                        }
-                        Err(e) => vm.complete_syscall(errno::neg(e))?,
-                    }
+                    let ret = handle_waitid_outcome(vm, kernel, &shared_children, req);
+                    vm.complete_syscall(ret)?;
                 }
             },
             VmExit::GuestFault {
@@ -922,7 +1272,18 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                 rip,
                 cr2,
                 error_code,
+                regs,
             } => {
+                if vector == 14 && kernel.vma.handle_wx_page_fault(vm, cr2, error_code) {
+                    vm.resume_from_sigreturn(&regs)?;
+                    continue;
+                }
+                if let Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) =
+                    kernel.try_deliver_fault_signal(vm, vector, cr2, error_code, &regs)
+                {
+                    vm.enter_ring3_with_regs(&handler_regs)?;
+                    continue;
+                }
                 if let Some(writer) = parent_status_writer.take() {
                     writer.notify_exit_and_close(kernel.config.pid as i32, 11); // SIGSEGV
                     exit_child_process_now(1);

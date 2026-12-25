@@ -36,8 +36,8 @@ use crate::kvm_sys::{
     O_RDWR, PROT_READ, PROT_WRITE,
 };
 use crate::page_tables::{
-    write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, RING0_STACK_BOTTOM,
-    RO_SHARED_GPA, TRAMPOLINE_GPA, TSS_GPA, USER_MIN_ADDR,
+    write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, PER_VCPU_TSS_BASE,
+    PER_VCPU_TSS_SLOTS, RING0_STACK_BOTTOM, RO_SHARED_GPA, TRAMPOLINE_GPA, USER_MIN_ADDR,
 };
 use crate::trampoline::{
     trampoline_image, PORT_FAULT_DE, PORT_FAULT_DF, PORT_FAULT_GP, PORT_FAULT_OTHER, PORT_FAULT_PF,
@@ -50,7 +50,7 @@ pub struct KvmConfig {
     /// Writable guest RAM size in bytes (must be a multiple of 4096 and >= 8 MiB).
     pub ram_size: u64,
     /// Optional immutable read-only bytes mapped into slot 1 with `KVM_MEM_READONLY`
-    /// at `RO_SHARED_GPA` (`0x1000_0000`).
+    /// at `RO_SHARED_GPA` (`0x4_0000_0000`, 16 GiB).
     pub ro_shared_region: Option<Vec<u8>>,
 }
 
@@ -117,6 +117,7 @@ pub enum VmExit {
         rip: u64,
         cr2: u64,
         error_code: u64,
+        regs: GuestRegs,
     },
     /// Guest halted or shut down.
     Halted,
@@ -518,7 +519,7 @@ impl KvmVmShared {
         sregs.gs = data_seg;
         sregs.ss = data_seg;
         sregs.tr = KvmSegment {
-            base: TSS_GPA,
+            base: PER_VCPU_TSS_BASE + (u64::from(vcpu_id) % PER_VCPU_TSS_SLOTS) * 128,
             limit: 103,
             selector: 0x30,
             type_: 0xB,
@@ -769,6 +770,13 @@ impl KvmVcpu {
             };
         }
         Ok(())
+    }
+
+    /// Execute `f` while holding the VM's page-table mutex so no peer vCPU thread
+    /// can hold `pt_state` across a host `fork()`.
+    pub fn with_pt_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.shared.pt_state.lock().unwrap();
+        f()
     }
 
     /// Snapshot all mapped user virtual pages, live page-table permissions, and `FS.base`.
@@ -1062,20 +1070,37 @@ impl KvmVcpu {
                         let _ = ioctl(self.vcpu_fd.0, KVM_GET_REGS, &mut regs as *mut KvmRegs);
                         let _ = ioctl(self.vcpu_fd.0, KVM_GET_SREGS, &mut sregs as *mut KvmSregs);
                     }
-                    let (error_code, fault_rip) = if has_err_code {
+                    let (error_code, fault_rip, user_rflags, user_rsp) = if has_err_code {
                         let err = self.read_raw_u64(regs.rsp).unwrap_or(0);
                         let rip = self.read_raw_u64(regs.rsp.saturating_add(8)).unwrap_or(regs.rip);
-                        (err, rip)
+                        let rfl = self
+                            .read_raw_u64(regs.rsp.saturating_add(24))
+                            .unwrap_or(regs.rflags);
+                        let rsp = self
+                            .read_raw_u64(regs.rsp.saturating_add(32))
+                            .unwrap_or(regs.rsp);
+                        (err, rip, rfl, rsp)
                     } else {
                         let rip = self.read_raw_u64(regs.rsp).unwrap_or(regs.rip);
-                        (0, rip)
+                        let rfl = self
+                            .read_raw_u64(regs.rsp.saturating_add(16))
+                            .unwrap_or(regs.rflags);
+                        let rsp = self
+                            .read_raw_u64(regs.rsp.saturating_add(24))
+                            .unwrap_or(regs.rsp);
+                        (0, rip, rfl, rsp)
                     };
+                    let mut fault_regs = to_guest_regs(&regs);
+                    fault_regs.rip = fault_rip;
+                    fault_regs.rsp = user_rsp;
+                    fault_regs.rflags = user_rflags | 0x202;
                     return Ok(VmExit::GuestFault {
                         vector,
                         name,
                         rip: fault_rip,
                         cr2: sregs.cr2,
                         error_code,
+                        regs: fault_regs,
                     });
                 }
                 KVM_EXIT_HLT | KVM_EXIT_SHUTDOWN => return Ok(VmExit::Halted),
@@ -1279,6 +1304,7 @@ impl HypervisorVcpu for KvmVcpu {
                 rip,
                 cr2,
                 error_code,
+                ..
             } => Ok(HypervisorExit::GuestFault {
                 vector,
                 name,
@@ -1312,7 +1338,7 @@ impl KvmVm {
         }
         if config.ram_size > RO_SHARED_GPA {
             return Err(KvmError::InvalidConfig(
-                "ram_size must be <= 256 MiB (below RO_SHARED_GPA)",
+                "ram_size must be <= 16 GiB (below RO_SHARED_GPA)",
             ));
         }
 
@@ -1514,6 +1540,10 @@ impl KvmVm {
         tid: u32,
     ) -> Result<VvarData, KvmError> {
         self.vcpu0.populate_vvar(vvar_addr, pid, tid)
+    }
+
+    pub fn with_pt_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.vcpu0.with_pt_locked(f)
     }
 
     pub fn snapshot_user_memory(&self) -> VmMemorySnapshot {

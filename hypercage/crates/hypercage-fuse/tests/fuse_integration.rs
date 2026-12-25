@@ -190,6 +190,15 @@ struct DaemonOptions {
     passthrough_table: Option<Arc<PassthroughTable>>,
     auto_passthrough: bool,
     mark_per_inode_no_open: bool,
+    reject_open_atomic_enosys: bool,
+    statfs_mode: StatfsMode,
+}
+
+#[derive(Clone, Copy)]
+enum StatfsMode {
+    Full80,
+    Compat48,
+    Enosys,
 }
 
 impl Default for DaemonOptions {
@@ -209,6 +218,8 @@ impl Default for DaemonOptions {
             passthrough_table: None,
             auto_passthrough: false,
             mark_per_inode_no_open: false,
+            reject_open_atomic_enosys: false,
+            statfs_mode: StatfsMode::Full80,
         }
     }
 }
@@ -451,6 +462,9 @@ impl MemFuseDaemon {
                 (0, reply, false)
             }
             FuseOpcode::OpenAtomic => {
+                if self.opts.reject_open_atomic_enosys {
+                    return (-errno::ENOSYS, Vec::new(), false);
+                }
                 let req = match FuseOpenAtomicIn::decode(body) {
                     Ok(r) => r,
                     Err(e) => return (e.to_wire_error(), Vec::new(), false),
@@ -649,23 +663,43 @@ impl MemFuseDaemon {
                 Some(t) => (0, t.as_bytes().to_vec(), false),
                 None => (-errno::EINVAL, Vec::new(), false),
             },
-            FuseOpcode::Statfs => {
-                let out = FuseStatfsOut {
-                    st: FuseKstatfs {
-                        blocks: 1024,
-                        bfree: 512,
-                        bavail: 512,
-                        files: 1000,
-                        ffree: 900,
-                        bsize: 4096,
-                        namelen: 255,
-                        frsize: 4096,
-                        padding: 0,
-                        spare: [0; 6],
-                    },
-                };
-                (0, out.to_bytes(), false)
-            }
+            FuseOpcode::Statfs => match self.opts.statfs_mode {
+                StatfsMode::Enosys => (-errno::ENOSYS, Vec::new(), false),
+                StatfsMode::Compat48 => {
+                    let out = FuseStatfsOut {
+                        st: FuseKstatfs {
+                            blocks: 2048,
+                            bfree: 1024,
+                            bavail: 768,
+                            files: 4096,
+                            ffree: 3000,
+                            bsize: 4096,
+                            namelen: 255,
+                            frsize: 4096,
+                            padding: 0,
+                            spare: [0; 6],
+                        },
+                    };
+                    (0, out.to_bytes()[..48].to_vec(), false)
+                }
+                StatfsMode::Full80 => {
+                    let out = FuseStatfsOut {
+                        st: FuseKstatfs {
+                            blocks: 1024,
+                            bfree: 512,
+                            bavail: 512,
+                            files: 1000,
+                            ffree: 900,
+                            bsize: 4096,
+                            namelen: 255,
+                            frsize: 4096,
+                            padding: 0,
+                            spare: [0; 6],
+                        },
+                    };
+                    (0, out.to_bytes(), false)
+                }
+            },
             FuseOpcode::Lseek => {
                 let req = match FuseLseekIn::decode(body) {
                     Ok(r) => r,
@@ -1522,4 +1556,148 @@ fn test_daemon_notifications_inval_entry_delete_epoch_and_prune() {
     assert_eq!(transport.metrics_snapshot().notifications_received, 4);
     vfs.destroy().unwrap();
     handle.join().unwrap();
+}
+
+// ===========================================================================
+// 9. FUSE 7.48 FUSE_OPEN_ATOMIC -ENOSYS latch + transparent fallback & FUSE_STATFS
+// ===========================================================================
+
+#[test]
+fn test_open_atomic_enosys_latch_and_transparent_fallback() {
+    let transport = Arc::new(FuseTransport::new());
+    let daemon = Arc::new(Mutex::new(MemFuseDaemon::new(DaemonOptions {
+        minor: 48,
+        caps: FuseCapabilities(FUSE_ASYNC_READ | FUSE_ABORT_ERROR | FUSE_INIT_EXT),
+        entry_ttl_secs: 0,
+        attr_ttl_secs: 0,
+        reject_open_atomic_enosys: true,
+        ..DaemonOptions::default()
+    })));
+    let handle = spawn_classic_daemon(Arc::clone(&transport), Arc::clone(&daemon));
+
+    let vfs = FuseVfs::with_defaults(Arc::clone(&transport));
+    let session = vfs.init().unwrap();
+    assert_eq!(session.minor, 48);
+    assert!(session.open_atomic);
+    assert!(!vfs.is_open_atomic_disabled());
+
+    // First open_atomic with O_CREAT hits daemon -> daemon replies -ENOSYS ->
+    // FuseVfs latches open_atomic_disabled and transparently falls back to FUSE_CREATE!
+    let (e1, fh1) = vfs
+        .open_atomic(FUSE_ROOT_ID, "fallback_create.txt", O_CREAT | 0o2, 0o644, 0)
+        .unwrap();
+    assert!(vfs.is_open_atomic_disabled());
+    assert!(!vfs.negotiated_session().unwrap().open_atomic);
+    vfs.write(&fh1, 0, b"hello-fallback").unwrap();
+    assert_eq!(vfs.read(&fh1, 0, 64).unwrap(), b"hello-fallback");
+    vfs.release(fh1).unwrap();
+
+    // Subsequent open_atomic WITHOUT O_CREAT must skip OpenAtomic completely and use lookup+open.
+    let (e2, fh2) = vfs
+        .open_atomic(FUSE_ROOT_ID, "fallback_create.txt", 0, 0, 0)
+        .unwrap();
+    assert_eq!(e2.nodeid, e1.nodeid);
+    assert_eq!(vfs.read(&fh2, 0, 64).unwrap(), b"hello-fallback");
+    vfs.release(fh2).unwrap();
+
+    // Subsequent open_atomic WITH O_CREAT on an existing file (no O_EXCL) must also succeed!
+    let (e3, fh3) = vfs
+        .open_atomic(FUSE_ROOT_ID, "fallback_create.txt", O_CREAT | 0o2, 0o644, 0)
+        .unwrap();
+    assert_eq!(e3.nodeid, e1.nodeid);
+    vfs.release(fh3).unwrap();
+
+    // Subsequent open_atomic WITH O_CREAT on a second new file must NOT send OpenAtomic again.
+    let (e4, fh4) = vfs
+        .open_atomic(FUSE_ROOT_ID, "second_file.txt", O_CREAT | 0o2, 0o644, 0)
+        .unwrap();
+    assert_ne!(e4.nodeid, e1.nodeid);
+    vfs.release(fh4).unwrap();
+
+    // Verify daemon saw OpenAtomic EXACTLY ONCE (never sent again after -ENOSYS latch).
+    let counts = daemon.lock().unwrap().op_counts.clone();
+    assert_eq!(counts.get(&FuseOpcode::OpenAtomic.as_u32()).copied(), Some(1));
+    assert_eq!(transport.metrics_snapshot().open_atomic_calls, 1);
+    assert!(counts.get(&FuseOpcode::Create.as_u32()).copied().unwrap_or(0) >= 2);
+    assert!(counts.get(&FuseOpcode::Lookup.as_u32()).copied().unwrap_or(0) >= 1);
+    assert!(counts.get(&FuseOpcode::Open.as_u32()).copied().unwrap_or(0) >= 1);
+
+    vfs.destroy().unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_statfs_full_compat_and_enosys() {
+    // 1. Full 80-byte FUSE_STATFS reply
+    {
+        let transport = Arc::new(FuseTransport::new());
+        let daemon = Arc::new(Mutex::new(MemFuseDaemon::new(DaemonOptions {
+            minor: 48,
+            statfs_mode: StatfsMode::Full80,
+            ..DaemonOptions::default()
+        })));
+        let handle = spawn_classic_daemon(Arc::clone(&transport), Arc::clone(&daemon));
+        let vfs = FuseVfs::with_defaults(Arc::clone(&transport));
+        vfs.init().unwrap();
+
+        let st = vfs.statfs(FUSE_ROOT_ID).unwrap();
+        assert_eq!(st.st.blocks, 1024);
+        assert_eq!(st.st.bfree, 512);
+        assert_eq!(st.st.bavail, 512);
+        assert_eq!(st.st.files, 1000);
+        assert_eq!(st.st.ffree, 900);
+        assert_eq!(st.st.bsize, 4096);
+        assert_eq!(st.st.namelen, 255);
+        assert_eq!(st.st.frsize, 4096);
+
+        vfs.destroy().unwrap();
+        handle.join().unwrap();
+    }
+
+    // 2. 48-byte FUSE_COMPAT_STATFS_SIZE reply from older daemon
+    {
+        let transport = Arc::new(FuseTransport::new());
+        let daemon = Arc::new(Mutex::new(MemFuseDaemon::new(DaemonOptions {
+            minor: 31,
+            statfs_mode: StatfsMode::Compat48,
+            ..DaemonOptions::default()
+        })));
+        let handle = spawn_classic_daemon(Arc::clone(&transport), Arc::clone(&daemon));
+        let vfs = FuseVfs::with_defaults(Arc::clone(&transport));
+        vfs.init().unwrap();
+
+        let st = vfs.statfs(FUSE_ROOT_ID).unwrap();
+        assert_eq!(st.st.blocks, 2048);
+        assert_eq!(st.st.bfree, 1024);
+        assert_eq!(st.st.bavail, 768);
+        assert_eq!(st.st.files, 4096);
+        assert_eq!(st.st.ffree, 3000);
+        assert_eq!(st.st.bsize, 4096);
+        assert_eq!(st.st.namelen, 255);
+        assert_eq!(st.st.frsize, 4096);
+
+        vfs.destroy().unwrap();
+        handle.join().unwrap();
+    }
+
+    // 3. Daemon returns -ENOSYS for FUSE_STATFS -> cleanly surfaced as FuseError::Errno(ENOSYS)
+    {
+        let transport = Arc::new(FuseTransport::new());
+        let daemon = Arc::new(Mutex::new(MemFuseDaemon::new(DaemonOptions {
+            minor: 48,
+            statfs_mode: StatfsMode::Enosys,
+            ..DaemonOptions::default()
+        })));
+        let handle = spawn_classic_daemon(Arc::clone(&transport), Arc::clone(&daemon));
+        let vfs = FuseVfs::with_defaults(Arc::clone(&transport));
+        vfs.init().unwrap();
+
+        assert_eq!(
+            vfs.statfs(FUSE_ROOT_ID).unwrap_err(),
+            FuseError::Errno(errno::ENOSYS)
+        );
+
+        vfs.destroy().unwrap();
+        handle.join().unwrap();
+    }
 }

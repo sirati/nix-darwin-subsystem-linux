@@ -10,8 +10,9 @@ use hypercage_abi::errno::{self, EAGAIN, EFAULT, EINTR, EINVAL, ESRCH, ETIMEDOUT
 use hypercage_abi::memory::GuestMemory;
 use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo, LinuxUcontextX86_64};
 use hypercage_abi::syscall::{
-    SA_NODEFER, SA_RESETHAND, SA_RESTORER, SIGCHLD, SIGKILL, SIGSTOP, SIGURG, SIGWINCH, SIG_DFL,
-    SIG_IGN,
+    SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR,
+    SIGCHLD, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SIGWINCH, SIG_DFL,
+    SIG_IGN, SS_DISABLE,
 };
 
 /// Lightweight generation-counted broadcast notification bus waking `poll`,
@@ -37,6 +38,12 @@ impl EventBus {
         let mut gen = self.state.lock().unwrap();
         *gen = gen.wrapping_add(1);
         self.cvar.notify_all();
+    }
+
+    /// Hold the `EventBus` lock across host `fork()` so no peer thread leaves it locked in the child.
+    pub fn with_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.state.lock().unwrap();
+        f()
     }
 
     /// Block until the epoch advances past `since` or `deadline` expires.
@@ -395,6 +402,12 @@ impl SignalState {
         acts.retain(|_, act| act.sa_handler == SIG_IGN);
     }
 
+    /// Hold the signal disposition lock across host `fork()` so no peer thread leaves it locked in the child.
+    pub fn with_actions_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.actions.lock().unwrap();
+        f()
+    }
+
     /// Create child `SignalState` for `fork()`: inherit parent's signal dispositions,
     /// clear pending signal queues, and register only `child_tid`.
     pub fn fork_child(&self, child_tid: u32, event_bus: Arc<EventBus>) -> Self {
@@ -444,24 +457,39 @@ impl SignalState {
         mask & !(Self::sig_bit(SIGKILL) | Self::sig_bit(SIGSTOP))
     }
 
-    /// True if `tid` has any pending signal not blocked by `sigmask`.
+    /// True if `signum` has a non-ignored disposition (either a custom handler or fatal default).
+    fn is_actionable(&self, signum: u32) -> bool {
+        if signum == SIGKILL {
+            return true;
+        }
+        let act = self.get_action(signum);
+        if act.sa_handler == SIG_IGN {
+            return false;
+        }
+        if act.sa_handler == SIG_DFL && matches!(signum, SIGCHLD | SIGURG | SIGWINCH) {
+            return false;
+        }
+        true
+    }
+
+    /// True if `tid` has any actionable pending signal not blocked by `sigmask`.
     pub fn has_unblocked_pending(&self, tid: u32, sigmask: u64) -> bool {
         let effective_mask = Self::sanitize_mask(sigmask);
         {
             let map = self.pending_by_tid.lock().unwrap();
             if let Some(list) = map.get(&tid) {
-                if list
-                    .iter()
-                    .any(|s| (effective_mask & Self::sig_bit(s.signum)) == 0)
-                {
+                if list.iter().any(|s| {
+                    (effective_mask & Self::sig_bit(s.signum)) == 0
+                        && self.is_actionable(s.signum)
+                }) {
                     return true;
                 }
             }
         }
         let proc_q = self.pending_process.lock().unwrap();
-        proc_q
-            .iter()
-            .any(|s| (effective_mask & Self::sig_bit(s.signum)) == 0)
+        proc_q.iter().any(|s| {
+            (effective_mask & Self::sig_bit(s.signum)) == 0 && self.is_actionable(s.signum)
+        })
     }
 
     /// True if any pending signal for `tid` or the process matches `watch_mask` (used by `signalfd`).
@@ -540,6 +568,7 @@ impl SignalState {
         current_sigmask: u64,
         interrupted_regs: &GuestRegs,
         default_restorer: u64,
+        restartable_syscall_nr: Option<u64>,
     ) -> Result<Option<SignalDelivery>, i32> {
         while let Some(sig) = self.pop_deliverable(tid, current_sigmask) {
             if sig.signum == SIGKILL {
@@ -563,7 +592,23 @@ impl SignalState {
 
             let mut saved = *interrupted_regs;
             // After `syscall`, hardware saved user RIP in RCX and user RFLAGS in R11.
-            saved.rip = interrupted_regs.rcx;
+            // If an interruptible syscall returned `-EINTR` and this handler has `SA_RESTART`,
+            // rewind RIP by 2 bytes (the `0f 05` `syscall` instruction) and restore `rax` to
+            // the original syscall number so `rt_sigreturn` transparently restarts it.
+            if let Some(orig_nr) = restartable_syscall_nr {
+                if (act.sa_flags & SA_RESTART) != 0
+                    && interrupted_regs.rax == (errno::neg(EINTR) as u64)
+                    && interrupted_regs.rcx >= 2
+                {
+                    saved.rip = interrupted_regs.rcx - 2;
+                    saved.rcx = saved.rip;
+                    saved.rax = orig_nr;
+                } else {
+                    saved.rip = interrupted_regs.rcx;
+                }
+            } else {
+                saved.rip = interrupted_regs.rcx;
+            }
             saved.rflags = interrupted_regs.r11 | 0x202;
 
             // Construct x86_64 rt_sigframe below the 128-byte ABI red zone:
@@ -592,7 +637,10 @@ impl SignalState {
 
             let uc = LinuxUcontextX86_64 {
                 regs: saved,
+                err: 0,
+                trapno: 0,
                 oldmask: current_sigmask,
+                cr2: 0,
             };
             let si = LinuxSigInfo {
                 si_signo: sig.signum as i32,
@@ -601,6 +649,7 @@ impl SignalState {
                 si_pid: sig.si_pid,
                 si_uid: sig.si_uid,
                 si_status: 0,
+                si_addr: None,
             };
 
             mem.write_u64(frame_base, pretcode).map_err(|_| EFAULT)?;
@@ -634,6 +683,131 @@ impl SignalState {
             }));
         }
         Ok(None)
+    }
+
+    /// Attempt to deliver a synchronous hardware fault (`#PF` -> `SIGSEGV`, `#GP` -> `SIGSEGV`,
+    /// `#UD` -> `SIGILL`, `#DE` -> `SIGFPE`, `#BP` -> `SIGTRAP`) to a registered Ring-3 signal
+    /// handler with exact `ucontext_t` (`cr2`/`err`/`trapno`) and `siginfo_t` (`si_addr`).
+    ///
+    /// Returns `Ok(None)` if no custom handler is installed so unhandled faults still surface
+    /// cleanly as `GuestFault`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_deliver_fault<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        vector: u8,
+        cr2: u64,
+        error_code: u64,
+        current_sigmask: u64,
+        fault_regs: &GuestRegs,
+        default_restorer: u64,
+        altstack: (u64, u64, u32),
+    ) -> Result<Option<SignalDelivery>, i32> {
+        let Some((signum, si_code)) = (match vector {
+            14 => Some((
+                SIGSEGV,
+                if (error_code & 1) == 0 {
+                    SEGV_MAPERR
+                } else {
+                    SEGV_ACCERR
+                },
+            )),
+            13 => Some((SIGSEGV, 128)), // SI_KERNEL
+            6 => Some((SIGILL, 1)),     // ILL_ILLOPC
+            0 => Some((SIGFPE, 1)),     // FPE_INTDIV
+            3 => Some((SIGTRAP, 1)),    // TRAP_BRKPT
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+
+        let act = self.get_action(signum);
+        if act.sa_handler == SIG_DFL || act.sa_handler == SIG_IGN {
+            return Ok(None);
+        }
+        if (current_sigmask & Self::sig_bit(signum)) != 0 {
+            return Ok(None);
+        }
+
+        if (act.sa_flags & SA_RESETHAND) != 0 {
+            self.set_action(signum, LinuxSigAction::default());
+        }
+
+        let mut saved = *fault_regs;
+        saved.rflags |= 0x202;
+
+        let total_frame: u64 = 8 + LinuxUcontextX86_64::SIZE as u64 + LinuxSigInfo::SIZE as u64;
+        let (ss_sp, ss_size, ss_flags) = altstack;
+        let use_alt = (act.sa_flags & SA_ONSTACK) != 0
+            && (ss_flags & SS_DISABLE) == 0
+            && ss_sp != 0
+            && ss_size >= total_frame + 64
+            && !(saved.rsp >= ss_sp && saved.rsp < ss_sp.saturating_add(ss_size));
+        let stack_top = if use_alt {
+            ss_sp.saturating_add(ss_size)
+        } else {
+            saved.rsp.checked_sub(128).ok_or(EFAULT)?
+        };
+        let raw_sp = stack_top.checked_sub(total_frame).ok_or(EFAULT)?;
+        let frame_base = (raw_sp & !0xFu64).checked_sub(8).ok_or(EFAULT)?;
+        let ucontext_addr = frame_base + 8;
+        let siginfo_addr = ucontext_addr + LinuxUcontextX86_64::SIZE as u64;
+
+        let pretcode = if (act.sa_flags & SA_RESTORER) != 0 && act.sa_restorer != 0 {
+            act.sa_restorer
+        } else {
+            default_restorer
+        };
+        if pretcode == 0 {
+            return Err(EFAULT);
+        }
+
+        let uc = LinuxUcontextX86_64 {
+            regs: saved,
+            err: error_code,
+            trapno: u64::from(vector),
+            oldmask: current_sigmask,
+            cr2,
+        };
+        let si = LinuxSigInfo {
+            si_signo: signum as i32,
+            si_errno: 0,
+            si_code,
+            si_pid: 0,
+            si_uid: 0,
+            si_status: 0,
+            si_addr: Some(cr2),
+        };
+
+        mem.write_u64(frame_base, pretcode).map_err(|_| EFAULT)?;
+        mem.write_bytes(ucontext_addr, &uc.to_bytes())
+            .map_err(|_| EFAULT)?;
+        mem.write_bytes(siginfo_addr, &si.to_bytes())
+            .map_err(|_| EFAULT)?;
+
+        let mut new_mask = current_sigmask | act.sa_mask;
+        if (act.sa_flags & SA_NODEFER) == 0 {
+            new_mask |= Self::sig_bit(signum);
+        }
+        new_mask = Self::sanitize_mask(new_mask);
+
+        let handler_regs = GuestRegs {
+            rax: 0,
+            rdi: u64::from(signum),
+            rsi: siginfo_addr,
+            rdx: ucontext_addr,
+            rsp: frame_base,
+            rcx: act.sa_handler,
+            rip: act.sa_handler,
+            r11: 0x202,
+            rflags: 0x202,
+            ..saved
+        };
+
+        Ok(Some(SignalDelivery::InvokeHandler {
+            handler_regs,
+            new_sigmask: new_mask,
+        }))
     }
 
     /// Restore saved Ring-3 `GuestRegs` and `sigmask` from the `ucontext_t` at `rsp`

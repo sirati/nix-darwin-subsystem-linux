@@ -412,6 +412,76 @@ impl Drop for BtObserverGuard {
 /// macOS Bluetooth TCC in the CLI daemon) to prevent 1 Hz inquiry alloc/dealloc storms.
 pub const BT_INQUIRY_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Initial per-device cooldown after an `IOBluetoothDevice openConnection` failure
+/// (e.g. `IOReturn -536870212` / `kIOReturnNotOpen` for an unreachable paired device),
+/// preventing `CosmicAppletBluetooth` from hammering `openConnection` in a retry loop.
+pub const BT_CONNECT_FAILURE_BASE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Maximum exponential backoff window for repeated `openConnection` failures.
+pub const BT_CONNECT_FAILURE_MAX_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Per-device exponential backoff / negative cache for failed `openConnection` calls.
+pub struct BtConnectBackoff {
+    base: Duration,
+    max: Duration,
+    entries: Mutex<BTreeMap<String, (Instant, u32, String)>>,
+}
+
+impl BtConnectBackoff {
+    pub fn new(base: Duration, max: Duration) -> Self {
+        Self {
+            base,
+            max: max.max(base),
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn is_active(&self, address: &str) -> Option<String> {
+        self.is_active_at(address, Instant::now())
+    }
+
+    pub fn is_active_at(&self, address: &str, now: Instant) -> Option<String> {
+        let key = normalize_bt_address(address);
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&key) {
+            Some((until, _, detail)) if now < *until => Some(detail.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn record_failure(&self, address: &str, detail: String) -> Duration {
+        self.record_failure_at(address, detail, Instant::now())
+    }
+
+    pub fn record_failure_at(&self, address: &str, detail: String, now: Instant) -> Duration {
+        let key = normalize_bt_address(address);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_streak = guard.get(&key).map(|(_, s, _)| *s).unwrap_or(0);
+        let streak = prev_streak.saturating_add(1);
+        let shift = (streak - 1).min(4);
+        let mult = 1u32 << shift;
+        let delay = self.base.saturating_mul(mult).min(self.max);
+        let until = now.checked_add(delay).unwrap_or(now);
+        guard.insert(key, (until, streak, detail));
+        delay
+    }
+
+    pub fn clear(&self, address: &str) {
+        let key = normalize_bt_address(address);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    pub fn clear_all(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
 /// Minimum RSSI delta (in dBm) required to emit a `Device1` `PropertiesChanged`
 /// signal when no other device property changed, preventing idle signal churn on
 /// connected audio devices.
@@ -2355,6 +2425,9 @@ pub mod macos {
         /// Cooldown latched after `IOBluetoothDeviceInquiry` fails (e.g. missing Bluetooth
         /// TCC in the CLI bridge) so `StartDiscovery` never loops at 1 Hz.
         inquiry_cooldown: Arc<BtInquiryCooldown>,
+        /// Per-device exponential backoff / negative cache for failed `openConnection` calls
+        /// (e.g. `IOReturn -536870212` / unreachable paired audio devices).
+        connect_backoff: Arc<BtConnectBackoff>,
     }
 
     impl MacOsBluetoothBackend {
@@ -2383,6 +2456,10 @@ pub mod macos {
                 pending_power: Arc::new(Mutex::new(None)),
                 sidecar_active: Arc::new(AtomicBool::new(false)),
                 inquiry_cooldown: Arc::new(BtInquiryCooldown::new(BT_INQUIRY_FAILURE_COOLDOWN)),
+                connect_backoff: Arc::new(BtConnectBackoff::new(
+                    BT_CONNECT_FAILURE_BASE_COOLDOWN,
+                    BT_CONNECT_FAILURE_MAX_COOLDOWN,
+                )),
             };
             backend.spawn_profiler_refresh();
             Ok(backend)
@@ -2634,6 +2711,7 @@ pub mod macos {
             };
             if powered {
                 self.inquiry_cooldown.clear();
+                self.connect_backoff.clear_all();
             }
             if !powered && self.discovering.load(Ordering::Acquire) {
                 let _ = self.stop_discovery();
@@ -2877,6 +2955,7 @@ pub mod macos {
 
         fn pair_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
             let norm = normalize_bt_address(address);
+            self.connect_backoff.clear(&norm);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
                 let dev = self.api.device_for_address(&norm);
@@ -2918,6 +2997,7 @@ pub mod macos {
 
         fn remove_device(&self, address: &str) -> Result<(), BtError> {
             let norm = normalize_bt_address(address);
+            self.connect_backoff.clear(&norm);
             self.discovered_devices
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2955,6 +3035,7 @@ pub mod macos {
                     return Err(BtError::DoesNotExist(norm));
                 }
                 if self.api.msg0_bool(dev, c"isConnected") {
+                    self.connect_backoff.clear(&norm);
                     let batteries = self.api.read_hid_batteries();
                     let mut info = self
                         .api
@@ -2963,16 +3044,21 @@ pub mod macos {
                     info.connected = true;
                     return Ok(info);
                 }
+                if let Some(detail) = self.connect_backoff.is_active(&norm) {
+                    return Err(BtError::Failed(format!("{detail} (backoff active)")));
+                }
                 // `openConnection` hands off A2DP/HFP natively to macOS CoreAudio.
                 let rc = self.api.msg0_i32(dev, c"openConnection");
                 if rc != 0 {
                     let detail = format!("IOBluetoothDevice openConnection failed: IOReturn {rc}");
+                    self.connect_backoff.record_failure(&norm, detail.clone());
                     return Err(if rc == K_IO_RETURN_NOT_PERMITTED {
                         BtError::NotPermitted(detail)
                     } else {
                         BtError::Failed(detail)
                     });
                 }
+                self.connect_backoff.clear(&norm);
                 self.api.pump_run_loop(0.05);
                 update_profiler_cache_connected(&self.profiler_cache, &norm, true);
                 self.mark_profiler_stale();
@@ -2997,6 +3083,7 @@ pub mod macos {
 
         fn disconnect_device(&self, address: &str) -> Result<BtDeviceInfo, BtError> {
             let norm = normalize_bt_address(address);
+            self.connect_backoff.clear(&norm);
             // SAFETY: The lookup returns a borrowed IOBluetoothDevice used synchronously with its declared selectors.
             unsafe {
                 let dev = self.api.device_for_address(&norm);
@@ -5952,5 +6039,43 @@ mod tests {
         })));
         assert_eq!(sigs_rssi.len(), 1);
         assert_eq!(sigs_rssi[0].member.as_deref(), Some("PropertiesChanged"));
+    }
+
+    #[test]
+    fn connect_backoff_exponentially_delays_and_clears() {
+        let backoff = BtConnectBackoff::new(
+            BT_CONNECT_FAILURE_BASE_COOLDOWN,
+            BT_CONNECT_FAILURE_MAX_COOLDOWN,
+        );
+        let t0 = Instant::now();
+        let addr = "aa-bb-cc-dd-ee-01";
+        let other = "11:22:33:44:55:66";
+        let detail = "IOBluetoothDevice openConnection failed: IOReturn -536870212".to_string();
+
+        assert!(backoff.is_active_at(addr, t0).is_none());
+
+        // 1st failure -> 60s cooldown
+        let d1 = backoff.record_failure_at(addr, detail.clone(), t0);
+        assert_eq!(d1, Duration::from_secs(60));
+        assert_eq!(backoff.is_active_at("AA:BB:CC:DD:EE:01", t0 + Duration::from_secs(59)), Some(detail.clone()));
+        assert!(backoff.is_active_at(other, t0 + Duration::from_secs(1)).is_none());
+        assert!(backoff.is_active_at(addr, t0 + Duration::from_secs(60)).is_none());
+
+        // 2nd failure -> 120s, 3rd -> 240s, 4th -> capped at 300s
+        let d2 = backoff.record_failure_at(addr, detail.clone(), t0 + Duration::from_secs(60));
+        assert_eq!(d2, Duration::from_secs(120));
+        let d3 = backoff.record_failure_at(addr, detail.clone(), t0 + Duration::from_secs(180));
+        assert_eq!(d3, Duration::from_secs(240));
+        let d4 = backoff.record_failure_at(addr, detail.clone(), t0 + Duration::from_secs(420));
+        assert_eq!(d4, Duration::from_secs(300));
+
+        // Clear resets streak back to base cooldown.
+        backoff.clear(addr);
+        assert!(backoff.is_active_at(addr, t0 + Duration::from_secs(421)).is_none());
+        let d_reset = backoff.record_failure_at(addr, detail, t0 + Duration::from_secs(421));
+        assert_eq!(d_reset, Duration::from_secs(60));
+
+        backoff.clear_all();
+        assert!(backoff.is_active_at(addr, t0 + Duration::from_secs(422)).is_none());
     }
 }

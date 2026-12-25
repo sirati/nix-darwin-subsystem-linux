@@ -1,7 +1,7 @@
 //! Safe virtual memory manager (`brk`, `mmap`, `munmap`, `mprotect`) with W^X enforcement
 //! and `/proc/self/maps` synthesis.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use hypercage_abi::errno::{self, EACCES, EEXIST, EFAULT, EINVAL, ENOMEM};
 use hypercage_abi::memory::{GuestMemory, PagePerms};
 use hypercage_abi::syscall::{
-    MAP_FIXED, MAP_FIXED_NOREPLACE, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE,
+    MADV_DONTNEED, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE, MAP_FIXED, MAP_FIXED_NOREPLACE,
+    MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, PROT_EXEC, PROT_WRITE,
 };
 
 use crate::loader::InitialMapping;
@@ -44,6 +45,11 @@ struct VmaRegion {
     perms: PagePerms,
     label: String,
     shared_backing: Option<SharedFileBacking>,
+    /// True for lazily reserved `PROT_NONE` pages that have not yet been zeroed/committed.
+    needs_zero: bool,
+    /// True for opt-in Hardware W^X Page-Flipping JIT VMAs (never mapped W+X simultaneously
+    /// in hardware PTEs; flips lazily per 4 KiB page between `USER_RW` and `USER_RX` on `#PF`).
+    wx_jit_dual: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +61,14 @@ pub struct MemoryManager {
     mmap_top_limit: u64,
     /// Active mapped VMAs (`start -> VmaRegion`) including initial ELF/stack/vvar/vdso.
     vmas: BTreeMap<u64, VmaRegion>,
+    /// Pages inside `wx_jit_dual` VMAs that have already been zeroed/initialized on first touch.
+    committed_wx_pages: BTreeSet<u64>,
+    /// Opt-in Hardware W^X Page-Flipping for JIT runtimes (default `false`: strict `-EACCES`).
+    allow_jit_wx: bool,
+    /// Soft `RLIMIT_AS` cap in bytes (`u64::MAX` = unlimited).
+    rlimit_as: u64,
+    /// Soft `RLIMIT_DATA` cap in bytes (`u64::MAX` = unlimited).
+    rlimit_data: u64,
 }
 
 impl MemoryManager {
@@ -78,6 +92,8 @@ impl MemoryManager {
                         perms: m.perms,
                         label: m.label.clone(),
                         shared_backing: None,
+                        needs_zero: false,
+                        wx_jit_dual: false,
                     },
                 );
             }
@@ -88,7 +104,39 @@ impl MemoryManager {
             brk_mapped_end: brk_start,
             mmap_top_limit,
             vmas,
+            committed_wx_pages: BTreeSet::new(),
+            allow_jit_wx: false,
+            rlimit_as: u64::MAX,
+            rlimit_data: u64::MAX,
         }
+    }
+
+    pub fn set_allow_jit_wx(&mut self, allow: bool) {
+        self.allow_jit_wx = allow;
+    }
+
+    pub fn set_rlimit_as(&mut self, limit: u64) {
+        self.rlimit_as = limit;
+    }
+
+    pub fn set_rlimit_data(&mut self, limit: u64) {
+        self.rlimit_data = limit;
+    }
+
+    fn total_mapped_bytes(&self) -> u64 {
+        self.vmas.values().fold(0u64, |acc, r| acc.saturating_add(r.len))
+    }
+
+    fn overlap_bytes(&self, start: u64, len: u64) -> u64 {
+        let end = start.saturating_add(len);
+        let mut ov = 0u64;
+        for (&s, r) in &self.vmas {
+            let e = s.saturating_add(r.len);
+            if e > start && s < end {
+                ov = ov.saturating_add(end.min(e) - start.max(s));
+            }
+        }
+        ov
     }
 
     pub fn brk<M: GuestMemory>(&mut self, mem: &mut M, requested: u64) -> u64 {
@@ -102,7 +150,13 @@ impl MemoryManager {
             return self.brk_current;
         }
         if new_mapped_end > self.brk_mapped_end {
+            if new_mapped_end.saturating_sub(self.brk_start) > self.rlimit_data {
+                return self.brk_current;
+            }
             let delta = new_mapped_end - self.brk_mapped_end;
+            if self.total_mapped_bytes().saturating_add(delta) > self.rlimit_as {
+                return self.brk_current;
+            }
             if self.overlaps_any_except(self.brk_mapped_end, delta, self.brk_start) {
                 return self.brk_current;
             }
@@ -123,6 +177,8 @@ impl MemoryManager {
                     perms: PagePerms::USER_RW,
                     label: "[heap]".to_string(),
                     shared_backing: None,
+                    needs_zero: false,
+                    wx_jit_dual: false,
                 },
             );
         } else if new_mapped_end < self.brk_mapped_end {
@@ -137,6 +193,8 @@ impl MemoryManager {
                         perms: PagePerms::USER_RW,
                         label: "[heap]".to_string(),
                         shared_backing: None,
+                        needs_zero: false,
+                        wx_jit_dual: false,
                     },
                 );
             } else {
@@ -204,9 +262,14 @@ impl MemoryManager {
         let Some(aligned_len) = page_up(len) else {
             return errno::neg(ENOMEM);
         };
-        let perms = match PagePerms::from_linux_prot(prot) {
-            Ok(p) => p,
-            Err(_) => return errno::neg(EACCES),
+        let wants_rwx = (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0;
+        let (perms, wx_jit_dual) = if wants_rwx && self.allow_jit_wx && shared_backing.is_none() {
+            (PagePerms::USER_RW, true)
+        } else {
+            match PagePerms::from_linux_prot(prot) {
+                Ok(p) => (p, false),
+                Err(_) => return errno::neg(EACCES),
+            }
         };
 
         let is_fixed = (flags & MAP_FIXED) != 0;
@@ -235,22 +298,47 @@ impl MemoryManager {
         };
 
         if is_fixed {
+            let replaced = self.overlap_bytes(target, aligned_len);
+            let net_add = aligned_len.saturating_sub(replaced);
+            if self.total_mapped_bytes().saturating_add(net_add) > self.rlimit_as {
+                return errno::neg(ENOMEM);
+            }
             self.flush_shared_range(mem, target, aligned_len);
+        } else if self.total_mapped_bytes().saturating_add(aligned_len) > self.rlimit_as {
+            return errno::neg(ENOMEM);
         }
 
-        if mem.map_pages(target, aligned_len, perms).is_err() {
-            return errno::neg(ENOMEM);
-        }
-        if mem.zero_bytes(target, aligned_len as usize).is_err() {
-            return errno::neg(ENOMEM);
-        }
-        if let Some(bytes) = initial_data {
-            let copy_len = bytes.len().min(aligned_len as usize);
-            if mem.write_bytes(target, &bytes[..copy_len]).is_err() {
+        let is_lazy_prot_none =
+            !perms.read && !perms.write && !perms.exec && initial_data.is_none();
+        if is_lazy_prot_none || (wx_jit_dual && initial_data.is_none()) {
+            // Reserve virtual address space lazily without faulting physical RAM or
+            // allocating page tables until pages are committed via `mprotect` or `#PF`.
+            if mem.unmap_pages(target, aligned_len).is_err() {
                 return errno::neg(ENOMEM);
+            }
+        } else {
+            if mem.map_pages(target, aligned_len, perms).is_err() {
+                return errno::neg(ENOMEM);
+            }
+            if mem.zero_bytes(target, aligned_len as usize).is_err() {
+                return errno::neg(ENOMEM);
+            }
+            if let Some(bytes) = initial_data {
+                let copy_len = bytes.len().min(aligned_len as usize);
+                if mem.write_bytes(target, &bytes[..copy_len]).is_err() {
+                    return errno::neg(ENOMEM);
+                }
             }
         }
         self.clear_vma_range(target, aligned_len);
+        if wx_jit_dual && initial_data.is_some() {
+            let mut cur = target;
+            let end = target.saturating_add(aligned_len);
+            while cur < end {
+                self.committed_wx_pages.insert(cur);
+                cur += PAGE_SIZE;
+            }
+        }
         self.vmas.insert(
             target,
             VmaRegion {
@@ -258,6 +346,8 @@ impl MemoryManager {
                 perms,
                 label: label.unwrap_or("").to_string(),
                 shared_backing,
+                needs_zero: is_lazy_prot_none,
+                wx_jit_dual,
             },
         );
         target as i64
@@ -389,15 +479,24 @@ impl MemoryManager {
         if (flags & MREMAP_FIXED) == 0 {
             let grow_start = old_addr.saturating_add(old_len);
             let grow_len = new_aligned - old_len;
+            if self.total_mapped_bytes().saturating_add(grow_len) > self.rlimit_as {
+                return errno::neg(ENOMEM);
+            }
             if grow_start.saturating_add(grow_len) <= self.mmap_top_limit
                 && !self.overlaps_any(grow_start, grow_len)
-                && mem.map_pages(grow_start, grow_len, orig.perms).is_ok()
-                && mem.zero_bytes(grow_start, grow_len as usize).is_ok()
             {
-                if let Some(v) = self.vmas.get_mut(&old_addr) {
-                    v.len = new_aligned;
+                let mapped_ok = if orig.needs_zero {
+                    mem.unmap_pages(grow_start, grow_len).is_ok()
+                } else {
+                    mem.map_pages(grow_start, grow_len, orig.perms).is_ok()
+                        && mem.zero_bytes(grow_start, grow_len as usize).is_ok()
+                };
+                if mapped_ok {
+                    if let Some(v) = self.vmas.get_mut(&old_addr) {
+                        v.len = new_aligned;
+                    }
+                    return old_addr as i64;
                 }
-                return old_addr as i64;
             }
         }
 
@@ -415,29 +514,54 @@ impl MemoryManager {
             if old_addr < new_end && new_addr_arg < old_end {
                 return errno::neg(EINVAL);
             }
+            let removed = if (flags & MREMAP_DONTUNMAP) == 0 {
+                old_len
+            } else {
+                0
+            }
+            .saturating_add(self.overlap_bytes(new_addr_arg, new_aligned));
+            let net_add = new_aligned.saturating_sub(removed);
+            if self.total_mapped_bytes().saturating_add(net_add) > self.rlimit_as {
+                return errno::neg(ENOMEM);
+            }
             self.flush_shared_range(mem, new_addr_arg, new_aligned);
             new_addr_arg
         } else {
+            let removed = if (flags & MREMAP_DONTUNMAP) == 0 {
+                old_len
+            } else {
+                0
+            };
+            let net_add = new_aligned.saturating_sub(removed);
+            if self.total_mapped_bytes().saturating_add(net_add) > self.rlimit_as {
+                return errno::neg(ENOMEM);
+            }
             let Some(cand) = self.find_free_gap_top_down(new_aligned) else {
                 return errno::neg(ENOMEM);
             };
             cand
         };
 
-        let mut saved = vec![0u8; copy_bytes];
-        if copy_bytes > 0 && mem.read_bytes(old_addr, &mut saved).is_err() {
-            return errno::neg(EFAULT);
-        }
-        if mem.map_pages(target, new_aligned, orig.perms).is_err() {
-            return errno::neg(ENOMEM);
-        }
-        if mem.zero_bytes(target, new_aligned as usize).is_err() {
-            let _ = mem.unmap_pages(target, new_aligned);
-            return errno::neg(ENOMEM);
-        }
-        if copy_bytes > 0 && mem.write_bytes(target, &saved).is_err() {
-            let _ = mem.unmap_pages(target, new_aligned);
-            return errno::neg(ENOMEM);
+        if orig.needs_zero {
+            if mem.unmap_pages(target, new_aligned).is_err() {
+                return errno::neg(ENOMEM);
+            }
+        } else {
+            let mut saved = vec![0u8; copy_bytes];
+            if copy_bytes > 0 && mem.read_bytes(old_addr, &mut saved).is_err() {
+                return errno::neg(EFAULT);
+            }
+            if mem.map_pages(target, new_aligned, orig.perms).is_err() {
+                return errno::neg(ENOMEM);
+            }
+            if mem.zero_bytes(target, new_aligned as usize).is_err() {
+                let _ = mem.unmap_pages(target, new_aligned);
+                return errno::neg(ENOMEM);
+            }
+            if copy_bytes > 0 && mem.write_bytes(target, &saved).is_err() {
+                let _ = mem.unmap_pages(target, new_aligned);
+                return errno::neg(ENOMEM);
+            }
         }
         if (flags & MREMAP_DONTUNMAP) == 0 {
             let _ = mem.unmap_pages(old_addr, old_len);
@@ -451,6 +575,8 @@ impl MemoryManager {
                 perms: orig.perms,
                 label: orig.label,
                 shared_backing: orig.shared_backing,
+                needs_zero: orig.needs_zero,
+                wx_jit_dual: orig.wx_jit_dual,
             },
         );
         target as i64
@@ -466,15 +592,222 @@ impl MemoryManager {
         let Some(aligned_len) = page_up(len) else {
             return errno::neg(ENOMEM);
         };
+        let wants_rwx = (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0;
+        if wants_rwx && self.allow_jit_wx {
+            // Opt-in Hardware W^X Page-Flipping JIT VMA: NEVER maps any hardware PTE W+X.
+            // Preserve already-initialized non-lazy pages in `committed_wx_pages`, leave
+            // previously lazy `PROT_NONE` pages unmapped for demand zero+flip on `#PF`.
+            let end = addr.saturating_add(aligned_len);
+            let pre_initialized: Vec<(u64, u64)> = self
+                .vmas
+                .iter()
+                .filter_map(|(&s, r)| {
+                    if r.needs_zero || r.wx_jit_dual {
+                        return None;
+                    }
+                    let e = s.saturating_add(r.len);
+                    if e <= addr || s >= end {
+                        return None;
+                    }
+                    Some((s.max(addr), e.min(end)))
+                })
+                .collect();
+            for (ps, pe) in pre_initialized {
+                let mut cur = ps;
+                while cur < pe {
+                    self.committed_wx_pages.insert(cur);
+                    cur += PAGE_SIZE;
+                }
+                if mem.unmap_pages(ps, pe - ps).is_err() {
+                    return errno::neg(ENOMEM);
+                }
+            }
+            self.update_vma_perms(addr, aligned_len, PagePerms::USER_RW, true, true);
+            return 0;
+        }
         let perms = match PagePerms::from_linux_prot(prot) {
             Ok(p) => p,
             Err(_) => return errno::neg(EACCES),
         };
+        let is_prot_none = !perms.read && !perms.write && !perms.exec;
+        if is_prot_none {
+            if mem.unmap_pages(addr, aligned_len).is_err() {
+                return errno::neg(ENOMEM);
+            }
+            self.drop_committed_wx_range(addr, addr.saturating_add(aligned_len));
+            self.update_vma_perms(addr, aligned_len, perms, false, false);
+            return 0;
+        }
+        // Zero any subranges that were lazily reserved as `PROT_NONE` or untouched `wx_jit_dual`
+        // before exposing them with concrete non-dual permissions.
+        let end = addr.saturating_add(aligned_len);
+        let to_zero: Vec<(u64, u64)> = self
+            .vmas
+            .iter()
+            .filter_map(|(&s, r)| {
+                if !r.needs_zero && !r.wx_jit_dual {
+                    return None;
+                }
+                let e = s.saturating_add(r.len);
+                if e <= addr || s >= end {
+                    return None;
+                }
+                let z_start = s.max(addr);
+                let z_end = e.min(end);
+                Some((z_start, z_end - z_start))
+            })
+            .collect();
+        for (z_start, z_len) in to_zero {
+            let mut cur = z_start;
+            let z_end = z_start.saturating_add(z_len);
+            while cur < z_end {
+                if !self.committed_wx_pages.contains(&cur)
+                    && mem.zero_bytes(cur, PAGE_SIZE as usize).is_err()
+                {
+                    return errno::neg(ENOMEM);
+                }
+                cur += PAGE_SIZE;
+            }
+        }
         if mem.map_pages(addr, aligned_len, perms).is_err() {
             return errno::neg(ENOMEM);
         }
-        self.update_vma_perms(addr, aligned_len, perms);
+        self.drop_committed_wx_range(addr, end);
+        self.update_vma_perms(addr, aligned_len, perms, true, false);
         0
+    }
+
+    /// Handle a Ring-3 hardware `#PF` inside an opt-in `wx_jit_dual` JIT VMA by flipping
+    /// the single faulting 4 KiB page between `USER_RW` (data access) and `USER_RX`
+    /// (instruction fetch, `error_code & 0x10 != 0`), preserving strict hardware W^X at all times.
+    pub fn handle_wx_page_fault<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        cr2: u64,
+        error_code: u64,
+    ) -> bool {
+        if !self.allow_jit_wx {
+            return false;
+        }
+        let page_va = cr2 & !(PAGE_SIZE - 1);
+        let in_dual = self
+            .vmas
+            .range(..=page_va)
+            .next_back()
+            .is_some_and(|(&s, r)| r.wx_jit_dual && page_va < s.saturating_add(r.len));
+        if !in_dual {
+            return false;
+        }
+        if self.committed_wx_pages.insert(page_va)
+            && mem.zero_bytes(page_va, PAGE_SIZE as usize).is_err()
+        {
+            self.committed_wx_pages.remove(&page_va);
+            return false;
+        }
+        let is_exec_fault = (error_code & 0x10) != 0;
+        let perms = if is_exec_fault {
+            PagePerms::USER_RX
+        } else {
+            PagePerms::USER_RW
+        };
+        mem.map_pages(page_va, PAGE_SIZE, perms).is_ok()
+    }
+
+    fn drop_committed_wx_range(&mut self, start: u64, end: u64) {
+        let doomed: Vec<u64> = self
+            .committed_wx_pages
+            .range(start..end)
+            .copied()
+            .collect();
+        for p in doomed {
+            self.committed_wx_pages.remove(&p);
+        }
+    }
+
+    /// Implement Linux `madvise` semantics:
+    /// - `MADV_DONTNEED`: zero anonymous/private mapped pages in `[addr, addr + aligned_len)`.
+    /// - `MADV_GUARD_INSTALL`: unmap guard pages in `[addr, addr + aligned_len)`.
+    /// - `MADV_GUARD_REMOVE`: remap pages back to their VMA permissions and zero them.
+    /// - All other hints (`MADV_FREE`, `MADV_DONTFORK`, `MADV_WILLNEED`, etc.): no-op returning 0.
+    pub fn madvise<M: GuestMemory>(&mut self, mem: &mut M, addr: u64, len: u64, advice: i32) -> i64 {
+        if (addr & 0xFFF) != 0 {
+            return errno::neg(EINVAL);
+        }
+        if len == 0 {
+            return 0;
+        }
+        let Some(aligned_len) = page_up(len) else {
+            return errno::neg(ENOMEM);
+        };
+        let end = addr.saturating_add(aligned_len);
+        match advice {
+            MADV_DONTNEED => {
+                // Fast-path: for `wx_jit_dual` VMAs, discard only committed pages in [addr, end)
+                // and unmap them so large 512 MiB V8 CodeRange `MADV_DONTNEED` takes microseconds!
+                let wx_doomed: Vec<u64> = self
+                    .committed_wx_pages
+                    .range(addr..end)
+                    .copied()
+                    .collect();
+                for page in wx_doomed {
+                    self.committed_wx_pages.remove(&page);
+                    let _ = mem.unmap_pages(page, PAGE_SIZE);
+                }
+                // Zero all committed private non-dual pages overlapping [addr, end).
+                let ranges: Vec<(u64, u64)> = self
+                    .vmas
+                    .iter()
+                    .filter_map(|(&s, r)| {
+                        if r.needs_zero
+                            || r.wx_jit_dual
+                            || r.shared_backing.is_some()
+                            || (!r.perms.read && !r.perms.write && !r.perms.exec)
+                        {
+                            return None;
+                        }
+                        let e = s.saturating_add(r.len);
+                        if e <= addr || s >= end {
+                            return None;
+                        }
+                        let z_start = s.max(addr);
+                        let z_end = e.min(end);
+                        Some((z_start, z_end - z_start))
+                    })
+                    .collect();
+                for (z_start, z_len) in ranges {
+                    let _ = mem.zero_bytes(z_start, z_len as usize);
+                }
+                0
+            }
+            MADV_GUARD_INSTALL => {
+                let _ = mem.unmap_pages(addr, aligned_len);
+                0
+            }
+            MADV_GUARD_REMOVE => {
+                let ranges: Vec<(u64, u64, PagePerms)> = self
+                    .vmas
+                    .iter()
+                    .filter_map(|(&s, r)| {
+                        if r.needs_zero || (!r.perms.read && !r.perms.write && !r.perms.exec) {
+                            return None;
+                        }
+                        let e = s.saturating_add(r.len);
+                        if e <= addr || s >= end {
+                            return None;
+                        }
+                        let r_start = s.max(addr);
+                        let r_end = e.min(end);
+                        Some((r_start, r_end - r_start, r.perms))
+                    })
+                    .collect();
+                for (r_start, r_len, perms) in ranges {
+                    let _ = mem.map_pages(r_start, r_len, perms);
+                    let _ = mem.zero_bytes(r_start, r_len as usize);
+                }
+                0
+            }
+            _ => 0,
+        }
     }
 
     /// Render Linux `/proc/self/maps` format from active VMAs.
@@ -531,6 +864,7 @@ impl MemoryManager {
 
     fn clear_vma_range(&mut self, start: u64, len: u64) {
         let end = start.saturating_add(len);
+        self.drop_committed_wx_range(start, end);
         let keys: Vec<u64> = self.vmas.keys().copied().collect();
         for s in keys {
             let Some(r) = self.vmas.get(&s).cloned() else {
@@ -555,6 +889,8 @@ impl MemoryManager {
                         perms: r.perms,
                         label: r.label.clone(),
                         shared_backing: prefix_backing,
+                        needs_zero: r.needs_zero,
+                        wx_jit_dual: r.wx_jit_dual,
                     },
                 );
             }
@@ -578,13 +914,22 @@ impl MemoryManager {
                         perms: r.perms,
                         label: r.label,
                         shared_backing: suffix_backing,
+                        needs_zero: r.needs_zero,
+                        wx_jit_dual: r.wx_jit_dual,
                     },
                 );
             }
         }
     }
 
-    fn update_vma_perms(&mut self, start: u64, len: u64, perms: PagePerms) {
+    fn update_vma_perms(
+        &mut self,
+        start: u64,
+        len: u64,
+        perms: PagePerms,
+        clear_needs_zero: bool,
+        wx_jit_dual: bool,
+    ) {
         let end = start.saturating_add(len);
         let keys: Vec<u64> = self.vmas.keys().copied().collect();
         let mut matched_any = false;
@@ -612,6 +957,8 @@ impl MemoryManager {
                         perms: r.perms,
                         label: r.label.clone(),
                         shared_backing: prefix_backing,
+                        needs_zero: r.needs_zero,
+                        wx_jit_dual: r.wx_jit_dual,
                     },
                 );
             }
@@ -637,6 +984,8 @@ impl MemoryManager {
                     perms,
                     label: r.label.clone(),
                     shared_backing: mid_backing,
+                    needs_zero: if clear_needs_zero { false } else { r.needs_zero },
+                    wx_jit_dual,
                 },
             );
             if e > end {
@@ -659,6 +1008,8 @@ impl MemoryManager {
                         perms: r.perms,
                         label: r.label,
                         shared_backing: suffix_backing,
+                        needs_zero: r.needs_zero,
+                        wx_jit_dual: r.wx_jit_dual,
                     },
                 );
             }
@@ -671,6 +1022,8 @@ impl MemoryManager {
                     perms,
                     label: String::new(),
                     shared_backing: None,
+                    needs_zero: false,
+                    wx_jit_dual,
                 },
             );
         }
@@ -779,11 +1132,45 @@ impl SharedMemoryManager {
         self.inner.lock().unwrap().mprotect(mem, addr, len, prot)
     }
 
+    pub fn madvise<M: GuestMemory>(&self, mem: &mut M, addr: u64, len: u64, advice: i32) -> i64 {
+        self.inner.lock().unwrap().madvise(mem, addr, len, advice)
+    }
+
     pub fn render_proc_maps(&self) -> String {
         self.inner.lock().unwrap().render_proc_maps()
     }
 
     pub fn total_mapped_kb(&self) -> u64 {
         self.inner.lock().unwrap().total_mapped_kb()
+    }
+
+    pub fn set_rlimit_as(&self, limit: u64) {
+        self.inner.lock().unwrap().set_rlimit_as(limit);
+    }
+
+    pub fn set_rlimit_data(&self, limit: u64) {
+        self.inner.lock().unwrap().set_rlimit_data(limit);
+    }
+
+    pub fn set_allow_jit_wx(&self, allow: bool) {
+        self.inner.lock().unwrap().set_allow_jit_wx(allow);
+    }
+
+    pub fn handle_wx_page_fault<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        cr2: u64,
+        error_code: u64,
+    ) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .handle_wx_page_fault(mem, cr2, error_code)
+    }
+
+    /// Hold the VMA table lock across host `fork()` so no peer vCPU thread leaves it locked in the child.
+    pub fn with_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.inner.lock().unwrap();
+        f()
     }
 }

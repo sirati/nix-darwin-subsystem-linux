@@ -180,6 +180,9 @@ let
   # Note: xdg-desktop-portal's Desktop and PermissionStore services are linked
   # individually into /usr/share/waycompose/dbus-1/services below, omitting
   # org.freedesktop.portal.Documents.service (which requires /dev/fuse).
+  # Similarly, gvfs's services are linked individually below, omitting
+  # org.gtk.vfs.AfcVolumeMonitor.service (Apple AFC over usbmuxd, unused in the
+  # container and otherwise polling at ~0.09% idle CPU).
   dbusSessionServicePackages = [
     guestApps.cosmic-session
     guestApps.cosmic-applets
@@ -202,7 +205,6 @@ let
     guestApps.gtk4
     (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
     guestApps.dconf
-    guestApps.gvfs
     guestApps.glib-networking
     guestApps.gnome-keyring
     guestApps.gcr_4
@@ -1548,6 +1550,19 @@ let
     ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service" \
       "$out$services/org.freedesktop.impl.portal.PermissionStore.service"
 
+    # Expose gvfs session D-Bus services except org.gtk.vfs.AfcVolumeMonitor.service
+    # (Apple Mobile Device AFC over usbmuxd is unavailable inside the Linux container
+    # and otherwise polls continuously at idle).
+    if [ -d "${guestApps.gvfs}/share/dbus-1/services" ]; then
+      for svc in "${guestApps.gvfs}/share/dbus-1/services"/*.service; do
+        base="$(basename "$svc")"
+        if [ "$base" = "org.gtk.vfs.AfcVolumeMonitor.service" ]; then
+          continue
+        fi
+        ln -s "$svc" "$out$services/$base"
+      done
+    fi
+
     # Portal backend selection for COSMIC (prefer xdg-desktop-portal-cosmic, fallback to gtk).
     if [ -f "${guestApps.xdg-desktop-portal-cosmic}/share/xdg-desktop-portal/cosmic-portals.conf" ]; then
       ln -s "${guestApps.xdg-desktop-portal-cosmic}/share/xdg-desktop-portal/cosmic-portals.conf" \
@@ -1857,6 +1872,19 @@ let
       done
     done
 
+    # Upstream xdg-desktop-portal.service specifies Requisite=graphical-session.target,
+    # which fails D-Bus activation with result 'dependency' when cosmic-launcher queries
+    # org.freedesktop.portal.Desktop before/outside graphical-session.target, stalling
+    # cosmic-launcher for 25s. Drop Requisite= and PartOf=graphical-session.target so
+    # xdg-desktop-portal activates cleanly once cosmic-comp publishes WAYLAND_DISPLAY.
+    if [ -f "$out/usr/lib/systemd/user/xdg-desktop-portal.service" ]; then
+      sed -i '/^Requisite=graphical-session\.target$/d; /^PartOf=graphical-session\.target$/d' \
+        "$out/usr/lib/systemd/user/xdg-desktop-portal.service"
+    fi
+
+    # Mask gvfs-afc-volume-monitor (Apple AFC over usbmuxd is unused in the container).
+    ln -sf /dev/null "$out/etc/systemd/user/gvfs-afc-volume-monitor.service"
+
     # Standard dbus.socket + dbus.service user units (Nixpkgs dbus leaves these to NixOS).
     cat > "$out/usr/lib/systemd/user/dbus.socket" <<'EOF'
     [Unit]
@@ -2018,14 +2046,13 @@ let
     ConditionPathExists=/dev/fuse
     EOF
 
-    # Order xdg-desktop-portal and xdg-desktop-portal-cosmic after cosmic-session
-    # has imported cosmic-comp's WAYLAND_DISPLAY (never unset or host wayland-0),
-    # capture portal logs, and bound stop timeouts.
+    # Order xdg-desktop-portal and xdg-desktop-portal-cosmic after D-Bus and
+    # wait until cosmic-comp publishes its WAYLAND_DISPLAY socket (never unset
+    # or host wayland-0), capture portal logs, and bound stop timeouts.
     cat > "$out/etc/systemd/user/xdg-desktop-portal.service.d/waycompose.conf" <<'EOF'
     [Unit]
-    After=dbus.socket dbus.service waycompose-pulse-env.service cosmic-session.target graphical-session.target org.freedesktop.impl.portal.desktop.cosmic.service
+    After=dbus.socket dbus.service waycompose-pulse-env.service org.freedesktop.impl.portal.desktop.cosmic.service
     Wants=org.freedesktop.impl.portal.desktop.cosmic.service
-    PartOf=graphical-session.target
     Conflicts=shutdown.target
     Before=shutdown.target
 
@@ -2044,8 +2071,7 @@ let
 
     cat > "$out/etc/systemd/user/org.freedesktop.impl.portal.desktop.cosmic.service.d/waycompose.conf" <<'EOF'
     [Unit]
-    After=dbus.socket dbus.service waycompose-pulse-env.service cosmic-session.target graphical-session.target
-    PartOf=graphical-session.target
+    After=dbus.socket dbus.service waycompose-pulse-env.service
     Conflicts=shutdown.target
     Before=shutdown.target
 

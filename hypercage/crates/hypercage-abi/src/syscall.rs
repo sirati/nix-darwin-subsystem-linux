@@ -108,6 +108,10 @@ pub const SYS_CAPSET: u64 = 126;
 pub const SYS_SIGALTSTACK: u64 = 131;
 pub const SYS_STATFS: u64 = 137;
 pub const SYS_FSTATFS: u64 = 138;
+pub const SYS_SCHED_GETPARAM: u64 = 143;
+pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
+pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
+pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
 pub const SYS_PRCTL: u64 = 157;
 pub const SYS_ARCH_PRCTL: u64 = 158;
 pub const SYS_ADJTIMEX: u64 = 159;
@@ -191,6 +195,9 @@ pub const SYS_USERFAULTFD: u64 = 323;
 pub const SYS_COPY_FILE_RANGE: u64 = 326;
 pub const SYS_PREADV2: u64 = 327;
 pub const SYS_PWRITEV2: u64 = 328;
+pub const SYS_PKEY_MPROTECT: u64 = 329;
+pub const SYS_PKEY_ALLOC: u64 = 330;
+pub const SYS_PKEY_FREE: u64 = 331;
 pub const SYS_STATX: u64 = 332;
 pub const SYS_RSEQ: u64 = 334;
 pub const SYS_IO_URING_SETUP: u64 = 425;
@@ -243,13 +250,17 @@ pub const MAP_DENYWRITE: u32 = 0x0800;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_FIXED_NOREPLACE: u32 = 0x0010_0000;
 
-// mremap / msync flags
+// mremap / msync / madvise flags
 pub const MREMAP_MAYMOVE: u32 = 1;
 pub const MREMAP_FIXED: u32 = 2;
 pub const MREMAP_DONTUNMAP: u32 = 4;
 pub const MS_ASYNC: u32 = 1;
 pub const MS_INVALIDATE: u32 = 2;
 pub const MS_SYNC: u32 = 4;
+pub const MADV_DONTNEED: i32 = 4;
+pub const MADV_FREE: i32 = 8;
+pub const MADV_GUARD_INSTALL: i32 = 102;
+pub const MADV_GUARD_REMOVE: i32 = 103;
 
 // clock_nanosleep / getrandom flags
 pub const TIMER_ABSTIME: i32 = 1;
@@ -342,6 +353,10 @@ pub const SA_RESETHAND: u64 = 0x8000_0000;
 
 pub const SI_USER: i32 = 0;
 pub const SI_TKILL: i32 = -6;
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+pub const SS_ONSTACK: u32 = 1;
+pub const SS_DISABLE: u32 = 2;
 
 // poll / epoll constants
 pub const POLLIN: u32 = 0x0001;
@@ -445,6 +460,14 @@ pub const CAP_SYS_RESOURCE: u32 = 24;
 // statx masks
 pub const STATX_BASIC_STATS: u32 = 0x07FF;
 
+// renameat2 flags
+pub const RENAME_NOREPLACE: u32 = 1 << 0;
+pub const RENAME_EXCHANGE: u32 = 1 << 1;
+pub const RENAME_WHITEOUT: u32 = 1 << 2;
+
+// socket send/recv flags
+pub const MSG_NOSIGNAL: i32 = 0x4000;
+
 // arch_prctl
 pub const ARCH_SET_GS: u64 = 0x1001;
 pub const ARCH_SET_FS: u64 = 0x1002;
@@ -536,6 +559,7 @@ pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_SEQPACKET: i32 = 5;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOCK_CLOEXEC: i32 = 0o2000000;
 pub const MSG_DONTWAIT: u32 = 0x40;
@@ -753,6 +777,10 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_GETRESGID => "getresgid",
         SYS_STATFS => "statfs",
         SYS_FSTATFS => "fstatfs",
+        SYS_SCHED_GETPARAM => "sched_getparam",
+        SYS_SCHED_GETSCHEDULER => "sched_getscheduler",
+        SYS_SCHED_GET_PRIORITY_MAX => "sched_get_priority_max",
+        SYS_SCHED_GET_PRIORITY_MIN => "sched_get_priority_min",
         SYS_FADVISE64 => "fadvise64",
         SYS_LANDLOCK_CREATE_RULESET => "landlock_create_ruleset",
         SYS_LANDLOCK_ADD_RULE => "landlock_add_rule",
@@ -782,6 +810,9 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_COPY_FILE_RANGE => "copy_file_range",
         SYS_PREADV2 => "preadv2",
         SYS_PWRITEV2 => "pwritev2",
+        SYS_PKEY_MPROTECT => "pkey_mprotect",
+        SYS_PKEY_ALLOC => "pkey_alloc",
+        SYS_PKEY_FREE => "pkey_free",
         _ => "unknown",
     }
 }
@@ -859,8 +890,12 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         113 => Some(SYS_CLOCK_GETTIME),
         114 => Some(SYS_CLOCK_GETRES),
         115 => Some(SYS_CLOCK_NANOSLEEP),
+        120 => Some(SYS_SCHED_GETSCHEDULER),
+        121 => Some(SYS_SCHED_GETPARAM),
         123 => Some(SYS_SCHED_GETAFFINITY),
         124 => Some(SYS_SCHED_YIELD),
+        125 => Some(SYS_SCHED_GET_PRIORITY_MAX),
+        126 => Some(SYS_SCHED_GET_PRIORITY_MIN),
         129 => Some(SYS_KILL),
         130 => Some(SYS_TKILL),
         131 => Some(SYS_TGKILL),

@@ -33,6 +33,7 @@ Run options:
   --allow-audio           Grant PipeWire (pipewire-0) and PulseAudio (pulse/native) runtime socket paths
   --allow-wayland         Grant $WAYLAND_DISPLAY runtime socket path
   --allow-dbus            Grant $DBUS_SESSION_BUS_ADDRESS and /run/dbus/system_bus_socket paths
+  --allow-jit             Enable Hardware W^X Page-Flipping for JIT runtimes (e.g. V8)
   --seccomp-vmm           Lock outer host VMM process to its minimal seccomp-bpf allowlist
   --landlock-root         Apply initial host Landlock confinement to --root before guest entry
   --ram-mb <N>            Guest RAM size in MiB (default: 64)
@@ -96,9 +97,9 @@ fn run_daemon_subcommand(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 match args[i].parse::<u64>() {
-                    Ok(n) if (8..=256).contains(&n) => cfg.default_ram_size = n * 1024 * 1024,
+                    Ok(n) if (8..=16384).contains(&n) => cfg.default_ram_size = n * 1024 * 1024,
                     _ => {
-                        eprintln!("hypercage daemon: --ram-mb must be between 8 and 256");
+                        eprintln!("hypercage daemon: --ram-mb must be between 8 and 16384");
                         return ExitCode::from(2);
                     }
                 }
@@ -136,6 +137,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     let mut allow_audio = false;
     let mut allow_wayland = false;
     let mut allow_dbus = false;
+    let mut allow_jit = false;
     let mut seccomp_vmm = false;
     let mut landlock_root = false;
     let mut ram_mb: u64 = 64;
@@ -200,6 +202,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             "--allow-audio" => allow_audio = true,
             "--allow-wayland" => allow_wayland = true,
             "--allow-dbus" => allow_dbus = true,
+            "--allow-jit" => allow_jit = true,
             "--seccomp-vmm" => seccomp_vmm = true,
             "--landlock-root" => landlock_root = true,
             "--ram-mb" => {
@@ -209,9 +212,9 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 match args[i].parse::<u64>() {
-                    Ok(n) if (8..=256).contains(&n) => ram_mb = n,
+                    Ok(n) if (8..=16384).contains(&n) => ram_mb = n,
                     _ => {
-                        eprintln!("hypercage: --ram-mb must be between 8 and 256");
+                        eprintln!("hypercage: --ram-mb must be between 8 and 16384");
                         return ExitCode::from(2);
                     }
                 }
@@ -334,6 +337,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     cfg.allow_audio = allow_audio;
     cfg.allow_wayland = allow_wayland;
     cfg.allow_dbus = allow_dbus;
+    cfg.allow_jit_wx = allow_jit;
     cfg.seccomp_vmm = seccomp_vmm;
     cfg.apply_initial_host_landlock = landlock_root;
     cfg.ram_size = ram_mb * 1024 * 1024;

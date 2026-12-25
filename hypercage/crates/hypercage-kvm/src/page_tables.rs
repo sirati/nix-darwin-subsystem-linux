@@ -10,10 +10,16 @@ pub const IDT_GPA: u64 = 0x0000_2000;
 pub const TRAMPOLINE_GPA: u64 = 0x0000_3000;
 pub const RING0_STACK_BOTTOM: u64 = 0x0000_4000;
 pub const RING0_STACK_TOP: u64 = 0x0000_6000;
+/// Per-vCPU 128-byte TSS64 array (64 slots in `[0x6000..0x8000)`).
+pub const PER_VCPU_TSS_BASE: u64 = 0x0000_6000;
+/// Per-vCPU 512-byte Ring-0 exception stacks (64 slots in `[0x8000..0x10000)`).
+pub const PER_VCPU_RSP0_BASE: u64 = 0x0000_8000;
+pub const PER_VCPU_TSS_SLOTS: u64 = 64;
 pub const PT_POOL_START: u64 = 0x0001_0000;
-pub const PT_POOL_END: u64 = 0x0010_0000;
+pub const PT_POOL_END: u64 = 0x0020_0000;
 pub const USER_MIN_ADDR: u64 = 0x0020_0000;
-pub const RO_SHARED_GPA: u64 = 0x1000_0000;
+/// Read-only shared KVM memory slot GPA (16 GiB, leaving up to 16 GiB sparse VA for JIT runtimes).
+pub const RO_SHARED_GPA: u64 = 0x0000_0004_0000_0000;
 
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
@@ -73,9 +79,9 @@ impl PageTableManager {
                 user: false,
             },
         )?;
-        // Map Ring-0 exception stack (RW+NX, supervisor-only).
+        // Map Ring-0 exception stacks + per-vCPU TSS/RSP0 tables (`0x4000..0x10000`, supervisor-only).
         let mut addr = RING0_STACK_BOTTOM;
-        while addr < RING0_STACK_TOP {
+        while addr < PT_POOL_START {
             mgr.map_page(
                 ram,
                 addr,
@@ -132,6 +138,12 @@ impl PageTableManager {
         }
         if perms.write && perms.exec {
             return Err(MemoryError::WxViolation);
+        }
+        // `PROT_NONE` reservations clear any existing PTE without allocating new
+        // page-table frames (so large virtual arenas like V8's `PROT_NONE` reserves
+        // consume zero page tables until pages are actually committed via `mprotect`).
+        if !perms.read && !perms.write && !perms.exec {
+            return self.unmap_page(ram, va);
         }
 
         let pml4_idx = ((va >> 39) & 0x1FF) as usize;
@@ -326,13 +338,21 @@ pub fn write_descriptor_tables(
         ram[gdt_off + i * 8..gdt_off + (i + 1) * 8].copy_from_slice(&entry.to_le_bytes());
     }
 
-    // TSS64 (104 bytes at TSS_GPA):
+    // Legacy primary TSS64 (104 bytes at TSS_GPA) + 64 isolated per-vCPU TSS64 entries
+    // in `[PER_VCPU_TSS_BASE .. PER_VCPU_RSP0_BASE)` so concurrent multi-vCPU `#PF`s never
+    // share a Ring-0 exception stack.
     let tss_off = TSS_GPA as usize;
     ram[tss_off..tss_off + 104].fill(0);
-    // RSP0 at offset 4:
     ram[tss_off + 4..tss_off + 12].copy_from_slice(&RING0_STACK_TOP.to_le_bytes());
-    // iomap_base at offset 102 = 104 (> limit 103 => all Ring-3 I/O port instructions #GP):
     ram[tss_off + 102..tss_off + 104].copy_from_slice(&104u16.to_le_bytes());
+
+    for slot in 0..PER_VCPU_TSS_SLOTS {
+        let off = (PER_VCPU_TSS_BASE + slot * 128) as usize;
+        let rsp0 = PER_VCPU_RSP0_BASE + (slot + 1) * 512;
+        ram[off..off + 128].fill(0);
+        ram[off + 4..off + 12].copy_from_slice(&rsp0.to_le_bytes());
+        ram[off + 102..off + 104].copy_from_slice(&104u16.to_le_bytes());
+    }
 
     // IDT (256 x 16-byte 64-bit interrupt gates at IDT_GPA):
     let idt_off = IDT_GPA as usize;
@@ -352,7 +372,9 @@ pub fn write_descriptor_tables(
         gate[0..2].copy_from_slice(&(handler_addr as u16).to_le_bytes());
         gate[2..4].copy_from_slice(&0x0008u16.to_le_bytes()); // Kernel CS
         gate[4] = 0; // IST = 0 (uses RSP0 on Ring-3 -> Ring-0 switch)
-        gate[5] = 0x8E; // Present=1, DPL=0, Interrupt Gate (0xE)
+        // Allow Ring-3 `int3` (#BP, vector 3) to enter the breakpoint gate cleanly
+        // instead of escalating to `#GP(0x1a)`.
+        gate[5] = if vector == 3 { 0xEE } else { 0x8E }; // Present=1, Interrupt Gate (0xE)
         gate[6..8].copy_from_slice(&((handler_addr >> 16) as u16).to_le_bytes());
         gate[8..12].copy_from_slice(&((handler_addr >> 32) as u32).to_le_bytes());
         ram[gate_off..gate_off + 16].copy_from_slice(&gate);
