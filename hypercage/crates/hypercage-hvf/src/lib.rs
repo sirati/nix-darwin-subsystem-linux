@@ -1017,4 +1017,60 @@ mod tests {
         assert_eq!(mem.pt.lookup_page(&mem.ram, 0x0040_0000), Some(PagePerms::USER_RX));
         assert_eq!(mem.read_u64(loaded.initial_sp).unwrap(), 2);
     }
+
+    #[test]
+    fn aarch64_page_tables_reject_va_overflow_and_loader_merges_16k_boundary_segments() {
+        // 1. Out-of-range VA must return OutOfBounds instead of silently wrapping.
+        let mut ram = vec![0u8; 8 * 1024 * 1024];
+        let mut pt16 = Aarch64PageTableManager::init(&mut ram, Granule::Size16KiB).unwrap();
+        assert!(matches!(
+            pt16.map_page(&mut ram, 1u64 << 47, USER_MIN_ADDR, PagePerms::USER_RW),
+            Err(MemoryError::OutOfBounds { .. })
+        ));
+        assert_eq!(pt16.lookup_page(&ram, 1u64 << 47), None);
+
+        // 2. Two adjacent 4 KiB-aligned RO+RO segments sharing a 16 KiB Apple Silicon page
+        //    must preserve the first segment's bytes instead of zeroing the boundary page!
+        let mut img = vec![0u8; 0x3000];
+        img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        img[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // e_entry
+        img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        img[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+
+        let write_phdr = |buf: &mut [u8], idx: usize, flags: u32, off: u64, vaddr: u64, sz: u64| {
+            let p = 64 + idx * 56;
+            buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+            buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+            buf[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[p + 24..p + 32].copy_from_slice(&vaddr.to_le_bytes());
+            buf[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes());
+            buf[p + 40..p + 48].copy_from_slice(&sz.to_le_bytes());
+            buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
+        // Segment 0: RX at 0x0040_0000..0x0040_0010; Segment 1: RO at 0x0040_1000..0x0040_1010
+        // Both fall inside the same 16 KiB page `0x0040_0000..0x0040_4000`!
+        img[0x1000..0x1008].copy_from_slice(b"SEG0DATA");
+        img[0x2000..0x2008].copy_from_slice(b"SEG1DATA");
+        write_phdr(&mut img, 0, 5, 0x1000, 0x0040_0000, 8); // PF_R | PF_X
+        write_phdr(&mut img, 1, 4, 0x2000, 0x0040_1000, 8); // PF_R
+
+        let mut mem = TestAarch64Mem::new(8 * 1024 * 1024, Granule::Size16KiB);
+        load_aarch64_elf64(&mut mem, &img, &["/bin/t".into()], Granule::Size16KiB.page_size())
+            .expect("16 KiB boundary merge should succeed");
+        let mut s0 = [0u8; 8];
+        let mut s1 = [0u8; 8];
+        mem.read_bytes(0x0040_0000, &mut s0).unwrap();
+        mem.read_bytes(0x0040_1000, &mut s1).unwrap();
+        assert_eq!(&s0, b"SEG0DATA", "first segment must not be zeroed by second segment!");
+        assert_eq!(&s1, b"SEG1DATA");
+    }
 }

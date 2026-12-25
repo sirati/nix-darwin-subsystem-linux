@@ -66,6 +66,13 @@ impl Granule {
         }
     }
 
+    pub const fn max_va(self) -> u64 {
+        match self {
+            Self::Size4KiB => 1u64 << 48,
+            Self::Size16KiB => 1u64 << 47,
+        }
+    }
+
     /// Architectural `TCR_EL1` value for `TTBR0_EL1` with this granule (`TTBR1` disabled via `EPD1`).
     pub const fn tcr_el1(self) -> u64 {
         let epd1: u64 = 1 << 23; // Disable TTBR1_EL1 walks
@@ -207,6 +214,12 @@ impl Aarch64PageTableManager {
         if (va & (ps - 1)) != 0 || (pa & (ps - 1)) != 0 {
             return Err(MemoryError::Unaligned { addr: va });
         }
+        if va >= self.granule.max_va() {
+            return Err(MemoryError::OutOfBounds {
+                addr: va,
+                len: ps as usize,
+            });
+        }
         if perms.write && perms.exec {
             return Err(MemoryError::WxViolation);
         }
@@ -222,6 +235,12 @@ impl Aarch64PageTableManager {
         if (va & (ps - 1)) != 0 {
             return Err(MemoryError::Unaligned { addr: va });
         }
+        if va >= self.granule.max_va() {
+            return Err(MemoryError::OutOfBounds {
+                addr: va,
+                len: ps as usize,
+            });
+        }
         let Some((leaf_table_gpa, leaf_idx)) = self.walk_existing_leaf(ram, va)? else {
             return Ok(());
         };
@@ -231,7 +250,7 @@ impl Aarch64PageTableManager {
     /// Inspect mapped permissions of `va`, or `None` if unmapped.
     pub fn lookup_page(&self, ram: &[u8], va: u64) -> Option<PagePerms> {
         let ps = self.granule.page_size();
-        if (va & (ps - 1)) != 0 {
+        if (va & (ps - 1)) != 0 || va >= self.granule.max_va() {
             return None;
         }
         let (leaf_table_gpa, leaf_idx) = self.walk_existing_leaf(ram, va).ok()??;

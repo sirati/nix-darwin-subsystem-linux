@@ -678,6 +678,11 @@ impl FuseTransport {
         let req = self.pop_classic_request()?;
         let total = FuseInHeader::SIZE + req.payload.len();
         if buf.len() < total {
+            // Re-queue at the front so the VFS caller is never hung when the
+            // daemon supplies a buffer that is too small and retries.
+            let mut q = self.classic_pending.lock().unwrap();
+            q.push_front(req);
+            self.classic_available.notify_one();
             return Err(FuseError::Errno(errno::EINVAL));
         }
         let hdr_bytes = req.header.to_bytes();

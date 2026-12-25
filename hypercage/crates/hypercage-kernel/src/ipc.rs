@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,7 @@ struct PipeState {
     buf: VecDeque<u8>,
     readers: usize,
     writers: usize,
+    seq: u64,
 }
 
 pub struct PipeCore {
@@ -47,28 +48,36 @@ struct OsPipeReader {
     stream: UnixStream,
     peek_buf: Mutex<VecDeque<u8>>,
     eof: AtomicBool,
+    seq: AtomicU64,
     bus: Arc<EventBus>,
 }
 
 impl OsPipeReader {
-    fn probe_into_peek(&self) -> (usize, bool) {
+    fn probe_into_peek(&self) -> (usize, bool, u64) {
         let mut q = self.peek_buf.lock().unwrap();
         if q.len() < 4096 && !self.eof.load(Ordering::Acquire) {
             let mut tmp = [0u8; 4096];
             match (&self.stream).read(&mut tmp) {
                 Ok(0) => {
                     self.eof.store(true, Ordering::Release);
+                    self.seq.fetch_add(1, Ordering::Release);
                 }
                 Ok(n) => {
                     q.extend(&tmp[..n]);
+                    self.seq.fetch_add(1, Ordering::Release);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => {
                     self.eof.store(true, Ordering::Release);
+                    self.seq.fetch_add(1, Ordering::Release);
                 }
             }
         }
-        (q.len(), self.eof.load(Ordering::Acquire))
+        (
+            q.len(),
+            self.eof.load(Ordering::Acquire),
+            self.seq.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -117,6 +126,7 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
                     stream: r_sock,
                     peek_buf: Mutex::new(VecDeque::new()),
                     eof: AtomicBool::new(false),
+                    seq: AtomicU64::new(0),
                     bus: Arc::clone(&bus),
                 })),
             };
@@ -135,6 +145,7 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
             buf: VecDeque::with_capacity(4096),
             readers: 1,
             writers: 1,
+            seq: 0,
         }),
         cvar: Condvar::new(),
         bus,
@@ -246,9 +257,13 @@ impl PipeReader {
     }
 
     pub fn poll_readiness(&self) -> u32 {
+        self.poll_readiness_with_seq().0
+    }
+
+    pub fn poll_readiness_with_seq(&self) -> (u32, u64) {
         match &self.kind {
             PipeReaderKind::Os(r) => {
-                let (len, eof) = r.probe_into_peek();
+                let (len, eof, seq) = r.probe_into_peek();
                 let mut mask = 0u32;
                 if len > 0 {
                     mask |= POLLIN;
@@ -256,7 +271,7 @@ impl PipeReader {
                 if eof {
                     mask |= POLLHUP;
                 }
-                mask
+                (mask, seq)
             }
             PipeReaderKind::InMem(core) => {
                 let st = core.state.lock().unwrap();
@@ -267,7 +282,7 @@ impl PipeReader {
                 if st.writers == 0 {
                     mask |= POLLHUP;
                 }
-                mask
+                (mask, st.seq)
             }
         }
     }
@@ -349,6 +364,7 @@ impl PipeWriter {
                 let space = PIPE_CAPACITY - st.buf.len();
                 let n = data.len().min(space);
                 st.buf.extend(&data[..n]);
+                st.seq = st.seq.wrapping_add(1);
                 core.cvar.notify_all();
                 drop(st);
                 core.bus.notify();
@@ -393,6 +409,7 @@ impl Drop for PipeWriter {
         if let PipeWriterKind::InMem(core) = &self.kind {
             let mut st = core.state.lock().unwrap();
             st.writers = st.writers.saturating_sub(1);
+            st.seq = st.seq.wrapping_add(1);
             core.cvar.notify_all();
             drop(st);
             core.bus.notify();
@@ -407,6 +424,7 @@ impl Drop for PipeWriter {
 struct EventFdState {
     counter: u64,
     semaphore: bool,
+    seq: u64,
 }
 
 pub struct EventFd {
@@ -421,6 +439,7 @@ impl EventFd {
             state: Mutex::new(EventFdState {
                 counter: u64::from(initval),
                 semaphore,
+                seq: 0,
             }),
             cvar: Condvar::new(),
             bus,
@@ -469,6 +488,7 @@ impl EventFd {
             st = self.cvar.wait(st).unwrap();
         }
         st.counter += add;
+        st.seq = st.seq.wrapping_add(1);
         self.cvar.notify_all();
         drop(st);
         self.bus.notify();
@@ -476,6 +496,10 @@ impl EventFd {
     }
 
     pub fn poll_readiness(&self) -> u32 {
+        self.poll_readiness_with_seq().0
+    }
+
+    pub fn poll_readiness_with_seq(&self) -> (u32, u64) {
         let st = self.state.lock().unwrap();
         let mut mask = 0u32;
         if st.counter > 0 {
@@ -484,7 +508,7 @@ impl EventFd {
         if st.counter < u64::MAX - 1 {
             mask |= POLLOUT;
         }
-        mask
+        (mask, st.seq)
     }
 }
 
@@ -555,7 +579,7 @@ impl TimerFd {
         &self,
         flags: i32,
         new_spec: &LinuxItimerspec,
-        mono_origin: Instant,
+        mono_now: Duration,
     ) -> Result<LinuxItimerspec, i32> {
         let interval = timespec_to_duration(&new_spec.it_interval)?;
         let value = timespec_to_duration(&new_spec.it_value)?;
@@ -576,13 +600,10 @@ impl TimerFd {
                 } else {
                     now + (value - sys_now)
                 }
+            } else if value <= mono_now {
+                now
             } else {
-                let mono_now = now.saturating_duration_since(mono_origin);
-                if value <= mono_now {
-                    now
-                } else {
-                    now + (value - mono_now)
-                }
+                now + (value - mono_now)
             };
             st.next_expiry = Some(target);
         } else {
@@ -726,6 +747,7 @@ struct UnixChannelState {
     queue: UnixQueue,
     writer_closed: bool,
     reader_closed: bool,
+    seq: u64,
 }
 
 struct UnixChannel {
@@ -745,6 +767,7 @@ impl UnixChannel {
                 },
                 writer_closed: false,
                 reader_closed: false,
+                seq: 0,
             }),
             cvar: Condvar::new(),
             bus,
@@ -838,6 +861,7 @@ impl UnixSocketEnd {
                         let space = UNIX_SOCK_CAPACITY - q.len();
                         let n = data.len().min(space);
                         q.extend(&data[..n]);
+                        st.seq = st.seq.wrapping_add(1);
                         self.inner.tx.cvar.notify_all();
                         drop(st);
                         self.inner.tx.bus.notify();
@@ -847,6 +871,7 @@ impl UnixSocketEnd {
                 UnixQueue::Dgram(q) => {
                     if q.len() < 256 {
                         q.push_back(data.to_vec());
+                        st.seq = st.seq.wrapping_add(1);
                         self.inner.tx.cvar.notify_all();
                         drop(st);
                         self.inner.tx.bus.notify();
@@ -897,9 +922,15 @@ impl UnixSocketEnd {
     }
 
     pub fn poll_readiness(&self) -> u32 {
+        self.poll_readiness_with_seq().0
+    }
+
+    pub fn poll_readiness_with_seq(&self) -> (u32, u64) {
         let mut mask = 0u32;
+        let rx_seq;
         {
             let rx = self.inner.rx.state.lock().unwrap();
+            rx_seq = rx.seq;
             let has_data = match &rx.queue {
                 UnixQueue::Stream(q) => !q.is_empty(),
                 UnixQueue::Dgram(q) => !q.is_empty(),
@@ -925,7 +956,7 @@ impl UnixSocketEnd {
                 }
             }
         }
-        mask
+        (mask, rx_seq)
     }
 }
 
@@ -1120,6 +1151,7 @@ pub struct EpollInterest {
     pub oneshot: bool,
     pub armed: bool,
     pub last_ready: u32,
+    pub last_seq: u64,
 }
 
 #[derive(Debug, Default)]
@@ -1146,6 +1178,7 @@ impl EpollInstance {
                 oneshot: (events & EPOLLONESHOT) != 0,
                 armed: true,
                 last_ready: 0,
+                last_seq: u64::MAX,
             },
         );
         Ok(())
@@ -1162,6 +1195,7 @@ impl EpollInstance {
         slot.oneshot = (events & EPOLLONESHOT) != 0;
         slot.armed = true;
         slot.last_ready = 0;
+        slot.last_seq = u64::MAX;
         Ok(())
     }
 
@@ -1178,7 +1212,8 @@ impl EpollInstance {
         self.interests.lock().unwrap().remove(&fd);
     }
 
-    /// Evaluate all watched FDs using caller-provided `probe(fd) -> Option<(readiness, Option<Instant>)>`,
+    /// Evaluate all watched FDs using caller-provided
+    /// `probe(fd) -> Option<(readiness, activity_seq, Option<Instant>)>`,
     /// returning `(ready_events: Vec<(u32, u64)>, earliest_timer_deadline)`.
     pub fn scan_ready<F>(
         &self,
@@ -1186,7 +1221,7 @@ impl EpollInstance {
         mut probe: F,
     ) -> (Vec<(u32, u64)>, Option<Instant>)
     where
-        F: FnMut(i32) -> Option<(u32, Option<Instant>)>,
+        F: FnMut(i32) -> Option<(u32, u64, Option<Instant>)>,
     {
         let mut map = self.interests.lock().unwrap();
         let mut out = Vec::new();
@@ -1197,7 +1232,7 @@ impl EpollInstance {
             if !interest.armed {
                 continue;
             }
-            let Some((raw_ready, dl)) = probe(fd) else {
+            let Some((raw_ready, seq, dl)) = probe(fd) else {
                 stale_fds.push(fd);
                 continue;
             };
@@ -1208,18 +1243,25 @@ impl EpollInstance {
             let matched = raw_ready & filter;
             let should_fire = if interest.edge_triggered {
                 let rising = matched & !interest.last_ready;
-                interest.last_ready = matched;
-                rising != 0
+                rising != 0 || (matched != 0 && seq != interest.last_seq)
             } else {
-                interest.last_ready = matched;
                 matched != 0
             };
 
-            if should_fire && out.len() < max_events {
-                out.push((matched, interest.data));
-                if interest.oneshot {
-                    interest.armed = false;
+            if should_fire {
+                if out.len() < max_events {
+                    interest.last_ready = matched;
+                    interest.last_seq = seq;
+                    out.push((matched, interest.data));
+                    if interest.oneshot {
+                        interest.armed = false;
+                    }
                 }
+                // If `out` is full, intentionally leave `last_ready`/`last_seq` unchanged
+                // so the next `epoll_wait` delivers this ready edge without losing it.
+            } else {
+                interest.last_ready = matched;
+                interest.last_seq = seq;
             }
         }
 

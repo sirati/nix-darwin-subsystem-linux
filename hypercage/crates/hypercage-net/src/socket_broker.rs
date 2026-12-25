@@ -1450,7 +1450,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
 
     fn port_in_use(&self, ns_id: NetNsId, sock_type: SockType, addr: SocketAddr) -> bool {
         self.sockets.values().any(|s| {
-            if s.ns_id != ns_id || s.sock_type != sock_type {
+            if s.ns_id != ns_id || s.sock_type != sock_type || !s.domain.matches_ip(addr.ip()) {
                 return false;
             }
             let Some(local) = s.local_addr else {

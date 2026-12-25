@@ -4,30 +4,31 @@
 use std::collections::BTreeMap;
 use std::fs::{File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hypercage_abi::errno::{
-    self, EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTTY,
-    EROFS, ESPIPE, EXDEV,
+    self, EACCES, EAGAIN, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, EMFILE, ENOENT, ENOSPC, ENOSYS,
+    ENOTDIR, ENOTTY, EOPNOTSUPP, EPERM, EROFS, ESPIPE, EXDEV,
 };
 use hypercage_abi::ratchet::FsPathRule;
-use hypercage_abi::structs::{LinuxItimerspec, LinuxStat};
+use hypercage_abi::structs::{LinuxFlock, LinuxItimerspec, LinuxStat};
 use hypercage_abi::syscall::{
     AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, FD_CLOEXEC, F_DUPFD,
-    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, IN_CLOEXEC, IN_CLOSE_WRITE, IN_CREATE,
+    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK,
+    F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, IN_CLOEXEC, IN_CLOSE_WRITE, IN_CREATE,
     IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_NONBLOCK,
     LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE,
     LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_MAKE_SYM,
     LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_REMOVE_DIR,
     LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
-    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_PATH, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, POLLIN, POLLOUT, R_OK, SEEK_CUR, SEEK_END, SEEK_SET, SFD_CLOEXEC,
-    SFD_NONBLOCK, TFD_CLOEXEC, TFD_NONBLOCK, W_OK, X_OK,
+    LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
+    O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLIN, POLLOUT, R_OK,
+    SEEK_CUR, SEEK_END, SEEK_SET, SFD_CLOEXEC, SFD_NONBLOCK, TFD_CLOEXEC, TFD_NONBLOCK, W_OK, X_OK,
 };
 use hypercage_fuse::abi::{FuseSetattrIn, FATTR_SIZE, FUSE_ROOT_ID};
 use hypercage_fuse::{
@@ -121,6 +122,7 @@ pub enum FdEntry {
     PathOnly {
         virtual_path: PathBuf,
         host_path: PathBuf,
+        nofollow: bool,
     },
     LandlockRuleset(PendingLandlockRuleset),
     VirtualReadOnly {
@@ -221,9 +223,11 @@ impl FdSlot {
             FdEntry::PathOnly {
                 virtual_path,
                 host_path,
+                nofollow,
             } => FdEntry::PathOnly {
                 virtual_path: virtual_path.clone(),
                 host_path: host_path.clone(),
+                nofollow: *nofollow,
             },
             FdEntry::LandlockRuleset(rs) => FdEntry::LandlockRuleset(rs.clone()),
             FdEntry::VirtualReadOnly {
@@ -341,6 +345,21 @@ pub(crate) enum UringFdHandle {
 
 /// Inner state of `JailedFs`, protected by `Arc<Mutex<JailedFsCore>>` so
 /// `hypercage-uring` `SQPOLL` and worker threads can safely share the FD table.
+#[derive(Debug, Clone)]
+struct PosixByteLock {
+    owner_id: u64,
+    pid: i32,
+    lock_type: i16,
+    start: u64,
+    end: u64, // inclusive-exclusive, u64::MAX means to EOF
+}
+
+#[derive(Debug, Clone)]
+struct FlockEntry {
+    fd: i32,
+    exclusive: bool,
+}
+
 pub(crate) struct JailedFsCore {
     root_dir: PathBuf,
     root_writable: bool,
@@ -362,6 +381,8 @@ pub(crate) struct JailedFsCore {
     event_bus: Arc<EventBus>,
     inotify_instances: Vec<Weak<InotifyInstance>>,
     inotify_cookie: u32,
+    posix_locks: BTreeMap<PathBuf, Vec<PosixByteLock>>,
+    flock_locks: BTreeMap<PathBuf, Vec<FlockEntry>>,
 }
 
 fn open_anonymous_capture_file(tag: &str) -> Option<File> {
@@ -449,6 +470,8 @@ impl JailedFsCore {
             event_bus: EventBus::new(),
             inotify_instances: Vec::new(),
             inotify_cookie: 1,
+            posix_locks: BTreeMap::new(),
+            flock_locks: BTreeMap::new(),
         })
     }
 
@@ -550,6 +573,57 @@ impl JailedFsCore {
 
     pub fn fd_count(&self) -> usize {
         self.fds.len()
+    }
+
+    pub fn list_open_fds(&self) -> Vec<(i32, String)> {
+        self.fds
+            .iter()
+            .map(|(&fd, slot)| {
+                let desc = match &slot.entry {
+                    FdEntry::Stdin => "/dev/stdin".to_string(),
+                    FdEntry::Stdout => "/dev/stdout".to_string(),
+                    FdEntry::Stderr => "/dev/stderr".to_string(),
+                    FdEntry::RegularFile { virtual_path, .. }
+                    | FdEntry::Directory { virtual_path, .. }
+                    | FdEntry::PathOnly { virtual_path, .. }
+                    | FdEntry::VirtualReadOnly { virtual_path, .. }
+                    | FdEntry::VirtualOomScoreAdj { virtual_path, .. }
+                    | FdEntry::VirtualDirectory { virtual_path, .. }
+                    | FdEntry::VirtualCharDev { virtual_path, .. }
+                    | FdEntry::FuseFile { virtual_path, .. }
+                    | FdEntry::FuseDirectory { virtual_path, .. } => {
+                        virtual_path.to_string_lossy().into_owned()
+                    }
+                    FdEntry::VirtualDevNull => "/dev/null".to_string(),
+                    FdEntry::VirtualDevZero => "/dev/zero".to_string(),
+                    FdEntry::VirtualDevUrandom => "/dev/urandom".to_string(),
+                    FdEntry::VirtualDevFull => "/dev/full".to_string(),
+                    FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => format!("pipe:[{fd}]"),
+                    FdEntry::UnixSocket(_) | FdEntry::VirtSocket { .. } => {
+                        format!("socket:[{fd}]")
+                    }
+                    FdEntry::Epoll(_) => "anon_inode:[eventpoll]".to_string(),
+                    FdEntry::EventFd(_) => "anon_inode:[eventfd]".to_string(),
+                    FdEntry::TimerFd(_) => "anon_inode:[timerfd]".to_string(),
+                    FdEntry::SignalFd(_) => "anon_inode:[signalfd]".to_string(),
+                    FdEntry::Inotify(_) => "anon_inode:inotify".to_string(),
+                    FdEntry::IoUring(_) => "anon_inode:[io_uring]".to_string(),
+                    FdEntry::LandlockRuleset(_) => "anon_inode:[landlock-ruleset]".to_string(),
+                };
+                (fd, desc)
+            })
+            .collect()
+    }
+
+    pub fn is_valid_fd(&self, fd: i32) -> bool {
+        self.fds.contains_key(&fd)
+    }
+
+    pub fn clone_regular_file_for_mmap(&self, fd: i32) -> Option<(Arc<File>, bool)> {
+        match &self.fds.get(&fd)?.entry {
+            FdEntry::RegularFile { file, writable, .. } => Some((Arc::clone(file), *writable)),
+            _ => None,
+        }
     }
 
     pub fn landlock_domain_count(&self) -> usize {
@@ -783,19 +857,34 @@ impl JailedFsCore {
             return self.open_fuse_target(vpath, vfs, &rel, flags, mode, umask);
         }
 
-        let (vpath, host_path, mount_writable) = self.resolve_vpath(&vpath, false)?;
+        let nofollow = (flags & O_NOFOLLOW) != 0;
+        let (vpath, host_path, mount_writable) = self.resolve_vpath(&vpath, nofollow)?;
 
         if (flags & O_PATH) != 0 {
-            if !host_path.exists() {
+            let exists = if nofollow {
+                std::fs::symlink_metadata(&host_path).is_ok()
+            } else {
+                host_path.exists()
+            };
+            if !exists {
                 return Err(ENOENT);
             }
             return self.alloc_fd(
                 FdEntry::PathOnly {
                     virtual_path: vpath,
                     host_path,
+                    nofollow,
                 },
                 flags,
             );
+        }
+
+        if nofollow {
+            if let Ok(meta) = std::fs::symlink_metadata(&host_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(ELOOP);
+                }
+            }
         }
 
         let wants_create = (flags & O_CREAT) != 0;
@@ -850,6 +939,7 @@ impl JailedFsCore {
         opts.append((flags & O_APPEND) != 0);
         opts.truncate(wants_trunc);
         if wants_create {
+            opts.mode((mode & 0o7777) & !umask);
             if (flags & O_EXCL) != 0 {
                 opts.create_new(true);
             } else {
@@ -903,6 +993,14 @@ impl JailedFsCore {
                     return self.openat(AT_FDCWD, &target_path, flags, proc_snap);
                 }
                 self.openat(AT_FDCWD, &sym, flags, proc_snap)
+            }
+            VirtualTarget::FdLink { fd, .. } => {
+                let slot = self
+                    .fds
+                    .get(&fd)
+                    .ok_or(ENOENT)?
+                    .try_dup((flags & O_CLOEXEC) != 0)?;
+                self.alloc_fd(slot.entry, flags)
             }
             VirtualTarget::Directory(entries) => {
                 if wants_write {
@@ -1003,6 +1101,7 @@ impl JailedFsCore {
                 FdEntry::PathOnly {
                     virtual_path: vpath.clone(),
                     host_path: vpath,
+                    nofollow: (flags & O_NOFOLLOW) != 0,
                 },
                 flags,
             );
@@ -1220,9 +1319,24 @@ impl JailedFsCore {
         match slot.entry {
             FdEntry::RegularFile {
                 virtual_path,
+                host_path,
                 writable,
                 ..
             } => {
+                // Release POSIX locks and flock entries held on this file/fd.
+                let ofd_owner = 0x8000_0000_0000_0000u64 | (fd as u32 as u64);
+                if let Some(locks) = self.posix_locks.get_mut(&host_path) {
+                    locks.retain(|l| l.owner_id != ofd_owner && (l.owner_id & 0x8000_0000_0000_0000) != 0);
+                    if locks.is_empty() {
+                        self.posix_locks.remove(&host_path);
+                    }
+                }
+                if let Some(flocks) = self.flock_locks.get_mut(&host_path) {
+                    flocks.retain(|l| l.fd != fd);
+                    if flocks.is_empty() {
+                        self.flock_locks.remove(&host_path);
+                    }
+                }
                 if writable {
                     self.emit_inotify(&virtual_path, IN_CLOSE_WRITE, 0);
                 }
@@ -1373,6 +1487,205 @@ impl JailedFsCore {
                 Ok(0)
             }
             _ => Ok(0),
+        }
+    }
+
+    pub fn fcntl_lock(
+        &mut self,
+        fd: i32,
+        cmd: u64,
+        req: LinuxFlock,
+        caller_pid: i32,
+    ) -> Result<Option<LinuxFlock>, i32> {
+        let (host_path, cur_pos, file_len, writable) = match &self.fds.get(&fd).ok_or(EBADF)?.entry
+        {
+            FdEntry::RegularFile {
+                file,
+                host_path,
+                writable,
+                ..
+            } => {
+                let mut f = &**file;
+                let pos = f.stream_position().unwrap_or(0);
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                (host_path.clone(), pos, len, *writable)
+            }
+            FdEntry::FuseFile {
+                virtual_path,
+                offset,
+                writable,
+                ..
+            } => (virtual_path.clone(), *offset, 0, *writable),
+            _ => return Err(EBADF),
+        };
+
+        let base: i64 = match i32::from(req.l_whence) {
+            SEEK_SET => 0,
+            SEEK_CUR => cur_pos as i64,
+            SEEK_END => file_len as i64,
+            _ => return Err(EINVAL),
+        };
+        let raw_start = base.checked_add(req.l_start).ok_or(EINVAL)?;
+        let (start, end) = if req.l_len == 0 {
+            if raw_start < 0 {
+                return Err(EINVAL);
+            }
+            (raw_start as u64, u64::MAX)
+        } else if req.l_len > 0 {
+            if raw_start < 0 {
+                return Err(EINVAL);
+            }
+            let e = (raw_start as u64).saturating_add(req.l_len as u64);
+            (raw_start as u64, e)
+        } else {
+            let s = raw_start.checked_add(req.l_len).ok_or(EINVAL)?;
+            if s < 0 || raw_start < 0 {
+                return Err(EINVAL);
+            }
+            (s as u64, raw_start as u64)
+        };
+
+        let is_ofd = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+        let owner_id = if is_ofd {
+            0x8000_0000_0000_0000u64 | (fd as u32 as u64)
+        } else {
+            caller_pid as u32 as u64
+        };
+
+        match cmd {
+            F_GETLK | F_OFD_GETLK => {
+                if !matches!(req.l_type, F_RDLCK | F_WRLCK) {
+                    return Err(EINVAL);
+                }
+                if let Some(locks) = self.posix_locks.get(&host_path) {
+                    for l in locks {
+                        if l.owner_id == owner_id {
+                            continue;
+                        }
+                        if l.start < end && start < l.end {
+                            let conflict = req.l_type == F_WRLCK || l.lock_type == F_WRLCK;
+                            if conflict {
+                                let len = if l.end == u64::MAX {
+                                    0
+                                } else {
+                                    (l.end - l.start) as i64
+                                };
+                                return Ok(Some(LinuxFlock {
+                                    l_type: l.lock_type,
+                                    l_whence: SEEK_SET as i16,
+                                    l_start: l.start as i64,
+                                    l_len: len,
+                                    l_pid: if is_ofd { -1 } else { l.pid },
+                                }));
+                            }
+                        }
+                    }
+                }
+                let mut unlocked = req;
+                unlocked.l_type = F_UNLCK;
+                Ok(Some(unlocked))
+            }
+            F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
+                if req.l_type == F_WRLCK && !writable {
+                    return Err(EBADF);
+                }
+                if !matches!(req.l_type, F_RDLCK | F_WRLCK | F_UNLCK) {
+                    return Err(EINVAL);
+                }
+                let locks = self.posix_locks.entry(host_path.clone()).or_default();
+                if req.l_type != F_UNLCK {
+                    for l in locks.iter() {
+                        if l.owner_id == owner_id {
+                            continue;
+                        }
+                        if l.start < end && start < l.end
+                            && (req.l_type == F_WRLCK || l.lock_type == F_WRLCK)
+                        {
+                            return Err(EAGAIN);
+                        }
+                    }
+                }
+                let mut updated = Vec::with_capacity(locks.len() + 2);
+                for l in locks.drain(..) {
+                    if l.owner_id != owner_id || l.end <= start || l.start >= end {
+                        updated.push(l);
+                        continue;
+                    }
+                    if l.start < start {
+                        updated.push(PosixByteLock {
+                            owner_id: l.owner_id,
+                            pid: l.pid,
+                            lock_type: l.lock_type,
+                            start: l.start,
+                            end: start,
+                        });
+                    }
+                    if l.end > end {
+                        updated.push(PosixByteLock {
+                            owner_id: l.owner_id,
+                            pid: l.pid,
+                            lock_type: l.lock_type,
+                            start: end,
+                            end: l.end,
+                        });
+                    }
+                }
+                if req.l_type != F_UNLCK {
+                    updated.push(PosixByteLock {
+                        owner_id,
+                        pid: if is_ofd { -1 } else { caller_pid },
+                        lock_type: req.l_type,
+                        start,
+                        end,
+                    });
+                }
+                *locks = updated;
+                if locks.is_empty() {
+                    self.posix_locks.remove(&host_path);
+                }
+                Ok(None)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn flock(&mut self, fd: i32, operation: u32) -> Result<(), i32> {
+        let host_path = match &self.fds.get(&fd).ok_or(EBADF)?.entry {
+            FdEntry::RegularFile { host_path, .. } | FdEntry::Directory { host_path, .. } => {
+                host_path.clone()
+            }
+            FdEntry::FuseFile { virtual_path, .. }
+            | FdEntry::FuseDirectory { virtual_path, .. } => virtual_path.clone(),
+            _ => return Ok(()),
+        };
+        let op = operation & !LOCK_NB;
+        match op {
+            LOCK_UN => {
+                if let Some(list) = self.flock_locks.get_mut(&host_path) {
+                    list.retain(|e| e.fd != fd);
+                    if list.is_empty() {
+                        self.flock_locks.remove(&host_path);
+                    }
+                }
+                Ok(())
+            }
+            LOCK_SH | LOCK_EX => {
+                let exclusive = op == LOCK_EX;
+                let list = self.flock_locks.entry(host_path).or_default();
+                let conflict = list
+                    .iter()
+                    .any(|e| e.fd != fd && (exclusive || e.exclusive));
+                if conflict {
+                    return Err(EAGAIN);
+                }
+                if let Some(existing) = list.iter_mut().find(|e| e.fd == fd) {
+                    existing.exclusive = exclusive;
+                } else {
+                    list.push(FlockEntry { fd, exclusive });
+                }
+                Ok(())
+            }
+            _ => Err(EINVAL),
         }
     }
 
@@ -1789,9 +2102,21 @@ impl JailedFsCore {
                 let meta = file.metadata().map_err(|e| errno::from_io_error(&e))?;
                 Ok(meta_to_linux_stat(&meta))
             }
-            FdEntry::Directory { host_path, .. }
-            | FdEntry::PathOnly { host_path, .. } => {
+            FdEntry::Directory { host_path, .. } => {
                 let meta = std::fs::metadata(host_path).map_err(|e| errno::from_io_error(&e))?;
+                Ok(meta_to_linux_stat(&meta))
+            }
+            FdEntry::PathOnly {
+                host_path,
+                nofollow,
+                ..
+            } => {
+                let meta = if *nofollow {
+                    std::fs::symlink_metadata(host_path)
+                } else {
+                    std::fs::metadata(host_path)
+                }
+                .map_err(|e| errno::from_io_error(&e))?;
                 Ok(meta_to_linux_stat(&meta))
             }
             FdEntry::VirtualReadOnly { content, .. } => Ok(LinuxStat {
@@ -1907,6 +2232,9 @@ impl JailedFsCore {
                     }
                     return self.stat_path_ex(AT_FDCWD, sym, false, proc_snap);
                 }
+                if let VirtualTarget::FdLink { fd, .. } = vt {
+                    return self.fstat(fd);
+                }
             }
             return Ok(stat_for_virtual_target(&vt, &self.virt));
         }
@@ -1938,7 +2266,7 @@ impl JailedFsCore {
         let vpath = self.normalize_at(dirfd, raw_path)?;
         if let Some(vt) = lookup_virtual_path(&vpath, proc_snap, &self.virt) {
             return match vt {
-                VirtualTarget::Symlink(target) => Ok(target),
+                VirtualTarget::Symlink(target) | VirtualTarget::FdLink { target, .. } => Ok(target),
                 VirtualTarget::Denied(err) => Err(err),
                 _ => Err(EINVAL),
             };
@@ -1991,6 +2319,7 @@ impl JailedFsCore {
             Some(FdEntry::PathOnly {
                 virtual_path,
                 host_path,
+                ..
             }) => {
                 let meta = std::fs::metadata(host_path).map_err(|e| errno::from_io_error(&e))?;
                 if !meta.is_dir() {
@@ -2096,6 +2425,13 @@ impl JailedFsCore {
         if !writable {
             return Err(EROFS);
         }
+        if nofollow {
+            let meta =
+                std::fs::symlink_metadata(&host_path).map_err(|e| errno::from_io_error(&e))?;
+            if meta.file_type().is_symlink() {
+                return Err(EOPNOTSUPP);
+            }
+        }
         std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(mode & 0o7777))
             .map_err(|e| errno::from_io_error(&e))
     }
@@ -2135,6 +2471,13 @@ impl JailedFsCore {
             let (_vpath, host_path, writable) = self.resolve_vpath(&vpath, nofollow)?;
             if !writable {
                 return Err(EROFS);
+            }
+            if nofollow {
+                let meta =
+                    std::fs::symlink_metadata(&host_path).map_err(|e| errno::from_io_error(&e))?;
+                if meta.file_type().is_symlink() {
+                    return Ok(());
+                }
             }
             let f = OpenOptions::new()
                 .write(true)
@@ -2390,6 +2733,44 @@ impl JailedFsCore {
                 self.emit_inotify(&new_vpath, IN_MOVED_TO, cookie);
                 Ok(())
             }
+        }
+    }
+
+    pub fn linkat(
+        &mut self,
+        olddirfd: i32,
+        old_raw: &str,
+        newdirfd: i32,
+        new_raw: &str,
+        flags: i32,
+    ) -> Result<(), i32> {
+        let old_vpath = self.normalize_at(olddirfd, old_raw)?;
+        let new_vpath = self.normalize_at(newdirfd, new_raw)?;
+        self.check_landlock(&new_vpath, LANDLOCK_ACCESS_FS_MAKE_REG)?;
+        let nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
+        let (_old_vp, old_host, _) = self.resolve_vpath(&old_vpath, nofollow)?;
+        let (_new_vp, new_host, writable) = self.resolve_vpath(&new_vpath, true)?;
+        if !writable {
+            return Err(EROFS);
+        }
+        std::fs::hard_link(&old_host, &new_host).map_err(|e| errno::from_io_error(&e))?;
+        self.emit_inotify(&new_vpath, IN_CREATE, 0);
+        Ok(())
+    }
+
+    pub fn check_chown_allowed(
+        &self,
+        uid: u32,
+        gid: u32,
+        cur_uid: u32,
+        cur_gid: u32,
+    ) -> Result<(), i32> {
+        let uid_ok = uid == u32::MAX || uid == cur_uid;
+        let gid_ok = gid == u32::MAX || gid == cur_gid;
+        if uid_ok && gid_ok {
+            Ok(())
+        } else {
+            Err(EPERM)
         }
     }
 
@@ -2654,6 +3035,7 @@ impl JailedFsCore {
             | Some(FdEntry::PathOnly {
                 virtual_path,
                 host_path,
+                ..
             })
             | Some(FdEntry::RegularFile {
                 virtual_path,
@@ -2929,15 +3311,36 @@ impl JailedFsCore {
     }
 
     pub fn poll_fd_readiness(&self, fd: i32, tid: u32) -> Option<(u32, Option<Instant>)> {
+        let (mask, _seq, dl) = self.poll_fd_readiness_with_seq(fd, tid)?;
+        Some((mask, dl))
+    }
+
+    pub fn poll_fd_readiness_with_seq(
+        &self,
+        fd: i32,
+        tid: u32,
+    ) -> Option<(u32, u64, Option<Instant>)> {
         let slot = self.fds.get(&fd)?;
         let res = match &slot.entry {
-            FdEntry::PipeRead(r) => (r.poll_readiness(), None),
-            FdEntry::PipeWrite(w) => (w.poll_readiness(), None),
-            FdEntry::EventFd(e) => (e.poll_readiness(), None),
-            FdEntry::TimerFd(t) => t.poll_readiness(),
-            FdEntry::SignalFd(s) => (s.poll_readiness(tid), None),
-            FdEntry::UnixSocket(u) => (u.poll_readiness(), None),
-            FdEntry::Inotify(i) => (i.poll_readiness(), None),
+            FdEntry::PipeRead(r) => {
+                let (m, seq) = r.poll_readiness_with_seq();
+                (m, seq, None)
+            }
+            FdEntry::PipeWrite(w) => (w.poll_readiness(), 0, None),
+            FdEntry::EventFd(e) => {
+                let (m, seq) = e.poll_readiness_with_seq();
+                (m, seq, None)
+            }
+            FdEntry::TimerFd(t) => {
+                let (m, dl) = t.poll_readiness();
+                (m, 0, dl)
+            }
+            FdEntry::SignalFd(s) => (s.poll_readiness(tid), 0, None),
+            FdEntry::UnixSocket(u) => {
+                let (m, seq) = u.poll_readiness_with_seq();
+                (m, seq, None)
+            }
+            FdEntry::Inotify(i) => (i.poll_readiness(), 0, None),
             FdEntry::VirtSocket { sock_id, .. } => {
                 if let Some(ref net) = self.virt_net {
                     let mask = net
@@ -2946,20 +3349,20 @@ impl JailedFsCore {
                         .unwrap()
                         .poll_readiness(**sock_id)
                         .unwrap_or(0);
-                    (mask, None)
+                    (mask, 0, None)
                 } else {
-                    (0, None)
+                    (0, 0, None)
                 }
             }
             FdEntry::RegularFile { writable, .. } => {
-                (if *writable { POLLIN | POLLOUT } else { POLLIN }, None)
+                (if *writable { POLLIN | POLLOUT } else { POLLIN }, 0, None)
             }
-            FdEntry::Stdout | FdEntry::Stderr => (POLLOUT, None),
+            FdEntry::Stdout | FdEntry::Stderr => (POLLOUT, 0, None),
             FdEntry::Stdin | FdEntry::VirtualReadOnly { .. } | FdEntry::VirtualDevZero => {
-                (POLLIN, None)
+                (POLLIN, 0, None)
             }
-            FdEntry::VirtualDevNull => (POLLIN | POLLOUT, None),
-            _ => (POLLIN | POLLOUT, None),
+            FdEntry::VirtualDevNull => (POLLIN | POLLOUT, 0, None),
+            _ => (POLLIN | POLLOUT, 0, None),
         };
         Some(res)
     }
@@ -3093,6 +3496,18 @@ impl JailedFs {
 
     pub fn fd_count(&self) -> usize {
         self.inner.lock().unwrap().fd_count()
+    }
+
+    pub fn list_open_fds(&self) -> Vec<(i32, String)> {
+        self.inner.lock().unwrap().list_open_fds()
+    }
+
+    pub fn is_valid_fd(&self, fd: i32) -> bool {
+        self.inner.lock().unwrap().is_valid_fd(fd)
+    }
+
+    pub fn clone_regular_file_for_mmap(&self, fd: i32) -> Option<(Arc<File>, bool)> {
+        self.inner.lock().unwrap().clone_regular_file_for_mmap(fd)
     }
 
     pub fn landlock_domain_count(&self) -> usize {
@@ -3258,6 +3673,23 @@ impl JailedFs {
         self.inner.lock().unwrap().fcntl(fd, cmd, arg)
     }
 
+    pub fn fcntl_lock(
+        &mut self,
+        fd: i32,
+        cmd: u64,
+        req: LinuxFlock,
+        caller_pid: i32,
+    ) -> Result<Option<LinuxFlock>, i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .fcntl_lock(fd, cmd, req, caller_pid)
+    }
+
+    pub fn flock(&mut self, fd: i32, operation: u32) -> Result<(), i32> {
+        self.inner.lock().unwrap().flock(fd, operation)
+    }
+
     pub fn fionread(&self, fd: i32) -> Result<i32, i32> {
         self.inner.lock().unwrap().fionread(fd)
     }
@@ -3328,10 +3760,10 @@ impl JailedFs {
         fd: i32,
         flags: i32,
         new_spec: &LinuxItimerspec,
-        mono_origin: Instant,
+        mono_now: Duration,
     ) -> Result<LinuxItimerspec, i32> {
         let tfd = self.inner.lock().unwrap().timerfd_get(fd)?;
-        tfd.settime(flags, new_spec, mono_origin)
+        tfd.settime(flags, new_spec, mono_now)
     }
 
     pub fn timerfd_gettime(&self, fd: i32) -> Result<LinuxItimerspec, i32> {
@@ -3445,6 +3877,17 @@ impl JailedFs {
 
     pub fn poll_fd_readiness(&self, fd: i32, tid: u32) -> Option<(u32, Option<Instant>)> {
         self.inner.lock().unwrap().poll_fd_readiness(fd, tid)
+    }
+
+    pub fn poll_fd_readiness_with_seq(
+        &self,
+        fd: i32,
+        tid: u32,
+    ) -> Option<(u32, u64, Option<Instant>)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .poll_fd_readiness_with_seq(fd, tid)
     }
 
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
@@ -3584,6 +4027,33 @@ impl JailedFs {
             .lock()
             .unwrap()
             .renameat2(olddirfd, old_raw, newdirfd, new_raw, flags)
+    }
+
+    pub fn linkat(
+        &mut self,
+        olddirfd: i32,
+        old_raw: &str,
+        newdirfd: i32,
+        new_raw: &str,
+        flags: i32,
+    ) -> Result<(), i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .linkat(olddirfd, old_raw, newdirfd, new_raw, flags)
+    }
+
+    pub fn check_chown_allowed(
+        &self,
+        uid: u32,
+        gid: u32,
+        cur_uid: u32,
+        cur_gid: u32,
+    ) -> Result<(), i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .check_chown_allowed(uid, gid, cur_uid, cur_gid)
     }
 
     pub fn symlinkat(

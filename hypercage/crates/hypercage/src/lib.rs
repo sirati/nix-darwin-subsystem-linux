@@ -482,6 +482,39 @@ fn join_all_workers(worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>) {
     }
 }
 
+/// Parse a Linux `#!` shebang header (`#!interpreter [optional-arg]`), returning
+/// `(interpreter_path, optional_arg)`. Mirrors Linux `fs/binfmt_script.c`.
+fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
+    if bytes.len() < 2 || &bytes[0..2] != b"#!" {
+        return None;
+    }
+    let line_end = bytes
+        .iter()
+        .take(256)
+        .position(|&b| b == b'\n' || b == 0)
+        .unwrap_or_else(|| bytes.len().min(256));
+    let mut line = &bytes[2..line_end];
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    let s = std::str::from_utf8(line).ok()?;
+    let trimmed = s.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, [' ', '\t']);
+    let interp = parts.next()?.trim();
+    if interp.is_empty() {
+        return None;
+    }
+    let arg = parts
+        .next()
+        .map(|a| a.trim_matches([' ', '\t']))
+        .filter(|a| !a.is_empty())
+        .map(str::to_string);
+    Some((interp.to_string(), arg))
+}
+
 fn execute_vm_loop<R: PrivilegeRatchet>(
     vm: &mut KvmVm,
     kernel: &mut GuestKernel<R>,
@@ -502,6 +535,7 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
         kernel.signal_process_exit(code);
         kernel.handle_thread_exit(vm);
         join_all_workers(worker_handles);
+        kernel.flush_shared_mappings(vm);
         kernel.fs.flush_stdio();
         kernel.fs.shutdown_all_io_urings();
         if let Some(writer) = parent_status_writer.take() {
@@ -605,7 +639,14 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         if req.set_child_tid && req.child_tid_ptr != 0 {
                             let _ = vm.write_u32(req.child_tid_ptr, kernel.config.pid);
                         }
-                        let _ = vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid);
+                        if let Ok(vvar) =
+                            vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid)
+                        {
+                            kernel.set_monotonic_base(Duration::new(
+                                vvar.mono_sec.max(0) as u64,
+                                vvar.mono_nsec.max(0) as u32,
+                            ));
+                        }
                         if vm.enter_ring3_with_regs(&req.child_regs).is_err() {
                             writer.notify_exit_and_close(kernel.config.pid as i32, 9);
                             exit_child_process_now(1);
@@ -618,13 +659,60 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                     }
                 }
                 SyscallOutcome::Execve(req) => {
-                    let elf_bytes = match std::fs::read(&req.host_path) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            vm.complete_syscall(errno::neg(ENOENT))?;
+                    // Resolve up to 4 nested `#!` shebang scripts (Linux `BINPRM_MAX_RECURSION`).
+                    let mut cur_host_path = req.host_path.clone();
+                    let mut cur_virtual_path = req.virtual_path.clone();
+                    let mut cur_argv = if req.argv.is_empty() {
+                        vec![req.virtual_path.clone()]
+                    } else {
+                        req.argv.clone()
+                    };
+                    let mut elf_bytes_opt = None;
+                    let mut exec_err: Option<i32> = None;
+
+                    for depth in 0..=4 {
+                        let bytes = match std::fs::read(&cur_host_path) {
+                            Ok(b) => b,
+                            Err(_) => {
+                                exec_err = Some(ENOENT);
+                                break;
+                            }
+                        };
+                        if let Some((interp_path, opt_arg)) = parse_shebang(&bytes) {
+                            if depth == 4 {
+                                exec_err = Some(hypercage_abi::errno::ELOOP);
+                                break;
+                            }
+                            let (vp, hp, _) = match kernel.fs.resolve(AT_FDCWD, &interp_path) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    exec_err = Some(e);
+                                    break;
+                                }
+                            };
+                            let mut next_argv = Vec::with_capacity(cur_argv.len() + 2);
+                            next_argv.push(interp_path);
+                            if let Some(arg) = opt_arg {
+                                next_argv.push(arg);
+                            }
+                            next_argv.push(cur_virtual_path);
+                            if cur_argv.len() > 1 {
+                                next_argv.extend_from_slice(&cur_argv[1..]);
+                            }
+                            cur_argv = next_argv;
+                            cur_virtual_path = vp.to_string_lossy().into_owned();
+                            cur_host_path = hp;
                             continue;
                         }
-                    };
+                        elf_bytes_opt = Some(bytes);
+                        break;
+                    }
+
+                    if let Some(err) = exec_err {
+                        vm.complete_syscall(errno::neg(err))?;
+                        continue;
+                    }
+                    let elf_bytes = elf_bytes_opt.unwrap();
                     let parsed = match ParsedElf::parse(&elf_bytes) {
                         Ok(p) => p,
                         Err(_) => {
@@ -651,14 +739,11 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         None
                     };
 
+                    kernel.flush_shared_mappings(vm);
                     kernel.fs.shutdown_all_io_urings();
                     vm.reset()?;
                     let mut interp_opt = interp_bytes;
-                    let argv = if req.argv.is_empty() {
-                        vec![req.virtual_path.clone()]
-                    } else {
-                        req.argv.clone()
-                    };
+                    let argv = cur_argv;
                     let loaded = load_elf64_with_interp(
                         vm,
                         &elf_bytes,
@@ -674,8 +759,12 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
                         },
                     )?;
                     vvar_addr = loaded.vvar_addr;
-                    kernel.apply_execve_image(&loaded, req.virtual_path, argv);
-                    vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid)?;
+                    kernel.apply_execve_image(&loaded, cur_virtual_path, argv);
+                    let vvar = vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid)?;
+                    kernel.set_monotonic_base(Duration::new(
+                        vvar.mono_sec.max(0) as u64,
+                        vvar.mono_nsec.max(0) as u32,
+                    ));
                     vm.enter_ring3(loaded.entry_rip, loaded.initial_rsp)?;
                 }
                 SyscallOutcome::Wait4(req) => {
@@ -883,9 +972,13 @@ pub fn run_elf_with_ratchet<R: PrivilegeRatchet>(
         kcfg.gid,
         |interp| read_interp_for_config(config, interp),
     )?;
-    vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
+    let vvar = vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
 
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    kernel.set_monotonic_base(Duration::new(
+        vvar.mono_sec.max(0) as u64,
+        vvar.mono_nsec.max(0) as u32,
+    ));
 
     if config.drop_caps {
         kernel
@@ -955,9 +1048,13 @@ pub fn run_elf_live(
         kcfg.gid,
         |interp| read_interp_for_config(config, interp),
     )?;
-    vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
+    let vvar = vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
 
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    kernel.set_monotonic_base(Duration::new(
+        vvar.mono_sec.max(0) as u64,
+        vvar.mono_nsec.max(0) as u32,
+    ));
     if config.drop_caps {
         kernel
             .apply_initial_cap_drop()
@@ -1058,9 +1155,13 @@ impl WarmVm {
             kcfg.gid,
             |interp| read_interp_for_config(config, interp),
         )?;
-        self.vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
+        let vvar = self.vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
 
         let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+        kernel.set_monotonic_base(Duration::new(
+            vvar.mono_sec.max(0) as u64,
+            vvar.mono_nsec.max(0) as u32,
+        ));
 
         if config.drop_caps {
             kernel

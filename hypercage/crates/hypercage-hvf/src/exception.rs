@@ -2,6 +2,8 @@
 //! `VBAR_EL1` vector trampoline, ELF64 AArch64 loader, and Linux AArch64 syscall
 //! ABI translation into canonical `hypercage-kernel` registers.
 
+use std::collections::BTreeMap;
+
 use hypercage_abi::elf::{ElfError, ParsedElf, PF_R, PF_W, PF_X};
 use hypercage_abi::hypervisor::Aarch64Regs;
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
@@ -127,6 +129,7 @@ pub enum Aarch64LoadError {
     Elf(ElfError),
     Memory(MemoryError),
     WxViolation(u64),
+    StackCollision,
     Overflow,
 }
 
@@ -159,7 +162,20 @@ pub fn load_aarch64_elf64<M: GuestMemory>(
             .ok_or(Aarch64LoadError::Overflow)
     };
 
+    let ram_size = mem.ram_size();
+    let stack_top = ram_size
+        .checked_sub(2 * page_size)
+        .ok_or(Aarch64LoadError::Overflow)?;
+    let stack_size = (256 * 1024u64).max(4 * page_size);
+    let stack_bottom = stack_top
+        .checked_sub(stack_size)
+        .ok_or(Aarch64LoadError::Overflow)?;
+    let max_elf_addr = stack_bottom
+        .checked_sub(page_size)
+        .ok_or(Aarch64LoadError::StackCollision)?;
+
     let mut highest_end = bias;
+    let mut mapped_pages: BTreeMap<u64, PagePerms> = BTreeMap::new();
     for seg in elf.load_segments() {
         let r = (seg.p_flags & PF_R) != 0;
         let w = (seg.p_flags & PF_W) != 0;
@@ -176,28 +192,42 @@ pub fn load_aarch64_elf64<M: GuestMemory>(
             .ok_or(Aarch64LoadError::Overflow)?;
         let map_start = align_down(vaddr);
         let map_end = align_up(vend)?;
+        if map_end > max_elf_addr {
+            return Err(Aarch64LoadError::StackCollision);
+        }
         let perms = PagePerms {
             read: r,
             write: w,
             exec: x,
             user: true,
         };
-        mem.map_pages(map_start, map_end - map_start, perms)?;
-        mem.zero_bytes(map_start, (map_end - map_start) as usize)?;
+        let mut cur = map_start;
+        while cur < map_end {
+            if let Some(&prev) = mapped_pages.get(&cur) {
+                let merged = PagePerms {
+                    read: prev.read || perms.read,
+                    write: prev.write || perms.write,
+                    exec: prev.exec || perms.exec,
+                    user: true,
+                };
+                if merged.write && merged.exec {
+                    return Err(Aarch64LoadError::WxViolation(cur));
+                }
+                mem.map_pages(cur, page_size, merged)?;
+                mapped_pages.insert(cur, merged);
+            } else {
+                mem.map_pages(cur, page_size, perms)?;
+                mem.zero_bytes(cur, page_size as usize)?;
+                mapped_pages.insert(cur, perms);
+            }
+            cur += page_size;
+        }
         let fstart = seg.p_offset as usize;
         let fend = fstart + seg.p_filesz as usize;
         mem.write_bytes(vaddr, &image[fstart..fend])?;
         highest_end = highest_end.max(map_end);
     }
 
-    let ram_size = mem.ram_size();
-    let stack_top = ram_size
-        .checked_sub(2 * page_size)
-        .ok_or(Aarch64LoadError::Overflow)?;
-    let stack_size = (256 * 1024u64).max(4 * page_size);
-    let stack_bottom = stack_top
-        .checked_sub(stack_size)
-        .ok_or(Aarch64LoadError::Overflow)?;
     mem.map_pages(stack_bottom, stack_size, PagePerms::USER_RW)?;
 
     let mut sp = stack_top;

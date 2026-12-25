@@ -141,6 +141,8 @@ struct EngineCore {
     sq_head: AtomicU32,
     cq_state: Mutex<CqState>,
     cq_notify: Condvar,
+    shutting_down: AtomicBool,
+    start_instant: Instant,
     resources: RwLock<RegisteredResources>,
     in_flight: Arc<InFlightTracker>,
     workers: UringWorkerPool,
@@ -260,6 +262,8 @@ impl IoUringEngine {
                 overflow_count: 0,
             }),
             cq_notify: Condvar::new(),
+            shutting_down: AtomicBool::new(false),
+            start_instant: Instant::now(),
             resources: RwLock::new(RegisteredResources::default()),
             in_flight: Arc::new(InFlightTracker::new()),
             workers: UringWorkerPool::new(worker_threads),
@@ -554,6 +558,11 @@ impl IoUringEngine {
 
     /// Explicitly stop the `SQPOLL` thread, reactor, and worker pool.
     pub fn shutdown(&self) {
+        self.core.shutting_down.store(true, Ordering::Release);
+        {
+            let _guard = self.core.cq_state.lock().unwrap();
+            self.core.cq_notify.notify_all();
+        }
         if let Some(ctrl) = self.core.sqpoll.lock().unwrap().take() {
             ctrl.shutdown();
         }
@@ -877,6 +886,7 @@ impl EngineCore {
 
             let (res, is_timeout) = match sqe.opcode {
                 IORING_OP_NOP => (0, false),
+                IORING_OP_POLL_ADD => (self.exec_poll_add_sync(&sqe), false),
                 IORING_OP_TIMEOUT => (self.exec_timeout_sync(&sqe, mem), true),
                 IORING_OP_TIMEOUT_REMOVE => (self.exec_timeout_remove(&sqe, mem), false),
                 IORING_OP_POLL_REMOVE => (self.exec_poll_remove(&sqe), false),
@@ -972,6 +982,46 @@ impl EngineCore {
         }
     }
 
+    fn exec_poll_add_sync(&self, sqe: &IoUringSqe) -> i32 {
+        let fd = self.resolve_fd(sqe);
+        if fd < 0 {
+            return -EBADF;
+        }
+        let poll_mask = sqe.op_flags;
+        match self.backend.poll_source(fd, poll_mask) {
+            Ok(PollSource::Immediate(ready)) => ready as i32,
+            Ok(PollSource::Virtual) => {
+                while !self.shutting_down.load(Ordering::Acquire) {
+                    match self.backend.check_virtual_poll(fd, poll_mask) {
+                        Ok(ready) if ready != 0 => return ready as i32,
+                        Ok(_) => thread::sleep(Duration::from_millis(1)),
+                        Err(e) => return -e,
+                    }
+                }
+                -ECANCELED
+            }
+            Ok(PollSource::OsFd(os_fd)) => {
+                let Ok(os_reactor) = crate::sys::OsReactor::new() else {
+                    return -EINVAL;
+                };
+                if let Err(e) = os_reactor.register_fd(os_fd, poll_mask, 1) {
+                    return -e;
+                }
+                let mut evs = Vec::with_capacity(4);
+                while !self.shutting_down.load(Ordering::Acquire) {
+                    evs.clear();
+                    if os_reactor.wait(&mut evs, 50).is_ok() {
+                        if let Some(ev) = evs.first() {
+                            return ev.events as i32;
+                        }
+                    }
+                }
+                -ECANCELED
+            }
+            Err(e) => -e,
+        }
+    }
+
     fn exec_poll_remove(&self, sqe: &IoUringSqe) -> i32 {
         let reactor = self.reactor.lock().unwrap().clone();
         match reactor {
@@ -999,11 +1049,16 @@ impl EngineCore {
             return Err(EINVAL);
         }
         let dur = Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
-        if (flags & IORING_TIMEOUT_ABS) != 0 && (flags & IORING_TIMEOUT_REALTIME) != 0 {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            Ok(dur.saturating_sub(now))
+        if (flags & IORING_TIMEOUT_ABS) != 0 {
+            if (flags & IORING_TIMEOUT_REALTIME) != 0 {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                Ok(dur.saturating_sub(now))
+            } else {
+                let now_mono = self.start_instant.elapsed();
+                Ok(dur.saturating_sub(now_mono))
+            }
         } else {
             Ok(dur)
         }
@@ -1628,6 +1683,9 @@ impl EngineCore {
             let avail = st.cq_tail.wrapping_sub(cq_head);
             if avail >= min_complete {
                 return Ok(());
+            }
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(ECANCELED);
             }
             st = self.cq_notify.wait(st).unwrap();
         }

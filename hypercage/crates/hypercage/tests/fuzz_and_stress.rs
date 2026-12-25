@@ -634,6 +634,7 @@ fn test_jailed_fs_symlink_escape_and_dotdot_race_stress() {
         seccomp_mode: 0,
         seccomp_filters: 0,
         fd_count: 3,
+        open_fds: Vec::new(),
         maps_text: String::new(),
         vm_size_kb: 0,
     };

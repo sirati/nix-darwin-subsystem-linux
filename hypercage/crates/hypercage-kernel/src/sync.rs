@@ -389,6 +389,27 @@ impl SignalState {
         self.actions.lock().unwrap().clear();
     }
 
+    /// Reset signal dispositions for `execve`: keep `SIG_IGN`, reset custom handlers to `SIG_DFL`.
+    pub fn reset_for_exec(&self) {
+        let mut acts = self.actions.lock().unwrap();
+        acts.retain(|_, act| act.sa_handler == SIG_IGN);
+    }
+
+    /// Create child `SignalState` for `fork()`: inherit parent's signal dispositions,
+    /// clear pending signal queues, and register only `child_tid`.
+    pub fn fork_child(&self, child_tid: u32, event_bus: Arc<EventBus>) -> Self {
+        let inherited = self.actions.lock().unwrap().clone();
+        let mut threads = BTreeSet::new();
+        threads.insert(child_tid);
+        Self {
+            actions: Mutex::new(inherited),
+            threads: Mutex::new(threads),
+            pending_by_tid: Mutex::new(BTreeMap::new()),
+            pending_process: Mutex::new(Vec::new()),
+            event_bus,
+        }
+    }
+
     pub fn queue_to_thread(&self, tid: u32, sig: PendingSignal) -> Result<(), i32> {
         if !self.has_thread(tid) {
             return Err(ESRCH);

@@ -221,7 +221,9 @@ where
     let stack_top = ram_size
         .checked_sub(4 * PAGE_SIZE)
         .ok_or(LoadError::StackCollision)?;
-    let user_stack_size: u64 = if ram_size >= 32 * 1024 * 1024 {
+    let user_stack_size: u64 = if ram_size >= 64 * 1024 * 1024 {
+        1024 * 1024
+    } else if ram_size >= 32 * 1024 * 1024 {
         512 * 1024
     } else {
         256 * 1024

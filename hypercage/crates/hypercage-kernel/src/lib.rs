@@ -27,13 +27,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hypercage_abi::ratchet::PrivilegeRatchet;
-use hypercage_abi::structs::GuestRegs;
+use hypercage_abi::structs::{GuestRegs, LinuxRlimit};
 use hypercage_abi::syscall::{
     FUTEX_BITSET_MATCH_ANY, LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE,
-    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER,
+    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER, RLIMIT_NOFILE, RLIMIT_STACK,
+    RLIM_NLIMITS,
 };
 use hypercage_abi::GuestMemory;
 
@@ -299,9 +300,28 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub robust_list_head: u64,
     pub umask: u32,
     pub sigmask: u64,
+    pub rlimits: [LinuxRlimit; RLIM_NLIMITS],
     pub next_child_pid: i32,
     pub start_instant: Instant,
+    /// Host `CLOCK_MONOTONIC` duration captured at `start_instant` (synchronized with vDSO `vvar`).
+    pub mono_base: Duration,
     rng_state: u64,
+}
+
+fn default_rlimits() -> [LinuxRlimit; RLIM_NLIMITS] {
+    let mut lims = [LinuxRlimit {
+        rlim_cur: u64::MAX,
+        rlim_max: u64::MAX,
+    }; RLIM_NLIMITS];
+    lims[RLIMIT_STACK as usize] = LinuxRlimit {
+        rlim_cur: 8 * 1024 * 1024,
+        rlim_max: 8 * 1024 * 1024,
+    };
+    lims[RLIMIT_NOFILE as usize] = LinuxRlimit {
+        rlim_cur: 1024,
+        rlim_max: 1024,
+    };
+    lims
 }
 
 impl<R: PrivilegeRatchet> GuestKernel<R> {
@@ -375,8 +395,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             robust_list_head: 0,
             umask: 0o022,
             sigmask: 0,
+            rlimits: default_rlimits(),
             next_child_pid,
             start_instant: Instant::now(),
+            mono_base: Duration::ZERO,
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
         })
     }
@@ -414,8 +436,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             robust_list_head: 0,
             umask: self.umask,
             sigmask: self.sigmask,
+            rlimits: self.rlimits,
             next_child_pid: self.next_child_pid,
             start_instant: self.start_instant,
+            mono_base: self.mono_base,
             rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
     }
@@ -484,7 +508,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.config.argv = argv;
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
-        self.signals.clear_actions();
+        self.signals.reset_for_exec();
     }
 
     /// Update kernel PID/PPID/TID state inside a newly forked child process.
@@ -496,10 +520,26 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.next_tid = Arc::new(AtomicU32::new(self.config.pid.saturating_add(1)));
         self.futex = Arc::new(FutexTable::new());
         self.exit_group_code = Arc::new(AtomicI32::new(-1));
-        self.signals = Arc::new(SignalState::new(self.tid, self.fs.event_bus()));
+        self.signals = Arc::new(self.signals.fork_child(self.tid, self.fs.event_bus()));
         if req.clear_child_tid {
             self.clear_child_tid = req.child_tid_ptr;
         }
+    }
+
+    /// Flush all writable `MAP_SHARED` file-backed mappings back to their host files.
+    pub fn flush_shared_mappings<M: GuestMemory>(&self, mem: &M) {
+        self.vma.flush_all_shared(mem);
+    }
+
+    /// Synchronize syscall `CLOCK_MONOTONIC` epoch with the Ring-3 vDSO `vvar` page.
+    pub fn set_monotonic_base(&mut self, host_mono_now: Duration) {
+        self.start_instant = Instant::now();
+        self.mono_base = host_mono_now;
+    }
+
+    /// Current guest `CLOCK_MONOTONIC` duration, synchronized with vDSO `vvar`.
+    pub fn monotonic_now(&self) -> Duration {
+        self.mono_base.saturating_add(self.start_instant.elapsed())
     }
 
     /// Build a live `ProcSnapshot` for synthesizing `/proc/self/*`.
@@ -508,6 +548,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "guest".to_string());
+        let open_fds = self.fs.list_open_fds();
         ProcSnapshot {
             pid: self.config.pid,
             ppid: self.config.ppid,
@@ -524,7 +565,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             no_new_privs: self.guest_no_new_privs,
             seccomp_mode: self.guest_seccomp_mode,
             seccomp_filters: self.guest_seccomp_filters,
-            fd_count: self.fs.fd_count(),
+            fd_count: open_fds.len(),
+            open_fds,
             maps_text: self.vma.render_proc_maps(),
             vm_size_kb: self.vma.total_mapped_kb(),
         }

@@ -171,7 +171,7 @@ impl WritebackBuffer {
     /// Invalidate/discard dirty data in `[off, off + len)` (or all if `len <= 0`).
     fn invalidate_range(&mut self, off: u64, len: i64) {
         if len <= 0 {
-            self.extents.retain(|e| e.end() <= off);
+            self.extents.retain(|e| e.offset < off);
             if let Some(last) = self.extents.last_mut() {
                 if last.end() > off {
                     last.data.truncate((off - last.offset) as usize);

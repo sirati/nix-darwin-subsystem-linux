@@ -12,7 +12,7 @@ pub mod page_tables;
 pub mod process;
 pub mod trampoline;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -371,7 +371,51 @@ impl SharedGuestMemory for SharedKvmRam {
 
 struct PageTableState {
     pt: PageTableManager,
-    mapped_user_ranges: Vec<(u64, u64)>,
+    /// Coalesced `[start, end)` mapped user ranges (kept compact across mprotect/munmap).
+    mapped_user_ranges: BTreeMap<u64, u64>,
+}
+
+impl PageTableState {
+    fn record_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut new_start = start;
+        let mut new_end = end;
+        let overlapping: Vec<(u64, u64)> = self
+            .mapped_user_ranges
+            .iter()
+            .filter(|(&s, &e)| e >= new_start && s <= new_end)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in overlapping {
+            self.mapped_user_ranges.remove(&s);
+            new_start = new_start.min(s);
+            new_end = new_end.max(e);
+        }
+        self.mapped_user_ranges.insert(new_start, new_end);
+    }
+
+    fn remove_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let overlapping: Vec<(u64, u64)> = self
+            .mapped_user_ranges
+            .iter()
+            .filter(|(&s, &e)| e > start && s < end)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in overlapping {
+            self.mapped_user_ranges.remove(&s);
+            if s < start {
+                self.mapped_user_ranges.insert(s, start);
+            }
+            if e > end {
+                self.mapped_user_ranges.insert(end, e);
+            }
+        }
+    }
 }
 
 /// Shared VM-level KVM resources held via `Arc` by every `KvmVcpu` thread.
@@ -696,8 +740,8 @@ impl KvmVcpu {
                 self.shared
                     .ram
                     .with_supervisor_mut(|sup| -> Result<(), KvmError> {
-                        for (start, len) in ranges {
-                            let end = start.saturating_add(len).min(ram_len);
+                        for (start, end_raw) in ranges {
+                            let end = end_raw.min(ram_len);
                             let mut cur = start;
                             while cur < end {
                                 st.pt.unmap_page(sup, cur)?;
@@ -734,8 +778,8 @@ impl KvmVcpu {
         // SAFETY: Holding `pt_state` mutex serializes supervisor RAM reads.
         let sup = unsafe { self.shared.ram.supervisor_slice() };
         let mut unique_pages = BTreeSet::new();
-        for &(start, len) in &st.mapped_user_ranges {
-            let end = start.saturating_add(len).min(ram_len);
+        for (&start, &end_raw) in &st.mapped_user_ranges {
+            let end = end_raw.min(ram_len);
             let mut cur = start;
             while cur < end {
                 unique_pages.insert(cur);
@@ -1149,7 +1193,7 @@ impl GuestMemory for KvmVcpu {
                         Ok(())
                     })?;
             }
-            st.mapped_user_ranges.push((addr, len));
+            st.record_range(addr, end);
         }
         let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
         self.seen_pt_generation = next_gen;
@@ -1186,6 +1230,7 @@ impl GuestMemory for KvmVcpu {
                         Ok(())
                     })?;
             }
+            st.remove_range(addr, end);
         }
         let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
         self.seen_pt_generation = next_gen;
@@ -1408,7 +1453,7 @@ impl KvmVm {
             _kvm_fd: kvm_fd,
             pt_state: Mutex::new(PageTableState {
                 pt,
-                mapped_user_ranges: Vec::new(),
+                mapped_user_ranges: BTreeMap::new(),
             }),
             pt_generation: AtomicU64::new(0),
             pml4_gpa,

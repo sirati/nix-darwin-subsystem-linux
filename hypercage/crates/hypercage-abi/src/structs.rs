@@ -547,11 +547,93 @@ pub struct LinuxRlimit {
 impl LinuxRlimit {
     pub const SIZE: usize = 16;
 
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            rlim_cur: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            rlim_max: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut out = [0u8; Self::SIZE];
         out[0..8].copy_from_slice(&self.rlim_cur.to_le_bytes());
         out[8..16].copy_from_slice(&self.rlim_max.to_le_bytes());
         out
+    }
+}
+
+/// Linux x86_64 `struct flock` (32 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxFlock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
+}
+
+impl LinuxFlock {
+    pub const SIZE: usize = 32;
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        Self {
+            l_type: i16::from_le_bytes(b[0..2].try_into().unwrap()),
+            l_whence: i16::from_le_bytes(b[2..4].try_into().unwrap()),
+            l_start: i64::from_le_bytes(b[8..16].try_into().unwrap()),
+            l_len: i64::from_le_bytes(b[16..24].try_into().unwrap()),
+            l_pid: i32::from_le_bytes(b[24..28].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..2].copy_from_slice(&self.l_type.to_le_bytes());
+        out[2..4].copy_from_slice(&self.l_whence.to_le_bytes());
+        out[8..16].copy_from_slice(&self.l_start.to_le_bytes());
+        out[16..24].copy_from_slice(&self.l_len.to_le_bytes());
+        out[24..28].copy_from_slice(&self.l_pid.to_le_bytes());
+        out
+    }
+}
+
+/// Linux x86_64 `struct sysinfo` (112 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxSysinfo {
+    pub uptime: i64,
+    pub loads: [u64; 3],
+    pub totalram: u64,
+    pub freeram: u64,
+    pub sharedram: u64,
+    pub bufferram: u64,
+    pub totalswap: u64,
+    pub freeswap: u64,
+    pub procs: u16,
+    pub totalhigh: u64,
+    pub freehigh: u64,
+    pub mem_unit: u32,
+}
+
+impl LinuxSysinfo {
+    pub const SIZE: usize = 112;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..8].copy_from_slice(&self.uptime.to_le_bytes());
+        b[8..16].copy_from_slice(&self.loads[0].to_le_bytes());
+        b[16..24].copy_from_slice(&self.loads[1].to_le_bytes());
+        b[24..32].copy_from_slice(&self.loads[2].to_le_bytes());
+        b[32..40].copy_from_slice(&self.totalram.to_le_bytes());
+        b[40..48].copy_from_slice(&self.freeram.to_le_bytes());
+        b[48..56].copy_from_slice(&self.sharedram.to_le_bytes());
+        b[56..64].copy_from_slice(&self.bufferram.to_le_bytes());
+        b[64..72].copy_from_slice(&self.totalswap.to_le_bytes());
+        b[72..80].copy_from_slice(&self.freeswap.to_le_bytes());
+        b[80..82].copy_from_slice(&self.procs.to_le_bytes());
+        // 82..88: pad
+        b[88..96].copy_from_slice(&self.totalhigh.to_le_bytes());
+        b[96..104].copy_from_slice(&self.freehigh.to_le_bytes());
+        b[104..108].copy_from_slice(&self.mem_unit.to_le_bytes());
+        b
     }
 }
 

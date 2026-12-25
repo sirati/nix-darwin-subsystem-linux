@@ -55,6 +55,7 @@ pub struct ProcSnapshot {
     pub seccomp_mode: u32,
     pub seccomp_filters: usize,
     pub fd_count: usize,
+    pub open_fds: Vec<(i32, String)>,
     pub maps_text: String,
     pub vm_size_kb: u64,
 }
@@ -78,6 +79,11 @@ impl Default for ProcSnapshot {
             seccomp_mode: 0,
             seccomp_filters: 0,
             fd_count: 3,
+            open_fds: vec![
+                (0, "/dev/stdin".to_string()),
+                (1, "/dev/stdout".to_string()),
+                (2, "/dev/stderr".to_string()),
+            ],
             maps_text: String::new(),
             vm_size_kb: 4096,
         }
@@ -149,6 +155,8 @@ pub enum VirtualTarget {
     OomScoreAdj,
     /// Symlink with target string (e.g. `/proc/self` -> `<pid>`, `/proc/self/exe` -> exe).
     Symlink(String),
+    /// Symlink referencing an open file descriptor (`/proc/self/fd/<n>`, `/dev/stdin`, etc.).
+    FdLink { fd: i32, target: String },
     /// Virtual directory with listing `(ino, d_type, name)`.
     Directory(Vec<(u64, u8, String)>),
     /// Built-in character devices.
@@ -265,7 +273,18 @@ pub fn lookup_virtual_path(
             (112, 8, "status".to_string()),
             (113, 8, "maps".to_string()),
             (114, 8, "oom_score_adj".to_string()),
+            (115, 4, "fd".to_string()),
         ])),
+        "/proc/self/fd" | "/dev/fd" => {
+            let mut entries = vec![
+                (115, 4, ".".to_string()),
+                (102, 4, "..".to_string()),
+            ];
+            for (fd, _) in &proc_snap.open_fds {
+                entries.push((10_000 + *fd as u64, 10, fd.to_string()));
+            }
+            Some(VirtualTarget::Directory(entries))
+        }
         "/proc/self/exe" => Some(VirtualTarget::Symlink(proc_snap.exe_path.clone())),
         "/proc/self/cmdline" => {
             let mut out = Vec::new();
@@ -350,6 +369,10 @@ pub fn lookup_virtual_path(
                 (302, 2, "zero".to_string()),
                 (303, 2, "urandom".to_string()),
                 (304, 2, "full".to_string()),
+                (305, 10, "fd".to_string()),
+                (306, 10, "stdin".to_string()),
+                (307, 10, "stdout".to_string()),
+                (308, 10, "stderr".to_string()),
             ];
             let mut ino = 310u64;
             for path in vstate.custom_devices.keys() {
@@ -366,7 +389,34 @@ pub fn lookup_virtual_path(
         "/dev/zero" => Some(VirtualTarget::DevZero),
         "/dev/urandom" => Some(VirtualTarget::DevUrandom),
         "/dev/full" => Some(VirtualTarget::DevFull),
+        "/dev/stdin" => Some(VirtualTarget::FdLink {
+            fd: 0,
+            target: "/proc/self/fd/0".to_string(),
+        }),
+        "/dev/stdout" => Some(VirtualTarget::FdLink {
+            fd: 1,
+            target: "/proc/self/fd/1".to_string(),
+        }),
+        "/dev/stderr" => Some(VirtualTarget::FdLink {
+            fd: 2,
+            target: "/proc/self/fd/2".to_string(),
+        }),
         _ => {
+            if let Some(fd_str) = key
+                .strip_prefix("/proc/self/fd/")
+                .or_else(|| key.strip_prefix("/dev/fd/"))
+            {
+                if let Ok(fd_num) = fd_str.parse::<i32>() {
+                    if let Some((_, target)) = proc_snap.open_fds.iter().find(|(f, _)| *f == fd_num)
+                    {
+                        return Some(VirtualTarget::FdLink {
+                            fd: fd_num,
+                            target: target.clone(),
+                        });
+                    }
+                }
+                return Some(VirtualTarget::Denied(hypercage_abi::errno::ENOENT));
+            }
             if let Some(rest) = key.strip_prefix("/sys/class/net/") {
                 let net = vstate.virt_net.as_ref()?;
                 if !rest.contains('/') {
@@ -440,15 +490,17 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
                 ..Default::default()
             }
         }
-        VirtualTarget::Symlink(target_str) => LinuxStat {
-            st_dev: 4,
-            st_ino: 110,
-            st_nlink: 1,
-            st_mode: 0o120777, // S_IFLNK | 0777
-            st_size: target_str.len() as i64,
-            st_blksize: 4096,
-            ..Default::default()
-        },
+        VirtualTarget::Symlink(target_str) | VirtualTarget::FdLink { target: target_str, .. } => {
+            LinuxStat {
+                st_dev: 4,
+                st_ino: 110,
+                st_nlink: 1,
+                st_mode: 0o120777, // S_IFLNK | 0777
+                st_size: target_str.len() as i64,
+                st_blksize: 4096,
+                ..Default::default()
+            }
+        }
         VirtualTarget::Directory(_) => LinuxStat {
             st_dev: 4,
             st_ino: 100,
