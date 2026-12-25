@@ -5866,7 +5866,7 @@ index 9f18542..01e5832 100644
          if (ns_check < 0) return ns_check;
          return sys_clone_vm(vcpu, g, flags, child_stack,
 diff --git a/src/futex.c b/src/futex.c
-index c4f2ed0..8898430 100644
+index c4f2ed0..2385d49 100644
 --- a/src/futex.c
 +++ b/src/futex.c
 @@ -19,11 +19,19 @@
@@ -6069,11 +6069,8 @@ index c4f2ed0..8898430 100644
 +    pthread_mutex_init(&shared_waiters_lock, NULL);
 +    shared_waiters_head = NULL;
 +    atomic_store(&futex_inited, 1);
- }
- 
--/* Convert a Linux guest timespec to an absolute struct timespec deadline.
-- * For FUTEX_WAIT (relative timeout), adds the duration to the current time.
-- * For FUTEX_WAIT_BITSET (absolute timeout), uses the value directly.
++}
++
 +void futex_interrupt_broadcast(void) {
 +    atomic_fetch_add(&futex_interrupt_gen, 1);
 +    if (!atomic_load(&futex_inited)) return;
@@ -6184,8 +6181,11 @@ index c4f2ed0..8898430 100644
 +        }
 +    }
 +    pthread_mutex_unlock(&shared_waiters_lock);
-+}
-+
+ }
+ 
+-/* Convert a Linux guest timespec to an absolute struct timespec deadline.
+- * For FUTEX_WAIT (relative timeout), adds the duration to the current time.
+- * For FUTEX_WAIT_BITSET (absolute timeout), uses the value directly.
 +/* Convert a Linux guest timespec to an absolute CLOCK_REALTIME timespec
 + * deadline (macOS pthread_cond_timedwait always uses CLOCK_REALTIME).
 + *
@@ -6575,7 +6575,7 @@ index c4f2ed0..8898430 100644
              woken++;
          } else {
              pp = &w->next;
-@@ -344,6 +646,485 @@ static int64_t futex_wake(uint64_t uaddr, uint32_t val, uint32_t bitset) {
+@@ -344,6 +646,486 @@ static int64_t futex_wake(uint64_t uaddr, uint32_t val, uint32_t bitset) {
      return woken;
  }
  
@@ -7026,28 +7026,29 @@ index c4f2ed0..8898430 100644
 +
 +    int woken = 0;
 +    if (__builtin_available(macOS 14.4, *)) {
-+        /* Wake one waiter at a time so we return the exact number of waiters
-+         * woken (os_sync_wake_by_address_all returns 0 without a count, which
-+         * breaks callers like LTP TST_CHECKPOINT_WAKE2(id, N) that accumulate
-+         * FUTEX_WAKE return values until == N). */
-+        uint32_t max_wakes = val > 65536U ? 65536U : val;
-+        int efault_retries = 0;
-+        while ((uint32_t)woken < max_wakes) {
-+            int rc = os_sync_wake_by_address_any(
-+                word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
++        /* Do NOT loop os_sync_wake_by_address_any(): XNU's ulock_wake() returns
++         * 0 whenever the ulock bucket entry (ull) is still live until the woken
++         * waiter runs ull_put(), so a second call microseconds later spuriously
++         * returns 0 and overcounts woken (> 1), breaking callers like LTP's
++         * tst_checkpoint_wake() that check `waked == nr_wake`! Issue a single
++         * wake_any (val == 1) or wake_all (val > 1) call and only retry EFAULT. */
++        for (int tries = 0; tries < 4; tries++) {
++            int rc = (val == 1)
++                ? os_sync_wake_by_address_any(
++                      word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED)
++                : os_sync_wake_by_address_all(
++                      word, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
 +            if (rc == 0) {
-+                woken++;
-+                efault_retries = 0;
-+                continue;
++                woken = 1;
++                break;
 +            }
 +            if (errno == ENOENT) break;
-+            if (errno == EFAULT && efault_retries < 4) {
-+                efault_retries++;
++            if (errno == EFAULT) {
 +                int lrc = futex_atomic_load_u32(g, word, &dummy);
-+                if (lrc < 0) return woken > 0 ? woken : lrc;
++                if (lrc < 0) return lrc;
 +                continue;
 +            }
-+            return woken > 0 ? woken : futex_darwin_errno(errno);
++            return futex_darwin_errno(errno);
 +        }
 +    }
 +
@@ -7061,7 +7062,7 @@ index c4f2ed0..8898430 100644
  /* FUTEX_REQUEUE / FUTEX_CMP_REQUEUE: wake val waiters at uaddr, then
   * move up to val2 remaining waiters from uaddr to uaddr2.
   *
-@@ -384,8 +1165,12 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
+@@ -384,8 +1166,12 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
              return -LINUX_EFAULT;
          }
          uint32_t current;
@@ -7076,7 +7077,7 @@ index c4f2ed0..8898430 100644
          if (current != expected) {
              if (idx_src != idx_dst) pthread_mutex_unlock(&b_dst->lock);
              pthread_mutex_unlock(&b_src->lock);
-@@ -400,7 +1185,7 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
+@@ -400,7 +1186,7 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
      futex_waiter_t **pp = &b_src->head;
      while (*pp) {
          futex_waiter_t *w = *pp;
@@ -7085,7 +7086,7 @@ index c4f2ed0..8898430 100644
              pp = &w->next;
              continue;
          }
-@@ -408,17 +1193,27 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
+@@ -408,17 +1194,27 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
          if ((uint32_t)woken < wake_count) {
              /* Wake this waiter: unlink from source, then signal */
              *pp = w->next;
@@ -7121,7 +7122,7 @@ index c4f2ed0..8898430 100644
          } else {
              break;  /* Both limits reached */
          }
-@@ -451,7 +1246,8 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
+@@ -451,7 +1247,8 @@ static int64_t futex_requeue(guest_t *g, uint64_t uaddr, uint32_t wake_count,
   *   bits 12-23: op arg
   *   bits  0-11: cmp arg */
  static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
@@ -7131,7 +7132,7 @@ index c4f2ed0..8898430 100644
      unsigned idx1 = futex_hash(uaddr);
      unsigned idx2 = futex_hash(uaddr2);
      futex_bucket_t *b1 = &buckets[idx1];
-@@ -502,7 +1298,8 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+@@ -502,7 +1299,8 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
      uint32_t old_val;
      uint32_t new_val;
      do {
@@ -7141,7 +7142,7 @@ index c4f2ed0..8898430 100644
          switch (wake_op) {
          case 0: new_val = op_arg;             break;  /* SET */
          case 1: new_val = old_val + op_arg;   break;  /* ADD */
-@@ -511,8 +1308,8 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+@@ -511,8 +1309,8 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
          case 4: new_val = old_val ^ op_arg;   break;  /* XOR */
          default: new_val = old_val;           break;
          }
@@ -7152,7 +7153,7 @@ index c4f2ed0..8898430 100644
      } while (!exchanged);
  
      /* Wake up to val waiters at uaddr (unlink woken entries) */
-@@ -520,10 +1317,9 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+@@ -520,10 +1318,9 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
      futex_waiter_t **pp1 = &b1->head;
      while (*pp1 && (uint32_t)woken < val) {
          futex_waiter_t *w = *pp1;
@@ -7165,7 +7166,7 @@ index c4f2ed0..8898430 100644
              woken++;
          } else {
              pp1 = &w->next;
-@@ -550,10 +1346,9 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+@@ -550,10 +1347,9 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
          int woken2 = 0;
          while (*pp2 && (uint32_t)woken2 < val2) {
              futex_waiter_t *w2 = *pp2;
@@ -7178,7 +7179,7 @@ index c4f2ed0..8898430 100644
                  woken2++;
              } else {
                  pp2 = &w2->next;
-@@ -573,6 +1368,15 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
+@@ -573,6 +1369,15 @@ static int64_t futex_wake_op(guest_t *g, uint64_t uaddr, uint32_t val,
          pthread_mutex_unlock(&b2->lock);
      }
  
@@ -7194,7 +7195,7 @@ index c4f2ed0..8898430 100644
      return woken;
  }
  
-@@ -610,7 +1414,7 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+@@ -610,7 +1415,7 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
      int has_timeout = (timeout_gva != 0);
      struct timespec deadline;
      if (has_timeout) {
@@ -7203,7 +7204,7 @@ index c4f2ed0..8898430 100644
              return -LINUX_EFAULT;
      }
  
-@@ -618,10 +1422,11 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+@@ -618,10 +1423,11 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
      futex_bucket_t *b = &buckets[idx];
  
      int exchanged;
@@ -7216,7 +7217,7 @@ index c4f2ed0..8898430 100644
          if (exchanged) {
              return 0;  /* Acquired */
          }
-@@ -636,31 +1441,46 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+@@ -636,31 +1442,46 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
          pthread_mutex_lock(&b->lock);
  
          /* Double-check under bucket lock: owner may have released
@@ -7271,7 +7272,7 @@ index c4f2ed0..8898430 100644
                  break;
              if ((cur & FUTEX_TID_MASK) == 0)
                  break;
-@@ -670,45 +1490,34 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+@@ -670,45 +1491,34 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
              continue;
          }
  
@@ -7341,7 +7342,7 @@ index c4f2ed0..8898430 100644
                  }
              } else {
                  /* No timeout: poll every 100ms to check exit_group
-@@ -723,66 +1532,117 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
+@@ -723,66 +1533,117 @@ static int64_t futex_lock_pi(guest_t *g, uint64_t uaddr,
                      poll_ts.tv_sec  += 1;
                      poll_ts.tv_nsec -= 1000000000L;
                  }
@@ -7505,7 +7506,7 @@ index c4f2ed0..8898430 100644
      }
  }
  
-@@ -796,11 +1656,17 @@ static int64_t futex_trylock_pi(guest_t *g, uint64_t uaddr) {
+@@ -796,11 +1657,17 @@ static int64_t futex_trylock_pi(guest_t *g, uint64_t uaddr) {
                                    : (uint32_t)proc_get_pid();
  
      uint32_t expected = 0;
@@ -7525,7 +7526,7 @@ index c4f2ed0..8898430 100644
  
      return -LINUX_EAGAIN;  /* Lock held, can't acquire */
  }
-@@ -826,7 +1692,8 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+@@ -826,7 +1693,8 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
      /* Verify ownership while holding the queue lock. Contended acquisitions
       * publish FUTEX_WAITERS and enqueue under this lock as well. */
      uint32_t cur;
@@ -7535,7 +7536,7 @@ index c4f2ed0..8898430 100644
      if ((cur & FUTEX_TID_MASK) != tid) {
          pthread_mutex_unlock(&b->lock);
          return -LINUX_EPERM;
-@@ -836,7 +1703,7 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+@@ -836,7 +1704,7 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
      futex_waiter_t **pp = &b->head;
      while (*pp) {
          futex_waiter_t *w = *pp;
@@ -7544,7 +7545,7 @@ index c4f2ed0..8898430 100644
              selected = w;
              break;
          }
-@@ -844,7 +1711,8 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+@@ -844,7 +1712,8 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
      }
  
      if (!selected) {
@@ -7554,7 +7555,7 @@ index c4f2ed0..8898430 100644
          pthread_mutex_unlock(&b->lock);
          return 0;
      }
-@@ -852,55 +1720,197 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
+@@ -852,55 +1721,197 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr) {
      uint32_t next_owner = selected->pi_tid;
      if (futex_has_pi_waiter_locked(b, uaddr, selected))
          next_owner |= FUTEX_WAITERS;
@@ -7777,7 +7778,7 @@ index c4f2ed0..8898430 100644
  
      case FUTEX_LOCK_PI:
          return futex_lock_pi(g, uaddr, timeout_gva);
-@@ -922,3 +1932,119 @@ int futex_wake_one(guest_t *g, uint64_t uaddr) {
+@@ -922,3 +1933,119 @@ int futex_wake_one(guest_t *g, uint64_t uaddr) {
      (void)g;
      return (int)futex_wake(uaddr, 1, FUTEX_BITSET_MATCH_ANY);
  }
@@ -9592,7 +9593,7 @@ index d0a9bc0..a0705e3 100644
  /* Update protection bits for all region coverage in [start, end).
   * Splits regions at boundaries as needed. */
 diff --git a/src/hl.c b/src/hl.c
-index ea98cde..17469b7 100644
+index ea98cde..ed5fa65 100644
 --- a/src/hl.c
 +++ b/src/hl.c
 @@ -25,6 +25,9 @@
@@ -10092,17 +10093,18 @@ index ea98cde..17469b7 100644
          if (strcmp(argv[arg_start], "--verbose") == 0 ||
              strcmp(argv[arg_start], "-v") == 0) {
              verbose = 1;
-@@ -245,6 +678,9 @@ int main(int argc, char **argv) {
+@@ -245,6 +678,10 @@ int main(int argc, char **argv) {
              /* No auto $HOME→/home/user bind / guest-cwd defaults. */
              isolated = 1;
              arg_start++;
 +        } else if (strcmp(argv[arg_start], "--no-mac-exec") == 0) {
 +            atomic_store(&g_no_mac_exec, 1);
++            setenv("HL_NO_MAC_EXEC", "1", 1);
 +            arg_start++;
          } else if (strcmp(argv[arg_start], "--trace") == 0 &&
                     arg_start + 1 < argc) {
              char err[256];
-@@ -297,6 +733,24 @@ int main(int argc, char **argv) {
+@@ -297,6 +734,24 @@ int main(int argc, char **argv) {
                      "[--gdb PORT] [--gdb-stop-on-entry] <elf-path> [args...]\n");
              return 1;
          }
@@ -10127,7 +10129,7 @@ index ea98cde..17469b7 100644
      }
  
      /* Syscall volume profiling: HL_SYSCALL_STATS=1 or HL_TRACE=sys / --trace=sys */
-@@ -306,8 +760,23 @@ int main(int argc, char **argv) {
+@@ -306,8 +761,23 @@ int main(int argc, char **argv) {
  
      /* Fork-child mode: receive VM state over IPC and run.
       * Do not apply host profile defaults — child imports VFS from parent. */
@@ -10152,7 +10154,7 @@ index ea98cde..17469b7 100644
  
      /* ---- Default profile (interactive / product path) ---- */
      if (!fs_mode_set)
-@@ -393,8 +862,21 @@ int main(int argc, char **argv) {
+@@ -393,8 +863,21 @@ int main(int argc, char **argv) {
          }
      }
  
@@ -10175,7 +10177,7 @@ index ea98cde..17469b7 100644
      unsetenv("XAUTHORITY");
      (void)nix_store_bound;
  
-@@ -442,17 +924,141 @@ int main(int argc, char **argv) {
+@@ -442,17 +925,141 @@ int main(int argc, char **argv) {
          }
      }
  
@@ -10317,7 +10319,7 @@ index ea98cde..17469b7 100644
  
      if (verbose) {
          fprintf(stderr, "hl: ELF entry=0x%llx, %d segments, "
-@@ -497,85 +1103,22 @@ int main(int argc, char **argv) {
+@@ -497,85 +1104,22 @@ int main(int argc, char **argv) {
       *   which Activity Monitor reads via proc_pidinfo(PROC_PIDTBSDINFO).
       * - setprogname: updates libc getprogname() and crash reports.
       * - pthread_setname_np: sets main thread name (Instruments, lldb). */
@@ -10418,7 +10420,7 @@ index ea98cde..17469b7 100644
          }
      }
  
-@@ -585,22 +1128,37 @@ int main(int argc, char **argv) {
+@@ -585,22 +1129,37 @@ int main(int argc, char **argv) {
                  (unsigned long long)(g.guest_size / (1024ULL * 1024 * 1024)));
      }
  
@@ -10468,7 +10470,7 @@ index ea98cde..17469b7 100644
          guest_destroy(&g);
          return 1;
      }
-@@ -617,8 +1175,14 @@ int main(int argc, char **argv) {
+@@ -617,8 +1176,14 @@ int main(int argc, char **argv) {
       * 200MB pandoc) the stack moves up so it doesn't overlap the binary's
       * address space — rosetta uses MAP_FIXED_NOREPLACE to reserve the
       * binary range and will fail with EEXIST if the stack is in the way. */
@@ -10485,7 +10487,7 @@ index ea98cde..17469b7 100644
      if (stack_top < STACK_TOP_DEFAULT)
          stack_top = STACK_TOP_DEFAULT;
      g.stack_top  = stack_top;
-@@ -627,6 +1191,10 @@ int main(int argc, char **argv) {
+@@ -627,6 +1192,10 @@ int main(int argc, char **argv) {
      /* ---- Step 3b: Load dynamic linker if PT_INTERP present ---- */
      elf_info_t interp_info;
      uint64_t interp_base = 0;
@@ -10496,7 +10498,7 @@ index ea98cde..17469b7 100644
      memset(&interp_info, 0, sizeof(interp_info));
  
      /* Skip PT_INTERP for x86_64 + rosetta: rosetta handles x86_64
-@@ -634,25 +1202,32 @@ int main(int argc, char **argv) {
+@@ -634,25 +1203,32 @@ int main(int argc, char **argv) {
       * We only handle aarch64 interpreters here. */
      if (!need_rosetta && elf_info.interp_path[0] != '\0') {
          /* Resolve interpreter path, applying sysroot if set */
@@ -10535,7 +10537,7 @@ index ea98cde..17469b7 100644
              guest_destroy(&g);
              return 1;
          }
-@@ -669,6 +1244,8 @@ int main(int argc, char **argv) {
+@@ -669,6 +1245,8 @@ int main(int argc, char **argv) {
      /* ---- Step 4: Load shim into guest at SHIM_BASE ---- */
      if (shim_bin_len > BLOCK_2MB) {
          fprintf(stderr, "hl: shim binary too large (%u bytes)\n", shim_bin_len);
@@ -10544,7 +10546,7 @@ index ea98cde..17469b7 100644
          guest_destroy(&g);
          return 1;
      }
-@@ -680,14 +1257,10 @@ int main(int argc, char **argv) {
+@@ -680,14 +1258,10 @@ int main(int argc, char **argv) {
      }
  
      /* ---- Step 4b: Invalidate I-cache for all loaded code ----
@@ -10561,7 +10563,7 @@ index ea98cde..17469b7 100644
                  void *host_addr = (uint8_t *)g.host_base +
                                    elf_info.segments[i].gpa + elf_load_base;
                  sys_icache_invalidate(host_addr, elf_info.segments[i].memsz);
-@@ -695,7 +1268,7 @@ int main(int argc, char **argv) {
+@@ -695,7 +1269,7 @@ int main(int argc, char **argv) {
          }
      }
      for (int i = 0; i < interp_info.num_segments; i++) {
@@ -10570,7 +10572,7 @@ index ea98cde..17469b7 100644
              void *host_addr = (uint8_t *)g.host_base +
                                interp_info.segments[i].gpa + interp_base;
              sys_icache_invalidate(host_addr, interp_info.segments[i].memsz);
-@@ -725,6 +1298,8 @@ int main(int argc, char **argv) {
+@@ -725,6 +1299,8 @@ int main(int argc, char **argv) {
      if (need_rosetta) {
          if (rosetta_prepare(&g, elf_realpath, regions, &nregions,
                              MAX_REGIONS, verbose, &rr) < 0) {
@@ -10579,7 +10581,7 @@ index ea98cde..17469b7 100644
              guest_destroy(&g);
              return 1;
          }
-@@ -742,10 +1317,11 @@ int main(int argc, char **argv) {
+@@ -742,10 +1318,11 @@ int main(int argc, char **argv) {
      };
  
      /* Shim data/stack (RW) */
@@ -10593,7 +10595,7 @@ index ea98cde..17469b7 100644
          .perms     = MEM_PERM_RW
      };
  
-@@ -832,6 +1408,8 @@ int main(int argc, char **argv) {
+@@ -832,6 +1409,8 @@ int main(int argc, char **argv) {
  too_many_regions:
          fprintf(stderr, "hl: too many memory regions (%d >= %d)\n",
                  nregions, MAX_REGIONS);
@@ -10602,7 +10604,7 @@ index ea98cde..17469b7 100644
          guest_destroy(&g);
          return 1;
      }
-@@ -839,15 +1417,17 @@ too_many_regions:
+@@ -839,15 +1418,17 @@ too_many_regions:
      uint64_t ttbr0 = guest_build_page_tables(&g, regions, nregions);
      if (!ttbr0) {
          fprintf(stderr, "hl: failed to build page tables\n");
@@ -10622,7 +10624,7 @@ index ea98cde..17469b7 100644
                       LINUX_PROT_READ | LINUX_PROT_WRITE, LINUX_MAP_PRIVATE,
                       0, "[shim-data]");
  
-@@ -855,34 +1435,78 @@ too_many_regions:
+@@ -855,34 +1436,78 @@ too_many_regions:
       * regions[]. Rosetta expects to reserve the binary's address range
       * via MAP_FIXED_NOREPLACE and then map the binary itself. */
      if (!need_rosetta) {
@@ -10721,7 +10723,7 @@ index ea98cde..17469b7 100644
  
      /* Heap starts at brk_base (initially empty, grows via sys_brk) */
      if (g.brk_base < g.brk_current) {
-@@ -950,15 +1574,7 @@ too_many_regions:
+@@ -950,15 +1575,7 @@ too_many_regions:
      syscall_init();
      proc_init();
      hl_ns_init();
@@ -10738,7 +10740,7 @@ index ea98cde..17469b7 100644
  
      proc_set_shim(shim_bin, shim_bin_len);
      if (!need_rosetta)
-@@ -967,6 +1583,7 @@ too_many_regions:
+@@ -967,6 +1584,7 @@ too_many_regions:
          proc_set_sysroot(sysroot);
      extern char **environ;
  
@@ -10746,7 +10748,7 @@ index ea98cde..17469b7 100644
      /* Build guest environ: start from host environ, then override keys
       * that must be guest-visible paths under rooted VFS / Linux X11. */
      const char **guest_env = (const char **)environ;
-@@ -1287,12 +1904,39 @@ too_many_regions:
+@@ -1287,12 +1905,39 @@ too_many_regions:
          }
          vdso_publisher_start(&g);
  
@@ -10787,7 +10789,7 @@ index ea98cde..17469b7 100644
          if (sp == 0) {
              fprintf(stderr, "hl: failed to build initial stack\n");
              free(guest_env_owned);
-@@ -1326,7 +1970,7 @@ too_many_regions:
+@@ -1326,7 +1971,7 @@ too_many_regions:
      uint64_t shim_ipa  = guest_ipa(&g, SHIM_BASE);
      uint64_t entry_ipa = guest_ipa(&g, entry_point);
      uint64_t sp_ipa    = guest_ipa(&g, sp);
@@ -10796,7 +10798,7 @@ index ea98cde..17469b7 100644
  
      /* Register main thread in the thread table (before entering run loop) */
      thread_register_main(vcpu, vexit, proc_get_pid(), el1_sp);
-@@ -1381,9 +2025,14 @@ too_many_regions:
+@@ -1381,9 +2026,14 @@ too_many_regions:
       * via hv_vcpu_set_sys_reg before start causes permission faults.
       * The shim will HVC #4 to enable M after TLBI/DSB/ISB. */
      sctlr = SCTLR_RES1 | SCTLR_C | SCTLR_I
@@ -10812,7 +10814,7 @@ index ea98cde..17469b7 100644
      /* -- General purpose registers -- */
  
      /* PC = shim entry (TLBI + zero regs + ERET) */
-@@ -1400,7 +2049,7 @@ too_many_regions:
+@@ -1400,7 +2050,7 @@ too_many_regions:
      /* Pass the full SCTLR value (WITH M=1) in X0 for the shim to
       * enable the MMU during execution via HVC #4. */
      uint64_t sctlr_with_mmu = SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_I
@@ -10821,7 +10823,7 @@ index ea98cde..17469b7 100644
      HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X0, sctlr_with_mmu));
  
      if (verbose) {
-@@ -1435,9 +2084,19 @@ too_many_regions:
+@@ -1435,9 +2085,19 @@ too_many_regions:
      }
  
      /* ---- Step 8: vCPU execution loop ---- */
@@ -14007,10 +14009,10 @@ index dfa5642..4352e86 100644
  /* RES1 bits in SCTLR_EL1 — these MUST be 1 for correct behaviour.
   * Apple Hypervisor.framework returns default SCTLR=0x0, so we must set
 diff --git a/src/proc_emulation.c b/src/proc_emulation.c
-index 44d834d..7e14b3c 100644
+index 44d834d..91caba1 100644
 --- a/src/proc_emulation.c
 +++ b/src/proc_emulation.c
-@@ -10,12 +10,13 @@
+@@ -10,12 +10,14 @@
  
  /* Maximum /proc/self/maps entries. Array is sized to this; loop bounds
   * use MAPS_ENTRY_MAX - 1 to leave room for safe increment. */
@@ -14021,11 +14023,12 @@ index 44d834d..7e14b3c 100644
   * Matches observed Linux kernel formatting (verified via strace). */
  #define MAPS_NAME_COLUMN    73
  #include "proc_emulation.h"
++#include "syscall_fs.h"
 +#include "syscall_shm.h"
  #include "hl_seals.h"
  #include "vfs.h"           /* hl_vfs_mode, cwd/reverse map */
  #include "syscall_proc.h"    /* proc_get_pid, proc_get_ppid, proc_get_cmdline, proc_get_elf_path */
-@@ -26,6 +27,7 @@
+@@ -26,6 +28,7 @@
  #include "thread.h"          /* thread_active_count */
  #include "hl_ns.h"
  #include "hl_seccomp.h"
@@ -14033,7 +14036,7 @@ index 44d834d..7e14b3c 100644
  
  #include <stdio.h>
  #include <stdlib.h>
-@@ -33,7 +35,14 @@
+@@ -33,7 +36,14 @@
  #include <unistd.h>
  #include <fcntl.h>
  #include <errno.h>
@@ -14048,7 +14051,7 @@ index 44d834d..7e14b3c 100644
  #include <sys/stat.h>
  #include <sys/socket.h>
  #include <sys/time.h>
-@@ -41,6 +50,84 @@
+@@ -41,6 +51,88 @@
  #include <sys/sysctl.h>
  #include <sys/param.h>
  
@@ -14060,6 +14063,10 @@ index 44d834d..7e14b3c 100644
 +    if (!strcmp(path, "/proc/thread-self/mountinfo")) return "/proc/self/mountinfo";
 +    if (strcmp(path, "/proc/thread-self/exe") == 0) return "/proc/self/exe";
 +    if (!strcmp(path, "/proc/thread-self/oom_score_adj")) return "/proc/self/oom_score_adj";
++    if (strncmp(path, "/proc/thread-self/fd/", 21) == 0) {
++        snprintf(buf, cap, "/proc/self/fd/%s", path + 21);
++        return buf;
++    }
 +    char prefix[48];
 +    int plen = snprintf(prefix, sizeof(prefix), "/proc/%lld/", (long long)proc_get_pid());
 +    if (plen > 0 && strncmp(path, prefix, (size_t)plen) == 0) {
@@ -14133,7 +14140,68 @@ index 44d834d..7e14b3c 100644
  /* procfd opens must not turn protocol sockets into untyped host aliases.
   * Resolve the guest descriptor (including guest stdio), pin its native alias,
   * then reject sockets as Linux does for opening socket procfd paths. */
-@@ -95,9 +182,504 @@ static int proc_synthetic_fd(const void *data, size_t len) {
+@@ -63,12 +155,60 @@ static int proc_guest_fd_open(int guest_fd) {
+  * the existing duplicate behavior. */
+ static int proc_guest_fd_reopen(int guest_fd, int linux_flags) {
+     {
++        char sp[LINUX_PATH_MAX];
++        if (hl_fs_opath_sock_path(guest_fd, sp, sizeof(sp))) {
++            errno = ENXIO;
++            return -1;
++        }
+         hl_fd_ref_t ref __attribute__((cleanup(hl_fd_put))) = {0};
+         if (hl_fd_get_pinned(guest_fd, &ref) < 0 || ref.host_fd < 0) { errno = EBADF; return -1; }
+         if (ref.of && hl_wc_is_memfd(ref.of)) {
+             int acc = (linux_flags & 3) == 2 ? O_RDWR : (linux_flags & 3) == 1 ? O_WRONLY : O_RDONLY;
+             return hl_wc_memfd_reopen(ref.host_fd, acc);
+         }
++        int is_opath = hl_fd_is_opath(guest_fd, &ref);
++        int cur_fl = fcntl(ref.host_fd, F_GETFL);
++        int cur_acc = (cur_fl >= 0) ? (cur_fl & O_ACCMODE) : -1;
++        int is_evtonly = (cur_fl >= 0 && (cur_fl & O_EVTONLY));
++        int req_acc = (linux_flags & 3) == 2 ? O_RDWR :
++                      (linux_flags & 3) == 1 ? O_WRONLY : O_RDONLY;
++        int need_path_reopen = (is_opath && !(linux_flags & LINUX_O_PATH)) ||
++                               is_evtonly ||
++                               (cur_acc >= 0 && cur_acc != req_acc);
++        if (need_path_reopen) {
++            int type; socklen_t length = sizeof(type);
++            if ((ref.of && (ref.of->kind == FD_SOCKET ||
++                 (ref.of->ops != &hl_fd_ops_host_file && ref.of->ops != &hl_fd_ops_host_dir))) ||
++                getsockopt(ref.host_fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0) {
++                errno = ENXIO;
++                return -1;
++            }
++            struct stat st;
++            if (fstat(ref.host_fd, &st) == 0 &&
++                (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))) {
++                char hpath[MAXPATHLEN];
++                if (fcntl(ref.host_fd, F_GETPATH, hpath) == 0 && hpath[0] == '/') {
++                    int oflags = translate_open_flags(linux_flags) | O_CLOEXEC;
++                    oflags &= ~(O_CREAT | O_EXCL | O_TRUNC);
++                    int nfd = open(hpath, oflags);
++                    if (nfd >= 0) return nfd;
++                    int open_err = errno;
++                    /* For O_PATH / O_EVTONLY upgrades, surface open() errors directly
++                     * (except unlinked non-O_EVTONLY O_PATH fds requested O_RDONLY). */
++                    if (is_evtonly ||
++                        (is_opath && !(open_err == ENOENT && req_acc == O_RDONLY && cur_acc == O_RDONLY))) {
++                        errno = open_err;
++                        return -1;
++                    }
++                    /* For regular non-O_PATH fds where the existing fd does not cover
++                     * the requested access mode, do not hand back an under-privileged dup. */
++                    if (!is_opath && cur_acc != O_RDWR && cur_acc != req_acc) {
++                        errno = open_err;
++                        return -1;
++                    }
++                }
++            }
++        }
+     }
+     return proc_guest_fd_open(guest_fd);
+ }
+@@ -95,9 +235,504 @@ static int proc_synthetic_fd(const void *data, size_t len) {
      return fd;
  }
  
@@ -14638,7 +14706,7 @@ index 44d834d..7e14b3c 100644
  
      /* /dev/null -> host /dev/null */
      if (strcmp(path, "/dev/null") == 0) {
-@@ -111,9 +693,10 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -111,9 +746,10 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
          return fd >= 0 ? fd : -1;
      }
  
@@ -14651,7 +14719,7 @@ index 44d834d..7e14b3c 100644
          int fd = open("/dev/urandom", O_RDONLY);
          return fd >= 0 ? fd : -1;
      }
-@@ -143,10 +726,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -143,10 +779,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
       * Unlike readlinkat (which returns the path string), openat needs
       * to return an actual file descriptor to the binary. */
      if (strcmp(path, "/proc/self/exe") == 0) {
@@ -14663,7 +14731,7 @@ index 44d834d..7e14b3c 100644
      }
  
      /* /proc/cpuinfo -> synthetic file with CPU count */
-@@ -257,8 +837,10 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -257,8 +890,10 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
       * and runtime. hl's shim/brk/mmap regions are host implementation
       * details that rosetta should not see. */
      if (strcmp(path, "/proc/self/maps") == 0) {
@@ -14676,7 +14744,7 @@ index 44d834d..7e14b3c 100644
  
          /* Build a flat array of (va_start, va_end, prot, flags, offset,
           * name) from regions[] + preannounced[] with merging. */
-@@ -268,7 +850,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -268,7 +903,8 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
              uint64_t offset;
              char name[64];
          } maps_entry_t;
@@ -14686,7 +14754,7 @@ index 44d834d..7e14b3c 100644
          int nentries = 0;
  
          /* First pass: convert regions[] to VA-space entries */
-@@ -387,7 +970,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -387,7 +1023,7 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
          }
  
          /* Emit formatted output */
@@ -14695,7 +14763,7 @@ index 44d834d..7e14b3c 100644
              const maps_entry_t *e = &entries[i];
              char perms[5];
              perms[0] = (e->prot & 0x1) ? 'r' : '-';
-@@ -422,22 +1005,72 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -422,22 +1058,72 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
                  if (lineoff < (int)sizeof(line) - 1)
                      line[lineoff++] = ' ';
              }
@@ -14776,7 +14844,7 @@ index 44d834d..7e14b3c 100644
      if (strcmp(path, "/proc/uptime") == 0) {
          struct timeval boottime;
          size_t bt_len = sizeof(boottime);
-@@ -448,21 +1081,37 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -448,21 +1134,37 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
          gettimeofday(&now, NULL);
          double uptime = (double)(now.tv_sec - boottime.tv_sec)
                        + (double)(now.tv_usec - boottime.tv_usec) / 1e6;
@@ -14818,7 +14886,7 @@ index 44d834d..7e14b3c 100644
                             (long long)proc_get_pid());
          if (len < 0) len = 0;
          if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
-@@ -492,25 +1141,6 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -492,25 +1194,6 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
          return proc_synthetic_fd(&entry, sizeof(entry));
      }
  
@@ -14844,7 +14912,17 @@ index 44d834d..7e14b3c 100644
      /* /proc/version -> synthetic kernel version string */
      if (strcmp(path, "/proc/version") == 0) {
          char buf[256];
-@@ -525,10 +1155,14 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -522,13 +1205,24 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+         return proc_synthetic_fd(buf, len);
+     }
+ 
++    /* /proc/diskstats -> standard Linux block device I/O table in standalone mode */
++    if (strcmp(path, "/proc/diskstats") == 0) {
++        static const char data[] =
++            "   8       1 disk0s1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
++        return proc_synthetic_fd(data, sizeof(data) - 1);
++    }
++
      /* /proc/filesystems -> supported filesystem types */
      if (strcmp(path, "/proc/filesystems") == 0) {
          const char *data =
@@ -14863,7 +14941,7 @@ index 44d834d..7e14b3c 100644
              "\text4\n"
              "\tvfat\n";
          return proc_synthetic_fd(data, strlen(data));
-@@ -572,19 +1206,63 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -572,19 +1266,63 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
          return proc_guest_fd_reopen((int)n, linux_flags);
      }
  
@@ -14932,7 +15010,7 @@ index 44d834d..7e14b3c 100644
          char buf[2048];
          int len = snprintf(buf, sizeof(buf),
              "MemTotal:       %llu kB\n"
-@@ -595,20 +1273,20 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -595,20 +1333,20 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
              "SwapCached:     0 kB\n"
              "Active:         %llu kB\n"
              "Inactive:       %llu kB\n"
@@ -14958,7 +15036,7 @@ index 44d834d..7e14b3c 100644
              "VmallocTotal:   0 kB\n"
              "VmallocUsed:    0 kB\n"
              "VmallocChunk:   0 kB\n",
-@@ -617,11 +1295,16 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -617,11 +1355,16 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
              (unsigned long long)avail_kb,
              (unsigned long long)buffers_kb,
              (unsigned long long)cached_kb,
@@ -14980,7 +15058,7 @@ index 44d834d..7e14b3c 100644
          if (len < 0) len = 0;
          if ((size_t)len >= sizeof(buf)) len = sizeof(buf) - 1;
          return proc_synthetic_fd(buf, len);
-@@ -679,11 +1362,12 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -679,11 +1422,12 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
           *   cmajflt(13) utime(14) stime(15) cutime(16) cstime(17)
           *   priority(18) nice(19) num_threads(20) itrealvalue(21)
           *   starttime(22) vsize(23) rss(24) rsslim(25) ... (52 fields total) */
@@ -14994,7 +15072,7 @@ index 44d834d..7e14b3c 100644
              "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",  /* 32-52 */
              (long long)proc_get_pid(),
              comm,
-@@ -694,71 +1378,267 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
+@@ -694,71 +1438,267 @@ int proc_intercept_open(const guest_t *g, const char *path, int linux_flags, int
              stime_ticks,
              thread_active_count(),
              (unsigned long long)vsize,
@@ -15285,7 +15363,7 @@ index 44d834d..7e14b3c 100644
      /* Intercept stat for /proc paths that we emulate via proc_intercept_open.
       * Without this, Haskell's getFileStatus on /proc/self/io fails before
       * it ever tries to open the file (GHC checks existence via stat first).
-@@ -768,10 +1648,11 @@ int proc_intercept_stat(const char *path, struct stat *st) {
+@@ -768,10 +1708,11 @@ int proc_intercept_stat(const char *path, struct stat *st) {
      static const char *known_proc_files[] = {
          "/proc/self/io",
          "/proc/self/stat",
@@ -15298,9 +15376,11 @@ index 44d834d..7e14b3c 100644
          "/proc/self/mountinfo",
          "/proc/self/mounts",
          "/proc/cpuinfo",
-@@ -781,8 +1662,13 @@ int proc_intercept_stat(const char *path, struct stat *st) {
+@@ -780,9 +1721,15 @@ int proc_intercept_stat(const char *path, struct stat *st) {
+         "/proc/uptime",
          "/proc/loadavg",
          "/proc/version",
++        "/proc/diskstats",
          "/proc/filesystems",
 -        "/proc/sys/vm/mmap_min_addr",
 -        "/proc/sys/kernel/randomize_va_space",
@@ -15314,7 +15394,7 @@ index 44d834d..7e14b3c 100644
          NULL,
      };
  
-@@ -798,12 +1684,22 @@ int proc_intercept_stat(const char *path, struct stat *st) {
+@@ -798,12 +1745,36 @@ int proc_intercept_stat(const char *path, struct stat *st) {
          }
      }
  
@@ -15334,10 +15414,24 @@ index 44d834d..7e14b3c 100644
              n < 0 || n >= FD_TABLE_SIZE) { errno = EBADF; return -1; }
 +        if (hl_container_fstat_meta((int)n, st))
 +            return 0;
++        {
++            char sp[LINUX_PATH_MAX];
++            if (hl_fs_opath_sock_path((int)n, sp, sizeof(sp))) {
++                if (lstat(sp, st) < 0) return -1;
++                return 0;
++            }
++        }
++        if (fd_table[n].type == FD_VIRTUAL_DIR) {
++            memset(st, 0, sizeof(*st));
++            st->st_mode = S_IFDIR | 0555;
++            st->st_nlink = 2;
++            st->st_blksize = 4096;
++            return 0;
++        }
          hl_fd_ref_t ref __attribute__((cleanup(hl_fd_put))) = {0};
          if (hl_fd_get_pinned((int)n, &ref) < 0 || ref.host_fd < 0) { errno = EBADF; return -1; }
          int host_fd = ref.host_fd;
-@@ -815,6 +1711,36 @@ int proc_intercept_stat(const char *path, struct stat *st) {
+@@ -815,6 +1786,36 @@ int proc_intercept_stat(const char *path, struct stat *st) {
  }
  
  int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
@@ -15374,7 +15468,7 @@ index 44d834d..7e14b3c 100644
      /* /proc/self/ns/<name> -> "<name>:[inode]" */
      int ns_len = hl_ns_proc_readlink(path, buf, bufsiz);
      if (ns_len != -2) return ns_len;
-@@ -823,6 +1749,15 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
+@@ -823,6 +1824,15 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
      if (strcmp(path, "/proc/self/exe") == 0) {
          const char *exe = proc_get_elf_path();
          if (!exe) { errno = ENOENT; return -1; }
@@ -15390,7 +15484,39 @@ index 44d834d..7e14b3c 100644
          /* Map back into the guest namespace, as /proc/self/cwd already
           * does. The raw host path leaks the host layout and username, and
           * the guest cannot open it — anything that re-execs itself through
-@@ -886,10 +1821,18 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
+@@ -872,11 +1882,30 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
+         long n = strtol(path + 14, &endptr, 10);
+         if (endptr == path + 14 || *endptr != '\0' ||
+             n < 0 || n >= FD_TABLE_SIZE) { errno = EBADF; return -1; }
++        char fdpath[MAXPATHLEN];
++        if (fd_table[n].type == FD_VIRTUAL_DIR && fd_table[n].dir) {
++            const char *vp = hl_vdir_path(fd_table[n].dir);
++            if (!vp) { errno = ENOENT; return -1; }
++            size_t len = strlen(vp);
++            if (len > bufsiz) len = bufsiz;
++            memcpy(buf, vp, len);
++            return (int)len;
++        }
++        if (hl_fs_opath_sock_path((int)n, fdpath, sizeof(fdpath))) {
++            if (hl_vfs_mode() == HL_FS_ROOTED) {
++                char guestpath[LINUX_PATH_MAX];
++                if (hl_vfs_host_to_guest(fdpath, guestpath, sizeof(guestpath)) == 0)
++                    snprintf(fdpath, sizeof(fdpath), "%s", guestpath);
++            }
++            size_t len = strlen(fdpath);
++            if (len > bufsiz) len = bufsiz;
++            memcpy(buf, fdpath, len);
++            return (int)len;
++        }
+         hl_fd_ref_t ref __attribute__((cleanup(hl_fd_put))) = {0};
+         if (hl_fd_get_pinned((int)n, &ref) < 0 || ref.host_fd < 0) { errno = EBADF; return -1; }
+         int host_fd = ref.host_fd;
+ 
+-        char fdpath[MAXPATHLEN];
+         if (ref.of && hl_wc_is_memfd(ref.of)) {
+             int len = hl_wc_memfd_link(host_fd, fdpath, sizeof(fdpath));
+             if (len >= 0) {
+@@ -886,10 +1915,18 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz) {
              }
          }
          if (fcntl(host_fd, F_GETPATH, fdpath) < 0) { errno = ENOENT; return -1; }
@@ -15517,7 +15643,7 @@ index 55ac9bf..b116f34 100644
  
      push_u64(g, &sp, elf_info->entry + elf_load_base); push_u64(g, &sp, AT_ENTRY);
 diff --git a/src/syscall.c b/src/syscall.c
-index 898b3e9..5de9189 100644
+index 898b3e9..76ed9fb 100644
 --- a/src/syscall.c
 +++ b/src/syscall.c
 @@ -19,6 +19,10 @@
@@ -18479,7 +18605,24 @@ index 898b3e9..5de9189 100644
          break;
      case SYS_signalfd4:
          result = sys_signalfd4(g, (int)x0, x1, x2, (int)x3);
-@@ -2441,9 +4146,36 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -2423,12 +4128,14 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+         result = sys_pwritev(g, (int)x0, x1, (int)x2, (int64_t)x3);
+         break;
+     case SYS_preadv2:
++        /* Linux preadv2/pwritev2 ABI: (fd, iov, iovcnt, pos_l, pos_h, flags).
++         * flags is in x5; x4 is pos_h (which is -1 when offset == -1!). */
+         result = sys_preadv2(g, (int)x0, x1, (int)x2,
+-                             (int64_t)x3, (int)x4);
++                             (int64_t)x3, (int)x5);
+         break;
+     case SYS_pwritev2:
+         result = sys_pwritev2(g, (int)x0, x1, (int)x2,
+-                              (int64_t)x3, (int)x4);
++                              (int64_t)x3, (int)x5);
+         break;
+ 
+     /* ---- Network batch I/O ---- */
+@@ -2441,9 +4148,36 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
          break;
  
      /* ---- Advisory / scheduling stubs ---- */
@@ -18518,7 +18661,7 @@ index 898b3e9..5de9189 100644
      case SYS_sched_setaffinity:
          result = 0;  /* Stub: macOS doesn't expose CPU affinity to HVF */
          break;
-@@ -2476,21 +4208,149 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -2476,21 +4210,149 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
          result = gfd < 0 ? -LINUX_EMFILE : gfd;
          break;
      }
@@ -18676,7 +18819,7 @@ index 898b3e9..5de9189 100644
      case SYS_membarrier:
          result = 0;  /* Stub: our single-process model with HVF vCPU
                         * synchronization makes explicit membarrier
-@@ -2542,6 +4402,18 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
+@@ -2542,6 +4404,18 @@ int syscall_dispatch(hv_vcpu_t vcpu, guest_t *g, int *exit_code, int verbose) {
          break;
      }
  
@@ -18695,7 +18838,7 @@ index 898b3e9..5de9189 100644
  seccomp_denied:
      if (syscall_stats_enabled()) {
          if ((int)x8 == SYS_close && (int)x0 >= 0)
-@@ -2572,6 +4444,9 @@ seccomp_denied:
+@@ -2572,6 +4446,9 @@ seccomp_denied:
                      fprintf(stderr, "hl:   path=\"%s\"\n", pathbuf);
              }
          }
@@ -21281,7 +21424,7 @@ index cd02234..510e885 100644
  
  #endif /* SYSCALL_FD_H */
 diff --git a/src/syscall_fs.c b/src/syscall_fs.c
-index 80ce88b..ff559fc 100644
+index 80ce88b..96396b0 100644
 --- a/src/syscall_fs.c
 +++ b/src/syscall_fs.c
 @@ -11,6 +11,7 @@
@@ -21323,7 +21466,7 @@ index 80ce88b..ff559fc 100644
  
  /* Keep native aliases alive until all filesystem operations finish. */
  typedef struct { hl_fd_ref_t refs[4]; unsigned count; } fs_fd_scope;
-@@ -73,15 +81,343 @@ static uint64_t mac_to_linux_dev(dev_t dev) {
+@@ -73,15 +81,347 @@ static uint64_t mac_to_linux_dev(dev_t dev) {
      return (uint64_t)((min & 0xFF) | (maj << 8) | ((min & ~0xFFU) << 12));
  }
  
@@ -21351,6 +21494,10 @@ index 80ce88b..ff559fc 100644
 +    }
 +    pthread_mutex_unlock(&fd_lock);
 +    return ok;
++}
++
++int hl_fs_opath_sock_path(int gfd, char *out, size_t out_sz) {
++    return o_path_sock_get(gfd, out, out_sz);
 +}
 +
 +/* ---------- Virtual ownership xattr (virtual-root container mode) ----------
@@ -21670,7 +21817,7 @@ index 80ce88b..ff559fc 100644
      lin->st_rdev    = mac_to_linux_dev(mac->st_rdev);
      lin->st_size    = mac->st_size;
      lin->st_blksize = (int32_t)mac->st_blksize;
-@@ -94,6 +430,12 @@ static void translate_stat(const struct stat *mac, linux_stat_t *lin) {
+@@ -94,6 +434,12 @@ static void translate_stat(const struct stat *mac, linux_stat_t *lin) {
      lin->st_ctime_nsec = mac->st_ctimespec.tv_nsec;
  }
  
@@ -21683,7 +21830,7 @@ index 80ce88b..ff559fc 100644
  /* Translate macOS struct statfs to Linux struct statfs */
  static void translate_statfs(const struct statfs *mac, linux_statfs_t *lin) {
      memset(lin, 0, sizeof(*lin));
-@@ -120,36 +462,55 @@ typedef struct {
+@@ -120,36 +466,55 @@ typedef struct {
      /* char d_name[] follows */
  } __attribute__((packed)) linux_dirent64_t;
  
@@ -21766,7 +21913,7 @@ index 80ce88b..ff559fc 100644
      return path;
  }
  
-@@ -191,11 +552,12 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
+@@ -191,11 +556,12 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
          int rc = hl_vfs_resolve_at(dirfd, guest_path, follow, create_mode, &r);
          if (rc < 0) {
              /* Dynamic linker probes absolute nix RPATHs outside binds.
@@ -21783,7 +21930,7 @@ index 80ce88b..ff559fc 100644
                  if (sr != guest_path) {
                      snprintf(out_buf, out_sz, "%s", sr);
                      *out_path = out_buf;
-@@ -232,7 +594,7 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
+@@ -232,7 +598,7 @@ static int resolve_path_for_op_ex(int dirfd, const char *guest_path,
      }
  
      /* Legacy */
@@ -21792,7 +21939,7 @@ index 80ce88b..ff559fc 100644
      if (p != out_buf)
          snprintf(out_buf, out_sz, "%s", p);
      *out_path = out_buf;
-@@ -293,7 +655,7 @@ static int beneath_parent_dirfd(const hl_mount_t *mnt, const char *host_path,
+@@ -293,7 +659,7 @@ static int beneath_parent_dirfd(const hl_mount_t *mnt, const char *host_path,
      int rootfd = beneath_dirfd(mnt, host_path, relbuf, relsz);
      if (rootfd < 0) return -1;
      char *slash = strrchr(relbuf, '/');
@@ -21801,7 +21948,7 @@ index 80ce88b..ff559fc 100644
          *leaf = relbuf;
          return rootfd;
      }
-@@ -317,8 +679,144 @@ static int beneath_parent_dirfd(const hl_mount_t *mnt, const char *host_path,
+@@ -317,8 +683,144 @@ static int beneath_parent_dirfd(const hl_mount_t *mnt, const char *host_path,
   * block unmount and needs no read permission on the target, matching the prior
   * sys_inotify_add_watch behavior. Returns a host fd (caller fstats/closes it)
   * or a negative Linux errno. */
@@ -21946,7 +22093,7 @@ index 80ce88b..ff559fc 100644
      if (hl_vfs_mode() != HL_FS_ROOTED) {
          int fd = open(guest_path, O_EVTONLY);
          return fd < 0 ? linux_errno() : fd;
-@@ -352,6 +850,50 @@ int hl_fs_open_evtonly(guest_t *g, const char *guest_path) {
+@@ -352,6 +854,50 @@ int hl_fs_open_evtonly(guest_t *g, const char *guest_path) {
      return fd < 0 ? linux_errno() : fd;
  }
  
@@ -21997,7 +22144,7 @@ index 80ce88b..ff559fc 100644
  /* Resolve a guest path and open its PARENT directory beneath the bind root
   * with O_RESOLVE_BENEATH (rooted mode), returning the parent fd (caller
   * closes) and the single leaf component in leaf_out. This is the race-free
-@@ -369,6 +911,35 @@ int hl_fs_open_evtonly(guest_t *g, const char *guest_path) {
+@@ -369,6 +915,35 @@ int hl_fs_open_evtonly(guest_t *g, const char *guest_path) {
   * mode returns -LINUX_ENOSYS so callers keep their existing (unchanged) path. */
  int hl_fs_open_parent_beneath(const char *guest_path, int create_mode,
                                char *leaf_out, size_t leaf_sz) {
@@ -22033,7 +22180,7 @@ index 80ce88b..ff559fc 100644
      if (hl_vfs_mode() != HL_FS_ROOTED)
          return -LINUX_ENOSYS;              /* legacy: caller unchanged */
      if (!guest_path || !guest_path[0])
-@@ -387,6 +958,38 @@ int hl_fs_open_parent_beneath(const char *guest_path, int create_mode,
+@@ -387,6 +962,38 @@ int hl_fs_open_parent_beneath(const char *guest_path, int create_mode,
      char rel[HL_VFS_PATH_MAX];
      int pfd = beneath_parent_dirfd(r.mount, r.host_path, rel, sizeof(rel),
                                     &leaf);
@@ -22072,7 +22219,7 @@ index 80ce88b..ff559fc 100644
      if (pfd < 0) return -LINUX_EACCES;
      if ((size_t)snprintf(leaf_out, leaf_sz, "%s", leaf) >= leaf_sz) {
          close(pfd);
-@@ -395,6 +998,73 @@ int hl_fs_open_parent_beneath(const char *guest_path, int create_mode,
+@@ -395,6 +1002,73 @@ int hl_fs_open_parent_beneath(const char *guest_path, int create_mode,
      return pfd;
  }
  
@@ -22146,7 +22293,7 @@ index 80ce88b..ff559fc 100644
  static int host_dirfd_for_op(fs_fd_scope *scope, int dirfd, const char *guest_path) {
      /* An ABSOLUTE guest path ignores dirfd entirely on Linux — a bad/closed
       * dirfd must NOT make an absolute-path *at() fail with EBADF (V13). */
-@@ -414,6 +1084,7 @@ typedef struct {
+@@ -414,6 +1088,7 @@ typedef struct {
      int  refcount;   /* shared across dup; freed when it hits 0 */
      char guest_path[HL_VFS_PATH_MAX];  /* so it works as a dirfd (V17) */
      char names[HL_VFS_SYNTH_MAX][HL_VFS_NAME_MAX];
@@ -22154,7 +22301,7 @@ index 80ce88b..ff559fc 100644
      int *nums;       /* numeric /proc listings: fd numbers or thread ids */
      int  nnum;
      unsigned char num_type;
-@@ -435,17 +1106,37 @@ const char *hl_vdir_path(const void *p) {
+@@ -435,17 +1110,37 @@ const char *hl_vdir_path(const void *p) {
      return (vd && vd->guest_path[0]) ? vd->guest_path : NULL;
  }
  
@@ -22200,7 +22347,7 @@ index 80ce88b..ff559fc 100644
      linux_stat_t lin_st;
      translate_stat(&mac_st, &lin_st);
      if (guest_write(g, stat_gva, &lin_st, sizeof(lin_st)) < 0)
-@@ -462,6 +1153,63 @@ static hl_vdir_t *vdir_create(const char *guest_abs) {
+@@ -462,6 +1157,63 @@ static hl_vdir_t *vdir_create(const char *guest_abs) {
      return vd;
  }
  
@@ -22264,7 +22411,7 @@ index 80ce88b..ff559fc 100644
  /* /proc/{self,thread-self,PID}/{fd,fdinfo,task}: listings Linux fills from
   * the process's own descriptor table and threads (closefrom fallbacks,
   * GLib's spawn, Firefox's CloseSuperfluousFds). A snapshot at open, like a
-@@ -502,6 +1250,7 @@ static int64_t proc_listing_open(const char *path, int kind, int linux_flags) {
+@@ -502,6 +1254,7 @@ static int64_t proc_listing_open(const char *path, int kind, int linux_flags) {
              if (fd_table[i].type != FD_CLOSED) vd->nums[vd->nnum++] = i;
          pthread_mutex_unlock(&fd_lock);
      }
@@ -22272,13 +22419,33 @@ index 80ce88b..ff559fc 100644
      int guest_fd = fd_alloc(FD_VIRTUAL_DIR, -1);
      if (guest_fd < 0) { free(vd->nums); free(vd); return -LINUX_EMFILE; }
      /* The listing includes the directory's own descriptor, as on Linux. */
-@@ -517,51 +1266,137 @@ static int64_t proc_listing_open(const char *path, int kind, int linux_flags) {
+@@ -517,51 +1270,188 @@ static int64_t proc_listing_open(const char *path, int kind, int linux_flags) {
  
  /* ---------- open/close ---------- */
  
 +/* Intercepts already return an owned native fd. Publish flags and identity
 + * together through the same lowest-free allocator as ordinary files. */
 +static int install_intercepted_fd(int native, int flags) {
++    struct stat st;
++    int is_dir = (fstat(native, &st) == 0 && S_ISDIR(st.st_mode));
++    if ((flags & LINUX_O_DIRECTORY) && !is_dir) {
++        close(native);
++        return -LINUX_ENOTDIR;
++    }
++    if (is_dir) {
++        int fd = fd_alloc(FD_DIR, native);
++        if (fd < 0) { close(native); return -LINUX_EMFILE; }
++        fd_table[fd].linux_flags = flags;
++        if (!(flags & LINUX_O_PATH)) {
++            int dup_fd = dup(native);
++            if (dup_fd >= 0) {
++                DIR *dir = fdopendir(dup_fd);
++                if (dir) fd_table[fd].dir = dir;
++                else close(dup_fd);
++            }
++        }
++        return fd;
++    }
 +    hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &hl_fd_ops_host_file,
 +                                            flags & ~LINUX_O_CLOEXEC, NULL);
 +    if (!of) { close(native); return -LINUX_ENOMEM; }
@@ -22406,6 +22573,37 @@ index 80ce88b..ff559fc 100644
              return dfd; /* success (>=0) or device error (<0, not -2) */
      }
  
++    /* Reopening a synthetic FD_VIRTUAL_DIR via /proc/self/fd/N (e.g. upgrading
++     * an O_PATH virtual directory fd for getdents64). */
++    if (!confined) {
++        int vdir_gfd = parse_proc_self_fd_path(eff);
++        if (vdir_gfd >= 0 && fd_table[vdir_gfd].type == FD_VIRTUAL_DIR &&
++            fd_table[vdir_gfd].dir) {
++            if (linux_flags & (LINUX_O_WRONLY | LINUX_O_RDWR | LINUX_O_CREAT))
++                return -LINUX_EISDIR;
++            const hl_vdir_t *src = (const hl_vdir_t *)fd_table[vdir_gfd].dir;
++            hl_vdir_t *vd = malloc(sizeof(*vd));
++            if (!vd) return -LINUX_ENOMEM;
++            *vd = *src;
++            vd->pos = 0;
++            vd->refcount = 1;
++            vd->nums = NULL;
++            if (src->nums && src->nnum > 0) {
++                vd->nums = malloc((size_t)src->nnum * sizeof(int));
++                if (!vd->nums) { free(vd); return -LINUX_ENOMEM; }
++                memcpy(vd->nums, src->nums, (size_t)src->nnum * sizeof(int));
++            }
++            HL_FD_LIFECYCLE_SCOPE;
++            int fd = fd_alloc(FD_VIRTUAL_DIR, -1);
++            if (fd < 0) { free(vd->nums); free(vd); return -LINUX_EMFILE; }
++            fd_table[fd].dir = vd;
++            fd_table[fd].linux_flags = linux_flags;
++            hl_fd_lifecycle_end(&fd_lifecycle);
++            hl_container_record_fd_mnt(fd, dirfd, eff);
++            return fd;
++        }
++    }
++
      /* Intercept /proc and remaining /dev paths before host filesystem */
 -    int intercepted = confined ? -2 : proc_intercept_open(g, path, linux_flags, mode);
 +    int intercepted = confined ? -2 : proc_intercept_open(g, eff, linux_flags, mode);
@@ -22430,7 +22628,7 @@ index 80ce88b..ff559fc 100644
          return guest_fd;
      }
      if (intercepted == -1) {
-@@ -571,7 +1406,11 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -571,7 +1461,11 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
      /* intercepted == -2: not intercepted, fall through to real openat */
  
      int create_mode = (linux_flags & LINUX_O_CREAT) != 0;
@@ -22442,7 +22640,7 @@ index 80ce88b..ff559fc 100644
      char sysroot_buf[LINUX_PATH_MAX];
      const char *open_path = path;
      int host_dirfd;
-@@ -590,16 +1429,24 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -590,16 +1484,24 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
                        == (LINUX_O_CREAT | LINUX_O_EXCL);
      int follow_final = !(linux_flags & LINUX_O_NOFOLLOW) && !excl_create;
  
@@ -22473,7 +22671,7 @@ index 80ce88b..ff559fc 100644
                  if (sr != path) {
                      open_path = sr;
                      host_dirfd = AT_FDCWD;
-@@ -614,12 +1461,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -614,12 +1516,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
              int64_t dfd = hl_device_open(r.guest_abs, linux_flags, mode);
              if (dfd != -2) return dfd;
              intercepted = proc_intercept_open(g, r.guest_abs, linux_flags, mode);
@@ -22488,7 +22686,7 @@ index 80ce88b..ff559fc 100644
              if (intercepted == -1) return linux_errno();
  
              /* A mount-ancestor directory — "/" itself, or an interior
-@@ -633,17 +1476,23 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -633,17 +1531,23 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
                      return -LINUX_EISDIR;
                  hl_vdir_t *vd = vdir_create(r.guest_abs);
                  if (!vd) return -LINUX_ENOMEM;
@@ -22512,7 +22710,7 @@ index 80ce88b..ff559fc 100644
          /* Open beneath the mount's canonical root, expressing the path
           * relative to it, so the kernel enforces containment atomically. */
          if (r.mount && r.mount->host_path[0]) {
-@@ -668,7 +1517,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -668,7 +1572,8 @@ int64_t sys_openat(guest_t *g, int dirfd, uint64_t path_gva,
              hl_trace(HL_TRACE_FS, "openat guest=%s host=%s flags=0x%x beneath=%d",
                       r.guest_abs, open_path, linux_flags, beneath_rootfd);
      } else {
@@ -22522,7 +22720,7 @@ index 80ce88b..ff559fc 100644
          if (dirfd == LINUX_AT_FDCWD) {
              host_dirfd = AT_FDCWD;
          } else {
-@@ -681,14 +1531,62 @@ do_open:
+@@ -681,14 +1586,62 @@ do_open:
      ; /* C requires a statement after a label before declarations */
      {
      int flags = translate_open_flags(linux_flags);
@@ -22589,7 +22787,7 @@ index 80ce88b..ff559fc 100644
          if (sr != path) {
              if (hl_trace_on(HL_TRACE_FS))
                  hl_trace(HL_TRACE_FS, "openat sysroot-retry path=%s → %s",
-@@ -696,7 +1594,15 @@ do_open:
+@@ -696,7 +1649,15 @@ do_open:
              host_fd = openat(AT_FDCWD, sr, flags & ~O_RESOLVE_BENEATH, mode);
          }
      }
@@ -22606,7 +22804,7 @@ index 80ce88b..ff559fc 100644
  
      int is_dir = (linux_flags & LINUX_O_DIRECTORY) != 0;
  
-@@ -704,17 +1610,46 @@ do_open:
+@@ -704,17 +1665,46 @@ do_open:
       * the opened fd is actually a directory (musl's opendir path) */
      if (!is_dir) {
          struct stat st;
@@ -22660,7 +22858,7 @@ index 80ce88b..ff559fc 100644
  
      /* For directories, create a DIR* for subsequent getdents64 calls */
      if (is_dir) {
-@@ -729,22 +1664,20 @@ do_open:
+@@ -729,22 +1719,20 @@ do_open:
          }
      }
  
@@ -22692,7 +22890,7 @@ index 80ce88b..ff559fc 100644
      default: break;
      }
  }
-@@ -760,14 +1693,22 @@ int64_t sys_close(int fd) {
+@@ -760,14 +1748,22 @@ int64_t sys_close(int fd) {
      if (!fd_snapshot_and_close(fd, &snap))
          return -LINUX_EBADF;
  
@@ -22718,7 +22916,7 @@ index 80ce88b..ff559fc 100644
          return 0;
      }
  
-@@ -786,6 +1727,7 @@ int64_t sys_close(int fd) {
+@@ -786,6 +1782,7 @@ int64_t sys_close(int fd) {
      if (snap.type != FD_STDIO && snap.host_fd >= 0) {
          close(snap.host_fd);
      }
@@ -22726,7 +22924,7 @@ index 80ce88b..ff559fc 100644
      return 0;
  }
  
-@@ -808,7 +1750,28 @@ int64_t sys_fstat(guest_t *g, int fd, uint64_t stat_gva) {
+@@ -808,7 +1805,28 @@ int64_t sys_fstat(guest_t *g, int fd, uint64_t stat_gva) {
      /* Synthetic directories have no host fd; report a plain read-only
       * directory so opendir()/fstatat(AT_EMPTY_PATH) work on them. */
      if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_VIRTUAL_DIR)
@@ -22756,7 +22954,7 @@ index 80ce88b..ff559fc 100644
  
      int host_fd = fs_fd_pin(&fd_scope, fd);
      if (host_fd < 0) {
-@@ -827,17 +1790,24 @@ int64_t sys_fstat(guest_t *g, int fd, uint64_t stat_gva) {
+@@ -827,17 +1845,24 @@ int64_t sys_fstat(guest_t *g, int fd, uint64_t stat_gva) {
       * bare fstat reported the macOS major/minor while stat() and statx() on
       * the same path reported the Linux ones from the registry — /dev/null
       * came back 1:3 by path and 3:2 by fd. Take the declared values. */
@@ -22782,7 +22980,7 @@ index 80ce88b..ff559fc 100644
  
      if (guest_write(g, stat_gva, &lin_st, sizeof(lin_st)) < 0)
          return -LINUX_EFAULT;
-@@ -849,11 +1819,15 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -849,11 +1874,15 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
                         uint64_t stat_gva, int flags) {
      FS_FD_SCOPE;
      char path[LINUX_PATH_MAX];
@@ -22801,7 +22999,7 @@ index 80ce88b..ff559fc 100644
          host_dirfd = AT_FDCWD;
      } else {
          host_dirfd = fs_fd_pin(&fd_scope, dirfd);
-@@ -867,6 +1841,12 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -867,6 +1896,12 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
      }
  
      struct stat mac_st;
@@ -22814,7 +23012,7 @@ index 80ce88b..ff559fc 100644
  
      /* AT_EMPTY_PATH with empty path: stat the fd itself. Delegate to
       * sys_fstat, which applies the /dev registry override and the OSS
-@@ -876,12 +1856,24 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -876,12 +1911,24 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
          if (dirfd == LINUX_AT_FDCWD) return -LINUX_EBADF;
          return sys_fstat(g, dirfd, stat_gva);
      }
@@ -22842,7 +23040,7 @@ index 80ce88b..ff559fc 100644
          if (confined && hl_ns_dead_root_stat(path, &mac_st) == 0) {
              /* filled */
          } else if (ds == 0) {
-@@ -890,29 +1882,80 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -890,29 +1937,80 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
              mac_st.st_rdev = (dev_t)rdev;
              mac_st.st_nlink = 1;
          } else {
@@ -22935,7 +23133,7 @@ index 80ce88b..ff559fc 100644
  
      if (guest_write(g, stat_gva, &lin_st, sizeof(lin_st)) < 0)
          return -LINUX_EFAULT;
-@@ -920,45 +1963,197 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -920,45 +2018,197 @@ int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
      return 0;
  }
  
@@ -23157,7 +23355,7 @@ index 80ce88b..ff559fc 100644
  }
  
  int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
-@@ -966,8 +2161,12 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -966,8 +2216,12 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
      FS_FD_SCOPE;
      (void)mask;
      char path[LINUX_PATH_MAX];
@@ -23172,7 +23370,7 @@ index 80ce88b..ff559fc 100644
  
      int host_dirfd = (path[0] == '/' || dirfd == LINUX_AT_FDCWD)
          ? AT_FDCWD : fs_fd_pin(&fd_scope, dirfd);
-@@ -984,20 +2183,43 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -984,20 +2238,43 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
      }
  
      struct stat mac_st;
@@ -23221,7 +23419,7 @@ index 80ce88b..ff559fc 100644
          /* Device and OSS fds report their registered numbers and may have
           * NO host fd (e.g. /dev/mixer), so synthesize BEFORE requiring one —
           * else statx(AT_EMPTY) on such an fd returned EBADF. */
-@@ -1015,8 +2237,9 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -1015,8 +2292,9 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
          if (host_dirfd < 0 || host_dirfd == AT_FDCWD) return -LINUX_EBADF;
          if (fstat(host_dirfd, &mac_st) < 0)
              return linux_errno();
@@ -23233,7 +23431,7 @@ index 80ce88b..ff559fc 100644
      } else {
          /* Same synthetic /dev and /proc interception sys_newfstatat does.
           * glibc >= 2.33 implements stat()/lstat()/fstatat() on top of
-@@ -1025,10 +2248,12 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -1025,10 +2303,12 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
           * very same path succeeded. */
          uint32_t dmode = 0;
          uint64_t drdev = 0;
@@ -23248,7 +23446,7 @@ index 80ce88b..ff559fc 100644
              memset(&mac_st, 0, sizeof(mac_st));
              mac_st.st_mode = dmode;
              mac_st.st_rdev = (dev_t)drdev;
-@@ -1036,21 +2261,68 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -1036,21 +2316,68 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
              goto statx_have_stat;
          }
          if (!confined) {
@@ -23323,7 +23521,7 @@ index 80ce88b..ff559fc 100644
      }
  
  statx_have_stat:
-@@ -1061,8 +2333,16 @@ statx_have_stat:
+@@ -1061,8 +2388,16 @@ statx_have_stat:
      sx.stx_mask = STATX_BASIC_STATS;
      sx.stx_blksize = (uint32_t)mac_st.st_blksize;
      sx.stx_nlink = (uint32_t)mac_st.st_nlink;
@@ -23342,7 +23540,7 @@ index 80ce88b..ff559fc 100644
      sx.stx_mode = (uint16_t)mac_st.st_mode;
      sx.stx_ino = mac_st.st_ino;
      sx.stx_size = mac_st.st_size;
-@@ -1081,6 +2361,58 @@ statx_have_stat:
+@@ -1081,6 +2416,58 @@ statx_have_stat:
      sx.stx_dev_major = ((uint32_t)mac_st.st_dev >> 24);
      sx.stx_dev_minor = (uint32_t)(mac_st.st_dev & 0xFFFFFF);
  
@@ -23401,7 +23599,7 @@ index 80ce88b..ff559fc 100644
      if (guest_write(g, statxbuf_gva, &sx, sizeof(sx)) < 0)
          return -LINUX_EFAULT;
  
-@@ -1091,6 +2423,7 @@ statx_have_stat:
+@@ -1091,6 +2478,7 @@ statx_have_stat:
  
  int64_t sys_dup(int oldfd) {
      FS_FD_SCOPE;
@@ -23409,7 +23607,7 @@ index 80ce88b..ff559fc 100644
      if (oldfd < 0 || oldfd >= FD_TABLE_SIZE) return -LINUX_EBADF;
      if (fd_table[oldfd].type == FD_CLOSED) return -LINUX_EBADF;
      /* Descriptor-backed fds must share the open-file description (POSIX).
-@@ -1123,8 +2456,10 @@ int64_t sys_dup(int oldfd) {
+@@ -1123,8 +2511,10 @@ int64_t sys_dup(int oldfd) {
      int guest_fd = fd_alloc(fd_table[oldfd].type, new_host_fd);
      if (guest_fd < 0) {
          close(new_host_fd);
@@ -23421,7 +23619,7 @@ index 80ce88b..ff559fc 100644
  
      /* Create a fresh DIR* for directory FDs (see sys_dup3 comment) */
      if (fd_table[oldfd].type == FD_DIR) {
-@@ -1152,15 +2487,38 @@ int64_t sys_dup(int oldfd) {
+@@ -1152,15 +2542,38 @@ int64_t sys_dup(int oldfd) {
  
  int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
      FS_FD_SCOPE;
@@ -23464,7 +23662,7 @@ index 80ce88b..ff559fc 100644
  
      int host_fd = fs_fd_pin(&fd_scope, oldfd);
      if (host_fd < 0) return -LINUX_EBADF;
-@@ -1175,7 +2533,9 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
+@@ -1175,7 +2588,9 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
      if (fd_alloc_at(newfd, dup3_src_type, new_host_fd) < 0) {
          int64_t result = linux_errno(); close(new_host_fd); return result;
      }
@@ -23475,7 +23673,7 @@ index 80ce88b..ff559fc 100644
      /* Carry FD_DEVICE's non-owning registry pointer (V6). */
      if (dup3_src_type == FD_DEVICE)
          fd_table[newfd].dir = dup3_src_dir;
-@@ -1205,8 +2565,26 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
+@@ -1205,8 +2620,26 @@ int64_t sys_dup3(int oldfd, int newfd, int linux_flags) {
  
  int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
      FS_FD_SCOPE;
@@ -23503,7 +23701,7 @@ index 80ce88b..ff559fc 100644
      if (cmd == 1033 || cmd == 1034) {
          hl_fd_ref_t ref;
          if (hl_fd_get_pinned(fd, &ref) != 0) return -LINUX_EBADF;
-@@ -1224,14 +2602,37 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+@@ -1224,14 +2657,37 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
       * Checking fd_to_host() first made every fcntl on such a descriptor
       * fail with EBADF right after open() returned it successfully. */
      switch (cmd) {
@@ -23548,7 +23746,7 @@ index 80ce88b..ff559fc 100644
      default:
          break;
      }
-@@ -1264,6 +2665,32 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+@@ -1264,6 +2720,32 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
          return hl_fd_dup_from(fd, (int)arg, cmd == 1030);
      }
  
@@ -23581,7 +23779,7 @@ index 80ce88b..ff559fc 100644
      int host_fd = fcntl_ref.host_fd;
      if (host_fd < 0) return -LINUX_EBADF;
  
-@@ -1272,6 +2699,9 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+@@ -1272,6 +2754,9 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
      switch (cmd) {
      case 0:    /* F_DUPFD */
      case 1030: /* F_DUPFD_CLOEXEC */ {
@@ -23591,7 +23789,7 @@ index 80ce88b..ff559fc 100644
          int new_host = dup(host_fd);
          if (new_host < 0) return linux_errno();
          int gfd = fd_alloc_from((int)arg, fd_table[fd].type, new_host);
-@@ -1307,11 +2737,73 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+@@ -1307,11 +2792,83 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
              fd_table[fd].linux_flags &= ~LINUX_O_CLOEXEC;
          return 0;
      case 3: { /* F_GETFL */
@@ -23602,6 +23800,7 @@ index 80ce88b..ff559fc 100644
 +        }
          int mac_fl = fcntl(host_fd, F_GETFL);
          if (mac_fl < 0) return linux_errno();
+-        return mac_to_linux_status_flags(mac_fl);
 +        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_EVENTFD) {
 +            int lfl = mac_to_linux_status_flags(mac_fl & ~O_NONBLOCK);
 +            if (eventfd_get_nonblock(fd) > 0) lfl |= LINUX_O_NONBLOCK;
@@ -23617,7 +23816,17 @@ index 80ce88b..ff559fc 100644
 +            if (hl_wc_socket_seqpacket_nonblock_get(of)) lfl |= LINUX_O_NONBLOCK;
 +            return lfl;
 +        }
-         return mac_to_linux_status_flags(mac_fl);
++        int lfl = mac_to_linux_status_flags(mac_fl);
++        if (of) {
++            uint32_t sfl = atomic_load(&of->status_flags);
++            if (sfl & LINUX_O_DIRECT) lfl |= LINUX_O_DIRECT;
++            if (sfl & LINUX_O_PATH) lfl |= LINUX_O_PATH;
++        }
++        if (fd >= 0 && fd < FD_TABLE_SIZE) {
++            if (fd_table[fd].linux_flags & LINUX_O_DIRECT) lfl |= LINUX_O_DIRECT;
++            if (fd_table[fd].linux_flags & LINUX_O_PATH) lfl |= LINUX_O_PATH;
++        }
++        return lfl;
      }
      case 4: /* F_SETFL */
 +        if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_TIMERFD) {
@@ -23665,7 +23874,7 @@ index 80ce88b..ff559fc 100644
          if (fcntl(host_fd, F_SETFL, linux_to_mac_status_flags((int)arg)) < 0)
              return linux_errno();
          /* Keep the open-file view in step, so code reading status_flags
-@@ -1325,14 +2817,18 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+@@ -1325,14 +2882,18 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
          return 0;
      case 5:  /* F_GETLK */
      case 6:  /* F_SETLK */
@@ -23687,7 +23896,7 @@ index 80ce88b..ff559fc 100644
          uint8_t lflock[32];  /* Linux struct flock is 32 bytes on aarch64 */
          if (guest_read(g, arg, lflock, sizeof(lflock)) < 0)
              return -LINUX_EFAULT;
-@@ -1345,103 +2841,259 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
+@@ -1345,103 +2906,267 @@ int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg) {
          memcpy(&l_start,  lflock + 8, 8);   /* offset 8 due to padding */
          memcpy(&l_len,    lflock + 16, 8);
  
@@ -23765,6 +23974,10 @@ index 80ce88b..ff559fc 100644
      }
 -    case 1024: /* F_GETPIPE_SZ */
 -        /* macOS doesn't support pipe size queries; return default 64KB */
+-        return 65536;
+-    case 1031: /* F_SETPIPE_SZ */
+-        /* macOS doesn't support pipe size setting; pretend success */
+-        return (int64_t)arg;
 +    case 1031: /* F_SETPIPE_SZ */ {
 +        if (fd_table[fd].type != FD_PIPE) {
 +            struct stat pst;
@@ -23772,7 +23985,7 @@ index 80ce88b..ff559fc 100644
 +                return -LINUX_EBADF;
 +        }
 +        int64_t req = (int64_t)arg;
-+        if (req < 0) return -LINUX_EINVAL;
++        if (req < 0 || (int32_t)arg < 0) return -LINUX_EINVAL;
 +        const uint32_t page_sz = 4096U;
 +        const uint32_t max_sz = 1048576U; /* matches /proc/sys/fs/pipe-max-size */
 +        uint64_t rounded = page_sz;
@@ -23783,14 +23996,22 @@ index 80ce88b..ff559fc 100644
 +            rounded = page_sz;
 +            while (rounded < v) rounded <<= 1;
 +        }
-+        int privileged = hl_ns_capable(24 /* CAP_SYS_RESOURCE */) ||
-+            (hl_container_vcred_active() ? hl_container_geteuid() : geteuid()) == 0;
++        int privileged = hl_ns_capable(24 /* CAP_SYS_RESOURCE */);
 +        if (rounded > max_sz && !privileged)
 +            return -LINUX_EPERM;
 +        if (rounded > max_sz) rounded = max_sz;
++        /* Darwin ioctl(FIONREAD) returns 0 on the write end of a pipe; check
++         * both FIONREAD (read end / cross-process) and pipe_shared->buffered
++         * (same-process writes to fds[1], e.g. LTP fcntl37). */
++        uint64_t used = 0;
 +        int avail = 0;
-+        if (ioctl(host_fd, FIONREAD, &avail) == 0 && avail > 0 &&
-+            (uint64_t)avail > rounded)
++        if (ioctl(host_fd, FIONREAD, &avail) == 0 && avail > 0)
++            used = (uint64_t)avail;
++        if (of && of->pipe_shared) {
++            uint32_t buf = atomic_load(&of->pipe_shared->buffered);
++            if ((uint64_t)buf > used) used = (uint64_t)buf;
++        }
++        if (used > rounded)
 +            return -LINUX_EBUSY;
 +        if (of && of->pipe_shared)
 +            atomic_store(&of->pipe_shared->capacity, (uint32_t)rounded);
@@ -23806,10 +24027,7 @@ index 80ce88b..ff559fc 100644
 +            uint32_t cap = atomic_load(&of->pipe_shared->capacity);
 +            return cap ? (int64_t)cap : 65536;
 +        }
-         return 65536;
--    case 1031: /* F_SETPIPE_SZ */
--        /* macOS doesn't support pipe size setting; pretend success */
--        return (int64_t)arg;
++        return 65536;
 +    }
 +    case 8: /* F_SETOWN */ {
 +        extern void hl_host_signal_install(int linux_sig);
@@ -24004,7 +24222,7 @@ index 80ce88b..ff559fc 100644
      return 0;
  }
  
-@@ -1452,6 +3104,10 @@ int64_t sys_close_range(unsigned int first, unsigned int last,
+@@ -1452,6 +3177,10 @@ int64_t sys_close_range(unsigned int first, unsigned int last,
  int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
      if (fd < 0 || fd >= FD_TABLE_SIZE) return -LINUX_EBADF;
      if (fd_table[fd].type == FD_CLOSED) return -LINUX_EBADF;
@@ -24015,7 +24233,7 @@ index 80ce88b..ff559fc 100644
  
      if (fd_table[fd].type == FD_VIRTUAL_DIR) {
          hl_vdir_t *vd = (hl_vdir_t *)fd_table[fd].dir;
-@@ -1459,14 +3115,27 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -1459,14 +3188,27 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
          if (!guest_ptr_access(g, buf_gva, NULL, 1)) return -LINUX_EFAULT;
          size_t pos = 0;
          uint8_t ent[280];
@@ -24049,7 +24267,7 @@ index 80ce88b..ff559fc 100644
              size_t nl = strlen(name);
              size_t reclen = (19 + nl + 1 + 7) & ~7ULL;
              if (pos + reclen > count) break;
-@@ -1474,7 +3143,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -1474,7 +3216,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
              lde.d_ino    = (uint64_t)(vd->pos + 1);
              lde.d_off    = (int64_t)(vd->pos + 1);
              lde.d_reclen = (uint16_t)reclen;
@@ -24058,7 +24276,7 @@ index 80ce88b..ff559fc 100644
              memcpy(ent, &lde, sizeof(lde));
              memcpy(ent + 19, name, nl + 1);
              if (19 + nl + 1 < reclen)
-@@ -1550,8 +3219,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -1550,8 +3292,7 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
  
  int64_t sys_chdir(guest_t *g, uint64_t path_gva) {
      char path[LINUX_PATH_MAX];
@@ -24068,7 +24286,7 @@ index 80ce88b..ff559fc 100644
      return hl_vfs_chdir(path);
  }
  
-@@ -1561,11 +3229,10 @@ int64_t sys_fchdir(int fd) {
+@@ -1561,11 +3302,10 @@ int64_t sys_fchdir(int fd) {
  
  int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
      char path[LINUX_PATH_MAX];
@@ -24083,7 +24301,7 @@ index 80ce88b..ff559fc 100644
      if (!hl_ns_capable(HL_CAP_SYS_CHROOT)) return -LINUX_EPERM;
      /* Legacy mode: emulate chroot by updating the sysroot prefix.  All path resolution
       * already redirects through sysroot.  chroot("/") is a no-op — the
-@@ -1574,18 +3241,6 @@ int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
+@@ -1574,18 +3314,6 @@ int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
       * doesn't make sense in hl's single-process VM.  This enables
       * coreutils stdbuf (which does fork → chroot("/") → exec) and the
       * chroot coreutil itself. */
@@ -24102,11 +24320,12 @@ index 80ce88b..ff559fc 100644
      if (strcmp(path, "/") != 0) {
          struct stat st;
          if (stat(path, &st) < 0)
-@@ -1600,46 +3255,61 @@ int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
+@@ -1600,46 +3328,62 @@ int64_t sys_chroot(guest_t *g, uint64_t path_gva) {
  /* ---------- pipe/seek ---------- */
  
  int64_t sys_pipe2(guest_t *g, uint64_t fds_gva, int linux_flags) {
-+    if (linux_flags & ~(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK | 040000 /* O_DIRECT */))
++    /* Linux aarch64: O_DIRECT is 0x10000 (LINUX_O_DIRECT), NOT x86_64's 040000. */
++    if (linux_flags & ~(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK | LINUX_O_DIRECT))
 +        return -LINUX_EINVAL;
      int host_fds[2];
      if (pipe(host_fds) < 0)
@@ -24139,7 +24358,7 @@ index 80ce88b..ff559fc 100644
 -    if (guest_write(g, fds_gva, fds, sizeof(fds)) < 0) {
 -        fd_mark_closed(guest_fds[0]);
 -        fd_mark_closed(guest_fds[1]);
-+    uint32_t st_flags = (linux_flags & LINUX_O_NONBLOCK) ? LINUX_O_NONBLOCK : 0;
++    uint32_t st_flags = (uint32_t)(linux_flags & (LINUX_O_NONBLOCK | LINUX_O_DIRECT));
 +    uint32_t fd_flags = (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0;
 +    hl_pipe_shared_t *ps = calloc(1, sizeof(*ps));
 +    hl_open_file_t *of0 = ps ? hl_open_file_create(FD_PIPE, &hl_fd_ops_host_file, st_flags, NULL) : NULL;
@@ -24188,7 +24407,7 @@ index 80ce88b..ff559fc 100644
      int host_fd = fs_fd_pin(&fd_scope, fd);
      if (host_fd < 0) return -LINUX_EBADF;
  
-@@ -1671,6 +3341,13 @@ int64_t sys_lseek(int fd, int64_t offset, int whence) {
+@@ -1671,6 +3415,13 @@ int64_t sys_lseek(int fd, int64_t offset, int whence) {
          return -LINUX_EINVAL;
      }
  
@@ -24202,7 +24421,7 @@ index 80ce88b..ff559fc 100644
      off_t ret = lseek(host_fd, offset, whence);
      return ret < 0 ? linux_errno() : (int64_t)ret;
  }
-@@ -1681,13 +3358,42 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -1681,13 +3432,42 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
                         uint64_t buf_gva, uint64_t bufsiz) {
      FS_FD_SCOPE;
      char path[LINUX_PATH_MAX];
@@ -24250,7 +24469,7 @@ index 80ce88b..ff559fc 100644
      if (intercepted >= 0) {
          size_t copy_len = (size_t)intercepted < bufsiz
                            ? (size_t)intercepted : bufsiz;
-@@ -1706,6 +3412,9 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -1706,6 +3486,9 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
      int rr = resolve_path_for_op_ex(dirfd, path, 0, 0, hostbuf, sizeof(hostbuf),
                                   &read_path, &rl_mnt);
      if (rr < 0) return rr;
@@ -24260,7 +24479,7 @@ index 80ce88b..ff559fc 100644
      int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
          ? host_dirfd_for_resolved()
          : ((dirfd == LINUX_AT_FDCWD) ? AT_FDCWD : fs_fd_pin(&fd_scope, dirfd));
-@@ -1736,9 +3445,21 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -1736,9 +3519,21 @@ int64_t sys_readlinkat(guest_t *g, int dirfd, uint64_t path_gva,
  int64_t sys_unlinkat(guest_t *g, int dirfd, uint64_t path_gva, int flags) {
      FS_FD_SCOPE;
      char path[LINUX_PATH_MAX];
@@ -24285,7 +24504,7 @@ index 80ce88b..ff559fc 100644
      int64_t shared_rc = hl_wc_shm_unlink(path, flags);
      if (shared_rc != INT64_MIN) return shared_rc;
  
-@@ -1778,8 +3499,13 @@ int64_t sys_unlinkat(guest_t *g, int dirfd, uint64_t path_gva, int flags) {
+@@ -1778,8 +3573,13 @@ int64_t sys_unlinkat(guest_t *g, int dirfd, uint64_t path_gva, int flags) {
  int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
      FS_FD_SCOPE;
      char path[LINUX_PATH_MAX];
@@ -24301,7 +24520,7 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *host_path = NULL;
-@@ -1790,6 +3516,7 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
+@@ -1790,6 +3590,7 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
      if (mnt && (mnt->flags & (HL_MOUNT_RO | HL_MOUNT_VIRTUAL))) return -LINUX_EROFS;
      if (mnt && (mnt->flags & HL_MOUNT_VIRTUAL)) return -LINUX_EPERM;
  
@@ -24309,7 +24528,7 @@ index 80ce88b..ff559fc 100644
      int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
          ? host_dirfd_for_resolved()
          : ((dirfd == LINUX_AT_FDCWD) ? AT_FDCWD : fs_fd_pin(&fd_scope, dirfd));
-@@ -1823,12 +3550,21 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
+@@ -1823,12 +3624,21 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode) {
                  opened_parent = 1;
              }
              rc = (pfd >= 0) ? mkdirat(pfd, leaf, (mode_t)mode) : -1;
@@ -24331,7 +24550,7 @@ index 80ce88b..ff559fc 100644
          return 0;
      }
  
-@@ -1843,10 +3579,12 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
+@@ -1843,10 +3653,12 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
                        int newdirfd, uint64_t newpath_gva, int flags) {
      FS_FD_SCOPE;
      char oldpath[LINUX_PATH_MAX], newpath[LINUX_PATH_MAX];
@@ -24348,7 +24567,7 @@ index 80ce88b..ff559fc 100644
  
      char oldhost[LINUX_PATH_MAX], newhost[LINUX_PATH_MAX];
      const char *oh = oldpath, *nh = newpath;
-@@ -1870,6 +3608,9 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
+@@ -1870,6 +3682,9 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
      }
  
      /* Map the Linux rename flags to macOS renamex_np flags. */
@@ -24358,7 +24577,7 @@ index 80ce88b..ff559fc 100644
      unsigned rx_flags = 0;
      if (flags & LINUX_RENAME_NOREPLACE) rx_flags |= RENAME_EXCL;
      if (flags & LINUX_RENAME_EXCHANGE)  rx_flags |= RENAME_SWAP;
-@@ -1894,9 +3635,10 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
+@@ -1894,9 +3709,10 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
          } else {
              rc = renameat(host_olddir, oh, host_newdir, nh);
          }
@@ -24370,7 +24589,7 @@ index 80ce88b..ff559fc 100644
      }
  
      return 0;
-@@ -1905,10 +3647,8 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
+@@ -1905,10 +3721,8 @@ int64_t sys_renameat2(guest_t *g, int olddirfd, uint64_t oldpath_gva,
  int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva,
                      int mode, int dev) {
      FS_FD_SCOPE;
@@ -24382,7 +24601,7 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *host_path = NULL;
-@@ -1926,13 +3666,29 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -1926,13 +3740,29 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva,
      if (S_ISFIFO(mode)) {
          if (mkfifoat(host_dirfd, host_path, mode & 0777) < 0)
              return linux_errno();
@@ -24415,7 +24634,7 @@ index 80ce88b..ff559fc 100644
          close(fd);
          return 0;
      }
-@@ -1944,10 +3700,12 @@ int64_t sys_symlinkat(guest_t *g, uint64_t target_gva,
+@@ -1944,10 +3774,12 @@ int64_t sys_symlinkat(guest_t *g, uint64_t target_gva,
                        int dirfd, uint64_t linkpath_gva) {
      FS_FD_SCOPE;
      char target[LINUX_PATH_MAX], linkpath[LINUX_PATH_MAX];
@@ -24432,7 +24651,7 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *host_link = NULL;
-@@ -1965,6 +3723,13 @@ int64_t sys_symlinkat(guest_t *g, uint64_t target_gva,
+@@ -1965,6 +3797,13 @@ int64_t sys_symlinkat(guest_t *g, uint64_t target_gva,
      /* target is stored as-is (guest path semantics for absolute symlinks) */
      if (symlinkat(target, host_dirfd, host_link) < 0)
          return linux_errno();
@@ -24446,7 +24665,7 @@ index 80ce88b..ff559fc 100644
  
      return 0;
  }
-@@ -1973,46 +3738,72 @@ int64_t sys_linkat(guest_t *g, int olddirfd, uint64_t oldpath_gva,
+@@ -1973,46 +3812,72 @@ int64_t sys_linkat(guest_t *g, int olddirfd, uint64_t oldpath_gva,
                     int newdirfd, uint64_t newpath_gva, int flags) {
      FS_FD_SCOPE;
      char oldpath[LINUX_PATH_MAX], newpath[LINUX_PATH_MAX];
@@ -24531,7 +24750,7 @@ index 80ce88b..ff559fc 100644
      }
  
      return 0;
-@@ -2022,23 +3813,52 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -2022,23 +3887,52 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
                        int mode, int flags) {
      FS_FD_SCOPE;
      char path[LINUX_PATH_MAX];
@@ -24589,7 +24808,7 @@ index 80ce88b..ff559fc 100644
  
      int host_dirfd = (hl_vfs_mode() == HL_FS_ROOTED)
          ? host_dirfd_for_resolved()
-@@ -2053,11 +3873,28 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -2053,11 +3947,28 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
          int rc;
          if (rootfd >= 0) {
              rc = faccessat(rootfd, rel, mode, mac_flags | AT_RESOLVE_BENEATH);
@@ -24619,7 +24838,7 @@ index 80ce88b..ff559fc 100644
      }
  
      return 0;
-@@ -2066,9 +3903,12 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -2066,9 +3977,12 @@ int64_t sys_faccessat(guest_t *g, int dirfd, uint64_t path_gva,
  /* ---------- truncate ---------- */
  
  int64_t sys_ftruncate(int fd, int64_t length) {
@@ -24635,7 +24854,7 @@ index 80ce88b..ff559fc 100644
      if (hl_wc_ftruncate(host_fd, length) < 0)
          return linux_errno();
      return 0;
-@@ -2076,8 +3916,11 @@ int64_t sys_ftruncate(int fd, int64_t length) {
+@@ -2076,8 +3990,11 @@ int64_t sys_ftruncate(int fd, int64_t length) {
  
  int64_t sys_truncate(guest_t *g, uint64_t path_gva, int64_t length) {
      char path[LINUX_PATH_MAX];
@@ -24649,11 +24868,13 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *trunc_path = NULL;
-@@ -2096,19 +3939,71 @@ int64_t sys_truncate(guest_t *g, uint64_t path_gva, int64_t length) {
+@@ -2094,21 +4011,99 @@ int64_t sys_truncate(guest_t *g, uint64_t path_gva, int64_t length) {
  
- int64_t sys_fchmod(int fd, uint32_t mode) {
+ /* ---------- permissions/ownership ---------- */
+ 
+-int64_t sys_fchmod(int fd, uint32_t mode) {
++static int64_t fchmod_fd_impl(int fd, uint32_t mode) {
      FS_FD_SCOPE;
-+    if (hl_fd_is_opath(fd, NULL)) return -LINUX_EBADF;
 +    if (hl_container_active()) {
 +        struct stat cst;
 +        if (hl_container_fstat_meta(fd, &cst))
@@ -24668,6 +24889,8 @@ index 80ce88b..ff559fc 100644
 +            return 0;
 +        }
 +    }
++    if (fd >= 0 && fd < FD_TABLE_SIZE && fd_table[fd].type == FD_VIRTUAL_DIR)
++        return -LINUX_EROFS;
      int host_fd = fs_fd_pin(&fd_scope, fd);
      if (host_fd < 0) return -LINUX_EBADF;
 -    if (fchmod(host_fd, mode) < 0)
@@ -24679,16 +24902,41 @@ index 80ce88b..ff559fc 100644
 +            mode |= 0600;
 +    }
 +    if (fchmod(host_fd, mode) < 0) {
-+        if (errno == EOPNOTSUPP || errno == ENOTSUP || errno == EINVAL) {
++        int err = errno;
++        if (err == EOPNOTSUPP || err == ENOTSUP || err == EINVAL) {
 +            struct stat st;
 +            if (fstat(host_fd, &st) == 0 && S_ISSOCK(st.st_mode))
 +                return 0;
 +        }
++        /* O_PATH fds opened via Darwin O_EVTONLY fallback fail fchmod() with
++         * EBADF/EINVAL; resolve F_GETPATH and chmod the non-symlink target. */
++        if (err == EBADF || err == EINVAL) {
++            char hpath[LINUX_PATH_MAX];
++            if (fcntl(host_fd, F_GETPATH, hpath) == 0 && hpath[0] == '/') {
++                struct stat lst;
++                if (lstat(hpath, &lst) == 0) {
++                    if (S_ISLNK(lst.st_mode))
++                        return -LINUX_EOPNOTSUPP;
++                    if (chmod(hpath, mode) == 0)
++                        return 0;
++                    if (S_ISSOCK(lst.st_mode) &&
++                        (errno == EOPNOTSUPP || errno == ENOTSUP))
++                        return 0;
++                    return linux_errno();
++                }
++            }
++        }
++        errno = err;
          return linux_errno();
 +    }
      return 0;
  }
  
++int64_t sys_fchmod(int fd, uint32_t mode) {
++    if (hl_fd_is_opath(fd, NULL)) return -LINUX_EBADF;
++    return fchmod_fd_impl(fd, mode);
++}
++
  int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
                       uint32_t mode, int flags) {
      FS_FD_SCOPE;
@@ -24705,12 +24953,12 @@ index 80ce88b..ff559fc 100644
 +    }
 +    if ((flags & LINUX_AT_EMPTY_PATH) && path[0] == '\0') {
 +        if (dirfd == LINUX_AT_FDCWD) return -LINUX_EBADF;
-+        return sys_fchmod(dirfd, mode);
++        return fchmod_fd_impl(dirfd, mode);
 +    }
-+    {
++    if (!(flags & LINUX_AT_SYMLINK_NOFOLLOW)) {
 +        int proc_gfd = parse_proc_self_fd_path(path);
 +        if (proc_gfd >= 0)
-+            return sys_fchmod(proc_gfd, mode);
++            return fchmod_fd_impl(proc_gfd, mode);
 +    }
 +    if (hl_container_active() && emulate_at(dirfd, path)) {
 +        char ct_path[LINUX_PATH_MAX];
@@ -24724,7 +24972,7 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *host_path = path;
-@@ -2134,6 +4029,14 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -2134,6 +4129,14 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
          }
      }
  
@@ -24739,7 +24987,7 @@ index 80ce88b..ff559fc 100644
      {
          char rel[LINUX_PATH_MAX];
          int rootfd = beneath_dirfd(mnt, host_path, rel, sizeof(rel));
-@@ -2144,6 +4047,14 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -2144,17 +4147,91 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
          } else {
              rc = fchmodat(host_dirfd, host_path, mode, mac_flags);
          }
@@ -24754,7 +25002,11 @@ index 80ce88b..ff559fc 100644
          if (rc < 0) return linux_errno();
      }
      return 0;
-@@ -2153,8 +4064,67 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
+ }
+ 
++static int64_t fchown_fd_impl(int fd, uint32_t owner, uint32_t group);
++
+ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
                       uint32_t owner, uint32_t group, int flags) {
      FS_FD_SCOPE;
      char path[LINUX_PATH_MAX];
@@ -24769,7 +25021,12 @@ index 80ce88b..ff559fc 100644
 +
 +    if ((flags & LINUX_AT_EMPTY_PATH) && path[0] == '\0') {
 +        if (dirfd == LINUX_AT_FDCWD) return -LINUX_EBADF;
-+        return sys_fchown(dirfd, owner, group);
++        return fchown_fd_impl(dirfd, owner, group);
++    }
++    if (!(flags & LINUX_AT_SYMLINK_NOFOLLOW)) {
++        int proc_gfd = parse_proc_self_fd_path(path);
++        if (proc_gfd >= 0)
++            return fchown_fd_impl(proc_gfd, owner, group);
 +    }
 +
 +    /* Container VFS nodes (e.g. /sys/fs/cgroup/uid_<n>/cgroup.kill, /proc):
@@ -24824,11 +25081,13 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *host_path = path;
-@@ -2188,6 +4158,35 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -2186,15 +4263,59 @@ int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
+     return 0;
+ }
  
- int64_t sys_fchown(int fd, uint32_t owner, uint32_t group) {
+-int64_t sys_fchown(int fd, uint32_t owner, uint32_t group) {
++static int64_t fchown_fd_impl(int fd, uint32_t owner, uint32_t group) {
      FS_FD_SCOPE;
-+    if (hl_fd_is_opath(fd, NULL)) return -LINUX_EBADF;
 +    if (hl_container_active()) {
 +        struct stat cst;
 +        if (hl_container_fstat_meta(fd, &cst))
@@ -24859,18 +25118,54 @@ index 80ce88b..ff559fc 100644
 +    }
      int host_fd = fs_fd_pin(&fd_scope, fd);
      if (host_fd < 0) return -LINUX_EBADF;
-     if (fchown(host_fd, owner, group) < 0)
-@@ -2210,8 +4209,7 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
+-    if (fchown(host_fd, owner, group) < 0)
++    if (fchown(host_fd, owner, group) < 0) {
++        int err = errno;
++        if (err == EBADF || err == EINVAL) {
++            char hpath[LINUX_PATH_MAX];
++            if (fcntl(host_fd, F_GETPATH, hpath) == 0 && hpath[0] == '/') {
++                if (lchown(hpath, owner, group) == 0)
++                    return 0;
++                return linux_errno();
++            }
++        }
++        errno = err;
+         return linux_errno();
++    }
+     return 0;
+ }
+ 
++int64_t sys_fchown(int fd, uint32_t owner, uint32_t group) {
++    if (hl_fd_is_opath(fd, NULL)) return -LINUX_EBADF;
++    return fchown_fd_impl(fd, owner, group);
++}
++
+ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
+                       uint64_t times_gva, int flags) {
+     FS_FD_SCOPE;
+@@ -2210,11 +4331,16 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
      char path[LINUX_PATH_MAX];
      char hostbuf[LINUX_PATH_MAX];
      if (path_gva != 0) {
 -        if (guest_read_str(g, path_gva, path, sizeof(path)) < 0)
 -            return -LINUX_EFAULT;
+-        /* Resolve in BOTH modes: the legacy branch passed the raw guest
+-         * path while open/stat/unlink applied the sysroot redirect. */
+-        {
 +        { int _prc = guest_read_str(g, path_gva, path, sizeof(path)); if (_prc < 0) return _prc; }
-         /* Resolve in BOTH modes: the legacy branch passed the raw guest
-          * path while open/stat/unlink applied the sysroot redirect. */
-         {
-@@ -2237,11 +4235,23 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
++        int proc_gfd = !(flags & LINUX_AT_SYMLINK_NOFOLLOW)
++                     ? parse_proc_self_fd_path(path) : -1;
++        if (proc_gfd >= 0) {
++            host_dirfd = fs_fd_pin(&fd_scope, proc_gfd);
++            if (host_dirfd < 0) return -LINUX_EBADF;
++            path_arg = NULL;
++        } else {
++            /* Resolve in BOTH modes: the legacy branch passed the raw guest
++             * path while open/stat/unlink applied the sysroot redirect. */
+             int rr = resolve_path_for_op_ex(dirfd, path, 0,
+                                             !(flags & LINUX_AT_SYMLINK_NOFOLLOW),
+                                             hostbuf, sizeof(hostbuf),
+@@ -2237,11 +4363,23 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
          if (guest_read(g, times_gva, lts, sizeof(lts)) < 0)
              return -LINUX_EFAULT;
  
@@ -24899,7 +25194,29 @@ index 80ce88b..ff559fc 100644
      }
  
      int mac_flags = 0;
-@@ -2279,13 +4289,64 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -2252,8 +4390,20 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
+      * When path is NULL, the caller wants to operate on dirfd itself,
+      * so use futimens() instead. */
+     if (path_arg == NULL) {
+-        if (futimens(host_dirfd, times_gva ? ts : NULL) < 0)
++        if (futimens(host_dirfd, times_gva ? ts : NULL) < 0) {
++            int err = errno;
++            if (err == EBADF || err == EINVAL) {
++                char hpath[LINUX_PATH_MAX];
++                if (fcntl(host_dirfd, F_GETPATH, hpath) == 0 && hpath[0] == '/') {
++                    if (utimensat(AT_FDCWD, hpath, times_gva ? ts : NULL,
++                                  AT_SYMLINK_NOFOLLOW) == 0)
++                        return 0;
++                    return linux_errno();
++                }
++            }
++            errno = err;
+             return linux_errno();
++        }
+     } else {
+         char rel[LINUX_PATH_MAX];
+         int rootfd = beneath_dirfd(g_utimensat_mnt, path_arg, rel, sizeof(rel));
+@@ -2279,23 +4429,81 @@ int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
   * We pass position=0, options=0 for normal operation, and
   * options=XATTR_NOFOLLOW for lgetxattr/lsetxattr/etc. */
  
@@ -24966,7 +25283,31 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *hpath = path;
-@@ -2328,11 +4389,18 @@ int64_t sys_setxattr(guest_t *g, uint64_t path_gva, uint64_t name_gva,
+-    /* follow = !nofollow. Resolving through the final symlink handed the
+-     * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
+-     * so every l*xattr variant behaved exactly like its non-l form. */
+-    int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
+-                                    hostbuf, sizeof(hostbuf), &hpath,
+-                                    NULL);
+-    if (rr < 0) return rr;
++    int proc_gfd = !nofollow ? parse_proc_self_fd_path(path) : -1;
++    if (proc_gfd >= 0) {
++        int prc = resolve_guest_fd_host_path(proc_gfd, hostbuf, sizeof(hostbuf), NULL);
++        if (prc < 0) return prc;
++        hpath = hostbuf;
++    } else {
++        /* follow = !nofollow. Resolving through the final symlink handed the
++         * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
++         * so every l*xattr variant behaved exactly like its non-l form. */
++        int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
++                                        hostbuf, sizeof(hostbuf), &hpath,
++                                        NULL);
++        if (rr < 0) return rr;
++    }
+ 
+     int opts = nofollow ? XATTR_NOFOLLOW : 0;
+ 
+@@ -2328,22 +4536,36 @@ int64_t sys_setxattr(guest_t *g, uint64_t path_gva, uint64_t name_gva,
                       uint64_t value_gva, uint64_t size, int flags,
                       int nofollow) {
      char path[4096], name[256];
@@ -24988,7 +25329,32 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *hpath = path;
-@@ -2375,8 +4443,7 @@ int64_t sys_setxattr(guest_t *g, uint64_t path_gva, uint64_t name_gva,
+     const hl_mount_t *mnt = NULL;
+-    /* follow = !nofollow. Resolving through the final symlink handed the
+-     * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
+-     * so every l*xattr variant behaved exactly like its non-l form. */
+-    int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
+-                                    hostbuf, sizeof(hostbuf), &hpath,
+-                                    &mnt);
+-    if (rr < 0) return rr;
++    int proc_gfd = !nofollow ? parse_proc_self_fd_path(path) : -1;
++    if (proc_gfd >= 0) {
++        int prc = resolve_guest_fd_host_path(proc_gfd, hostbuf, sizeof(hostbuf), NULL);
++        if (prc < 0) return prc;
++        hpath = hostbuf;
++    } else {
++        /* follow = !nofollow. Resolving through the final symlink handed the
++         * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
++         * so every l*xattr variant behaved exactly like its non-l form. */
++        int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
++                                        hostbuf, sizeof(hostbuf), &hpath,
++                                        &mnt);
++        if (rr < 0) return rr;
++    }
+     /* setxattr writes; a read-only or virtual mount must refuse it. The
+      * mount was never even requested here, so every RO bind stayed
+      * writable through extended attributes. */
+@@ -2375,58 +4597,63 @@ int64_t sys_setxattr(guest_t *g, uint64_t path_gva, uint64_t name_gva,
  int64_t sys_listxattr(guest_t *g, uint64_t path_gva,
                        uint64_t list_gva, uint64_t size, int nofollow) {
      char path[LINUX_PATH_MAX];
@@ -24998,19 +25364,39 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *hpath = path;
-@@ -2390,32 +4457,24 @@ int64_t sys_listxattr(guest_t *g, uint64_t path_gva,
- 
-     int opts = nofollow ? XATTR_NOFOLLOW : 0;
- 
+-    /* follow = !nofollow. Resolving through the final symlink handed the
+-     * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
+-     * so every l*xattr variant behaved exactly like its non-l form. */
+-    int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
+-                                    hostbuf, sizeof(hostbuf), &hpath,
+-                                    NULL);
+-    if (rr < 0) return rr;
+-
+-    int opts = nofollow ? XATTR_NOFOLLOW : 0;
+-
 -    if (size == 0) {
 -        ssize_t ret = listxattr(hpath, NULL, 0, opts);
 -        return ret < 0 ? linux_errno() : ret;
--    }
--
++    int proc_gfd = !nofollow ? parse_proc_self_fd_path(path) : -1;
++    if (proc_gfd >= 0) {
++        int prc = resolve_guest_fd_host_path(proc_gfd, hostbuf, sizeof(hostbuf), NULL);
++        if (prc < 0) return prc;
++        hpath = hostbuf;
++    } else {
++        /* follow = !nofollow. Resolving through the final symlink handed the
++         * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
++         * so every l*xattr variant behaved exactly like its non-l form. */
++        int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
++                                        hostbuf, sizeof(hostbuf), &hpath,
++                                        NULL);
++        if (rr < 0) return rr;
+     }
+ 
 -    /* Bounce buffer: guest region may span a 2MB block boundary. */
 -    char *buf = malloc(size);
 -    if (!buf) return -LINUX_ENOMEM;
--
++    int opts = nofollow ? XATTR_NOFOLLOW : 0;
+ 
 -    ssize_t ret = listxattr(hpath, buf, size, opts);
 -    if (ret >= 0 && guest_write(g, list_gva, buf, ret) < 0)
 -        ret = -LINUX_EFAULT;
@@ -25042,7 +25428,32 @@ index 80ce88b..ff559fc 100644
  
      char hostbuf[LINUX_PATH_MAX];
      const char *hpath = path;
-@@ -2441,12 +4500,14 @@ int64_t sys_removexattr(guest_t *g, uint64_t path_gva,
+     const hl_mount_t *mnt = NULL;
+-    /* follow = !nofollow. Resolving through the final symlink handed the
+-     * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
+-     * so every l*xattr variant behaved exactly like its non-l form. */
+-    int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
+-                                    hostbuf, sizeof(hostbuf), &hpath,
+-                                    &mnt);
+-    if (rr < 0) return rr;
++    int proc_gfd = !nofollow ? parse_proc_self_fd_path(path) : -1;
++    if (proc_gfd >= 0) {
++        int prc = resolve_guest_fd_host_path(proc_gfd, hostbuf, sizeof(hostbuf), NULL);
++        if (prc < 0) return prc;
++        hpath = hostbuf;
++    } else {
++        /* follow = !nofollow. Resolving through the final symlink handed the
++         * TARGET's host path to a call that then asked for XATTR_NOFOLLOW,
++         * so every l*xattr variant behaved exactly like its non-l form. */
++        int rr = resolve_path_for_op_ex(LINUX_AT_FDCWD, path, 0, !nofollow,
++                                        hostbuf, sizeof(hostbuf), &hpath,
++                                        &mnt);
++        if (rr < 0) return rr;
++    }
+     /* removexattr writes; a read-only or virtual mount must refuse it. The
+      * mount was never even requested here, so every RO bind stayed
+      * writable through extended attributes. */
+@@ -2441,12 +4668,14 @@ int64_t sys_removexattr(guest_t *g, uint64_t path_gva,
  int64_t sys_fgetxattr(guest_t *g, int fd, uint64_t name_gva,
                        uint64_t value_gva, uint64_t size) {
      FS_FD_SCOPE;
@@ -25057,7 +25468,7 @@ index 80ce88b..ff559fc 100644
  
      if (size == 0) {
          ssize_t ret = fgetxattr(host_fd, name, NULL, 0, 0, 0);
-@@ -2469,13 +4530,19 @@ int64_t sys_fgetxattr(guest_t *g, int fd, uint64_t name_gva,
+@@ -2469,13 +4698,19 @@ int64_t sys_fgetxattr(guest_t *g, int fd, uint64_t name_gva,
  int64_t sys_fsetxattr(guest_t *g, int fd, uint64_t name_gva,
                        uint64_t value_gva, uint64_t size, int flags) {
      FS_FD_SCOPE;
@@ -25078,7 +25489,7 @@ index 80ce88b..ff559fc 100644
  
      /* Bounce buffer: guest region may span a 2MB block boundary. */
      char *buf = NULL;
-@@ -2497,36 +4564,23 @@ int64_t sys_fsetxattr(guest_t *g, int fd, uint64_t name_gva,
+@@ -2497,36 +4732,23 @@ int64_t sys_fsetxattr(guest_t *g, int fd, uint64_t name_gva,
  
  int64_t sys_flistxattr(guest_t *g, int fd, uint64_t list_gva, uint64_t size) {
      FS_FD_SCOPE;
@@ -25120,19 +25531,20 @@ index 80ce88b..ff559fc 100644
      int ret = fremovexattr(host_fd, name, 0);
      return ret < 0 ? linux_errno() : 0;
 diff --git a/src/syscall_fs.h b/src/syscall_fs.h
-index 352f6f3..e6891e3 100644
+index 352f6f3..1304743 100644
 --- a/src/syscall_fs.h
 +++ b/src/syscall_fs.h
-@@ -15,6 +15,8 @@
+@@ -15,6 +15,9 @@
  
  /* ---------- Filesystem syscall handlers ---------- */
  
 +int parse_proc_self_fd_path(const char *path);
++int hl_fs_opath_sock_path(int gfd, char *out, size_t out_sz);
 +
  /* stat/fstat family */
  int64_t sys_fstat(guest_t *g, int fd, uint64_t stat_gva);
  int64_t sys_newfstatat(guest_t *g, int dirfd, uint64_t path_gva,
-@@ -29,6 +31,14 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -29,6 +32,14 @@ int64_t sys_statx(guest_t *g, int dirfd, uint64_t path_gva,
   * open (unchanged). Returns a host fd or a negative Linux errno. */
  int hl_fs_open_evtonly(guest_t *g, const char *guest_path);
  
@@ -25147,7 +25559,7 @@ index 352f6f3..e6891e3 100644
  /* Resolve a guest path and open its PARENT beneath the bind root
   * (O_RESOLVE_BENEATH), returning the pinned parent fd (caller closes) and the
   * single leaf component in leaf_out. Race-free beneath-resolution primitive
-@@ -85,6 +95,12 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
+@@ -85,6 +96,12 @@ int64_t sys_fchmodat(guest_t *g, int dirfd, uint64_t path_gva,
  int64_t sys_fchownat(guest_t *g, int dirfd, uint64_t path_gva,
                       uint32_t owner, uint32_t group, int flags);
  int64_t sys_fchown(int fd, uint32_t owner, uint32_t group);
@@ -25160,7 +25572,7 @@ index 352f6f3..e6891e3 100644
  int64_t sys_utimensat(guest_t *g, int dirfd, uint64_t path_gva,
                        uint64_t times_gva, int flags);
  
-@@ -104,5 +120,6 @@ int64_t sys_fsetxattr(guest_t *g, int fd, uint64_t name_gva,
+@@ -104,5 +121,6 @@ int64_t sys_fsetxattr(guest_t *g, int fd, uint64_t name_gva,
                        uint64_t value_gva, uint64_t size, int flags);
  int64_t sys_flistxattr(guest_t *g, int fd, uint64_t list_gva, uint64_t size);
  int64_t sys_fremovexattr(guest_t *g, int fd, uint64_t name_gva);
@@ -26664,7 +27076,7 @@ index fedc298..e8d2554 100644
  const char *hl_vdir_path(const void *vdir);
  
 diff --git a/src/syscall_io.c b/src/syscall_io.c
-index b2c21ae..cae7c87 100644
+index b2c21ae..59e1381 100644
 --- a/src/syscall_io.c
 +++ b/src/syscall_io.c
 @@ -1,5 +1,7 @@
@@ -26771,7 +27183,7 @@ index b2c21ae..cae7c87 100644
  
      /* Linux: write(fd, NULL, 0) returns 0, not EFAULT */
      if (count == 0) {
-@@ -345,6 +389,28 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -345,6 +389,32 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
      if (!buf) return -LINUX_EFAULT;
      if (count > avail) count = avail;
  
@@ -26785,10 +27197,14 @@ index b2c21ae..cae7c87 100644
 +        if (cap > 0 && cap < 65536U) {
 +            uint32_t buf_used = atomic_load(&ps->buffered);
 +            if (buf_used >= cap) {
-+                int fl = fcntl(host_fd, F_GETFL);
-+                if (fl >= 0 && (fl & O_NONBLOCK)) {
-+                    atomic_store(&ps->write_blocked, 1);
-+                    return -LINUX_EAGAIN;
++                struct pollfd bp = { .fd = host_fd, .events = POLLOUT };
++                int broken = (poll(&bp, 1, 0) > 0 && (bp.revents & (POLLERR | POLLHUP)));
++                if (!broken) {
++                    int fl = fcntl(host_fd, F_GETFL);
++                    if (fl >= 0 && (fl & O_NONBLOCK)) {
++                        atomic_store(&ps->write_blocked, 1);
++                        return -LINUX_EAGAIN;
++                    }
 +                }
 +            } else if (count > (uint64_t)(cap - buf_used)) {
 +                count = (uint64_t)(cap - buf_used);
@@ -26800,7 +27216,7 @@ index b2c21ae..cae7c87 100644
      struct iovec record_iov[HL_GUEST_IOV_MAX]; int record_count = 0;
      if (record_socket && hl_guest_iov_append(g, buf_gva, original_count,
                                              record_iov, &record_count, 0) < 0) return linux_errno();
-@@ -365,6 +431,11 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -365,6 +435,11 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
          errno = saved_errno;
          return linux_errno();
      }
@@ -26812,7 +27228,7 @@ index b2c21ae..cae7c87 100644
      return ret;
  }
  
-@@ -372,6 +443,7 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -372,6 +447,7 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
      HL_WC_ACCESS_SCOPE;
      hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
      if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
@@ -26820,7 +27236,7 @@ index b2c21ae..cae7c87 100644
      int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
  
      if (!record_socket && fd >= 0 && fd < FD_TABLE_SIZE) {
-@@ -413,6 +485,58 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -413,6 +489,58 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
      if (!buf) return -LINUX_EFAULT;
      if (count > avail) count = avail;
  
@@ -26879,7 +27295,7 @@ index b2c21ae..cae7c87 100644
      struct iovec record_iov[HL_GUEST_IOV_MAX]; int record_count = 0;
      if (record_socket && hl_guest_iov_append(g, buf_gva, original_count,
                                              record_iov, &record_count, 1) < 0) return linux_errno();
-@@ -427,14 +551,26 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
+@@ -427,14 +555,26 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count) {
      } else {
          ret = read(host_fd, buf, count);
      }
@@ -26906,7 +27322,7 @@ index b2c21ae..cae7c87 100644
      int host_fd = native_ref.host_fd;
  
      /* Linux: pread(fd, NULL, 0, off) returns 0, not EFAULT */
-@@ -467,10 +603,13 @@ int64_t sys_pread64(guest_t *g, int fd, uint64_t buf_gva,
+@@ -467,10 +607,13 @@ int64_t sys_pread64(guest_t *g, int fd, uint64_t buf_gva,
  
  int64_t sys_pwrite64(guest_t *g, int fd, uint64_t buf_gva,
                       uint64_t count, int64_t offset) {
@@ -26923,7 +27339,7 @@ index b2c21ae..cae7c87 100644
  
      /* Linux: pwrite(fd, NULL, 0, off) returns 0, not EFAULT */
      if (count == 0) return 0;
-@@ -525,12 +664,28 @@ static int64_t build_host_iov(guest_t *g, uint64_t iov_gva, int iovcnt,
+@@ -525,12 +668,28 @@ static int64_t build_host_iov(guest_t *g, uint64_t iov_gva, int iovcnt,
                                 struct iovec *host_iov, int *host_count, int write) {
      linux_iovec_t guest_iov[1024];
      if (iovcnt < 0 || iovcnt > 1024) return -LINUX_EINVAL;
@@ -26956,7 +27372,7 @@ index b2c21ae..cae7c87 100644
      return 0;
  }
  
-@@ -538,12 +693,19 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+@@ -538,12 +697,19 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
      HL_WC_ACCESS_SCOPE;
      hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
      if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
@@ -26977,7 +27393,12 @@ index b2c21ae..cae7c87 100644
              if (ref.of && ref.of->ops && ref.of->ops->read) {
                  int64_t total = 0;
                  for (int i = 0; i < iovcnt; i++) {
-@@ -598,26 +760,88 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+@@ -595,29 +761,93 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+     if (err < 0) return err;
+ 
+     ssize_t ret = record_socket ? hl_wc_seqpacket_io(io_ref.of, host_fd, host_iov, host_count, 0) : readv(host_fd, host_iov, host_count);
++    if (ret > 0)
++        pipe_note_read_bytes(io_ref.of, ret);
      return ret < 0 ? linux_errno() : ret;
  }
  
@@ -27074,7 +27495,7 @@ index b2c21ae..cae7c87 100644
      /* Descriptor-backed fds must go through their write op, exactly as
       * sys_write does. writev() previously fell through to the host fd,
       * which for /dev/dsp is a dup() of the audio producer socketpair — so
-@@ -627,25 +851,24 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+@@ -627,25 +857,24 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
      if (!record_socket) {
          hl_fd_ref_t ref;
          if (hl_fd_get(fd, &ref) == 0) {
@@ -27109,7 +27530,7 @@ index b2c21ae..cae7c87 100644
                  }
                  hl_fd_put(&ref);
                  return total;
-@@ -654,16 +877,28 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+@@ -654,16 +883,28 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
          }
      }
  
@@ -27146,7 +27567,20 @@ index b2c21ae..cae7c87 100644
  
      ssize_t ret = record_socket ? hl_wc_seqpacket_io(io_ref.of, host_fd, host_iov, host_count, 1) : hl_wc_writev(host_fd, host_iov, host_count);
      if (ret < 0) {
-@@ -680,13 +915,17 @@ int64_t sys_preadv(guest_t *g, int fd, uint64_t iov_gva,
+@@ -672,6 +913,12 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt) {
+         errno = saved_errno;
+         return linux_errno();
+     }
++    if (!record_socket && io_ref.of && io_ref.of->kind == FD_PIPE &&
++        io_ref.of->pipe_shared && ret > 0) {
++        atomic_fetch_add(&io_ref.of->pipe_shared->buffered, (uint32_t)ret);
++        if (io_ref.of->pipe_shared->pipe_id)
++            pipe_epexcl_bump_write(io_ref.of->pipe_shared->pipe_id);
++    }
+     return ret;
+ }
+ 
+@@ -680,13 +927,17 @@ int64_t sys_preadv(guest_t *g, int fd, uint64_t iov_gva,
      HL_WC_ACCESS_SCOPE;
      hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
      if (hl_fd_get_pinned(fd, &native_ref) < 0) return -LINUX_EBADF;
@@ -27165,7 +27599,7 @@ index b2c21ae..cae7c87 100644
  
      ssize_t ret = preadv(host_fd, host_iov, host_count, offset);
      return ret < 0 ? linux_errno() : ret;
-@@ -695,15 +934,18 @@ int64_t sys_preadv(guest_t *g, int fd, uint64_t iov_gva,
+@@ -695,15 +946,18 @@ int64_t sys_preadv(guest_t *g, int fd, uint64_t iov_gva,
  int64_t sys_pwritev(guest_t *g, int fd, uint64_t iov_gva,
                      int iovcnt, int64_t offset) {
      HL_WC_ACCESS_SCOPE;
@@ -27188,7 +27622,7 @@ index b2c21ae..cae7c87 100644
  
      ssize_t ret = hl_wc_pwritev(host_fd, host_iov, host_count, offset);
      if (ret < 0) {
-@@ -717,11 +959,9 @@ int64_t sys_pwritev(guest_t *g, int fd, uint64_t iov_gva,
+@@ -717,11 +971,9 @@ int64_t sys_pwritev(guest_t *g, int fd, uint64_t iov_gva,
  
  int64_t sys_preadv2(guest_t *g, int fd, uint64_t iov_gva,
                      int iovcnt, int64_t offset, int flags) {
@@ -27203,7 +27637,7 @@ index b2c21ae..cae7c87 100644
      if (offset == -1)
          return sys_readv(g, fd, iov_gva, iovcnt);
      return sys_preadv(g, fd, iov_gva, iovcnt, offset);
-@@ -729,7 +969,8 @@ int64_t sys_preadv2(guest_t *g, int fd, uint64_t iov_gva,
+@@ -729,7 +981,8 @@ int64_t sys_preadv2(guest_t *g, int fd, uint64_t iov_gva,
  
  int64_t sys_pwritev2(guest_t *g, int fd, uint64_t iov_gva,
                       int iovcnt, int64_t offset, int flags) {
@@ -27213,7 +27647,7 @@ index b2c21ae..cae7c87 100644
      if (offset == -1)
          return sys_writev(g, fd, iov_gva, iovcnt);
      return sys_pwritev(g, fd, iov_gva, iovcnt, offset);
-@@ -1325,6 +1566,7 @@ int rosettad_is_socket(int host_fd) {
+@@ -1325,6 +1578,7 @@ int rosettad_is_socket(int host_fd) {
  int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
      hl_fd_ref_t io_ref __attribute__((cleanup(hl_fd_put))) = {0};
      if (hl_fd_get_pinned(fd, &io_ref) < 0) return -LINUX_EBADF;
@@ -27221,7 +27655,7 @@ index b2c21ae..cae7c87 100644
      int record_socket = hl_wc_socket_seqpacket_of(io_ref.of);
  
      /* FIONBIO is safe on the actual token socket. Raw FIONREAD and other
-@@ -1430,6 +1672,113 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+@@ -1430,6 +1684,113 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
          return 0;
      }
  
@@ -27335,7 +27769,7 @@ index b2c21ae..cae7c87 100644
      case LINUX_TCGETS: {
          /* Get terminal attributes.
           * Linux and macOS use different c_cc index assignments for control
-@@ -1480,6 +1829,9 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+@@ -1480,6 +1841,9 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
          return 0;
      }
  
@@ -27345,7 +27779,7 @@ index b2c21ae..cae7c87 100644
      case LINUX_TCSETS:
      case LINUX_TCSETSW:
      case LINUX_TCSETSF: {
-@@ -1521,31 +1873,58 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+@@ -1521,31 +1885,58 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
          }
          cfsetispeed(&t, lt.c_ispeed);
          cfsetospeed(&t, lt.c_ospeed);
@@ -27410,7 +27844,7 @@ index b2c21ae..cae7c87 100644
          return 0;
      }
  
-@@ -1556,15 +1935,94 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+@@ -1556,15 +1947,94 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
  
      case LINUX_FIONREAD: {
          /* Get bytes available for reading */
@@ -27505,7 +27939,7 @@ index b2c21ae..cae7c87 100644
      case LINUX_TIOCGSID: {
          /* Get session ID — return our PID (single-process model) */
          int32_t val = (int32_t)proc_get_pid();
-@@ -1574,6 +2032,8 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+@@ -1574,6 +2044,8 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
      }
  
      default:
@@ -27514,7 +27948,7 @@ index b2c21ae..cae7c87 100644
          return -LINUX_ENOTTY;
      }
  }
-@@ -1582,27 +2042,72 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
+@@ -1582,27 +2054,72 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg) {
  
  int64_t sys_fallocate(int fd, int mode, int64_t offset, int64_t len) {
      hl_fd_ref_t native_ref __attribute__((cleanup(hl_fd_put))) = {0};
@@ -27600,7 +28034,7 @@ index b2c21ae..cae7c87 100644
  }
  
  int64_t sys_sendfile(guest_t *g, int out_fd, int in_fd,
-@@ -1612,11 +2117,7 @@ int64_t sys_sendfile(guest_t *g, int out_fd, int in_fd,
+@@ -1612,11 +2129,7 @@ int64_t sys_sendfile(guest_t *g, int out_fd, int in_fd,
      if (hl_fd_get_pinned(in_fd, &input_ref) < 0 || hl_fd_get_pinned(out_fd, &output_ref) < 0) return -LINUX_EBADF;
      if (hl_wc_socket_seqpacket_of(input_ref.of) || hl_wc_socket_seqpacket_of(output_ref.of)) return -LINUX_EOPNOTSUPP;
  
@@ -27613,7 +28047,12 @@ index b2c21ae..cae7c87 100644
      int host_in = input_ref.host_fd;
      if (host_out < 0 || host_in < 0) return -LINUX_EBADF;
  
-@@ -1680,11 +2181,7 @@ int64_t sys_copy_file_range(guest_t *g, int fd_in, uint64_t off_in_gva,
+@@ -1676,15 +2189,12 @@ int64_t sys_copy_file_range(guest_t *g, int fd_in, uint64_t off_in_gva,
+     hl_fd_ref_t input_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     hl_fd_ref_t output_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     if (hl_fd_get_pinned(fd_in, &input_ref) < 0 || hl_fd_get_pinned(fd_out, &output_ref) < 0) return -LINUX_EBADF;
++    if (hl_fd_is_opath(fd_in, &input_ref) || hl_fd_is_opath(fd_out, &output_ref)) return -LINUX_EBADF;
+     if (hl_wc_socket_seqpacket_of(input_ref.of) || hl_wc_socket_seqpacket_of(output_ref.of)) return -LINUX_EOPNOTSUPP;
  
      (void)flags;
      int host_in = input_ref.host_fd;
@@ -27626,7 +28065,12 @@ index b2c21ae..cae7c87 100644
      if (host_in < 0 || host_out < 0) return -LINUX_EBADF;
  
      /* Read optional offsets from guest memory */
-@@ -1762,11 +2259,7 @@ int64_t sys_splice(guest_t *g, int fd_in, uint64_t off_in_gva,
+@@ -1758,15 +2268,12 @@ int64_t sys_splice(guest_t *g, int fd_in, uint64_t off_in_gva,
+     hl_fd_ref_t input_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     hl_fd_ref_t output_ref __attribute__((cleanup(hl_fd_put))) = {0};
+     if (hl_fd_get_pinned(fd_in, &input_ref) < 0 || hl_fd_get_pinned(fd_out, &output_ref) < 0) return -LINUX_EBADF;
++    if (hl_fd_is_opath(fd_in, &input_ref) || hl_fd_is_opath(fd_out, &output_ref)) return -LINUX_EBADF;
+     if (hl_wc_socket_seqpacket_of(input_ref.of) || hl_wc_socket_seqpacket_of(output_ref.of)) return -LINUX_EOPNOTSUPP;
  
      (void)flags;
      int host_in = input_ref.host_fd;
@@ -27639,7 +28083,43 @@ index b2c21ae..cae7c87 100644
      if (host_in < 0 || host_out < 0) return -LINUX_EBADF;
  
      /* Handle offsets */
-@@ -1840,11 +2333,8 @@ int64_t sys_vmsplice(guest_t *g, int fd, uint64_t iov_gva,
+@@ -1788,12 +2295,16 @@ int64_t sys_splice(guest_t *g, int fd_in, uint64_t off_in_gva,
+     size_t total = 0;
+     int saved_errno = 0;  /* Preserve errno across guest_write */
+     int rw_error = 0;     /* Track whether read or write failed */
++    int in_is_pipe = (input_ref.kind == FD_PIPE);
++    int out_is_pipe = (output_ref.kind == FD_PIPE);
+     while (total < len) {
+         size_t n = (len - total) > chunk ? chunk : (len - total);
+         ssize_t r = (off_in >= 0) ? pread(host_in, buf, n, off_in)
+                                   : read(host_in, buf, n);
+         if (r < 0) { rw_error = 1; saved_errno = errno; break; }
+         if (r == 0) break;  /* EOF */
++        if (in_is_pipe)
++            pipe_note_read_bytes(input_ref.of, r);
+         if (off_in >= 0) off_in += r;
+ 
+         size_t written = 0;
+@@ -1807,10 +2318,18 @@ int64_t sys_splice(guest_t *g, int fd_in, uint64_t off_in_gva,
+                 total += written;  /* Account for partial bytes written */
+                 goto done;
+             }
++            if (out_is_pipe && output_ref.of && output_ref.of->pipe_shared) {
++                atomic_fetch_add(&output_ref.of->pipe_shared->buffered, (uint32_t)w);
++                if (output_ref.of->pipe_shared->pipe_id)
++                    pipe_epexcl_bump_write(output_ref.of->pipe_shared->pipe_id);
++            }
+             written += w;
+             if (off_out >= 0) off_out += w;
+         }
+         total += r;
++        /* Linux splice(2) with a pipe returns as soon as any bytes have been
++         * moved rather than blocking for another read on an open pipe. */
++        if (in_is_pipe || out_is_pipe) break;
+     }
+ 
+ done:
+@@ -1840,11 +2359,8 @@ int64_t sys_vmsplice(guest_t *g, int fd, uint64_t iov_gva,
      if (hl_wc_socket_seqpacket_of(pipe_ref.of)) return -LINUX_EOPNOTSUPP;
  
      (void)flags;
@@ -32082,7 +32562,7 @@ index a5fdda0..35a4b5a 100644
  
  #endif /* SYSCALL_POLL_H */
 diff --git a/src/syscall_proc.c b/src/syscall_proc.c
-index 4026f9f..21d9739 100644
+index 4026f9f..2783ec6 100644
 --- a/src/syscall_proc.c
 +++ b/src/syscall_proc.c
 @@ -13,6 +13,8 @@
@@ -32918,7 +33398,7 @@ index 4026f9f..21d9739 100644
      }
      return p->exit_status;
  }
-@@ -651,21 +1324,94 @@ static void *proc_child_watch(void *unused) {
+@@ -651,21 +1324,101 @@ static void *proc_child_watch(void *unused) {
      (void)unused;
      for (;;) {
          child_notice notices[PROC_TABLE_SIZE];
@@ -33001,9 +33481,16 @@ index 4026f9f..21d9739 100644
 +                nchg++;
 +            }
 +            int reg_n = kevent(kq, changes, nchg, evs, nchg, NULL);
++            int already_dead = 0;
 +            if (reg_n != nchg) retry = 1;
-+            for (int i = 0; i < reg_n; i++)
-+                if ((evs[i].flags & EV_ERROR) && evs[i].data != 0) retry = 1;
++            for (int i = 0; i < reg_n; i++) {
++                if ((evs[i].flags & EV_ERROR) && evs[i].data != 0) {
++                    retry = 1;
++                    if (evs[i].filter == EVFILT_PROC && evs[i].data == ESRCH)
++                        already_dead = 1;
++                }
++            }
++            if (already_dead) continue;
 +            /* NOTE_EXIT and the registration/subreaper EVFILT_USER trigger
 +             * are sufficient unless a watch failed or raced an exit. */
 +            struct kevent out[16];
@@ -33014,7 +33501,7 @@ index 4026f9f..21d9739 100644
          pthread_mutex_lock(&pid_lock);
          struct timespec deadline;
          clock_gettime(CLOCK_REALTIME,&deadline);
-@@ -717,11 +1463,66 @@ static int64_t proc_wait_result(guest_t *g,int64_t gpid,int status,
+@@ -717,11 +1470,66 @@ static int64_t proc_wait_result(guest_t *g,int64_t gpid,int status,
      /* Terminal child notification is published by the exit observer, even
       * when the guest has not called a wait syscall. Keep legacy stop events. */
      if (!WIFEXITED(status) && !WIFSIGNALED(status)) signal_queue(LINUX_SIGCHLD);
@@ -33081,7 +33568,7 @@ index 4026f9f..21d9739 100644
      if (current_thread) {
          int status=0;
          int64_t tid=thread_ptrace_wait(current_thread->guest_tid,pid,&status,options);
-@@ -732,15 +1533,16 @@ int64_t sys_wait4(guest_t *g,int pid,uint64_t status_gva,int options,uint64_t ru
+@@ -732,15 +1540,16 @@ int64_t sys_wait4(guest_t *g,int pid,uint64_t status_gva,int options,uint64_t ru
      if (options & 8) mac_options|=WCONTINUED;
      pthread_mutex_lock(&pid_lock);
      for (;;) {
@@ -33100,7 +33587,7 @@ index 4026f9f..21d9739 100644
              else {
                  /* WNOHANG prevents blocking while serializing native reaping.
                   * A child PID cannot be reused/registered between reap and claim. */
-@@ -761,17 +1563,10 @@ int64_t sys_wait4(guest_t *g,int pid,uint64_t status_gva,int options,uint64_t ru
+@@ -761,17 +1570,10 @@ int64_t sys_wait4(guest_t *g,int pid,uint64_t status_gva,int options,uint64_t ru
          }
          if (!found) { pthread_mutex_unlock(&pid_lock); return -LINUX_ECHILD; }
          if (options & 1) { pthread_mutex_unlock(&pid_lock); return 0; }
@@ -33122,7 +33609,7 @@ index 4026f9f..21d9739 100644
      }
  }
  
-@@ -787,32 +1582,74 @@ int64_t sys_wait4(guest_t *g,int pid,uint64_t status_gva,int options,uint64_t ru
+@@ -787,32 +1589,74 @@ int64_t sys_wait4(guest_t *g,int pid,uint64_t status_gva,int options,uint64_t ru
  #define SIGINFO_OFF_STATUS    24   /* int32_t si_status */
  
  /* si_code values for SIGCHLD */
@@ -33209,7 +33696,7 @@ index 4026f9f..21d9739 100644
      default:     return -LINUX_EINVAL;
      }
  
-@@ -822,59 +1659,92 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
+@@ -822,59 +1666,92 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
       * caller requested blocking. */
      pthread_mutex_lock(&pid_lock);
      for (;;) {
@@ -33332,7 +33819,7 @@ index 4026f9f..21d9739 100644
              }
              pthread_mutex_unlock(&pid_lock);
              if (infop_gva && guest_write(g,infop_gva,si,sizeof(si))<0) return -LINUX_EFAULT;
-@@ -897,20 +1767,10 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
+@@ -897,20 +1774,10 @@ int64_t sys_waitid(guest_t *g, int idtype, int64_t id,
              return 0;
          }
  
@@ -33356,7 +33843,7 @@ index 4026f9f..21d9739 100644
      }
  }
  
-@@ -982,6 +1842,7 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -982,6 +1849,7 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
      uint64_t dc_fault_addr = 0;
      int deferred_signal_irq = 0;
      int iter = 0;
@@ -33364,7 +33851,7 @@ index 4026f9f..21d9739 100644
      /* The watchdog is now OPT-IN and covers the main vCPU only: it fires when
       * the guest runs `timeout_sec` seconds without a VM exit (a coarse hang
       * detector). It is OFF by default (timeout_sec == 0) because it killed
-@@ -1004,6 +1865,15 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1004,6 +1872,15 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
  
      while (running) {
          thread_guest_enter();
@@ -33380,7 +33867,7 @@ index 4026f9f..21d9739 100644
          if (thread_seccomp_terminated()) { exit_code=128+LINUX_SIGSYS; break; }
          /* Check if another thread called exit_group */
          if ((atomic_load(&exit_group_requested) || thread_seccomp_terminated())) {
-@@ -1079,6 +1949,9 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1079,6 +1956,9 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
              break;
          }
  
@@ -33390,7 +33877,7 @@ index 4026f9f..21d9739 100644
          if (vexit->reason == HV_EXIT_REASON_EXCEPTION) {
              uint32_t ec = (vexit->exception.syndrome >> 26) & 0x3F;
  
-@@ -1123,6 +1996,15 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1123,6 +2003,15 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                      }
  
                      int ret = syscall_dispatch(vcpu, g, &exit_code, verbose);
@@ -33406,7 +33893,7 @@ index 4026f9f..21d9739 100644
                      if (ret == 1)
                          running = 0;
                      /* ret == SYSCALL_EXEC_HAPPENED: exec replaced the process,
-@@ -1148,8 +2030,8 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1148,8 +2037,8 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                      }
  
                      /* Deliver pending signals after each syscall */
@@ -33417,7 +33904,7 @@ index 4026f9f..21d9739 100644
                          if (sig_ret < 0)
                              running = 0; /* Default TERM/CORE disposition */
                      }
-@@ -1432,11 +2314,22 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1432,11 +2321,22 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                                      prefix, sr, ur);
                      } else {
                          pthread_mutex_lock(&mmap_lock);
@@ -33444,7 +33931,7 @@ index 4026f9f..21d9739 100644
                              hv_vcpu_set_reg(vcpu, HV_REG_X0, 1);
                              break;
                          }
-@@ -1566,6 +2459,8 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1566,6 +2466,8 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                          /* Instruction or data abort → SIGSEGV */
                          uint32_t fsc = (uint32_t)(esr & 0x3F);
                          uint32_t fsc_type = (fsc >> 2) & 0xF;
@@ -33453,7 +33940,7 @@ index 4026f9f..21d9739 100644
                          signum = LINUX_SIGSEGV;
                          si_code = (fsc_type == 0x03)
                              ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR;
-@@ -1585,13 +2480,14 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1585,13 +2487,14 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                              const char *code_name =
                                  (si_code == LINUX_SEGV_MAPERR) ? "MAPERR"
                                                                 : "ACCERR";
@@ -33469,7 +33956,7 @@ index 4026f9f..21d9739 100644
                              hv_vcpu_get_reg(vcpu, HV_REG_X18, &x18);
                              hv_vcpu_get_reg(vcpu, HV_REG_X21, &x21);
                              hv_vcpu_get_reg(vcpu, HV_REG_X24, &x24);
-@@ -1601,21 +2497,26 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1601,21 +2504,26 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                                                  &tpidr);
                              hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_SP_EL0, &sp);
                              fprintf(stderr, "%s: EL0 %s fault at 0x%llx "
@@ -33499,7 +33986,7 @@ index 4026f9f..21d9739 100644
                                      (unsigned long long)x18,
                                      (unsigned long long)x21,
                                      (unsigned long long)x24,
-@@ -1643,9 +2544,14 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -1643,9 +2551,14 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
                                      (unsigned long long)esr, fault_ec);
                      }
  
@@ -33517,7 +34004,7 @@ index 4026f9f..21d9739 100644
                      if (verbose)
                          fprintf(stderr, "%s: signal %d deliver returned %d\n",
                                  prefix, signum, sig_ret);
-@@ -2031,6 +2937,62 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
+@@ -2031,6 +2944,62 @@ int vcpu_run_loop(hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit,
               * mask the vtimer and continue. Without this, a pending vtimer
               * would cause an "unexpected exit reason" crash. */
              hv_vcpu_set_vtimer_mask(vcpu, true);

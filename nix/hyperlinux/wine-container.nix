@@ -685,30 +685,200 @@ let
       #!${native.bashNonInteractive}/bin/bash
       set -euo pipefail
       T=$(mktemp -d /tmp/hl-wine-test.XXXXXXXX)
+      T_real=$(cd "$T" && pwd -P)
       mkdir -p "$T"/{home,run,prefix,keys}
       chmod 700 "$T/run"
+      uid=$(id -u)
+      self_pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d '[:space:]' || true)
+      wine_srv_dir=""
+      wine_srv_dir_real=""
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        read -r prefix_dev prefix_ino < <(/usr/bin/stat -f '%d %i' "$T_real/prefix" 2>/dev/null || true)
+        if [[ -n "''${prefix_dev:-}" && -n "''${prefix_ino:-}" ]]; then
+          maj=$(( (prefix_dev >> 24) & 0xff ))
+          min=$(( prefix_dev & 0xffffff ))
+          linux_dev=$(( (min & 0xff) | (maj << 8) | ((min & ~0xff) << 12) ))
+          wine_srv_dir=$(printf '/tmp/.wine-%s/server-%x-%x' "$uid" "$linux_dev" "$prefix_ino")
+          wine_srv_dir_real="/private$wine_srv_dir"
+        fi
+      else
+        read -r prefix_dev prefix_ino < <(stat -c '%d %i' "$T_real/prefix" 2>/dev/null || true)
+        if [[ -n "''${prefix_dev:-}" && -n "''${prefix_ino:-}" ]]; then
+          wine_srv_dir=$(printf '/tmp/.wine-%s/server-%x-%x' "$uid" "$prefix_dev" "$prefix_ino")
+          wine_srv_dir_real="$wine_srv_dir"
+        fi
+      fi
+      lsof_bin=""
+      for candidate in /usr/sbin/lsof /usr/bin/lsof; do
+        if [[ -x "$candidate" ]]; then
+          lsof_bin="$candidate"
+          break
+        fi
+      done
+      if [[ -z "$lsof_bin" ]]; then
+        lsof_bin=$(command -v lsof 2>/dev/null || true)
+      fi
       broker=
       comp=
+      cleaned=0
+      wine_pgids=()
+
+      collect_test_pids() {
+        local pid pgid state srv_dir tracked
+        local self_pid=$$
+        local cur_pid="''${BASHPID:-$$}"
+        {
+          # Every run_wine invocation executes with host cwd=$T_real/home, and
+          # hl never calls host chdir() for Linux guests, so even argv-renamed
+          # and setsid-detached Wine daemons (services.exe / wine-preloader /
+          # wineserver) keep cwd=$T_real/home and/or open files under $T_real.
+          if [[ -n "$lsof_bin" ]]; then
+            [[ -d "$T_real/home" ]] && "$lsof_bin" -nP -t "$T_real/home" 2>/dev/null || true
+            [[ -d "$T_real" ]] && "$lsof_bin" -nP -t +D "$T_real" 2>/dev/null || true
+            for srv_dir in "$wine_srv_dir_real" "$wine_srv_dir"; do
+              if [[ -n "$srv_dir" && -d "$srv_dir" ]]; then
+                "$lsof_bin" -nP -t +D "$srv_dir" 2>/dev/null || true
+                break
+              fi
+            done
+          fi
+          # Match any live process still in a test-private run_wine process group.
+          if (( ''${#wine_pgids[@]} )); then
+            while read -r pid pgid state; do
+              [[ -n "$pid" && -n "$pgid" ]] || continue
+              [[ "$state" == Z* ]] && continue
+              for tracked in "''${wine_pgids[@]}"; do
+                if [[ "$pgid" == "$tracked" ]]; then
+                  printf '%s\n' "$pid"
+                  break
+                fi
+              done
+            done < <(ps -axo pid=,pgid=,state= 2>/dev/null || true)
+          fi
+          # Match any process whose command line still references this test's $T.
+          pgrep -f "$T/" 2>/dev/null || true
+          if [[ "$T_real" != "$T" ]]; then
+            pgrep -f "$T_real/" 2>/dev/null || true
+          fi
+        } | while IFS= read -r pid; do
+          case "$pid" in
+            ""|*[!0-9]*|0|1) continue ;;
+          esac
+          if [[ "$pid" == "$self_pid" || "$pid" == "$cur_pid" ]]; then
+            continue
+          fi
+          printf '%s\n' "$pid"
+        done | sort -u
+      }
+
+      run_wine() {
+        local pid child_pgid rc=0
+        set -m
+        (
+          cd "$T_real/home"
+          exec ${wineRunner}/bin/wc-hl-wine-runner "$T/run" "$@"
+        ) &
+        pid=$!
+        set +m
+        child_pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)
+        if [[ -n "$child_pgid" ]]; then
+          if [[ "$child_pgid" != "$self_pgid" ]]; then
+            wine_pgids+=("$child_pgid")
+          fi
+        elif [[ "$pid" != "$self_pgid" ]]; then
+          wine_pgids+=("$pid")
+        fi
+        wait "$pid" || rc=$?
+        return "$rc"
+      }
+
       cleanup() {
         local status=$?
+        (( cleaned )) && exit "$status"
+        cleaned=1
         set +e
         trap - EXIT INT TERM
-        HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=10 \
-          WAYLAND_DISPLAY=__disabled__ \
-          ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wineserver -k </dev/null >/dev/null 2>&1 || true
+        local pgid p pid srv_dir alive still_alive
+        local -a leftovers=()
+
+        # 1. Gracefully stop wineserver for this test's isolated WINEPREFIX and wait
+        #    for it to finish tearing down Wine background services (services.exe, etc.).
+        if [[ -d "$T/prefix" && -d "$T/run" ]]; then
+          if HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=5 \
+               WAYLAND_DISPLAY=__disabled__ \
+               ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wineserver -k </dev/null >/dev/null 2>&1; then
+            HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=5 \
+              WAYLAND_DISPLAY=__disabled__ \
+              ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wineserver -w </dev/null >/dev/null 2>&1 || \
+            HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=5 \
+              WAYLAND_DISPLAY=__disabled__ \
+              ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wineserver -k9 </dev/null >/dev/null 2>&1 || true
+          fi
+        fi
+
+        # 2. Terminate tracked process groups, fixture daemons, and any remaining
+        #    orphaned Wine/hl processes (such as detached services.exe / wine-preloader)
+        #    belonging strictly to this test's temporary $T.
+        if (( ''${#wine_pgids[@]} )); then
+          for pgid in "''${wine_pgids[@]}"; do
+            [[ -n "$pgid" && "$pgid" != "$self_pgid" ]] && kill -TERM -- "-$pgid" 2>/dev/null || true
+          done
+        fi
         for p in "$comp" "$broker"; do
           [[ -n "$p" ]] && kill -TERM "$p" 2>/dev/null || true
         done
+        while IFS= read -r pid; do
+          [[ -n "$pid" ]] && leftovers+=("$pid")
+        done < <(collect_test_pids)
+        if (( ''${#leftovers[@]} )); then
+          kill -TERM -- "''${leftovers[@]}" 2>/dev/null || true
+        fi
+
         for _ in $(seq 1 20); do
           alive=0
           for p in "$comp" "$broker"; do
             [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null && alive=1
           done
+          leftovers=()
+          while IFS= read -r pid; do
+            [[ -n "$pid" ]] && leftovers+=("$pid")
+          done < <(collect_test_pids)
+          if (( ''${#leftovers[@]} )); then
+            alive=1
+            kill -TERM -- "''${leftovers[@]}" 2>/dev/null || true
+          fi
           (( alive == 0 )) && break
-          sleep 0.05
+          sleep 0.1
         done
+
+        # 3. Force-kill any stragglers that ignored SIGTERM (e.g. wedged wine-preloader
+        #    or services.exe) and re-verify until zero processes for $T remain.
+        for _ in $(seq 1 5); do
+          still_alive=0
+          if (( ''${#wine_pgids[@]} )); then
+            for pgid in "''${wine_pgids[@]}"; do
+              [[ -n "$pgid" && "$pgid" != "$self_pgid" ]] && kill -KILL -- "-$pgid" 2>/dev/null || true
+            done
+          fi
+          for p in "$comp" "$broker"; do
+            if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+              kill -KILL "$p" 2>/dev/null || true
+              still_alive=1
+            fi
+          done
+          leftovers=()
+          while IFS= read -r pid; do
+            [[ -n "$pid" ]] && leftovers+=("$pid")
+          done < <(collect_test_pids)
+          if (( ''${#leftovers[@]} )); then
+            kill -KILL -- "''${leftovers[@]}" 2>/dev/null || true
+            still_alive=1
+          fi
+          (( still_alive == 0 )) && break
+          sleep 0.1
+        done
+
         for p in "$comp" "$broker"; do
-          [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
           [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
         done
         if [[ "$status" -ne 0 ]]; then
@@ -719,6 +889,11 @@ let
             fi
           done
         fi
+        for srv_dir in "$wine_srv_dir_real" "$wine_srv_dir"; do
+          if [[ -n "$srv_dir" && "$srv_dir" == */.wine-*/server-* && -d "$srv_dir" ]]; then
+            find "$srv_dir" -delete 2>/dev/null || true
+          fi
+        done
         rm -rf -- "$T"
         exit "$status"
       }
@@ -754,11 +929,11 @@ let
       ''}
 
       export HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=60 WAYLAND_DISPLAY=__disabled__
-      ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine --version </dev/null >"$T/version.out"
+      run_wine ${winePkg}/bin/wine --version </dev/null >"$T/version.out"
       ver=$(tr -d '\r' <"$T/version.out")
       echo "Wine version: $ver"
       grep -q 'wine-11' <<<"$ver"
-      ${wineRunner}/bin/wc-hl-wine-runner "$T/run" ${winePkg}/bin/wine cmd /c ver </dev/null >"$T/ver.out" 2>"$T/ver.err"
+      run_wine ${winePkg}/bin/wine cmd /c ver </dev/null >"$T/ver.out" 2>"$T/ver.err"
       out=$(tr -d '\r' <"$T/ver.out")
       echo "cmd /c ver: $out"
       grep -qi 'Microsoft Windows' <<<"$out"
@@ -770,7 +945,7 @@ let
         local stdout_log="$T/probe-$arch.out"
         local stderr_log="$T/probe-$arch.err"
         local rc=0
-        ${wineRunner}/bin/wc-hl-wine-runner "$T/run" \
+        run_wine \
           ${winePkg}/bin/wine "$exe" --auto-exit-ms 500 \
           </dev/null >"$stdout_log" 2>"$stderr_log" || rc=$?
         local clean_out
