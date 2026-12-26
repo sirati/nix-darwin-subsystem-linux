@@ -9,15 +9,21 @@ dependencies = [
  "hypercage-abi",
  "hypercage-fuse",
  "hypercage-host-security",
+ "hypercage-hvf",
  "hypercage-kernel",
  "hypercage-kvm",
  "hypercage-net",
+ "hypercage-safety",
+ "hypercage-sys",
  "hypercage-uring",
 ]
 
 [[package]]
 name = "hypercage-abi"
 version = "0.1.0"
+dependencies = [
+ "hypercage-safety",
+]
 
 [[package]]
 name = "hypercage-fuse"
@@ -28,6 +34,8 @@ name = "hypercage-host-security"
 version = "0.1.0"
 dependencies = [
  "hypercage-abi",
+ "hypercage-safety",
+ "hypercage-sys",
 ]
 
 [[package]]
@@ -35,6 +43,9 @@ name = "hypercage-hvf"
 version = "0.1.0"
 dependencies = [
  "hypercage-abi",
+ "hypercage-safety",
+ "hypercage-sys",
+ "hypercage-x86-pt",
 ]
 
 [[package]]
@@ -44,6 +55,7 @@ dependencies = [
  "hypercage-abi",
  "hypercage-fuse",
  "hypercage-net",
+ "hypercage-safety",
  "hypercage-uring",
 ]
 
@@ -52,6 +64,9 @@ name = "hypercage-kvm"
 version = "0.1.0"
 dependencies = [
  "hypercage-abi",
+ "hypercage-safety",
+ "hypercage-sys",
+ "hypercage-x86-pt",
 ]
 
 [[package]]
@@ -59,5 +74,27 @@ name = "hypercage-net"
 version = "0.1.0"
 
 [[package]]
+name = "hypercage-safety"
+version = "0.1.0"
+
+[[package]]
+name = "hypercage-sys"
+version = "0.1.0"
+dependencies = [
+ "hypercage-safety",
+]
+
+[[package]]
 name = "hypercage-uring"
 version = "0.1.0"
+dependencies = [
+ "hypercage-safety",
+ "hypercage-sys",
+]
+
+[[package]]
+name = "hypercage-x86-pt"
+version = "0.1.0"
+dependencies = [
+ "hypercage-safety",
+]

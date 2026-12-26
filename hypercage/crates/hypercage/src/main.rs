@@ -9,16 +9,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use hypercage::{
-    default_daemon_socket_path, run_elf_live, DaemonClient, DaemonConfig, DaemonRunRequest,
-    HyperCageDaemon, SandboxConfig,
+    default_daemon_socket_path, hl_usage, is_hl_argv0, parse_hl_args, run_elf_live,
+    run_macho_host_passthrough, DaemonClient, DaemonConfig, DaemonRunRequest, HlInvocation,
+    HlRunOptions, HyperCageDaemon, SandboxConfig,
 };
 use hypercage_abi::syscall::syscall_name;
-use hypercage_kernel::{MountSpec, VirtNetContext};
+use hypercage_kernel::{detect_macho, HostExecDecision, MountSpec, VirtNetContext};
 
 fn usage() -> &'static str {
     "Usage:
   hypercage run [OPTIONS] -- <elf-binary> [args...]
   hypercage daemon [DAEMON OPTIONS]
+  hypercage hl [HL OPTIONS] [--] <command> [args...]
+  hl [HL OPTIONS] [--] <command> [args...]
 
 Run options:
   --daemon                Execute via running `hypercage daemon` warm-VM pool (<1 ms one-shot)
@@ -53,7 +56,18 @@ Daemon options:
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let argv0 = raw_args.first().map(String::as_str).unwrap_or("hypercage");
+    let args = if raw_args.len() > 1 {
+        &raw_args[1..]
+    } else {
+        &[]
+    };
+
+    if is_hl_argv0(argv0) {
+        return run_hl_subcommand(args);
+    }
+
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         eprintln!("{}", usage());
         return ExitCode::SUCCESS;
@@ -61,9 +75,127 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "daemon" => run_daemon_subcommand(&args[1..]),
         "run" => run_exec_subcommand(&args[1..]),
+        "hl" => run_hl_subcommand(&args[1..]),
         other => {
             eprintln!("hypercage: unknown subcommand '{other}'\n\n{}", usage());
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_hl_subcommand(args: &[String]) -> ExitCode {
+    let inv = match parse_hl_args(args, |k| std::env::var(k).ok()) {
+        Ok(i) => i,
+        Err(msg) => {
+            eprintln!("{msg}\n\n{}", hl_usage());
+            return ExitCode::from(2);
+        }
+    };
+    match inv {
+        HlInvocation::Help => {
+            eprintln!("{}", hl_usage());
+            ExitCode::SUCCESS
+        }
+        HlInvocation::Version => {
+            println!("hl-rust (hypercage {})", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        HlInvocation::ForkChild { bootstrap_fd, .. } => {
+            match hypercage_sys::recv_fork_bootstrap(bootstrap_fd) {
+                Ok((hdr, _payload, _files)) => {
+                    eprintln!(
+                        "[hl-fork-child] received bootstrap for guest pid={} ram={}B",
+                        hdr.child_guest_pid, hdr.ram_size
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(errno) => {
+                    eprintln!("hl --fork-child {bootstrap_fd}: bootstrap recv failed (errno {errno})");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        HlInvocation::Run(opts) => execute_hl_options(opts),
+    }
+}
+
+fn execute_hl_options(opts: HlRunOptions) -> ExitCode {
+    let mut cfg = opts.to_sandbox_config();
+    let cmd_path = PathBuf::from(&opts.guest_cmd[0]);
+    let host_bin = if !cfg.transparent_root && cmd_path.is_absolute() {
+        let joined = cfg.root_dir.join(cmd_path.strip_prefix("/").unwrap_or(&cmd_path));
+        if joined.is_file() {
+            joined
+        } else {
+            cmd_path.clone()
+        }
+    } else {
+        cmd_path.clone()
+    };
+    let bin_bytes = match std::fs::read(&host_bin) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("hl: failed to read '{}': {e}", host_bin.display());
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut envp: Vec<String> = if cfg.transparent_root {
+        std::env::vars().map(|(k, v)| format!("{k}={v}")).collect()
+    } else {
+        let home = opts
+            .guest_home
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".to_string());
+        vec!["PATH=/bin:/usr/bin".to_string(), format!("HOME={home}")]
+    };
+    envp.extend(opts.extra_env.clone());
+
+    // Direct Mach-O host execution passthrough (wrapped in Seatbelt SBPL unless denied).
+    if detect_macho(&bin_bytes).is_some() {
+        match cfg.host_exec_policy.evaluate(cfg.drop_caps, cfg.seccomp_vmm) {
+            HostExecDecision::Deny(reason) => {
+                eprintln!("hl: {reason}: '{}'", host_bin.display());
+                return ExitCode::from(126);
+            }
+            HostExecDecision::Allow { sandboxed } => {
+                return match run_macho_host_passthrough(
+                    &cfg,
+                    &host_bin,
+                    &opts.guest_cmd,
+                    &envp,
+                    sandboxed,
+                ) {
+                    Ok(code) => ExitCode::from((code & 0xFF) as u8),
+                    Err(e) => {
+                        eprintln!("hl: Mach-O host passthrough failed (errno {e})");
+                        ExitCode::from(126)
+                    }
+                };
+            }
+        }
+    }
+
+    let canonical_elf = std::fs::canonicalize(&host_bin).unwrap_or(host_bin);
+    cfg.exe_path = Some(canonical_elf.to_string_lossy().into_owned());
+    match run_elf_live(&bin_bytes, &opts.guest_cmd, &envp, &cfg) {
+        Ok(report) => {
+            if opts.show_stats || opts.verbose {
+                eprintln!(
+                    "[hl-rust] exit_code={} setup={:.3} ms exec={:.3} ms syscalls={} denied={}",
+                    report.exit_code,
+                    report.setup_duration.as_secs_f64() * 1000.0,
+                    report.exec_duration.as_secs_f64() * 1000.0,
+                    report.stats.total_syscalls,
+                    report.stats.total_denied(),
+                );
+            }
+            ExitCode::from((report.exit_code & 0xFF) as u8)
+        }
+        Err(e) => {
+            eprintln!("hl: {e}");
+            ExitCode::from(1)
         }
     }
 }

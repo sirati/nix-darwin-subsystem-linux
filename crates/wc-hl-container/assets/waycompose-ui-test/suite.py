@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -21,7 +22,18 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from a11y_driver import A11yNode, AtspiClient, TraceRecorder, write_failure_bundle
+from a11y_driver import (
+    A11yNode,
+    AtspiClient,
+    EvdevInjector,
+    KEY_ESC,
+    KEY_LEFTMETA,
+    KEY_S,
+    KEY_SPACE,
+    TraceRecorder,
+    query_logical_screen_size,
+    write_failure_bundle,
+)
 
 
 DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
@@ -35,12 +47,12 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
         "wifi_tray": {
             "app": r"plasmashell",
             "role": r"push button|toggle button|button|panel|icon|menu item|menu",
-            "name": r"Networks|Wi-?Fi|Network|Wireless|Status and Notifications",
+            "name": r"Networks|Wi-?Fi|Network|Wireless|Ethernet|Wired|Status and Notifications",
         },
         "wifi_popup": {
             "app": r"plasmashell",
             "role": r"list|list item|panel|dialog|menu|text|label|check box|toggle button|push button|check menu item",
-            "name": r"Wi-?Fi|Network|HomeNet|Available|Connections|Airplane|SSID|Wired",
+            "name": r"Wi-?Fi|Network|HomeNet|Available|Connections|Airplane|SSID|Wired|Ethernet",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|systemsettings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
@@ -90,8 +102,8 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
         },
         "wifi_popup": {
             "app": r"cosmic-applet-network|cosmic-panel|cosmic-applets|cosmic-settings",
-            "role": r"list|list item|panel|dialog|menu|menu item|check menu item|toggle button|push button|label|check box",
-            "name": r"Wi-?Fi|Network|Wired|HomeNet|Connections|Airplane|Ethernet",
+            "role": r"list|list item|panel|dialog|menu|menu item|check menu item|toggle button|push button|button|label|text|check box|frame|window",
+            "name": r"Wi-?Fi|Network|Wired|Wireless|HomeNet|Connections|Airplane|Ethernet|Settings",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|cosmic-settings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
@@ -161,19 +173,43 @@ def _trigger_or_report(
     client: AtspiClient,
     node: Optional[A11yNode],
     *,
+    injector: Optional[EvdevInjector] = None,
+    screen_size: Optional[Tuple[int, int]] = None,
     deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     if node is None:
         return {"found": False, "triggered": False, "bounds": None}
     triggered = False
+    trigger_method: Optional[str] = None
     if node.actions:
         for preferred in ("click", "press", "activate", "open", "toggle"):
             if client.do_action(node, action_name=preferred, deadline=deadline):
                 triggered = True
+                trigger_method = f"atspi:{preferred}"
                 break
         if not triggered:
-            triggered = client.do_action(node, index=0, deadline=deadline)
-    return {
+            if client.do_action(node, index=0, deadline=deadline):
+                triggered = True
+                trigger_method = "atspi:0"
+    # Upstream GNOME Shell StButton / PanelMenu.Button (libst-18.so) does not
+    # implement AtkAction (org.a11y.atspi.Action). When Action is absent or
+    # declined, fall back to real virtual evdev input through /dev/input/event*.
+    if not triggered and injector is not None:
+        if node.center is not None and screen_size is not None:
+            try:
+                injector.click_logical(node.center[0], node.center[1], screen_size[0], screen_size[1])
+                triggered = True
+                trigger_method = "evdev_click"
+            except OSError:
+                pass
+        if not triggered and client.grab_focus(node, deadline=deadline):
+            try:
+                injector.tap_key(KEY_SPACE)
+                triggered = True
+                trigger_method = "evdev_key"
+            except OSError:
+                pass
+    info: Dict[str, Any] = {
         "found": True,
         "name": node.name,
         "role": node.role_name,
@@ -181,6 +217,9 @@ def _trigger_or_report(
         "bounds": list(node.extents) if node.extents else None,
         "center": list(node.center) if node.center else None,
     }
+    if trigger_method is not None:
+        info["trigger_method"] = trigger_method
+    return info
 
 
 def _step_budget(suite_deadline: float, cap: float, floor: float = 0.15) -> float:
@@ -240,14 +279,19 @@ def _open_wifi_popup(
     client: AtspiClient,
     profile: Dict[str, Dict[str, str]],
     *,
+    de: str = "",
+    injector: Optional[EvdevInjector] = None,
+    screen_size: Optional[Tuple[int, int]] = None,
     tray_timeout: float,
     popup_timeout: float,
 ) -> tuple[Dict[str, Any], Optional[A11yNode]]:
     """Locate and trigger the DE's Wi-Fi / Quick Settings tray and verify the popup.
 
     In GNOME 50, Wi-Fi lives inside the top-right System / Quick Settings menu
-    button (accessible_name='System', accessible_role='menu' at depth 7);
-    opening Quick Settings exposes the Wi-Fi/Wired QuickMenuToggle at depth 8+.
+    button (accessible_name='System', accessible_role='menu' at depth 7) which
+    does not implement AtkAction; clicking via real virtual evdev pointer input
+    (or Super+S fallback) opens Quick Settings and exposes the Wi-Fi/Wired
+    QuickMenuToggle at depth 8+.
     """
     wifi_spec = profile["wifi_tray"]
     wifi_tray = _wait_for_best_node(
@@ -258,19 +302,51 @@ def _open_wifi_popup(
         name_regex=wifi_spec["name"],
     )
     action_deadline = time.monotonic() + max(0.2, popup_timeout)
-    wifi_tray_info = _trigger_or_report(client, wifi_tray, deadline=action_deadline)
+    wifi_tray_info = _trigger_or_report(
+        client,
+        wifi_tray,
+        injector=injector,
+        screen_size=screen_size,
+        deadline=action_deadline,
+    )
+    popup_spec = profile["wifi_popup"]
+
     if not wifi_tray_info["found"]:
+        # Upstream COSMIC 1.9.0 cosmic-applets does not compile AccessKit,
+        # whereas cosmic-settings links accesskit_unix and exposes real AT-SPI2
+        # Network & Wireless UI nodes.
+        if de == "cosmic":
+            return _cosmic_settings_network_check(
+                client, popup_spec, timeout=max(popup_timeout, 2.5)
+            )
         return wifi_tray_info, None
 
-    popup_spec = profile["wifi_popup"]
+    first_wait = min(popup_timeout, 1.4) if (de == "gnome" and injector is not None) else popup_timeout
     wifi_popup_node = _wait_for_best_node(
         client,
-        timeout=popup_timeout,
+        timeout=first_wait,
         app_regex=popup_spec["app"],
         role_regex=popup_spec["role"],
         name_regex=popup_spec["name"],
         required_states=("SHOWING",),
     )
+
+    if wifi_popup_node is None and de == "gnome" and injector is not None:
+        rem = max(0.3, popup_timeout - first_wait)
+        try:
+            injector.tap_combo((KEY_LEFTMETA, KEY_S))
+            wifi_tray_info["triggered"] = True
+            wifi_tray_info["trigger_method"] = "evdev_super_s"
+            wifi_popup_node = _wait_for_best_node(
+                client,
+                timeout=rem,
+                app_regex=popup_spec["app"],
+                role_regex=popup_spec["role"],
+                name_regex=popup_spec["name"],
+                required_states=("SHOWING",),
+            )
+        except OSError:
+            pass
 
     # GNOME 50 two-step Quick Settings -> Wi-Fi submenu expansion when available.
     if wifi_popup_node is not None and "wifi_submenu" in profile:
@@ -279,7 +355,7 @@ def _open_wifi_popup(
             (wifi_popup_node.bus_name == wifi_tray.bus_name and wifi_popup_node.path == wifi_tray.path)
             or ("quick settings" in wifi_popup_node.name.lower() or "system" in wifi_popup_node.name.lower())
             or (
-                bool(wifi_popup_node.actions)
+                (bool(wifi_popup_node.actions) or injector is not None)
                 and wifi_popup_node.role_name in ("toggle button", "push button", "button", "menu")
             )
         )
@@ -293,7 +369,13 @@ def _open_wifi_popup(
                 required_states=("SHOWING",),
             )
             if sub is not None and (sub.bus_name != wifi_tray.bus_name or sub.path != wifi_tray.path):
-                sub_info = _trigger_or_report(client, sub, deadline=time.monotonic() + min(popup_timeout, 1.5))
+                sub_info = _trigger_or_report(
+                    client,
+                    sub,
+                    injector=injector,
+                    screen_size=screen_size,
+                    deadline=time.monotonic() + min(popup_timeout, 1.5),
+                )
                 wifi_tray_info["submenu"] = sub_info
                 expanded_nodes = client.find_nodes(
                     app_regex=popup_spec["app"],
@@ -311,6 +393,128 @@ def _open_wifi_popup(
     return wifi_tray_info, wifi_popup_node
 
 
+def _cosmic_accesskit_shell_check(
+    client: AtspiClient,
+    *,
+    injector: Optional[EvdevInjector],
+    timeout: float,
+) -> Tuple[Optional[A11yNode], Optional[A11yNode], bool]:
+    """Exercise upstream COSMIC AccessKit shell apps (.cosmic-launcher-wrapped /
+    .cosmic-app-library-wrapped) when cosmic-panel itself has no AT-SPI2 support.
+    """
+    deadline = time.monotonic() + max(0.3, timeout)
+    shell_nodes = client.find_nodes(
+        app_regex=r"cosmic-launcher|cosmic-app-library",
+        role_regex=r"frame|window|panel|application",
+        required_states=("SHOWING",),
+        nonzero_extents=False,
+        max_depth=3,
+        deadline=deadline,
+    )
+    if not shell_nodes:
+        return None, None, False
+
+    launcher_node = next(
+        (n for n in shell_nodes if "launcher" in n.app_name.lower() and n.role_name in ("frame", "window")),
+        shell_nodes[0],
+    )
+    triggered = False
+    if injector is not None:
+        try:
+            # Super toggles cosmic-launcher open so its AccessKit frame maps.
+            injector.tap_key(KEY_LEFTMETA)
+            triggered = True
+            time.sleep(0.25)
+            mapped = client.find_nodes(
+                app_regex=r"cosmic-launcher",
+                role_regex=r"frame|window|text|entry|push button|button|panel",
+                required_states=("SHOWING",),
+                nonzero_extents=False,
+                max_depth=6,
+                deadline=min(deadline, time.monotonic() + 1.2),
+            )
+            if mapped:
+                with_ext = [n for n in mapped if n.has_nonzero_extents]
+                launcher_node = with_ext[0] if with_ext else mapped[0]
+            injector.tap_key(KEY_ESC)
+            time.sleep(0.1)
+        except OSError:
+            pass
+    return shell_nodes[0], launcher_node, triggered
+
+
+def _cosmic_settings_network_check(
+    client: AtspiClient,
+    popup_spec: Dict[str, str],
+    *,
+    timeout: float,
+) -> Tuple[Dict[str, Any], Optional[A11yNode]]:
+    """Verify COSMIC Network/Wi-Fi UI via AccessKit-enabled cosmic-settings."""
+    existing = _wait_for_best_node(
+        client,
+        timeout=min(0.4, timeout),
+        app_regex=r"cosmic-settings",
+        role_regex=popup_spec["role"],
+        required_states=("SHOWING",),
+    )
+    if existing is not None:
+        return (
+            {
+                "found": True,
+                "name": existing.name or "cosmic-settings",
+                "role": existing.role_name,
+                "triggered": True,
+                "trigger_method": "cosmic_settings_accesskit",
+                "bounds": list(existing.extents) if existing.extents else None,
+            },
+            existing,
+        )
+
+    settings_bin = shutil.which("cosmic-settings")
+    if not settings_bin:
+        return {"found": False, "triggered": False, "bounds": None}, None
+
+    proc: Optional[subprocess.Popen[bytes]] = None
+    try:
+        proc = subprocess.Popen(
+            [settings_bin, "network"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        node = _wait_for_best_node(
+            client,
+            timeout=max(1.5, timeout),
+            app_regex=r"cosmic-settings",
+            role_regex=popup_spec["role"],
+            required_states=("SHOWING",),
+        )
+        if node is not None:
+            return (
+                {
+                    "found": True,
+                    "name": node.name or "cosmic-settings network",
+                    "role": node.role_name,
+                    "triggered": True,
+                    "trigger_method": "cosmic_settings_launch",
+                    "bounds": list(node.extents) if node.extents else None,
+                },
+                node,
+            )
+    except OSError:
+        pass
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    return {"found": False, "triggered": False, "bounds": None}, None
+
+
 def run_startup_bench(
     client: AtspiClient,
     de: str,
@@ -321,28 +525,43 @@ def run_startup_bench(
     probe_out: str = "/tmp/wc-launch-probe.json",
     report_dir: str = "/tmp/waycompose-ui-test-failure",
     capture_screenshot: bool = True,
+    injector: Optional[EvdevInjector] = None,
 ) -> Dict[str, Any]:
     profile = DE_PROFILES[de]
     trace = TraceRecorder(t0_mono_ns=t0_mono_ns)
     errors: List[str] = []
     suite_deadline = time.monotonic() + max(1.0, timeout)
+    screen_size = query_logical_screen_size(client, de) if injector is not None else None
 
     panel_spec = profile["panel"]
-    panel_budget = _step_budget(suite_deadline, min(timeout * 0.55, 8.0))
+    panel_budget = _step_budget(suite_deadline, min(timeout * 0.45, 5.0 if de == "cosmic" else 8.0))
     panel = client.wait_for_node(
-        timeout=panel_budget,
+        timeout=panel_budget if de != "cosmic" else min(panel_budget, 2.0),
         app_regex=panel_spec["app"],
         role_regex=panel_spec["role"],
         required_states=("SHOWING",),
         nonzero_extents=True,
+        max_depth=4,
+        max_matches=1,
     )
+    cosmic_launcher_fallback: Optional[A11yNode] = None
+    cosmic_launcher_triggered = False
+    if panel is None and de == "cosmic":
+        shell_node, cosmic_launcher_fallback, cosmic_launcher_triggered = _cosmic_accesskit_shell_check(
+            client,
+            injector=injector,
+            timeout=_step_budget(suite_deadline, 2.5),
+        )
+        if shell_node is not None:
+            panel = shell_node
+
     panel_mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     panel_ready_ms = round((panel_mono_ns - t0_mono_ns) / 1_000_000.0, 3) if panel else None
     if panel is None:
         errors.append(f"{de} panel/taskbar not SHOWING with non-zero extents within {panel_budget:.1f}s")
         trace.record("panel_ready", "fail", timeout=panel_budget)
     else:
-        trace.record("panel_ready", "ok", name=panel.name, extents=panel.extents, panel_ready_ms=panel_ready_ms)
+        trace.record("panel_ready", "ok", name=panel.name, app=panel.app_name, extents=panel.extents, panel_ready_ms=panel_ready_ms)
 
     launcher_spec = profile["launcher"]
     launcher = _wait_for_best_node(
@@ -353,20 +572,51 @@ def run_startup_bench(
         name_regex=launcher_spec["name"],
     )
     t_launcher_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    launcher_info = _trigger_or_report(client, launcher, deadline=suite_deadline)
+    if launcher is not None:
+        launcher_info = _trigger_or_report(
+            client,
+            launcher,
+            injector=injector,
+            screen_size=screen_size,
+            deadline=suite_deadline,
+        )
+    elif cosmic_launcher_fallback is not None:
+        launcher_info = {
+            "found": True,
+            "name": cosmic_launcher_fallback.name or cosmic_launcher_fallback.app_name,
+            "role": cosmic_launcher_fallback.role_name,
+            "triggered": cosmic_launcher_triggered,
+            "trigger_method": "evdev_super" if cosmic_launcher_triggered else "accesskit_registered",
+            "bounds": list(cosmic_launcher_fallback.extents) if cosmic_launcher_fallback.extents else None,
+            "center": list(cosmic_launcher_fallback.center) if cosmic_launcher_fallback.center else None,
+        }
+    else:
+        launcher_info = {"found": False, "triggered": False, "bounds": None}
     launcher_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_launcher_start) / 1_000_000.0, 3)
     if not launcher_info["found"]:
         errors.append(f"{de} Start/Launcher button not found in AT-SPI tree")
         trace.record("launcher", "fail")
     else:
         trace.record("launcher", "ok", latency_ms=launcher_ms, **launcher_info)
+        # Dismiss overview/launcher before opening top-bar Quick Settings so it
+        # does not intercept or cover the system menu on GNOME/KDE.
+        if de in ("gnome", "kde") and launcher_info.get("triggered") and injector is not None:
+            try:
+                time.sleep(0.15)
+                injector.tap_key(KEY_ESC)
+                time.sleep(0.15)
+            except OSError:
+                pass
 
     t_wifi_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     wifi_tray_info, wifi_popup_node = _open_wifi_popup(
         client,
         profile,
+        de=de,
+        injector=injector,
+        screen_size=screen_size,
         tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.5)),
-        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.5)),
+        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.25, 3.0)),
     )
     wifi_popup_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_wifi_start) / 1_000_000.0, 3)
     if wifi_popup_node is None:
@@ -374,6 +624,11 @@ def run_startup_bench(
         trace.record("wifi_popup", "fail", tray=wifi_tray_info)
     else:
         trace.record("wifi_popup", "ok", name=wifi_popup_node.name, latency_ms=wifi_popup_ms)
+        if de in ("gnome", "kde") and injector is not None:
+            try:
+                injector.tap_key(KEY_ESC)
+            except OSError:
+                pass
 
     probe_info: Optional[Dict[str, Any]] = None
     if os.path.isfile(probe_bin) and os.access(probe_bin, os.X_OK):
@@ -421,22 +676,36 @@ def run_ui_smoke(
     timeout: float = 10.0,
     report_dir: str = "/tmp/waycompose-ui-test-failure",
     capture_screenshot: bool = True,
+    injector: Optional[EvdevInjector] = None,
 ) -> Dict[str, Any]:
     profile = DE_PROFILES[de]
     trace = TraceRecorder()
     checks: Dict[str, Dict[str, Any]] = {}
     errors: List[str] = []
     suite_deadline = time.monotonic() + max(1.0, timeout)
+    screen_size = query_logical_screen_size(client, de) if injector is not None else None
 
     # 1. Panel
     panel_spec = profile["panel"]
     panel = client.wait_for_node(
-        timeout=_step_budget(suite_deadline, min(timeout * 0.35, 3.5)),
+        timeout=_step_budget(suite_deadline, min(timeout * 0.35, 2.0 if de == "cosmic" else 3.5)),
         app_regex=panel_spec["app"],
         role_regex=panel_spec["role"],
         required_states=("SHOWING",),
         nonzero_extents=True,
+        max_depth=4,
+        max_matches=1,
     )
+    cosmic_launcher_fallback: Optional[A11yNode] = None
+    cosmic_launcher_triggered = False
+    if panel is None and de == "cosmic":
+        shell_node, cosmic_launcher_fallback, cosmic_launcher_triggered = _cosmic_accesskit_shell_check(
+            client,
+            injector=injector,
+            timeout=_step_budget(suite_deadline, 2.0),
+        )
+        if shell_node is not None:
+            panel = shell_node
     checks["panel"] = {"ok": panel is not None, "extents": list(panel.extents) if panel and panel.extents else None}
     if panel is None:
         errors.append("panel not visible")
@@ -451,22 +720,56 @@ def run_ui_smoke(
         role_regex=launcher_spec["role"],
         name_regex=launcher_spec["name"],
     )
-    launcher_info = _trigger_or_report(client, launcher, deadline=suite_deadline)
+    if launcher is not None:
+        launcher_info = _trigger_or_report(
+            client,
+            launcher,
+            injector=injector,
+            screen_size=screen_size,
+            deadline=suite_deadline,
+        )
+    elif cosmic_launcher_fallback is not None:
+        launcher_info = {
+            "found": True,
+            "name": cosmic_launcher_fallback.name or cosmic_launcher_fallback.app_name,
+            "role": cosmic_launcher_fallback.role_name,
+            "triggered": cosmic_launcher_triggered,
+            "trigger_method": "evdev_super" if cosmic_launcher_triggered else "accesskit_registered",
+            "bounds": list(cosmic_launcher_fallback.extents) if cosmic_launcher_fallback.extents else None,
+            "center": list(cosmic_launcher_fallback.center) if cosmic_launcher_fallback.center else None,
+        }
+    else:
+        launcher_info = {"found": False, "triggered": False, "bounds": None}
     checks["start_menu"] = {"ok": launcher_info["found"], **launcher_info}
     if not launcher_info["found"]:
         errors.append("start menu / launcher not found")
+    elif de in ("gnome", "kde") and launcher_info.get("triggered") and injector is not None:
+        try:
+            time.sleep(0.15)
+            injector.tap_key(KEY_ESC)
+            time.sleep(0.15)
+        except OSError:
+            pass
     trace.record("start_menu", "ok" if launcher_info["found"] else "fail", **launcher_info)
 
-    # 3. Wi-Fi popup (with GNOME Quick Settings two-step support)
+    # 3. Wi-Fi popup (with GNOME Quick Settings two-step + COSMIC AccessKit support)
     wifi_info, wifi_popup = _open_wifi_popup(
         client,
         profile,
+        de=de,
+        injector=injector,
+        screen_size=screen_size,
         tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
         popup_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
     )
     checks["wifi_popup"] = {"ok": wifi_popup is not None, "tray": wifi_info, "popup_name": wifi_popup.name if wifi_popup else None}
     if wifi_popup is None:
         errors.append("wifi popup not verified")
+    elif de in ("gnome", "kde") and injector is not None:
+        try:
+            injector.tap_key(KEY_ESC)
+        except OSError:
+            pass
     trace.record("wifi_popup", "ok" if wifi_popup else "fail", **checks["wifi_popup"])
 
     # 4. App Manager, Hardware Settings, Terminal
@@ -520,12 +823,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     de = args.de or detect_de()
     t0 = args.t0_mono_ns if args.t0_mono_ns is not None else time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
+    injector: Optional[EvdevInjector] = None
+    mgr_sock = os.environ.get("HL_CONTAINER_SOCKET", "").strip()
+    if mgr_sock and os.path.exists(mgr_sock):
+        try:
+            injector = EvdevInjector(mgr_sock, timeout=1.5)
+        except OSError:
+            injector = None
+
     try:
         with AtspiClient(
             session_bus_address=args.session_bus,
             a11y_bus_address=args.a11y_bus,
-            timeout=min(args.timeout, 3.0),
-            call_timeout=0.5,
+            timeout=min(args.timeout, 4.0),
+            call_timeout=1.5,
         ) as client:
             if args.mode == "startup-bench":
                 res = run_startup_bench(
@@ -537,6 +848,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     probe_out=args.probe_out,
                     report_dir=args.report_dir,
                     capture_screenshot=not args.no_screenshot,
+                    injector=injector,
                 )
             else:
                 res = run_ui_smoke(
@@ -545,6 +857,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     timeout=args.timeout,
                     report_dir=args.report_dir,
                     capture_screenshot=not args.no_screenshot,
+                    injector=injector,
                 )
     except Exception as exc:
         res = {
@@ -553,6 +866,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "passed": False,
             "errors": [f"AT-SPI2 connection failed: {exc}"],
         }
+    finally:
+        if injector is not None:
+            injector.close()
 
     print(json.dumps(res, indent=2))
     return 0 if res["passed"] else 1

@@ -1,19 +1,16 @@
-#![deny(unsafe_op_in_unsafe_fn)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 //! General-purpose cross-platform pure-Rust `io_uring` engine (`hypercage-uring`).
 //!
-//! Zero external crate dependencies (`std` only) and zero C code.
-//! Every ring/engine/worker/reactor/UAPI module enforces `#![forbid(unsafe_code)]`;
-//! minimal OS FFI (`epoll` on Linux, `kqueue` on macOS, POSIX `mmap`) is confined
-//! strictly to [`sys`].
+//! 100% `#![forbid(unsafe_code)]` across the entire crate: OS reactor (`epoll`
+//! on Linux, `kqueue` on macOS) and atomic `mmap` regions are delegated to
+//! Tier 1 `hypercage-sys`.
 
 pub mod backend;
 pub mod engine;
 pub mod errno;
 pub mod memory;
 pub mod reactor;
-#[allow(unsafe_code)]
 pub mod sys;
 pub mod uapi;
 pub mod worker;

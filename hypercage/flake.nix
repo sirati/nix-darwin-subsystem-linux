@@ -77,7 +77,11 @@
         in
         {
           clippy = ws.clippy.allWorkspaceMembers;
+          test-hypercage-safety = ws.test.check."hypercage-safety";
+          test-hypercage-x86-pt = ws.test.check."hypercage-x86-pt";
+          test-hypercage-sys = ws.test.check."hypercage-sys";
           test-hypercage-abi = ws.test.check."hypercage-abi";
+          test-hypercage-host-security = ws.test.check."hypercage-host-security";
           test-hypercage-fuse = ws.test.check."hypercage-fuse";
           test-hypercage-net = ws.test.check."hypercage-net";
           test-hypercage-uring = ws.test.check."hypercage-uring";

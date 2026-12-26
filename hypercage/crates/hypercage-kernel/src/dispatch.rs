@@ -726,7 +726,8 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
         SYS_UNAME => {
             let nodename = kernel.uts_nodename.lock().unwrap().clone();
             let domainname = kernel.uts_domainname.lock().unwrap().clone();
-            let mut uts_struct = LinuxUtsname::with_uts(&nodename, &domainname);
+            let mut uts_struct =
+                LinuxUtsname::with_uts_for_arch(&nodename, &domainname, kernel.config.guest_arch);
             if (kernel.personality.load(Ordering::Acquire) & 0x0002_0000) != 0 {
                 let mut rel = [0u8; 65];
                 let bytes = b"2.6.68-hypercage";
@@ -2094,11 +2095,27 @@ fn sys_execve<M: GuestMemory, R: PrivilegeRatchet>(
     if !host_path.is_file() {
         return SyscallOutcome::Continue(errno::neg(hypercage_abi::errno::ENOENT));
     }
+    let (macho, host_exec_sandboxed) = if let Some(kind) = crate::macho::is_macho_file(&host_path) {
+        match kernel
+            .config
+            .host_exec_policy
+            .evaluate(kernel.guest_no_new_privs, kernel.guest_seccomp_mode != 0)
+        {
+            crate::macho::HostExecDecision::Allow { sandboxed } => (Some(kind), sandboxed),
+            crate::macho::HostExecDecision::Deny(_) => {
+                return SyscallOutcome::Continue(errno::neg(EPERM));
+            }
+        }
+    } else {
+        (None, false)
+    };
     SyscallOutcome::Execve(ExecveRequest {
         virtual_path: vpath.to_string_lossy().into_owned(),
         host_path,
         argv,
         envp,
+        macho,
+        host_exec_sandboxed,
     })
 }
 
@@ -2173,11 +2190,27 @@ fn sys_execveat<M: GuestMemory, R: PrivilegeRatchet>(
             hypercage_abi::errno::ENOENT
         }));
     }
+    let (macho, host_exec_sandboxed) = if let Some(kind) = crate::macho::is_macho_file(&host_path) {
+        match kernel
+            .config
+            .host_exec_policy
+            .evaluate(kernel.guest_no_new_privs, kernel.guest_seccomp_mode != 0)
+        {
+            crate::macho::HostExecDecision::Allow { sandboxed } => (Some(kind), sandboxed),
+            crate::macho::HostExecDecision::Deny(_) => {
+                return SyscallOutcome::Continue(errno::neg(EPERM));
+            }
+        }
+    } else {
+        (None, false)
+    };
     SyscallOutcome::Execve(ExecveRequest {
         virtual_path: vpath.to_string_lossy().into_owned(),
         host_path,
         argv,
         envp,
+        macho,
+        host_exec_sandboxed,
     })
 }
 
@@ -2905,7 +2938,9 @@ fn sys_fstat<M: GuestMemory, R: PrivilegeRatchet>(
 ) -> i64 {
     match kernel.fs.fstat(fd) {
         Ok(st) => {
-            if mem.write_bytes(stat_addr, &st.to_bytes()).is_err() {
+            let mut raw = [0u8; 144];
+            let n = st.encode_for_arch(kernel.config.guest_arch, &mut raw);
+            if mem.write_bytes(stat_addr, &raw[..n]).is_err() {
                 errno::neg(EFAULT)
             } else {
                 0
@@ -2940,7 +2975,9 @@ fn sys_newfstatat<M: GuestMemory, R: PrivilegeRatchet>(
     };
     match res {
         Ok(st) => {
-            if mem.write_bytes(stat_addr, &st.to_bytes()).is_err() {
+            let mut raw = [0u8; 144];
+            let n = st.encode_for_arch(kernel.config.guest_arch, &mut raw);
+            if mem.write_bytes(stat_addr, &raw[..n]).is_err() {
                 errno::neg(EFAULT)
             } else {
                 0
@@ -5010,11 +5047,15 @@ fn sys_epoll_ctl<M: GuestMemory, R: PrivilegeRatchet>(
     event_addr: u64,
 ) -> i64 {
     let (events, data) = if event_addr != 0 {
-        let mut raw = [0u8; LinuxEpollEvent::SIZE];
-        if mem.read_bytes(event_addr, &mut raw).is_err() {
+        let ev_sz = LinuxEpollEvent::size_for_arch(kernel.config.guest_arch);
+        let mut raw = [0u8; 16];
+        if mem.read_bytes(event_addr, &mut raw[..ev_sz]).is_err() {
             return errno::neg(EFAULT);
         }
-        let ev = LinuxEpollEvent::from_bytes(&raw);
+        let Some(ev) = LinuxEpollEvent::from_slice_for_arch(kernel.config.guest_arch, &raw[..ev_sz])
+        else {
+            return errno::neg(EINVAL);
+        };
         (ev.events, ev.data)
     } else if op == hypercage_abi::syscall::EPOLL_CTL_DEL {
         (0, 0)
@@ -5114,16 +5155,18 @@ fn epoll_pwait_with_deadline<M: GuestMemory, R: PrivilegeRatchet>(
         });
 
         if !ready.is_empty() {
+            let ev_sz = LinuxEpollEvent::size_for_arch(kernel.config.guest_arch);
             for (i, (ev_mask, data)) in ready.iter().enumerate() {
                 let ev = LinuxEpollEvent {
                     events: *ev_mask,
                     data: *data,
                 };
-                let Some(addr) = events_addr.checked_add((i as u64) * (LinuxEpollEvent::SIZE as u64))
-                else {
+                let Some(addr) = events_addr.checked_add((i as u64) * (ev_sz as u64)) else {
                     return errno::neg(EFAULT);
                 };
-                if mem.write_bytes(addr, &ev.to_bytes()).is_err() {
+                let mut raw = [0u8; 16];
+                let n = ev.encode_for_arch(kernel.config.guest_arch, &mut raw);
+                if mem.write_bytes(addr, &raw[..n]).is_err() {
                     return errno::neg(EFAULT);
                 }
             }

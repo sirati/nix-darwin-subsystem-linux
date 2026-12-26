@@ -1,0 +1,10 @@
+[package]
+name = "hypercage-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tier 1 confined-unsafe host OS boundary for HyperCage and HyperLinux (epoll/kqueue reactor, mmap atomic regions, POSIX fork/pipes, fcntl/flock, SCM_RIGHTS/PEERCRED, memfd)"
+
+[dependencies]
+hypercage-safety = { path = "../hypercage-safety" }

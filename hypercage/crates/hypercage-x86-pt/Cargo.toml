@@ -1,0 +1,13 @@
+[package]
+name = "hypercage-x86-pt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tier 2 #![forbid(unsafe_code)] x86_64 4-level W^X page-table builder and Ring-0 trampoline shared by Linux KVM and macOS x86_64 HVF"
+
+[dependencies]
+hypercage-safety = { path = "../hypercage-safety" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -23,7 +23,11 @@ const PAGE_SIZE: u64 = 4096;
 const STACK_GUARD_GAP: u64 = 64 * 1024;
 
 fn page_up(v: u64) -> Option<u64> {
-    v.checked_add(PAGE_SIZE - 1).map(|x| x & !(PAGE_SIZE - 1))
+    hypercage_safety::GuestAddr::new(v, 0, u64::MAX)
+        .ok()?
+        .align_up(PAGE_SIZE, u64::MAX)
+        .ok()
+        .map(hypercage_safety::GuestAddr::raw)
 }
 
 fn flush_vma_region<M: GuestMemory>(

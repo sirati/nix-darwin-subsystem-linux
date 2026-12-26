@@ -31,6 +31,9 @@ from a11y_driver import (
     ATSPI_REGISTRY_BUS,
     ATSPI_ROOT_PATH,
     ATSPI_TEXT_IFACE,
+    BTN_LEFT,
+    COORD_TYPE_SCREEN,
+    COORD_TYPE_WINDOW,
     AtspiClient,
     DBUS_BUS_IFACE,
     DBUS_PROPS_IFACE,
@@ -38,15 +41,22 @@ from a11y_driver import (
     DbusReader,
     DbusVariant,
     DbusWriter,
+    EVDEV_INJECT_ABS_MOTION,
+    EVDEV_INJECT_BUTTON,
+    EVDEV_INJECT_KEY,
+    EvdevInjector,
+    KEY_LEFTMETA,
     MSG_TYPE_ERROR,
     MSG_TYPE_METHOD_CALL,
     MSG_TYPE_METHOD_RETURN,
+    OP_EVDEV_INJECT,
     TraceRecorder,
     decode_atspi_states,
     decode_message,
     write_failure_bundle,
     encode_message,
     parse_unix_bus_address,
+    query_logical_screen_size,
     split_signature,
 )
 from suite import compute_launch_probe_delta_ms, run_launch_probe, run_startup_bench, run_ui_smoke
@@ -999,6 +1009,446 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
             self.assertEqual(dumped["a11y_bus_address"], f"unix:path={a11y_sock}")
             self.assertEqual(dumped["registered_apps"][0]["name"], "gnome-shell")
             self.assertTrue(len(dumped["tree"]) >= 1)
+
+    def _start_mock_evdev_manager(
+        self, sock_path: str, on_event: Callable[[Tuple[Any, ...]], None]
+    ) -> Callable[[], None]:
+        stop = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(4)
+        srv.settimeout(0.05)
+
+        def _serve() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                def _handle(c: socket.socket) -> None:
+                    c.settimeout(0.5)
+                    try:
+                        while not stop.is_set():
+                            hdr = b""
+                            while len(hdr) < 4:
+                                try:
+                                    chunk = c.recv(4 - len(hdr))
+                                except socket.timeout:
+                                    if stop.is_set():
+                                        return
+                                    continue
+                                if not chunk:
+                                    return
+                                hdr += chunk
+                            plen = struct.unpack("<I", hdr)[0]
+                            body = b""
+                            while len(body) < plen:
+                                chunk = c.recv(plen - len(body))
+                                if not chunk:
+                                    return
+                                body += chunk
+                            op = struct.unpack_from("<H", body, 0)[0]
+                            if op == OP_EVDEV_INJECT:
+                                sub = body[2]
+                                if sub == EVDEV_INJECT_KEY:
+                                    code, pressed = struct.unpack_from("<HB", body, 3)
+                                    on_event(("key", code, bool(pressed)))
+                                elif sub == EVDEV_INJECT_ABS_MOTION:
+                                    ax, ay = struct.unpack_from("<ii", body, 3)
+                                    on_event(("abs", ax, ay))
+                                elif sub == EVDEV_INJECT_BUTTON:
+                                    code, pressed = struct.unpack_from("<HB", body, 3)
+                                    on_event(("btn", code, bool(pressed)))
+                                reply = struct.pack("<iI", 0, 0)
+                            else:
+                                reply = struct.pack("<iI", -38, 0)
+                            c.sendall(struct.pack("<I", len(reply)) + reply)
+                    except OSError:
+                        pass
+                    finally:
+                        c.close()
+
+                threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+
+        def _shutdown() -> None:
+            stop.set()
+            try:
+                srv.close()
+            except OSError:
+                pass
+            t.join(timeout=2.0)
+
+        return _shutdown
+
+    def test_gnome50_actionless_buttons_trigger_via_evdev_click_and_mutter_display_config(self) -> None:
+        """Real GNOME 50.4 StButton / PanelMenu.Button exposes actions=[] (no AtkAction);
+        verify EvdevInjector clicks exact center coordinates mapped via Mutter.DisplayConfig."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "g50-act-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "g50-act-a11y.sock")
+        mgr_sock = os.path.join(tmp.name, "mgr.sock")
+        probe_bin = self._make_probe_script()
+
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        qs_open = [False]
+        wifi_open = [False]
+        last_abs = [0, 0]
+        events: List[Tuple[Any, ...]] = []
+
+        def on_evdev(ev: Tuple[Any, ...]) -> None:
+            events.append(ev)
+            if ev[0] == "abs":
+                last_abs[0], last_abs[1] = ev[1], ev[2]
+            elif ev[0] == "btn" and ev[1] == BTN_LEFT and ev[2]:
+                # Convert normalized 0..65535 back to 1536x960 logical stage coords
+                lx = last_abs[0] * 1536.0 / 65535.0
+                ly = last_abs[1] * 960.0 / 65535.0
+                if 1404 <= lx <= 1536 and 0 <= ly <= 32:
+                    qs_open[0] = True
+                elif qs_open[0] and 1100 <= lx <= 1260 and 60 <= ly <= 110:
+                    wifi_open[0] = True
+
+        stop_mgr = self._start_mock_evdev_manager(mgr_sock, on_evdev)
+        self.addCleanup(stop_mgr)
+
+        # Mirror real Wave 79 GNOME 50.4 bounds at 2560x1600 / scale 5/3 = 1536x960
+        nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.0", "/app"): {
+                "name": "gnome-shell",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1536, 960),
+                "children": [(":1.0", "/stage")],
+            },
+            (":1.0", "/stage"): {
+                "name": "Main stage",
+                "role_id": 69,
+                "role_name": "window",
+                "states": [showing_word, 0],
+                "extents": (0, 54, 88, 55),
+                "children": [(":1.0", "/show_apps"), (":1.0", "/system")],
+            },
+            (":1.0", "/show_apps"): {
+                "name": "Show Apps",
+                "role_id": 62,
+                "role_name": "toggle button",
+                "states": [showing_word, 0],
+                "extents": (930, 848, 76, 112),
+                "actions": [],
+                "children": [],
+            },
+            (":1.0", "/system"): {
+                "name": "System",
+                "role_id": 32,
+                "role_name": "menu",
+                "states": [showing_word, 0],
+                "extents": (1404, 0, 132, 32),
+                "actions": [],
+                "children": [],
+            },
+            (":1.0", "/qs"): {
+                "name": "Quick Settings",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (1080, 36, 440, 320),
+                "actions": [],
+                "children": [(":1.0", "/wifi_btn")],
+            },
+            (":1.0", "/wifi_btn"): {
+                "name": "Wi-Fi",
+                "role_id": 62,
+                "role_name": "toggle button",
+                "states": [showing_word, 0],
+                "extents": (1100, 60, 160, 50),
+                "actions": [],
+                "children": [],
+            },
+            (":1.0", "/wifi_item"): {
+                "name": "HomeNet-5G",
+                "role_id": 34,
+                "role_name": "menu item",
+                "states": [showing_word, 0],
+                "extents": (1100, 120, 300, 32),
+                "actions": [],
+                "children": [],
+            },
+        }
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.interface == "org.gnome.Mutter.DisplayConfig" and msg.member == "GetCurrentState":
+                # 2560x1600 at scale 5/3 -> 1536x960 logical stage
+                monitors = [
+                    (
+                        ("eDP-1", "WCP", "Waycompose", "1"),
+                        [("2560x1600@60", 2560, 1600, 60.0, 1.6666667, [1.0, 1.6666667, 2.0], {"is-current": DbusVariant("b", True)})],
+                        {},
+                    )
+                ]
+                logical_monitors = [
+                    (0, 0, 2560.0 / 1536.0, 0, True, [("eDP-1", "WCP", "Waycompose", "1")], {})
+                ]
+                return "ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv}", (1, monitors, logical_monitors, {})
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.0", "/app")],)
+            node = nodes[(msg.destination or "", msg.path or "")]
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    ch = list(node.get("children", []))
+                    if msg.path == "/stage" and qs_open[0]:
+                        ch.append((":1.0", "/qs"))
+                    if msg.path == "/qs" and wifi_open[0]:
+                        ch.append((":1.0", "/wifi_item"))
+                    return "a(so)", (ch,)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    return "as", ([ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE],)
+            if msg.interface == ATSPI_COMPONENT_IFACE and msg.member == "GetExtents":
+                return "(iiii)", (node["extents"],)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(session_bus_address=f"unix:path={sess_sock}", timeout=2.0) as client, EvdevInjector(mgr_sock) as inj:
+            self.assertEqual(query_logical_screen_size(client, "gnome"), (1536, 960))
+            res = run_startup_bench(
+                client,
+                "gnome",
+                t0_mono_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC) - 20_000_000,
+                timeout=4.0,
+                probe_bin=probe_bin,
+                probe_out=os.path.join(tmp.name, "g50-act-probe.json"),
+                report_dir=os.path.join(tmp.name, "g50-act-fail"),
+                capture_screenshot=False,
+                injector=inj,
+            )
+        self.assertTrue(res["passed"], res)
+        self.assertTrue(res["launcher"]["triggered"])
+        self.assertEqual(res["launcher"]["trigger_method"], "evdev_click")
+        self.assertTrue(res["wifi_tray"]["triggered"])
+        self.assertEqual(res["wifi_tray"]["trigger_method"], "evdev_click")
+        self.assertTrue(qs_open[0])
+        self.assertTrue(wifi_open[0])
+        self.assertTrue(res["wifi_popup_visible"])
+
+    def test_kde_bfs_avoids_deadline_quarantine_on_large_tree(self) -> None:
+        """Verify BFS lightweight search finds KDE panel immediately without walking 200+
+        desktop decoys, and deadline expiry never falsely quarantines plasmashell."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "kde-bfs-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "kde-bfs-a11y.sock")
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        decoys = [f"/decoy_{i}" for i in range(120)]
+        rpc_count = [0]
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            rpc_count[0] += 1
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.5", "/org/a11y/atspi/accessible/root")],)
+            if msg.interface == DBUS_BUS_IFACE and msg.member == "GetConnectionUnixProcessID":
+                return "u", (25220,)
+            p = msg.path or ""
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                prop = msg.body[1]
+                if p == "/org/a11y/atspi/accessible/root":
+                    return "v", (DbusVariant("s", "plasmashell" if prop == "Name" else ""),)
+                if p == "/desktop":
+                    return "v", (DbusVariant("s", "Desktop" if prop == "Name" else ""),)
+                if p == "/panel":
+                    return "v", (DbusVariant("s", "Plasma Panel" if prop == "Name" else ""),)
+                return "v", (DbusVariant("s", "Decoy" if prop == "Name" else ""),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    if p == "/org/a11y/atspi/accessible/root":
+                        return "a(so)", ([(":1.5", "/desktop"), (":1.5", "/panel")],)
+                    if p == "/desktop":
+                        return "a(so)", ([(":1.5", d) for d in decoys],)
+                    return "a(so)", ([],)
+                if msg.member == "GetRole":
+                    if p == "/org/a11y/atspi/accessible/root":
+                        return "u", (75,)
+                    if p == "/panel":
+                        return "u", (38,)
+                    if p == "/desktop":
+                        return "u", (21,)
+                    return "u", (29,)
+                if msg.member == "GetState":
+                    return "au", ([showing_word, 0],)
+                if msg.member == "GetInterfaces":
+                    return "as", ([ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE],)
+            if msg.interface == ATSPI_COMPONENT_IFACE and msg.member == "GetExtents":
+                if p == "/panel":
+                    return "(iiii)", ((0, 756, 1280, 44),)
+                return "(iiii)", ((0, 0, 0, 0),)
+            raise KeyError(f"{msg.interface}.{msg.member} {p}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(session_bus_address=f"unix:path={sess_sock}", timeout=2.0, call_timeout=0.5) as client:
+            panel = client.wait_for_node(
+                timeout=2.0,
+                app_regex="plasmashell",
+                role_regex="panel",
+                required_states=("SHOWING",),
+                nonzero_extents=True,
+                max_depth=4,
+                max_matches=1,
+            )
+            self.assertIsNotNone(panel)
+            assert panel is not None
+            self.assertEqual(panel.name, "Plasma Panel")
+            # BFS finds /panel at depth 1 BEFORE expanding /desktop's 120 decoys!
+            self.assertLess(rpc_count[0], 30, f"expected lightweight BFS (<30 RPCs), got {rpc_count[0]}")
+
+            # Tight deadline expiry must NOT quarantine :1.5!
+            client.find_nodes(app_regex="plasmashell", name_regex="DoesNotExist", deadline=time.monotonic() + 0.001)
+            self.assertNotIn(":1.5", client._dead_peers)
+            summary = client.summarize_registered_apps(deadline=time.monotonic() + 2.0)
+            self.assertEqual(summary[0]["name"], "plasmashell")
+            self.assertEqual(summary[0]["pid"], 25220)
+            self.assertFalse(summary[0]["unresponsive"])
+
+    def test_cosmic_accesskit_window_extents_fallback_and_shell_bench(self) -> None:
+        """Verify AccessKit (-1,-1,-1,-1) screen extents fall back to COORD_TYPE_WINDOW and
+        COSMIC startup-bench cleanly exercises .cosmic-launcher-wrapped + .cosmic-settings-wrapped."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "cosmic-ak-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "cosmic-ak-a11y.sock")
+        mgr_sock = os.path.join(tmp.name, "cosmic-mgr.sock")
+        probe_bin = self._make_probe_script()
+
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        launcher_mapped = [False]
+        keys_seen: List[int] = []
+
+        def on_evdev(ev: Tuple[Any, ...]) -> None:
+            if ev[0] == "key" and ev[2]:
+                keys_seen.append(ev[1])
+                if ev[1] == KEY_LEFTMETA:
+                    launcher_mapped[0] = True
+
+        stop_mgr = self._start_mock_evdev_manager(mgr_sock, on_evdev)
+        self.addCleanup(stop_mgr)
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", (
+                    [
+                        (":1.0", "/app"),
+                        (":1.1", "/app"),
+                        (":1.2", "/app"),
+                    ],
+                )
+            dst, p = msg.destination or "", msg.path or ""
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                prop = msg.body[1]
+                names = {
+                    (":1.0", "/app"): ".cosmic-app-library-wrapped",
+                    (":1.0", "/frame"): "",
+                    (":1.1", "/app"): ".cosmic-launcher-wrapped",
+                    (":1.1", "/frame"): "",
+                    (":1.1", "/search"): "Search",
+                    (":1.2", "/app"): ".cosmic-settings-wrapped",
+                    (":1.2", "/frame"): "Network & Wireless",
+                }
+                return "v", (DbusVariant("s", names.get((dst, p), "") if prop == "Name" else ""),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    if p == "/app":
+                        return "a(so)", ([(dst, "/frame")],)
+                    if (dst, p) == (":1.1", "/frame") and launcher_mapped[0]:
+                        return "a(so)", ([(":1.1", "/search")],)
+                    return "a(so)", ([],)
+                if msg.member == "GetRole":
+                    if p == "/app":
+                        return "u", (75,)
+                    if p == "/search":
+                        return "u", (61,)
+                    return "u", (23,)
+                if msg.member == "GetState":
+                    return "au", ([showing_word, 0],)
+                if msg.member == "GetInterfaces":
+                    return "as", ([ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE],)
+            if msg.interface == ATSPI_COMPONENT_IFACE and msg.member == "GetExtents":
+                coord = msg.body[0]
+                if coord == COORD_TYPE_SCREEN:
+                    # Wayland AccessKit returns (-1, -1, -1, -1) for COORD_TYPE_SCREEN
+                    return "(iiii)", ((-1, -1, -1, -1),)
+                if coord == COORD_TYPE_WINDOW and (dst == ":1.1" and launcher_mapped[0]):
+                    return "(iiii)", ((0, 0, 560, 420),)
+                if coord == COORD_TYPE_WINDOW and dst == ":1.2":
+                    return "(iiii)", ((0, 0, 900, 680),)
+                return "(iiii)", ((-1, -1, -1, -1),)
+            raise KeyError(f"{msg.interface}.{msg.member} {dst} {p}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(session_bus_address=f"unix:path={sess_sock}", timeout=2.0) as client, EvdevInjector(mgr_sock) as inj:
+            # Verify COORD_TYPE_WINDOW fallback on .cosmic-settings-wrapped
+            self.assertEqual(client.get_extents(":1.2", "/frame"), (0, 0, 900, 680))
+            res = run_startup_bench(
+                client,
+                "cosmic",
+                t0_mono_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC) - 15_000_000,
+                timeout=4.0,
+                probe_bin=probe_bin,
+                probe_out=os.path.join(tmp.name, "cosmic-ak-probe.json"),
+                report_dir=os.path.join(tmp.name, "cosmic-ak-fail"),
+                capture_screenshot=False,
+                injector=inj,
+            )
+        self.assertTrue(res["passed"], res)
+        self.assertIn(KEY_LEFTMETA, keys_seen)
+        self.assertTrue(launcher_mapped[0])
+        self.assertTrue(res["launcher"]["found"])
+        self.assertTrue(res["wifi_popup_visible"])
 
 
 if __name__ == "__main__":

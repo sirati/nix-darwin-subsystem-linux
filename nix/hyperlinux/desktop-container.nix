@@ -1542,6 +1542,10 @@ let
 
     const readyPath = ARGV[0] || "";
     const login1ReadyPath = ARGV[1] || "/run/dbus/.login1-ready";
+    const sessionUidStr = ARGV[2] || "";
+    const sessionOutPath = ARGV[3] || "";
+    const sessionDesktop = ARGV[4] || "KDE";
+    let sessionFdList = null;
 
     const MANAGER_XML = `
     <node>
@@ -1842,11 +1846,42 @@ let
     const loop = new GLib.MainLoop(null, false);
     let login1Marked = false;
     function markLogin1Ready() {
-      if (login1Marked || !login1ReadyPath) return;
+      if (login1Marked) return;
       login1Marked = true;
-      try {
-        GLib.file_set_contents(login1ReadyPath, "ready\n");
-      } catch (_e) {}
+      if (login1ReadyPath) {
+        try {
+          GLib.file_set_contents(login1ReadyPath, "ready\n");
+        } catch (_e) {}
+      }
+      if (sessionUidStr && sessionOutPath) {
+        const uid = Number.parseInt(sessionUidStr, 10);
+        const params = new GLib.Variant("(uusssssussbssa(sv))", [
+          uid, 0, "waycompose", "wayland", "user", sessionDesktop, "seat0",
+          0, "", "", false, "", "", [],
+        ]);
+        bus.call_with_unix_fd_list(
+          "org.freedesktop.login1",
+          "/org/freedesktop/login1",
+          "org.freedesktop.login1.Manager",
+          "CreateSession",
+          params,
+          new GLib.VariantType("(soshusub)"),
+          Gio.DBusCallFlags.NONE,
+          10000,
+          null,
+          null,
+          (conn, res) => {
+            try {
+              const [reply, outFdList] = conn.call_with_unix_fd_list_finish(res);
+              sessionFdList = outFdList;
+              const sessionId = reply.get_child_value(0).get_string()[0];
+              GLib.file_set_contents(sessionOutPath, sessionId + "\n");
+            } catch (e) {
+              printerr("wc-systemd1-shim: CreateSession failed: " + e);
+            }
+          },
+        );
+      }
     }
     bus.signal_subscribe(
       "org.freedesktop.DBus",
@@ -2784,7 +2819,11 @@ let
         exec ${hostRunner}/bin/wc-dsl-launch --cmd "$@"
       fi
 
-      [[ -f "$session/ready" ]] || ${sessionServices}/bin/wc-macos-session-services --ensure
+      session_svc_pid=
+      if [[ ! -f "$session/ready" ]]; then
+        ${sessionServices}/bin/wc-macos-session-services --ensure >/dev/null 2>&1 &
+        session_svc_pid=$!
+      fi
       [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
       user=$(id -un)
       kwin_backend="''${WC_KWIN_BACKEND:-drm}"
@@ -2806,23 +2845,17 @@ let
       export WC_SESSION_ID="$wc_session_id"
       # Tear down any stale KDE-scoped processes left by an interrupted prior run
       # before starting a fresh session (strictly scoped to $kde_root).
-      if [[ -d "$kde_root" ]]; then
+      if [[ -d "$kde_root" && ( -s "$kde_root/wc-hl-desktop.mgr.pid" || -S "$mgr_sock" || -S "$bridge_sock" || -S "$kde_root/run/dbus/system_bus_socket" ) ]]; then
         unlink "$kde_root/run/hw-sidecar.sock" 2>/dev/null || true
         stale_pids=()
         if [[ -s "$kde_root/wc-hl-desktop.mgr.pid" ]]; then
           old_mgr="$(tr -d '\r\n' < "$kde_root/wc-hl-desktop.mgr.pid" 2>/dev/null || true)"
           [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
         fi
-        for pat in \
-          "^/[^ ]*/bin/hl .*$kde_root/" \
-          "wc-hl-manager.*$mgr_sock" \
-          "wc-macos-window-bridge.*$bridge_sock" \
-          "wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket" \
-          "wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock"; do
-          while IFS= read -r spid; do
-            [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
-          done < <(pgrep -f "$pat" 2>/dev/null || true)
-        done
+        stale_pat="^/[^ ]*/bin/hl .*$kde_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$kde_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$kde_root/run/hw-sidecar.sock"
+        while IFS= read -r spid; do
+          [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
+        done < <(pgrep -f "$stale_pat" 2>/dev/null || true)
         if (( ''${#stale_pids[@]} )); then
           kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
           for _ in $(seq 1 15); do
@@ -2831,7 +2864,7 @@ let
               kill -0 "$spid" 2>/dev/null && { still=1; break; }
             done
             [[ "$still" == "0" ]] && break
-            sleep 0.1
+            sleep 0.05
           done
           kill -KILL "''${stale_pids[@]}" 2>/dev/null || true
         fi
@@ -3197,70 +3230,20 @@ let
       hw_dbus_pid=$!
 
       # In native DRM/KMS mode, bring up the lightweight org.freedesktop.systemd1
-      # responder, real systemd-logind, and an active seat0 session leader
-      # (CanGraphical=yes, CanTTY=no) so kwin_wayland --drm can call TakeControl / TakeDevice.
-      if [[ "$kwin_backend" == "drm" ]]; then
-        for _ in $(seq 1 1000); do
-          [[ -S "$kde_root/run/dbus/system_bus_socket" ]] && break
-          kill -0 "$sysdbus_pid" 2>/dev/null || break
-          sleep 0.005
-        done
-        [[ -S "$kde_root/run/dbus/system_bus_socket" ]] || {
-          echo "darwin-subsystem-linux-desktop: system bus unavailable, see $kde_root/hl-system-dbus.log" >&2
-          exit 1
-        }
-
-        rm -f "$kde_root/run/waycompose-systemd1-ready" "$kde_root/run/waycompose-session-id" "$kde_root/run/dbus/.login1-ready"
-        HL_VIRTUAL_ROOT=1 GI_TYPELIB_PATH="${gjsTypelibPath}" \
-          WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
-          WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
-          ${containerRunner}/bin/wc-hl-container-runner "$session" \
-          ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
-          /run/waycompose-systemd1-ready /run/dbus/.login1-ready \
-          >"$kde_root/hl-systemd1.log" 2>&1 &
-        systemd1_pid=$!
-        for _ in $(seq 1 800); do
-          [[ -f "$kde_root/run/waycompose-systemd1-ready" ]] && break
-          kill -0 "$systemd1_pid" 2>/dev/null || break
-          sleep 0.005
-        done
-
-        HL_VIRTUAL_ROOT=1 ${containerRunner}/bin/wc-hl-container-runner "$session" \
-          ${guestApps.systemd}/lib/systemd/systemd-logind \
-          >"$kde_root/hl-logind.log" 2>&1 &
-        logind_pid=$!
-
-        # Pure-bash poll on /run/dbus/.login1-ready written by wc-systemd1-shim
-        # (zero hl VM / busctl forks).
-        for _ in $(seq 1 800); do
-          [[ -f "$kde_root/run/dbus/.login1-ready" ]] && break
-          kill -0 "$logind_pid" 2>/dev/null || break
-          sleep 0.005
-        done
-
-        HL_VIRTUAL_ROOT=1 GI_TYPELIB_PATH="${gjsTypelibPath}" \
-          ${containerRunner}/bin/wc-hl-container-runner "$session" \
-          ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-logind-session.mjs \
-          "$uid" /run/waycompose-session-id \
-          >"$kde_root/hl-session-leader.log" 2>&1 &
-        session_leader_pid=$!
-        for _ in $(seq 1 800); do
-          [[ -s "$kde_root/run/waycompose-session-id" ]] && break
-          kill -0 "$session_leader_pid" 2>/dev/null || break
-          sleep 0.005
-        done
-        if [[ -s "$kde_root/run/waycompose-session-id" ]]; then
-          export XDG_SESSION_ID="$(tr -d '\r\n' < "$kde_root/run/waycompose-session-id")"
-          export XDG_SEAT=seat0
-          export XDG_VTNR=0
-          cat > "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d/05-waycompose-session.conf" <<EOF
-      [Service]
-      Environment=XDG_SESSION_ID=$XDG_SESSION_ID
-      Environment=XDG_SEAT=seat0
-      Environment=XDG_VTNR=0
-      EOF
-        else
-          echo "darwin-subsystem-linux-desktop: warning: logind session registration failed, see $kde_root/hl-session-leader.log and $kde_root/hl-logind.log" >&2
+      # responder (with integrated async login1 CreateSession), real systemd-logind,
+      # AND unmodified systemd --user IN PARALLEL so systemd --user's ~570ms boot
+      # overlaps with system-dbus / logind / seat0 session registration.
+      if [[ -n "$session_svc_pid" ]]; then
+        wait "$session_svc_pid" || true
+        session_svc_pid=
+        if [[ -d "$session/pulse" ]]; then
+          export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+          export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+        fi
+        if [[ -S "$session/pipewire-0" ]]; then
+          printf '1\n' > "$kde_runtime/.wc-host-pipewire"
+          export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
+          export PIPEWIRE_REMOTE="pipewire-0"
         fi
       fi
 
@@ -3297,8 +3280,7 @@ let
         )
       fi
 
-      # Boot unmodified systemd --user (PID > 1 via --reserve-vpid1) and wait
-      # for its socket-activated session D-Bus before launching startplasma-wayland.
+      # Launch systemd --user immediately in parallel with system-dbus / logind.
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${systemd_env_args[@]}" \
@@ -3312,18 +3294,76 @@ let
         ' >"$kde_root/hl-systemd-user.log" 2>&1 &
       systemd_pid=$!
 
+      if [[ "$kwin_backend" == "drm" ]]; then
+        for _ in $(seq 1 1000); do
+          [[ -S "$kde_root/run/dbus/system_bus_socket" ]] && break
+          kill -0 "$sysdbus_pid" 2>/dev/null || break
+          sleep 0.005
+        done
+        [[ -S "$kde_root/run/dbus/system_bus_socket" ]] || {
+          echo "darwin-subsystem-linux-desktop: system bus unavailable, see $kde_root/hl-system-dbus.log" >&2
+          exit 1
+        }
+
+        rm -f "$kde_root/run/waycompose-systemd1-ready" "$kde_root/run/waycompose-session-id" "$kde_root/run/dbus/.login1-ready"
+        HL_VIRTUAL_ROOT=1 GI_TYPELIB_PATH="${gjsTypelibPath}" \
+          WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
+          WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
+          ${containerRunner}/bin/wc-hl-container-runner "$session" \
+          ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
+          /run/waycompose-systemd1-ready /run/dbus/.login1-ready \
+          "$uid" /run/waycompose-session-id KDE \
+          >"$kde_root/hl-systemd1.log" 2>&1 &
+        systemd1_pid=$!
+        for _ in $(seq 1 800); do
+          [[ -f "$kde_root/run/waycompose-systemd1-ready" ]] && break
+          kill -0 "$systemd1_pid" 2>/dev/null || break
+          sleep 0.005
+        done
+
+        HL_VIRTUAL_ROOT=1 ${containerRunner}/bin/wc-hl-container-runner "$session" \
+          ${guestApps.systemd}/lib/systemd/systemd-logind \
+          >"$kde_root/hl-logind.log" 2>&1 &
+        logind_pid=$!
+      fi
+
+      # Single join point: wait for BOTH systemd --user (bus + private socket)
+      # AND logind seat0 CreateSession (written directly by wc-systemd1-shim).
       for _ in $(seq 1 1500); do
-        [[ -S "$kde_runtime/bus" ]] && break
+        if [[ -S "$kde_runtime/bus" && -S "$kde_runtime/systemd/private" ]]; then
+          if [[ "$kwin_backend" != "drm" || -s "$kde_root/run/waycompose-session-id" ]]; then
+            break
+          fi
+        fi
         kill -0 "$systemd_pid" 2>/dev/null || break
-        sleep 0.01
+        if [[ "$kwin_backend" == "drm" ]]; then
+          kill -0 "$logind_pid" 2>/dev/null || break
+        fi
+        sleep 0.005
       done
       [[ -S "$kde_runtime/bus" ]] || {
         echo "darwin-subsystem-linux-desktop: systemd --user did not open session D-Bus at $kde_runtime/bus" >&2
         exit 1
       }
+      if [[ "$kwin_backend" == "drm" ]]; then
+        if [[ -s "$kde_root/run/waycompose-session-id" ]]; then
+          export XDG_SESSION_ID="$(tr -d '\r\n' < "$kde_root/run/waycompose-session-id")"
+          export XDG_SEAT=seat0
+          export XDG_VTNR=0
+          cat > "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d/05-waycompose-session.conf" <<EOF
+      [Service]
+      Environment=XDG_SESSION_ID=$XDG_SESSION_ID
+      Environment=XDG_SEAT=seat0
+      Environment=XDG_VTNR=0
+      EOF
+        else
+          echo "darwin-subsystem-linux-desktop: warning: logind session registration failed, see $kde_root/hl-systemd1.log and $kde_root/hl-logind.log" >&2
+        fi
+      fi
 
-      # Propagate session audio, container socket, desktop identity, and KMS seat
-      # variables into systemd --user and D-Bus activation environments in one call.
+      # Propagate session audio, container socket, desktop identity, KMS seat,
+      # and AT-SPI2 bus into systemd --user and D-Bus activation environments
+      # with minimal sequential forks.
       set_env_args=(
         "''${systemd_env_args[@]}"
         "XDG_CURRENT_DESKTOP=KDE"
@@ -3347,29 +3387,23 @@ let
       fi
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.bashInteractive}/bin/bash -c '
-          for _ in $(${guestApps.coreutils}/bin/seq 1 40); do
-            if ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1; then
-              break
-            fi
-            ${guestApps.coreutils}/bin/sleep 0.02
-          done
-          ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
-          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
-          # Activate AT-SPI2 bus, enable org.a11y.Status, and export
-          # AT_SPI_BUS_ADDRESS before plasmashell starts so Qt6
-          # QAtSpiDBusConnection attaches immediately without startup races.
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 &
+          env_pid=$!
           a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
-            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null | ${guestApps.coreutils}/bin/tr -d "\r\n" | ${guestApps.gnused}/bin/sed "s/^[[:space:]]*//;s/[[:space:]]*$//")"
+            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
+          a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
+          a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 &
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 &
+          wait "$env_pid" 2>/dev/null || true
           if [ -n "$a11y_addr" ]; then
-            ${guestApps.systemd}/bin/systemctl --user set-environment "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
             ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
           fi
+          wait 2>/dev/null || true
         ' -- "''${set_env_args[@]}" || true
 
       # Background macOS window proxy bridge attaches once KWin exposes wayland-0,

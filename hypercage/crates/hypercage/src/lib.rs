@@ -3,7 +3,9 @@
 //! High-level HyperCage sandbox runner wiring `hypercage-kvm`, `hypercage-kernel`,
 //! and `hypercage-host-security` into a single `#![forbid(unsafe_code)]` orchestrator.
 
+pub mod backend;
 pub mod daemon;
+pub mod hl_cli;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,14 +24,25 @@ use hypercage_abi::syscall::{
     AT_FDCWD, CLD_EXITED, CLD_KILLED, P_ALL, P_PGID, P_PID, P_PIDFD, SIGCHLD, SIGKILL, SI_USER,
     WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
+pub use backend::{
+    build_seatbelt_policy_for_sandbox, notify_parent_then_teardown_parallel,
+    run_macho_host_passthrough, run_vcpu_loop, BackendVcpu, VmBackend, VmBackendKind,
+};
 pub use daemon::{
     default_daemon_socket_path, DaemonClient, DaemonConfig, DaemonRunRequest, DaemonRunResponse,
     HyperCageDaemon, VmReaper, WarmVmPool,
 };
+pub use hl_cli::{
+    hl_usage, is_hl_argv0, parse_bind_spec, parse_hl_args, HlBindSpec, HlFsMode, HlInvocation,
+    HlRunOptions,
+};
 pub use hypercage_fuse;
 pub use hypercage_fuse::FuseBroker;
+pub use hypercage_hvf;
 use hypercage_host_security::HostPrivilegeRatchet;
-pub use hypercage_kernel::{CapabilityPolicy, KernelHostGateway, PortalClass, VirtNetContext};
+pub use hypercage_kernel::{
+    CapabilityPolicy, HostExecPolicy, KernelHostGateway, MachOKind, PortalClass, VirtNetContext,
+};
 use hypercage_kernel::{
     load_elf64_with_interp, AuditStats, CloneThreadRequest, EventBus, FutexTable, GuestKernel,
     JailedFs, KernelConfig, KillRequest, LoadError, MountSpec, PendingSignal, PidFdOpenRequest,
@@ -97,6 +110,14 @@ pub struct SandboxConfig {
     pub virt_net: Option<VirtNetContext>,
     /// Optional wall-clock execution timeout for the guest sandbox run.
     pub timeout: Option<Duration>,
+    /// Policy governing host Mach-O binary execution on `execve` (Seatbelt passthrough).
+    pub host_exec_policy: HostExecPolicy,
+    /// Optional explicit virtual guest UID (`--uid` / `HL_VIRTUAL_UID`).
+    pub guest_uid: Option<u32>,
+    /// Optional explicit virtual guest GID (`--gid` / `HL_VIRTUAL_GID`).
+    pub guest_gid: Option<u32>,
+    /// Optional container manager IPC socket (`--container-socket` / `HL_CONTAINER_SOCKET`).
+    pub container_socket: Option<PathBuf>,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -159,6 +180,10 @@ impl SandboxConfig {
             fuse_broker: None,
             virt_net: None,
             timeout: None,
+            host_exec_policy: HostExecPolicy::Denied,
+            guest_uid: None,
+            guest_gid: None,
+            container_socket: None,
         }
     }
 
@@ -170,6 +195,7 @@ impl SandboxConfig {
         cfg.enforce_portals = true;
         cfg.drop_caps = true;
         cfg.apply_initial_host_landlock = true;
+        cfg.host_exec_policy = HostExecPolicy::Denied;
         cfg
     }
 
@@ -207,6 +233,10 @@ impl SandboxConfig {
             fuse_broker: None,
             virt_net: None,
             timeout: None,
+            host_exec_policy: HostExecPolicy::Sandboxed,
+            guest_uid: None,
+            guest_gid: None,
+            container_socket: None,
         }
     }
 }
@@ -231,6 +261,7 @@ pub struct RunReport {
 pub enum SandboxError {
     Io(std::io::Error),
     Kvm(KvmError),
+    Backend(String),
     Load(LoadError),
     HostSecurity(i32),
     GuestFault {
@@ -249,6 +280,7 @@ impl fmt::Display for SandboxError {
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Kvm(e) => write!(f, "KVM error: {e}"),
+            Self::Backend(msg) => write!(f, "hypervisor backend error: {msg}"),
             Self::Load(e) => write!(f, "ELF load error: {e}"),
             Self::HostSecurity(e) => write!(f, "host security enforcement failed (errno {e})"),
             Self::GuestFault {
@@ -335,6 +367,13 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.virt_net = config.virt_net.clone();
     kcfg.host_lock_backend = Some(Arc::new(LinuxHostFileLockBackend::new()));
     kcfg.ram_size = config.ram_size;
+    kcfg.host_exec_policy = config.host_exec_policy;
+    if let Some(uid) = config.guest_uid {
+        kcfg.uid = uid;
+    }
+    if let Some(gid) = config.guest_gid {
+        kcfg.gid = gid;
+    }
     kcfg
 }
 
@@ -1023,7 +1062,7 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
                     bus.notify();
                 }
                 Ok(None) => {}
-                Err(()) => return,
+                Err(_) => return,
             }
         })
         .ok()
@@ -1725,6 +1764,43 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     }
                 }
                 SyscallOutcome::Execve(req) => {
+                    if req.macho.is_some() {
+                        let sb_cfg = SandboxConfig {
+                            root_dir: kernel.config.root_dir.clone(),
+                            transparent_root: kernel.config.transparent_root,
+                            initial_cwd: kernel.config.initial_cwd.clone(),
+                            root_writable: kernel.config.root_writable,
+                            ro_binds: kernel.config.ro_binds.clone(),
+                            no_net: kernel.config.no_net,
+                            allow_vulkan_unsafe: kernel.config.capability_policy.allow_vulkan_unsafe,
+                            allow_audio: kernel.config.capability_policy.allow_audio,
+                            allow_wayland: kernel.config.capability_policy.allow_wayland,
+                            allow_dbus: kernel.config.capability_policy.allow_dbus,
+                            host_exec_policy: kernel.config.host_exec_policy,
+                            ..SandboxConfig::new(kernel.config.root_dir.clone())
+                        };
+                        match backend::run_macho_host_passthrough(
+                            &sb_cfg,
+                            &req.host_path,
+                            &req.argv,
+                            &req.envp,
+                            req.host_exec_sandboxed,
+                        ) {
+                            Ok(code) => {
+                                if let Some(writer) = parent_status_writer.take() {
+                                    writer.notify_exit_and_close(
+                                        kernel.parent_ns_pid,
+                                        (code & 0xFF) << 8,
+                                    );
+                                }
+                                return Ok(code);
+                            }
+                            Err(err) => {
+                                vm.complete_syscall(errno::neg(err))?;
+                                continue;
+                            }
+                        }
+                    }
                     // Resolve up to 4 nested `#!` shebang scripts (Linux `BINPRM_MAX_RECURSION`).
                     let mut cur_host_path = req.host_path.clone();
                     let mut cur_virtual_path = req.virtual_path.clone();
@@ -1996,12 +2072,94 @@ pub fn run_elf_with_ratchet<R: PrivilegeRatchet + Send + 'static>(
 
 /// Run an ELF64 binary with full live host co-permission dropping (`HostPrivilegeRatchet`)
 /// and optional `--seccomp-vmm` outer VMM allowlist hardening.
+///
+/// Selects Linux `/dev/kvm` (`KvmVm`) on Linux and macOS `Hypervisor.framework`
+/// (`HvfVm` on Apple Silicon, `HvfX86Vm` on Intel Mac) on macOS.
 pub fn run_elf_live(
     elf_bytes: &[u8],
     argv: &[String],
     envp: &[String],
     config: &SandboxConfig,
 ) -> Result<RunReport, SandboxError> {
+    #[cfg(target_os = "macos")]
+    {
+        use hypercage_abi::hypervisor::HypervisorVcpu;
+        let ratchet = HostPrivilegeRatchet::new();
+        let t_setup = Instant::now();
+        let (resolved_bytes, resolved_argv, resolved_exe) =
+            resolve_initial_shebang(elf_bytes, argv, config)?;
+        let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+        let backend_kind = VmBackendKind::host_default();
+        let backend = VmBackend::new(backend_kind, config.ram_size, None)?;
+        let mut kcfg = build_kernel_config(config, &resolved_argv);
+        kcfg.guest_arch = backend.arch();
+        if let Some(exe) = resolved_exe {
+            kcfg.exe_path = exe;
+        }
+        let mut vcpu = backend.create_vcpu()?;
+        let (loaded, exit_code, mut kernel, setup_duration, exec_duration) = match &mut vcpu {
+            BackendVcpu::HvfAarch64(v) => {
+                let loaded = hypercage_kernel::load_elf64_for_arch_with_interp(
+                    v,
+                    backend.arch(),
+                    actual_elf,
+                    &resolved_argv,
+                    envp,
+                    kcfg.uid,
+                    kcfg.gid,
+                    |interp| read_interp_for_config(config, interp),
+                )?;
+                let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+                let _ = v.populate_vvar(loaded.vvar_addr, kernel.config.pid, kernel.config.pid);
+                v.enter_user(loaded.entry_rip, loaded.initial_rsp)
+                    .map_err(SandboxError::Backend)?;
+                let setup_dur = t_setup.elapsed();
+                let t_exec = Instant::now();
+                let code = run_vcpu_loop(v, &mut kernel)?;
+                (loaded, code, kernel, setup_dur, t_exec.elapsed())
+            }
+            BackendVcpu::HvfX86Vmx(v) => {
+                let loaded = hypercage_kernel::load_elf64_for_arch_with_interp(
+                    v,
+                    backend.arch(),
+                    actual_elf,
+                    &resolved_argv,
+                    envp,
+                    kcfg.uid,
+                    kcfg.gid,
+                    |interp| read_interp_for_config(config, interp),
+                )?;
+                let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+                v.enter_user(loaded.entry_rip, loaded.initial_rsp)
+                    .map_err(SandboxError::Backend)?;
+                let setup_dur = t_setup.elapsed();
+                let t_exec = Instant::now();
+                let code = run_vcpu_loop(v, &mut kernel)?;
+                (loaded, code, kernel, setup_dur, t_exec.elapsed())
+            }
+            _ => {
+                return Err(SandboxError::Backend(
+                    "unexpected backend kind on macOS".to_string(),
+                ));
+            }
+        };
+        return Ok(RunReport {
+            exit_code,
+            setup_duration,
+            exec_duration,
+            stats: kernel.stats,
+            ratchet: kernel.ratchet.snapshot(),
+            captured_stdout: kernel.fs.take_captured_stdout(),
+            captured_stderr: kernel.fs.take_captured_stderr(),
+            vvar_addr: loaded.vvar_addr,
+            vdso_addr: loaded.vdso_addr,
+            transparent_root: config.transparent_root,
+            allow_vulkan_unsafe: config.allow_vulkan_unsafe,
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
     let ratchet = HostPrivilegeRatchet::new();
     let t_setup = Instant::now();
 
@@ -2083,6 +2241,7 @@ pub fn run_elf_live(
         transparent_root: config.transparent_root,
         allow_vulkan_unsafe: config.allow_vulkan_unsafe,
     })
+    }
 }
 
 /// Reusable warm KVM VM handle for daemon / container-runtime mode.

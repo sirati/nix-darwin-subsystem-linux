@@ -1,4 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 //! Pure-Rust macOS Apple Silicon `Hypervisor.framework` (`HVF`) backend for HyperCage.
 //!
@@ -15,7 +16,14 @@
 
 pub mod exception;
 pub mod hvf_sys;
+pub mod in_memory;
 pub mod page_tables;
+pub mod vmx;
+
+pub use hypercage_safety;
+pub use hypercage_x86_pt;
+pub use in_memory::{InMemoryVcpu, InMemoryVm};
+pub use vmx::{HvfX86Vcpu, HvfX86Vm};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -53,7 +61,9 @@ impl Default for HvfConfig {
     fn default() -> Self {
         Self {
             ram_size: 64 * 1024 * 1024,
-            granule: Granule::Size16KiB,
+            // Default to 4 KiB Stage-1 pages (`AT_PAGESZ = 4096`) over 16 KiB
+            // Apple Silicon Stage-2 IPA windows for maximum Linux AArch64 ELF compatibility.
+            granule: Granule::Size4KiB,
         }
     }
 }
@@ -62,6 +72,8 @@ impl Default for HvfConfig {
 #[derive(Debug)]
 pub enum HvfError {
     UnsupportedPlatform,
+    HypervisorUnavailable(&'static str),
+    SptmAdmissionDenied(hypercage_safety::Stage2Refusal),
     InvalidConfig(&'static str),
     HvfCallFailed { op: &'static str, code: HvReturn },
     MmapFailed,
@@ -75,6 +87,12 @@ impl fmt::Display for HvfError {
             Self::UnsupportedPlatform => {
                 write!(f, "Hypervisor.framework backend is only available on macOS")
             }
+            Self::HypervisorUnavailable(msg) => {
+                write!(f, "Hypervisor.framework unavailable on this host: {msg}")
+            }
+            Self::SptmAdmissionDenied(reason) => {
+                write!(f, "Stage-2 SPTM admission policy denied mapping: {reason:?}")
+            }
             Self::InvalidConfig(msg) => write!(f, "invalid HVF configuration: {msg}"),
             Self::HvfCallFailed { op, code } => {
                 write!(f, "Hypervisor.framework {op} failed (hv_return_t={code:#x})")
@@ -82,6 +100,115 @@ impl fmt::Display for HvfError {
             Self::MmapFailed => write!(f, "guest RAM mmap failed"),
             Self::Memory(e) => write!(f, "guest memory error: {e}"),
             Self::WrongArchitecture => write!(f, "expected AArch64 VcpuRegs for HVF vCPU"),
+        }
+    }
+}
+
+/// 16 KiB-aligned external Stage-2 IPA window allocator with free-list coalescing
+/// and `FileIdentity`-keyed read-only slot deduplication.
+///
+/// Mirrors `hl_shared.c`'s external IPA window model: 4 KiB Stage-1 guest pages map
+/// over 16 KiB Apple Silicon Stage-2 windows, and `FileIdentity::AnonymousShm`
+/// (Darwin `DTYPE_PSXSHM` `st_dev == 0 && st_ino == 0`) is NEVER deduplicated.
+#[derive(Debug, Clone)]
+pub struct ExternalIpaAllocator {
+    granule: u64,
+    free_ranges: Vec<(u64, u64)>,
+    ro_slots: BTreeMap<(u64, u64), (u64, u64)>,
+}
+
+impl ExternalIpaAllocator {
+    pub const APPLE_STAGE2_GRANULE: u64 = 16384;
+    pub const DEFAULT_BASE_IPA: u64 = 0x0000_0004_0000_0000;
+    pub const DEFAULT_SPAN: u64 = 0x0000_0004_0000_0000; // 16 GiB external IPA window
+
+    pub fn new(base_ipa: u64, span: u64) -> Self {
+        let g = Self::APPLE_STAGE2_GRANULE;
+        let aligned_base = (base_ipa + (g - 1)) & !(g - 1);
+        let aligned_end = base_ipa.saturating_add(span) & !(g - 1);
+        let free_ranges = if aligned_end > aligned_base {
+            vec![(aligned_base, aligned_end)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            granule: g,
+            free_ranges,
+            ro_slots: BTreeMap::new(),
+        }
+    }
+
+    pub fn default_apple_silicon() -> Self {
+        Self::new(Self::DEFAULT_BASE_IPA, Self::DEFAULT_SPAN)
+    }
+
+    /// Allocate a 16 KiB-aligned Stage-2 IPA window of at least `len` bytes.
+    pub fn alloc(&mut self, len: u64) -> Option<u64> {
+        if len == 0 {
+            return None;
+        }
+        let aligned = len.checked_add(self.granule - 1)? & !(self.granule - 1);
+        for i in 0..self.free_ranges.len() {
+            let (s, e) = self.free_ranges[i];
+            if e - s >= aligned {
+                let ipa = s;
+                if s + aligned == e {
+                    self.free_ranges.remove(i);
+                } else {
+                    self.free_ranges[i].0 = s + aligned;
+                }
+                return Some(ipa);
+            }
+        }
+        None
+    }
+
+    /// Return a previously allocated IPA window to the free list and coalesce neighbors.
+    pub fn free(&mut self, ipa: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let aligned = len.saturating_add(self.granule - 1) & !(self.granule - 1);
+        let end = ipa.saturating_add(aligned);
+        self.free_ranges.push((ipa, end));
+        self.free_ranges.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.free_ranges.len());
+        for (s, e) in self.free_ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        self.free_ranges = merged;
+    }
+
+    /// Allocate or reuse a read-only Stage-2 IPA slot for `identity`.
+    ///
+    /// Regular files (`FileIdentity::Regular { dev, ino }`) share one RO Stage-2
+    /// IPA slot; `FileIdentity::AnonymousShm` ALWAYS receives a fresh non-aliased slot!
+    pub fn alloc_or_reuse_ro(
+        &mut self,
+        identity: hypercage_safety::FileIdentity,
+        len: u64,
+    ) -> Option<(u64, bool)> {
+        match identity {
+            hypercage_safety::FileIdentity::Regular { dev, ino } => {
+                if let Some(&(ipa, cached_len)) = self.ro_slots.get(&(dev, ino)) {
+                    if cached_len >= len {
+                        return Some((ipa, true));
+                    }
+                }
+                let ipa = self.alloc(len)?;
+                self.ro_slots.insert((dev, ino), (ipa, len));
+                Some((ipa, false))
+            }
+            hypercage_safety::FileIdentity::AnonymousShm { .. } => {
+                let ipa = self.alloc(len)?;
+                Some((ipa, false))
+            }
         }
     }
 }
@@ -238,6 +365,8 @@ pub struct SharedHvfMacosRam {
 // alignment-checked within `[USER_MIN_ADDR, len)`.
 unsafe impl Send for SharedHvfMacosRam {}
 #[cfg(target_os = "macos")]
+// SAFETY: Shared read/write/atomic accessors enforce `[USER_MIN_ADDR, len)` bounds
+// and alignment; overlay updates occur under `HvfVmShared::pt_state`.
 unsafe impl Sync for SharedHvfMacosRam {}
 
 #[cfg(target_os = "macos")]
@@ -254,6 +383,16 @@ impl Drop for SharedHvfMacosRam {
 
 #[cfg(target_os = "macos")]
 impl SharedHvfMacosRam {
+    pub(crate) fn from_raw(ptr: *mut u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    /// Raw pointer to base of guest RAM (for x86_64 VMX supervisor page-table slice under lock).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn as_mut_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
     fn check_user_range(&self, addr: u64, len: usize) -> Result<usize, MemoryError> {
         if addr < USER_MIN_ADDR {
             return Err(MemoryError::OutOfBounds { addr, len });
@@ -268,6 +407,7 @@ impl SharedHvfMacosRam {
         Ok(start)
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[allow(clippy::too_many_arguments)]
     fn map_file_overlay(
         &self,
@@ -279,7 +419,11 @@ impl SharedHvfMacosRam {
         writable: bool,
         page_size: u64,
     ) -> Result<bool, MemoryError> {
-        use crate::hvf_sys::{mmap, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
+        use crate::hvf_sys::{mmap, MAP_FAILED, MAP_FIXED, MAP_SHARED, PROT_READ, PROT_WRITE};
+        use hypercage_safety::{
+            PagePerms as CheckedPerms, ShareMode, Stage2AdmissionPolicy, Stage2MapRequest,
+            VmRegionInfo, VM_PROT_READ, VM_PROT_WRITE,
+        };
         if (addr & (page_size - 1)) != 0
             || (len & (page_size - 1)) != 0
             || (file_offset & (page_size - 1)) != 0
@@ -290,15 +434,52 @@ impl SharedHvfMacosRam {
             return Ok(true);
         }
         let start = self.check_user_range(addr, len as usize)?;
-        // For `MAP_PRIVATE`, map host pages `PROT_READ | PROT_WRITE` so guest Stage-1
-        // writable mappings get kernel copy-on-write without faulting or mutating the file.
-        let prot = if !shared || writable {
+        let req_perms = if writable {
+            CheckedPerms::USER_RW
+        } else {
+            CheckedPerms::USER_RO
+        };
+        let region_info = hypercage_sys::query_vm_region(
+            self.ptr.wrapping_add(start) as u64,
+            len,
+        )
+        .unwrap_or(VmRegionInfo {
+            base: addr,
+            size: len,
+            external_pager: true,
+            share_mode: if shared { ShareMode::Shared } else { ShareMode::Cow },
+            shadow_depth: 0,
+            is_submap: false,
+            protection: if writable {
+                VM_PROT_READ | VM_PROT_WRITE
+            } else {
+                VM_PROT_READ
+            },
+            max_protection: VM_PROT_READ | VM_PROT_WRITE,
+        });
+        let req = Stage2MapRequest {
+            ipa: addr,
+            len,
+            granule: page_size,
+            perms: req_perms,
+            is_private_file_cow: !shared,
+        };
+        // Enforce Apple Silicon SPTM Stage-2 admission rules: never overlay
+        // `MAP_PRIVATE` COW file pages inside `hv_vm_map`'d Stage-2 RAM.
+        if !Stage2AdmissionPolicy::strict_sptm()
+            .validate_mapping(&req, &region_info)
+            .is_allowed()
+        {
+            return Ok(false);
+        }
+        let prot = if writable {
             PROT_READ | PROT_WRITE
         } else {
             PROT_READ
         };
-        let flags = MAP_FIXED | if shared { MAP_SHARED } else { MAP_PRIVATE };
-        // SAFETY: `[start, start + len)` lies strictly inside our `mmap`-allocated guest RAM.
+        let flags = MAP_FIXED | MAP_SHARED;
+        // SAFETY: `[start, start + len)` lies strictly inside our `mmap`-allocated guest RAM
+        // and passed `Stage2AdmissionPolicy::strict_sptm()` validation.
         let res = unsafe {
             mmap(
                 self.ptr.add(start),
@@ -312,6 +493,7 @@ impl SharedHvfMacosRam {
         Ok(res != MAP_FAILED)
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn restore_anon_overlay(&self, addr: u64, len: u64, page_size: u64) -> Result<(), MemoryError> {
         use crate::hvf_sys::{mmap, MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
         if (addr & (page_size - 1)) != 0 || (len & (page_size - 1)) != 0 {
@@ -448,9 +630,9 @@ struct HvfVvarState {
 struct HvfVmShared {
     granule: Granule,
     ram_size: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ram: Arc<SharedHvfMacosRam>,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     ram: Arc<SharedHvfRam>,
     pt_state: Mutex<HvfPtState>,
     vvar: Mutex<Option<HvfVvarState>>,
@@ -460,13 +642,14 @@ struct HvfVmShared {
 // SAFETY: Guest RAM (`SharedHvfMacosRam` / `SharedHvfRam`) is `Send + Sync`, and
 // supervisor page-table RAM `[0, USER_MIN_ADDR)` is serialized by `pt_state` mutex.
 unsafe impl Send for HvfVmShared {}
+// SAFETY: All interior mutable state inside `HvfVmShared` is protected by `Mutex` or atomics.
 unsafe impl Sync for HvfVmShared {}
 
 struct HvfPtState {
     pt: Aarch64PageTableManager,
     mapped_user_ranges: BTreeMap<u64, u64>,
     shared_file_ranges: Vec<(u64, u64)>,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     supervisor_ram: Vec<u8>,
 }
 
@@ -478,6 +661,7 @@ impl HvfPtState {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn record_shared(&mut self, start: u64, end: u64) {
         if end > start {
             self.shared_file_ranges.push((start, end));
@@ -505,7 +689,7 @@ impl HvfPtState {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for HvfVmShared {
     fn drop(&mut self) {
         use crate::hvf_sys::{hv_vm_destroy, hv_vm_unmap};
@@ -526,9 +710,9 @@ pub struct HvfVm {
 /// Single hardware HVF vCPU thread executing unmodified AArch64 Linux binaries in EL0.
 pub struct HvfVcpu {
     vcpu_id: u32,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     raw_vcpu: hvf_sys::HvVcpuId,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     exit_ptr: *mut hvf_sys::HvVcpuExit,
     tpidr_el0: u64,
     shared: Arc<HvfVmShared>,
@@ -539,7 +723,7 @@ pub struct HvfVcpu {
 // transferring ownership before `hv_vcpu_run`), and `Arc<HvfVmShared>` is `Send + Sync`.
 unsafe impl Send for HvfVcpu {}
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl Drop for HvfVcpu {
     fn drop(&mut self) {
         // SAFETY: `self.raw_vcpu` is uniquely owned by this `HvfVcpu` and destroyed before `HvfVmShared`.
@@ -550,8 +734,8 @@ impl Drop for HvfVcpu {
 }
 
 impl HvfVm {
-    /// Create a live Apple Silicon `Hypervisor.framework` VM (`#[cfg(target_os = "macos")]`),
-    /// returning `Err(HvfError::UnsupportedPlatform)` on non-macOS hosts.
+    /// Create a live Apple Silicon `Hypervisor.framework` VM (`#[cfg(all(target_os = "macos", target_arch = "aarch64"))]`),
+    /// returning `Err(HvfError::UnsupportedPlatform)` on non-Apple-Silicon hosts.
     pub fn new(config: HvfConfig) -> Result<Self, HvfError> {
         let ps = config.granule.page_size();
         if config.ram_size < 8 * 1024 * 1024 || (config.ram_size & (ps - 1)) != 0 {
@@ -560,13 +744,14 @@ impl HvfVm {
             ));
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             use crate::hvf_sys::{
                 hv_vm_create, hv_vm_destroy, hv_vm_map, mmap, munmap, HV_MEMORY_EXEC,
                 HV_MEMORY_READ, HV_MEMORY_WRITE, HV_SUCCESS, MAP_ANON, MAP_FAILED, MAP_PRIVATE,
                 PROT_READ, PROT_WRITE,
             };
+            use hypercage_safety::{PagePerms as CheckedPerms, Stage2MapRequest, Stage2Verdict};
 
             // SAFETY: `mmap` allocates zeroed anonymous RAM for guest physical address 0.
             let ram_ptr = unsafe {
@@ -583,9 +768,31 @@ impl HvfVm {
                 return Err(HvfError::MmapFailed);
             }
 
+            // Mandatory SPTM Stage-2 admission guard via `mach_vm_region_recurse`
+            // BEFORE calling `hv_vm_map` (prevents macOS 26/27 `sptm_map_page` panics).
+            if let Ok(region) = hypercage_sys::query_vm_region(ram_ptr as u64, config.ram_size) {
+                let req = Stage2MapRequest {
+                    ipa: 0,
+                    len: config.ram_size,
+                    granule: ExternalIpaAllocator::APPLE_STAGE2_GRANULE,
+                    perms: CheckedPerms::USER_RW,
+                    is_private_file_cow: false,
+                };
+                if let Stage2Verdict::Deny(reason) =
+                    hypercage_sys::validate_stage2_region(&req, &region)
+                {
+                    // SAFETY: `ram_ptr` was allocated above and is not mapped into HVF.
+                    unsafe {
+                        munmap(ram_ptr, config.ram_size as usize);
+                    }
+                    return Err(HvfError::SptmAdmissionDenied(reason));
+                }
+            }
+
             // SAFETY: Creates the process-wide Apple HVF VM instance.
             let rc = unsafe { hv_vm_create(core::ptr::null_mut()) };
             if rc != HV_SUCCESS {
+                // SAFETY: `ram_ptr` was just returned by `mmap(..., config.ram_size, ...)` and is not mapped into HVF.
                 unsafe {
                     munmap(ram_ptr, config.ram_size as usize);
                 }
@@ -605,6 +812,7 @@ impl HvfVm {
                 )
             };
             if rc != HV_SUCCESS {
+                // SAFETY: `hv_vm_create` succeeded and `hv_vm_map` failed, so tearing down the VM and unmapping `ram_ptr` releases all allocations cleanly.
                 unsafe {
                     let _ = hv_vm_destroy();
                     munmap(ram_ptr, config.ram_size as usize);
@@ -627,10 +835,10 @@ impl HvfVm {
                 shared: Arc::new(HvfVmShared {
                     granule: config.granule,
                     ram_size: config.ram_size,
-                    ram: Arc::new(SharedHvfMacosRam {
-                        ptr: ram_ptr,
-                        len: config.ram_size as usize,
-                    }),
+                    ram: Arc::new(SharedHvfMacosRam::from_raw(
+                        ram_ptr,
+                        config.ram_size as usize,
+                    )),
                     pt_state: Mutex::new(HvfPtState {
                         pt,
                         mapped_user_ranges: BTreeMap::new(),
@@ -642,17 +850,17 @@ impl HvfVm {
             })
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = (build_el1_vector_table, VBAR_GPA, HVC_IMM_SYSCALL, DecodedEsr::decode);
             Err(HvfError::UnsupportedPlatform)
         }
     }
 
-    /// Create an in-memory platform-neutral `HvfVm` on non-macOS hosts for verifying
+    /// Create an in-memory platform-neutral `HvfVm` on non-Apple-Silicon hosts for verifying
     /// AArch64 Stage-1 page tables, `vvar` clock timekeeping, multi-vCPU shared RAM,
     /// `atomic_compare_exchange_u32` (PI futex), and file overlay API parity in CI.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub fn new_in_memory(config: HvfConfig) -> Result<Self, HvfError> {
         let ps = config.granule.page_size();
         if config.ram_size < 8 * 1024 * 1024 || (config.ram_size & (ps - 1)) != 0 {
@@ -683,8 +891,8 @@ impl HvfVm {
     }
 
     /// Spawn an in-memory AArch64 `HvfVcpu` sharing this VM's RAM and Stage-1 page tables
-    /// (for non-macOS parity testing of `clone(CLONE_THREAD)` / multi-vCPU workflows).
-    #[cfg(not(target_os = "macos"))]
+    /// (for non-Apple-Silicon parity testing of `clone(CLONE_THREAD)` / multi-vCPU workflows).
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     pub fn spawn_in_memory_vcpu(&self) -> HvfVcpu {
         let vcpu_id = self.shared.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
         HvfVcpu {
@@ -698,7 +906,7 @@ impl HvfVm {
     pub fn spawn_vcpu(&self) -> Result<HvfVcpu, HvfError> {
         let vcpu_id = self.shared.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             use crate::hvf_sys::{
                 hv_vcpu_create, hv_vcpu_destroy, hv_vcpu_set_sys_reg, HvSysReg, HvVcpuExit,
@@ -733,6 +941,7 @@ impl HvfVm {
                 // SAFETY: `raw_vcpu` is a live HVF vCPU handle.
                 let rc = unsafe { hv_vcpu_set_sys_reg(raw_vcpu, reg, val) };
                 if rc != HV_SUCCESS {
+                    // SAFETY: `raw_vcpu` was created above and has not been exposed to any caller.
                     unsafe {
                         let _ = hv_vcpu_destroy(raw_vcpu);
                     }
@@ -752,7 +961,7 @@ impl HvfVm {
             })
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = vcpu_id;
             Err(HvfError::UnsupportedPlatform)
@@ -829,18 +1038,18 @@ impl HvfVcpu {
         {
             let mut st = self.shared.pt_state.lock().unwrap();
             let shared_ranges = std::mem::take(&mut st.shared_file_ranges);
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             for (s, e_raw) in shared_ranges {
                 let e = e_raw.min(ram_len);
                 if e > s {
                     let _ = self.shared.ram.restore_anon_overlay(s, e - s, ps);
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let _ = shared_ranges;
 
             let ranges = std::mem::take(&mut st.mapped_user_ranges);
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
                 // SAFETY: `pt_state` mutex serializes supervisor RAM writes.
                 let sup = unsafe {
@@ -865,7 +1074,7 @@ impl HvfVcpu {
                     }
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             {
                 let HvfPtState {
                     pt,
@@ -887,6 +1096,63 @@ impl HvfVcpu {
         *self.shared.vvar.lock().unwrap() = None;
         self.tpidr_el0 = 0;
         Ok(())
+    }
+
+    /// Read NEON/FP-SIMD register bank (`Q0..=Q31`, `FPSR`, `FPCR`) on Apple Silicon HVF.
+    pub fn get_simd_regs(&self) -> Result<hypercage_abi::hypervisor::Aarch64SimdRegs, HvfError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use crate::hvf_sys::{hv_vcpu_get_reg, hv_vcpu_get_simd_fp_reg, HvReg};
+            let mut out = hypercage_abi::hypervisor::Aarch64SimdRegs::default();
+            for i in 0..32u32 {
+                // SAFETY: `self.raw_vcpu` is a live AArch64 HVF vCPU handle.
+                unsafe {
+                    let _ = hv_vcpu_get_simd_fp_reg(self.raw_vcpu, i, &mut out.vregs[i as usize]);
+                }
+            }
+            let mut fpsr = 0u64;
+            let mut fpcr = 0u64;
+            // SAFETY: Reading `FPSR` and `FPCR` on paused vCPU.
+            unsafe {
+                let _ = hv_vcpu_get_reg(self.raw_vcpu, HvReg::Fpsr, &mut fpsr);
+                let _ = hv_vcpu_get_reg(self.raw_vcpu, HvReg::Fpcr, &mut fpcr);
+            }
+            out.fpsr = fpsr as u32;
+            out.fpcr = fpcr as u32;
+            Ok(out)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            Ok(hypercage_abi::hypervisor::Aarch64SimdRegs::default())
+        }
+    }
+
+    /// Write NEON/FP-SIMD register bank (`Q0..=Q31`, `FPSR`, `FPCR`) on Apple Silicon HVF.
+    pub fn set_simd_regs(
+        &mut self,
+        simd: &hypercage_abi::hypervisor::Aarch64SimdRegs,
+    ) -> Result<(), HvfError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use crate::hvf_sys::{hv_vcpu_set_reg, hv_vcpu_set_simd_fp_reg, HvReg};
+            for i in 0..32u32 {
+                // SAFETY: `self.raw_vcpu` is a live AArch64 HVF vCPU handle.
+                unsafe {
+                    let _ = hv_vcpu_set_simd_fp_reg(self.raw_vcpu, i, simd.vregs[i as usize]);
+                }
+            }
+            // SAFETY: Writing `FPSR` and `FPCR` on paused vCPU.
+            unsafe {
+                let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Fpsr, u64::from(simd.fpsr));
+                let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Fpcr, u64::from(simd.fpcr));
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = simd;
+            Ok(())
+        }
     }
 
     fn sample_arm_counter() -> (u64, u64) {
@@ -941,7 +1207,7 @@ impl GuestMemory for HvfVcpu {
             });
         }
         let mut st = self.shared.pt_state.lock().unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
             let sup = unsafe {
@@ -953,7 +1219,7 @@ impl GuestMemory for HvfVcpu {
                 cur += ps;
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let HvfPtState {
                 pt,
@@ -986,7 +1252,7 @@ impl GuestMemory for HvfVcpu {
             });
         }
         let mut st = self.shared.pt_state.lock().unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
             let sup = unsafe {
@@ -1002,7 +1268,7 @@ impl GuestMemory for HvfVcpu {
                 let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs, ps);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let HvfPtState {
                 pt,
@@ -1041,7 +1307,7 @@ impl GuestMemory for HvfVcpu {
                 len: len as usize,
             });
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let ok = self
                 .shared
@@ -1052,7 +1318,7 @@ impl GuestMemory for HvfVcpu {
             }
             Ok(ok)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = (raw_fd, writable);
             Ok(false)
@@ -1080,7 +1346,7 @@ impl GuestMemory for HvfVcpu {
                 len: len as usize,
             });
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let ok = self
                 .shared
@@ -1091,7 +1357,7 @@ impl GuestMemory for HvfVcpu {
             }
             Ok(ok)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = raw_fd;
             Ok(false)
@@ -1113,18 +1379,18 @@ impl GuestMemory for HvfVcpu {
             .lock()
             .unwrap()
             .take_overlapping_shared(addr, end);
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         for (cs, ce) in cuts {
             self.shared.ram.restore_anon_overlay(cs, ce - cs, ps)?;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let _ = cuts;
         Ok(())
     }
 
     fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
         self.tpidr_el0 = base;
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             // SAFETY: Sets `TPIDR_EL0` on our owned HVF vCPU.
             unsafe {
@@ -1192,7 +1458,7 @@ impl HypervisorVcpu for HvfVcpu {
         };
         self.tpidr_el0 = r.tpidr_el0;
 
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             use crate::hvf_sys::{
                 hv_vcpu_set_reg, hv_vcpu_set_sys_reg, HvReg, HvSysReg, HV_SUCCESS,
@@ -1219,7 +1485,7 @@ impl HypervisorVcpu for HvfVcpu {
             Ok(())
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = r;
             Err(HvfError::UnsupportedPlatform.to_string())
@@ -1227,12 +1493,13 @@ impl HypervisorVcpu for HvfVcpu {
     }
 
     fn run_until_exit(&mut self) -> Result<HypervisorExit, String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             use crate::hvf_sys::{
-                hv_vcpu_get_reg, hv_vcpu_get_sys_reg, hv_vcpu_run, HvExitReason, HvReg, HvSysReg,
-                HV_SUCCESS,
+                hv_vcpu_get_reg, hv_vcpu_get_sys_reg, hv_vcpu_run, hv_vcpu_set_reg, HvExitReason,
+                HvReg, HvSysReg, HV_SUCCESS,
             };
+            const EC_SYS64: u8 = 0x18;
             loop {
                 // SAFETY: `self.raw_vcpu` is a configured HVF vCPU.
                 let rc = unsafe { hv_vcpu_run(self.raw_vcpu) };
@@ -1294,6 +1561,36 @@ impl HypervisorVcpu for HvfVcpu {
                                 error_code: u64::from(decoded_el1.iss),
                             });
                         }
+                        // Trapped EL0 `DC ZVA` / system register instruction (`EC_SYS64`):
+                        // emulate `DC ZVA` (zeroing 64-byte cache line in user RAM) and advance PC.
+                        if esr_el2.ec == EC_SYS64 {
+                            let op0 = (esr_el2.iss >> 20) & 3;
+                            let op2 = (esr_el2.iss >> 17) & 7;
+                            let op1 = (esr_el2.iss >> 14) & 7;
+                            let crn = (esr_el2.iss >> 10) & 0xF;
+                            let crm = (esr_el2.iss >> 1) & 0xF;
+                            let rt = ((esr_el2.iss >> 5) & 0x1F) as usize;
+                            // DC ZVA encoding: op0=1, op1=3, CRn=7, CRm=4, op2=1
+                            if op0 == 1 && op1 == 3 && crn == 7 && crm == 4 && op2 == 1 {
+                                let mut target = 0u64;
+                                if let Some(reg) = HvReg::gpr(rt) {
+                                    // SAFETY: Reading DC ZVA target address register on paused vCPU.
+                                    unsafe {
+                                        let _ = hv_vcpu_get_reg(self.raw_vcpu, reg, &mut target);
+                                    }
+                                }
+                                let line_addr = target & !63u64;
+                                if self.shared.ram.write_bytes(line_addr, &[0u8; 64]).is_ok() {
+                                    let mut pc = 0u64;
+                                    // SAFETY: Advance EL0 PC past emulated `DC ZVA`.
+                                    unsafe {
+                                        let _ = hv_vcpu_get_reg(self.raw_vcpu, HvReg::Pc, &mut pc);
+                                        let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Pc, pc.wrapping_add(4));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(
                             esr_el2.ec,
                             EC_IABT_LOW | EC_IABT_CUR | EC_DABT_LOW | EC_DABT_CUR
@@ -1318,7 +1615,7 @@ impl HypervisorVcpu for HvfVcpu {
             }
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = (EC_DABT_CUR, EC_DABT_LOW, EC_IABT_CUR, EC_IABT_LOW);
             Err(HvfError::UnsupportedPlatform.to_string())
@@ -1326,7 +1623,7 @@ impl HypervisorVcpu for HvfVcpu {
     }
 
     fn complete_syscall(&mut self, ret: i64) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             // SAFETY: Writes Linux AArch64 return register `X0` before `eret` resumes EL0.
             let rc = unsafe {
@@ -1341,7 +1638,7 @@ impl HypervisorVcpu for HvfVcpu {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = ret;
             Err(HvfError::UnsupportedPlatform.to_string())
@@ -1850,8 +2147,8 @@ mod tests {
         }
 
         // 2. Verify multi-vCPU shared memory, vvar clock, MT flag, file-overlay bounds/alignment,
-        //    and reset on non-macOS CI hosts (macOS runs against live Apple HVF).
-        #[cfg(not(target_os = "macos"))]
+        //    and reset on non-Apple-Silicon CI hosts (Apple Silicon runs against live Apple HVF).
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let vm = HvfVm::new_in_memory(HvfConfig {
                 ram_size: 16 * 1024 * 1024,
@@ -1960,5 +2257,77 @@ mod tests {
             shared.atomic_compare_exchange_u32(futex_va, 0, 8).unwrap(),
             Err(7)
         );
+    }
+
+    #[test]
+    fn hvf_stage2_admission_policy_rejects_cow_and_unaligned_and_shares_x86_pt() {
+        use hypercage_safety::{
+            FileIdentity, PagePerms as CheckedPerms, ShareMode, Stage2AdmissionPolicy,
+            Stage2MapRequest, Stage2Refusal, Stage2Verdict, VmRegionInfo, VM_PROT_READ,
+            VM_PROT_WRITE,
+        };
+
+        let policy = Stage2AdmissionPolicy::strict_sptm();
+        let good_region = VmRegionInfo {
+            base: USER_MIN_ADDR,
+            size: 16384,
+            external_pager: true,
+            share_mode: ShareMode::Shared,
+            shadow_depth: 0,
+            is_submap: false,
+            protection: VM_PROT_READ | VM_PROT_WRITE,
+            max_protection: VM_PROT_READ | VM_PROT_WRITE,
+        };
+        let shared_req = Stage2MapRequest {
+            ipa: USER_MIN_ADDR,
+            len: 16384,
+            granule: 16384,
+            perms: CheckedPerms::USER_RW,
+            is_private_file_cow: false,
+        };
+        assert_eq!(policy.validate_mapping(&shared_req, &good_region), Stage2Verdict::Allow);
+
+        // SPTM guard: MAP_PRIVATE COW file overlay must be denied before `hv_vm_map`.
+        let cow_req = Stage2MapRequest {
+            is_private_file_cow: true,
+            ..shared_req
+        };
+        assert_eq!(
+            policy.validate_mapping(&cow_req, &good_region),
+            Stage2Verdict::Deny(Stage2Refusal::PrivateFileCow)
+        );
+
+        // Darwin POSIX SHM `(0, 0)` must never alias in RO Stage-2 cache.
+        let shm_id = FileIdentity::from_stat(0, 0, 1, || 42);
+        assert_eq!(
+            policy.validate_file_backing(shm_id, true, false),
+            Stage2Verdict::Deny(Stage2Refusal::AnonymousShmCacheAlias)
+        );
+
+        // Shared `#![forbid(unsafe_code)]` x86_64 page-table engine is ready for x86_64 HVF VMX.
+        let mut ram = vec![0u8; 4 * 1024 * 1024];
+        let pt = hypercage_x86_pt::PageTableManager::init(&mut ram).unwrap();
+        assert_eq!(pt.pml4_gpa, hypercage_x86_pt::PT_POOL_START);
+
+        // External 16 KiB Stage-2 IPA allocator: dedups Regular files, never aliases AnonymousShm,
+        // and coalesces freed windows cleanly.
+        let mut ipa_alloc = ExternalIpaAllocator::default_apple_silicon();
+        let reg_id = FileIdentity::from_stat(7, 1001, 1, || 1);
+        let (ipa1, reused1) = ipa_alloc.alloc_or_reuse_ro(reg_id, 4096).unwrap();
+        assert!(!reused1);
+        assert_eq!(ipa1 & 0x3FFF, 0, "Stage-2 IPA must be 16 KiB aligned");
+        let (ipa2, reused2) = ipa_alloc.alloc_or_reuse_ro(reg_id, 4096).unwrap();
+        assert!(reused2 && ipa1 == ipa2);
+
+        let shm_a = FileIdentity::from_stat(0, 0, 1, || 10);
+        let shm_b = FileIdentity::from_stat(0, 0, 1, || 11);
+        let (ipa_a, ra) = ipa_alloc.alloc_or_reuse_ro(shm_a, 4096).unwrap();
+        let (ipa_b, rb) = ipa_alloc.alloc_or_reuse_ro(shm_b, 4096).unwrap();
+        assert!(!ra && !rb && ipa_a != ipa_b, "AnonymousShm must never alias Stage-2 IPA");
+
+        ipa_alloc.free(ipa_a, 4096);
+        ipa_alloc.free(ipa_b, 4096);
+        let merged = ipa_alloc.alloc(32768).unwrap();
+        assert_eq!(merged, ipa_a);
     }
 }

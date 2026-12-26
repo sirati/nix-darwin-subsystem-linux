@@ -16,6 +16,7 @@ pub mod dispatch;
 pub mod fuse_dev;
 pub mod ipc;
 pub mod loader;
+pub mod macho;
 pub mod net;
 pub mod seccomp;
 pub mod sync;
@@ -30,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hypercage_abi::hypervisor::{Arch, VcpuRegs};
 use hypercage_abi::ratchet::PrivilegeRatchet;
 use hypercage_abi::structs::{GuestRegs, LinuxRlimit};
 use hypercage_abi::syscall::{
@@ -50,8 +52,13 @@ pub use hypercage_net::{
     RecordingHostGateway, StdHostNetGateway, VirtNetNs, VirtSocketRouter, VirtSwitch,
     INITIAL_NET_NS_ID,
 };
+pub use hypercage_safety;
 pub use hypercage_uring;
-pub use loader::{load_elf64, load_elf64_with_interp, InitialMapping, LoadError, LoadedImage};
+pub use loader::{
+    load_elf64, load_elf64_for_arch, load_elf64_for_arch_with_interp, load_elf64_with_interp,
+    InitialMapping, LoadError, LoadedImage,
+};
+pub use macho::{detect_macho, is_macho_file, HostExecDecision, HostExecPolicy, MachOKind};
 pub use net::{KernelHostGateway, VirtNetContext};
 pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
 pub use sync::{AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
@@ -117,6 +124,10 @@ pub struct KernelConfig {
     pub initial_cap_bounding: u64,
     /// Configured guest RAM size in bytes (reported in `/proc/meminfo`).
     pub ram_size: u64,
+    /// Guest CPU architecture controlling ABI struct layouts (`stat`, `epoll_event`, `uname`).
+    pub guest_arch: Arch,
+    /// Policy governing host Mach-O binary execution on `execve` (Seatbelt passthrough).
+    pub host_exec_policy: HostExecPolicy,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -205,6 +216,8 @@ impl KernelConfig {
             initial_cap_inheritable: 0,
             initial_cap_bounding: (1u64 << (CAP_LAST_CAP + 1)) - 1,
             ram_size: 64 * 1024 * 1024,
+            guest_arch: Arch::X86_64,
+            host_exec_policy: HostExecPolicy::Denied,
         }
     }
 
@@ -242,6 +255,8 @@ impl KernelConfig {
             initial_cap_inheritable: 0,
             initial_cap_bounding: (1u64 << (CAP_LAST_CAP + 1)) - 1,
             ram_size: 64 * 1024 * 1024,
+            guest_arch: Arch::X86_64,
+            host_exec_policy: HostExecPolicy::Sandboxed,
         }
     }
 }
@@ -264,6 +279,10 @@ pub struct ExecveRequest {
     pub host_path: PathBuf,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
+    /// Present when the target executable is a host Mach-O binary approved by `host_exec_policy`.
+    pub macho: Option<MachOKind>,
+    /// True when host Mach-O execution must be wrapped in a Seatbelt SBPL profile.
+    pub host_exec_sandboxed: bool,
 }
 
 /// Request returned by `GuestKernel` when the guest invokes `wait4`.
@@ -1062,6 +1081,22 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         dispatch::dispatch_syscall(self, mem, regs)
     }
 
+    /// Dispatch an architecture-tagged `VcpuRegs` (`X86_64` or `Aarch64`) syscall
+    /// through the shared `#![forbid(unsafe_code)]` kernel translator.
+    pub fn handle_vcpu_syscall<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        regs: &VcpuRegs,
+    ) -> SyscallOutcome {
+        let Some(canonical) = regs.to_kernel_regs() else {
+            self.stats.record_denied(regs.raw_syscall_nr());
+            return SyscallOutcome::Continue(hypercage_abi::errno::neg(
+                hypercage_abi::errno::ENOSYS,
+            ));
+        };
+        dispatch::dispatch_syscall(self, mem, &canonical)
+    }
+
     pub(crate) fn next_random_u64(&mut self) -> u64 {
         // SplitMix64 seeded from OS entropy / clock for deterministic safe fallback.
         self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1155,5 +1190,218 @@ mod tests {
         opted_in.allow_vulkan_unsafe = true;
         assert!(opted_in.allow_io_uring);
         assert!(opted_in.allow_vulkan_unsafe);
+    }
+
+    #[test]
+    fn aarch64_loader_vdso_and_multiarch_syscall_dispatch() {
+        use hypercage_abi::elf::build_minimal_elf64_aarch64;
+        use hypercage_abi::hypervisor::Aarch64Regs;
+        use hypercage_abi::memory::{MemoryError, PagePerms};
+        use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+        use hypercage_abi::structs::LinuxEpollEvent;
+        use hypercage_abi::syscall::{AT_HWCAP, AT_NULL, AT_PLATFORM, AT_SYSINFO_EHDR, EPOLLIN};
+        use hypercage_abi::vdso::lookup_vdso_symbol;
+
+        struct FlatMem {
+            ram: Vec<u8>,
+            fs_base: u64,
+        }
+        impl GuestMemory for FlatMem {
+            fn ram_size(&self) -> u64 {
+                self.ram.len() as u64
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + buf.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: buf.len() });
+                }
+                buf.copy_from_slice(&self.ram[s..e]);
+                Ok(())
+            }
+            fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+                let s = addr as usize;
+                let e = s + data.len();
+                if e > self.ram.len() {
+                    return Err(MemoryError::OutOfBounds { addr, len: data.len() });
+                }
+                self.ram[s..e].copy_from_slice(data);
+                Ok(())
+            }
+            fn map_pages(&mut self, _a: u64, _l: u64, _p: PagePerms) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn unmap_pages(&mut self, _a: u64, _l: u64) -> Result<(), MemoryError> {
+                Ok(())
+            }
+            fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {
+                self.fs_base = base;
+                Ok(())
+            }
+            fn fs_base(&self) -> u64 {
+                self.fs_base
+            }
+        }
+
+        let mut mem = FlatMem {
+            ram: vec![0u8; 8 * 1024 * 1024],
+            fs_base: 0,
+        };
+        let code: [u8; 12] = [
+            0xC8, 0x0B, 0x80, 0xD2, // mov x8, #94 (exit_group)
+            0x00, 0x00, 0x80, 0xD2, // mov x0, #0
+            0x01, 0x00, 0x00, 0xD4, // svc #0
+        ];
+        let elf = build_minimal_elf64_aarch64(&code, 0x0040_0000);
+        let loaded = load_elf64_for_arch(
+            &mut mem,
+            Arch::Aarch64,
+            &elf,
+            &["/bin/arm64".into()],
+            &["FOO=bar".into()],
+            1000,
+            1000,
+        )
+        .expect("AArch64 ELF64 should load");
+        assert_eq!(loaded.arch, Arch::Aarch64);
+
+        // Verify AArch64 vDSO mapped at vdso_addr exports __kernel_clock_gettime.
+        let mut vdso_buf = vec![0u8; 4096];
+        mem.read_bytes(loaded.vdso_addr, &mut vdso_buf).unwrap();
+        assert!(lookup_vdso_symbol(&vdso_buf, "__kernel_clock_gettime").is_some());
+
+        // Walk auxv on stack and verify AT_SYSINFO_EHDR, AT_HWCAP, and AT_PLATFORM="aarch64".
+        let mut sp = loaded.initial_rsp;
+        let argc = mem.read_u64(sp).unwrap();
+        assert_eq!(argc, 1);
+        sp += 8 * (1 + argc + 1); // skip argc, argv[0], NULL
+        while mem.read_u64(sp).unwrap() != 0 {
+            sp += 8;
+        }
+        sp += 8; // skip envp NULL
+        let mut saw_vdso = false;
+        let mut saw_hwcap = false;
+        let mut saw_platform = false;
+        loop {
+            let k = mem.read_u64(sp).unwrap();
+            let v = mem.read_u64(sp + 8).unwrap();
+            sp += 16;
+            if k == AT_NULL {
+                break;
+            }
+            if k == AT_SYSINFO_EHDR {
+                assert_eq!(v, loaded.vdso_addr);
+                saw_vdso = true;
+            } else if k == AT_HWCAP {
+                assert_eq!(v, Arch::Aarch64.default_hwcap());
+                saw_hwcap = true;
+            } else if k == AT_PLATFORM {
+                assert_eq!(mem.read_cstr(v, 32).unwrap(), "aarch64");
+                saw_platform = true;
+            }
+        }
+        assert!(saw_vdso && saw_hwcap && saw_platform);
+
+        // Dispatch AArch64 syscalls through GuestKernel::handle_vcpu_syscall.
+        let mut cfg = KernelConfig::new(PathBuf::from("/tmp"));
+        cfg.guest_arch = Arch::Aarch64;
+        let mut kernel =
+            GuestKernel::new(cfg, &loaded, StdioMode::Capture, NoopPrivilegeRatchet::default())
+                .unwrap();
+
+        // 1. AArch64 uname (X8 = 160) reports machine="aarch64".
+        let scratch = 0x0050_0000u64;
+        let mut regs = Aarch64Regs::default();
+        regs.x[8] = 160;
+        regs.x[0] = scratch;
+        assert_eq!(
+            kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(regs)),
+            SyscallOutcome::Continue(0)
+        );
+        let machine = mem.read_cstr(scratch + 260, 65).unwrap();
+        assert_eq!(machine, "aarch64");
+
+        // 2. AArch64 fstat(1, scratch) (X8 = 80) writes 128-byte asm-generic stat (st_mode at offset 16).
+        mem.write_bytes(scratch, &[0xAAu8; 144]).unwrap();
+        regs.x[8] = 80;
+        regs.x[0] = 1;
+        regs.x[1] = scratch;
+        assert_eq!(
+            kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(regs)),
+            SyscallOutcome::Continue(0)
+        );
+        let mut st_raw = [0u8; 144];
+        mem.read_bytes(scratch, &mut st_raw).unwrap();
+        let st_mode = u32::from_le_bytes(st_raw[16..20].try_into().unwrap());
+        assert_ne!(st_mode, 0);
+        // Bytes 128..144 must remain untouched because AArch64 struct stat is 128 bytes!
+        assert_eq!(&st_raw[128..144], &[0xAAu8; 16]);
+
+        // 3. AArch64 epoll_create1 (X8=20), pipe2 (X8=59), epoll_ctl (X8=21), epoll_pwait (X8=22) use 16-byte epoll_event!
+        regs.x[8] = 20;
+        regs.x[0] = 0;
+        let SyscallOutcome::Continue(epfd) =
+            kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(regs))
+        else {
+            panic!("expected epoll_create1 fd");
+        };
+        assert!(epfd >= 3);
+
+        regs.x[8] = 59;
+        regs.x[0] = scratch;
+        regs.x[1] = 0;
+        assert_eq!(
+            kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(regs)),
+            SyscallOutcome::Continue(0)
+        );
+        let mut fds_raw = [0u8; 8];
+        mem.read_bytes(scratch, &mut fds_raw).unwrap();
+        let rfd = i32::from_le_bytes(fds_raw[0..4].try_into().unwrap());
+        let wfd = i32::from_le_bytes(fds_raw[4..8].try_into().unwrap());
+
+        // Write 1 byte to pipe so rfd is EPOLLIN-ready.
+        mem.write_bytes(scratch + 0x100, b"X").unwrap();
+        regs.x[8] = 64; // write
+        regs.x[0] = wfd as u64;
+        regs.x[1] = scratch + 0x100;
+        regs.x[2] = 1;
+        assert_eq!(
+            kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(regs)),
+            SyscallOutcome::Continue(1)
+        );
+
+        // Register rfd using 16-byte AArch64 epoll_event.
+        let ev_in = LinuxEpollEvent {
+            events: EPOLLIN,
+            data: 0x1122_3344_5566_7788,
+        };
+        mem.write_bytes(scratch + 0x200, &ev_in.to_bytes_aarch64())
+            .unwrap();
+        regs.x[8] = 21; // epoll_ctl
+        regs.x[0] = epfd as u64;
+        regs.x[1] = 1; // EPOLL_CTL_ADD
+        regs.x[2] = rfd as u64;
+        regs.x[3] = scratch + 0x200;
+        assert_eq!(
+            kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(regs)),
+            SyscallOutcome::Continue(0)
+        );
+
+        // Wait with epoll_pwait (X8=22) and verify 16-byte aligned output.
+        regs.x[8] = 22;
+        regs.x[0] = epfd as u64;
+        regs.x[1] = scratch + 0x300;
+        regs.x[2] = 4;
+        regs.x[3] = 0;
+        regs.x[4] = 0;
+        assert_eq!(
+            kernel.handle_vcpu_syscall(&mut mem, &VcpuRegs::Aarch64(regs)),
+            SyscallOutcome::Continue(1)
+        );
+        let mut ev_out_raw = [0u8; 16];
+        mem.read_bytes(scratch + 0x300, &mut ev_out_raw).unwrap();
+        let ev_out = LinuxEpollEvent::from_bytes_aarch64(&ev_out_raw);
+        assert_eq!(ev_out.data, 0x1122_3344_5566_7788);
+        assert_ne!(ev_out.events & EPOLLIN, 0);
     }
 }

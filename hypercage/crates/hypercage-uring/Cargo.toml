@@ -7,3 +7,5 @@ authors.workspace = true
 description = "General-purpose cross-platform pure-Rust io_uring engine (SQ/CQ, SQPOLL, LINK/DRAIN, epoll/kqueue reactor, async worker pool, FUSE_OVER_IO_URING)"
 
 [dependencies]
+hypercage-safety = { path = "../hypercage-safety" }
+hypercage-sys = { path = "../hypercage-sys" }

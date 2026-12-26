@@ -1,0 +1,519 @@
+//! Pure-safe (`#![forbid(unsafe_code)]`) drop-in HyperLinux (`hl`) CLI parser
+//! and environment-variable adapter.
+//!
+//! Activated automatically when `argv[0]` ends in `hl` or `hl-rust`, or when
+//! invoked explicitly as `hypercage hl [OPTIONS] -- <cmd> [args...]`, while
+//! keeping 100% compatibility with existing `hypercage run` and `hypercage daemon`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use hypercage_kernel::{HostExecPolicy, MountSpec};
+
+use crate::SandboxConfig;
+
+/// Filesystem mode supported by C `hl` (`--fs-mode legacy|rooted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlFsMode {
+    /// Transparent host root (`/`), optionally overlaid with `--sysroot`.
+    Legacy,
+    /// Strict jailed root filesystem (`--root` / `--sysroot`).
+    Rooted,
+}
+
+/// Bind mount specification parsed from `--bind <host:guest[:ro]>` or `--bind <guest=host>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlBindSpec {
+    pub host_path: PathBuf,
+    pub guest_path: PathBuf,
+    pub read_only: bool,
+}
+
+/// Parsed options for a drop-in `hl` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlRunOptions {
+    pub sysroot: Option<PathBuf>,
+    pub root_dir: Option<PathBuf>,
+    pub fs_mode: HlFsMode,
+    pub binds: Vec<HlBindSpec>,
+    pub container_socket: Option<PathBuf>,
+    pub no_host_exec: bool,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub guest_home: Option<PathBuf>,
+    pub guest_cwd: Option<PathBuf>,
+    pub timeout_secs: Option<u64>,
+    pub verbose: bool,
+    pub isolated: bool,
+    pub app_profile: bool,
+    pub trace: Option<String>,
+    pub audio_backend: Option<String>,
+    pub gdb_port: Option<u16>,
+    pub gdb_stop_on_entry: bool,
+    pub ram_mb: u64,
+    pub show_stats: bool,
+    pub extra_env: Vec<String>,
+    pub guest_cmd: Vec<String>,
+}
+
+impl Default for HlRunOptions {
+    fn default() -> Self {
+        Self {
+            sysroot: None,
+            root_dir: None,
+            fs_mode: HlFsMode::Legacy,
+            binds: Vec::new(),
+            container_socket: None,
+            no_host_exec: false,
+            uid: None,
+            gid: None,
+            guest_home: None,
+            guest_cwd: None,
+            timeout_secs: None,
+            verbose: false,
+            isolated: false,
+            app_profile: false,
+            trace: None,
+            audio_backend: None,
+            gdb_port: None,
+            gdb_stop_on_entry: false,
+            ram_mb: 64,
+            show_stats: false,
+            extra_env: Vec::new(),
+            guest_cmd: Vec::new(),
+        }
+    }
+}
+
+/// Top-level parsed `hl` CLI action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HlInvocation {
+    Run(HlRunOptions),
+    ForkChild {
+        bootstrap_fd: i32,
+        opts: HlRunOptions,
+    },
+    Help,
+    Version,
+}
+
+/// Return `true` when `argv[0]` basename indicates drop-in `hl` invocation
+/// (`hl`, `hl-rust`, `hl-linux`, etc.).
+pub fn is_hl_argv0(argv0: &str) -> bool {
+    let base = Path::new(argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(argv0);
+    matches!(base, "hl" | "hl-rust" | "hl-linux")
+}
+
+/// Parse a `--bind` argument supporting both `<host:guest[:ro|:rw]>` and C `hl`'s
+/// `<guest=host>` form.
+pub fn parse_bind_spec(raw: &str) -> Result<HlBindSpec, String> {
+    if let Some((guest, host)) = raw.split_once('=') {
+        if guest.is_empty() || host.is_empty() {
+            return Err(format!("invalid --bind '{raw}': expected <guest=host>"));
+        }
+        return Ok(HlBindSpec {
+            host_path: PathBuf::from(host),
+            guest_path: PathBuf::from(guest),
+            read_only: false,
+        });
+    }
+    let parts: Vec<&str> = raw.split(':').collect();
+    match parts.as_slice() {
+        [host, guest] if !host.is_empty() && !guest.is_empty() => Ok(HlBindSpec {
+            host_path: PathBuf::from(host),
+            guest_path: PathBuf::from(guest),
+            read_only: false,
+        }),
+        [host, guest, mode] if !host.is_empty() && !guest.is_empty() => {
+            let read_only = match *mode {
+                "ro" => true,
+                "rw" => false,
+                other => {
+                    return Err(format!(
+                        "invalid --bind mode '{other}' in '{raw}': expected 'ro' or 'rw'"
+                    ));
+                }
+            };
+            Ok(HlBindSpec {
+                host_path: PathBuf::from(host),
+                guest_path: PathBuf::from(guest),
+                read_only,
+            })
+        }
+        _ => Err(format!(
+            "invalid --bind '{raw}': expected <host:guest[:ro|rw]> or <guest=host>"
+        )),
+    }
+}
+
+/// Parse drop-in `hl` CLI arguments combined with `HL_*` environment variables.
+pub fn parse_hl_args(
+    args: &[String],
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<HlInvocation, String> {
+    let mut opts = HlRunOptions::default();
+    let mut fork_child_fd: Option<i32> = None;
+
+    // Inherit standard C `hl` environment variables (CLI flags override).
+    if let Some(sock) = env_lookup("HL_CONTAINER_SOCKET") {
+        if !sock.is_empty() {
+            opts.container_socket = Some(PathBuf::from(sock));
+        }
+    }
+    if env_lookup("HL_VIRTUAL_ROOT").as_deref() == Some("1") {
+        opts.uid = Some(0);
+        opts.gid = Some(0);
+    }
+    if let Some(uid_s) = env_lookup("HL_VIRTUAL_UID") {
+        if let Ok(u) = uid_s.parse::<u32>() {
+            opts.uid = Some(u);
+        }
+    }
+    if let Some(gid_s) = env_lookup("HL_VIRTUAL_GID") {
+        if let Ok(g) = gid_s.parse::<u32>() {
+            opts.gid = Some(g);
+        }
+    }
+    if let Some(tr) = env_lookup("HL_TRACE") {
+        if !tr.is_empty() {
+            opts.trace = Some(tr);
+        }
+    }
+    if let Some(ab) = env_lookup("HL_AUDIO_BACKEND") {
+        if !ab.is_empty() {
+            opts.audio_backend = Some(ab);
+        }
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            opts.guest_cmd.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        // Handle `--flag=value` syntax cleanly.
+        let (flag, inline_val) = if arg.starts_with("--") {
+            match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg, None),
+            }
+        } else {
+            (arg, None)
+        };
+
+        let take_val = |i: &mut usize, name: &str| -> Result<String, String> {
+            if let Some(v) = inline_val {
+                return Ok(v.to_string());
+            }
+            *i += 1;
+            if *i >= args.len() {
+                return Err(format!("hl: {name} requires a value"));
+            }
+            Ok(args[*i].clone())
+        };
+
+        match flag {
+            "-h" | "--help" => return Ok(HlInvocation::Help),
+            "-V" | "--version" => return Ok(HlInvocation::Version),
+            "-v" | "--verbose" => opts.verbose = true,
+            "--isolated" => {
+                opts.isolated = true;
+                opts.no_host_exec = true;
+            }
+            "--app-profile" => opts.app_profile = true,
+            "--no-host-exec" => opts.no_host_exec = true,
+            "--gdb-stop-on-entry" => opts.gdb_stop_on_entry = true,
+            "--stats" => opts.show_stats = true,
+            "--sysroot" => {
+                let v = take_val(&mut i, "--sysroot")?;
+                opts.sysroot = Some(PathBuf::from(v));
+            }
+            "--root" | "--rootfs" => {
+                let v = take_val(&mut i, "--root")?;
+                opts.root_dir = Some(PathBuf::from(v));
+                opts.fs_mode = HlFsMode::Rooted;
+            }
+            "--fs-mode" => {
+                let v = take_val(&mut i, "--fs-mode")?;
+                opts.fs_mode = match v.as_str() {
+                    "legacy" => HlFsMode::Legacy,
+                    "rooted" => HlFsMode::Rooted,
+                    other => {
+                        return Err(format!(
+                            "hl: invalid --fs-mode '{other}' (expected 'legacy' or 'rooted')"
+                        ));
+                    }
+                };
+            }
+            "--bind" => {
+                let v = take_val(&mut i, "--bind")?;
+                opts.binds.push(parse_bind_spec(&v)?);
+            }
+            "--fork-child" => {
+                let v = take_val(&mut i, "--fork-child")?;
+                let fd: i32 = v
+                    .parse()
+                    .map_err(|_| format!("hl: invalid --fork-child fd '{v}'"))?;
+                if fd < 0 {
+                    return Err(format!("hl: --fork-child fd must be >= 0, got {fd}"));
+                }
+                fork_child_fd = Some(fd);
+            }
+            "--container-socket" => {
+                let v = take_val(&mut i, "--container-socket")?;
+                opts.container_socket = Some(PathBuf::from(v));
+            }
+            "--uid" => {
+                let v = take_val(&mut i, "--uid")?;
+                opts.uid = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("hl: invalid --uid '{v}'"))?,
+                );
+            }
+            "--gid" => {
+                let v = take_val(&mut i, "--gid")?;
+                opts.gid = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("hl: invalid --gid '{v}'"))?,
+                );
+            }
+            "--guest-home" => {
+                let v = take_val(&mut i, "--guest-home")?;
+                opts.guest_home = Some(PathBuf::from(v));
+            }
+            "--guest-cwd" => {
+                let v = take_val(&mut i, "--guest-cwd")?;
+                opts.guest_cwd = Some(PathBuf::from(v));
+            }
+            "-t" | "--timeout" => {
+                let v = take_val(&mut i, "--timeout")?;
+                opts.timeout_secs = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("hl: invalid --timeout '{v}'"))?,
+                );
+            }
+            "--trace" => {
+                let v = take_val(&mut i, "--trace")?;
+                opts.trace = Some(v);
+            }
+            "--audio-backend" => {
+                let v = take_val(&mut i, "--audio-backend")?;
+                opts.audio_backend = Some(v);
+            }
+            "--gdb" => {
+                let v = take_val(&mut i, "--gdb")?;
+                opts.gdb_port = Some(
+                    v.parse::<u16>()
+                        .map_err(|_| format!("hl: invalid --gdb port '{v}'"))?,
+                );
+            }
+            "--ram-mb" => {
+                let v = take_val(&mut i, "--ram-mb")?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("hl: invalid --ram-mb '{v}'"))?;
+                if !(8..=16384).contains(&n) {
+                    return Err("hl: --ram-mb must be between 8 and 16384".to_string());
+                }
+                opts.ram_mb = n;
+            }
+            "--env" => {
+                let v = take_val(&mut i, "--env")?;
+                if !v.contains('=') {
+                    return Err("hl: --env requires <KEY=VAL>".to_string());
+                }
+                opts.extra_env.push(v);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("hl: unknown flag '{other}'"));
+            }
+            _ => {
+                opts.guest_cmd.extend_from_slice(&args[i..]);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(fd) = fork_child_fd {
+        return Ok(HlInvocation::ForkChild {
+            bootstrap_fd: fd,
+            opts,
+        });
+    }
+    if opts.guest_cmd.is_empty() {
+        return Err("hl: missing <command>".to_string());
+    }
+    Ok(HlInvocation::Run(opts))
+}
+
+impl HlRunOptions {
+    /// Convert parsed `hl` CLI options into a [`SandboxConfig`].
+    pub fn to_sandbox_config(&self) -> SandboxConfig {
+        let chosen_root = self.root_dir.clone().or_else(|| self.sysroot.clone());
+        let mut cfg = match (self.fs_mode, chosen_root) {
+            (HlFsMode::Rooted, Some(dir)) => {
+                if self.isolated {
+                    SandboxConfig::sandbox(dir)
+                } else {
+                    SandboxConfig::new(dir)
+                }
+            }
+            (HlFsMode::Rooted, None) => SandboxConfig::new(PathBuf::from("/")),
+            (HlFsMode::Legacy, Some(sysroot)) => {
+                let mut c = SandboxConfig::transparent();
+                c.ro_binds.push(MountSpec {
+                    host_path: sysroot,
+                    guest_path: PathBuf::from("/"),
+                });
+                c
+            }
+            (HlFsMode::Legacy, None) => SandboxConfig::transparent(),
+        };
+
+        for bind in &self.binds {
+            if bind.read_only {
+                cfg.ro_binds.push(MountSpec {
+                    host_path: bind.host_path.clone(),
+                    guest_path: bind.guest_path.clone(),
+                });
+            } else {
+                cfg.ro_binds.push(MountSpec {
+                    host_path: bind.host_path.clone(),
+                    guest_path: bind.guest_path.clone(),
+                });
+            }
+        }
+        if let Some(ref cwd) = self.guest_cwd {
+            cfg.initial_cwd = cwd.clone();
+        }
+        if let Some(secs) = self.timeout_secs {
+            cfg.timeout = Some(Duration::from_secs(secs));
+        }
+        cfg.ram_size = self.ram_mb * 1024 * 1024;
+        cfg.guest_uid = self.uid;
+        cfg.guest_gid = self.gid;
+        cfg.container_socket = self.container_socket.clone();
+        cfg.host_exec_policy = if self.no_host_exec || self.isolated {
+            HostExecPolicy::Denied
+        } else {
+            HostExecPolicy::Sandboxed
+        };
+        cfg
+    }
+}
+
+pub fn hl_usage() -> &'static str {
+    "Usage:
+  hl [OPTIONS] [--] <command> [args...]
+  hypercage hl [OPTIONS] [--] <command> [args...]
+
+HyperLinux drop-in options:
+  --sysroot <dir>             Sysroot directory overlay or rooted base
+  --fs-mode <legacy|rooted>   Filesystem isolation mode (default: legacy)
+  --bind <host:guest[:ro]>    Bind mount (also accepts <guest=host>)
+  --root <dir>                Jail sandbox / to <dir> (implies --fs-mode rooted)
+  --fork-child <fd>           Internal Darwin posix_spawn fork-child bootstrap FD
+  --container-socket <path>   Container manager IPC socket (or HL_CONTAINER_SOCKET)
+  --no-host-exec              Disable Mach-O Seatbelt passthrough in execve
+  --uid <N> / --gid <N>       Virtual guest UID/GID (or HL_VIRTUAL_UID / HL_VIRTUAL_GID)
+  --guest-home <path>         Guest HOME directory
+  --guest-cwd <path>          Initial guest working directory
+  -t, --timeout <secs>        Wall-clock timeout in seconds
+  --isolated                  Enable strict sandbox + --no-host-exec
+  --ram-mb <N>                Guest RAM size in MiB (default: 64)
+  --stats                     Print telemetry to stderr
+  -v, --verbose               Verbose diagnostics
+  -V, --version               Print version
+  -h, --help                  Show this help"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hl_argv0_detection_and_full_flag_parsing() {
+        assert!(is_hl_argv0("hl"));
+        assert!(is_hl_argv0("/nix/store/xxx-hl/bin/hl"));
+        assert!(is_hl_argv0("/usr/local/bin/hl-rust"));
+        assert!(!is_hl_argv0("/usr/bin/hypercage"));
+
+        let args: Vec<String> = [
+            "--sysroot=/nix/sysroot",
+            "--fs-mode=rooted",
+            "--bind",
+            "/host/data:/data:ro",
+            "--bind",
+            "/work=/host/work",
+            "--container-socket",
+            "/run/hl.sock",
+            "--no-host-exec",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--timeout",
+            "30",
+            "--ram-mb",
+            "128",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let HlInvocation::Run(opts) = parse_hl_args(&args, |_| None).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.sysroot, Some(PathBuf::from("/nix/sysroot")));
+        assert_eq!(opts.fs_mode, HlFsMode::Rooted);
+        assert_eq!(opts.binds.len(), 2);
+        assert!(opts.binds[0].read_only);
+        assert_eq!(opts.binds[0].host_path, PathBuf::from("/host/data"));
+        assert_eq!(opts.binds[0].guest_path, PathBuf::from("/data"));
+        assert!(!opts.binds[1].read_only);
+        assert_eq!(opts.binds[1].host_path, PathBuf::from("/host/work"));
+        assert_eq!(opts.binds[1].guest_path, PathBuf::from("/work"));
+        assert_eq!(opts.container_socket, Some(PathBuf::from("/run/hl.sock")));
+        assert!(opts.no_host_exec);
+        assert_eq!(opts.uid, Some(0));
+        assert_eq!(opts.gid, Some(0));
+        assert_eq!(opts.timeout_secs, Some(30));
+        assert_eq!(opts.ram_mb, 128);
+        assert_eq!(opts.guest_cmd, vec!["/bin/sh", "-c", "echo hi"]);
+
+        let cfg = opts.to_sandbox_config();
+        assert_eq!(cfg.root_dir, PathBuf::from("/nix/sysroot"));
+        assert!(!cfg.transparent_root);
+        assert_eq!(cfg.host_exec_policy, HostExecPolicy::Denied);
+        assert_eq!(cfg.guest_uid, Some(0));
+        assert_eq!(cfg.guest_gid, Some(0));
+        assert_eq!(cfg.ram_size, 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hl_fork_child_and_env_var_inheritance() {
+        let args: Vec<String> = ["--fork-child", "7"].iter().map(|s| s.to_string()).collect();
+        let inv = parse_hl_args(&args, |k| match k {
+            "HL_CONTAINER_SOCKET" => Some("/tmp/mgr.sock".into()),
+            "HL_VIRTUAL_ROOT" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        let HlInvocation::ForkChild { bootstrap_fd, opts } = inv else {
+            panic!("expected ForkChild");
+        };
+        assert_eq!(bootstrap_fd, 7);
+        assert_eq!(opts.container_socket, Some(PathBuf::from("/tmp/mgr.sock")));
+        assert_eq!(opts.uid, Some(0));
+        assert_eq!(opts.gid, Some(0));
+    }
+}

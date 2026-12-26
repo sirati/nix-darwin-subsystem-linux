@@ -85,7 +85,12 @@ pub const OP_DRM_TRANSFER_REF: u16 = 94;
 pub const OP_EVDEV_TRANSFER_REF: u16 = 95;
 pub const OP_ROUTE_SUBSCRIBE: u16 = 96;
 pub const OP_ROUTE_BROADCAST: u16 = 97;
+pub const OP_EVDEV_INJECT: u16 = 98;
 pub const OP_PING: u16 = 99;
+
+pub const EVDEV_INJECT_KEY: u8 = 1;
+pub const EVDEV_INJECT_ABS_MOTION: u8 = 2;
+pub const EVDEV_INJECT_BUTTON: u8 = 3;
 
 pub struct Encoder {
     buf: Vec<u8>,

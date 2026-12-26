@@ -8,4 +8,5 @@ license.workspace = true
 hypercage-abi = { path = "../hypercage-abi" }
 hypercage-fuse = { path = "../hypercage-fuse" }
 hypercage-net = { path = "../hypercage-net" }
+hypercage-safety = { path = "../hypercage-safety" }
 hypercage-uring = { path = "../hypercage-uring" }

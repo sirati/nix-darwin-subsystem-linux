@@ -33,7 +33,7 @@
 #define HL_NS_MAGIC     0x484c4e53U /* "HLNS" */
 #define HL_NS_FS_MAGIC  0x484c4653U /* "HLFS" */
 #define HL_NS_IPC_MAGIC 0x484c4e58U /* "HLNX": fork blob */
-#define HL_NS_IPC_VERSION 3
+#define HL_NS_IPC_VERSION 4
 #define NS_PATH  HL_VFS_PATH_MAX
 #define MAX_DEPTH 32            /* Linux: user and pid namespace nesting */
 #define MAX_EXTENTS 5           /* UID_GID_MAP_MAX_BASE_EXTENTS */
@@ -209,6 +209,7 @@ static void *shared_attach(int fd, size_t size) {
 typedef struct {
     pid_t host;
     int64_t pid, outer;
+    int outer_ns;
     int slot[NS_NTYPES + 1]; /* last slot is pid_for_children */
 } ns_task_t;
 typedef struct { int mnt, target; char path[NS_PATH]; } ns_bind_t;
@@ -226,6 +227,7 @@ static int store_fd = -1;
  * descriptions locally so inherited arena slots are released on exit. */
 static _Atomic unsigned open_refs[NS_SLOTS];
 static int64_t outer_pid;
+static int outer_pid_ns = NS_PID;
 static ns_task_t *own_task;
 
 static int slot_of(const ns_obj_t *o) { return (int)(o - store->objects); }
@@ -341,6 +343,7 @@ static void publish(int64_t pid) {
         own_task->host = getpid();
         own_task->pid = pid;
         own_task->outer = outer_pid;
+        own_task->outer_ns = outer_pid_ns;
         for (int t = 0; t < NS_NTYPES; t++) own_task->slot[t] = active(t);
         own_task->slot[NS_NTYPES] = slot(NS_PID, &pid_children);
     }
@@ -556,6 +559,40 @@ int hl_ns_capable(int cap) {
     return r;
 }
 
+static uint32_t to_native_from_slot_locked(int user_slot, int gid, uint32_t id) {
+    if (!store || user_slot < NS_NTYPES || user_slot >= NS_SLOTS) return id;
+    uint32_t x = id;
+    int s = user_slot;
+    for (int hops = 0; hops <= MAX_DEPTH && s >= NS_NTYPES && s < NS_SLOTS && x != UINT32_MAX; hops++) {
+        ns_obj_t *u = &store->objects[s];
+        if (u->type != NS_USER) return UINT32_MAX;
+        x = map_down(u, gid, x);
+        s = u->owner_slot;
+    }
+    return x;
+}
+
+/* Linux security/commoncap.c cap_capable(cred, targ_ns, cap).
+ * Caller holds ns_mu. */
+static int cap_capable_in_slot_locked(int target_slot, int cap) {
+    if (!store || target_slot < 0 || target_slot >= NS_SLOTS) return 0;
+    int self_slot = active(NS_USER);
+    uint32_t self_euid = (uint32_t)geteuid();
+    int s = target_slot;
+    for (int hops = 0; hops <= MAX_DEPTH + 1; hops++) {
+        if (s == self_slot)
+            return (int)((caps_for_current_locked(0)->eff >> cap) & 1);
+        if (s < NS_NTYPES)
+            return 0;
+        ns_obj_t *u = &store->objects[s];
+        if (u->type != NS_USER) return 0;
+        if (u->owner_slot == self_slot && u->u.user.owner_uid == self_euid)
+            return 1;
+        s = u->owner_slot;
+    }
+    return 0;
+}
+
 /* cap_capable(): a capability in user namespace `owner` (one of ours). */
 static int capable_in_locked(uint32_t owner, int cap) {
     if (owner == user_id()) return (int)((caps_for_current_locked(0)->eff >> cap) & 1);
@@ -571,6 +608,8 @@ static void init_state(void) {
     pid_children = (ns_ref_t)NS_REF_INIT;
     depth = 0;
     mnt_ns_private = 0;
+    outer_pid = 0;
+    outer_pid_ns = NS_PID;
     /* Initial namespace: root (or HL_VIRTUAL_ROOT=1 virtual root) holds full
      * capabilities (no file caps). */
     uint32_t init_euid = hl_container_vcred_active()
@@ -1469,6 +1508,7 @@ typedef struct {
     int32_t user_slot[MAX_DEPTH + 1];
     int32_t ns_slot[NS_NTYPES];
     int64_t outer;
+    int32_t outer_ns;
     int32_t fs_slot;
     int64_t pid, ppid;
     uint64_t eff, prm, inh, bnd, amb;
@@ -1559,7 +1599,8 @@ int64_t hl_ns_fork_send(int sock, uint64_t flags, int64_t child_tid) {
     }
     fds[nfds++] = store_fd;
     /* child_tid is visible in the parent's active PID namespace. */
-    b->outer = pid_active() ? 0 : child_tid;
+    b->outer = child_tid;
+    b->outer_ns = active(NS_PID);
     for (int l = 1; l <= b->depth; l++) {
         b->user_slot[l] = slot(NS_USER, l > depth ? &n.user : &users[l]);
         retain(b->user_slot[l]);
@@ -1637,6 +1678,7 @@ int hl_ns_fork_receive(int sock, int64_t *pid, int64_t *ppid) {
     for (int i = 0; i < b->nfds; i++) fds[i] = high_fd(fds[i]);
     init_state();
     outer_pid = b->outer;
+    outer_pid_ns = (b->outer_ns >= 0 && b->outer_ns < NS_SLOTS) ? b->outer_ns : NS_PID;
     store_fd = fds[0]; fds[0] = -1;
     store = shared_attach(store_fd, sizeof(*store));
     int ok = store && store->objects[NS_USER].magic == HL_NS_MAGIC;
@@ -1688,16 +1730,37 @@ int hl_ns_fork_receive(int sock, int64_t *pid, int64_t *ppid) {
 
 /* ---------- /proc/self files ---------- */
 
-/* "/proc/self/X", "/proc/thread-self/X" or "/proc/<own pid>/X" -> "X". */
-static const char *proc_self_rest(const char *path) {
-    if (!strncmp(path, "/proc/self/", 11)) return path + 11;
-    if (!strncmp(path, "/proc/thread-self/", 18)) return path + 18;
-    if (!strncmp(path, "/proc/", 6)) {
+/* "/proc/self/X", "/proc/thread-self/X" or "/proc/<pid>[/task/<tid>]/X" -> "X". */
+static const char *proc_pid_rest(const char *path, int64_t *pid_out) {
+    if (strncmp(path, "/proc/", 6)) return NULL;
+    const char *p = path + 6;
+    int64_t pid;
+    if (!strncmp(p, "self/", 5)) {
+        pid = proc_get_pid();
+        p += 5;
+    } else if (!strncmp(p, "thread-self/", 12)) {
+        pid = proc_get_pid();
+        p += 12;
+    } else {
+        if (*p < '1' || *p > '9') return NULL;
         char *end;
-        long long n = strtoll(path + 6, &end, 10);
-        if (end != path + 6 && *end == '/' && n == (long long)proc_get_pid()) return end + 1;
+        long long n = strtoll(p, &end, 10);
+        if (end == p || *end != '/' || n <= 0 || n > INT32_MAX) return NULL;
+        pid = (int64_t)n;
+        p = end + 1;
     }
-    return NULL;
+    if (!strncmp(p, "task/", 5)) {
+        const char *tp = p + 5;
+        if (*tp < '1' || *tp > '9') return NULL;
+        char *end;
+        long long tid = strtoll(tp, &end, 10);
+        if (end == tp || *end != '/' || tid <= 0 || tid > INT32_MAX) return NULL;
+        if (pid == proc_get_pid() && tid != pid && !thread_tid_alive((int64_t)tid))
+            return NULL;
+        p = end + 1;
+    }
+    *pid_out = pid;
+    return p;
 }
 
 /* ns_mu serializes changes to this process. store->lock protects snapshots
@@ -1712,8 +1775,11 @@ static int task_slots(int64_t pid, int *slots) {
     for (int i = 0; i < NS_TASKS; i++) {
         ns_task_t *p = &store->tasks[i];
         if (!p->host) continue;
-        if (p->slot[NS_PID] == self ? p->pid != pid :
-            (self != NS_PID || p->outer != pid)) continue;
+        int match = (p->slot[NS_PID] == self)
+            ? (p->pid == pid)
+            : (p->outer == pid && (p->outer_ns == self ||
+               (self == NS_PID && hl_container_active())));
+        if (!match) continue;
         if (kill(p->host, 0) < 0 && errno == ESRCH) continue;
         memcpy(slots, p->slot, sizeof(p->slot));
         return 0;
@@ -1837,22 +1903,37 @@ int hl_ns_proc_stat(const char *path, int follow, struct stat *st) {
         return 0;
     }
     if (rc == -1) return -1;
-    const char *rest = proc_self_rest(path);
+    int64_t pid = 0;
+    const char *rest = proc_pid_rest(path, &pid);
     if (!rest) return -2;
+    int is_ns_dir = (!strcmp(rest, "ns") || !strcmp(rest, "ns/"));
+    int is_fdinfo = (!strcmp(rest, "fdinfo") || !strcmp(rest, "fdinfo/"));
+    int is_map = (!strcmp(rest, "uid_map") || !strcmp(rest, "gid_map") ||
+                  !strcmp(rest, "setgroups"));
+    if (!is_ns_dir && !is_fdinfo && !is_map) return -2;
+    if (pid != proc_get_pid()) {
+        if (!store) return -2;
+        int slots[NS_NTYPES + 1];
+        pthread_mutex_lock(&ns_mu);
+        slock(&store->lock);
+        int found = (task_slots(pid, slots) == 0);
+        sunlock(&store->lock);
+        pthread_mutex_unlock(&ns_mu);
+        if (!found) {
+            errno = ENOENT;
+            return -1;
+        }
+    }
     memset(st, 0, sizeof(*st));
     st->st_uid = geteuid(); st->st_gid = getegid();
     st->st_nlink = 1; st->st_blksize = 4096;
-    if (!strcmp(rest, "ns") || !strcmp(rest, "ns/")) {
+    if (is_ns_dir) {
         st->st_mode = S_IFDIR | 0511; st->st_nlink = 2; return 0;
     }
-    if (!strcmp(rest, "fdinfo") || !strcmp(rest, "fdinfo/")) {
+    if (is_fdinfo) {
         st->st_mode = S_IFDIR | 0500; st->st_nlink = 2; return 0;
     }
-    if (!strcmp(rest, "uid_map") || !strcmp(rest, "gid_map") ||
-        !strcmp(rest, "setgroups")) {
-        st->st_mode = S_IFREG | 0644; return 0;
-    }
-    return -2;
+    st->st_mode = S_IFREG | 0644; return 0;
 }
 
 static int synthetic(const char *data, size_t len) {
@@ -1867,12 +1948,24 @@ static int synthetic(const char *data, size_t len) {
 }
 
 enum { MAP_UID, MAP_GID, MAP_SETGROUPS };
-typedef struct { int which; int sysadmin; uint64_t pos; } map_file_t;
+typedef struct {
+    int which;
+    int sysadmin;
+    int can_setid;
+    int user_slot;
+    uint64_t pos;
+} map_file_t;
 
-static size_t map_text(int which, char *buf, size_t len) {
+static ns_obj_t *user_obj_for_slot_locked(int user_slot) {
+    if (!store || user_slot < NS_NTYPES || user_slot >= NS_SLOTS) return NULL;
+    ns_obj_t *u = &store->objects[user_slot];
+    return (u->type == NS_USER) ? u : NULL;
+}
+
+static size_t map_text(int which, int user_slot, char *buf, size_t len) {
     size_t off = 0;
     pthread_mutex_lock(&ns_mu);
-    ns_obj_t *u = user_obj();
+    ns_obj_t *u = user_obj_for_slot_locked(user_slot);
     if (which == MAP_SETGROUPS) {
         int allowed = u ? (int)atomic_load(&u->u.user.setgroups_allowed) : 1;
         off = (size_t)snprintf(buf, len, "%s\n", allowed ? "allow" : "deny");
@@ -1904,7 +1997,7 @@ static int64_t map_write(map_file_t *f, const char *kbuf) {
     char work[4096];
     snprintf(work, sizeof(work), "%s", kbuf);
     pthread_mutex_lock(&ns_mu);
-    ns_obj_t *u = user_obj();
+    ns_obj_t *u = user_obj_for_slot_locked(f->user_slot);
     int64_t rc = -LINUX_EPERM;
     if (u) slock(&u->lock);
     /* Only one successful write; the initial maps are always set. */
@@ -1933,21 +2026,31 @@ static int64_t map_write(map_file_t *f, const char *kbuf) {
             if (first < (uint64_t)ext[i].first + ext[i].count && ext[i].first < first + count) goto out;
             if (lower < (uint64_t)ext[i].lower + ext[i].count && ext[i].lower < lower + count) goto out;
         }
-        /* More extents than we store are never permitted for an
-         * unprivileged writer; keep parsing so syntax errors still win. */
         if (n < MAX_EXTENTS)
             ext[n] = (ns_extent_t){ (uint32_t)first, (uint32_t)lower, (uint32_t)count };
         n++;
     }
-    if (n == 0) goto out;
+    if (n == 0 || n > MAX_EXTENTS) goto out;
     rc = -LINUX_EPERM;
+    if (f->can_setid) {
+        /* Privileged writer with CAP_SETUID/CAP_SETGID in parent userns:
+         * permit 1..MAX_EXTENTS extents (e.g. nix-daemon mapping nixbld IDs). */
+        if (gid) {
+            memcpy(u->u.user.gid, ext, (size_t)n * sizeof(ext[0]));
+            atomic_store_explicit(&u->u.user.ngid, n, memory_order_release);
+        } else {
+            memcpy(u->u.user.uid, ext, (size_t)n * sizeof(ext[0]));
+            atomic_store_explicit(&u->u.user.nuid, n, memory_order_release);
+        }
+        rc = 0;
+        goto out;
+    }
     /* Unprivileged: exactly the writer's own id, count 1, and for gid_map
-     * setgroups must already be denied. Privileged writers would need
-     * CAP_SET[UG]ID in the parent namespace, which no hl process holds. */
+     * setgroups must already be denied. */
     if (n != 1 || ext[0].count != 1 || u->u.user.owner_uid != (uint32_t)geteuid()) goto out;
     {
         uint32_t want = gid ? (uint32_t)getegid() : (uint32_t)geteuid();
-        if (to_native_at(depth - 1, gid, ext[0].lower) != want) goto out;
+        if (to_native_from_slot_locked(u->owner_slot, gid, ext[0].lower) != want) goto out;
         if (gid && atomic_load(&u->u.user.setgroups_allowed)) goto out;
     }
     if (gid) { u->u.user.gid[0] = ext[0]; atomic_store_explicit(&u->u.user.ngid, 1, memory_order_release); }
@@ -1957,12 +2060,12 @@ out:
     if (u) sunlock(&u->lock);
     pthread_mutex_unlock(&ns_mu);
     if (hl_trace_on(HL_TRACE_FORK))
-        hl_trace(HL_TRACE_FORK, "ns %s write rc=%lld", gid ? "gid_map" : "uid_map", (long long)rc);
+        hl_trace(HL_TRACE_FORK, "ns %s write slot=%d rc=%lld", gid ? "gid_map" : "uid_map", f->user_slot, (long long)rc);
     return rc;
 }
 
 /* proc_setgroups_write(). */
-static int64_t setgroups_write(const char *kbuf) {
+static int64_t setgroups_write(map_file_t *f, const char *kbuf) {
     const char *p = kbuf;
     int allow;
     if (!strncmp(p, "allow", 5)) { allow = 1; p += 5; }
@@ -1970,7 +2073,7 @@ static int64_t setgroups_write(const char *kbuf) {
     else return -LINUX_EINVAL;
     if (*skip_spaces(p)) return -LINUX_EINVAL;
     pthread_mutex_lock(&ns_mu);
-    ns_obj_t *u = user_obj();
+    ns_obj_t *u = user_obj_for_slot_locked(f->user_slot);
     int64_t rc = -LINUX_EPERM;
     if (u) {
         slock(&u->lock);
@@ -1998,7 +2101,7 @@ static int64_t map_file_write(hl_open_file_t *of, int host_fd, guest_t *g,
     }
     if (count && guest_read(g, buf_gva, kbuf, count) < 0) return -LINUX_EFAULT;
     kbuf[count] = '\0';
-    int64_t rc = f->which == MAP_SETGROUPS ? setgroups_write(kbuf) : map_write(f, kbuf);
+    int64_t rc = f->which == MAP_SETGROUPS ? setgroups_write(f, kbuf) : map_write(f, kbuf);
     if (rc < 0) return rc;
     f->pos += count;
     return (int64_t)count;
@@ -2006,8 +2109,14 @@ static int64_t map_file_write(hl_open_file_t *of, int host_fd, guest_t *g,
 
 static void map_file_destroy(hl_open_file_t *of) {
     if (of && of->state) {
-        free(of->state);
+        map_file_t *f = of->state;
+        int s = f->user_slot;
+        free(f);
         of->state = NULL;
+        if (store && s >= NS_NTYPES && s < NS_SLOTS) {
+            atomic_fetch_sub(&open_refs[s], 1);
+            release(&store->objects[s]);
+        }
     }
     if (hl_fd_ops_host_file.destroy) hl_fd_ops_host_file.destroy(of);
 }
@@ -2321,7 +2430,8 @@ int64_t hl_ns_proc_open(const char *path, int linux_flags) {
         return rc;
     }
     if (rc == -1) return -LINUX_ENOENT;
-    const char *rest = proc_self_rest(path);
+    int64_t pid = 0;
+    const char *rest = proc_pid_rest(path, &pid);
     if (!rest) return INT64_MIN;
     int which;
     if (!strcmp(rest, "uid_map")) which = MAP_UID;
@@ -2329,25 +2439,81 @@ int64_t hl_ns_proc_open(const char *path, int linux_flags) {
     else if (!strcmp(rest, "setgroups")) which = MAP_SETGROUPS;
     else return INT64_MIN;
     int writing = (linux_flags & 3) != 0;
+    int user_slot = NS_USER;
+    int sysadmin = 0;
+    int can_setid = 0;
     pthread_mutex_lock(&ns_mu);
-    /* file_ns_capable(file, ns, CAP_SYS_ADMIN) on the opener's creds. */
-    int sysadmin = (int)((caps_for_current_locked(0)->eff >> HL_CAP_SYS_ADMIN) & 1);
+    if (pid == proc_get_pid()) {
+        user_slot = active(NS_USER);
+    } else if (store) {
+        int slots[NS_NTYPES + 1];
+        slock(&store->lock);
+        int found = (task_slots(pid, slots) == 0);
+        if (found) {
+            user_slot = slots[NS_USER];
+            if (user_slot >= NS_NTYPES) retain(user_slot);
+        }
+        sunlock(&store->lock);
+        if (!found) {
+            pthread_mutex_unlock(&ns_mu);
+            return -LINUX_ENOENT;
+        }
+    } else {
+        pthread_mutex_unlock(&ns_mu);
+        return -LINUX_ENOENT;
+    }
+    if (pid == proc_get_pid() && store && user_slot >= NS_NTYPES)
+        retain(user_slot);
+    /* file_ns_capable(file, ns, CAP_SYS_ADMIN) and CAP_SET[UG]ID on parent ns. */
+    sysadmin = cap_capable_in_slot_locked(user_slot, HL_CAP_SYS_ADMIN);
+    if (which != MAP_SETGROUPS && store && user_slot >= NS_NTYPES) {
+        int parent_slot = store->objects[user_slot].owner_slot;
+        can_setid = cap_capable_in_slot_locked(parent_slot,
+                        which == MAP_GID ? HL_CAP_SETGID : HL_CAP_SETUID);
+    }
     pthread_mutex_unlock(&ns_mu);
     /* proc_setgroups_open(): writing requires CAP_SYS_ADMIN at open. */
-    if (which == MAP_SETGROUPS && writing && !sysadmin) return -LINUX_EACCES;
+    if (which == MAP_SETGROUPS && writing && !sysadmin) {
+        if (store && user_slot >= NS_NTYPES) release(&store->objects[user_slot]);
+        return -LINUX_EACCES;
+    }
     char text[512];
-    size_t len = map_text(which, text, sizeof(text));
+    size_t len = map_text(which, user_slot, text, sizeof(text));
     int host = synthetic(text, len);
-    if (host < 0) return linux_errno();
+    if (host < 0) {
+        int err = linux_errno();
+        if (store && user_slot >= NS_NTYPES) release(&store->objects[user_slot]);
+        return err;
+    }
     host = high_fd(host);
-    if (host < 0) return -LINUX_EMFILE;
+    if (host < 0) {
+        if (store && user_slot >= NS_NTYPES) release(&store->objects[user_slot]);
+        return -LINUX_EMFILE;
+    }
     map_file_t *f = calloc(1, sizeof(*f));
-    if (!f) { close(host); return -LINUX_ENOMEM; }
-    f->which = which; f->sysadmin = sysadmin;
+    if (!f) {
+        close(host);
+        if (store && user_slot >= NS_NTYPES) release(&store->objects[user_slot]);
+        return -LINUX_ENOMEM;
+    }
+    f->which = which;
+    f->sysadmin = sysadmin;
+    f->can_setid = can_setid;
+    f->user_slot = user_slot;
+    if (store && user_slot >= NS_NTYPES)
+        atomic_fetch_add(&open_refs[user_slot], 1);
     pthread_once(&map_file_ops_once, map_file_ops_init);
     hl_open_file_t *of = hl_open_file_create(FD_REGULAR, &map_file_ops,
         (uint32_t)(linux_flags & ~LINUX_O_CLOEXEC), f);
-    if (!of) { free(f); close(host); return -LINUX_ENOMEM; }
+    if (!of) {
+        if (store && user_slot >= NS_NTYPES) {
+            atomic_fetch_sub(&open_refs[user_slot], 1);
+            release(&store->objects[user_slot]);
+        }
+        free(f);
+        close(host);
+        return -LINUX_ENOMEM;
+    }
     int gfd = hl_fd_install(of, host, (linux_flags & LINUX_O_CLOEXEC) ? LINUX_O_CLOEXEC : 0);
     if (gfd < 0) return -LINUX_EMFILE;
     fd_table[gfd].linux_flags = linux_flags;

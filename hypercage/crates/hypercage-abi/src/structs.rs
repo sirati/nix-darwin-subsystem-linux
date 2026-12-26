@@ -175,7 +175,8 @@ impl LinuxPollFd {
     }
 }
 
-/// Linux x86_64 packed `struct epoll_event` (12 bytes: `events: u32`, `data: u64`).
+/// Linux `struct epoll_event`: 12 bytes packed on x86_64 (`events: u32`, `data: u64`),
+/// 16 bytes naturally aligned on AArch64 (`events: u32`, `pad: u32`, `data: u64`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LinuxEpollEvent {
     pub events: u32,
@@ -184,6 +185,15 @@ pub struct LinuxEpollEvent {
 
 impl LinuxEpollEvent {
     pub const SIZE: usize = 12;
+    pub const SIZE_X86_64: usize = 12;
+    pub const SIZE_AARCH64: usize = 16;
+
+    pub const fn size_for_arch(arch: crate::hypervisor::Arch) -> usize {
+        match arch {
+            crate::hypervisor::Arch::X86_64 => Self::SIZE_X86_64,
+            crate::hypervisor::Arch::Aarch64 => Self::SIZE_AARCH64,
+        }
+    }
 
     pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
         Self {
@@ -192,11 +202,54 @@ impl LinuxEpollEvent {
         }
     }
 
+    pub fn from_bytes_aarch64(b: &[u8; Self::SIZE_AARCH64]) -> Self {
+        Self {
+            events: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            // 4..8: 4-byte natural alignment padding on AArch64
+            data: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        }
+    }
+
+    pub fn from_slice_for_arch(arch: crate::hypervisor::Arch, slice: &[u8]) -> Option<Self> {
+        match arch {
+            crate::hypervisor::Arch::X86_64 => {
+                let arr: &[u8; Self::SIZE_X86_64] = slice.get(..Self::SIZE_X86_64)?.try_into().ok()?;
+                Some(Self::from_bytes(arr))
+            }
+            crate::hypervisor::Arch::Aarch64 => {
+                let arr: &[u8; Self::SIZE_AARCH64] =
+                    slice.get(..Self::SIZE_AARCH64)?.try_into().ok()?;
+                Some(Self::from_bytes_aarch64(arr))
+            }
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut out = [0u8; Self::SIZE];
         out[0..4].copy_from_slice(&self.events.to_le_bytes());
         out[4..12].copy_from_slice(&self.data.to_le_bytes());
         out
+    }
+
+    pub fn to_bytes_aarch64(&self) -> [u8; Self::SIZE_AARCH64] {
+        let mut out = [0u8; Self::SIZE_AARCH64];
+        out[0..4].copy_from_slice(&self.events.to_le_bytes());
+        out[8..16].copy_from_slice(&self.data.to_le_bytes());
+        out
+    }
+
+    pub fn encode_for_arch(&self, arch: crate::hypervisor::Arch, out: &mut [u8; 16]) -> usize {
+        match arch {
+            crate::hypervisor::Arch::X86_64 => {
+                let raw = self.to_bytes();
+                out[..Self::SIZE_X86_64].copy_from_slice(&raw);
+                Self::SIZE_X86_64
+            }
+            crate::hypervisor::Arch::Aarch64 => {
+                *out = self.to_bytes_aarch64();
+                Self::SIZE_AARCH64
+            }
+        }
     }
 }
 
@@ -374,6 +427,91 @@ impl LinuxUcontextX86_64 {
     }
 }
 
+/// Linux AArch64 `struct ucontext` + `struct sigcontext` + `struct fpsimd_context`
+/// (`arch/arm64/include/uapi/asm/ucontext.h` and `sigcontext.h`, 1024-byte frame).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxUcontextAarch64 {
+    pub regs: crate::hypervisor::Aarch64Regs,
+    pub simd: crate::hypervisor::Aarch64SimdRegs,
+    pub fault_address: u64,
+    pub oldmask: u64,
+}
+
+impl LinuxUcontextAarch64 {
+    /// Fixed serialized size: 176B header (`uc_flags`, `uc_link`, `uc_stack`, `uc_sigmask`,
+    /// padding to 16B alignment) + 272B `sigcontext` (`fault_address`, `regs[31]`, `sp`, `pc`,
+    /// `pstate`) + 528B `fpsimd_context` + 8B end terminator, rounded to 1024B.
+    pub const SIZE: usize = 1024;
+    pub const UC_SIGMASK_OFF: usize = 40;
+    pub const UC_MCONTEXT_OFF: usize = 176;
+    pub const MCONTEXT_RESERVED_OFF: usize = 176 + 272; // 448 (16-byte aligned)
+    pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
+    pub const FPSIMD_SIZE: u32 = 528; // 8B header + 4B fpsr + 4B fpcr + 32*16B vregs
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        // uc_sigmask at offset 40..48 (first 8 bytes of 128-byte sigset_t)
+        b[Self::UC_SIGMASK_OFF..Self::UC_SIGMASK_OFF + 8]
+            .copy_from_slice(&self.oldmask.to_le_bytes());
+        let mc = Self::UC_MCONTEXT_OFF;
+        b[mc..mc + 8].copy_from_slice(&self.fault_address.to_le_bytes());
+        for i in 0..31 {
+            let off = mc + 8 + i * 8;
+            b[off..off + 8].copy_from_slice(&self.regs.x[i].to_le_bytes());
+        }
+        b[mc + 256..mc + 264].copy_from_slice(&self.regs.sp.to_le_bytes());
+        b[mc + 264..mc + 272].copy_from_slice(&self.regs.pc.to_le_bytes());
+        b[mc + 272..mc + 280].copy_from_slice(&self.regs.pstate.to_le_bytes());
+        // 8 bytes padding so `__reserved` starts 16-byte aligned at mc + 288 (464).
+        let fp = mc + 288;
+        b[fp..fp + 4].copy_from_slice(&Self::FPSIMD_MAGIC.to_le_bytes());
+        b[fp + 4..fp + 8].copy_from_slice(&Self::FPSIMD_SIZE.to_le_bytes());
+        b[fp + 8..fp + 12].copy_from_slice(&self.simd.fpsr.to_le_bytes());
+        b[fp + 12..fp + 16].copy_from_slice(&self.simd.fpcr.to_le_bytes());
+        for i in 0..32 {
+            let off = fp + 16 + i * 16;
+            b[off..off + 16].copy_from_slice(&self.simd.vregs[i].to_le_bytes());
+        }
+        // End-of-records marker (magic = 0, size = 0) at fp + 528 is already zeroed.
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE], tpidr_el0: u64) -> Self {
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let oldmask = u64_at(Self::UC_SIGMASK_OFF);
+        let mc = Self::UC_MCONTEXT_OFF;
+        let fault_address = u64_at(mc);
+        let mut x = [0u64; 31];
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = u64_at(mc + 8 + i * 8);
+        }
+        let regs = crate::hypervisor::Aarch64Regs {
+            x,
+            sp: u64_at(mc + 256),
+            pc: u64_at(mc + 264),
+            pstate: u64_at(mc + 272),
+            tpidr_el0,
+        };
+        let mut simd = crate::hypervisor::Aarch64SimdRegs::default();
+        let fp = mc + 288;
+        if u32_at(fp) == Self::FPSIMD_MAGIC && u32_at(fp + 4) == Self::FPSIMD_SIZE {
+            simd.fpsr = u32_at(fp + 8);
+            simd.fpcr = u32_at(fp + 12);
+            for i in 0..32 {
+                let off = fp + 16 + i * 16;
+                simd.vregs[i] = u128::from_le_bytes(b[off..off + 16].try_into().unwrap());
+            }
+        }
+        Self {
+            regs,
+            simd,
+            fault_address,
+            oldmask,
+        }
+    }
+}
+
 /// Linux `struct new_utsname` (6 * 65 = 390 bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxUtsname {
@@ -393,12 +531,20 @@ impl LinuxUtsname {
     }
 
     pub fn with_uts(nodename: &str, domainname: &str) -> Self {
+        Self::with_uts_for_arch(nodename, domainname, crate::hypervisor::Arch::X86_64)
+    }
+
+    pub fn with_uts_for_arch(
+        nodename: &str,
+        domainname: &str,
+        arch: crate::hypervisor::Arch,
+    ) -> Self {
         Self {
             sysname: copy_cstr65("Linux"),
             nodename: copy_cstr65(nodename),
             release: copy_cstr65("6.18.0-hypercage"),
-            version: copy_cstr65("#1 HyperCage KVM Rust Sandbox"),
-            machine: copy_cstr65("x86_64"),
+            version: copy_cstr65("#1 HyperCage Rust Sandbox"),
+            machine: copy_cstr65(arch.uname_machine()),
             domainname: copy_cstr65(domainname),
         }
     }
@@ -447,6 +593,8 @@ pub struct LinuxStat {
 
 impl LinuxStat {
     pub const SIZE: usize = 144;
+    pub const SIZE_X86_64: usize = 144;
+    pub const SIZE_AARCH64: usize = 128;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
@@ -469,6 +617,46 @@ impl LinuxStat {
         b[112..120].copy_from_slice(&self.st_ctime_nsec.to_le_bytes());
         // 120..144: __glibc_reserved[3] = 0
         b
+    }
+
+    /// Serialize into Linux AArch64 `asm-generic/stat.h` 128-byte `struct stat`.
+    pub fn to_bytes_aarch64(&self) -> [u8; Self::SIZE_AARCH64] {
+        let mut b = [0u8; Self::SIZE_AARCH64];
+        b[0..8].copy_from_slice(&self.st_dev.to_le_bytes());
+        b[8..16].copy_from_slice(&self.st_ino.to_le_bytes());
+        b[16..20].copy_from_slice(&self.st_mode.to_le_bytes());
+        b[20..24].copy_from_slice(&(self.st_nlink as u32).to_le_bytes());
+        b[24..28].copy_from_slice(&self.st_uid.to_le_bytes());
+        b[28..32].copy_from_slice(&self.st_gid.to_le_bytes());
+        b[32..40].copy_from_slice(&self.st_rdev.to_le_bytes());
+        // 40..48: __pad1
+        b[48..56].copy_from_slice(&self.st_size.to_le_bytes());
+        b[56..60].copy_from_slice(&(self.st_blksize as i32).to_le_bytes());
+        // 60..64: __pad2
+        b[64..72].copy_from_slice(&self.st_blocks.to_le_bytes());
+        b[72..80].copy_from_slice(&self.st_atime.to_le_bytes());
+        b[80..88].copy_from_slice(&self.st_atime_nsec.to_le_bytes());
+        b[88..96].copy_from_slice(&self.st_mtime.to_le_bytes());
+        b[96..104].copy_from_slice(&self.st_mtime_nsec.to_le_bytes());
+        b[104..112].copy_from_slice(&self.st_ctime.to_le_bytes());
+        b[112..120].copy_from_slice(&self.st_ctime_nsec.to_le_bytes());
+        // 120..128: __unused[2] = 0
+        b
+    }
+
+    /// Encode into `out` for `arch` without heap allocation, returning exact byte length (144 or 128).
+    pub fn encode_for_arch(&self, arch: crate::hypervisor::Arch, out: &mut [u8; 144]) -> usize {
+        match arch {
+            crate::hypervisor::Arch::X86_64 => {
+                *out = self.to_bytes();
+                Self::SIZE_X86_64
+            }
+            crate::hypervisor::Arch::Aarch64 => {
+                let raw = self.to_bytes_aarch64();
+                out[..Self::SIZE_AARCH64].copy_from_slice(&raw);
+                Self::SIZE_AARCH64
+            }
+        }
     }
 
     /// Convert to Linux x86_64 `struct statx` (256 bytes).

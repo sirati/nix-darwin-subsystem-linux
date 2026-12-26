@@ -1,0 +1,12 @@
+[package]
+name = "hypercage-safety"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tier 2 #![forbid(unsafe_code)] untrusted-input, bounds, W^X, path-confinement, FileIdentity, and SPTM Stage-2 safety primitives for HyperCage and HyperLinux"
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

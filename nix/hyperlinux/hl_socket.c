@@ -31,8 +31,8 @@
 #include <time.h>
 #define ATTR HL_WC_XATTR_PREFIX "socket.v1"
 #define MAGIC UINT64_C(0x5743534f434b3031)
-#define DGRAM_CRED_MAGIC UINT64_C(0x5743444743524531)
-#define DGRAM_CRED_CAP   64u
+#define DGRAM_CRED_MAGIC UINT64_C(0x5743444743524532)
+#define DGRAM_CRED_CAP   1024u
 #define DGRAM_CRED_MASK  (DGRAM_CRED_CAP - 1u)
 typedef struct {
     _Atomic uint32_t seq;
@@ -47,7 +47,7 @@ typedef struct {
     uint32_t reserved;
     dgram_cred_slot slots[DGRAM_CRED_CAP];
 } dgram_cred_ring;
-typedef struct { uint64_t magic; _Atomic uint32_t passcred; _Atomic uint32_t seqpacket; uint64_t endpoints[2]; _Atomic uint32_t recv_gen[2]; _Atomic uint8_t read_shutdown[2]; _Atomic uint8_t seq_passcred[2]; _Atomic uint8_t seq_nonblock[2]; _Atomic uint8_t peer_same_runtime; } shared_option;
+typedef struct { uint64_t magic; _Atomic uint32_t passcred; _Atomic uint32_t seqpacket; uint64_t endpoints[2]; uint64_t dgram_peer[2]; _Atomic uint32_t recv_gen[2]; _Atomic uint8_t read_shutdown[2]; _Atomic uint8_t seq_passcred[2]; _Atomic uint8_t seq_nonblock[2]; _Atomic uint8_t peer_same_runtime; } shared_option;
 typedef struct {
     int fd;
     shared_option *option;
@@ -55,8 +55,9 @@ typedef struct {
     dgram_cred_ring *dgram_ring;
     char dgram_path[128];
     pid_t dgram_owner_pid;
-    uint64_t dgram_peer_dev;
-    uint64_t dgram_peer_ino;
+    dgram_cred_ring *dgram_peer_ring;
+    uint64_t dgram_peer_ring_dev;
+    uint64_t dgram_peer_ring_ino;
 } socket_state;
 static pthread_mutex_t state_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 /* POSIX inode locks are process-owned and any close releases them. Every
@@ -250,6 +251,10 @@ static void dgram_ring_attach_locked(socket_state *s, uint64_t dev, uint64_t ino
 }
 static void free_state(socket_state *s) {
     if (!s) return;
+    if (s->dgram_peer_ring) {
+        munmap(s->dgram_peer_ring, sizeof(*s->dgram_peer_ring));
+        s->dgram_peer_ring = NULL;
+    }
     if (s->dgram_ring) {
         munmap(s->dgram_ring, sizeof(*s->dgram_ring));
         s->dgram_ring = NULL;
@@ -336,13 +341,65 @@ void hl_wc_socket_dgram_bind(hl_open_file_t *of, uint64_t dev, uint64_t ino) {
     }
     pthread_mutex_unlock(&state_lock);
 }
+static void dgram_ring_push_mapped(dgram_cred_ring *r, const hl_wc_ucred *cred) {
+    if (!r || r->magic != DGRAM_CRED_MAGIC || !cred) return;
+    uint32_t pos = atomic_load_explicit(&r->head, memory_order_relaxed);
+    for (int tries = 0; tries < 32; tries++) {
+        dgram_cred_slot *slot = &r->slots[pos & DGRAM_CRED_MASK];
+        uint32_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int32_t diff = (int32_t)(seq - pos);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &r->head, &pos, pos + 1,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                slot->pid = cred->pid;
+                slot->uid = cred->uid;
+                slot->gid = cred->gid;
+                atomic_store_explicit(&slot->seq, pos + 1, memory_order_release);
+                break;
+            }
+        } else if (diff < 0) {
+            break;
+        } else {
+            pos = atomic_load_explicit(&r->head, memory_order_relaxed);
+        }
+    }
+}
+static dgram_cred_ring *dgram_ring_open_existing(uint64_t dev, uint64_t ino) {
+    if (!dev && !ino) return NULL;
+    char path[128];
+    dgram_cred_path(dev, ino, path, sizeof(path));
+    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 0777) != 0600 || st.st_size != (off_t)sizeof(dgram_cred_ring)) {
+        close(fd);
+        return NULL;
+    }
+    dgram_cred_ring *r = mmap(NULL, sizeof(*r), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (r == MAP_FAILED) return NULL;
+    if (r->magic != DGRAM_CRED_MAGIC) {
+        munmap(r, sizeof(*r));
+        return NULL;
+    }
+    return r;
+}
 void hl_wc_socket_dgram_connect(hl_open_file_t *of, uint64_t dev, uint64_t ino) {
     if (!of || (!dev && !ino)) return;
     pthread_mutex_lock(&state_lock);
     socket_state *s = ensure_state_locked(of);
     if (s && !atomic_load_explicit(&s->option->seqpacket, memory_order_acquire)) {
-        s->dgram_peer_dev = dev;
-        s->dgram_peer_ino = ino;
+        if (s->dgram_peer_ring &&
+            (s->dgram_peer_ring_dev != dev || s->dgram_peer_ring_ino != ino)) {
+            munmap(s->dgram_peer_ring, sizeof(*s->dgram_peer_ring));
+            s->dgram_peer_ring = NULL;
+            s->dgram_peer_ring_dev = 0;
+            s->dgram_peer_ring_ino = 0;
+        }
+        s->option->dgram_peer[0] = dev;
+        s->option->dgram_peer[1] = ino;
     }
     pthread_mutex_unlock(&state_lock);
 }
@@ -352,9 +409,9 @@ int hl_wc_socket_dgram_peer_id(hl_open_file_t *of, uint64_t *dev_out, uint64_t *
     pthread_mutex_lock(&state_lock);
     socket_state *s = of->socket_state;
     if (s && !atomic_load_explicit(&s->option->seqpacket, memory_order_acquire) &&
-        (s->dgram_peer_dev || s->dgram_peer_ino)) {
-        *dev_out = s->dgram_peer_dev;
-        *ino_out = s->dgram_peer_ino;
+        (s->option->dgram_peer[0] || s->option->dgram_peer[1])) {
+        *dev_out = s->option->dgram_peer[0];
+        *ino_out = s->option->dgram_peer[1];
         hit = 1;
     }
     pthread_mutex_unlock(&state_lock);
@@ -362,43 +419,40 @@ int hl_wc_socket_dgram_peer_id(hl_open_file_t *of, uint64_t *dev_out, uint64_t *
 }
 void hl_wc_socket_dgram_cred_push(uint64_t dev, uint64_t ino, const hl_wc_ucred *cred) {
     if ((!dev && !ino) || !cred) return;
-    char path[128];
-    dgram_cred_path(dev, ino, path, sizeof(path));
-    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return;
-    struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & 0777) != 0600 || st.st_size != (off_t)sizeof(dgram_cred_ring)) {
-        close(fd);
-        return;
-    }
-    dgram_cred_ring *r = mmap(NULL, sizeof(*r), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (r == MAP_FAILED) return;
-    if (r->magic == DGRAM_CRED_MAGIC) {
-        uint32_t pos = atomic_load_explicit(&r->head, memory_order_relaxed);
-        for (int tries = 0; tries < 32; tries++) {
-            dgram_cred_slot *slot = &r->slots[pos & DGRAM_CRED_MASK];
-            uint32_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
-            int32_t diff = (int32_t)(seq - pos);
-            if (diff == 0) {
-                if (atomic_compare_exchange_weak_explicit(
-                        &r->head, &pos, pos + 1,
-                        memory_order_relaxed, memory_order_relaxed)) {
-                    slot->pid = cred->pid;
-                    slot->uid = cred->uid;
-                    slot->gid = cred->gid;
-                    atomic_store_explicit(&slot->seq, pos + 1, memory_order_release);
-                    break;
-                }
-            } else if (diff < 0) {
-                break;
-            } else {
-                pos = atomic_load_explicit(&r->head, memory_order_relaxed);
+    dgram_cred_ring *r = dgram_ring_open_existing(dev, ino);
+    if (!r) return;
+    dgram_ring_push_mapped(r, cred);
+    munmap(r, sizeof(*r));
+}
+void hl_wc_socket_dgram_write_cred(hl_open_file_t *of, const hl_wc_ucred *cred) {
+    if (!of || !of->socket_state || !cred) return;
+    pthread_mutex_lock(&state_lock);
+    socket_state *s = of->socket_state;
+    if (s && !atomic_load_explicit(&s->option->seqpacket, memory_order_acquire)) {
+        uint64_t dev = s->option->dgram_peer[0];
+        uint64_t ino = s->option->dgram_peer[1];
+        if (dev || ino) {
+            if (s->dgram_peer_ring &&
+                (s->dgram_peer_ring_dev != dev || s->dgram_peer_ring_ino != ino ||
+                 s->dgram_peer_ring->magic != DGRAM_CRED_MAGIC)) {
+                munmap(s->dgram_peer_ring, sizeof(*s->dgram_peer_ring));
+                s->dgram_peer_ring = NULL;
+                s->dgram_peer_ring_dev = 0;
+                s->dgram_peer_ring_ino = 0;
             }
+            if (!s->dgram_peer_ring) {
+                dgram_cred_ring *r = dgram_ring_open_existing(dev, ino);
+                if (r) {
+                    s->dgram_peer_ring = r;
+                    s->dgram_peer_ring_dev = dev;
+                    s->dgram_peer_ring_ino = ino;
+                }
+            }
+            if (s->dgram_peer_ring)
+                dgram_ring_push_mapped(s->dgram_peer_ring, cred);
         }
     }
-    munmap(r, sizeof(*r));
+    pthread_mutex_unlock(&state_lock);
 }
 int hl_wc_socket_dgram_cred_pop(hl_open_file_t *of, hl_wc_ucred *cred_out) {
     if (!of || !cred_out) return 0;

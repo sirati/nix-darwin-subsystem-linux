@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/hypercage-safety",
+    "crates/hypercage-x86-pt",
+    "crates/hypercage-sys",
     "crates/hypercage-abi",
     "crates/hypercage-host-security",
     "crates/hypercage-hvf",

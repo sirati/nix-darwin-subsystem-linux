@@ -63,5 +63,6 @@ void hl_wc_socket_dgram_bind(hl_open_file_t *, uint64_t, uint64_t);
 void hl_wc_socket_dgram_connect(hl_open_file_t *, uint64_t, uint64_t);
 int hl_wc_socket_dgram_peer_id(hl_open_file_t *, uint64_t *, uint64_t *);
 void hl_wc_socket_dgram_cred_push(uint64_t, uint64_t, const hl_wc_ucred *);
+void hl_wc_socket_dgram_write_cred(hl_open_file_t *, const hl_wc_ucred *);
 int hl_wc_socket_dgram_cred_pop(hl_open_file_t *, hl_wc_ucred *);
 #endif

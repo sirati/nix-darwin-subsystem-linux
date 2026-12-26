@@ -39,21 +39,43 @@ impl PagePerms {
         user: true,
     };
 
-    /// Construct W^X-enforced user page permissions from Linux `PROT_*` bits.
-    /// Rejects simultaneous `PROT_WRITE | PROT_EXEC` unless explicitly disallowed.
+    /// Construct W^X-enforced user page permissions from Linux `PROT_*` bits
+    /// via Tier 2 `hypercage_safety::PagePerms`.
     pub fn from_linux_prot(prot: u32) -> Result<Self, MemoryError> {
-        let read = (prot & crate::syscall::PROT_READ) != 0;
-        let write = (prot & crate::syscall::PROT_WRITE) != 0;
-        let exec = (prot & crate::syscall::PROT_EXEC) != 0;
-        if write && exec {
-            return Err(MemoryError::WxViolation);
+        let checked = hypercage_safety::PagePerms::from_linux_prot(prot)?;
+        Ok(Self::from(checked))
+    }
+
+    /// Validate these permissions into a W^X-checked `hypercage_safety::PagePerms`.
+    pub fn to_checked(self) -> Result<hypercage_safety::PagePerms, MemoryError> {
+        hypercage_safety::PagePerms::new(self.read, self.write, self.exec, self.user)
+            .map_err(MemoryError::from)
+    }
+}
+
+impl From<hypercage_safety::PagePerms> for PagePerms {
+    fn from(p: hypercage_safety::PagePerms) -> Self {
+        Self {
+            read: p.can_read(),
+            write: p.can_write(),
+            exec: p.can_exec(),
+            user: p.is_user(),
         }
-        Ok(Self {
-            read,
-            write,
-            exec,
-            user: true,
-        })
+    }
+}
+
+impl From<hypercage_safety::SafetyError> for MemoryError {
+    fn from(e: hypercage_safety::SafetyError) -> Self {
+        match e {
+            hypercage_safety::SafetyError::OutOfBounds { addr, len } => {
+                Self::OutOfBounds { addr, len }
+            }
+            hypercage_safety::SafetyError::Unaligned { addr } => Self::Unaligned { addr },
+            hypercage_safety::SafetyError::WxViolation => Self::WxViolation,
+            hypercage_safety::SafetyError::StringTooLong => Self::StringTooLong,
+            hypercage_safety::SafetyError::InvalidUtf8 => Self::InvalidUtf8,
+            _ => Self::OutOfBounds { addr: 0, len: 0 },
+        }
     }
 }
 

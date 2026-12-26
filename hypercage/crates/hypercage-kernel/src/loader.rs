@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use hypercage_abi::elf::{ElfError, ParsedElf, PF_R, PF_W, PF_X, PT_PHDR};
+use hypercage_abi::hypervisor::Arch;
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
 use hypercage_abi::syscall::{
     AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL,
-    AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID,
+    AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PLATFORM, AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR,
+    AT_UID,
 };
-use hypercage_abi::vdso::vdso_image;
+use hypercage_abi::vdso::{aarch64_vdso_image_4k, vdso_image};
 
 const PAGE_SIZE: u64 = 4096;
 const DEFAULT_PIE_BASE: u64 = 0x0040_0000;
@@ -69,6 +71,7 @@ pub struct InitialMapping {
 /// Entry state produced by `load_elf64` / `load_elf64_with_interp`.
 #[derive(Debug, Clone)]
 pub struct LoadedImage {
+    pub arch: Arch,
     pub entry_rip: u64,
     pub initial_rsp: u64,
     pub brk_start: u64,
@@ -209,11 +212,37 @@ fn map_elf_segments<M: GuestMemory>(
     Ok((highest_end, phdr_vaddr))
 }
 
-/// Load a static or dynamically-linked x86_64 ELF64 binary into `mem` with strict
-/// W^X page permissions, Ring-3 `vvar` + `vdso` pages, optional `PT_INTERP` dynamic
-/// linker, and the Linux initial stack (`argc`, `argv`, `envp`, `auxv`).
+/// Load a static or dynamically-linked ELF64 binary (`EM_X86_64` or `EM_AARCH64`,
+/// auto-detected from the ELF header) into `mem` with strict W^X page permissions,
+/// `vvar` + arch-specific `vdso` pages, optional `PT_INTERP` dynamic linker,
+/// and the Linux initial stack (`argc`, `argv`, `envp`, `auxv`).
 pub fn load_elf64_with_interp<M, F>(
     mem: &mut M,
+    image: &[u8],
+    argv: &[String],
+    envp: &[String],
+    uid: u32,
+    gid: u32,
+    read_interp: F,
+) -> Result<LoadedImage, LoadError>
+where
+    M: GuestMemory,
+    F: FnMut(&str) -> Result<Vec<u8>, LoadError>,
+{
+    let probed = ParsedElf::parse_any(image)?;
+    let arch = Arch::from_elf_machine(probed.header.e_machine)
+        .ok_or(ElfError::UnsupportedMachine(probed.header.e_machine))?;
+    load_elf64_for_arch_with_interp(mem, arch, image, argv, envp, uid, gid, read_interp)
+}
+
+/// Load a static or dynamically-linked ELF64 binary strictly matching `arch`
+/// (`Arch::X86_64` or `Arch::Aarch64`) into `mem` with strict W^X page permissions,
+/// `vvar` + arch-specific `vdso` pages, optional `PT_INTERP` dynamic linker,
+/// and the Linux initial stack (`argc`, `argv`, `envp`, `auxv`).
+#[allow(clippy::too_many_arguments)]
+pub fn load_elf64_for_arch_with_interp<M, F>(
+    mem: &mut M,
+    arch: Arch,
     image: &[u8],
     argv: &[String],
     envp: &[String],
@@ -225,7 +254,7 @@ where
     M: GuestMemory,
     F: FnMut(&str) -> Result<Vec<u8>, LoadError>,
 {
-    let elf = ParsedElf::parse(image)?;
+    let elf = ParsedElf::parse_for_machine(image, Some(arch.elf_machine()))?;
     let load_bias = if elf.is_pie() { DEFAULT_PIE_BASE } else { 0 };
 
     let ram_size = mem.ram_size();
@@ -261,7 +290,8 @@ where
     let (entry_rip, at_base, interp_base, mmap_top, main_limit) =
         if let Some(ref interp_path) = elf.interp {
             let interp_bytes = read_interp(interp_path)?;
-            let interp_elf = ParsedElf::parse(&interp_bytes)?;
+            let interp_elf =
+                ParsedElf::parse_for_machine(&interp_bytes, Some(arch.elf_machine()))?;
             let mut min_va = u64::MAX;
             let mut max_va = 0u64;
             for seg in interp_elf.load_segments() {
@@ -330,7 +360,7 @@ where
         .checked_add(load_bias)
         .ok_or(LoadError::AddressOverflow)?;
 
-    // Map Ring-3 stack (RW + NX).
+    // Map user stack (RW + NX).
     mem.map_pages(stack_bottom, user_stack_size, PagePerms::USER_RW)?;
     initial_mappings.push(InitialMapping {
         start: stack_bottom,
@@ -339,7 +369,7 @@ where
         label: "[stack]".to_string(),
     });
 
-    // Map Ring-3 `vvar` (RO + NX) and `vdso` (RX) pages (initialize RW then lock down).
+    // Map `vvar` (RO + NX) and architecture-matched `vdso` (RX) pages.
     mem.map_pages(vvar_addr, PAGE_SIZE, PagePerms::USER_RW)?;
     mem.zero_bytes(vvar_addr, PAGE_SIZE as usize)?;
     mem.map_pages(vvar_addr, PAGE_SIZE, PagePerms::USER_RO)?;
@@ -350,10 +380,19 @@ where
         label: "[vvar]".to_string(),
     });
 
-    let vdso = vdso_image();
-    let vdso_rt_sigreturn_addr = vdso_addr + vdso.rt_sigreturn_off;
+    let (vdso_bytes, vdso_rt_sigreturn_off): (&[u8], u64) = match arch {
+        Arch::X86_64 => {
+            let v = vdso_image();
+            (&v.bytes, v.rt_sigreturn_off)
+        }
+        Arch::Aarch64 => {
+            let v = aarch64_vdso_image_4k();
+            (&v.bytes, v.rt_sigreturn_off)
+        }
+    };
+    let vdso_rt_sigreturn_addr = vdso_addr + vdso_rt_sigreturn_off;
     mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RW)?;
-    mem.write_bytes(vdso_addr, &vdso.bytes)?;
+    mem.write_bytes(vdso_addr, vdso_bytes)?;
     mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RX)?;
     initial_mappings.push(InitialMapping {
         start: vdso_addr,
@@ -362,7 +401,7 @@ where
         label: "[vdso]".to_string(),
     });
 
-    // Build Linux x86_64 initial stack layout from top downward.
+    // Build Linux initial stack layout from top downward.
     let mut sp = stack_top;
 
     // 16 random bytes for AT_RANDOM.
@@ -373,6 +412,13 @@ where
         0x21,
     ];
     mem.write_bytes(at_random_addr, &rand_seed)?;
+
+    // Platform string for AT_PLATFORM ("x86_64\0" or "aarch64\0").
+    let plat_bytes = arch.uname_machine().as_bytes();
+    sp -= (plat_bytes.len() + 1) as u64;
+    let at_platform_addr = sp;
+    mem.write_bytes(at_platform_addr, plat_bytes)?;
+    mem.write_bytes(at_platform_addr + plat_bytes.len() as u64, &[0])?;
 
     // Push envp strings.
     let mut env_ptrs = Vec::with_capacity(envp.len());
@@ -395,8 +441,8 @@ where
     }
     let at_execfn_addr = arg_ptrs.first().copied().unwrap_or(at_random_addr);
 
-    // Auxiliary vector (includes AT_SYSINFO_EHDR pointing to our 4 KiB Ring-3 vDSO!).
-    let auxv: [(u64, u64); 17] = [
+    // Auxiliary vector (includes AT_PLATFORM, AT_HWCAP, and AT_SYSINFO_EHDR).
+    let auxv: [(u64, u64); 18] = [
         (AT_PHDR, phdr_vaddr),
         (AT_PHENT, u64::from(elf.header.e_phentsize)),
         (AT_PHNUM, u64::from(elf.header.e_phnum)),
@@ -408,7 +454,8 @@ where
         (AT_EUID, u64::from(uid)),
         (AT_GID, u64::from(gid)),
         (AT_EGID, u64::from(gid)),
-        (AT_HWCAP, 0x178B_FBFF), // Standard x86_64 baseline + SSE2 + FXSR + TSC
+        (AT_PLATFORM, at_platform_addr),
+        (AT_HWCAP, arch.default_hwcap()),
         (AT_CLKTCK, 100),
         (AT_SECURE, 0),
         (AT_RANDOM, at_random_addr),
@@ -456,6 +503,7 @@ where
     debug_assert_eq!(sp % 16, 0);
 
     Ok(LoadedImage {
+        arch,
         entry_rip,
         initial_rsp: sp,
         brk_start: highest_end,
@@ -467,6 +515,24 @@ where
         vdso_rt_sigreturn_addr,
         interp_base,
         initial_mappings,
+    })
+}
+
+/// Convenience loader for a specific target `Arch` reading any `PT_INTERP` from host path.
+pub fn load_elf64_for_arch<M: GuestMemory>(
+    mem: &mut M,
+    arch: Arch,
+    image: &[u8],
+    argv: &[String],
+    envp: &[String],
+    uid: u32,
+    gid: u32,
+) -> Result<LoadedImage, LoadError> {
+    load_elf64_for_arch_with_interp(mem, arch, image, argv, envp, uid, gid, |interp_path| {
+        std::fs::read(interp_path).map_err(|e| LoadError::InterpreterReadFailed {
+            path: interp_path.to_string(),
+            detail: e.to_string(),
+        })
     })
 }
 

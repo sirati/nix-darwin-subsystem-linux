@@ -9,10 +9,90 @@ use crate::memory::GuestMemory;
 use crate::structs::GuestRegs;
 
 /// Target guest CPU architecture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Arch {
     X86_64,
     Aarch64,
+}
+
+/// Alias matching the unified HyperLinux/HyperCage architecture terminology.
+pub type GuestArch = Arch;
+
+impl Arch {
+    /// ELF `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`).
+    #[inline]
+    pub const fn elf_machine(self) -> u16 {
+        match self {
+            Self::X86_64 => crate::elf::EM_X86_64,
+            Self::Aarch64 => crate::elf::EM_AARCH64,
+        }
+    }
+
+    /// Infer `Arch` from an ELF `e_machine` header field.
+    #[inline]
+    pub const fn from_elf_machine(e_machine: u16) -> Option<Self> {
+        match e_machine {
+            crate::elf::EM_X86_64 => Some(Self::X86_64),
+            crate::elf::EM_AARCH64 => Some(Self::Aarch64),
+            _ => None,
+        }
+    }
+
+    /// `uname(2).machine` and `AT_PLATFORM` string.
+    #[inline]
+    pub const fn uname_machine(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+
+    /// Default Linux `AT_HWCAP` mask exposed on initial stack `auxv`.
+    #[inline]
+    pub const fn default_hwcap(self) -> u64 {
+        match self {
+            // Standard x86_64 baseline + SSE2 + FXSR + TSC
+            Self::X86_64 => 0x178B_FBFF,
+            // ARMv8.0-A FP | ASIMD | EVTSTRM | AES | PMULL | SHA1 | SHA2 | CRC32 | ATOMICS
+            Self::Aarch64 => 0x0000_01FF,
+        }
+    }
+
+    /// Serialized byte size of `struct stat` for this guest architecture.
+    #[inline]
+    pub const fn stat_size(self) -> usize {
+        match self {
+            Self::X86_64 => crate::structs::LinuxStat::SIZE_X86_64,
+            Self::Aarch64 => crate::structs::LinuxStat::SIZE_AARCH64,
+        }
+    }
+
+    /// Serialized byte size of `struct epoll_event` for this guest architecture.
+    #[inline]
+    pub const fn epoll_event_size(self) -> usize {
+        match self {
+            Self::X86_64 => crate::structs::LinuxEpollEvent::SIZE_X86_64,
+            Self::Aarch64 => crate::structs::LinuxEpollEvent::SIZE_AARCH64,
+        }
+    }
+
+    #[inline]
+    pub const fn is_aarch64(self) -> bool {
+        matches!(self, Self::Aarch64)
+    }
+
+    #[inline]
+    pub const fn is_x86_64(self) -> bool {
+        matches!(self, Self::X86_64)
+    }
+}
+
+/// AArch64 NEON / FP-SIMD register bank (`Q0..=Q31`, `FPSR`, `FPCR`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Aarch64SimdRegs {
+    pub vregs: [u128; 32],
+    pub fpsr: u32,
+    pub fpcr: u32,
 }
 
 /// General-purpose and execution state for an AArch64 EL0 guest vCPU.

@@ -5410,7 +5410,16 @@ mod tests {
         let cursor_surface_id = server.cursor_surface_id.unwrap();
         let shm_id = server.shm_id.unwrap();
 
+        let (ptr_id, _ptr_wake, _ptr_xf) = evdev.lock().unwrap().open(EvdevKind::Pointer).unwrap();
         server.send(&wl_msg(pointer_id, EVT_POINTER_ENTER, &[55, surface_id, 0, 0]));
+        let enter_deadline = Instant::now() + Duration::from_secs(2);
+        while evdev.lock().unwrap().read(ptr_id, 24 * 8).is_err() {
+            assert!(
+                Instant::now() < enter_deadline,
+                "timed out waiting for presenter to process EVT_POINTER_ENTER"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
 
         let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 42).unwrap();
         let mut mem = LocalMem::new();

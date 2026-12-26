@@ -1,4 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 //! Pure-Rust `/dev/kvm` VMM for HyperCage on Linux x86_64.
 //!
@@ -306,6 +307,7 @@ impl SharedKvmRam {
             return;
         }
         let len = (clamped_end - clamped_start) as usize;
+        // SAFETY: `clamped_start < clamped_end <= self.region.len`, so `base_ptr` is in bounds.
         let base_ptr = unsafe { self.region.ptr.add(clamped_start as usize) };
         let mut off = 0usize;
         let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
@@ -355,11 +357,11 @@ impl SharedKvmRam {
         if len == 0 || raw_fd < 0 {
             return Ok(false);
         }
+        // SAFETY: `addr` was bounds-checked against `[USER_MIN_ADDR, region.len)`.
+        let dst = unsafe { self.region.ptr.add(addr as usize) };
         // SAFETY: `[addr, addr + len)` is strictly within `[USER_MIN_ADDR, region.len)` of
         // the live slot-0 KVM RAM mapping. `MAP_PRIVATE | MAP_FIXED` shares clean host page-cache
-        // pages zero-copy (e.g. immutable `/nix/store/*` shared libraries) while transparently
-        // triggering hardware COW on any guest write, and Linux's `mmu_notifier` updates EPT.
-        let dst = unsafe { self.region.ptr.add(addr as usize) };
+        // pages zero-copy while triggering hardware COW on writes, and Linux's `mmu_notifier` updates EPT.
         let res = unsafe {
             mmap(
                 dst,
@@ -407,11 +409,11 @@ impl SharedKvmRam {
         } else {
             PROT_READ
         };
-        // SAFETY: `[addr, addr + len)` is strictly within `[USER_MIN_ADDR, region.len)` of
-        // the live slot-0 KVM RAM mapping. Replacing this page-aligned subrange with a
-        // `MAP_SHARED | MAP_FIXED` host file mapping keeps the host virtual range valid
-        // and Linux's `mmu_notifier` updates KVM EPT entries atomically.
+        // SAFETY: `addr` was bounds-checked against `[USER_MIN_ADDR, region.len)`.
         let dst = unsafe { self.region.ptr.add(addr as usize) };
+        // SAFETY: `[addr, addr + len)` is strictly within `[USER_MIN_ADDR, region.len)` of
+        // the live slot-0 KVM RAM mapping; `MAP_SHARED | MAP_FIXED` keeps the host range valid
+        // and Linux's `mmu_notifier` updates KVM EPT entries atomically.
         let res = unsafe {
             mmap(
                 dst,
@@ -447,9 +449,10 @@ impl SharedKvmRam {
         if len == 0 {
             return Ok(());
         }
+        // SAFETY: `addr` was bounds-checked against `[USER_MIN_ADDR, region.len)`.
+        let dst = unsafe { self.region.ptr.add(addr as usize) };
         // SAFETY: Restores zeroed private anonymous RW pages in `[addr, addr + len)`
         // strictly within `[USER_MIN_ADDR, region.len)` of slot-0 KVM RAM.
-        let dst = unsafe { self.region.ptr.add(addr as usize) };
         let res = unsafe {
             mmap(
                 dst,
@@ -480,21 +483,25 @@ impl SharedGuestMemory for SharedKvmRam {
             return Ok(());
         }
         let _ = self.user_atomic_bytes(addr, buf.len())?;
+        // SAFETY: `user_atomic_bytes` verified `[addr, addr + buf.len())` lies inside `[USER_MIN_ADDR, region.len)`.
         let base_ptr = unsafe { self.region.ptr.add(addr as usize) };
         let len = buf.len();
         let mut off = 0usize;
         let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
         while off < prefix {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked user RAM range.
             buf[off] = unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
             off += 1;
         }
         while off + 8 <= len {
+            // SAFETY: `base_ptr + off` is 8-byte aligned and `off + 8 <= len`.
             let word =
                 unsafe { (&*(base_ptr.add(off) as *const AtomicU64)).load(Ordering::Relaxed) };
             buf[off..off + 8].copy_from_slice(&word.to_ne_bytes());
             off += 8;
         }
         while off < len {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked user RAM range.
             buf[off] = unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
             off += 1;
         }
@@ -506,11 +513,13 @@ impl SharedGuestMemory for SharedKvmRam {
             return Ok(());
         }
         let _ = self.user_atomic_bytes(addr, data.len())?;
+        // SAFETY: `user_atomic_bytes` verified `[addr, addr + data.len())` lies inside `[USER_MIN_ADDR, region.len)`.
         let base_ptr = unsafe { self.region.ptr.add(addr as usize) };
         let len = data.len();
         let mut off = 0usize;
         let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
         while off < prefix {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked user RAM range.
             unsafe {
                 (&*(base_ptr.add(off) as *const AtomicU8)).store(data[off], Ordering::Relaxed)
             };
@@ -518,10 +527,12 @@ impl SharedGuestMemory for SharedKvmRam {
         }
         while off + 8 <= len {
             let word = u64::from_ne_bytes(data[off..off + 8].try_into().unwrap());
+            // SAFETY: `base_ptr + off` is 8-byte aligned and `off + 8 <= len`.
             unsafe { (&*(base_ptr.add(off) as *const AtomicU64)).store(word, Ordering::Relaxed) };
             off += 8;
         }
         while off < len {
+            // SAFETY: `off < len` lies strictly inside the bounds-checked user RAM range.
             unsafe {
                 (&*(base_ptr.add(off) as *const AtomicU8)).store(data[off], Ordering::Relaxed)
             };

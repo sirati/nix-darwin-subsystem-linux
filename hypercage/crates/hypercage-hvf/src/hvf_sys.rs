@@ -152,7 +152,7 @@ pub struct HvVcpuExit {
     pub exception: HvVcpuExitException,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[link(name = "Hypervisor", kind = "framework")]
 extern "C" {
     pub fn hv_vm_create(config: *mut core::ffi::c_void) -> HvReturn;
@@ -174,8 +174,11 @@ extern "C" {
     ) -> HvReturn;
     pub fn hv_vcpu_destroy(vcpu: HvVcpuId) -> HvReturn;
     pub fn hv_vcpu_run(vcpu: HvVcpuId) -> HvReturn;
+    pub fn hv_vcpus_exit(vcpus: *const HvVcpuId, vcpu_count: u32) -> HvReturn;
     pub fn hv_vcpu_get_reg(vcpu: HvVcpuId, reg: HvReg, value: *mut u64) -> HvReturn;
     pub fn hv_vcpu_set_reg(vcpu: HvVcpuId, reg: HvReg, value: u64) -> HvReturn;
+    pub fn hv_vcpu_get_simd_fp_reg(vcpu: HvVcpuId, reg: u32, value: *mut u128) -> HvReturn;
+    pub fn hv_vcpu_set_simd_fp_reg(vcpu: HvVcpuId, reg: u32, value: u128) -> HvReturn;
     pub fn hv_vcpu_get_sys_reg(vcpu: HvVcpuId, reg: HvSysReg, value: *mut u64) -> HvReturn;
     pub fn hv_vcpu_set_sys_reg(vcpu: HvVcpuId, reg: HvSysReg, value: u64) -> HvReturn;
 }

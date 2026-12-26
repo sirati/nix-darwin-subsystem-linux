@@ -12,9 +12,12 @@ pub mod structs;
 pub mod syscall;
 pub mod vdso;
 
+pub use hypercage_safety;
+
 pub use elf::{Elf64Header, Elf64ProgramHeader, ElfError, ParsedElf};
 pub use hypervisor::{
-    Aarch64Regs, Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu, VcpuRegs,
+    Aarch64Regs, Aarch64SimdRegs, Arch, GuestArch, HypervisorBackend, HypervisorExit,
+    HypervisorVcpu, VcpuRegs,
 };
 pub use memory::{GuestMemory, MemoryError, PagePerms, SharedGuestMemory};
 pub use ratchet::{
@@ -25,9 +28,12 @@ pub use structs::{
     CapUserData, CapUserHeader, GuestRegs, LandlockPathBeneathAttr, LandlockRulesetAttr,
     LinuxEpollEvent, LinuxFlock, LinuxIovec, LinuxItimerspec, LinuxPollFd, LinuxRlimit,
     LinuxSigAction, LinuxSigInfo, LinuxSignalfdSiginfo, LinuxStat, LinuxStatfs, LinuxTimespec,
-    LinuxUcontextX86_64, LinuxUtsname,
+    LinuxUcontextAarch64, LinuxUcontextX86_64, LinuxUtsname,
 };
-pub use vdso::{build_vdso_image, lookup_vdso_symbol, vdso_image, VdsoImage, VvarData};
+pub use vdso::{
+    aarch64_vdso_image_16k, aarch64_vdso_image_4k, build_vdso_image, lookup_vdso_symbol,
+    vdso_image, Aarch64VdsoImage, VdsoImage, VvarData,
+};
 
 /// Return payload of `HostFileLockBackend::unix_recvmsg_ancillary`:
 /// `(bytes_read_or_trunc_len, truncated, received_files, optional_scm_credentials)`.
@@ -196,5 +202,89 @@ mod tests {
             Some(vdso.gettid_off)
         );
         assert_eq!(lookup_vdso_symbol(&vdso.bytes, "nonexistent"), None);
+    }
+
+    #[test]
+    fn multi_arch_abi_stat_epoll_ucontext_and_syscall_table() {
+        // 1. LinuxStat: 144B x86_64 vs 128B AArch64 asm-generic layout.
+        let st = LinuxStat {
+            st_dev: 0x11,
+            st_ino: 0x2222,
+            st_nlink: 3,
+            st_mode: 0o100644,
+            st_uid: 1000,
+            st_gid: 1001,
+            pad0: 0,
+            st_rdev: 0x33,
+            st_size: 4096,
+            st_blksize: 4096,
+            st_blocks: 8,
+            st_atime: 100,
+            st_atime_nsec: 1,
+            st_mtime: 200,
+            st_mtime_nsec: 2,
+            st_ctime: 300,
+            st_ctime_nsec: 3,
+        };
+        let mut buf = [0u8; 144];
+        assert_eq!(st.encode_for_arch(GuestArch::X86_64, &mut buf), 144);
+        assert_eq!(u32::from_le_bytes(buf[24..28].try_into().unwrap()), 0o100644);
+        assert_eq!(st.encode_for_arch(GuestArch::Aarch64, &mut buf), 128);
+        assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 0o100644);
+        assert_eq!(u32::from_le_bytes(buf[20..24].try_into().unwrap()), 3);
+        assert_eq!(i64::from_le_bytes(buf[48..56].try_into().unwrap()), 4096);
+        assert_eq!(i32::from_le_bytes(buf[56..60].try_into().unwrap()), 4096);
+        assert_eq!(i64::from_le_bytes(buf[64..72].try_into().unwrap()), 8);
+
+        // 2. LinuxEpollEvent: 12B packed x86_64 vs 16B aligned AArch64.
+        let ev = LinuxEpollEvent {
+            events: 0x0001,
+            data: 0xDEAD_BEEF_CAFE_BABE,
+        };
+        let mut ev_buf = [0u8; 16];
+        assert_eq!(ev.encode_for_arch(GuestArch::X86_64, &mut ev_buf), 12);
+        assert_eq!(
+            LinuxEpollEvent::from_slice_for_arch(GuestArch::X86_64, &ev_buf[..12]),
+            Some(ev)
+        );
+        assert_eq!(ev.encode_for_arch(GuestArch::Aarch64, &mut ev_buf), 16);
+        assert_eq!(u32::from_le_bytes(ev_buf[4..8].try_into().unwrap()), 0);
+        assert_eq!(
+            LinuxEpollEvent::from_slice_for_arch(GuestArch::Aarch64, &ev_buf[..16]),
+            Some(ev)
+        );
+
+        // 3. LinuxUcontextAarch64 + NEON Q0..Q31 roundtrip.
+        let mut uctx = LinuxUcontextAarch64 {
+            regs: Aarch64Regs {
+                x: [0; 31],
+                sp: 0x7FFF_0000,
+                pc: 0x0040_1234,
+                pstate: 0x6000_0000,
+                tpidr_el0: 0x5555_0000,
+            },
+            simd: Aarch64SimdRegs {
+                vregs: [0; 32],
+                fpsr: 0x12,
+                fpcr: 0x34,
+            },
+            fault_address: 0xDEAD_0000,
+            oldmask: 0x8002,
+        };
+        uctx.regs.x[0] = 42;
+        uctx.regs.x[30] = 0x0040_9999;
+        uctx.simd.vregs[0] = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210;
+        uctx.simd.vregs[31] = 0xAAAA_BBBB_CCCC_DDDD_1111_2222_3333_4444;
+        let raw_uctx = uctx.to_bytes();
+        let decoded = LinuxUcontextAarch64::from_bytes(&raw_uctx, 0x5555_0000);
+        assert_eq!(decoded, uctx);
+
+        // 4. AArch64 asm-generic syscall mapping + utsname machine.
+        assert_eq!(syscall::aarch64_nr_to_canonical(5), Some(syscall::SYS_SETXATTR));
+        assert_eq!(syscall::aarch64_nr_to_canonical(38), Some(syscall::SYS_RENAMEAT));
+        assert_eq!(syscall::aarch64_nr_to_canonical(268), Some(syscall::SYS_SETNS));
+        assert_eq!(syscall::aarch64_nr_to_canonical(425), Some(syscall::SYS_IO_URING_SETUP));
+        let uts_arm = LinuxUtsname::with_uts_for_arch("box", "(none)", GuestArch::Aarch64);
+        assert!(uts_arm.machine.starts_with(b"aarch64\0"));
     }
 }

@@ -1,34 +1,52 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
-//! Audited host Linux security boundary for HyperCage.
+//! Audited host security boundary for HyperCage (Linux Landlock + seccomp-bpf +
+//! capabilities, and macOS Seatbelt SBPL v1 profiles).
 //!
 //! Wraps Linux `PR_SET_NO_NEW_PRIVS`, Landlock LSM (`landlock_create_ruleset`,
 //! `landlock_add_rule`, `landlock_restrict_self`), seccomp-bpf
 //! (`SECCOMP_SET_MODE_FILTER`), and POSIX capabilities (`capget`/`capset`,
-//! `PR_CAPBSET_DROP`) with zero external crate dependencies.
+//! `PR_CAPBSET_DROP`), plus macOS Seatbelt (`sandbox_init_with_parameters`)
+//! with zero external crate dependencies.
 //!
-//! Every `unsafe` block is strictly confined to the raw Linux syscall boundary
+//! Every `unsafe` block is strictly confined to the raw OS syscall boundary
 //! and carries an explicit `// SAFETY:` invariant.
 
+pub mod seatbelt;
+
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use hypercage_abi::errno::{self, EACCES, EINVAL, EPERM};
+#[cfg(target_os = "linux")]
+use hypercage_abi::errno;
+#[cfg(any(target_os = "linux", test))]
+use hypercage_abi::errno::EACCES;
+use hypercage_abi::errno::{EINVAL, EPERM};
+#[cfg(not(target_os = "linux"))]
+use hypercage_abi::errno::ENOSYS;
 use hypercage_abi::ratchet::{
     FsPathRule, OuterSeccompTightening, PrivilegeRatchet, RatchetEvent, RatchetSnapshot,
 };
+#[cfg(target_os = "linux")]
 use hypercage_abi::syscall::{
-    self, AT_FDCWD, LANDLOCK_ACCESS_FS_ABI_V1, LANDLOCK_ACCESS_FS_ABI_V2,
-    LANDLOCK_ACCESS_FS_ABI_V3, LANDLOCK_ACCESS_FS_ABI_V5, LANDLOCK_ACCESS_FS_EXECUTE,
-    LANDLOCK_ACCESS_FS_IOCTL_DEV, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
-    LANDLOCK_ACCESS_FS_WRITE_FILE, LANDLOCK_CREATE_RULESET_VERSION, LANDLOCK_RULE_PATH_BENEATH,
-    LINUX_CAPABILITY_VERSION_3, O_CLOEXEC, O_CREAT, O_PATH, O_RDWR, O_TRUNC, O_WRONLY,
-    PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS, S_IFIFO, S_IFMT, SECCOMP_SET_MODE_FILTER, SYS_CAPGET,
+    LANDLOCK_CREATE_RULESET_VERSION, LANDLOCK_RULE_PATH_BENEATH, LINUX_CAPABILITY_VERSION_3,
+    O_CLOEXEC, O_PATH, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS, SECCOMP_SET_MODE_FILTER, SYS_CAPGET,
     SYS_CAPSET, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF,
-    SYS_MKNODAT, SYS_SECCOMP,
+    SYS_SECCOMP,
 };
+use hypercage_abi::syscall::{
+    self, LANDLOCK_ACCESS_FS_ABI_V1, LANDLOCK_ACCESS_FS_ABI_V2, LANDLOCK_ACCESS_FS_ABI_V3,
+    LANDLOCK_ACCESS_FS_ABI_V5, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_IOCTL_DEV,
+    LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
+    O_CREAT, O_RDWR, O_TRUNC, O_WRONLY, S_IFIFO, S_IFMT,
+};
+pub use seatbelt::{SeatbeltPathRule, SeatbeltPolicy, SeatbeltProfile};
 
+#[cfg(target_os = "linux")]
 extern "C" {
     fn syscall(number: i64, ...) -> i64;
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
@@ -37,6 +55,7 @@ extern "C" {
     fn __errno_location() -> *mut i32;
 }
 
+#[cfg(target_os = "linux")]
 fn last_errno() -> i32 {
     // SAFETY: `__errno_location` returns a valid thread-local pointer to `errno` in glibc.
     unsafe { *__errno_location() }
@@ -45,35 +64,29 @@ fn last_errno() -> i32 {
 /// Create a named FIFO (`S_IFIFO`) at `path` with permission bits `mode & 0o7777`.
 /// Never creates device nodes (`S_IFCHR`/`S_IFBLK`).
 pub fn create_fifo(path: &Path, mode: u32) -> Result<(), i32> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
-    let fifo_mode = S_IFIFO | (mode & 0o7777);
-    // SAFETY: `c_path` is a valid NUL-terminated C string; `mknodat(AT_FDCWD, path, S_IFIFO | mode, 0)`
-    // creates only a named pipe (FIFO) with dev=0.
-    let rc = unsafe {
-        syscall(
-            SYS_MKNODAT as i64,
-            i64::from(AT_FDCWD),
-            c_path.as_ptr(),
-            u64::from(fifo_mode),
-            0u64,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(last_errno())
-    }
+    hypercage_sys::create_fifo(path, mode)
 }
 
 /// Irrevocably enable `PR_SET_NO_NEW_PRIVS` on the current host thread/process.
 pub fn apply_no_new_privs() -> Result<(), i32> {
-    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes only scalar integers
-    // and cannot violate memory safety.
-    let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS as i32, 1, 0, 0, 0) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(last_errno())
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` takes only scalar integers
+        // and cannot violate memory safety.
+        let rc = unsafe { prctl(PR_SET_NO_NEW_PRIVS as i32, 1, 0, 0, 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        seatbelt::disable_core_dumps()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err(ENOSYS)
     }
 }
 
@@ -187,12 +200,14 @@ fn read_seccomp_status_from(path: &str) -> Result<(u32, u32), std::io::Error> {
     Ok((mode, filters))
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct RawCapHeader {
     version: u32,
     pid: i32,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct RawCapData {
@@ -210,64 +225,72 @@ pub fn drop_capabilities(
     keep_inheritable: u64,
     drop_bounding: &[u32],
 ) -> Result<(), i32> {
-    for &cap in drop_bounding {
-        // SAFETY: `prctl(PR_CAPBSET_DROP, cap, 0, 0, 0)` takes scalar integers only.
-        let rc = unsafe { prctl(PR_CAPBSET_DROP as i32, u64::from(cap), 0, 0, 0) };
-        if rc != 0 {
-            let err = last_errno();
-            // EPERM is expected for unprivileged processes that lack CAP_SETPCAP.
-            if err != EPERM {
-                return Err(err);
+    #[cfg(target_os = "linux")]
+    {
+        for &cap in drop_bounding {
+            // SAFETY: `prctl(PR_CAPBSET_DROP, cap, 0, 0, 0)` takes scalar integers only.
+            let rc = unsafe { prctl(PR_CAPBSET_DROP as i32, u64::from(cap), 0, 0, 0) };
+            if rc != 0 {
+                let err = last_errno();
+                // EPERM is expected for unprivileged processes that lack CAP_SETPCAP.
+                if err != EPERM {
+                    return Err(err);
+                }
             }
         }
+
+        let mut hdr = RawCapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [RawCapData::default(); 2];
+        // SAFETY: `hdr` and `data` match Linux `_LINUX_CAPABILITY_VERSION_3` layout
+        // and live for the entire `capget` syscall.
+        let rc = unsafe {
+            syscall(
+                SYS_CAPGET as i64,
+                &mut hdr as *mut RawCapHeader,
+                data.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(last_errno());
+        }
+
+        let cur_eff = u64::from(data[0].effective) | (u64::from(data[1].effective) << 32);
+        let cur_prm = u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32);
+        let cur_inh = u64::from(data[0].inheritable) | (u64::from(data[1].inheritable) << 32);
+
+        let new_eff = cur_eff & keep_effective;
+        let new_prm = cur_prm & keep_permitted;
+        let new_inh = cur_inh & keep_inheritable;
+
+        data[0].effective = new_eff as u32;
+        data[1].effective = (new_eff >> 32) as u32;
+        data[0].permitted = new_prm as u32;
+        data[1].permitted = (new_prm >> 32) as u32;
+        data[0].inheritable = new_inh as u32;
+        data[1].inheritable = (new_inh >> 32) as u32;
+
+        // SAFETY: `hdr` and `data` match Linux `_LINUX_CAPABILITY_VERSION_3` layout
+        // and only clear bits from the current thread's capability sets.
+        let rc = unsafe {
+            syscall(
+                SYS_CAPSET as i64,
+                &mut hdr as *mut RawCapHeader,
+                data.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
     }
-
-    let mut hdr = RawCapHeader {
-        version: LINUX_CAPABILITY_VERSION_3,
-        pid: 0,
-    };
-    let mut data = [RawCapData::default(); 2];
-    // SAFETY: `hdr` and `data` match Linux `_LINUX_CAPABILITY_VERSION_3` layout
-    // and live for the entire `capget` syscall.
-    let rc = unsafe {
-        syscall(
-            SYS_CAPGET as i64,
-            &mut hdr as *mut RawCapHeader,
-            data.as_mut_ptr(),
-        )
-    };
-    if rc != 0 {
-        return Err(last_errno());
-    }
-
-    let cur_eff = u64::from(data[0].effective) | (u64::from(data[1].effective) << 32);
-    let cur_prm = u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32);
-    let cur_inh = u64::from(data[0].inheritable) | (u64::from(data[1].inheritable) << 32);
-
-    let new_eff = cur_eff & keep_effective;
-    let new_prm = cur_prm & keep_permitted;
-    let new_inh = cur_inh & keep_inheritable;
-
-    data[0].effective = new_eff as u32;
-    data[1].effective = (new_eff >> 32) as u32;
-    data[0].permitted = new_prm as u32;
-    data[1].permitted = (new_prm >> 32) as u32;
-    data[0].inheritable = new_inh as u32;
-    data[1].inheritable = (new_inh >> 32) as u32;
-
-    // SAFETY: `hdr` and `data` match Linux `_LINUX_CAPABILITY_VERSION_3` layout
-    // and only clear bits from the current thread's capability sets.
-    let rc = unsafe {
-        syscall(
-            SYS_CAPSET as i64,
-            &mut hdr as *mut RawCapHeader,
-            data.as_ptr(),
-        )
-    };
-    if rc == 0 {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (keep_effective, keep_permitted, keep_inheritable, drop_bounding);
         Ok(())
-    } else {
-        Err(last_errno())
     }
 }
 
@@ -276,11 +299,13 @@ pub fn drop_all_caps() -> Result<(), i32> {
     drop_capabilities(0, 0, 0, &[])
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct RawLandlockRulesetAttr {
     handled_access_fs: u64,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C, packed)]
 struct RawLandlockPathBeneathAttr {
     allowed_access: u64,
@@ -289,20 +314,27 @@ struct RawLandlockPathBeneathAttr {
 
 /// Probe the running host Linux kernel's Landlock ABI version (1..N).
 pub fn probe_landlock_abi() -> Result<u32, i32> {
-    // SAFETY: Passing NULL attr, size 0, and LANDLOCK_CREATE_RULESET_VERSION queries
-    // the kernel's Landlock ABI version without dereferencing any pointer.
-    let ver = unsafe {
-        syscall(
-            SYS_LANDLOCK_CREATE_RULESET as i64,
-            0usize,
-            0usize,
-            u64::from(LANDLOCK_CREATE_RULESET_VERSION),
-        )
-    };
-    if ver < 0 {
-        Err(last_errno())
-    } else {
-        Ok(ver as u32)
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: Passing NULL attr, size 0, and LANDLOCK_CREATE_RULESET_VERSION queries
+        // the kernel's Landlock ABI version without dereferencing any pointer.
+        let ver = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET as i64,
+                0usize,
+                0usize,
+                u64::from(LANDLOCK_CREATE_RULESET_VERSION),
+            )
+        };
+        if ver < 0 {
+            Err(last_errno())
+        } else {
+            Ok(ver as u32)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(ENOSYS)
     }
 }
 
@@ -317,6 +349,7 @@ pub const fn landlock_fs_mask_for_abi(abi: u32) -> u64 {
     }
 }
 
+#[cfg(target_os = "linux")]
 const LANDLOCK_FILE_ONLY_RIGHTS: u64 = LANDLOCK_ACCESS_FS_EXECUTE
     | LANDLOCK_ACCESS_FS_WRITE_FILE
     | LANDLOCK_ACCESS_FS_READ_FILE
@@ -324,12 +357,14 @@ const LANDLOCK_FILE_ONLY_RIGHTS: u64 = LANDLOCK_ACCESS_FS_EXECUTE
     | LANDLOCK_ACCESS_FS_IOCTL_DEV;
 
 /// Safe RAII handle to a Linux Landlock ruleset descriptor.
+#[cfg(target_os = "linux")]
 pub struct LandlockRuleset {
     fd: i32,
     handled_access_fs: u64,
     abi_version: u32,
 }
 
+#[cfg(target_os = "linux")]
 impl LandlockRuleset {
     /// Create a new host Landlock ruleset handling `handled_access_fs`
     /// (automatically clamped to the host kernel's supported Landlock ABI).
@@ -468,6 +503,7 @@ impl LandlockRuleset {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for LandlockRuleset {
     fn drop(&mut self) {
         if self.fd >= 0 {
@@ -477,6 +513,40 @@ impl Drop for LandlockRuleset {
             }
             self.fd = -1;
         }
+    }
+}
+
+/// Non-Linux stub for `LandlockRuleset` returning `ENOSYS`.
+#[cfg(not(target_os = "linux"))]
+pub struct LandlockRuleset;
+
+#[cfg(not(target_os = "linux"))]
+impl LandlockRuleset {
+    pub fn new(_handled_access_fs: u64) -> Result<Self, i32> {
+        let _ = (
+            LANDLOCK_ACCESS_FS_EXECUTE,
+            LANDLOCK_ACCESS_FS_WRITE_FILE,
+            LANDLOCK_ACCESS_FS_READ_FILE,
+            LANDLOCK_ACCESS_FS_TRUNCATE,
+            LANDLOCK_ACCESS_FS_IOCTL_DEV,
+        );
+        Err(ENOSYS)
+    }
+
+    pub fn abi_version(&self) -> u32 {
+        0
+    }
+
+    pub fn add_path_beneath(&self, _path: &Path, _allowed_access: u64) -> Result<(), i32> {
+        Err(ENOSYS)
+    }
+
+    pub fn restrict_self(self) -> Result<(), i32> {
+        Err(ENOSYS)
+    }
+
+    pub fn restrict_self_thread_only(self) -> Result<(), i32> {
+        Err(ENOSYS)
     }
 }
 
@@ -515,6 +585,7 @@ pub struct SockFilter {
     pub k: u32,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct SockFprog {
     len: u16,
@@ -1078,36 +1149,46 @@ impl SeccompFilter {
         if self.insns.is_empty() || self.insns.len() > usize::from(u16::MAX) {
             return Err(EINVAL);
         }
-        apply_no_new_privs()?;
-        let prog = SockFprog {
-            len: self.insns.len() as u16,
-            filter: self.insns.as_ptr(),
-        };
-        const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1 << 0;
-        let flags = if tsync { SECCOMP_FILTER_FLAG_TSYNC } else { 0 };
-        // SAFETY: `prog` points to `self.insns` which stays alive for the syscall duration,
-        // and `PR_SET_NO_NEW_PRIVS` was enabled immediately before installation.
-        let rc = unsafe {
-            syscall(
-                SYS_SECCOMP as i64,
-                SECCOMP_SET_MODE_FILTER,
-                flags,
-                &prog as *const SockFprog,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(last_errno())
+        #[cfg(target_os = "linux")]
+        {
+            apply_no_new_privs()?;
+            let prog = SockFprog {
+                len: self.insns.len() as u16,
+                filter: self.insns.as_ptr(),
+            };
+            const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1 << 0;
+            let flags = if tsync { SECCOMP_FILTER_FLAG_TSYNC } else { 0 };
+            // SAFETY: `prog` points to `self.insns` which stays alive for the syscall duration,
+            // and `PR_SET_NO_NEW_PRIVS` was enabled immediately before installation.
+            let rc = unsafe {
+                syscall(
+                    SYS_SECCOMP as i64,
+                    SECCOMP_SET_MODE_FILTER,
+                    flags,
+                    &prog as *const SockFprog,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(last_errno())
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = tsync;
+            Err(ENOSYS)
         }
     }
 }
 
 /// Live host implementation of `PrivilegeRatchet` enforcing every guest privilege drop
-/// irrevocably on the outer HyperCage VMM process via Linux kernel LSMs and seccomp.
+/// irrevocably on the outer HyperCage VMM process via Linux LSMs/seccomp or macOS Seatbelt.
 #[derive(Debug, Clone)]
 pub struct HostPrivilegeRatchet {
     state: std::sync::Arc<std::sync::Mutex<RatchetSnapshot>>,
+    #[cfg(target_os = "macos")]
+    seatbelt_policy: std::sync::Arc<std::sync::Mutex<SeatbeltPolicy>>,
     thread_scoped: bool,
 }
 
@@ -1121,6 +1202,10 @@ impl HostPrivilegeRatchet {
     pub fn new() -> Self {
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
+            #[cfg(target_os = "macos")]
+            seatbelt_policy: std::sync::Arc::new(std::sync::Mutex::new(
+                SeatbeltPolicy::vmm_baseline(false),
+            )),
             thread_scoped: false,
         }
     }
@@ -1131,23 +1216,47 @@ impl HostPrivilegeRatchet {
     pub fn new_thread_scoped() -> Self {
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
+            #[cfg(target_os = "macos")]
+            seatbelt_policy: std::sync::Arc::new(std::sync::Mutex::new(
+                SeatbeltPolicy::vmm_baseline(false),
+            )),
             thread_scoped: true,
         }
     }
 
-    /// Install the outer VMM baseline seccomp-bpf allowlist (`--seccomp-vmm`).
+    /// Install the outer VMM baseline seccomp-bpf allowlist (`--seccomp-vmm`) on Linux
+    /// or Seatbelt SBPL v1 baseline profile on macOS.
     pub fn harden_vmm_baseline(&mut self) -> Result<(), i32> {
         self.harden_vmm_baseline_with_portals(false)
     }
 
-    /// Install the outer VMM seccomp-bpf allowlist, optionally permitting `AF_UNIX`-only
-    /// host portal sockets when explicitly requested (`--allow-vulkan-unsafe`, etc.).
+    /// Install the outer VMM seccomp-bpf allowlist (Linux) or Seatbelt profile (macOS),
+    /// optionally permitting `AF_UNIX`-only host portal sockets when explicitly requested
+    /// (`--allow-vulkan-unsafe`, etc.).
     pub fn harden_vmm_baseline_with_portals(&mut self, allow_unix_portals: bool) -> Result<(), i32> {
-        let filter = SeccompFilter::vmm_baseline_allowlist_with_portals(allow_unix_portals);
-        if self.thread_scoped {
-            filter.install_thread_only()?;
-        } else {
-            filter.install()?;
+        #[cfg(target_os = "linux")]
+        {
+            let filter = SeccompFilter::vmm_baseline_allowlist_with_portals(allow_unix_portals);
+            if self.thread_scoped {
+                filter.install_thread_only()?;
+            } else {
+                filter.install()?;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.thread_scoped;
+            let mut pol = self.seatbelt_policy.lock().unwrap();
+            if !allow_unix_portals {
+                pol.deny_network();
+            }
+            let profile = pol.build_profile()?;
+            profile.apply()?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (allow_unix_portals, self.thread_scoped);
+            return Err(ENOSYS);
         }
         let mut st = self.state.lock().unwrap();
         st.no_new_privs = true;
@@ -1184,14 +1293,29 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
     }
 
     fn restrict_filesystem(&mut self, rules: &[FsPathRule], handled_access: u64) -> Result<(), i32> {
-        let ruleset = LandlockRuleset::new(handled_access)?;
-        for rule in rules {
-            ruleset.add_path_beneath(&rule.host_path, rule.allowed_access)?;
+        #[cfg(target_os = "linux")]
+        {
+            let ruleset = LandlockRuleset::new(handled_access)?;
+            for rule in rules {
+                ruleset.add_path_beneath(&rule.host_path, rule.allowed_access)?;
+            }
+            if self.thread_scoped {
+                ruleset.restrict_self_thread_only()?;
+            } else {
+                ruleset.restrict_self()?;
+            }
         }
-        if self.thread_scoped {
-            ruleset.restrict_self_thread_only()?;
-        } else {
-            ruleset.restrict_self()?;
+        #[cfg(target_os = "macos")]
+        {
+            let mut pol = self.seatbelt_policy.lock().unwrap();
+            pol.restrict_filesystem(rules);
+            let profile = pol.build_profile()?;
+            profile.apply()?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (rules, handled_access);
+            return Err(ENOSYS);
         }
         let mut st = self.state.lock().unwrap();
         st.no_new_privs = true;
@@ -1204,32 +1328,51 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
     }
 
     fn tighten_seccomp(&mut self, policy: OuterSeccompTightening) -> Result<(), i32> {
-        let filter = match policy {
-            OuterSeccompTightening::DenyNetwork => SeccompFilter::denylist(
-                &[
-                    syscall::SYS_SOCKET as u32,
-                    syscall::SYS_CONNECT as u32,
-                    syscall::SYS_BIND as u32,
-                    syscall::SYS_LISTEN as u32,
-                    syscall::SYS_ACCEPT as u32,
-                    syscall::SYS_ACCEPT4 as u32,
-                    syscall::SYS_SENDTO as u32,
-                    syscall::SYS_RECVFROM as u32,
-                    syscall::SYS_SOCKETPAIR as u32,
-                ],
-                EPERM as u16,
-            ),
-            OuterSeccompTightening::DenyExec => SeccompFilter::denylist(
-                &[syscall::SYS_EXECVE as u32, syscall::SYS_EXECVEAT as u32],
-                EPERM as u16,
-            ),
-            OuterSeccompTightening::DenyFsWrites => SeccompFilter::deny_fs_writes(EACCES as u16),
-            OuterSeccompTightening::StrictComputeOnly => SeccompFilter::strict_compute_allowlist(),
-        };
-        if self.thread_scoped {
-            filter.install_thread_only()?;
-        } else {
-            filter.install()?;
+        #[cfg(target_os = "linux")]
+        {
+            let filter = match policy {
+                OuterSeccompTightening::DenyNetwork => SeccompFilter::denylist(
+                    &[
+                        syscall::SYS_SOCKET as u32,
+                        syscall::SYS_CONNECT as u32,
+                        syscall::SYS_BIND as u32,
+                        syscall::SYS_LISTEN as u32,
+                        syscall::SYS_ACCEPT as u32,
+                        syscall::SYS_ACCEPT4 as u32,
+                        syscall::SYS_SENDTO as u32,
+                        syscall::SYS_RECVFROM as u32,
+                        syscall::SYS_SOCKETPAIR as u32,
+                    ],
+                    EPERM as u16,
+                ),
+                OuterSeccompTightening::DenyExec => SeccompFilter::denylist(
+                    &[syscall::SYS_EXECVE as u32, syscall::SYS_EXECVEAT as u32],
+                    EPERM as u16,
+                ),
+                OuterSeccompTightening::DenyFsWrites => {
+                    SeccompFilter::deny_fs_writes(EACCES as u16)
+                }
+                OuterSeccompTightening::StrictComputeOnly => {
+                    SeccompFilter::strict_compute_allowlist()
+                }
+            };
+            if self.thread_scoped {
+                filter.install_thread_only()?;
+            } else {
+                filter.install()?;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut pol = self.seatbelt_policy.lock().unwrap();
+            pol.tighten(policy);
+            let profile = pol.build_profile()?;
+            profile.apply()?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = policy;
+            return Err(ENOSYS);
         }
         let mut st = self.state.lock().unwrap();
         st.no_new_privs = true;
@@ -1251,11 +1394,21 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn probe_host_landlock_and_status() {
         let abi = probe_landlock_abi().expect("host Linux 6.x should expose Landlock ABI");
         assert!(abi >= 1, "expected Landlock ABI >= 1, got {abi}");
         let _ = read_no_new_privs().expect("/proc/self/status readable");
         let _ = read_seccomp_status().expect("seccomp status readable");
+    }
+
+    #[test]
+    fn seccomp_filter_builders_are_cross_platform() {
+        let f = SeccompFilter::vmm_baseline_allowlist();
+        assert!(!f.insns.is_empty());
+        let f2 = SeccompFilter::deny_fs_writes(EACCES as u16);
+        assert!(!f2.insns.is_empty());
+        let _ = (EPERM, EINVAL);
     }
 }

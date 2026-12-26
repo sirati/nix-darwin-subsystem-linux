@@ -45,8 +45,9 @@ use crate::protocol::{
     OP_BINDER_TRANSACT, OP_BINDER_TRANSACT_V2, OP_CGROUP_MKDIR, OP_CGROUP_READ, OP_CGROUP_READDIR,
     OP_CGROUP_RMDIR, OP_CGROUP_STAT, OP_CGROUP_WATCH, OP_CGROUP_WRITE, OP_DRM_ATTACH, OP_DRM_CLOSE,
     OP_DRM_DUMB_MMAP, OP_DRM_IOCTL, OP_DRM_OPEN, OP_DRM_POLL_FD, OP_DRM_READ_EVENTS,
-    OP_DRM_TRANSFER_REF, OP_EVDEV_ATTACH, OP_EVDEV_CLOSE, OP_EVDEV_IOCTL, OP_EVDEV_OPEN,
-    OP_EVDEV_POLL, OP_EVDEV_READ, OP_EVDEV_TRANSFER_REF,
+    OP_DRM_TRANSFER_REF, OP_EVDEV_ATTACH, OP_EVDEV_CLOSE, OP_EVDEV_INJECT, OP_EVDEV_IOCTL,
+    OP_EVDEV_OPEN, OP_EVDEV_POLL, OP_EVDEV_READ, OP_EVDEV_TRANSFER_REF, EVDEV_INJECT_ABS_MOTION,
+    EVDEV_INJECT_BUTTON, EVDEV_INJECT_KEY,
     OP_EVENTFD_CREATE, OP_EVENTFD_LOOKUP, OP_EXEC, OP_EXIT, OP_GET_PEER_CRED, OP_GET_SUBREAPER,
     OP_HOST_EXEC_DROP_CAP, OP_HOST_EXEC_EVAL, OP_HOST_EXEC_REGISTER_CHILD, OP_HOST_EXEC_SET_CONFIG,
     OP_LIST_BINDS, OP_MACOS_LAUNCH_APP, OP_MACOS_LIST_LAUNCHED, OP_MOUNT, OP_PING, OP_PROC_READ,
@@ -1254,6 +1255,24 @@ fn handle_evdev_request(
             let revents = broker.poll(id)?;
             enc.u32(revents);
         }
+        OP_EVDEV_INJECT => match dec.u8()? {
+            EVDEV_INJECT_KEY => {
+                let code = dec.u16()?;
+                let pressed = dec.u8()? != 0;
+                broker.inject_key(code, pressed);
+            }
+            EVDEV_INJECT_ABS_MOTION => {
+                let abs_x = dec.i32()?;
+                let abs_y = dec.i32()?;
+                broker.inject_abs_motion(abs_x, abs_y);
+            }
+            EVDEV_INJECT_BUTTON => {
+                let code = dec.u16()?;
+                let pressed = dec.u8()? != 0;
+                broker.inject_button(code, pressed);
+            }
+            _ => return Err(-libc::EINVAL),
+        },
         _ => return Err(-libc::ENOSYS),
     }
     Ok((enc.finish(), out_fds))
@@ -1704,7 +1723,7 @@ fn handle_client(
             Ok(op @ (OP_DRM_OPEN..=OP_DRM_DUMB_MMAP | OP_DRM_TRANSFER_REF)) => {
                 handle_drm_request(&drm, op, &mut dec, in_fds, &mut conn_drm_fhs)
             }
-            Ok(op @ (OP_EVDEV_OPEN..=OP_EVDEV_POLL | OP_EVDEV_TRANSFER_REF)) => {
+            Ok(op @ (OP_EVDEV_OPEN..=OP_EVDEV_POLL | OP_EVDEV_TRANSFER_REF | OP_EVDEV_INJECT)) => {
                 handle_evdev_request(&evdev, op, &mut dec, &mut conn_evdev_ids)
             }
             Ok(OP_UEVENT_SUBSCRIBE) => dec.u32().and_then(|nl_groups| {
@@ -2003,6 +2022,45 @@ mod manager_tests {
             other => panic!("expected AllowSandboxed, got {other:?}"),
         }
         drop(client);
+        daemon.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn evdev_inject_delivers_keyboard_and_pointer_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "wc-mgr-evdev-inject-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let sock = dir.join("evdev-inject.mgr.sock");
+        let daemon = ContainerDaemon::spawn("evdev-inject".into(), sock.clone()).unwrap();
+        let mut reader = crate::client::ContainerClient::connect(&sock).unwrap();
+        let mut injector = crate::client::ContainerClient::connect(&sock).unwrap();
+
+        let (kbd_id, _kwake, _kxf) = reader.evdev_open(EvdevKind::Keyboard).unwrap();
+        let (ptr_id, _pwake, _pxf) = reader.evdev_open(EvdevKind::Pointer).unwrap();
+
+        injector.evdev_inject_key(28, true).unwrap();
+        injector.evdev_inject_key(28, false).unwrap();
+        let kbd_raw = reader.evdev_read(kbd_id, 24 * 8).unwrap();
+        assert_eq!(kbd_raw.len(), 24 * 4);
+        assert_eq!(u16::from_le_bytes([kbd_raw[16], kbd_raw[17]]), 1); // EV_KEY
+        assert_eq!(u16::from_le_bytes([kbd_raw[18], kbd_raw[19]]), 28); // KEY_ENTER
+        assert_eq!(i32::from_le_bytes(kbd_raw[20..24].try_into().unwrap()), 1);
+
+        injector.evdev_inject_abs_motion(32768, 16384).unwrap();
+        injector.evdev_inject_button(0x110, true).unwrap();
+        injector.evdev_inject_button(0x110, false).unwrap();
+        let ptr_raw = reader.evdev_read(ptr_id, 24 * 12).unwrap();
+        // ABS_X + ABS_Y + SYN_REPORT (3) + BTN_LEFT down + SYN (2) + BTN_LEFT up + SYN (2) = 7 events
+        assert_eq!(ptr_raw.len(), 24 * 7);
+        assert_eq!(u16::from_le_bytes([ptr_raw[16], ptr_raw[17]]), 3); // EV_ABS
+        assert_eq!(i32::from_le_bytes(ptr_raw[20..24].try_into().unwrap()), 32768);
+
+        drop(injector);
+        drop(reader);
         daemon.stop();
         std::fs::remove_dir_all(dir).unwrap();
     }

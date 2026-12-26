@@ -141,6 +141,7 @@ pub const SYS_ARCH_PRCTL: u64 = 158;
 pub const SYS_ADJTIMEX: u64 = 159;
 pub const SYS_SETRLIMIT: u64 = 160;
 pub const SYS_CHROOT: u64 = 161;
+pub const SYS_SYNC: u64 = 162;
 pub const SYS_MOUNT: u64 = 165;
 pub const SYS_UMOUNT2: u64 = 166;
 pub const SYS_SETHOSTNAME: u64 = 170;
@@ -206,6 +207,7 @@ pub const SYS_PSELECT6: u64 = 270;
 pub const SYS_PPOLL: u64 = 271;
 pub const SYS_UNSHARE: u64 = 272;
 pub const SYS_SET_ROBUST_LIST: u64 = 273;
+pub const SYS_GET_ROBUST_LIST: u64 = 274;
 pub const SYS_SPLICE: u64 = 275;
 pub const SYS_TEE: u64 = 276;
 pub const SYS_VMSPLICE: u64 = 278;
@@ -230,7 +232,9 @@ pub const SYS_PERF_EVENT_OPEN: u64 = 298;
 pub const SYS_RECVMMSG: u64 = 299;
 pub const SYS_PRLIMIT64: u64 = 302;
 pub const SYS_OPEN_BY_HANDLE_AT: u64 = 304;
+pub const SYS_SYNCFS: u64 = 306;
 pub const SYS_SENDMMSG: u64 = 307;
+pub const SYS_SETNS: u64 = 308;
 pub const SYS_GETCPU: u64 = 309;
 pub const SYS_PROCESS_VM_READV: u64 = 310;
 pub const SYS_PROCESS_VM_WRITEV: u64 = 311;
@@ -832,6 +836,7 @@ pub const AT_UID: u64 = 11;
 pub const AT_EUID: u64 = 12;
 pub const AT_GID: u64 = 13;
 pub const AT_EGID: u64 = 14;
+pub const AT_PLATFORM: u64 = 15;
 pub const AT_HWCAP: u64 = 16;
 pub const AT_CLKTCK: u64 = 17;
 pub const AT_SECURE: u64 = 23;
@@ -1103,6 +1108,18 @@ pub fn syscall_name(nr: u64) -> &'static str {
 /// and `hypercage-kvm` share the exact same safe-Rust `hypercage-kernel`.
 pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
     match nr {
+        5 => Some(SYS_SETXATTR),
+        6 => Some(SYS_LSETXATTR),
+        7 => Some(SYS_FSETXATTR),
+        8 => Some(SYS_GETXATTR),
+        9 => Some(SYS_LGETXATTR),
+        10 => Some(SYS_FGETXATTR),
+        11 => Some(SYS_LISTXATTR),
+        12 => Some(SYS_LLISTXATTR),
+        13 => Some(SYS_FLISTXATTR),
+        14 => Some(SYS_REMOVEXATTR),
+        15 => Some(SYS_LREMOVEXATTR),
+        16 => Some(SYS_FREMOVEXATTR),
         17 => Some(SYS_GETCWD),
         19 => Some(SYS_EVENTFD2),
         20 => Some(SYS_EPOLL_CREATE1),
@@ -1121,6 +1138,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         35 => Some(SYS_UNLINKAT),
         36 => Some(SYS_SYMLINKAT),
         37 => Some(SYS_LINKAT),
+        38 => Some(SYS_RENAMEAT),
         39 => Some(SYS_UMOUNT2),
         40 => Some(SYS_MOUNT),
         41 => Some(SYS_PIVOT_ROOT),
@@ -1160,6 +1178,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         78 => Some(SYS_READLINKAT),
         79 => Some(SYS_NEWFSTATAT),
         80 => Some(SYS_FSTAT),
+        81 => Some(SYS_SYNC),
         82 => Some(SYS_FSYNC),
         83 => Some(SYS_FDATASYNC),
         85 => Some(SYS_TIMERFD_CREATE),
@@ -1168,6 +1187,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         88 => Some(SYS_UTIMENSAT),
         90 => Some(SYS_CAPGET),
         91 => Some(SYS_CAPSET),
+        92 => Some(SYS_PERSONALITY),
         93 => Some(SYS_EXIT),
         94 => Some(SYS_EXIT_GROUP),
         95 => Some(SYS_WAITID),
@@ -1175,13 +1195,15 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         97 => Some(SYS_UNSHARE),
         98 => Some(SYS_FUTEX),
         99 => Some(SYS_SET_ROBUST_LIST),
+        100 => Some(SYS_GET_ROBUST_LIST),
         101 => Some(SYS_NANOSLEEP),
+        102 => Some(SYS_GETITIMER),
+        103 => Some(SYS_SETITIMER),
         104 => Some(SYS_KEXEC_LOAD),
         105 => Some(SYS_INIT_MODULE),
         107 => Some(SYS_TIMER_CREATE),
         108 => Some(SYS_TIMER_GETTIME),
         109 => Some(SYS_TIMER_GETOVERRUN),
-        92 => Some(SYS_PERSONALITY),
         110 => Some(SYS_TIMER_SETTIME),
         111 => Some(SYS_TIMER_DELETE),
         113 => Some(SYS_CLOCK_GETTIME),
@@ -1192,6 +1214,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         119 => Some(SYS_SCHED_SETSCHEDULER),
         120 => Some(SYS_SCHED_GETSCHEDULER),
         121 => Some(SYS_SCHED_GETPARAM),
+        122 => Some(SYS_SCHED_SETAFFINITY),
         123 => Some(SYS_SCHED_GETAFFINITY),
         124 => Some(SYS_SCHED_YIELD),
         125 => Some(SYS_SCHED_GET_PRIORITY_MAX),
@@ -1207,6 +1230,8 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         137 => Some(SYS_RT_SIGTIMEDWAIT),
         138 => Some(SYS_RT_SIGQUEUEINFO),
         139 => Some(SYS_RT_SIGRETURN),
+        140 => Some(SYS_SETPRIORITY),
+        141 => Some(SYS_GETPRIORITY),
         143 => Some(SYS_SETREGID),
         144 => Some(SYS_SETGID),
         145 => Some(SYS_SETREUID),
@@ -1283,6 +1308,8 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         260 => Some(SYS_WAIT4),
         261 => Some(SYS_PRLIMIT64),
         265 => Some(SYS_OPEN_BY_HANDLE_AT),
+        267 => Some(SYS_SYNCFS),
+        268 => Some(SYS_SETNS),
         269 => Some(SYS_SENDMMSG),
         270 => Some(SYS_PROCESS_VM_READV),
         271 => Some(SYS_PROCESS_VM_WRITEV),
@@ -1322,4 +1349,11 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         452 => Some(SYS_FCHMODAT2),
         _ => None,
     }
+}
+
+/// Alias for [`aarch64_to_x86_64`] mapping AArch64 `asm-generic` syscall numbers
+/// into HyperCage's canonical syscall number space.
+#[inline]
+pub const fn aarch64_nr_to_canonical(nr: u64) -> Option<u64> {
+    aarch64_to_x86_64(nr)
 }

@@ -123,27 +123,150 @@ ATSPI_ROLE_NAMES: Dict[int, str] = {
     0: "invalid",
     1: "accelerator label",
     2: "alert",
+    3: "animation",
+    4: "arrow",
+    5: "calendar",
+    6: "canvas",
+    7: "check box",
+    8: "check menu item",
+    9: "color chooser",
+    10: "column header",
+    11: "combo box",
+    12: "date editor",
+    13: "desktop icon",
+    14: "desktop frame",
+    15: "dial",
     16: "dialog",
+    17: "directory pane",
+    18: "drawing area",
+    19: "file chooser",
+    20: "filler",
     21: "filler",
+    22: "font chooser",
     23: "frame",
+    24: "glass pane",
+    25: "html container",
     26: "icon",
+    27: "image",
+    28: "internal frame",
     29: "label",
     30: "list",
     31: "list item",
     32: "menu",
     33: "menu bar",
     34: "menu item",
+    35: "option pane",
+    36: "page tab",
+    37: "page tab list",
     38: "panel",
+    39: "password text",
+    40: "popup menu",
     41: "popup menu",
+    42: "progress bar",
     43: "push button",
+    44: "radio button",
+    45: "radio menu item",
+    46: "root pane",
+    47: "row header",
+    48: "scroll bar",
+    49: "scroll pane",
+    50: "separator",
+    51: "slider",
+    52: "spin button",
+    53: "split pane",
+    54: "status bar",
+    55: "table",
+    56: "table cell",
+    57: "table column header",
+    58: "table row header",
+    59: "tearoff menu item",
     60: "terminal",
     61: "text",
     62: "toggle button",
     63: "tool bar",
+    64: "tool tip",
+    65: "tree",
+    66: "tree table",
+    67: "unknown",
+    68: "viewport",
     69: "window",
+    70: "extended",
+    71: "header",
+    72: "footer",
+    73: "paragraph",
+    74: "ruler",
     75: "application",
-    81: "desktop frame",
+    76: "autocomplete",
+    77: "editbar",
+    78: "embedded",
+    79: "entry",
+    80: "chart",
+    81: "caption",
+    82: "document frame",
+    83: "heading",
+    84: "page",
+    85: "section",
+    86: "redundant object",
+    87: "form",
+    88: "link",
+    89: "input method window",
+    90: "table row",
+    91: "tree item",
+    92: "document spreadsheet",
+    93: "document presentation",
+    94: "document text",
+    95: "document web",
+    96: "document email",
+    97: "comment",
+    98: "list box",
+    99: "grouping",
+    100: "image map",
+    101: "notification",
+    102: "info bar",
+    103: "level bar",
+    104: "title bar",
+    105: "block quote",
+    106: "audio",
+    107: "video",
+    108: "definition",
+    109: "article",
+    110: "landmark",
+    111: "log",
+    112: "marquee",
+    113: "math",
+    114: "rating",
+    115: "timer",
+    116: "static",
+    117: "math fraction",
+    118: "math root",
+    119: "subscript",
+    120: "superscript",
+    121: "description list",
+    122: "description term",
+    123: "description value",
+    124: "footnote",
+    125: "content deletion",
+    126: "content insertion",
+    127: "mark",
+    128: "suggestion",
+    129: "push button menu",
 }
+
+# wc-hl-manager OP_EVDEV_INJECT constants (crates/wc-hl-container/src/protocol.rs)
+OP_EVDEV_INJECT = 98
+EVDEV_INJECT_KEY = 1
+EVDEV_INJECT_ABS_MOTION = 2
+EVDEV_INJECT_BUTTON = 3
+EVDEV_ABS_MAX = 65535
+
+# Linux evdev key / button codes (linux/input-event-codes.h)
+KEY_ESC = 1
+KEY_ENTER = 28
+KEY_A = 30
+KEY_S = 31
+KEY_SPACE = 57
+KEY_LEFTMETA = 125
+BTN_LEFT = 0x110
 
 
 class DbusError(RuntimeError):
@@ -654,29 +777,29 @@ class DbusConnection:
             raise DbusError("org.freedesktop.DBus.Error.AuthFailed", resp.decode("utf-8", errors="replace"))
         self._sock.sendall(b"BEGIN\r\n")
 
-    def _recv_exact(self, n: int) -> bytes:
+    def _fill_at_least(self, n: int) -> None:
         while len(self._rx_buf) < n:
             chunk = self._sock.recv(max(4096, n - len(self._rx_buf)))
             if not chunk:
                 raise ConnectionError("EOF while reading D-Bus message")
             self._rx_buf.extend(chunk)
-        out = bytes(self._rx_buf[:n])
-        del self._rx_buf[:n]
-        return out
 
     def recv_message(self, timeout: Optional[float] = None) -> DbusMessage:
         if timeout is not None:
             self._sock.settimeout(timeout)
         try:
-            hdr16 = self._recv_exact(16)
-            endian = chr(hdr16[0])
+            self._fill_at_least(16)
+            endian = chr(self._rx_buf[0])
             prefix = "<" if endian == "l" else ">"
-            body_len = struct.unpack(prefix + "I", hdr16[4:8])[0]
-            fields_len = struct.unpack(prefix + "I", hdr16[12:16])[0]
+            body_len = struct.unpack(prefix + "I", self._rx_buf[4:8])[0]
+            fields_len = struct.unpack(prefix + "I", self._rx_buf[12:16])[0]
             hdr_total = 16 + fields_len
             pad = (8 - (hdr_total % 8)) % 8
-            rest = self._recv_exact(fields_len + pad + body_len)
-            return decode_message(hdr16 + rest)
+            total = hdr_total + pad + body_len
+            self._fill_at_least(total)
+            frame = bytes(self._rx_buf[:total])
+            del self._rx_buf[:total]
+            return decode_message(frame)
         finally:
             if timeout is not None:
                 self._sock.settimeout(self.timeout)
@@ -924,14 +1047,57 @@ class AtspiClient:
         if extra_dead is not None:
             extra_dead.add(bus_name)
 
-    def _eff_timeout(self, deadline: Optional[float], cap: Optional[float] = None) -> Optional[float]:
+    def _eff_timeout_info(
+        self, deadline: Optional[float], cap: Optional[float] = None
+    ) -> Tuple[Optional[float], bool]:
         limit = self.call_timeout if cap is None else min(cap, self.timeout)
         if deadline is None:
-            return limit
+            return limit, False
         rem = deadline - time.monotonic()
         if rem <= 0:
+            return None, True
+        if rem < limit:
+            return rem, True
+        return limit, False
+
+    def _eff_timeout(self, deadline: Optional[float], cap: Optional[float] = None) -> Optional[float]:
+        t, _ = self._eff_timeout_info(deadline, cap=cap)
+        return t
+
+    def get_bus_peer_pid(self, bus_name: str, *, deadline: Optional[float] = None) -> Optional[int]:
+        t = self._eff_timeout(deadline, cap=0.5)
+        if t is None:
             return None
-        return min(limit, rem)
+        try:
+            res = self.conn.call(
+                DBUS_BUS_NAME,
+                DBUS_BUS_PATH,
+                DBUS_BUS_IFACE,
+                "GetConnectionUnixProcessID",
+                "s",
+                (bus_name,),
+                timeout=t,
+            )
+            return int(res[0]) if res else None
+        except (DbusError, TimeoutError, socket.timeout, OSError):
+            return None
+
+    def session_name_has_owner(self, name: str, *, timeout: float = 0.5) -> bool:
+        if self.session_conn is None:
+            return False
+        try:
+            res = self.session_conn.call(
+                DBUS_BUS_NAME,
+                DBUS_BUS_PATH,
+                DBUS_BUS_IFACE,
+                "NameHasOwner",
+                "s",
+                (name,),
+                timeout=timeout,
+            )
+            return bool(res[0]) if res else False
+        except (DbusError, TimeoutError, socket.timeout, OSError):
+            return False
 
     @staticmethod
     def _enable_a11y_status(session_conn: DbusConnection, timeout: float = 2.0) -> None:
@@ -967,10 +1133,11 @@ class AtspiClient:
         *,
         deadline: Optional[float] = None,
         dead_peers: Optional[Set[str]] = None,
+        ignore_quarantine: bool = False,
     ) -> List[Tuple[str, str]]:
-        if self._is_peer_quarantined(bus_name, dead_peers):
+        if not ignore_quarantine and self._is_peer_quarantined(bus_name, dead_peers):
             return []
-        t = self._eff_timeout(deadline)
+        t, deadline_capped = self._eff_timeout_info(deadline)
         if t is None:
             return []
         try:
@@ -982,7 +1149,8 @@ class AtspiClient:
                     out.append((str(item[0]), str(item[1])))
             return out
         except (TimeoutError, socket.timeout):
-            self._mark_peer_dead(bus_name, dead_peers)
+            if not deadline_capped and not ignore_quarantine:
+                self._mark_peer_dead(bus_name, dead_peers)
             return []
         except (DbusError, OSError):
             return []
@@ -1001,13 +1169,32 @@ class AtspiClient:
         t = self._eff_timeout(deadline)
         if t is None:
             return None
+        first: Optional[Tuple[int, int, int, int]] = None
         try:
             res = self.conn.call(bus_name, path, ATSPI_COMPONENT_IFACE, "GetExtents", "u", (coord_type,), timeout=t)
             if res and isinstance(res[0], tuple) and len(res[0]) == 4:
-                return tuple(int(v) for v in res[0])  # type: ignore[return-value]
+                first = tuple(int(v) for v in res[0])  # type: ignore[assignment]
         except (DbusError, TimeoutError, socket.timeout, OSError):
-            pass
-        return None
+            first = None
+        if first is not None and first[2] > 0 and first[3] > 0:
+            return first
+        # On Wayland, AccessKit (accesskit_unix) cannot query global screen
+        # origin and returns (-1, -1, -1, -1) for COORD_TYPE_SCREEN; fall back
+        # to COORD_TYPE_WINDOW when screen extents are absent or non-positive.
+        if coord_type == COORD_TYPE_SCREEN:
+            t2 = self._eff_timeout(deadline)
+            if t2 is not None:
+                try:
+                    res2 = self.conn.call(
+                        bus_name, path, ATSPI_COMPONENT_IFACE, "GetExtents", "u", (COORD_TYPE_WINDOW,), timeout=t2
+                    )
+                    if res2 and isinstance(res2[0], tuple) and len(res2[0]) == 4:
+                        win_ext = tuple(int(v) for v in res2[0])  # type: ignore[assignment]
+                        if win_ext[2] > 0 and win_ext[3] > 0:
+                            return win_ext
+                except (DbusError, TimeoutError, socket.timeout, OSError):
+                    pass
+        return first
 
     def get_states(
         self,
@@ -1126,6 +1313,31 @@ class AtspiClient:
                 return False
         return ok
 
+    def _get_role(
+        self,
+        bus_name: str,
+        path: str,
+        *,
+        deadline: Optional[float] = None,
+        fetch_role_name_always: bool = False,
+    ) -> Tuple[int, str]:
+        role_id = 0
+        t = self._eff_timeout(deadline)
+        if t is not None:
+            try:
+                role_id = int(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRole", timeout=t)[0])
+            except (DbusError, TimeoutError, socket.timeout, OSError):
+                role_id = 0
+        role_name = ATSPI_ROLE_NAMES.get(role_id, "")
+        if fetch_role_name_always or not role_name:
+            t = self._eff_timeout(deadline)
+            if t is not None:
+                try:
+                    role_name = str(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRoleName", timeout=t)[0])
+                except (DbusError, TimeoutError, socket.timeout, OSError):
+                    role_name = role_name or str(role_id)
+        return role_id, role_name
+
     def inspect_node(
         self,
         bus_name: str,
@@ -1135,51 +1347,51 @@ class AtspiClient:
         deadline: Optional[float] = None,
         dead_peers: Optional[Set[str]] = None,
         app_pat: Optional[re.Pattern[str]] = None,
+        ignore_quarantine: bool = False,
+        error_out: Optional[List[str]] = None,
     ) -> Optional[A11yNode]:
-        if self._is_peer_quarantined(bus_name, dead_peers):
+        if not ignore_quarantine and self._is_peer_quarantined(bus_name, dead_peers):
+            if error_out is not None:
+                error_out.append("quarantined")
             return None
-        t = self._eff_timeout(deadline)
+        t, deadline_capped = self._eff_timeout_info(deadline)
         if t is None:
+            if error_out is not None:
+                error_out.append("deadline_expired")
             return None
         try:
             name = str(self.conn.get_property(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t))
-        except (TimeoutError, socket.timeout):
-            self._mark_peer_dead(bus_name, dead_peers)
+        except (TimeoutError, socket.timeout) as exc:
+            if not deadline_capped and not ignore_quarantine:
+                self._mark_peer_dead(bus_name, dead_peers)
+            if error_out is not None:
+                error_out.append(f"TimeoutError({exc})")
             return None
-        except (DbusError, OSError):
+        except (DbusError, OSError) as exc:
+            if error_out is not None:
+                error_out.append(f"{type(exc).__name__}({exc})")
             return None
 
-        # Fast-reject unrelated application roots before issuing 7 additional
-        # D-Bus calls per app (major speedup on multi-applet desktops like COSMIC).
+        # Fast-reject unrelated application roots before issuing additional
+        # D-Bus calls per app (major speedup on multi-applet desktops).
         if app_pat is not None and not app_pat.search(name):
             return None
 
         desc = ""
-        t = self._eff_timeout(deadline)
+        t, deadline_capped = self._eff_timeout_info(deadline)
         if t is not None:
             try:
                 desc = str(self.conn.get_property(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "Description", timeout=t))
-            except (TimeoutError, socket.timeout):
-                self._mark_peer_dead(bus_name, dead_peers)
+            except (TimeoutError, socket.timeout) as exc:
+                if not deadline_capped and not ignore_quarantine:
+                    self._mark_peer_dead(bus_name, dead_peers)
+                if error_out is not None:
+                    error_out.append(f"TimeoutError({exc})")
                 return None
             except (DbusError, OSError):
                 desc = ""
 
-        role_id = 0
-        t = self._eff_timeout(deadline)
-        if t is not None:
-            try:
-                role_id = int(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRole", timeout=t)[0])
-            except (DbusError, TimeoutError, socket.timeout, OSError):
-                role_id = 0
-
-        role_name = ATSPI_ROLE_NAMES.get(role_id, str(role_id))
-        t = self._eff_timeout(deadline)
-        if t is not None:
-            try:
-                role_name = str(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRoleName", timeout=t)[0])
-            except (DbusError, TimeoutError, socket.timeout, OSError):
-                pass
+        role_id, role_name = self._get_role(bus_name, path, deadline=deadline)
 
         ifaces: List[str] = []
         t = self._eff_timeout(deadline)
@@ -1292,33 +1504,37 @@ class AtspiClient:
         max_children_per_app: int = 16,
     ) -> List[Dict[str, Any]]:
         """Return a fast, bounded summary of all top-level AT-SPI2 apps and root children."""
-        dead_peers: Set[str] = set()
         apps: List[Dict[str, Any]] = []
         for app_bus, app_path in self.get_desktop_app_refs(deadline=deadline):
             if deadline is not None and time.monotonic() >= deadline:
                 break
+            err_list: List[str] = []
             app_node = self.inspect_node(
                 app_bus,
                 app_path,
                 deadline=deadline,
-                dead_peers=dead_peers,
+                ignore_quarantine=True,
+                error_out=err_list,
             )
+            peer_pid = self.get_bus_peer_pid(app_bus, deadline=deadline)
             child_refs = self.get_children_refs(
                 app_bus,
                 app_path,
                 deadline=deadline,
-                dead_peers=dead_peers,
+                ignore_quarantine=True,
             )
             root_children: List[Dict[str, Any]] = []
             for c_bus, c_path in child_refs[:max_children_per_app]:
                 if deadline is not None and time.monotonic() >= deadline:
                     break
+                c_err: List[str] = []
                 c_node = self.inspect_node(
                     c_bus,
                     c_path,
                     app_name=app_node.name if app_node else "",
                     deadline=deadline,
-                    dead_peers=dead_peers,
+                    ignore_quarantine=True,
+                    error_out=c_err,
                 )
                 if c_node is not None:
                     root_children.append(
@@ -1332,18 +1548,27 @@ class AtspiClient:
                         }
                     )
                 else:
-                    root_children.append({"bus_name": c_bus, "path": c_path, "unresponsive": True})
-            apps.append(
-                {
-                    "bus_name": app_bus,
-                    "path": app_path,
-                    "name": app_node.name if app_node is not None else "",
-                    "role_name": app_node.role_name if app_node is not None else "",
-                    "unresponsive": app_node is None,
-                    "child_count": len(child_refs),
-                    "root_children": root_children,
-                }
-            )
+                    root_children.append(
+                        {
+                            "bus_name": c_bus,
+                            "path": c_path,
+                            "unresponsive": True,
+                            "error": c_err[0] if c_err else None,
+                        }
+                    )
+            entry: Dict[str, Any] = {
+                "bus_name": app_bus,
+                "path": app_path,
+                "pid": peer_pid,
+                "name": app_node.name if app_node is not None else "",
+                "role_name": app_node.role_name if app_node is not None else "",
+                "unresponsive": app_node is None,
+                "child_count": len(child_refs),
+                "root_children": root_children,
+            }
+            if err_list:
+                entry["error"] = err_list[0]
+            apps.append(entry)
         return apps
 
     def find_nodes(
@@ -1356,40 +1581,161 @@ class AtspiClient:
         nonzero_extents: bool = False,
         max_depth: int = 16,
         max_nodes: int = 2500,
+        max_matches: Optional[int] = None,
         deadline: Optional[float] = None,
     ) -> List[A11yNode]:
+        """Breadth-first, lightweight AT-SPI2 node search.
+
+        Fetches only Name + Role on visited nodes and defers heavy calls
+        (Description, Interfaces, State, Extents, Actions, Text) until a node
+        is a match candidate. Avoids multi-second RPC storms on deep QML trees
+        such as KDE plasmashell.
+        """
+        from collections import deque
+
         name_pat = re.compile(name_regex, re.IGNORECASE) if name_regex else None
         role_pat = re.compile(role_regex, re.IGNORECASE) if role_regex else None
+        app_pat = re.compile(app_regex, re.IGNORECASE) if app_regex else None
         req_states = set(required_states) if required_states else set()
 
+        def _expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
         matches: List[A11yNode] = []
+        dead_peers: Set[str] = set()
+        visited = 0
+        queue: deque[Tuple[str, str, int, str]] = deque()
 
-        def _visit(node: A11yNode) -> None:
-            ok = True
-            if name_pat is not None and not (
-                name_pat.search(node.name)
-                or name_pat.search(node.description)
-                or (node.text and name_pat.search(node.text))
-            ):
-                ok = False
-            if ok and role_pat is not None and not role_pat.search(node.role_name):
-                ok = False
-            if ok and req_states and not req_states.issubset(node.states):
-                ok = False
-            if ok and nonzero_extents and not node.has_nonzero_extents:
-                ok = False
-            if ok:
-                matches.append(node)
-            for child in node.children:
-                _visit(child)
+        for app_bus, app_path in self.get_desktop_app_refs(deadline=deadline):
+            if _expired() or visited >= max_nodes:
+                break
+            if self._is_peer_quarantined(app_bus, dead_peers):
+                continue
+            t, deadline_capped = self._eff_timeout_info(deadline)
+            if t is None:
+                break
+            try:
+                app_name = str(
+                    self.conn.get_property(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t)
+                )
+            except (TimeoutError, socket.timeout):
+                if not deadline_capped:
+                    self._mark_peer_dead(app_bus, dead_peers)
+                continue
+            except (DbusError, OSError):
+                continue
+            if app_pat is not None and not app_pat.search(app_name):
+                continue
+            queue.append((app_bus, app_path, 0, app_name))
 
-        for root in self.walk_tree(
-            max_depth=max_depth,
-            max_nodes=max_nodes,
-            app_regex=app_regex,
-            deadline=deadline,
-        ):
-            _visit(root)
+        while queue and visited < max_nodes and not _expired():
+            if max_matches is not None and len(matches) >= max_matches:
+                break
+            bus, path, depth, app_name = queue.popleft()
+            if self._is_peer_quarantined(bus, dead_peers):
+                continue
+            visited += 1
+
+            # 1. Lightweight header: Name (already known for depth 0) + Role.
+            if depth == 0:
+                name = app_name
+            else:
+                t, deadline_capped = self._eff_timeout_info(deadline)
+                if t is None:
+                    break
+                try:
+                    name = str(self.conn.get_property(bus, path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t))
+                except (TimeoutError, socket.timeout):
+                    if not deadline_capped:
+                        self._mark_peer_dead(bus, dead_peers)
+                    continue
+                except (DbusError, OSError):
+                    continue
+
+            role_id, role_name = self._get_role(bus, path, deadline=deadline)
+
+            role_ok = role_pat is None or bool(role_pat.search(role_name))
+            name_ok = name_pat is None or bool(name_pat.search(name))
+
+            desc = ""
+            ifaces: Optional[List[str]] = None
+            text: Optional[str] = None
+
+            if role_ok and not name_ok and name_pat is not None:
+                t = self._eff_timeout(deadline)
+                if t is not None:
+                    try:
+                        desc = str(
+                            self.conn.get_property(bus, path, ATSPI_ACCESSIBLE_IFACE, "Description", timeout=t)
+                        )
+                    except (DbusError, TimeoutError, socket.timeout, OSError):
+                        desc = ""
+                if desc and name_pat.search(desc):
+                    name_ok = True
+                else:
+                    t = self._eff_timeout(deadline)
+                    if t is not None:
+                        try:
+                            ifaces = list(
+                                self.conn.call(bus, path, ATSPI_ACCESSIBLE_IFACE, "GetInterfaces", timeout=t)[0]
+                            )
+                        except (DbusError, TimeoutError, socket.timeout, OSError):
+                            ifaces = []
+                    if ifaces and ATSPI_TEXT_IFACE in ifaces:
+                        text = self.get_text(bus, path, deadline=deadline)
+                        if text and name_pat.search(text):
+                            name_ok = True
+
+            if role_ok and name_ok:
+                if ifaces is None:
+                    t = self._eff_timeout(deadline)
+                    if t is not None:
+                        try:
+                            ifaces = list(
+                                self.conn.call(bus, path, ATSPI_ACCESSIBLE_IFACE, "GetInterfaces", timeout=t)[0]
+                            )
+                        except (DbusError, TimeoutError, socket.timeout, OSError):
+                            ifaces = []
+                    else:
+                        ifaces = []
+                states = self.get_states(bus, path, deadline=deadline)
+                if not req_states or req_states.issubset(states):
+                    extents = (
+                        self.get_extents(bus, path, deadline=deadline)
+                        if (not ifaces or ATSPI_COMPONENT_IFACE in ifaces)
+                        else None
+                    )
+                    if not nonzero_extents or (extents is not None and extents[2] > 0 and extents[3] > 0):
+                        actions = (
+                            self.get_actions(bus, path, deadline=deadline)
+                            if (not ifaces or ATSPI_ACTION_IFACE in ifaces)
+                            else []
+                        )
+                        if text is None and ATSPI_TEXT_IFACE in ifaces:
+                            text = self.get_text(bus, path, deadline=deadline)
+                        matches.append(
+                            A11yNode(
+                                bus_name=bus,
+                                path=path,
+                                app_name=app_name or name,
+                                name=name,
+                                description=desc,
+                                role_id=role_id,
+                                role_name=role_name,
+                                states=states,
+                                extents=extents,
+                                actions=actions,
+                                text=text,
+                                interfaces=ifaces,
+                            )
+                        )
+                        if max_matches is not None and len(matches) >= max_matches:
+                            break
+
+            if depth < max_depth and not _expired():
+                for c_bus, c_path in self.get_children_refs(bus, path, deadline=deadline, dead_peers=dead_peers):
+                    queue.append((c_bus, c_path, depth + 1, app_name))
+
         return matches
 
     def wait_for_node(
@@ -1404,6 +1750,7 @@ class AtspiClient:
         nonzero_extents: bool = False,
         max_depth: int = 16,
         max_nodes: int = 2500,
+        max_matches: Optional[int] = 1,
     ) -> Optional[A11yNode]:
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
@@ -1415,6 +1762,7 @@ class AtspiClient:
                 nonzero_extents=nonzero_extents,
                 max_depth=max_depth,
                 max_nodes=max_nodes,
+                max_matches=max_matches,
                 deadline=deadline,
             )
             if found:
@@ -1423,6 +1771,160 @@ class AtspiClient:
             if rem <= 0:
                 return None
             time.sleep(min(poll_interval, max(0.005, rem)))
+
+
+class EvdevInjector:
+    """Pure-Python client for wc-hl-manager OP_EVDEV_INJECT (opcode 98).
+
+    Injects real Linux evdev keyboard and absolute pointer events into the
+    container's virtual /dev/input/event0 and /dev/input/event1 devices over
+    HL_CONTAINER_SOCKET (same-UID peer-credential authenticated).
+    """
+
+    def __init__(self, socket_path: Optional[str] = None, timeout: float = 2.0) -> None:
+        self.socket_path = socket_path or os.environ.get("HL_CONTAINER_SOCKET", "").strip()
+        self.timeout = timeout
+        if not self.socket_path:
+            raise ValueError("HL_CONTAINER_SOCKET is not set")
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.settimeout(timeout)
+        self._sock.connect(self.socket_path)
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> "EvdevInjector":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("EOF reading wc-hl-manager reply")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _rpc(self, payload: bytes) -> bytes:
+        self._sock.sendall(struct.pack("<I", len(payload)) + payload)
+        resp_len = struct.unpack("<I", self._recv_exact(4))[0]
+        raw = self._recv_exact(resp_len)
+        status, body_len = struct.unpack_from("<iI", raw, 0)
+        if status != 0:
+            raise OSError(-status, f"OP_EVDEV_INJECT failed with errno {status}")
+        return raw[8 : 8 + body_len]
+
+    def send_key(self, code: int, pressed: bool) -> None:
+        payload = struct.pack("<HBHB", OP_EVDEV_INJECT, EVDEV_INJECT_KEY, int(code) & 0xFFFF, 1 if pressed else 0)
+        self._rpc(payload)
+
+    def tap_key(self, code: int, hold_s: float = 0.02) -> None:
+        self.send_key(code, True)
+        if hold_s > 0:
+            time.sleep(hold_s)
+        self.send_key(code, False)
+
+    def tap_combo(self, codes: Sequence[int], hold_s: float = 0.025) -> None:
+        for c in codes:
+            self.send_key(c, True)
+            time.sleep(0.01)
+        if hold_s > 0:
+            time.sleep(hold_s)
+        for c in reversed(codes):
+            self.send_key(c, False)
+            time.sleep(0.01)
+
+    def move_abs(self, abs_x: int, abs_y: int) -> None:
+        x = max(0, min(EVDEV_ABS_MAX, int(abs_x)))
+        y = max(0, min(EVDEV_ABS_MAX, int(abs_y)))
+        payload = struct.pack("<HBii", OP_EVDEV_INJECT, EVDEV_INJECT_ABS_MOTION, x, y)
+        self._rpc(payload)
+
+    def send_button(self, code: int, pressed: bool) -> None:
+        payload = struct.pack("<HBHB", OP_EVDEV_INJECT, EVDEV_INJECT_BUTTON, int(code) & 0xFFFF, 1 if pressed else 0)
+        self._rpc(payload)
+
+    def click_abs(self, abs_x: int, abs_y: int, button: int = BTN_LEFT, hold_s: float = 0.025) -> None:
+        self.move_abs(abs_x, abs_y)
+        time.sleep(0.015)
+        self.send_button(button, True)
+        if hold_s > 0:
+            time.sleep(hold_s)
+        self.send_button(button, False)
+
+    def click_logical(
+        self, x: float, y: float, screen_w: float, screen_h: float, button: int = BTN_LEFT
+    ) -> Tuple[int, int]:
+        sw = max(1.0, float(screen_w))
+        sh = max(1.0, float(screen_h))
+        abs_x = int(round((float(x) / sw) * EVDEV_ABS_MAX))
+        abs_y = int(round((float(y) / sh) * EVDEV_ABS_MAX))
+        self.click_abs(abs_x, abs_y, button=button)
+        return (max(0, min(EVDEV_ABS_MAX, abs_x)), max(0, min(EVDEV_ABS_MAX, abs_y)))
+
+
+def query_logical_screen_size(client: AtspiClient, de: str) -> Tuple[int, int]:
+    """Resolve the active logical display dimensions for evdev ABS coordinate mapping."""
+    if de == "gnome" and client.session_conn is not None:
+        try:
+            body = client.session_conn.call(
+                "org.gnome.Mutter.DisplayConfig",
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "GetCurrentState",
+                timeout=1.0,
+            )
+            if len(body) >= 3:
+                monitors = body[1]
+                logical_monitors = body[2]
+                cur_phys: Dict[Tuple[str, str, str, str], Tuple[int, int]] = {}
+                for mon in monitors:
+                    spec, modes = mon[0], mon[1]
+                    for m in modes:
+                        # mode = (id, width, height, refresh, preferred_scale, supported_scales, props)
+                        props = m[6] if len(m) > 6 and isinstance(m[6], dict) else {}
+                        if props.get("is-current"):
+                            cur_phys[tuple(spec)] = (int(m[1]), int(m[2]))
+                            break
+                max_x = 0
+                max_y = 0
+                for lm in logical_monitors:
+                    # logical_monitor = (x, y, scale, transform, primary, monitors, props)
+                    lx, ly, scale, transform = int(lm[0]), int(lm[1]), float(lm[2]), int(lm[3])
+                    lm_mons = lm[5] if len(lm) > 5 else []
+                    for mspec in lm_mons:
+                        pw, ph = cur_phys.get(tuple(mspec), (0, 0))
+                        if pw > 0 and ph > 0 and scale > 0:
+                            if transform in (1, 3, 5, 7):
+                                pw, ph = ph, pw
+                            lw = int(round(pw / scale))
+                            lh = int(round(ph / scale))
+                            max_x = max(max_x, lx + lw)
+                            max_y = max(max_y, ly + lh)
+                if max_x > 0 and max_y > 0:
+                    return (max_x, max_y)
+        except Exception:
+            pass
+
+    for env_key in (f"HL_{de.upper()}_RES", "HL_KDE_RES", "HL_GNOME_RES", "HL_COSMIC_RES"):
+        raw = os.environ.get(env_key, "").strip()
+        if "x" in raw.lower():
+            parts = raw.lower().split("x", 1)
+            try:
+                w, h = int(parts[0]), int(parts[1])
+                if w > 0 and h > 0:
+                    return (w, h)
+            except ValueError:
+                pass
+    if de == "cosmic":
+        return (1344, 840)
+    return (1280, 800)
 
 
 def capture_optional_screenshot(dest_path: str, timeout: float = 2.0) -> Optional[str]:

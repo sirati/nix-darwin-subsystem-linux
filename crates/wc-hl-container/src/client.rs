@@ -26,8 +26,9 @@ use crate::protocol::{
     OP_BINDER_TRANSACT, OP_BINDER_TRANSACT_V2, OP_CGROUP_MKDIR, OP_CGROUP_READ, OP_CGROUP_READDIR,
     OP_CGROUP_RMDIR, OP_CGROUP_STAT, OP_CGROUP_WATCH, OP_CGROUP_WRITE, OP_DRM_ATTACH, OP_DRM_CLOSE,
     OP_DRM_DUMB_MMAP, OP_DRM_IOCTL, OP_DRM_OPEN, OP_DRM_POLL_FD, OP_DRM_READ_EVENTS,
-    OP_DRM_TRANSFER_REF, OP_EVDEV_ATTACH, OP_EVDEV_CLOSE, OP_EVDEV_IOCTL, OP_EVDEV_OPEN,
-    OP_EVDEV_POLL, OP_EVDEV_READ, OP_EVDEV_TRANSFER_REF,
+    OP_DRM_TRANSFER_REF, OP_EVDEV_ATTACH, OP_EVDEV_CLOSE, OP_EVDEV_INJECT, OP_EVDEV_IOCTL,
+    OP_EVDEV_OPEN, OP_EVDEV_POLL, OP_EVDEV_READ, OP_EVDEV_TRANSFER_REF, EVDEV_INJECT_ABS_MOTION,
+    EVDEV_INJECT_BUTTON, EVDEV_INJECT_KEY,
     OP_EVENTFD_CREATE, OP_EVENTFD_LOOKUP, OP_EXEC, OP_EXIT, OP_GET_PEER_CRED, OP_GET_SUBREAPER,
     OP_HOST_EXEC_DROP_CAP, OP_HOST_EXEC_EVAL, OP_HOST_EXEC_REGISTER_CHILD, OP_HOST_EXEC_SET_CONFIG,
     OP_LIST_BINDS, OP_MACOS_LAUNCH_APP, OP_MACOS_LIST_LAUNCHED, OP_MOUNT, OP_PING, OP_PROC_READ,
@@ -1135,6 +1136,33 @@ impl ContainerClient {
             e.u64(id);
         })?;
         Decoder::new(&body).u32()
+    }
+
+    pub fn evdev_inject_key(&mut self, code: u16, pressed: bool) -> Result<(), i32> {
+        self.call(OP_EVDEV_INJECT, |e| {
+            e.u8(EVDEV_INJECT_KEY);
+            e.u16(code);
+            e.u8(u8::from(pressed));
+        })?;
+        Ok(())
+    }
+
+    pub fn evdev_inject_abs_motion(&mut self, abs_x: i32, abs_y: i32) -> Result<(), i32> {
+        self.call(OP_EVDEV_INJECT, |e| {
+            e.u8(EVDEV_INJECT_ABS_MOTION);
+            e.i32(abs_x);
+            e.i32(abs_y);
+        })?;
+        Ok(())
+    }
+
+    pub fn evdev_inject_button(&mut self, code: u16, pressed: bool) -> Result<(), i32> {
+        self.call(OP_EVDEV_INJECT, |e| {
+            e.u8(EVDEV_INJECT_BUTTON);
+            e.u16(code);
+            e.u8(u8::from(pressed));
+        })?;
+        Ok(())
     }
 
     pub fn uevent_subscribe(&mut self, nl_groups: u32) -> Result<OwnedFd, i32> {

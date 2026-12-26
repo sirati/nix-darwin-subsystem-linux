@@ -6504,7 +6504,12 @@ impl JailedFsCore {
                 Ok((is_readable, *writable, is_append || *append, key, *offset))
             }
             FdEntry::MemFd { file, offset, .. } => {
-                let key = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| (m.dev(), m.ino()));
+                let key = file.as_ref().and_then(|f| f.metadata().ok()).and_then(|m| {
+                    match hypercage_safety::FileIdentity::from_stat(m.dev(), m.ino(), m.nlink(), || 0) {
+                        hypercage_safety::FileIdentity::Regular { dev, ino } => Some((dev, ino)),
+                        hypercage_safety::FileIdentity::AnonymousShm { .. } => None,
+                    }
+                });
                 Ok((is_readable, acc != O_RDONLY, is_append, key, *offset))
             }
             FdEntry::FuseFile {
@@ -8963,6 +8968,12 @@ impl JailedFs {
     fn validate_xattr_name(name: &str, is_symlink: bool, cap_sys_admin: bool) -> Result<(), i32> {
         if name.is_empty() || name.len() > 255 {
             return Err(ERANGE);
+        }
+        if let Err(err) = hypercage_safety::XattrName::validate_guest(name) {
+            return Err(match err {
+                hypercage_safety::SafetyError::ReservedXattr => EPERM,
+                _ => EINVAL,
+            });
         }
         let Some((ns, suffix)) = name.split_once('.') else {
             return Err(EOPNOTSUPP);

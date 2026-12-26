@@ -1,0 +1,1157 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+//! Audited POSIX process, pipe, poll, clock, file-lock, `memfd`, FIFO, and
+//! `AF_UNIX` ancillary-data (`SCM_RIGHTS` / `SCM_CREDENTIALS` / `SO_PEERCRED`)
+//! OS wrappers shared across `hypercage-kvm`, `hypercage-hvf`,
+//! `hypercage-host-security`, and `hypercage`.
+
+use std::ffi::CString;
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+const EINTR: i32 = 4;
+const ECHILD: i32 = 10;
+const EAGAIN: i32 = 11;
+const EINVAL: i32 = 22;
+const EPIPE: i32 = 32;
+const ESRCH: i32 = 3;
+
+const POLLIN: i16 = 0x0001;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const WNOHANG: i32 = 1;
+const CLOCK_REALTIME: i32 = 0;
+#[cfg(target_os = "linux")]
+const CLOCK_MONOTONIC: i32 = 1;
+#[cfg(target_os = "macos")]
+const CLOCK_MONOTONIC: i32 = 6;
+
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2000000;
+
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "macos")]
+const F_GETFL: i32 = 3;
+#[cfg(target_os = "macos")]
+const F_SETFL: i32 = 4;
+#[cfg(target_os = "macos")]
+const F_SETFD: i32 = 2;
+#[cfg(target_os = "macos")]
+const FD_CLOEXEC: i32 = 1;
+
+#[cfg(target_os = "linux")]
+const SOL_SOCKET: i32 = 1;
+#[cfg(target_os = "linux")]
+const SO_PASSCRED: i32 = 16;
+#[cfg(target_os = "linux")]
+const SO_PEERCRED: i32 = 17;
+#[cfg(target_os = "linux")]
+const SCM_RIGHTS: i32 = 1;
+#[cfg(target_os = "linux")]
+const SCM_CREDENTIALS: i32 = 2;
+#[cfg(target_os = "linux")]
+const MSG_PEEK: i32 = 0x02;
+#[cfg(target_os = "linux")]
+const MSG_TRUNC: i32 = 0x20;
+#[cfg(target_os = "linux")]
+const MSG_DONTWAIT: i32 = 0x40;
+#[cfg(target_os = "linux")]
+const MSG_NOSIGNAL: i32 = 0x4000;
+#[cfg(target_os = "linux")]
+const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+
+#[cfg(target_os = "macos")]
+const SOL_SOCKET: i32 = 0xFFFF;
+#[cfg(target_os = "macos")]
+const SOL_LOCAL: i32 = 0;
+#[cfg(target_os = "macos")]
+const LOCAL_PEERPID: i32 = 0x002;
+#[cfg(target_os = "macos")]
+const SCM_RIGHTS: i32 = 1;
+#[cfg(target_os = "macos")]
+const MSG_PEEK: i32 = 0x02;
+#[cfg(target_os = "macos")]
+const MSG_TRUNC: i32 = 0x10;
+#[cfg(target_os = "macos")]
+const MSG_DONTWAIT: i32 = 0x80;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SYS_MEMFD_CREATE: i64 = 319;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const SYS_MEMFD_CREATE: i64 = 279;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SYS_MKNODAT: i64 = 259;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const SYS_MKNODAT: i64 = 33;
+#[cfg(target_os = "linux")]
+const MFD_CLOEXEC: u32 = 0x0001;
+#[cfg(target_os = "linux")]
+const AT_FDCWD: i32 = -100;
+#[cfg(target_os = "linux")]
+const S_IFIFO: u32 = 0o010000;
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct RawTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct IoVec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct MsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *mut IoVec,
+    msg_iovlen: usize,
+    msg_control: *mut u8,
+    msg_controllen: usize,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct MsgHdr {
+    msg_name: *mut u8,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: *mut IoVec,
+    msg_iovlen: i32,
+    _pad1: u32,
+    msg_control: *mut u8,
+    msg_controllen: u32,
+    msg_flags: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct NativeFlock {
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+struct NativeFlock {
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
+    l_type: i16,
+    l_whence: i16,
+}
+
+/// Platform-neutral POSIX byte-range lock descriptor.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RawPosixFlock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
+}
+
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn clock_gettime(clk_id: i32, tp: *mut RawTimespec) -> i32;
+    fn fork() -> i32;
+    fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+    fn waitpid(pid: i32, wstatus: *mut i32, options: i32) -> i32;
+    fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+    fn recvmsg(sockfd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+    #[cfg(target_os = "linux")]
+    fn setsockopt(
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: *const u8,
+        optlen: u32,
+    ) -> i32;
+    fn getsockopt(
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: *mut u8,
+        optlen: *mut u32,
+    ) -> i32;
+    fn _exit(status: i32) -> !;
+    #[cfg(target_os = "linux")]
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    #[cfg(target_os = "linux")]
+    fn syscall(number: i64, ...) -> i64;
+    #[cfg(target_os = "linux")]
+    fn __errno_location() -> *mut i32;
+    #[cfg(target_os = "macos")]
+    fn pipe(fds: *mut i32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn mkfifo(path: *const i8, mode: u16) -> i32;
+    #[cfg(target_os = "macos")]
+    fn getpeereid(sockfd: i32, euid: *mut u32, egid: *mut u32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn __error() -> *mut i32;
+}
+
+fn last_errno() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `__errno_location` returns a valid thread-local errno pointer on Linux.
+        unsafe { *__errno_location() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `__error` returns a valid thread-local errno pointer on macOS.
+        unsafe { *__error() }
+    }
+}
+
+fn create_pipe_owned(nonblocking: bool) -> Result<(OwnedFd, OwnedFd), i32> {
+    let mut fds = [-1i32; 2];
+    #[cfg(target_os = "linux")]
+    {
+        let flags = O_CLOEXEC | if nonblocking { O_NONBLOCK } else { 0 };
+        // SAFETY: `fds` is a valid 2-element `i32` array passed to `pipe2`.
+        let rc = unsafe { pipe2(fds.as_mut_ptr(), flags) };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `fds` is a valid 2-element `i32` array passed to `pipe`.
+        let rc = unsafe { pipe(fds.as_mut_ptr()) };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+    }
+    // SAFETY: `fds[0]` and `fds[1]` are freshly allocated distinct pipe descriptors.
+    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `fds[1]` is freshly allocated and distinct from `fds[0]`.
+    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    #[cfg(target_os = "macos")]
+    {
+        for fd in [&r, &w] {
+            // SAFETY: `fd` is a valid open descriptor owned by this function.
+            let rc1 = unsafe { fcntl(fd.as_raw_fd(), F_SETFD, FD_CLOEXEC) };
+            if rc1 < 0 {
+                return Err(last_errno());
+            }
+            if nonblocking {
+                // SAFETY: `fd` is a valid open descriptor; `F_GETFL` takes no extra args.
+                let cur = unsafe { fcntl(fd.as_raw_fd(), F_GETFL) };
+                if cur < 0 {
+                    return Err(last_errno());
+                }
+                // SAFETY: `fd` is valid and `cur | O_NONBLOCK` is a valid status flag mask.
+                let rc2 = unsafe { fcntl(fd.as_raw_fd(), F_SETFL, cur | O_NONBLOCK) };
+                if rc2 < 0 {
+                    return Err(last_errno());
+                }
+            }
+        }
+    }
+    Ok((r, w))
+}
+
+/// Read end of a parent-child exit-notification pipe, paired with bidirectional
+/// nonblocking parent<->child signal pipes.
+pub struct ChildStatusReader {
+    fd: OwnedFd,
+    sig_write_fd: OwnedFd,
+    parent_sig_read_fd: OwnedFd,
+    pub guest_pid: i32,
+    pub host_pid: i32,
+}
+
+impl ChildStatusReader {
+    pub fn raw_fd(&self) -> i32 {
+        self.fd.as_raw_fd()
+    }
+
+    /// Non-blocking drain of one signal sent by this child toward its parent
+    /// (`(signum, si_code, si_pid, Option<si_value>)`).
+    pub fn try_read_parent_signal(&self) -> Option<(u32, i32, i32, Option<u64>)> {
+        let mut pkt = [0u8; 24];
+        // SAFETY: `self.parent_sig_read_fd` is a valid nonblocking pipe read end and `pkt` is 24 bytes.
+        let n = unsafe { read(self.parent_sig_read_fd.as_raw_fd(), pkt.as_mut_ptr(), pkt.len()) };
+        if n != 24 {
+            return None;
+        }
+        let signum = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+        let si_code = i32::from_le_bytes(pkt[4..8].try_into().unwrap());
+        let si_pid = i32::from_le_bytes(pkt[8..12].try_into().unwrap());
+        let has_val = u32::from_le_bytes(pkt[12..16].try_into().unwrap());
+        let si_val = u64::from_le_bytes(pkt[16..24].try_into().unwrap());
+        Some((
+            signum,
+            si_code,
+            si_pid,
+            if has_val != 0 { Some(si_val) } else { None },
+        ))
+    }
+
+    /// Deliver POSIX signal `signum` to this forked child process over the
+    /// nonblocking parent->child signal pipe (works under `--seccomp-vmm`).
+    pub fn send_signal(&self, signum: u32) -> Result<(), i32> {
+        let pkt = signum.to_le_bytes();
+        // SAFETY: `self.sig_write_fd` is a valid nonblocking pipe write end and `pkt` is 4 bytes.
+        let n = unsafe { write(self.sig_write_fd.as_raw_fd(), pkt.as_ptr(), pkt.len()) };
+        if n == 4 {
+            Ok(())
+        } else if n < 0 {
+            let err = last_errno();
+            if err == EPIPE {
+                Err(ESRCH)
+            } else if err == EAGAIN {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Blocking wait for `(guest_pid, wstatus)` from this child.
+    pub fn wait_status(&mut self) -> Result<(i32, i32), i32> {
+        read_status_packet(self.fd.as_raw_fd())
+    }
+
+    /// Non-blocking poll for `(guest_pid, wstatus)` (`WNOHANG`).
+    pub fn try_read_status(&mut self) -> Result<Option<(i32, i32)>, i32> {
+        let mut pfd = PollFd {
+            fd: self.fd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `PollFd` struct.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        read_status_packet(self.fd.as_raw_fd()).map(Some)
+    }
+}
+
+/// Child-side write end of the child->parent signal delivery pipe.
+pub struct ParentSignalSender {
+    fd: OwnedFd,
+}
+
+impl ParentSignalSender {
+    /// Deliver POSIX signal `signum` (with optional `siginfo` code/value) to the parent VM.
+    pub fn send_signal(
+        &self,
+        signum: u32,
+        si_code: i32,
+        si_pid: i32,
+        si_value: Option<u64>,
+    ) -> Result<(), i32> {
+        if signum == 0 {
+            let mut pfd = PollFd {
+                fd: self.fd.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid single `PollFd`.
+            let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
+            if rc > 0 && (pfd.revents & (POLLERR | POLLHUP)) != 0 {
+                return Err(ESRCH);
+            }
+            return Ok(());
+        }
+        let mut pkt = [0u8; 24];
+        pkt[0..4].copy_from_slice(&signum.to_le_bytes());
+        pkt[4..8].copy_from_slice(&si_code.to_le_bytes());
+        pkt[8..12].copy_from_slice(&si_pid.to_le_bytes());
+        pkt[12..16].copy_from_slice(&(u32::from(si_value.is_some())).to_le_bytes());
+        pkt[16..24].copy_from_slice(&si_value.unwrap_or(0).to_le_bytes());
+        // SAFETY: `self.fd` is a valid nonblocking pipe write end and `pkt` is 24 bytes.
+        let n = unsafe { write(self.fd.as_raw_fd(), pkt.as_ptr(), pkt.len()) };
+        if n == 24 {
+            Ok(())
+        } else if n < 0 {
+            let err = last_errno();
+            if err == EPIPE {
+                Err(ESRCH)
+            } else if err == EAGAIN {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Error indicating the parent->child signal pipe closed or errored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalPipeClosed;
+
+/// Child-side read end of the parent->child signal delivery pipe.
+pub struct ChildSignalReceiver {
+    fd: OwnedFd,
+}
+
+impl ChildSignalReceiver {
+    /// Block up to `timeout_ms` waiting for a parent-delivered signal.
+    pub fn poll_signal(&self, timeout_ms: i32) -> Result<Option<u32>, SignalPipeClosed> {
+        let mut pfd = PollFd {
+            fd: self.fd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid `PollFd` entry.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+        if rc < 0 {
+            if last_errno() == EINTR {
+                return Ok(None);
+            }
+            return Err(SignalPipeClosed);
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        if (pfd.revents & POLLIN) != 0 {
+            let mut pkt = [0u8; 4];
+            let mut got = 0usize;
+            while got < pkt.len() {
+                // SAFETY: `self.fd` is valid and `pkt[got..]` is writable.
+                let n = unsafe {
+                    read(
+                        self.fd.as_raw_fd(),
+                        pkt.as_mut_ptr().add(got),
+                        pkt.len() - got,
+                    )
+                };
+                if n < 0 {
+                    let err = last_errno();
+                    if err == EINTR {
+                        continue;
+                    }
+                    if err == EAGAIN {
+                        return Ok(None);
+                    }
+                    return Err(SignalPipeClosed);
+                }
+                if n == 0 {
+                    return Err(SignalPipeClosed);
+                }
+                got += n as usize;
+            }
+            return Ok(Some(u32::from_le_bytes(pkt)));
+        }
+        if (pfd.revents & (POLLHUP | POLLERR)) != 0 {
+            return Err(SignalPipeClosed);
+        }
+        Ok(None)
+    }
+}
+
+/// Write end of a parent-child exit-notification pipe (held by forked child).
+pub struct ChildStatusWriter {
+    fd: OwnedFd,
+}
+
+impl ChildStatusWriter {
+    /// Notify parent immediately with `(guest_pid, wstatus)` and close the pipe
+    /// before tearing down the child's VM.
+    pub fn notify_exit_and_close(self, guest_pid: i32, wstatus: i32) {
+        let mut pkt = [0u8; 8];
+        pkt[0..4].copy_from_slice(&guest_pid.to_le_bytes());
+        pkt[4..8].copy_from_slice(&wstatus.to_le_bytes());
+        let mut written = 0usize;
+        while written < pkt.len() {
+            // SAFETY: `self.fd` is an open pipe write end and `pkt[written..]` is valid.
+            let n = unsafe {
+                write(
+                    self.fd.as_raw_fd(),
+                    pkt.as_ptr().add(written),
+                    pkt.len() - written,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            written += n as usize;
+        }
+        drop(self.fd);
+    }
+}
+
+fn read_status_packet(fd: i32) -> Result<(i32, i32), i32> {
+    let mut pkt = [0u8; 8];
+    let mut got = 0usize;
+    while got < pkt.len() {
+        // SAFETY: `fd` is a valid pipe read end and `pkt[got..]` is writable.
+        let n = unsafe { read(fd, pkt.as_mut_ptr().add(got), pkt.len() - got) };
+        if n < 0 {
+            let err = last_errno();
+            if err == EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Ok((0, 9));
+        }
+        got += n as usize;
+    }
+    let gpid = i32::from_le_bytes(pkt[0..4].try_into().unwrap());
+    let wstatus = i32::from_le_bytes(pkt[4..8].try_into().unwrap());
+    Ok((gpid, wstatus))
+}
+
+/// Result of [`fork_child_process`].
+pub enum ForkOutcome {
+    Parent(ChildStatusReader),
+    Child(ChildStatusWriter, ChildSignalReceiver, ParentSignalSender),
+}
+
+/// Fork a new isolated host process for a HyperCage child VM, returning a
+/// zero-wait exit-notification pipe and bidirectional parent<->child signal pipes.
+pub fn fork_child_process(guest_child_pid: i32) -> Result<ForkOutcome, i32> {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    let (status_r, status_w) = create_pipe_owned(false)?;
+    let (sig_r, sig_w) = create_pipe_owned(true)?;
+    let (psig_r, psig_w) = create_pipe_owned(true)?;
+
+    // SAFETY: `fork()` creates a new host process; the caller immediately discards
+    // the parent's VM handle in the child, creates a fresh VM, and exits via
+    // `exit_child_process_now(_exit)` without unwinding into parent frames.
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return Err(last_errno());
+    }
+
+    if pid == 0 {
+        drop(status_r);
+        drop(sig_w);
+        drop(psig_r);
+        Ok(ForkOutcome::Child(
+            ChildStatusWriter { fd: status_w },
+            ChildSignalReceiver { fd: sig_r },
+            ParentSignalSender { fd: psig_w },
+        ))
+    } else {
+        drop(status_w);
+        drop(sig_r);
+        drop(psig_w);
+        Ok(ForkOutcome::Parent(ChildStatusReader {
+            fd: status_r,
+            sig_write_fd: sig_w,
+            parent_sig_read_fd: psig_r,
+            guest_pid: guest_child_pid,
+            host_pid: pid,
+        }))
+    }
+}
+
+/// Wait for any child in `children` to report its exit status.
+pub fn wait_any_child(
+    children: &mut [ChildStatusReader],
+    nonblocking: bool,
+) -> Result<Option<(usize, i32, i32)>, i32> {
+    if children.is_empty() {
+        return Err(ECHILD);
+    }
+    let mut pfds: Vec<PollFd> = children
+        .iter()
+        .map(|c| PollFd {
+            fd: c.fd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let timeout = if nonblocking { 0 } else { -1 };
+    loop {
+        // SAFETY: `pfds` is a valid contiguous slice of `PollFd` entries.
+        let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as u64, timeout) };
+        if rc < 0 {
+            let err = last_errno();
+            if err == EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        for (idx, pfd) in pfds.iter().enumerate() {
+            if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+                let (gpid, wstatus) = read_status_packet(children[idx].fd.as_raw_fd())?;
+                let actual_gpid = if gpid == 0 {
+                    children[idx].guest_pid
+                } else {
+                    gpid
+                };
+                return Ok(Some((idx, actual_gpid, wstatus)));
+            }
+        }
+    }
+}
+
+/// Opportunistically reap ONLY the specific host child PIDs spawned by this VM (`WNOHANG`).
+pub fn reap_host_pids_nonblocking(host_pids: &mut Vec<i32>) {
+    host_pids.retain(|&pid| {
+        if pid <= 0 {
+            return false;
+        }
+        let mut status = 0i32;
+        // SAFETY: `waitpid(pid, &mut status, WNOHANG)` is non-blocking and targets only `pid`.
+        let rc = unsafe { waitpid(pid, &mut status as *mut i32, WNOHANG) };
+        if rc > 0 {
+            false
+        } else if rc < 0 {
+            last_errno() != ECHILD
+        } else {
+            true
+        }
+    });
+}
+
+/// Terminate a forked child host process immediately without running parent destructors.
+pub fn exit_child_process_now(status: i32) -> ! {
+    // SAFETY: `_exit` terminates only the current forked child process cleanly.
+    unsafe { _exit(status) }
+}
+
+/// Read host `CLOCK_MONOTONIC` as `(tv_sec, tv_nsec)`.
+pub fn host_clock_monotonic() -> (i64, i64) {
+    let mut ts = RawTimespec::default();
+    // SAFETY: `ts` is a valid `struct timespec` output buffer.
+    unsafe {
+        clock_gettime(CLOCK_MONOTONIC, &mut ts as *mut RawTimespec);
+    }
+    (ts.tv_sec, ts.tv_nsec)
+}
+
+/// Read host `CLOCK_REALTIME` as `(tv_sec, tv_nsec)`.
+pub fn host_clock_realtime() -> (i64, i64) {
+    let mut ts = RawTimespec::default();
+    // SAFETY: `ts` is a valid `struct timespec` output buffer.
+    unsafe {
+        clock_gettime(CLOCK_REALTIME, &mut ts as *mut RawTimespec);
+    }
+    (ts.tv_sec, ts.tv_nsec)
+}
+
+/// Create an anonymous host kernel `memfd` (`MFD_CLOEXEC`) on Linux; returns `None` on non-Linux.
+pub fn create_memfd(name: &str) -> Option<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cname = Vec::with_capacity(name.len().min(200) + 1);
+        for &b in name.as_bytes().iter().take(200) {
+            if b != 0 {
+                cname.push(b);
+            }
+        }
+        if cname.is_empty() {
+            cname.extend_from_slice(b"hypercage_memfd");
+        }
+        cname.push(0);
+        // SAFETY: `cname` is NUL-terminated and `MFD_CLOEXEC` is a valid scalar flag.
+        let fd = unsafe {
+            syscall(
+                SYS_MEMFD_CREATE,
+                cname.as_ptr() as usize,
+                MFD_CLOEXEC as usize,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `fd` is a freshly created owned kernel memfd descriptor.
+            Some(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Create a named FIFO (`S_IFIFO`) at `path` with permission bits `mode & 0o7777`.
+/// Never creates device nodes (`S_IFCHR` / `S_IFBLK`).
+pub fn create_fifo(path: &Path, mode: u32) -> Result<(), i32> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
+    #[cfg(target_os = "linux")]
+    {
+        let fifo_mode = S_IFIFO | (mode & 0o7777);
+        // SAFETY: `c_path` is a valid NUL-terminated C string; `mknodat(AT_FDCWD, path, S_IFIFO | mode, 0)`
+        // creates only a named pipe (FIFO) with dev=0 (matching `--seccomp-vmm` allowlist).
+        let rc = unsafe {
+            syscall(
+                SYS_MKNODAT,
+                i64::from(AT_FDCWD),
+                c_path.as_ptr(),
+                u64::from(fifo_mode),
+                0u64,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `c_path` is a valid NUL-terminated C string and `mode & 0o7777` is a valid permission mask.
+        let rc = unsafe { mkfifo(c_path.as_ptr(), (mode & 0o7777) as u16) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+}
+
+/// Execute POSIX `fcntl` byte-range locking (`F_GETLK`/`F_SETLK`/`F_SETLKW`/Linux OFD).
+pub fn fcntl_lock_raw(
+    file: &std::fs::File,
+    cmd: u64,
+    is_get: bool,
+    is_wait: bool,
+    req: RawPosixFlock,
+) -> Result<Option<RawPosixFlock>, i32> {
+    let fd = file.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let native_cmd = cmd as i32;
+    #[cfg(target_os = "macos")]
+    let native_cmd = match cmd {
+        5 => 7,  // Linux F_GETLK (5) -> macOS F_GETLK (7)
+        6 => 8,  // Linux F_SETLK (6) -> macOS F_SETLK (8)
+        7 => 9,  // Linux F_SETLKW (7) -> macOS F_SETLKW (9)
+        _ => return Err(EINVAL),
+    };
+    let mut raw = NativeFlock {
+        l_type: req.l_type,
+        l_whence: req.l_whence,
+        l_start: req.l_start,
+        l_len: req.l_len,
+        l_pid: req.l_pid,
+    };
+    loop {
+        // SAFETY: `fd` is a valid open host file descriptor owned by `file` and `raw` matches native `struct flock`.
+        let rc = unsafe { fcntl(fd, native_cmd, &mut raw as *mut NativeFlock) };
+        if rc == 0 {
+            return if is_get {
+                Ok(Some(RawPosixFlock {
+                    l_type: raw.l_type,
+                    l_whence: raw.l_whence,
+                    l_start: raw.l_start,
+                    l_len: raw.l_len,
+                    l_pid: raw.l_pid,
+                }))
+            } else {
+                Ok(None)
+            };
+        }
+        let err = last_errno();
+        if is_wait && err == EINTR {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Execute BSD `flock(2)` on an open host file.
+pub fn flock_file(file: &std::fs::File, operation: u32) -> Result<(), i32> {
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is a valid open host file descriptor owned by `file`.
+        let rc = unsafe { flock(fd, operation as i32) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = last_errno();
+        if err == EINTR {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Non-blocking single-FD `poll(2)` readiness query.
+pub fn poll_raw_fd(raw_fd: i32, default_events: u32) -> u32 {
+    if raw_fd < 0 {
+        return 0;
+    }
+    let mut pfd = PollFd {
+        fd: raw_fd,
+        events: (default_events & 0xFFFF) as i16,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to a single valid `PollFd` with an open `raw_fd`.
+    let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
+    if rc > 0 {
+        u32::from(pfd.revents as u16)
+    } else {
+        0
+    }
+}
+
+/// Send payload bytes and optional `SCM_RIGHTS` file descriptors over an `AF_UNIX` socket.
+pub fn unix_sendmsg_fds(
+    sock_fd: i32,
+    data: &[u8],
+    raw_fds: &[i32],
+    flags: u32,
+) -> Result<usize, i32> {
+    let mut dummy = [0u8; 1];
+    let mut iov = if data.is_empty() {
+        IoVec {
+            iov_base: dummy.as_mut_ptr(),
+            iov_len: 0,
+        }
+    } else {
+        IoVec {
+            iov_base: data.as_ptr() as *mut u8,
+            iov_len: data.len(),
+        }
+    };
+    let mut cbuf = Vec::new();
+    #[cfg(target_os = "linux")]
+    let (ctl_ptr, ctl_len) = if raw_fds.is_empty() {
+        (std::ptr::null_mut(), 0usize)
+    } else {
+        let data_bytes = raw_fds.len() * 4;
+        let cmsg_len = 16 + data_bytes;
+        let cmsg_space = (cmsg_len + 7) & !7;
+        cbuf.resize(cmsg_space, 0u8);
+        cbuf[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+        cbuf[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+        cbuf[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+        for (i, &fd) in raw_fds.iter().enumerate() {
+            cbuf[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_le_bytes());
+        }
+        (cbuf.as_mut_ptr(), cmsg_space)
+    };
+    #[cfg(target_os = "macos")]
+    let (ctl_ptr, ctl_len) = if raw_fds.is_empty() {
+        (std::ptr::null_mut(), 0u32)
+    } else {
+        let data_bytes = raw_fds.len() * 4;
+        let cmsg_len = 12 + data_bytes;
+        let cmsg_space = (cmsg_len + 3) & !3;
+        cbuf.resize(cmsg_space, 0u8);
+        cbuf[0..4].copy_from_slice(&(cmsg_len as u32).to_le_bytes());
+        cbuf[4..8].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+        cbuf[8..12].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+        for (i, &fd) in raw_fds.iter().enumerate() {
+            cbuf[12 + i * 4..16 + i * 4].copy_from_slice(&fd.to_le_bytes());
+        }
+        (cbuf.as_mut_ptr(), cmsg_space as u32)
+    };
+    #[cfg(target_os = "linux")]
+    let msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov as *mut IoVec,
+        msg_iovlen: 1,
+        msg_control: ctl_ptr,
+        msg_controllen: ctl_len,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    #[cfg(target_os = "macos")]
+    let msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov as *mut IoVec,
+        msg_iovlen: 1,
+        _pad1: 0,
+        msg_control: ctl_ptr,
+        msg_controllen: ctl_len,
+        msg_flags: 0,
+    };
+    #[cfg(target_os = "linux")]
+    let mut host_flags = MSG_NOSIGNAL;
+    #[cfg(target_os = "macos")]
+    let mut host_flags = 0i32;
+    if (flags & 0x40) != 0 {
+        host_flags |= MSG_DONTWAIT;
+    }
+    // SAFETY: `msg`, `iov`, and `cbuf` remain valid for the duration of `sendmsg`.
+    let rc = unsafe { sendmsg(sock_fd, &msg as *const MsgHdr, host_flags) };
+    if rc >= 0 {
+        Ok(rc as usize)
+    } else {
+        Err(last_errno())
+    }
+}
+
+/// Enable or disable `SO_PASSCRED` on a Linux `AF_UNIX` socket (no-op on macOS).
+pub fn unix_set_passcred(sock_fd: i32, enabled: bool) -> Result<(), i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let val: i32 = if enabled { 1 } else { 0 };
+        // SAFETY: `val` is a valid 4-byte `int` option value for `SO_PASSCRED`.
+        let rc = unsafe {
+            setsockopt(
+                sock_fd,
+                SOL_SOCKET,
+                SO_PASSCRED,
+                &val as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (sock_fd, enabled);
+        Ok(())
+    }
+}
+
+/// Receive payload bytes plus optional `SCM_RIGHTS` files and `SCM_CREDENTIALS`.
+#[allow(clippy::type_complexity)]
+pub fn unix_recvmsg_ancillary(
+    sock_fd: i32,
+    buf: &mut [u8],
+    flags: u32,
+) -> Result<(usize, bool, Vec<std::fs::File>, Option<(i32, u32, u32)>), i32> {
+    let mut dummy = [0u8; 1];
+    let mut iov = if buf.is_empty() {
+        IoVec {
+            iov_base: dummy.as_mut_ptr(),
+            iov_len: 0,
+        }
+    } else {
+        IoVec {
+            iov_base: buf.as_mut_ptr(),
+            iov_len: buf.len(),
+        }
+    };
+    let mut cbuf = [0u8; 512];
+    #[cfg(target_os = "linux")]
+    let mut msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov as *mut IoVec,
+        msg_iovlen: 1,
+        msg_control: cbuf.as_mut_ptr(),
+        msg_controllen: cbuf.len(),
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    #[cfg(target_os = "macos")]
+    let mut msg = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov as *mut IoVec,
+        msg_iovlen: 1,
+        _pad1: 0,
+        msg_control: cbuf.as_mut_ptr(),
+        msg_controllen: cbuf.len() as u32,
+        msg_flags: 0,
+    };
+    #[cfg(target_os = "linux")]
+    let mut host_flags = MSG_CMSG_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let mut host_flags = 0i32;
+    if (flags & 0x40) != 0 {
+        host_flags |= MSG_DONTWAIT;
+    }
+    if (flags & 0x02) != 0 {
+        host_flags |= MSG_PEEK;
+    }
+    if (flags & 0x20) != 0 {
+        host_flags |= MSG_TRUNC;
+    }
+    // SAFETY: `msg`, `iov`, and `cbuf` are valid writable buffers for `recvmsg`.
+    let rc = unsafe { recvmsg(sock_fd, &mut msg as *mut MsgHdr, host_flags) };
+    if rc < 0 {
+        return Err(last_errno());
+    }
+    let mut files = Vec::new();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut cred: Option<(i32, u32, u32)> = None;
+    let ctl_len = (msg.msg_controllen as usize).min(cbuf.len());
+    let mut pos = 0usize;
+    #[cfg(target_os = "linux")]
+    while pos + 16 <= ctl_len {
+        let cmsg_len = u64::from_le_bytes(cbuf[pos..pos + 8].try_into().unwrap()) as usize;
+        let cmsg_level = i32::from_le_bytes(cbuf[pos + 8..pos + 12].try_into().unwrap());
+        let cmsg_type = i32::from_le_bytes(cbuf[pos + 12..pos + 16].try_into().unwrap());
+        if cmsg_len < 16 || pos + cmsg_len > ctl_len {
+            break;
+        }
+        if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
+            for chunk in cbuf[pos + 16..pos + cmsg_len].chunks_exact(4) {
+                let fd = i32::from_le_bytes(chunk.try_into().unwrap());
+                if fd >= 0 {
+                    // SAFETY: `fd` was newly allocated in this process by kernel `SCM_RIGHTS`.
+                    files.push(unsafe { std::fs::File::from_raw_fd(fd) });
+                }
+            }
+        } else if cmsg_level == SOL_SOCKET && cmsg_type == SCM_CREDENTIALS && cmsg_len >= 28 {
+            let pid = i32::from_le_bytes(cbuf[pos + 16..pos + 20].try_into().unwrap());
+            let uid = u32::from_le_bytes(cbuf[pos + 20..pos + 24].try_into().unwrap());
+            let gid = u32::from_le_bytes(cbuf[pos + 24..pos + 28].try_into().unwrap());
+            cred = Some((pid, uid, gid));
+        }
+        let step = (cmsg_len + 7) & !7;
+        if step == 0 {
+            break;
+        }
+        pos = pos.saturating_add(step);
+    }
+    #[cfg(target_os = "macos")]
+    while pos + 12 <= ctl_len {
+        let cmsg_len = u32::from_le_bytes(cbuf[pos..pos + 4].try_into().unwrap()) as usize;
+        let cmsg_level = i32::from_le_bytes(cbuf[pos + 4..pos + 8].try_into().unwrap());
+        let cmsg_type = i32::from_le_bytes(cbuf[pos + 8..pos + 12].try_into().unwrap());
+        if cmsg_len < 12 || pos + cmsg_len > ctl_len {
+            break;
+        }
+        if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
+            for chunk in cbuf[pos + 12..pos + cmsg_len].chunks_exact(4) {
+                let fd = i32::from_le_bytes(chunk.try_into().unwrap());
+                if fd >= 0 {
+                    // SAFETY: `fd` was newly allocated in this process by kernel `SCM_RIGHTS`.
+                    files.push(unsafe { std::fs::File::from_raw_fd(fd) });
+                }
+            }
+        }
+        let step = (cmsg_len + 3) & !3;
+        if step == 0 {
+            break;
+        }
+        pos = pos.saturating_add(step);
+    }
+    let truncated = (msg.msg_flags & MSG_TRUNC) != 0;
+    Ok((rc as usize, truncated, files, cred))
+}
+
+/// Query raw host peer credentials `(host_pid, uid, gid)` on a connected `AF_UNIX` socket.
+pub fn unix_get_peercred(sock_fd: i32) -> Option<(i32, u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut raw = [0u8; 12];
+        let mut len = raw.len() as u32;
+        // SAFETY: `raw` is a 12-byte writable buffer for `struct ucred` and `len` is valid.
+        let rc = unsafe {
+            getsockopt(
+                sock_fd,
+                SOL_SOCKET,
+                SO_PEERCRED,
+                raw.as_mut_ptr(),
+                &mut len as *mut u32,
+            )
+        };
+        if rc != 0 || len < 12 {
+            return None;
+        }
+        let host_pid = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let uid = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let gid = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if host_pid <= 0 {
+            return None;
+        }
+        Some((host_pid, uid, gid))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pid = 0i32;
+        let mut len = std::mem::size_of::<i32>() as u32;
+        // SAFETY: `pid` is a valid 4-byte writable buffer for `LOCAL_PEERPID`.
+        let rc = unsafe {
+            getsockopt(
+                sock_fd,
+                SOL_LOCAL,
+                LOCAL_PEERPID,
+                &mut pid as *mut i32 as *mut u8,
+                &mut len as *mut u32,
+            )
+        };
+        if rc != 0 || pid <= 0 {
+            return None;
+        }
+        let mut uid = 0u32;
+        let mut gid = 0u32;
+        // SAFETY: `uid` and `gid` are valid writable output pointers for `getpeereid`.
+        if unsafe { getpeereid(sock_fd, &mut uid as *mut u32, &mut gid as *mut u32) } != 0 {
+            return None;
+        }
+        Some((pid, uid, gid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    #[test]
+    fn clock_and_peercred_and_scm_rights_work() {
+        let (s1, n1) = host_clock_monotonic();
+        assert!(s1 >= 0 && (0..1_000_000_000).contains(&n1));
+        let (rs, _) = host_clock_realtime();
+        assert!(rs > 1_600_000_000);
+
+        let (a, b) = UnixStream::pair().expect("UnixStream::pair");
+        let (pid, _uid, _gid) = unix_get_peercred(a.as_raw_fd()).expect("unix_get_peercred");
+        assert_eq!(pid, std::process::id() as i32);
+
+        let n = unix_sendmsg_fds(a.as_raw_fd(), b"OK", &[a.as_raw_fd()], 0).expect("sendmsg");
+        assert_eq!(n, 2);
+        let mut buf = [0u8; 8];
+        let (got, trunc, files, _cred) =
+            unix_recvmsg_ancillary(b.as_raw_fd(), &mut buf, 0).expect("recvmsg");
+        assert_eq!(got, 2);
+        assert!(!trunc);
+        assert_eq!(&buf[..2], b"OK");
+        assert_eq!(files.len(), 1);
+    }
+}

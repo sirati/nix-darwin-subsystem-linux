@@ -2091,6 +2091,10 @@ let
 
     const readyPath = ARGV[0] || "";
     const login1ReadyPath = ARGV[1] || "/run/dbus/.login1-ready";
+    const sessionUidStr = ARGV[2] || "";
+    const sessionOutPath = ARGV[3] || "";
+    const sessionDesktop = ARGV[4] || "cosmic";
+    let sessionFdList = null;
 
     const MANAGER_XML = `
     <node>
@@ -2391,11 +2395,42 @@ let
     const loop = new GLib.MainLoop(null, false);
     let login1Marked = false;
     function markLogin1Ready() {
-      if (login1Marked || !login1ReadyPath) return;
+      if (login1Marked) return;
       login1Marked = true;
-      try {
-        GLib.file_set_contents(login1ReadyPath, "ready\n");
-      } catch (_e) {}
+      if (login1ReadyPath) {
+        try {
+          GLib.file_set_contents(login1ReadyPath, "ready\n");
+        } catch (_e) {}
+      }
+      if (sessionUidStr && sessionOutPath) {
+        const uid = Number.parseInt(sessionUidStr, 10);
+        const params = new GLib.Variant("(uusssssussbssa(sv))", [
+          uid, 0, "waycompose", "wayland", "user", sessionDesktop, "seat0",
+          0, "", "", false, "", "", [],
+        ]);
+        bus.call_with_unix_fd_list(
+          "org.freedesktop.login1",
+          "/org/freedesktop/login1",
+          "org.freedesktop.login1.Manager",
+          "CreateSession",
+          params,
+          new GLib.VariantType("(soshusub)"),
+          Gio.DBusCallFlags.NONE,
+          10000,
+          null,
+          null,
+          (conn, res) => {
+            try {
+              const [reply, outFdList] = conn.call_with_unix_fd_list_finish(res);
+              sessionFdList = outFdList;
+              const sessionId = reply.get_child_value(0).get_string()[0];
+              GLib.file_set_contents(sessionOutPath, sessionId + "\n");
+            } catch (e) {
+              printerr("wc-systemd1-shim: CreateSession failed: " + e);
+            }
+          },
+        );
+      }
     }
     bus.signal_subscribe(
       "org.freedesktop.DBus",
@@ -2557,11 +2592,12 @@ let
       uid=$(id -u)
       session="$HOME/Library/Caches/waycompose/session-$uid"
 
+      session_svc_pid=
       if [[ "''${HL_COSMIC_HEADLESS:-0}" != "1" ]]; then
-        [[ -f "$session/ready" ]] || ${sessionServices}/bin/wc-macos-session-services --ensure
-        [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
-          echo 'Hyper Linux native session services are not ready' >&2; exit 1;
-        }
+        if [[ ! -f "$session/ready" ]]; then
+          ${sessionServices}/bin/wc-macos-session-services --ensure >/dev/null 2>&1 &
+          session_svc_pid=$!
+        fi
         [[ -S "$session/wayland-0" && -S "$session/wayland-0.prime" && -S "$session/sv-gpu" && -S "$session/sv-gpu.bell" && -S "$session/sv-gpu.relay" ]] || ${compositor}/bin/wc-hl-compositor ensure "$session" wayland-0 sv-gpu
         [[ -S "$session/wayland-0" && -S "$session/sv-gpu" ]] || {
           echo 'Hyper Linux Wayland/GPU endpoints are not ready' >&2; exit 1;
@@ -2588,23 +2624,17 @@ let
       cosmic_res="''${HL_COSMIC_RES:-1344x840}"
       # Tear down any stale COSMIC-scoped processes left by an interrupted prior run
       # before starting a fresh session (strictly scoped to $cosmic_root).
-      if [[ -d "$cosmic_root" ]]; then
+      if [[ -d "$cosmic_root" && ( -s "$cosmic_root/wc-hl-cosmic.mgr.pid" || -S "$mgr_sock" || -S "$bridge_sock" || -S "$cosmic_root/run/dbus/system_bus_socket" ) ]]; then
         unlink "$cosmic_root/run/hw-sidecar.sock" 2>/dev/null || true
         stale_pids=()
         if [[ -s "$cosmic_root/wc-hl-cosmic.mgr.pid" ]]; then
           old_mgr="$(tr -d '\r\n' < "$cosmic_root/wc-hl-cosmic.mgr.pid" 2>/dev/null || true)"
           [[ "$old_mgr" =~ ^[0-9]+$ ]] && kill -0 "$old_mgr" 2>/dev/null && stale_pids+=("$old_mgr")
         fi
-        for pat in \
-          "^/[^ ]*/bin/hl .*$cosmic_root/" \
-          "wc-hl-manager.*$mgr_sock" \
-          "wc-macos-window-bridge.*$bridge_sock" \
-          "wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket" \
-          "wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock"; do
-          while IFS= read -r spid; do
-            [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
-          done < <(pgrep -f "$pat" 2>/dev/null || true)
-        done
+        stale_pat="^/[^ ]*/bin/hl .*$cosmic_root/|wc-hl-manager.*$mgr_sock|wc-macos-window-bridge.*$bridge_sock|wc-macos-hw-dbus.*$cosmic_root/run/dbus/system_bus_socket|wc-macos-hw-helper.*$cosmic_root/run/hw-sidecar.sock"
+        while IFS= read -r spid; do
+          [[ -n "$spid" && "$spid" != "$$" ]] && stale_pids+=("$spid")
+        done < <(pgrep -f "$stale_pat" 2>/dev/null || true)
         if (( ''${#stale_pids[@]} )); then
           kill -TERM "''${stale_pids[@]}" 2>/dev/null || true
           for _ in $(seq 1 15); do
@@ -2613,7 +2643,7 @@ let
               kill -0 "$spid" 2>/dev/null && { still=1; break; }
             done
             [[ "$still" == "0" ]] && break
-            sleep 0.1
+            sleep 0.05
           done
           kill -KILL "''${stale_pids[@]}" 2>/dev/null || true
         fi
@@ -2633,11 +2663,12 @@ let
       ]
       COSMIC_FAV_EOF
       fi
-      mkdir -p "$cosmic_root"/{run/dbus,run/cups,run/log/journal,tmp,shm,runtime,var/lib,var/log,binfmt} \
+      mkdir -p "$cosmic_root"/{run/dbus,run/cups,run/log/journal,tmp/.X11-unix,shm,runtime,var/lib,var/log,binfmt} \
                "$cosmic_runtime/dictation-api" \
                "$cosmic_runtime/systemd/user/waycompose-cosmic-session.service.d"
       touch "$cosmic_root/var/log/wtmp"
       chmod 700 "$cosmic_runtime" "$cosmic_runtime/dictation-api" 2>/dev/null || true
+      chmod 1777 "$cosmic_root/tmp/.X11-unix" 2>/dev/null || true
 
       kms_mode=1
       if [[ "''${HL_COSMIC_HEADLESS:-0}" == "1" || "''${HL_COSMIC_KMS:-1}" == "0" ]]; then
@@ -2831,11 +2862,12 @@ let
       [[ -S "$session/sv-gpu" ]] && export SV_SOCKET="/run/waycompose-host/sv-gpu"
       [[ -S "$session/sv-gpu.bell" ]] && export SV_BELL="/run/waycompose-host/sv-gpu.bell"
 
-      # 1. Container root initialization: run unmodified systemd-tmpfiles to
-      #    create root-owned /tmp/.X11-unix (01777) and standard tmpfiles.
+      # 1. Container root initialization: /tmp/.X11-unix (01777) is already created
+      #    on host; run unmodified systemd-tmpfiles in background so it never
+      #    blocks compositor startup.
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.systemd}/bin/systemd-tmpfiles --create --prefix=/tmp \
-        >"$cosmic_root/hl-cosmic-tmpfiles.log" 2>&1 || true
+        >"$cosmic_root/hl-cosmic-tmpfiles.log" 2>&1 &
 
       # 2. Container root system D-Bus daemon (/run/dbus/system_bus_socket).
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
@@ -2960,91 +2992,27 @@ let
       ) >"$hw_log" 2>&1 &
       hw_dbus_pid=$!
 
-      for _ in $(seq 1 1000); do
-        [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] && break
-        kill -0 "$sysdbus_pid" 2>/dev/null || break
-        sleep 0.005
-      done
-      [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] || {
-        echo "darwin-subsystem-linux-cosmic: system dbus-daemon did not create /run/dbus/system_bus_socket" >&2
-        exit 1
-      }
-
-      # 2b. Lightweight org.freedesktop.systemd1 system-bus responder so
-      #     unmodified systemd-logind's StartUnit / StartTransientUnit calls
-      #     succeed cleanly without a PID 1 systemd.
-      rm -f "$cosmic_root/run/waycompose-systemd1-ready" "$cosmic_root/run/dbus/.login1-ready"
-      HL_VIRTUAL_ROOT=1 \
-        WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
-        WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
-        ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
-        /run/waycompose-systemd1-ready /run/dbus/.login1-ready \
-        >"$cosmic_root/hl-cosmic-systemd1.log" 2>&1 &
-      systemd1_pid=$!
-      for _ in $(seq 1 800); do
-        [[ -f "$cosmic_root/run/waycompose-systemd1-ready" ]] && break
-        kill -0 "$systemd1_pid" 2>/dev/null || break
-        sleep 0.005
-      done
-
-      # 3. Container root system daemons COSMIC talks to on the system bus.
-      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.systemd}/lib/systemd/systemd-logind \
-        >"$cosmic_root/hl-cosmic-logind.log" 2>&1 &
-      logind_pid=$!
-
-      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.accountsservice}/libexec/accounts-daemon \
-        >"$cosmic_root/hl-cosmic-accounts.log" 2>&1 &
-      accounts_pid=$!
-
-      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.upower}/libexec/upowerd \
-        >"$cosmic_root/hl-cosmic-upower.log" 2>&1 &
-      upower_pid=$!
-
-      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.polkit.out}/lib/polkit-1/polkitd --no-debug \
-        >"$cosmic_root/hl-cosmic-polkit.log" 2>&1 &
-      polkit_pid=$!
-
-      # Pure-bash poll on /run/dbus/.login1-ready written by wc-systemd1-shim
-      # (zero hl VM / busctl forks).
-      for _ in $(seq 1 800); do
-        [[ -f "$cosmic_root/run/dbus/.login1-ready" ]] && break
-        kill -0 "$logind_pid" 2>/dev/null || break
-        sleep 0.005
-      done
-
-      # 3b. Register an active login1.Session on seat0 (desktop="cosmic") in DRM/KMS
-      #     mode, keeping logind's fifo_fd open so cosmic-comp can call TakeControl/TakeDevice.
-      if [[ "$kms_mode" == "1" ]]; then
-        HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-          ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-logind-session.mjs \
-          "$uid" /run/waycompose-session-id \
-          >"$cosmic_root/hl-cosmic-session-leader.log" 2>&1 &
-        session_leader_pid=$!
-        for _ in $(seq 1 800); do
-          [[ -s "$cosmic_root/run/waycompose-session-id" ]] && break
-          kill -0 "$session_leader_pid" 2>/dev/null || break
-          sleep 0.005
-        done
-        if [[ -s "$cosmic_root/run/waycompose-session-id" ]]; then
-          export XDG_SESSION_ID="$(tr -d '\r\n' < "$cosmic_root/run/waycompose-session-id")"
-          export XDG_SEAT=seat0
-          export XDG_VTNR=0
-          cat > "$session_dropin_dir/05-waycompose-session.conf" <<EOF
-      [Service]
-      Environment=XDG_SESSION_ID=$XDG_SESSION_ID
-      Environment=XDG_SEAT=seat0
-      Environment=XDG_VTNR=0
-      EOF
+      # Ensure host session services are ready before capturing PulseAudio /
+      # PipeWire paths and starting systemd --user IN PARALLEL with system daemons.
+      if [[ -n "$session_svc_pid" ]]; then
+        wait "$session_svc_pid" || true
+        session_svc_pid=
+        if [[ "''${HL_COSMIC_HEADLESS:-0}" != "1" ]]; then
+          [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
+            echo 'Hyper Linux native session services are not ready' >&2; exit 1;
+          }
+        fi
+        if [[ -d "$session/pulse" ]]; then
+          export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+          export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+        fi
+        if [[ -S "$session/pipewire-0" ]]; then
+          printf '1\n' > "$cosmic_runtime/.wc-host-pipewire"
+          export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
+          export PIPEWIRE_REMOTE="pipewire-0"
         fi
       fi
 
-      # 4. User session: unmodified systemd --user (PID > 1, since system
-      #    daemons already claimed vpid 1) + waycompose-cosmic-session.service.
       guest_mgr_sock="/run/waycompose-host/wc-hl-cosmic.mgr.sock"
       systemd_env_args=(
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
@@ -3094,11 +3062,6 @@ let
       fi
       systemd_unset_args=(-u LC_ALL)
       if [[ "$kms_mode" == "0" ]]; then
-        # Prevent wc-hl-cosmic-runner's host winit WAYLAND_DISPLAY / COSMIC_BACKEND
-        # from leaking into systemd --user's manager environment (portals, D-Bus
-        # services, and applets must connect to cosmic-comp's nested Wayland socket,
-        # never /run/waycompose-host/wayland-0). Only waycompose-cosmic-session.service
-        # receives them via 10-waycompose-winit.conf.
         systemd_unset_args+=(
           -u WAYLAND_DISPLAY
           -u DISPLAY
@@ -3106,6 +3069,19 @@ let
           -u WINIT_UNIX_BACKEND
         )
       fi
+
+      for _ in $(seq 1 1000); do
+        [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] && break
+        kill -0 "$sysdbus_pid" 2>/dev/null || break
+        sleep 0.005
+      done
+      [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] || {
+        echo "darwin-subsystem-linux-cosmic: system dbus-daemon did not create /run/dbus/system_bus_socket" >&2
+        exit 1
+      }
+
+      # Start systemd --user IMMEDIATELY in parallel with wc-systemd1-shim +
+      # system daemons + logind CreateSession.
       set -m
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.coreutils}/bin/env \
@@ -3117,18 +3093,81 @@ let
       systemd_pid=$!
       set +m
 
+      # 2b. Lightweight org.freedesktop.systemd1 system-bus responder (with
+      #     integrated async login1 CreateSession in KMS mode, avoiding a
+      #     second gjs/SpiderMonkey cold boot).
+      rm -f "$cosmic_root/run/waycompose-systemd1-ready" "$cosmic_root/run/dbus/.login1-ready" "$cosmic_root/run/waycompose-session-id"
+      shim_args=(/run/waycompose-systemd1-ready /run/dbus/.login1-ready)
+      if [[ "$kms_mode" == "1" ]]; then
+        shim_args+=("$uid" /run/waycompose-session-id cosmic)
+      fi
+      HL_VIRTUAL_ROOT=1 \
+        WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
+        WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
+        ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+        ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
+        "''${shim_args[@]}" \
+        >"$cosmic_root/hl-cosmic-systemd1.log" 2>&1 &
+      systemd1_pid=$!
+
+      # accounts-daemon, upowerd, and polkitd only need system_bus_socket,
+      # so launch them immediately alongside wc-systemd1-shim.
+      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+        ${guestApps.accountsservice}/libexec/accounts-daemon \
+        >"$cosmic_root/hl-cosmic-accounts.log" 2>&1 &
+      accounts_pid=$!
+
+      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+        ${guestApps.upower}/libexec/upowerd \
+        >"$cosmic_root/hl-cosmic-upower.log" 2>&1 &
+      upower_pid=$!
+
+      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+        ${guestApps.polkit.out}/lib/polkit-1/polkitd --no-debug \
+        >"$cosmic_root/hl-cosmic-polkit.log" 2>&1 &
+      polkit_pid=$!
+
+      for _ in $(seq 1 800); do
+        [[ -f "$cosmic_root/run/waycompose-systemd1-ready" ]] && break
+        kill -0 "$systemd1_pid" 2>/dev/null || break
+        sleep 0.005
+      done
+
+      HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+        ${guestApps.systemd}/lib/systemd/systemd-logind \
+        >"$cosmic_root/hl-cosmic-logind.log" 2>&1 &
+      logind_pid=$!
+
+      # Single join point: wait for BOTH systemd --user (bus + private socket)
+      # AND logind readiness (+ seat0 session ID in KMS mode).
       for _ in $(seq 1 1500); do
-        [[ -S "$cosmic_runtime/bus" ]] && break
+        if [[ -S "$cosmic_runtime/bus" && -S "$cosmic_runtime/systemd/private" && -f "$cosmic_root/run/dbus/.login1-ready" ]]; then
+          if [[ "$kms_mode" != "1" || -s "$cosmic_root/run/waycompose-session-id" ]]; then
+            break
+          fi
+        fi
         kill -0 "$systemd_pid" 2>/dev/null || break
-        sleep 0.01
+        sleep 0.005
       done
       [[ -S "$cosmic_runtime/bus" ]] || {
         echo "darwin-subsystem-linux-cosmic: systemd --user did not open session D-Bus at $cosmic_runtime/bus" >&2
         exit 1
       }
+      if [[ "$kms_mode" == "1" && -s "$cosmic_root/run/waycompose-session-id" ]]; then
+        export XDG_SESSION_ID="$(tr -d '\r\n' < "$cosmic_root/run/waycompose-session-id")"
+        export XDG_SEAT=seat0
+        export XDG_VTNR=0
+        cat > "$session_dropin_dir/05-waycompose-session.conf" <<EOF
+      [Service]
+      Environment=XDG_SESSION_ID=$XDG_SESSION_ID
+      Environment=XDG_SEAT=seat0
+      Environment=XDG_VTNR=0
+      EOF
+      fi
 
       # Propagate PulseAudio (macOS CoreAudio devices), COSMIC desktop identity,
-      # and KMS seat variables into systemd --user and D-Bus activation environments in ONE hl call.
+      # KMS seat, and AT-SPI2 bus into systemd --user and D-Bus activation
+      # environments in ONE compact hl invocation.
       set_env_args=(
         "''${systemd_env_args[@]}"
       )
@@ -3142,34 +3181,29 @@ let
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.bashInteractive}/bin/bash -c '
           kms_flag="$1"; shift
-          for _ in $(${guestApps.coreutils}/bin/seq 1 40); do
-            if ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1; then
-              break
-            fi
-            ${guestApps.coreutils}/bin/sleep 0.02
-          done
           if [ "$kms_flag" = "0" ]; then
-            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 || true
+            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 &
           else
-            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL >/dev/null 2>&1 || true
+            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL >/dev/null 2>&1 &
           fi
-          ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
-          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
-          # Activate AT-SPI2 bus, enable org.a11y.Status, and export
-          # AT_SPI_BUS_ADDRESS before cosmic-session starts so iced/AccessKit
-          # and GTK apps connect to the accessibility bus immediately.
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
+          unset_pid=$!
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 &
+          env_pid=$!
           a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
-            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null | ${guestApps.coreutils}/bin/tr -d "\r\n" | ${guestApps.gnused}/bin/sed "s/^[[:space:]]*//;s/[[:space:]]*$//")"
+            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
+          a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
+          a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 &
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 &
+          wait "$unset_pid" "$env_pid" 2>/dev/null || true
           if [ -n "$a11y_addr" ]; then
-            ${guestApps.systemd}/bin/systemctl --user set-environment "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
             ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
           fi
+          wait 2>/dev/null || true
         ' -- "$kms_mode" "''${set_env_args[@]}" || true
 
       if [[ "$kms_mode" == "1" ]]; then
