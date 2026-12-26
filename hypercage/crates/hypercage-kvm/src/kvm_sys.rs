@@ -259,16 +259,33 @@ pub struct PollFd {
     pub revents: i16,
 }
 
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RawFlock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<RawFlock>() == 32);
+};
+
 pub const POLLIN: i16 = 0x0001;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLERR: i16 = 0x0008;
 pub const WNOHANG: i32 = 1;
+pub const F_DUPFD_CLOEXEC: i32 = 1030;
 pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
 
 extern "C" {
     pub fn open(path: *const i8, flags: i32, ...) -> i32;
     pub fn close(fd: i32) -> i32;
+    pub fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    pub fn flock(fd: i32, operation: i32) -> i32;
     pub fn ioctl(fd: i32, request: u64, ...) -> i32;
     pub fn mmap(
         addr: *mut u8,

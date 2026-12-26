@@ -287,6 +287,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
             elf_bytes: Vec::new(),
             argv: guest_cmd,
             envp,
+            timeout: None,
         };
         return match DaemonClient::run(&sock, &req) {
             Ok(resp) => {

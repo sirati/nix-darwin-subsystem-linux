@@ -3,11 +3,14 @@
 //! Eliminates both cold KVM VM creation latency AND the ~18 ms Linux KVM
 //! `kvm_destroy_vm()` / `synchronize_srcu()` teardown stall on one-shot CLI
 //! invocations by:
-//! 1. Keeping pre-warmed `WarmVm` instances ready in a pool (`WarmVmPool`).
-//! 2. Sending responses back to the CLI client BEFORE resetting/reaping the VM.
-//! 3. Performing any `KvmVm` destruction asynchronously on a dedicated `VmReaper`
-//!    background thread.
+//! 1. Keeping pre-warmed `WarmVm` instances ready in a bounded pool (`WarmVmPool`).
+//! 2. Handling client connections concurrently with RAII pool-slot guards and socket
+//!    timeouts so stalled or abruptly disconnected clients never leak slots or FDs.
+//! 3. Sending responses back to the CLI client BEFORE resetting/reaping the VM.
+//! 4. Performing any `KvmVm` destruction asynchronously on a dedicated `VmReaper`
+//!    background thread, and draining all workers + reaper cleanly on shutdown.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -23,6 +26,7 @@ use crate::{SandboxConfig, SandboxError, WarmVm};
 
 const FRAME_MAGIC: [u8; 4] = *b"HCD1";
 const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuration for the local `hypercaged` warm-VM daemon.
 #[derive(Debug, Clone)]
@@ -56,8 +60,8 @@ pub fn default_daemon_socket_path() -> PathBuf {
 /// Asynchronous background reaper thread that absorbs `kvm_destroy_vm()` /
 /// `synchronize_srcu()` teardown latency off the hot request path.
 pub struct VmReaper {
-    tx: Option<mpsc::Sender<WarmVm>>,
-    handle: Option<JoinHandle<()>>,
+    tx: Mutex<Option<mpsc::Sender<WarmVm>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Default for VmReaper {
@@ -78,41 +82,138 @@ impl VmReaper {
             })
             .ok();
         Self {
-            tx: Some(tx),
-            handle,
+            tx: Mutex::new(Some(tx)),
+            handle: Mutex::new(handle),
         }
     }
 
     /// Hand a discarded `WarmVm` to the background reaper thread without blocking.
     pub fn reap(&self, vm: WarmVm) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.send(vm);
+        let guard = self.tx.lock().unwrap();
+        if let Some(ref tx) = *guard {
+            if let Err(mpsc::SendError(unsent)) = tx.send(vm) {
+                drop(guard);
+                drop(unsent);
+            }
+        } else {
+            drop(guard);
+            drop(vm);
+        }
+    }
+
+    /// Close the reaper channel and wait until every queued `WarmVm` has been destroyed.
+    pub fn drain_and_join(&self) {
+        self.tx.lock().unwrap().take();
+        if let Some(h) = self.handle.lock().unwrap().take() {
+            let _ = h.join();
         }
     }
 }
 
 impl Drop for VmReaper {
     fn drop(&mut self) {
-        self.tx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        self.drain_and_join();
+    }
+}
+
+struct PoolState {
+    vms: Vec<WarmVm>,
+    in_flight: usize,
+    shutdown: bool,
+}
+
+struct PoolInner {
+    state: Mutex<PoolState>,
+    cvar: Condvar,
+    target_size: usize,
+    default_ram_size: u64,
+    reaper: Arc<VmReaper>,
+}
+
+/// RAII lease for a `WarmVm` acquired from `WarmVmPool`.
+/// Guarantees the pool slot is ALWAYS returned or replenished even on errors,
+/// timeouts, abrupt client disconnects, or panics.
+pub struct PooledVm {
+    vm: Option<WarmVm>,
+    inner: Arc<PoolInner>,
+    ram_size: u64,
+    counted_slot: bool,
+    tainted: bool,
+}
+
+impl PooledVm {
+    pub fn as_mut(&mut self) -> &mut WarmVm {
+        self.vm.as_mut().expect("PooledVm already taken")
+    }
+
+    pub fn take_vm(&mut self) -> WarmVm {
+        self.vm.take().expect("PooledVm already taken")
+    }
+
+    pub fn put_back(&mut self, vm: WarmVm) {
+        self.vm = Some(vm);
+    }
+
+    pub fn mark_tainted(&mut self) {
+        self.tainted = true;
+    }
+}
+
+impl Drop for PooledVm {
+    fn drop(&mut self) {
+        let maybe_vm = self.vm.take();
+        if !self.counted_slot {
+            if let Some(vm) = maybe_vm {
+                self.inner.reaper.reap(vm);
+            }
+            return;
+        }
+
+        let Some(mut vm) = maybe_vm else {
+            // Confined worker lost the VM (e.g., panic): release the slot count so
+            // replenisher/waiters immediately replace it.
+            let mut st = self.inner.state.lock().unwrap();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            self.inner.cvar.notify_all();
+            return;
+        };
+
+        let shutting_down = self.inner.state.lock().unwrap().shutdown;
+        if self.tainted || shutting_down || self.ram_size != self.inner.default_ram_size {
+            self.inner.reaper.reap(vm);
+            let mut st = self.inner.state.lock().unwrap();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            self.inner.cvar.notify_all();
+            return;
+        }
+
+        // Reset in place off the client's critical path (after response was already flushed).
+        if vm.reset_now().is_err() {
+            self.inner.reaper.reap(vm);
+            let mut st = self.inner.state.lock().unwrap();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            self.inner.cvar.notify_all();
+            return;
+        }
+
+        let mut st = self.inner.state.lock().unwrap();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if !st.shutdown && st.vms.len() < self.inner.target_size {
+            st.vms.push(vm);
+            self.inner.cvar.notify_one();
+        } else {
+            drop(st);
+            self.inner.reaper.reap(vm);
+            self.inner.cvar.notify_all();
         }
     }
 }
 
-struct PoolInner {
-    vms: Mutex<Vec<WarmVm>>,
-    cvar: Condvar,
-    target_size: usize,
-    default_ram_size: u64,
-    shutdown: AtomicBool,
-}
-
-/// Pool of pre-warmed `WarmVm` instances with background replenishment and async reaping.
+/// Pool of pre-warmed `WarmVm` instances with bounded concurrency, background
+/// replenishment, and async reaping.
 pub struct WarmVmPool {
     inner: Arc<PoolInner>,
-    reaper: Arc<VmReaper>,
-    replenisher: Option<JoinHandle<()>>,
+    replenisher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WarmVmPool {
@@ -122,33 +223,41 @@ impl WarmVmPool {
         for _ in 0..target {
             initial.push(WarmVm::new(default_ram_size, None)?);
         }
+        let reaper = Arc::new(VmReaper::new());
         let inner = Arc::new(PoolInner {
-            vms: Mutex::new(initial),
+            state: Mutex::new(PoolState {
+                vms: initial,
+                in_flight: 0,
+                shutdown: false,
+            }),
             cvar: Condvar::new(),
             target_size: target,
             default_ram_size,
-            shutdown: AtomicBool::new(false),
+            reaper,
         });
-        let reaper = Arc::new(VmReaper::new());
         let bg = Arc::clone(&inner);
         let replenisher = thread::Builder::new()
             .name("hypercaged-pool".to_string())
             .spawn(move || loop {
                 let need_one = {
-                    let mut guard = bg.vms.lock().unwrap();
-                    while !bg.shutdown.load(Ordering::Acquire) && guard.len() >= bg.target_size {
-                        guard = bg.cvar.wait(guard).unwrap();
+                    let mut st = bg.state.lock().unwrap();
+                    while !st.shutdown && st.vms.len() + st.in_flight >= bg.target_size {
+                        st = bg.cvar.wait(st).unwrap();
                     }
-                    if bg.shutdown.load(Ordering::Acquire) {
+                    if st.shutdown {
                         break;
                     }
-                    guard.len() < bg.target_size
+                    st.vms.len() + st.in_flight < bg.target_size
                 };
                 if need_one {
                     if let Ok(vm) = WarmVm::new(bg.default_ram_size, None) {
-                        let mut guard = bg.vms.lock().unwrap();
-                        if !bg.shutdown.load(Ordering::Acquire) && guard.len() < bg.target_size {
-                            guard.push(vm);
+                        let mut st = bg.state.lock().unwrap();
+                        if !st.shutdown && st.vms.len() + st.in_flight < bg.target_size {
+                            st.vms.push(vm);
+                            bg.cvar.notify_one();
+                        } else {
+                            drop(st);
+                            bg.reaper.reap(vm);
                         }
                     } else {
                         thread::sleep(Duration::from_millis(5));
@@ -158,17 +267,75 @@ impl WarmVmPool {
             .ok();
         Ok(Self {
             inner,
-            reaper,
-            replenisher,
+            replenisher: Mutex::new(replenisher),
         })
+    }
+
+    /// Acquire a pre-warmed `WarmVm` lease. For `default_ram_size`, waits on the
+    /// bounded pool so concurrent bursts reuse pre-warmed slots instead of
+    /// thrashing cold KVM VMs.
+    pub fn acquire_lease(&self, ram_size: u64) -> Result<PooledVm, SandboxError> {
+        if ram_size != self.inner.default_ram_size {
+            let vm = WarmVm::new(ram_size, None)?;
+            return Ok(PooledVm {
+                vm: Some(vm),
+                inner: Arc::clone(&self.inner),
+                ram_size,
+                counted_slot: false,
+                tainted: false,
+            });
+        }
+
+        let mut st = self.inner.state.lock().unwrap();
+        loop {
+            if st.shutdown {
+                return Err(SandboxError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "hypercaged pool is shutting down",
+                )));
+            }
+            if let Some(vm) = st.vms.pop() {
+                st.in_flight += 1;
+                return Ok(PooledVm {
+                    vm: Some(vm),
+                    inner: Arc::clone(&self.inner),
+                    ram_size,
+                    counted_slot: true,
+                    tainted: false,
+                });
+            }
+            if st.in_flight < self.inner.target_size {
+                // Slot available (e.g., previous VM was reaped); reserve slot and build replacement.
+                st.in_flight += 1;
+                drop(st);
+                match WarmVm::new(ram_size, None) {
+                    Ok(vm) => {
+                        return Ok(PooledVm {
+                            vm: Some(vm),
+                            inner: Arc::clone(&self.inner),
+                            ram_size,
+                            counted_slot: true,
+                            tainted: false,
+                        });
+                    }
+                    Err(e) => {
+                        let mut st = self.inner.state.lock().unwrap();
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        self.inner.cvar.notify_all();
+                        return Err(e);
+                    }
+                }
+            }
+            st = self.inner.cvar.wait(st).unwrap();
+        }
     }
 
     /// Acquire a pre-warmed `WarmVm` matching `ram_size` in sub-microsecond time if available.
     pub fn acquire(&self, ram_size: u64) -> Result<WarmVm, SandboxError> {
         if ram_size == self.inner.default_ram_size {
             let popped = {
-                let mut guard = self.inner.vms.lock().unwrap();
-                guard.pop()
+                let mut st = self.inner.state.lock().unwrap();
+                st.vms.pop()
             };
             if let Some(vm) = popped {
                 self.inner.cvar.notify_one();
@@ -181,43 +348,62 @@ impl WarmVmPool {
     /// Return a `WarmVm` to the pool (resetting it in place off the client's critical path),
     /// or hand it to the async `VmReaper` if the pool is already full or `ram_size` differs.
     pub fn release(&self, mut vm: WarmVm, ram_size: u64) {
-        if ram_size != self.inner.default_ram_size || self.inner.shutdown.load(Ordering::Acquire) {
-            self.reaper.reap(vm);
+        if ram_size != self.inner.default_ram_size || self.inner.state.lock().unwrap().shutdown {
+            self.inner.reaper.reap(vm);
             return;
         }
         if vm.reset_now().is_err() {
-            self.reaper.reap(vm);
+            self.inner.reaper.reap(vm);
             return;
         }
-        let mut guard = self.inner.vms.lock().unwrap();
-        if guard.len() < self.inner.target_size && !self.inner.shutdown.load(Ordering::Acquire) {
-            guard.push(vm);
+        let mut st = self.inner.state.lock().unwrap();
+        if st.vms.len() < self.inner.target_size && !st.shutdown {
+            st.vms.push(vm);
+            self.inner.cvar.notify_one();
         } else {
-            drop(guard);
-            self.reaper.reap(vm);
+            drop(st);
+            self.inner.reaper.reap(vm);
         }
     }
 
     /// Number of currently ready pre-warmed VMs in the pool.
     pub fn available(&self) -> usize {
-        self.inner.vms.lock().unwrap().len()
+        self.inner.state.lock().unwrap().vms.len()
+    }
+
+    /// Number of currently checked-out pool slots.
+    pub fn in_flight(&self) -> usize {
+        self.inner.state.lock().unwrap().in_flight
+    }
+
+    /// Configured target pool size.
+    pub fn capacity(&self) -> usize {
+        self.inner.target_size
+    }
+
+    fn shutdown_and_drain(&self) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.shutdown = true;
+        }
+        self.inner.cvar.notify_all();
+        if let Some(h) = self.replenisher.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        let leftover: Vec<WarmVm> = {
+            let mut st = self.inner.state.lock().unwrap();
+            std::mem::take(&mut st.vms)
+        };
+        for vm in leftover {
+            self.inner.reaper.reap(vm);
+        }
+        self.inner.reaper.drain_and_join();
     }
 }
 
 impl Drop for WarmVmPool {
     fn drop(&mut self) {
-        self.inner.shutdown.store(true, Ordering::Release);
-        self.inner.cvar.notify_all();
-        if let Some(h) = self.replenisher.take() {
-            let _ = h.join();
-        }
-        let leftover: Vec<WarmVm> = {
-            let mut guard = self.inner.vms.lock().unwrap();
-            std::mem::take(&mut *guard)
-        };
-        for vm in leftover {
-            self.reaper.reap(vm);
-        }
+        self.shutdown_and_drain();
     }
 }
 
@@ -243,6 +429,7 @@ pub struct DaemonRunRequest {
     pub elf_bytes: Vec<u8>,
     pub argv: Vec<String>,
     pub envp: Vec<String>,
+    pub timeout: Option<Duration>,
 }
 
 /// Response returned from `hypercaged` to the CLI client.
@@ -257,22 +444,85 @@ pub struct DaemonRunResponse {
     pub stderr: Vec<u8>,
 }
 
+struct WorkerQueue {
+    streams: Mutex<VecDeque<UnixStream>>,
+    cvar: Condvar,
+    shutdown: AtomicBool,
+}
+
+impl WorkerQueue {
+    fn new() -> Self {
+        Self {
+            streams: Mutex::new(VecDeque::new()),
+            cvar: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, stream: UnixStream) {
+        let mut q = self.streams.lock().unwrap();
+        q.push_back(stream);
+        self.cvar.notify_one();
+    }
+
+    fn pop(&self) -> Option<UnixStream> {
+        let mut q = self.streams.lock().unwrap();
+        loop {
+            if let Some(s) = q.pop_front() {
+                return Some(s);
+            }
+            if self.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            q = self.cvar.wait(q).unwrap();
+        }
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _q = self.streams.lock().unwrap();
+        self.cvar.notify_all();
+    }
+}
+
 /// Running background `hypercaged` Unix-socket daemon handle.
 pub struct HyperCageDaemon {
     socket_path: PathBuf,
+    pool: Arc<WarmVmPool>,
     shutdown: Arc<AtomicBool>,
+    worker_queue: Arc<WorkerQueue>,
+    workers: Vec<JoinHandle<()>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl HyperCageDaemon {
     /// Start a background `hypercaged` daemon listening on `config.socket_path`
-    /// with a pre-warmed `WarmVmPool` and async `VmReaper`.
+    /// with a pre-warmed `WarmVmPool`, pre-spawned concurrent worker threads
+    /// (zero per-request `pthread_create` latency), and async `VmReaper`.
     pub fn start(config: DaemonConfig) -> Result<Self, SandboxError> {
         let _ = std::fs::remove_file(&config.socket_path);
         let listener = UnixListener::bind(&config.socket_path)?;
         let pool = Arc::new(WarmVmPool::new(config.pool_size, config.default_ram_size)?);
         let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_queue = Arc::new(WorkerQueue::new());
+
+        let worker_count = (config.pool_size.max(1) * 2).clamp(4, 16);
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let q = Arc::clone(&worker_queue);
+            let p = Arc::clone(&pool);
+            let handle = thread::Builder::new()
+                .name(format!("hypercaged-w{idx}"))
+                .spawn(move || {
+                    while let Some(stream) = q.pop() {
+                        handle_client_connection(stream, &p);
+                    }
+                })?;
+            workers.push(handle);
+        }
+
         let shutdown_bg = Arc::clone(&shutdown);
+        let queue_bg = Arc::clone(&worker_queue);
         let sock_bg = config.socket_path.clone();
 
         let accept_thread = thread::Builder::new()
@@ -289,16 +539,20 @@ impl HyperCageDaemon {
                         continue;
                     };
                     if shutdown_bg.load(Ordering::Acquire) {
+                        drop(stream);
                         break;
                     }
-                    handle_client_connection(stream, &pool);
+                    queue_bg.push(stream);
                 }
                 let _ = std::fs::remove_file(&sock_bg);
             })?;
 
         Ok(Self {
             socket_path: config.socket_path,
+            pool,
             shutdown,
+            worker_queue,
+            workers,
             accept_thread: Some(accept_thread),
         })
     }
@@ -308,20 +562,46 @@ impl HyperCageDaemon {
         let _ = std::fs::remove_file(&config.socket_path);
         let listener = UnixListener::bind(&config.socket_path)?;
         let pool = Arc::new(WarmVmPool::new(config.pool_size, config.default_ram_size)?);
+        let worker_queue = Arc::new(WorkerQueue::new());
+        let worker_count = (config.pool_size.max(1) * 2).clamp(4, 16);
+        for idx in 0..worker_count {
+            let q = Arc::clone(&worker_queue);
+            let p = Arc::clone(&pool);
+            let _ = thread::Builder::new()
+                .name(format!("hypercaged-w{idx}"))
+                .spawn(move || {
+                    while let Some(stream) = q.pop() {
+                        handle_client_connection(stream, &p);
+                    }
+                });
+        }
         eprintln!(
-            "[hypercaged] listening on {} (pool_size={}, ram_mb={})",
+            "[hypercaged] listening on {} (pool_size={}, workers={}, ram_mb={})",
             config.socket_path.display(),
             config.pool_size,
+            worker_count,
             config.default_ram_size / (1024 * 1024)
         );
         for stream in listener.incoming().flatten() {
-            handle_client_connection(stream, &pool);
+            worker_queue.push(stream);
         }
         Ok(())
     }
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn pool_available(&self) -> usize {
+        self.pool.available()
+    }
+
+    pub fn pool_in_flight(&self) -> usize {
+        self.pool.in_flight()
+    }
+
+    pub fn pool_capacity(&self) -> usize {
+        self.pool.capacity()
     }
 }
 
@@ -333,6 +613,13 @@ impl Drop for HyperCageDaemon {
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
+        // Signal worker queue shutdown and join every pre-spawned worker cleanly.
+        self.worker_queue.shutdown();
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+        // Drain replenisher + async reaper so all KVM FDs are closed before Drop returns.
+        self.pool.shutdown_and_drain();
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
@@ -341,7 +628,10 @@ impl Drop for HyperCageDaemon {
 pub struct DaemonClient;
 
 impl DaemonClient {
-    pub fn run(socket_path: &Path, req: &DaemonRunRequest) -> Result<DaemonRunResponse, SandboxError> {
+    pub fn run(
+        socket_path: &Path,
+        req: &DaemonRunRequest,
+    ) -> Result<DaemonRunResponse, SandboxError> {
         let mut stream = UnixStream::connect(socket_path)?;
         let payload = encode_request(req);
         write_frame(&mut stream, &payload)?;
@@ -353,6 +643,9 @@ impl DaemonClient {
 }
 
 fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
+    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+
     let Ok(req_bytes) = read_frame(&mut stream) else {
         return;
     };
@@ -404,14 +697,15 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
     cfg.ram_size = req.ram_size;
     cfg.stdio = StdioMode::Capture;
     cfg.exe_path = Some(req.exe_path);
+    cfg.timeout = req.timeout;
 
-    let mut warm_vm = Some(match pool.acquire(cfg.ram_size) {
+    let mut leased_vm = match pool.acquire_lease(cfg.ram_size) {
         Ok(v) => v,
         Err(e) => {
             let _ = write_frame(&mut stream, &encode_err_response(&e.to_string()));
             return;
         }
-    });
+    };
 
     // Execute directly on the warm VM. If outer host seccomp/Landlock was requested,
     // run on an isolated worker thread so irrevocable Linux per-thread LSM/seccomp
@@ -420,7 +714,7 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
         let argv = req.argv;
         let envp = req.envp;
         let cfg_clone = cfg.clone();
-        let mut moved_vm = warm_vm.take().unwrap();
+        let mut moved_vm = leased_vm.take_vm();
         let (tx, rx) = mpsc::channel();
         let spawn_res = thread::Builder::new()
             .name("hypercaged-confined-exec".to_string())
@@ -437,17 +731,22 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
             });
         match spawn_res {
             Ok(h) => {
-                let (returned_vm, res) = rx.recv().unwrap_or_else(|_| {
-                    panic!("confined daemon worker channel closed unexpectedly")
-                });
+                let recv_res = rx.recv();
                 let _ = h.join();
-                warm_vm = Some(returned_vm);
-                res
+                match recv_res {
+                    Ok((returned_vm, res)) => {
+                        leased_vm.put_back(returned_vm);
+                        res
+                    }
+                    Err(_) => Err(SandboxError::Io(io::Error::other(
+                        "confined daemon worker exited unexpectedly",
+                    ))),
+                }
             }
             Err(e) => Err(SandboxError::Io(e)),
         }
     } else {
-        warm_vm.as_mut().unwrap().run_elf(
+        leased_vm.as_mut().run_elf(
             &elf_bytes,
             &req.argv,
             &req.envp,
@@ -455,6 +754,10 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
             NoopPrivilegeRatchet::default(),
         )
     };
+
+    if matches!(run_result, Err(SandboxError::TimedOut | SandboxError::Kvm(_))) {
+        leased_vm.mark_tainted();
+    }
 
     let resp_frame = match run_result {
         Ok(report) => {
@@ -473,17 +776,13 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
     };
 
     // CRITICAL FOR <1 ms ONE-SHOT LATENCY:
-    // Flush the response and close the client stream BEFORE resetting or reaping `warm_vm`!
+    // Flush the response and close the client stream BEFORE resetting or reaping `leased_vm`!
     let _ = write_frame(&mut stream, &resp_frame);
     let _ = stream.flush();
     drop(stream);
 
-    // Reset and return to pool (or reap asynchronously off-thread).
-    if let Some(vm) = warm_vm {
-        let pool_clone = Arc::clone(pool);
-        let ram_size = cfg.ram_size;
-        pool_clone.release(vm, ram_size);
-    }
+    // RAII drop resets and returns `leased_vm` to pool (or reaps asynchronously + replenishes).
+    drop(leased_vm);
 }
 
 // ============================================================================
@@ -630,6 +929,9 @@ fn encode_request(req: &DaemonRunRequest) -> Vec<u8> {
     if req.drop_caps {
         flags |= 1 << 9;
     }
+    if req.timeout.is_some() {
+        flags |= 1 << 10;
+    }
     push_u32(&mut out, flags);
     push_u64(&mut out, req.ram_size);
     push_str(&mut out, &req.root_dir.to_string_lossy());
@@ -651,6 +953,9 @@ fn encode_request(req: &DaemonRunRequest) -> Vec<u8> {
     push_str_vec(&mut out, &req.argv);
     push_str_vec(&mut out, &req.envp);
     push_bytes(&mut out, &req.elf_bytes);
+    if let Some(t) = req.timeout {
+        push_u64(&mut out, t.as_nanos().min(u64::MAX as u128) as u64);
+    }
     out
 }
 
@@ -680,6 +985,11 @@ fn decode_request(buf: &[u8]) -> Result<DaemonRunRequest, String> {
     let argv = c.read_str_vec()?;
     let envp = c.read_str_vec()?;
     let elf_bytes = c.read_bytes()?;
+    let timeout = if (flags & (1 << 10)) != 0 {
+        Some(Duration::from_nanos(c.read_u64()?))
+    } else {
+        None
+    };
     Ok(DaemonRunRequest {
         root_dir,
         transparent_root: (flags & (1 << 0)) != 0,
@@ -700,6 +1010,7 @@ fn decode_request(buf: &[u8]) -> Result<DaemonRunRequest, String> {
         elf_bytes,
         argv,
         envp,
+        timeout,
     })
 }
 

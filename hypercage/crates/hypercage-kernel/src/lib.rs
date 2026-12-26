@@ -38,7 +38,7 @@ use hypercage_abi::syscall::{
     SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_WAIT4, SYS_WAITID, SYS_WRITE,
     SYS_WRITEV,
 };
-use hypercage_abi::GuestMemory;
+use hypercage_abi::{GuestMemory, HostFileLockBackend};
 
 pub use caps::{parse_dbus_unix_path, CapabilityPolicy, PortalClass};
 pub use fuse_dev::{FuseCharDevice, FuseDeviceFactory, IoUringInstance};
@@ -99,6 +99,8 @@ pub struct KernelConfig {
     pub fuse_broker: Option<Arc<FuseBroker>>,
     /// Virtual network namespace + userspace socket router + monotonic firewall policy.
     pub virt_net: Option<VirtNetContext>,
+    /// Optional host OS advisory file-lock backend (`fcntl`/`flock`) for cross-process locking.
+    pub host_lock_backend: Option<Arc<dyn HostFileLockBackend>>,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -151,6 +153,7 @@ impl KernelConfig {
             custom_devices: Vec::new(),
             fuse_broker: None,
             virt_net: None,
+            host_lock_backend: None,
         }
     }
 
@@ -180,6 +183,7 @@ impl KernelConfig {
             custom_devices: Vec::new(),
             fuse_broker: None,
             virt_net: None,
+            host_lock_backend: None,
         }
     }
 }
@@ -306,6 +310,10 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub robust_list_head: u64,
     pub umask: u32,
     pub sigmask: u64,
+    /// Temporary delivery sigmask active for one return-to-userspace signal check
+    /// (used by `pselect6`/`ppoll`/`epoll_pwait` when interrupted by a signal that
+    /// was temporarily unblocked by the syscall's `sigmask` argument).
+    pub(crate) temp_sigmask_override: Option<u64>,
     /// Per-thread alternate signal stack `(ss_sp, ss_size, ss_flags)`.
     pub sigaltstack: (u64, u64, u32),
     pub rlimits: [LinuxRlimit; RLIM_NLIMITS],
@@ -313,6 +321,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub start_instant: Instant,
     /// Host `CLOCK_MONOTONIC` duration captured at `start_instant` (synchronized with vDSO `vvar`).
     pub mono_base: Duration,
+    /// Optional wall-clock execution deadline for timeout enforcement.
+    pub execution_deadline: Option<Instant>,
     rng_state: u64,
 }
 
@@ -361,6 +371,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         if let Some(ref net_ctx) = config.virt_net {
             fs.set_virt_net(net_ctx.clone());
         }
+        if let Some(ref lock_backend) = config.host_lock_backend {
+            fs.set_host_lock_backend(Arc::clone(lock_backend));
+        }
         for (path, factory) in &config.custom_devices {
             fs.register_char_device(path.clone(), Arc::clone(factory));
         }
@@ -404,11 +417,13 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             robust_list_head: 0,
             umask: 0o022,
             sigmask: 0,
+            temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: default_rlimits(),
             next_child_pid,
             start_instant: Instant::now(),
             mono_base: Duration::ZERO,
+            execution_deadline: None,
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
         })
     }
@@ -446,13 +461,20 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             robust_list_head: 0,
             umask: self.umask,
             sigmask: self.sigmask,
+            temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: self.rlimits,
             next_child_pid: Arc::clone(&self.next_child_pid),
             start_instant: self.start_instant,
             mono_base: self.mono_base,
+            execution_deadline: self.execution_deadline,
             rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.execution_deadline
+            .is_some_and(|dl| Instant::now() >= dl)
     }
 
     /// Perform Linux thread-exit cleanup: zero `*clear_child_tid`, wake 1 futex waiter on
@@ -502,10 +524,13 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         };
         let mut interrupted = *syscall_regs;
         interrupted.rax = syscall_ret as u64;
+        let saved_sigmask = self.sigmask;
+        let delivery_sigmask = self.temp_sigmask_override.take().unwrap_or(saved_sigmask);
         let delivery = self.signals.try_deliver(
             mem,
             self.tid,
-            self.sigmask,
+            delivery_sigmask,
+            saved_sigmask,
             &interrupted,
             self.vdso_rt_sigreturn_addr,
             restartable,
@@ -561,6 +586,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.config.argv = argv;
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
+        self.temp_sigmask_override = None;
         self.signals.reset_for_exec();
     }
 
@@ -574,6 +600,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.futex = Arc::new(FutexTable::new());
         self.exit_group_code = Arc::new(AtomicI32::new(-1));
         self.fs.reset_after_fork();
+        self.temp_sigmask_override = None;
         self.signals = Arc::new(self.signals.fork_child(self.tid, self.fs.event_bus()));
         if req.clear_child_tid {
             self.clear_child_tid = req.child_tid_ptr;
@@ -641,6 +668,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
     /// root, read-only binds, and any explicitly granted host portal paths before
     /// starting the guest.
     pub fn apply_initial_host_jail(&mut self) -> Result<(), i32> {
+        // Pre-allocate anonymous stdio capture files before Landlock blocks `/tmp`
+        // so `StdioMode::Capture` continues working across `fork()` even under `--ro-root`.
+        self.fs.prepare_capture_for_fork();
         let mut rules = Vec::new();
         let root_access = if self.config.root_writable {
             LANDLOCK_ACCESS_FS_ALL_READ

@@ -73,7 +73,9 @@ impl WritebackBuffer {
         if src.is_empty() {
             return;
         }
-        let new_end = offset.saturating_add(src.len() as u64);
+        let Some(new_end) = offset.checked_add(src.len() as u64) else {
+            return;
+        };
 
         let mut merged_start = offset;
         let mut merged_end = new_end;
@@ -109,7 +111,12 @@ impl WritebackBuffer {
             return;
         };
 
-        let merged_len = (merged_end - merged_start) as usize;
+        let Some(merged_len_u64) = merged_end.checked_sub(merged_start) else {
+            return;
+        };
+        let Ok(merged_len) = usize::try_from(merged_len_u64) else {
+            return;
+        };
         let mut merged_data = vec![0u8; merged_len];
 
         // Copy existing overlapping/adjacent extents first.
@@ -133,11 +140,14 @@ impl WritebackBuffer {
     /// Check if `[offset, offset + len)` is completely covered by a single dirty extent;
     /// if so, return a copy of those bytes directly.
     fn read_full(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
-        let req_end = offset.saturating_add(len as u64);
+        let req_end = offset.checked_add(len as u64)?;
         for ext in &self.extents {
             if ext.offset <= offset && ext.end() >= req_end {
                 let rel = (offset - ext.offset) as usize;
-                return Some(ext.data[rel..rel + len].to_vec());
+                let end = rel.checked_add(len)?;
+                if end <= ext.data.len() {
+                    return Some(ext.data[rel..end].to_vec());
+                }
             }
         }
         None
@@ -155,10 +165,12 @@ impl WritebackBuffer {
                 let dst_end = (ov_end - offset) as usize;
                 let src_start = (ov_start - ext.offset) as usize;
                 let src_end = (ov_end - ext.offset) as usize;
-                if dst.len() < dst_end {
-                    dst.resize(dst_end, 0);
+                if src_end <= ext.data.len() && dst_end <= max_len {
+                    if dst.len() < dst_end {
+                        dst.resize(dst_end, 0);
+                    }
+                    dst[dst_start..dst_end].copy_from_slice(&ext.data[src_start..src_end]);
                 }
-                dst[dst_start..dst_end].copy_from_slice(&ext.data[src_start..src_end]);
             }
         }
     }

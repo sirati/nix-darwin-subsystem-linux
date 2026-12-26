@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hypercage_abi::errno::{self, EACCES, EEXIST, EFAULT, EINVAL, ENOMEM};
@@ -23,18 +24,102 @@ fn page_up(v: u64) -> Option<u64> {
     v.checked_add(PAGE_SIZE - 1).map(|x| x & !(PAGE_SIZE - 1))
 }
 
+fn flush_vma_region<M: GuestMemory>(
+    mem: &M,
+    vma_start: u64,
+    r: &mut VmaRegion,
+    ov_start: u64,
+    ov_end: u64,
+) {
+    let Some(ref mut sb) = r.shared_backing else {
+        return;
+    };
+    if !sb.writable || !r.perms.write || ov_end <= ov_start {
+        return;
+    }
+    let rel_start = ov_start - vma_start;
+    if rel_start >= sb.mapped_len {
+        return;
+    }
+    let max_bytes = (ov_end - ov_start).min(sb.mapped_len - rel_start) as usize;
+    if max_bytes == 0 {
+        return;
+    }
+    let mut buf = vec![0u8; max_bytes];
+    if mem.read_bytes(ov_start, &mut buf).is_err() {
+        return;
+    }
+    let total_len = sb.mapped_len as usize;
+    if sb.last_synced.len() != total_len {
+        sb.last_synced.resize(total_len, 0);
+    }
+    let rel = rel_start as usize;
+    let mut i = 0usize;
+    while i < max_bytes {
+        if buf[i] != sb.last_synced[rel + i] {
+            let run_start = i;
+            while i < max_bytes && buf[i] != sb.last_synced[rel + i] {
+                i += 1;
+            }
+            if sb
+                .file
+                .write_all_at(&buf[run_start..i], sb.file_offset + rel_start + run_start as u64)
+                .is_ok()
+            {
+                sb.last_synced[rel + run_start..rel + i].copy_from_slice(&buf[run_start..i]);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedFileBacking {
     pub file: Arc<File>,
+    pub host_path: PathBuf,
     pub file_offset: u64,
     pub mapped_len: u64,
+    pub writable: bool,
+    /// Last bytes synced with the host file, allowing byte-exact diff-flush and
+    /// diff-refresh so concurrent non-overlapping updates (e.g. SQLite WAL `-shm`)
+    /// never clobber sibling fields in the same page.
+    pub last_synced: Vec<u8>,
+}
+
+impl SharedFileBacking {
+    fn subslice(&self, delta: u64, max_len: u64) -> Option<Self> {
+        if delta >= self.mapped_len {
+            return None;
+        }
+        let new_len = (self.mapped_len - delta).min(max_len);
+        let d = delta as usize;
+        let end = d.saturating_add(new_len as usize);
+        let synced = if d < self.last_synced.len() {
+            let mut v = self.last_synced[d..end.min(self.last_synced.len())].to_vec();
+            v.resize(new_len as usize, 0);
+            v
+        } else {
+            vec![0u8; new_len as usize]
+        };
+        Some(Self {
+            file: Arc::clone(&self.file),
+            host_path: self.host_path.clone(),
+            file_offset: self.file_offset.saturating_add(delta),
+            mapped_len: new_len,
+            writable: self.writable,
+            last_synced: synced,
+        })
+    }
 }
 
 impl std::fmt::Debug for SharedFileBacking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedFileBacking")
+            .field("host_path", &self.host_path)
             .field("file_offset", &self.file_offset)
             .field("mapped_len", &self.mapped_len)
+            .field("writable", &self.writable)
             .finish()
     }
 }
@@ -368,7 +453,7 @@ impl MemoryManager {
         0
     }
 
-    pub fn msync<M: GuestMemory>(&self, mem: &M, addr: u64, len: u64) -> i64 {
+    pub fn msync<M: GuestMemory>(&mut self, mem: &M, addr: u64, len: u64) -> i64 {
         if (addr & 0xFFF) != 0 {
             return errno::neg(EINVAL);
         }
@@ -382,17 +467,86 @@ impl MemoryManager {
         0
     }
 
-    pub fn flush_all_shared<M: GuestMemory>(&self, mem: &M) {
-        for (&start, r) in &self.vmas {
+    pub fn has_shared_mappings(&self) -> bool {
+        self.vmas.values().any(|r| r.shared_backing.is_some())
+    }
+
+    pub fn flush_all_shared<M: GuestMemory>(&mut self, mem: &M) {
+        for (&start, r) in &mut self.vmas {
             if r.shared_backing.is_some() {
-                self.flush_vma_region(mem, start, r, start, start.saturating_add(r.len));
+                let end = start.saturating_add(r.len);
+                flush_vma_region(mem, start, r, start, end);
             }
         }
     }
 
-    fn flush_shared_range<M: GuestMemory>(&self, mem: &M, start: u64, len: u64) {
+    pub fn flush_shared_for_path<M: GuestMemory>(&mut self, mem: &M, host_path: &Path) {
+        for (&start, r) in &mut self.vmas {
+            if r.shared_backing
+                .as_ref()
+                .is_some_and(|sb| sb.writable && sb.host_path == host_path)
+            {
+                let end = start.saturating_add(r.len);
+                flush_vma_region(mem, start, r, start, end);
+            }
+        }
+    }
+
+    pub fn refresh_shared_for_path<M: GuestMemory>(&mut self, mem: &mut M, host_path: &Path) {
+        for (&start, r) in &mut self.vmas {
+            let Some(ref mut sb) = r.shared_backing else {
+                continue;
+            };
+            if sb.host_path != host_path || sb.mapped_len == 0 {
+                continue;
+            }
+            let len = sb.mapped_len as usize;
+            let mut disk_buf = vec![0u8; len];
+            let mut read_total = 0usize;
+            while read_total < len {
+                match sb
+                    .file
+                    .read_at(&mut disk_buf[read_total..], sb.file_offset + read_total as u64)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => read_total += n,
+                }
+            }
+            let mut guest_buf = vec![0u8; len];
+            if mem.read_bytes(start, &mut guest_buf).is_err() {
+                continue;
+            }
+            if sb.last_synced.len() != len {
+                sb.last_synced.resize(len, 0);
+            }
+            let mut i = 0usize;
+            while i < len {
+                if disk_buf[i] != sb.last_synced[i]
+                    && (!sb.writable || guest_buf[i] == sb.last_synced[i])
+                {
+                    let run_start = i;
+                    while i < len
+                        && disk_buf[i] != sb.last_synced[i]
+                        && (!sb.writable || guest_buf[i] == sb.last_synced[i])
+                    {
+                        guest_buf[i] = disk_buf[i];
+                        sb.last_synced[i] = disk_buf[i];
+                        i += 1;
+                    }
+                    let _ = mem.write_bytes(
+                        start + run_start as u64,
+                        &guest_buf[run_start..i],
+                    );
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn flush_shared_range<M: GuestMemory>(&mut self, mem: &M, start: u64, len: u64) {
         let end = start.saturating_add(len);
-        for (&s, r) in &self.vmas {
+        for (&s, r) in &mut self.vmas {
             if r.shared_backing.is_none() {
                 continue;
             }
@@ -400,35 +554,7 @@ impl MemoryManager {
             if e <= start || s >= end {
                 continue;
             }
-            self.flush_vma_region(mem, s, r, start.max(s), end.min(e));
-        }
-    }
-
-    fn flush_vma_region<M: GuestMemory>(
-        &self,
-        mem: &M,
-        vma_start: u64,
-        r: &VmaRegion,
-        ov_start: u64,
-        ov_end: u64,
-    ) {
-        let Some(ref sb) = r.shared_backing else {
-            return;
-        };
-        if !r.perms.write || ov_end <= ov_start {
-            return;
-        }
-        let rel_start = ov_start - vma_start;
-        if rel_start >= sb.mapped_len {
-            return;
-        }
-        let max_bytes = (ov_end - ov_start).min(sb.mapped_len - rel_start) as usize;
-        if max_bytes == 0 {
-            return;
-        }
-        let mut buf = vec![0u8; max_bytes];
-        if mem.read_bytes(ov_start, &mut buf).is_ok() {
-            let _ = sb.file.write_all_at(&buf, sb.file_offset + rel_start);
+            flush_vma_region(mem, s, r, start.max(s), end.min(e));
         }
     }
 
@@ -877,11 +1003,7 @@ impl MemoryManager {
             self.vmas.remove(&s);
             if s < start {
                 let prefix_len = start - s;
-                let prefix_backing = r.shared_backing.as_ref().map(|sb| SharedFileBacking {
-                    file: Arc::clone(&sb.file),
-                    file_offset: sb.file_offset,
-                    mapped_len: sb.mapped_len.min(prefix_len),
-                });
+                let prefix_backing = r.shared_backing.as_ref().and_then(|sb| sb.subslice(0, prefix_len));
                 self.vmas.insert(
                     s,
                     VmaRegion {
@@ -896,17 +1018,10 @@ impl MemoryManager {
             }
             if e > end {
                 let delta = end - s;
-                let suffix_backing = r.shared_backing.as_ref().and_then(|sb| {
-                    if delta < sb.mapped_len {
-                        Some(SharedFileBacking {
-                            file: Arc::clone(&sb.file),
-                            file_offset: sb.file_offset.saturating_add(delta),
-                            mapped_len: sb.mapped_len - delta,
-                        })
-                    } else {
-                        None
-                    }
-                });
+                let suffix_backing = r
+                    .shared_backing
+                    .as_ref()
+                    .and_then(|sb| sb.subslice(delta, u64::MAX));
                 self.vmas.insert(
                     end,
                     VmaRegion {
@@ -945,11 +1060,7 @@ impl MemoryManager {
             self.vmas.remove(&s);
             if s < start {
                 let prefix_len = start - s;
-                let prefix_backing = r.shared_backing.as_ref().map(|sb| SharedFileBacking {
-                    file: Arc::clone(&sb.file),
-                    file_offset: sb.file_offset,
-                    mapped_len: sb.mapped_len.min(prefix_len),
-                });
+                let prefix_backing = r.shared_backing.as_ref().and_then(|sb| sb.subslice(0, prefix_len));
                 self.vmas.insert(
                     s,
                     VmaRegion {
@@ -966,17 +1077,10 @@ impl MemoryManager {
             let mid_end = e.min(end);
             let mid_delta = mid_start - s;
             let mid_len = mid_end - mid_start;
-            let mid_backing = r.shared_backing.as_ref().and_then(|sb| {
-                if mid_delta < sb.mapped_len {
-                    Some(SharedFileBacking {
-                        file: Arc::clone(&sb.file),
-                        file_offset: sb.file_offset.saturating_add(mid_delta),
-                        mapped_len: (sb.mapped_len - mid_delta).min(mid_len),
-                    })
-                } else {
-                    None
-                }
-            });
+            let mid_backing = r
+                .shared_backing
+                .as_ref()
+                .and_then(|sb| sb.subslice(mid_delta, mid_len));
             self.vmas.insert(
                 mid_start,
                 VmaRegion {
@@ -990,17 +1094,10 @@ impl MemoryManager {
             );
             if e > end {
                 let delta = end - s;
-                let suffix_backing = r.shared_backing.as_ref().and_then(|sb| {
-                    if delta < sb.mapped_len {
-                        Some(SharedFileBacking {
-                            file: Arc::clone(&sb.file),
-                            file_offset: sb.file_offset.saturating_add(delta),
-                            mapped_len: sb.mapped_len - delta,
-                        })
-                    } else {
-                        None
-                    }
-                });
+                let suffix_backing = r
+                    .shared_backing
+                    .as_ref()
+                    .and_then(|sb| sb.subslice(delta, u64::MAX));
                 self.vmas.insert(
                     end,
                     VmaRegion {
@@ -1111,6 +1208,24 @@ impl SharedMemoryManager {
 
     pub fn flush_all_shared<M: GuestMemory>(&self, mem: &M) {
         self.inner.lock().unwrap().flush_all_shared(mem);
+    }
+
+    pub fn has_shared_mappings(&self) -> bool {
+        self.inner.lock().unwrap().has_shared_mappings()
+    }
+
+    pub fn flush_shared_for_path<M: GuestMemory>(&self, mem: &M, host_path: &Path) {
+        self.inner
+            .lock()
+            .unwrap()
+            .flush_shared_for_path(mem, host_path);
+    }
+
+    pub fn refresh_shared_for_path<M: GuestMemory>(&self, mem: &mut M, host_path: &Path) {
+        self.inner
+            .lock()
+            .unwrap()
+            .refresh_shared_for_path(mem, host_path);
     }
 
     pub fn mremap<M: GuestMemory>(

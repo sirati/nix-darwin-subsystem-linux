@@ -6,11 +6,15 @@
 //! `synchronize_srcu()` completes asynchronously without stalling `wait4`).
 
 use std::io::Write;
+use std::os::unix::io::AsRawFd;
+
+use hypercage_abi::syscall::{F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLKW};
+use hypercage_abi::{HostFileLockBackend, LinuxFlock};
 
 use crate::kvm_sys::{
-    _exit, clock_gettime, close, fork, last_errno, pipe2, poll, read, waitpid, write,
-    CLOCK_MONOTONIC, CLOCK_REALTIME, O_CLOEXEC, POLLERR, POLLHUP, POLLIN, PollFd, RawTimespec,
-    WNOHANG,
+    _exit, clock_gettime, close, fcntl, flock, fork, last_errno, pipe2, poll, read, waitpid, write,
+    PollFd, RawFlock, RawTimespec, CLOCK_MONOTONIC, CLOCK_REALTIME, O_CLOEXEC, POLLERR, POLLHUP,
+    POLLIN, WNOHANG,
 };
 
 /// Read end of a parent-child exit-notification pipe.
@@ -283,4 +287,71 @@ pub fn host_clock_realtime() -> (i64, i64) {
         clock_gettime(CLOCK_REALTIME, &mut ts as *mut RawTimespec);
     }
     (ts.tv_sec, ts.tv_nsec)
+}
+
+/// Real Linux host advisory file-locking backend delegating POSIX byte-range
+/// locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_OFD_*`) and `flock(2)` directly
+/// to the host kernel inode lock table so forked HyperCage processes synchronize
+/// cleanly (e.g. concurrent multi-process SQLite WAL).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxHostFileLockBackend;
+
+impl HostFileLockBackend for LinuxHostFileLockBackend {
+    fn fcntl_lock(
+        &self,
+        file: &std::fs::File,
+        cmd: u64,
+        req: LinuxFlock,
+    ) -> Result<Option<LinuxFlock>, i32> {
+        let fd = file.as_raw_fd();
+        let is_ofd = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+        let is_get = matches!(cmd, F_GETLK | F_OFD_GETLK);
+        let is_wait = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
+        let mut raw = RawFlock {
+            l_type: req.l_type,
+            l_whence: req.l_whence,
+            l_start: req.l_start,
+            l_len: req.l_len,
+            l_pid: if is_ofd { 0 } else { req.l_pid },
+        };
+        loop {
+            // SAFETY: `fd` is a valid open host file descriptor owned by `file`,
+            // and `raw` matches Linux x86_64 `struct flock` (32 bytes).
+            let rc = unsafe { fcntl(fd, cmd as i32, &mut raw as *mut RawFlock) };
+            if rc == 0 {
+                return if is_get {
+                    Ok(Some(LinuxFlock {
+                        l_type: raw.l_type,
+                        l_whence: raw.l_whence,
+                        l_start: raw.l_start,
+                        l_len: raw.l_len,
+                        l_pid: raw.l_pid,
+                    }))
+                } else {
+                    Ok(None)
+                };
+            }
+            let err = last_errno();
+            if is_wait && err == hypercage_abi::errno::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn flock(&self, file: &std::fs::File, operation: u32) -> Result<(), i32> {
+        let fd = file.as_raw_fd();
+        loop {
+            // SAFETY: `fd` is a valid open host file descriptor owned by `file`.
+            let rc = unsafe { flock(fd, operation as i32) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = last_errno();
+            if err == hypercage_abi::errno::EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+    }
 }

@@ -90,6 +90,7 @@ impl From<MemoryError> for HvfError {
 /// Shared guest physical RAM backing an HVF VM (or in-memory platform-neutral test VM).
 pub struct SharedHvfRam {
     buf: Box<[AtomicU8]>,
+    rmw_lock: Mutex<()>,
 }
 
 impl SharedHvfRam {
@@ -98,6 +99,7 @@ impl SharedHvfRam {
         v.resize_with(len, || AtomicU8::new(0));
         Self {
             buf: v.into_boxed_slice(),
+            rmw_lock: Mutex::new(()),
         }
     }
 
@@ -180,6 +182,7 @@ impl SharedGuestMemory for SharedHvfRam {
         val: u32,
         order: Ordering,
     ) -> Result<u32, MemoryError> {
+        let _guard = self.rmw_lock.lock().unwrap();
         let old = self.atomic_load_u32(addr, order)?;
         self.atomic_store_u32(addr, old | val, order)?;
         Ok(old)
@@ -191,6 +194,7 @@ impl SharedGuestMemory for SharedHvfRam {
         val: u32,
         order: Ordering,
     ) -> Result<u32, MemoryError> {
+        let _guard = self.rmw_lock.lock().unwrap();
         let old = self.atomic_load_u32(addr, order)?;
         self.atomic_store_u32(addr, old & val, order)?;
         Ok(old)
@@ -366,16 +370,16 @@ impl HvfVm {
         #[cfg(target_os = "macos")]
         {
             use crate::hvf_sys::{
-                hv_vcpu_config_create, hv_vcpu_create, hv_vcpu_destroy, hv_vcpu_set_sys_reg,
-                HvSysReg, HvVcpuExit, HvVcpuId, HV_SUCCESS,
+                hv_vcpu_create, hv_vcpu_destroy, hv_vcpu_set_sys_reg, HvSysReg, HvVcpuExit,
+                HvVcpuId, HV_SUCCESS,
             };
 
             let mut raw_vcpu: HvVcpuId = 0;
             let mut exit_ptr: *mut HvVcpuExit = core::ptr::null_mut();
-            // SAFETY: `hv_vcpu_config_create` returns a valid vCPU config object; `hv_vcpu_create`
-            // populates `raw_vcpu` and `exit_ptr`.
-            let cfg = unsafe { hv_vcpu_config_create() };
-            let rc = unsafe { hv_vcpu_create(&mut raw_vcpu, &mut exit_ptr, cfg) };
+            // SAFETY: Passing `NULL` uses Apple HVF's default vCPU config without leaking
+            // an OS object from `hv_vcpu_config_create()`; `hv_vcpu_create` populates
+            // `raw_vcpu` and `exit_ptr`.
+            let rc = unsafe { hv_vcpu_create(&mut raw_vcpu, &mut exit_ptr, core::ptr::null_mut()) };
             if rc != HV_SUCCESS {
                 return Err(HvfError::HvfCallFailed {
                     op: "hv_vcpu_create",
@@ -1072,5 +1076,207 @@ mod tests {
         mem.read_bytes(0x0040_1000, &mut s1).unwrap();
         assert_eq!(&s0, b"SEG0DATA", "first segment must not be zeroed by second segment!");
         assert_eq!(&s1, b"SEG1DATA");
+    }
+
+    #[test]
+    fn aarch64_phase5_to_8_syscall_table_coverage() {
+        use hypercage_abi::syscall::*;
+        let expected: &[(u64, u64)] = &[
+            (437, SYS_OPENAT2),
+            (452, SYS_FCHMODAT2),
+            (216, SYS_MREMAP),
+            (227, SYS_MSYNC),
+            (233, SYS_MADVISE),
+            (288, SYS_PKEY_MPROTECT),
+            (289, SYS_PKEY_ALLOC),
+            (290, SYS_PKEY_FREE),
+            (132, SYS_SIGALTSTACK),
+            (120, SYS_SCHED_GETSCHEDULER),
+            (121, SYS_SCHED_GETPARAM),
+            (123, SYS_SCHED_GETAFFINITY),
+            (125, SYS_SCHED_GET_PRIORITY_MAX),
+            (126, SYS_SCHED_GET_PRIORITY_MIN),
+            (285, SYS_COPY_FILE_RANGE),
+            (286, SYS_PREADV2),
+            (287, SYS_PWRITEV2),
+            (32, SYS_FLOCK),
+            (276, SYS_RENAMEAT2),
+            (95, SYS_WAITID),
+            (50, SYS_FCHDIR),
+            (88, SYS_UTIMENSAT),
+            (211, SYS_SENDMSG),
+            (212, SYS_RECVMSG),
+            (204, SYS_GETSOCKNAME),
+            (205, SYS_GETPEERNAME),
+            (208, SYS_SETSOCKOPT),
+            (209, SYS_GETSOCKOPT),
+            (45, SYS_TRUNCATE),
+            (75, SYS_VMSPLICE),
+            (76, SYS_SPLICE),
+            (77, SYS_TEE),
+            (163, SYS_GETRLIMIT),
+            (164, SYS_SETRLIMIT),
+            (281, SYS_EXECVEAT),
+            (442, SYS_MOUNT_SETATTR),
+            (117, SYS_PTRACE),
+            (280, SYS_BPF),
+            (282, SYS_USERFAULTFD),
+        ];
+        for &(arm_nr, x86_nr) in expected {
+            assert_eq!(
+                aarch64_to_x86_64(arm_nr),
+                Some(x86_nr),
+                "AArch64 syscall {arm_nr} must map to canonical x86_64 {x86_nr}"
+            );
+            let mut regs = Aarch64Regs::default();
+            regs.x[8] = arm_nr;
+            let canon = translate_aarch64_syscall(&regs).unwrap();
+            assert_eq!(canon.syscall_nr(), x86_nr);
+        }
+    }
+
+    #[test]
+    fn aarch64_esr_abort_decoding_wx_flip_and_rt_sigframe_roundtrip() {
+        use crate::exception::{
+            classify_el0_fault, restore_aarch64_rt_sigframe, setup_aarch64_rt_sigframe,
+            Aarch64FaultAction, BUS_ADRALN, EC_BRK64, EC_IABT_LOW, EC_UNKNOWN, ILL_ILLOPC,
+            TRAP_BRKPT,
+        };
+        use hypercage_abi::syscall::{
+            SEGV_ACCERR, SEGV_MAPERR, SIGBUS, SIGILL, SIGSEGV, SIGTRAP,
+        };
+
+        let ps = Granule::Size16KiB.page_size();
+        let fault_va = USER_MIN_ADDR + ps + 0x123;
+        let fault_page = fault_va & !(ps - 1);
+
+        // 1. EL0 Data Abort translation fault (EC=0x24, DFSC=0x07, WnR=1) -> SIGSEGV SEGV_MAPERR.
+        let esr_dabt_trans = DecodedEsr::decode((u64::from(EC_DABT_LOW) << 26) | (1 << 25) | (1 << 6) | 0x07);
+        assert!(esr_dabt_trans.is_data_abort_el0());
+        assert!(esr_dabt_trans.is_write_abort());
+        assert!(esr_dabt_trans.is_translation_fault());
+        assert_eq!(
+            classify_el0_fault(esr_dabt_trans, fault_va, 0x40_0000, ps, false),
+            Aarch64FaultAction::DeliverSignal {
+                signum: SIGSEGV,
+                si_code: SEGV_MAPERR,
+                si_addr: fault_va,
+            }
+        );
+
+        // 2. EL0 Instruction Abort permission fault (EC=0x20, IFSC=0x0F) on W^X JIT VMA -> flip to USER_RX.
+        let esr_iabt_perm = DecodedEsr::decode((u64::from(EC_IABT_LOW) << 26) | (1 << 25) | 0x0F);
+        assert!(esr_iabt_perm.is_inst_abort_el0());
+        assert!(esr_iabt_perm.is_permission_fault());
+        assert_eq!(
+            classify_el0_fault(esr_iabt_perm, fault_va, fault_va, ps, true),
+            Aarch64FaultAction::WxFlipPage {
+                page_va: fault_page,
+                target_perms: PagePerms::USER_RX,
+            }
+        );
+        // Same fault outside a JIT VMA -> SIGSEGV SEGV_ACCERR.
+        assert_eq!(
+            classify_el0_fault(esr_iabt_perm, fault_va, fault_va, ps, false),
+            Aarch64FaultAction::DeliverSignal {
+                signum: SIGSEGV,
+                si_code: SEGV_ACCERR,
+                si_addr: fault_va,
+            }
+        );
+
+        // 3. EL0 Data Abort write permission fault on W^X JIT VMA -> flip back to USER_RW,
+        //    proving Apple Silicon 16 KiB PTEs never become W+X simultaneously!
+        let esr_dabt_perm = DecodedEsr::decode((u64::from(EC_DABT_LOW) << 26) | (1 << 25) | (1 << 6) | 0x0F);
+        assert_eq!(
+            classify_el0_fault(esr_dabt_perm, fault_va, 0x40_0004, ps, true),
+            Aarch64FaultAction::WxFlipPage {
+                page_va: fault_page,
+                target_perms: PagePerms::USER_RW,
+            }
+        );
+        let mut mem = TestAarch64Mem::new(8 * 1024 * 1024, Granule::Size16KiB);
+        mem.map_pages(fault_page, ps, PagePerms::USER_RW).unwrap();
+        assert_eq!(mem.pt.lookup_page(&mem.ram, fault_page), Some(PagePerms::USER_RW));
+        mem.map_pages(fault_page, ps, PagePerms::USER_RX).unwrap();
+        assert_eq!(mem.pt.lookup_page(&mem.ram, fault_page), Some(PagePerms::USER_RX));
+        mem.map_pages(fault_page, ps, PagePerms::USER_RW).unwrap();
+        assert_eq!(mem.pt.lookup_page(&mem.ram, fault_page), Some(PagePerms::USER_RW));
+
+        // 4. Alignment fault -> SIGBUS, BRK64 -> SIGTRAP, EC_UNKNOWN -> SIGILL.
+        let esr_align = DecodedEsr::decode((u64::from(EC_DABT_LOW) << 26) | 0x21);
+        assert_eq!(
+            classify_el0_fault(esr_align, fault_va, 0x40_0008, ps, false),
+            Aarch64FaultAction::DeliverSignal {
+                signum: SIGBUS,
+                si_code: BUS_ADRALN,
+                si_addr: fault_va,
+            }
+        );
+        let esr_brk = DecodedEsr::decode(u64::from(EC_BRK64) << 26);
+        assert_eq!(
+            classify_el0_fault(esr_brk, 0, 0x40_000C, ps, false),
+            Aarch64FaultAction::DeliverSignal {
+                signum: SIGTRAP,
+                si_code: TRAP_BRKPT,
+                si_addr: 0x40_000C,
+            }
+        );
+        let esr_unk = DecodedEsr::decode(u64::from(EC_UNKNOWN) << 26);
+        assert_eq!(
+            classify_el0_fault(esr_unk, 0, 0x40_0010, ps, false),
+            Aarch64FaultAction::DeliverSignal {
+                signum: SIGILL,
+                si_code: ILL_ILLOPC,
+                si_addr: 0x40_0010,
+            }
+        );
+
+        // 5. Full AArch64 `rt_sigframe` delivery on altstack + `rt_sigreturn` round-trip.
+        let alt_base = USER_MIN_ADDR + 4 * ps;
+        mem.map_pages(alt_base, ps, PagePerms::USER_RW).unwrap();
+        let mut orig = Aarch64Regs::default();
+        for i in 0..31 {
+            orig.x[i] = 0x1000 + i as u64;
+        }
+        orig.sp = USER_MIN_ADDR + 3 * ps;
+        orig.pc = 0x0040_0120;
+        orig.pstate = 0x6000_0000; // NZCV flags, EL0t
+        orig.tpidr_el0 = 0xDEAD_BEEF_0000;
+
+        let (frame, handler_regs) = setup_aarch64_rt_sigframe(
+            &mut mem,
+            &orig,
+            SIGSEGV,
+            SEGV_ACCERR,
+            Some(fault_va),
+            0x0000_0000_0000_0200,
+            0x0040_8000,
+            0x0040_9000,
+            Some((alt_base, ps, 0)),
+        )
+        .unwrap();
+
+        assert_eq!(frame.frame_sp % 16, 0, "AArch64 SP must stay 16-byte aligned");
+        assert!(frame.frame_sp >= alt_base && frame.frame_sp < alt_base + ps);
+        assert_eq!(handler_regs.x[0], u64::from(SIGSEGV));
+        assert_eq!(handler_regs.x[1], frame.siginfo_addr);
+        assert_eq!(handler_regs.x[2], frame.ucontext_addr);
+        assert_eq!(handler_regs.x[30], 0x0040_9000);
+        assert_eq!(handler_regs.pc, 0x0040_8000);
+        assert_eq!(handler_regs.sp, frame.frame_sp);
+
+        // Verify `siginfo_t` si_signo, si_code, and si_addr (FAR_EL1) on guest stack.
+        let mut si_raw = [0u8; 24];
+        mem.read_bytes(frame.siginfo_addr, &mut si_raw).unwrap();
+        assert_eq!(i32::from_le_bytes(si_raw[0..4].try_into().unwrap()), SIGSEGV as i32);
+        assert_eq!(i32::from_le_bytes(si_raw[8..12].try_into().unwrap()), SEGV_ACCERR);
+        assert_eq!(u64::from_le_bytes(si_raw[16..24].try_into().unwrap()), fault_va);
+
+        // Restore via `rt_sigreturn` and verify exact register + sigmask roundtrip.
+        let (restored, restored_mask) =
+            restore_aarch64_rt_sigframe(&mem, frame.frame_sp, orig.tpidr_el0).unwrap();
+        assert_eq!(restored, orig);
+        assert_eq!(restored_mask, 0x0000_0000_0000_0200);
     }
 }

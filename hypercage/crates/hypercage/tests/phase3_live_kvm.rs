@@ -1264,6 +1264,7 @@ fn test_live_kvm_daemon_oneshot_sub_millisecond_benchmark() {
         elf_bytes: Vec::new(),
         argv: vec!["/fast.elf".to_string()],
         envp: Vec::new(),
+        timeout: None,
     };
 
     // Warmup 1 request to populate host page cache & socket path.

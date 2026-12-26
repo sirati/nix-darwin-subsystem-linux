@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use hypercage_abi::elf::{ElfError, ParsedElf, PF_R, PF_W, PF_X};
 use hypercage_abi::hypervisor::Aarch64Regs;
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms};
-use hypercage_abi::structs::GuestRegs;
+use hypercage_abi::structs::{GuestRegs, LinuxSigInfo};
+use hypercage_abi::syscall::{
+    SEGV_ACCERR, SEGV_MAPERR, SIGBUS, SIGILL, SIGSEGV, SIGTRAP, SS_DISABLE,
+};
 
 /// Exception Class (`ESR[31:26]`) values defined by the ARMv8-A Architecture Reference Manual.
 pub const EC_UNKNOWN: u8 = 0x00;
@@ -78,6 +81,354 @@ impl DecodedEsr {
             _ => "Unknown AArch64 Exception",
         }
     }
+
+    /// Data/Instruction Fault Status Code (`DFSC`/`IFSC` = `ISS[5:0]`).
+    #[inline]
+    pub const fn fsc(&self) -> u8 {
+        (self.iss & 0x3F) as u8
+    }
+
+    /// True if `EC` is an EL0 Instruction Abort (`EC = 0x20`).
+    #[inline]
+    pub const fn is_inst_abort_el0(&self) -> bool {
+        self.ec == EC_IABT_LOW
+    }
+
+    /// True if `EC` is an EL0 Data Abort (`EC = 0x24`).
+    #[inline]
+    pub const fn is_data_abort_el0(&self) -> bool {
+        self.ec == EC_DABT_LOW
+    }
+
+    /// True if Data Abort was caused by a write (`WnR = ISS[6]`).
+    #[inline]
+    pub const fn is_write_abort(&self) -> bool {
+        matches!(self.ec, EC_DABT_LOW | EC_DABT_CUR) && (self.iss & (1 << 6)) != 0
+    }
+
+    /// True if `FAR_EL1` is NOT valid (`FnV = ISS[10]`).
+    #[inline]
+    pub const fn far_not_valid(&self) -> bool {
+        (self.iss & (1 << 10)) != 0
+    }
+
+    /// True if `DFSC`/`IFSC` indicates a Stage-1 translation fault (levels 0..3: `0b000100..=0b000111`).
+    #[inline]
+    pub const fn is_translation_fault(&self) -> bool {
+        let f = self.fsc();
+        f >= 0x04 && f <= 0x07
+    }
+
+    /// True if `DFSC`/`IFSC` indicates a Stage-1 permission fault (levels 0..3: `0b001100..=0b001111`).
+    #[inline]
+    pub const fn is_permission_fault(&self) -> bool {
+        let f = self.fsc();
+        f >= 0x0C && f <= 0x0F
+    }
+
+    /// True if `DFSC` indicates an alignment fault (`0b100001`).
+    #[inline]
+    pub const fn is_alignment_fault(&self) -> bool {
+        self.fsc() == 0x21
+    }
+}
+
+/// Linux `BUS_ADRALN` `si_code` for alignment faults.
+pub const BUS_ADRALN: i32 = 1;
+/// Linux `ILL_ILLOPC` `si_code` for illegal opcode traps.
+pub const ILL_ILLOPC: i32 = 1;
+/// Linux `TRAP_BRKPT` `si_code` for `BRK` traps.
+pub const TRAP_BRKPT: i32 = 1;
+
+/// Action decided by the HVF VMM for an EL0 synchronous exception (`ESR_EL1` + `FAR_EL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aarch64FaultAction {
+    /// Flip the faulting page inside an opt-in Hardware W^X JIT VMA to `target_perms`
+    /// (`USER_RX` on Instruction Abort, `USER_RW` on Data Abort) without ever mapping W+X.
+    WxFlipPage { page_va: u64, target_perms: PagePerms },
+    /// Deliver a synchronous POSIX signal (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGTRAP`) to EL0.
+    DeliverSignal {
+        signum: u32,
+        si_code: i32,
+        si_addr: u64,
+    },
+}
+
+/// Decode an EL0 synchronous abort/trap (`ESR_EL1`, `FAR_EL1`, `ELR_EL1`) into either
+/// an Apple Silicon Hardware W^X page flip or a Linux POSIX signal delivery descriptor.
+pub const fn classify_el0_fault(
+    esr: DecodedEsr,
+    far_el1: u64,
+    elr_el1: u64,
+    page_size: u64,
+    in_wx_jit_vma: bool,
+) -> Aarch64FaultAction {
+    let fault_addr = if esr.far_not_valid() { elr_el1 } else { far_el1 };
+    let page_va = fault_addr & !(page_size - 1);
+
+    if in_wx_jit_vma && (esr.is_translation_fault() || esr.is_permission_fault()) {
+        if esr.is_inst_abort_el0() {
+            return Aarch64FaultAction::WxFlipPage {
+                page_va,
+                target_perms: PagePerms::USER_RX,
+            };
+        }
+        if esr.is_data_abort_el0() {
+            return Aarch64FaultAction::WxFlipPage {
+                page_va,
+                target_perms: PagePerms::USER_RW,
+            };
+        }
+    }
+
+    match esr.ec {
+        EC_IABT_LOW | EC_DABT_LOW => {
+            if esr.is_alignment_fault() {
+                Aarch64FaultAction::DeliverSignal {
+                    signum: SIGBUS,
+                    si_code: BUS_ADRALN,
+                    si_addr: fault_addr,
+                }
+            } else {
+                let si_code = if esr.is_permission_fault() {
+                    SEGV_ACCERR
+                } else {
+                    SEGV_MAPERR
+                };
+                Aarch64FaultAction::DeliverSignal {
+                    signum: SIGSEGV,
+                    si_code,
+                    si_addr: fault_addr,
+                }
+            }
+        }
+        EC_PC_ALIGN | EC_SP_ALIGN => Aarch64FaultAction::DeliverSignal {
+            signum: SIGBUS,
+            si_code: BUS_ADRALN,
+            si_addr: elr_el1,
+        },
+        EC_BRK64 => Aarch64FaultAction::DeliverSignal {
+            signum: SIGTRAP,
+            si_code: TRAP_BRKPT,
+            si_addr: elr_el1,
+        },
+        _ => Aarch64FaultAction::DeliverSignal {
+            signum: SIGILL,
+            si_code: ILL_ILLOPC,
+            si_addr: elr_el1,
+        },
+    }
+}
+
+/// Linux AArch64 `struct sigcontext` (`arch/arm64/include/uapi/asm/sigcontext.h`).
+///
+/// Layout (288-byte fixed prefix + 16-byte terminator record in `__reserved`):
+/// - `0..8`: `fault_address` (`FAR_EL1`)
+/// - `8..256`: `regs[0..31]` (`X0..X30`)
+/// - `256..264`: `sp` (`SP_EL0`)
+/// - `264..272`: `pc` (`ELR_EL1`)
+/// - `272..280`: `pstate` (`SPSR_EL1`)
+/// - `280..288`: 8-byte alignment padding before 16-byte-aligned `__reserved`
+/// - `288..304`: `_aarch64_ctx` end record (`magic = 0`, `size = 0`)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Aarch64Sigcontext {
+    pub fault_address: u64,
+    pub regs: Aarch64Regs,
+}
+
+impl Aarch64Sigcontext {
+    pub const FIXED_SIZE: usize = 304;
+
+    pub fn to_bytes(&self) -> [u8; Self::FIXED_SIZE] {
+        let mut out = [0u8; Self::FIXED_SIZE];
+        out[0..8].copy_from_slice(&self.fault_address.to_le_bytes());
+        for (i, &val) in self.regs.x.iter().enumerate() {
+            let off = 8 + i * 8;
+            out[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        out[256..264].copy_from_slice(&self.regs.sp.to_le_bytes());
+        out[264..272].copy_from_slice(&self.regs.pc.to_le_bytes());
+        out[272..280].copy_from_slice(&self.regs.pstate.to_le_bytes());
+        // 280..288 padding; 288..304 end-of-context terminator (magic=0, size=0)
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; Self::FIXED_SIZE]) -> Self {
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let mut x = [0u64; 31];
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = u64_at(8 + i * 8);
+        }
+        Self {
+            fault_address: u64_at(0),
+            regs: Aarch64Regs {
+                x,
+                sp: u64_at(256),
+                pc: u64_at(264),
+                pstate: u64_at(272),
+                tpidr_el0: 0,
+            },
+        }
+    }
+}
+
+/// Linux AArch64 `struct ucontext` (`arch/arm64/include/uapi/asm/ucontext.h`).
+///
+/// Offsets matching glibc / musl / Linux arm64 ABI:
+/// - `0..8`: `uc_flags`
+/// - `8..16`: `uc_link`
+/// - `16..40`: `uc_stack` (`ss_sp`, `ss_flags`, `ss_size`)
+/// - `40..168`: `uc_sigmask` (128-byte `sigset_t`, low 64 bits hold signals 1..64)
+/// - `168..176`: 8-byte alignment pad so `uc_mcontext` starts at offset 176 (16-byte aligned)
+/// - `176..480`: `uc_mcontext` (`Aarch64Sigcontext`)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Aarch64Ucontext {
+    pub uc_flags: u64,
+    pub uc_link: u64,
+    pub ss_sp: u64,
+    pub ss_flags: u32,
+    pub ss_size: u64,
+    pub uc_sigmask: u64,
+    pub mcontext: Aarch64Sigcontext,
+}
+
+impl Aarch64Ucontext {
+    pub const MCONTEXT_OFFSET: usize = 176;
+    pub const SIZE: usize = Self::MCONTEXT_OFFSET + Aarch64Sigcontext::FIXED_SIZE;
+
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.uc_flags.to_le_bytes());
+        out[8..16].copy_from_slice(&self.uc_link.to_le_bytes());
+        out[16..24].copy_from_slice(&self.ss_sp.to_le_bytes());
+        out[24..28].copy_from_slice(&self.ss_flags.to_le_bytes());
+        out[32..40].copy_from_slice(&self.ss_size.to_le_bytes());
+        out[40..48].copy_from_slice(&self.uc_sigmask.to_le_bytes());
+        out[Self::MCONTEXT_OFFSET..Self::SIZE].copy_from_slice(&self.mcontext.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; Self::SIZE]) -> Self {
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let mcontext = Aarch64Sigcontext::from_bytes(
+            b[Self::MCONTEXT_OFFSET..Self::SIZE].try_into().unwrap(),
+        );
+        Self {
+            uc_flags: u64_at(0),
+            uc_link: u64_at(8),
+            ss_sp: u64_at(16),
+            ss_flags: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+            ss_size: u64_at(32),
+            uc_sigmask: u64_at(40),
+            mcontext,
+        }
+    }
+}
+
+/// Linux AArch64 `struct rt_sigframe` laid out on the 16-byte aligned EL0 stack:
+/// `[0..128)` = `siginfo_t`, `[128..608)` = `ucontext_t`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aarch64RtSigframe {
+    pub frame_sp: u64,
+    pub siginfo_addr: u64,
+    pub ucontext_addr: u64,
+}
+
+impl Aarch64RtSigframe {
+    pub const SIZE: usize = LinuxSigInfo::SIZE + Aarch64Ucontext::SIZE;
+}
+
+/// Build an AArch64 Linux `rt_sigframe` on the EL0 user stack (or alternate signal
+/// stack when `SA_ONSTACK` is active) and return `(Aarch64RtSigframe, handler_regs)`
+/// ready to enter EL0 via `enter_user_with_regs`.
+#[allow(clippy::too_many_arguments)]
+pub fn setup_aarch64_rt_sigframe<M: GuestMemory>(
+    mem: &mut M,
+    interrupted: &Aarch64Regs,
+    signum: u32,
+    si_code: i32,
+    si_addr: Option<u64>,
+    old_sigmask: u64,
+    handler_pc: u64,
+    restorer_pc: u64,
+    altstack: Option<(u64, u64, u32)>,
+) -> Result<(Aarch64RtSigframe, Aarch64Regs), MemoryError> {
+    let base_sp = match altstack {
+        Some((ss_sp, ss_size, ss_flags)) if (ss_flags & SS_DISABLE) == 0 && ss_sp != 0 && ss_size >= Aarch64RtSigframe::SIZE as u64 => {
+            ss_sp.saturating_add(ss_size)
+        }
+        _ => interrupted.sp,
+    };
+    let frame_sp = base_sp
+        .checked_sub(Aarch64RtSigframe::SIZE as u64)
+        .ok_or(MemoryError::OutOfBounds {
+            addr: base_sp,
+            len: Aarch64RtSigframe::SIZE,
+        })?
+        & !0xF;
+
+    let siginfo_addr = frame_sp;
+    let ucontext_addr = frame_sp + LinuxSigInfo::SIZE as u64;
+
+    let siginfo = LinuxSigInfo {
+        si_signo: signum as i32,
+        si_errno: 0,
+        si_code,
+        si_pid: 0,
+        si_uid: 0,
+        si_status: 0,
+        si_addr,
+    };
+    let (ss_sp, ss_size, ss_flags) = altstack.unwrap_or((0, 0, SS_DISABLE));
+    let ucontext = Aarch64Ucontext {
+        uc_flags: 0,
+        uc_link: 0,
+        ss_sp,
+        ss_flags,
+        ss_size,
+        uc_sigmask: old_sigmask,
+        mcontext: Aarch64Sigcontext {
+            fault_address: si_addr.unwrap_or(0),
+            regs: *interrupted,
+        },
+    };
+
+    mem.write_bytes(siginfo_addr, &siginfo.to_bytes())?;
+    mem.write_bytes(ucontext_addr, &ucontext.to_bytes())?;
+
+    let mut handler_regs = *interrupted;
+    handler_regs.x[0] = u64::from(signum);
+    handler_regs.x[1] = siginfo_addr;
+    handler_regs.x[2] = ucontext_addr;
+    handler_regs.x[30] = restorer_pc; // LR -> `__kernel_rt_sigreturn` (`mov x8, #139; svc #0`)
+    handler_regs.sp = frame_sp;
+    handler_regs.pc = handler_pc;
+    handler_regs.pstate &= !0x1F; // EL0t
+
+    Ok((
+        Aarch64RtSigframe {
+            frame_sp,
+            siginfo_addr,
+            ucontext_addr,
+        },
+        handler_regs,
+    ))
+}
+
+/// Restore `(Aarch64Regs, old_sigmask)` from an AArch64 `rt_sigframe` on `SYS_RT_SIGRETURN` (`X8 = 139`).
+pub fn restore_aarch64_rt_sigframe<M: GuestMemory>(
+    mem: &M,
+    frame_sp: u64,
+    current_tpidr_el0: u64,
+) -> Result<(Aarch64Regs, u64), MemoryError> {
+    let ucontext_addr = frame_sp + LinuxSigInfo::SIZE as u64;
+    let mut raw = [0u8; Aarch64Ucontext::SIZE];
+    mem.read_bytes(ucontext_addr, &mut raw)?;
+    let uc = Aarch64Ucontext::from_bytes(&raw);
+    let mut restored = uc.mcontext.regs;
+    restored.tpidr_el0 = current_tpidr_el0;
+    restored.pstate &= !0x1F; // Keep EL0t privilege boundary immutable!
+    Ok((restored, uc.uc_sigmask))
 }
 
 /// Build the minimal 2 KiB AArch64 `VBAR_EL1` exception vector table (ZERO guest kernel!).

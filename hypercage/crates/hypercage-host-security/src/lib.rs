@@ -459,8 +459,12 @@ const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
+const OFFSET_ARG0_LO: u32 = 16;
+const OFFSET_ARG0_HI: u32 = 20;
 const OFFSET_ARG1_LO: u32 = 24;
 const OFFSET_ARG2_LO: u32 = 32;
+const OFFSET_ARG4_LO: u32 = 48;
+const OFFSET_ARG4_HI: u32 = 52;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -682,14 +686,26 @@ impl SeccompFilter {
         Self { insns }
     }
 
-    /// Minimal outer VMM allowlist (~33 syscalls) for `--seccomp-vmm` self-hardening.
+    /// Minimal outer VMM allowlist for `--seccomp-vmm` self-hardening.
+    ///
+    /// Permits KVM vCPU execution, peer vCPU thread creation (`clone`/`clone3`),
+    /// anonymous `socketpair(AF_UNIX, ...)` for cross-`fork` guest pipes,
+    /// Landlock-confined `JailedFs` file operations, and child-reaping pipes while
+    /// irrevocably blocking all host networking (`socket`/`connect`/`bind`/etc. and
+    /// non-`AF_UNIX` `socketpair`), host `execve`/`execveat`, `ptrace`, `bpf`,
+    /// `io_uring_setup`, `userfaultfd`, `mount`, `chroot`, and privilege-changing
+    /// syscalls with `EPERM`.
     pub fn vmm_baseline_allowlist() -> Self {
-        Self::allowlist(
+        let mut filter = Self::allowlist(
             &[
                 syscall::SYS_READ as u32,
                 syscall::SYS_WRITE as u32,
+                syscall::SYS_OPEN as u32,
                 syscall::SYS_CLOSE as u32,
+                syscall::SYS_STAT as u32,
                 syscall::SYS_FSTAT as u32,
+                syscall::SYS_LSTAT as u32,
+                syscall::SYS_POLL as u32,
                 syscall::SYS_LSEEK as u32,
                 syscall::SYS_MMAP as u32,
                 syscall::SYS_MPROTECT as u32,
@@ -704,33 +720,174 @@ impl SeccompFilter {
                 syscall::SYS_READV as u32,
                 syscall::SYS_WRITEV as u32,
                 syscall::SYS_SCHED_YIELD as u32,
+                syscall::SYS_MREMAP as u32,
                 syscall::SYS_MADVISE as u32,
+                syscall::SYS_DUP as u32,
+                syscall::SYS_DUP2 as u32,
+                syscall::SYS_NANOSLEEP as u32,
                 syscall::SYS_GETPID as u32,
+                syscall::SYS_CLONE as u32,
                 syscall::SYS_EXIT as u32,
+                syscall::SYS_WAIT4 as u32,
                 syscall::SYS_FCNTL as u32,
+                syscall::SYS_FLOCK as u32,
+                syscall::SYS_FSYNC as u32,
+                syscall::SYS_FDATASYNC as u32,
+                syscall::SYS_TRUNCATE as u32,
+                syscall::SYS_FTRUNCATE as u32,
                 syscall::SYS_GETCWD as u32,
+                syscall::SYS_RENAME as u32,
+                syscall::SYS_MKDIR as u32,
+                syscall::SYS_RMDIR as u32,
+                syscall::SYS_LINK as u32,
+                syscall::SYS_UNLINK as u32,
+                syscall::SYS_SYMLINK as u32,
+                syscall::SYS_READLINK as u32,
+                syscall::SYS_CHMOD as u32,
+                syscall::SYS_FCHMOD as u32,
                 syscall::SYS_CAPGET as u32,
                 syscall::SYS_CAPSET as u32,
                 syscall::SYS_SIGALTSTACK as u32,
+                syscall::SYS_STATFS as u32,
+                syscall::SYS_FSTATFS as u32,
                 syscall::SYS_PRCTL as u32,
                 syscall::SYS_GETTID as u32,
                 syscall::SYS_FUTEX as u32,
+                syscall::SYS_SCHED_GETAFFINITY as u32,
                 syscall::SYS_GETDENTS64 as u32,
                 syscall::SYS_CLOCK_GETTIME as u32,
+                syscall::SYS_CLOCK_NANOSLEEP as u32,
                 syscall::SYS_EXIT_GROUP as u32,
+                syscall::SYS_TGKILL as u32,
                 syscall::SYS_OPENAT as u32,
+                syscall::SYS_MKDIRAT as u32,
                 syscall::SYS_NEWFSTATAT as u32,
-                syscall::SYS_READLINK as u32,
+                syscall::SYS_UNLINKAT as u32,
+                syscall::SYS_RENAMEAT as u32,
+                syscall::SYS_LINKAT as u32,
+                syscall::SYS_SYMLINKAT as u32,
                 syscall::SYS_READLINKAT as u32,
-                syscall::SYS_STATX as u32,
+                syscall::SYS_FCHMODAT as u32,
+                syscall::SYS_PPOLL as u32,
+                syscall::SYS_SET_ROBUST_LIST as u32,
+                syscall::SYS_UTIMENSAT as u32,
+                syscall::SYS_DUP3 as u32,
+                syscall::SYS_PIPE2 as u32,
+                syscall::SYS_PRLIMIT64 as u32,
+                syscall::SYS_RENAMEAT2 as u32,
                 syscall::SYS_SECCOMP as u32,
                 syscall::SYS_GETRANDOM as u32,
+                syscall::SYS_STATX as u32,
+                syscall::SYS_RSEQ as u32,
+                syscall::SYS_CLONE3 as u32,
                 syscall::SYS_LANDLOCK_CREATE_RULESET as u32,
                 syscall::SYS_LANDLOCK_ADD_RULE as u32,
                 syscall::SYS_LANDLOCK_RESTRICT_SELF as u32,
             ],
             EPERM as u16,
-        )
+        );
+        // Replace the trailing default-deny RET with strict checks for:
+        // 1. Anonymous `socketpair(AF_UNIX, ...)` (for cross-fork guest pipes), and
+        // 2. Connected-only `sendto`/`recvfrom` with `addr == NULL` (used by Rust's
+        //    `UnixStream::read`/`write` on those anonymous pairs; unconnected datagram
+        //    sends with a non-NULL destination remain denied with `EPERM`).
+        let deny_ret = filter.insns.pop().unwrap();
+        filter.insns.extend_from_slice(&[
+            // [0] if nr != SYS_SOCKETPAIR -> [6]
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 5,
+                k: syscall::SYS_SOCKETPAIR as u32,
+            },
+            // [1] A = args[0] lo
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG0_LO,
+            },
+            // [2] if A != AF_UNIX (1) -> [13] deny
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 10,
+                k: u32::from(syscall::AF_UNIX),
+            },
+            // [3] A = args[0] hi
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG0_HI,
+            },
+            // [4] if A != 0 -> [13] deny
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 8,
+                k: 0,
+            },
+            // [5] ALLOW
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+            // [6] if nr == SYS_SENDTO -> [8], else -> [7]
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: syscall::SYS_SENDTO as u32,
+            },
+            // [7] if nr == SYS_RECVFROM -> [8], else -> [13] deny
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 5,
+                k: syscall::SYS_RECVFROM as u32,
+            },
+            // [8] A = args[4] lo (dest_addr / src_addr)
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG4_LO,
+            },
+            // [9] if A != 0 -> [13] deny
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 3,
+                k: 0,
+            },
+            // [10] A = args[4] hi
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG4_HI,
+            },
+            // [11] if A != 0 -> [13] deny
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: 0,
+            },
+            // [12] ALLOW
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+            // [13] DENY (EPERM)
+            deny_ret,
+        ]);
+        filter
     }
 
     /// Strict compute + KVM + already-open FD I/O allowlist (no `openat`, `socket`, `execve`).

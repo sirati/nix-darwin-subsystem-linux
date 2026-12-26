@@ -2842,6 +2842,7 @@ pub fn encode_direntplus_record(
 
 /// Decode a packed buffer of `FuseDirent` records into `(FuseDirent, String)` tuples.
 pub fn decode_dirent_records(mut buf: &[u8]) -> FuseResult<Vec<(FuseDirent, String)>> {
+    const MAX_DIRENT_NAMELEN: usize = 4096;
     let mut out = Vec::new();
     while !buf.is_empty() {
         if buf.len() < FuseDirent::SIZE {
@@ -2849,12 +2850,17 @@ pub fn decode_dirent_records(mut buf: &[u8]) -> FuseResult<Vec<(FuseDirent, Stri
         }
         let d = FuseDirent::decode(&buf[..FuseDirent::SIZE])?;
         let namelen = d.namelen as usize;
-        let rec_size = FuseDirent::record_size(namelen);
-        if buf.len() < FuseDirent::SIZE + namelen {
+        if namelen == 0 || namelen > MAX_DIRENT_NAMELEN {
+            return Err(FuseError::InvalidWire("invalid fuse_dirent namelen"));
+        }
+        let name_end = FuseDirent::SIZE
+            .checked_add(namelen)
+            .ok_or(FuseError::InvalidWire("fuse_dirent namelen overflow"))?;
+        if buf.len() < name_end {
             return Err(FuseError::InvalidWire("truncated fuse_dirent name"));
         }
-        let name = String::from_utf8_lossy(&buf[FuseDirent::SIZE..FuseDirent::SIZE + namelen])
-            .into_owned();
+        let rec_size = FuseDirent::record_size(namelen);
+        let name = String::from_utf8_lossy(&buf[FuseDirent::SIZE..name_end]).into_owned();
         out.push((d, name));
         if rec_size >= buf.len() {
             break;
@@ -2866,6 +2872,7 @@ pub fn decode_dirent_records(mut buf: &[u8]) -> FuseResult<Vec<(FuseDirent, Stri
 
 /// Decode a packed buffer of `FuseDirentplus` records into `(FuseDirentplus, String)` tuples.
 pub fn decode_direntplus_records(mut buf: &[u8]) -> FuseResult<Vec<(FuseDirentplus, String)>> {
+    const MAX_DIRENT_NAMELEN: usize = 4096;
     let mut out = Vec::new();
     while !buf.is_empty() {
         if buf.len() < FuseDirentplus::SIZE {
@@ -2873,13 +2880,17 @@ pub fn decode_direntplus_records(mut buf: &[u8]) -> FuseResult<Vec<(FuseDirentpl
         }
         let dp = FuseDirentplus::decode(&buf[..FuseDirentplus::SIZE])?;
         let namelen = dp.dirent.namelen as usize;
-        let rec_size = FuseDirentplus::record_size(namelen);
-        if buf.len() < FuseDirentplus::SIZE + namelen {
+        if namelen == 0 || namelen > MAX_DIRENT_NAMELEN {
+            return Err(FuseError::InvalidWire("invalid fuse_direntplus namelen"));
+        }
+        let name_end = FuseDirentplus::SIZE
+            .checked_add(namelen)
+            .ok_or(FuseError::InvalidWire("fuse_direntplus namelen overflow"))?;
+        if buf.len() < name_end {
             return Err(FuseError::InvalidWire("truncated fuse_direntplus name"));
         }
-        let name =
-            String::from_utf8_lossy(&buf[FuseDirentplus::SIZE..FuseDirentplus::SIZE + namelen])
-                .into_owned();
+        let rec_size = FuseDirentplus::record_size(namelen);
+        let name = String::from_utf8_lossy(&buf[FuseDirentplus::SIZE..name_end]).into_owned();
         out.push((dp, name));
         if rec_size >= buf.len() {
             break;

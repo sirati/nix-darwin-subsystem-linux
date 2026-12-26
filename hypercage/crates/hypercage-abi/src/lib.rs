@@ -23,11 +23,26 @@ pub use ratchet::{
 };
 pub use structs::{
     CapUserData, CapUserHeader, GuestRegs, LandlockPathBeneathAttr, LandlockRulesetAttr,
-    LinuxEpollEvent, LinuxIovec, LinuxItimerspec, LinuxPollFd, LinuxRlimit, LinuxSigAction,
-    LinuxSigInfo, LinuxSignalfdSiginfo, LinuxStat, LinuxStatfs, LinuxTimespec, LinuxUcontextX86_64,
-    LinuxUtsname,
+    LinuxEpollEvent, LinuxFlock, LinuxIovec, LinuxItimerspec, LinuxPollFd, LinuxRlimit,
+    LinuxSigAction, LinuxSigInfo, LinuxSignalfdSiginfo, LinuxStat, LinuxStatfs, LinuxTimespec,
+    LinuxUcontextX86_64, LinuxUtsname,
 };
 pub use vdso::{build_vdso_image, lookup_vdso_symbol, VdsoImage, VvarData};
+
+/// Safe host OS advisory file-locking hook allowing `#![forbid(unsafe_code)]`
+/// `hypercage-kernel` to delegate POSIX byte-range locks (`F_GETLK`/`F_SETLK`/
+/// `F_SETLKW`/`F_OFD_*`) and `flock(2)` to the real host kernel inode lock table
+/// so forked HyperCage processes synchronize cleanly (e.g. multi-process SQLite WAL).
+pub trait HostFileLockBackend: Send + Sync {
+    fn fcntl_lock(
+        &self,
+        file: &std::fs::File,
+        cmd: u64,
+        req: LinuxFlock,
+    ) -> Result<Option<LinuxFlock>, i32>;
+
+    fn flock(&self, file: &std::fs::File, operation: u32) -> Result<(), i32>;
+}
 
 #[cfg(test)]
 mod tests {

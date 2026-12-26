@@ -839,6 +839,16 @@ impl VirtNetNs {
         render_proc_inet4_sockets(entries)
     }
 
+    /// Synthesize `/proc/net/tcp6` from the active IPv6 TCP socket rows in this namespace.
+    pub fn render_proc_net_tcp6(entries: &[ProcSocketEntry]) -> String {
+        render_proc_inet6_sockets(entries)
+    }
+
+    /// Synthesize `/proc/net/udp6` from the active IPv6 UDP socket rows in this namespace.
+    pub fn render_proc_net_udp6(entries: &[ProcSocketEntry]) -> String {
+        render_proc_inet6_sockets(entries)
+    }
+
     /// Read a synthesized `/proc/net/*` or `/sys/class/net/<iface>/*` file.
     pub fn read_proc_or_sys(
         &self,
@@ -903,6 +913,8 @@ impl VirtNetNs {
             "/proc/net/if_inet6" => Ok(self.render_proc_net_if_inet6()),
             "/proc/net/tcp" => Ok(Self::render_proc_net_tcp(tcp_sockets)),
             "/proc/net/udp" => Ok(Self::render_proc_net_udp(udp_sockets)),
+            "/proc/net/tcp6" => Ok(Self::render_proc_net_tcp6(tcp_sockets)),
+            "/proc/net/udp6" => Ok(Self::render_proc_net_udp6(udp_sockets)),
             _ => Err(ENOENT),
         }
     }
@@ -910,6 +922,42 @@ impl VirtNetNs {
 
 fn ipv4_to_proc_hex(addr: Ipv4Addr) -> u32 {
     u32::from_le_bytes(addr.octets())
+}
+
+fn ipv6_to_proc_hex(addr: Ipv6Addr) -> String {
+    let o = addr.octets();
+    let w0 = u32::from_le_bytes([o[0], o[1], o[2], o[3]]);
+    let w1 = u32::from_le_bytes([o[4], o[5], o[6], o[7]]);
+    let w2 = u32::from_le_bytes([o[8], o[9], o[10], o[11]]);
+    let w3 = u32::from_le_bytes([o[12], o[13], o[14], o[15]]);
+    format!("{w0:08X}{w1:08X}{w2:08X}{w3:08X}")
+}
+
+fn render_proc_inet6_sockets(entries: &[ProcSocketEntry]) -> String {
+    let mut out = String::from(
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+    );
+    let mut slot = 0usize;
+    for e in entries {
+        let (SocketAddr::V6(local), SocketAddr::V6(remote)) = (e.local, e.remote) else {
+            continue;
+        };
+        let _ = writeln!(
+            out,
+            "{slot:4}: {}:{:04X} {}:{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5}        0 {} 1 0000000000000000 100 0 0 10 0",
+            ipv6_to_proc_hex(*local.ip()),
+            local.port(),
+            ipv6_to_proc_hex(*remote.ip()),
+            remote.port(),
+            e.state as u8,
+            e.tx_queue,
+            e.rx_queue,
+            e.uid,
+            e.inode
+        );
+        slot += 1;
+    }
+    out
 }
 
 fn render_proc_inet4_sockets(entries: &[ProcSocketEntry]) -> String {
@@ -997,5 +1045,23 @@ mod tests {
             .read_proc_or_sys("/proc/net/ipv6_route", &[], &[])
             .unwrap();
         assert!(v6_route.contains("eth0"));
+
+        let tcp6_row = ProcSocketEntry {
+            local: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8443),
+            remote: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            state: ProcSocketState::Listen,
+            tx_queue: 0,
+            rx_queue: 0,
+            uid: 1000,
+            inode: 42,
+        };
+        let tcp6 = ns
+            .read_proc_or_sys("/proc/net/tcp6", &[tcp6_row.clone()], &[])
+            .unwrap();
+        assert!(tcp6.contains("00000000000000000000000001000000:20FB"));
+        let udp6 = ns
+            .read_proc_or_sys("/proc/net/udp6", &[], &[tcp6_row])
+            .unwrap();
+        assert!(udp6.contains("00000000000000000000000001000000:20FB"));
     }
 }

@@ -24,16 +24,16 @@ use hypercage_abi::structs::GuestRegs;
 use hypercage_abi::vdso::{VvarData, VVAR_FLAG_TSC_VALID};
 
 use crate::kvm_sys::{
-    close, ioctl, last_errno, mmap, munmap, open, KvmCpuid2Fixed, KvmDtable, KvmMsrEntry,
+    close, fcntl, ioctl, last_errno, mmap, munmap, open, KvmCpuid2Fixed, KvmDtable, KvmMsrEntry,
     KvmMsrsFixed, KvmRegs, KvmRun, KvmSegment, KvmSregs, KvmUserspaceMemoryRegion,
-    KVM_API_VERSION, KVM_CAP_SYNC_REGS, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
-    KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO,
-    KVM_EXIT_IO_OUT, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_API_VERSION, KVM_GET_MSRS,
-    KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ, KVM_GET_VCPU_MMAP_SIZE,
-    KVM_MEM_READONLY, KVM_RUN, KVM_SET_CPUID2, KVM_SET_MSRS, KVM_SET_REGS, KVM_SET_SREGS,
-    KVM_SET_USER_MEMORY_REGION, KVM_SYNC_X86_REGS, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE,
-    MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC, MSR_LSTAR, MSR_STAR, O_CLOEXEC,
-    O_RDWR, PROT_READ, PROT_WRITE,
+    F_DUPFD_CLOEXEC, KVM_API_VERSION, KVM_CAP_SYNC_REGS, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU,
+    KVM_CREATE_VM, KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR,
+    KVM_EXIT_IO, KVM_EXIT_IO_OUT, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_API_VERSION,
+    KVM_GET_MSRS, KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ,
+    KVM_GET_VCPU_MMAP_SIZE, KVM_MEM_READONLY, KVM_RUN, KVM_SET_CPUID2, KVM_SET_MSRS, KVM_SET_REGS,
+    KVM_SET_SREGS, KVM_SET_USER_MEMORY_REGION, KVM_SYNC_X86_REGS, MAP_ANONYMOUS, MAP_FAILED,
+    MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC, MSR_LSTAR, MSR_STAR,
+    O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
 };
 use crate::page_tables::{
     write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, PER_VCPU_TSS_BASE,
@@ -428,7 +428,7 @@ struct KvmVmShared {
     vm_fd: OwnedFd,
     ram: Arc<SharedKvmRam>,
     ro_shared: Option<MmapRegion>,
-    _kvm_fd: OwnedFd,
+    kvm_fd: OwnedFd,
     pt_state: Mutex<PageTableState>,
     pt_generation: AtomicU64,
     pml4_gpa: u64,
@@ -1132,6 +1132,17 @@ impl KvmVcpu {
         }
     }
 
+    /// Duplicate this VM's already-open `/dev/kvm` file descriptor and create a fresh
+    /// child `KvmVm` without reopening `/dev/kvm` (so `fork()` succeeds inside Landlock).
+    pub fn fork_child_vm(&self, config: KvmConfig) -> Result<KvmVm, KvmError> {
+        // SAFETY: `self.shared.kvm_fd.0` is a valid open `/dev/kvm` fd.
+        let dup_raw = unsafe { fcntl(self.shared.kvm_fd.0, F_DUPFD_CLOEXEC, 0i32) };
+        if dup_raw < 0 {
+            return Err(KvmError::OpenKvmFailed(last_errno()));
+        }
+        KvmVm::from_kvm_fd(OwnedFd(dup_raw), config)
+    }
+
     fn read_raw_u64(&self, addr: u64) -> Option<u64> {
         let off = addr as usize;
         if addr < USER_MIN_ADDR {
@@ -1331,6 +1342,22 @@ impl KvmVm {
     /// Open `/dev/kvm`, create a VM + vCPU 0, build supervisor/user 4-level page tables,
     /// install the Ring-0 `SYSCALL`/`SYSRETQ`/`IRETQ` trampoline, and configure long mode.
     pub fn new(config: KvmConfig) -> Result<Self, KvmError> {
+        let dev_kvm = CString::new("/dev/kvm").unwrap();
+        // SAFETY: `dev_kvm` is a NUL-terminated path literal.
+        let kvm_raw = unsafe { open(dev_kvm.as_ptr(), O_RDWR | O_CLOEXEC) };
+        if kvm_raw < 0 {
+            return Err(KvmError::OpenKvmFailed(last_errno()));
+        }
+        Self::from_kvm_fd(OwnedFd(kvm_raw), config)
+    }
+
+    /// Create a fresh child `KvmVm` using this VM's already-open `/dev/kvm` fd so
+    /// `fork()` works inside a Landlock-confined `--sandbox` without reopening `/dev/kvm`.
+    pub fn fork_child_vm(&self, config: KvmConfig) -> Result<Self, KvmError> {
+        self.vcpu0.fork_child_vm(config)
+    }
+
+    fn from_kvm_fd(kvm_fd: OwnedFd, config: KvmConfig) -> Result<Self, KvmError> {
         if config.ram_size < 8 * 1024 * 1024 || (config.ram_size & 0xFFF) != 0 {
             return Err(KvmError::InvalidConfig(
                 "ram_size must be page-aligned and >= 8 MiB",
@@ -1341,14 +1368,6 @@ impl KvmVm {
                 "ram_size must be <= 16 GiB (below RO_SHARED_GPA)",
             ));
         }
-
-        let dev_kvm = CString::new("/dev/kvm").unwrap();
-        // SAFETY: `dev_kvm` is a NUL-terminated path literal.
-        let kvm_raw = unsafe { open(dev_kvm.as_ptr(), O_RDWR | O_CLOEXEC) };
-        if kvm_raw < 0 {
-            return Err(KvmError::OpenKvmFailed(last_errno()));
-        }
-        let kvm_fd = OwnedFd(kvm_raw);
 
         // SAFETY: `KVM_GET_API_VERSION` takes no pointer arguments.
         let api = unsafe { ioctl(kvm_fd.0, KVM_GET_API_VERSION, 0u64) };
@@ -1476,7 +1495,7 @@ impl KvmVm {
             vm_fd,
             ram: Arc::new(SharedKvmRam { region: ram }),
             ro_shared,
-            _kvm_fd: kvm_fd,
+            kvm_fd,
             pt_state: Mutex::new(PageTableState {
                 pt,
                 mapped_user_ranges: BTreeMap::new(),

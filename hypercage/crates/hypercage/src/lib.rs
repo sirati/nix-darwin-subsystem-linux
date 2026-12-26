@@ -39,7 +39,7 @@ pub use hypercage_net;
 pub use hypercage_uring;
 use hypercage_kvm::process::{
     exit_child_process_now, fork_child_process, reap_host_pids_nonblocking, wait_any_child,
-    ChildStatusReader, ChildStatusWriter, ForkOutcome,
+    ChildStatusReader, ChildStatusWriter, ForkOutcome, LinuxHostFileLockBackend,
 };
 use hypercage_kvm::{KvmConfig, KvmError, KvmVcpu, KvmVm, VmExit};
 
@@ -91,6 +91,8 @@ pub struct SandboxConfig {
     pub fuse_broker: Option<Arc<FuseBroker>>,
     /// Virtual network namespace + userspace socket router + monotonic firewall policy.
     pub virt_net: Option<VirtNetContext>,
+    /// Optional wall-clock execution timeout for the guest sandbox run.
+    pub timeout: Option<Duration>,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -151,6 +153,7 @@ impl SandboxConfig {
             custom_devices: Vec::new(),
             fuse_broker: None,
             virt_net: None,
+            timeout: None,
         }
     }
 
@@ -197,6 +200,7 @@ impl SandboxConfig {
             custom_devices: Vec::new(),
             fuse_broker: None,
             virt_net: None,
+            timeout: None,
         }
     }
 }
@@ -231,6 +235,7 @@ pub enum SandboxError {
         error_code: u64,
     },
     UnexpectedHalt,
+    TimedOut,
 }
 
 impl fmt::Display for SandboxError {
@@ -251,6 +256,7 @@ impl fmt::Display for SandboxError {
                 "guest CPU fault vector={vector} ({name}) rip={rip:#x} cr2={cr2:#x} err={error_code:#x}"
             ),
             Self::UnexpectedHalt => write!(f, "guest vCPU halted without calling exit"),
+            Self::TimedOut => write!(f, "guest execution timed out"),
         }
     }
 }
@@ -320,6 +326,7 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.custom_devices = config.custom_devices.clone();
     kcfg.fuse_broker = config.fuse_broker.clone();
     kcfg.virt_net = config.virt_net.clone();
+    kcfg.host_lock_backend = Some(Arc::new(LinuxHostFileLockBackend));
     kcfg
 }
 
@@ -687,7 +694,7 @@ fn run_worker_vcpu_loop(
     vvar_addr: u64,
 ) {
     loop {
-        if kernel.futex.is_exiting() {
+        if kernel.futex.is_exiting() || kernel.is_timed_out() {
             kernel.handle_thread_exit(&mut vcpu);
             return;
         }
@@ -799,7 +806,7 @@ fn run_worker_vcpu_loop(
                                 // as the child's main process loop until exit/execve.
                                 let snap = vcpu.snapshot_user_memory();
                                 let ro_copy = vcpu.ro_shared_copy();
-                                let mut child_vm = match KvmVm::new(KvmConfig {
+                                let mut child_vm = match vcpu.fork_child_vm(KvmConfig {
                                     ram_size: snap.ram_size,
                                     ro_shared_region: ro_copy,
                                 }) {
@@ -991,6 +998,17 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
     };
 
     loop {
+        if kernel.is_timed_out() {
+            let _ = finish_exit(
+                124,
+                vm,
+                kernel,
+                &mut parent_status_writer,
+                &shared_children,
+                &worker_handles,
+            );
+            return Err(SandboxError::TimedOut);
+        }
         if kernel.futex.is_exiting() {
             let group_code = kernel.exit_group_code.load(Ordering::Acquire).max(0);
             return Ok(finish_exit(
@@ -1096,7 +1114,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
                         // (just a refcount decrement, ~10 us), create fresh KVM VM, restore!
                         let snap = vm.snapshot_user_memory();
                         let ro_copy = vm.ro_shared_copy();
-                        let mut child_vm = match KvmVm::new(KvmConfig {
+                        let mut child_vm = match vm.fork_child_vm(KvmConfig {
                             ram_size: snap.ram_size,
                             ro_shared_region: ro_copy,
                         }) {
@@ -1336,6 +1354,7 @@ pub fn run_elf_with_ratchet<R: PrivilegeRatchet>(
     let vvar = vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
 
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
     kernel.set_monotonic_base(Duration::new(
         vvar.mono_sec.max(0) as u64,
         vvar.mono_nsec.max(0) as u32,
@@ -1412,6 +1431,7 @@ pub fn run_elf_live(
     let vvar = vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
 
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
     kernel.set_monotonic_base(Duration::new(
         vvar.mono_sec.max(0) as u64,
         vvar.mono_nsec.max(0) as u32,
@@ -1519,6 +1539,7 @@ impl WarmVm {
         let vvar = self.vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
 
         let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+        kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
         kernel.set_monotonic_base(Duration::new(
             vvar.mono_sec.max(0) as u64,
             vvar.mono_nsec.max(0) as u32,

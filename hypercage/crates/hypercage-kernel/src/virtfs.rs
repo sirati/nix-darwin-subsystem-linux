@@ -252,12 +252,16 @@ pub fn lookup_virtual_path(
                 (153, 8, "udp".to_string()),
                 (154, 8, "ipv6_route".to_string()),
                 (155, 8, "if_inet6".to_string()),
+                (156, 8, "tcp6".to_string()),
+                (157, 8, "udp6".to_string()),
             ]))
         }
         "/proc/net/dev"
         | "/proc/net/route"
         | "/proc/net/tcp"
         | "/proc/net/udp"
+        | "/proc/net/tcp6"
+        | "/proc/net/udp6"
         | "/proc/net/ipv6_route"
         | "/proc/net/if_inet6" => {
             let net = vstate.virt_net.as_ref()?;

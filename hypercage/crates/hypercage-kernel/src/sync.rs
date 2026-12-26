@@ -561,16 +561,18 @@ impl SignalState {
     ///
     /// `interrupted_regs` must already contain the post-syscall return value in `rax`,
     /// the return user instruction pointer in `rcx` (and `rip`), and user flags in `r11`.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_deliver<M: GuestMemory>(
         &self,
         mem: &mut M,
         tid: u32,
-        current_sigmask: u64,
+        delivery_sigmask: u64,
+        restore_sigmask: u64,
         interrupted_regs: &GuestRegs,
         default_restorer: u64,
         restartable_syscall_nr: Option<u64>,
     ) -> Result<Option<SignalDelivery>, i32> {
-        while let Some(sig) = self.pop_deliverable(tid, current_sigmask) {
+        while let Some(sig) = self.pop_deliverable(tid, delivery_sigmask) {
             if sig.signum == SIGKILL {
                 return Ok(Some(SignalDelivery::Terminate(128 + SIGKILL as i32)));
             }
@@ -639,7 +641,7 @@ impl SignalState {
                 regs: saved,
                 err: 0,
                 trapno: 0,
-                oldmask: current_sigmask,
+                oldmask: restore_sigmask,
                 cr2: 0,
             };
             let si = LinuxSigInfo {
@@ -658,7 +660,7 @@ impl SignalState {
             mem.write_bytes(siginfo_addr, &si.to_bytes())
                 .map_err(|_| EFAULT)?;
 
-            let mut new_mask = current_sigmask | act.sa_mask;
+            let mut new_mask = restore_sigmask | act.sa_mask;
             if (act.sa_flags & SA_NODEFER) == 0 {
                 new_mask |= Self::sig_bit(sig.signum);
             }

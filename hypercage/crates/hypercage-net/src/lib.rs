@@ -15,6 +15,7 @@ pub mod firewall;
 pub mod iface;
 pub mod socket_broker;
 pub mod switch;
+pub mod wire;
 
 pub use firewall::{
     Action, Direction, FirewallPolicy, FirewallRule, HostForwardDecision, NatRule, PacketMeta,
@@ -33,6 +34,11 @@ pub use socket_broker::{
 pub use switch::{
     AuditCounters, DeliveredPacket, Packet, PacketPayload, RouteOutcome, VirtSwitch,
     VirtualRouteTarget,
+};
+pub use wire::{
+    parse_arp, parse_ethernet_frame, parse_ipv4_packet, parse_ipv6_packet, parse_tcp_segment,
+    ArpPacket, EthernetFrame, EthernetPayload, TcpReassembler, TcpSegment, WireError,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_QINQ, ETHERTYPE_VLAN,
 };
 
 /// Active host OS platform identifier for `#[cfg(target_os)]` bridge alignment.

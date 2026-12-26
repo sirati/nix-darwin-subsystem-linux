@@ -248,10 +248,18 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
             args[2],
             args[3],
         )),
-        SYS_CLOSE => match kernel.fs.close(args[0] as i32) {
-            Ok(()) => SyscallOutcome::Continue(0),
-            Err(e) => SyscallOutcome::Continue(errno::neg(e)),
-        },
+        SYS_CLOSE => {
+            let fd = args[0] as i32;
+            if kernel.vma.has_shared_mappings() {
+                if let Some(hp) = kernel.fs.fd_host_path(fd) {
+                    kernel.vma.flush_shared_for_path(mem, &hp);
+                }
+            }
+            match kernel.fs.close(fd) {
+                Ok(()) => SyscallOutcome::Continue(0),
+                Err(e) => SyscallOutcome::Continue(errno::neg(e)),
+            }
+        }
         SYS_CLOSE_RANGE => {
             kernel.fs.close_range(args[0] as u32, args[1] as u32);
             SyscallOutcome::Continue(0)
@@ -426,14 +434,30 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
             args[1] as i32,
             args[2],
         )),
-        SYS_FSYNC => match kernel.fs.fsync(args[0] as i32, false) {
-            Ok(()) => SyscallOutcome::Continue(0),
-            Err(e) => SyscallOutcome::Continue(errno::neg(e)),
-        },
-        SYS_FDATASYNC => match kernel.fs.fsync(args[0] as i32, true) {
-            Ok(()) => SyscallOutcome::Continue(0),
-            Err(e) => SyscallOutcome::Continue(errno::neg(e)),
-        },
+        SYS_FSYNC => {
+            let fd = args[0] as i32;
+            if kernel.vma.has_shared_mappings() {
+                if let Some(hp) = kernel.fs.fd_host_path(fd) {
+                    kernel.vma.flush_shared_for_path(mem, &hp);
+                }
+            }
+            match kernel.fs.fsync(fd, false) {
+                Ok(()) => SyscallOutcome::Continue(0),
+                Err(e) => SyscallOutcome::Continue(errno::neg(e)),
+            }
+        }
+        SYS_FDATASYNC => {
+            let fd = args[0] as i32;
+            if kernel.vma.has_shared_mappings() {
+                if let Some(hp) = kernel.fs.fd_host_path(fd) {
+                    kernel.vma.flush_shared_for_path(mem, &hp);
+                }
+            }
+            match kernel.fs.fsync(fd, true) {
+                Ok(()) => SyscallOutcome::Continue(0),
+                Err(e) => SyscallOutcome::Continue(errno::neg(e)),
+            }
+        }
         SYS_TRUNCATE => SyscallOutcome::Continue(sys_truncate(kernel, mem, args[0], args[1])),
         SYS_FTRUNCATE => match kernel.fs.ftruncate(args[0] as i32, args[1]) {
             Ok(()) => SyscallOutcome::Continue(0),
@@ -830,10 +854,25 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
             args[1],
             args[2],
         )),
-        SYS_FLOCK => match kernel.fs.flock(args[0] as i32, args[1] as u32) {
-            Ok(()) => SyscallOutcome::Continue(0),
-            Err(e) => SyscallOutcome::Continue(errno::neg(e)),
-        },
+        SYS_FLOCK => {
+            let fd = args[0] as i32;
+            let shared_path = if kernel.vma.has_shared_mappings() {
+                kernel.fs.fd_host_path(fd)
+            } else {
+                None
+            };
+            if let Some(ref hp) = shared_path {
+                kernel.vma.flush_shared_for_path(mem, hp);
+            }
+            let res = kernel.fs.flock(fd, args[1] as u32);
+            if let Some(ref hp) = shared_path {
+                kernel.vma.refresh_shared_for_path(mem, hp);
+            }
+            match res {
+                Ok(()) => SyscallOutcome::Continue(0),
+                Err(e) => SyscallOutcome::Continue(errno::neg(e)),
+            }
+        }
         SYS_RT_SIGACTION => {
             SyscallOutcome::Continue(sys_rt_sigaction(kernel, mem, args[0] as u32, args[1], args[2]))
         }
@@ -2125,37 +2164,48 @@ fn sys_mmap<M: GuestMemory, R: PrivilegeRatchet>(
         }
         return gva;
     }
-    let is_shared_write = (flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0;
+    let is_shared = (flags & MAP_SHARED) != 0;
+    let is_shared_write = is_shared && (prot & PROT_WRITE) != 0;
     if is_shared_write && !kernel.fs.fd_is_writable(fd) {
         return errno::neg(EACCES);
     }
-    let shared_backing = if is_shared_write {
-        kernel
-            .fs
-            .clone_regular_file_for_mmap(fd)
-            .map(|(file, _)| SharedFileBacking {
-                file,
-                file_offset: offset,
-                mapped_len: len,
-            })
-    } else {
-        None
-    };
     let label = kernel.fs.fd_virtual_path(fd);
     let read_len = (len as usize)
         .min(MAX_MMAP_FILE_READ)
         .min(mem.ram_size() as usize);
     match kernel.fs.read_file_at(fd, offset, read_len) {
-        Ok(data) => kernel.vma.mmap_with_backing(
-            mem,
-            addr,
-            len,
-            prot,
-            flags,
-            Some(&data),
-            label.as_deref(),
-            shared_backing,
-        ),
+        Ok(data) => {
+            let shared_backing = if is_shared {
+                kernel
+                    .fs
+                    .clone_regular_file_with_path_for_mmap(fd)
+                    .map(|(file, host_path, _)| {
+                        let mut last_synced = vec![0u8; read_len];
+                        let copy_n = data.len().min(read_len);
+                        last_synced[..copy_n].copy_from_slice(&data[..copy_n]);
+                        SharedFileBacking {
+                            file,
+                            host_path,
+                            file_offset: offset,
+                            mapped_len: read_len as u64,
+                            writable: is_shared_write,
+                            last_synced,
+                        }
+                    })
+            } else {
+                None
+            };
+            kernel.vma.mmap_with_backing(
+                mem,
+                addr,
+                len,
+                prot,
+                flags,
+                Some(&data),
+                label.as_deref(),
+                shared_backing,
+            )
+        }
         Err(e) => errno::neg(e),
     }
 }
@@ -2301,6 +2351,7 @@ fn sys_clock_nanosleep<M: GuestMemory, R: PrivilegeRatchet>(
     let bus = kernel.fs.event_bus();
     loop {
         if kernel.futex.is_exiting()
+            || kernel.is_timed_out()
             || kernel
                 .signals
                 .has_unblocked_pending(kernel.tid, kernel.sigmask)
@@ -2401,7 +2452,22 @@ fn sys_fcntl<M: GuestMemory, R: PrivilegeRatchet>(
         }
         let req = LinuxFlock::from_bytes(&raw);
         let pid = kernel.config.pid as i32;
-        return match kernel.fs.fcntl_lock(fd, cmd, req, pid) {
+        // Synchronize MAP_SHARED mappings (e.g. SQLite WAL `-shm` index) around
+        // POSIX byte-range lock transitions: publish local dirty bytes before the
+        // lock call and refresh remote writes immediately after.
+        let shared_path = if kernel.vma.has_shared_mappings() {
+            kernel.fs.fd_host_path(fd)
+        } else {
+            None
+        };
+        if let Some(ref hp) = shared_path {
+            kernel.vma.flush_shared_for_path(mem, hp);
+        }
+        let lock_res = kernel.fs.fcntl_lock(fd, cmd, req, pid);
+        if let Some(ref hp) = shared_path {
+            kernel.vma.refresh_shared_for_path(mem, hp);
+        }
+        return match lock_res {
             Ok(Some(out)) => {
                 if mem.write_bytes(arg, &out.to_bytes()).is_err() {
                     errno::neg(EFAULT)
@@ -3151,11 +3217,16 @@ fn sys_select<M: GuestMemory, R: PrivilegeRatchet>(
             }
             return total_ready;
         }
-        if kernel.futex.is_exiting()
-            || kernel
-                .signals
-                .has_unblocked_pending(kernel.tid, effective_sigmask)
+        if kernel.futex.is_exiting() {
+            return errno::neg(EINTR);
+        }
+        if kernel
+            .signals
+            .has_unblocked_pending(kernel.tid, effective_sigmask)
         {
+            if sigmask_addr != 0 {
+                kernel.temp_sigmask_override = Some(effective_sigmask);
+            }
             return errno::neg(EINTR);
         }
         if let Some(dl) = deadline {
@@ -3297,11 +3368,16 @@ fn sys_poll_inner<M: GuestMemory, R: PrivilegeRatchet>(
             }
             return ready_count;
         }
-        if kernel.futex.is_exiting()
-            || kernel
-                .signals
-                .has_unblocked_pending(kernel.tid, effective_sigmask)
+        if kernel.futex.is_exiting() {
+            return errno::neg(EINTR);
+        }
+        if kernel
+            .signals
+            .has_unblocked_pending(kernel.tid, effective_sigmask)
         {
+            if sigmask_addr != 0 {
+                kernel.temp_sigmask_override = Some(effective_sigmask);
+            }
             return errno::neg(EINTR);
         }
         if let Some(dl) = deadline {
@@ -3419,11 +3495,16 @@ fn sys_epoll_pwait<M: GuestMemory, R: PrivilegeRatchet>(
             }
             return ready.len() as i64;
         }
-        if kernel.futex.is_exiting()
-            || kernel
-                .signals
-                .has_unblocked_pending(kernel.tid, effective_sigmask)
+        if kernel.futex.is_exiting() {
+            return errno::neg(EINTR);
+        }
+        if kernel
+            .signals
+            .has_unblocked_pending(kernel.tid, effective_sigmask)
         {
+            if sigmask_addr != 0 {
+                kernel.temp_sigmask_override = Some(effective_sigmask);
+            }
             return errno::neg(EINTR);
         }
         if let Some(dl) = deadline {

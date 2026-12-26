@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
 
 use crate::errno::{
     from_io_error, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED,
@@ -504,7 +505,8 @@ impl HostNetGateway for StdHostNetGateway {
         let Some(StdHostSocket::Tcp(stream)) = self.sockets.get_mut(&handle) else {
             return Err(EBADF);
         };
-        let mut buf = vec![0u8; max_len];
+        let clamped = max_len.min(4 * 1024 * 1024);
+        let mut buf = vec![0u8; clamped];
         let n = stream.read(&mut buf).map_err(|e| from_io_error(&e))?;
         buf.truncate(n);
         Ok(buf)
@@ -549,7 +551,8 @@ impl HostNetGateway for StdHostNetGateway {
         let Some(StdHostSocket::Udp(sock)) = self.sockets.get_mut(&handle) else {
             return Err(EBADF);
         };
-        let mut buf = vec![0u8; max_len];
+        let clamped = max_len.min(4 * 1024 * 1024);
+        let mut buf = vec![0u8; clamped];
         let (n, src) = sock.recv_from(&mut buf).map_err(|e| from_io_error(&e))?;
         buf.truncate(n);
         Ok((buf, src))
@@ -616,6 +619,9 @@ pub struct VirtSocketRouter<G: HostNetGateway> {
     next_sock_id: VirtSockId,
     next_stream_id: u64,
     next_ephemeral_port: u16,
+    time_wait: VecDeque<(NetNsId, SockType, SocketAddr, Instant)>,
+    time_wait_ttl: Duration,
+    time_wait_recycled: u64,
 }
 
 impl<G: HostNetGateway> VirtSocketRouter<G> {
@@ -628,7 +634,30 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
             next_sock_id: 1,
             next_stream_id: 1,
             next_ephemeral_port: 32768,
+            time_wait: VecDeque::new(),
+            time_wait_ttl: Duration::from_millis(50),
+            time_wait_recycled: 0,
         }
+    }
+
+    pub fn set_time_wait_ttl(&mut self, ttl: Duration) {
+        self.time_wait_ttl = ttl;
+    }
+
+    pub fn time_wait_len(&self) -> usize {
+        self.time_wait.len()
+    }
+
+    pub fn time_wait_recycled(&self) -> u64 {
+        self.time_wait_recycled
+    }
+
+    pub fn open_socket_count(&self) -> usize {
+        self.sockets.len()
+    }
+
+    pub fn active_stream_count(&self) -> usize {
+        self.streams.len()
     }
 
     pub fn switch(&self) -> &VirtSwitch {
@@ -981,9 +1010,27 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     SocketState::ConnectedVirtual {
                         stream_id,
                         side,
+                        peer_addr,
                         route,
-                        ..
                     } => {
+                        // Re-evaluate virtual firewall policies on every send so monotonic
+                        // `FirewallPolicy::tighten()` takes effect immediately on active
+                        // bidirectional TCP streams.
+                        let src_addr = local_addr.unwrap_or_else(|| {
+                            SocketAddr::new(domain.unspecified_ip(), 0)
+                        });
+                        let flow_meta = PacketMeta {
+                            direction: Direction::Egress,
+                            protocol: Protocol::Tcp,
+                            src_ip: src_addr.ip(),
+                            dst_ip: peer_addr.ip(),
+                            src_port: Some(src_addr.port()),
+                            dst_port: Some(peer_addr.port()),
+                            is_virtual_destination: true,
+                        };
+                        self.switch
+                            .evaluate_virtual_flow(ns_id, &route, flow_meta, 40 + data.len())?;
+
                         let stream = self.streams.get_mut(&stream_id).ok_or(ECONNRESET)?;
                         let peer_closed = match side {
                             StreamSide::A => stream.b_closed,
@@ -996,8 +1043,6 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                             StreamSide::A => stream.a_to_b.extend(data.iter().copied()),
                             StreamSide::B => stream.b_to_a.extend(data.iter().copied()),
                         }
-                        self.switch
-                            .record_virtual_transfer(ns_id, &route, 40 + data.len());
                         Ok(data.len())
                     }
                     SocketState::ConnectedHost { handle, peer_addr } => {
@@ -1325,6 +1370,27 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
     /// Close a virtual socket and release any associated stream or host gateway handle.
     pub fn close(&mut self, sock_id: VirtSockId) -> Result<(), i32> {
         let sock = self.sockets.remove(&sock_id).ok_or(EBADF)?;
+        let closed_connected_stream = matches!(
+            sock.state,
+            SocketState::ConnectedVirtual { .. } | SocketState::ConnectedHost { .. }
+        );
+        if closed_connected_stream && !self.time_wait_ttl.is_zero() {
+            if let Some(local) = sock.local_addr {
+                if local.port() >= 32768 && local.port() < 61000 {
+                    self.prune_expired_time_wait();
+                    if self.time_wait.len() >= 4096 {
+                        self.time_wait.pop_front();
+                        self.time_wait_recycled = self.time_wait_recycled.saturating_add(1);
+                    }
+                    self.time_wait.push_back((
+                        sock.ns_id,
+                        sock.sock_type,
+                        local,
+                        Instant::now() + self.time_wait_ttl,
+                    ));
+                }
+            }
+        }
         match sock.state {
             SocketState::ConnectedVirtual {
                 stream_id, side, ..
@@ -1382,19 +1448,13 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         let mut tcp = Vec::new();
         let mut udp = Vec::new();
         for sock in self.sockets.values() {
-            if sock.ns_id != ns_id || sock.domain != SockDomain::Inet {
+            if sock.ns_id != ns_id {
                 continue;
             }
-            let local = sock
-                .local_addr
-                .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+            let unspec = SocketAddr::new(sock.domain.unspecified_ip(), 0);
+            let local = sock.local_addr.unwrap_or(unspec);
             let (remote, state, tx_q, rx_q) = match &sock.state {
-                SocketState::Listening { .. } => (
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                    ProcSocketState::Listen,
-                    0,
-                    0,
-                ),
+                SocketState::Listening { .. } => (unspec, ProcSocketState::Listen, 0, 0),
                 SocketState::ConnectedVirtual {
                     stream_id,
                     side,
@@ -1418,9 +1478,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 } => {
                     let rx_bytes: usize = inbox.iter().map(|d| d.payload.len()).sum();
                     (
-                        peer_addr.unwrap_or_else(|| {
-                            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-                        }),
+                        peer_addr.unwrap_or(unspec),
                         if peer_addr.is_some() {
                             ProcSocketState::Established
                         } else {
@@ -1430,12 +1488,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         rx_bytes as u32,
                     )
                 }
-                _ => (
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                    ProcSocketState::Close,
-                    0,
-                    0,
-                ),
+                _ => (unspec, ProcSocketState::Close, 0, 0),
             };
             let entry = ProcSocketEntry {
                 local,
@@ -1469,22 +1522,61 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         })
     }
 
+    fn prune_expired_time_wait(&mut self) {
+        let now = Instant::now();
+        while let Some(&(_, _, _, exp)) = self.time_wait.front() {
+            if exp <= now {
+                self.time_wait.pop_front();
+                self.time_wait_recycled = self.time_wait_recycled.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn port_in_time_wait(&self, ns_id: NetNsId, sock_type: SockType, addr: SocketAddr) -> bool {
+        self.time_wait.iter().any(|&(tw_ns, tw_type, tw_addr, _)| {
+            tw_ns == ns_id
+                && tw_type == sock_type
+                && tw_addr.port() == addr.port()
+                && (tw_addr.ip() == addr.ip()
+                    || tw_addr.ip().is_unspecified()
+                    || addr.ip().is_unspecified())
+        })
+    }
+
     fn alloc_ephemeral_port(
         &mut self,
         ns_id: NetNsId,
         sock_type: SockType,
         ip: IpAddr,
     ) -> Result<u16, i32> {
-        for _ in 0..(61000 - 32768) {
+        self.prune_expired_time_wait();
+        const RANGE: u16 = 61000 - 32768;
+        // Pass 1: prefer ports neither active nor in TIME_WAIT.
+        for _ in 0..RANGE {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if self.next_ephemeral_port >= 60999 {
                 32768
             } else {
                 self.next_ephemeral_port + 1
             };
-            if !self.port_in_use(ns_id, sock_type, SocketAddr::new(ip, port)) {
+            let cand = SocketAddr::new(ip, port);
+            if !self.port_in_use(ns_id, sock_type, cand)
+                && !self.port_in_time_wait(ns_id, sock_type, cand)
+            {
                 return Ok(port);
             }
+        }
+        // Pass 2: recycle the oldest TIME_WAIT port if ephemeral space is saturated.
+        if let Some(pos) = self.time_wait.iter().position(|&(tw_ns, tw_type, tw_addr, _)| {
+            tw_ns == ns_id
+                && tw_type == sock_type
+                && !self.port_in_use(ns_id, sock_type, SocketAddr::new(ip, tw_addr.port()))
+        }) {
+            let (_, _, tw_addr, _) = self.time_wait.remove(pos).unwrap();
+            self.time_wait_recycled = self.time_wait_recycled.saturating_add(1);
+            return Ok(tw_addr.port());
         }
         Err(EADDRINUSE)
     }

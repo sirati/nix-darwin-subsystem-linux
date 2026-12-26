@@ -16,6 +16,7 @@ use hypercage_abi::errno::{
 };
 use hypercage_abi::ratchet::FsPathRule;
 use hypercage_abi::structs::{LinuxFlock, LinuxItimerspec, LinuxStat, LinuxStatfs};
+use hypercage_abi::HostFileLockBackend;
 use hypercage_abi::syscall::{
     AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, FD_CLOEXEC, F_DUPFD,
@@ -387,12 +388,13 @@ pub(crate) struct JailedFsCore {
     inotify_cookie: u32,
     posix_locks: BTreeMap<PathBuf, Vec<PosixByteLock>>,
     flock_locks: BTreeMap<PathBuf, Vec<FlockEntry>>,
+    host_lock_backend: Option<Arc<dyn HostFileLockBackend>>,
 }
 
-fn open_anonymous_capture_file(tag: &str) -> Option<File> {
+fn open_anonymous_capture_file_in(dir: &Path, tag: &str) -> Option<File> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
+    let path = dir.join(format!(
         "hypercage_cap_{}_{}_{}",
         std::process::id(),
         tag,
@@ -408,6 +410,11 @@ fn open_anonymous_capture_file(tag: &str) -> Option<File> {
         return None;
     }
     Some(file)
+}
+
+fn open_anonymous_capture_file(tag: &str, fallback_dir: &Path) -> Option<File> {
+    open_anonymous_capture_file_in(&std::env::temp_dir(), tag)
+        .or_else(|| open_anonymous_capture_file_in(fallback_dir, tag))
 }
 
 impl JailedFsCore {
@@ -477,6 +484,7 @@ impl JailedFsCore {
             inotify_cookie: 1,
             posix_locks: BTreeMap::new(),
             flock_locks: BTreeMap::new(),
+            host_lock_backend: None,
         })
     }
 
@@ -488,7 +496,7 @@ impl JailedFsCore {
             return;
         }
         if self.capture_stdout_file.is_none() {
-            if let Some(f) = open_anonymous_capture_file("out") {
+            if let Some(f) = open_anonymous_capture_file("out", &self.root_dir) {
                 if !self.captured_stdout.is_empty() {
                     let _ = (&f).write_all(&self.captured_stdout);
                     self.captured_stdout.clear();
@@ -497,7 +505,7 @@ impl JailedFsCore {
             }
         }
         if self.capture_stderr_file.is_none() {
-            if let Some(f) = open_anonymous_capture_file("err") {
+            if let Some(f) = open_anonymous_capture_file("err", &self.root_dir) {
                 if !self.captured_stderr.is_empty() {
                     let _ = (&f).write_all(&self.captured_stderr);
                     self.captured_stderr.clear();
@@ -521,8 +529,14 @@ impl JailedFsCore {
 
     /// Replace the in-process `EventBus` after `fork()` so the child never touches
     /// a `Mutex`/`Condvar` that a vanished parent worker thread may have been waiting on.
+    /// Also clears in-memory POSIX record locks (not inherited across `fork()`).
     pub fn reset_event_bus_after_fork(&mut self) {
         self.event_bus = EventBus::new();
+        self.posix_locks.clear();
+    }
+
+    pub fn set_host_lock_backend(&mut self, backend: Arc<dyn HostFileLockBackend>) {
+        self.host_lock_backend = Some(backend);
     }
 
     fn emit_inotify(&mut self, vpath: &Path, mask: u32, cookie: u32) {
@@ -633,6 +647,30 @@ impl JailedFsCore {
     pub fn clone_regular_file_for_mmap(&self, fd: i32) -> Option<(Arc<File>, bool)> {
         match &self.fds.get(&fd)?.entry {
             FdEntry::RegularFile { file, writable, .. } => Some((Arc::clone(file), *writable)),
+            _ => None,
+        }
+    }
+
+    pub fn clone_regular_file_with_path_for_mmap(
+        &self,
+        fd: i32,
+    ) -> Option<(Arc<File>, PathBuf, bool)> {
+        match &self.fds.get(&fd)?.entry {
+            FdEntry::RegularFile {
+                file,
+                host_path,
+                writable,
+                ..
+            } => Some((Arc::clone(file), host_path.clone(), *writable)),
+            _ => None,
+        }
+    }
+
+    pub fn fd_host_path(&self, fd: i32) -> Option<PathBuf> {
+        match &self.fds.get(&fd)?.entry {
+            FdEntry::RegularFile { host_path, .. }
+            | FdEntry::Directory { host_path, .. }
+            | FdEntry::PathOnly { host_path, .. } => Some(host_path.clone()),
             _ => None,
         }
     }
@@ -1446,12 +1484,29 @@ impl JailedFsCore {
         let mut removed_ring = None;
         match slot.entry {
             FdEntry::RegularFile {
+                file,
                 virtual_path,
                 host_path,
                 writable,
                 ..
             } => {
                 // Release POSIX locks and flock entries held on this file/fd.
+                if let Some(ref backend) = self.host_lock_backend {
+                    // POSIX semantics: closing ANY fd referencing an inode releases all
+                    // F_SETLK record locks held by this process on that inode, even if
+                    // `SharedFileBacking` still keeps a cloned `Arc<File>` alive.
+                    let _ = backend.fcntl_lock(
+                        &file,
+                        F_SETLK,
+                        LinuxFlock {
+                            l_type: F_UNLCK,
+                            l_whence: SEEK_SET as i16,
+                            l_start: 0,
+                            l_len: 0,
+                            l_pid: 0,
+                        },
+                    );
+                }
                 let ofd_owner = 0x8000_0000_0000_0000u64 | (fd as u32 as u64);
                 if let Some(locks) = self.posix_locks.get_mut(&host_path) {
                     locks.retain(|l| l.owner_id != ofd_owner && (l.owner_id & 0x8000_0000_0000_0000) != 0);
@@ -3738,6 +3793,10 @@ impl JailedFs {
         self.inner.lock().unwrap().set_fuse_broker(broker);
     }
 
+    pub fn set_host_lock_backend(&mut self, backend: Arc<dyn HostFileLockBackend>) {
+        self.inner.lock().unwrap().set_host_lock_backend(backend);
+    }
+
     pub fn fuse_broker(&self) -> Option<Arc<FuseBroker>> {
         self.inner.lock().unwrap().fuse_broker().cloned()
     }
@@ -3787,6 +3846,20 @@ impl JailedFs {
 
     pub fn clone_regular_file_for_mmap(&self, fd: i32) -> Option<(Arc<File>, bool)> {
         self.inner.lock().unwrap().clone_regular_file_for_mmap(fd)
+    }
+
+    pub fn clone_regular_file_with_path_for_mmap(
+        &self,
+        fd: i32,
+    ) -> Option<(Arc<File>, PathBuf, bool)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .clone_regular_file_with_path_for_mmap(fd)
+    }
+
+    pub fn fd_host_path(&self, fd: i32) -> Option<PathBuf> {
+        self.inner.lock().unwrap().fd_host_path(fd)
     }
 
     pub fn landlock_domain_count(&self) -> usize {
@@ -3997,6 +4070,35 @@ impl JailedFs {
         req: LinuxFlock,
         caller_pid: i32,
     ) -> Result<Option<LinuxFlock>, i32> {
+        // When a host lock backend is active and `fd` is a host RegularFile,
+        // delegate directly to the host kernel inode lock table AFTER releasing
+        // the `JailedFsCore` mutex so blocking `F_SETLKW` never stalls peer threads.
+        let host_call = {
+            let core = self.inner.lock().unwrap();
+            if let Some(ref backend) = core.host_lock_backend {
+                match core.fds.get(&fd) {
+                    Some(slot) => match &slot.entry {
+                        FdEntry::RegularFile { file, writable, .. } => {
+                            let is_set = matches!(
+                                cmd,
+                                F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW
+                            );
+                            if is_set && req.l_type == F_WRLCK && !*writable {
+                                return Err(EBADF);
+                            }
+                            Some((Arc::clone(file), Arc::clone(backend)))
+                        }
+                        _ => None,
+                    },
+                    None => return Err(EBADF),
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((file, backend)) = host_call {
+            return backend.fcntl_lock(&file, cmd, req);
+        }
         self.inner
             .lock()
             .unwrap()
@@ -4004,6 +4106,25 @@ impl JailedFs {
     }
 
     pub fn flock(&mut self, fd: i32, operation: u32) -> Result<(), i32> {
+        let host_call = {
+            let core = self.inner.lock().unwrap();
+            if let Some(ref backend) = core.host_lock_backend {
+                match core.fds.get(&fd) {
+                    Some(slot) => match &slot.entry {
+                        FdEntry::RegularFile { file, .. } => {
+                            Some((Arc::clone(file), Arc::clone(backend)))
+                        }
+                        _ => None,
+                    },
+                    None => return Err(EBADF),
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((file, backend)) = host_call {
+            return backend.flock(&file, operation);
+        }
         self.inner.lock().unwrap().flock(fd, operation)
     }
 

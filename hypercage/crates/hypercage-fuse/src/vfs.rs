@@ -728,8 +728,10 @@ impl FuseVfs {
         let _ = self.require_session()?;
 
         // Fast path 1: FUSE_PASSTHROUGH direct backing read (0 daemon round-trips).
+        const MAX_PASSTHROUGH_READ: usize = 16 * 1024 * 1024;
         if let Some((_, ref backing)) = handle.passthrough {
-            let mut buf = vec![0u8; size as usize];
+            let clamped = (size as usize).min(MAX_PASSTHROUGH_READ);
+            let mut buf = vec![0u8; clamped];
             let n = backing.read_at(offset, &mut buf)?;
             buf.truncate(n);
             self.transport

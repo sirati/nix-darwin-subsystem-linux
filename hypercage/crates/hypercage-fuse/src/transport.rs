@@ -17,6 +17,9 @@ use crate::abi::{
 };
 use crate::{errno, FuseError, FuseResult};
 
+const MAX_FUSE_MSG_LEN: usize = 64 * 1024 * 1024;
+const MAX_URING_QUEUES: usize = 256;
+
 /// Snapshot of round-trip and transport counters for diagnostics and benchmarking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RoundTripSnapshot {
@@ -726,7 +729,7 @@ impl FuseTransport {
         }
         let out_hdr = FuseOutHeader::decode(&data[..FuseOutHeader::SIZE])?;
         let msg_len = out_hdr.len as usize;
-        if msg_len < FuseOutHeader::SIZE || msg_len > data.len() {
+        if msg_len < FuseOutHeader::SIZE || msg_len > data.len() || msg_len > MAX_FUSE_MSG_LEN {
             return Err(FuseError::InvalidWire("invalid FuseOutHeader.len"));
         }
         let body = &data[FuseOutHeader::SIZE..msg_len];
@@ -773,13 +776,14 @@ impl FuseTransport {
             FuseNotifyCode::InvalEntry => {
                 let inv = FuseNotifyInvalEntryOut::decode(body)?;
                 let nlen = inv.namelen as usize;
-                if body.len() < FuseNotifyInvalEntryOut::SIZE + nlen {
+                let end = FuseNotifyInvalEntryOut::SIZE
+                    .checked_add(nlen)
+                    .ok_or(FuseError::InvalidWire("notify_inval_entry namelen overflow"))?;
+                if body.len() < end {
                     return Err(FuseError::InvalidWire("truncated notify_inval_entry name"));
                 }
-                let name = String::from_utf8_lossy(
-                    &body[FuseNotifyInvalEntryOut::SIZE..FuseNotifyInvalEntryOut::SIZE + nlen],
-                )
-                .into_owned();
+                let name = String::from_utf8_lossy(&body[FuseNotifyInvalEntryOut::SIZE..end])
+                    .into_owned();
                 FuseNotification::InvalEntry {
                     parent: inv.parent,
                     name,
@@ -789,13 +793,14 @@ impl FuseTransport {
             FuseNotifyCode::Delete => {
                 let del = FuseNotifyDeleteOut::decode(body)?;
                 let nlen = del.namelen as usize;
-                if body.len() < FuseNotifyDeleteOut::SIZE + nlen {
+                let end = FuseNotifyDeleteOut::SIZE
+                    .checked_add(nlen)
+                    .ok_or(FuseError::InvalidWire("notify_delete namelen overflow"))?;
+                if body.len() < end {
                     return Err(FuseError::InvalidWire("truncated notify_delete name"));
                 }
-                let name = String::from_utf8_lossy(
-                    &body[FuseNotifyDeleteOut::SIZE..FuseNotifyDeleteOut::SIZE + nlen],
-                )
-                .into_owned();
+                let name =
+                    String::from_utf8_lossy(&body[FuseNotifyDeleteOut::SIZE..end]).into_owned();
                 FuseNotification::Delete {
                     parent: del.parent,
                     child: del.child,
@@ -805,10 +810,13 @@ impl FuseTransport {
             FuseNotifyCode::Store => {
                 let st = FuseNotifyStoreOut::decode(body)?;
                 let sz = st.size as usize;
-                if body.len() < FuseNotifyStoreOut::SIZE + sz {
+                let end = FuseNotifyStoreOut::SIZE
+                    .checked_add(sz)
+                    .ok_or(FuseError::InvalidWire("notify_store size overflow"))?;
+                if body.len() < end {
                     return Err(FuseError::InvalidWire("truncated notify_store data"));
                 }
-                let data = body[FuseNotifyStoreOut::SIZE..FuseNotifyStoreOut::SIZE + sz].to_vec();
+                let data = body[FuseNotifyStoreOut::SIZE..end].to_vec();
                 FuseNotification::Store {
                     nodeid: st.nodeid,
                     offset: st.offset,
@@ -829,12 +837,16 @@ impl FuseTransport {
             FuseNotifyCode::Prune => {
                 let pr = FuseNotifyPruneOut::decode(body)?;
                 let count = pr.count as usize;
+                let needed = count
+                    .checked_mul(8)
+                    .and_then(|n| n.checked_add(FuseNotifyPruneOut::SIZE))
+                    .ok_or(FuseError::InvalidWire("notify_prune count overflow"))?;
+                if needed > body.len() {
+                    return Err(FuseError::InvalidWire("truncated notify_prune nodeids"));
+                }
                 let mut nodeids = Vec::with_capacity(count);
                 let mut pos = FuseNotifyPruneOut::SIZE;
                 for _ in 0..count {
-                    if pos + 8 > body.len() {
-                        return Err(FuseError::InvalidWire("truncated notify_prune nodeids"));
-                    }
                     let id = u64::from_le_bytes([
                         body[pos],
                         body[pos + 1],
@@ -889,6 +901,9 @@ impl FuseTransport {
                     .uring_add_queue_calls
                     .fetch_add(1, Ordering::Relaxed);
                 let mut queues = self.uring_queues.write().unwrap();
+                if queues.len() >= MAX_URING_QUEUES {
+                    return Err(FuseError::Errno(errno::ENOSPC));
+                }
                 let qid = queues.len() as u16;
                 queues.push(Arc::new(FuseUringQueue::new(qid)));
                 Ok(FuseUringCqe {
@@ -941,6 +956,9 @@ impl FuseTransport {
     }
 
     fn ensure_or_get_uring_queue(&self, qid: u16) -> FuseResult<Arc<FuseUringQueue>> {
+        if (qid as usize) >= MAX_URING_QUEUES {
+            return Err(FuseError::Errno(errno::EINVAL));
+        }
         {
             let queues = self.uring_queues.read().unwrap();
             if let Some(q) = queues.get(qid as usize) {
@@ -975,15 +993,37 @@ impl FuseTransport {
             return Err(FuseError::Errno(errno::ENOENT));
         };
 
-        let out_hdr = header.out_header()?;
+        // Helper ensuring any corrupted/malformed ring reply ALWAYS releases the
+        // held bufpool slot and wakes the waiting VFS thread with `-EIO` instead
+        // of leaking slots or deadlocking waiters.
+        let fail_and_cleanup = |err: FuseError| -> FuseResult<()> {
+            if let Some(prev_slot) = req_slot {
+                if let Some(pool) = self.buf_pool() {
+                    pool.release(prev_slot);
+                }
+            }
+            let _ = self.deliver_reply(unique, -errno::EIO, Vec::new());
+            Err(err)
+        };
+
+        let out_hdr = match header.out_header() {
+            Ok(h) => h,
+            Err(e) => return fail_and_cleanup(e),
+        };
         let ent = header.ring_ent_in_out;
 
         let reply_body = if (ent.flags & FUSE_URING_ENT_FLAG_BUFPOOL_SLOT) != 0 {
-            let pool = self
-                .buf_pool()
-                .ok_or(FuseError::Errno(errno::EINVAL))?;
+            let Some(pool) = self.buf_pool() else {
+                return fail_and_cleanup(FuseError::Errno(errno::EINVAL));
+            };
             let (slot_id, offset) = ent.unpack_bufpool_slot();
-            let bytes = pool.read_slot(slot_id, offset as usize, ent.payload_sz as usize)?;
+            let bytes = match pool.read_slot(slot_id, offset as usize, ent.payload_sz as usize) {
+                Ok(b) => b,
+                Err(e) => {
+                    pool.release(slot_id);
+                    return fail_and_cleanup(e);
+                }
+            };
             pool.release(slot_id);
             if let Some(prev_slot) = req_slot {
                 if prev_slot != slot_id {
@@ -1001,17 +1041,25 @@ impl FuseTransport {
                 }
             }
             let payload_sz = ent.payload_sz as usize;
-            if let Some(p) = payload {
+            let body_res = if let Some(p) = payload {
                 if payload_sz > 0 {
                     if payload_sz > p.len() {
-                        return Err(FuseError::InvalidWire("uring reply payload_sz > buffer"));
+                        Err(FuseError::InvalidWire("uring reply payload_sz > buffer"))
+                    } else {
+                        Ok(p[..payload_sz].to_vec())
                     }
-                    p[..payload_sz].to_vec()
                 } else {
-                    Self::extract_inline_reply(out_hdr, header)?
+                    Self::extract_inline_reply(out_hdr, header)
                 }
             } else {
-                Self::extract_inline_reply(out_hdr, header)?
+                Self::extract_inline_reply(out_hdr, header)
+            };
+            match body_res {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = self.deliver_reply(unique, -errno::EIO, Vec::new());
+                    return Err(e);
+                }
             }
         };
 
@@ -1027,7 +1075,10 @@ impl FuseTransport {
         header: &FuseUringReqHeader,
     ) -> FuseResult<Vec<u8>> {
         let total = out_hdr.len as usize;
-        if total <= FuseOutHeader::SIZE {
+        if total < FuseOutHeader::SIZE {
+            return Err(FuseError::InvalidWire("inline uring reply len < FuseOutHeader::SIZE"));
+        }
+        if total == FuseOutHeader::SIZE {
             return Ok(Vec::new());
         }
         let body_len = total - FuseOutHeader::SIZE;
