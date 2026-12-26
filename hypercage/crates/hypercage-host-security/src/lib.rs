@@ -821,6 +821,11 @@ impl SeccompFilter {
             syscall::SYS_UTIMENSAT as u32,
             syscall::SYS_DUP3 as u32,
             syscall::SYS_PIPE2 as u32,
+            syscall::SYS_EPOLL_CREATE1 as u32,
+            syscall::SYS_EPOLL_CTL as u32,
+            syscall::SYS_EPOLL_WAIT as u32,
+            syscall::SYS_EVENTFD2 as u32,
+            syscall::SYS_MEMFD_CREATE as u32,
             syscall::SYS_PRLIMIT64 as u32,
             syscall::SYS_RENAMEAT2 as u32,
             syscall::SYS_SECCOMP as u32,
@@ -840,7 +845,6 @@ impl SeccompFilter {
                 syscall::SYS_SETSOCKOPT as u32,
                 syscall::SYS_GETSOCKOPT as u32,
                 syscall::SYS_SHUTDOWN as u32,
-                syscall::SYS_MEMFD_CREATE as u32,
             ]);
         }
         let mut filter = Self::allowlist(&allowed, EPERM as u16);

@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
-use dwsl_drm::token_wire::Token;
+use sv_drm::token_wire::Token;
 
 use crate::ffi_check;
 
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn wc_hl_prime_register(
         // SAFETY: `geteuid` takes no pointers and cannot fail.
         let euid = unsafe { libc::geteuid() };
         if st.st_uid != euid
-            || st.st_mode & libc::S_IFMT != libc::S_IFREG
+            || !crate::is_mappable_file_stat(&st)
             || st.st_size < 0
             || (st.st_size as u64) < token.size
         {

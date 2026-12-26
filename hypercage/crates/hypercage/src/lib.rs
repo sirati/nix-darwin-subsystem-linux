@@ -31,8 +31,8 @@ pub use hypercage_fuse::FuseBroker;
 use hypercage_host_security::HostPrivilegeRatchet;
 pub use hypercage_kernel::{CapabilityPolicy, KernelHostGateway, PortalClass, VirtNetContext};
 use hypercage_kernel::{
-    load_elf64_with_interp, AuditStats, CloneThreadRequest, EventBus, GuestKernel, JailedFs,
-    KernelConfig, KillRequest, LoadError, MountSpec, PendingSignal, PidFdOpenRequest,
+    load_elf64_with_interp, AuditStats, CloneThreadRequest, EventBus, FutexTable, GuestKernel,
+    JailedFs, KernelConfig, KillRequest, LoadError, MountSpec, PendingSignal, PidFdOpenRequest,
     SignalDelivery, SignalState, StdioMode, SyscallOutcome, VirtualDeviceFactory, Wait4Request,
     WaitIdRequest,
 };
@@ -41,7 +41,7 @@ pub use hypercage_uring;
 use hypercage_kvm::process::{
     exit_child_process_now, fork_child_process, reap_host_pids_nonblocking,
     ChildSignalReceiver, ChildStatusReader, ChildStatusWriter, ForkOutcome,
-    LinuxHostFileLockBackend,
+    LinuxHostFileLockBackend, ParentSignalSender,
 };
 use hypercage_kvm::{KvmConfig, KvmError, KvmVcpu, KvmVm, VmExit};
 
@@ -468,6 +468,7 @@ struct SharedChildrenState {
     cvar: Condvar,
     watcher_handle: Mutex<Option<JoinHandle<()>>>,
     signals: Arc<SignalState>,
+    futex: Arc<FutexTable>,
     event_bus: Arc<EventBus>,
     known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
     known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
@@ -477,6 +478,7 @@ struct SharedChildrenState {
 impl SharedChildrenState {
     fn new(
         signals: Arc<SignalState>,
+        futex: Arc<FutexTable>,
         event_bus: Arc<EventBus>,
         known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
         known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
@@ -493,6 +495,7 @@ impl SharedChildrenState {
             cvar: Condvar::new(),
             watcher_handle: Mutex::new(None),
             signals,
+            futex,
             event_bus,
             known_children,
             known_child_host_pids,
@@ -541,6 +544,7 @@ impl SharedChildrenState {
     fn watcher_loop(&self) {
         loop {
             let mut newly_exited: Vec<(i32, i32)> = Vec::new();
+            let mut parent_signals: Vec<(u32, i32, i32, Option<u64>)> = Vec::new();
             {
                 let mut g = self.inner.lock().unwrap();
                 while g.running.is_empty() && !g.shutdown {
@@ -551,8 +555,14 @@ impl SharedChildrenState {
                 }
                 let mut i = 0usize;
                 while i < g.running.len() {
+                    while let Some(pkt) = g.running[i].0.try_read_parent_signal() {
+                        parent_signals.push(pkt);
+                    }
                     match g.running[i].0.try_read_status() {
                         Ok(Some((gpid, wstatus))) => {
+                            while let Some(pkt) = g.running[i].0.try_read_parent_signal() {
+                                parent_signals.push(pkt);
+                            }
                             let actual_gpid = if gpid == 0 {
                                 g.running[i].0.guest_pid
                             } else {
@@ -573,6 +583,18 @@ impl SharedChildrenState {
                     }
                 }
             }
+            let had_activity = !parent_signals.is_empty() || !newly_exited.is_empty();
+            for (signum, si_code, si_pid, si_value) in parent_signals {
+                self.signals.queue_to_process(PendingSignal {
+                    signum,
+                    si_code,
+                    si_pid,
+                    si_uid: self.uid,
+                    si_value,
+                });
+                self.futex.notify_signals();
+                self.event_bus.notify();
+            }
             if !newly_exited.is_empty() {
                 for (gpid, wstatus) in newly_exited {
                     self.mark_child_exited(gpid);
@@ -586,8 +608,10 @@ impl SharedChildrenState {
                         si_value: None,
                     });
                 }
+                self.futex.notify_signals();
+                self.event_bus.notify();
                 self.cvar.notify_all();
-            } else {
+            } else if !had_activity {
                 let g = self.inner.lock().unwrap();
                 if g.shutdown {
                     return;
@@ -627,6 +651,24 @@ impl SharedChildrenState {
             return 0;
         }
         errno::neg(ESRCH)
+    }
+
+    fn send_signal_to_pgid(&self, target_pgid: u32, signum: u32) -> i64 {
+        let g = self.inner.lock().unwrap();
+        let mut matched = false;
+        for (child, pgid) in &g.running {
+            if *pgid == target_pgid {
+                matched = true;
+                if signum != 0 {
+                    let _ = child.send_signal(signum);
+                }
+            }
+        }
+        if matched || g.exited.iter().any(|&(_, _, _, pg)| pg == target_pgid) {
+            0
+        } else {
+            errno::neg(ESRCH)
+        }
     }
 
     fn pidfd_exited_flag(&self, target_pid: i32, self_pid: i32) -> Result<Arc<AtomicBool>, i32> {
@@ -795,7 +837,7 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
     shared_children: &SharedChildrenState,
     req: WaitIdRequest,
 ) -> i64 {
-    if (req.options & WEXITED) == 0 {
+    if (req.options & (WEXITED | hypercage_abi::syscall::WSTOPPED | WCONTINUED)) == 0 {
         return errno::neg(EINVAL);
     }
     let nonblocking = (req.options & WNOHANG) != 0;
@@ -865,12 +907,56 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
     }
 }
 
-fn handle_kill_outcome(shared_children: &SharedChildrenState, req: KillRequest) -> i64 {
+fn handle_kill_outcome<R: PrivilegeRatchet>(
+    kernel: &GuestKernel<R>,
+    shared_children: &SharedChildrenState,
+    parent_sig_tx: Option<&Arc<ParentSignalSender>>,
+    req: KillRequest,
+) -> i64 {
     if req.pid == 1 {
         return errno::neg(EPERM);
     }
     if req.pid > 0 {
+        if req.pid == kernel.config.ppid as i32 {
+            if let Some(tx) = parent_sig_tx {
+                return match tx.send_signal(
+                    req.signum,
+                    req.si_code,
+                    kernel.config.pid as i32,
+                    req.si_value,
+                ) {
+                    Ok(()) => 0,
+                    Err(e) => errno::neg(e),
+                };
+            }
+        }
         shared_children.send_signal_to_child(req.pid, req.signum)
+    } else if req.pid == 0 || req.pid < -1 {
+        let target_pgid = if req.pid == 0 {
+            kernel.config.pgid
+        } else {
+            (-req.pid) as u32
+        };
+        let mut delivered = false;
+        if target_pgid == kernel.config.pgid {
+            delivered = true;
+            if let Some(tx) = parent_sig_tx {
+                let _ = tx.send_signal(
+                    req.signum,
+                    req.si_code,
+                    kernel.config.pid as i32,
+                    req.si_value,
+                );
+            }
+        }
+        if shared_children.send_signal_to_pgid(target_pgid, req.signum) == 0 {
+            delivered = true;
+        }
+        if delivered {
+            0
+        } else {
+            errno::neg(ESRCH)
+        }
     } else {
         errno::neg(ESRCH)
     }
@@ -949,6 +1035,7 @@ fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
     req: &CloneThreadRequest,
     worker_handles: &Arc<Mutex<Vec<JoinHandle<()>>>>,
     shared_children: &Arc<SharedChildrenState>,
+    parent_sig_tx: Option<Arc<ParentSignalSender>>,
     vvar_addr: u64,
 ) -> Result<(), i32> {
     let mut child_vcpu = parent_vcpu.spawn_vcpu().map_err(|_| hypercage_abi::errno::ENOMEM)?;
@@ -979,7 +1066,14 @@ fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
     let handle = std::thread::Builder::new()
         .name(format!("hypercage-vcpu-{}", req.child_tid))
         .spawn(move || {
-            run_worker_vcpu_loop(child_vcpu, child_kernel, handles_bg, children_bg, vvar_addr);
+            run_worker_vcpu_loop(
+                child_vcpu,
+                child_kernel,
+                handles_bg,
+                children_bg,
+                parent_sig_tx,
+                vvar_addr,
+            );
         })
         .map_err(|_| hypercage_abi::errno::EAGAIN)?;
     worker_handles.lock().unwrap().push(handle);
@@ -991,6 +1085,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
     mut kernel: GuestKernel<R>,
     worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     shared_children: Arc<SharedChildrenState>,
+    parent_sig_tx: Option<Arc<ParentSignalSender>>,
     vvar_addr: u64,
 ) {
     loop {
@@ -1073,6 +1168,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                             &req,
                             &worker_handles,
                             &shared_children,
+                            parent_sig_tx.clone(),
                             vvar_addr,
                         ) {
                             Ok(()) => {
@@ -1104,7 +1200,12 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                         }
                     }
                     SyscallOutcome::Kill(req) => {
-                        let ret = handle_kill_outcome(&shared_children, req);
+                        let ret = handle_kill_outcome(
+                            &kernel,
+                            &shared_children,
+                            parent_sig_tx.as_ref(),
+                            req,
+                        );
                         if vcpu.complete_syscall(ret).is_err() {
                             kernel.handle_thread_exit(&mut vcpu);
                             return;
@@ -1152,7 +1253,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                                     return;
                                 }
                             }
-                            Ok(ForkOutcome::Child(writer, sig_rx)) => {
+                            Ok(ForkOutcome::Child(writer, sig_rx, child_parent_sig_tx)) => {
                                 // In the forked child process only this calling thread survives:
                                 // snapshot COW user memory, create a fresh KVM VM, and take over
                                 // as the child's main process loop until exit/execve.
@@ -1206,6 +1307,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                                     vvar_addr,
                                     Some(writer),
                                     Some(sig_rx),
+                                    Some(Arc::new(child_parent_sig_tx)),
                                 );
                                 exit_child_process_now(0);
                             }
@@ -1319,7 +1421,7 @@ fn execute_vm_loop<R: PrivilegeRatchet + Send + 'static>(
     kernel: &mut GuestKernel<R>,
     vvar_addr: u64,
 ) -> Result<i32, SandboxError> {
-    execute_vm_loop_inner(vm, kernel, vvar_addr, None, None)
+    execute_vm_loop_inner(vm, kernel, vvar_addr, None, None, None)
 }
 
 fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
@@ -1328,9 +1430,11 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
     mut vvar_addr: u64,
     mut parent_status_writer: Option<ChildStatusWriter>,
     initial_signal_rx: Option<ChildSignalReceiver>,
+    mut parent_sig_tx: Option<Arc<ParentSignalSender>>,
 ) -> Result<i32, SandboxError> {
     let mut shared_children = SharedChildrenState::new(
         Arc::clone(&kernel.signals),
+        Arc::clone(&kernel.futex),
         kernel.fs.event_bus(),
         Arc::clone(&kernel.known_children),
         Arc::clone(&kernel.known_child_host_pids),
@@ -1376,7 +1480,16 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     (s > 0).then_some(s)
                 });
             let wstatus = if let Some(sig) = final_sig {
-                sig & 0x7F
+                let s = sig & 0x7F;
+                let is_core_sig = matches!(s, 3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31);
+                let rlim_core = kernel.rlimits.lock().unwrap()
+                    [hypercage_abi::syscall::RLIMIT_CORE as usize]
+                    .rlim_cur;
+                if is_core_sig && rlim_core > 0 && kernel.dumpable != 0 {
+                    s | 0x80
+                } else {
+                    s
+                }
             } else {
                 (code & 0xFF) << 8
             };
@@ -1510,6 +1623,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         &req,
                         &worker_handles,
                         &shared_children,
+                        parent_sig_tx.clone(),
                         vvar_addr,
                     ) {
                         Ok(()) => vm.complete_syscall(i64::from(req.child_tid))?,
@@ -1534,7 +1648,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         shared_children.push_child(reader, kernel.config.pgid);
                         vm.complete_syscall(i64::from(req.child_guest_pid))?;
                     }
-                    Ok(ForkOutcome::Child(writer, sig_rx)) => {
+                    Ok(ForkOutcome::Child(writer, sig_rx, child_parent_sig_tx)) => {
                         // Child process: snapshot COW user pages, drop parent's VM handle
                         // (just a refcount decrement, ~10 us), create fresh KVM VM, restore!
                         let snap = vm.snapshot_user_memory();
@@ -1572,6 +1686,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             &mut shared_children,
                             SharedChildrenState::new(
                                 Arc::clone(&kernel.signals),
+                                Arc::clone(&kernel.futex),
                                 kernel.fs.event_bus(),
                                 Arc::clone(&kernel.known_children),
                                 Arc::clone(&kernel.known_child_host_pids),
@@ -1579,6 +1694,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             ),
                         );
                         std::mem::forget(old_children);
+                        if let Some(old_ptx) = parent_sig_tx.replace(Arc::new(child_parent_sig_tx)) {
+                            std::mem::forget(old_ptx);
+                        }
                         if req.set_child_tid && req.child_tid_ptr != 0 {
                             let _ = vm.write_u32(req.child_tid_ptr, kernel.config.pid);
                         }
@@ -1728,7 +1846,12 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     vm.complete_syscall(ret)?;
                 }
                 SyscallOutcome::Kill(req) => {
-                    let ret = handle_kill_outcome(&shared_children, req);
+                    let ret = handle_kill_outcome(
+                        kernel,
+                        &shared_children,
+                        parent_sig_tx.as_ref(),
+                        req,
+                    );
                     vm.complete_syscall(ret)?;
                 }
                 SyscallOutcome::PidFdOpen(req) => {

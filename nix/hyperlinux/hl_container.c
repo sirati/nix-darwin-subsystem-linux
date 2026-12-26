@@ -1708,6 +1708,9 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
             char backing_dir[HL_VFS_PATH_MAX];
             if (container_make_backing_dir("overlay", backing_dir, sizeof(backing_dir)) < 0)
                 return linux_errno();
+            /* Overlay roots become container `/`: must be 0755 (not 01777
+             * world-writable, which Nix sandbox=true rejects as insecure). */
+            (void)chmod(backing_dir, 0755);
             /* Layer bottom-to-top: lowest lowerdir first, then upperdir last. */
             for (int i = nlayers - 1; i >= 0; i--)
                 (void)overlay_apply_layer(lower_hosts[i], backing_dir, 0);

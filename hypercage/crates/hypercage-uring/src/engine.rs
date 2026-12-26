@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{PollSource, RegisteredBufferDesc, UringBackend};
-use crate::errno::{EBADF, ECANCELED, EFAULT, EINVAL, ENOENT, EOPNOTSUPP, ETIME};
+use crate::errno::{EBADF, EBUSY, ECANCELED, EFAULT, EINVAL, ENOENT, ENXIO, EOPNOTSUPP, ETIME};
 use crate::memory::RingMemory;
 use crate::reactor::UringReactor;
 use crate::uapi::{
@@ -39,17 +39,18 @@ use crate::uapi::{
     IORING_OP_OPENAT, IORING_OP_POLL_ADD, IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_READV,
     IORING_OP_READ_FIXED, IORING_OP_RECV, IORING_OP_SEND, IORING_OP_SOCKET, IORING_OP_SPLICE,
     IORING_OP_STATX, IORING_OP_TIMEOUT, IORING_OP_TIMEOUT_REMOVE, IORING_OP_URING_CMD,
-    IORING_OP_WRITE, IORING_OP_WRITEV, IORING_OP_WRITE_FIXED, IORING_POLL_ADD_MULTI,
+    IORING_OP_WRITE, IORING_OP_WRITEV, IORING_OP_WRITE_FIXED, IORING_POLL_ADD_LEVEL,
+    IORING_POLL_ADD_MULTI, IORING_POLL_UPDATE_EVENTS, IORING_POLL_UPDATE_USER_DATA,
     IORING_REGISTER_BUFFERS, IORING_REGISTER_FILES, IORING_REGISTER_FILES_UPDATE,
     IORING_REGISTER_PROBE, IORING_REGISTER_RING_FDS, IORING_SETUP_CLAMP, IORING_SETUP_CQE32,
     IORING_SETUP_CQSIZE, IORING_SETUP_SQE128, IORING_SETUP_SQPOLL, IORING_SQ_CQ_OVERFLOW,
     IORING_SQ_NEED_WAKEUP, IORING_TIMEOUT_ABS, IORING_TIMEOUT_ETIME_SUCCESS,
-    IORING_TIMEOUT_REALTIME, IORING_TIMEOUT_UPDATE, IORING_UNREGISTER_BUFFERS,
-    IORING_UNREGISTER_FILES, IORING_UNREGISTER_RING_FDS, IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE,
-    IOSQE_IO_DRAIN, IOSQE_IO_HARDLINK, IOSQE_IO_LINK, IO_URING_OP_SUPPORTED, MAX_CQ_ENTRIES,
-    MAX_SQ_ENTRIES, SPLICE_F_FD_IN_FIXED, SQ_RING_ARRAY_OFF, SQ_RING_DROPPED_OFF,
-    SQ_RING_ENTRIES_OFF, SQ_RING_FLAGS_OFF, SQ_RING_HEAD_OFF, SQ_RING_MASK_OFF, SQ_RING_TAIL_OFF,
-    SUPPORTED_OPCODES,
+    IORING_TIMEOUT_MULTISHOT, IORING_TIMEOUT_REALTIME, IORING_TIMEOUT_UPDATE,
+    IORING_UNREGISTER_BUFFERS, IORING_UNREGISTER_FILES, IORING_UNREGISTER_RING_FDS,
+    IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE, IOSQE_IO_DRAIN, IOSQE_IO_HARDLINK, IOSQE_IO_LINK,
+    IO_URING_OP_SUPPORTED, MAX_CQ_ENTRIES, MAX_SQ_ENTRIES, POLLIN, SPLICE_F_FD_IN_FIXED,
+    SQ_RING_ARRAY_OFF, SQ_RING_DROPPED_OFF, SQ_RING_ENTRIES_OFF, SQ_RING_FLAGS_OFF,
+    SQ_RING_HEAD_OFF, SQ_RING_MASK_OFF, SQ_RING_TAIL_OFF, SUPPORTED_OPCODES,
 };
 use crate::worker::{InFlightTracker, UringWorkerPool, DEFAULT_WORKER_THREADS};
 
@@ -414,30 +415,66 @@ impl IoUringEngine {
         let count = (nr_args as usize).min(1024);
         match opcode {
             IORING_REGISTER_BUFFERS => {
-                let mut bufs = Vec::with_capacity(count);
-                if arg != 0 && count > 0 {
-                    for i in 0..count {
-                        let mut raw = [0u8; IoVec::SIZE];
-                        mem.read_bytes(arg + (i * IoVec::SIZE) as u64, &mut raw)?;
-                        let iov = IoVec::decode(&raw)?;
-                        bufs.push(RegisteredBufferDesc {
-                            addr: iov.iov_base,
-                            len: iov.iov_len as usize,
-                        });
+                if nr_args == 0 {
+                    return Err(EINVAL);
+                }
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                {
+                    let res = self.core.resources.read().unwrap();
+                    if !res.fixed_buffers.is_empty() {
+                        return Err(EBUSY);
                     }
+                }
+                let mut bufs = Vec::with_capacity(count);
+                for i in 0..count {
+                    let mut raw = [0u8; IoVec::SIZE];
+                    mem.read_bytes(arg + (i * IoVec::SIZE) as u64, &mut raw)?;
+                    let iov = IoVec::decode(&raw)?;
+                    if iov.iov_len > MAX_IO_BYTES as u64 {
+                        return Err(EINVAL);
+                    }
+                    if iov.iov_len > 0 && iov.iov_base != 0 {
+                        if iov.iov_base.checked_add(iov.iov_len).is_none() {
+                            return Err(EFAULT);
+                        }
+                        // Probe first and last byte of registered buffer in guest memory.
+                        let mut probe = [0u8; 1];
+                        mem.read_bytes(iov.iov_base, &mut probe)?;
+                        mem.read_bytes(iov.iov_base + iov.iov_len - 1, &mut probe)?;
+                    }
+                    bufs.push(RegisteredBufferDesc {
+                        addr: iov.iov_base,
+                        len: iov.iov_len as usize,
+                    });
                 }
                 self.core.backend.on_buffers_registered(&bufs);
                 self.core.resources.write().unwrap().fixed_buffers = bufs;
                 Ok(0)
             }
             IORING_UNREGISTER_BUFFERS => {
-                self.core.resources.write().unwrap().fixed_buffers.clear();
+                let mut res = self.core.resources.write().unwrap();
+                if res.fixed_buffers.is_empty() {
+                    return Err(ENXIO);
+                }
+                res.fixed_buffers.clear();
+                drop(res);
                 self.core.backend.on_buffers_unregistered();
                 Ok(0)
             }
             IORING_REGISTER_FILES => {
-                if arg == 0 && count > 0 {
+                if nr_args == 0 {
+                    return Err(EINVAL);
+                }
+                if arg == 0 {
                     return Err(EFAULT);
+                }
+                {
+                    let res = self.core.resources.read().unwrap();
+                    if !res.fixed_files.is_empty() {
+                        return Err(EBUSY);
+                    }
                 }
                 let mut files = Vec::with_capacity(count);
                 for i in 0..count {
@@ -448,7 +485,11 @@ impl IoUringEngine {
                 Ok(0)
             }
             IORING_UNREGISTER_FILES => {
-                self.core.resources.write().unwrap().fixed_files.clear();
+                let mut res = self.core.resources.write().unwrap();
+                if res.fixed_files.is_empty() {
+                    return Err(ENXIO);
+                }
+                res.fixed_files.clear();
                 Ok(0)
             }
             IORING_REGISTER_FILES_UPDATE => {
@@ -862,13 +903,16 @@ impl EngineCore {
             IORING_OP_TIMEOUT => {
                 self.dispatch_timeout(sqe, &mem);
             }
+            // Readiness-gated network/stream ops: arm reactor waiter if not yet ready so
+            // `IORING_OP_ASYNC_CANCEL` cancels idle `ACCEPT`/`RECV` immediately with `-ECANCELED`
+            // without pinning worker pool threads.
+            IORING_OP_ACCEPT | IORING_OP_RECV => {
+                self.dispatch_readiness_gated_op(sqe, mem, skip_success);
+            }
             // Blocking file/socket/FUSE ops -> bounded `UringWorkerPool`.
             _ => {
                 let core = Arc::clone(self);
                 self.in_flight.inc();
-                // For single-op synchronous URING_CMD / blocking ops from non-SQPOLL callers,
-                // dispatching via worker pool keeps concurrency consistent and lets `enter`
-                // wake immediately when the CQE is posted.
                 let _ = from_sqpoll;
                 self.workers.spawn(move || {
                     let res = core.execute_sync_op(&sqe, &mem);
@@ -919,6 +963,101 @@ impl EngineCore {
         }
     }
 
+    fn dispatch_readiness_gated_op(
+        self: &Arc<Self>,
+        sqe: IoUringSqe,
+        mem: Arc<dyn RingMemory>,
+        skip_success: bool,
+    ) {
+        const MSG_DONTWAIT: u32 = 0x40;
+        let fd = self.resolve_fd(&sqe);
+        if fd < 0 {
+            let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -EBADF, 0), false);
+            return;
+        }
+        let nonblocking_call = sqe.opcode == IORING_OP_RECV && (sqe.op_flags & MSG_DONTWAIT) != 0;
+        if !nonblocking_call {
+            match self.backend.poll_source(fd, POLLIN) {
+                Ok(PollSource::Virtual) => {
+                    let already_ready = matches!(
+                        self.backend.check_virtual_poll(fd, POLLIN),
+                        Ok(r) if r != 0
+                    );
+                    if !already_ready {
+                        if let Ok(reactor) = self.ensure_reactor() {
+                            let core = Arc::clone(self);
+                            let mem_c = Arc::clone(&mem);
+                            let sqe_c = sqe.clone();
+                            self.in_flight.inc();
+                            reactor.add_virtual_waiter(
+                                sqe.user_data,
+                                fd,
+                                POLLIN,
+                                Box::new(move || {
+                                    let core_w = Arc::clone(&core);
+                                    core.workers.spawn(move || {
+                                        let res = core_w.execute_sync_op(&sqe_c, &mem_c);
+                                        if !(skip_success && res >= 0) {
+                                            let _ = core_w.post_cqe(
+                                                IoUringCqe::new(sqe_c.user_data, res, 0),
+                                                false,
+                                            );
+                                        }
+                                        core_w.in_flight.dec();
+                                    });
+                                }),
+                            );
+                            return;
+                        }
+                    }
+                }
+                Ok(PollSource::OsFd(os_fd)) => {
+                    if let Ok(reactor) = self.ensure_reactor() {
+                        let core = Arc::clone(self);
+                        let mem_c = Arc::clone(&mem);
+                        let sqe_c = sqe.clone();
+                        self.in_flight.inc();
+                        if reactor
+                            .add_os_waiter(
+                                sqe.user_data,
+                                fd,
+                                os_fd,
+                                POLLIN,
+                                Box::new(move || {
+                                    let core_w = Arc::clone(&core);
+                                    core.workers.spawn(move || {
+                                        let res = core_w.execute_sync_op(&sqe_c, &mem_c);
+                                        if !(skip_success && res >= 0) {
+                                            let _ = core_w.post_cqe(
+                                                IoUringCqe::new(sqe_c.user_data, res, 0),
+                                                false,
+                                            );
+                                        }
+                                        core_w.in_flight.dec();
+                                    });
+                                }),
+                            )
+                            .is_ok()
+                        {
+                            return;
+                        }
+                        self.in_flight.dec();
+                    }
+                }
+                Ok(PollSource::Immediate(_)) | Err(_) => {}
+            }
+        }
+        let core = Arc::clone(self);
+        self.in_flight.inc();
+        self.workers.spawn(move || {
+            let res = core.execute_sync_op(&sqe, &mem);
+            if !(skip_success && res >= 0) {
+                let _ = core.post_cqe(IoUringCqe::new(sqe.user_data, res, 0), false);
+            }
+            core.in_flight.dec();
+        });
+    }
+
     fn dispatch_poll_add(self: &Arc<Self>, sqe: IoUringSqe) {
         let skip_success = (sqe.flags & IOSQE_CQE_SKIP_SUCCESS) != 0;
         let fd = self.resolve_fd(&sqe);
@@ -928,6 +1067,7 @@ impl EngineCore {
         }
         let poll_mask = sqe.op_flags;
         let multishot = (sqe.len & IORING_POLL_ADD_MULTI) != 0;
+        let level_triggered = (sqe.len & IORING_POLL_ADD_LEVEL) != 0;
 
         match self.backend.poll_source(fd, poll_mask) {
             Ok(PollSource::Immediate(ready)) => {
@@ -944,6 +1084,7 @@ impl EngineCore {
                         os_fd,
                         poll_mask,
                         multishot,
+                        level_triggered,
                         skip_success,
                     ) {
                         self.in_flight.dec();
@@ -977,6 +1118,7 @@ impl EngineCore {
                             fd,
                             poll_mask,
                             multishot,
+                            level_triggered,
                             skip_success,
                         );
                     }
@@ -1013,7 +1155,7 @@ impl EngineCore {
                 let Ok(os_reactor) = crate::sys::OsReactor::new() else {
                     return -EINVAL;
                 };
-                if let Err(e) = os_reactor.register_fd(os_fd, poll_mask, 1) {
+                if let Err(e) = os_reactor.register_fd(os_fd, poll_mask, 1, false) {
                     return -e;
                 }
                 let mut evs = Vec::with_capacity(4);
@@ -1033,12 +1175,27 @@ impl EngineCore {
 
     fn exec_poll_remove(&self, sqe: &IoUringSqe) -> i32 {
         let reactor = self.reactor.lock().unwrap().clone();
-        match reactor {
-            Some(r) => match r.remove_poll(sqe.addr) {
+        let Some(r) = reactor else {
+            return -ENOENT;
+        };
+        let update_events = (sqe.len & IORING_POLL_UPDATE_EVENTS) != 0;
+        let update_ud = (sqe.len & IORING_POLL_UPDATE_USER_DATA) != 0;
+        if update_events || update_ud {
+            let new_ud = if update_ud { Some(sqe.off) } else { None };
+            let new_mask = if update_events {
+                Some(sqe.op_flags)
+            } else {
+                None
+            };
+            match r.update_poll(sqe.addr, new_ud, new_mask) {
                 Ok(()) => 0,
                 Err(e) => -e,
-            },
-            None => -ENOENT,
+            }
+        } else {
+            match r.remove_poll(sqe.addr) {
+                Ok(()) => 0,
+                Err(e) => -e,
+            }
         }
     }
 
@@ -1126,6 +1283,7 @@ impl EngineCore {
     fn dispatch_timeout(self: &Arc<Self>, sqe: IoUringSqe, mem: &Arc<dyn RingMemory>) {
         let skip_success = (sqe.flags & IOSQE_CQE_SKIP_SUCCESS) != 0;
         let etime_success = (sqe.op_flags & IORING_TIMEOUT_ETIME_SUCCESS) != 0;
+        let multishot = (sqe.op_flags & IORING_TIMEOUT_MULTISHOT) != 0;
         let dur = match self.decode_timeout_duration(sqe.addr, sqe.op_flags, mem.as_ref()) {
             Ok(d) => d,
             Err(e) => {
@@ -1134,17 +1292,28 @@ impl EngineCore {
             }
         };
         let wait_count = sqe.off;
-        if dur.is_zero() && wait_count == 0 {
+        if !multishot && dur.is_zero() && wait_count == 0 {
             let res = if etime_success { 0 } else { -ETIME };
             if !(skip_success && res >= 0) {
                 let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, res, 0), true);
             }
             return;
         }
+        if multishot && dur.is_zero() {
+            let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -EINVAL, 0), true);
+            return;
+        }
         match self.ensure_reactor() {
             Ok(reactor) => {
                 self.in_flight.inc();
-                reactor.add_timeout(sqe.user_data, dur, wait_count, etime_success, skip_success);
+                reactor.add_timeout(
+                    sqe.user_data,
+                    dur,
+                    wait_count,
+                    multishot,
+                    etime_success,
+                    skip_success,
+                );
             }
             Err(e) => {
                 let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, -e, 0), true);

@@ -15,18 +15,20 @@ use hypercage_abi::syscall::{
 use hypercage_abi::{HostFileLockBackend, LinuxFlock};
 
 use crate::kvm_sys::{
-    _exit, clock_gettime, close, fcntl, flock, fork, last_errno, pipe2, poll, read, recvmsg,
-    sendmsg, setsockopt, syscall, waitpid, write, IoVec, MsgHdr, PollFd, RawFlock, RawTimespec,
-    CLOCK_MONOTONIC, CLOCK_REALTIME, MFD_CLOEXEC, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL,
-    MSG_PEEK, MSG_TRUNC, O_CLOEXEC, O_NONBLOCK, POLLERR, POLLHUP, POLLIN, SCM_CREDENTIALS,
-    SCM_RIGHTS, SOL_SOCKET, SO_PASSCRED, SYS_MEMFD_CREATE, WNOHANG,
+    _exit, clock_gettime, close, fcntl, flock, fork, getsockopt, last_errno, pipe2, poll, read,
+    recvmsg, sendmsg, setsockopt, syscall, waitpid, write, IoVec, MsgHdr, PollFd, RawFlock,
+    RawTimespec, CLOCK_MONOTONIC, CLOCK_REALTIME, MFD_CLOEXEC, MSG_CMSG_CLOEXEC, MSG_DONTWAIT,
+    MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, O_CLOEXEC, O_NONBLOCK, POLLERR, POLLHUP, POLLIN,
+    SCM_CREDENTIALS, SCM_RIGHTS, SOL_SOCKET, SO_PASSCRED, SO_PEERCRED, SYS_MEMFD_CREATE, WNOHANG,
 };
 
 /// Read end of a parent-child exit-notification pipe, paired with a nonblocking
-/// signal-delivery pipe for cross-process `kill(child_pid, sig)` and `pidfd_send_signal`.
+/// signal-delivery pipe for cross-process `kill(child_pid, sig)` and `pidfd_send_signal`,
+/// plus a nonblocking child->parent signal-delivery pipe for `kill(ppid, sig)` / `rt_sigqueueinfo`.
 pub struct ChildStatusReader {
     fd: i32,
     sig_write_fd: i32,
+    parent_sig_read_fd: i32,
     pub guest_pid: i32,
     pub host_pid: i32,
 }
@@ -34,6 +36,31 @@ pub struct ChildStatusReader {
 impl ChildStatusReader {
     pub fn raw_fd(&self) -> i32 {
         self.fd
+    }
+
+    /// Non-blocking drain of one signal sent by this child toward its parent
+    /// (`(signum, si_code, si_pid, Option<si_value>)`).
+    pub fn try_read_parent_signal(&self) -> Option<(u32, i32, i32, Option<u64>)> {
+        if self.parent_sig_read_fd < 0 {
+            return None;
+        }
+        let mut pkt = [0u8; 24];
+        // SAFETY: `self.parent_sig_read_fd` is a valid nonblocking pipe read end and `pkt` is 24 bytes.
+        let n = unsafe { read(self.parent_sig_read_fd, pkt.as_mut_ptr(), pkt.len()) };
+        if n != 24 {
+            return None;
+        }
+        let signum = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+        let si_code = i32::from_le_bytes(pkt[4..8].try_into().unwrap());
+        let si_pid = i32::from_le_bytes(pkt[8..12].try_into().unwrap());
+        let has_val = u32::from_le_bytes(pkt[12..16].try_into().unwrap());
+        let si_val = u64::from_le_bytes(pkt[16..24].try_into().unwrap());
+        Some((
+            signum,
+            si_code,
+            si_pid,
+            if has_val != 0 { Some(si_val) } else { None },
+        ))
     }
 
     /// Deliver POSIX signal `signum` to this forked HyperCage child process over the
@@ -100,6 +127,81 @@ impl Drop for ChildStatusReader {
                 close(self.sig_write_fd);
             }
             self.sig_write_fd = -1;
+        }
+        if self.parent_sig_read_fd >= 0 {
+            // SAFETY: `self.parent_sig_read_fd` is exclusively owned by this reader.
+            unsafe {
+                close(self.parent_sig_read_fd);
+            }
+            self.parent_sig_read_fd = -1;
+        }
+    }
+}
+
+/// Child-side write end of the child->parent signal delivery pipe.
+pub struct ParentSignalSender {
+    fd: i32,
+}
+
+impl ParentSignalSender {
+    /// Deliver POSIX signal `signum` (with optional `siginfo` code/value) to the parent VM.
+    pub fn send_signal(
+        &self,
+        signum: u32,
+        si_code: i32,
+        si_pid: i32,
+        si_value: Option<u64>,
+    ) -> Result<(), i32> {
+        if self.fd < 0 {
+            return Err(hypercage_abi::errno::ESRCH);
+        }
+        if signum == 0 {
+            // Probe parent pipe liveness without sending a packet.
+            let mut pfd = PollFd {
+                fd: self.fd,
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid single `PollFd`.
+            let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
+            if rc > 0 && (pfd.revents & (POLLERR | POLLHUP)) != 0 {
+                return Err(hypercage_abi::errno::ESRCH);
+            }
+            return Ok(());
+        }
+        let mut pkt = [0u8; 24];
+        pkt[0..4].copy_from_slice(&signum.to_le_bytes());
+        pkt[4..8].copy_from_slice(&si_code.to_le_bytes());
+        pkt[8..12].copy_from_slice(&si_pid.to_le_bytes());
+        pkt[12..16].copy_from_slice(&(u32::from(si_value.is_some())).to_le_bytes());
+        pkt[16..24].copy_from_slice(&si_value.unwrap_or(0).to_le_bytes());
+        // SAFETY: `self.fd` is a valid nonblocking pipe write end and `pkt` is 24 bytes.
+        let n = unsafe { write(self.fd, pkt.as_ptr(), pkt.len()) };
+        if n == 24 {
+            Ok(())
+        } else if n < 0 {
+            let err = last_errno();
+            if err == hypercage_abi::errno::EPIPE {
+                Err(hypercage_abi::errno::ESRCH)
+            } else if err == hypercage_abi::errno::EAGAIN {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for ParentSignalSender {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` is exclusively owned by this sender.
+            unsafe {
+                close(self.fd);
+            }
+            self.fd = -1;
         }
     }
 }
@@ -250,11 +352,11 @@ fn read_status_packet(fd: i32) -> Result<(i32, i32), i32> {
 /// Result of `fork_child_process`.
 pub enum ForkOutcome {
     Parent(ChildStatusReader),
-    Child(ChildStatusWriter, ChildSignalReceiver),
+    Child(ChildStatusWriter, ChildSignalReceiver, ParentSignalSender),
 }
 
 /// Fork a new isolated host process for a HyperCage child VM, returning a
-/// zero-wait exit-notification pipe and a parent->child signal delivery pipe.
+/// zero-wait exit-notification pipe and bidirectional parent<->child signal pipes.
 pub fn fork_child_process(guest_child_pid: i32) -> Result<ForkOutcome, i32> {
     // Flush stdio before fork so buffered bytes are never duplicated across processes.
     let _ = std::io::stdout().flush();
@@ -284,6 +386,23 @@ pub fn fork_child_process(guest_child_pid: i32) -> Result<ForkOutcome, i32> {
     let sig_read_fd = sig_fds[0];
     let sig_write_fd = sig_fds[1];
 
+    let mut psig_fds = [-1i32; 2];
+    // SAFETY: `psig_fds` is a valid 2-element `i32` array passed to `pipe2`.
+    let rc_psig = unsafe { pipe2(psig_fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) };
+    if rc_psig < 0 {
+        let err = last_errno();
+        // SAFETY: Close prior pipe ends before returning error.
+        unsafe {
+            close(read_fd);
+            close(write_fd);
+            close(sig_read_fd);
+            close(sig_write_fd);
+        }
+        return Err(err);
+    }
+    let psig_read_fd = psig_fds[0];
+    let psig_write_fd = psig_fds[1];
+
     // SAFETY: `fork()` creates a new host process; the caller immediately discards
     // the parent's `KvmVm` in the child and creates a fresh KVM VM, then terminates
     // via `exit_child_process_now(_exit)` without unwinding into parent frames.
@@ -296,31 +415,37 @@ pub fn fork_child_process(guest_child_pid: i32) -> Result<ForkOutcome, i32> {
             close(write_fd);
             close(sig_read_fd);
             close(sig_write_fd);
+            close(psig_read_fd);
+            close(psig_write_fd);
         }
         return Err(err);
     }
 
     if pid == 0 {
         // Child process: close parent ends, return child ends.
-        // SAFETY: `read_fd` and `sig_write_fd` are valid and unused in child.
+        // SAFETY: `read_fd`, `sig_write_fd`, and `psig_read_fd` are valid and unused in child.
         unsafe {
             close(read_fd);
             close(sig_write_fd);
+            close(psig_read_fd);
         }
         Ok(ForkOutcome::Child(
             ChildStatusWriter { fd: write_fd },
             ChildSignalReceiver { fd: sig_read_fd },
+            ParentSignalSender { fd: psig_write_fd },
         ))
     } else {
         // Parent process: close child ends, return parent ends.
-        // SAFETY: `write_fd` and `sig_read_fd` are valid and unused in parent.
+        // SAFETY: `write_fd`, `sig_read_fd`, and `psig_write_fd` are valid and unused in parent.
         unsafe {
             close(write_fd);
             close(sig_read_fd);
+            close(psig_write_fd);
         }
         Ok(ForkOutcome::Parent(ChildStatusReader {
             fd: read_fd,
             sig_write_fd,
+            parent_sig_read_fd: psig_read_fd,
             guest_pid: guest_child_pid,
             host_pid: pid,
         }))
@@ -496,6 +621,33 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
         let off = file.metadata().map(|m| m.len()).unwrap_or(0);
         if off < 65528 {
             let _ = file.write_all_at(&rec, off);
+        }
+    }
+
+    fn create_memfd(&self, name: &str) -> Option<std::fs::File> {
+        let mut cname = Vec::with_capacity(name.len().min(200) + 1);
+        for &b in name.as_bytes().iter().take(200) {
+            if b != 0 {
+                cname.push(b);
+            }
+        }
+        if cname.is_empty() {
+            cname.extend_from_slice(b"hypercage_memfd");
+        }
+        cname.push(0);
+        // SAFETY: `cname` is NUL-terminated and `MFD_CLOEXEC` is a valid scalar flag.
+        let fd = unsafe {
+            syscall(
+                SYS_MEMFD_CREATE,
+                cname.as_ptr() as usize,
+                MFD_CLOEXEC as usize,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: `fd` is a freshly created owned kernel memfd descriptor.
+            Some(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+        } else {
+            None
         }
     }
 
@@ -750,5 +902,31 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
         }
         let truncated = (msg.msg_flags & MSG_TRUNC) != 0;
         Ok((rc as usize, truncated, files, cred))
+    }
+
+    fn unix_get_peercred(&self, sock_fd: i32) -> Option<(i32, u32, u32)> {
+        let mut raw = [0u8; 12];
+        let mut len = raw.len() as u32;
+        // SAFETY: `raw` is a 12-byte writable buffer for `struct ucred` and `len` is valid.
+        let rc = unsafe {
+            getsockopt(
+                sock_fd,
+                SOL_SOCKET,
+                SO_PEERCRED,
+                raw.as_mut_ptr(),
+                &mut len as *mut u32,
+            )
+        };
+        if rc != 0 || len < 12 {
+            return None;
+        }
+        let host_pid = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let uid = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let gid = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if host_pid <= 0 {
+            return None;
+        }
+        let guest_pid = self.translate_host_pid(host_pid);
+        Some((guest_pid, uid, gid))
     }
 }

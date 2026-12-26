@@ -34,6 +34,21 @@ pub struct Backing {
     len: usize,
 }
 
+/// Returns true for regular files, and on macOS also for anonymous POSIX
+/// shared memory (`shm_open` / `DTYPE_PSXSHM`), whose `fstat()` reports
+/// `st_mode & S_IFMT == 0`, `st_dev == 0`, and `st_ino == 0`.
+pub(crate) fn is_mappable_file_stat(st: &libc::stat) -> bool {
+    let fmt = st.st_mode & libc::S_IFMT;
+    if fmt == libc::S_IFREG {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if fmt == 0 && st.st_dev == 0 && st.st_ino == 0 {
+        return true;
+    }
+    false
+}
+
 impl Backing {
     pub fn map(fd: BorrowedFd<'_>, offset: u64, len: usize, writable: bool) -> io::Result<Self> {
         if len == 0 || offset & 4095 != 0 || offset > i64::MAX as u64 {
@@ -68,7 +83,7 @@ impl Backing {
         // As on Linux, a view may extend past EOF: the partial last page
         // reads zeros and wholly past-EOF pages fault like a truncated file.
         let _ = end;
-        if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_size < 0 {
+        if !is_mappable_file_stat(&st) || st.st_size < 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };

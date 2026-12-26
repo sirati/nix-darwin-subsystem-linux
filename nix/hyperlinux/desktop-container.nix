@@ -3356,7 +3356,7 @@ let
           ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
           # Activate AT-SPI2 bus, enable org.a11y.Status, and export
-          # AT_SPI_BUS_ADDRESS before plasmashell starts so Qt6's
+          # AT_SPI_BUS_ADDRESS before plasmashell starts so Qt6
           # QAtSpiDBusConnection attaches immediately without startup races.
           ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
             /org/a11y/bus org.freedesktop.DBus.Properties.Set \

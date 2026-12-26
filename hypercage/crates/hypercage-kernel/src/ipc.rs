@@ -6,21 +6,22 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::errno::{
-    self, EAGAIN, EBADF, EBUSY, EEXIST, EINTR, EINVAL, ENOENT, ENOTCONN, EPERM, EPIPE,
+    self, EAGAIN, EBADF, EBUSY, EEXIST, EINTR, EINVAL, ENOENT, ENOTCONN, EOPNOTSUPP, EPERM, EPIPE,
 };
 use hypercage_abi::HostFileLockBackend;
 use hypercage_abi::structs::{LinuxItimerspec, LinuxSignalfdSiginfo, LinuxTimespec};
 use hypercage_abi::syscall::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, EPOLLERR, EPOLLET, EPOLLEXCLUSIVE, EPOLLHUP,
-    EPOLLIN, EPOLLONESHOT, EPOLLOUT, EPOLLRDHUP, IN_IGNORED, IN_MASK_ADD, IN_MASK_CREATE,
-    IN_ONESHOT, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, TFD_TIMER_ABSTIME,
+    EPOLLIN, EPOLLONESHOT, EPOLLOUT, EPOLLRDHUP, IN_CREATE, IN_DELETE, IN_IGNORED, IN_MASK_ADD,
+    IN_MASK_CREATE, IN_MOVED_FROM, IN_MOVED_TO, IN_ONESHOT, IN_Q_OVERFLOW, POLLERR, POLLHUP,
+    POLLIN, POLLOUT, POLLRDHUP, TFD_TIMER_ABSTIME,
 };
 
 use crate::sync::{EventBus, SignalState};
@@ -451,6 +452,20 @@ impl PipeReader {
                         mask |= POLLHUP;
                     } else {
                         let raw_ev = bk.poll_raw_fd(r.stream.as_raw_fd(), POLLIN);
+                        if (raw_ev & POLLHUP) != 0 && q_len == 0 {
+                            // Linux pipes report only POLLHUP (without POLLIN) when empty
+                            // and all write ends are closed; verify whether unread bytes exist.
+                            let (len, eof, seq) = r.probe_into_peek();
+                            let mut out = 0u32;
+                            if len > 0 {
+                                out |= POLLIN;
+                            }
+                            if eof {
+                                out |= POLLHUP;
+                            }
+                            out |= raw_ev & POLLERR;
+                            return (out, seq);
+                        }
                         mask |= raw_ev & (POLLIN | POLLHUP | POLLERR);
                     }
                     let seq = r.seq.load(Ordering::Acquire);
@@ -1300,7 +1315,11 @@ struct UnixEndInner {
 struct HostUnixClient {
     is_dgram: bool,
     passcred: AtomicBool,
+    listening: AtomicBool,
+    bound_vpath: Mutex<Option<Vec<u8>>>,
     stream: Mutex<Option<UnixStream>>,
+    listener: Mutex<Option<UnixListener>>,
+    dgram: Mutex<Option<UnixDatagram>>,
     bus: Arc<EventBus>,
 }
 
@@ -1416,12 +1435,146 @@ impl UnixSocketEnd {
             kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
                 is_dgram,
                 passcred: AtomicBool::new(false),
+                listening: AtomicBool::new(false),
+                bound_vpath: Mutex::new(None),
                 stream: Mutex::new(None),
+                listener: Mutex::new(None),
+                dgram: Mutex::new(None),
                 bus,
             })),
             tx_rights: Arc::new(Mutex::new(VecDeque::new())),
             rx_rights: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    pub fn from_host_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        let _ = stream.set_nonblocking(true);
+        Self {
+            kind: UnixSocketKind::HostClient(Arc::new(HostUnixClient {
+                is_dgram: false,
+                passcred: AtomicBool::new(false),
+                listening: AtomicBool::new(false),
+                bound_vpath: Mutex::new(None),
+                stream: Mutex::new(Some(stream)),
+                listener: Mutex::new(None),
+                dgram: Mutex::new(None),
+                bus,
+            })),
+            tx_rights: Arc::new(Mutex::new(VecDeque::new())),
+            rx_rights: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Bind this `AF_UNIX` socket to a resolved host filesystem path.
+    pub fn bind_host(&self, host_path: &Path, virtual_path: String) -> Result<(), i32> {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return Err(EINVAL);
+        };
+        if c.bound_vpath.lock().unwrap().is_some()
+            || c.listener.lock().unwrap().is_some()
+            || c.dgram.lock().unwrap().is_some()
+            || c.stream.lock().unwrap().is_some()
+        {
+            return Err(EINVAL);
+        }
+        if c.is_dgram {
+            let sock = UnixDatagram::bind(host_path).map_err(|e| errno::from_io_error(&e))?;
+            let _ = sock.set_nonblocking(true);
+            *c.dgram.lock().unwrap() = Some(sock);
+        } else {
+            let listener = UnixListener::bind(host_path).map_err(|e| errno::from_io_error(&e))?;
+            let _ = listener.set_nonblocking(true);
+            *c.listener.lock().unwrap() = Some(listener);
+        }
+        let mut sun_path = virtual_path.into_bytes();
+        sun_path.truncate(107);
+        sun_path.push(0);
+        *c.bound_vpath.lock().unwrap() = Some(sun_path);
+        c.bus.notify();
+        Ok(())
+    }
+
+    /// Mark a bound `AF_UNIX` stream socket as listening.
+    pub fn listen_host(&self) -> Result<(), i32> {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return Err(EINVAL);
+        };
+        if c.is_dgram {
+            return Err(EOPNOTSUPP);
+        }
+        if c.listener.lock().unwrap().is_none() {
+            return Err(EINVAL);
+        }
+        c.listening.store(true, Ordering::Release);
+        c.bus.notify();
+        Ok(())
+    }
+
+    /// Accept a pending connection on a listening `AF_UNIX` stream socket.
+    pub fn accept_host<F>(
+        &self,
+        nonblocking: bool,
+        should_interrupt: F,
+    ) -> Result<UnixSocketEnd, i32>
+    where
+        F: Fn() -> bool,
+    {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return Err(EINVAL);
+        };
+        if c.is_dgram {
+            return Err(EOPNOTSUPP);
+        }
+        if !c.listening.load(Ordering::Acquire) {
+            return Err(EINVAL);
+        }
+        let mut spins = 0u32;
+        loop {
+            let gen = c.bus.snapshot();
+            let res = {
+                let g = c.listener.lock().unwrap();
+                let Some(ref l) = *g else {
+                    return Err(EINVAL);
+                };
+                l.accept()
+            };
+            match res {
+                Ok((stream, _)) => {
+                    return Ok(UnixSocketEnd::from_host_stream(stream, Arc::clone(&c.bus)));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if nonblocking {
+                        return Err(EAGAIN);
+                    }
+                    if should_interrupt() {
+                        return Err(EINTR);
+                    }
+                    if spins < 16 {
+                        spins += 1;
+                        std::thread::yield_now();
+                    } else {
+                        c.bus
+                            .wait_until(gen, Some(Instant::now() + Duration::from_millis(2)));
+                    }
+                }
+                Err(e) => return Err(errno::from_io_error(&e)),
+            }
+        }
+    }
+
+    pub fn bound_path(&self) -> Option<Vec<u8>> {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return None;
+        };
+        c.bound_vpath.lock().unwrap().clone()
+    }
+
+    pub fn is_listening(&self) -> bool {
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return false;
+        };
+        c.listening.load(Ordering::Acquire)
     }
 
     pub fn set_passcred(&self, enabled: bool) {
@@ -1442,6 +1595,19 @@ impl UnixSocketEnd {
         let UnixSocketKind::HostClient(c) = &self.kind else {
             return Err(EINVAL);
         };
+        if c.is_dgram {
+            let mut g = c.dgram.lock().unwrap();
+            if let Some(ref sock) = *g {
+                sock.connect(host_path).map_err(|e| errno::from_io_error(&e))?;
+            } else {
+                let sock = UnixDatagram::unbound().map_err(|e| errno::from_io_error(&e))?;
+                let _ = sock.set_nonblocking(true);
+                sock.connect(host_path).map_err(|e| errno::from_io_error(&e))?;
+                *g = Some(sock);
+            }
+            c.bus.notify();
+            return Ok(());
+        }
         let stream = UnixStream::connect(host_path).map_err(|e| errno::from_io_error(&e))?;
         let _ = stream.set_nonblocking(true);
         *c.stream.lock().unwrap() = Some(stream);
@@ -1449,12 +1615,105 @@ impl UnixSocketEnd {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn bind_abstract(&self, name: &[u8]) -> Result<(), i32> {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return Err(EINVAL);
+        };
+        if c.bound_vpath.lock().unwrap().is_some()
+            || c.listener.lock().unwrap().is_some()
+            || c.dgram.lock().unwrap().is_some()
+            || c.stream.lock().unwrap().is_some()
+        {
+            return Err(EINVAL);
+        }
+        let addr = SocketAddr::from_abstract_name(name).map_err(|e| errno::from_io_error(&e))?;
+        if c.is_dgram {
+            let sock = UnixDatagram::bind_addr(&addr).map_err(|e| errno::from_io_error(&e))?;
+            let _ = sock.set_nonblocking(true);
+            *c.dgram.lock().unwrap() = Some(sock);
+        } else {
+            let listener = UnixListener::bind_addr(&addr).map_err(|e| errno::from_io_error(&e))?;
+            let _ = listener.set_nonblocking(true);
+            *c.listener.lock().unwrap() = Some(listener);
+        }
+        let mut sun_path = Vec::with_capacity(1 + name.len().min(107));
+        sun_path.push(0);
+        sun_path.extend_from_slice(&name[..name.len().min(107)]);
+        *c.bound_vpath.lock().unwrap() = Some(sun_path);
+        c.bus.notify();
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn bind_abstract(&self, _name: &[u8]) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn connect_abstract(&self, name: &[u8]) -> Result<(), i32> {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        let UnixSocketKind::HostClient(c) = &self.kind else {
+            return Err(EINVAL);
+        };
+        let addr = SocketAddr::from_abstract_name(name).map_err(|e| errno::from_io_error(&e))?;
+        if c.is_dgram {
+            let mut g = c.dgram.lock().unwrap();
+            if let Some(ref sock) = *g {
+                sock.connect_addr(&addr).map_err(|e| errno::from_io_error(&e))?;
+            } else {
+                let sock = UnixDatagram::unbound().map_err(|e| errno::from_io_error(&e))?;
+                let _ = sock.set_nonblocking(true);
+                sock.connect_addr(&addr).map_err(|e| errno::from_io_error(&e))?;
+                *g = Some(sock);
+            }
+            c.bus.notify();
+            return Ok(());
+        }
+        let stream = UnixStream::connect_addr(&addr).map_err(|e| errno::from_io_error(&e))?;
+        let _ = stream.set_nonblocking(true);
+        *c.stream.lock().unwrap() = Some(stream);
+        c.bus.notify();
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn connect_abstract(&self, _name: &[u8]) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
     /// Return the connected host raw FD if this is a connected `HostClient` Unix socket.
     pub fn host_client_raw_fd(&self) -> Option<i32> {
         let UnixSocketKind::HostClient(c) = &self.kind else {
             return None;
         };
-        c.stream.lock().unwrap().as_ref().map(|s| s.as_raw_fd())
+        if let Some(ref s) = *c.stream.lock().unwrap() {
+            return Some(s.as_raw_fd());
+        }
+        if let Some(ref d) = *c.dgram.lock().unwrap() {
+            return Some(d.as_raw_fd());
+        }
+        None
+    }
+
+    pub fn any_raw_fd(&self) -> Option<i32> {
+        match &self.kind {
+            UnixSocketKind::HostClient(c) => {
+                if let Some(ref s) = *c.stream.lock().unwrap() {
+                    return Some(s.as_raw_fd());
+                }
+                if let Some(ref d) = *c.dgram.lock().unwrap() {
+                    return Some(d.as_raw_fd());
+                }
+                None
+            }
+            UnixSocketKind::OsStream(s) => Some(s.stream.as_raw_fd()),
+            UnixSocketKind::OsDgram(d) => Some(d.sock.as_raw_fd()),
+            UnixSocketKind::InMem(_) => None,
+        }
     }
 
     pub fn is_host_client(&self) -> bool {
@@ -1536,13 +1795,19 @@ impl UnixSocketEnd {
     {
         match &self.kind {
             UnixSocketKind::HostClient(c) => {
-                if out.is_empty() {
+                if out.is_empty() && !c.is_dgram {
                     return Ok((0, false));
                 }
                 let mut spins = 0u32;
                 loop {
                     let gen = c.bus.snapshot();
-                    let read_res = {
+                    let read_res = if c.is_dgram {
+                        let g = c.dgram.lock().unwrap();
+                        let Some(ref d) = *g else {
+                            return Err(ENOTCONN);
+                        };
+                        d.recv(out)
+                    } else {
                         let g = c.stream.lock().unwrap();
                         let Some(ref s) = *g else {
                             return Err(ENOTCONN);
@@ -1775,13 +2040,19 @@ impl UnixSocketEnd {
     {
         match &self.kind {
             UnixSocketKind::HostClient(c) => {
-                if data.is_empty() {
+                if data.is_empty() && !c.is_dgram {
                     return Ok(0);
                 }
                 let mut spins = 0u32;
                 loop {
                     let gen = c.bus.snapshot();
-                    let write_res = {
+                    let write_res = if c.is_dgram {
+                        let g = c.dgram.lock().unwrap();
+                        let Some(ref d) = *g else {
+                            return Err(ENOTCONN);
+                        };
+                        d.send(data)
+                    } else {
                         let g = c.stream.lock().unwrap();
                         let Some(ref s) = *g else {
                             return Err(ENOTCONN);
@@ -1960,9 +2231,16 @@ impl UnixSocketEnd {
         match &self.kind {
             UnixSocketKind::HostClient(c) => {
                 if let Some(ref s) = *c.stream.lock().unwrap() {
-                    let _ = s.shutdown(shut);
+                    s.shutdown(shut).map_err(|e| errno::from_io_error(&e))?;
+                    c.bus.notify();
+                } else if let Some(ref d) = *c.dgram.lock().unwrap() {
+                    d.shutdown(shut).map_err(|e| errno::from_io_error(&e))?;
+                    c.bus.notify();
+                } else if c.listener.lock().unwrap().is_some() {
+                    c.bus.notify();
+                } else {
+                    return Err(ENOTCONN);
                 }
-                c.bus.notify();
             }
             UnixSocketKind::OsStream(s) => {
                 if matches!(how, 0 | 2) {
@@ -2032,16 +2310,31 @@ impl UnixSocketEnd {
         backend: Option<&Arc<dyn HostFileLockBackend>>,
     ) -> (u32, u64) {
         if let UnixSocketKind::HostClient(c) = &self.kind {
-            let g = c.stream.lock().unwrap();
-            let Some(ref s) = *g else {
-                return (POLLOUT | POLLHUP, 0);
-            };
-            let mask = if let Some(bk) = backend {
-                bk.poll_raw_fd(s.as_raw_fd(), POLLIN | POLLOUT)
-            } else {
-                POLLOUT
-            };
-            return (mask, 0);
+            if let Some(ref s) = *c.stream.lock().unwrap() {
+                let mask = if let Some(bk) = backend {
+                    bk.poll_raw_fd(s.as_raw_fd(), POLLIN | POLLOUT)
+                } else {
+                    POLLOUT
+                };
+                return (mask, 0);
+            }
+            if let Some(ref l) = *c.listener.lock().unwrap() {
+                let mask = if let Some(bk) = backend {
+                    bk.poll_raw_fd(l.as_raw_fd(), POLLIN)
+                } else {
+                    0
+                };
+                return (mask, 0);
+            }
+            if let Some(ref d) = *c.dgram.lock().unwrap() {
+                let mask = if let Some(bk) = backend {
+                    bk.poll_raw_fd(d.as_raw_fd(), POLLIN | POLLOUT)
+                } else {
+                    POLLOUT
+                };
+                return (mask, 0);
+            }
+            return (POLLOUT | POLLHUP, 0);
         }
         self.poll_readiness_with_seq()
     }
@@ -2254,17 +2547,59 @@ impl InotifyInstance {
         }
     }
 
+    /// Format Linux `/proc/self/fdinfo/<fd>` inotify watch lines.
+    pub fn fdinfo_lines(&self) -> String {
+        let st = self.state.lock().unwrap();
+        let mut out = String::new();
+        for (&wd, w) in &st.watches {
+            let mut ino: u64 = 1;
+            for b in w.vpath.to_string_lossy().as_bytes() {
+                ino = ino.wrapping_mul(131).wrapping_add(u64::from(*b));
+            }
+            out.push_str(&format!(
+                "inotify wd:{wd} ino:{ino:x} sdev:1 mask:{:x} ignored_mask:0 fhandle-bytes:8 fhandle-type:1 f_handle:0000000000000000\n",
+                w.mask
+            ));
+        }
+        out
+    }
+
+    fn push_events_capped(st: &mut InotifyState, new_events: Vec<InotifyEventRecord>) {
+        const MAX_QUEUED_EVENTS: usize = 16_384;
+        for ev in new_events {
+            if st.events.len() < MAX_QUEUED_EVENTS {
+                st.events.push_back(ev);
+            } else {
+                let already_overflow = st
+                    .events
+                    .back()
+                    .is_some_and(|e| e.wd == -1 && (e.mask & IN_Q_OVERFLOW) != 0);
+                if !already_overflow {
+                    st.events.push_back(InotifyEventRecord {
+                        wd: -1,
+                        mask: IN_Q_OVERFLOW,
+                        cookie: 0,
+                        name: String::new(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+
     /// Emit a filesystem mutation event to any matching watches on this instance.
     pub fn emit(&self, target_vpath: &Path, event_mask: u32, cookie: u32) {
         let mut st = self.state.lock().unwrap();
         let mut new_events = Vec::new();
         let mut oneshot_remove = Vec::new();
         let event_bits = event_mask & !hypercage_abi::syscall::IN_ISDIR;
+        let dir_child_only =
+            (event_bits & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) != 0;
         for (&wd, w) in &st.watches {
             if (w.mask & event_bits) == 0 {
                 continue;
             }
-            if w.vpath == target_vpath {
+            if w.vpath == target_vpath && !dir_child_only {
                 new_events.push(InotifyEventRecord {
                     wd,
                     mask: event_mask,
@@ -2301,7 +2636,7 @@ impl InotifyInstance {
             }
         }
         if !new_events.is_empty() {
-            st.events.extend(new_events);
+            Self::push_events_capped(&mut st, new_events);
             drop(st);
             self.notify_bus();
         }

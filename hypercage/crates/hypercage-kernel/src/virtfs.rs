@@ -536,8 +536,12 @@ pub struct ProcSnapshot {
     pub seccomp_filters: usize,
     pub fd_count: usize,
     pub open_fds: Vec<(i32, String)>,
+    pub fdinfo_extra: Vec<(i32, String)>,
     pub maps_text: String,
+    pub smaps_text: String,
     pub vm_size_kb: u64,
+    pub vm_lck_kb: u64,
+    pub timer_slack_ns: u64,
     pub total_ram_kb: u64,
     pub uptime_secs: u64,
     pub pgid: u32,
@@ -584,8 +588,12 @@ impl Default for ProcSnapshot {
                 (1, "/dev/stdout".to_string()),
                 (2, "/dev/stderr".to_string()),
             ],
+            fdinfo_extra: Vec::new(),
             maps_text: String::new(),
+            smaps_text: String::new(),
             vm_size_kb: 4096,
+            vm_lck_kb: 0,
+            timer_slack_ns: 50_000,
             total_ram_kb: 65536,
             uptime_secs: 1,
             pgid: 1000,
@@ -858,6 +866,8 @@ pub fn lookup_virtual_path(
             (111, 8, "cmdline".to_string()),
             (112, 8, "status".to_string()),
             (113, 8, "maps".to_string()),
+            (141, 8, "smaps".to_string()),
+            (143, 8, "timerslack_ns".to_string()),
             (114, 8, "oom_score_adj".to_string()),
             (115, 4, "fd".to_string()),
             (126, 4, "fdinfo".to_string()),
@@ -950,6 +960,12 @@ pub fn lookup_virtual_path(
         "/proc/self/maps" => Some(VirtualTarget::ReadOnlyFile(
             proc_snap.maps_text.as_bytes().to_vec(),
         )),
+        "/proc/self/smaps" => Some(VirtualTarget::ReadOnlyFile(
+            proc_snap.smaps_text.as_bytes().to_vec(),
+        )),
+        "/proc/self/timerslack_ns" => Some(VirtualTarget::ReadOnlyFile(
+            format!("{}\n", proc_snap.timer_slack_ns).into_bytes(),
+        )),
         "/proc/self/oom_score_adj" => Some(VirtualTarget::WritableProc(ProcWritableKind::OomScoreAdj)),
         "/proc/self/uid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::UidMap)),
         "/proc/self/gid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::GidMap)),
@@ -958,15 +974,49 @@ pub fn lookup_virtual_path(
             (103, 4, ".".to_string()),
             (100, 4, "..".to_string()),
             (120, 4, "kernel".to_string()),
+            (133, 4, "fs".to_string()),
         ])),
+        "/proc/sys/fs" => Some(VirtualTarget::Directory(vec![
+            (133, 4, ".".to_string()),
+            (103, 4, "..".to_string()),
+            (134, 4, "inotify".to_string()),
+        ])),
+        "/proc/sys/fs/inotify" => Some(VirtualTarget::Directory(vec![
+            (134, 4, ".".to_string()),
+            (133, 4, "..".to_string()),
+            (135, 8, "max_queued_events".to_string()),
+            (136, 8, "max_user_instances".to_string()),
+            (137, 8, "max_user_watches".to_string()),
+        ])),
+        "/proc/sys/fs/inotify/max_queued_events" => {
+            Some(VirtualTarget::ReadOnlyFile(b"16384\n".to_vec()))
+        }
+        "/proc/sys/fs/inotify/max_user_instances" => {
+            Some(VirtualTarget::ReadOnlyFile(b"128\n".to_vec()))
+        }
+        "/proc/sys/fs/inotify/max_user_watches" => {
+            Some(VirtualTarget::ReadOnlyFile(b"65536\n".to_vec()))
+        }
         "/proc/sys/kernel" => Some(VirtualTarget::Directory(vec![
             (120, 4, ".".to_string()),
             (103, 4, "..".to_string()),
             (121, 8, "tainted".to_string()),
             (128, 8, "hostname".to_string()),
             (129, 8, "domainname".to_string()),
+            (138, 8, "ostype".to_string()),
+            (139, 8, "osrelease".to_string()),
+            (140, 8, "version".to_string()),
+            (142, 8, "io_uring_disabled".to_string()),
         ])),
         "/proc/sys/kernel/tainted" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
+        "/proc/sys/kernel/io_uring_disabled" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
+        "/proc/sys/kernel/ostype" => Some(VirtualTarget::ReadOnlyFile(b"Linux\n".to_vec())),
+        "/proc/sys/kernel/osrelease" => {
+            Some(VirtualTarget::ReadOnlyFile(b"6.18.0-hypercage\n".to_vec()))
+        }
+        "/proc/sys/kernel/version" => Some(VirtualTarget::ReadOnlyFile(
+            b"#1 HyperCage KVM Rust Sandbox\n".to_vec(),
+        )),
         "/proc/sys/kernel/hostname" => Some(VirtualTarget::ReadOnlyFile(
             format!("{}\n", proc_snap.uts_nodename).into_bytes(),
         )),
@@ -1151,14 +1201,16 @@ pub fn lookup_virtual_path(
                                 } else {
                                     1
                                 };
+                                let pgid_of = if is_init { 1 } else { proc_snap.pgid };
+                                let sid_of = if is_init { 1 } else { proc_snap.sid };
                                 return Some(VirtualTarget::ReadOnlyFile(
                                     render_proc_stat(
                                         cpid as u32,
                                         &proc_snap.comm,
                                         state_ch,
                                         parent_of,
-                                        proc_snap.pgid,
-                                        proc_snap.sid,
+                                        pgid_of,
+                                        sid_of,
                                         proc_snap.vm_size_kb,
                                     )
                                     .into_bytes(),
@@ -1185,9 +1237,13 @@ pub fn lookup_virtual_path(
             if let Some(fd_str) = key.strip_prefix("/proc/self/fdinfo/") {
                 if let Ok(fd_num) = fd_str.parse::<i32>() {
                     if proc_snap.open_fds.iter().any(|(f, _)| *f == fd_num) {
-                        return Some(VirtualTarget::ReadOnlyFile(
-                            b"pos:\t0\nflags:\t0100002\nmnt_id:\t1\n".to_vec(),
-                        ));
+                        let mut text = String::from("pos:\t0\nflags:\t0100002\nmnt_id:\t1\n");
+                        if let Some((_, extra)) =
+                            proc_snap.fdinfo_extra.iter().find(|(f, _)| *f == fd_num)
+                        {
+                            text.push_str(extra);
+                        }
+                        return Some(VirtualTarget::ReadOnlyFile(text.into_bytes()));
                     }
                 }
                 return Some(VirtualTarget::Denied(hypercage_abi::errno::ENOENT));
@@ -1373,6 +1429,7 @@ fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> St
          FDSize:\t{fdsize}\n\
          Groups:\t{groups}\n\
          VmSize:\t{vmsize} kB\n\
+         VmLck:\t{vmlck:8} kB\n\
          VmRSS:\t{vmsize} kB\n\
          Threads:\t{threads}\n\
          CapInh:\t{cap_inh:016x}\n\
@@ -1399,6 +1456,7 @@ fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> St
         fdsize = p.fd_count.max(64),
         groups = groups_str,
         vmsize = p.vm_size_kb,
+        vmlck = p.vm_lck_kb,
         threads = threads,
         cap_inh = p.cap_inheritable,
         cap_prm = p.cap_permitted,

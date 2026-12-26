@@ -102,6 +102,20 @@ pub trait HostFileLockBackend: Send + Sync {
         let (n, trunc, files) = self.unix_recvmsg_fds(sock_fd, buf, flags)?;
         Ok((n, trunc, files, None))
     }
+
+    /// Create an anonymous host kernel `memfd` (`MFD_CLOEXEC`) backed by RAM without
+    /// touching any host filesystem path, so `memfd_create` and `MAP_SHARED` work even
+    /// under `--sandbox --ro-root --seccomp-vmm` and can be passed over host `AF_UNIX`
+    /// portals (`SCM_RIGHTS`, e.g. Wayland `wl_shm.create_pool`).
+    fn create_memfd(&self, _name: &str) -> Option<std::fs::File> {
+        None
+    }
+
+    /// Query `SO_PEERCRED` (`(guest_pid, uid, gid)`) on a host `AF_UNIX` socket,
+    /// translating the host peer PID via the cross-fork PID map when present.
+    fn unix_get_peercred(&self, _sock_fd: i32) -> Option<(i32, u32, u32)> {
+        None
+    }
 }
 
 #[cfg(test)]

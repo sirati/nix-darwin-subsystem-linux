@@ -26,7 +26,7 @@ pub mod vma;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -285,12 +285,14 @@ pub struct WaitIdRequest {
     pub rusage_ptr: u64,
 }
 
-/// Request returned by `GuestKernel` when the guest invokes `kill` or `pidfd_send_signal`
-/// targeting another process (e.g. a forked HyperCage child).
+/// Request returned by `GuestKernel` when the guest invokes `kill`, `rt_sigqueueinfo`,
+/// or `pidfd_send_signal` targeting another process (e.g. a forked HyperCage child or parent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KillRequest {
     pub pid: i32,
     pub signum: u32,
+    pub si_code: i32,
+    pub si_value: Option<u64>,
 }
 
 /// Request returned by `GuestKernel` when the guest invokes `pidfd_open`.
@@ -373,6 +375,17 @@ impl AuditStats {
     }
 }
 
+/// Per-process POSIX interval timer created by `timer_create(2)`.
+#[derive(Debug, Clone)]
+pub struct PosixTimer {
+    pub clockid: i32,
+    pub signum: u32,
+    pub value_ns: u64,
+    pub interval_ns: u64,
+    pub armed_at: Option<Instant>,
+    pub overrun: i32,
+}
+
 /// Host-side userspace syscall translator for a Ring-3 guest thread (sharing
 /// `JailedFs`, `SharedMemoryManager`, `FutexTable`, and `SignalState` across peer threads).
 pub struct GuestKernel<R: PrivilegeRatchet> {
@@ -432,6 +445,22 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub sigaltstack: (u64, u64, u32),
     /// Process-wide resource limits (`RLIMIT_*`, shared across `CLONE_THREAD` siblings).
     pub rlimits: Arc<Mutex<[LinuxRlimit; RLIM_NLIMITS]>>,
+    /// Process nice value (`-20..=19`, default `0`; `getpriority` returns `20 - nice`).
+    pub nice: Arc<AtomicI32>,
+    /// Virtual scheduling policy (`SCHED_OTHER = 0`, etc.) and static priority (`0..=99`).
+    pub sched_policy: Arc<AtomicU32>,
+    pub sched_priority: Arc<AtomicI32>,
+    /// Per-process `prctl(PR_SET_TIMERSLACK)` slack in nanoseconds (default 50,000 ns).
+    pub timer_slack_ns: Arc<AtomicU64>,
+    /// Inherited default timer slack (`prctl(PR_SET_TIMERSLACK, 0)` resets to this value).
+    pub default_timer_slack_ns: Arc<AtomicU64>,
+    /// Per-process `prctl(PR_SET_TSC)` mode (`1` = `PR_TSC_ENABLE`, `2` = `PR_TSC_SIGSEGV`).
+    pub tsc_mode: Arc<AtomicU32>,
+    /// Per-process `personality(2)` execution domain bitmask.
+    pub personality: Arc<AtomicU32>,
+    /// Per-process POSIX timers (`timer_create` / `timer_settime` / `timer_gettime` / `timer_delete`).
+    pub posix_timers: Arc<Mutex<BTreeMap<i32, PosixTimer>>>,
+    pub next_posix_timer_id: Arc<AtomicI32>,
     pub next_child_pid: Arc<AtomicI32>,
     /// Tracked forked child guest PIDs -> exited flag (used for `/proc/<pid>/stat` and `pidfd`).
     pub known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
@@ -452,11 +481,11 @@ fn default_rlimits() -> [LinuxRlimit; RLIM_NLIMITS] {
     }; RLIM_NLIMITS];
     lims[RLIMIT_STACK as usize] = LinuxRlimit {
         rlim_cur: 8 * 1024 * 1024,
-        rlim_max: 8 * 1024 * 1024,
+        rlim_max: u64::MAX,
     };
     lims[RLIMIT_NOFILE as usize] = LinuxRlimit {
         rlim_cur: 1024,
-        rlim_max: 1024,
+        rlim_max: 65536,
     };
     lims
 }
@@ -571,6 +600,15 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: Arc::new(Mutex::new(default_rlimits())),
+            nice: Arc::new(AtomicI32::new(0)),
+            sched_policy: Arc::new(AtomicU32::new(0)),
+            sched_priority: Arc::new(AtomicI32::new(0)),
+            timer_slack_ns: Arc::new(AtomicU64::new(50_000)),
+            default_timer_slack_ns: Arc::new(AtomicU64::new(50_000)),
+            tsc_mode: Arc::new(AtomicU32::new(1)),
+            personality: Arc::new(AtomicU32::new(0)),
+            posix_timers: Arc::new(Mutex::new(BTreeMap::new())),
+            next_posix_timer_id: Arc::new(AtomicI32::new(0)),
             next_child_pid,
             known_children: Arc::new(Mutex::new(BTreeMap::new())),
             known_child_host_pids: Arc::new(Mutex::new(BTreeMap::new())),
@@ -634,6 +672,15 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: Arc::clone(&self.rlimits),
+            nice: Arc::clone(&self.nice),
+            sched_policy: Arc::clone(&self.sched_policy),
+            sched_priority: Arc::clone(&self.sched_priority),
+            timer_slack_ns: Arc::clone(&self.timer_slack_ns),
+            default_timer_slack_ns: Arc::clone(&self.default_timer_slack_ns),
+            tsc_mode: Arc::clone(&self.tsc_mode),
+            personality: Arc::clone(&self.personality),
+            posix_timers: Arc::clone(&self.posix_timers),
+            next_posix_timer_id: Arc::clone(&self.next_posix_timer_id),
             next_child_pid: Arc::clone(&self.next_child_pid),
             known_children: Arc::clone(&self.known_children),
             known_child_host_pids: Arc::clone(&self.known_child_host_pids),
@@ -789,6 +836,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
     /// Update kernel PID/PPID/TID state inside a newly forked child process.
     pub fn become_fork_child(&mut self, req: &ForkRequest) {
         let parent_tid = self.tid;
+        let cur_slack = self.timer_slack_ns.load(Ordering::Acquire);
+        self.timer_slack_ns = Arc::new(AtomicU64::new(cur_slack));
+        self.default_timer_slack_ns = Arc::new(AtomicU64::new(cur_slack));
         self.parent_ns_pid = req.child_guest_pid;
         let new_pid_ns = self.pid_ns_for_children.load(Ordering::Acquire);
         if new_pid_ns {
@@ -918,8 +968,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             seccomp_filters,
             fd_count: open_fds.len(),
             open_fds,
+            fdinfo_extra: self.fs.list_fdinfo_extras(),
             maps_text: self.vma.render_proc_maps(),
+            smaps_text: self.vma.render_proc_smaps(),
             vm_size_kb: self.vma.total_mapped_kb(),
+            vm_lck_kb: self.vma.locked_kb(),
+            timer_slack_ns: self.timer_slack_ns.load(Ordering::Acquire),
             total_ram_kb: (self.config.ram_size / 1024).max(65536),
             uptime_secs: self.start_instant.elapsed().as_secs().max(1),
             pgid: self.config.pgid,

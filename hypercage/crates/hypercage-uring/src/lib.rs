@@ -893,4 +893,263 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn multishot_poll_timeout_cancel_and_register_validation() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use crate::uapi::{
+            IORING_CQE_F_MORE, IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_POLL_REMOVE,
+            IORING_OP_RECV, IORING_POLL_ADD_MULTI, IORING_POLL_UPDATE_EVENTS,
+            IORING_POLL_UPDATE_USER_DATA, IORING_TIMEOUT_MULTISHOT, IORING_UNREGISTER_BUFFERS,
+            IORING_UNREGISTER_FILES,
+        };
+
+        struct MultishotBackend {
+            mask: AtomicU32,
+            accept_ready: AtomicBool,
+        }
+        impl UringBackend for MultishotBackend {
+            fn poll_source(&self, fd: i32, _mask: u32) -> Result<PollSource, i32> {
+                if fd == 7 || fd == 8 {
+                    Ok(PollSource::Virtual)
+                } else {
+                    Err(errno::EBADF)
+                }
+            }
+            fn check_virtual_poll(&self, fd: i32, mask: u32) -> Result<u32, i32> {
+                if fd == 7 {
+                    Ok(self.mask.load(Ordering::Acquire) & mask)
+                } else if fd == 8 {
+                    Ok(if self.accept_ready.load(Ordering::Acquire) {
+                        POLLIN & mask
+                    } else {
+                        0
+                    })
+                } else {
+                    Err(errno::EBADF)
+                }
+            }
+            fn accept(&self, _fd: i32, _flags: u32) -> Result<(i32, Vec<u8>), i32> {
+                Err(errno::EAGAIN)
+            }
+            fn recv(&self, _fd: i32, _max_len: usize, _flags: u32) -> Result<Vec<u8>, i32> {
+                Err(errno::EAGAIN)
+            }
+        }
+
+        let backend = Arc::new(MultishotBackend {
+            mask: AtomicU32::new(POLLIN),
+            accept_ready: AtomicBool::new(false),
+        });
+        let (engine, mem) = setup_test_ring(32, 0, 0, backend.clone());
+
+        // 1) REGISTER_BUFFERS / REGISTER_FILES strict validation:
+        //    - nr_args == 0 -> EINVAL
+        //    - null arg -> EFAULT
+        //    - unregister when empty -> ENXIO
+        //    - invalid iov_base (0 with len > 0) -> EFAULT
+        //    - double register -> EBUSY
+        assert_eq!(
+            engine.register(IORING_REGISTER_BUFFERS, DATA_ADDR, 0, mem.as_ref()),
+            Err(errno::EINVAL)
+        );
+        assert_eq!(
+            engine.register(IORING_REGISTER_BUFFERS, 0, 1, mem.as_ref()),
+            Err(errno::EFAULT)
+        );
+        assert_eq!(
+            engine.register(IORING_UNREGISTER_BUFFERS, 0, 0, mem.as_ref()),
+            Err(errno::ENXIO)
+        );
+        assert_eq!(
+            engine.register(IORING_UNREGISTER_FILES, 0, 0, mem.as_ref()),
+            Err(errno::ENXIO)
+        );
+        let bad_iov = IoVec {
+            iov_base: u64::MAX - 4,
+            iov_len: 16,
+        };
+        mem.write_bytes(DATA_ADDR, &bad_iov.encode()).unwrap();
+        assert_eq!(
+            engine.register(IORING_REGISTER_BUFFERS, DATA_ADDR, 1, mem.as_ref()),
+            Err(errno::EFAULT)
+        );
+        let good_iov = IoVec {
+            iov_base: DATA_ADDR + 256,
+            iov_len: 64,
+        };
+        mem.write_bytes(DATA_ADDR + 16, &good_iov.encode()).unwrap();
+        assert_eq!(
+            engine.register(IORING_REGISTER_BUFFERS, DATA_ADDR + 16, 1, mem.as_ref()),
+            Ok(0)
+        );
+        assert_eq!(
+            engine.register(IORING_REGISTER_BUFFERS, DATA_ADDR + 16, 1, mem.as_ref()),
+            Err(errno::EBUSY)
+        );
+        assert_eq!(
+            engine.register(IORING_UNREGISTER_BUFFERS, 0, 0, mem.as_ref()),
+            Ok(0)
+        );
+
+        // 2) Multishot POLL_ADD (rising-edge, no infinite spin) + POLL_UPDATE + cancel!
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                fd: 7,
+                len: IORING_POLL_ADD_MULTI,
+                op_flags: POLLIN,
+                user_data: 100,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(engine.enter(1, 1, IORING_ENTER_GETEVENTS).unwrap(), 1);
+        let c1 = pop_cqe(mem.as_ref()).unwrap();
+        assert_eq!(c1.user_data, 100);
+        assert_eq!(c1.res as u32, POLLIN);
+        assert_eq!(c1.flags & IORING_CQE_F_MORE, IORING_CQE_F_MORE);
+
+        // No duplicate CQE while POLLIN stays high (rising-edge prevents busy-loop flood).
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(pop_cqe(mem.as_ref()).is_none());
+
+        // Clear then re-assert POLLIN -> fires a 2nd CQE with IORING_CQE_F_MORE!
+        backend.mask.store(0, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(12));
+        backend.mask.store(POLLIN, Ordering::Release);
+        engine.enter(0, 1, IORING_ENTER_GETEVENTS).unwrap();
+        let c2 = pop_cqe(mem.as_ref()).unwrap();
+        assert_eq!(c2.user_data, 100);
+        assert_eq!(c2.flags & IORING_CQE_F_MORE, IORING_CQE_F_MORE);
+
+        // Update poll user_data (100 -> 101) and events (POLLOUT), then assert POLLOUT!
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_POLL_REMOVE,
+                addr: 100,
+                off: 101,
+                op_flags: POLLOUT,
+                len: IORING_POLL_UPDATE_EVENTS | IORING_POLL_UPDATE_USER_DATA,
+                user_data: 102,
+                ..Default::default()
+            },
+            false,
+        );
+        backend.mask.store(POLLOUT, Ordering::Release);
+        engine.enter(1, 2, IORING_ENTER_GETEVENTS).unwrap();
+        let mut seen = Vec::new();
+        while let Some(c) = pop_cqe(mem.as_ref()) {
+            seen.push((c.user_data, c.res, c.flags));
+        }
+        assert!(seen.iter().any(|&(u, r, _)| u == 102 && r == 0));
+        assert!(seen
+            .iter()
+            .any(|&(u, r, f)| u == 101 && (r as u32 & POLLOUT) != 0 && (f & IORING_CQE_F_MORE) != 0));
+
+        // Cancel updated multishot poll (101) -> terminal CQE without IORING_CQE_F_MORE!
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_POLL_REMOVE,
+                addr: 101,
+                user_data: 103,
+                ..Default::default()
+            },
+            false,
+        );
+        engine.enter(1, 2, IORING_ENTER_GETEVENTS).unwrap();
+        let mut cancel_seen = Vec::new();
+        while let Some(c) = pop_cqe(mem.as_ref()) {
+            cancel_seen.push((c.user_data, c.res, c.flags));
+        }
+        assert!(cancel_seen.iter().any(|&(u, r, _)| u == 103 && r == 0));
+        assert!(cancel_seen
+            .iter()
+            .any(|&(u, r, f)| u == 101 && r == -errno::ECANCELED && (f & IORING_CQE_F_MORE) == 0));
+
+        // 3) Multishot TIMEOUT (count = 2 -> 2 shots with MORE on 1st, no MORE on 2nd)
+        let ms_ts = KernelTimespec {
+            tv_sec: 0,
+            tv_nsec: 8_000_000,
+        };
+        mem.write_bytes(DATA_ADDR + 64, &ms_ts.encode()).unwrap();
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_TIMEOUT,
+                addr: DATA_ADDR + 64,
+                off: 2,
+                op_flags: IORING_TIMEOUT_MULTISHOT,
+                user_data: 200,
+                ..Default::default()
+            },
+            false,
+        );
+        engine.enter(1, 2, IORING_ENTER_GETEVENTS).unwrap();
+        let t1 = pop_cqe(mem.as_ref()).unwrap();
+        let t2 = pop_cqe(mem.as_ref()).unwrap();
+        assert_eq!(t1.user_data, 200);
+        assert_eq!(t1.res, -errno::ETIME);
+        assert_eq!(t1.flags & IORING_CQE_F_MORE, IORING_CQE_F_MORE);
+        assert_eq!(t2.user_data, 200);
+        assert_eq!(t2.res, -errno::ETIME);
+        assert_eq!(t2.flags & IORING_CQE_F_MORE, 0);
+
+        // 4) Readiness-gated ACCEPT + RECV canceled cleanly via ASYNC_CANCEL with -ECANCELED!
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_ACCEPT,
+                fd: 8,
+                user_data: 300,
+                ..Default::default()
+            },
+            false,
+        );
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_RECV,
+                fd: 8,
+                addr: DATA_ADDR + 256,
+                len: 32,
+                user_data: 301,
+                ..Default::default()
+            },
+            false,
+        );
+        engine.enter(2, 0, 0).unwrap();
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_ASYNC_CANCEL,
+                addr: 300,
+                user_data: 310,
+                ..Default::default()
+            },
+            false,
+        );
+        push_sqe(
+            mem.as_ref(),
+            &IoUringSqe {
+                opcode: IORING_OP_ASYNC_CANCEL,
+                addr: 301,
+                user_data: 311,
+                ..Default::default()
+            },
+            false,
+        );
+        engine.enter(2, 4, IORING_ENTER_GETEVENTS).unwrap();
+        let mut canceled = HashMap::new();
+        while let Some(c) = pop_cqe(mem.as_ref()) {
+            canceled.insert(c.user_data, c.res);
+        }
+        assert_eq!(canceled.get(&300), Some(&-errno::ECANCELED));
+        assert_eq!(canceled.get(&301), Some(&-errno::ECANCELED));
+        assert_eq!(canceled.get(&310), Some(&0));
+        assert_eq!(canceled.get(&311), Some(&0));
+    }
 }

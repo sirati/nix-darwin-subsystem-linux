@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::errno::{
     self, EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EFBIG, EINVAL, EISDIR, ELOOP, EMFILE, ENODATA,
-    ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, EOPNOTSUPP, EPERM, ERANGE, EROFS, ESPIPE,
-    EXDEV,
+    ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, ERANGE, EROFS,
+    ESPIPE, EXDEV,
 };
 use hypercage_abi::ratchet::FsPathRule;
 use hypercage_abi::structs::{LinuxFlock, LinuxItimerspec, LinuxStat, LinuxStatfs};
@@ -31,8 +31,8 @@ use hypercage_abi::syscall::{
     F_GET_SEALS, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SEAL_FUTURE_WRITE,
     F_SEAL_GROW, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_WRITE, F_SETFD, F_SETFL, F_SETLEASE, F_SETLK,
     F_SETLKW, F_SETOWN, F_SETSIG, F_UNLCK,
-    F_WRLCK, IN_ATTRIB, IN_CLOEXEC, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE,
-    IN_DELETE_SELF, IN_DONT_FOLLOW, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO,
+    F_WRLCK, IN_ACCESS, IN_ATTRIB, IN_CLOEXEC, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE,
+    IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO,
     IN_MOVE_SELF, IN_NONBLOCK, IN_ONLYDIR, IN_OPEN, LANDLOCK_ACCESS_FS_ALL_READ,
     LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_MAKE_DIR,
     LANDLOCK_ACCESS_FS_MAKE_FIFO, LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_MAKE_SYM,
@@ -45,7 +45,8 @@ use hypercage_abi::syscall::{
     POLLIN, POLLOUT, PROC_SUPER_MAGIC, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT,
     RESOLVE_BENEATH, RESOLVE_CACHED, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS,
     RESOLVE_NO_XDEV, R_OK, ST_RDONLY, SYSFS_MAGIC, S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFREG,
-    SEEK_CUR, SEEK_END, SEEK_SET, SFD_CLOEXEC, SFD_NONBLOCK, TFD_CLOEXEC, TFD_NONBLOCK,
+    SEEK_CUR, SEEK_DATA, SEEK_END, SEEK_HOLE, SEEK_SET, SFD_CLOEXEC, SFD_NONBLOCK, TFD_CLOEXEC,
+    TFD_NONBLOCK,
     TMPFS_MAGIC, W_OK, XATTR_CREATE, XATTR_REPLACE, X_OK,
 };
 use hypercage_fuse::abi::{FuseSetattrIn, FATTR_SIZE, FUSE_ROOT_ID};
@@ -76,7 +77,7 @@ use crate::virtfs::{
 
 const FUSE_INIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-const MAX_FDS: i32 = 1024;
+const MAX_FDS: i32 = 4096;
 
 /// Additional read-only bind mount visible inside the sandbox.
 #[derive(Debug, Clone)]
@@ -1522,6 +1523,41 @@ impl JailedFsCore {
             .collect()
     }
 
+    pub fn list_fdinfo_extras(&self) -> Vec<(i32, String)> {
+        let mut out = Vec::new();
+        for (&fd, slot) in &self.fds {
+            if let FdEntry::Inotify(ref inst) = slot.entry {
+                let extra = inst.fdinfo_lines();
+                if !extra.is_empty() {
+                    out.push((fd, extra));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn current_regular_write_offset(&self, fd: i32) -> Option<u64> {
+        let slot = self.fds.get(&fd)?;
+        let is_append = (slot.status_flags & O_APPEND) != 0;
+        match &slot.entry {
+            FdEntry::RegularFile { file, .. } => {
+                if is_append {
+                    file.metadata().ok().map(|m| m.len())
+                } else {
+                    (&**file).stream_position().ok()
+                }
+            }
+            FdEntry::TmpfsFile { data, offset, .. } => {
+                if is_append {
+                    Some(data.lock().unwrap().len() as u64)
+                } else {
+                    Some(*offset)
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_valid_fd(&self, fd: i32) -> bool {
         self.fds.contains_key(&fd)
     }
@@ -1564,7 +1600,11 @@ impl JailedFsCore {
     }
 
     pub fn create_anon_shared_file(&self, size: u64) -> Option<Arc<File>> {
-        let f = open_anonymous_rw_file("anon", &self.root_dir)?;
+        let f = self
+            .host_lock_backend
+            .as_ref()
+            .and_then(|bk| bk.create_memfd("hypercage_anon"))
+            .or_else(|| open_anonymous_rw_file("anon", &self.root_dir))?;
         if size > 0 && f.set_len(size).is_err() {
             return None;
         }
@@ -1700,7 +1740,12 @@ impl JailedFsCore {
         } else {
             F_SEAL_SEAL
         };
-        let file = open_anonymous_rw_file("memfd", &self.root_dir).map(Arc::new);
+        let file = self
+            .host_lock_backend
+            .as_ref()
+            .and_then(|bk| bk.create_memfd(name))
+            .or_else(|| open_anonymous_rw_file("memfd", &self.root_dir))
+            .map(Arc::new);
         let fd_flags = O_RDWR | if (flags & MFD_CLOEXEC) != 0 { O_CLOEXEC } else { 0 };
         self.alloc_fd(
             FdEntry::MemFd {
@@ -3593,82 +3638,103 @@ impl JailedFsCore {
         }
 
         let stdio_mode = self.stdio_mode;
-        let slot = self.fds.get_mut(&fd).ok_or(EBADF)?;
-        match &mut slot.entry {
-            FdEntry::Stdin => match stdio_mode {
-                StdioMode::InheritHost => io::stdin().read(buf).map_err(|e| errno::from_io_error(&e)),
-                StdioMode::Capture => Ok(0),
-            },
-            FdEntry::RegularFile { file, .. } => {
-                (&**file).read(buf).map_err(|e| errno::from_io_error(&e))
-            }
-            FdEntry::FuseFile {
-                vfs,
-                handle,
-                offset,
-                ..
-            } => {
-                let guard = handle.lock().unwrap();
-                let h = guard.as_ref().ok_or(EBADF)?;
-                let req_len = buf.len().min(u32::MAX as usize) as u32;
-                let data = vfs.read(h, *offset, req_len).map_err(|e| e.to_errno())?;
-                let n = data.len().min(buf.len());
-                buf[..n].copy_from_slice(&data[..n]);
-                *offset = offset.saturating_add(n as u64);
-                Ok(n)
-            }
-            FdEntry::VirtualReadOnly {
-                content, cursor, ..
-            } => {
-                if *cursor >= content.len() {
-                    return Ok(0);
+        let mut accessed_path: Option<PathBuf> = None;
+        let res = {
+            let slot = self.fds.get_mut(&fd).ok_or(EBADF)?;
+            match &mut slot.entry {
+                FdEntry::Stdin => match stdio_mode {
+                    StdioMode::InheritHost => {
+                        io::stdin().read(buf).map_err(|e| errno::from_io_error(&e))
+                    }
+                    StdioMode::Capture => Ok(0),
+                },
+                FdEntry::RegularFile {
+                    file, virtual_path, ..
+                } => {
+                    let r = (&**file).read(buf).map_err(|e| errno::from_io_error(&e));
+                    if r.is_ok() {
+                        accessed_path = Some(virtual_path.clone());
+                    }
+                    r
                 }
-                let n = (content.len() - *cursor).min(buf.len());
-                buf[..n].copy_from_slice(&content[*cursor..*cursor + n]);
-                *cursor += n;
-                Ok(n)
-            }
-            FdEntry::VirtualDevNull => Ok(0),
-            FdEntry::VirtualDevZero | FdEntry::VirtualDevFull => {
-                buf.fill(0);
-                Ok(buf.len())
-            }
-            FdEntry::VirtualCharDev { dev, .. } => dev.read(buf),
-            FdEntry::MemFd {
-                file,
-                data,
-                offset,
-                ..
-            } => {
-                if let Some(ref f) = file {
-                    let n = f
-                        .read_at(buf, *offset)
-                        .map_err(|e| errno::from_io_error(&e))?;
+                FdEntry::FuseFile {
+                    vfs,
+                    handle,
+                    offset,
+                    ..
+                } => {
+                    let guard = handle.lock().unwrap();
+                    let h = guard.as_ref().ok_or(EBADF)?;
+                    let req_len = buf.len().min(u32::MAX as usize) as u32;
+                    let data = vfs.read(h, *offset, req_len).map_err(|e| e.to_errno())?;
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
                     *offset = offset.saturating_add(n as u64);
                     Ok(n)
-                } else {
+                }
+                FdEntry::VirtualReadOnly {
+                    content, cursor, ..
+                } => {
+                    if *cursor >= content.len() {
+                        return Ok(0);
+                    }
+                    let n = (content.len() - *cursor).min(buf.len());
+                    buf[..n].copy_from_slice(&content[*cursor..*cursor + n]);
+                    *cursor += n;
+                    Ok(n)
+                }
+                FdEntry::VirtualDevNull => Ok(0),
+                FdEntry::VirtualDevZero | FdEntry::VirtualDevFull => {
+                    buf.fill(0);
+                    Ok(buf.len())
+                }
+                FdEntry::VirtualCharDev { dev, .. } => dev.read(buf),
+                FdEntry::MemFd {
+                    file,
+                    data,
+                    offset,
+                    ..
+                } => {
+                    if let Some(ref f) = file {
+                        let n = f
+                            .read_at(buf, *offset)
+                            .map_err(|e| errno::from_io_error(&e))?;
+                        *offset = offset.saturating_add(n as u64);
+                        Ok(n)
+                    } else {
+                        let g = data.lock().unwrap();
+                        let off = (*offset as usize).min(g.len());
+                        let n = (g.len() - off).min(buf.len());
+                        buf[..n].copy_from_slice(&g[off..off + n]);
+                        *offset = offset.saturating_add(n as u64);
+                        Ok(n)
+                    }
+                }
+                FdEntry::TmpfsFile {
+                    data,
+                    offset,
+                    virtual_path,
+                    ..
+                } => {
                     let g = data.lock().unwrap();
                     let off = (*offset as usize).min(g.len());
                     let n = (g.len() - off).min(buf.len());
                     buf[..n].copy_from_slice(&g[off..off + n]);
                     *offset = offset.saturating_add(n as u64);
+                    accessed_path = Some(virtual_path.clone());
                     Ok(n)
                 }
+                FdEntry::Directory { .. }
+                | FdEntry::VirtualDirectory { .. }
+                | FdEntry::FuseDirectory { .. }
+                | FdEntry::TmpfsDirectory { .. } => Err(EISDIR),
+                _ => Err(EBADF),
             }
-            FdEntry::TmpfsFile { data, offset, .. } => {
-                let g = data.lock().unwrap();
-                let off = (*offset as usize).min(g.len());
-                let n = (g.len() - off).min(buf.len());
-                buf[..n].copy_from_slice(&g[off..off + n]);
-                *offset = offset.saturating_add(n as u64);
-                Ok(n)
-            }
-            FdEntry::Directory { .. }
-            | FdEntry::VirtualDirectory { .. }
-            | FdEntry::FuseDirectory { .. }
-            | FdEntry::TmpfsDirectory { .. } => Err(EISDIR),
-            _ => Err(EBADF),
+        };
+        if let Some(vp) = accessed_path {
+            self.emit_inotify(&vp, IN_ACCESS, 0);
         }
+        res
     }
 
     pub fn write(&mut self, fd: i32, data: &[u8], cap_effective: u64) -> Result<usize, i32> {
@@ -3859,6 +3925,7 @@ impl JailedFsCore {
     }
 
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
+        let is_data_hole = matches!(whence, SEEK_DATA | SEEK_HOLE);
         let pos = match whence {
             SEEK_SET => {
                 if offset < 0 {
@@ -3868,6 +3935,7 @@ impl JailedFsCore {
             }
             SEEK_CUR => SeekFrom::Current(offset),
             SEEK_END => SeekFrom::End(offset),
+            SEEK_DATA | SEEK_HOLE => SeekFrom::Start(0),
             _ => return Err(EINVAL),
         };
         let proc_writable_len = match self.fds.get(&fd).map(|s| &s.entry) {
@@ -3878,7 +3946,15 @@ impl JailedFsCore {
         };
         match &mut self.fds.get_mut(&fd).ok_or(EBADF)?.entry {
             FdEntry::RegularFile { file, .. } => {
-                (&**file).seek(pos).map_err(|e| errno::from_io_error(&e))
+                if is_data_hole {
+                    let len = file.metadata().map_err(|e| errno::from_io_error(&e))?.len() as i64;
+                    let target = seek_cursor(0, len, offset, whence)?;
+                    (&**file)
+                        .seek(SeekFrom::Start(target))
+                        .map_err(|e| errno::from_io_error(&e))
+                } else {
+                    (&**file).seek(pos).map_err(|e| errno::from_io_error(&e))
+                }
             }
             FdEntry::FuseFile {
                 vfs,
@@ -4772,7 +4848,12 @@ impl JailedFsCore {
         self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_WRITE_FILE)?;
         std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(mode & 0o7777))
             .map_err(|e| errno::from_io_error(&e))?;
-        self.emit_inotify(&vpath, IN_ATTRIB, 0);
+        let ev = if host_path.is_dir() {
+            IN_ATTRIB | IN_ISDIR
+        } else {
+            IN_ATTRIB
+        };
+        self.emit_inotify(&vpath, ev, 0);
         Ok(())
     }
 
@@ -4819,7 +4900,12 @@ impl JailedFsCore {
         }
         std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(mode & 0o7777))
             .map_err(|e| errno::from_io_error(&e))?;
-        self.emit_inotify(&vpath, IN_ATTRIB, 0);
+        let ev = if host_path.is_dir() {
+            IN_ATTRIB | IN_ISDIR
+        } else {
+            IN_ATTRIB
+        };
+        self.emit_inotify(&vpath, ev, 0);
         Ok(())
     }
 
@@ -5481,9 +5567,15 @@ impl JailedFsCore {
             self.emit_inotify(&vpath, IN_DELETE | IN_ISDIR, 0);
             self.emit_inotify_self(&vpath, IN_DELETE_SELF, true);
         } else {
+            let nlink_before = std::fs::symlink_metadata(&host_path)
+                .map(|m| m.nlink())
+                .unwrap_or(1);
             std::fs::remove_file(&host_path).map_err(|e| errno::from_io_error(&e))?;
             self.emit_inotify(&vpath, IN_DELETE, 0);
-            self.emit_inotify_self(&vpath, IN_DELETE_SELF, true);
+            self.emit_inotify_self(&vpath, IN_ATTRIB, false);
+            if nlink_before <= 1 {
+                self.emit_inotify_self(&vpath, IN_DELETE_SELF, true);
+            }
         }
         Ok(())
     }
@@ -7138,6 +7230,14 @@ impl JailedFs {
         self.inner.lock().unwrap().list_open_fds()
     }
 
+    pub fn list_fdinfo_extras(&self) -> Vec<(i32, String)> {
+        self.inner.lock().unwrap().list_fdinfo_extras()
+    }
+
+    pub fn current_regular_write_offset(&self, fd: i32) -> Option<u64> {
+        self.inner.lock().unwrap().current_regular_write_offset(fd)
+    }
+
     pub fn is_valid_fd(&self, fd: i32) -> bool {
         self.inner.lock().unwrap().is_valid_fd(fd)
     }
@@ -7490,6 +7590,120 @@ impl JailedFs {
             .alloc_unix_client_socket(is_dgram, nonblocking, cloexec)
     }
 
+    /// Bind an `AF_UNIX` socket to a jailed host filesystem path.
+    pub fn unix_socket_bind_host(&self, fd: i32, raw_path: &str) -> Result<(), i32> {
+        let (sock, host_path, vpath_str) = {
+            let g = self.inner.lock().unwrap();
+            let slot = g.fds.get(&fd).ok_or(EBADF)?;
+            let FdEntry::UnixSocket(ref u) = slot.entry else {
+                return Err(EBADF);
+            };
+            let vpath = g.normalize_at(AT_FDCWD, raw_path)?;
+            g.capability_policy.check_path(&vpath)?;
+            g.check_landlock(&vpath, LANDLOCK_ACCESS_FS_MAKE_REG)?;
+            let (_, host_path, writable) = g.resolve_vpath(&vpath, true)?;
+            if !writable {
+                return Err(EROFS);
+            }
+            if let Some(parent) = host_path.parent() {
+                match std::fs::metadata(parent) {
+                    Ok(m) if !m.is_dir() => return Err(ENOTDIR),
+                    Ok(_) => {}
+                    Err(e) => return Err(errno::from_io_error(&e)),
+                }
+            }
+            (u.try_clone(), host_path, vpath.to_string_lossy().into_owned())
+        };
+        sock.bind_host(&host_path, vpath_str)
+    }
+
+    /// Bind an `AF_UNIX` socket to a Linux abstract namespace name (transparent mode only;
+    /// blocked inside `--sandbox`/`--root` jails so containers cannot reach host abstract sockets).
+    pub fn unix_socket_bind_abstract(&self, fd: i32, name: &[u8]) -> Result<(), i32> {
+        let sock = {
+            let g = self.inner.lock().unwrap();
+            if g.root_dir != Path::new("/") {
+                return Err(EACCES);
+            }
+            let slot = g.fds.get(&fd).ok_or(EBADF)?;
+            let FdEntry::UnixSocket(ref u) = slot.entry else {
+                return Err(EBADF);
+            };
+            u.try_clone()
+        };
+        sock.bind_abstract(name)
+    }
+
+    /// Connect an `AF_UNIX` socket to a Linux abstract namespace name (transparent mode only).
+    pub fn unix_socket_connect_abstract(&self, fd: i32, name: &[u8]) -> Result<(), i32> {
+        let sock = {
+            let g = self.inner.lock().unwrap();
+            if g.root_dir != Path::new("/") {
+                return Err(EACCES);
+            }
+            let slot = g.fds.get(&fd).ok_or(EBADF)?;
+            let FdEntry::UnixSocket(ref u) = slot.entry else {
+                return Err(EBADF);
+            };
+            u.try_clone()
+        };
+        sock.connect_abstract(name)
+    }
+
+    pub fn unix_socket_listen(&self, fd: i32) -> Result<(), i32> {
+        let sock = {
+            let g = self.inner.lock().unwrap();
+            let slot = g.fds.get(&fd).ok_or(EBADF)?;
+            let FdEntry::UnixSocket(ref u) = slot.entry else {
+                return Err(EBADF);
+            };
+            u.try_clone()
+        };
+        sock.listen_host()
+    }
+
+    pub fn unix_socket_accept<F>(
+        &self,
+        fd: i32,
+        child_nonblocking: bool,
+        child_cloexec: bool,
+        should_interrupt: F,
+    ) -> Result<i32, i32>
+    where
+        F: Fn() -> bool,
+    {
+        let (sock, nonblocking) = {
+            let g = self.inner.lock().unwrap();
+            let slot = g.fds.get(&fd).ok_or(EBADF)?;
+            let FdEntry::UnixSocket(ref u) = slot.entry else {
+                return Err(EBADF);
+            };
+            (u.try_clone(), (slot.status_flags & O_NONBLOCK) != 0)
+        };
+        let accepted = sock.accept_host(nonblocking, should_interrupt)?;
+        let mut g = self.inner.lock().unwrap();
+        let flags = O_RDWR
+            | if child_nonblocking { O_NONBLOCK } else { 0 }
+            | if child_cloexec { O_CLOEXEC } else { 0 };
+        g.alloc_fd(FdEntry::UnixSocket(accepted), flags)
+    }
+
+    pub fn unix_socket_bound_path(&self, fd: i32) -> Option<Vec<u8>> {
+        let g = self.inner.lock().unwrap();
+        match &g.fds.get(&fd)?.entry {
+            FdEntry::UnixSocket(u) => u.bound_path(),
+            _ => None,
+        }
+    }
+
+    pub fn unix_socket_is_listening(&self, fd: i32) -> bool {
+        let g = self.inner.lock().unwrap();
+        match g.fds.get(&fd).map(|s| &s.entry) {
+            Some(FdEntry::UnixSocket(u)) => u.is_listening(),
+            _ => false,
+        }
+    }
+
     /// Connect an `AF_UNIX` client socket to a host Unix socket path after checking
     /// `CapabilityPolicy` portal rules (`--allow-vulkan-unsafe`, `--allow-wayland`, etc.).
     pub fn unix_socket_connect_host(&self, fd: i32, raw_path: &str) -> Result<(), i32> {
@@ -7539,6 +7753,18 @@ impl JailedFs {
             let _ = bk.unix_set_passcred(raw_fd, enabled);
         }
         Ok(())
+    }
+
+    pub fn unix_socket_get_peercred(&self, sockfd: i32) -> Option<(i32, u32, u32)> {
+        let (raw_fd, backend) = {
+            let g = self.inner.lock().unwrap();
+            let slot = g.fds.get(&sockfd)?;
+            let FdEntry::UnixSocket(ref u) = slot.entry else {
+                return None;
+            };
+            (u.any_raw_fd()?, g.host_lock_backend.clone()?)
+        };
+        backend.unix_get_peercred(raw_fd)
     }
 
     /// If `sockfd` is a host-connected `AF_UNIX` client socket, send `data` and optional
@@ -8899,6 +9125,18 @@ fn seek_cursor(cur: i64, len: i64, offset: i64, whence: i32) -> Result<u64, i32>
         SEEK_SET => offset,
         SEEK_CUR => cur.checked_add(offset).ok_or(EINVAL)?,
         SEEK_END => len.checked_add(offset).ok_or(EINVAL)?,
+        SEEK_DATA => {
+            if offset < 0 || offset >= len {
+                return Err(ENXIO);
+            }
+            offset
+        }
+        SEEK_HOLE => {
+            if offset < 0 || offset >= len {
+                return Err(ENXIO);
+            }
+            len
+        }
         _ => return Err(EINVAL),
     };
     if target < 0 {

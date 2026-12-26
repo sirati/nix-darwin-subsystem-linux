@@ -44,6 +44,7 @@ mod imp {
     const EPOLLOUT: u32 = 0x0004;
     const EPOLLERR: u32 = 0x0008;
     const EPOLLHUP: u32 = 0x0010;
+    const EPOLLET: u32 = 1 << 31;
 
     const EFD_NONBLOCK: i32 = 0o4000;
     const EFD_CLOEXEC: i32 = 0o2000000;
@@ -149,9 +150,19 @@ mod imp {
             Ok(Self { epfd, wake_fd })
         }
 
-        pub fn register_fd(&self, fd: i32, poll_events: u32, token: u64) -> Result<(), i32> {
+        pub fn register_fd(
+            &self,
+            fd: i32,
+            poll_events: u32,
+            token: u64,
+            edge_triggered: bool,
+        ) -> Result<(), i32> {
+            let mut events = poll_to_epoll(poll_events);
+            if edge_triggered {
+                events |= EPOLLET;
+            }
             let mut ev = EpollEvent {
-                events: poll_to_epoll(poll_events),
+                events,
                 data: token,
             };
             // SAFETY: `self.epfd` is valid and `ev` points to a valid `EpollEvent`.
@@ -161,14 +172,24 @@ mod imp {
             }
             let err = last_errno();
             if err == EEXIST {
-                return self.modify_fd(fd, poll_events, token);
+                return self.modify_fd(fd, poll_events, token, edge_triggered);
             }
             Err(err)
         }
 
-        pub fn modify_fd(&self, fd: i32, poll_events: u32, token: u64) -> Result<(), i32> {
+        pub fn modify_fd(
+            &self,
+            fd: i32,
+            poll_events: u32,
+            token: u64,
+            edge_triggered: bool,
+        ) -> Result<(), i32> {
+            let mut events = poll_to_epoll(poll_events);
+            if edge_triggered {
+                events |= EPOLLET;
+            }
             let mut ev = EpollEvent {
-                events: poll_to_epoll(poll_events),
+                events,
                 data: token,
             };
             // SAFETY: `self.epfd` is valid and `ev` points to a valid `EpollEvent`.
@@ -342,7 +363,13 @@ mod imp {
             Ok(Self { kq })
         }
 
-        pub fn register_fd(&self, fd: i32, poll_events: u32, token: u64) -> Result<(), i32> {
+        pub fn register_fd(
+            &self,
+            fd: i32,
+            poll_events: u32,
+            token: u64,
+            edge_triggered: bool,
+        ) -> Result<(), i32> {
             let mut changes = [Kevent {
                 ident: 0,
                 filter: 0,
@@ -351,12 +378,17 @@ mod imp {
                 data: 0,
                 udata: std::ptr::null_mut(),
             }; 2];
+            let base_flags = if edge_triggered {
+                EV_ADD | EV_ENABLE | EV_CLEAR
+            } else {
+                EV_ADD | EV_ENABLE
+            };
             let mut n = 0usize;
             if (poll_events & (POLLIN | POLLPRI)) != 0 {
                 changes[n] = Kevent {
                     ident: fd as usize,
                     filter: EVFILT_READ,
-                    flags: EV_ADD | EV_ENABLE,
+                    flags: base_flags,
                     fflags: 0,
                     data: 0,
                     udata: token as usize as *mut c_void,
@@ -367,7 +399,7 @@ mod imp {
                 changes[n] = Kevent {
                     ident: fd as usize,
                     filter: EVFILT_WRITE,
-                    flags: EV_ADD | EV_ENABLE,
+                    flags: base_flags,
                     fflags: 0,
                     data: 0,
                     udata: token as usize as *mut c_void,
@@ -395,9 +427,15 @@ mod imp {
             }
         }
 
-        pub fn modify_fd(&self, fd: i32, poll_events: u32, token: u64) -> Result<(), i32> {
+        pub fn modify_fd(
+            &self,
+            fd: i32,
+            poll_events: u32,
+            token: u64,
+            edge_triggered: bool,
+        ) -> Result<(), i32> {
             let _ = self.deregister_fd(fd);
-            self.register_fd(fd, poll_events, token)
+            self.register_fd(fd, poll_events, token, edge_triggered)
         }
 
         pub fn deregister_fd(&self, fd: i32) -> Result<(), i32> {
@@ -553,10 +591,22 @@ mod imp {
         pub fn new() -> Result<Self, i32> {
             Ok(Self)
         }
-        pub fn register_fd(&self, _fd: i32, _poll_events: u32, _token: u64) -> Result<(), i32> {
+        pub fn register_fd(
+            &self,
+            _fd: i32,
+            _poll_events: u32,
+            _token: u64,
+            _edge_triggered: bool,
+        ) -> Result<(), i32> {
             Err(ENOSYS)
         }
-        pub fn modify_fd(&self, _fd: i32, _poll_events: u32, _token: u64) -> Result<(), i32> {
+        pub fn modify_fd(
+            &self,
+            _fd: i32,
+            _poll_events: u32,
+            _token: u64,
+            _edge_triggered: bool,
+        ) -> Result<(), i32> {
             Err(ENOSYS)
         }
         pub fn deregister_fd(&self, _fd: i32) -> Result<(), i32> {

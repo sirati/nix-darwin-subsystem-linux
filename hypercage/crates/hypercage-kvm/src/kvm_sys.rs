@@ -296,6 +296,7 @@ pub const FUTEX_CLOCK_REALTIME: i32 = 256;
 
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_PASSCRED: i32 = 16;
+pub const SO_PEERCRED: i32 = 17;
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_CREDENTIALS: i32 = 2;
 pub const MSG_PEEK: i32 = 0x02;
@@ -346,6 +347,13 @@ extern "C" {
         optname: i32,
         optval: *const u8,
         optlen: u32,
+    ) -> i32;
+    pub fn getsockopt(
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: *mut u8,
+        optlen: *mut u32,
     ) -> i32;
     pub fn clock_gettime(clk_id: i32, tp: *mut RawTimespec) -> i32;
     pub fn pipe2(fds: *mut i32, flags: i32) -> i32;

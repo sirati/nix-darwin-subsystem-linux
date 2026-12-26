@@ -21304,7 +21304,7 @@ index 898b3e9..76a82ba 100644
 +        char stfs_path[LINUX_PATH_MAX];
 +        int prc = guest_read_str(g, x0, stfs_path, sizeof(stfs_path));
 +        if (prc < 0) { result = prc; break; }
-+        if (strncmp(stfs_path, "/proc/", 6) == 0 && prc < 256) {
++        if (prc < 256) {
 +            result = hl_ns_statfs(g, -1, x0, x1);
 +            if (result != INT64_MIN) break;
 +        }

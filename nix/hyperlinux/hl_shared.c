@@ -1565,11 +1565,21 @@ static int find_holder_fd(const struct stat *identity) {
  * host view, guest PTEs and Stage-2 stay read-only. Private or copied host
  * views are never admitted: Stage-2 mapping of a COW file page panics the host
  * (SPTM). Sets *close_out=1 iff caller must close fd. */
+static int hl_stat_is_reg_or_psxshm(const struct stat *st) {
+    if (!st) return 0;
+    if (S_ISREG(st->st_mode)) return 1;
+#ifdef __APPLE__
+    if ((st->st_mode & S_IFMT) == 0 && st->st_dev == 0 && st->st_ino == 0)
+        return 1;
+#endif
+    return 0;
+}
+
 static int admission_fd(int hfd, int access, const struct stat *identity,
                         int allow_ro_cache, int *close_out) {
     *close_out = 0;
     if ((access & O_ACCMODE) == O_RDWR) return hfd;
-    if (!S_ISREG(identity->st_mode)) { errno = ENODEV; return -1; }
+    if (!hl_stat_is_reg_or_psxshm(identity)) { errno = ENODEV; return -1; }
     int reused = reuse_active_backing_fd(identity);
     if (reused >= 0) { *close_out = 1; return reused; }
     if (identity->st_nlink == 0) {
@@ -2189,7 +2199,7 @@ static int64_t mmap_cow_common(guest_t *g, uint64_t addr, uint64_t len, int prot
         wc_hl_prime_release(prime); return -LINUX_ENODEV;
     }
     struct stat st;
-    if (fstat(hfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    if (fstat(hfd, &st) != 0 || !hl_stat_is_reg_or_psxshm(&st) || st.st_size <= 0) {
         wc_hl_prime_release(prime); return -LINUX_ENODEV;
     }
     uint64_t fsize = (uint64_t)st.st_size;

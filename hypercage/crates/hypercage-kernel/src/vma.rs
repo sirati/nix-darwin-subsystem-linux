@@ -9,7 +9,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hypercage_abi::errno::{self, EACCES, EEXIST, EFAULT, EINVAL, ENOMEM};
+use hypercage_abi::errno::{self, EACCES, EBUSY, EEXIST, EFAULT, EINVAL, ENOMEM};
 use hypercage_abi::memory::{GuestMemory, PagePerms};
 use hypercage_abi::syscall::{
     F_SEAL_FUTURE_WRITE, F_SEAL_WRITE, MADV_DONTNEED, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE,
@@ -170,6 +170,12 @@ pub struct MemoryManager {
     vmas: BTreeMap<u64, VmaRegion>,
     /// Pages inside `wx_jit_dual` VMAs that have already been zeroed/initialized on first touch.
     committed_wx_pages: BTreeSet<u64>,
+    /// Page-aligned addresses locked via `mlock`/`mlockall`/`MAP_LOCKED` (for `msync(MS_INVALIDATE) -> EBUSY`).
+    locked_pages: BTreeSet<u64>,
+    /// Page-aligned addresses marked non-resident via `madvise(MADV_DONTNEED)` (for `mincore`).
+    dontneed_pages: BTreeSet<u64>,
+    /// True when `mlockall(MCL_FUTURE)` is active.
+    mlockall_future: bool,
     /// Opt-in Hardware W^X Page-Flipping for JIT runtimes (default `false`: strict `-EACCES`).
     allow_jit_wx: bool,
     /// Soft `RLIMIT_AS` cap in bytes (`u64::MAX` = unlimited).
@@ -213,6 +219,9 @@ impl MemoryManager {
             mmap_top_limit,
             vmas,
             committed_wx_pages: BTreeSet::new(),
+            locked_pages: BTreeSet::new(),
+            dontneed_pages: BTreeSet::new(),
+            mlockall_future: false,
             allow_jit_wx: false,
             rlimit_as: u64::MAX,
             rlimit_data: u64::MAX,
@@ -458,6 +467,18 @@ impl MemoryManager {
         }
 
         self.clear_vma_range(target, aligned_len);
+        {
+            let end = target.saturating_add(aligned_len);
+            self.dontneed_pages.retain(|&p| p < target || p >= end);
+            const MAP_LOCKED: u32 = 0x2000;
+            if (flags & MAP_LOCKED) != 0 || self.mlockall_future {
+                let mut p = target;
+                while p < end {
+                    self.locked_pages.insert(p);
+                    p = p.saturating_add(PAGE_SIZE);
+                }
+            }
+        }
         if wx_jit_dual {
             let mut cur = target;
             let end = target.saturating_add(aligned_len);
@@ -633,6 +654,18 @@ impl MemoryManager {
             }
         }
         self.clear_vma_range(target, aligned_len);
+        {
+            let end = target.saturating_add(aligned_len);
+            self.dontneed_pages.retain(|&p| p < target || p >= end);
+            const MAP_LOCKED: u32 = 0x2000;
+            if (flags & MAP_LOCKED) != 0 || self.mlockall_future {
+                let mut p = target;
+                while p < end {
+                    self.locked_pages.insert(p);
+                    p = p.saturating_add(PAGE_SIZE);
+                }
+            }
+        }
         if wx_jit_dual && initial_data.is_some() {
             let mut cur = target;
             let end = target.saturating_add(aligned_len);
@@ -668,6 +701,126 @@ impl MemoryManager {
             return errno::neg(EINVAL);
         }
         self.clear_vma_range(addr, aligned_len);
+        let end = addr.saturating_add(aligned_len);
+        self.locked_pages.retain(|&p| p < addr || p >= end);
+        self.dontneed_pages.retain(|&p| p < addr || p >= end);
+        0
+    }
+
+    fn is_range_fully_mapped(&self, addr: u64, end: u64) -> bool {
+        let mut cursor = addr;
+        for (&vstart, vma) in &self.vmas {
+            let vend = vstart.saturating_add(vma.len);
+            if vend <= cursor {
+                continue;
+            }
+            if vstart > cursor {
+                return false;
+            }
+            cursor = vend.min(end);
+            if cursor >= end {
+                return true;
+            }
+        }
+        cursor >= end
+    }
+
+    pub fn mincore<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        addr: u64,
+        len: u64,
+        vec_addr: u64,
+    ) -> i64 {
+        if (addr & 0xFFF) != 0 {
+            return errno::neg(EINVAL);
+        }
+        if len == 0 {
+            return 0;
+        }
+        let Some(aligned_len) = page_up(len) else {
+            return errno::neg(ENOMEM);
+        };
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return errno::neg(ENOMEM);
+        };
+        if !self.is_range_fully_mapped(addr, end) {
+            return errno::neg(ENOMEM);
+        }
+        let pages = (aligned_len / PAGE_SIZE) as usize;
+        if vec_addr == 0 || !self.is_range_writable(vec_addr, pages as u64) {
+            return errno::neg(EFAULT);
+        }
+        let mut resident = vec![1u8; pages];
+        for (i, slot) in resident.iter_mut().enumerate() {
+            let page_va = addr.saturating_add((i as u64) * PAGE_SIZE);
+            if self.dontneed_pages.contains(&page_va) && !self.locked_pages.contains(&page_va) {
+                *slot = 0;
+            }
+        }
+        if mem.write_bytes(vec_addr, &resident).is_err() {
+            return errno::neg(EFAULT);
+        }
+        0
+    }
+
+    pub fn mlock(&mut self, addr: u64, len: u64, lock: bool) -> i64 {
+        if len == 0 {
+            return 0;
+        }
+        let start = addr & !(PAGE_SIZE - 1);
+        let Some(raw_end) = addr.checked_add(len) else {
+            return errno::neg(ENOMEM);
+        };
+        let Some(end) = page_up(raw_end) else {
+            return errno::neg(ENOMEM);
+        };
+        if !self.is_range_fully_mapped(start, end) {
+            return errno::neg(ENOMEM);
+        }
+        let mut p = start;
+        while p < end {
+            if lock {
+                self.locked_pages.insert(p);
+                self.dontneed_pages.remove(&p);
+            } else {
+                self.locked_pages.remove(&p);
+            }
+            p = p.saturating_add(PAGE_SIZE);
+        }
+        0
+    }
+
+    pub fn mlockall(&mut self, flags: i32) -> i64 {
+        const MCL_CURRENT: i32 = 1;
+        const MCL_FUTURE: i32 = 2;
+        const MCL_ONFAULT: i32 = 4;
+        if flags == 0 || (flags & !(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) != 0 {
+            return errno::neg(EINVAL);
+        }
+        if (flags & MCL_CURRENT) != 0 {
+            let ranges: Vec<(u64, u64)> = self
+                .vmas
+                .iter()
+                .map(|(&s, r)| (s, s.saturating_add(r.len)))
+                .collect();
+            for (s, e) in ranges {
+                let mut p = s;
+                while p < e {
+                    self.locked_pages.insert(p);
+                    p = p.saturating_add(PAGE_SIZE);
+                }
+            }
+        }
+        if (flags & MCL_FUTURE) != 0 {
+            self.mlockall_future = true;
+        }
+        0
+    }
+
+    pub fn munlockall(&mut self) -> i64 {
+        self.locked_pages.clear();
+        self.mlockall_future = false;
         0
     }
 
@@ -693,23 +846,15 @@ impl MemoryManager {
         let Some(end) = addr.checked_add(aligned_len) else {
             return errno::neg(ENOMEM);
         };
-        // Verify every page in `[addr, end)` is covered by mapped VMAs (`ENOMEM` on gaps).
-        let mut cursor = addr;
-        for (&vstart, vma) in &self.vmas {
-            let vend = vstart.saturating_add(vma.len);
-            if vend <= cursor {
-                continue;
-            }
-            if vstart > cursor {
-                return errno::neg(ENOMEM);
-            }
-            cursor = vend.min(end);
-            if cursor >= end {
-                break;
-            }
-        }
-        if cursor < end {
+        if !self.is_range_fully_mapped(addr, end) {
             return errno::neg(ENOMEM);
+        }
+        if (flags & MS_INVALIDATE) != 0 {
+            if self.mlockall_future
+                || self.locked_pages.range(addr..end).next().is_some()
+            {
+                return errno::neg(EBUSY);
+            }
         }
         self.flush_shared_range(mem, addr, aligned_len);
         0
@@ -1341,6 +1486,13 @@ impl MemoryManager {
                 for (r_start, r_len, perms) in restore {
                     let _ = mem.map_pages(r_start, r_len, perms);
                 }
+                let mut p = addr;
+                while p < end {
+                    if !self.locked_pages.contains(&p) {
+                        self.dontneed_pages.insert(p);
+                    }
+                    p = p.saturating_add(PAGE_SIZE);
+                }
                 0
             }
             MADV_GUARD_INSTALL => {
@@ -1537,10 +1689,57 @@ impl MemoryManager {
         out
     }
 
+    /// Render Linux `/proc/self/smaps` format from active VMAs including `Locked:` kB.
+    pub fn render_proc_smaps(&self) -> String {
+        let mut out = String::new();
+        for (&start, r) in &self.vmas {
+            let end = start.saturating_add(r.len);
+            let pr = if r.perms.read { 'r' } else { '-' };
+            let pw = if r.perms.write { 'w' } else { '-' };
+            let px = if r.perms.exec { 'x' } else { '-' };
+            let ps = if r.shared_backing.is_some() { 's' } else { 'p' };
+            if r.label.is_empty() {
+                let _ = writeln!(out, "{start:08x}-{end:08x} {pr}{pw}{px}{ps} 00000000 00:00 0");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{start:08x}-{end:08x} {pr}{pw}{px}{ps} 00000000 00:00 0          {}",
+                    r.label
+                );
+            }
+            let size_kb = r.len / 1024;
+            let locked_pages = if self.mlockall_future {
+                r.len / PAGE_SIZE
+            } else {
+                self.locked_pages.range(start..end).count() as u64
+            };
+            let locked_kb = locked_pages.saturating_mul(PAGE_SIZE / 1024);
+            let _ = writeln!(
+                out,
+                "Size:           {size_kb:8} kB\n\
+                 KernelPageSize:        4 kB\n\
+                 MMUPageSize:           4 kB\n\
+                 Rss:            {size_kb:8} kB\n\
+                 Pss:            {size_kb:8} kB\n\
+                 Locked:         {locked_kb:8} kB"
+            );
+        }
+        out
+    }
+
     /// Total mapped virtual memory in KiB (for `/proc/self/status` `VmSize`).
     pub fn total_mapped_kb(&self) -> u64 {
         let bytes: u64 = self.vmas.values().map(|r| r.len).sum();
         bytes / 1024
+    }
+
+    /// Total locked virtual memory in KiB (for `/proc/self/status` `VmLck`).
+    pub fn locked_kb(&self) -> u64 {
+        if self.mlockall_future {
+            self.total_mapped_kb()
+        } else {
+            (self.locked_pages.len() as u64).saturating_mul(PAGE_SIZE / 1024)
+        }
     }
 
     fn overlaps_any(&self, start: u64, len: u64) -> bool {
@@ -1792,6 +1991,28 @@ impl SharedMemoryManager {
         self.inner.lock().unwrap().msync(mem, addr, len, flags)
     }
 
+    pub fn mincore<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        addr: u64,
+        len: u64,
+        vec_addr: u64,
+    ) -> i64 {
+        self.inner.lock().unwrap().mincore(mem, addr, len, vec_addr)
+    }
+
+    pub fn mlock(&self, addr: u64, len: u64, lock: bool) -> i64 {
+        self.inner.lock().unwrap().mlock(addr, len, lock)
+    }
+
+    pub fn mlockall(&self, flags: i32) -> i64 {
+        self.inner.lock().unwrap().mlockall(flags)
+    }
+
+    pub fn munlockall(&self) -> i64 {
+        self.inner.lock().unwrap().munlockall()
+    }
+
     pub fn is_range_writable(&self, addr: u64, len: u64) -> bool {
         self.inner.lock().unwrap().is_range_writable(addr, len)
     }
@@ -1881,8 +2102,16 @@ impl SharedMemoryManager {
         self.inner.lock().unwrap().render_proc_maps()
     }
 
+    pub fn render_proc_smaps(&self) -> String {
+        self.inner.lock().unwrap().render_proc_smaps()
+    }
+
     pub fn total_mapped_kb(&self) -> u64 {
         self.inner.lock().unwrap().total_mapped_kb()
+    }
+
+    pub fn locked_kb(&self) -> u64 {
+        self.inner.lock().unwrap().locked_kb()
     }
 
     pub fn set_rlimit_as(&self, limit: u64) {
