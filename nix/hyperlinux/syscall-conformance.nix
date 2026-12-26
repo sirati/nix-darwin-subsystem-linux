@@ -372,7 +372,7 @@ EOF
           return "CRASH"
 
 
-      def run_one(test_tuple, etc_dir, timeout_secs, session_dir):
+      def run_one(test_tuple, etc_dir, timeout_secs, session_dir, sequential=True):
           suite, test_name, cmd_name, bin_path, cmd_args, guest_cwd = test_tuple
           safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", test_name)[:24]
           tdir = tempfile.mkdtemp(prefix=f"t-{safe_tag}-", dir=session_dir)
@@ -453,6 +453,8 @@ EOF
                           proc.wait(timeout=2)
                       except Exception:
                           pass
+              if sequential and timed_out:
+                  reap_orphaned_test_procs()
               shutil.rmtree(tdir, ignore_errors=True)
 
           elapsed = round(time.monotonic() - t0, 3)
@@ -485,7 +487,7 @@ EOF
           parser.add_argument("--filter", default=None, help="Regex filter on test name or binary name")
           parser.add_argument("--exclude", default=None, help="Regex exclude filter on test name or binary name")
           parser.add_argument("--limit", type=int, default=None, help="Maximum number of tests to run")
-          parser.add_argument("--jobs", type=int, default=2, help="Concurrent test jobs (default: 2)")
+          parser.add_argument("--jobs", type=int, default=1, help="Concurrent test jobs (default: 1, strictly sequential)")
           parser.add_argument("--timeout", type=int, default=5, help="Per-test timeout in seconds (default: 5)")
           parser.add_argument("--json", dest="json_path", default=None, help="Write detailed JSON report to path")
           parser.add_argument("--list", action="store_true", help="List matching tests and exit")
@@ -581,11 +583,11 @@ EOF
 
           if jobs == 1:
               for t in tests:
-                  on_result(run_one(t, etc_dir, args.timeout, SESSION_DIR))
+                  on_result(run_one(t, etc_dir, args.timeout, SESSION_DIR, sequential=True))
           else:
               with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
                   future_map = {
-                      pool.submit(run_one, t, etc_dir, args.timeout, SESSION_DIR): t[1]
+                      pool.submit(run_one, t, etc_dir, args.timeout, SESSION_DIR, False): t[1]
                       for t in tests
                   }
                   for fut in concurrent.futures.as_completed(future_map):

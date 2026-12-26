@@ -42,6 +42,12 @@ pub trait HostFileLockBackend: Send + Sync {
     ) -> Result<Option<LinuxFlock>, i32>;
 
     fn flock(&self, file: &std::fs::File, operation: u32) -> Result<(), i32>;
+
+    /// Nonblocking `poll(2)` readiness probe for host file descriptors whose
+    /// readiness is dynamic (e.g. host named pipes / FIFOs created via `mkfifo`).
+    fn poll_file(&self, _file: &std::fs::File, default_events: u32) -> u32 {
+        default_events
+    }
 }
 
 #[cfg(test)]

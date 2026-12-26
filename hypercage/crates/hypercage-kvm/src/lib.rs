@@ -32,8 +32,8 @@ use crate::kvm_sys::{
     KVM_GET_MSRS, KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ,
     KVM_GET_VCPU_MMAP_SIZE, KVM_MEM_READONLY, KVM_RUN, KVM_SET_CPUID2, KVM_SET_MSRS, KVM_SET_REGS,
     KVM_SET_SREGS, KVM_SET_USER_MEMORY_REGION, KVM_SYNC_X86_REGS, MAP_ANONYMOUS, MAP_FAILED,
-    MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC, MSR_LSTAR, MSR_STAR,
-    O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
+    MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC, MSR_LSTAR,
+    MSR_STAR, O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
 };
 use crate::page_tables::{
     write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, PER_VCPU_TSS_BASE,
@@ -313,6 +313,99 @@ impl SharedKvmRam {
             }
         }
     }
+
+    fn map_shared_file_overlay(
+        &self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<bool, MemoryError> {
+        if addr < USER_MIN_ADDR || (addr & 0xFFF) != 0 || (len & 0xFFF) != 0 || (file_offset & 0xFFF) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let end = addr
+            .checked_add(len)
+            .ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })?;
+        if end > self.region.len as u64 {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            });
+        }
+        if len == 0 || raw_fd < 0 {
+            return Ok(false);
+        }
+        let prot = if writable {
+            PROT_READ | PROT_WRITE
+        } else {
+            PROT_READ
+        };
+        // SAFETY: `[addr, addr + len)` is strictly within `[USER_MIN_ADDR, region.len)` of
+        // the live slot-0 KVM RAM mapping. Replacing this page-aligned subrange with a
+        // `MAP_SHARED | MAP_FIXED` host file mapping keeps the host virtual range valid
+        // and Linux's `mmu_notifier` updates KVM EPT entries atomically.
+        let dst = unsafe { self.region.ptr.add(addr as usize) };
+        let res = unsafe {
+            mmap(
+                dst,
+                len as usize,
+                prot,
+                MAP_SHARED | MAP_FIXED,
+                raw_fd,
+                file_offset as i64,
+            )
+        };
+        if res == MAP_FAILED {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn restore_anon_overlay(&self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        if addr < USER_MIN_ADDR || (addr & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let end = addr
+            .checked_add(len)
+            .ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })?;
+        if end > self.region.len as u64 {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: Restores zeroed private anonymous RW pages in `[addr, addr + len)`
+        // strictly within `[USER_MIN_ADDR, region.len)` of slot-0 KVM RAM.
+        let dst = unsafe { self.region.ptr.add(addr as usize) };
+        let res = unsafe {
+            mmap(
+                dst,
+                len as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if res == MAP_FAILED {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl SharedGuestMemory for SharedKvmRam {
@@ -374,9 +467,55 @@ struct PageTableState {
     pt: PageTableManager,
     /// Coalesced `[start, end)` mapped user ranges (kept compact across mprotect/munmap).
     mapped_user_ranges: BTreeMap<u64, u64>,
+    /// Coalesced `[start, end)` user ranges currently overlaid with host `MAP_SHARED` files.
+    shared_file_ranges: BTreeMap<u64, u64>,
 }
 
 impl PageTableState {
+    fn record_shared_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut new_start = start;
+        let mut new_end = end;
+        let overlapping: Vec<(u64, u64)> = self
+            .shared_file_ranges
+            .iter()
+            .filter(|(&s, &e)| e >= new_start && s <= new_end)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in overlapping {
+            self.shared_file_ranges.remove(&s);
+            new_start = new_start.min(s);
+            new_end = new_end.max(e);
+        }
+        self.shared_file_ranges.insert(new_start, new_end);
+    }
+
+    fn take_overlapping_shared(&mut self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let overlapping: Vec<(u64, u64)> = self
+            .shared_file_ranges
+            .iter()
+            .filter(|(&s, &e)| e > start && s < end)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        let mut cut = Vec::new();
+        for (s, e) in overlapping {
+            self.shared_file_ranges.remove(&s);
+            if s < start {
+                self.shared_file_ranges.insert(s, start);
+            }
+            if e > end {
+                self.shared_file_ranges.insert(end, e);
+            }
+            cut.push((s.max(start), e.min(end)));
+        }
+        cut
+    }
+
     fn record_range(&mut self, start: u64, end: u64) {
         if start >= end {
             return;
@@ -726,7 +865,7 @@ impl KvmVcpu {
             real_nsec,
         };
         let page = vvar.to_page();
-        self.write_bytes(vvar_addr, &page)?;
+        self.shared.ram.write_bytes(vvar_addr, &page)?;
         Ok(vvar)
     }
 
@@ -735,6 +874,13 @@ impl KvmVcpu {
         let ram_len = self.shared.ram.len() as u64;
         {
             let mut st = self.shared.pt_state.lock().unwrap();
+            let shared_ranges = std::mem::take(&mut st.shared_file_ranges);
+            for (s, e_raw) in shared_ranges {
+                let e = e_raw.min(ram_len);
+                if e > s {
+                    let _ = self.shared.ram.restore_anon_overlay(s, e - s);
+                }
+            }
             let ranges = std::mem::take(&mut st.mapped_user_ranges);
             // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM access.
             unsafe {
@@ -814,7 +960,7 @@ impl KvmVcpu {
     pub fn restore_user_memory(&mut self, snap: &VmMemorySnapshot) -> Result<(), KvmError> {
         for page in &snap.pages {
             self.map_pages(page.va, PAGE_SIZE, page.perms)?;
-            self.write_bytes(page.va, &page.data)?;
+            self.shared.ram.write_bytes(page.va, &page.data)?;
         }
         self.set_fs_base(snap.fs_base)?;
         Ok(())
@@ -1143,6 +1289,37 @@ impl KvmVcpu {
         KvmVm::from_kvm_fd(OwnedFd(dup_raw), config)
     }
 
+    fn check_guest_pages(&self, addr: u64, len: usize, write: bool) -> Result<(), MemoryError> {
+        if addr < USER_MIN_ADDR {
+            return Err(MemoryError::OutOfBounds { addr, len });
+        }
+        let end = addr
+            .checked_add(len as u64)
+            .ok_or(MemoryError::OutOfBounds { addr, len })?;
+        if end > self.shared.ram.len() as u64 {
+            return Err(MemoryError::OutOfBounds { addr, len });
+        }
+        let st = self.shared.pt_state.lock().unwrap();
+        // SAFETY: Holding `pt_state` mutex serializes supervisor page-table reads.
+        let sup = unsafe { self.shared.ram.supervisor_slice() };
+        let mut page = addr & !(PAGE_SIZE - 1);
+        while page < end {
+            match st.pt.lookup_page(sup, page) {
+                Some(p) => {
+                    if write && !p.write {
+                        return Err(MemoryError::ReadOnly { addr: page });
+                    }
+                    if !write && !p.read {
+                        return Err(MemoryError::OutOfBounds { addr: page, len });
+                    }
+                }
+                None => return Err(MemoryError::OutOfBounds { addr: page, len }),
+            }
+            page = page.saturating_add(PAGE_SIZE);
+        }
+        Ok(())
+    }
+
     fn read_raw_u64(&self, addr: u64) -> Option<u64> {
         let off = addr as usize;
         if addr < USER_MIN_ADDR {
@@ -1185,6 +1362,7 @@ impl GuestMemory for KvmVcpu {
                 }
             }
         }
+        self.check_guest_pages(addr, buf.len(), false)?;
         self.shared.ram.read_bytes(addr, buf)
     }
 
@@ -1197,6 +1375,7 @@ impl GuestMemory for KvmVcpu {
                 return Err(MemoryError::ReadOnly { addr });
             }
         }
+        self.check_guest_pages(addr, data.len(), true)?;
         self.shared.ram.write_bytes(addr, data)
     }
 
@@ -1267,10 +1446,48 @@ impl GuestMemory for KvmVcpu {
                     })?;
             }
             st.remove_range(addr, end);
+            let shared_cuts = st.take_overlapping_shared(addr, end);
+            for (cs, ce) in shared_cuts {
+                let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs);
+            }
         }
         let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
         self.seen_pt_generation = next_gen;
         self.sregs_dirty = true;
+        Ok(())
+    }
+
+    fn map_shared_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<bool, MemoryError> {
+        let ok = self
+            .shared
+            .ram
+            .map_shared_file_overlay(addr, len, raw_fd, file_offset, writable)?;
+        if ok {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            st.record_shared_range(addr, addr.saturating_add(len));
+            let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
+            self.seen_pt_generation = next_gen;
+            self.sregs_dirty = true;
+        }
+        Ok(ok)
+    }
+
+    fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        let end = addr.saturating_add(len);
+        let cuts = {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            st.take_overlapping_shared(addr, end)
+        };
+        for (cs, ce) in cuts {
+            self.shared.ram.restore_anon_overlay(cs, ce - cs)?;
+        }
         Ok(())
     }
 
@@ -1499,6 +1716,7 @@ impl KvmVm {
             pt_state: Mutex::new(PageTableState {
                 pt,
                 mapped_user_ranges: BTreeMap::new(),
+                shared_file_ranges: BTreeMap::new(),
             }),
             pt_generation: AtomicU64::new(0),
             pml4_gpa,
@@ -1617,6 +1835,22 @@ impl GuestMemory for KvmVm {
 
     fn unmap_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         self.vcpu0.unmap_pages(addr, len)
+    }
+
+    fn map_shared_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<bool, MemoryError> {
+        self.vcpu0
+            .map_shared_file(addr, len, raw_fd, file_offset, writable)
+    }
+
+    fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        self.vcpu0.unmap_shared_file(addr, len)
     }
 
     fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError> {

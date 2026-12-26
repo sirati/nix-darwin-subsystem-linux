@@ -12,6 +12,7 @@ int hl_wc_protect(guest_t *, uint64_t, uint64_t, int);
 int hl_wc_materialize_cow_range(guest_t *, uint64_t, uint64_t);
 int hl_wc_overlaps_non_cow(uint64_t lo, uint64_t len);
 void hl_wc_reset(guest_t *);
+void hl_wc_detach_vm(guest_t *);
 void hl_wc_vm_destroyed(void);
 uint64_t hl_wc_find_va(guest_t *, uint64_t);
 uint64_t hl_wc_find_va_hint(guest_t *, uint64_t, uint64_t);

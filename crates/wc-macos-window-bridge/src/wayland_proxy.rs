@@ -465,6 +465,11 @@ pub struct WaylandProxyClient {
     decorations_enabled: bool,
     sole_wm_mode: bool,
     virtual_stage: Option<crate::macos_ax::VirtualStageBounds>,
+    focused_staged_window_id: Option<u32>,
+    tcc_prompt_active: bool,
+    stage_cursor_warped: bool,
+    pre_stage_cursor_pos: Option<(f64, f64)>,
+    cursor_restore_count: u64,
     last_warped_cursor: Option<(f64, f64)>,
     warp_count: u64,
     /// Last left-button press on a native macOS draggable titlebar region
@@ -490,6 +495,49 @@ pub fn parse_decorations_env(raw: Option<&str>) -> bool {
 /// Read the initial `WC_MACOS_APP_DECORATIONS` preference from the environment.
 pub fn default_decorations_enabled_from_env() -> bool {
     parse_decorations_env(std::env::var("WC_MACOS_APP_DECORATIONS").ok().as_deref())
+}
+
+/// Synchronous callbacks invoked during [`WaylandProxyClient::poll_events_with_hooks`].
+pub trait ProxyPollHooks {
+    fn is_draggable_titlebar(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        local_x: f64,
+        local_y: f64,
+    ) -> bool {
+        let _ = (cg_window_id, host_pid, local_x, local_y);
+        false
+    }
+
+    fn on_pointer_activate(&mut self, cg_window_id: u32, host_pid: i32) {
+        let _ = (cg_window_id, host_pid);
+    }
+}
+
+struct ClosurePollHooks<F, A> {
+    titlebar: F,
+    activate: A,
+}
+
+impl<F, A> ProxyPollHooks for ClosurePollHooks<F, A>
+where
+    F: FnMut(u32, i32, f64, f64) -> bool,
+    A: FnMut(u32, i32),
+{
+    fn is_draggable_titlebar(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        local_x: f64,
+        local_y: f64,
+    ) -> bool {
+        (self.titlebar)(cg_window_id, host_pid, local_x, local_y)
+    }
+
+    fn on_pointer_activate(&mut self, cg_window_id: u32, host_pid: i32) {
+        (self.activate)(cg_window_id, host_pid);
+    }
 }
 
 impl WaylandProxyClient {
@@ -831,6 +879,11 @@ impl WaylandProxyClient {
             decorations_enabled: default_decorations_enabled_from_env(),
             sole_wm_mode: false,
             virtual_stage: None,
+            focused_staged_window_id: None,
+            tcc_prompt_active: false,
+            stage_cursor_warped: false,
+            pre_stage_cursor_pos: None,
+            cursor_restore_count: 0,
             last_warped_cursor: None,
             warp_count: 0,
             last_titlebar_click: None,
@@ -1324,6 +1377,62 @@ impl WaylandProxyClient {
 
     pub fn set_virtual_stage(&mut self, stage: Option<crate::macos_ax::VirtualStageBounds>) {
         self.virtual_stage = stage;
+        if stage.is_none() {
+            self.focused_staged_window_id = None;
+            self.restore_stage_cursor_if_warped();
+        }
+    }
+
+    pub fn focused_staged_window(&self) -> Option<u32> {
+        self.focused_staged_window_id
+    }
+
+    pub fn set_focused_staged_window(&mut self, cg_window_id: Option<u32>) {
+        let prev = self.focused_staged_window_id;
+        self.focused_staged_window_id = cg_window_id;
+        if prev.is_some() && cg_window_id.is_none() {
+            self.restore_stage_cursor_if_warped();
+        }
+    }
+
+    pub fn set_tcc_prompt_active(&mut self, active: bool) {
+        self.tcc_prompt_active = active;
+        if active {
+            self.restore_stage_cursor_if_warped();
+        }
+    }
+
+    pub fn cursor_restore_count(&self) -> u64 {
+        self.cursor_restore_count
+    }
+
+    pub fn stage_cursor_warped(&self) -> bool {
+        self.stage_cursor_warped
+    }
+
+    pub fn pointer_over_native_window(&self) -> Option<u32> {
+        self.pointer_surface_id
+            .and_then(|sid| self.wl_surface_to_cg.get(&sid).copied())
+    }
+
+    /// Cleanly restore cursor state after leaving a staged virtual-display
+    /// window or handing focus back to the compositor.
+    pub fn restore_stage_cursor_if_warped(&mut self) -> bool {
+        if !self.stage_cursor_warped {
+            return false;
+        }
+        self.stage_cursor_warped = false;
+        self.cursor_restore_count = self.cursor_restore_count.saturating_add(1);
+        let saved = self.pre_stage_cursor_pos.take();
+        #[cfg(all(target_os = "macos", not(test)))]
+        if !self.sole_wm_mode
+            && let Some((rx, ry)) = saved
+        {
+            native_input::restore_cursor_position(rx, ry);
+        }
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        let _ = saved;
+        true
     }
 
     pub fn last_warped_cursor(&self) -> Option<(f64, f64)> {
@@ -1345,15 +1454,38 @@ impl WaylandProxyClient {
         self.last_forwarded_native_button
     }
 
-    fn warp_cursor_if_sole_wm(&mut self, x: f64, y: f64) -> bool {
-        if !self.sole_wm_mode || !x.is_finite() || !y.is_finite() {
-            return false;
+    fn warp_cursor_if_staged(
+        &mut self,
+        cg_window_id: u32,
+        target: input_map::InputTarget,
+        sx: f64,
+        sy: f64,
+    ) -> Option<(f64, f64)> {
+        if self.tcc_prompt_active {
+            return None;
         }
-        self.last_warped_cursor = Some((x, y));
+        let allowed = self.sole_wm_mode || self.focused_staged_window_id == Some(cg_window_id);
+        if !allowed {
+            return None;
+        }
+        let (wx, wy) =
+            input_map::compute_staged_cursor_point(self.virtual_stage, target, sx, sy)?;
+        #[cfg(all(target_os = "macos", not(test)))]
+        if !self.stage_cursor_warped
+            && !self.sole_wm_mode
+            && let Some((cx, cy)) = native_input::current_cursor_position()
+            && self.virtual_stage.is_none_or(|s| {
+                cx < s.x || cx >= s.x + s.w || cy < s.y || cy >= s.y + s.h
+            })
+        {
+            self.pre_stage_cursor_pos = Some((cx, cy));
+        }
+        self.stage_cursor_warped = true;
+        self.last_warped_cursor = Some((wx, wy));
         self.warp_count = self.warp_count.saturating_add(1);
         #[cfg(all(target_os = "macos", not(test)))]
-        native_input::warp_cursor_if_sole_wm(self.sole_wm_mode, x, y);
-        true
+        native_input::warp_cursor_if_staged(true, wx, wy);
+        Some((wx, wy))
     }
 
     /// Enable or disable extra compositor decorations for all proxied macOS
@@ -2610,11 +2742,41 @@ impl WaylandProxyClient {
     /// maximize toggle) cleanly while interactive macOS controls pass through.
     pub fn poll_events_with_titlebar_hit_test<F>(
         &mut self,
-        mut is_draggable_titlebar: F,
+        is_draggable_titlebar: F,
     ) -> io::Result<Vec<ProxyEvent>>
     where
         F: FnMut(u32, i32, f64, f64) -> bool,
     {
+        self.poll_events_with_hooks(is_draggable_titlebar, |_, _| {})
+    }
+
+    /// Like [`Self::poll_events_with_titlebar_hit_test`], also invoking
+    /// `on_pointer_activate(cg_window_id, host_pid)` SYNCHRONOUSLY before
+    /// dispatching `mouseDown` (`CGEventPostToPid`) on a hosted macOS window so
+    /// the click always lands on an activated, raised macOS window.
+    pub fn poll_events_with_hooks<F, A>(
+        &mut self,
+        is_draggable_titlebar: F,
+        on_pointer_activate: A,
+    ) -> io::Result<Vec<ProxyEvent>>
+    where
+        F: FnMut(u32, i32, f64, f64) -> bool,
+        A: FnMut(u32, i32),
+    {
+        let mut hooks = ClosurePollHooks {
+            titlebar: is_draggable_titlebar,
+            activate: on_pointer_activate,
+        };
+        self.poll_events_with_hook_handler(&mut hooks)
+    }
+
+    /// Poll pending Wayland events using a shared mutable [`ProxyPollHooks`]
+    /// implementation (avoids conflicting closure borrows when both hooks need
+    /// access to the same macOS backend).
+    pub fn poll_events_with_hook_handler<H: ProxyPollHooks>(
+        &mut self,
+        hooks: &mut H,
+    ) -> io::Result<Vec<ProxyEvent>> {
         let messages = self.conn.drain_events_nonblocking()?;
         let mut out = Vec::new();
         let mut check_clipboard_on_focus = false;
@@ -3042,17 +3204,7 @@ impl WaylandProxyClient {
                                 self.update_csd_hover(cg_id, sx, sy)?;
                             }
                             if let Some(&target) = self.input_targets.get(&id) {
-                                if let Some((wx, wy)) =
-                                    input_map::compute_sole_wm_stage_cursor_point(
-                                        self.sole_wm_mode,
-                                        self.virtual_stage,
-                                        target,
-                                        sx,
-                                        sy,
-                                    )
-                                {
-                                    self.warp_cursor_if_sole_wm(wx, wy);
-                                }
+                                self.warp_cursor_if_staged(id, target, sx, sy);
                                 #[cfg(target_os = "macos")]
                                 {
                                     let surf_sz = self
@@ -3082,6 +3234,7 @@ impl WaylandProxyClient {
                     opcodes::WL_POINTER_EVT_LEAVE => {
                         let prev = self.pointer_surface_id.take();
                         self.titlebar_press_suppressed = None;
+                        self.restore_stage_cursor_if_warped();
                         if let Some(surf_id) = prev
                             && self
                                 .manager_surface
@@ -3135,17 +3288,7 @@ impl WaylandProxyClient {
                                 self.update_csd_hover(cg_id, sx, sy)?;
                             }
                             if let Some(&target) = self.input_targets.get(&id) {
-                                if let Some((wx, wy)) =
-                                    input_map::compute_sole_wm_stage_cursor_point(
-                                        self.sole_wm_mode,
-                                        self.virtual_stage,
-                                        target,
-                                        sx,
-                                        sy,
-                                    )
-                                {
-                                    self.warp_cursor_if_sole_wm(wx, wy);
-                                }
+                                self.warp_cursor_if_staged(id, target, sx, sy);
                                 #[cfg(target_os = "macos")]
                                 {
                                     let surf_sz = self
@@ -3201,7 +3344,9 @@ impl WaylandProxyClient {
                             time,
                             button,
                             state,
-                            &mut is_draggable_titlebar,
+                            &mut |wid, pid, lx, ly| {
+                                hooks.is_draggable_titlebar(wid, pid, lx, ly)
+                            },
                         )? {
                             continue;
                         }
@@ -3216,10 +3361,20 @@ impl WaylandProxyClient {
                                 self.last_forwarded_native_button =
                                     Some((id, button, state != 0, self.pointer_x, self.pointer_y));
                                 if state != 0 {
+                                    // Synchronously activate & raise the hosted macOS window BEFORE
+                                    // posting `mouseDown` via `CGEventPostToPid` so clicks never
+                                    // land on an unfocused macOS window.
+                                    hooks.on_pointer_activate(id, target.host_pid);
                                     out.push(ProxyEvent::NativePointerActivated {
                                         cg_window_id: id,
                                     });
                                 }
+                                self.warp_cursor_if_staged(
+                                    id,
+                                    target,
+                                    self.pointer_x,
+                                    self.pointer_y,
+                                );
                                 #[cfg(target_os = "macos")]
                                 {
                                     let surf_sz = self
@@ -3843,22 +3998,22 @@ pub mod input_map {
         surface_to_quartz_point(target, sx, sy)
     }
 
-    /// Compute the clamped virtual-stage cursor mirror target in global Quartz
-    /// coordinates when hovering a hosted macOS window staged on the hidden
-    /// `CGVirtualDisplay`.
+    /// Compute the strictly clamped virtual-stage cursor mirror target in global
+    /// Quartz coordinates for surface-local `(sx, sy)` over a hosted macOS window
+    /// staged on the hidden `CGVirtualDisplay`.
     ///
-    /// STRICTLY returns `None` whenever `sole_wm_mode == false` (windowed mode
-    /// MUST NEVER warp the macOS cursor), when `virtual_stage` is `None`, or
-    /// when the target window does not sit on `virtual_stage` (e.g. a DRM
-    /// hole-punch window on the primary display).
-    pub fn compute_sole_wm_stage_cursor_point(
-        sole_wm_mode: bool,
+    /// Returns `None` when `virtual_stage` is `None`, coordinates are non-finite,
+    /// or the target window does not sit on `virtual_stage` (e.g. a primary-display
+    /// DRM hole-punch window). Output is strictly clamped inside both the window
+    /// rectangle and `virtual_stage` bounds so the cursor NEVER jumps onto the
+    /// user's real monitor.
+    pub fn compute_staged_cursor_point(
         virtual_stage: Option<crate::macos_ax::VirtualStageBounds>,
         target: InputTarget,
         sx: f64,
         sy: f64,
     ) -> Option<(f64, f64)> {
-        if !sole_wm_mode || !sx.is_finite() || !sy.is_finite() {
+        if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
         let stage = virtual_stage?;
@@ -3900,6 +4055,22 @@ pub mod input_map {
             raw_x.clamp(win_min_x, win_max_x),
             raw_y.clamp(win_min_y, win_max_y),
         ))
+    }
+
+    /// Compute the clamped virtual-stage cursor mirror target in global Quartz
+    /// coordinates when hovering a hosted macOS window staged on the hidden
+    /// `CGVirtualDisplay` in Full Shell Mode (`sole_wm_mode == true`).
+    pub fn compute_sole_wm_stage_cursor_point(
+        sole_wm_mode: bool,
+        virtual_stage: Option<crate::macos_ax::VirtualStageBounds>,
+        target: InputTarget,
+        sx: f64,
+        sy: f64,
+    ) -> Option<(f64, f64)> {
+        if !sole_wm_mode {
+            return None;
+        }
+        compute_staged_cursor_point(virtual_stage, target, sx, sy)
     }
 
     /// Convert a Wayland `wl_pointer.axis` event (`axis`: 0=vertical, 1=horizontal)
@@ -4176,16 +4347,41 @@ mod native_input {
         fn CGEventSetLocation(event: Event, point: Point);
         fn CGEventPostToPid(pid: i32, event: Event);
         #[cfg(not(test))]
+        fn CGEventCreate(source: Event) -> Event;
+        #[cfg(not(test))]
+        fn CGEventGetLocation(event: Event) -> Point;
+        #[cfg(not(test))]
         fn CGWarpMouseCursorPosition(new_cursor_position: Point) -> i32;
     }
 
     #[cfg(not(test))]
-    pub(super) fn warp_cursor_if_sole_wm(sole_wm_mode: bool, x: f64, y: f64) {
-        if !sole_wm_mode || !x.is_finite() || !y.is_finite() {
+    pub(super) fn current_cursor_position() -> Option<(f64, f64)> {
+        // SAFETY: `CGEventCreate(NULL)` creates a synthetic event stamped with
+        // the current global Quartz cursor coordinates.
+        let raw = unsafe { CGEventCreate(null_mut()) };
+        let ev = unsafe { wc_macos_abi::cf::CfRef::<()>::from_owned(raw) }?;
+        let pt = unsafe { CGEventGetLocation(ev.as_ptr()) };
+        (pt.x.is_finite() && pt.y.is_finite()).then_some((pt.x, pt.y))
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn warp_cursor_if_staged(allowed: bool, x: f64, y: f64) {
+        if !allowed || !x.is_finite() || !y.is_finite() {
             return;
         }
-        // SAFETY: Strictly gated on Full Shell Mode (`sole_wm_mode == true`),
-        // finite virtual-stage coordinates, and `not(test)`.
+        // SAFETY: Strictly gated on `allowed == true`, finite virtual-stage
+        // coordinates, and `not(test)`.
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(Point { x, y });
+        }
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn restore_cursor_position(x: f64, y: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        // SAFETY: Finite saved pre-stage Quartz coordinates, `not(test)`.
         unsafe {
             let _ = CGWarpMouseCursorPosition(Point { x, y });
         }
@@ -4863,6 +5059,151 @@ mod decoration_toggle_tests {
         proxy.poll_events().unwrap();
         assert_eq!(proxy.warp_count(), 1);
         assert_eq!(proxy.last_warped_cursor(), Some((2094.0, 99.0)));
+    }
+
+    #[test]
+    fn pointer_motion_warps_focused_staged_window_and_restores_on_leave_or_tcc() {
+        use crate::geometry::MacRect;
+        use crate::macos_ax::VirtualStageBounds;
+
+        let (mut proxy, comp, state) = spawn_mini_proxy();
+        let stage = VirtualStageBounds {
+            display_id: 9001,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        proxy.set_virtual_stage(Some(stage));
+        proxy
+            .create_window(10, "macos-com.apple.Notes", "Notes", 800, 600)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        let (surf_id, ptr_id) = {
+            let st = state.lock().unwrap();
+            (st.wl_surfaces[0], st.pointer_id.expect("wl_pointer bound"))
+        };
+        proxy.set_input_target(
+            10,
+            4200,
+            MacRect::new(1944.0, 24.0, 800.0, 600.0),
+            0,
+            1.0,
+        );
+
+        // Windowed mode (`sole_wm_mode == false`), window 10 is staged AND actively focused -> warps!
+        assert!(!proxy.sole_wm_mode());
+        proxy.set_focused_staged_window(Some(10));
+        {
+            let mut w = WireWriter::new();
+            w.put_u32(1);
+            w.put_u32(surf_id);
+            w.put_fixed(100.0);
+            w.put_fixed(50.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &w.into_bytes())
+                .unwrap();
+
+            // Out-of-bounds motion must clamp strictly inside stage/window bounds!
+            let mut m = WireWriter::new();
+            m.put_u32(10);
+            m.put_fixed(9999.0);
+            m.put_fixed(-100.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_MOTION, &m.into_bytes())
+                .unwrap();
+        }
+        proxy.poll_events().unwrap();
+        assert_eq!(proxy.warp_count(), 2);
+        assert_eq!(proxy.last_warped_cursor(), Some((2743.0, 24.0)));
+        assert!(proxy.stage_cursor_warped());
+
+        // Pointer leave cleanly restores cursor state!
+        {
+            let mut l = WireWriter::new();
+            l.put_u32(2);
+            l.put_u32(surf_id);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_LEAVE, &l.into_bytes())
+                .unwrap();
+        }
+        proxy.poll_events().unwrap();
+        assert!(!proxy.stage_cursor_warped());
+        assert_eq!(proxy.cursor_restore_count(), 1);
+
+        // When TCC prompt is active -> zero warp!
+        proxy.set_tcc_prompt_active(true);
+        {
+            let mut w = WireWriter::new();
+            w.put_u32(3);
+            w.put_u32(surf_id);
+            w.put_fixed(120.0);
+            w.put_fixed(60.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &w.into_bytes())
+                .unwrap();
+        }
+        proxy.poll_events().unwrap();
+        assert_eq!(proxy.warp_count(), 2, "must not warp while TCC prompt is active");
+    }
+
+    #[test]
+    fn pointer_button_press_invokes_synchronous_activation_hook_before_post_mouse() {
+        use crate::geometry::MacRect;
+
+        let (mut proxy, comp, state) = spawn_mini_proxy();
+        proxy
+            .create_window(10, "macos-com.apple.Notes", "Notes", 800, 600)
+            .unwrap();
+        comp.lock().unwrap().pump().unwrap();
+        proxy.poll_events().unwrap();
+        comp.lock().unwrap().pump().unwrap();
+
+        let (surf_id, ptr_id) = {
+            let st = state.lock().unwrap();
+            (st.wl_surfaces[0], st.pointer_id.expect("wl_pointer bound"))
+        };
+        proxy.set_input_target(10, 4200, MacRect::new(100.0, 100.0, 800.0, 600.0), 0, 1.0);
+
+        {
+            let mut w = WireWriter::new();
+            w.put_u32(1);
+            w.put_u32(surf_id);
+            w.put_fixed(120.0);
+            w.put_fixed(90.0);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_ENTER, &w.into_bytes())
+                .unwrap();
+
+            let mut b = WireWriter::new();
+            b.put_u32(2);
+            b.put_u32(10);
+            b.put_u32(opcodes::WL_POINTER_BUTTON_LEFT);
+            b.put_u32(opcodes::WL_POINTER_BUTTON_STATE_PRESSED);
+            comp.lock()
+                .unwrap()
+                .send_event(ptr_id, opcodes::WL_POINTER_EVT_BUTTON, &b.into_bytes())
+                .unwrap();
+        }
+
+        let mut activated = Vec::new();
+        let events = proxy
+            .poll_events_with_hooks(|_, _, _, _| false, |wid, pid| activated.push((wid, pid)))
+            .unwrap();
+        assert_eq!(activated, vec![(10, 4200)]);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ProxyEvent::NativePointerActivated { cg_window_id: 10 }
+        )));
     }
 
     #[test]

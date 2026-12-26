@@ -22,14 +22,30 @@ use std::time::{Duration, Instant};
 
 use dwsl_drm::cuse::{Device, InHeader, IoVec, IoctlIn, IoctlReply, OpenIn};
 use dwsl_drm::drm::{
-    DRM_GEM_CLOSE, DRM_PRIME_FD_TO_HANDLE, DrmNode, DrmNodeKind, FdResolver, PrimeExporter,
-    SharedDrm, ioc_nr,
+    DRM_GEM_CLOSE, DRM_PRIME_FD_TO_HANDLE, DRM_SET_CLIENT_CAP, DrmNode, DrmNodeKind, FdResolver,
+    PrimeExporter, SharedDrm, drm_ioc, ioc_nr,
 };
 use dwsl_drm::kms::{
-    DRM_MODE_CLOSEFB, DRM_MODE_DESTROY_DUMB, DRM_MODE_RMFB, DrmModeInfo, EventNotifier,
-    GemBacking, GemObject, KmsCommitSink, KmsConfig,
+    ATOMIC_SIZE, CURSOR_FORMATS, DRM_CLIENT_CAP_ATOMIC, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_XRGB2101010, DRM_MODE_ADDFB, DRM_MODE_ADDFB2, DRM_MODE_ATOMIC, DRM_MODE_CLOSEFB,
+    DRM_MODE_CREATEPROPBLOB, DRM_MODE_DESTROY_DUMB, DRM_MODE_DESTROYPROPBLOB,
+    DRM_MODE_FB_MODIFIERS, DRM_MODE_GETCONNECTOR, DRM_MODE_GETPROPERTY, DRM_MODE_OBJECT_ANY,
+    DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJ_GETPROPERTIES, DRM_MODE_PROP_IMMUTABLE,
+    DRM_MODE_PROP_RANGE, DRM_MODE_RMFB, DrmModeInfo, EventNotifier, FB_CMD_SIZE, FB_CMD2_SIZE,
+    GET_CONNECTOR_SIZE, GET_PROPERTY_SIZE, GemBacking, GemObject, KmsCommitSink, KmsConfig,
+    OBJ_GET_PROPERTIES_SIZE, PRIMARY_FORMATS, PROP_CRTC_H, PROP_CRTC_ID, PROP_CRTC_W, PROP_CRTC_X,
+    PROP_CRTC_Y, PROP_FB_ID, PROP_MODE_ID, PROP_SRC_H, PROP_SRC_W, PROP_SRC_X, PROP_SRC_Y,
+    format_bpp_depth, legacy_fb_format,
 };
 use dwsl_drm::token_wire::Token;
+
+/// Virtual KMS connector property ID for QEMU/virtio-gpu `suggested X`
+/// (immutable range `0..=u32::MAX`, value = output origin X, default `0`).
+pub const PROP_SUGGESTED_X: u32 = 26;
+/// Virtual KMS connector property ID for QEMU/virtio-gpu `suggested Y`
+/// (immutable range `0..=u32::MAX`, value = output origin Y, default `0`).
+pub const PROP_SUGGESTED_Y: u32 = 27;
 
 /// Magic value stored at offset 0 of every 4096-byte `FD_DEVICE` `SCM_RIGHTS`
 /// transfer token file (`"WCDEV001"`).
@@ -477,11 +493,25 @@ impl PrimeExporter for RpcPrimeExporter {
     }
 }
 
+#[derive(Clone, Debug)]
+struct FbValidationMeta {
+    owner_fh: u64,
+    width: u32,
+    height: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
+    backing: GemBacking,
+}
+
 /// Container-wide virtual DRM/KMS broker hosted inside `wc-hl-manager`.
 pub struct DrmBroker {
     shared: SharedDrm,
     node: DrmNode<RpcFdResolver>,
     opens: BTreeMap<u64, DrmOpenEntry>,
+    fh_atomic: HashMap<u64, bool>,
+    fb_meta: HashMap<u32, FbValidationMeta>,
+    mode_blobs: HashMap<u32, (u32, u32)>,
     wake_pipes: Arc<Mutex<HashMap<u64, RawFd>>>,
     backings: Arc<Mutex<BackingStore>>,
     resolver_token: Arc<Mutex<Option<Token>>>,
@@ -525,6 +555,9 @@ impl DrmBroker {
             shared,
             node,
             opens: BTreeMap::new(),
+            fh_atomic: HashMap::new(),
+            fb_meta: HashMap::new(),
+            mode_blobs: HashMap::new(),
             wake_pipes,
             backings,
             resolver_token,
@@ -592,6 +625,8 @@ impl DrmBroker {
             pipes.remove(&fh);
         }
         self.opens.remove(&fh);
+        self.fh_atomic.remove(&fh);
+        self.fb_meta.retain(|_, meta| meta.owner_fh != fh);
         self.node.release(fh);
         self.prune_dead_backings();
     }
@@ -789,6 +824,33 @@ impl DrmBroker {
         }
 
         let nr = ioc_nr(cmd);
+
+        if nr == DRM_MODE_GETPROPERTY {
+            if let Some(reply) = self.try_handle_suggested_getproperty(arg, out_size, in_data) {
+                return reply;
+            }
+        }
+        if nr == DRM_MODE_OBJ_GETPROPERTIES {
+            if let Some(reply) =
+                self.try_handle_connector_obj_getproperties(fh, uid, pid, arg, out_size, in_data)
+            {
+                return reply;
+            }
+        }
+        if nr == DRM_MODE_GETCONNECTOR {
+            if let Some(reply) =
+                self.try_handle_getconnector_with_suggested(fh, uid, pid, arg, out_size, in_data)
+            {
+                return reply;
+            }
+        }
+        if nr == DRM_MODE_ADDFB2 && in_data.len() == FB_CMD2_SIZE {
+            self.validate_addfb2_input(fh, in_data)?;
+        }
+        if nr == DRM_MODE_ATOMIC {
+            self.validate_atomic_scanout(in_data, out_size)?;
+        }
+
         let mut import_ctx: Option<(Token, Option<OwnedFd>)> = None;
 
         if nr == DRM_PRIME_FD_TO_HANDLE && in_data.len() == 12 {
@@ -849,6 +911,10 @@ impl DrmBroker {
                     }
                 }
 
+                if result == 0 {
+                    self.record_post_ioctl_state(fh, nr, in_data, &data);
+                }
+
                 if matches!(
                     nr,
                     DRM_GEM_CLOSE | DRM_MODE_DESTROY_DUMB | DRM_MODE_RMFB | DRM_MODE_CLOSEFB
@@ -869,6 +935,751 @@ impl DrmBroker {
                     })
                 }
             }
+        }
+    }
+
+    fn suggested_xy_for_connector(&self, conn_id: u32) -> Option<(u64, u64)> {
+        self.shared
+            .outputs_snapshot()
+            .into_iter()
+            .find(|o| o.connector_id == conn_id)
+            .map(|o| (o.origin.0.max(0) as u64, o.origin.1.max(0) as u64))
+    }
+
+    fn query_base_connector_props(
+        &mut self,
+        fh: u64,
+        uid: u32,
+        pid: u32,
+        conn_id: u32,
+    ) -> Result<Vec<(u32, u64)>, i32> {
+        let hdr = InHeader {
+            uid,
+            pid,
+            ..Default::default()
+        };
+        let cmd = drm_ioc(3, DRM_MODE_OBJ_GETPROPERTIES, OBJ_GET_PROPERTIES_SIZE as u32);
+        let mut q = [0u8; OBJ_GET_PROPERTIES_SIZE];
+        q[20..24].copy_from_slice(&conn_id.to_ne_bytes());
+        q[24..28].copy_from_slice(&DRM_MODE_OBJECT_CONNECTOR.to_ne_bytes());
+        let req1 = IoctlIn {
+            fh,
+            flags: 0,
+            cmd,
+            arg: 0x1000,
+            in_size: OBJ_GET_PROPERTIES_SIZE as u32,
+            out_size: OBJ_GET_PROPERTIES_SIZE as u32,
+        };
+        let count = match self.node.ioctl(&hdr, &req1, &q) {
+            IoctlReply::Done { result: 0, data } if data.len() >= OBJ_GET_PROPERTIES_SIZE => {
+                u32::from_ne_bytes(data[16..20].try_into().map_err(|_| -libc::EIO)?) as usize
+            }
+            IoctlReply::Error(e) => return Err(-e.abs()),
+            _ => return Err(-libc::EIO),
+        };
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        q[0..8].copy_from_slice(&0x2000u64.to_ne_bytes());
+        q[8..16].copy_from_slice(&0x3000u64.to_ne_bytes());
+        q[16..20].copy_from_slice(&(count as u32).to_ne_bytes());
+        let total = OBJ_GET_PROPERTIES_SIZE + count * 4 + count * 8;
+        let req2 = IoctlIn {
+            fh,
+            flags: 0,
+            cmd,
+            arg: 0x1000,
+            in_size: OBJ_GET_PROPERTIES_SIZE as u32,
+            out_size: total as u32,
+        };
+        match self.node.ioctl(&hdr, &req2, &q) {
+            IoctlReply::Done { result: 0, data } if data.len() == total => {
+                let ids_off = OBJ_GET_PROPERTIES_SIZE;
+                let vals_off = ids_off + count * 4;
+                let mut props = Vec::with_capacity(count);
+                for i in 0..count {
+                    let id = u32::from_ne_bytes(
+                        data[ids_off + i * 4..ids_off + i * 4 + 4]
+                            .try_into()
+                            .map_err(|_| -libc::EIO)?,
+                    );
+                    let val = u64::from_ne_bytes(
+                        data[vals_off + i * 8..vals_off + i * 8 + 8]
+                            .try_into()
+                            .map_err(|_| -libc::EIO)?,
+                    );
+                    props.push((id, val));
+                }
+                Ok(props)
+            }
+            IoctlReply::Error(e) => Err(-e.abs()),
+            _ => Err(-libc::EIO),
+        }
+    }
+
+    fn try_handle_suggested_getproperty(
+        &self,
+        arg: u64,
+        out_size: u32,
+        in_data: &[u8],
+    ) -> Option<Result<DrmIoctlReply, i32>> {
+        if in_data.len() != GET_PROPERTY_SIZE {
+            return None;
+        }
+        let prop_id = u32::from_ne_bytes(in_data[16..20].try_into().ok()?);
+        let name = match prop_id {
+            PROP_SUGGESTED_X => "suggested X",
+            PROP_SUGGESTED_Y => "suggested Y",
+            _ => return None,
+        };
+        let values_ptr = u64::from_ne_bytes(in_data[0..8].try_into().ok()?);
+        let in_values = u32::from_ne_bytes(in_data[56..60].try_into().ok()?) as usize;
+
+        let mut st = in_data.to_vec();
+        st[16..20].copy_from_slice(&prop_id.to_ne_bytes());
+        st[20..24].copy_from_slice(&(DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE).to_ne_bytes());
+        st[24..56].fill(0);
+        let nb = name.as_bytes();
+        st[24..24 + nb.len()].copy_from_slice(nb);
+        st[56..60].copy_from_slice(&2u32.to_ne_bytes());
+        st[60..64].copy_from_slice(&0u32.to_ne_bytes());
+
+        let mut extras = Vec::new();
+        if in_values >= 2 {
+            let mut range = Vec::with_capacity(16);
+            range.extend_from_slice(&0u64.to_ne_bytes());
+            range.extend_from_slice(&(u32::MAX as u64).to_ne_bytes());
+            extras.push((
+                IoVec {
+                    base: values_ptr,
+                    len: 16,
+                },
+                range,
+            ));
+        }
+        Some(drm_finish_with_out_ptrs(arg, out_size, st, extras))
+    }
+
+    fn try_handle_connector_obj_getproperties(
+        &mut self,
+        fh: u64,
+        uid: u32,
+        pid: u32,
+        arg: u64,
+        out_size: u32,
+        in_data: &[u8],
+    ) -> Option<Result<DrmIoctlReply, i32>> {
+        if in_data.len() != OBJ_GET_PROPERTIES_SIZE {
+            return None;
+        }
+        let obj_id = u32::from_ne_bytes(in_data[20..24].try_into().ok()?);
+        let obj_type = u32::from_ne_bytes(in_data[24..28].try_into().ok()?);
+        if obj_type != DRM_MODE_OBJECT_ANY && obj_type != DRM_MODE_OBJECT_CONNECTOR {
+            return None;
+        }
+        let (sx, sy) = self.suggested_xy_for_connector(obj_id)?;
+        let props_ptr = u64::from_ne_bytes(in_data[0..8].try_into().ok()?);
+        let values_ptr = u64::from_ne_bytes(in_data[8..16].try_into().ok()?);
+        let in_count = u32::from_ne_bytes(in_data[16..20].try_into().ok()?) as usize;
+
+        let mut props = match self.query_base_connector_props(fh, uid, pid, obj_id) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        props.push((PROP_SUGGESTED_X, sx));
+        props.push((PROP_SUGGESTED_Y, sy));
+
+        let mut st = in_data.to_vec();
+        st[16..20].copy_from_slice(&(props.len() as u32).to_ne_bytes());
+
+        let mut extras = Vec::new();
+        if in_count >= props.len() {
+            let mut id_bytes = Vec::with_capacity(props.len() * 4);
+            let mut val_bytes = Vec::with_capacity(props.len() * 8);
+            for &(id, val) in &props {
+                id_bytes.extend_from_slice(&id.to_ne_bytes());
+                val_bytes.extend_from_slice(&val.to_ne_bytes());
+            }
+            extras.push((
+                IoVec {
+                    base: props_ptr,
+                    len: id_bytes.len() as u64,
+                },
+                id_bytes,
+            ));
+            extras.push((
+                IoVec {
+                    base: values_ptr,
+                    len: val_bytes.len() as u64,
+                },
+                val_bytes,
+            ));
+        }
+        Some(drm_finish_with_out_ptrs(arg, out_size, st, extras))
+    }
+
+    fn try_handle_getconnector_with_suggested(
+        &mut self,
+        fh: u64,
+        uid: u32,
+        pid: u32,
+        arg: u64,
+        out_size: u32,
+        in_data: &[u8],
+    ) -> Option<Result<DrmIoctlReply, i32>> {
+        if in_data.len() != GET_CONNECTOR_SIZE {
+            return None;
+        }
+        let conn_id = u32::from_ne_bytes(in_data[48..52].try_into().ok()?);
+        let (sx, sy) = self.suggested_xy_for_connector(conn_id)?;
+        let encoders_ptr = u64::from_ne_bytes(in_data[0..8].try_into().ok()?);
+        let modes_ptr = u64::from_ne_bytes(in_data[8..16].try_into().ok()?);
+        let props_ptr = u64::from_ne_bytes(in_data[16..24].try_into().ok()?);
+        let prop_values_ptr = u64::from_ne_bytes(in_data[24..32].try_into().ok()?);
+        let in_modes = u32::from_ne_bytes(in_data[32..36].try_into().ok()?) as usize;
+        let in_props = u32::from_ne_bytes(in_data[36..40].try_into().ok()?) as usize;
+        let in_encs = u32::from_ne_bytes(in_data[40..44].try_into().ok()?) as usize;
+
+        // Query base connector struct, encoders, and modes from `sv-drm` with `in_props = 0`.
+        let hdr = InHeader {
+            uid,
+            pid,
+            ..Default::default()
+        };
+        let cmd = drm_ioc(3, DRM_MODE_GETCONNECTOR, GET_CONNECTOR_SIZE as u32);
+        let mut q = in_data.to_vec();
+        q[36..40].copy_from_slice(&0u32.to_ne_bytes());
+        // First get counts with zero buffers so we know exact encoder/mode output size.
+        let mut q0 = q.clone();
+        q0[32..36].copy_from_slice(&0u32.to_ne_bytes());
+        q0[40..44].copy_from_slice(&0u32.to_ne_bytes());
+        let base_st = match self.node.ioctl(
+            &hdr,
+            &IoctlIn {
+                fh,
+                flags: 0,
+                cmd,
+                arg: 0x1000,
+                in_size: GET_CONNECTOR_SIZE as u32,
+                out_size: GET_CONNECTOR_SIZE as u32,
+            },
+            &q0,
+        ) {
+            IoctlReply::Done { result: 0, data } if data.len() == GET_CONNECTOR_SIZE => data,
+            IoctlReply::Error(e) => return Some(Err(-e.abs())),
+            _ => return Some(Err(-libc::EIO)),
+        };
+
+        let n_modes = u32::from_ne_bytes(base_st[32..36].try_into().ok()?) as usize;
+        let n_encs = u32::from_ne_bytes(base_st[40..44].try_into().ok()?) as usize;
+        let want_encs = in_encs >= n_encs && n_encs > 0;
+        let want_modes = in_modes >= n_modes && n_modes > 0;
+
+        let mut enc_bytes = Vec::new();
+        let mut mode_bytes = Vec::new();
+        if want_encs || want_modes {
+            let mut q_full = q.clone();
+            q_full[0..8].copy_from_slice(&0x2000u64.to_ne_bytes());
+            q_full[8..16].copy_from_slice(&0x3000u64.to_ne_bytes());
+            q_full[32..36].copy_from_slice(&((if want_modes { n_modes } else { 0 }) as u32).to_ne_bytes());
+            q_full[40..44].copy_from_slice(&((if want_encs { n_encs } else { 0 }) as u32).to_ne_bytes());
+            let enc_len = if want_encs { n_encs * 4 } else { 0 };
+            let mode_len = if want_modes { n_modes * 68 } else { 0 };
+            let total = GET_CONNECTOR_SIZE + enc_len + mode_len;
+            match self.node.ioctl(
+                &hdr,
+                &IoctlIn {
+                    fh,
+                    flags: 0,
+                    cmd,
+                    arg: 0x1000,
+                    in_size: GET_CONNECTOR_SIZE as u32,
+                    out_size: total as u32,
+                },
+                &q_full,
+            ) {
+                IoctlReply::Done { result: 0, data } if data.len() == total => {
+                    enc_bytes.extend_from_slice(&data[GET_CONNECTOR_SIZE..GET_CONNECTOR_SIZE + enc_len]);
+                    mode_bytes.extend_from_slice(
+                        &data[GET_CONNECTOR_SIZE + enc_len..GET_CONNECTOR_SIZE + enc_len + mode_len],
+                    );
+                }
+                IoctlReply::Error(e) => return Some(Err(-e.abs())),
+                _ => return Some(Err(-libc::EIO)),
+            }
+        }
+
+        let mut props = match self.query_base_connector_props(fh, uid, pid, conn_id) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        props.push((PROP_SUGGESTED_X, sx));
+        props.push((PROP_SUGGESTED_Y, sy));
+
+        let mut st = base_st;
+        st[36..40].copy_from_slice(&(props.len() as u32).to_ne_bytes());
+
+        let mut extras = Vec::new();
+        if !enc_bytes.is_empty() {
+            extras.push((
+                IoVec {
+                    base: encoders_ptr,
+                    len: enc_bytes.len() as u64,
+                },
+                enc_bytes,
+            ));
+        }
+        if !mode_bytes.is_empty() {
+            extras.push((
+                IoVec {
+                    base: modes_ptr,
+                    len: mode_bytes.len() as u64,
+                },
+                mode_bytes,
+            ));
+        }
+        if in_props >= props.len() {
+            let mut id_bytes = Vec::with_capacity(props.len() * 4);
+            let mut val_bytes = Vec::with_capacity(props.len() * 8);
+            for &(id, val) in &props {
+                id_bytes.extend_from_slice(&id.to_ne_bytes());
+                val_bytes.extend_from_slice(&val.to_ne_bytes());
+            }
+            extras.push((
+                IoVec {
+                    base: props_ptr,
+                    len: id_bytes.len() as u64,
+                },
+                id_bytes,
+            ));
+            extras.push((
+                IoVec {
+                    base: prop_values_ptr,
+                    len: val_bytes.len() as u64,
+                },
+                val_bytes,
+            ));
+        }
+        Some(drm_finish_with_out_ptrs(arg, out_size, st, extras))
+    }
+
+    fn validate_addfb2_input(&self, fh: u64, in_data: &[u8]) -> Result<(), i32> {
+        let width = u32::from_ne_bytes(in_data[4..8].try_into().map_err(|_| -libc::EINVAL)?);
+        let height = u32::from_ne_bytes(in_data[8..12].try_into().map_err(|_| -libc::EINVAL)?);
+        let pixel_format =
+            u32::from_ne_bytes(in_data[12..16].try_into().map_err(|_| -libc::EINVAL)?);
+        let flags = u32::from_ne_bytes(in_data[16..20].try_into().map_err(|_| -libc::EINVAL)?);
+        if width == 0 || height == 0 || (flags & !DRM_MODE_FB_MODIFIERS) != 0 {
+            return Err(-libc::EINVAL);
+        }
+        let Some((bpp, _)) = format_bpp_depth(pixel_format) else {
+            return Err(-libc::EINVAL);
+        };
+        let handle0 = u32::from_ne_bytes(in_data[20..24].try_into().map_err(|_| -libc::EINVAL)?);
+        for i in 1..4 {
+            let h = u32::from_ne_bytes(
+                in_data[20 + i * 4..24 + i * 4]
+                    .try_into()
+                    .map_err(|_| -libc::EINVAL)?,
+            );
+            if h != 0 {
+                return Err(-libc::EINVAL);
+            }
+        }
+        let pitch0 = u32::from_ne_bytes(in_data[36..40].try_into().map_err(|_| -libc::EINVAL)?);
+        let offset0 = u32::from_ne_bytes(in_data[52..56].try_into().map_err(|_| -libc::EINVAL)?);
+        let min_row_bytes = width.saturating_mul(bpp.div_ceil(8));
+        if pitch0 < min_row_bytes {
+            return Err(-libc::EINVAL);
+        }
+        if handle0 != 0
+            && let Some(gem_id) = self.node.gem_id_for_handle(fh, handle0)
+            && let Some(obj) = self.shared.gem_object(gem_id)
+        {
+            match obj.backing {
+                GemBacking::Prime(_) => {
+                    if offset0 != 0 {
+                        return Err(-libc::EINVAL);
+                    }
+                }
+                GemBacking::Dumb(ref info) => {
+                    let req_end = u64::from(offset0)
+                        .saturating_add(u64::from(pitch0).saturating_mul(u64::from(height)));
+                    if req_end > info.size {
+                        return Err(-libc::EINVAL);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_atomic_scanout(&self, in_data: &[u8], out_size: u32) -> Result<(), i32> {
+        if in_data.len() < ATOMIC_SIZE || out_size as usize != ATOMIC_SIZE {
+            return Ok(());
+        }
+        let count_objs =
+            u32::from_ne_bytes(in_data[4..8].try_into().map_err(|_| -libc::EINVAL)?) as usize;
+        if count_objs == 0 || count_objs > 64 {
+            return Ok(());
+        }
+        let stage2_len = ATOMIC_SIZE + count_objs * 8;
+        if in_data.len() < stage2_len {
+            return Ok(());
+        }
+        let mut objs = Vec::with_capacity(count_objs);
+        let mut count_props = Vec::with_capacity(count_objs);
+        let mut total_props = 0usize;
+        for i in 0..count_objs {
+            let oid = u32::from_ne_bytes(
+                in_data[ATOMIC_SIZE + i * 4..ATOMIC_SIZE + i * 4 + 4]
+                    .try_into()
+                    .map_err(|_| -libc::EINVAL)?,
+            );
+            let cp = u32::from_ne_bytes(
+                in_data[ATOMIC_SIZE + count_objs * 4 + i * 4..ATOMIC_SIZE + count_objs * 4 + i * 4 + 4]
+                    .try_into()
+                    .map_err(|_| -libc::EINVAL)?,
+            ) as usize;
+            total_props = total_props.checked_add(cp).ok_or(-libc::EINVAL)?;
+            if total_props > 256 {
+                return Err(-libc::EINVAL);
+            }
+            objs.push(oid);
+            count_props.push(cp);
+        }
+        let stage3_len = stage2_len + total_props * 12;
+        if in_data.len() != stage3_len {
+            return Ok(());
+        }
+
+        let props_off = stage2_len;
+        let vals_off = stage2_len + total_props * 4;
+        let outputs = self.shared.outputs_snapshot();
+
+        // Collect per-CRTC mode updates in this atomic commit.
+        let mut crtc_mode_override: HashMap<u32, Option<(u32, u32)>> = HashMap::new();
+        #[derive(Default)]
+        struct PlaneUpdates {
+            fb_id: Option<u32>,
+            crtc_id: Option<u32>,
+            src_x: Option<u32>,
+            src_y: Option<u32>,
+            src_w: Option<u32>,
+            src_h: Option<u32>,
+            crtc_x: Option<i32>,
+            crtc_y: Option<i32>,
+            crtc_w: Option<u32>,
+            crtc_h: Option<u32>,
+        }
+        let mut plane_updates: HashMap<u32, PlaneUpdates> = HashMap::new();
+
+        let mut idx = 0usize;
+        for (obj_i, &obj_id) in objs.iter().enumerate() {
+            for _ in 0..count_props[obj_i] {
+                let prop_id = u32::from_ne_bytes(
+                    in_data[props_off + idx * 4..props_off + idx * 4 + 4]
+                        .try_into()
+                        .map_err(|_| -libc::EINVAL)?,
+                );
+                let val = u64::from_ne_bytes(
+                    in_data[vals_off + idx * 8..vals_off + idx * 8 + 8]
+                        .try_into()
+                        .map_err(|_| -libc::EINVAL)?,
+                );
+                idx += 1;
+
+                if prop_id == PROP_SUGGESTED_X || prop_id == PROP_SUGGESTED_Y {
+                    return Err(-libc::EINVAL);
+                }
+
+                if outputs.iter().any(|o| o.crtc_id == obj_id) && prop_id == PROP_MODE_ID {
+                    if val == 0 {
+                        crtc_mode_override.insert(obj_id, None);
+                    } else if let Ok(bid) = u32::try_from(val)
+                        && let Some(&dims) = self.mode_blobs.get(&bid)
+                    {
+                        crtc_mode_override.insert(obj_id, Some(dims));
+                    }
+                } else if outputs
+                    .iter()
+                    .any(|o| o.primary_plane_id == obj_id || o.cursor_plane_id == obj_id)
+                {
+                    let pu = plane_updates.entry(obj_id).or_default();
+                    match prop_id {
+                        PROP_FB_ID => {
+                            pu.fb_id = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_CRTC_ID => {
+                            pu.crtc_id = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_SRC_X => {
+                            pu.src_x = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_SRC_Y => {
+                            pu.src_y = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_SRC_W => {
+                            pu.src_w = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_SRC_H => {
+                            pu.src_h = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_CRTC_X => {
+                            pu.crtc_x = Some(i32::try_from(val as i64).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_CRTC_Y => {
+                            pu.crtc_y = Some(i32::try_from(val as i64).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_CRTC_W => {
+                            pu.crtc_w = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        PROP_CRTC_H => {
+                            pu.crtc_h = Some(u32::try_from(val).map_err(|_| -libc::EINVAL)?);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let backings = self.backings.lock().map_err(|_| -libc::EIO)?;
+        for (plane_id, pu) in plane_updates {
+            let Some((out, is_primary)) = outputs.iter().find_map(|o| {
+                if o.primary_plane_id == plane_id {
+                    Some((o, true))
+                } else if o.cursor_plane_id == plane_id {
+                    Some((o, false))
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Some(fb_id) = pu.fb_id else {
+                continue;
+            };
+            if fb_id == 0 {
+                continue;
+            }
+            let Some(fb) = self.fb_meta.get(&fb_id) else {
+                // Unknown FB ID: let sv-drm return -ENOENT.
+                continue;
+            };
+
+            let allowed_formats = if is_primary {
+                PRIMARY_FORMATS
+            } else {
+                CURSOR_FORMATS
+            };
+            if !allowed_formats.contains(&fb.fourcc) {
+                return Err(-libc::EINVAL);
+            }
+
+            match &fb.backing {
+                GemBacking::Prime(token) => {
+                    if fb.modifier != DRM_FORMAT_MOD_LINEAR || fb.offset != 0 {
+                        return Err(-libc::EINVAL);
+                    }
+                    if !backings.prime_fds.contains_key(&token.nonce) {
+                        return Err(-libc::EINVAL);
+                    }
+                }
+                GemBacking::Dumb(_) => {
+                    if !matches!(
+                        fb.fourcc,
+                        DRM_FORMAT_ARGB8888
+                            | DRM_FORMAT_XRGB8888
+                            | DRM_FORMAT_ABGR2101010
+                            | DRM_FORMAT_XBGR2101010
+                            | DRM_FORMAT_ARGB2101010
+                            | DRM_FORMAT_XRGB2101010
+                    ) {
+                        return Err(-libc::EINVAL);
+                    }
+                }
+            }
+
+            // Validate source rect bounds if explicitly specified.
+            let sx = pu.src_x.unwrap_or(0);
+            let sy = pu.src_y.unwrap_or(0);
+            let sw = pu.src_w.unwrap_or(0);
+            let sh = pu.src_h.unwrap_or(0);
+            if sw != 0 || sh != 0 || sx != 0 || sy != 0 {
+                if (sx & 0xffff) != 0
+                    || (sy & 0xffff) != 0
+                    || (sw & 0xffff) != 0
+                    || (sh & 0xffff) != 0
+                    || sw == 0
+                    || sh == 0
+                {
+                    return Err(-libc::EINVAL);
+                }
+                let src_x_px = sx >> 16;
+                let src_y_px = sy >> 16;
+                let src_w_px = sw >> 16;
+                let src_h_px = sh >> 16;
+                if src_x_px.saturating_add(src_w_px) > fb.width
+                    || src_y_px.saturating_add(src_h_px) > fb.height
+                {
+                    return Err(-libc::EINVAL);
+                }
+                if is_primary
+                    && (src_x_px != 0
+                        || src_y_px != 0
+                        || src_w_px != fb.width
+                        || src_h_px != fb.height)
+                {
+                    return Err(-libc::EINVAL);
+                }
+            }
+
+            if is_primary {
+                let cx = pu.crtc_x.unwrap_or(0);
+                let cy = pu.crtc_y.unwrap_or(0);
+                let cw = pu.crtc_w.unwrap_or(0);
+                let ch = pu.crtc_h.unwrap_or(0);
+                if cx != 0 || cy != 0 {
+                    return Err(-libc::EINVAL);
+                }
+                if (cw != 0 && cw != fb.width) || (ch != 0 && ch != fb.height) {
+                    return Err(-libc::EINVAL);
+                }
+                let target_crtc = pu.crtc_id.unwrap_or(out.crtc_id);
+                let mode_dims = crtc_mode_override.get(&target_crtc).copied().unwrap_or_else(|| {
+                    out.active_mode
+                        .as_ref()
+                        .map(|m| (u32::from(m.hdisplay), u32::from(m.vdisplay)))
+                });
+                if let Some((mw, mh)) = mode_dims
+                    && cw != 0
+                    && ch != 0
+                    && (fb.width != mw || fb.height != mh)
+                {
+                    return Err(-libc::EINVAL);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_post_ioctl_state(&mut self, fh: u64, nr: u32, in_data: &[u8], out_data: &[u8]) {
+        match nr {
+            DRM_SET_CLIENT_CAP if in_data.len() >= 16 => {
+                if let (Ok(cap_b), Ok(val_b)) =
+                    (in_data[0..8].try_into(), in_data[8..16].try_into())
+                {
+                    let cap = u64::from_ne_bytes(cap_b);
+                    let val = u64::from_ne_bytes(val_b);
+                    if cap == DRM_CLIENT_CAP_ATOMIC {
+                        self.fh_atomic.insert(fh, val != 0);
+                    }
+                }
+            }
+            DRM_MODE_CREATEPROPBLOB if in_data.len() >= 16 && out_data.len() >= 16 => {
+                if let (Ok(len_b), Ok(id_b)) =
+                    (in_data[8..12].try_into(), out_data[12..16].try_into())
+                {
+                    let blob_len = u32::from_ne_bytes(len_b) as usize;
+                    let blob_id = u32::from_ne_bytes(id_b);
+                    if blob_id != 0
+                        && blob_len == 68
+                        && in_data.len() >= 16 + 68
+                        && let Some(mode) = DrmModeInfo::from_bytes(&in_data[16..16 + 68])
+                    {
+                        self.mode_blobs
+                            .insert(blob_id, (u32::from(mode.hdisplay), u32::from(mode.vdisplay)));
+                    }
+                }
+            }
+            DRM_MODE_DESTROYPROPBLOB if in_data.len() >= 4 => {
+                if let Ok(b) = in_data[0..4].try_into() {
+                    let blob_id = u32::from_ne_bytes(b);
+                    self.mode_blobs.remove(&blob_id);
+                }
+            }
+            DRM_MODE_ADDFB if in_data.len() >= FB_CMD_SIZE && out_data.len() >= 4 => {
+                if let (Ok(fb_b), Ok(w_b), Ok(h_b), Ok(bpp_b), Ok(depth_b), Ok(handle_b)) = (
+                    out_data[0..4].try_into(),
+                    in_data[4..8].try_into(),
+                    in_data[8..12].try_into(),
+                    in_data[16..20].try_into(),
+                    in_data[20..24].try_into(),
+                    in_data[24..28].try_into(),
+                ) {
+                    let fb_id = u32::from_ne_bytes(fb_b);
+                    let width = u32::from_ne_bytes(w_b);
+                    let height = u32::from_ne_bytes(h_b);
+                    let bpp = u32::from_ne_bytes(bpp_b);
+                    let depth = u32::from_ne_bytes(depth_b);
+                    let handle = u32::from_ne_bytes(handle_b);
+                    if let Some(fourcc) = legacy_fb_format(bpp, depth)
+                        && let Some(gem_id) = self.node.gem_id_for_handle(fh, handle)
+                        && let Some(obj) = self.shared.gem_object(gem_id)
+                    {
+                        self.fb_meta.insert(
+                            fb_id,
+                            FbValidationMeta {
+                                owner_fh: fh,
+                                width,
+                                height,
+                                offset: 0,
+                                fourcc,
+                                modifier: DRM_FORMAT_MOD_LINEAR,
+                                backing: obj.backing,
+                            },
+                        );
+                    }
+                }
+            }
+            DRM_MODE_ADDFB2 if in_data.len() >= FB_CMD2_SIZE && out_data.len() >= 4 => {
+                if let (Ok(fb_b), Ok(w_b), Ok(h_b), Ok(fmt_b), Ok(flags_b), Ok(h0_b), Ok(off0_b), Ok(mod0_b)) = (
+                    out_data[0..4].try_into(),
+                    in_data[4..8].try_into(),
+                    in_data[8..12].try_into(),
+                    in_data[12..16].try_into(),
+                    in_data[16..20].try_into(),
+                    in_data[20..24].try_into(),
+                    in_data[52..56].try_into(),
+                    in_data[72..80].try_into(),
+                ) {
+                    let fb_id = u32::from_ne_bytes(fb_b);
+                    let width = u32::from_ne_bytes(w_b);
+                    let height = u32::from_ne_bytes(h_b);
+                    let fourcc = u32::from_ne_bytes(fmt_b);
+                    let flags = u32::from_ne_bytes(flags_b);
+                    let handle0 = u32::from_ne_bytes(h0_b);
+                    let offset = u32::from_ne_bytes(off0_b);
+                    let modifier = if flags & DRM_MODE_FB_MODIFIERS != 0 {
+                        u64::from_ne_bytes(mod0_b)
+                    } else {
+                        DRM_FORMAT_MOD_LINEAR
+                    };
+                    if let Some(gem_id) = self.node.gem_id_for_handle(fh, handle0)
+                        && let Some(obj) = self.shared.gem_object(gem_id)
+                    {
+                        self.fb_meta.insert(
+                            fb_id,
+                            FbValidationMeta {
+                                owner_fh: fh,
+                                width,
+                                height,
+                                offset,
+                                fourcc,
+                                modifier,
+                                backing: obj.backing,
+                            },
+                        );
+                    }
+                }
+            }
+            DRM_MODE_RMFB | DRM_MODE_CLOSEFB if in_data.len() >= 4 => {
+                if let Ok(b) = in_data[0..4].try_into() {
+                    let fb_id = u32::from_ne_bytes(b);
+                    self.fb_meta.remove(&fb_id);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -965,6 +1776,41 @@ impl DrmBroker {
             .prime_gem_ids
             .retain(|_, gid| shared.gem_object(*gid).is_some());
     }
+}
+
+fn drm_finish_with_out_ptrs(
+    arg: u64,
+    out_size: u32,
+    mut st: Vec<u8>,
+    extras: Vec<(IoVec, Vec<u8>)>,
+) -> Result<DrmIoctlReply, i32> {
+    let whole = IoVec {
+        base: arg,
+        len: st.len() as u64,
+    };
+    let mut output = vec![whole];
+    let mut extra_bytes = Vec::new();
+    for (iov, bytes) in extras {
+        if !bytes.is_empty() {
+            if iov.base == 0 {
+                return Err(-libc::EFAULT);
+            }
+            output.push(iov);
+            extra_bytes.extend_from_slice(&bytes);
+        }
+    }
+    let total: u64 = output.iter().map(|v| v.len).sum();
+    if u64::from(out_size) != total {
+        return Ok(DrmIoctlReply::Retry {
+            input: vec![whole],
+            output,
+        });
+    }
+    st.extend_from_slice(&extra_bytes);
+    Ok(DrmIoctlReply::Done {
+        result: 0,
+        out_data: st,
+    })
 }
 
 fn validate_prime_host_fd(raw_fd: RawFd, expected_min_size: u64) -> Result<(), i32> {
@@ -1112,5 +1958,420 @@ mod tests {
         assert_eq!(broker.open_count(), 0);
         assert_eq!(broker.active_master(), None);
         assert_eq!(broker.attach(fh).err(), Some(-libc::ENOENT));
+    }
+
+    struct TestMem {
+        buf: Vec<u8>,
+    }
+
+    impl TestMem {
+        fn new() -> Self {
+            Self { buf: vec![0u8; 4096] }
+        }
+
+        fn alloc(&mut self, data: Vec<u8>) -> u64 {
+            let off = (self.buf.len() + 7) & !7;
+            self.buf.resize(off, 0);
+            self.buf.extend_from_slice(&data);
+            off as u64
+        }
+
+        fn read(&self, addr: u64, len: usize) -> &[u8] {
+            &self.buf[addr as usize..addr as usize + len]
+        }
+
+        fn write(&mut self, addr: u64, data: &[u8]) {
+            self.buf[addr as usize..addr as usize + data.len()].copy_from_slice(data);
+        }
+    }
+
+    fn drive_broker_ioctl(
+        broker: &mut DrmBroker,
+        mem: &mut TestMem,
+        fh: u64,
+        cmd: u32,
+        arg: u64,
+        prime_token: &[u8],
+        prime_host_fd: Option<OwnedFd>,
+    ) -> Result<i32, i32> {
+        let mut in_iovs: Vec<IoVec> = Vec::new();
+        let mut out_iovs: Vec<IoVec> = Vec::new();
+        for _ in 0..8 {
+            let mut in_bytes = Vec::new();
+            for v in &in_iovs {
+                in_bytes.extend_from_slice(mem.read(v.base, v.len as usize));
+            }
+            let out_size: u32 = out_iovs.iter().map(|v| v.len as u32).sum();
+            let round_fd = if in_bytes.is_empty() {
+                None
+            } else {
+                prime_host_fd.as_ref().and_then(|fd| fd.try_clone().ok())
+            };
+            match broker.ioctl(
+                fh,
+                0,
+                100,
+                cmd,
+                arg,
+                out_size,
+                &in_bytes,
+                prime_token,
+                round_fd,
+            )? {
+                DrmIoctlReply::Retry { input, output } => {
+                    in_iovs = input;
+                    out_iovs = output;
+                }
+                DrmIoctlReply::Done { result, out_data }
+                | DrmIoctlReply::PrimeExportDone {
+                    result, out_data, ..
+                } => {
+                    let mut pos = 0usize;
+                    for v in &out_iovs {
+                        let n = v.len as usize;
+                        mem.write(v.base, &out_data[pos..pos + n]);
+                        pos += n;
+                    }
+                    return Ok(result);
+                }
+            }
+        }
+        panic!("ioctl exceeded retry rounds");
+    }
+
+    #[test]
+    fn connector_exposes_hotplug_mode_update_and_suggested_xy_properties() {
+        use dwsl_drm::kms::{CONNECTOR_ID, PROP_HOTPLUG_MODE_UPDATE};
+
+        let mut broker = DrmBroker::new();
+        let mut mem = TestMem::new();
+        let (fh, _wake, _xfer) = broker.open(DrmNodeKind::Primary, 0, 100).unwrap();
+
+        // Enable atomic client cap so all connector properties are visible.
+        let mut cap = [0u8; 16];
+        cap[0..8].copy_from_slice(&DRM_CLIENT_CAP_ATOMIC.to_ne_bytes());
+        cap[8..16].copy_from_slice(&1u64.to_ne_bytes());
+        let cap_addr = mem.alloc(cap.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(&mut broker, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), cap_addr, &[], None),
+            Ok(0)
+        );
+
+        // Query connector properties via DRM_MODE_OBJ_GETPROPERTIES.
+        let props_buf = mem.alloc(vec![0u8; 64 * 4]);
+        let vals_buf = mem.alloc(vec![0u8; 64 * 8]);
+        let mut req = [0u8; OBJ_GET_PROPERTIES_SIZE];
+        req[0..8].copy_from_slice(&props_buf.to_ne_bytes());
+        req[8..16].copy_from_slice(&vals_buf.to_ne_bytes());
+        req[16..20].copy_from_slice(&64u32.to_ne_bytes());
+        req[20..24].copy_from_slice(&CONNECTOR_ID.to_ne_bytes());
+        req[24..28].copy_from_slice(&DRM_MODE_OBJECT_CONNECTOR.to_ne_bytes());
+        let req_addr = mem.alloc(req.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_OBJ_GETPROPERTIES, OBJ_GET_PROPERTIES_SIZE as u32),
+                req_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let count = u32::from_ne_bytes(mem.read(req_addr + 16, 4).try_into().unwrap()) as usize;
+        let mut pairs = Vec::new();
+        for i in 0..count {
+            let pid = u32::from_ne_bytes(mem.read(props_buf + (i * 4) as u64, 4).try_into().unwrap());
+            let val = u64::from_ne_bytes(mem.read(vals_buf + (i * 8) as u64, 8).try_into().unwrap());
+            pairs.push((pid, val));
+        }
+        assert!(pairs.contains(&(PROP_HOTPLUG_MODE_UPDATE, 1)), "{pairs:?}");
+        assert!(pairs.contains(&(PROP_SUGGESTED_X, 0)), "{pairs:?}");
+        assert!(pairs.contains(&(PROP_SUGGESTED_Y, 0)), "{pairs:?}");
+
+        // Query DRM_MODE_GETPROPERTY metadata for suggested X and suggested Y.
+        for (prop_id, expected_name) in [
+            (PROP_SUGGESTED_X, "suggested X"),
+            (PROP_SUGGESTED_Y, "suggested Y"),
+        ] {
+            let val_arr = mem.alloc(vec![0u8; 16]);
+            let mut gp = [0u8; GET_PROPERTY_SIZE];
+            gp[0..8].copy_from_slice(&val_arr.to_ne_bytes());
+            gp[16..20].copy_from_slice(&prop_id.to_ne_bytes());
+            gp[56..60].copy_from_slice(&2u32.to_ne_bytes());
+            let gp_addr = mem.alloc(gp.to_vec());
+            assert_eq!(
+                drive_broker_ioctl(
+                    &mut broker,
+                    &mut mem,
+                    fh,
+                    drm_ioc(3, DRM_MODE_GETPROPERTY, GET_PROPERTY_SIZE as u32),
+                    gp_addr,
+                    &[],
+                    None,
+                ),
+                Ok(0)
+            );
+            let flags = u32::from_ne_bytes(mem.read(gp_addr + 20, 4).try_into().unwrap());
+            assert_eq!(flags, DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE);
+            let raw_name = mem.read(gp_addr + 24, 32);
+            let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(32);
+            assert_eq!(std::str::from_utf8(&raw_name[..nul]).unwrap(), expected_name);
+            let min_v = u64::from_ne_bytes(mem.read(val_arr, 8).try_into().unwrap());
+            let max_v = u64::from_ne_bytes(mem.read(val_arr + 8, 8).try_into().unwrap());
+            assert_eq!((min_v, max_v), (0, u32::MAX as u64));
+        }
+
+        // Also verify DRM_MODE_GETCONNECTOR includes HOTPLUG_MODE_UPDATE + suggested X/Y.
+        let enc_buf = mem.alloc(vec![0u8; 16]);
+        let mode_buf = mem.alloc(vec![0u8; 4 * 68]);
+        let cprops_buf = mem.alloc(vec![0u8; 64 * 4]);
+        let cvals_buf = mem.alloc(vec![0u8; 64 * 8]);
+        let mut gc = [0u8; GET_CONNECTOR_SIZE];
+        gc[0..8].copy_from_slice(&enc_buf.to_ne_bytes());
+        gc[8..16].copy_from_slice(&mode_buf.to_ne_bytes());
+        gc[16..24].copy_from_slice(&cprops_buf.to_ne_bytes());
+        gc[24..32].copy_from_slice(&cvals_buf.to_ne_bytes());
+        gc[32..36].copy_from_slice(&4u32.to_ne_bytes());
+        gc[36..40].copy_from_slice(&64u32.to_ne_bytes());
+        gc[40..44].copy_from_slice(&4u32.to_ne_bytes());
+        gc[48..52].copy_from_slice(&CONNECTOR_ID.to_ne_bytes());
+        let gc_addr = mem.alloc(gc.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_GETCONNECTOR, GET_CONNECTOR_SIZE as u32),
+                gc_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let ccount = u32::from_ne_bytes(mem.read(gc_addr + 36, 4).try_into().unwrap()) as usize;
+        let mut cpairs = Vec::new();
+        for i in 0..ccount {
+            let pid = u32::from_ne_bytes(mem.read(cprops_buf + (i * 4) as u64, 4).try_into().unwrap());
+            let val = u64::from_ne_bytes(mem.read(cvals_buf + (i * 8) as u64, 8).try_into().unwrap());
+            cpairs.push((pid, val));
+        }
+        assert!(cpairs.contains(&(PROP_HOTPLUG_MODE_UPDATE, 1)), "{cpairs:?}");
+        assert!(cpairs.contains(&(PROP_SUGGESTED_X, 0)), "{cpairs:?}");
+        assert!(cpairs.contains(&(PROP_SUGGESTED_Y, 0)), "{cpairs:?}");
+    }
+
+    #[test]
+    fn atomic_test_only_validates_prime_direct_scanout_and_rejects_unscannable_commits() {
+        use dwsl_drm::kms::{
+            CONNECTOR_ID, CREATE_BLOB_SIZE, CRTC_ID, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+            DRM_MODE_ATOMIC_ALLOW_MODESET, DRM_MODE_ATOMIC_TEST_ONLY, PRIMARY_PLANE_ID,
+            PROP_ACTIVE,
+        };
+
+        let mut broker = DrmBroker::new();
+        let mut mem = TestMem::new();
+        let (fh, _wake, _xfer) = broker.open(DrmNodeKind::Primary, 0, 100).unwrap();
+
+        for cap_id in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut cap = [0u8; 16];
+            cap[0..8].copy_from_slice(&cap_id.to_ne_bytes());
+            cap[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let a = mem.alloc(cap.to_vec());
+            assert_eq!(
+                drive_broker_ioctl(&mut broker, &mut mem, fh, drm_ioc(1, DRM_SET_CLIENT_CAP, 16), a, &[], None),
+                Ok(0)
+            );
+        }
+
+        // Create mode blob 1280x800.
+        let mode = DrmModeInfo::new(1280, 800, 60, true);
+        let mode_addr = mem.alloc(mode.to_bytes().to_vec());
+        let mut cb = [0u8; CREATE_BLOB_SIZE];
+        cb[0..8].copy_from_slice(&mode_addr.to_ne_bytes());
+        cb[8..12].copy_from_slice(&68u32.to_ne_bytes());
+        let cb_addr = mem.alloc(cb.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_CREATEPROPBLOB, CREATE_BLOB_SIZE as u32),
+                cb_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let mode_blob_id = u32::from_ne_bytes(mem.read(cb_addr + 12, 4).try_into().unwrap());
+
+        // Import a valid fullscreen 1280x800 PRIME buffer WITH retained host fd.
+        let tok_good = Token {
+            name: "/wc-test-scanout-good".to_owned(),
+            record: String::new(),
+            nonce: [0x11; 16],
+            size: 1280 * 800 * 4,
+        };
+        let good_fd = create_unlinked_file(b"/tmp/wc-prime-good-XXXXXX\0", tok_good.size).unwrap();
+        let p1_addr = mem.alloc(vec![0u8; 12]);
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_PRIME_FD_TO_HANDLE, 12),
+                p1_addr,
+                &tok_good.encode(),
+                Some(good_fd),
+            ),
+            Ok(0)
+        );
+        let h_good = u32::from_ne_bytes(mem.read(p1_addr, 4).try_into().unwrap());
+
+        let mut fb_good = [0u8; FB_CMD2_SIZE];
+        fb_good[4..8].copy_from_slice(&1280u32.to_ne_bytes());
+        fb_good[8..12].copy_from_slice(&800u32.to_ne_bytes());
+        fb_good[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        fb_good[20..24].copy_from_slice(&h_good.to_ne_bytes());
+        fb_good[36..40].copy_from_slice(&(1280u32 * 4).to_ne_bytes());
+        let fb_good_addr = mem.alloc(fb_good.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                fb_good_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let fb_good_id = u32::from_ne_bytes(mem.read(fb_good_addr, 4).try_into().unwrap());
+
+        // Helper to issue DRM_MODE_ATOMIC TEST_ONLY for primary plane scanout.
+        let run_atomic = |broker: &mut DrmBroker,
+                          mem: &mut TestMem,
+                          fb_id: u32,
+                          src_w: u32,
+                          src_h: u32,
+                          crtc_x: i32,
+                          crtc_w: u32,
+                          crtc_h: u32|
+         -> Result<i32, i32> {
+            let objs = [CONNECTOR_ID, CRTC_ID, PRIMARY_PLANE_ID];
+            let counts = [1u32, 2u32, 8u32];
+            let props = [
+                PROP_CRTC_ID,
+                PROP_ACTIVE,
+                PROP_MODE_ID,
+                PROP_FB_ID,
+                PROP_CRTC_ID,
+                PROP_SRC_X,
+                PROP_SRC_Y,
+                PROP_SRC_W,
+                PROP_SRC_H,
+                PROP_CRTC_X,
+                PROP_CRTC_W,
+                PROP_CRTC_H,
+            ];
+            let vals = [
+                u64::from(CRTC_ID),
+                1u64,
+                u64::from(mode_blob_id),
+                u64::from(fb_id),
+                u64::from(CRTC_ID),
+                0u64,
+                0u64,
+                u64::from(src_w) << 16,
+                u64::from(src_h) << 16,
+                (crtc_x as i64) as u64,
+                u64::from(crtc_w),
+                u64::from(crtc_h),
+            ];
+            let counts_fixed = [1u32, 2u32, 9u32];
+            let _ = counts;
+            let objs_addr = mem.alloc(objs.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let counts_addr = mem.alloc(counts_fixed.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let props_addr = mem.alloc(props.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let vals_addr = mem.alloc(vals.iter().flat_map(|v| v.to_ne_bytes()).collect());
+            let mut atom = [0u8; ATOMIC_SIZE];
+            let flags = DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET;
+            atom[0..4].copy_from_slice(&flags.to_ne_bytes());
+            atom[4..8].copy_from_slice(&(objs.len() as u32).to_ne_bytes());
+            atom[8..16].copy_from_slice(&objs_addr.to_ne_bytes());
+            atom[16..24].copy_from_slice(&counts_addr.to_ne_bytes());
+            atom[24..32].copy_from_slice(&props_addr.to_ne_bytes());
+            atom[32..40].copy_from_slice(&vals_addr.to_ne_bytes());
+            let atom_addr = mem.alloc(atom.to_vec());
+            drive_broker_ioctl(
+                broker,
+                mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ATOMIC, ATOMIC_SIZE as u32),
+                atom_addr,
+                &[],
+                None,
+            )
+        };
+
+        // Fullscreen 1280x800 linear PRIME buffer passes TEST_ONLY.
+        assert_eq!(run_atomic(&mut broker, &mut mem, fb_good_id, 1280, 800, 0, 1280, 800), Ok(0));
+        // Cropped / scaled / offset primary scanout cleanly rejected with -EINVAL.
+        assert_eq!(
+            run_atomic(&mut broker, &mut mem, fb_good_id, 640, 400, 0, 1280, 800),
+            Err(-libc::EINVAL)
+        );
+        assert_eq!(
+            run_atomic(&mut broker, &mut mem, fb_good_id, 1280, 800, 10, 1280, 800),
+            Err(-libc::EINVAL)
+        );
+
+        // PRIME buffer without retained host backing fd is rejected with -EINVAL in TEST_ONLY.
+        let tok_nofd = Token {
+            name: "/wc-test-scanout-nofd".to_owned(),
+            record: String::new(),
+            nonce: [0x22; 16],
+            size: 1280 * 800 * 4,
+        };
+        let p2_addr = mem.alloc(vec![0u8; 12]);
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_PRIME_FD_TO_HANDLE, 12),
+                p2_addr,
+                &tok_nofd.encode(),
+                None,
+            ),
+            Ok(0)
+        );
+        let h_nofd = u32::from_ne_bytes(mem.read(p2_addr, 4).try_into().unwrap());
+        let mut fb_nofd = [0u8; FB_CMD2_SIZE];
+        fb_nofd[4..8].copy_from_slice(&1280u32.to_ne_bytes());
+        fb_nofd[8..12].copy_from_slice(&800u32.to_ne_bytes());
+        fb_nofd[12..16].copy_from_slice(&DRM_FORMAT_ARGB8888.to_ne_bytes());
+        fb_nofd[20..24].copy_from_slice(&h_nofd.to_ne_bytes());
+        fb_nofd[36..40].copy_from_slice(&(1280u32 * 4).to_ne_bytes());
+        let fb_nofd_addr = mem.alloc(fb_nofd.to_vec());
+        assert_eq!(
+            drive_broker_ioctl(
+                &mut broker,
+                &mut mem,
+                fh,
+                drm_ioc(3, DRM_MODE_ADDFB2, FB_CMD2_SIZE as u32),
+                fb_nofd_addr,
+                &[],
+                None,
+            ),
+            Ok(0)
+        );
+        let fb_nofd_id = u32::from_ne_bytes(mem.read(fb_nofd_addr, 4).try_into().unwrap());
+        assert_eq!(
+            run_atomic(&mut broker, &mut mem, fb_nofd_id, 1280, 800, 0, 1280, 800),
+            Err(-libc::EINVAL)
+        );
     }
 }

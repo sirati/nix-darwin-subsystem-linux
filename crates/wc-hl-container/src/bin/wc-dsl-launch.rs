@@ -2062,10 +2062,11 @@ where
 
     ensure_kde_dirs(&kde_root, &kde_runtime, &req.id.home, req.id.uid)
         .map_err(|e| format!("failed to prepare KDE container dirs: {e}"))?;
-    if kde_drm_mode {
-        ensure_seat_udev_db(&kde_root)
-            .map_err(|e| format!("failed to populate KDE udev database: {e}"))?;
-    }
+    // Populate DRM/seat udev metadata in BOTH DRM and nested Wayland modes so
+    // libudev + drmGetDevices2 discover /dev/dri/renderD128 automatically
+    // without KWIN_RENDER_NODES.
+    ensure_seat_udev_db(&kde_root)
+        .map_err(|e| format!("failed to populate KDE udev database: {e}"))?;
     ensure_kde_passwd_group(&kde_root, req.id)
         .map_err(|e| format!("failed to generate KDE passwd/group: {e}"))?;
     ensure_resolv_conf_with_scutil(&kde_root, req.resolv_sources, req.scutil_bin)
@@ -2703,10 +2704,6 @@ where
             non_empty("CUPS_SERVER").unwrap_or_else(|| OsString::from("/run/cups/cups.sock")),
         )
         .env("SYSTEMD_UNIT_PATH", systemd_unit_path)
-        .env(
-            "MUTTER_DEBUG_DUMMY_MODE_SPECS",
-            non_empty("HL_GNOME_RES").unwrap_or_else(|| OsString::from("1280x800")),
-        )
         .env("PIPEWIRE_CONFIG_DIR", "/etc/pipewire")
         .env("SPA_PLUGIN_DIR", &req.cfg.spa_plugin_dir)
         .env("PIPEWIRE_MODULE_DIR", &req.cfg.pipewire_module_dir)
@@ -2734,6 +2731,15 @@ where
         .env("HL_HOST_PATH", host_path)
         .env("SV_DRM_NODE", "/dev/dri/renderD128")
         .env("PATH", &req.cfg.guest_path);
+
+    if env_get("HL_GNOME_HEADLESS").is_some_and(|v| v == "1") {
+        cmd.env(
+            "MUTTER_DEBUG_DUMMY_MODE_SPECS",
+            non_empty("HL_GNOME_RES").unwrap_or_else(|| OsString::from("1280x800")),
+        );
+    } else {
+        cmd.env_remove("MUTTER_DEBUG_DUMMY_MODE_SPECS");
+    }
 
     if let Some(gst_path) = non_empty("GST_PLUGIN_SYSTEM_PATH_1_0") {
         cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", gst_path);
@@ -2893,10 +2899,10 @@ where
         .map_err(|e| format!("failed to prepare COSMIC container dirs: {e}"))?;
     ensure_sys_cpu(&cosmic_root.join("sys-cpu"), req.ncpu)
         .map_err(|e| format!("failed to generate COSMIC sys-cpu topology: {e}"))?;
-    if cosmic_drm_mode {
-        ensure_seat_udev_db(&cosmic_root)
-            .map_err(|e| format!("failed to populate COSMIC udev database: {e}"))?;
-    }
+    // Populate DRM/seat udev metadata in both DRM and nested Wayland modes so
+    // libudev + drmGetDevices2 always discover /dev/dri/renderD128 cleanly.
+    ensure_seat_udev_db(&cosmic_root)
+        .map_err(|e| format!("failed to populate COSMIC udev database: {e}"))?;
     let has_shadow_sysroot = req.cfg.sysroot.join("etc/passwd").is_file()
         && req.cfg.sysroot.join("etc/group").is_file()
         && req.cfg.sysroot.join("etc/shadow").is_file();
@@ -3164,6 +3170,15 @@ where
     } else if !req.cfg.x11_extra_rules_xml.is_empty() {
         cmd.env("X11_EXTRA_RULES_XML", &req.cfg.x11_extra_rules_xml);
     }
+    if env_get("HL_GNOME_HEADLESS").is_some_and(|v| v == "1") {
+        cmd.env(
+            "MUTTER_DEBUG_DUMMY_MODE_SPECS",
+            non_empty("HL_GNOME_RES").unwrap_or_else(|| OsString::from("1280x800")),
+        );
+    } else {
+        cmd.env_remove("MUTTER_DEBUG_DUMMY_MODE_SPECS");
+    }
+
     if let Some(gst_path) = non_empty("GST_PLUGIN_SYSTEM_PATH_1_0") {
         cmd.env("GST_PLUGIN_SYSTEM_PATH_1_0", gst_path);
     } else if !req.cfg.gst_plugin_system_path.is_empty() {
@@ -4607,7 +4622,6 @@ resolver #1
         );
         env_map.insert("SYSTEMD_UNIT_PATH", OsString::from("/etc/systemd/user"));
         env_map.insert("WC_HL_COMPOSITOR_MODE", OsString::from("kwin"));
-        env_map.insert("KWIN_RENDER_NODES", OsString::from("/dev/dri/renderD128"));
         env_map.insert("KWIN_DISABLE_VULKAN", OsString::from("1"));
         env_map.insert("KWIN_NO_TIMER_QUERY", OsString::from("1"));
 
@@ -4616,7 +4630,7 @@ resolver #1
             OsString::from(format!("HL_CONTAINER_SOCKET={guest_runtime}/wc-hl-desktop.mgr.sock")),
             OsString::from("/nix/store/sd/lib/systemd/systemd"),
             OsString::from("--user"),
-            OsString::from("--unit=waycompose-desktop.target"),
+            OsString::from("--unit=plasma-workspace-wayland.target"),
         ];
         let missing_localtime = dir.path().join("no-localtime");
         let req = KdeLaunchRequest {
@@ -4724,7 +4738,7 @@ resolver #1
             format!("HL_CONTAINER_SOCKET={guest_runtime}/wc-hl-desktop.mgr.sock"),
             "/nix/store/sd/lib/systemd/systemd".to_owned(),
             "--user".to_owned(),
-            "--unit=waycompose-desktop.target".to_owned(),
+            "--unit=plasma-workspace-wayland.target".to_owned(),
         ];
         assert_eq!(args_out, expected_args);
 
@@ -4795,9 +4809,12 @@ resolver #1
         assert!(kde_root.join("var/log").is_dir());
         assert_eq!(env_out["SYSTEMD_UNIT_PATH"], "/etc/systemd/user");
         assert_eq!(env_out["WC_HL_COMPOSITOR_MODE"], "kwin");
-        assert_eq!(env_out["KWIN_RENDER_NODES"], "/dev/dri/renderD128");
+        assert!(!env_out.contains_key("KWIN_RENDER_NODES"));
         assert_eq!(env_out["KWIN_DISABLE_VULKAN"], "1");
         assert_eq!(env_out["KWIN_NO_TIMER_QUERY"], "1");
+        // DRM udev database for card0 + renderD128 is populated even in nested Wayland mode.
+        assert!(kde_root.join("run/udev/data/c226:0").is_file());
+        assert!(kde_root.join("run/udev/data/c226:128").is_file());
 
         // All 11 host graphics/linker overrides plus WC_DSL_CONFIG must be explicitly removed.
         let cmd_envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
@@ -4872,7 +4889,7 @@ resolver #1
              printf 'WC_HL_RELAY=%s\\n' \"${WC_HL_RELAY:-UNSET}\"\n\
              printf 'SV_SOCKET=%s\\n' \"${SV_SOCKET:-UNSET}\"\n\
              printf 'SV_BELL=%s\\n' \"${SV_BELL:-UNSET}\"\n\
-             printf 'MUTTER_DEBUG_DUMMY_MODE_SPECS=%s\\n' \"$MUTTER_DEBUG_DUMMY_MODE_SPECS\"\n\
+             printf 'MUTTER_DEBUG_DUMMY_MODE_SPECS=%s\\n' \"${MUTTER_DEBUG_DUMMY_MODE_SPECS:-UNSET}\"\n\
              printf 'HL_MAX_USER_NAMESPACES=%s\\n' \"${HL_MAX_USER_NAMESPACES:-UNSET}\"\n\
              printf 'GST_PLUGIN_SYSTEM_PATH_1_0=%s\\n' \"${GST_PLUGIN_SYSTEM_PATH_1_0:-UNSET}\"\n\
              printf 'PATH=%s\\n' \"$PATH\"\n\
@@ -5033,10 +5050,23 @@ resolver #1
             stdout.contains("SV_BELL=/run/waycompose-host/sv-gpu.bell\n"),
             "{stdout}"
         );
+        // Normal (non-headless) GNOME session must NOT set MUTTER_DEBUG_DUMMY_MODE_SPECS.
         assert!(
-            stdout.contains("MUTTER_DEBUG_DUMMY_MODE_SPECS=1920x1080\n"),
+            stdout.contains("MUTTER_DEBUG_DUMMY_MODE_SPECS=UNSET\n"),
             "{stdout}"
         );
+        // Headless GNOME mode (`HL_GNOME_HEADLESS=1`) scopes MUTTER_DEBUG_DUMMY_MODE_SPECS.
+        env_map.insert("HL_GNOME_HEADLESS", OsString::from("1"));
+        let mut headless_cmd =
+            prepare_gnome_container_command(&req, |k| env_map.get(k).cloned()).unwrap();
+        let headless_out = headless_cmd.output().unwrap();
+        assert!(headless_out.status.success(), "{headless_out:?}");
+        let headless_stdout = String::from_utf8(headless_out.stdout).unwrap();
+        assert!(
+            headless_stdout.contains("MUTTER_DEBUG_DUMMY_MODE_SPECS=1920x1080\n"),
+            "{headless_stdout}"
+        );
+        env_map.remove("HL_GNOME_HEADLESS");
         assert!(stdout.contains("HL_MAX_USER_NAMESPACES=UNSET\n"), "{stdout}");
         assert!(
             stdout.contains(

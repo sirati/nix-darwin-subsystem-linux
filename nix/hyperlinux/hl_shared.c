@@ -36,12 +36,13 @@
 #include <dirent.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/file.h>
 #include <time.h>
 
 #define BLOCK (2ULL*1024*1024)
 #define HL_COW_COALESCE_MAX (64ULL*1024*1024)
 #define HL_RO_CACHE_MAX_BYTES (512ULL*1024*1024)
-#define HL_RO_CACHE_DEFAULT_BUDGET_BYTES (512ULL*1024*1024)
+#define HL_RO_CACHE_DEFAULT_BUDGET_BYTES (2048ULL*1024*1024)
 #define HL_RO_CACHE_DEFAULT_MAX_AGE_SEC  (14LL * 24 * 3600)
 #define HL_RO_CACHE_DEFAULT_PRUNE_INTERVAL_SEC 30LL
 #define HL_RO_CACHE_TMP_STALE_SEC        3600LL
@@ -1089,6 +1090,32 @@ static int ro_cache_entry_cmp_oldest(const void *a, const void *b) {
     return strcmp(ea->name, eb->name);
 }
 
+static int ro_cache_try_unlink(int dirfd, const char *name) {
+#ifndef HL_WC_SHARED_TEST
+    /* Never unlink a private .ro cache file while any live hl process holds
+     * a shared Backing on it: on macOS APFS + HVF, unlinking a live MAP_SHARED
+     * + hv_vm_map'd file triggers vnode_inactive/ubc_destroy_named on close()
+     * and can deadlock in XNU kernel U-state. */
+    int cfd = openat(dirfd, name,
+                     O_RDONLY | HL_RO_CACHE_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (cfd < 0)
+        return (errno == ENOENT) ? 0 : -1;
+    if (flock(cfd, LOCK_EX | LOCK_NB) != 0) {
+        close(cfd);
+        return -1;
+    }
+    int urc = unlinkat(dirfd, name, 0);
+    int saved = errno;
+    close(cfd);
+    if (urc == 0 || saved == ENOENT)
+        return 0;
+    errno = saved;
+    return -1;
+#else
+    return (unlinkat(dirfd, name, 0) == 0 || errno == ENOENT) ? 0 : -1;
+#endif
+}
+
 static void ro_cache_maybe_prune(int dirfd, const char *keep_name) {
     uint64_t budget_bytes = HL_RO_CACHE_DEFAULT_BUDGET_BYTES;
     int64_t max_age_sec = HL_RO_CACHE_DEFAULT_MAX_AGE_SEC;
@@ -1175,8 +1202,8 @@ static void ro_cache_maybe_prune(int dirfd, const char *keep_name) {
 
         if (!is_keep && max_age_sec > 0 && now > last_use &&
             (now - last_use) > max_age_sec) {
-            (void)unlinkat(dirfd, name, 0);
-            continue;
+            if (ro_cache_try_unlink(dirfd, name) == 0)
+                continue;
         }
 
         if (count < 65536) {
@@ -1206,7 +1233,7 @@ static void ro_cache_maybe_prune(int dirfd, const char *keep_name) {
         for (size_t i = 0; i < count && total_bytes > budget_bytes; i++) {
             if (keep_name && strcmp(entries[i].name, keep_name) == 0)
                 continue;
-            if (unlinkat(dirfd, entries[i].name, 0) == 0 || errno == ENOENT) {
+            if (ro_cache_try_unlink(dirfd, entries[i].name) == 0) {
                 if (total_bytes >= entries[i].size)
                     total_bytes -= entries[i].size;
                 else
@@ -1258,6 +1285,28 @@ static int ro_cache_open_existing(int dirfd, const char *cache_name, off_t expec
         errno = EIO;
         return -1;
     }
+#ifndef HL_WC_SHARED_TEST
+    /* Pin this private cache file with a non-blocking shared flock for the
+     * lifetime of the open file description (retained by Backing's OwnedFd and
+     * fork SCM_RIGHTS) so ro_cache_maybe_prune cannot unlink a live mapped .ro
+     * file. Re-verify st_nlink > 0 after acquiring LOCK_SH to close any race
+     * against a concurrent pruner. */
+    if (flock(fd, LOCK_SH | LOCK_NB) != 0) {
+        close(fd);
+        errno = ENOENT;
+        return -1;
+    }
+    if (fstat(fd, &cst) != 0 || cst.st_nlink == 0 || !S_ISREG(cst.st_mode) ||
+        cst.st_uid != geteuid() || cst.st_size != expected_size) {
+        close(fd);
+        errno = ENOENT;
+        return -1;
+    }
+    int64_t now = (int64_t)time(NULL);
+    int64_t mtime = (int64_t)HL_STAT_MTIME_SEC(&cst);
+    if (now > mtime && (now - mtime) > 60)
+        (void)futimens(fd, NULL);
+#endif
     return fd;
 }
 
@@ -1380,6 +1429,13 @@ static int ro_cache_open(int hfd, const struct stat *identity) {
         close(dirfd);
         return -1;
     }
+
+    /* Acquire LOCK_SH before publishing via linkat() so a concurrent pruner
+     * can never unlink a newly created entry while this caller holds tfd. */
+#ifndef HL_WC_SHARED_TEST
+    if (tfd >= 0)
+        (void)flock(tfd, LOCK_SH | LOCK_NB);
+#endif
 
     /* Publish without replacing an existing canonical inode: if linkat() fails
      * with EEXIST, another process won the race and we open its canonical inode. */
@@ -2286,6 +2342,42 @@ void hl_wc_reset(guest_t *g) {
         uint64_t va = views->va, len = views->end - va;
         if (hl_wc_unmap(g, va, len) < 0) abort();
     }
+}
+
+void hl_wc_detach_vm(guest_t *g) {
+    /* Called only from guest_destroy() immediately before hv_vm_destroy(),
+     * after all vCPUs are destroyed and no worker threads remain.
+     * Unmap Stage-2 ranges while the VM still exists without remapping guest
+     * RAM or mutating Stage-1 page tables, and defer munmap()+close() of all
+     * Rust Backings to hl_wc_vm_destroyed() AFTER hv_vm_destroy() completes. */
+    pthread_rwlock_wrlock(&lock);
+    while (views) {
+        view *v = views;
+        views = v->next;
+        guest_region_remove(g, v->va, v->end);
+        owner *o = v->o;
+        if (--o->refs == 0) {
+            if (o->ipa_tracked) {
+                ipa_remove_locked(o->ipa, o->ipa + o->span);
+                o->ipa_tracked = 0;
+            }
+            o->stage2_removed = hv_vm_unmap(o->ipa, o->map.mapped_len) == HV_SUCCESS;
+            o->retired = 1;
+            o->retained_next = retained;
+            retained = o;
+        }
+        free(v);
+    }
+    view_len = 0;
+    atomic_store_explicit(&view_count_atomic, 0, memory_order_release);
+    atomic_store_explicit(&cow_view_count, 0, memory_order_release);
+    ipa_used_len = 0;
+    ipa_free_len = 0;
+    ipa_free_max = 0;
+    ipa_win_lo = 0;
+    ipa_win_hi = 0;
+    ipa_cursor = 0;
+    pthread_rwlock_unlock(&lock);
 }
 struct hl_wc_fork_plan {
     owner **owners;

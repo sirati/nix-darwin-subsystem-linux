@@ -1,12 +1,15 @@
 //! Safe canonical jailed/transparent VFS (`JailedFs`), virtual FD table,
 //! Rust-synthesized `/proc`/`/sys`/`/dev` overlay, and stacked virtual Landlock enforcement.
 
+use std::any::Any;
 use std::collections::BTreeMap;
-use std::fs::{File, FileTimes, Metadata, OpenOptions};
+use std::fs::{DirBuilder, File, FileTimes, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,19 +21,24 @@ use hypercage_abi::ratchet::FsPathRule;
 use hypercage_abi::structs::{LinuxFlock, LinuxItimerspec, LinuxStat, LinuxStatfs};
 use hypercage_abi::HostFileLockBackend;
 use hypercage_abi::syscall::{
-    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE,
-    EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, FD_CLOEXEC, F_DUPFD,
-    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK,
-    F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK, IN_CLOEXEC, IN_CLOSE_WRITE, IN_CREATE,
-    IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, IN_NONBLOCK,
-    LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE,
-    LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_MAKE_SYM,
-    LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_REMOVE_DIR,
-    LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
-    LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLIN, POLLOUT,
-    RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, R_OK, SEEK_CUR, SEEK_END, SEEK_SET,
-    SFD_CLOEXEC, SFD_NONBLOCK, TFD_CLOEXEC, TFD_NONBLOCK, W_OK, X_OK,
+    AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE,
+    EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE, FD_CLOEXEC,
+    F_ADD_SEALS, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GET_SEALS, F_OFD_GETLK,
+    F_OFD_SETLK, F_OFD_SETLKW, F_RDLCK, F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_SEAL,
+    F_SEAL_SHRINK, F_SEAL_WRITE, F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_UNLCK, F_WRLCK,
+    IN_CLOEXEC, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVED_FROM,
+    IN_MOVED_TO, IN_NONBLOCK, LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE,
+    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_MAKE_DIR, LANDLOCK_ACCESS_FS_MAKE_FIFO,
+    LANDLOCK_ACCESS_FS_MAKE_REG, LANDLOCK_ACCESS_FS_MAKE_SYM, LANDLOCK_ACCESS_FS_READ_DIR, LANDLOCK_ACCESS_FS_READ_FILE,
+    LANDLOCK_ACCESS_FS_REMOVE_DIR, LANDLOCK_ACCESS_FS_REMOVE_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
+    LANDLOCK_ACCESS_FS_WRITE_FILE, LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, MFD_ALLOW_SEALING,
+    MFD_CLOEXEC, MFD_EXEC, MFD_NOEXEC_SEAL, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
+    O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PIDFD_NONBLOCK,
+    POLLIN, POLLOUT, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, RESOLVE_BENEATH,
+    RESOLVE_CACHED, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
+    R_OK, S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFREG, SEEK_CUR, SEEK_END, SEEK_SET, SFD_CLOEXEC,
+    SFD_NONBLOCK, TFD_CLOEXEC, TFD_NONBLOCK, W_OK, X_OK,
 };
 use hypercage_fuse::abi::{FuseSetattrIn, FATTR_SIZE, FUSE_ROOT_ID};
 use hypercage_fuse::{
@@ -48,8 +56,8 @@ use crate::fuse_dev::{
     fuse_attr_to_linux_stat, parse_fuse_mount_fd, split_fuse_parent, FuseCharDevice,
 };
 use crate::ipc::{
-    create_pipe_pair, create_unix_socketpair, EpollInstance, EventFd, InotifyInstance, PipeReader,
-    PipeWriter, SignalFd, TimerFd, UnixSocketEnd,
+    create_pipe_pair, create_unix_socketpair, EpollInstance, EventFd, InotifyInstance, PidFd,
+    PipeReader, PipeWriter, SignalFd, TimerFd, UnixSocketEnd,
 };
 use crate::net::VirtNetContext;
 use crate::sync::{EventBus, SignalState};
@@ -180,6 +188,14 @@ pub enum FdEntry {
     UnixSocket(UnixSocketEnd),
     Inotify(Arc<InotifyInstance>),
     Epoll(Arc<EpollInstance>),
+    MemFd {
+        name: String,
+        file: Option<Arc<File>>,
+        data: Arc<Mutex<Vec<u8>>>,
+        offset: u64,
+        seals: Arc<Mutex<u32>>,
+    },
+    PidFd(Arc<PidFd>),
 }
 
 struct FdSlot {
@@ -316,6 +332,20 @@ impl FdSlot {
             FdEntry::UnixSocket(u) => FdEntry::UnixSocket(u.try_clone()),
             FdEntry::Inotify(i) => FdEntry::Inotify(Arc::clone(i)),
             FdEntry::Epoll(ep) => FdEntry::Epoll(Arc::clone(ep)),
+            FdEntry::MemFd {
+                name,
+                file,
+                data,
+                offset,
+                seals,
+            } => FdEntry::MemFd {
+                name: name.clone(),
+                file: file.as_ref().map(Arc::clone),
+                data: Arc::clone(data),
+                offset: *offset,
+                seals: Arc::clone(seals),
+            },
+            FdEntry::PidFd(p) => FdEntry::PidFd(Arc::clone(p)),
         };
         Ok(Self {
             entry,
@@ -415,6 +445,30 @@ fn open_anonymous_capture_file_in(dir: &Path, tag: &str) -> Option<File> {
 fn open_anonymous_capture_file(tag: &str, fallback_dir: &Path) -> Option<File> {
     open_anonymous_capture_file_in(&std::env::temp_dir(), tag)
         .or_else(|| open_anonymous_capture_file_in(fallback_dir, tag))
+}
+
+fn open_anonymous_rw_file_in(dir: &Path, tag: &str) -> Option<File> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "hypercage_shm_{}_{}_{}",
+        std::process::id(),
+        tag,
+        n
+    ));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(file)
+}
+
+fn open_anonymous_rw_file(tag: &str, fallback_dir: &Path) -> Option<File> {
+    open_anonymous_rw_file_in(&std::env::temp_dir(), tag)
+        .or_else(|| open_anonymous_rw_file_in(fallback_dir, tag))
 }
 
 impl JailedFsCore {
@@ -627,6 +681,8 @@ impl JailedFsCore {
                     FdEntry::UnixSocket(_) | FdEntry::VirtSocket { .. } => {
                         format!("socket:[{fd}]")
                     }
+                    FdEntry::MemFd { name, .. } => format!("/memfd:{name} (deleted)"),
+                    FdEntry::PidFd(_) => "anon_inode:[pidfd]".to_string(),
                     FdEntry::Epoll(_) => "anon_inode:[eventpoll]".to_string(),
                     FdEntry::EventFd(_) => "anon_inode:[eventfd]".to_string(),
                     FdEntry::TimerFd(_) => "anon_inode:[timerfd]".to_string(),
@@ -662,8 +718,35 @@ impl JailedFsCore {
                 writable,
                 ..
             } => Some((Arc::clone(file), host_path.clone(), *writable)),
+            FdEntry::MemFd {
+                name, file, seals, ..
+            } => {
+                let s = *seals.lock().unwrap();
+                let writable = (s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) == 0;
+                file.as_ref()
+                    .map(|f| (Arc::clone(f), PathBuf::from(format!("/memfd:{name}")), writable))
+            }
             _ => None,
         }
+    }
+
+    pub fn memfd_seals_arc(&self, fd: i32) -> Option<Arc<Mutex<u32>>> {
+        match &self.fds.get(&fd)?.entry {
+            FdEntry::MemFd { seals, .. } => Some(Arc::clone(seals)),
+            _ => None,
+        }
+    }
+
+    pub fn create_anon_shared_file(&self, size: u64) -> Option<Arc<File>> {
+        let f = open_anonymous_rw_file("anon", &self.root_dir)?;
+        if size > 0 && f.set_len(size).is_err() {
+            return None;
+        }
+        Some(Arc::new(f))
+    }
+
+    pub fn cwd_string(&self) -> String {
+        self.cwd.to_string_lossy().into_owned()
     }
 
     pub fn fd_host_path(&self, fd: i32) -> Option<PathBuf> {
@@ -699,17 +782,126 @@ impl JailedFsCore {
             | FdEntry::FuseDirectory { virtual_path, .. } => {
                 Some(virtual_path.to_string_lossy().into_owned())
             }
+            FdEntry::MemFd { name, .. } => Some(format!("/memfd:{name} (deleted)")),
             _ => None,
         }
     }
 
     pub fn fd_is_writable(&self, fd: i32) -> bool {
-        match self.fds.get(&fd).map(|s| &s.entry) {
-            Some(FdEntry::RegularFile { writable, .. })
-            | Some(FdEntry::FuseFile { writable, .. })
-            | Some(FdEntry::VirtualOomScoreAdj { writable, .. }) => *writable,
-            Some(FdEntry::Stdout | FdEntry::Stderr | FdEntry::VirtualDevNull) => true,
+        let Some(slot) = self.fds.get(&fd) else {
+            return false;
+        };
+        match &slot.entry {
+            FdEntry::RegularFile { writable, .. }
+            | FdEntry::FuseFile { writable, .. }
+            | FdEntry::VirtualOomScoreAdj { writable, .. } => *writable,
+            FdEntry::MemFd { seals, .. } => {
+                (*seals.lock().unwrap() & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) == 0
+            }
+            FdEntry::VirtualDevZero => (slot.status_flags & O_ACCMODE) != O_RDONLY,
+            FdEntry::Stdout | FdEntry::Stderr | FdEntry::VirtualDevNull => true,
             _ => false,
+        }
+    }
+
+    pub fn is_dev_zero_fd(&self, fd: i32) -> bool {
+        matches!(
+            self.fds.get(&fd).map(|s| &s.entry),
+            Some(FdEntry::VirtualDevZero)
+        )
+    }
+
+    pub fn is_pipe_fd(&self, fd: i32) -> bool {
+        matches!(
+            self.fds.get(&fd).map(|s| &s.entry),
+            Some(FdEntry::PipeRead(_) | FdEntry::PipeWrite(_))
+        )
+    }
+
+    pub fn pipe_read_ino(&self, fd: i32) -> Option<u64> {
+        match self.fds.get(&fd).map(|s| &s.entry) {
+            Some(FdEntry::PipeRead(r)) => Some(r.ino()),
+            _ => None,
+        }
+    }
+
+    pub fn pipe_write_ino(&self, fd: i32) -> Option<u64> {
+        match self.fds.get(&fd).map(|s| &s.entry) {
+            Some(FdEntry::PipeWrite(w)) => Some(w.ino()),
+            _ => None,
+        }
+    }
+
+    pub fn is_append_fd(&self, fd: i32) -> bool {
+        self.fds
+            .get(&fd)
+            .is_some_and(|s| (s.status_flags & O_APPEND) != 0)
+    }
+
+    pub fn memfd_create(&mut self, name: &str, flags: u32) -> Result<i32, i32> {
+        const MFD_HUGETLB: u32 = 0x0004;
+        const MFD_HUGE_MASK: u32 = 0xFC00_0000;
+        if (flags & MFD_HUGETLB) != 0 {
+            let allowed_huge = MFD_CLOEXEC
+                | MFD_ALLOW_SEALING
+                | MFD_HUGETLB
+                | MFD_NOEXEC_SEAL
+                | MFD_EXEC
+                | MFD_HUGE_MASK;
+            if (flags & !allowed_huge) != 0 {
+                return Err(EINVAL);
+            }
+            return Err(hypercage_abi::errno::ENODEV);
+        }
+        let allowed = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
+        if (flags & !allowed) != 0 {
+            return Err(EINVAL);
+        }
+        if name.len() > 249 {
+            return Err(EINVAL);
+        }
+        let initial_seals = if (flags & MFD_ALLOW_SEALING) != 0 {
+            0
+        } else {
+            F_SEAL_SEAL
+        };
+        let file = open_anonymous_rw_file("memfd", &self.root_dir).map(Arc::new);
+        let fd_flags = O_RDWR | if (flags & MFD_CLOEXEC) != 0 { O_CLOEXEC } else { 0 };
+        self.alloc_fd(
+            FdEntry::MemFd {
+                name: name.to_string(),
+                file,
+                data: Arc::new(Mutex::new(Vec::new())),
+                offset: 0,
+                seals: Arc::new(Mutex::new(initial_seals)),
+            },
+            fd_flags,
+        )
+    }
+
+    pub fn pidfd_open(
+        &mut self,
+        pid: i32,
+        flags: u32,
+        exited: Arc<AtomicBool>,
+    ) -> Result<i32, i32> {
+        if (flags & !PIDFD_NONBLOCK) != 0 {
+            return Err(EINVAL);
+        }
+        let fd_flags = O_CLOEXEC
+            | if (flags & PIDFD_NONBLOCK) != 0 {
+                O_NONBLOCK
+            } else {
+                0
+            };
+        let pfd = Arc::new(PidFd::new(pid, exited, Arc::clone(&self.event_bus)));
+        self.alloc_fd(FdEntry::PidFd(pfd), fd_flags)
+    }
+
+    pub fn pidfd_pid(&self, fd: i32) -> Result<i32, i32> {
+        match &self.fds.get(&fd).ok_or(EBADF)?.entry {
+            FdEntry::PidFd(p) => Ok(p.pid),
+            _ => Err(EINVAL),
         }
     }
 
@@ -994,30 +1186,62 @@ impl JailedFsCore {
             return Err(EROFS);
         }
 
-        let mut opts = OpenOptions::new();
-        opts.read(acc == O_RDONLY || acc == O_RDWR);
-        opts.write(wants_write);
-        opts.append((flags & O_APPEND) != 0);
-        opts.truncate(wants_trunc);
-        if wants_create {
-            opts.mode((mode & 0o7777) & !umask);
-            if (flags & O_EXCL) != 0 {
-                opts.create_new(true);
-            } else {
-                opts.create(true);
-            }
-        }
-
         let existed_before = host_path.exists();
-        let file = opts.open(&host_path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                EEXIST
-            } else {
-                errno::from_io_error(&e)
+        let file = if wants_create && !wants_write {
+            // Linux allows `open(path, O_RDONLY | O_CREAT, mode)` to create an empty file
+            // and open it read-only; Rust `OpenOptions` rejects `.create(true)` without `.write(true)`.
+            let mut create_opts = OpenOptions::new();
+            create_opts.write(true).mode((mode & 0o7777) & !umask);
+            if (flags & O_EXCL) != 0 {
+                create_opts.create_new(true);
+                let _ = create_opts.open(&host_path).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        EEXIST
+                    } else {
+                        errno::from_io_error(&e)
+                    }
+                })?;
+            } else if !existed_before {
+                create_opts.create(true);
+                let _ = create_opts
+                    .open(&host_path)
+                    .map_err(|e| errno::from_io_error(&e))?;
             }
-        })?;
+            let mut ro_opts = OpenOptions::new();
+            ro_opts.read(true);
+            if (flags & O_NONBLOCK) != 0 {
+                ro_opts.custom_flags(O_NONBLOCK);
+            }
+            ro_opts.open(&host_path).map_err(|e| errno::from_io_error(&e))?
+        } else {
+            let mut opts = OpenOptions::new();
+            opts.read(acc == O_RDONLY || acc == O_RDWR);
+            opts.write(wants_write);
+            opts.append((flags & O_APPEND) != 0);
+            opts.truncate(wants_trunc);
+            if (flags & O_NONBLOCK) != 0 {
+                opts.custom_flags(O_NONBLOCK);
+            }
+            if wants_create {
+                opts.mode((mode & 0o7777) & !umask);
+                if (flags & O_EXCL) != 0 {
+                    opts.create_new(true);
+                } else {
+                    opts.create(true);
+                }
+            }
+            opts.open(&host_path).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    EEXIST
+                } else {
+                    errno::from_io_error(&e)
+                }
+            })?
+        };
 
         if wants_create && !existed_before {
+            let final_mode = (mode & 0o7777) & !umask;
+            let _ = std::fs::set_permissions(&host_path, Permissions::from_mode(final_mode));
             self.emit_inotify(&vpath, IN_CREATE, 0);
         }
 
@@ -1030,6 +1254,144 @@ impl JailedFsCore {
             },
             flags,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn openat2_with_resolve(
+        &mut self,
+        dirfd: i32,
+        raw_path: &str,
+        flags: i32,
+        mode: u32,
+        umask: u32,
+        resolve: u64,
+        proc_snap: &ProcSnapshot,
+    ) -> Result<i32, i32> {
+        let valid_resolve = RESOLVE_NO_XDEV
+            | RESOLVE_NO_MAGICLINKS
+            | RESOLVE_NO_SYMLINKS
+            | RESOLVE_BENEATH
+            | RESOLVE_IN_ROOT
+            | RESOLVE_CACHED;
+        if (resolve & !valid_resolve) != 0 {
+            return Err(EINVAL);
+        }
+        if (resolve & RESOLVE_BENEATH) != 0 && (resolve & RESOLVE_IN_ROOT) != 0 {
+            return Err(EINVAL);
+        }
+        if (resolve & RESOLVE_BENEATH) != 0 && raw_path.starts_with('/') {
+            return Err(EXDEV);
+        }
+        let base_dir = if dirfd == AT_FDCWD {
+            self.cwd.clone()
+        } else {
+            match &self.fds.get(&dirfd).ok_or(EBADF)?.entry {
+                FdEntry::Directory { virtual_path, .. }
+                | FdEntry::PathOnly { virtual_path, .. }
+                | FdEntry::VirtualDirectory { virtual_path, .. }
+                | FdEntry::FuseDirectory { virtual_path, .. } => virtual_path.clone(),
+                _ => return Err(ENOTDIR),
+            }
+        };
+
+        if (resolve & RESOLVE_BENEATH) != 0 {
+            let mut depth: i32 = 0;
+            for comp in Path::new(raw_path).components() {
+                match comp {
+                    Component::ParentDir => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return Err(EXDEV);
+                        }
+                    }
+                    Component::Normal(_) => depth += 1,
+                    Component::RootDir | Component::Prefix(_) => return Err(EXDEV),
+                    Component::CurDir => {}
+                }
+            }
+        }
+
+        let effective_raw = if (resolve & RESOLVE_IN_ROOT) != 0 {
+            let stripped = raw_path.trim_start_matches('/');
+            let mut rel_parts: Vec<&std::ffi::OsStr> = Vec::new();
+            for comp in Path::new(stripped).components() {
+                match comp {
+                    Component::ParentDir => {
+                        rel_parts.pop();
+                    }
+                    Component::Normal(p) => rel_parts.push(p),
+                    Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            let mut joined = base_dir.clone();
+            for p in rel_parts {
+                joined.push(p);
+            }
+            joined.to_string_lossy().into_owned()
+        } else {
+            raw_path.to_string()
+        };
+
+        let vpath = self.normalize_at(dirfd, &effective_raw)?;
+
+        if (resolve & RESOLVE_BENEATH) != 0 && !vpath.starts_with(&base_dir) {
+            return Err(EXDEV);
+        }
+
+        if (resolve & (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)) != 0 {
+            let s = vpath.to_string_lossy();
+            if s.starts_with("/proc/self/fd/")
+                || s == "/proc/self/exe"
+                || s == "/proc/self/cwd"
+                || s == "/proc/self/root"
+                || s.starts_with("/dev/fd/")
+            {
+                return Err(ELOOP);
+            }
+        }
+
+        if (resolve & RESOLVE_NO_SYMLINKS) != 0 {
+            let check_rel = vpath.strip_prefix(&base_dir).unwrap_or(&vpath);
+            let mut cur_v = base_dir.clone();
+            for comp in check_rel.components() {
+                if let Component::Normal(part) = comp {
+                    cur_v.push(part);
+                    if let Ok((_, hp, _)) = self.resolve_vpath(&cur_v, true) {
+                        if let Ok(meta) = std::fs::symlink_metadata(&hp) {
+                            if meta.file_type().is_symlink() {
+                                return Err(ELOOP);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (resolve & RESOLVE_NO_XDEV) != 0 {
+            if let (Ok((_, base_hp, _)), Ok((_, tgt_hp, _))) = (
+                self.resolve_vpath(&base_dir, false),
+                self.resolve_vpath(&vpath, (resolve & RESOLVE_NO_SYMLINKS) != 0),
+            ) {
+                if let (Ok(bm), Ok(tm)) = (std::fs::metadata(&base_hp), std::fs::metadata(&tgt_hp))
+                {
+                    if bm.dev() != tm.dev() {
+                        return Err(EXDEV);
+                    }
+                }
+            }
+        }
+
+        let eff_flags = if (resolve & RESOLVE_NO_SYMLINKS) != 0 {
+            flags | O_NOFOLLOW
+        } else {
+            flags
+        };
+        let eff_dirfd = if (resolve & RESOLVE_IN_ROOT) != 0 {
+            AT_FDCWD
+        } else {
+            dirfd
+        };
+        self.openat_with_mode(eff_dirfd, &effective_raw, eff_flags, mode, umask, proc_snap)
     }
 
     fn open_virtual_target(
@@ -1161,6 +1523,21 @@ impl JailedFsCore {
                     .get(&fd)
                     .ok_or(ENOENT)?
                     .try_dup((flags & O_CLOEXEC) != 0)?;
+                if (flags & O_TRUNC) != 0 {
+                    if let FdEntry::MemFd {
+                        file, data, seals, ..
+                    } = &slot.entry
+                    {
+                        if (*seals.lock().unwrap() & F_SEAL_SHRINK) != 0 {
+                            return Err(EPERM);
+                        }
+                        if let Some(f) = file {
+                            f.set_len(0).map_err(|e| errno::from_io_error(&e))?;
+                        } else {
+                            data.lock().unwrap().clear();
+                        }
+                    }
+                }
                 self.alloc_fd(slot.entry, flags)
             }
             VirtualTarget::Directory(entries) => {
@@ -1670,6 +2047,57 @@ impl JailedFsCore {
                 }
                 Ok(0)
             }
+            F_GET_SEALS => {
+                let slot = self.fds.get(&fd).ok_or(EBADF)?;
+                match &slot.entry {
+                    FdEntry::MemFd { seals, .. } => Ok(i64::from(*seals.lock().unwrap())),
+                    _ => Err(EINVAL),
+                }
+            }
+            F_ADD_SEALS => {
+                let slot = self.fds.get(&fd).ok_or(EBADF)?;
+                let add = arg as u32;
+                let valid = F_SEAL_SEAL
+                    | F_SEAL_SHRINK
+                    | F_SEAL_GROW
+                    | F_SEAL_WRITE
+                    | F_SEAL_FUTURE_WRITE;
+                if (add & !valid) != 0 {
+                    return Err(EINVAL);
+                }
+                match &slot.entry {
+                    FdEntry::MemFd { seals, .. } => {
+                        let mut s = seals.lock().unwrap();
+                        if (*s & F_SEAL_SEAL) != 0 {
+                            return Err(EPERM);
+                        }
+                        *s |= add;
+                        Ok(0)
+                    }
+                    _ => Err(EINVAL),
+                }
+            }
+            1031 /* F_SETPIPE_SZ */ => {
+                let slot = self.fds.get(&fd).ok_or(EBADF)?;
+                let req = arg as isize;
+                if req < 0 {
+                    return Err(EINVAL);
+                }
+                let size_req = (req as usize).max(4096);
+                match &slot.entry {
+                    FdEntry::PipeRead(r) => Ok(r.set_pipe_size(size_req) as i64),
+                    FdEntry::PipeWrite(w) => Ok(w.set_pipe_size(size_req) as i64),
+                    _ => Err(EBADF),
+                }
+            }
+            1032 /* F_GETPIPE_SZ */ => {
+                let slot = self.fds.get(&fd).ok_or(EBADF)?;
+                match &slot.entry {
+                    FdEntry::PipeRead(r) => Ok(r.pipe_size() as i64),
+                    FdEntry::PipeWrite(w) => Ok(w.pipe_size() as i64),
+                    _ => Err(EBADF),
+                }
+            }
             _ => Ok(0),
         }
     }
@@ -2018,6 +2446,27 @@ impl JailedFsCore {
                 Ok(buf.len())
             }
             FdEntry::VirtualCharDev { dev, .. } => dev.read(buf),
+            FdEntry::MemFd {
+                file,
+                data,
+                offset,
+                ..
+            } => {
+                if let Some(ref f) = file {
+                    let n = f
+                        .read_at(buf, *offset)
+                        .map_err(|e| errno::from_io_error(&e))?;
+                    *offset = offset.saturating_add(n as u64);
+                    Ok(n)
+                } else {
+                    let g = data.lock().unwrap();
+                    let off = (*offset as usize).min(g.len());
+                    let n = (g.len() - off).min(buf.len());
+                    buf[..n].copy_from_slice(&g[off..off + n]);
+                    *offset = offset.saturating_add(n as u64);
+                    Ok(n)
+                }
+            }
             FdEntry::Directory { .. }
             | FdEntry::VirtualDirectory { .. }
             | FdEntry::FuseDirectory { .. } => Err(EISDIR),
@@ -2127,6 +2576,43 @@ impl JailedFsCore {
             }
             FdEntry::VirtualDevFull => Err(ENOSPC),
             FdEntry::VirtualCharDev { dev, .. } => dev.write(data),
+            FdEntry::MemFd {
+                file,
+                data: mem_buf,
+                offset,
+                seals,
+                ..
+            } => {
+                let s = *seals.lock().unwrap();
+                if (s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                    return Err(EPERM);
+                }
+                let end_off = offset.saturating_add(data.len() as u64);
+                if let Some(ref f) = file {
+                    let cur_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    if (s & F_SEAL_GROW) != 0 && end_off > cur_len {
+                        return Err(EPERM);
+                    }
+                    let n = f
+                        .write_at(data, *offset)
+                        .map_err(|e| errno::from_io_error(&e))?;
+                    *offset = offset.saturating_add(n as u64);
+                    Ok(n)
+                } else {
+                    let mut g = mem_buf.lock().unwrap();
+                    if (s & F_SEAL_GROW) != 0 && end_off as usize > g.len() {
+                        return Err(EPERM);
+                    }
+                    let start = *offset as usize;
+                    let end = start.saturating_add(data.len());
+                    if end > g.len() {
+                        g.resize(end, 0);
+                    }
+                    g[start..end].copy_from_slice(data);
+                    *offset = end as u64;
+                    Ok(data.len())
+                }
+            }
             FdEntry::VirtualReadOnly { .. } => Err(EBADF),
             _ => Err(EBADF),
         };
@@ -2201,6 +2687,21 @@ impl JailedFsCore {
                 *cursor = new_pos as usize;
                 Ok(new_pos)
             }
+            FdEntry::MemFd {
+                file,
+                data,
+                offset: cur,
+                ..
+            } => {
+                let len = if let Some(ref f) = file {
+                    f.metadata().map(|m| m.len()).unwrap_or(0) as i64
+                } else {
+                    data.lock().unwrap().len() as i64
+                };
+                let new_pos = seek_cursor(*cur as i64, len, offset, whence)?;
+                *cur = new_pos;
+                Ok(new_pos)
+            }
             FdEntry::VirtualDevNull
             | FdEntry::VirtualDevZero
             | FdEntry::VirtualDevUrandom
@@ -2216,7 +2717,8 @@ impl JailedFsCore {
             | FdEntry::SignalFd(_)
             | FdEntry::UnixSocket(_)
             | FdEntry::Inotify(_)
-            | FdEntry::Epoll(_) => Err(ESPIPE),
+            | FdEntry::Epoll(_)
+            | FdEntry::PidFd(_) => Err(ESPIPE),
             _ => Err(EBADF),
         }
     }
@@ -2252,6 +2754,40 @@ impl JailedFsCore {
                 let end = start.saturating_add(len).min(content.len());
                 Ok(content[start..end].to_vec())
             }
+            FdEntry::MemFd { file, data, .. } => {
+                if let Some(ref f) = file {
+                    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    let avail = file_len.saturating_sub(offset) as usize;
+                    let to_read = len.min(avail);
+                    let mut buf = vec![0u8; to_read];
+                    let mut total = 0usize;
+                    while total < to_read {
+                        match f.read_at(&mut buf[total..], offset.saturating_add(total as u64)) {
+                            Ok(0) => break,
+                            Ok(n) => total += n,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(errno::from_io_error(&e)),
+                        }
+                    }
+                    buf.truncate(total);
+                    Ok(buf)
+                } else {
+                    let g = data.lock().unwrap();
+                    let start = (offset as usize).min(g.len());
+                    let end = start.saturating_add(len).min(g.len());
+                    Ok(g[start..end].to_vec())
+                }
+            }
+            FdEntry::Directory { .. }
+            | FdEntry::VirtualDirectory { .. }
+            | FdEntry::FuseDirectory { .. } => Err(EISDIR),
+            FdEntry::PipeRead(_)
+            | FdEntry::PipeWrite(_)
+            | FdEntry::UnixSocket(_)
+            | FdEntry::VirtSocket { .. }
+            | FdEntry::Stdin
+            | FdEntry::Stdout
+            | FdEntry::Stderr => Err(ESPIPE),
             _ => Err(EBADF),
         }
     }
@@ -2283,6 +2819,44 @@ impl JailedFsCore {
                 let h = guard.as_ref().ok_or(EBADF)?;
                 vfs.write(h, offset, data).map_err(|e| e.to_errno())
             }
+            FdEntry::MemFd {
+                file,
+                data: mem_buf,
+                seals,
+                ..
+            } => {
+                let s = *seals.lock().unwrap();
+                if (s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                    return Err(EPERM);
+                }
+                let end_off = offset.saturating_add(data.len() as u64);
+                if let Some(ref f) = file {
+                    let cur_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    if (s & F_SEAL_GROW) != 0 && end_off > cur_len {
+                        return Err(EPERM);
+                    }
+                    f.write_at(data, offset).map_err(|e| errno::from_io_error(&e))
+                } else {
+                    let mut g = mem_buf.lock().unwrap();
+                    if (s & F_SEAL_GROW) != 0 && end_off as usize > g.len() {
+                        return Err(EPERM);
+                    }
+                    let start = offset as usize;
+                    let end = start.saturating_add(data.len());
+                    if end > g.len() {
+                        g.resize(end, 0);
+                    }
+                    g[start..end].copy_from_slice(data);
+                    Ok(data.len())
+                }
+            }
+            FdEntry::PipeRead(_)
+            | FdEntry::PipeWrite(_)
+            | FdEntry::UnixSocket(_)
+            | FdEntry::VirtSocket { .. }
+            | FdEntry::Stdin
+            | FdEntry::Stdout
+            | FdEntry::Stderr => Err(ESPIPE),
             _ => Err(EBADF),
         }
     }
@@ -2368,6 +2942,28 @@ impl JailedFsCore {
                 let attr = vfs.getattr(h.ino, Some(h.fh)).map_err(|e| e.to_errno())?;
                 Ok(fuse_attr_to_linux_stat(&attr))
             }
+            FdEntry::MemFd { file, data, .. } => {
+                let size = if let Some(ref f) = file {
+                    f.metadata().map(|m| m.len()).unwrap_or(0)
+                } else {
+                    data.lock().unwrap().len() as u64
+                };
+                Ok(LinuxStat {
+                    st_dev: 6,
+                    st_ino: 20_000 + fd as u64,
+                    st_nlink: 1,
+                    st_mode: 0o100777,
+                    st_size: size as i64,
+                    st_blksize: 4096,
+                    st_blocks: ((size + 511) / 512) as i64,
+                    ..Default::default()
+                })
+            }
+            FdEntry::PidFd(_) => Ok(LinuxStat {
+                st_mode: 0o000600,
+                st_blksize: 4096,
+                ..Default::default()
+            }),
             FdEntry::VirtSocket { sock_id, .. } => Ok(LinuxStat {
                 st_dev: 6,
                 st_ino: 10000 + **sock_id,
@@ -2376,9 +2972,17 @@ impl JailedFsCore {
                 st_blksize: 4096,
                 ..Default::default()
             }),
-            FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => Ok(LinuxStat {
+            FdEntry::PipeRead(r) => Ok(LinuxStat {
                 st_dev: 7,
-                st_ino: 20000 + fd as u64,
+                st_ino: r.ino(),
+                st_nlink: 1,
+                st_mode: 0o010600, // S_IFIFO | 0600
+                st_blksize: 4096,
+                ..Default::default()
+            }),
+            FdEntry::PipeWrite(w) => Ok(LinuxStat {
+                st_dev: 7,
+                st_ino: w.ino(),
                 st_nlink: 1,
                 st_mode: 0o010600, // S_IFIFO | 0600
                 st_blksize: 4096,
@@ -2886,9 +3490,69 @@ impl JailedFsCore {
         if !writable {
             return Err(EROFS);
         }
-        std::fs::create_dir(&host_path).map_err(|e| errno::from_io_error(&e))?;
+        let final_mode = (mode & 0o7777) & !umask;
+        DirBuilder::new()
+            .mode(final_mode)
+            .create(&host_path)
+            .map_err(|e| errno::from_io_error(&e))?;
+        let _ = std::fs::set_permissions(&host_path, Permissions::from_mode(final_mode));
         self.emit_inotify(&vpath, IN_CREATE | IN_ISDIR, 0);
         Ok(())
+    }
+
+    pub fn prepare_mknodat(
+        &mut self,
+        dirfd: i32,
+        raw_path: &str,
+        mode: u32,
+        umask: u32,
+    ) -> Result<Option<(PathBuf, u32)>, i32> {
+        let vpath = self.normalize_at(dirfd, raw_path)?;
+        let ftype = mode & S_IFMT;
+        let final_mode = (mode & 0o7777) & !umask;
+        match ftype {
+            0 | S_IFREG => {
+                self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_MAKE_REG)?;
+                let (_vpath, host_path, writable) = self.resolve_vpath(&vpath, true)?;
+                if !writable {
+                    return Err(EROFS);
+                }
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(final_mode)
+                    .open(&host_path)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            EEXIST
+                        } else {
+                            errno::from_io_error(&e)
+                        }
+                    })?;
+                let _ = std::fs::set_permissions(&host_path, Permissions::from_mode(final_mode));
+                self.emit_inotify(&vpath, IN_CREATE, 0);
+                Ok(None)
+            }
+            S_IFIFO => {
+                self.check_landlock(&vpath, LANDLOCK_ACCESS_FS_MAKE_FIFO)?;
+                let (_vpath, host_path, writable) = self.resolve_vpath(&vpath, true)?;
+                if !writable {
+                    return Err(EROFS);
+                }
+                if host_path.symlink_metadata().is_ok() {
+                    return Err(EEXIST);
+                }
+                if let Some(parent) = host_path.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        return Err(ENOENT);
+                    }
+                }
+                self.emit_inotify(&vpath, IN_CREATE, 0);
+                Ok(Some((host_path, final_mode)))
+            }
+            S_IFCHR | S_IFBLK => Err(EPERM),
+            _ => Err(EINVAL),
+        }
     }
 
     pub fn unlinkat(&mut self, dirfd: i32, raw_path: &str, flags: i32) -> Result<(), i32> {
@@ -2970,7 +3634,9 @@ impl JailedFsCore {
                 if (flags & !known_mask) != 0 {
                     return Err(EINVAL);
                 }
-                if (flags & RENAME_NOREPLACE) != 0 && (flags & RENAME_EXCHANGE) != 0 {
+                if (flags & (RENAME_NOREPLACE | RENAME_WHITEOUT)) != 0
+                    && (flags & RENAME_EXCHANGE) != 0
+                {
                     return Err(EINVAL);
                 }
                 if (flags & RENAME_WHITEOUT) != 0 {
@@ -3134,7 +3800,135 @@ impl JailedFsCore {
                 .map_err(|e| e.to_errno())?;
                 Ok(())
             }
+            FdEntry::MemFd {
+                file,
+                data,
+                seals,
+                ..
+            } => {
+                let s = *seals.lock().unwrap();
+                let cur_len = if let Some(ref f) = file {
+                    f.metadata().map(|m| m.len()).unwrap_or(0)
+                } else {
+                    data.lock().unwrap().len() as u64
+                };
+                if length < cur_len && (s & F_SEAL_SHRINK) != 0 {
+                    return Err(EPERM);
+                }
+                if length > cur_len && (s & F_SEAL_GROW) != 0 {
+                    return Err(EPERM);
+                }
+                if let Some(ref f) = file {
+                    f.set_len(length).map_err(|e| errno::from_io_error(&e))
+                } else {
+                    data.lock().unwrap().resize(length as usize, 0);
+                    Ok(())
+                }
+            }
             _ => Err(EBADF),
+        }
+    }
+
+    pub fn fallocate(&mut self, fd: i32, mode: i32, offset: i64, len: i64) -> Result<(), i32> {
+        if offset < 0 || len <= 0 {
+            return Err(EINVAL);
+        }
+        let known = FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE;
+        if (mode & !known) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        if (mode & FALLOC_FL_PUNCH_HOLE) != 0 && (mode & FALLOC_FL_KEEP_SIZE) == 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let end = (offset as u64).checked_add(len as u64).ok_or(EINVAL)?;
+        match &self.fds.get(&fd).ok_or(EBADF)?.entry {
+            FdEntry::RegularFile { file, writable, .. } => {
+                if !*writable {
+                    return Err(EBADF);
+                }
+                let cur_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) != 0 {
+                    let zero_end = if (mode & FALLOC_FL_KEEP_SIZE) != 0 {
+                        end.min(cur_len)
+                    } else {
+                        if end > cur_len {
+                            file.set_len(end).map_err(|e| errno::from_io_error(&e))?;
+                        }
+                        end
+                    };
+                    let mut pos = offset as u64;
+                    let zeros = [0u8; 4096];
+                    while pos < zero_end {
+                        let chunk = ((zero_end - pos) as usize).min(zeros.len());
+                        file.write_all_at(&zeros[..chunk], pos)
+                            .map_err(|e| errno::from_io_error(&e))?;
+                        pos += chunk as u64;
+                    }
+                    Ok(())
+                } else {
+                    if (mode & FALLOC_FL_KEEP_SIZE) == 0 && end > cur_len {
+                        file.set_len(end).map_err(|e| errno::from_io_error(&e))?;
+                    }
+                    Ok(())
+                }
+            }
+            FdEntry::MemFd {
+                file,
+                data,
+                seals,
+                ..
+            } => {
+                let s = *seals.lock().unwrap();
+                let is_modifying_existing =
+                    (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) != 0;
+                if is_modifying_existing && (s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                    return Err(EPERM);
+                }
+                let cur_len = if let Some(ref f) = file {
+                    f.metadata().map(|m| m.len()).unwrap_or(0)
+                } else {
+                    data.lock().unwrap().len() as u64
+                };
+                if (mode & FALLOC_FL_KEEP_SIZE) == 0 && end > cur_len && (s & F_SEAL_GROW) != 0 {
+                    return Err(EPERM);
+                }
+                if let Some(ref f) = file {
+                    if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) != 0 {
+                        let zero_end = if (mode & FALLOC_FL_KEEP_SIZE) != 0 {
+                            end.min(cur_len)
+                        } else {
+                            if end > cur_len {
+                                f.set_len(end).map_err(|e| errno::from_io_error(&e))?;
+                            }
+                            end
+                        };
+                        let mut pos = offset as u64;
+                        let zeros = [0u8; 4096];
+                        while pos < zero_end {
+                            let chunk = ((zero_end - pos) as usize).min(zeros.len());
+                            f.write_all_at(&zeros[..chunk], pos)
+                                .map_err(|e| errno::from_io_error(&e))?;
+                            pos += chunk as u64;
+                        }
+                    } else if (mode & FALLOC_FL_KEEP_SIZE) == 0 && end > cur_len {
+                        f.set_len(end).map_err(|e| errno::from_io_error(&e))?;
+                    }
+                    Ok(())
+                } else {
+                    let mut g = data.lock().unwrap();
+                    if (mode & FALLOC_FL_KEEP_SIZE) == 0 && end as usize > g.len() {
+                        g.resize(end as usize, 0);
+                    }
+                    if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) != 0 {
+                        let start = (offset as usize).min(g.len());
+                        let zend = (end as usize).min(g.len());
+                        g[start..zend].fill(0);
+                    }
+                    Ok(())
+                }
+            }
+            FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => Err(ESPIPE),
+            _ => Err(ENOTTY),
         }
     }
 
@@ -3394,7 +4188,8 @@ impl JailedFsCore {
     }
 
     pub fn pipe2(&mut self, flags: i32) -> Result<(i32, i32), i32> {
-        if (flags & !(O_CLOEXEC | O_NONBLOCK)) != 0 {
+        const O_DIRECT: i32 = 0o40000;
+        if (flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT)) != 0 {
             return Err(EINVAL);
         }
         let (r, w) = create_pipe_pair(Arc::clone(&self.event_bus));
@@ -3579,6 +4374,48 @@ impl JailedFsCore {
         Ok(false)
     }
 
+    fn epoll_max_descendant_depth(&self, ep: &Arc<EpollInstance>, depth: u32) -> Result<u32, i32> {
+        if depth > 5 {
+            return Err(ELOOP);
+        }
+        let mut max_d = 0u32;
+        for child_fd in ep.watched_fds() {
+            if let Some(FdEntry::Epoll(child_ep)) = self.fds.get(&child_fd).map(|s| &s.entry) {
+                let d = 1 + self.epoll_max_descendant_depth(child_ep, depth + 1)?;
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+        }
+        Ok(max_d)
+    }
+
+    fn epoll_max_ancestor_depth(&self, target: &Arc<EpollInstance>, depth: u32) -> u32 {
+        if depth > 5 {
+            return depth;
+        }
+        let mut max_d = 0u32;
+        for slot in self.fds.values() {
+            if let FdEntry::Epoll(parent_ep) = &slot.entry {
+                if !Arc::ptr_eq(parent_ep, target) {
+                    let watches_target = parent_ep.watched_fds().into_iter().any(|wfd| {
+                        matches!(
+                            self.fds.get(&wfd).map(|s| &s.entry),
+                            Some(FdEntry::Epoll(e)) if Arc::ptr_eq(e, target)
+                        )
+                    });
+                    if watches_target {
+                        let d = 1 + self.epoll_max_ancestor_depth(parent_ep, depth + 1);
+                        if d > max_d {
+                            max_d = d;
+                        }
+                    }
+                }
+            }
+        }
+        max_d
+    }
+
     pub fn epoll_ctl(
         &self,
         epfd: i32,
@@ -3591,6 +4428,9 @@ impl JailedFsCore {
             return Err(EINVAL);
         }
         let target_slot = self.fds.get(&target_fd).ok_or(EBADF)?;
+        if matches!(target_slot.entry, FdEntry::PathOnly { .. }) {
+            return Err(EBADF);
+        }
         let ep = match &self.fds.get(&epfd).ok_or(EBADF)?.entry {
             FdEntry::Epoll(e) => Arc::clone(e),
             _ => return Err(EINVAL),
@@ -3599,7 +4439,6 @@ impl JailedFsCore {
             match &target_slot.entry {
                 FdEntry::RegularFile { .. }
                 | FdEntry::Directory { .. }
-                | FdEntry::PathOnly { .. }
                 | FdEntry::VirtualReadOnly { .. }
                 | FdEntry::VirtualDirectory { .. }
                 | FdEntry::VirtualOomScoreAdj { .. }
@@ -3609,8 +4448,16 @@ impl JailedFsCore {
                 | FdEntry::VirtualDevFull
                 | FdEntry::FuseFile { .. }
                 | FdEntry::FuseDirectory { .. } => return Err(EPERM),
-                FdEntry::Epoll(target_ep) if self.epoll_reaches(target_ep, &ep, 0)? => {
-                    return Err(ELOOP);
+                FdEntry::Epoll(target_ep) => {
+                    if self.epoll_reaches(target_ep, &ep, 0)? {
+                        return Err(ELOOP);
+                    }
+                    let anc = self.epoll_max_ancestor_depth(&ep, 0);
+                    let desc = self.epoll_max_descendant_depth(target_ep, 0)?;
+                    // Linux EP_MAX_NESTS = 4 (depth 5 is rejected with EINVAL).
+                    if anc + 1 + desc > 4 {
+                        return Err(EINVAL);
+                    }
                 }
                 _ => {}
             }
@@ -3640,6 +4487,15 @@ impl JailedFsCore {
         fd: i32,
         tid: u32,
     ) -> Option<(u32, u64, Option<Instant>)> {
+        self.poll_fd_readiness_depth(fd, tid, 0)
+    }
+
+    fn poll_fd_readiness_depth(
+        &self,
+        fd: i32,
+        tid: u32,
+        depth: u32,
+    ) -> Option<(u32, u64, Option<Instant>)> {
         let slot = self.fds.get(&fd)?;
         let res = match &slot.entry {
             FdEntry::PipeRead(r) => {
@@ -3661,19 +4517,20 @@ impl JailedFsCore {
                 (m, seq, None)
             }
             FdEntry::Inotify(i) => (i.poll_readiness(), 0, None),
+            FdEntry::PidFd(p) => (p.poll_readiness(), 0, None),
             FdEntry::Epoll(ep) => {
-                let ready = ep.has_any_ready(|child_fd| {
-                    if child_fd == fd {
-                        return None;
-                    }
-                    // Avoid deep recursion by skipping nested epoll inside readiness probe.
-                    if matches!(self.fds.get(&child_fd).map(|s| &s.entry), Some(FdEntry::Epoll(_))) {
-                        return None;
-                    }
-                    self.poll_fd_readiness_with_seq(child_fd, tid)
-                        .map(|(m, _, _)| m)
-                });
-                (if ready { POLLIN } else { 0 }, 0, None)
+                if depth >= 5 {
+                    (0, 0, None)
+                } else {
+                    let ready = ep.has_any_ready(|child_fd| {
+                        if child_fd == fd {
+                            return None;
+                        }
+                        self.poll_fd_readiness_depth(child_fd, tid, depth + 1)
+                            .map(|(m, _, _)| m)
+                    });
+                    (if ready { POLLIN } else { 0 }, 0, None)
+                }
             }
             FdEntry::VirtSocket { sock_id, .. } => {
                 if let Some(ref net) = self.virt_net {
@@ -3688,8 +4545,22 @@ impl JailedFsCore {
                     (0, 0, None)
                 }
             }
-            FdEntry::RegularFile { writable, .. } => {
-                (if *writable { POLLIN | POLLOUT } else { POLLIN }, 0, None)
+            FdEntry::RegularFile { file, writable, .. } => {
+                let default_ev = if *writable { POLLIN | POLLOUT } else { POLLIN };
+                let is_fifo = file
+                    .metadata()
+                    .map(|m| m.file_type().is_fifo())
+                    .unwrap_or(false);
+                if is_fifo {
+                    let ev = self
+                        .host_lock_backend
+                        .as_ref()
+                        .map(|b| b.poll_file(file, default_ev))
+                        .unwrap_or(0);
+                    (ev, 0, None)
+                } else {
+                    (default_ev, 0, None)
+                }
             }
             FdEntry::Stdout | FdEntry::Stderr => (POLLOUT, 0, None),
             FdEntry::Stdin | FdEntry::VirtualReadOnly { .. } | FdEntry::VirtualDevZero => {
@@ -3957,6 +4828,33 @@ impl JailedFs {
     }
 
     pub fn close_range(&mut self, first: u32, last: u32) {
+        let _ = self.close_range_with_flags(first, last, 0);
+    }
+
+    pub fn close_range_with_flags(
+        &mut self,
+        first: u32,
+        last: u32,
+        flags: u32,
+    ) -> Result<(), i32> {
+        if first > last {
+            return Err(EINVAL);
+        }
+        if (flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)) != 0 {
+            return Err(EINVAL);
+        }
+        if (flags & CLOSE_RANGE_CLOEXEC) != 0 {
+            let mut g = self.inner.lock().unwrap();
+            for (&fd, slot) in g.fds.iter_mut() {
+                if fd >= 0 {
+                    let u = fd as u32;
+                    if u >= first && u <= last {
+                        slot.cloexec = true;
+                    }
+                }
+            }
+            return Ok(());
+        }
         let (rings, epoll_cleanups) = {
             let mut g = self.inner.lock().unwrap();
             let to_close: Vec<i32> = g
@@ -3994,6 +4892,72 @@ impl JailedFs {
         for r in rings {
             r.shutdown();
         }
+        Ok(())
+    }
+
+    pub fn create_anon_shared_file(&self, size: u64) -> Option<Arc<File>> {
+        self.inner.lock().unwrap().create_anon_shared_file(size)
+    }
+
+    pub fn memfd_seals_arc(&self, fd: i32) -> Option<Arc<Mutex<u32>>> {
+        self.inner.lock().unwrap().memfd_seals_arc(fd)
+    }
+
+    pub fn cwd_string(&self) -> String {
+        self.inner.lock().unwrap().cwd_string()
+    }
+
+    pub fn is_pipe_fd(&self, fd: i32) -> bool {
+        self.inner.lock().unwrap().is_pipe_fd(fd)
+    }
+
+    pub fn pipe_read_ino(&self, fd: i32) -> Option<u64> {
+        self.inner.lock().unwrap().pipe_read_ino(fd)
+    }
+
+    pub fn pipe_write_ino(&self, fd: i32) -> Option<u64> {
+        self.inner.lock().unwrap().pipe_write_ino(fd)
+    }
+
+    pub fn is_append_fd(&self, fd: i32) -> bool {
+        self.inner.lock().unwrap().is_append_fd(fd)
+    }
+
+    pub fn memfd_create(&mut self, name: &str, flags: u32) -> Result<i32, i32> {
+        self.inner.lock().unwrap().memfd_create(name, flags)
+    }
+
+    pub fn pidfd_open(
+        &mut self,
+        pid: i32,
+        flags: u32,
+        exited: Arc<AtomicBool>,
+    ) -> Result<i32, i32> {
+        self.inner.lock().unwrap().pidfd_open(pid, flags, exited)
+    }
+
+    pub fn pidfd_pid(&self, fd: i32) -> Result<i32, i32> {
+        self.inner.lock().unwrap().pidfd_pid(fd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn openat2_with_resolve(
+        &mut self,
+        dirfd: i32,
+        raw_path: &str,
+        flags: i32,
+        mode: u32,
+        umask: u32,
+        resolve: u64,
+        proc_snap: &ProcSnapshot,
+    ) -> Result<i32, i32> {
+        self.inner.lock().unwrap().openat2_with_resolve(
+            dirfd, raw_path, flags, mode, umask, resolve, proc_snap,
+        )
+    }
+
+    pub fn fallocate(&mut self, fd: i32, mode: i32, offset: i64, len: i64) -> Result<(), i32> {
+        self.inner.lock().unwrap().fallocate(fd, mode, offset, len)
     }
 
     pub fn fd_virtual_path(&self, fd: i32) -> Option<String> {
@@ -4002,6 +4966,10 @@ impl JailedFs {
 
     pub fn fd_is_writable(&self, fd: i32) -> bool {
         self.inner.lock().unwrap().fd_is_writable(fd)
+    }
+
+    pub fn is_dev_zero_fd(&self, fd: i32) -> bool {
+        self.inner.lock().unwrap().is_dev_zero_fd(fd)
     }
 
     pub fn set_nofile_limit(&mut self, limit: u64) {
@@ -4291,6 +5259,18 @@ impl JailedFs {
     }
 
     pub fn unix_socket_recv(&self, fd: i32, buf: &mut [u8], dontwait: bool) -> Option<Result<usize, i32>> {
+        self.unix_socket_recv_ex(fd, buf, dontwait, false, false)
+            .map(|r| r.map(|(n, _)| n))
+    }
+
+    pub fn unix_socket_recv_ex(
+        &self,
+        fd: i32,
+        buf: &mut [u8],
+        dontwait: bool,
+        peek: bool,
+        trunc: bool,
+    ) -> Option<Result<(usize, bool), i32>> {
         let (sock, nb) = {
             let g = self.inner.lock().unwrap();
             let slot = g.fds.get(&fd)?;
@@ -4299,7 +5279,52 @@ impl JailedFs {
             };
             (u.try_clone(), (slot.status_flags & O_NONBLOCK) != 0 || dontwait)
         };
-        Some(sock.read(buf, nb))
+        Some(sock.read_with_flags(buf, nb, peek, trunc, || false))
+    }
+
+    pub fn unix_socket_push_rights(&self, sockfd: i32, fds: &[i32]) -> Result<(), i32> {
+        let g = self.inner.lock().unwrap();
+        let sock = match g.fds.get(&sockfd).map(|s| &s.entry) {
+            Some(FdEntry::UnixSocket(u)) => u.try_clone(),
+            _ => return Err(EBADF),
+        };
+        let mut boxed: Vec<Box<dyn Any + Send>> = Vec::with_capacity(fds.len());
+        for &f in fds {
+            let dup = g.fds.get(&f).ok_or(EBADF)?.try_dup(false)?;
+            boxed.push(Box::new(dup));
+        }
+        drop(g);
+        sock.push_rights(boxed);
+        Ok(())
+    }
+
+    pub fn unix_socket_pop_rights(
+        &self,
+        sockfd: i32,
+        peek: bool,
+        cloexec: bool,
+    ) -> Vec<i32> {
+        let sock = {
+            let g = self.inner.lock().unwrap();
+            let Some(FdEntry::UnixSocket(u)) = g.fds.get(&sockfd).map(|s| &s.entry) else {
+                return Vec::new();
+            };
+            u.try_clone()
+        };
+        let Some(items) = sock.pop_rights(peek) else {
+            return Vec::new();
+        };
+        let mut g = self.inner.lock().unwrap();
+        let mut installed = Vec::with_capacity(items.len());
+        for item in items {
+            if let Ok(mut slot) = item.downcast::<FdSlot>() {
+                slot.cloexec = cloexec;
+                if let Ok(new_fd) = g.alloc_fd_from(0, *slot) {
+                    installed.push(new_fd);
+                }
+            }
+        }
+        installed
     }
 
     pub fn unix_socket_shutdown(&self, fd: i32, how: i32) -> Option<Result<(), i32>> {
@@ -4507,6 +5532,19 @@ impl JailedFs {
             .lock()
             .unwrap()
             .mkdirat(dirfd, raw_path, mode, umask)
+    }
+
+    pub fn prepare_mknodat(
+        &mut self,
+        dirfd: i32,
+        raw_path: &str,
+        mode: u32,
+        umask: u32,
+    ) -> Result<Option<(PathBuf, u32)>, i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .prepare_mknodat(dirfd, raw_path, mode, umask)
     }
 
     pub fn unlinkat(&mut self, dirfd: i32, raw_path: &str, flags: i32) -> Result<(), i32> {

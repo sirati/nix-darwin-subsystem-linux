@@ -13,13 +13,15 @@ use hypercage_abi::{HostFileLockBackend, LinuxFlock};
 
 use crate::kvm_sys::{
     _exit, clock_gettime, close, fcntl, flock, fork, last_errno, pipe2, poll, read, waitpid, write,
-    PollFd, RawFlock, RawTimespec, CLOCK_MONOTONIC, CLOCK_REALTIME, O_CLOEXEC, POLLERR, POLLHUP,
-    POLLIN, WNOHANG,
+    PollFd, RawFlock, RawTimespec, CLOCK_MONOTONIC, CLOCK_REALTIME, O_CLOEXEC, O_NONBLOCK,
+    POLLERR, POLLHUP, POLLIN, WNOHANG,
 };
 
-/// Read end of a parent-child exit-notification pipe.
+/// Read end of a parent-child exit-notification pipe, paired with a nonblocking
+/// signal-delivery pipe for cross-process `kill(child_pid, sig)` and `pidfd_send_signal`.
 pub struct ChildStatusReader {
     fd: i32,
+    sig_write_fd: i32,
     pub guest_pid: i32,
     pub host_pid: i32,
 }
@@ -27,6 +29,31 @@ pub struct ChildStatusReader {
 impl ChildStatusReader {
     pub fn raw_fd(&self) -> i32 {
         self.fd
+    }
+
+    /// Deliver POSIX signal `signum` to this forked HyperCage child process over the
+    /// nonblocking parent->child signal pipe (works even under `--seccomp-vmm`!).
+    pub fn send_signal(&self, signum: u32) -> Result<(), i32> {
+        if self.sig_write_fd < 0 {
+            return Err(hypercage_abi::errno::ESRCH);
+        }
+        let pkt = signum.to_le_bytes();
+        // SAFETY: `self.sig_write_fd` is a valid nonblocking pipe write end and `pkt` is 4 bytes.
+        let n = unsafe { write(self.sig_write_fd, pkt.as_ptr(), pkt.len()) };
+        if n == 4 {
+            Ok(())
+        } else if n < 0 {
+            let err = last_errno();
+            if err == hypercage_abi::errno::EPIPE {
+                Err(hypercage_abi::errno::ESRCH)
+            } else if err == hypercage_abi::errno::EAGAIN {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        } else {
+            Ok(())
+        }
     }
 
     /// Blocking wait for `(guest_pid, wstatus)` from this child.
@@ -57,6 +84,83 @@ impl Drop for ChildStatusReader {
     fn drop(&mut self) {
         if self.fd >= 0 {
             // SAFETY: `self.fd` is exclusively owned by this reader.
+            unsafe {
+                close(self.fd);
+            }
+            self.fd = -1;
+        }
+        if self.sig_write_fd >= 0 {
+            // SAFETY: `self.sig_write_fd` is exclusively owned by this reader.
+            unsafe {
+                close(self.sig_write_fd);
+            }
+            self.sig_write_fd = -1;
+        }
+    }
+}
+
+/// Child-side read end of the parent->child signal delivery pipe.
+pub struct ChildSignalReceiver {
+    fd: i32,
+}
+
+impl ChildSignalReceiver {
+    /// Block up to `timeout_ms` waiting for a parent-delivered signal, returning
+    /// `Ok(Some(signum))`, `Ok(None)` on timeout, or `Err(())` when parent closed the pipe.
+    pub fn poll_signal(&self, timeout_ms: i32) -> Result<Option<u32>, ()> {
+        if self.fd < 0 {
+            return Err(());
+        }
+        let mut pfd = PollFd {
+            fd: self.fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid `PollFd` entry.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+        if rc < 0 {
+            if last_errno() == hypercage_abi::errno::EINTR {
+                return Ok(None);
+            }
+            return Err(());
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        if (pfd.revents & POLLIN) != 0 {
+            let mut pkt = [0u8; 4];
+            let mut got = 0usize;
+            while got < pkt.len() {
+                // SAFETY: `self.fd` is valid and `pkt[got..]` is writable.
+                let n = unsafe { read(self.fd, pkt.as_mut_ptr().add(got), pkt.len() - got) };
+                if n < 0 {
+                    let err = last_errno();
+                    if err == hypercage_abi::errno::EINTR {
+                        continue;
+                    }
+                    if err == hypercage_abi::errno::EAGAIN {
+                        return Ok(None);
+                    }
+                    return Err(());
+                }
+                if n == 0 {
+                    return Err(());
+                }
+                got += n as usize;
+            }
+            return Ok(Some(u32::from_le_bytes(pkt)));
+        }
+        if (pfd.revents & (POLLHUP | POLLERR)) != 0 {
+            return Err(());
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for ChildSignalReceiver {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            // SAFETY: `self.fd` is exclusively owned by this receiver.
             unsafe {
                 close(self.fd);
             }
@@ -141,11 +245,11 @@ fn read_status_packet(fd: i32) -> Result<(i32, i32), i32> {
 /// Result of `fork_child_process`.
 pub enum ForkOutcome {
     Parent(ChildStatusReader),
-    Child(ChildStatusWriter),
+    Child(ChildStatusWriter, ChildSignalReceiver),
 }
 
 /// Fork a new isolated host process for a HyperCage child VM, returning a
-/// zero-wait exit-notification pipe between parent and child.
+/// zero-wait exit-notification pipe and a parent->child signal delivery pipe.
 pub fn fork_child_process(guest_child_pid: i32) -> Result<ForkOutcome, i32> {
     // Flush stdio before fork so buffered bytes are never duplicated across processes.
     let _ = std::io::stdout().flush();
@@ -160,35 +264,58 @@ pub fn fork_child_process(guest_child_pid: i32) -> Result<ForkOutcome, i32> {
     let read_fd = fds[0];
     let write_fd = fds[1];
 
-    // SAFETY: `fork()` creates a new host process; the caller immediately discards
-    // the parent's `KvmVm` in the child and creates a fresh KVM VM, then terminates
-    // via `exit_child_process_now(_exit)` without unwinding into parent frames.
-    let pid = unsafe { fork() };
-    if pid < 0 {
+    let mut sig_fds = [-1i32; 2];
+    // SAFETY: `sig_fds` is a valid 2-element `i32` array passed to `pipe2`.
+    let rc_sig = unsafe { pipe2(sig_fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) };
+    if rc_sig < 0 {
         let err = last_errno();
-        // SAFETY: Both pipe ends were created above and are closed on fork failure.
+        // SAFETY: Close status pipe ends before returning error.
         unsafe {
             close(read_fd);
             close(write_fd);
         }
         return Err(err);
     }
+    let sig_read_fd = sig_fds[0];
+    let sig_write_fd = sig_fds[1];
 
-    if pid == 0 {
-        // Child process: close read end, return write end.
-        // SAFETY: `read_fd` is valid and unused in child.
+    // SAFETY: `fork()` creates a new host process; the caller immediately discards
+    // the parent's `KvmVm` in the child and creates a fresh KVM VM, then terminates
+    // via `exit_child_process_now(_exit)` without unwinding into parent frames.
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        let err = last_errno();
+        // SAFETY: All pipe ends were created above and are closed on fork failure.
         unsafe {
             close(read_fd);
+            close(write_fd);
+            close(sig_read_fd);
+            close(sig_write_fd);
         }
-        Ok(ForkOutcome::Child(ChildStatusWriter { fd: write_fd }))
+        return Err(err);
+    }
+
+    if pid == 0 {
+        // Child process: close parent ends, return child ends.
+        // SAFETY: `read_fd` and `sig_write_fd` are valid and unused in child.
+        unsafe {
+            close(read_fd);
+            close(sig_write_fd);
+        }
+        Ok(ForkOutcome::Child(
+            ChildStatusWriter { fd: write_fd },
+            ChildSignalReceiver { fd: sig_read_fd },
+        ))
     } else {
-        // Parent process: close write end, return read end.
-        // SAFETY: `write_fd` is valid and unused in parent.
+        // Parent process: close child ends, return parent ends.
+        // SAFETY: `write_fd` and `sig_read_fd` are valid and unused in parent.
         unsafe {
             close(write_fd);
+            close(sig_read_fd);
         }
         Ok(ForkOutcome::Parent(ChildStatusReader {
             fd: read_fd,
+            sig_write_fd,
             guest_pid: guest_child_pid,
             host_pid: pid,
         }))
@@ -352,6 +479,21 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
                 continue;
             }
             return Err(err);
+        }
+    }
+
+    fn poll_file(&self, file: &std::fs::File, default_events: u32) -> u32 {
+        let mut pfd = PollFd {
+            fd: file.as_raw_fd(),
+            events: (default_events & 0xFFFF) as i16,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `PollFd` with a valid open `fd`.
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
+        if rc > 0 {
+            u32::from(pfd.revents as u16)
+        } else {
+            0
         }
     }
 }

@@ -1154,6 +1154,14 @@ pub trait MacWindowBackend: Send {
     /// no-op when `sole_wm_mode == false` or under `cfg!(test)`.
     fn warp_cursor_if_sole_wm(&self, _sole_wm_mode: bool, _x: f64, _y: f64) {}
 
+    /// Mirror the macOS cursor to strictly clamped virtual-stage coordinates
+    /// `(x, y)` when a hosted window is staged on the virtual display and
+    /// actively focused (or in Full Shell Mode). Strictly a no-op when
+    /// `allowed == false` or under `cfg!(test)`.
+    fn warp_cursor_if_staged(&self, allowed: bool, x: f64, y: f64) {
+        self.warp_cursor_if_sole_wm(allowed, x, y);
+    }
+
     /// Request a graceful self-restart of `WaycomposeHardwareHelper.app`.
     fn restart_helper(&mut self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())

@@ -48,9 +48,13 @@ struct stat;
 #define HL_CAP_SETGID      6
 #define HL_CAP_SETUID      7
 #define HL_CAP_SETPCAP     8
+#define HL_CAP_NET_ADMIN  12
+#define HL_CAP_NET_RAW    13
 #define HL_CAP_SYS_CHROOT 18
 #define HL_CAP_SYS_ADMIN  21
+#define HL_CAP_SYS_NICE   23
 #define HL_CAP_MKNOD      27
+#define HL_CAP_SYSLOG     34
 #define HL_CAP_LAST_CAP   40
 
 /* uapi/linux/securebits.h */

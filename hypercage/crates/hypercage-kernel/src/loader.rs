@@ -153,10 +153,10 @@ fn map_elf_segments<M: GuestMemory>(
                 if merged.write && merged.exec {
                     return Err(LoadError::SegmentWxViolation { vaddr: cur });
                 }
-                mem.map_pages(cur, PAGE_SIZE, merged)?;
+                mem.map_pages(cur, PAGE_SIZE, PagePerms::USER_RW)?;
                 page_perms.insert(cur, merged);
             } else {
-                mem.map_pages(cur, PAGE_SIZE, seg_perms)?;
+                mem.map_pages(cur, PAGE_SIZE, PagePerms::USER_RW)?;
                 mem.zero_bytes(cur, PAGE_SIZE as usize)?;
                 page_perms.insert(cur, seg_perms);
             }
@@ -166,6 +166,15 @@ fn map_elf_segments<M: GuestMemory>(
         let file_start = seg.p_offset as usize;
         let file_end = file_start + seg.p_filesz as usize;
         mem.write_bytes(vaddr, &image[file_start..file_end])?;
+
+        // Lock down every page of this segment to its final W^X permissions.
+        let mut p = map_start;
+        while p < map_end {
+            if let Some(&final_p) = page_perms.get(&p) {
+                mem.map_pages(p, PAGE_SIZE, final_p)?;
+            }
+            p += PAGE_SIZE;
+        }
 
         if phdr_vaddr == 0
             && seg.p_offset <= elf.header.e_phoff
@@ -317,9 +326,10 @@ where
         label: "[stack]".to_string(),
     });
 
-    // Map Ring-3 `vvar` (RO + NX) and `vdso` (RX) pages.
-    mem.map_pages(vvar_addr, PAGE_SIZE, PagePerms::USER_RO)?;
+    // Map Ring-3 `vvar` (RO + NX) and `vdso` (RX) pages (initialize RW then lock down).
+    mem.map_pages(vvar_addr, PAGE_SIZE, PagePerms::USER_RW)?;
     mem.zero_bytes(vvar_addr, PAGE_SIZE as usize)?;
+    mem.map_pages(vvar_addr, PAGE_SIZE, PagePerms::USER_RO)?;
     initial_mappings.push(InitialMapping {
         start: vvar_addr,
         len: PAGE_SIZE,
@@ -329,8 +339,9 @@ where
 
     let vdso = build_vdso_image();
     let vdso_rt_sigreturn_addr = vdso_addr + vdso.rt_sigreturn_off;
-    mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RX)?;
+    mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RW)?;
     mem.write_bytes(vdso_addr, &vdso.bytes)?;
+    mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RX)?;
     initial_mappings.push(InitialMapping {
         start: vdso_addr,
         len: PAGE_SIZE,

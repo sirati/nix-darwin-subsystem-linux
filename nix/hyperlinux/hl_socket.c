@@ -4,6 +4,8 @@
 #include "hl_socket.h"
 #include "hl_container.h"
 #include "hl_drm.h"
+#include "hl_fuse_uring.h"
+#include "vfs.h"
 #include "syscall.h"
 #include "syscall_internal.h"
 #include "syscall_fs.h"
@@ -195,6 +197,28 @@ static void dgram_ring_attach_locked(socket_state *s, uint64_t dev, uint64_t ino
     if (!s || s->dgram_ring || (!dev && !ino)) return;
     char path[128];
     dgram_cred_path(dev, ino, path, sizeof(path));
+    /* First try attaching an already-live ring (e.g. bound before execve or
+     * shared across socket activation) so queued credentials are preserved. */
+    {
+        int efd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (efd >= 0) {
+            struct stat est;
+            if (fstat(efd, &est) == 0 && S_ISREG(est.st_mode) && est.st_uid == geteuid() &&
+                (est.st_mode & 0777) == 0600 && est.st_size == (off_t)sizeof(dgram_cred_ring)) {
+                dgram_cred_ring *er = mmap(NULL, sizeof(*er), PROT_READ | PROT_WRITE, MAP_SHARED, efd, 0);
+                close(efd);
+                if (er != MAP_FAILED) {
+                    if (er->magic == DGRAM_CRED_MAGIC) {
+                        s->dgram_ring = er;
+                        return;
+                    }
+                    munmap(er, sizeof(*er));
+                }
+            } else {
+                close(efd);
+            }
+        }
+    }
     if (create) {
         char tmp[] = "/tmp/hl-dgram-cred-tmp-XXXXXX";
         int fd = mkstemp(tmp);
@@ -223,22 +247,6 @@ static void dgram_ring_attach_locked(socket_state *s, uint64_t dev, uint64_t ino
         s->dgram_owner_pid = getpid();
         return;
     }
-    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return;
-    struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & 0777) != 0600 || st.st_size != (off_t)sizeof(dgram_cred_ring)) {
-        close(fd);
-        return;
-    }
-    dgram_cred_ring *r = mmap(NULL, sizeof(*r), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (r == MAP_FAILED) return;
-    if (r->magic != DGRAM_CRED_MAGIC) {
-        munmap(r, sizeof(*r));
-        return;
-    }
-    s->dgram_ring = r;
 }
 static void free_state(socket_state *s) {
     if (!s) return;
@@ -276,13 +284,26 @@ int hl_wc_socket_set(int fd, int enabled) {
                 struct sockaddr_un sun; socklen_t slen = sizeof(sun);
                 memset(&sun, 0, sizeof(sun));
                 if (getsockopt(ref.host_fd, SOL_SOCKET, SO_TYPE, &stype, &tlen) == 0 &&
-                    stype == SOCK_DGRAM &&
-                    getsockname(ref.host_fd, (struct sockaddr *)&sun, &slen) == 0 &&
-                    sun.sun_family == AF_UNIX && sun.sun_path[0] == '/') {
+                    stype == SOCK_DGRAM) {
                     struct stat st;
-                    if (stat(sun.sun_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+                    if (getsockname(ref.host_fd, (struct sockaddr *)&sun, &slen) == 0 &&
+                        sun.sun_family == AF_UNIX && sun.sun_path[0] == '/' &&
+                        stat(sun.sun_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
                         s->option->endpoints[0] = (uint64_t)st.st_dev;
                         s->option->endpoints[1] = (uint64_t)st.st_ino;
+                    } else if (ref.of->guest_path_hint && ref.of->guest_path_hint[0]) {
+                        /* Rooted-mode unix_confine_begin() binds relative leaf
+                         * paths so getsockname() lacks a leading '/'. Resolve
+                         * guest_path_hint to find the bound socket's dev/ino. */
+                        hl_vfs_resolve_t r;
+                        if (hl_vfs_mode() == HL_FS_ROOTED &&
+                            hl_vfs_resolve_at(LINUX_AT_FDCWD, ref.of->guest_path_hint,
+                                              0, 0, &r) == 0 &&
+                            !r.is_virtual && r.host_path[0] &&
+                            stat(r.host_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+                            s->option->endpoints[0] = (uint64_t)st.st_dev;
+                            s->option->endpoints[1] = (uint64_t)st.st_ino;
+                        }
                     }
                 }
             }
@@ -893,6 +914,10 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
             dev_alias = hl_container_evdev_send_fd(of);
             if (dev_alias != -2) dev_xfer_kind = DEV_INFLIGHT_EVDEV;
         }
+        int fuse_owner = -1;
+        if (dev_alias == -2 && kind == FD_FUSE) {
+            dev_alias = hl_fuse_send_fd(of, &fuse_owner);
+        }
         int alias;
         if (dev_alias != -2) {
             int send_err = errno;
@@ -907,7 +932,9 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
         uint8_t side = 0;
         uint32_t pre_gen = 0;
         shared_option *opt = NULL;
-        if (dev_xfer_kind == DEV_INFLIGHT_NONE && alias >= 0) {
+        if (fuse_owner >= 0) {
+            state = fuse_owner;
+        } else if (dev_xfer_kind == DEV_INFLIGHT_NONE && alias >= 0) {
             pthread_mutex_lock(&state_lock);
             socket_state *s = of ? of->socket_state : NULL;
             if (s) {
@@ -921,7 +948,7 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
             }
             pthread_mutex_unlock(&state_lock);
         }
-        if (alias < 0) { if (of) hl_open_file_release(of); return -1; }
+        if (alias < 0) { if (fuse_owner >= 0) close(fuse_owner); if (of) hl_open_file_release(of); return -1; }
         if (t->count == HL_WC_SCM_NATIVE_MAX || n == HL_WC_SCM_NATIVE_MAX ||
             (dev_xfer_kind != DEV_INFLIGHT_NONE && t->inflight_count >= HL_WC_SCM_MAX)) {
             if (dev_xfer_kind != DEV_INFLIGHT_NONE) cancel_dev_transfer_ref(dev_xfer_kind, of);
@@ -930,6 +957,16 @@ int hl_wc_socket_transfer(int channel, hl_open_file_t *channel_of,
         }
         unsigned alias_idx = t->count;
         native[n++] = alias; t->fds[t->count++] = alias;
+
+        if (fuse_owner >= 0) {
+            if (t->count == HL_WC_SCM_NATIVE_MAX || n == HL_WC_SCM_NATIVE_MAX) {
+                close(state); if (of) hl_open_file_release(of);
+                errno = EMSGSIZE; return -1;
+            }
+            native[n++] = state; t->fds[t->count++] = state;
+            if (of) hl_open_file_release(of);
+            continue;
+        }
 
         if (state == -2) { if (of) hl_open_file_release(of); return -1; }
         if (state < 0) {
@@ -1060,7 +1097,21 @@ int hl_wc_socket_receive(int channel, int *native, unsigned count, int *guest, u
                 pthread_mutex_unlock(&state_lock);
             }
         } else {
-            gfd = hl_container_eventfd_adopt_fd(fd, cloexec, &identity);
+            gfd = -2;
+            if (hl_fuse_is_xfer_fd(fd)) {
+                int owner_sock = -1;
+                if (i + 1 < count) {
+                    owner_sock = native[++i];
+                    native[i] = -1;
+                }
+                gfd = hl_fuse_adopt_fd(fd, owner_sock, cloexec, &identity);
+                if (gfd < 0) {
+                    if (owner_sock >= 0) close(owner_sock);
+                    close(fd);
+                    goto fail;
+                }
+            }
+            if (gfd == -2) gfd = hl_container_eventfd_adopt_fd(fd, cloexec, &identity);
             if (gfd == -2) gfd = hl_wc_drm_adopt_fd(fd, cloexec, &identity);
             if (gfd == -2) gfd = hl_container_evdev_adopt_fd(fd, cloexec, &identity);
             if (gfd == -2) {

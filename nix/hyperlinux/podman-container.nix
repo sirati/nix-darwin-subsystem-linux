@@ -53,17 +53,14 @@ let
 
   storageConf = pkgs.writeText "waycompose-podman-storage.conf" ''
     [storage]
-    driver = "vfs"
+    driver = "overlay"
     runroot = "/run/containers/storage"
     graphroot = "/var/lib/containers/storage"
   '';
 
   containersConf = pkgs.writeText "waycompose-podman-containers.conf" ''
     [containers]
-    netns = "host"
     log_driver = "k8s-file"
-    default_sysctls = []
-    keyring = false
 
     [engine]
     cgroup_manager = "cgroupfs"
@@ -465,7 +462,7 @@ let
       ::1 localhost
       EOF
       cat > etc/nix/nix.conf <<'EOF'
-      sandbox = false
+      sandbox = true
       build-users-group = nixbld
       experimental-features = nix-command flakes
       trusted-users = root
@@ -690,7 +687,10 @@ let
       mgr_sock=""
       if [[ -z "''${HL_CONTAINER_SOCKET:-}" || ! -S "''${HL_CONTAINER_SOCKET:-}" ]]; then
         mgr_sock="$session/wc-hl-podman.$$.mgr.sock"
-        rm -f "$mgr_sock"
+        rm -f "$mgr_sock" "$mgr_sock.net"
+        if [[ -z "''${WC_NET_BROKER_SOCK:-}" ]]; then
+          export WC_NET_BROKER_SOCK="$mgr_sock.net"
+        fi
         ${hlContainerTools}/bin/wc-hl-manager --socket "$mgr_sock" --name podman \
           >"$session/hl-podman-manager.$$.log" 2>&1 &
         mgr_pid=$!
@@ -707,7 +707,7 @@ let
             kill -KILL "$mgr_pid" 2>/dev/null || true
             wait "$mgr_pid" 2>/dev/null || true
           fi
-          [[ -n "$mgr_sock" ]] && rm -f "$mgr_sock" "$session/hl-podman-manager.$$.log"
+          [[ -n "$mgr_sock" ]] && rm -f "$mgr_sock" "$mgr_sock.net" "$session/hl-podman-manager.$$.log"
           exit "$status"
         }
         trap cleanup EXIT
@@ -715,12 +715,17 @@ let
         trap 'exit 143' TERM
 
         for _ in $(seq 1 50); do
-          [[ -S "$mgr_sock" ]] && break
+          [[ -S "$mgr_sock" && -S "$WC_NET_BROKER_SOCK" ]] && break
           kill -0 "$mgr_pid" 2>/dev/null || break
           sleep 0.05
         done
         [[ -S "$mgr_sock" ]] || {
           echo "darwin-subsystem-linux-podman: wc-hl-manager failed to open $mgr_sock" >&2
+          cat "$session/hl-podman-manager.$$.log" >&2 || true
+          exit 1
+        }
+        [[ -S "$WC_NET_BROKER_SOCK" ]] || {
+          echo "darwin-subsystem-linux-podman: wc-net-broker failed to open $WC_NET_BROKER_SOCK" >&2
           cat "$session/hl-podman-manager.$$.log" >&2 || true
           exit 1
         }
@@ -790,16 +795,17 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
+      export WC_NET_BROKER_SOCK="$T/mgr.sock.net"
       ${hlContainerTools}/bin/wc-hl-manager --socket "$T/mgr.sock" --name podman-test \
         >"$T/mgr.log" 2>&1 &
       mgr_pid=$!
       for _ in $(seq 1 50); do
-        [[ -S "$T/mgr.sock" ]] && break
+        [[ -S "$T/mgr.sock" && -S "$WC_NET_BROKER_SOCK" ]] && break
         kill -0 "$mgr_pid" 2>/dev/null || break
         sleep 0.05
       done
-      [[ -S "$T/mgr.sock" ]] || {
-        echo "testPodmanNixosDaemon: wc-hl-manager failed to open $T/mgr.sock" >&2
+      [[ -S "$T/mgr.sock" && -S "$WC_NET_BROKER_SOCK" ]] || {
+        echo "testPodmanNixosDaemon: wc-hl-manager / wc-net-broker failed to open sockets" >&2
         exit 1
       }
 
@@ -821,7 +827,7 @@ let
         ${guestApps.podman}/bin/podman \
           --root /var/lib/containers/storage \
           --runroot /run/containers/storage \
-          run --rm --network=host --security-opt seccomp=unconfined \
+          run --rm \
           nixos-multiuser:test /bin/verify-nix-daemon.sh 2>&1 | tee "$T/verify.log"
 
       grep -q 'HYPERLINUX_PODMAN_NIX_DAEMON_PASS' "$T/verify.log"

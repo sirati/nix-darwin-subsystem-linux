@@ -1,6 +1,7 @@
 //! Pure-safe (`#![forbid(unsafe_code)]`) Linux IPC and event-multiplexing FD objects:
 //! `pipe2`, `eventfd2`, `timerfd`, `signalfd4`, `socketpair(AF_UNIX)`, `inotify`, and `epoll`.
 
+use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
@@ -24,6 +25,12 @@ use crate::sync::{EventBus, SignalState};
 const PIPE_CAPACITY: usize = 65_536;
 const UNIX_SOCK_CAPACITY: usize = 65_536;
 
+static NEXT_IPC_INO: AtomicU64 = AtomicU64::new(50_000);
+
+fn alloc_ipc_ino() -> u64 {
+    NEXT_IPC_INO.fetch_add(1, Ordering::Relaxed)
+}
+
 // ============================================================================
 // 1. Pipe (`pipe` / `pipe2`)
 //    Backed by a real OS `UnixStream::pair()` so pipes work transparently across
@@ -34,18 +41,24 @@ const UNIX_SOCK_CAPACITY: usize = 65_536;
 
 struct PipeState {
     buf: VecDeque<u8>,
+    capacity: usize,
     readers: usize,
     writers: usize,
     seq: u64,
 }
 
 pub struct PipeCore {
+    ino: u64,
     state: Mutex<PipeState>,
     cvar: Condvar,
     bus: Arc<EventBus>,
 }
 
 struct OsPipeReader {
+    ino: u64,
+    pipe_size: Arc<AtomicU64>,
+    pipe_size_custom: Arc<AtomicBool>,
+    queued: Arc<AtomicU64>,
     stream: UnixStream,
     peek_buf: Mutex<VecDeque<u8>>,
     eof: AtomicBool,
@@ -89,6 +102,10 @@ impl Drop for OsPipeReader {
 }
 
 struct OsPipeWriter {
+    ino: u64,
+    pipe_size: Arc<AtomicU64>,
+    pipe_size_custom: Arc<AtomicBool>,
+    queued: Arc<AtomicU64>,
     stream: UnixStream,
     bus: Arc<EventBus>,
 }
@@ -120,10 +137,18 @@ pub struct PipeWriter {
 }
 
 pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
+    let ino = alloc_ipc_ino();
+    let pipe_size = Arc::new(AtomicU64::new(PIPE_CAPACITY as u64));
+    let pipe_size_custom = Arc::new(AtomicBool::new(false));
+    let queued = Arc::new(AtomicU64::new(0));
     if let Ok((r_sock, w_sock)) = UnixStream::pair() {
         if r_sock.set_nonblocking(true).is_ok() && w_sock.set_nonblocking(true).is_ok() {
             let reader = PipeReader {
                 kind: PipeReaderKind::Os(Arc::new(OsPipeReader {
+                    ino,
+                    pipe_size: Arc::clone(&pipe_size),
+                    pipe_size_custom: Arc::clone(&pipe_size_custom),
+                    queued: Arc::clone(&queued),
                     stream: r_sock,
                     peek_buf: Mutex::new(VecDeque::new()),
                     eof: AtomicBool::new(false),
@@ -133,6 +158,10 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
             };
             let writer = PipeWriter {
                 kind: PipeWriterKind::Os(Arc::new(OsPipeWriter {
+                    ino,
+                    pipe_size,
+                    pipe_size_custom,
+                    queued,
                     stream: w_sock,
                     bus,
                 })),
@@ -142,8 +171,10 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
     }
 
     let core = Arc::new(PipeCore {
+        ino,
         state: Mutex::new(PipeState {
             buf: VecDeque::with_capacity(4096),
+            capacity: PIPE_CAPACITY,
             readers: 1,
             writers: 1,
             seq: 0,
@@ -162,6 +193,39 @@ pub fn create_pipe_pair(bus: Arc<EventBus>) -> (PipeReader, PipeWriter) {
 }
 
 impl PipeReader {
+    pub fn ino(&self) -> u64 {
+        match &self.kind {
+            PipeReaderKind::Os(r) => r.ino,
+            PipeReaderKind::InMem(c) => c.ino,
+        }
+    }
+
+    pub fn pipe_size(&self) -> usize {
+        match &self.kind {
+            PipeReaderKind::Os(r) => r.pipe_size.load(Ordering::Relaxed) as usize,
+            PipeReaderKind::InMem(c) => c.state.lock().unwrap().capacity,
+        }
+    }
+
+    pub fn set_pipe_size(&self, req: usize) -> usize {
+        let rounded = req.clamp(4096, 1024 * 1024).next_power_of_two();
+        match &self.kind {
+            PipeReaderKind::Os(r) => {
+                let cur_q = r.queued.load(Ordering::Acquire) as usize;
+                let new_cap = rounded.max(cur_q.next_power_of_two().max(4096));
+                r.pipe_size.store(new_cap as u64, Ordering::Release);
+                r.pipe_size_custom.store(true, Ordering::Release);
+                new_cap
+            }
+            PipeReaderKind::InMem(c) => {
+                let mut st = c.state.lock().unwrap();
+                let new_cap = rounded.max(st.buf.len().next_power_of_two().max(4096));
+                st.capacity = new_cap;
+                new_cap
+            }
+        }
+    }
+
     pub fn try_clone(&self) -> Self {
         match &self.kind {
             PipeReaderKind::Os(r) => Self {
@@ -204,6 +268,11 @@ impl PipeReader {
                                 *dst = q.pop_front().unwrap();
                             }
                             drop(q);
+                            let _ = r
+                                .queued
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                    Some(cur.saturating_sub(n as u64))
+                                });
                             r.bus.notify();
                             return Ok(n);
                         }
@@ -219,6 +288,11 @@ impl PipeReader {
                             return Ok(0);
                         }
                         Ok(n) => {
+                            let _ = r
+                                .queued
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                    Some(cur.saturating_sub(n as u64))
+                                });
                             r.bus.notify();
                             return Ok(n);
                         }
@@ -324,6 +398,39 @@ impl Drop for PipeReader {
 }
 
 impl PipeWriter {
+    pub fn ino(&self) -> u64 {
+        match &self.kind {
+            PipeWriterKind::Os(w) => w.ino,
+            PipeWriterKind::InMem(c) => c.ino,
+        }
+    }
+
+    pub fn pipe_size(&self) -> usize {
+        match &self.kind {
+            PipeWriterKind::Os(w) => w.pipe_size.load(Ordering::Relaxed) as usize,
+            PipeWriterKind::InMem(c) => c.state.lock().unwrap().capacity,
+        }
+    }
+
+    pub fn set_pipe_size(&self, req: usize) -> usize {
+        let rounded = req.clamp(4096, 1024 * 1024).next_power_of_two();
+        match &self.kind {
+            PipeWriterKind::Os(w) => {
+                let cur_q = w.queued.load(Ordering::Acquire) as usize;
+                let new_cap = rounded.max(cur_q.next_power_of_two().max(4096));
+                w.pipe_size.store(new_cap as u64, Ordering::Release);
+                w.pipe_size_custom.store(true, Ordering::Release);
+                new_cap
+            }
+            PipeWriterKind::InMem(c) => {
+                let mut st = c.state.lock().unwrap();
+                let new_cap = rounded.max(st.buf.len().next_power_of_two().max(4096));
+                st.capacity = new_cap;
+                new_cap
+            }
+        }
+    }
+
     pub fn try_clone(&self) -> Self {
         match &self.kind {
             PipeWriterKind::Os(w) => Self {
@@ -359,8 +466,34 @@ impl PipeWriter {
                 let mut spins = 0u32;
                 loop {
                     let gen = w.bus.snapshot();
-                    match (&w.stream).write(data) {
+                    let custom_cap = w.pipe_size_custom.load(Ordering::Acquire);
+                    let to_write = if custom_cap {
+                        let cap = w.pipe_size.load(Ordering::Acquire) as usize;
+                        let cur = w.queued.load(Ordering::Acquire) as usize;
+                        let avail = cap.saturating_sub(cur);
+                        if avail == 0 {
+                            if nonblocking {
+                                return Err(EAGAIN);
+                            }
+                            if should_interrupt() {
+                                return Err(EINTR);
+                            }
+                            if spins < 16 {
+                                spins += 1;
+                                std::thread::yield_now();
+                            } else {
+                                w.bus
+                                    .wait_until(gen, Some(Instant::now() + Duration::from_millis(1)));
+                            }
+                            continue;
+                        }
+                        &data[..data.len().min(avail)]
+                    } else {
+                        data
+                    };
+                    match (&w.stream).write(to_write) {
                         Ok(n) => {
+                            w.queued.fetch_add(n as u64, Ordering::AcqRel);
                             w.bus.notify();
                             return Ok(n);
                         }
@@ -387,7 +520,7 @@ impl PipeWriter {
             }
             PipeWriterKind::InMem(core) => {
                 let mut st = core.state.lock().unwrap();
-                while st.buf.len() >= PIPE_CAPACITY {
+                while st.buf.len() >= st.capacity {
                     if st.readers == 0 {
                         return Err(EPIPE);
                     }
@@ -406,7 +539,7 @@ impl PipeWriter {
                 if st.readers == 0 {
                     return Err(EPIPE);
                 }
-                let space = PIPE_CAPACITY - st.buf.len();
+                let space = st.capacity - st.buf.len();
                 let n = data.len().min(space);
                 st.buf.extend(&data[..n]);
                 st.seq = st.seq.wrapping_add(1);
@@ -432,7 +565,16 @@ impl PipeWriter {
                     {
                         POLLERR
                     }
-                    _ => POLLOUT,
+                    _ => {
+                        if w.pipe_size_custom.load(Ordering::Acquire) {
+                            let cap = w.pipe_size.load(Ordering::Acquire);
+                            let cur = w.queued.load(Ordering::Acquire);
+                            if cap.saturating_sub(cur) < 4096 {
+                                return 0;
+                            }
+                        }
+                        POLLOUT
+                    }
                 }
             }
             PipeWriterKind::InMem(core) => {
@@ -919,11 +1061,17 @@ enum UnixSocketKind {
     InMem(Arc<UnixEndInner>),
 }
 
+type RightsQueue = Arc<Mutex<VecDeque<Vec<Box<dyn Any + Send>>>>>;
+
 pub struct UnixSocketEnd {
     kind: UnixSocketKind,
+    tx_rights: RightsQueue,
+    rx_rights: RightsQueue,
 }
 
 pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocketEnd, UnixSocketEnd) {
+    let a_to_b_rights: RightsQueue = Arc::new(Mutex::new(VecDeque::new()));
+    let b_to_a_rights: RightsQueue = Arc::new(Mutex::new(VecDeque::new()));
     if is_dgram {
         if let Ok((a, b)) = UnixDatagram::pair() {
             if a.set_nonblocking(true).is_ok() && b.set_nonblocking(true).is_ok() {
@@ -936,6 +1084,8 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
                         seq: AtomicU64::new(0),
                         bus: Arc::clone(&bus),
                     })),
+                    tx_rights: Arc::clone(&a_to_b_rights),
+                    rx_rights: Arc::clone(&b_to_a_rights),
                 };
                 let end_b = UnixSocketEnd {
                     kind: UnixSocketKind::OsDgram(Arc::new(OsUnixDgramEnd {
@@ -946,6 +1096,8 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
                         seq: AtomicU64::new(0),
                         bus,
                     })),
+                    tx_rights: b_to_a_rights,
+                    rx_rights: a_to_b_rights,
                 };
                 return (end_a, end_b);
             }
@@ -962,6 +1114,8 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
                     seq: AtomicU64::new(0),
                     bus: Arc::clone(&bus),
                 })),
+                tx_rights: Arc::clone(&a_to_b_rights),
+                rx_rights: Arc::clone(&b_to_a_rights),
             };
             let end_b = UnixSocketEnd {
                 kind: UnixSocketKind::OsStream(Arc::new(OsUnixStreamEnd {
@@ -973,6 +1127,8 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
                     seq: AtomicU64::new(0),
                     bus,
                 })),
+                tx_rights: b_to_a_rights,
+                rx_rights: a_to_b_rights,
             };
             return (end_a, end_b);
         }
@@ -986,6 +1142,8 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
             tx: Arc::clone(&a_to_b),
             refs: Mutex::new(1),
         })),
+        tx_rights: Arc::clone(&a_to_b_rights),
+        rx_rights: Arc::clone(&b_to_a_rights),
     };
     let end_b = UnixSocketEnd {
         kind: UnixSocketKind::InMem(Arc::new(UnixEndInner {
@@ -993,11 +1151,26 @@ pub fn create_unix_socketpair(is_dgram: bool, bus: Arc<EventBus>) -> (UnixSocket
             tx: b_to_a,
             refs: Mutex::new(1),
         })),
+        tx_rights: b_to_a_rights,
+        rx_rights: a_to_b_rights,
     };
     (end_a, end_b)
 }
 
 impl UnixSocketEnd {
+    pub fn push_rights(&self, fds: Vec<Box<dyn Any + Send>>) {
+        if !fds.is_empty() {
+            self.tx_rights.lock().unwrap().push_back(fds);
+        }
+    }
+
+    pub fn pop_rights(&self, peek: bool) -> Option<Vec<Box<dyn Any + Send>>> {
+        if peek {
+            return None;
+        }
+        self.rx_rights.lock().unwrap().pop_front()
+    }
+
     pub fn is_dgram(&self) -> bool {
         match &self.kind {
             UnixSocketKind::OsStream(_) => false,
@@ -1009,19 +1182,18 @@ impl UnixSocketEnd {
     }
 
     pub fn try_clone(&self) -> Self {
-        match &self.kind {
-            UnixSocketKind::OsStream(s) => Self {
-                kind: UnixSocketKind::OsStream(Arc::clone(s)),
-            },
-            UnixSocketKind::OsDgram(d) => Self {
-                kind: UnixSocketKind::OsDgram(Arc::clone(d)),
-            },
+        let kind = match &self.kind {
+            UnixSocketKind::OsStream(s) => UnixSocketKind::OsStream(Arc::clone(s)),
+            UnixSocketKind::OsDgram(d) => UnixSocketKind::OsDgram(Arc::clone(d)),
             UnixSocketKind::InMem(inner) => {
                 *inner.refs.lock().unwrap() += 1;
-                Self {
-                    kind: UnixSocketKind::InMem(Arc::clone(inner)),
-                }
+                UnixSocketKind::InMem(Arc::clone(inner))
             }
+        };
+        Self {
+            kind,
+            tx_rights: Arc::clone(&self.tx_rights),
+            rx_rights: Arc::clone(&self.rx_rights),
         }
     }
 
@@ -1038,10 +1210,29 @@ impl UnixSocketEnd {
     where
         F: Fn() -> bool,
     {
+        self.read_with_flags(out, nonblocking, false, false, should_interrupt)
+            .map(|(n, _)| n)
+    }
+
+    /// Receive bytes from this Unix socket supporting `MSG_PEEK` and `MSG_TRUNC`.
+    /// Returns `(return_len, truncated)`: for `SOCK_DGRAM`, `return_len` is the full
+    /// packet length when `trunc == true` (Linux `MSG_TRUNC`), and `truncated` indicates
+    /// whether the packet exceeded `out.len()`.
+    pub fn read_with_flags<F>(
+        &self,
+        out: &mut [u8],
+        nonblocking: bool,
+        peek: bool,
+        trunc: bool,
+        should_interrupt: F,
+    ) -> Result<(usize, bool), i32>
+    where
+        F: Fn() -> bool,
+    {
         match &self.kind {
             UnixSocketKind::OsStream(s) => {
                 if out.is_empty() {
-                    return Ok(0);
+                    return Ok((0, false));
                 }
                 let mut spins = 0u32;
                 loop {
@@ -1049,27 +1240,45 @@ impl UnixSocketEnd {
                         let mut q = s.peek_buf.lock().unwrap();
                         if !q.is_empty() {
                             let n = out.len().min(q.len());
-                            for dst in &mut out[..n] {
-                                *dst = q.pop_front().unwrap();
+                            if peek {
+                                for (i, dst) in out[..n].iter_mut().enumerate() {
+                                    *dst = q[i];
+                                }
+                            } else {
+                                for dst in &mut out[..n] {
+                                    *dst = q.pop_front().unwrap();
+                                }
+                                drop(q);
+                                s.bus.notify();
                             }
-                            drop(q);
-                            s.bus.notify();
-                            return Ok(n);
+                            return Ok((n, false));
                         }
                     }
                     if s.eof.load(Ordering::Acquire) || s.rd_closed.load(Ordering::Acquire) {
-                        return Ok(0);
+                        return Ok((0, false));
                     }
                     let gen = s.bus.snapshot();
-                    match (&s.stream).read(out) {
+                    let mut tmp = vec![0u8; out.len().max(4096)];
+                    let read_res = if peek {
+                        (&s.stream).read(&mut tmp)
+                    } else {
+                        (&s.stream).read(out)
+                    };
+                    match read_res {
                         Ok(0) => {
                             s.eof.store(true, Ordering::Release);
                             s.bus.notify();
-                            return Ok(0);
+                            return Ok((0, false));
                         }
                         Ok(n) => {
+                            if peek {
+                                let copy_n = n.min(out.len());
+                                out[..copy_n].copy_from_slice(&tmp[..copy_n]);
+                                s.peek_buf.lock().unwrap().extend(&tmp[..n]);
+                                return Ok((copy_n, false));
+                            }
                             s.bus.notify();
-                            return Ok(n);
+                            return Ok((n, false));
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1096,22 +1305,40 @@ impl UnixSocketEnd {
                 loop {
                     {
                         let mut q = d.peek_buf.lock().unwrap();
-                        if let Some(pkt) = q.pop_front() {
-                            let n = out.len().min(pkt.len());
-                            out[..n].copy_from_slice(&pkt[..n]);
-                            drop(q);
-                            d.bus.notify();
-                            return Ok(n);
+                        if !q.is_empty() {
+                            let pkt_len = q.front().unwrap().len();
+                            let n = out.len().min(pkt_len);
+                            let was_trunc = pkt_len > out.len();
+                            if peek {
+                                out[..n].copy_from_slice(&q.front().unwrap()[..n]);
+                            } else {
+                                let pkt = q.pop_front().unwrap();
+                                out[..n].copy_from_slice(&pkt[..n]);
+                                drop(q);
+                                d.bus.notify();
+                            }
+                            let ret_n = if trunc { pkt_len } else { n };
+                            return Ok((ret_n, was_trunc));
                         }
                     }
                     if d.rd_closed.load(Ordering::Acquire) {
-                        return Ok(0);
+                        return Ok((0, false));
                     }
                     let gen = d.bus.snapshot();
-                    match d.sock.recv(out) {
-                        Ok(n) => {
-                            d.bus.notify();
-                            return Ok(n);
+                    let mut pkt_buf = vec![0u8; 65536];
+                    match d.sock.recv(&mut pkt_buf) {
+                        Ok(pkt_len) => {
+                            let n = out.len().min(pkt_len);
+                            let was_trunc = pkt_len > out.len();
+                            out[..n].copy_from_slice(&pkt_buf[..n]);
+                            if peek {
+                                pkt_buf.truncate(pkt_len);
+                                d.peek_buf.lock().unwrap().push_back(pkt_buf);
+                            } else {
+                                d.bus.notify();
+                            }
+                            let ret_n = if trunc { pkt_len } else { n };
+                            return Ok((ret_n, was_trunc));
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1139,26 +1366,39 @@ impl UnixSocketEnd {
                     match &mut st.queue {
                         UnixQueue::Stream(q) if !q.is_empty() => {
                             let n = out.len().min(q.len());
-                            for b in &mut out[..n] {
-                                *b = q.pop_front().unwrap();
+                            if peek {
+                                for (i, b) in out[..n].iter_mut().enumerate() {
+                                    *b = q[i];
+                                }
+                            } else {
+                                for b in &mut out[..n] {
+                                    *b = q.pop_front().unwrap();
+                                }
+                                inner.rx.cvar.notify_all();
+                                drop(st);
+                                inner.rx.bus.notify();
                             }
-                            inner.rx.cvar.notify_all();
-                            drop(st);
-                            inner.rx.bus.notify();
-                            return Ok(n);
+                            return Ok((n, false));
                         }
                         UnixQueue::Dgram(q) if !q.is_empty() => {
-                            let pkt = q.pop_front().unwrap();
-                            let n = out.len().min(pkt.len());
-                            out[..n].copy_from_slice(&pkt[..n]);
-                            inner.rx.cvar.notify_all();
-                            drop(st);
-                            inner.rx.bus.notify();
-                            return Ok(n);
+                            let pkt_len = q.front().unwrap().len();
+                            let n = out.len().min(pkt_len);
+                            let was_trunc = pkt_len > out.len();
+                            if peek {
+                                out[..n].copy_from_slice(&q.front().unwrap()[..n]);
+                            } else {
+                                let pkt = q.pop_front().unwrap();
+                                out[..n].copy_from_slice(&pkt[..n]);
+                                inner.rx.cvar.notify_all();
+                                drop(st);
+                                inner.rx.bus.notify();
+                            }
+                            let ret_n = if trunc { pkt_len } else { n };
+                            return Ok((ret_n, was_trunc));
                         }
                         _ => {
                             if st.writer_closed || st.reader_closed {
-                                return Ok(0);
+                                return Ok((0, false));
                             }
                             if nonblocking {
                                 return Err(EAGAIN);
@@ -1822,5 +2062,36 @@ pub fn validate_epoll_fd(is_epoll: bool) -> Result<(), i32> {
         Ok(())
     } else {
         Err(EBADF)
+    }
+}
+
+/// Process file descriptor (`pidfd_open`) signaling `POLLIN` as soon as the
+/// tracked child process exits.
+pub struct PidFd {
+    pub pid: i32,
+    exited: Arc<AtomicBool>,
+    bus: Arc<EventBus>,
+}
+
+impl PidFd {
+    pub fn new(pid: i32, exited: Arc<AtomicBool>, bus: Arc<EventBus>) -> Self {
+        Self { pid, exited, bus }
+    }
+
+    pub fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn mark_exited(&self) {
+        self.exited.store(true, Ordering::Release);
+        self.bus.notify();
+    }
+
+    pub fn poll_readiness(&self) -> u32 {
+        if self.exited.load(Ordering::Acquire) {
+            POLLIN
+        } else {
+            0
+        }
     }
 }

@@ -36,6 +36,134 @@ const UPOWER_KBD_BACKLIGHT_IFACE: &str = "org.freedesktop.UPower.KbdBacklight";
 const HARDWARE_POWER_IFACE: &str = "org.waycompose.Hardware.Power";
 const SYSTEMD1_ERR_ACCESS_DENIED: &str = "org.freedesktop.systemd1.AccessDenied";
 
+/// Spec-compliance wrapper for `org.freedesktop.UDisks2` calls from GVFS
+/// (`gvfs-udisks2-volume-monitor` / `cosmic-applet-files`) that `Udisks2Service`
+/// does not handle directly (e.g. `Manager.ResolveDevice`, `Manager.Can*`,
+/// `Manager.SupportedEncryptionTypes`, and safe `Properties.GetAll` on root).
+struct Udisks2DbusAugment<B: udisks::Udisks2Backend> {
+    backend: Arc<B>,
+    next_serial: u32,
+}
+
+impl<B: udisks::Udisks2Backend> Udisks2DbusAugment<B> {
+    fn new(backend: Arc<B>) -> Self {
+        Self {
+            backend,
+            next_serial: 100_000,
+        }
+    }
+
+    fn alloc_serial(&mut self) -> u32 {
+        let s = self.next_serial;
+        self.next_serial = self.next_serial.wrapping_add(1).max(100_000);
+        s
+    }
+
+    fn try_handle_raw(&mut self, raw: &[u8]) -> io::Result<Option<Vec<Vec<u8>>>> {
+        let msg = nm::DbusMessage::decode(raw)?;
+        if msg.msg_type != nm::MSG_TYPE_METHOD_CALL {
+            return Ok(None);
+        }
+        let path = msg.path.as_deref().unwrap_or("");
+        let iface = msg.interface.as_deref().unwrap_or("");
+        let member = msg.member.as_deref().unwrap_or("");
+        let dest = msg.sender.as_deref();
+
+        if path == udisks::UDISKS2_MANAGER_PATH
+            && matches!(iface, udisks::UDISKS2_MANAGER_IFACE | "")
+        {
+            match member {
+                "ResolveDevice" => {
+                    let snap = self.backend.snapshot();
+                    let mut matched_paths: Vec<String> = Vec::new();
+                    let mut want_path: Option<String> = None;
+                    let mut want_uuid: Option<String> = None;
+                    let mut want_label: Option<String> = None;
+                    let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+                    if let Ok(entries) = r.read_array(8, |dr| {
+                        dr.align_to(8)?;
+                        let k = dr.get_str()?;
+                        let v = dr.get_variant()?;
+                        Ok((k, v))
+                    }) {
+                        for (k, v) in entries {
+                            let val_str = match v {
+                                nm::DbusVal::Str(s) => Some(s),
+                                nm::DbusVal::Bytes(mut b) => {
+                                    if b.last() == Some(&0) {
+                                        b.pop();
+                                    }
+                                    String::from_utf8(b).ok()
+                                }
+                                _ => None,
+                            };
+                            if let Some(s) = val_str {
+                                match k.as_str() {
+                                    "path" => want_path = Some(s),
+                                    "uuid" => want_uuid = Some(s),
+                                    "label" => want_label = Some(s),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    for block in &snap.blocks {
+                        let path_ok = want_path
+                            .as_deref()
+                            .is_none_or(|p| p == block.device || block.mount_points.iter().any(|m| m == p));
+                        let uuid_ok = want_uuid.as_deref().is_none_or(|u| u == block.id_uuid);
+                        let label_ok = want_label.as_deref().is_none_or(|l| l == block.id_label);
+                        if (want_path.is_some() || want_uuid.is_some() || want_label.is_some())
+                            && path_ok
+                            && uuid_ok
+                            && label_ok
+                        {
+                            matched_paths.push(block.object_path());
+                        }
+                    }
+                    let mut w = nm::DbusWriter::new_le();
+                    w.put_array(4, |w| {
+                        for obj_path in &matched_paths {
+                            w.put_obj_path(obj_path);
+                        }
+                    });
+                    let serial = self.alloc_serial();
+                    let reply = dbus_method_return(serial, msg.serial, dest, Some("ao"), w.finish());
+                    return Ok(Some(vec![reply.encode()]));
+                }
+                "CanFormat" | "CanCheck" | "CanRepair" | "CanResize" => {
+                    let mut w = nm::DbusWriter::new_le();
+                    w.put_bool(false);
+                    w.put_str("");
+                    let serial = self.alloc_serial();
+                    let reply = dbus_method_return(serial, msg.serial, dest, Some("bs"), w.finish());
+                    return Ok(Some(vec![reply.encode()]));
+                }
+                _ => {}
+            }
+        }
+
+        if iface == nm::DBUS_PROPS_IFACE
+            && member == "Get"
+            && path == udisks::UDISKS2_MANAGER_PATH
+        {
+            let mut r = nm::DbusReader::new(&msg.body, msg.endian);
+            if let (Ok(prop_iface), Ok(prop_name)) = (r.get_str(), r.get_str())
+                && matches!(prop_iface.as_str(), udisks::UDISKS2_MANAGER_IFACE | "")
+                && prop_name == "SupportedEncryptionTypes"
+            {
+                let mut w = nm::DbusWriter::new_le();
+                w.put_variant_str_array(&[]);
+                let serial = self.alloc_serial();
+                let reply = dbus_method_return(serial, msg.serial, dest, Some("v"), w.finish());
+                return Ok(Some(vec![reply.encode()]));
+            }
+        }
+
+        Ok(None)
+    }
+}
+
 struct HostPowerDbusHandler {
     dispatcher: br::sleep::HostPowerDispatcher,
     next_serial: u32,
@@ -1167,9 +1295,218 @@ enum ServiceSlot {
     Timedate1,
 }
 
+/// Maximum synchronous wait for initial Wi-Fi / Bluetooth backend snapshots at
+/// startup before entering `poll_fds()`. Fast in-memory backends complete in
+/// microseconds; slow macOS sidecar helpers finish asynchronously on a worker
+/// thread and emit `PropertiesChanged` / `InterfacesAdded` the millisecond they
+/// arrive so system D-Bus never freezes during desktop startup.
+const INITIAL_SNAPSHOT_GRACE: Duration = Duration::from_millis(2);
+
+enum InitSnapSlot<T> {
+    Pending(mpsc::Sender<T>),
+    Delivered,
+    Deferred,
+}
+
+fn finish_init_snapshot<T, E>(
+    slot: &Mutex<InitSnapSlot<T>>,
+    value: T,
+    deferred_tx: &mpsc::Sender<E>,
+    into_event: impl FnOnce(T) -> E,
+) {
+    let pending_tx = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, InitSnapSlot::Delivered) {
+            InitSnapSlot::Pending(tx) => Some(tx),
+            InitSnapSlot::Deferred => {
+                *guard = InitSnapSlot::Deferred;
+                None
+            }
+            InitSnapSlot::Delivered => None,
+        }
+    };
+    if let Some(tx) = pending_tx {
+        if let Err(mpsc::SendError(val)) = tx.send(value) {
+            let _ = deferred_tx.send(into_event(val));
+        }
+    } else {
+        let _ = deferred_tx.send(into_event(value));
+    }
+}
+
+fn await_init_snapshot<T>(
+    rx: mpsc::Receiver<T>,
+    slot: &Mutex<InitSnapSlot<T>>,
+    deadline: Instant,
+) -> Option<T> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(rem) {
+        Ok(val) => Some(val),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let delivered = {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                match *guard {
+                    InitSnapSlot::Pending(_) => {
+                        *guard = InitSnapSlot::Deferred;
+                        false
+                    }
+                    InitSnapSlot::Delivered => true,
+                    InitSnapSlot::Deferred => false,
+                }
+            };
+            if delivered { rx.recv().ok() } else { None }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+/// [`nm::WifiBackend`] adapter that supplies a pre-fetched or default initial
+/// [`nm::WifiState`] on the first `snapshot()` call (inside
+/// `NetworkManagerService::new`) so startup never blocks on a slow sidecar.
+struct DeferredInitWifiBackend<W: nm::WifiBackend> {
+    inner: Arc<W>,
+    initial_state: Mutex<Option<nm::WifiState>>,
+}
+
+impl<W: nm::WifiBackend> DeferredInitWifiBackend<W> {
+    fn new(inner: Arc<W>, initial_state: nm::WifiState) -> Self {
+        Self {
+            inner,
+            initial_state: Mutex::new(Some(initial_state)),
+        }
+    }
+}
+
+impl<W: nm::WifiBackend> nm::WifiBackend for DeferredInitWifiBackend<W> {
+    fn snapshot(&self) -> nm::WifiState {
+        if let Some(initial) = self
+            .initial_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return initial;
+        }
+        self.inner.snapshot()
+    }
+
+    fn request_scan(&self) -> Result<Vec<nm::AccessPointInfo>, nm::WifiError> {
+        self.inner.request_scan()
+    }
+
+    fn request_scan_async(&self) -> Result<Option<Vec<nm::AccessPointInfo>>, nm::WifiError> {
+        self.inner.request_scan_async()
+    }
+
+    fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, nm::WifiError> {
+        self.inner.set_wireless_enabled(enabled)
+    }
+
+    fn set_wifi_power(&self, enabled: bool) -> io::Result<()> {
+        self.inner.set_wifi_power(enabled)
+    }
+
+    fn associate(&self, ssid: &str, password: Option<&str>) -> Result<nm::WifiState, nm::WifiError> {
+        self.inner.associate(ssid, password)
+    }
+
+    fn disassociate(&self) -> Result<nm::WifiState, nm::WifiError> {
+        self.inner.disassociate()
+    }
+
+    fn saved_profiles(&self) -> Vec<nm::SavedProfile> {
+        self.inner.saved_profiles()
+    }
+
+    fn check_connectivity(&self) -> nm::NetworkConnectivity {
+        self.inner.check_connectivity()
+    }
+
+    fn start_observing(
+        &self,
+        tx: mpsc::Sender<nm::WifiEvent>,
+    ) -> Result<nm::WifiObserverGuard, nm::WifiError> {
+        self.inner.start_observing(tx)
+    }
+}
+
+/// [`bt::BluetoothBackend`] adapter that supplies a pre-fetched or default
+/// initial [`bt::BtSnapshot`] on the first `snapshot()` call (inside
+/// `BluezService::new`) so startup never blocks on a slow sidecar.
+struct DeferredInitBluetoothBackend<B: bt::BluetoothBackend> {
+    inner: Arc<B>,
+    initial_snapshot: Mutex<Option<bt::BtSnapshot>>,
+}
+
+impl<B: bt::BluetoothBackend> DeferredInitBluetoothBackend<B> {
+    fn new(inner: Arc<B>, initial_snapshot: bt::BtSnapshot) -> Self {
+        Self {
+            inner,
+            initial_snapshot: Mutex::new(Some(initial_snapshot)),
+        }
+    }
+}
+
+impl<B: bt::BluetoothBackend> bt::BluetoothBackend for DeferredInitBluetoothBackend<B> {
+    fn snapshot(&self) -> bt::BtSnapshot {
+        if let Some(initial) = self
+            .initial_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return initial;
+        }
+        self.inner.snapshot()
+    }
+
+    fn set_powered(&self, powered: bool) -> Result<bool, bt::BtError> {
+        self.inner.set_powered(powered)
+    }
+
+    fn start_discovery(&self) -> Result<(), bt::BtError> {
+        self.inner.start_discovery()
+    }
+
+    fn stop_discovery(&self) -> Result<(), bt::BtError> {
+        self.inner.stop_discovery()
+    }
+
+    fn pair_device(&self, address: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+        self.inner.pair_device(address)
+    }
+
+    fn remove_device(&self, address: &str) -> Result<(), bt::BtError> {
+        self.inner.remove_device(address)
+    }
+
+    fn connect_device(&self, address: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+        self.inner.connect_device(address)
+    }
+
+    fn disconnect_device(&self, address: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+        self.inner.disconnect_device(address)
+    }
+
+    fn set_trusted(&self, address: &str, trusted: bool) -> Result<bt::BtDeviceInfo, bt::BtError> {
+        self.inner.set_trusted(address, trusted)
+    }
+
+    fn set_alias(&self, address: &str, alias: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+        self.inner.set_alias(address, alias)
+    }
+
+    fn start_observing(
+        &self,
+        tx: mpsc::Sender<bt::BtEvent>,
+    ) -> Result<bt::BtObserverGuard, bt::BtError> {
+        self.inner.start_observing(tx)
+    }
+}
+
 #[allow(clippy::too_many_arguments, dead_code)]
 fn serve<
-    W: nm::WifiBackend,
+    W: nm::WifiBackend + 'static,
     B: bt::BluetoothBackend + 'static,
     F: fp::FingerprintBackend,
     L: loc::LocationBackend,
@@ -1218,7 +1555,7 @@ fn serve<
 
 #[allow(clippy::too_many_arguments)]
 fn serve_with_locale_timedate<
-    W: nm::WifiBackend,
+    W: nm::WifiBackend + 'static,
     B: bt::BluetoothBackend + 'static,
     F: fp::FingerprintBackend,
     L: loc::LocationBackend,
@@ -1257,14 +1594,15 @@ fn serve_with_locale_timedate<
         Arc::new(Mutex::new(VecDeque::new()));
 
     let mut active_sockets: Vec<(ServiceSlot, UnixStream)> = Vec::with_capacity(11);
-    let mut network: Option<nm::NetworkManagerService<W>> = None;
-    let mut bluez: Option<bt::BluezService<B>> = None;
+    let mut network: Option<nm::NetworkManagerService<DeferredInitWifiBackend<W>>> = None;
+    let mut bluez: Option<bt::BluezService<DeferredInitBluetoothBackend<B>>> = None;
     let mut fprintd: Option<fp::FprintdService<F>> = None;
     let mut geoclue: Option<loc::GeoClue2Service<L>> = None;
     let mut login1: Option<br::BrightnessService<D, S>> = None;
     let mut login1_mirror: Option<br::sleep::Login1InhibitMirror<S>> = None;
     let mut upower: Option<UpowerStubService<H>> = None;
     let mut udisks2: Option<udisks::Udisks2Service<udisks::HostUdisks2Backend>> = None;
+    let mut udisks2_aug: Option<Udisks2DbusAugment<udisks::HostUdisks2Backend>> = None;
     let mut hardware_svc: Option<br::HardwareDisplayService<H>> = None;
     let mut host_power_svc =
         HostPowerDbusHandler::new(br::sleep::HostPowerDispatcher::from_env_with_default_backend());
@@ -1276,8 +1614,59 @@ fn serve_with_locale_timedate<
     let mut _wifi_guard = None;
     let mut _bt_guard = None;
 
-    if let Some(sock) = wifi_sock {
-        let init_nm = || nm::NetworkManagerService::new(wifi.clone());
+    // Kick off initial Wi-Fi and Bluetooth snapshots concurrently on background
+    // threads so a slow macOS TCC sidecar never blocks entering `poll_fds()`.
+    let wifi_init_pending = wifi_sock.as_ref().map(|_| {
+        let (wifi_tx, wifi_rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::channel();
+        let slot = Arc::new(Mutex::new(InitSnapSlot::Pending(init_tx)));
+        let wifi_bg = Arc::clone(&wifi);
+        let slot_bg = Arc::clone(&slot);
+        let wifi_tx_bg = wifi_tx.clone();
+        let _ = thread::Builder::new()
+            .name("wc-wifi-init-snap".to_string())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                let snap = objc2::rc::autoreleasepool(|_| wifi_bg.snapshot());
+                #[cfg(not(target_os = "macos"))]
+                let snap = wifi_bg.snapshot();
+                finish_init_snapshot(&slot_bg, snap, &wifi_tx_bg, |s| {
+                    nm::WifiEvent::StateChanged(Box::new(s))
+                });
+            });
+        (wifi_tx, wifi_rx, init_rx, slot)
+    });
+
+    let bt_init_pending = bt_sock.as_ref().map(|_| {
+        let (bt_tx, bt_rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::channel();
+        let slot = Arc::new(Mutex::new(InitSnapSlot::Pending(init_tx)));
+        let bt_bg = Arc::clone(&bluetooth);
+        let slot_bg = Arc::clone(&slot);
+        let bt_tx_bg = bt_tx.clone();
+        let _ = thread::Builder::new()
+            .name("wc-bt-init-snap".to_string())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                let snap = objc2::rc::autoreleasepool(|_| bt_bg.snapshot());
+                #[cfg(not(target_os = "macos"))]
+                let snap = bt_bg.snapshot();
+                finish_init_snapshot(&slot_bg, snap, &bt_tx_bg, |s| {
+                    bt::BtEvent::SnapshotRefreshed(Box::new(s))
+                });
+            });
+        (bt_tx, bt_rx, init_rx, slot)
+    });
+
+    let init_deadline = Instant::now() + INITIAL_SNAPSHOT_GRACE;
+
+    if let (Some(sock), Some((wifi_tx, wifi_rx, init_rx, slot))) = (wifi_sock, wifi_init_pending) {
+        let initial_state = await_init_snapshot(init_rx, &slot, init_deadline).unwrap_or_default();
+        let deferred_wifi = Arc::new(DeferredInitWifiBackend::new(
+            Arc::clone(&wifi),
+            initial_state,
+        ));
+        let init_nm = || nm::NetworkManagerService::new(deferred_wifi);
         #[cfg(target_os = "macos")]
         let mut svc = objc2::rc::autoreleasepool(|_| init_nm());
         #[cfg(not(target_os = "macos"))]
@@ -1291,7 +1680,6 @@ fn serve_with_locale_timedate<
         }));
         network = Some(svc);
 
-        let (wifi_tx, wifi_rx) = mpsc::channel();
         _wifi_guard = wifi.start_observing(wifi_tx).ok();
         spawn_event_bridge(
             wifi_rx,
@@ -1302,15 +1690,23 @@ fn serve_with_locale_timedate<
         active_sockets.push((ServiceSlot::Wifi, sock));
     }
 
-    if let Some(sock) = bt_sock {
-        let init_bt = || bt::BluezService::new(bluetooth.clone());
+    if let (Some(sock), Some((bt_tx, bt_rx, init_rx, slot))) = (bt_sock, bt_init_pending) {
+        let initial_snapshot = await_init_snapshot(init_rx, &slot, init_deadline)
+            .unwrap_or_else(|| bt::BtSnapshot {
+                adapter: bt::BtAdapterInfo::default(),
+                devices: Vec::new(),
+            });
+        let deferred_bt = Arc::new(DeferredInitBluetoothBackend::new(
+            Arc::clone(&bluetooth),
+            initial_snapshot,
+        ));
+        let init_bt = || bt::BluezService::new(deferred_bt);
         #[cfg(target_os = "macos")]
         let svc = objc2::rc::autoreleasepool(|_| init_bt());
         #[cfg(not(target_os = "macos"))]
         let svc = init_bt();
         bluez = Some(svc);
 
-        let (bt_tx, bt_rx) = mpsc::channel();
         _bt_guard = bluetooth.start_observing(bt_tx).ok();
         spawn_event_bridge(
             bt_rx,
@@ -1382,9 +1778,9 @@ fn serve_with_locale_timedate<
     }
 
     if let Some(sock) = udisks2_sock {
-        udisks2 = Some(udisks::Udisks2Service::new(Arc::new(
-            udisks::HostUdisks2Backend::new(),
-        )));
+        let backend = Arc::new(udisks::HostUdisks2Backend::new());
+        udisks2 = Some(udisks::Udisks2Service::new(Arc::clone(&backend)));
+        udisks2_aug = Some(Udisks2DbusAugment::new(backend));
         active_sockets.push((ServiceSlot::Udisks2, sock));
     }
 
@@ -1669,10 +2065,18 @@ fn serve_with_locale_timedate<
                     Some(svc) => svc.handle_raw(&raw),
                     None => Ok(Vec::new()),
                 },
-                ServiceSlot::Udisks2 => match udisks2.as_mut() {
-                    Some(svc) => svc.handle_raw(&raw),
-                    None => Ok(Vec::new()),
-                },
+                ServiceSlot::Udisks2 => {
+                    if let Some(aug) = udisks2_aug.as_mut()
+                        && let Some(replies) = aug.try_handle_raw(&raw)?
+                    {
+                        Ok(replies)
+                    } else {
+                        match udisks2.as_mut() {
+                            Some(svc) => svc.handle_raw(&raw),
+                            None => Ok(Vec::new()),
+                        }
+                    }
+                }
                 ServiceSlot::Hardware => match host_power_svc.try_handle_raw(&raw)? {
                     Some(replies) => Ok(replies),
                     None => match hardware_svc.as_mut() {
@@ -3521,6 +3925,49 @@ mod tests {
             );
         }
 
+        // Manager.ResolveDevice resolves `/dev/disk0s1` cleanly instead of UnknownMethod.
+        let mut rd_w = nm::DbusWriter::new_le();
+        rd_w.put_array(8, |w| {
+            w.put_dict_entry_sv("path", |w| w.put_variant_str("/dev/disk0s1"));
+        });
+        rd_w.put_array(8, |_| {});
+        let rd_call = nm::DbusMessage::method_call(
+            2,
+            udisks::UDISKS2_MANAGER_PATH,
+            udisks::UDISKS2_MANAGER_IFACE,
+            "ResolveDevice",
+            Some("a{sv}a{sv}"),
+            rd_w.finish(),
+        );
+        udisks_client.write_all(&rd_call.encode())?;
+        let rd_reply = nm::DbusMessage::decode(&frame(&udisks_client)?)?;
+        assert_eq!(rd_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(rd_reply.signature.as_deref(), Some("ao"));
+        assert!(
+            rd_reply
+                .body
+                .windows(udisks::DEFAULT_BLOCK_PATH.len())
+                .any(|w| w == udisks::DEFAULT_BLOCK_PATH.as_bytes()),
+            "ResolveDevice did not return default block path"
+        );
+
+        // Manager.SupportedEncryptionTypes returns empty string array variant.
+        let mut prop_w = nm::DbusWriter::new_le();
+        prop_w.put_str(udisks::UDISKS2_MANAGER_IFACE);
+        prop_w.put_str("SupportedEncryptionTypes");
+        let prop_call = nm::DbusMessage::method_call(
+            3,
+            udisks::UDISKS2_MANAGER_PATH,
+            nm::DBUS_PROPS_IFACE,
+            "Get",
+            Some("ss"),
+            prop_w.finish(),
+        );
+        udisks_client.write_all(&prop_call.encode())?;
+        let prop_reply = nm::DbusMessage::decode(&frame(&udisks_client)?)?;
+        assert_eq!(prop_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(prop_reply.signature.as_deref(), Some("v"));
+
         drop(udisks_client);
         worker.join().unwrap()
     }
@@ -3644,5 +4091,233 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    struct SlowGateWifiBackend {
+        inner: nm::MockWifiBackend,
+        gate: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl nm::WifiBackend for SlowGateWifiBackend {
+        fn snapshot(&self) -> nm::WifiState {
+            if let Some(rx) = self.gate.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            self.inner.snapshot()
+        }
+
+        fn request_scan(&self) -> Result<Vec<nm::AccessPointInfo>, nm::WifiError> {
+            self.inner.request_scan()
+        }
+
+        fn set_wireless_enabled(&self, enabled: bool) -> Result<bool, nm::WifiError> {
+            self.inner.set_wireless_enabled(enabled)
+        }
+
+        fn associate(
+            &self,
+            ssid: &str,
+            password: Option<&str>,
+        ) -> Result<nm::WifiState, nm::WifiError> {
+            self.inner.associate(ssid, password)
+        }
+
+        fn disassociate(&self) -> Result<nm::WifiState, nm::WifiError> {
+            self.inner.disassociate()
+        }
+
+        fn saved_profiles(&self) -> Vec<nm::SavedProfile> {
+            self.inner.saved_profiles()
+        }
+
+        fn check_connectivity(&self) -> nm::NetworkConnectivity {
+            self.inner.check_connectivity()
+        }
+
+        fn start_observing(
+            &self,
+            tx: mpsc::Sender<nm::WifiEvent>,
+        ) -> Result<nm::WifiObserverGuard, nm::WifiError> {
+            self.inner.start_observing(tx)
+        }
+    }
+
+    struct SlowGateBtBackend {
+        inner: bt::MockBluetoothBackend,
+        gate: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl bt::BluetoothBackend for SlowGateBtBackend {
+        fn snapshot(&self) -> bt::BtSnapshot {
+            if let Some(rx) = self.gate.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            self.inner.snapshot()
+        }
+
+        fn set_powered(&self, powered: bool) -> Result<bool, bt::BtError> {
+            self.inner.set_powered(powered)
+        }
+
+        fn start_discovery(&self) -> Result<(), bt::BtError> {
+            self.inner.start_discovery()
+        }
+
+        fn stop_discovery(&self) -> Result<(), bt::BtError> {
+            self.inner.stop_discovery()
+        }
+
+        fn pair_device(&self, address: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+            self.inner.pair_device(address)
+        }
+
+        fn remove_device(&self, address: &str) -> Result<(), bt::BtError> {
+            self.inner.remove_device(address)
+        }
+
+        fn connect_device(&self, address: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+            self.inner.connect_device(address)
+        }
+
+        fn disconnect_device(&self, address: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+            self.inner.disconnect_device(address)
+        }
+
+        fn set_trusted(
+            &self,
+            address: &str,
+            trusted: bool,
+        ) -> Result<bt::BtDeviceInfo, bt::BtError> {
+            self.inner.set_trusted(address, trusted)
+        }
+
+        fn set_alias(&self, address: &str, alias: &str) -> Result<bt::BtDeviceInfo, bt::BtError> {
+            self.inner.set_alias(address, alias)
+        }
+
+        fn start_observing(
+            &self,
+            tx: mpsc::Sender<bt::BtEvent>,
+        ) -> Result<bt::BtObserverGuard, bt::BtError> {
+            self.inner.start_observing(tx)
+        }
+    }
+
+    #[test]
+    fn slow_wifi_and_bt_sidecar_snapshots_do_not_block_dbus_startup() -> io::Result<()> {
+        let (mut wifi_client, wifi_server) = UnixStream::pair()?;
+        let (mut bt_client, bt_server) = UnixStream::pair()?;
+        wifi_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+        bt_client.set_read_timeout(Some(Duration::from_secs(3)))?;
+
+        let (wifi_release_tx, wifi_release_rx) = mpsc::channel();
+        let (bt_release_tx, bt_release_rx) = mpsc::channel();
+
+        let slow_wifi = Arc::new(SlowGateWifiBackend {
+            inner: nm::MockWifiBackend::with_sample_environment(),
+            gate: Mutex::new(Some(wifi_release_rx)),
+        });
+        let slow_bt = Arc::new(SlowGateBtBackend {
+            inner: bt::MockBluetoothBackend::with_sample_devices(),
+            gate: Mutex::new(Some(bt_release_rx)),
+        });
+
+        let started = Instant::now();
+        let worker = thread::spawn(move || {
+            serve_with_locale_timedate(
+                Some(wifi_server),
+                Some(bt_server),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                slow_wifi,
+                slow_bt,
+                Arc::new(fp::MockFingerprintBackend::new_touch_id()),
+                Arc::new(loc::MockLocationBackend::with_sample_fix()),
+                Arc::new(br::MockBrightnessBackend::default()),
+                Arc::new(br::sleep::MockSleepInhibitBackend::new()),
+                Arc::new(br::MockAppleHardwareBackend::new()),
+            )
+        });
+
+        // While BOTH sidecar backends are completely blocked on their gates,
+        // NetworkManager Properties.GetAll + Introspect and BlueZ
+        // GetManagedObjects must answer immediately without stalling!
+        let mut get_all_args = nm::DbusWriter::new_le();
+        get_all_args.put_str(nm::NM_IFACE);
+        let nm_get_all = nm::DbusMessage::method_call(
+            101,
+            nm::NM_PATH,
+            nm::DBUS_PROPS_IFACE,
+            "GetAll",
+            Some("s"),
+            get_all_args.finish(),
+        );
+        wifi_client.write_all(&nm_get_all.encode())?;
+        let nm_reply = nm::DbusMessage::decode(&frame(&wifi_client)?)?;
+        assert_eq!(nm_reply.msg_type, nm::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(nm_reply.reply_serial, Some(101));
+
+        let bt_get_objs = bt::DbusMessage::method_call(
+            102,
+            "/",
+            bt::DBUS_OBJMGR_IFACE,
+            "GetManagedObjects",
+            None,
+            Vec::new(),
+        );
+        bt_client.write_all(&bt_get_objs.encode())?;
+        let bt_reply = bt::DbusMessage::decode(&frame(&bt_client)?)?;
+        assert_eq!(bt_reply.msg_type, bt::MSG_TYPE_METHOD_RETURN);
+        assert_eq!(bt_reply.reply_serial, Some(102));
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "serve_with_locale_timedate blocked on slow sidecar snapshots: elapsed={elapsed:?}"
+        );
+
+        // Now release both slow snapshots and verify async signals + updated state arrive.
+        wifi_release_tx.send(()).unwrap();
+        bt_release_tx.send(()).unwrap();
+
+        let mut saw_wifi_signal = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let msg = nm::DbusMessage::decode(&frame(&wifi_client)?)?;
+            if msg.msg_type == nm::MSG_TYPE_SIGNAL {
+                saw_wifi_signal = true;
+                break;
+            }
+        }
+        assert!(
+            saw_wifi_signal,
+            "releasing slow Wi-Fi snapshot should emit async D-Bus signal"
+        );
+
+        let mut saw_bt_interfaces_added = false;
+        while Instant::now() < deadline {
+            let msg = bt::DbusMessage::decode(&frame(&bt_client)?)?;
+            if msg.msg_type == bt::MSG_TYPE_SIGNAL
+                && msg.member.as_deref() == Some("InterfacesAdded")
+            {
+                saw_bt_interfaces_added = true;
+                break;
+            }
+        }
+        assert!(
+            saw_bt_interfaces_added,
+            "releasing slow BT snapshot should emit InterfacesAdded signal"
+        );
+
+        drop(wifi_client);
+        drop(bt_client);
+        worker.join().unwrap()
     }
 }

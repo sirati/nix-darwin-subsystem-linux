@@ -25,8 +25,8 @@ pub mod vma;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hypercage_abi::ratchet::PrivilegeRatchet;
@@ -227,6 +227,30 @@ pub struct WaitIdRequest {
     pub rusage_ptr: u64,
 }
 
+/// Request returned by `GuestKernel` when the guest invokes `kill` or `pidfd_send_signal`
+/// targeting another process (e.g. a forked HyperCage child).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KillRequest {
+    pub pid: i32,
+    pub signum: u32,
+}
+
+/// Request returned by `GuestKernel` when the guest invokes `pidfd_open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidFdOpenRequest {
+    pub pid: i32,
+    pub flags: u32,
+}
+
+/// Request returned by `GuestKernel` when the guest invokes `mknod`/`mknodat`
+/// for a named pipe (`S_IFIFO`), after `JailedFs` validates Landlock, writability,
+/// and path confinement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFifoRequest {
+    pub host_path: std::path::PathBuf,
+    pub mode: u32,
+}
+
 /// Request returned by `GuestKernel` when the guest invokes `clone(CLONE_VM | CLONE_THREAD)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneThreadRequest {
@@ -258,6 +282,12 @@ pub enum SyscallOutcome {
     Wait4(Wait4Request),
     /// Wait for a forked HyperCage child process (`waitid`).
     WaitId(WaitIdRequest),
+    /// Deliver a signal to another guest process (`kill` / `pidfd_send_signal`).
+    Kill(KillRequest),
+    /// Open a process file descriptor for a guest process (`pidfd_open`).
+    PidFdOpen(PidFdOpenRequest),
+    /// Create a host FIFO (`mknod`/`mknodat` with `S_IFIFO`).
+    CreateFifo(CreateFifoRequest),
     /// Restore full Ring-3 register state after `rt_sigreturn`.
     SigReturn(GuestRegs),
 }
@@ -296,6 +326,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub signals: Arc<SignalState>,
     pub next_tid: Arc<AtomicU32>,
     pub exit_group_code: Arc<AtomicI32>,
+    /// Non-zero when the process was terminated by a fatal signal (`WIFSIGNALED`).
+    pub exit_group_signal: Arc<AtomicI32>,
     pub vdso_rt_sigreturn_addr: u64,
     pub ratchet: R,
     pub stats: AuditStats,
@@ -309,6 +341,12 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub clear_child_tid: u64,
     pub robust_list_head: u64,
     pub umask: u32,
+    /// Thread/process name (`PR_SET_NAME` / `PR_GET_NAME` / `/proc/self/comm`, max 15 bytes).
+    pub comm: String,
+    /// Process dumpable flag (`PR_SET_DUMPABLE` / `PR_GET_DUMPABLE`, default 1).
+    pub dumpable: u8,
+    /// Parent-death signal (`PR_SET_PDEATHSIG` / `PR_GET_PDEATHSIG`).
+    pub pdeathsig: u32,
     pub sigmask: u64,
     /// Temporary delivery sigmask active for one return-to-userspace signal check
     /// (used by `pselect6`/`ppoll`/`epoll_pwait` when interrupted by a signal that
@@ -318,6 +356,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub sigaltstack: (u64, u64, u32),
     pub rlimits: [LinuxRlimit; RLIM_NLIMITS],
     pub next_child_pid: Arc<AtomicI32>,
+    /// Tracked forked child guest PIDs -> exited flag (used for `/proc/<pid>/stat` and `pidfd`).
+    pub known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
     pub start_instant: Instant,
     /// Host `CLOCK_MONOTONIC` duration captured at `start_instant` (synchronized with vDSO `vvar`).
     pub mono_base: Duration,
@@ -394,6 +434,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let signals = Arc::new(SignalState::new(tid, event_bus));
         let futex = Arc::new(FutexTable::new());
 
+        let initial_comm = Path::new(&config.exe_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().chars().take(15).collect::<String>())
+            .unwrap_or_else(|| "guest".to_string());
+
         Ok(Self {
             config,
             tid,
@@ -403,6 +448,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             signals,
             next_tid,
             exit_group_code: Arc::new(AtomicI32::new(-1)),
+            exit_group_signal: Arc::new(AtomicI32::new(0)),
             vdso_rt_sigreturn_addr: loaded.vdso_rt_sigreturn_addr,
             ratchet,
             stats: AuditStats::default(),
@@ -416,11 +462,15 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             clear_child_tid: 0,
             robust_list_head: 0,
             umask: 0o022,
+            comm: initial_comm,
+            dumpable: 1,
+            pdeathsig: 0,
             sigmask: 0,
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: default_rlimits(),
             next_child_pid,
+            known_children: Arc::new(Mutex::new(BTreeMap::new())),
             start_instant: Instant::now(),
             mono_base: Duration::ZERO,
             execution_deadline: None,
@@ -447,6 +497,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             signals: Arc::clone(&self.signals),
             next_tid: Arc::clone(&self.next_tid),
             exit_group_code: Arc::clone(&self.exit_group_code),
+            exit_group_signal: Arc::clone(&self.exit_group_signal),
             vdso_rt_sigreturn_addr: self.vdso_rt_sigreturn_addr,
             ratchet,
             stats: AuditStats::default(),
@@ -460,11 +511,15 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             clear_child_tid,
             robust_list_head: 0,
             umask: self.umask,
+            comm: self.comm.clone(),
+            dumpable: self.dumpable,
+            pdeathsig: self.pdeathsig,
             sigmask: self.sigmask,
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
             rlimits: self.rlimits,
             next_child_pid: Arc::clone(&self.next_child_pid),
+            known_children: Arc::clone(&self.known_children),
             start_instant: self.start_instant,
             mono_base: self.mono_base,
             execution_deadline: self.execution_deadline,
@@ -505,6 +560,18 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.fs.event_bus().notify();
     }
 
+    /// Signal all threads in this process group that a fatal signal `sig` terminated the process.
+    pub fn signal_process_exit_signal(&self, sig: i32) {
+        let sig_num = sig & 0x7F;
+        let _ = self.exit_group_signal.compare_exchange(
+            0,
+            sig_num,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.signal_process_exit(128 + sig_num);
+    }
+
     /// Check if any unblocked signal is pending for this thread and prepare a Ring-3
     /// `rt_sigframe` delivery or default termination.
     pub fn try_deliver_pending_signal<M: GuestMemory>(
@@ -534,6 +601,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             &interrupted,
             self.vdso_rt_sigreturn_addr,
             restartable,
+            self.sigaltstack,
         )?;
         if let Some(SignalDelivery::InvokeHandler { new_sigmask, .. }) = delivery {
             self.sigmask = new_sigmask;
@@ -582,6 +650,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             .set_rlimit_data(self.rlimits[RLIMIT_DATA as usize].rlim_cur);
         self.vdso_rt_sigreturn_addr = loaded.vdso_rt_sigreturn_addr;
         self.fs.close_cloexec_fds();
+        self.comm = Path::new(&exe_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().chars().take(15).collect::<String>())
+            .unwrap_or_else(|| "guest".to_string());
         self.config.exe_path = exe_path;
         self.config.argv = argv;
         self.clear_child_tid = 0;
@@ -599,6 +671,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         self.next_tid = Arc::new(AtomicU32::new(self.config.pid.saturating_add(1)));
         self.futex = Arc::new(FutexTable::new());
         self.exit_group_code = Arc::new(AtomicI32::new(-1));
+        self.exit_group_signal = Arc::new(AtomicI32::new(0));
+        self.known_children = Arc::new(Mutex::new(BTreeMap::new()));
         self.fs.reset_after_fork();
         self.temp_sigmask_override = None;
         self.signals = Arc::new(self.signals.fork_child(self.tid, self.fs.event_bus()));
@@ -625,11 +699,14 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
 
     /// Build a live `ProcSnapshot` for synthesizing `/proc/self/*`.
     pub fn proc_snapshot(&self) -> ProcSnapshot {
-        let comm = Path::new(&self.config.exe_path)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "guest".to_string());
         let open_fds = self.fs.list_open_fds();
+        let known_child_pids: Vec<i32> = self
+            .known_children
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
         ProcSnapshot {
             pid: self.config.pid,
             ppid: self.config.ppid,
@@ -637,7 +714,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             gid: self.config.gid,
             umask: self.umask,
             exe_path: self.config.exe_path.clone(),
-            comm,
+            cwd: self.fs.cwd_string(),
+            comm: self.comm.clone(),
             cmdline: self.config.argv.clone(),
             cap_effective: self.cap_effective,
             cap_permitted: self.cap_permitted,
@@ -650,6 +728,9 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             open_fds,
             maps_text: self.vma.render_proc_maps(),
             vm_size_kb: self.vma.total_mapped_kb(),
+            pgid: self.config.pgid,
+            sid: self.config.sid,
+            known_child_pids,
         }
     }
 

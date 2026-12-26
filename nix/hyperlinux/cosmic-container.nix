@@ -12,9 +12,8 @@ let
 
   # Unmodified upstream System76 COSMIC 1.9.0 core desktop, application suite,
   # portals, audio, and system daemon packages (all cached in pinned aarch64-linux
-  # guestApps; cosmic-initial-setup, cosmic-greeter, and cosmic-osk are intentionally
-  # omitted so no first-boot wizard, lockscreen greeter, or touchscreen-only on-screen
-  # keyboard with a 20 Hz gilrs gamepad poll loop runs in desktop sessions).
+  # guestApps; cosmic-initial-setup and cosmic-greeter are omitted so no
+  # first-boot wizard or lockscreen greeter runs inside container sessions).
   cosmicPackages = [
     # Core COSMIC 1.9.0 desktop
     guestApps.cosmic-comp
@@ -28,6 +27,7 @@ let
     guestApps.cosmic-launcher
     guestApps.cosmic-notifications
     guestApps.cosmic-osd
+    guestApps.cosmic-osk
     guestApps.cosmic-randr
     guestApps.cosmic-screenshot
     guestApps.cosmic-settings
@@ -134,6 +134,7 @@ let
     guestApps.cups
     guestApps.brightnessctl
     guestApps.xdg-utils
+    guestApps.fuse3
   ];
 
   upstreamPackages = cosmicPackages ++ cosmicCliPackages;
@@ -178,13 +179,8 @@ let
     guestApps.xdg-user-dirs
   ];
 
-  # Packages that ship session D-Bus activation services.
-  # Note: xdg-desktop-portal's Desktop and PermissionStore services are linked
-  # individually into /usr/share/waycompose/dbus-1/services below, omitting
-  # org.freedesktop.portal.Documents.service (which requires /dev/fuse).
-  # Similarly, gvfs's services are linked individually below, omitting
-  # org.gtk.vfs.AfcVolumeMonitor.service (Apple AFC over usbmuxd, unused in the
-  # container and otherwise polling at ~0.09% idle CPU).
+  # Packages that ship session D-Bus activation services (unmodified upstream,
+  # including full xdg-desktop-portal with Documents and full gvfs).
   dbusSessionServicePackages = [
     guestApps.cosmic-session
     guestApps.cosmic-applets
@@ -202,8 +198,10 @@ let
     guestApps.cosmic-edit
     guestApps.cosmic-settings
     guestApps.cosmic-store
+    guestApps.xdg-desktop-portal
     guestApps.xdg-desktop-portal-cosmic
     guestApps.xdg-desktop-portal-gtk
+    guestApps.gvfs
     guestApps.gtk4
     (guestApps.python3.withPackages (ps: [ ps.pygobject3 ]))
     guestApps.dconf
@@ -489,7 +487,7 @@ let
   '';
 
   cosmicBinPath = lib.makeBinPath (cosmicPackages ++ cosmicCliPackages);
-  cosmicPath = "${cosmicBinPath}:/bin:/usr/bin";
+  cosmicPath = "/run/wrappers/bin:${cosmicBinPath}:/bin:/usr/bin";
 
   cosmicGstPluginPath = lib.concatMapStringsSep ":" (p: "${p}/lib/gstreamer-1.0") [
     guestApps.gst_all_1.gstreamer.out
@@ -548,14 +546,16 @@ let
     "${guestApps.gdk-pixbuf}/lib/girepository-1.0"
     "${guestApps.graphene}/lib/girepository-1.0"
     "${guestApps.harfbuzz}/lib/girepository-1.0"
+    "${guestApps.at-spi2-core}/lib/girepository-1.0"
   ];
 
   cosmicSysroot = pkgs.runCommand "waycompose-hl-cosmic-sysroot" { } ''
     mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" "$out/usr/share/terminfo" \
-      "$out/usr/share/icons" "$out/usr/share/backgrounds" \
+      "$out/usr/share/icons" "$out/usr/share/backgrounds" "$out/usr/share/applications" \
       "$out/usr/share/polkit-1/actions" "$out/usr/share/polkit-1/rules.d" \
       "$out/usr/share/accountsservice/interfaces" \
       "$out/usr/share/waycompose/applications" "$out/usr/share/waycompose/dbus-1/services" \
+      "$out/usr/share/waycompose/ui-test" \
       "$out/usr/lib/systemd/user" "$out/usr/lib/tmpfiles.d" \
       "$out/home/user" "$out/Users" "$out/Applications" "$out/Volumes" \
       "$out/dev/dri/by-path" "$out/dev/input/by-path" \
@@ -565,6 +565,7 @@ let
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-Virtual-1" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-eDP-1" \
       "$out/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl" \
+      "$out/sys/devices/virtual/misc/fuse" \
       "$out/sys/devices/virtual/misc/rfkill" \
       "$out/sys/devices/virtual/rfkill/rfkill0" \
       "$out/sys/devices/virtual/rfkill/rfkill1" \
@@ -585,9 +586,6 @@ let
       "$out/etc/systemd/user/wireplumber.service.d" \
       "$out/etc/systemd/user/pipewire-pulse.socket.d" \
       "$out/etc/systemd/user/pipewire-pulse.service.d" \
-      "$out/etc/systemd/user/xdg-document-portal.service.d" \
-      "$out/etc/systemd/user/xdg-desktop-portal.service.d" \
-      "$out/etc/systemd/user/org.freedesktop.impl.portal.desktop.cosmic.service.d" \
       "$out/etc/polkit-1/rules.d" "$out/etc/UPower" "$out/etc/pam.d" \
       "$out/etc/gdm" "$out/etc/lightdm" "$out/etc/systemd/system" "$out/etc/tcb" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
@@ -601,9 +599,10 @@ let
       "$out/var/lib/upower" "$out/var/lib/polkit-1" "$out/var/log" \
       "$out/tmp" "$out/var/tmp"
 
-    # DRM primary + render nodes and virtual evdev placeholders + by-path links.
+    # DRM primary + render nodes, virtual evdev, /dev/fuse, and /dev/rfkill placeholders + by-path links.
     touch "$out/dev/dri/card0" "$out/dev/dri/renderD128" \
-          "$out/dev/input/event0" "$out/dev/input/event1" "$out/dev/rfkill" \
+          "$out/dev/input/event0" "$out/dev/input/event1" \
+          "$out/dev/fuse" "$out/dev/rfkill" \
           "$out/var/log/wtmp"
     ln -s ../card0 "$out/dev/dri/by-path/pci-0000:00:02.0-card"
     ln -s ../renderD128 "$out/dev/dri/by-path/pci-0000:00:02.0-render"
@@ -717,6 +716,14 @@ let
     ln -s ../../../../../class/backlight "$bl/subsystem"
     ln -s ../../devices/platform/apple-panel-bl/backlight/apple-panel-bl "$out/sys/class/backlight/apple-panel-bl"
 
+    # Virtual /dev/fuse misc char device (10:229) sysfs for fusermount3 & xdg-document-portal.
+    fuse_misc="$out/sys/devices/virtual/misc/fuse"
+    printf '10:229\n' > "$fuse_misc/dev"
+    printf 'MAJOR=10\nMINOR=229\nDEVNAME=fuse\n' > "$fuse_misc/uevent"
+    ln -s ../../../../class/misc "$fuse_misc/subsystem"
+    ln -s ../../devices/virtual/misc/fuse "$out/sys/class/misc/fuse"
+    ln -s ../../devices/virtual/misc/fuse "$out/sys/dev/char/10:229"
+
     # Virtual /dev/rfkill misc char device (10:242) sysfs for Wi-Fi / Bluetooth toggles.
     rfk_misc="$out/sys/devices/virtual/misc/rfkill"
     printf '10:242\n' > "$rfk_misc/dev"
@@ -760,6 +767,7 @@ let
     ln -s ${guestApps.polkit.out}/lib/polkit-1/polkit-agent-helper-1 "$out/run/wrappers/bin/polkit-agent-helper-1"
     ln -s ${guestApps.polkit.bin}/bin/pkexec "$out/run/wrappers/bin/pkexec"
     ln -s ${guestApps.gnome-keyring}/bin/gnome-keyring-daemon "$out/run/wrappers/bin/gnome-keyring-daemon"
+    ln -s ${guestApps.fuse3}/bin/fusermount3 "$out/run/wrappers/bin/fusermount3"
 
     ln -s ${guestApps.fprintd}/bin/fprintd-list "$out/usr/bin/fprintd-list"
     ln -s ${guestApps.fprintd}/bin/fprintd-verify "$out/usr/bin/fprintd-verify"
@@ -1448,6 +1456,40 @@ let
     Terminal=false
     EOF
 
+    # Zero-window click-to-launch latency probe + AT-SPI2 automated UI test suite.
+    cat > "$out/usr/bin/waycompose-launch-probe" <<'EOF'
+    #!${guestApps.python3}/bin/python3 -S
+    import json, os, sys, time
+    out = os.environ.get("WC_LAUNCH_PROBE_OUT") or "/tmp/wc-launch-probe.json"
+    payload = {
+        "clock_monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC),
+        "epoch_ms": int(time.time() * 1000),
+        "pid": os.getpid(),
+        "argv": sys.argv,
+    }
+    tmp = out + ".tmp." + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp, out)
+    EOF
+    chmod +x "$out/usr/bin/waycompose-launch-probe"
+    cat > "$out/usr/share/applications/waycompose-launch-probe.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Waycompose Launch Probe
+    Comment=Measure click-to-launch latency
+    Exec=/usr/bin/waycompose-launch-probe
+    Categories=Utility;
+    NoDisplay=false
+    Terminal=false
+    EOF
+    cp -r ${../../crates/wc-hl-container/assets/waycompose-ui-test}/* "$out/usr/share/waycompose/ui-test/"
+    cat > "$out/usr/bin/waycompose-ui-test" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/ui-test/suite.py "$@"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-ui-test"
+
     cat > "$out/usr/share/waycompose/applications/waycompose-toggle-full-shell.desktop" <<'EOF'
     [Desktop Entry]
     Type=Application
@@ -1542,28 +1584,6 @@ let
     MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
     Terminal=false
     EOF
-
-    # Expose unmodified upstream xdg-desktop-portal Desktop and PermissionStore
-    # D-Bus activation files while omitting org.freedesktop.portal.Documents
-    # (which requires /dev/fuse).
-    services=/usr/share/waycompose/dbus-1/services
-    ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.portal.Desktop.service" \
-      "$out$services/org.freedesktop.portal.Desktop.service"
-    ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service" \
-      "$out$services/org.freedesktop.impl.portal.PermissionStore.service"
-
-    # Expose gvfs session D-Bus services except org.gtk.vfs.AfcVolumeMonitor.service
-    # (Apple Mobile Device AFC over usbmuxd is unavailable inside the Linux container
-    # and otherwise polls continuously at idle).
-    if [ -d "${guestApps.gvfs}/share/dbus-1/services" ]; then
-      for svc in "${guestApps.gvfs}/share/dbus-1/services"/*.service; do
-        base="$(basename "$svc")"
-        if [ "$base" = "org.gtk.vfs.AfcVolumeMonitor.service" ]; then
-          continue
-        fi
-        ln -s "$svc" "$out$services/$base"
-      done
-    fi
 
     # Portal backend selection for COSMIC (prefer xdg-desktop-portal-cosmic, fallback to gtk).
     if [ -f "${guestApps.xdg-desktop-portal-cosmic}/share/xdg-desktop-portal/cosmic-portals.conf" ]; then
@@ -1874,19 +1894,6 @@ let
       done
     done
 
-    # Upstream xdg-desktop-portal.service specifies Requisite=graphical-session.target,
-    # which fails D-Bus activation with result 'dependency' when cosmic-launcher queries
-    # org.freedesktop.portal.Desktop before/outside graphical-session.target, stalling
-    # cosmic-launcher for 25s. Drop Requisite= and PartOf=graphical-session.target so
-    # xdg-desktop-portal activates cleanly once cosmic-comp publishes WAYLAND_DISPLAY.
-    if [ -f "$out/usr/lib/systemd/user/xdg-desktop-portal.service" ]; then
-      sed -i '/^Requisite=graphical-session\.target$/d; /^PartOf=graphical-session\.target$/d' \
-        "$out/usr/lib/systemd/user/xdg-desktop-portal.service"
-    fi
-
-    # Mask gvfs-afc-volume-monitor (Apple AFC over usbmuxd is unused in the container).
-    ln -sf /dev/null "$out/etc/systemd/user/gvfs-afc-volume-monitor.service"
-
     # Standard dbus.socket + dbus.service user units (Nixpkgs dbus leaves these to NixOS).
     cat > "$out/usr/lib/systemd/user/dbus.socket" <<'EOF'
     [Unit]
@@ -2041,54 +2048,6 @@ let
     EOF
     done
 
-    # Standard upstream Linux gating: skip xdg-document-portal when /dev/fuse
-    # is absent so it does not stall/SIGKILL and trigger xdg-desktop-portal ABRT.
-    cat > "$out/etc/systemd/user/xdg-document-portal.service.d/10-fuse-condition.conf" <<'EOF'
-    [Unit]
-    ConditionPathExists=/dev/fuse
-    EOF
-
-    # Order xdg-desktop-portal and xdg-desktop-portal-cosmic after D-Bus and
-    # wait until cosmic-comp publishes its WAYLAND_DISPLAY socket (never unset
-    # or host wayland-0), capture portal logs, and bound stop timeouts.
-    cat > "$out/etc/systemd/user/xdg-desktop-portal.service.d/waycompose.conf" <<'EOF'
-    [Unit]
-    After=dbus.socket dbus.service waycompose-pulse-env.service org.freedesktop.impl.portal.desktop.cosmic.service
-    Wants=org.freedesktop.impl.portal.desktop.cosmic.service
-    Conflicts=shutdown.target
-    Before=shutdown.target
-
-    [Service]
-    StandardOutput=append:%t/hl-cosmic-xdg-portal.log
-    StandardError=append:%t/hl-cosmic-xdg-portal.log
-    Environment=XDG_CURRENT_DESKTOP=COSMIC
-    Environment=XDG_SESSION_TYPE=wayland
-    ExecStart=
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'for _ in $(${guestApps.coreutils}/bin/seq 1 500); do wd=$(${guestApps.systemd}/bin/systemctl --user show-environment 2>/dev/null | ${guestApps.gnused}/bin/sed -n "s/^WAYLAND_DISPLAY=//p" | ${guestApps.coreutils}/bin/head -n 1); case "$wd" in wayland-[0-9]*) [ -S "%t/$wd" ] && export WAYLAND_DISPLAY="$wd" && break ;; esac; if [ -S "%t/wayland-1" ]; then export WAYLAND_DISPLAY=wayland-1; break; elif [ -S "%t/wayland-0" ]; then export WAYLAND_DISPLAY=wayland-0; break; fi; /bin/sleep 0.02; done; exec ${guestApps.xdg-desktop-portal}/libexec/xdg-desktop-portal'
-    SuccessExitStatus=SIGTERM
-    Restart=on-failure
-    RestartSec=1s
-    TimeoutStopSec=2s
-    EOF
-
-    cat > "$out/etc/systemd/user/org.freedesktop.impl.portal.desktop.cosmic.service.d/waycompose.conf" <<'EOF'
-    [Unit]
-    After=dbus.socket dbus.service waycompose-pulse-env.service
-    Conflicts=shutdown.target
-    Before=shutdown.target
-
-    [Service]
-    StandardOutput=append:%t/hl-cosmic-portal.log
-    StandardError=append:%t/hl-cosmic-portal.log
-    Environment=XDG_CURRENT_DESKTOP=COSMIC
-    Environment=XDG_SESSION_TYPE=wayland
-    ExecStart=
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'for _ in $(${guestApps.coreutils}/bin/seq 1 500); do wd=$(${guestApps.systemd}/bin/systemctl --user show-environment 2>/dev/null | ${guestApps.gnused}/bin/sed -n "s/^WAYLAND_DISPLAY=//p" | ${guestApps.coreutils}/bin/head -n 1); case "$wd" in wayland-[0-9]*) [ -S "%t/$wd" ] && export WAYLAND_DISPLAY="$wd" && break ;; esac; if [ -S "%t/wayland-1" ]; then export WAYLAND_DISPLAY=wayland-1; break; elif [ -S "%t/wayland-0" ]; then export WAYLAND_DISPLAY=wayland-0; break; fi; /bin/sleep 0.02; done; exec ${guestApps.xdg-desktop-portal-cosmic}/libexec/xdg-desktop-portal-cosmic'
-    Restart=on-failure
-    RestartSec=1s
-    TimeoutStopSec=2s
-    EOF
-
     cat > "$out/usr/bin/wc-logind-session.mjs" <<'EOF'
     import Gio from 'gi://Gio';
     import GLib from 'gi://GLib';
@@ -2128,6 +2087,7 @@ let
     import GLibUnix from 'gi://GLibUnix';
 
     const readyPath = ARGV[0] || "";
+    const login1ReadyPath = ARGV[1] || "/run/dbus/.login1-ready";
 
     const MANAGER_XML = `
     <node>
@@ -2426,6 +2386,45 @@ let
     }
 
     const loop = new GLib.MainLoop(null, false);
+    let login1Marked = false;
+    function markLogin1Ready() {
+      if (login1Marked || !login1ReadyPath) return;
+      login1Marked = true;
+      try {
+        GLib.file_set_contents(login1ReadyPath, "ready\n");
+      } catch (_e) {}
+    }
+    bus.signal_subscribe(
+      "org.freedesktop.DBus",
+      "org.freedesktop.DBus",
+      "NameOwnerChanged",
+      "/org/freedesktop/DBus",
+      "org.freedesktop.login1",
+      Gio.DBusSignalFlags.NONE,
+      (_conn, _sender, _path, _iface, _signal, params) => {
+        try {
+          const newOwner = params.get_child_value(2).get_string()[0];
+          if (newOwner) markLogin1Ready();
+        } catch (_e) {}
+      },
+    );
+    bus.call(
+      "org.freedesktop.DBus",
+      "/org/freedesktop/DBus",
+      "org.freedesktop.DBus",
+      "NameHasOwner",
+      new GLib.Variant("(s)", ["org.freedesktop.login1"]),
+      new GLib.VariantType("(b)"),
+      Gio.DBusCallFlags.NONE,
+      2000,
+      null,
+      (conn, res) => {
+        try {
+          const out = conn.call_finish(res);
+          if (out.get_child_value(0).get_boolean()) markLogin1Ready();
+        } catch (_e) {}
+      },
+    );
     Gio.bus_own_name_on_connection(
       bus,
       "org.freedesktop.systemd1",
@@ -2453,7 +2452,6 @@ let
     DefaultEnvironment="SHELL=/bin/bash"
     DefaultEnvironment="LANG=en_US.UTF-8"
     DefaultEnvironment="LOCALE_ARCHIVE=${guestApps.glibcLocales}/lib/locale/locale-archive"
-    DefaultEnvironment="GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1"
     DefaultEnvironment="XDG_SEAT=seat0"
     DefaultEnvironment="XDG_VTNR=0"
     DefaultEnvironment="XDG_SESSION_CLASS=user"
@@ -2641,25 +2639,17 @@ let
             "$session_dropin_dir/10-waycompose-winit.conf" \
             "$session_dropin_dir/10-waycompose-drm.conf"
       if [[ "$kms_mode" == "0" ]]; then
-        # Upstream cosmic-comp's nested winit backend unconditionally re-pings
-        # its event + render sources on every loop turn (`src/backend/winit.rs`),
-        # so nested winit mode renders continuously; the default Virtual KMS
-        # launcher (`darwin-subsystem-linux-cosmic`, HL_COSMIC_KMS=1) is
-        # damage-driven and idles near 0% CPU.
         cat > "$session_dropin_dir/10-waycompose-winit.conf" <<'EOF'
       [Service]
       UnsetEnvironment=DISPLAY
       Environment=COSMIC_BACKEND=winit
       Environment=WINIT_UNIX_BACKEND=wayland
       Environment=WAYLAND_DISPLAY=/run/waycompose-host/wayland-0
-      Environment=allow_rgb10_configs=false
       EOF
       else
         cat > "$session_dropin_dir/10-waycompose-drm.conf" <<'EOF'
       [Service]
       UnsetEnvironment=WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND
-      Environment=COSMIC_DISABLE_DIRECT_SCANOUT=1
-      Environment=COSMIC_DISABLE_OVERLAY_SCANOUT=1
       EOF
       fi
 
@@ -2669,6 +2659,7 @@ let
             "$cosmic_root/run/waycompose-systemd1-ready" \
             "$cosmic_root/run/dbus/system_bus_socket" \
             "$cosmic_root/run/dbus/.hw-dbus-ready" \
+            "$cosmic_root/run/dbus/.login1-ready" \
             "$cosmic_root/run/cups/cups.sock" \
             "$cosmic_root/run/dictation-focus.sock" \
             "$cosmic_root/tmp/.X11-unix/X0" "$cosmic_root/tmp/.X0-lock" \
@@ -2792,7 +2783,7 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
-      for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; sleep 0.05; done
+      for _ in $(seq 1 250); do [[ -S "$mgr_sock" ]] && break; sleep 0.01; done
       [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager failed to open $mgr_sock" >&2; exit 1; }
 
       unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND LC_ALL
@@ -2802,15 +2793,8 @@ let
       esac
       export LANG="$cosmic_lang"
       export LOCALE_ARCHIVE="${guestApps.glibcLocales}/lib/locale/locale-archive"
-      export GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1
       export HL_CONTAINER_SOCKET="$mgr_sock"
       export WC_RFKILL_STATE_FILE="$cosmic_root/run/waycompose-rfkill.json"
-      if [[ "$kms_mode" == "1" ]]; then
-        export COSMIC_DISABLE_DIRECT_SCANOUT=1
-        export COSMIC_DISABLE_OVERLAY_SCANOUT=1
-      else
-        unset COSMIC_DISABLE_DIRECT_SCANOUT COSMIC_DISABLE_OVERLAY_SCANOUT
-      fi
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
       export CUPS_SERVER="/run/cups/cups.sock"
@@ -2848,10 +2832,127 @@ let
         --nofork --nopidfile \
         >"$cosmic_root/hl-cosmic-system-dbus.log" 2>&1 &
       sysdbus_pid=$!
-      for _ in $(seq 1 100); do
+
+      # Launch wc-macos-hw-dbus in parallel with dbus-daemon/systemd-logind
+      # (with cached codesign verification via `.WaycomposeHardwareHelper.verified`).
+      hw_log="$cosmic_root/hl-cosmic-hw-dbus.log"
+      : > "$hw_log"
+      (
+        trap - EXIT INT TERM
+        hw_dbus_env=(
+          "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
+          "WC_RFKILL_STATE_FILE=$cosmic_root/run/waycompose-rfkill.json"
+        )
+        hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
+        if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
+          hw_helper_dir="$HOME/Library/Application Support/Waycompose"
+          hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
+          hw_helper_bin="$hw_helper_app/Contents/MacOS/wc-macos-hw-helper"
+          hw_helper_plist="$hw_helper_app/Contents/Info.plist"
+          hw_helper_pem="$hw_helper_dir/signing.pem"
+          hw_helper_rev="hw-helper-v4"
+          hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
+          hw_helper_verified_file="$hw_helper_dir/.WaycomposeHardwareHelper.verified"
+          mkdir -p "$hw_helper_dir"
+          if [[ ! -s "$hw_helper_pem" ]]; then
+            hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
+            chmod 700 "$hw_helper_tmp_dir"
+            cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
+      [req]
+      distinguished_name = dn
+      x509_extensions = v3_codesign
+      prompt = no
+
+      [dn]
+      CN = Waycompose Local Code Signing
+
+      [v3_codesign]
+      basicConstraints = critical,CA:false
+      keyUsage = critical,digitalSignature
+      extendedKeyUsage = critical,codeSigning
+      OPENSSL_EOF
+            if /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -days 36500 \
+              -config "$hw_helper_tmp_dir/openssl.cnf" -extensions v3_codesign \
+              -keyout "$hw_helper_tmp_dir/key.pem" -out "$hw_helper_tmp_dir/cert.pem" >/dev/null 2>&1; then
+              (
+                umask 077
+                cat "$hw_helper_tmp_dir/key.pem" "$hw_helper_tmp_dir/cert.pem" > "$hw_helper_tmp_dir/signing.pem"
+                chmod 600 "$hw_helper_tmp_dir/signing.pem"
+                mv -f "$hw_helper_tmp_dir/signing.pem" "$hw_helper_pem"
+              )
+            else
+              echo "darwin-subsystem-linux-cosmic: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
+            fi
+            rm -rf "$hw_helper_tmp_dir"
+          fi
+          hw_helper_needs_install=0
+          if [[ ! -x "$hw_helper_bin" ]]; then
+            hw_helper_needs_install=1
+          elif [[ "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
+            hw_helper_needs_install=1
+          else
+            hw_helper_mtime="$(stat -f '%m:%z' "$hw_helper_bin" "$hw_helper_plist" 2>/dev/null | tr '\n' ':' || echo 0)"
+            hw_helper_stamp="''${hw_helper_rev}:''${hw_helper_mtime}"
+            if [[ "$(cat "$hw_helper_verified_file" 2>/dev/null || true)" != "$hw_helper_stamp" ]]; then
+              if ! grep -q 'NSCameraUsageDescription' "$hw_helper_plist" 2>/dev/null; then
+                hw_helper_needs_install=1
+              else
+                hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+                if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+                  hw_helper_needs_install=1
+                else
+                  printf '%s\n' "$hw_helper_stamp" > "$hw_helper_verified_file"
+                fi
+              fi
+            fi
+          fi
+          if [[ "$hw_helper_needs_install" == "1" ]]; then
+            if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
+              chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+              find "$hw_helper_app" -depth -delete
+            fi
+            cp -R "$hw_helper_src" "$hw_helper_app"
+            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+            if [[ -s "$hw_helper_pem" ]]; then
+              ${native.rcodesign}/bin/rcodesign sign --timestamp-url none --pem-file "$hw_helper_pem" "$hw_helper_app"
+              hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+              if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+                echo "darwin-subsystem-linux-cosmic: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
+              else
+                printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+                hw_helper_mtime="$(stat -f '%m:%z' "$hw_helper_bin" "$hw_helper_plist" 2>/dev/null | tr '\n' ':' || echo 0)"
+                printf '%s\n' "''${hw_helper_rev}:''${hw_helper_mtime}" > "$hw_helper_verified_file"
+              fi
+            else
+              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+            fi
+          fi
+          hw_dbus_env+=(
+            "WC_HW_HELPER_APP=$hw_helper_app"
+            "WC_HW_HELPER_SOCKET=$cosmic_root/run/hw-sidecar.sock"
+          )
+        fi
+        for _ in $(seq 1 1000); do
+          [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] && break
+          kill -0 "$sysdbus_pid" 2>/dev/null || exit 1
+          sleep 0.005
+        done
+        [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] || exit 1
+        exec env "''${hw_dbus_env[@]}" \
+          ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$cosmic_root/run/dbus/system_bus_socket" \
+          --cups-socket "$cosmic_root/run/cups/cups.sock" \
+          --dictation-endpoint "$cosmic_runtime/dictation-api" \
+          --dictation-session-bus "$cosmic_runtime/bus" \
+          --dictation-focus-socket "$cosmic_root/run/dictation-focus.sock" \
+          --no-login1
+      ) >"$hw_log" 2>&1 &
+      hw_dbus_pid=$!
+
+      for _ in $(seq 1 1000); do
         [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] && break
         kill -0 "$sysdbus_pid" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
       [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] || {
         echo "darwin-subsystem-linux-cosmic: system dbus-daemon did not create /run/dbus/system_bus_socket" >&2
@@ -2861,34 +2962,28 @@ let
       # 2b. Lightweight org.freedesktop.systemd1 system-bus responder so
       #     unmodified systemd-logind's StartUnit / StartTransientUnit calls
       #     succeed cleanly without a PID 1 systemd.
-      rm -f "$cosmic_root/run/waycompose-systemd1-ready"
+      rm -f "$cosmic_root/run/waycompose-systemd1-ready" "$cosmic_root/run/dbus/.login1-ready"
       HL_VIRTUAL_ROOT=1 \
         WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
         WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
         ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
-        /run/waycompose-systemd1-ready \
+        /run/waycompose-systemd1-ready /run/dbus/.login1-ready \
         >"$cosmic_root/hl-cosmic-systemd1.log" 2>&1 &
       systemd1_pid=$!
-      for _ in $(seq 1 80); do
+      for _ in $(seq 1 800); do
         [[ -f "$cosmic_root/run/waycompose-systemd1-ready" ]] && break
         kill -0 "$systemd1_pid" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
 
       # 3. Container root system daemons COSMIC talks to on the system bus.
-      #    Start systemd-logind BEFORE wc-macos-hw-dbus --no-login1 so
-      #    Login1InhibitMirror attaches cleanly without failed activation.
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
         ${guestApps.systemd}/lib/systemd/systemd-logind \
         >"$cosmic_root/hl-cosmic-logind.log" 2>&1 &
       logind_pid=$!
 
-      # Scope XDG_DATA_DIRS to /usr/share so accounts-daemon only watches
-      # /usr/share/accountsservice/interfaces via inotify instead of falling
-      # back to GPollFileMonitor across dozens of Nix store data dirs.
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.coreutils}/bin/env XDG_DATA_DIRS=/usr/share \
         ${guestApps.accountsservice}/libexec/accounts-daemon \
         >"$cosmic_root/hl-cosmic-accounts.log" 2>&1 &
       accounts_pid=$!
@@ -2903,14 +2998,12 @@ let
         >"$cosmic_root/hl-cosmic-polkit.log" 2>&1 &
       polkit_pid=$!
 
-      for _ in $(seq 1 80); do
-        if HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-            ${guestApps.systemd}/bin/busctl --system status org.freedesktop.login1 \
-            >/dev/null 2>&1; then
-          break
-        fi
+      # Pure-bash poll on /run/dbus/.login1-ready written by wc-systemd1-shim
+      # (zero hl VM / busctl forks).
+      for _ in $(seq 1 800); do
+        [[ -f "$cosmic_root/run/dbus/.login1-ready" ]] && break
         kill -0 "$logind_pid" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
 
       # 3b. Register an active login1.Session on seat0 (desktop="cosmic") in DRM/KMS
@@ -2921,10 +3014,10 @@ let
           "$uid" /run/waycompose-session-id \
           >"$cosmic_root/hl-cosmic-session-leader.log" 2>&1 &
         session_leader_pid=$!
-        for _ in $(seq 1 100); do
+        for _ in $(seq 1 800); do
           [[ -s "$cosmic_root/run/waycompose-session-id" ]] && break
           kill -0 "$session_leader_pid" 2>/dev/null || break
-          sleep 0.05
+          sleep 0.005
         done
         if [[ -s "$cosmic_root/run/waycompose-session-id" ]]; then
           export XDG_SESSION_ID="$(tr -d '\r\n' < "$cosmic_root/run/waycompose-session-id")"
@@ -2937,110 +3030,6 @@ let
       Environment=XDG_VTNR=0
       EOF
         fi
-      fi
-
-      # Sync the lightweight TCC sidecar .app into a stable Application Support
-      # path on macOS and sign it with a persistent per-user local certificate
-      # (`signing.pem`) so designated requirements use `certificate root`/`certificate leaf`
-      # instead of ad-hoc `cdhash`, preserving TCC grants permanently across updates.
-      hw_dbus_env=(
-        "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
-        "WC_RFKILL_STATE_FILE=$cosmic_root/run/waycompose-rfkill.json"
-      )
-      hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
-      if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
-        hw_helper_dir="$HOME/Library/Application Support/Waycompose"
-        hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
-        hw_helper_pem="$hw_helper_dir/signing.pem"
-        hw_helper_rev="hw-helper-v4"
-        hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
-        mkdir -p "$hw_helper_dir"
-        if [[ ! -s "$hw_helper_pem" ]]; then
-          hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
-          chmod 700 "$hw_helper_tmp_dir"
-          cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
-      [req]
-      distinguished_name = dn
-      x509_extensions = v3_codesign
-      prompt = no
-
-      [dn]
-      CN = Waycompose Local Code Signing
-
-      [v3_codesign]
-      basicConstraints = critical,CA:false
-      keyUsage = critical,digitalSignature
-      extendedKeyUsage = critical,codeSigning
-      OPENSSL_EOF
-          if /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -days 36500 \
-            -config "$hw_helper_tmp_dir/openssl.cnf" -extensions v3_codesign \
-            -keyout "$hw_helper_tmp_dir/key.pem" -out "$hw_helper_tmp_dir/cert.pem" >/dev/null 2>&1; then
-            (
-              umask 077
-              cat "$hw_helper_tmp_dir/key.pem" "$hw_helper_tmp_dir/cert.pem" > "$hw_helper_tmp_dir/signing.pem"
-              chmod 600 "$hw_helper_tmp_dir/signing.pem"
-              mv -f "$hw_helper_tmp_dir/signing.pem" "$hw_helper_pem"
-            )
-          else
-            echo "darwin-subsystem-linux-cosmic: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
-          fi
-          rm -rf "$hw_helper_tmp_dir"
-        fi
-        hw_helper_needs_install=0
-        if [[ ! -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" ]]; then
-          hw_helper_needs_install=1
-        elif [[ "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
-          hw_helper_needs_install=1
-        elif ! grep -q 'NSCameraUsageDescription' "$hw_helper_app/Contents/Info.plist" 2>/dev/null; then
-          hw_helper_needs_install=1
-        else
-          hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
-          if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
-            hw_helper_needs_install=1
-          fi
-        fi
-        if [[ "$hw_helper_needs_install" == "1" ]]; then
-          if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
-            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-            find "$hw_helper_app" -depth -delete
-          fi
-          cp -R "$hw_helper_src" "$hw_helper_app"
-          chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-          if [[ -s "$hw_helper_pem" ]]; then
-            ${native.rcodesign}/bin/rcodesign sign --timestamp-url none --pem-file "$hw_helper_pem" "$hw_helper_app"
-            hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
-            if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
-              echo "darwin-subsystem-linux-cosmic: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
-            else
-              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
-            fi
-          else
-            printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
-          fi
-        fi
-        hw_dbus_env+=(
-          "WC_HW_HELPER_APP=$hw_helper_app"
-          "WC_HW_HELPER_SOCKET=$cosmic_root/run/hw-sidecar.sock"
-        )
-      fi
-      hw_log="$cosmic_root/hl-cosmic-hw-dbus.log"
-      : > "$hw_log"
-      env "''${hw_dbus_env[@]}" \
-        ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$cosmic_root/run/dbus/system_bus_socket" \
-        --cups-socket "$cosmic_root/run/cups/cups.sock" \
-        --dictation-endpoint "$cosmic_runtime/dictation-api" \
-        --dictation-session-bus "$cosmic_runtime/bus" \
-        --dictation-focus-socket "$cosmic_root/run/dictation-focus.sock" \
-        --no-login1 >"$hw_log" 2>&1 &
-      hw_dbus_pid=$!
-      for _ in $(seq 1 100); do
-        grep -qx ready "$hw_log" && break
-        kill -0 "$hw_dbus_pid" 2>/dev/null || break
-        sleep 0.05
-      done
-      if ! grep -qx ready "$hw_log"; then
-        echo "darwin-subsystem-linux-cosmic: hardware bridge unavailable, see $hw_log" >&2
       fi
 
       # 4. User session: unmodified systemd --user (PID > 1, since system
@@ -3062,7 +3051,6 @@ let
         "LOGNAME=$user"
         "LANG=$cosmic_lang"
         "LOCALE_ARCHIVE=${guestApps.glibcLocales}/lib/locale/locale-archive"
-        "GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1"
         "GST_PLUGIN_SYSTEM_PATH_1_0=${cosmicGstPluginPath}"
         "XDG_CURRENT_DESKTOP=COSMIC"
         "XDG_SESSION_DESKTOP=COSMIC"
@@ -3087,12 +3075,6 @@ let
         systemd_env_args+=(
           "PIPEWIRE_RUNTIME_DIR=/run/user/$uid"
           "PIPEWIRE_REMOTE=pipewire-0"
-        )
-      fi
-      if [[ "$kms_mode" == "1" ]]; then
-        systemd_env_args+=(
-          "COSMIC_DISABLE_DIRECT_SCANOUT=1"
-          "COSMIC_DISABLE_OVERLAY_SCANOUT=1"
         )
       fi
       systemd_unset_args=(-u LC_ALL)
@@ -3120,10 +3102,10 @@ let
       systemd_pid=$!
       set +m
 
-      for _ in $(seq 1 150); do
+      for _ in $(seq 1 1500); do
         [[ -S "$cosmic_runtime/bus" ]] && break
         kill -0 "$systemd_pid" 2>/dev/null || break
-        sleep 0.1
+        sleep 0.01
       done
       [[ -S "$cosmic_runtime/bus" ]] || {
         echo "darwin-subsystem-linux-cosmic: systemd --user did not open session D-Bus at $cosmic_runtime/bus" >&2
@@ -3131,7 +3113,7 @@ let
       }
 
       # Propagate PulseAudio (macOS CoreAudio devices), COSMIC desktop identity,
-      # and KMS seat variables into systemd --user and D-Bus activation environments.
+      # and KMS seat variables into systemd --user and D-Bus activation environments in ONE hl call.
       set_env_args=(
         "''${systemd_env_args[@]}"
       )
@@ -3142,32 +3124,23 @@ let
           "XDG_VTNR=0"
         )
       fi
-      for _ in $(seq 1 40); do
-        if ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-            ${guestApps.systemd}/bin/systemctl --user set-environment \
-              "''${set_env_args[@]}" \
-            >/dev/null 2>&1; then
-          break
-        fi
-        kill -0 "$systemd_pid" 2>/dev/null || break
-        sleep 0.05
-      done
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL \
-        >/dev/null 2>&1 || true
-      if [[ "$kms_mode" == "0" ]]; then
-        ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-          ${guestApps.systemd}/bin/systemctl --user unset-environment \
-            WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND \
-          >/dev/null 2>&1 || true
-      fi
-      ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.systemd}/bin/systemctl --user import-environment TZ \
-        >/dev/null 2>&1 || true
-      ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
-          "''${set_env_args[@]}" TZ \
-        >/dev/null 2>&1 || true
+        ${guestApps.bashInteractive}/bin/bash -c '
+          kms_flag="$1"; shift
+          for _ in $(${guestApps.coreutils}/bin/seq 1 40); do
+            if ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1; then
+              break
+            fi
+            ${guestApps.coreutils}/bin/sleep 0.02
+          done
+          if [ "$kms_flag" = "0" ]; then
+            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 || true
+          else
+            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL >/dev/null 2>&1 || true
+          fi
+          ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
+        ' -- "$kms_mode" "''${set_env_args[@]}" || true
 
       if [[ "$kms_mode" == "1" ]]; then
         echo "Starting System76 COSMIC 1.9.0 session (native Virtual KMS + systemd-logind seat0)..." >&2
@@ -3209,15 +3182,11 @@ let
               sync_vars=("WAYLAND_DISPLAY=$wl_name")
               [[ -S "$cosmic_root/tmp/.X11-unix/X0" ]] && sync_vars+=("DISPLAY=:0")
               ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-                ${guestApps.systemd}/bin/systemctl --user unset-environment \
-                  COSMIC_BACKEND WINIT_UNIX_BACKEND \
-                >/dev/null 2>&1 || true
-              ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-                ${guestApps.systemd}/bin/systemctl --user set-environment "''${sync_vars[@]}" \
-                >/dev/null 2>&1 || true
-              ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${sync_vars[@]}" \
-                >/dev/null 2>&1 || true
+                ${guestApps.bashInteractive}/bin/bash -c '
+                  ${guestApps.systemd}/bin/systemctl --user unset-environment COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 || true
+                  ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1 || true
+                  ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" >/dev/null 2>&1 || true
+                ' -- "''${sync_vars[@]}" || true
             fi
             bridge_extra_args=()
             if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
@@ -3267,21 +3236,8 @@ let
     chmod +x "$out/bin/darwin-subsystem-linux-cosmic"
     cat > "$out/bin/darwin-subsystem-linux-cosmic-wayland" <<EOF
     #!${native.bashNonInteractive}/bin/bash
-    # Upstream cosmic-comp 1.9.0 has no native Wayland backend—only KMS, X11,
-    # and Smithay's debug winit backend (which hardcodes title "Smithay" ->
-    # owner "Waycompose", Transform::Flipped180, Scale 100% on Retina, and an
-    # unconditional PingSource render loop burning 4-13% idle CPU).
-    # Present COSMIC on the host Wayland compositor (wayland-0) via Virtual KMS
-    # (KmsPresenter: app_id="org.waycompose.cosmic" -> COSMIC.app, Transform
-    # normal, 200% HiDPI scale, ~0% idle CPU). Set HL_COSMIC_WINIT=1 to force
-    # upstream cosmic-comp's raw winit debug backend.
-    if [[ "''${HL_COSMIC_WINIT:-0}" == "1" ]]; then
-      export HL_COSMIC_KMS=0
-      export COSMIC_BACKEND=winit
-    else
-      export HL_COSMIC_KMS="''${HL_COSMIC_KMS:-1}"
-      unset COSMIC_BACKEND
-    fi
+    export HL_COSMIC_KMS=0
+    export COSMIC_BACKEND=winit
     exec "$out/bin/darwin-subsystem-linux-cosmic" "\$@"
     EOF
     chmod +x "$out/bin/darwin-subsystem-linux-cosmic-wayland"
@@ -3496,7 +3452,6 @@ let
       export HOME="$T/home" HL_CONTAINER_SOCKET="$mgr_sock" HL_COSMIC_KMS=1 HL_TIMEOUT=230
       export LANG="en_US.UTF-8"
       export LOCALE_ARCHIVE="${guestApps.glibcLocales}/lib/locale/locale-archive"
-      export GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
       export CUPS_SERVER="/run/cups/cups.sock"
@@ -3515,10 +3470,10 @@ let
       for _ in $(seq 1 100); do [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]] && break; kill -0 "$sysdbus" 2>/dev/null || break; sleep 0.05; done
       [[ -S "$cosmic_root/run/dbus/system_bus_socket" ]]
 
-      rm -f "$cosmic_root/run/waycompose-systemd1-ready" "$cosmic_root/run/waycompose-session-id"
+      rm -f "$cosmic_root/run/waycompose-systemd1-ready" "$cosmic_root/run/waycompose-session-id" "$cosmic_root/run/dbus/.login1-ready"
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
-        /run/waycompose-systemd1-ready >"$T/systemd1.log" 2>&1 & systemd1=$!
+        /run/waycompose-systemd1-ready /run/dbus/.login1-ready >"$T/systemd1.log" 2>&1 & systemd1=$!
       for _ in $(seq 1 80); do
         [[ -f "$cosmic_root/run/waycompose-systemd1-ready" ]] && break
         kill -0 "$systemd1" 2>/dev/null || break
@@ -3541,20 +3496,16 @@ let
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.systemd}/lib/systemd/systemd-logind >"$T/logind.log" 2>&1 & logind=$!
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
-        ${guestApps.coreutils}/bin/env XDG_DATA_DIRS=/usr/share \
         ${guestApps.accountsservice}/libexec/accounts-daemon >"$T/accounts.log" 2>&1 & accounts=$!
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.upower}/libexec/upowerd >"$T/upower.log" 2>&1 & upower=$!
       HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.polkit.out}/lib/polkit-1/polkitd --no-debug >"$T/polkit.log" 2>&1 & polkit=$!
 
-      for _ in $(seq 1 80); do
-        if HL_TIMEOUT=10 HL_VIRTUAL_ROOT=1 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
-            ${guestApps.systemd}/bin/busctl --system status org.freedesktop.login1 >/dev/null 2>&1; then
-          break
-        fi
+      for _ in $(seq 1 800); do
+        [[ -f "$cosmic_root/run/dbus/.login1-ready" ]] && break
         kill -0 "$logind" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
 
       # Reuse already-installed Application Support TCC sidecar .app if present.
@@ -3616,8 +3567,6 @@ let
       cat > "$cosmic_runtime/systemd/user/waycompose-cosmic-session.service.d/10-waycompose-drm.conf" <<'EOF'
       [Service]
       UnsetEnvironment=WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND
-      Environment=COSMIC_DISABLE_DIRECT_SCANOUT=1
-      Environment=COSMIC_DISABLE_OVERLAY_SCANOUT=1
       EOF
 
       guest_mgr_sock="/run/waycompose-host/wc-hl-cosmic.mgr.sock"
@@ -3627,13 +3576,10 @@ let
           -u LC_ALL \
           LANG="en_US.UTF-8" \
           LOCALE_ARCHIVE="${guestApps.glibcLocales}/lib/locale/locale-archive" \
-          GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1 \
           HL_CONTAINER_SOCKET="$guest_mgr_sock" \
           XDG_SESSION_ID="$XDG_SESSION_ID" \
           XDG_SEAT=seat0 \
           XDG_VTNR=0 \
-          COSMIC_DISABLE_DIRECT_SCANOUT=1 \
-          COSMIC_DISABLE_OVERLAY_SCANOUT=1 \
         ${guestApps.systemd}/lib/systemd/systemd --user --log-level=info --log-target=console \
         >"$T/systemd-user.log" 2>&1 & systemd_u=$!
       set +m
@@ -3645,7 +3591,6 @@ let
             ${guestApps.systemd}/bin/systemctl --user set-environment \
               "LANG=en_US.UTF-8" \
               "LOCALE_ARCHIVE=${guestApps.glibcLocales}/lib/locale/locale-archive" \
-              "GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1" \
               "HL_CONTAINER_SOCKET=$guest_mgr_sock" \
               "XDG_SESSION_ID=$XDG_SESSION_ID" \
               "XDG_SEAT=seat0" \

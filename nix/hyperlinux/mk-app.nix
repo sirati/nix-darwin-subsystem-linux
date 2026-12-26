@@ -149,17 +149,22 @@ let
       export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=waycompose
       export GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1
       export EGL_PLATFORM=wayland
-      export MOZ_GTK_TITLEBAR_DECORATION="''${MOZ_GTK_TITLEBAR_DECORATION:-client}"
-      fold_buttons="''${WC_MAC_FOLD_BUTTONS:-}"
+      # Default to standard Wayland SSD handled by wc-compositor with zero
+      # mutation of XDG_CONFIG_HOME or user Firefox profiles. Folded macOS
+      # traffic-light tabs are strictly opt-in via WC_MAC_FOLD_BUTTONS=1.
+      fold_buttons="''${WC_MAC_FOLD_BUTTONS:-0}"
       fold_buttons="''${fold_buttons#"''${fold_buttons%%[![:space:]]*}"}"
       fold_buttons="''${fold_buttons%"''${fold_buttons##*[![:space:]]}"}"
       fold_buttons="''${fold_buttons,,}"
-      mac_tabs_active=1
+      mac_tabs_active=0
       case "$fold_buttons" in
-        off|0|false|no) mac_tabs_active=0 ;;
+        on|1|true|yes) mac_tabs_active=1 ;;
       esac
-      if [[ "$MOZ_GTK_TITLEBAR_DECORATION" == "none" ]]; then
+      if [[ "''${MOZ_GTK_TITLEBAR_DECORATION:-}" == "none" ]]; then
         mac_tabs_active=0
+      fi
+      if [[ "$mac_tabs_active" == "1" ]]; then
+        export MOZ_GTK_TITLEBAR_DECORATION="''${MOZ_GTK_TITLEBAR_DECORATION:-client}"
       fi
       real_xdg_config="''${XDG_CONFIG_HOME:-$HOME/.config}"
       guest_real_xdg_config="$real_xdg_config"
@@ -389,7 +394,7 @@ let
       if [[ -S "$session/pulse/native" ]]; then
         has_pulse=1
       fi
-      if [[ "$is_firefox" == "1" ]]; then
+      if [[ "$is_firefox" == "1" && "$mac_tabs_active" == "1" ]]; then
         ff_profiles=()
         prev_is_profile=0
         for arg in "$@"; do

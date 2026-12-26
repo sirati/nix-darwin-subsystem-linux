@@ -371,6 +371,9 @@ fn test_defensive_bad_guest_pointers_return_efault() {
     };
 
     let ram_end = mem.ram_size();
+    // Ensure the last byte of RAM is non-NUL so a C-string read at `ram_end - 1`
+    // genuinely straddles the end of guest RAM instead of terminating as `""`.
+    mem.write_bytes(ram_end - 1, b"A").unwrap();
     let bad_ptrs: [u64; 8] = [
         0,                            // NULL
         0x1000,                       // supervisor GDT
@@ -637,6 +640,7 @@ fn test_jailed_fs_symlink_escape_and_dotdot_race_stress() {
         open_fds: Vec::new(),
         maps_text: String::new(),
         vm_size_kb: 0,
+        ..ProcSnapshot::default()
     };
 
     let adversarial_paths = [

@@ -1693,7 +1693,10 @@ impl PresenterState {
         let new_mode = self.desired_physical_mode();
         if new_mode == self.current_mode {
             self.pending_resize = None;
-        } else if self.config.resize_debounce.is_zero() {
+        } else if self.config.resize_debounce.is_zero() || !self.configured {
+            // Apply the initial startup configure (before xdg_surface is
+            // configured) immediately with 0ms debounce; keep the 100ms
+            // debounce exclusively for subsequent interactive drag resizes.
             self.pending_resize = None;
             self.apply_resize_mode(new_mode);
         } else {
@@ -7146,6 +7149,123 @@ mod tests {
         });
         let (mode2, _, _) = query_connector_mode_and_mm(&drm, fh);
         assert_eq!((mode2.hdisplay, mode2.vdisplay), (2880, 1800));
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn kms_presenter_initial_toplevel_configure_applies_immediately_without_debounce() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                initial_width: 1280,
+                initial_height: 800,
+                // Large debounce so accidental debouncing of the initial
+                // configure fails immediately.
+                resize_debounce: Duration::from_millis(300),
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        // Perform registry handshake manually so the very first
+        // xdg_toplevel.configure carries a non-default startup size (1600x900).
+        let (obj1, op1, body1, _) = server.recv_msg(Duration::from_secs(2));
+        assert_eq!((obj1, op1), (WL_DISPLAY, REQ_DISPLAY_GET_REGISTRY));
+        let registry_id = u32::from_ne_bytes(body1[0..4].try_into().unwrap());
+        let (obj2, op2, body2, _) = server.recv_msg(Duration::from_secs(2));
+        assert_eq!((obj2, op2), (WL_DISPLAY, REQ_DISPLAY_SYNC));
+        let sync_id = u32::from_ne_bytes(body2[0..4].try_into().unwrap());
+
+        let mut globals_burst = Vec::new();
+        for (name, iface, ver) in [
+            (1u32, "wl_compositor", 4u32),
+            (2, "wl_shm", 1),
+            (3, "xdg_wm_base", 2),
+        ] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&name.to_ne_bytes());
+            wl_push_string(&mut body, iface);
+            body.extend_from_slice(&ver.to_ne_bytes());
+            globals_burst.extend_from_slice(&wl_finish(registry_id, EVT_REGISTRY_GLOBAL, &body));
+        }
+        globals_burst.extend_from_slice(&wl_msg(sync_id, EVT_CALLBACK_DONE, &[0]));
+        server.send(&globals_burst);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (obj, op, _, _) = server.recv_msg(rem);
+            if Some(obj) == server.surface_id && op == REQ_SURFACE_COMMIT {
+                break;
+            }
+        }
+
+        let toplevel_id = server.toplevel_id.expect("xdg_toplevel created");
+        let xdg_surface_id = server.xdg_surface_id.expect("xdg_surface created");
+
+        let t0 = Instant::now();
+        let mut init_cfg = Vec::new();
+        init_cfg.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1600, 900, 0]));
+        init_cfg.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[42]));
+        server.send(&init_cfg);
+
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 42
+        });
+
+        // Initial configure must apply immediately (0ms debounce, well under 300ms).
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 100).unwrap(), 1);
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "initial EVT_TOPLEVEL_CONFIGURE should apply immediately without 300ms debounce"
+        );
+        let mut ubuf = [0u8; 2048];
+        // SAFETY: Valid writable buffer.
+        let _ = unsafe { libc::recv(udev_fd.as_raw_fd(), ubuf.as_mut_ptr().cast(), ubuf.len(), 0) };
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 72).unwrap();
+        let (mode, _, _) = query_connector_mode_and_mm(&drm, fh);
+        assert_eq!((mode.hdisplay, mode.vdisplay), (1600, 900));
+
+        // Subsequent interactive resize MUST still be debounced by 300ms.
+        let mut drag = Vec::new();
+        drag.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1700, 950, 0]));
+        drag.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[43]));
+        server.send(&drag);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 43
+        });
+
+        let mut pfd2 = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(
+            wc_unix_ipc::poll_fds(&mut pfd2, 80).unwrap(),
+            0,
+            "post-startup drag resize must still be debounced"
+        );
+        assert_eq!(
+            wc_unix_ipc::poll_fds(&mut pfd2, 400).unwrap(),
+            1,
+            "post-startup drag resize must apply once debounce expires"
+        );
+        let (mode2, _, _) = query_connector_mode_and_mm(&drm, fh);
+        assert_eq!((mode2.hdisplay, mode2.vdisplay), (1700, 950));
 
         presenter.stop();
     }

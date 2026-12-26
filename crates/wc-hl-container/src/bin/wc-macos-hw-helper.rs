@@ -26,8 +26,9 @@ use wc_hl_container::hw_sidecar::AxStreamEvent;
 use wc_hl_container::hw_sidecar::{
     self, AxStatusInfo, AxWindowInfo, CaptureSessionInfo, CaptureShmRing, CaptureStartError,
     CaptureStreamEvent, FrontmostAppInfo, GlassBackdropUpdate, HW_HELPER_SOCKET_ENV, MenuNode,
-    RunningAppInfo, SidecarProvider, TccPermissionState, TccPermissionsStatus, VirtualDisplayInfo,
-    is_valid_tcc_permission,
+    RunningAppInfo, SidecarProvider, TccPermissionState, TccPermissionsStatus,
+    VirtualDisplayConfig, VirtualDisplayInfo, VirtualDisplayInputKind, VirtualDisplayInputRequest,
+    VirtualDisplayScreenshotResult, is_valid_tcc_permission,
 };
 use wc_hl_container::hw_wifi as nm;
 
@@ -3752,19 +3753,15 @@ mod macos_virtual_display {
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{msg_send, sel};
-    use objc2_foundation::{NSSize, NSString};
+    use block2::RcBlock;
+    use objc2_foundation::{NSSize, NSString, NSURL};
     use std::ffi::c_void;
-    use std::ptr::null;
+    use std::ptr::{null, null_mut};
     use std::time::Duration;
 
     const STAGE_LOGICAL_W: u32 = 1920;
     const STAGE_LOGICAL_H: u32 = 1200;
-    const STAGE_PHYSICAL_W: u32 = 3840;
-    const STAGE_PHYSICAL_H: u32 = 2400;
     const STAGE_REFRESH_HZ: f64 = 60.0;
-    // Physical dimensions (~220 DPI at 3840x2400) so macOS preserves crisp 2x Retina scaling.
-    const STAGE_MM_W: f64 = 443.3;
-    const STAGE_MM_H: f64 = 277.1;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -3787,6 +3784,11 @@ mod macos_virtual_display {
         size: CGSize,
     }
 
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGDisplayBounds(display: u32) -> CGRect;
@@ -3794,6 +3796,39 @@ mod macos_virtual_display {
         fn CGDisplayModeGetWidth(mode: *mut c_void) -> usize;
         fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
         fn CGDisplayModeRelease(mode: *mut c_void);
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGImageRetain(image: *mut c_void) -> *mut c_void;
+        fn CGImageRelease(image: *mut c_void);
+        fn CGEventCreateMouseEvent(
+            source: *mut c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *mut c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageDestinationCreateWithURL(
+            url: *const c_void,
+            r#type: *const c_void,
+            count: usize,
+            options: *const c_void,
+        ) -> *mut c_void;
+        fn CGImageDestinationAddImage(
+            idst: *mut c_void,
+            image: *const c_void,
+            properties: *const c_void,
+        );
+        fn CGImageDestinationFinalize(idst: *mut c_void) -> bool;
     }
 
     unsafe extern "C" {
@@ -3865,7 +3900,32 @@ mod macos_virtual_display {
                 // Display vanished unexpectedly; drop and recreate below.
                 *guard = None;
             }
-            let created = create_stage()?;
+            let created = create_stage_with_size(STAGE_LOGICAL_W, STAGE_LOGICAL_H, 2.0)?;
+            let info = created.info;
+            *guard = Some(created);
+            Some(info)
+        }
+
+        pub fn ensure_custom(&self, cfg: VirtualDisplayConfig) -> Option<VirtualDisplayInfo> {
+            if virtual_display_disabled_by_env() {
+                return None;
+            }
+            let Ok(mut guard) = self.active.lock() else {
+                return None;
+            };
+            if let Some(existing) = guard.as_mut() {
+                if let Some(live) = query_display_info(existing.info.display_id) {
+                    let same_w = (live.w - f64::from(cfg.width)).abs() <= 1.0;
+                    let same_h = (live.h - f64::from(cfg.height)).abs() <= 1.0;
+                    let same_scale = (live.scale - cfg.scale).abs() <= 0.25;
+                    if same_w && same_h && same_scale {
+                        existing.info = live;
+                        return Some(live);
+                    }
+                }
+                *guard = None;
+            }
+            let created = create_stage_with_size(cfg.width, cfg.height, cfg.scale)?;
             let info = created.info;
             *guard = Some(created);
             Some(info)
@@ -3878,6 +3938,28 @@ mod macos_virtual_display {
         pub fn release(&self) {
             let dropped = self.active.lock().ok().and_then(|mut g| g.take());
             drop(dropped);
+        }
+
+        pub fn screenshot(
+            &self,
+            display_id: Option<u32>,
+            path: &Path,
+        ) -> Result<VirtualDisplayScreenshotResult, String> {
+            let target_id = display_id
+                .filter(|&id| id > 0)
+                .or_else(|| self.current_info().map(|v| v.display_id))
+                .ok_or_else(|| {
+                    "no active virtual display and no display_id specified".to_string()
+                })?;
+            capture_display_png_sck(target_id, path)
+        }
+
+        pub fn send_input(&self, req: &VirtualDisplayInputRequest) -> Result<(), String> {
+            let stage = req
+                .display_id
+                .and_then(query_display_info)
+                .or_else(|| self.current_info());
+            post_synthetic_input(req, stage)
         }
     }
 
@@ -3926,7 +4008,26 @@ mod macos_virtual_display {
         })
     }
 
-    fn create_stage() -> Option<ActiveVirtualDisplay> {
+    fn create_stage_with_size(
+        logical_w: u32,
+        logical_h: u32,
+        scale: f64,
+    ) -> Option<ActiveVirtualDisplay> {
+        let scale_clamped = if scale.is_finite() {
+            scale.clamp(1.0, 4.0)
+        } else {
+            2.0
+        };
+        let hidpi = scale_clamped >= 1.5;
+        let phys_w = ((f64::from(logical_w) * scale_clamped)
+            .round()
+            .clamp(320.0, 7680.0)) as u32;
+        let phys_h = ((f64::from(logical_h) * scale_clamped)
+            .round()
+            .clamp(240.0, 4320.0)) as u32;
+        // Scale physical mm proportionally (~220 DPI at 2x, ~110 DPI at 1x) so macOS selects the requested backing scale.
+        let mm_w = f64::from(phys_w) * 25.4 / (110.0 * scale_clamped);
+        let mm_h = f64::from(phys_h) * 25.4 / (110.0 * scale_clamped);
         objc2::rc::autoreleasepool(|_| {
             let cls_display = AnyClass::get(c"CGVirtualDisplay")?;
             let cls_desc = AnyClass::get(c"CGVirtualDisplayDescriptor")?;
@@ -3951,9 +4052,9 @@ mod macos_virtual_display {
 
                 let name = NSString::from_str("Waycompose Stage");
                 let _: () = msg_send![&*desc, setName: &*name];
-                let _: () = msg_send![&*desc, setMaxPixelsWide: STAGE_PHYSICAL_W];
-                let _: () = msg_send![&*desc, setMaxPixelsHigh: STAGE_PHYSICAL_H];
-                let _: () = msg_send![&*desc, setSizeInMillimeters: NSSize::new(STAGE_MM_W, STAGE_MM_H)];
+                let _: () = msg_send![&*desc, setMaxPixelsWide: phys_w];
+                let _: () = msg_send![&*desc, setMaxPixelsHigh: phys_h];
+                let _: () = msg_send![&*desc, setSizeInMillimeters: NSSize::new(mm_w, mm_h)];
                 let _: () = msg_send![&*desc, setProductID: 0x5743u32];
                 let _: () = msg_send![&*desc, setVendorID: 0x1E6Du32];
                 let _: () = msg_send![&*desc, setSerialNum: 1u32];
@@ -3970,8 +4071,8 @@ mod macos_virtual_display {
                 let mode_alloc: Allocated<AnyObject> = msg_send![cls_mode, alloc];
                 let Some(mode): Option<Retained<AnyObject>> = msg_send![
                     mode_alloc,
-                    initWithWidth: STAGE_LOGICAL_W,
-                    height: STAGE_LOGICAL_H,
+                    initWithWidth: logical_w,
+                    height: logical_h,
                     refreshRate: STAGE_REFRESH_HZ
                 ] else {
                     drop(display);
@@ -3996,7 +4097,7 @@ mod macos_virtual_display {
 
                 let has_hidpi: bool = msg_send![&*settings, respondsToSelector: sel!(setHiDPI:)];
                 if has_hidpi {
-                    let _: () = msg_send![&*settings, setHiDPI: 1u32];
+                    let _: () = msg_send![&*settings, setHiDPI: if hidpi { 1u32 } else { 0u32 }];
                 }
                 let _: () = msg_send![&*settings, setModes: modes_arr];
 
@@ -4036,6 +4137,258 @@ mod macos_virtual_display {
                 })
             }
         })
+    }
+
+    fn write_cgimage_png(image: *const c_void, path: &Path) -> Result<(u32, u32), String> {
+        if image.is_null() {
+            return Err("captured CGImage is null".to_string());
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create screenshot parent dir failed: {e}"))?;
+        }
+        let path_str = path.to_string_lossy();
+        let ns_path = NSString::from_str(&path_str);
+        let url = NSURL::fileURLWithPath(&ns_path);
+        let uti_png = NSString::from_str("public.png");
+        // SAFETY: `url` and `uti_png` are live toll-free bridged CFURL/CFString refs;
+        // `image` is a valid non-null `CGImageRef` owned by the caller.
+        unsafe {
+            let width = CGImageGetWidth(image) as u32;
+            let height = CGImageGetHeight(image) as u32;
+            let dest = CGImageDestinationCreateWithURL(
+                (&*url as *const NSURL).cast(),
+                (&*uti_png as *const NSString).cast(),
+                1,
+                null(),
+            );
+            if dest.is_null() {
+                return Err(format!("CGImageDestinationCreateWithURL failed for {path_str}"));
+            }
+            CGImageDestinationAddImage(dest, image, null());
+            let ok = CGImageDestinationFinalize(dest);
+            CFRelease(dest.cast());
+            if !ok {
+                return Err(format!("CGImageDestinationFinalize failed for {path_str}"));
+            }
+            Ok((width, height))
+        }
+    }
+
+    fn capture_display_png_sck(
+        display_id: u32,
+        path: &Path,
+    ) -> Result<VirtualDisplayScreenshotResult, String> {
+        let Some(cls_shot) = AnyClass::get(c"SCScreenshotManager") else {
+            return Err("SCScreenshotManager unavailable (requires macOS 14+)".to_string());
+        };
+        let Some(cls_content) = AnyClass::get(c"SCShareableContent") else {
+            return Err("SCShareableContent unavailable".to_string());
+        };
+        let Some(cls_filter) = AnyClass::get(c"SCContentFilter") else {
+            return Err("SCContentFilter unavailable".to_string());
+        };
+        let Some(cls_cfg) = AnyClass::get(c"SCStreamConfiguration") else {
+            return Err("SCStreamConfiguration unavailable".to_string());
+        };
+        let Some(cls_array) = AnyClass::get(c"NSArray") else {
+            return Err("NSArray unavailable".to_string());
+        };
+
+        let disp_info = query_display_info(display_id);
+        let target_w = disp_info
+            .map(|d| ((d.w * d.scale).round().max(1.0)) as usize)
+            .unwrap_or(1920);
+        let target_h = disp_info
+            .map(|d| ((d.h * d.scale).round().max(1.0)) as usize)
+            .unwrap_or(1200);
+
+        let (tx, rx) = mpsc::sync_channel::<Result<usize, String>>(1);
+        let tx_outer = tx.clone();
+
+        let ready = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
+            if !error.is_null() || content.is_null() {
+                let _ = tx_outer.try_send(Err("SCShareableContent failed".to_string()));
+                return;
+            }
+            // SAFETY: Borrowed SCShareableContent is valid inside the completion callback.
+            unsafe {
+                let displays: *mut AnyObject = msg_send![content, displays];
+                if displays.is_null() {
+                    let _ = tx_outer.try_send(Err("SCShareableContent returned no displays".to_string()));
+                    return;
+                }
+                let count: usize = msg_send![displays, count];
+                let mut matched: *mut AnyObject = null_mut();
+                for i in 0..count {
+                    let d: *mut AnyObject = msg_send![displays, objectAtIndex: i];
+                    if d.is_null() {
+                        continue;
+                    }
+                    let did: u32 = msg_send![d, displayID];
+                    if did == display_id {
+                        matched = d;
+                        break;
+                    }
+                }
+                if matched.is_null() {
+                    let _ = tx_outer.try_send(Err(format!(
+                        "display_id {display_id} not found in SCShareableContent"
+                    )));
+                    return;
+                }
+
+                let empty_windows: Retained<AnyObject> = msg_send![cls_array, array];
+                let filter_alloc: Allocated<AnyObject> = msg_send![cls_filter, alloc];
+                let Some(filter): Option<Retained<AnyObject>> = msg_send![
+                    filter_alloc,
+                    initWithDisplay: matched,
+                    excludingWindows: &*empty_windows
+                ] else {
+                    let _ = tx_outer.try_send(Err("SCContentFilter initWithDisplay failed".to_string()));
+                    return;
+                };
+
+                let cfg_alloc: Allocated<AnyObject> = msg_send![cls_cfg, alloc];
+                let Some(cfg): Option<Retained<AnyObject>> = msg_send![cfg_alloc, init] else {
+                    let _ = tx_outer.try_send(Err("SCStreamConfiguration init failed".to_string()));
+                    return;
+                };
+                let _: () = msg_send![&*cfg, setWidth: target_w];
+                let _: () = msg_send![&*cfg, setHeight: target_h];
+                let _: () = msg_send![&*cfg, setShowsCursor: true];
+                let _: () = msg_send![&*cfg, setCapturesAudio: false];
+
+                let tx_shot = tx_outer.clone();
+                let shot_done = RcBlock::new(move |image: *mut c_void, err: *mut AnyObject| {
+                    if !err.is_null() || image.is_null() {
+                        let _ = tx_shot.try_send(Err(
+                            "SCScreenshotManager captureImageWithFilter failed".to_string(),
+                        ));
+                        return;
+                    }
+                    let retained = CGImageRetain(image);
+                    if retained.is_null() {
+                        let _ = tx_shot.try_send(Err("CGImageRetain returned null".to_string()));
+                    } else {
+                        let _ = tx_shot.try_send(Ok(retained as usize));
+                    }
+                });
+                let _: () = msg_send![
+                    cls_shot,
+                    captureImageWithFilter: &*filter,
+                    configuration: &*cfg,
+                    completionHandler: &*shot_done
+                ];
+            }
+        });
+
+        // SAFETY: Completion handler signature matches `SCShareableContent`.
+        unsafe {
+            let _: () = msg_send![
+                cls_content,
+                getShareableContentExcludingDesktopWindows: false,
+                onScreenWindowsOnly: true,
+                completionHandler: &*ready
+            ];
+        }
+
+        let img_addr = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "virtual_display_screenshot timed out waiting for ScreenCaptureKit".to_string())??;
+        let img_ptr = img_addr as *mut c_void;
+        let res = write_cgimage_png(img_ptr, path);
+        // SAFETY: Matches `CGImageRetain` in `shot_done`.
+        unsafe { CGImageRelease(img_ptr) };
+        let (width, height) = res?;
+        Ok(VirtualDisplayScreenshotResult {
+            display_id,
+            width,
+            height,
+            path: path.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn post_synthetic_input(
+        req: &VirtualDisplayInputRequest,
+        stage: Option<VirtualDisplayInfo>,
+    ) -> Result<(), String> {
+        const K_CG_HID_EVENT_TAP: u32 = 0;
+        const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+        const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+        const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+        const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+        const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+        const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+        const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+
+        let post_mouse = |kind: u32, pt: CGPoint, button: u32, flags: u64| -> Result<(), String> {
+            // SAFETY: CoreGraphics mouse event creation, flags update, post, and release.
+            unsafe {
+                let ev = CGEventCreateMouseEvent(null_mut(), kind, pt, button);
+                if ev.is_null() {
+                    return Err("CGEventCreateMouseEvent returned null".to_string());
+                }
+                if flags != 0 {
+                    CGEventSetFlags(ev, flags);
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev.cast());
+            }
+            Ok(())
+        };
+
+        let post_key = |keycode: u16, down: bool, flags: u64| -> Result<(), String> {
+            // SAFETY: CoreGraphics keyboard event creation, flags update, post, and release.
+            unsafe {
+                let ev = CGEventCreateKeyboardEvent(null_mut(), keycode, down);
+                if ev.is_null() {
+                    return Err("CGEventCreateKeyboardEvent returned null".to_string());
+                }
+                if flags != 0 {
+                    CGEventSetFlags(ev, flags);
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev.cast());
+            }
+            Ok(())
+        };
+
+        let (down_kind, up_kind) = match req.button {
+            0 => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP),
+            1 => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP),
+            _ => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP),
+        };
+
+        match req.kind {
+            VirtualDisplayInputKind::MouseMove => {
+                let (x, y) = hw_sidecar::resolve_virtual_display_input_point(req, stage)?;
+                post_mouse(K_CG_EVENT_MOUSE_MOVED, CGPoint { x, y }, req.button, req.flags)
+            }
+            VirtualDisplayInputKind::MouseDown => {
+                let (x, y) = hw_sidecar::resolve_virtual_display_input_point(req, stage)?;
+                post_mouse(down_kind, CGPoint { x, y }, req.button, req.flags)
+            }
+            VirtualDisplayInputKind::MouseUp => {
+                let (x, y) = hw_sidecar::resolve_virtual_display_input_point(req, stage)?;
+                post_mouse(up_kind, CGPoint { x, y }, req.button, req.flags)
+            }
+            VirtualDisplayInputKind::MouseClick => {
+                let (x, y) = hw_sidecar::resolve_virtual_display_input_point(req, stage)?;
+                let pt = CGPoint { x, y };
+                post_mouse(K_CG_EVENT_MOUSE_MOVED, pt, req.button, req.flags)?;
+                post_mouse(down_kind, pt, req.button, req.flags)?;
+                post_mouse(up_kind, pt, req.button, req.flags)
+            }
+            VirtualDisplayInputKind::KeyDown => post_key(req.keycode, true, req.flags),
+            VirtualDisplayInputKind::KeyUp => post_key(req.keycode, false, req.flags),
+            VirtualDisplayInputKind::KeyTap => {
+                post_key(req.keycode, true, req.flags)?;
+                post_key(req.keycode, false, req.flags)
+            }
+        }
     }
 }
 
@@ -5161,9 +5514,28 @@ impl SidecarProvider for MacOsHelperProvider {
         self.virtual_display.ensure()
     }
 
+    fn virtual_display_ensure_custom(
+        &self,
+        cfg: VirtualDisplayConfig,
+    ) -> Option<VirtualDisplayInfo> {
+        self.virtual_display.ensure_custom(cfg)
+    }
+
     fn virtual_display_release(&self) {
         self.glass_backdrop.clear_all();
         self.virtual_display.release();
+    }
+
+    fn virtual_display_screenshot(
+        &self,
+        display_id: Option<u32>,
+        path: &Path,
+    ) -> Result<VirtualDisplayScreenshotResult, String> {
+        self.virtual_display.screenshot(display_id, path)
+    }
+
+    fn virtual_display_input(&self, req: &VirtualDisplayInputRequest) -> Result<(), String> {
+        self.virtual_display.send_input(req)
     }
 
     fn update_glass_backdrop(&self, update: &GlassBackdropUpdate) -> Result<(), String> {
@@ -5442,6 +5814,17 @@ impl SidecarProvider for MockHelperProvider {
     }
 
     fn virtual_display_ensure(&self) -> Option<VirtualDisplayInfo> {
+        self.virtual_display_ensure_custom(VirtualDisplayConfig {
+            width: 1920,
+            height: 1200,
+            scale: 2.0,
+        })
+    }
+
+    fn virtual_display_ensure_custom(
+        &self,
+        cfg: VirtualDisplayConfig,
+    ) -> Option<VirtualDisplayInfo> {
         if std::env::var("WC_DISABLE_VIRTUAL_DISPLAY")
             .ok()
             .is_some_and(|raw| {
@@ -5457,13 +5840,46 @@ impl SidecarProvider for MockHelperProvider {
             display_id: 9001,
             x: 1920.0,
             y: 0.0,
-            w: 1920.0,
-            h: 1200.0,
-            scale: 2.0,
+            w: f64::from(cfg.width),
+            h: f64::from(cfg.height),
+            scale: cfg.scale,
         })
     }
 
     fn virtual_display_release(&self) {}
+
+    fn virtual_display_screenshot(
+        &self,
+        display_id: Option<u32>,
+        path: &Path,
+    ) -> Result<VirtualDisplayScreenshotResult, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        // Minimal valid 1x1 RGBA PNG header + IHDR + IDAT + IEND for non-macOS mock tests.
+        const MINIMAL_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(path, MINIMAL_PNG).map_err(|e| e.to_string())?;
+        Ok(VirtualDisplayScreenshotResult {
+            display_id: display_id.unwrap_or(9001),
+            width: 1,
+            height: 1,
+            path: path.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn virtual_display_input(&self, req: &VirtualDisplayInputRequest) -> Result<(), String> {
+        let stage = self.virtual_display_ensure();
+        let _ = hw_sidecar::resolve_virtual_display_input_point(req, stage)?;
+        Ok(())
+    }
 
     fn update_glass_backdrop(&self, _update: &GlassBackdropUpdate) -> Result<(), String> {
         Ok(())

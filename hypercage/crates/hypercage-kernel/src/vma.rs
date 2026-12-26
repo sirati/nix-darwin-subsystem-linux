@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hypercage_abi::errno::{self, EACCES, EEXIST, EFAULT, EINVAL, ENOMEM};
 use hypercage_abi::memory::{GuestMemory, PagePerms};
 use hypercage_abi::syscall::{
-    MADV_DONTNEED, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE, MAP_FIXED, MAP_FIXED_NOREPLACE,
-    MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, PROT_EXEC, PROT_WRITE,
+    F_SEAL_FUTURE_WRITE, F_SEAL_WRITE, MADV_DONTNEED, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE,
+    MAP_FIXED, MAP_FIXED_NOREPLACE, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, PROT_EXEC,
+    PROT_WRITE,
 };
 
 use crate::loader::InitialMapping;
@@ -34,7 +36,7 @@ fn flush_vma_region<M: GuestMemory>(
     let Some(ref mut sb) = r.shared_backing else {
         return;
     };
-    if !sb.writable || !r.perms.write || ov_end <= ov_start {
+    if sb.host_direct_mmap || !sb.writable || !r.perms.write || ov_end <= ov_start {
         return;
     }
     let rel_start = ov_start - vma_start;
@@ -81,13 +83,29 @@ pub struct SharedFileBacking {
     pub file_offset: u64,
     pub mapped_len: u64,
     pub writable: bool,
+    /// True when guest RAM pages are directly overlaid with host `MAP_SHARED | MAP_FIXED`
+    /// so cross-VM reads/writes and atomics are hardware-coherent without software diff-sync.
+    pub host_direct_mmap: bool,
+    /// Optional live `memfd` seal bitmask so post-`mmap` `F_SEAL_WRITE` still blocks `mprotect(PROT_WRITE)`.
+    pub memfd_seals: Option<Arc<Mutex<u32>>>,
     /// Last bytes synced with the host file, allowing byte-exact diff-flush and
-    /// diff-refresh so concurrent non-overlapping updates (e.g. SQLite WAL `-shm`)
-    /// never clobber sibling fields in the same page.
+    /// diff-refresh on non-KVM backends where `host_direct_mmap` is false.
     pub last_synced: Vec<u8>,
 }
 
 impl SharedFileBacking {
+    pub fn is_write_allowed(&self) -> bool {
+        if !self.writable {
+            return false;
+        }
+        if let Some(ref seals) = self.memfd_seals {
+            if (*seals.lock().unwrap() & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     fn subslice(&self, delta: u64, max_len: u64) -> Option<Self> {
         if delta >= self.mapped_len {
             return None;
@@ -108,6 +126,8 @@ impl SharedFileBacking {
             file_offset: self.file_offset.saturating_add(delta),
             mapped_len: new_len,
             writable: self.writable,
+            host_direct_mmap: self.host_direct_mmap,
+            memfd_seals: self.memfd_seals.as_ref().map(Arc::clone),
             last_synced: synced,
         })
     }
@@ -339,7 +359,7 @@ impl MemoryManager {
         flags: u32,
         initial_data: Option<&[u8]>,
         label: Option<&str>,
-        shared_backing: Option<SharedFileBacking>,
+        mut shared_backing: Option<SharedFileBacking>,
     ) -> i64 {
         if len == 0 {
             return errno::neg(EINVAL);
@@ -402,15 +422,56 @@ impl MemoryManager {
                 return errno::neg(ENOMEM);
             }
         } else {
-            if mem.map_pages(target, aligned_len, perms).is_err() {
-                return errno::neg(ENOMEM);
+            let mut direct_len = 0u64;
+            if let Some(ref mut sb) = shared_backing {
+                if (sb.file_offset & 0xFFF) == 0 {
+                    let file_len = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
+                    let avail = file_len.saturating_sub(sb.file_offset);
+                    let backed_pages = page_up(avail).unwrap_or(0).min(aligned_len);
+                    if backed_pages > 0 {
+                        if let Ok(true) = mem.map_shared_file(
+                            target,
+                            backed_pages,
+                            sb.file.as_raw_fd(),
+                            sb.file_offset,
+                            sb.writable,
+                        ) {
+                            sb.host_direct_mmap = true;
+                            direct_len = backed_pages;
+                        }
+                    }
+                }
             }
-            if mem.zero_bytes(target, aligned_len as usize).is_err() {
-                return errno::neg(ENOMEM);
-            }
-            if let Some(bytes) = initial_data {
-                let copy_len = bytes.len().min(aligned_len as usize);
-                if mem.write_bytes(target, &bytes[..copy_len]).is_err() {
+            if direct_len == 0 {
+                if mem.map_pages(target, aligned_len, PagePerms::USER_RW).is_err() {
+                    return errno::neg(ENOMEM);
+                }
+                if mem.zero_bytes(target, aligned_len as usize).is_err() {
+                    return errno::neg(ENOMEM);
+                }
+                if let Some(bytes) = initial_data {
+                    let copy_len = bytes.len().min(aligned_len as usize);
+                    if mem.write_bytes(target, &bytes[..copy_len]).is_err() {
+                        return errno::neg(ENOMEM);
+                    }
+                }
+                if perms != PagePerms::USER_RW && mem.map_pages(target, aligned_len, perms).is_err()
+                {
+                    return errno::neg(ENOMEM);
+                }
+            } else {
+                if direct_len < aligned_len {
+                    let tail_start = target.saturating_add(direct_len);
+                    let tail_len = aligned_len - direct_len;
+                    let _ = mem.unmap_shared_file(tail_start, tail_len);
+                    if mem.map_pages(tail_start, tail_len, PagePerms::USER_RW).is_err() {
+                        return errno::neg(ENOMEM);
+                    }
+                    if mem.zero_bytes(tail_start, tail_len as usize).is_err() {
+                        return errno::neg(ENOMEM);
+                    }
+                }
+                if mem.map_pages(target, aligned_len, perms).is_err() {
                     return errno::neg(ENOMEM);
                 }
             }
@@ -497,7 +558,7 @@ impl MemoryManager {
             let Some(ref mut sb) = r.shared_backing else {
                 continue;
             };
-            if sb.host_path != host_path || sb.mapped_len == 0 {
+            if sb.host_direct_mmap || sb.host_path != host_path || sb.mapped_len == 0 {
                 continue;
             }
             let len = sb.mapped_len as usize;
@@ -611,15 +672,47 @@ impl MemoryManager {
             if grow_start.saturating_add(grow_len) <= self.mmap_top_limit
                 && !self.overlaps_any(grow_start, grow_len)
             {
-                let mapped_ok = if orig.needs_zero {
+                let mut shared_direct_ok = false;
+                if let Some(ref sb) = orig.shared_backing {
+                    if sb.host_direct_mmap && (sb.file_offset & 0xFFF) == 0 {
+                        let grow_file_off = sb.file_offset.saturating_add(old_len);
+                        let file_len = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
+                        let avail = file_len.saturating_sub(grow_file_off);
+                        let backed = page_up(avail).unwrap_or(0).min(grow_len);
+                        if backed > 0
+                            && mem
+                                .map_shared_file(
+                                    grow_start,
+                                    backed,
+                                    sb.file.as_raw_fd(),
+                                    grow_file_off,
+                                    sb.writable,
+                                )
+                                .unwrap_or(false)
+                        {
+                            shared_direct_ok = mem.map_pages(grow_start, grow_len, orig.perms).is_ok();
+                        }
+                    }
+                }
+                let mapped_ok = if shared_direct_ok {
+                    true
+                } else if orig.needs_zero {
                     mem.unmap_pages(grow_start, grow_len).is_ok()
                 } else {
-                    mem.map_pages(grow_start, grow_len, orig.perms).is_ok()
+                    mem.map_pages(grow_start, grow_len, PagePerms::USER_RW).is_ok()
                         && mem.zero_bytes(grow_start, grow_len as usize).is_ok()
+                        && (orig.perms == PagePerms::USER_RW
+                            || mem.map_pages(grow_start, grow_len, orig.perms).is_ok())
                 };
                 if mapped_ok {
                     if let Some(v) = self.vmas.get_mut(&old_addr) {
                         v.len = new_aligned;
+                        if let Some(ref mut sb) = v.shared_backing {
+                            sb.mapped_len = new_aligned;
+                            if !sb.host_direct_mmap {
+                                sb.last_synced.resize(new_aligned as usize, 0);
+                            }
+                        }
                     }
                     return old_addr as i64;
                 }
@@ -668,25 +761,70 @@ impl MemoryManager {
             cand
         };
 
+        let mut new_backing = orig.shared_backing.clone();
+        if let Some(ref mut sb) = new_backing {
+            sb.mapped_len = new_aligned;
+            if !sb.host_direct_mmap {
+                sb.last_synced.resize(new_aligned as usize, 0);
+            }
+        }
         if orig.needs_zero {
             if mem.unmap_pages(target, new_aligned).is_err() {
                 return errno::neg(ENOMEM);
             }
         } else {
-            let mut saved = vec![0u8; copy_bytes];
-            if copy_bytes > 0 && mem.read_bytes(old_addr, &mut saved).is_err() {
-                return errno::neg(EFAULT);
+            let mut mapped_direct = false;
+            if let Some(ref mut sb) = new_backing {
+                if sb.host_direct_mmap && (sb.file_offset & 0xFFF) == 0 {
+                    let file_len = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
+                    let avail = file_len.saturating_sub(sb.file_offset);
+                    let backed = page_up(avail).unwrap_or(0).min(new_aligned);
+                    if backed > 0
+                        && mem
+                            .map_shared_file(
+                                target,
+                                backed,
+                                sb.file.as_raw_fd(),
+                                sb.file_offset,
+                                sb.writable,
+                            )
+                            .unwrap_or(false)
+                    {
+                        if backed < new_aligned {
+                            let tail = target + backed;
+                            let tlen = new_aligned - backed;
+                            let _ = mem.map_pages(tail, tlen, PagePerms::USER_RW);
+                            let _ = mem.zero_bytes(tail, tlen as usize);
+                        }
+                        if mem.map_pages(target, new_aligned, orig.perms).is_err() {
+                            return errno::neg(ENOMEM);
+                        }
+                        mapped_direct = true;
+                    }
+                }
             }
-            if mem.map_pages(target, new_aligned, orig.perms).is_err() {
-                return errno::neg(ENOMEM);
-            }
-            if mem.zero_bytes(target, new_aligned as usize).is_err() {
-                let _ = mem.unmap_pages(target, new_aligned);
-                return errno::neg(ENOMEM);
-            }
-            if copy_bytes > 0 && mem.write_bytes(target, &saved).is_err() {
-                let _ = mem.unmap_pages(target, new_aligned);
-                return errno::neg(ENOMEM);
+            if !mapped_direct {
+                let mut saved = vec![0u8; copy_bytes];
+                if copy_bytes > 0 && mem.read_bytes(old_addr, &mut saved).is_err() {
+                    return errno::neg(EFAULT);
+                }
+                if mem.map_pages(target, new_aligned, PagePerms::USER_RW).is_err() {
+                    return errno::neg(ENOMEM);
+                }
+                if mem.zero_bytes(target, new_aligned as usize).is_err() {
+                    let _ = mem.unmap_pages(target, new_aligned);
+                    return errno::neg(ENOMEM);
+                }
+                if copy_bytes > 0 && mem.write_bytes(target, &saved).is_err() {
+                    let _ = mem.unmap_pages(target, new_aligned);
+                    return errno::neg(ENOMEM);
+                }
+                if orig.perms != PagePerms::USER_RW
+                    && mem.map_pages(target, new_aligned, orig.perms).is_err()
+                {
+                    let _ = mem.unmap_pages(target, new_aligned);
+                    return errno::neg(ENOMEM);
+                }
             }
         }
         if (flags & MREMAP_DONTUNMAP) == 0 {
@@ -700,7 +838,7 @@ impl MemoryManager {
                 len: new_aligned,
                 perms: orig.perms,
                 label: orig.label,
-                shared_backing: orig.shared_backing,
+                shared_backing: new_backing,
                 needs_zero: orig.needs_zero,
                 wx_jit_dual: orig.wx_jit_dual,
             },
@@ -755,6 +893,20 @@ impl MemoryManager {
             Ok(p) => p,
             Err(_) => return errno::neg(EACCES),
         };
+        // Reject upgrading a read-only or write-sealed MAP_SHARED backing to PROT_WRITE!
+        if perms.write {
+            let end_chk = addr.saturating_add(aligned_len);
+            for (&s, r) in &self.vmas {
+                let e = s.saturating_add(r.len);
+                if e > addr && s < end_chk {
+                    if let Some(ref sb) = r.shared_backing {
+                        if !sb.is_write_allowed() {
+                            return errno::neg(EACCES);
+                        }
+                    }
+                }
+            }
+        }
         let is_prot_none = !perms.read && !perms.write && !perms.exec;
         if is_prot_none {
             if mem.unmap_pages(addr, aligned_len).is_err() {
@@ -787,10 +939,12 @@ impl MemoryManager {
             let mut cur = z_start;
             let z_end = z_start.saturating_add(z_len);
             while cur < z_end {
-                if !self.committed_wx_pages.contains(&cur)
-                    && mem.zero_bytes(cur, PAGE_SIZE as usize).is_err()
-                {
-                    return errno::neg(ENOMEM);
+                if !self.committed_wx_pages.contains(&cur) {
+                    if mem.map_pages(cur, PAGE_SIZE, PagePerms::USER_RW).is_err()
+                        || mem.zero_bytes(cur, PAGE_SIZE as usize).is_err()
+                    {
+                        return errno::neg(ENOMEM);
+                    }
                 }
                 cur += PAGE_SIZE;
             }
@@ -824,18 +978,23 @@ impl MemoryManager {
         if !in_dual {
             return false;
         }
-        if self.committed_wx_pages.insert(page_va)
-            && mem.zero_bytes(page_va, PAGE_SIZE as usize).is_err()
-        {
-            self.committed_wx_pages.remove(&page_va);
-            return false;
-        }
         let is_exec_fault = (error_code & 0x10) != 0;
         let perms = if is_exec_fault {
             PagePerms::USER_RX
         } else {
             PagePerms::USER_RW
         };
+        if self.committed_wx_pages.insert(page_va) {
+            if mem.map_pages(page_va, PAGE_SIZE, PagePerms::USER_RW).is_err()
+                || mem.zero_bytes(page_va, PAGE_SIZE as usize).is_err()
+            {
+                self.committed_wx_pages.remove(&page_va);
+                return false;
+            }
+            if perms == PagePerms::USER_RW {
+                return true;
+            }
+        }
         mem.map_pages(page_va, PAGE_SIZE, perms).is_ok()
     }
 
@@ -901,7 +1060,33 @@ impl MemoryManager {
                     })
                     .collect();
                 for (z_start, z_len) in ranges {
+                    let _ = mem.map_pages(z_start, z_len, PagePerms::USER_RW);
                     let _ = mem.zero_bytes(z_start, z_len as usize);
+                }
+                // Restore original non-RW permissions if any page in [addr, end) was RO/RX.
+                let restore: Vec<(u64, u64, PagePerms)> = self
+                    .vmas
+                    .iter()
+                    .filter_map(|(&s, r)| {
+                        if r.needs_zero
+                            || r.wx_jit_dual
+                            || r.shared_backing.is_some()
+                            || r.perms == PagePerms::USER_RW
+                            || (!r.perms.read && !r.perms.write && !r.perms.exec)
+                        {
+                            return None;
+                        }
+                        let e = s.saturating_add(r.len);
+                        if e <= addr || s >= end {
+                            return None;
+                        }
+                        let r_start = s.max(addr);
+                        let r_end = e.min(end);
+                        Some((r_start, r_end - r_start, r.perms))
+                    })
+                    .collect();
+                for (r_start, r_len, perms) in restore {
+                    let _ = mem.map_pages(r_start, r_len, perms);
                 }
                 0
             }
@@ -927,12 +1112,41 @@ impl MemoryManager {
                     })
                     .collect();
                 for (r_start, r_len, perms) in ranges {
-                    let _ = mem.map_pages(r_start, r_len, perms);
+                    let _ = mem.map_pages(r_start, r_len, PagePerms::USER_RW);
                     let _ = mem.zero_bytes(r_start, r_len as usize);
+                    if perms != PagePerms::USER_RW {
+                        let _ = mem.map_pages(r_start, r_len, perms);
+                    }
                 }
                 0
             }
             _ => 0,
+        }
+    }
+
+    /// Re-overlay all `host_direct_mmap` `MAP_SHARED` file mappings into a freshly
+    /// created child KVM VM after `fork()` + `restore_user_memory()` so parent and child
+    /// share the exact same hardware physical RAM pages.
+    pub fn rebind_shared_mappings<M: GuestMemory>(&mut self, mem: &mut M) {
+        for (&start, r) in &mut self.vmas {
+            let Some(ref mut sb) = r.shared_backing else {
+                continue;
+            };
+            if !sb.host_direct_mmap || (sb.file_offset & 0xFFF) != 0 {
+                continue;
+            }
+            let file_len = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
+            let avail = file_len.saturating_sub(sb.file_offset);
+            let backed_pages = page_up(avail).unwrap_or(0).min(r.len);
+            if backed_pages > 0 {
+                let _ = mem.map_shared_file(
+                    start,
+                    backed_pages,
+                    sb.file.as_raw_fd(),
+                    sb.file_offset,
+                    sb.writable,
+                );
+            }
         }
     }
 
@@ -944,12 +1158,13 @@ impl MemoryManager {
             let pr = if r.perms.read { 'r' } else { '-' };
             let pw = if r.perms.write { 'w' } else { '-' };
             let px = if r.perms.exec { 'x' } else { '-' };
+            let ps = if r.shared_backing.is_some() { 's' } else { 'p' };
             if r.label.is_empty() {
-                let _ = writeln!(out, "{start:08x}-{end:08x} {pr}{pw}{px}p 00000000 00:00 0");
+                let _ = writeln!(out, "{start:08x}-{end:08x} {pr}{pw}{px}{ps} 00000000 00:00 0");
             } else {
                 let _ = writeln!(
                     out,
-                    "{start:08x}-{end:08x} {pr}{pw}{px}p 00000000 00:00 0          {}",
+                    "{start:08x}-{end:08x} {pr}{pw}{px}{ps} 00000000 00:00 0          {}",
                     r.label
                 );
             }
@@ -1226,6 +1441,10 @@ impl SharedMemoryManager {
             .lock()
             .unwrap()
             .refresh_shared_for_path(mem, host_path);
+    }
+
+    pub fn rebind_shared_mappings<M: GuestMemory>(&self, mem: &mut M) {
+        self.inner.lock().unwrap().rebind_shared_mappings(mem);
     }
 
     pub fn mremap<M: GuestMemory>(

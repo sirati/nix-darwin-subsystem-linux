@@ -22,6 +22,7 @@
 #include "syscall_poll.h"
 #include "syscall_proc.h"
 #include "syscall_signal.h"
+#include "proc_emulation.h"
 #include "thread.h"
 #include "fd_object.h"
 #include "guest.h"
@@ -43,6 +44,7 @@
 #ifdef __APPLE__
 #include <net/if_mib.h>
 #include <net/route.h>
+#include <sys/clonefile.h>
 #endif
 #include <netinet/in.h>
 #include <poll.h>
@@ -535,7 +537,37 @@ static const char *cgroup_rel(const char *path) {
 /* Stat a virtual cgroup path, handling write-only cgroup.kill (where the
  * daemon's stat() calls read_control_file() and returns -EACCES after
  * confirming the parent cgroup directory exists). */
+static int cgroup_is_pressure_rel(const char *rel) {
+    if (!rel) return 0;
+    size_t len = strlen(rel);
+    return (len >= 16 && strcmp(rel + len - 16, "/memory.pressure") == 0) ||
+           (len >= 13 && strcmp(rel + len - 13, "/cpu.pressure") == 0) ||
+           (len >= 12 && strcmp(rel + len - 12, "/io.pressure") == 0);
+}
+
 static int32_t cgroup_stat_compat(const char *rel, wc_hl_vfs_stat *out) {
+    if (cgroup_is_pressure_rel(rel)) {
+        const char *slash = strrchr(rel, '/');
+        char parent[LINUX_PATH_MAX];
+        if (!slash || slash == rel) {
+            strcpy(parent, "/");
+        } else {
+            size_t plen = (size_t)(slash - rel);
+            if (plen >= sizeof(parent)) return -ENAMETOOLONG;
+            memcpy(parent, rel, plen);
+            parent[plen] = '\0';
+        }
+        wc_hl_vfs_stat pst;
+        int32_t prc = wc_hl_cgroup_stat(parent, &pst);
+        if (prc == 0 && pst.is_dir) {
+            out->ino = (pst.ino << 8) | 0x33ULL;
+            out->is_dir = 0;
+            out->mode = 0100666U;
+            out->size = 0;
+            out->nlink = 1;
+            return 0;
+        }
+    }
     int32_t rc = wc_hl_cgroup_stat(rel, out);
     if (rc == -EACCES && rel) {
         size_t rlen = strlen(rel);
@@ -1074,12 +1106,204 @@ static int container_make_backing_dir(const char *tag, char *out, size_t out_sz)
     return 0;
 }
 
+/* =========================================================================
+ * Userspace overlayfs mount support (APFS CoW clonefile + whiteout handling)
+ * ========================================================================= */
+
+#define HL_OVERLAY_MAX_MOUNTS 32
+#define HL_OVERLAY_MAX_LAYERS 32
+
+typedef struct {
+    int  active;
+    char dst_key[LINUX_PATH_MAX];
+    char merged_dir[HL_VFS_PATH_MAX];
+    char upper_host[HL_VFS_PATH_MAX];
+    int  ro;
+} hl_overlay_mount_t;
+
+static pthread_mutex_t g_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
+static hl_overlay_mount_t g_overlays[HL_OVERLAY_MAX_MOUNTS];
+
+static void overlay_rm_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) < 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                char child[HL_VFS_PATH_MAX];
+                if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) < (int)sizeof(child))
+                    overlay_rm_tree(child);
+            }
+            closedir(d);
+        }
+        (void)rmdir(path);
+    } else {
+        (void)unlink(path);
+    }
+}
+
+static int overlay_copy_regular(const char *src, const char *dst, mode_t mode) {
+    (void)unlink(dst);
+#ifdef __APPLE__
+    if (clonefile(src, dst, CLONE_NOFOLLOW) == 0) return 0;
+#endif
+    int sfd = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return -1;
+    int dfd = open(dst, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, mode & 07777);
+    if (dfd < 0) { close(sfd); return -1; }
+    uint8_t buf[65536];
+    ssize_t n;
+    while ((n = read(sfd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(dfd, buf + off, (size_t)(n - off));
+            if (w <= 0) { close(sfd); close(dfd); return -1; }
+            off += w;
+        }
+    }
+    close(sfd);
+    close(dfd);
+    return (n < 0) ? -1 : 0;
+}
+
+static int overlay_apply_layer(const char *src_dir, const char *dst_dir, int depth) {
+    if (depth > 64) return 0;
+    DIR *d = opendir(src_dir);
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char spath[HL_VFS_PATH_MAX], dpath[HL_VFS_PATH_MAX];
+        if (snprintf(spath, sizeof(spath), "%s/%s", src_dir, de->d_name) >= (int)sizeof(spath))
+            continue;
+        struct stat st;
+        if (lstat(spath, &st) < 0) continue;
+
+        /* OverlayFS whiteout: char 0:0 or AUFS-style .wh.<name> removes target. */
+        if (strncmp(de->d_name, ".wh.", 4) == 0) {
+            const char *target = de->d_name + 4;
+            if (strcmp(target, ".wh..opq") == 0) {
+                /* Opaque directory: clear prior lower contents. */
+                DIR *dd = opendir(dst_dir);
+                if (dd) {
+                    struct dirent *dde;
+                    while ((dde = readdir(dd)) != NULL) {
+                        if (strcmp(dde->d_name, ".") == 0 || strcmp(dde->d_name, "..") == 0)
+                            continue;
+                        char cpath[HL_VFS_PATH_MAX];
+                        if (snprintf(cpath, sizeof(cpath), "%s/%s", dst_dir, dde->d_name) < (int)sizeof(cpath))
+                            overlay_rm_tree(cpath);
+                    }
+                    closedir(dd);
+                }
+            } else if (snprintf(dpath, sizeof(dpath), "%s/%s", dst_dir, target) < (int)sizeof(dpath)) {
+                overlay_rm_tree(dpath);
+            }
+            continue;
+        }
+        if (S_ISCHR(st.st_mode) && st.st_rdev == 0) {
+            if (snprintf(dpath, sizeof(dpath), "%s/%s", dst_dir, de->d_name) < (int)sizeof(dpath))
+                overlay_rm_tree(dpath);
+            continue;
+        }
+
+        if (snprintf(dpath, sizeof(dpath), "%s/%s", dst_dir, de->d_name) >= (int)sizeof(dpath))
+            continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            struct stat dst_st;
+            if (lstat(dpath, &dst_st) == 0 && !S_ISDIR(dst_st.st_mode))
+                (void)unlink(dpath);
+            (void)mkdir(dpath, (st.st_mode & 07777) | 0700);
+            (void)overlay_apply_layer(spath, dpath, depth + 1);
+        } else if (S_ISLNK(st.st_mode)) {
+            char linkbuf[HL_VFS_PATH_MAX];
+            ssize_t lr = readlink(spath, linkbuf, sizeof(linkbuf) - 1);
+            if (lr >= 0) {
+                linkbuf[lr] = '\0';
+                overlay_rm_tree(dpath);
+                (void)symlink(linkbuf, dpath);
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            struct stat dst_st;
+            if (lstat(dpath, &dst_st) == 0 && S_ISDIR(dst_st.st_mode))
+                overlay_rm_tree(dpath);
+            (void)overlay_copy_regular(spath, dpath, st.st_mode);
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+static int parse_overlay_opt(const char *data, const char *key, char *out, size_t out_sz) {
+    size_t klen = strlen(key);
+    const char *p = data;
+    while (*p) {
+        if ((p == data || p[-1] == ',') && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            p += klen + 1;
+            size_t n = 0;
+            while (*p && *p != ',' && n + 1 < out_sz) {
+                if (*p == '\\' && p[1]) p++;
+                out[n++] = *p++;
+            }
+            out[n] = '\0';
+            return 1;
+        }
+        p++;
+    }
+    return 0;
+}
+
+static int split_lowerdirs(const char *spec, char layers[HL_OVERLAY_MAX_LAYERS][LINUX_PATH_MAX]) {
+    int count = 0;
+    const char *p = spec;
+    while (*p && count < HL_OVERLAY_MAX_LAYERS) {
+        size_t n = 0;
+        while (*p && n + 1 < LINUX_PATH_MAX) {
+            if (*p == '\\' && p[1] == ':') {
+                layers[count][n++] = ':';
+                p += 2;
+                continue;
+            }
+            if (*p == ':') { p++; break; }
+            layers[count][n++] = *p++;
+        }
+        layers[count][n] = '\0';
+        if (layers[count][0] != '\0') count++;
+    }
+    return count;
+}
+
+static void overlay_umount_sync(const char *dst_key) {
+    char merged[HL_VFS_PATH_MAX] = "";
+    char upper[HL_VFS_PATH_MAX] = "";
+    int ro = 1;
+    pthread_mutex_lock(&g_overlay_lock);
+    for (int i = 0; i < HL_OVERLAY_MAX_MOUNTS; i++) {
+        if (g_overlays[i].active && strcmp(g_overlays[i].dst_key, dst_key) == 0) {
+            snprintf(merged, sizeof(merged), "%s", g_overlays[i].merged_dir);
+            snprintf(upper, sizeof(upper), "%s", g_overlays[i].upper_host);
+            ro = g_overlays[i].ro;
+            g_overlays[i].active = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_overlay_lock);
+    if (!ro && upper[0] && merged[0]) {
+        (void)overlay_apply_layer(merged, upper, 0);
+    }
+    if (merged[0]) overlay_rm_tree(merged);
+}
+
 int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
                            uint64_t fstype_gva, uint64_t flags, uint64_t data_gva) {
     char src[LINUX_PATH_MAX] = "";
     char dst[LINUX_PATH_MAX] = "";
     char fstype[64] = "";
-    char data[256] = "";
+    char data[4096] = "";
     if (src_gva && guest_read_str(g, src_gva, src, sizeof(src)) < 0) return -LINUX_EFAULT;
     if (!dst_gva || guest_read_str(g, dst_gva, dst, sizeof(dst)) < 0) return -LINUX_EFAULT;
     if (fstype_gva && guest_read_str(g, fstype_gva, fstype, sizeof(fstype)) < 0) return -LINUX_EFAULT;
@@ -1164,6 +1388,93 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
         return (rc < 0) ? host_err_to_linux(rc) : 0;
     }
 
+    if (strcmp(fstype, "overlay") == 0) {
+        char lower_spec[3072] = "";
+        char upper_guest[LINUX_PATH_MAX] = "";
+        char work_guest[LINUX_PATH_MAX] = "";
+        int has_lower = parse_overlay_opt(data, "lowerdir", lower_spec, sizeof(lower_spec));
+        int has_upper = parse_overlay_opt(data, "upperdir", upper_guest, sizeof(upper_guest));
+        int has_work  = parse_overlay_opt(data, "workdir", work_guest, sizeof(work_guest));
+        if (!has_lower || !lower_spec[0]) return -LINUX_EINVAL;
+        if (has_upper && !has_work) return -LINUX_EINVAL;
+
+        static _Thread_local char layers[HL_OVERLAY_MAX_LAYERS][LINUX_PATH_MAX];
+        int nlayers = split_lowerdirs(lower_spec, layers);
+        if (nlayers <= 0) return -LINUX_EINVAL;
+
+        char lower_hosts[HL_OVERLAY_MAX_LAYERS][HL_VFS_PATH_MAX];
+        for (int i = 0; i < nlayers; i++) {
+            hl_vfs_resolve_t rl;
+            int rrc = rooted ? hl_vfs_resolve_at(LINUX_AT_FDCWD, layers[i], 1, 0, &rl) : -1;
+            if (rooted) {
+                if (rrc < 0) return rrc;
+                if (rl.is_virtual || !rl.host_path[0]) return -LINUX_EINVAL;
+                snprintf(lower_hosts[i], sizeof(lower_hosts[i]), "%s", rl.host_path);
+            } else {
+                snprintf(lower_hosts[i], sizeof(lower_hosts[i]), "%s", layers[i]);
+            }
+            struct stat lst;
+            if (stat(lower_hosts[i], &lst) < 0) return linux_errno();
+            if (!S_ISDIR(lst.st_mode)) return -LINUX_ENOTDIR;
+        }
+
+        char upper_host[HL_VFS_PATH_MAX] = "";
+        if (has_upper && upper_guest[0]) {
+            hl_vfs_resolve_t ru;
+            if (rooted) {
+                int rrc = hl_vfs_resolve_at(LINUX_AT_FDCWD, upper_guest, 1, 0, &ru);
+                if (rrc < 0) return rrc;
+                if (ru.is_virtual || !ru.host_path[0]) return -LINUX_EINVAL;
+                snprintf(upper_host, sizeof(upper_host), "%s", ru.host_path);
+            } else {
+                snprintf(upper_host, sizeof(upper_host), "%s", upper_guest);
+            }
+            struct stat ust;
+            if (stat(upper_host, &ust) < 0) return linux_errno();
+            if (!S_ISDIR(ust.st_mode)) return -LINUX_ENOTDIR;
+        }
+
+        if (rooted && dst_key[0] == '/') {
+            char backing_dir[HL_VFS_PATH_MAX];
+            if (container_make_backing_dir("overlay", backing_dir, sizeof(backing_dir)) < 0)
+                return linux_errno();
+            /* Layer bottom-to-top: lowest lowerdir first, then upperdir last. */
+            for (int i = nlayers - 1; i >= 0; i--)
+                (void)overlay_apply_layer(lower_hosts[i], backing_dir, 0);
+            if (upper_host[0])
+                (void)overlay_apply_layer(upper_host, backing_dir, 0);
+
+            uint32_t eff_ro = ro_flag | (upper_host[0] ? 0 : HL_MOUNT_RO);
+            if (hl_vfs_upsert_bind(dst_key, backing_dir, eff_ro) < 0) {
+                overlay_rm_tree(backing_dir);
+                return -LINUX_ENOSPC;
+            }
+            pthread_mutex_lock(&g_overlay_lock);
+            for (int i = 0; i < HL_OVERLAY_MAX_MOUNTS; i++) {
+                if (!g_overlays[i].active || strcmp(g_overlays[i].dst_key, dst_key) == 0) {
+                    g_overlays[i].active = 1;
+                    snprintf(g_overlays[i].dst_key, sizeof(g_overlays[i].dst_key), "%s", dst_key);
+                    snprintf(g_overlays[i].merged_dir, sizeof(g_overlays[i].merged_dir), "%s", backing_dir);
+                    snprintf(g_overlays[i].upper_host, sizeof(g_overlays[i].upper_host), "%s", upper_host);
+                    g_overlays[i].ro = (eff_ro & HL_MOUNT_RO) ? 1 : 0;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_overlay_lock);
+        }
+        return 0;
+    }
+
+    if (strcmp(fstype, "bpf") == 0) {
+        if (rooted && dst_key[0] == '/') {
+            char backing_dir[HL_VFS_PATH_MAX];
+            if (container_make_backing_dir("bpffs", backing_dir, sizeof(backing_dir)) < 0)
+                return linux_errno();
+            (void)hl_vfs_upsert_bind(dst_key, backing_dir, ro_flag);
+        }
+        return 0;
+    }
+
     if (strcmp(fstype, "tmpfs") == 0) {
         if (rooted && dst_key[0] == '/') {
             char backing_dir[HL_VFS_PATH_MAX];
@@ -1242,6 +1553,7 @@ int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags) {
             int removed = hl_vfs_detach_oldroot();
             if (private_ns) return removed > 0 ? 0 : -LINUX_EINVAL;
         } else if (dst_key[0] == '/' && dst_key[1] != '\0') {
+            overlay_umount_sync(dst_key);
             int rc = hl_vfs_remove_bind(dst_key, (flags & LINUX_MNT_DETACH) != 0);
             if (private_ns) return rc;
         }
@@ -3243,6 +3555,11 @@ int64_t hl_container_open(const char *path, int linux_flags) {
     if (!is_cg && !is_container_proc_path(norm)) return INT64_MIN;
 
     if (is_cg) {
+        if (cgroup_is_pressure_rel(rel)) {
+            wc_hl_vfs_stat pvst;
+            if (cgroup_stat_compat(rel, &pvst) == 0)
+                return proc_psi_open(norm, linux_flags);
+        }
         wc_hl_vfs_stat vst;
         int32_t src = cgroup_stat_compat(rel, &vst);
         if (src < 0) return host_err_to_linux(src);

@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Unit tests for pure-Python D-Bus wire client, AT-SPI2 driver, and suite."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import stat
+import struct
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import sys
+
+TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+if TEST_DIR not in sys.path:
+    sys.path.insert(0, TEST_DIR)
+
+from a11y_driver import (
+    A11Y_BUS_IFACE,
+    A11Y_BUS_NAME,
+    A11Y_BUS_PATH,
+    A11Y_STATUS_IFACE,
+    ATSPI_ACCESSIBLE_IFACE,
+    ATSPI_ACTION_IFACE,
+    ATSPI_COMPONENT_IFACE,
+    ATSPI_REGISTRY_BUS,
+    ATSPI_ROOT_PATH,
+    ATSPI_TEXT_IFACE,
+    AtspiClient,
+    DBUS_BUS_IFACE,
+    DBUS_PROPS_IFACE,
+    DbusMessage,
+    DbusReader,
+    DbusVariant,
+    DbusWriter,
+    MSG_TYPE_ERROR,
+    MSG_TYPE_METHOD_CALL,
+    MSG_TYPE_METHOD_RETURN,
+    decode_atspi_states,
+    decode_message,
+    encode_message,
+    parse_unix_bus_address,
+    split_signature,
+)
+from suite import compute_launch_probe_delta_ms, run_launch_probe, run_startup_bench, run_ui_smoke
+
+
+class MockDbusServer:
+    """Minimal AF_UNIX D-Bus wire server supporting EXTERNAL SASL for tests."""
+
+    def __init__(self, sock_path: str, handler: Callable[[DbusMessage], Tuple[str, Tuple[Any, ...]]]) -> None:
+        self.sock_path = sock_path
+        self.handler = handler
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(sock_path)
+        self._srv.listen(8)
+        self._srv.settimeout(0.05)
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._conns: List[socket.socket] = []
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for c in list(self._conns):
+            try:
+                c.close()
+            except OSError:
+                pass
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def _serve_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self._conns.append(conn)
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        conn.settimeout(0.5)
+        buf = bytearray()
+        serial = 1
+        try:
+            # SASL handshake
+            while b"\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            idx = buf.find(b"\r\n")
+            auth_line = bytes(buf[:idx])
+            del buf[: idx + 2]
+            if not auth_line.startswith(b"\x00AUTH EXTERNAL"):
+                conn.sendall(b"REJECTED EXTERNAL\r\n")
+                return
+            conn.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
+            while b"\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            idx = buf.find(b"\r\n")
+            del buf[: idx + 2]
+
+            while not self._stop.is_set():
+                while len(buf) < 16:
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        if self._stop.is_set():
+                            return
+                        continue
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                endian = chr(buf[0])
+                prefix = "<" if endian == "l" else ">"
+                body_len = struct.unpack(prefix + "I", buf[4:8])[0]
+                fields_len = struct.unpack(prefix + "I", buf[12:16])[0]
+                hdr_total = 16 + fields_len
+                pad = (8 - (hdr_total % 8)) % 8
+                total = hdr_total + pad + body_len
+                while len(buf) < total:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                frame = bytes(buf[:total])
+                del buf[:total]
+                msg = decode_message(frame)
+                if msg.msg_type != MSG_TYPE_METHOD_CALL:
+                    continue
+                if msg.interface == DBUS_BUS_IFACE and msg.member == "Hello":
+                    reply = encode_message(
+                        MSG_TYPE_METHOD_RETURN,
+                        serial,
+                        reply_serial=msg.serial,
+                        signature="s",
+                        body_args=(":1.42",),
+                    )
+                    serial += 1
+                    conn.sendall(reply)
+                    continue
+                try:
+                    sig, body = self.handler(msg)
+                    reply = encode_message(
+                        MSG_TYPE_METHOD_RETURN,
+                        serial,
+                        reply_serial=msg.serial,
+                        signature=sig,
+                        body_args=body,
+                    )
+                except KeyError as exc:
+                    reply = encode_message(
+                        MSG_TYPE_ERROR,
+                        serial,
+                        reply_serial=msg.serial,
+                        error_name="org.freedesktop.DBus.Error.UnknownObject",
+                        signature="s",
+                        body_args=(str(exc),),
+                    )
+                serial += 1
+                conn.sendall(reply)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+class TestDbusWireProtocol(unittest.TestCase):
+    def test_split_signature_and_complex_roundtrip_both_endians(self) -> None:
+        self.assertEqual(split_signature("a(so)a{sv}(iiii)yb"), ["a(so)", "a{sv}", "(iiii)", "y", "b"])
+        for endian in ("l", "B"):
+            w = DbusWriter(endian=endian)
+            payload = (
+                [("org.a11y", "/root"), ("org.kde", "/panel")],
+                {"IsEnabled": DbusVariant("b", True), "Count": DbusVariant("t", 1234567890123)},
+                (0, 760, 1280, 40),
+                0xAB,
+                True,
+                [],  # empty array of 8-byte aligned structs tests empty-array alignment!
+                -42,
+            )
+            sig = "a(so)a{sv}(iiii)yba(tu)i"
+            w.write_tuple(sig, payload)
+            raw = w.finish()
+            r = DbusReader(raw, endian=endian)
+            decoded = r.read_tuple(sig)
+            self.assertEqual(decoded[0], payload[0])
+            self.assertEqual(decoded[1], {"IsEnabled": True, "Count": 1234567890123})
+            self.assertEqual(decoded[2], (0, 760, 1280, 40))
+            self.assertEqual(decoded[3], 0xAB)
+            self.assertEqual(decoded[4], True)
+            self.assertEqual(decoded[5], [])
+            self.assertEqual(decoded[6], -42)
+
+    def test_message_encode_decode_roundtrip(self) -> None:
+        for endian in ("l", "B"):
+            frame = encode_message(
+                MSG_TYPE_METHOD_CALL,
+                99,
+                destination="org.a11y.Bus",
+                path="/org/a11y/bus",
+                interface="org.freedesktop.DBus.Properties",
+                member="Set",
+                signature="ssv",
+                body_args=("org.a11y.Status", "IsEnabled", DbusVariant("b", True)),
+                endian=endian,
+            )
+            msg = decode_message(frame)
+            self.assertEqual(msg.endian, endian)
+            self.assertEqual(msg.serial, 99)
+            self.assertEqual(msg.destination, "org.a11y.Bus")
+            self.assertEqual(msg.member, "Set")
+            self.assertEqual(msg.body, ("org.a11y.Status", "IsEnabled", True))
+
+    def test_parse_unix_bus_address(self) -> None:
+        self.assertEqual(parse_unix_bus_address("unix:path=/tmp/foo%20bar/bus,guid=abc"), ("/tmp/foo bar/bus", False))
+        self.assertEqual(parse_unix_bus_address("unix:abstract=/tmp/dbus-xyz"), ("/tmp/dbus-xyz", True))
+
+    def test_decode_atspi_states(self) -> None:
+        # SHOWING=25, VISIBLE=30, ENABLED=8, HAS_POPUP=42 (word 1 bit 10)
+        w0 = (1 << 25) | (1 << 30) | (1 << 8)
+        w1 = 1 << (42 - 32)
+        states = decode_atspi_states([w0, w1])
+        self.assertEqual(states, {"SHOWING", "VISIBLE", "ENABLED", "HAS_POPUP"})
+
+
+class TestAtspiDriverAndSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sess_sock = os.path.join(self.tmp.name, "session.sock")
+        self.a11y_sock = os.path.join(self.tmp.name, "a11y.sock")
+        self.status_props: Dict[str, bool] = {"IsEnabled": False, "ScreenReaderEnabled": False}
+        self.wifi_popup_open = False
+        self.launcher_triggered = False
+        self.launcher_focused = False
+        self.include_smoke_apps = True
+
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        self.nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.plasma", "/app"): {
+                "name": "plasmashell",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1280, 800),
+                "children": [(":1.plasma", "/panel")],
+            },
+            (":1.plasma", "/panel"): {
+                "name": "Plasma Panel",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (0, 756, 1280, 44),
+                "children": [(":1.plasma", "/launcher"), (":1.plasma", "/wifi")],
+            },
+            (":1.plasma", "/launcher"): {
+                "name": "Application Launcher",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [showing_word, 0],
+                "extents": (4, 758, 40, 40),
+                "actions": [("click", "Open Application Launcher", "")],
+                "require_focus_for_action": True,
+                "children": [],
+            },
+            (":1.plasma", "/wifi"): {
+                "name": "Networks",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [showing_word, 0],
+                "extents": (1180, 758, 32, 40),
+                "actions": [("click", "Open Networks Popup", "")],
+                "children": [],
+            },
+            (":1.plasma", "/wifi_popup"): {
+                "name": "Wi-Fi Networks: HomeNet-5G",
+                "role_id": 30,
+                "role_name": "list",
+                "states": [showing_word, 0],
+                "extents": (920, 320, 340, 420),
+                "text": "HomeNet-5G Connected",
+                "children": [],
+            },
+            (":1.apps", "/app"): {
+                "name": "macOS Apps Manager",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (100, 100, 640, 480),
+                "children": [],
+            },
+            (":1.hw", "/app"): {
+                "name": "macOS Hardware Settings",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (120, 120, 640, 480),
+                "children": [],
+            },
+            (":1.term", "/app"): {
+                "name": "konsole",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (140, 140, 720, 460),
+                "children": [],
+            },
+        }
+
+        def session_handler(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={self.a11y_sock}",)
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Set":
+                iface, prop, val = msg.body
+                if iface == A11Y_STATUS_IFACE:
+                    self.status_props[prop] = bool(val)
+                return "", ()
+            raise KeyError(f"unexpected session call: {msg.interface}.{msg.member}")
+
+        def a11y_handler(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                if msg.member == "GetChildren":
+                    apps = [(":1.plasma", "/app")]
+                    if self.include_smoke_apps:
+                        apps.extend([(":1.apps", "/app"), (":1.hw", "/app"), (":1.term", "/app")])
+                    return "a(so)", (apps,)
+            node = self.nodes.get((msg.destination or "", msg.path or ""))
+            if node is None:
+                raise KeyError(f"unknown node {msg.destination} {msg.path}")
+
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                _iface, prop = msg.body
+                if prop == "Name":
+                    return "v", (DbusVariant("s", node["name"]),)
+                if prop == "Description":
+                    return "v", (DbusVariant("s", node.get("description", "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    children = list(node.get("children", []))
+                    if msg.path == "/app" and msg.destination == ":1.plasma" and self.wifi_popup_open:
+                        children.append((":1.plasma", "/wifi_popup"))
+                    return "a(so)", (children,)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    ifaces = [ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE]
+                    if node.get("actions"):
+                        ifaces.append(ATSPI_ACTION_IFACE)
+                    if "text" in node:
+                        ifaces.append(ATSPI_TEXT_IFACE)
+                    return "as", (ifaces,)
+            if msg.interface == ATSPI_COMPONENT_IFACE:
+                if msg.member == "GetExtents":
+                    return "(iiii)", (node["extents"],)
+                if msg.member == "GrabFocus":
+                    if msg.path == "/launcher":
+                        self.launcher_focused = True
+                    return "b", (True,)
+            if msg.interface == ATSPI_ACTION_IFACE:
+                if msg.member == "GetActions":
+                    return "a(sss)", (node.get("actions", []),)
+                if msg.member == "DoAction":
+                    if msg.path == "/launcher":
+                        if node.get("require_focus_for_action") and not self.launcher_focused:
+                            return "b", (False,)
+                        self.launcher_triggered = True
+                        return "b", (True,)
+                    if msg.path == "/wifi":
+                        self.wifi_popup_open = True
+                        return "b", (True,)
+                    return "b", (True,)
+            if msg.interface == ATSPI_TEXT_IFACE and msg.member == "GetText":
+                return "s", (node.get("text", ""),)
+            raise KeyError(f"unhandled {msg.interface}.{msg.member} on {msg.path}")
+
+        self.sess_srv = MockDbusServer(self.sess_sock, session_handler)
+        self.a11y_srv = MockDbusServer(self.a11y_sock, a11y_handler)
+        self.sess_srv.start()
+        self.a11y_srv.start()
+
+    def tearDown(self) -> None:
+        self.sess_srv.stop()
+        self.a11y_srv.stop()
+        self.tmp.cleanup()
+
+    def _make_probe_script(self) -> str:
+        probe_path = os.path.join(self.tmp.name, "waycompose-launch-probe")
+        with open(probe_path, "w", encoding="utf-8") as f:
+            f.write(
+                f"#!{sys.executable} -S\n"
+                "import json, os, sys, time\n"
+                "out = os.environ.get('WC_LAUNCH_PROBE_OUT', '/tmp/wc-launch-probe.json')\n"
+                "data = {\n"
+                "    'clock_monotonic_ns': time.clock_gettime_ns(time.CLOCK_MONOTONIC),\n"
+                "    'epoch_ms': int(time.time() * 1000),\n"
+                "    'pid': os.getpid(),\n"
+                "    'argv': sys.argv,\n"
+                "}\n"
+                "tmp = f'{out}.tmp.{os.getpid()}'\n"
+                "with open(tmp, 'w', encoding='utf-8') as fp:\n"
+                "    json.dump(data, fp)\n"
+                "os.replace(tmp, out)\n"
+            )
+        os.chmod(probe_path, os.stat(probe_path).st_mode | stat.S_IEXEC)
+        return probe_path
+
+    def test_startup_bench_and_focus_recovery_and_no_failure_bundle_on_pass(self) -> None:
+        probe_bin = self._make_probe_script()
+        probe_out = os.path.join(self.tmp.name, "probe.json")
+        report_dir = os.path.join(self.tmp.name, "fail-report")
+        t0 = time.clock_gettime_ns(time.CLOCK_MONOTONIC) - 125_000_000
+
+        with AtspiClient(session_bus_address=f"unix:path={self.sess_sock}") as client:
+            self.assertTrue(self.status_props["IsEnabled"])
+            self.assertTrue(self.status_props["ScreenReaderEnabled"])
+            scorecard = run_startup_bench(
+                client,
+                "kde",
+                t0_mono_ns=t0,
+                timeout=3.0,
+                probe_bin=probe_bin,
+                probe_out=probe_out,
+                report_dir=report_dir,
+                capture_screenshot=False,
+            )
+
+        self.assertTrue(scorecard["passed"], scorecard)
+        self.assertTrue(self.launcher_focused, "DoAction should auto-recover via GrabFocus")
+        self.assertTrue(self.launcher_triggered)
+        self.assertTrue(scorecard["wifi_popup_visible"])
+        self.assertIsNotNone(scorecard["panel_ready_ms"])
+        self.assertGreaterEqual(scorecard["panel_ready_ms"], 120.0)
+        self.assertEqual(scorecard["panel_extents"], [0, 756, 1280, 44])
+        self.assertIsNotNone(scorecard["click_to_exec_ms"])
+        self.assertGreaterEqual(scorecard["click_to_exec_ms"], 0.0)
+        self.assertFalse(os.path.exists(report_dir), "failure bundle must NOT be written on pass")
+
+    def test_ui_smoke_passes_and_writes_bundle_only_on_failure(self) -> None:
+        report_pass = os.path.join(self.tmp.name, "smoke-pass")
+        with AtspiClient(session_bus_address=f"unix:path={self.sess_sock}") as client:
+            res_ok = run_ui_smoke(client, "kde", timeout=2.0, report_dir=report_pass, capture_screenshot=False)
+        self.assertTrue(res_ok["passed"], res_ok)
+        self.assertFalse(os.path.exists(report_pass))
+
+        # Now hide the smoke apps and verify failure triggers bug-report bundle!
+        self.include_smoke_apps = False
+        self.wifi_popup_open = False
+        report_fail = os.path.join(self.tmp.name, "smoke-fail")
+        with AtspiClient(session_bus_address=f"unix:path={self.sess_sock}") as client:
+            res_fail = run_ui_smoke(client, "kde", timeout=0.3, report_dir=report_fail, capture_screenshot=False)
+        self.assertFalse(res_fail["passed"])
+        self.assertIn("failure_bundle", res_fail)
+        self.assertTrue(os.path.isfile(os.path.join(report_fail, "trace.json")))
+        self.assertTrue(os.path.isfile(os.path.join(report_fail, "a11y_tree.json")))
+        with open(os.path.join(report_fail, "trace.json"), "r", encoding="utf-8") as f:
+            trace_doc = json.load(f)
+        self.assertGreater(len(trace_doc["events"]), 0)
+        with open(os.path.join(report_fail, "a11y_tree.json"), "r", encoding="utf-8") as f:
+            tree_doc = json.load(f)
+        self.assertGreater(len(tree_doc), 0)
+
+    def test_launch_probe_delta_calculation(self) -> None:
+        delta = compute_launch_probe_delta_ms(
+            1_000_000_000,
+            {"clock_monotonic_ns": 1_042_500_000, "epoch_ms": 1700000000000, "argv": ["/usr/bin/waycompose-launch-probe"]},
+        )
+        self.assertEqual(delta, 42.5)
+        # Negative clock skew clamps cleanly to 0.0
+        self.assertEqual(compute_launch_probe_delta_ms(2_000_000_000, {"clock_monotonic_ns": 1_900_000_000}), 0.0)
+
+        probe_bin = self._make_probe_script()
+        probe_out = os.path.join(self.tmp.name, "direct-probe.json")
+        info = run_launch_probe(probe_bin=probe_bin, probe_out=probe_out, timeout=3.0)
+        self.assertGreaterEqual(info["click_to_exec_ms"], 0.0)
+        self.assertIn("--from-ui-test", info["argv"])
+
+
+if __name__ == "__main__":
+    unittest.main()

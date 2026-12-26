@@ -158,6 +158,28 @@ pub trait GuestMemory {
     /// Unmap pages in `[addr, addr + len)` (page-aligned).
     fn unmap_pages(&mut self, addr: u64, len: u64) -> Result<(), MemoryError>;
 
+    /// Optionally overlay a host `MAP_SHARED` file directly onto guest RAM pages
+    /// `[addr, addr + len)` so forked VMs share hardware physical pages coherently
+    /// (e.g. POSIX `sem_open`, Python `multiprocessing.Queue`, `memfd`, SQLite `-shm`).
+    /// Returns `Ok(true)` if direct host `MAP_SHARED` backing was installed, or
+    /// `Ok(false)` on non-KVM/in-memory backends that use software diff-sync fallback.
+    fn map_shared_file(
+        &mut self,
+        _addr: u64,
+        _len: u64,
+        _raw_fd: i32,
+        _file_offset: u64,
+        _writable: bool,
+    ) -> Result<bool, MemoryError> {
+        Ok(false)
+    }
+
+    /// Restore zeroed private anonymous RAM backing over `[addr, addr + len)` when
+    /// unmapping or replacing a direct host `MAP_SHARED` overlay.
+    fn unmap_shared_file(&mut self, _addr: u64, _len: u64) -> Result<(), MemoryError> {
+        Ok(())
+    }
+
     /// Set the guest vCPU `FS.base` (used by `arch_prctl(ARCH_SET_FS)`).
     fn set_fs_base(&mut self, base: u64) -> Result<(), MemoryError>;
 
@@ -188,17 +210,20 @@ pub trait GuestMemory {
         self.write_bytes(addr, &val.to_le_bytes())
     }
 
-    /// Read a NUL-terminated UTF-8 string up to `max_len` bytes from guest memory.
-    fn read_cstr(&self, addr: u64, max_len: usize) -> Result<String, MemoryError> {
+    /// Read raw NUL-terminated bytes up to `max_len` (including the NUL terminator)
+    /// from guest memory. Never crosses a 4 KiB page boundary until verifying no NUL
+    /// byte exists in the current page (matching Linux `strncpy_from_user`).
+    fn read_cstr_bytes(&self, addr: u64, max_len: usize) -> Result<Vec<u8>, MemoryError> {
         let mut out = Vec::with_capacity(max_len.min(256));
         let mut chunk = [0u8; 64];
         let mut cur = addr;
         while out.len() < max_len {
-            let to_read = (max_len - out.len()).min(chunk.len());
+            let page_rem = (4096 - (cur & 4095)) as usize;
+            let to_read = (max_len - out.len()).min(chunk.len()).min(page_rem);
             self.read_bytes(cur, &mut chunk[..to_read])?;
             if let Some(pos) = chunk[..to_read].iter().position(|&b| b == 0) {
                 out.extend_from_slice(&chunk[..pos]);
-                return String::from_utf8(out).map_err(|_| MemoryError::InvalidUtf8);
+                return Ok(out);
             }
             out.extend_from_slice(&chunk[..to_read]);
             cur = cur
@@ -206,5 +231,14 @@ pub trait GuestMemory {
                 .ok_or(MemoryError::OutOfBounds { addr, len: max_len })?;
         }
         Err(MemoryError::StringTooLong)
+    }
+
+    /// Read a NUL-terminated UTF-8 string up to `max_len` bytes from guest memory.
+    /// Never crosses a 4 KiB page boundary until verifying no NUL byte exists in the
+    /// current page (matching Linux `strncpy_from_user` so strings near the end of a
+    /// mapped page adjacent to an unmapped page never spuriously return `-EFAULT`).
+    fn read_cstr(&self, addr: u64, max_len: usize) -> Result<String, MemoryError> {
+        let out = self.read_cstr_bytes(addr, max_len)?;
+        String::from_utf8(out).map_err(|_| MemoryError::InvalidUtf8)
     }
 }

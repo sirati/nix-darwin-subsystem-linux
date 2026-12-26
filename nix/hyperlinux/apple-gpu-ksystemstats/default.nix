@@ -94,7 +94,7 @@ guest.stdenv.mkDerivation {
       -lKF6CoreAddons \
       -lQt6DBus \
       -lQt6Core \
-      -o ksystemstats_plugin_applegpu.so
+      -o ksystemstats_plugin_drm_sysfs_gpu.so
 
     runHook postBuild
   '';
@@ -102,7 +102,7 @@ guest.stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/lib/qt-6/plugins/ksystemstats"
-    cp ksystemstats_plugin_applegpu.so "$out/lib/qt-6/plugins/ksystemstats/"
+    cp ksystemstats_plugin_drm_sysfs_gpu.so "$out/lib/qt-6/plugins/ksystemstats/"
     runHook postInstall
   '';
 }

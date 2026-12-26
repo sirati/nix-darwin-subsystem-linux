@@ -260,6 +260,9 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     desktop_backdrop: Option<BackdropSource>,
     last_focused_hosted_pid: Option<i32>,
     last_focused_hosted_wid: Option<u32>,
+    last_pointer_activated_hosted: Option<(u32, i32, Instant)>,
+    holes_focus_socket: Option<PathBuf>,
+    last_sent_hosted_focus: Option<bool>,
     pending_helper_reconnect: Option<Instant>,
     helper_reconnect_earliest: Option<Instant>,
     last_reconnect_probe: Option<Instant>,
@@ -275,6 +278,153 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     restarted_services: Vec<String>,
     #[cfg(test)]
     extra_infra_apps: Vec<crate::macos_ax::RunningAppInfo>,
+}
+
+/// Grace window after a pointer click activates a hosted macOS window during
+/// which a delayed `AppActivated(host_compositor_pid)` notification caused by
+/// clicking inside the compositor's hole region is suppressed instead of
+/// ping-ponging focus back and clearing hosted-focus state.
+const HOSTED_FOCUS_PINGPONG_GRACE: Duration = Duration::from_millis(350);
+
+fn is_macos_permission_or_settings_active_for<M: MacWindowBackend>(mac_backend: &M) -> bool {
+    let frontmost_pid = mac_backend.frontmost_app_pid();
+    if let Ok(running) = mac_backend.list_running_apps() {
+        for app in &running {
+            let is_front = app.active || frontmost_pid == Some(app.pid);
+            if is_front && is_macos_permission_or_settings_app(&app.bundle_id, &app.name) {
+                return true;
+            }
+            if app.window_count > 0 && is_macos_tcc_or_auth_agent(&app.bundle_id, &app.name) {
+                return true;
+            }
+        }
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        if macos_has_visible_permission_or_settings_window() {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_holes_focus_socket_path(
+    explicit: &Option<PathBuf>,
+    wayland_socket_path: &Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.exists().then(|| p.clone());
+    }
+    if let Some(raw) = std::env::var_os("WC_HOLES_SOCKET") {
+        let p = PathBuf::from(raw);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Some(wl) = wayland_socket_path {
+        let mut os = wl.as_os_str().to_os_string();
+        os.push(".holes");
+        let direct = PathBuf::from(os);
+        if direct.exists() {
+            return Some(direct);
+        }
+        if let Some(parent) = wl.parent() {
+            let sibling = parent.join("wayland-0.holes");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+            if let Some(grand) = parent.parent() {
+                let outer = grand.join("wayland-0.holes");
+                if outer.exists() {
+                    return Some(outer);
+                }
+            }
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let candidate = PathBuf::from(xdg).join("wayland-0.holes");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn send_compositor_hosted_focus(
+    explicit_socket: &Option<PathBuf>,
+    wayland_socket_path: &Option<PathBuf>,
+    last_sent: &mut Option<bool>,
+    active: bool,
+) {
+    if *last_sent == Some(active) {
+        return;
+    }
+    *last_sent = Some(active);
+    let Some(path) = resolve_holes_focus_socket_path(explicit_socket, wayland_socket_path) else {
+        return;
+    };
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else {
+        return;
+    };
+    let timeout = Some(Duration::from_millis(100));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let payload = format!("{{\"cmd\":\"set_hosted_focus\",\"active\":{active}}}\n");
+    if std::io::Write::write_all(&mut stream, payload.as_bytes()).is_ok() {
+        let _ = std::io::Write::flush(&mut stream);
+        let mut reply = String::new();
+        let mut reader = std::io::BufReader::new(stream);
+        let _ = std::io::BufRead::read_line(&mut reader, &mut reply);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activate_and_raise_for_pointer_inner<M: MacWindowBackend>(
+    mac_backend: &mut M,
+    desktop_target: &str,
+    last_focused_pid: &mut Option<i32>,
+    last_focused_wid: &mut Option<u32>,
+    last_pointer_activated: &mut Option<(u32, i32, Instant)>,
+    holes_focus_socket: &Option<PathBuf>,
+    wayland_socket_path: &Option<PathBuf>,
+    last_sent_hosted_focus: &mut Option<bool>,
+    cg_window_id: u32,
+    host_pid: i32,
+    now: Instant,
+) -> bool {
+    if host_pid <= 0 || is_macos_permission_or_settings_active_for(mac_backend) {
+        return false;
+    }
+    let already_frontmost = mac_backend
+        .frontmost_app_pid()
+        .is_none_or(|front| front == host_pid);
+    *last_pointer_activated = Some((cg_window_id, host_pid, now));
+    if *last_focused_pid == Some(host_pid)
+        && *last_focused_wid == Some(cg_window_id)
+        && already_frontmost
+    {
+        send_compositor_hosted_focus(
+            holes_focus_socket,
+            wayland_socket_path,
+            last_sent_hosted_focus,
+            true,
+        );
+        return false;
+    }
+    if *last_focused_pid != Some(host_pid) || !already_frontmost {
+        let _ = mac_backend.activate_app(host_pid);
+        mac_backend.set_focus_sync_hosted_pid(host_pid, desktop_target);
+    }
+    let _ = mac_backend.raise_and_focus(cg_window_id, host_pid);
+    *last_focused_pid = Some(host_pid);
+    *last_focused_wid = Some(cg_window_id);
+    send_compositor_hosted_focus(
+        holes_focus_socket,
+        wayland_socket_path,
+        last_sent_hosted_focus,
+        true,
+    );
+    true
 }
 
 fn env_flag_enabled(key: &str) -> bool {
@@ -378,6 +528,9 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             desktop_backdrop: None,
             last_focused_hosted_pid: None,
             last_focused_hosted_wid: None,
+            last_pointer_activated_hosted: None,
+            holes_focus_socket: None,
+            last_sent_hosted_focus: None,
             pending_helper_reconnect: None,
             helper_reconnect_earliest: None,
             last_reconnect_probe: None,
@@ -507,14 +660,15 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     ///
     /// STRICTLY gated: returns `None` and NEVER invokes cursor warping in
     /// windowed mode (`sole_wm_mode == false`), when no virtual stage is active,
-    /// or when `cg_window_id` is not staged on the virtual display.
+    /// when a macOS TCC/System Settings prompt is active, or when `cg_window_id`
+    /// is not staged on the virtual display.
     pub fn warp_cursor_if_sole_wm(
         &self,
         cg_window_id: u32,
         sx: f64,
         sy: f64,
     ) -> Option<(f64, f64)> {
-        if !self.sole_wm_mode {
+        if !self.sole_wm_mode || self.is_macos_permission_or_settings_active() {
             return None;
         }
         let stage = self.virtual_stage?;
@@ -536,6 +690,61 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         self.mac_backend
             .warp_cursor_if_sole_wm(self.sole_wm_mode, wx, wy);
         Some((wx, wy))
+    }
+
+    /// Mirror the macOS cursor onto the hidden virtual stage when `cg_window_id`
+    /// is staged on the virtual display AND actively focused (or in Full Shell Mode),
+    /// clamping strictly inside the virtual stage bounds so the cursor NEVER jumps
+    /// onto the user's real monitor.
+    ///
+    /// Returns `None` with zero warp when unstaged, unfocused (in windowed mode),
+    /// or when a macOS TCC/auth/System Settings prompt is active.
+    pub fn warp_cursor_if_staged(
+        &self,
+        cg_window_id: u32,
+        sx: f64,
+        sy: f64,
+    ) -> Option<(f64, f64)> {
+        if self.is_macos_permission_or_settings_active() {
+            return None;
+        }
+        let stage = self.virtual_stage?;
+        let &staged_rect = self.staged_windows.get(&cg_window_id)?;
+        let win = self.windows.get(&cg_window_id)?;
+        let actively_focused = self.last_focused_hosted_wid == Some(cg_window_id)
+            && win.active
+            && !win.minimized;
+        if !self.sole_wm_mode && !actively_focused {
+            return None;
+        }
+        let target = crate::wayland_proxy::input_map::InputTarget {
+            host_pid: win.host_pid,
+            quartz_rect: staged_rect,
+            csd_inset_y: self.csd_header_height_for(cg_window_id),
+            scale: self.display.scale,
+        };
+        let (wx, wy) = crate::wayland_proxy::input_map::compute_staged_cursor_point(
+            Some(stage),
+            target,
+            sx,
+            sy,
+        )?;
+        self.mac_backend.warp_cursor_if_staged(true, wx, wy);
+        Some((wx, wy))
+    }
+
+    /// Override the `<wayland>.holes` Unix socket path used for `set_hosted_focus`
+    /// notifications to `wc-compositor` (falls back to auto-discovery from
+    /// `WC_HOLES_SOCKET`, `wayland_socket_path`, and `XDG_RUNTIME_DIR`).
+    pub fn set_holes_focus_socket(&mut self, path: Option<PathBuf>) {
+        self.holes_focus_socket = path;
+        self.last_sent_hosted_focus = None;
+    }
+
+    /// Whether a hosted native macOS window is currently reported as focused to
+    /// `wc-compositor`.
+    pub fn hosted_focus_active(&self) -> bool {
+        self.last_sent_hosted_focus.unwrap_or(false)
     }
 
     pub fn virtual_stage(&self) -> Option<VirtualStageBounds> {
@@ -879,25 +1088,61 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     /// prompt, or System Settings window is currently active or visible on
     /// screen so the bridge MUST NOT steal macOS focus back to a hosted app.
     pub fn is_macos_permission_or_settings_active(&self) -> bool {
-        let frontmost_pid = self.mac_backend.frontmost_app_pid();
-        if let Ok(running) = self.mac_backend.list_running_apps() {
-            for app in &running {
-                let is_front = app.active || frontmost_pid == Some(app.pid);
-                if is_front && is_macos_permission_or_settings_app(&app.bundle_id, &app.name) {
-                    return true;
-                }
-                if app.window_count > 0 && is_macos_tcc_or_auth_agent(&app.bundle_id, &app.name) {
-                    return true;
-                }
+        is_macos_permission_or_settings_active_for(&self.mac_backend)
+    }
+
+    fn notify_compositor_hosted_focus(&mut self, active: bool) {
+        send_compositor_hosted_focus(
+            &self.holes_focus_socket,
+            &self.wayland_socket_path,
+            &mut self.last_sent_hosted_focus,
+            active,
+        );
+    }
+
+    /// Synchronously activate & raise a hosted macOS window BEFORE dispatching
+    /// `mouseDown` (`CGEventPostToPid`), skipping whenever a macOS TCC/auth or
+    /// System Settings prompt is active.
+    pub fn activate_and_raise_for_pointer(
+        &mut self,
+        cg_window_id: u32,
+        host_pid: i32,
+        now: Instant,
+    ) -> bool {
+        let eligible = self.window_eligible_for_focus_sync(cg_window_id);
+        let not_minimized = self
+            .windows
+            .get(&cg_window_id)
+            .is_some_and(|w| !w.minimized);
+        if host_pid <= 0 || !eligible || !not_minimized {
+            return false;
+        }
+        let activated = activate_and_raise_for_pointer_inner(
+            &mut self.mac_backend,
+            &self.desktop_target,
+            &mut self.last_focused_hosted_pid,
+            &mut self.last_focused_hosted_wid,
+            &mut self.last_pointer_activated_hosted,
+            &self.holes_focus_socket,
+            &self.wayland_socket_path,
+            &mut self.last_sent_hosted_focus,
+            cg_window_id,
+            host_pid,
+            now,
+        );
+        if activated {
+            for (&wid, win) in &mut self.windows {
+                win.active = wid == cg_window_id;
+            }
+            if let Some(proxy) = self.proxy.as_mut() {
+                proxy.set_focused_staged_window(
+                    self.staged_windows
+                        .contains_key(&cg_window_id)
+                        .then_some(cg_window_id),
+                );
             }
         }
-        #[cfg(all(target_os = "macos", not(test)))]
-        {
-            if macos_has_visible_permission_or_settings_window() {
-                return true;
-            }
-        }
-        false
+        activated
     }
 
     fn sync_focus_to_hosted_window(&mut self, cg_window_id: u32, host_pid: i32) {
@@ -915,6 +1160,14 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             && self.last_focused_hosted_wid == Some(cg_window_id)
             && already_frontmost
         {
+            self.notify_compositor_hosted_focus(true);
+            if let Some(proxy) = self.proxy.as_mut() {
+                proxy.set_focused_staged_window(
+                    self.staged_windows
+                        .contains_key(&cg_window_id)
+                        .then_some(cg_window_id),
+                );
+            }
             return;
         }
         if self.last_focused_hosted_pid != Some(host_pid) || !already_frontmost {
@@ -925,6 +1178,14 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         let _ = self.mac_backend.raise_and_focus(cg_window_id, host_pid);
         self.last_focused_hosted_pid = Some(host_pid);
         self.last_focused_hosted_wid = Some(cg_window_id);
+        self.notify_compositor_hosted_focus(true);
+        if let Some(proxy) = self.proxy.as_mut() {
+            proxy.set_focused_staged_window(
+                self.staged_windows
+                    .contains_key(&cg_window_id)
+                    .then_some(cg_window_id),
+            );
+        }
     }
 
     fn hand_back_focus_to_compositor_if_safe(&mut self) {
@@ -932,6 +1193,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             return;
         };
         self.last_focused_hosted_wid = None;
+        self.last_pointer_activated_hosted = None;
+        self.notify_compositor_hosted_focus(false);
+        if let Some(proxy) = self.proxy.as_mut() {
+            proxy.set_focused_staged_window(None);
+        }
         self.mac_backend
             .set_focus_sync_hosted_pid(0, &self.desktop_target);
         if self.is_macos_permission_or_settings_active() {
@@ -1161,6 +1427,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
     pub fn teardown_virtual_stage(&mut self) {
         if self.last_focused_hosted_pid.take().is_some() {
             self.last_focused_hosted_wid = None;
+            self.last_pointer_activated_hosted = None;
+            self.notify_compositor_hosted_focus(false);
+            if let Some(proxy) = self.proxy.as_mut() {
+                proxy.set_focused_staged_window(None);
+            }
             self.mac_backend
                 .set_focus_sync_hosted_pid(0, &self.desktop_target);
         }
@@ -4549,13 +4820,95 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         self.poll_pending_window_discoveries(now);
         self.poll_pending_capture_retries(now);
 
-        let mac_backend = &self.mac_backend;
+        let tcc_active = is_macos_permission_or_settings_active_for(&self.mac_backend);
+        if let Some(proxy) = self.proxy.as_mut() {
+            proxy.set_tcc_prompt_active(tcc_active);
+        }
+        struct BridgePollHooks<'a, M: MacWindowBackend> {
+            mac_backend: &'a mut M,
+            windows: &'a mut HashMap<u32, TrackedMacWindow>,
+            staged_windows: &'a HashMap<u32, MacRect>,
+            drm_windows: &'a std::collections::HashSet<u32>,
+            drm_bundles: &'a std::collections::HashSet<String>,
+            drm_pids: &'a std::collections::HashSet<i32>,
+            sole_wm_mode: bool,
+            desktop_target: &'a str,
+            last_focused_pid: &'a mut Option<i32>,
+            last_focused_wid: &'a mut Option<u32>,
+            last_pointer_activated: &'a mut Option<(u32, i32, Instant)>,
+            holes_focus_socket: &'a Option<PathBuf>,
+            wayland_socket_path: &'a Option<PathBuf>,
+            last_sent_hosted_focus: &'a mut Option<bool>,
+            now: Instant,
+            newly_focused_staged: Option<Option<u32>>,
+        }
+        impl<M: MacWindowBackend> crate::wayland_proxy::ProxyPollHooks for BridgePollHooks<'_, M> {
+            fn is_draggable_titlebar(
+                &mut self,
+                cg_id: u32,
+                host_pid: i32,
+                local_x: f64,
+                local_y: f64,
+            ) -> bool {
+                self.mac_backend
+                    .is_draggable_titlebar_point(cg_id, host_pid, local_x, local_y)
+            }
+
+            fn on_pointer_activate(&mut self, cg_id: u32, host_pid: i32) {
+                let Some(win) = self.windows.get(&cg_id) else {
+                    return;
+                };
+                if win.minimized || self.mac_backend.is_in_process_window(cg_id) {
+                    return;
+                }
+                let is_drm = self.drm_windows.contains(&cg_id)
+                    || self.drm_pids.contains(&win.host_pid)
+                    || (!win.bundle_id.is_empty()
+                        && self.drm_bundles.contains(&win.bundle_id.to_ascii_lowercase()));
+                let is_staged = self.staged_windows.contains_key(&cg_id);
+                if !(is_drm || is_staged || self.sole_wm_mode) {
+                    return;
+                }
+                if activate_and_raise_for_pointer_inner(
+                    self.mac_backend,
+                    self.desktop_target,
+                    self.last_focused_pid,
+                    self.last_focused_wid,
+                    self.last_pointer_activated,
+                    self.holes_focus_socket,
+                    self.wayland_socket_path,
+                    self.last_sent_hosted_focus,
+                    cg_id,
+                    host_pid,
+                    self.now,
+                ) {
+                    for (&wid, w) in self.windows.iter_mut() {
+                        w.active = wid == cg_id;
+                    }
+                    self.newly_focused_staged = Some(is_staged.then_some(cg_id));
+                }
+            }
+        }
+        let mut poll_hooks = BridgePollHooks {
+            mac_backend: &mut self.mac_backend,
+            windows: &mut self.windows,
+            staged_windows: &self.staged_windows,
+            drm_windows: &self.drm_hole_punch_windows,
+            drm_bundles: &self.drm_hole_punch_bundles,
+            drm_pids: &self.drm_hole_punch_pids,
+            sole_wm_mode: self.sole_wm_mode,
+            desktop_target: &self.desktop_target,
+            last_focused_pid: &mut self.last_focused_hosted_pid,
+            last_focused_wid: &mut self.last_focused_hosted_wid,
+            last_pointer_activated: &mut self.last_pointer_activated_hosted,
+            holes_focus_socket: &self.holes_focus_socket,
+            wayland_socket_path: &self.wayland_socket_path,
+            last_sent_hosted_focus: &mut self.last_sent_hosted_focus,
+            now,
+            newly_focused_staged: None,
+        };
         let events = match self.proxy.as_mut() {
-            Some(proxy) => match proxy.poll_events_with_titlebar_hit_test(
-                |cg_id, host_pid, local_x, local_y| {
-                    mac_backend.is_draggable_titlebar_point(cg_id, host_pid, local_x, local_y)
-                },
-            ) {
+            Some(proxy) => match proxy.poll_events_with_hook_handler(&mut poll_hooks) {
                 Ok(evs) => evs,
                 Err(e) => {
                     if self.wayland_socket_path.is_some() {
@@ -4567,6 +4920,11 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             },
             None => Vec::new(),
         };
+        if let Some(staged_id) = poll_hooks.newly_focused_staged
+            && let Some(proxy) = self.proxy.as_mut()
+        {
+            proxy.set_focused_staged_window(staged_id);
+        }
         for ev in events {
             match ev {
                 ProxyEvent::Configured {
@@ -5271,16 +5629,40 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                 host_pid,
                 bundle_id,
             } => {
+                let mut suppressed_hole_ping_pong = false;
                 if let Some(host_comp_pid) = self.host_compositor_pid {
                     let is_compositor = host_pid == host_comp_pid;
-                    self.forward_host_focus(is_compositor);
                     if is_compositor {
-                        // Clicking inside the host KDE/GNOME window activates wc-compositor on
-                        // macOS and deactivates the previously focused hosted macOS app; clear
-                        // the cached focus-sync PID so clicking or focusing a hosted window
-                        // re-activates it cleanly instead of leaving it visually inactive.
-                        self.last_focused_hosted_pid = None;
-                        self.last_focused_hosted_wid = None;
+                        let within_grace = self.last_pointer_activated_hosted.is_some_and(
+                            |(wid, hpid, at)| {
+                                now.saturating_duration_since(at) <= HOSTED_FOCUS_PINGPONG_GRACE
+                                    && self.last_focused_hosted_wid == Some(wid)
+                                    && self.last_focused_hosted_pid == Some(hpid)
+                                    && self
+                                        .windows
+                                        .get(&wid)
+                                        .is_some_and(|w| w.active && !w.minimized)
+                                    && !self.is_macos_permission_or_settings_active()
+                            },
+                        );
+                        if within_grace {
+                            suppressed_hole_ping_pong = true;
+                        } else {
+                            self.forward_host_focus(true);
+                            // Clicking inside the host KDE/GNOME window activates wc-compositor on
+                            // macOS and deactivates the previously focused hosted macOS app; clear
+                            // the cached focus-sync PID so clicking or focusing a hosted window
+                            // re-activates it cleanly instead of leaving it visually inactive.
+                            self.last_focused_hosted_pid = None;
+                            self.last_focused_hosted_wid = None;
+                            self.last_pointer_activated_hosted = None;
+                            self.notify_compositor_hosted_focus(false);
+                            if let Some(proxy) = self.proxy.as_mut() {
+                                proxy.set_focused_staged_window(None);
+                            }
+                        }
+                    } else {
+                        self.forward_host_focus(false);
                     }
                 }
                 let matches_watch = self.is_launched_bundle(&bundle_id)
@@ -5299,12 +5681,29 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                         self.discover_bundle(&bundle_id, now)?;
                     }
                 }
-                if let Some(win) = self.windows.values().find(|w| {
-                    w.host_pid == host_pid
-                        || (!bundle_id.is_empty() && w.bundle_id.eq_ignore_ascii_case(&bundle_id))
-                }) {
-                    let app_id = win.app_id.clone();
-                    self.enqueue_wm_activation(app_id);
+                if !suppressed_hole_ping_pong {
+                    if let Some(win) = self.windows.values().find(|w| {
+                        w.host_pid == host_pid
+                            || (!bundle_id.is_empty()
+                                && w.bundle_id.eq_ignore_ascii_case(&bundle_id))
+                    }) {
+                        let already_synced_active =
+                            self.last_focused_hosted_pid == Some(host_pid) && win.active;
+                        if !already_synced_active {
+                            let app_id = win.app_id.clone();
+                            self.enqueue_wm_activation(app_id);
+                        }
+                    } else if self.host_compositor_pid != Some(host_pid) {
+                        // Focus moved to an unrelated native macOS app (e.g. Finder or System
+                        // Settings): clear hosted focus so global WM hotkeys pass straight through.
+                        self.last_focused_hosted_pid = None;
+                        self.last_focused_hosted_wid = None;
+                        self.last_pointer_activated_hosted = None;
+                        self.notify_compositor_hosted_focus(false);
+                        if let Some(proxy) = self.proxy.as_mut() {
+                            proxy.set_focused_staged_window(None);
+                        }
+                    }
                 }
                 if let Some(proxy) = self.proxy.as_mut() {
                     let _ = proxy.sync_host_clipboard_to_wayland();
@@ -10786,5 +11185,222 @@ mod policy_tests {
         let _ = std::fs::remove_file(&args_log);
         let _ = std::fs::remove_file(&fake_bin);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn pointer_click_activates_synchronously_suppresses_hole_ping_pong_and_notifies_hosted_focus() {
+        use crate::macos_ax::{MacOsEvent, MockMacCommand, RunningAppInfo};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wc-hosted-focus-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let holes_sock = dir.join("wayland-0.holes");
+        let listener = UnixListener::bind(&holes_sock).unwrap();
+        let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recv_srv = Arc::clone(&received);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                reader.read_line(&mut line).unwrap();
+                recv_srv.lock().unwrap().push(line);
+                let _ = stream.write_all(b"{\"ok\":true,\"hosted_focus\":true}\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let t0 = Instant::now();
+        let mut mac = MockMacWindowBackend::new();
+        mac.set_frontmost_pid(Some(5555)); // Compositor is initially frontmost.
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        b.set_host_compositor_pid(5555);
+        b.set_holes_focus_socket(Some(holes_sock.clone()));
+        b.set_drm_hole_punch_bundle("com.apple.Safari", true).unwrap();
+        b.register_window(
+            801,
+            9100,
+            "com.apple.Safari",
+            "Safari",
+            None,
+            Rect::new(100, 100, 900, 650),
+        )
+        .unwrap();
+
+        // 1. Synchronous pointer activation activates & raises Safari and sends set_hosted_focus=true.
+        assert!(b.activate_and_raise_for_pointer(801, 9100, t0));
+        assert!(b.hosted_focus_active());
+        assert!(
+            b.mac_backend()
+                .commands
+                .iter()
+                .any(|c| matches!(c, MockMacCommand::ActivateApp { pid: 9100 }))
+        );
+        assert!(
+            b.mac_backend()
+                .commands
+                .iter()
+                .any(|c| matches!(c, MockMacCommand::RaiseAndFocus { cg_window_id: 801, host_pid: 9100 }))
+        );
+
+        // 2. Spurious AppActivated(compositor) within grace window after clicking inside the hole
+        //    is suppressed -> hosted focus stays true and cached focus-sync PID is NOT cleared!
+        b.handle_macos_event(
+            MacOsEvent::AppActivated {
+                host_pid: 5555,
+                bundle_id: "org.waycompose.kwin".into(),
+            },
+            &[],
+            &[],
+            t0 + Duration::from_millis(80),
+        )
+        .unwrap();
+        assert!(
+            b.hosted_focus_active(),
+            "spurious hole-click AppActivated must not clear hosted focus"
+        );
+
+        // 3. Real switch to compositor after grace window expires clears hosted focus & notifies false.
+        b.handle_macos_event(
+            MacOsEvent::AppActivated {
+                host_pid: 5555,
+                bundle_id: "org.waycompose.kwin".into(),
+            },
+            &[],
+            &[],
+            t0 + Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(!b.hosted_focus_active());
+
+        // 4. When System Settings / TCC prompt is active, pointer activation MUST skip stealing focus!
+        b.mac_backend_mut().set_frontmost_pid(Some(4242));
+        b.mac_backend_mut().running_apps.push(RunningAppInfo {
+            pid: 4242,
+            bundle_id: "com.apple.systempreferences".into(),
+            name: "System Settings".into(),
+            bundle_path: None,
+            active: true,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 0,
+            resident_bytes: 0,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 0,
+        });
+        assert!(!b.activate_and_raise_for_pointer(801, 9100, t0 + Duration::from_millis(600)));
+        assert!(!b.hosted_focus_active());
+
+        srv.join().unwrap();
+        let msgs = received.lock().unwrap().clone();
+        assert_eq!(
+            msgs,
+            vec![
+                "{\"cmd\":\"set_hosted_focus\",\"active\":true}\n",
+                "{\"cmd\":\"set_hosted_focus\",\"active\":false}\n",
+            ]
+        );
+        let _ = std::fs::remove_file(&holes_sock);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn warp_cursor_if_staged_clamps_to_virtual_stage_and_blocks_unstaged_unfocused_and_tcc() {
+        use crate::macos_ax::{RunningAppInfo, VirtualStageBounds};
+
+        let stage = VirtualStageBounds {
+            display_id: 9012,
+            x: 1920.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1200.0,
+            scale: 2.0,
+        };
+        let mut mac = MockMacWindowBackend::new();
+        mac.virtual_stage = Some(stage);
+        let mut b = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        b.set_sole_wm_mode(false);
+        b.set_drm_hole_punch_bundle("com.apple.Safari", true).unwrap();
+
+        // Staged Notes window (901) + primary-display DRM Safari window (902).
+        b.register_window(
+            901,
+            9500,
+            "com.apple.Notes",
+            "Notes",
+            None,
+            Rect::new(100, 100, 800, 600),
+        )
+        .unwrap();
+        b.register_window(
+            902,
+            9501,
+            "com.apple.Safari",
+            "Safari DRM",
+            None,
+            Rect::new(40, 40, 900, 600),
+        )
+        .unwrap();
+        assert!(b.is_window_staged(901));
+        assert!(!b.is_window_staged(902));
+
+        let now = Instant::now();
+        // Windowed mode + NOT focused -> zero warp.
+        assert_eq!(b.warp_cursor_if_staged(901, 100.0, 50.0), None);
+        assert!(b.mac_backend().warped_cursors().is_empty());
+
+        // Focus staged window 901 -> warps strictly inside virtual stage bounds even in windowed mode!
+        assert!(b.activate_and_raise_for_pointer(901, 9500, now));
+        let staged_rect = b.window(901).unwrap().macos_rect;
+        assert_eq!(
+            b.warp_cursor_if_staged(901, 120.0, 80.0),
+            Some((staged_rect.x + 120.0, staged_rect.y + 80.0))
+        );
+        // Out-of-bounds coordinates clamp strictly inside virtual stage & never jump to real monitor!
+        let clamped = b.warp_cursor_if_staged(901, -5000.0, 99999.0).unwrap();
+        assert!(clamped.0 >= stage.x && clamped.0 < stage.x + stage.w);
+        assert!(clamped.1 >= stage.y && clamped.1 < stage.y + stage.h);
+        assert_eq!(clamped, (staged_rect.x, staged_rect.y + staged_rect.height - 1.0));
+
+        // Primary-display unstaged window 902 -> NEVER warps!
+        assert_eq!(b.warp_cursor_if_staged(902, 100.0, 50.0), None);
+
+        // Active macOS TCC prompt -> ZERO warp even while staged window is focused!
+        b.mac_backend_mut().running_apps.push(RunningAppInfo {
+            pid: 7070,
+            bundle_id: "com.apple.UserNotificationCenter".into(),
+            name: "UserNotificationCenter".into(),
+            bundle_path: None,
+            active: true,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 0,
+            resident_bytes: 0,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 0,
+        });
+        assert_eq!(b.warp_cursor_if_staged(901, 120.0, 80.0), None);
+        assert_eq!(b.mac_backend().warped_cursors().len(), 2);
     }
 }

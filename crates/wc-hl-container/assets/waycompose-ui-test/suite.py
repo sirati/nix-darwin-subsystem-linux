@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Waycompose AT-SPI2 Automated UI Smoke & Startup-Latency Benchmark Suite.
+
+Installed as `/usr/bin/waycompose-ui-test` in KDE, GNOME, and COSMIC containers.
+Supports:
+  --de kde|gnome|cosmic --mode startup-bench [--t0-mono-ns N]
+  --de kde|gnome|cosmic --mode ui-smoke
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from a11y_driver import A11yNode, AtspiClient, TraceRecorder, write_failure_bundle
+
+
+DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
+    "kde": {
+        "panel": {"app": r"plasmashell", "role": r"panel|frame|window", "name": r".*"},
+        "launcher": {
+            "app": r"plasmashell",
+            "role": r"push button|toggle button|button|menu",
+            "name": r"Application Launcher|Kickoff|Start|Application Menu|Launcher",
+        },
+        "wifi_tray": {
+            "app": r"plasmashell",
+            "role": r"push button|toggle button|button|panel|icon|menu item",
+            "name": r"Networks|Wi-?Fi|Network|Wireless",
+        },
+        "wifi_popup": {
+            "app": r"plasmashell",
+            "role": r"list|list item|panel|dialog|menu|text|label|check box",
+            "name": r"Wi-?Fi|Network|HomeNet|Available|Connections|Airplane|SSID",
+        },
+        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
+        "hw_settings": {"app": r"waycompose-macos-hw-settings|systemsettings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
+        "terminal": {"app": r"konsole", "name": r"Konsole|Terminal|bash"},
+    },
+    "gnome": {
+        "panel": {"app": r"gnome-shell", "role": r"panel|frame|window|menu bar", "name": r".*"},
+        "launcher": {
+            "app": r"gnome-shell",
+            "role": r"push button|toggle button|button|panel|label",
+            "name": r"Activities|Show Apps|Applications|Overview",
+        },
+        "wifi_tray": {
+            "app": r"gnome-shell",
+            "role": r"push button|toggle button|button|panel|menu",
+            "name": r"System|Quick Settings|Wi-?Fi|Network",
+        },
+        "wifi_popup": {
+            "app": r"gnome-shell",
+            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label",
+            "name": r"Wi-?Fi|Wired|Network|HomeNet|Connections",
+        },
+        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
+        "hw_settings": {"app": r"waycompose-macos-hw-settings|gnome-control-center|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
+        "terminal": {"app": r"gnome-terminal|kgx|console", "name": r"Terminal|Console|bash"},
+    },
+    "cosmic": {
+        "panel": {"app": r"cosmic-panel|cosmic-app-list|cosmic-comp", "role": r"panel|frame|window", "name": r".*"},
+        "launcher": {
+            "app": r"cosmic-panel|cosmic-launcher|cosmic-app-library",
+            "role": r"push button|toggle button|button|panel|icon",
+            "name": r"Launcher|Applications|App Library|Start",
+        },
+        "wifi_tray": {
+            "app": r"cosmic-panel|cosmic-applet-network",
+            "role": r"push button|toggle button|button|panel|icon",
+            "name": r"Network|Wi-?Fi|Wireless",
+        },
+        "wifi_popup": {
+            "app": r"cosmic-applet-network|cosmic-panel",
+            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label",
+            "name": r"Wi-?Fi|Network|Wired|HomeNet|Connections",
+        },
+        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
+        "hw_settings": {"app": r"waycompose-macos-hw-settings|cosmic-settings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
+        "terminal": {"app": r"cosmic-term", "name": r"COSMIC Terminal|Terminal|bash"},
+    },
+}
+
+
+def detect_de() -> str:
+    cur = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if "kde" in cur or "plasma" in cur:
+        return "kde"
+    if "cosmic" in cur:
+        return "cosmic"
+    if "gnome" in cur:
+        return "gnome"
+    return "kde"
+
+
+def compute_launch_probe_delta_ms(click_mono_ns: int, probe_payload: Dict[str, Any]) -> float:
+    """Compute exact click-to-exec latency in milliseconds from launch-probe JSON."""
+    probe_mono_ns = int(probe_payload["clock_monotonic_ns"])
+    delta_ns = max(0, probe_mono_ns - int(click_mono_ns))
+    return round(delta_ns / 1_000_000.0, 3)
+
+
+def run_launch_probe(
+    probe_bin: str = "/usr/bin/waycompose-launch-probe",
+    probe_out: str = "/tmp/wc-launch-probe.json",
+    timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """Run waycompose-launch-probe and return click-to-exec timing details."""
+    if os.path.exists(probe_out):
+        os.unlink(probe_out)
+    env = os.environ.copy()
+    env["WC_LAUNCH_PROBE_OUT"] = probe_out
+    t_click_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    proc = subprocess.Popen([probe_bin, "--from-ui-test"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout
+    payload: Optional[Dict[str, Any]] = None
+    while time.monotonic() < deadline:
+        if os.path.isfile(probe_out) and os.path.getsize(probe_out) > 0:
+            try:
+                with open(probe_out, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                break
+            except (json.JSONDecodeError, OSError):
+                pass
+        time.sleep(0.005)
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    if payload is None:
+        raise TimeoutError(f"launch probe did not write {probe_out} within {timeout}s")
+    delta_ms = compute_launch_probe_delta_ms(t_click_ns, payload)
+    return {
+        "click_mono_ns": t_click_ns,
+        "probe_mono_ns": int(payload["clock_monotonic_ns"]),
+        "epoch_ms": int(payload.get("epoch_ms", 0)),
+        "click_to_exec_ms": delta_ms,
+        "argv": payload.get("argv", []),
+    }
+
+
+def _trigger_or_report(client: AtspiClient, node: Optional[A11yNode]) -> Dict[str, Any]:
+    if node is None:
+        return {"found": False, "triggered": False, "bounds": None}
+    triggered = False
+    if node.actions:
+        triggered = client.do_action(node, action_name="click") or client.do_action(node, index=0)
+    return {
+        "found": True,
+        "name": node.name,
+        "role": node.role_name,
+        "triggered": triggered,
+        "bounds": list(node.extents) if node.extents else None,
+        "center": list(node.center) if node.center else None,
+    }
+
+
+def run_startup_bench(
+    client: AtspiClient,
+    de: str,
+    *,
+    t0_mono_ns: int,
+    timeout: float = 15.0,
+    probe_bin: str = "/usr/bin/waycompose-launch-probe",
+    probe_out: str = "/tmp/wc-launch-probe.json",
+    report_dir: str = "/tmp/waycompose-ui-test-failure",
+    capture_screenshot: bool = True,
+) -> Dict[str, Any]:
+    profile = DE_PROFILES[de]
+    trace = TraceRecorder(t0_mono_ns=t0_mono_ns)
+    errors: List[str] = []
+
+    panel_spec = profile["panel"]
+    panel = client.wait_for_node(
+        timeout=timeout,
+        app_regex=panel_spec["app"],
+        role_regex=panel_spec["role"],
+        required_states=("SHOWING",),
+        nonzero_extents=True,
+    )
+    panel_mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    panel_ready_ms = round((panel_mono_ns - t0_mono_ns) / 1_000_000.0, 3) if panel else None
+    if panel is None:
+        errors.append(f"{de} panel/taskbar not SHOWING with non-zero extents within {timeout}s")
+        trace.record("panel_ready", "fail", timeout=timeout)
+    else:
+        trace.record("panel_ready", "ok", name=panel.name, extents=panel.extents, panel_ready_ms=panel_ready_ms)
+
+    launcher_spec = profile["launcher"]
+    launcher = client.wait_for_node(
+        timeout=min(timeout, 5.0),
+        app_regex=launcher_spec["app"],
+        role_regex=launcher_spec["role"],
+        name_regex=launcher_spec["name"],
+    )
+    t_launcher_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    launcher_info = _trigger_or_report(client, launcher)
+    launcher_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_launcher_start) / 1_000_000.0, 3)
+    if not launcher_info["found"]:
+        errors.append(f"{de} Start/Launcher button not found in AT-SPI tree")
+        trace.record("launcher", "fail")
+    else:
+        trace.record("launcher", "ok", latency_ms=launcher_ms, **launcher_info)
+
+    wifi_spec = profile["wifi_tray"]
+    wifi_tray = client.wait_for_node(
+        timeout=min(timeout, 5.0),
+        app_regex=wifi_spec["app"],
+        role_regex=wifi_spec["role"],
+        name_regex=wifi_spec["name"],
+    )
+    t_wifi_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    wifi_tray_info = _trigger_or_report(client, wifi_tray)
+    wifi_popup_node: Optional[A11yNode] = None
+    if wifi_tray_info["found"]:
+        popup_spec = profile["wifi_popup"]
+        wifi_popup_node = client.wait_for_node(
+            timeout=min(timeout, 5.0),
+            app_regex=popup_spec["app"],
+            role_regex=popup_spec["role"],
+            name_regex=popup_spec["name"],
+            required_states=("SHOWING",),
+        )
+    wifi_popup_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_wifi_start) / 1_000_000.0, 3)
+    if wifi_popup_node is None:
+        errors.append(f"{de} Wi-Fi/Network popup list node did not appear")
+        trace.record("wifi_popup", "fail", tray=wifi_tray_info)
+    else:
+        trace.record("wifi_popup", "ok", name=wifi_popup_node.name, latency_ms=wifi_popup_ms)
+
+    probe_info: Optional[Dict[str, Any]] = None
+    if os.path.isfile(probe_bin) and os.access(probe_bin, os.X_OK):
+        try:
+            probe_info = run_launch_probe(probe_bin=probe_bin, probe_out=probe_out, timeout=min(timeout, 5.0))
+            trace.record("launch_probe", "ok", **probe_info)
+        except Exception as exc:
+            errors.append(f"launch-probe failed: {exc}")
+            trace.record("launch_probe", "fail", error=str(exc))
+    else:
+        trace.record("launch_probe", "skip", reason=f"{probe_bin} not executable")
+
+    passed = len(errors) == 0
+    scorecard: Dict[str, Any] = {
+        "de": de,
+        "mode": "startup-bench",
+        "t0_mono_ns": t0_mono_ns,
+        "panel_ready_ms": panel_ready_ms,
+        "panel_extents": list(panel.extents) if panel and panel.extents else None,
+        "launcher": launcher_info,
+        "launcher_trigger_ms": launcher_ms,
+        "wifi_tray": wifi_tray_info,
+        "wifi_popup_visible": wifi_popup_node is not None,
+        "wifi_popup_ms": wifi_popup_ms,
+        "launch_probe": probe_info,
+        "click_to_exec_ms": probe_info["click_to_exec_ms"] if probe_info else None,
+        "passed": passed,
+        "errors": errors,
+    }
+    if not passed:
+        scorecard["failure_bundle"] = write_failure_bundle(
+            report_dir, trace, client, "; ".join(errors), capture_screenshot=capture_screenshot
+        )
+    return scorecard
+
+
+def run_ui_smoke(
+    client: AtspiClient,
+    de: str,
+    *,
+    timeout: float = 10.0,
+    report_dir: str = "/tmp/waycompose-ui-test-failure",
+    capture_screenshot: bool = True,
+) -> Dict[str, Any]:
+    profile = DE_PROFILES[de]
+    trace = TraceRecorder()
+    checks: Dict[str, Dict[str, Any]] = {}
+    errors: List[str] = []
+
+    # 1. Panel
+    panel_spec = profile["panel"]
+    panel = client.wait_for_node(
+        timeout=timeout,
+        app_regex=panel_spec["app"],
+        role_regex=panel_spec["role"],
+        required_states=("SHOWING",),
+        nonzero_extents=True,
+    )
+    checks["panel"] = {"ok": panel is not None, "extents": list(panel.extents) if panel and panel.extents else None}
+    if panel is None:
+        errors.append("panel not visible")
+    trace.record("panel", "ok" if panel else "fail", **checks["panel"])
+
+    # 2. Start Menu / Launcher
+    launcher_spec = profile["launcher"]
+    launcher = client.wait_for_node(
+        timeout=min(timeout, 4.0),
+        app_regex=launcher_spec["app"],
+        role_regex=launcher_spec["role"],
+        name_regex=launcher_spec["name"],
+    )
+    launcher_info = _trigger_or_report(client, launcher)
+    checks["start_menu"] = {"ok": launcher_info["found"], **launcher_info}
+    if not launcher_info["found"]:
+        errors.append("start menu / launcher not found")
+    trace.record("start_menu", "ok" if launcher_info["found"] else "fail", **launcher_info)
+
+    # 3. Wi-Fi popup
+    wifi_spec = profile["wifi_tray"]
+    wifi_tray = client.wait_for_node(
+        timeout=min(timeout, 4.0),
+        app_regex=wifi_spec["app"],
+        role_regex=wifi_spec["role"],
+        name_regex=wifi_spec["name"],
+    )
+    wifi_info = _trigger_or_report(client, wifi_tray)
+    popup_spec = profile["wifi_popup"]
+    wifi_popup = (
+        client.wait_for_node(
+            timeout=min(timeout, 4.0),
+            app_regex=popup_spec["app"],
+            role_regex=popup_spec["role"],
+            name_regex=popup_spec["name"],
+            required_states=("SHOWING",),
+        )
+        if wifi_info["found"]
+        else None
+    )
+    checks["wifi_popup"] = {"ok": wifi_popup is not None, "tray": wifi_info, "popup_name": wifi_popup.name if wifi_popup else None}
+    if wifi_popup is None:
+        errors.append("wifi popup not verified")
+    trace.record("wifi_popup", "ok" if wifi_popup else "fail", **checks["wifi_popup"])
+
+    # 4. App Manager, Hardware Settings, Terminal
+    for key in ("app_manager", "hw_settings", "terminal"):
+        spec = profile[key]
+        node = client.wait_for_node(
+            timeout=min(timeout, 3.0),
+            app_regex=spec["app"],
+            name_regex=spec["name"],
+        )
+        ok = node is not None
+        checks[key] = {
+            "ok": ok,
+            "name": node.name if node else None,
+            "app": node.app_name if node else None,
+            "extents": list(node.extents) if node and node.extents else None,
+        }
+        if not ok:
+            errors.append(f"{key} not found in AT-SPI tree")
+        trace.record(key, "ok" if ok else "fail", **checks[key])
+
+    passed = len(errors) == 0
+    result: Dict[str, Any] = {
+        "de": de,
+        "mode": "ui-smoke",
+        "checks": checks,
+        "passed": passed,
+        "errors": errors,
+    }
+    if not passed:
+        result["failure_bundle"] = write_failure_bundle(
+            report_dir, trace, client, "; ".join(errors), capture_screenshot=capture_screenshot
+        )
+    return result
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Waycompose AT-SPI2 UI & Startup-Latency Test Suite")
+    parser.add_argument("--de", choices=("kde", "gnome", "cosmic"), default=None)
+    parser.add_argument("--mode", choices=("startup-bench", "ui-smoke"), default="startup-bench")
+    parser.add_argument("--t0-mono-ns", type=int, default=None)
+    parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument("--probe-bin", default="/usr/bin/waycompose-launch-probe")
+    parser.add_argument("--probe-out", default="/tmp/wc-launch-probe.json")
+    parser.add_argument("--report-dir", default="/tmp/waycompose-ui-test-failure")
+    parser.add_argument("--session-bus", default=None)
+    parser.add_argument("--a11y-bus", default=None)
+    parser.add_argument("--no-screenshot", action="store_true")
+    args = parser.parse_args(argv)
+
+    de = args.de or detect_de()
+    t0 = args.t0_mono_ns if args.t0_mono_ns is not None else time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+    with AtspiClient(
+        session_bus_address=args.session_bus,
+        a11y_bus_address=args.a11y_bus,
+        timeout=min(args.timeout, 5.0),
+    ) as client:
+        if args.mode == "startup-bench":
+            res = run_startup_bench(
+                client,
+                de,
+                t0_mono_ns=t0,
+                timeout=args.timeout,
+                probe_bin=args.probe_bin,
+                probe_out=args.probe_out,
+                report_dir=args.report_dir,
+                capture_screenshot=not args.no_screenshot,
+            )
+        else:
+            res = run_ui_smoke(
+                client,
+                de,
+                timeout=args.timeout,
+                report_dir=args.report_dir,
+                capture_screenshot=not args.no_screenshot,
+            )
+
+    print(json.dumps(res, indent=2))
+    return 0 if res["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,13 +19,14 @@ use hypercage_abi::ratchet::{
     FsPathRule, OuterSeccompTightening, PrivilegeRatchet, RatchetEvent, RatchetSnapshot,
 };
 use hypercage_abi::syscall::{
-    self, LANDLOCK_ACCESS_FS_ABI_V1, LANDLOCK_ACCESS_FS_ABI_V2, LANDLOCK_ACCESS_FS_ABI_V3,
-    LANDLOCK_ACCESS_FS_ABI_V5, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_IOCTL_DEV,
-    LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_WRITE_FILE,
-    LANDLOCK_CREATE_RULESET_VERSION, LANDLOCK_RULE_PATH_BENEATH, LINUX_CAPABILITY_VERSION_3,
-    O_CLOEXEC, O_CREAT, O_PATH, O_RDWR, O_TRUNC, O_WRONLY, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS,
-    SECCOMP_SET_MODE_FILTER, SYS_CAPGET, SYS_CAPSET, SYS_LANDLOCK_ADD_RULE,
-    SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF, SYS_SECCOMP,
+    self, AT_FDCWD, LANDLOCK_ACCESS_FS_ABI_V1, LANDLOCK_ACCESS_FS_ABI_V2,
+    LANDLOCK_ACCESS_FS_ABI_V3, LANDLOCK_ACCESS_FS_ABI_V5, LANDLOCK_ACCESS_FS_EXECUTE,
+    LANDLOCK_ACCESS_FS_IOCTL_DEV, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_TRUNCATE,
+    LANDLOCK_ACCESS_FS_WRITE_FILE, LANDLOCK_CREATE_RULESET_VERSION, LANDLOCK_RULE_PATH_BENEATH,
+    LINUX_CAPABILITY_VERSION_3, O_CLOEXEC, O_CREAT, O_PATH, O_RDWR, O_TRUNC, O_WRONLY,
+    PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS, S_IFIFO, S_IFMT, SECCOMP_SET_MODE_FILTER, SYS_CAPGET,
+    SYS_CAPSET, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF,
+    SYS_MKNODAT, SYS_SECCOMP,
 };
 
 extern "C" {
@@ -39,6 +40,29 @@ extern "C" {
 fn last_errno() -> i32 {
     // SAFETY: `__errno_location` returns a valid thread-local pointer to `errno` in glibc.
     unsafe { *__errno_location() }
+}
+
+/// Create a named FIFO (`S_IFIFO`) at `path` with permission bits `mode & 0o7777`.
+/// Never creates device nodes (`S_IFCHR`/`S_IFBLK`).
+pub fn create_fifo(path: &Path, mode: u32) -> Result<(), i32> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
+    let fifo_mode = S_IFIFO | (mode & 0o7777);
+    // SAFETY: `c_path` is a valid NUL-terminated C string; `mknodat(AT_FDCWD, path, S_IFIFO | mode, 0)`
+    // creates only a named pipe (FIFO) with dev=0.
+    let rc = unsafe {
+        syscall(
+            SYS_MKNODAT as i64,
+            i64::from(AT_FDCWD),
+            c_path.as_ptr(),
+            u64::from(fifo_mode),
+            0u64,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(last_errno())
+    }
 }
 
 /// Irrevocably enable `PR_SET_NO_NEW_PRIVS` on the current host thread/process.
@@ -446,6 +470,8 @@ impl Drop for LandlockRuleset {
 const BPF_LD: u16 = 0x00;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
+const BPF_ALU: u16 = 0x04;
+const BPF_AND: u16 = 0x50;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
 const BPF_JSET: u16 = 0x40;
@@ -651,6 +677,8 @@ impl SeccompFilter {
             syscall::SYS_CREAT as u32,
             syscall::SYS_MKDIR as u32,
             syscall::SYS_MKDIRAT as u32,
+            syscall::SYS_MKNOD as u32,
+            syscall::SYS_MKNODAT as u32,
             syscall::SYS_RMDIR as u32,
             syscall::SYS_UNLINK as u32,
             syscall::SYS_UNLINKAT as u32,
@@ -787,10 +815,12 @@ impl SeccompFilter {
             EPERM as u16,
         );
         // Replace the trailing default-deny RET with strict checks for:
-        // 1. Anonymous `socketpair(AF_UNIX, ...)` (for cross-fork guest pipes), and
+        // 1. Anonymous `socketpair(AF_UNIX, ...)` (for cross-fork guest pipes),
         // 2. Connected-only `sendto`/`recvfrom` with `addr == NULL` (used by Rust's
         //    `UnixStream::read`/`write` on those anonymous pairs; unconnected datagram
-        //    sends with a non-NULL destination remain denied with `EPERM`).
+        //    sends with a non-NULL destination remain denied with `EPERM`), and
+        // 3. `mknodat` restricted strictly to named pipes (`(mode & S_IFMT) == S_IFIFO`,
+        //    blocking all character/block device node creation with `EPERM`).
         let deny_ret = filter.insns.pop().unwrap();
         filter.insns.extend_from_slice(&[
             // [0] if nr != SYS_SOCKETPAIR -> [6]
@@ -807,11 +837,11 @@ impl SeccompFilter {
                 jf: 0,
                 k: OFFSET_ARG0_LO,
             },
-            // [2] if A != AF_UNIX (1) -> [13] deny
+            // [2] if A != AF_UNIX (1) -> [18] deny
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
-                jf: 10,
+                jf: 15,
                 k: u32::from(syscall::AF_UNIX),
             },
             // [3] A = args[0] hi
@@ -821,11 +851,11 @@ impl SeccompFilter {
                 jf: 0,
                 k: OFFSET_ARG0_HI,
             },
-            // [4] if A != 0 -> [13] deny
+            // [4] if A != 0 -> [18] deny
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
-                jf: 8,
+                jf: 13,
                 k: 0,
             },
             // [5] ALLOW
@@ -842,7 +872,7 @@ impl SeccompFilter {
                 jf: 0,
                 k: syscall::SYS_SENDTO as u32,
             },
-            // [7] if nr == SYS_RECVFROM -> [8], else -> [13] deny
+            // [7] if nr == SYS_RECVFROM -> [8], else -> [13]
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
@@ -856,11 +886,11 @@ impl SeccompFilter {
                 jf: 0,
                 k: OFFSET_ARG4_LO,
             },
-            // [9] if A != 0 -> [13] deny
+            // [9] if A != 0 -> [18] deny
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
-                jf: 3,
+                jf: 8,
                 k: 0,
             },
             // [10] A = args[4] hi
@@ -870,11 +900,11 @@ impl SeccompFilter {
                 jf: 0,
                 k: OFFSET_ARG4_HI,
             },
-            // [11] if A != 0 -> [13] deny
+            // [11] if A != 0 -> [18] deny
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
-                jf: 1,
+                jf: 6,
                 k: 0,
             },
             // [12] ALLOW
@@ -884,7 +914,42 @@ impl SeccompFilter {
                 jf: 0,
                 k: SECCOMP_RET_ALLOW,
             },
-            // [13] DENY (EPERM)
+            // [13] if nr != SYS_MKNODAT -> [18] deny
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 4,
+                k: syscall::SYS_MKNODAT as u32,
+            },
+            // [14] A = args[2] lo (mode)
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARG2_LO,
+            },
+            // [15] A &= S_IFMT
+            SockFilter {
+                code: BPF_ALU | BPF_AND | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: S_IFMT,
+            },
+            // [16] if A != S_IFIFO -> [18] deny
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: S_IFIFO,
+            },
+            // [17] ALLOW
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+            // [18] DENY (EPERM)
             deny_ret,
         ]);
         filter

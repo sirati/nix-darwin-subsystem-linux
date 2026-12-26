@@ -105,7 +105,11 @@ pub const SYS_GETPGID: u64 = 121;
 pub const SYS_GETSID: u64 = 124;
 pub const SYS_CAPGET: u64 = 125;
 pub const SYS_CAPSET: u64 = 126;
+pub const SYS_RT_SIGPENDING: u64 = 127;
+pub const SYS_RT_SIGTIMEDWAIT: u64 = 128;
+pub const SYS_RT_SIGSUSPEND: u64 = 130;
 pub const SYS_SIGALTSTACK: u64 = 131;
+pub const SYS_MKNOD: u64 = 133;
 pub const SYS_STATFS: u64 = 137;
 pub const SYS_FSTATFS: u64 = 138;
 pub const SYS_SCHED_GETPARAM: u64 = 143;
@@ -147,6 +151,7 @@ pub const SYS_INOTIFY_ADD_WATCH: u64 = 254;
 pub const SYS_INOTIFY_RM_WATCH: u64 = 255;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_MKDIRAT: u64 = 258;
+pub const SYS_MKNODAT: u64 = 259;
 pub const SYS_FCHOWNAT: u64 = 260;
 pub const SYS_NEWFSTATAT: u64 = 262;
 pub const SYS_UNLINKAT: u64 = 263;
@@ -167,6 +172,7 @@ pub const SYS_EPOLL_PWAIT: u64 = 281;
 pub const SYS_SIGNALFD: u64 = 282;
 pub const SYS_TIMERFD_CREATE: u64 = 283;
 pub const SYS_EVENTFD: u64 = 284;
+pub const SYS_FALLOCATE: u64 = 285;
 pub const SYS_TIMERFD_SETTIME: u64 = 286;
 pub const SYS_TIMERFD_GETTIME: u64 = 287;
 pub const SYS_ACCEPT4: u64 = 288;
@@ -188,6 +194,7 @@ pub const SYS_FINIT_MODULE: u64 = 313;
 pub const SYS_RENAMEAT2: u64 = 316;
 pub const SYS_SECCOMP: u64 = 317;
 pub const SYS_GETRANDOM: u64 = 318;
+pub const SYS_MEMFD_CREATE: u64 = 319;
 pub const SYS_KEXEC_FILE_LOAD: u64 = 320;
 pub const SYS_BPF: u64 = 321;
 pub const SYS_EXECVEAT: u64 = 322;
@@ -200,13 +207,16 @@ pub const SYS_PKEY_ALLOC: u64 = 330;
 pub const SYS_PKEY_FREE: u64 = 331;
 pub const SYS_STATX: u64 = 332;
 pub const SYS_RSEQ: u64 = 334;
+pub const SYS_PIDFD_SEND_SIGNAL: u64 = 424;
 pub const SYS_IO_URING_SETUP: u64 = 425;
 pub const SYS_IO_URING_ENTER: u64 = 426;
 pub const SYS_IO_URING_REGISTER: u64 = 427;
+pub const SYS_PIDFD_OPEN: u64 = 434;
 pub const SYS_CLONE3: u64 = 435;
 pub const SYS_CLOSE_RANGE: u64 = 436;
 pub const SYS_OPENAT2: u64 = 437;
 pub const SYS_FACCESSAT2: u64 = 439;
+pub const SYS_EPOLL_PWAIT2: u64 = 441;
 pub const SYS_MOUNT_SETATTR: u64 = 442;
 pub const SYS_LANDLOCK_CREATE_RULESET: u64 = 444;
 pub const SYS_LANDLOCK_ADD_RULE: u64 = 445;
@@ -214,6 +224,12 @@ pub const SYS_LANDLOCK_RESTRICT_SELF: u64 = 446;
 pub const SYS_FCHMODAT2: u64 = 452;
 
 // open / openat flags
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFIFO: u32 = 0o010000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFSOCK: u32 = 0o140000;
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 pub const AT_REMOVEDIR: i32 = 0x200;
@@ -290,8 +306,42 @@ pub const WNOWAIT: i32 = 0x0100_0000;
 pub const P_ALL: i32 = 0;
 pub const P_PID: i32 = 1;
 pub const P_PGID: i32 = 2;
+pub const P_PIDFD: i32 = 3;
 pub const CLD_EXITED: i32 = 1;
 pub const CLD_KILLED: i32 = 2;
+
+// openat2 resolve flags
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+pub const RESOLVE_CACHED: u64 = 0x20;
+
+// close_range flags
+pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
+// memfd_create & seal constants
+pub const MFD_CLOEXEC: u32 = 0x0001;
+pub const MFD_ALLOW_SEALING: u32 = 0x0002;
+pub const MFD_NOEXEC_SEAL: u32 = 0x0008;
+pub const MFD_EXEC: u32 = 0x0010;
+pub const F_ADD_SEALS: u64 = 1033;
+pub const F_GET_SEALS: u64 = 1034;
+pub const F_SEAL_SEAL: u32 = 0x0001;
+pub const F_SEAL_SHRINK: u32 = 0x0002;
+pub const F_SEAL_GROW: u32 = 0x0004;
+pub const F_SEAL_WRITE: u32 = 0x0008;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+
+// fallocate flags
+pub const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+pub const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+
+// pidfd flags
+pub const PIDFD_NONBLOCK: u32 = O_NONBLOCK as u32;
 
 // access / faccessat mode bits
 pub const F_OK: i32 = 0;
@@ -475,6 +525,12 @@ pub const ARCH_GET_FS: u64 = 0x1003;
 pub const ARCH_GET_GS: u64 = 0x1004;
 
 // prctl
+pub const PR_SET_PDEATHSIG: u64 = 1;
+pub const PR_GET_PDEATHSIG: u64 = 2;
+pub const PR_GET_DUMPABLE: u64 = 3;
+pub const PR_SET_DUMPABLE: u64 = 4;
+pub const PR_SET_NAME: u64 = 15;
+pub const PR_GET_NAME: u64 = 16;
 pub const PR_CAPBSET_READ: u64 = 23;
 pub const PR_CAPBSET_DROP: u64 = 24;
 pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
@@ -562,7 +618,14 @@ pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_SEQPACKET: i32 = 5;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOCK_CLOEXEC: i32 = 0o2000000;
+pub const SOL_SOCKET: i32 = 1;
+pub const SO_PEERCRED: i32 = 17;
+pub const SCM_RIGHTS: i32 = 1;
+pub const MSG_PEEK: u32 = 0x02;
+pub const MSG_CTRUNC: u32 = 0x08;
+pub const MSG_TRUNC: u32 = 0x20;
 pub const MSG_DONTWAIT: u32 = 0x40;
+pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 // Linux io_uring UAPI constants (for FUSE_OVER_IO_URING)
 pub const IORING_OP_URING_CMD: u8 = 46;
@@ -689,7 +752,11 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_GETSID => "getsid",
         SYS_CAPGET => "capget",
         SYS_CAPSET => "capset",
+        SYS_RT_SIGPENDING => "rt_sigpending",
+        SYS_RT_SIGTIMEDWAIT => "rt_sigtimedwait",
+        SYS_RT_SIGSUSPEND => "rt_sigsuspend",
         SYS_SIGALTSTACK => "sigaltstack",
+        SYS_MKNOD => "mknod",
         SYS_PRCTL => "prctl",
         SYS_ARCH_PRCTL => "arch_prctl",
         SYS_ADJTIMEX => "adjtimex",
@@ -720,6 +787,7 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_INOTIFY_RM_WATCH => "inotify_rm_watch",
         SYS_OPENAT => "openat",
         SYS_MKDIRAT => "mkdirat",
+        SYS_MKNODAT => "mknodat",
         SYS_NEWFSTATAT => "newfstatat",
         SYS_UNLINKAT => "unlinkat",
         SYS_RENAMEAT => "renameat",
@@ -737,6 +805,7 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_SIGNALFD => "signalfd",
         SYS_TIMERFD_CREATE => "timerfd_create",
         SYS_EVENTFD => "eventfd",
+        SYS_FALLOCATE => "fallocate",
         SYS_TIMERFD_SETTIME => "timerfd_settime",
         SYS_TIMERFD_GETTIME => "timerfd_gettime",
         SYS_ACCEPT4 => "accept4",
@@ -755,19 +824,23 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_RENAMEAT2 => "renameat2",
         SYS_SECCOMP => "seccomp",
         SYS_GETRANDOM => "getrandom",
+        SYS_MEMFD_CREATE => "memfd_create",
         SYS_KEXEC_FILE_LOAD => "kexec_file_load",
         SYS_BPF => "bpf",
         SYS_EXECVEAT => "execveat",
         SYS_USERFAULTFD => "userfaultfd",
         SYS_RSEQ => "rseq",
         SYS_STATX => "statx",
+        SYS_PIDFD_SEND_SIGNAL => "pidfd_send_signal",
         SYS_IO_URING_SETUP => "io_uring_setup",
         SYS_IO_URING_ENTER => "io_uring_enter",
         SYS_IO_URING_REGISTER => "io_uring_register",
+        SYS_PIDFD_OPEN => "pidfd_open",
         SYS_CLONE3 => "clone3",
         SYS_CLOSE_RANGE => "close_range",
         SYS_OPENAT2 => "openat2",
         SYS_FACCESSAT2 => "faccessat2",
+        SYS_EPOLL_PWAIT2 => "epoll_pwait2",
         SYS_MOUNT_SETATTR => "mount_setattr",
         SYS_TIME => "time",
         SYS_GETCPU => "getcpu",
@@ -835,6 +908,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         28 => Some(SYS_INOTIFY_RM_WATCH),
         29 => Some(SYS_IOCTL),
         32 => Some(SYS_FLOCK),
+        33 => Some(SYS_MKNODAT),
         34 => Some(SYS_MKDIRAT),
         35 => Some(SYS_UNLINKAT),
         36 => Some(SYS_SYMLINKAT),
@@ -845,6 +919,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         44 => Some(SYS_FSTATFS),
         45 => Some(SYS_TRUNCATE),
         46 => Some(SYS_FTRUNCATE),
+        47 => Some(SYS_FALLOCATE),
         48 => Some(SYS_FACCESSAT),
         49 => Some(SYS_CHDIR),
         50 => Some(SYS_FCHDIR),
@@ -907,8 +982,11 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         130 => Some(SYS_TKILL),
         131 => Some(SYS_TGKILL),
         132 => Some(SYS_SIGALTSTACK),
+        133 => Some(SYS_RT_SIGSUSPEND),
         134 => Some(SYS_RT_SIGACTION),
         135 => Some(SYS_RT_SIGPROCMASK),
+        136 => Some(SYS_RT_SIGPENDING),
+        137 => Some(SYS_RT_SIGTIMEDWAIT),
         139 => Some(SYS_RT_SIGRETURN),
         143 => Some(SYS_SETREGID),
         144 => Some(SYS_SETGID),
@@ -980,6 +1058,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         276 => Some(SYS_RENAMEAT2),
         277 => Some(SYS_SECCOMP),
         278 => Some(SYS_GETRANDOM),
+        279 => Some(SYS_MEMFD_CREATE),
         280 => Some(SYS_BPF),
         281 => Some(SYS_EXECVEAT),
         282 => Some(SYS_USERFAULTFD),
@@ -992,13 +1071,16 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         291 => Some(SYS_STATX),
         293 => Some(SYS_RSEQ),
         294 => Some(SYS_KEXEC_FILE_LOAD),
+        424 => Some(SYS_PIDFD_SEND_SIGNAL),
         425 => Some(SYS_IO_URING_SETUP),
         426 => Some(SYS_IO_URING_ENTER),
         427 => Some(SYS_IO_URING_REGISTER),
+        434 => Some(SYS_PIDFD_OPEN),
         435 => Some(SYS_CLONE3),
         436 => Some(SYS_CLOSE_RANGE),
         437 => Some(SYS_OPENAT2),
         439 => Some(SYS_FACCESSAT2),
+        441 => Some(SYS_EPOLL_PWAIT2),
         442 => Some(SYS_MOUNT_SETATTR),
         444 => Some(SYS_LANDLOCK_CREATE_RULESET),
         445 => Some(SYS_LANDLOCK_ADD_RULE),

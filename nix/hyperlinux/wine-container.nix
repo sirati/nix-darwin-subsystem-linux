@@ -14,106 +14,6 @@
 let
   lib = pkgs.lib;
 
-  # Cross toolchain matching stack.nix / wine-fex-dlls.nix so custom ARM64
-  # Linux helper libs build natively on x86_64-linux without binfmt or
-  # rebuilding Wine.
-  guestCross = import pkgs.path {
-    localSystem = pkgs.stdenv.hostPlatform.system;
-    crossSystem = "aarch64-linux";
-    crossOverlays = [
-      (_final: prev: {
-        gcc16 = prev.gcc16.override {
-          cc = prev.gcc16.cc.overrideAttrs (old: {
-            configureFlags = (old.configureFlags or [ ]) ++ [ "--disable-werror" ];
-          });
-        };
-      })
-    ];
-    config.allowUnfree = true;
-  };
-
-  sdl3WineBuildInputs = with guestApps; [
-    libusb1
-    udev
-    dbus
-  ];
-
-  # Minimal patched SDL3 (3.4.12) for Wine's winebus.so (loaded via stock
-  # sdl2-compat + LD_LIBRARY_PATH, zero Wine rebuild). Raises the no-video
-  # fallback poll slice in SDL_WaitEventTimeoutNS from 1 ms to 10 ms while
-  # keeping joystick/gamepad/haptics/hidapi/udev/dbus 100% enabled.
-  sdl3Wine = guestCross.stdenv.mkDerivation {
-    pname = "sdl3-wine-novideo-10ms";
-    version = guestApps.sdl3.version;
-    src = guestApps.sdl3.src;
-
-    postPatch = ''
-      # Raise the no-video fallback poll slice in SDL_WaitEventTimeoutNS from
-      # 1 ms (1000 Hz) to 10 ms so headless Wine bus threads calling
-      # SDL_WaitEventTimeout(10) sleep the full 10 ms while shorter timeouts
-      # (1..9 ms) are still clamped by SDL_min((expiration - now), delay).
-      substituteInPlace src/events/SDL_events.c \
-        --replace-fail 'Uint64 delay = EVENT_POLL_INTERVAL_NS;' \
-                       'Uint64 delay = SDL_MS_TO_NS(10);'
-    '';
-
-    strictDeps = true;
-
-    nativeBuildInputs = [
-      pkgs.cmake
-      pkgs.ninja
-      guestCross.buildPackages.pkg-config
-    ];
-
-    buildInputs = sdl3WineBuildInputs;
-
-    preConfigure = ''
-      export PKG_CONFIG_PATH="${
-        lib.makeSearchPathOutput "dev" "lib/pkgconfig" sdl3WineBuildInputs
-      }:${
-        lib.makeSearchPathOutput "dev" "share/pkgconfig" sdl3WineBuildInputs
-      }''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    '';
-
-    cmakeFlags = [
-      "-DCMAKE_BUILD_TYPE=Release"
-      "-DBUILD_SHARED_LIBS=ON"
-      "-DSDL_STATIC=OFF"
-      "-DSDL_TEST_LIBRARY=OFF"
-      "-DSDL_TESTS=OFF"
-      "-DSDL_EXAMPLES=OFF"
-      "-DSDL_DEPS_SHARED=ON"
-      "-DSDL_AUDIO=OFF"
-      "-DSDL_VIDEO=OFF"
-      "-DSDL_RENDER=OFF"
-      "-DSDL_GPU=OFF"
-      "-DSDL_CAMERA=OFF"
-      "-DSDL_DIALOG=OFF"
-      "-DSDL_TRAY=OFF"
-      "-DSDL_IBUS=OFF"
-      "-DSDL_JOYSTICK=ON"
-      "-DSDL_HAPTIC=ON"
-      "-DSDL_HIDAPI=ON"
-      "-DSDL_HIDAPI_LIBUSB=ON"
-      "-DSDL_HIDAPI_LIBUSB_SHARED=OFF"
-      "-DSDL_LIBUDEV=ON"
-      "-DSDL_DBUS=ON"
-      "-DSDL_SENSOR=ON"
-      "-DSDL_UNIX_CONSOLE_BUILD=ON"
-      "-DSDL_RPATH=OFF"
-    ];
-
-    env.NIX_LDFLAGS = toString (
-      map (path: "-rpath " + path) (
-        map (x: "${lib.getLib x}/lib") ([ guestCross.stdenv.cc.cc guestApps.glibc ] ++ sdl3WineBuildInputs)
-      )
-    );
-
-    dontPatchELF = true;
-    doCheck = false;
-    enableParallelBuilding = true;
-  };
-
   # Genuine upstream cache.nixos.org aarch64-linux runtime dependencies only.
   # Never list custom papa-built derivations (wineArm64ec, fexDlls, wineTestExes,
   # guestIcd, guestMesa) here so `nix copy --from https://cache.nixos.org` on
@@ -169,7 +69,6 @@ let
     winePkg
     guestIcd
     guestMesa
-    sdl3Wine
   ]
   ++ lib.optional (fexWineDlls != null) fexWineDlls
   ++ lib.optional (wineTestExes != null) wineTestExes;
@@ -358,7 +257,6 @@ let
       # never resolve Linux aarch64 ELFs (exit 126 Exec format error).
       guest_path="${winePath}"
       export WINEPREFIX="$wine_prefix"
-      export WINEDLLOVERRIDES="''${WINEDLLOVERRIDES:-mscoree,mshtml=}"
       ${lib.optionalString (fexWineDlls != null) ''
       export WINEDLLPATH="${fexWineDlls}/lib/wine:${fexWineDlls}/lib/wine/aarch64-windows:${fexWineDlls}/lib/wine/aarch64-unix:${fexWineDlls}/lib:${fexWineDlls}''${WINEDLLPATH:+:$WINEDLLPATH}"
       ''}
@@ -472,9 +370,7 @@ let
         is_version_only=1
       fi
 
-      # Override stock sdl2-compat's DT_RUNPATH lookup of libSDL3.so.0 with our
-      # patched 10 ms no-video wait SDL3 (zero Wine rebuild; gamepads/haptics stay on).
-      guest_env_args=(PATH="$guest_path" LD_LIBRARY_PATH="${sdl3Wine}/lib")
+      guest_env_args=(PATH="$guest_path")
       if [[ "$is_wineserver" -eq 0 && "''${HL_WINE_DRIVER:-wayland}" == "x11" ]]; then
         xdisp_num="''${HL_WINE_XDISPLAY:-9}"
         xdisp=":$xdisp_num"
@@ -929,6 +825,7 @@ let
       ''}
 
       export HOME="$T/home" WINEPREFIX="$T/prefix" WINEDEBUG="-all" HL_TIMEOUT=60 WAYLAND_DISPLAY=__disabled__
+      export WINEDLLOVERRIDES="''${WINEDLLOVERRIDES:-mscoree,mshtml=}"
       run_wine ${winePkg}/bin/wine --version </dev/null >"$T/version.out"
       ver=$(tr -d '\r' <"$T/version.out")
       echo "Wine version: $ver"
@@ -984,7 +881,6 @@ in {
     wineFex
     winePkg
     fexWineDlls
-    sdl3Wine
     wineTestExes
     wineSysroot
     wineRunner

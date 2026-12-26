@@ -45,6 +45,7 @@ pub struct ProcSnapshot {
     pub gid: u32,
     pub umask: u32,
     pub exe_path: String,
+    pub cwd: String,
     pub comm: String,
     pub cmdline: Vec<String>,
     pub cap_effective: u64,
@@ -58,6 +59,9 @@ pub struct ProcSnapshot {
     pub open_fds: Vec<(i32, String)>,
     pub maps_text: String,
     pub vm_size_kb: u64,
+    pub pgid: u32,
+    pub sid: u32,
+    pub known_child_pids: Vec<i32>,
 }
 
 impl Default for ProcSnapshot {
@@ -69,6 +73,7 @@ impl Default for ProcSnapshot {
             gid: 1000,
             umask: 0o022,
             exe_path: "/bin/guest".to_string(),
+            cwd: "/".to_string(),
             comm: "guest".to_string(),
             cmdline: vec!["guest".to_string()],
             cap_effective: 0,
@@ -86,6 +91,9 @@ impl Default for ProcSnapshot {
             ],
             maps_text: String::new(),
             vm_size_kb: 4096,
+            pgid: 1000,
+            sid: 1000,
+            known_child_pids: Vec::new(),
         }
     }
 }
@@ -278,6 +286,11 @@ pub fn lookup_virtual_path(
             (113, 8, "maps".to_string()),
             (114, 8, "oom_score_adj".to_string()),
             (115, 4, "fd".to_string()),
+            (116, 8, "comm".to_string()),
+            (117, 8, "stat".to_string()),
+            (118, 8, "statm".to_string()),
+            (119, 10, "cwd".to_string()),
+            (122, 10, "root".to_string()),
         ])),
         "/proc/self/fd" | "/dev/fd" => {
             let mut entries = vec![
@@ -290,6 +303,29 @@ pub fn lookup_virtual_path(
             Some(VirtualTarget::Directory(entries))
         }
         "/proc/self/exe" => Some(VirtualTarget::Symlink(proc_snap.exe_path.clone())),
+        "/proc/self/cwd" => Some(VirtualTarget::Symlink(proc_snap.cwd.clone())),
+        "/proc/self/root" => Some(VirtualTarget::Symlink("/".to_string())),
+        "/proc/self/comm" => Some(VirtualTarget::ReadOnlyFile(
+            format!("{}\n", proc_snap.comm).into_bytes(),
+        )),
+        "/proc/self/stat" => Some(VirtualTarget::ReadOnlyFile(
+            render_proc_stat(
+                proc_snap.pid,
+                &proc_snap.comm,
+                'R',
+                proc_snap.ppid,
+                proc_snap.pgid,
+                proc_snap.sid,
+                proc_snap.vm_size_kb,
+            )
+            .into_bytes(),
+        )),
+        "/proc/self/statm" => {
+            let pages = proc_snap.vm_size_kb / 4;
+            Some(VirtualTarget::ReadOnlyFile(
+                format!("{pages} {pages} 0 1 0 {pages} 0\n").into_bytes(),
+            ))
+        }
         "/proc/self/cmdline" => {
             let mut out = Vec::new();
             for arg in &proc_snap.cmdline {
@@ -372,6 +408,7 @@ pub fn lookup_virtual_path(
                 (301, 2, "null".to_string()),
                 (302, 2, "zero".to_string()),
                 (303, 2, "urandom".to_string()),
+                (309, 2, "random".to_string()),
                 (304, 2, "full".to_string()),
                 (305, 10, "fd".to_string()),
                 (306, 10, "stdin".to_string()),
@@ -391,7 +428,7 @@ pub fn lookup_virtual_path(
         }
         "/dev/null" => Some(VirtualTarget::DevNull),
         "/dev/zero" => Some(VirtualTarget::DevZero),
-        "/dev/urandom" => Some(VirtualTarget::DevUrandom),
+        "/dev/urandom" | "/dev/random" => Some(VirtualTarget::DevUrandom),
         "/dev/full" => Some(VirtualTarget::DevFull),
         "/dev/stdin" => Some(VirtualTarget::FdLink {
             fd: 0,
@@ -406,6 +443,44 @@ pub fn lookup_virtual_path(
             target: "/proc/self/fd/2".to_string(),
         }),
         _ => {
+            if let Some(rest) = key.strip_prefix("/proc/") {
+                if let Some((pid_part, sub)) = rest.split_once('/') {
+                    if let Ok(cpid) = pid_part.parse::<i32>() {
+                        if proc_snap.known_child_pids.contains(&cpid) {
+                            match sub {
+                                "stat" => {
+                                    return Some(VirtualTarget::ReadOnlyFile(
+                                        render_proc_stat(
+                                            cpid as u32,
+                                            &proc_snap.comm,
+                                            'S',
+                                            proc_snap.pid,
+                                            proc_snap.pgid,
+                                            proc_snap.sid,
+                                            proc_snap.vm_size_kb,
+                                        )
+                                        .into_bytes(),
+                                    ));
+                                }
+                                "comm" => {
+                                    return Some(VirtualTarget::ReadOnlyFile(
+                                        format!("{}\n", proc_snap.comm).into_bytes(),
+                                    ));
+                                }
+                                "status" => {
+                                    let mut child_snap = proc_snap.clone();
+                                    child_snap.pid = cpid as u32;
+                                    child_snap.ppid = proc_snap.pid;
+                                    return Some(VirtualTarget::ReadOnlyFile(
+                                        render_proc_status(&child_snap).into_bytes(),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(fd_str) = key
                 .strip_prefix("/proc/self/fd/")
                 .or_else(|| key.strip_prefix("/dev/fd/"))
@@ -533,6 +608,22 @@ fn char_dev_stat(ino: u64, major: u64, minor: u64) -> LinuxStat {
         st_blksize: 4096,
         ..Default::default()
     }
+}
+
+fn render_proc_stat(
+    pid: u32,
+    comm: &str,
+    state: char,
+    ppid: u32,
+    pgid: u32,
+    sid: u32,
+    vm_size_kb: u64,
+) -> String {
+    let vsize_bytes = vm_size_kb.saturating_mul(1024);
+    let rss_pages = vm_size_kb / 4;
+    format!(
+        "{pid} ({comm}) {state} {ppid} {pgid} {sid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 {vsize_bytes} {rss_pages} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
+    )
 }
 
 fn render_proc_status(p: &ProcSnapshot) -> String {

@@ -130,6 +130,7 @@ let
     guestApps.socat
     guestApps.inetutils
     guestApps.xdg-utils
+    guestApps.fuse3
   ];
 
   upstreamPackages = gnomePackages ++ gnomeCliPackages;
@@ -168,14 +169,13 @@ let
     guestApps.evolution-data-server
   ];
 
-  # Packages that ship session D-Bus activation services.
-  # Note: xdg-desktop-portal's Desktop and PermissionStore services are linked
-  # individually into /usr/share/waycompose/dbus-1/services below, omitting
-  # org.freedesktop.portal.Documents.service (which requires /dev/fuse).
+  # Packages that ship session D-Bus activation services (unmodified upstream,
+  # including full xdg-desktop-portal with org.freedesktop.portal.Documents).
   dbusSessionServicePackages = [
     guestApps.dconf
     guestApps.gnome-shell
     guestApps.gnome-session
+    guestApps.xdg-desktop-portal
     guestApps.xdg-desktop-portal-gnome
     guestApps.xdg-desktop-portal-gtk
     guestApps.gvfs
@@ -488,8 +488,8 @@ let
     ]
   '';
 
-  gnomeBinPath = lib.makeBinPath ((lib.filter (p: p != guestApps.firefox) gnomePackages) ++ gnomeCliPackages);
-  gnomePath = "${gnomeBinPath}:/bin:/usr/bin";
+  gnomeBinPath = lib.makeBinPath (gnomePackages ++ gnomeCliPackages);
+  gnomePath = "/run/wrappers/bin:${gnomeBinPath}:/bin:/usr/bin";
 
   gnomeGstPluginPath = lib.concatMapStringsSep ":" (p: "${p}/lib/gstreamer-1.0") [
     guestApps.gst_all_1.gstreamer.out
@@ -609,7 +609,7 @@ let
 
   gnomeSysroot = pkgs.runCommand "waycompose-hl-gnome-sysroot" { } ''
     mkdir -p "$out/lib" "$out/bin" "$out/usr/bin" "$out/usr/share/X11" "$out/usr/share/terminfo" \
-      "$out/usr/share/icons" \
+      "$out/usr/share/icons" "$out/usr/share/applications" "$out/usr/share/waycompose/ui-test" \
       "$out/usr/share/gnome-shell/extensions/waycompose-macos-bridge@waycompose.org" \
       "$out/usr/share/polkit-1/actions" "$out/usr/share/polkit-1/rules.d" \
       "$out/usr/share/accountsservice/interfaces" \
@@ -622,6 +622,7 @@ let
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-eDP-1" \
       "$out/sys/devices/pci0000:00/0000:00:02.0/drm/card0/card0-Virtual-1" \
       "$out/sys/devices/platform/apple-panel-bl/backlight/apple-panel-bl" \
+      "$out/sys/devices/virtual/misc/fuse" \
       "$out/sys/devices/virtual/misc/rfkill" \
       "$out/sys/devices/virtual/rfkill/rfkill0" \
       "$out/sys/devices/virtual/rfkill/rfkill1" \
@@ -657,9 +658,10 @@ let
       "$out/var/lib/upower" "$out/var/lib/polkit-1" "$out/var/log" \
       "$out/tmp" "$out/var/tmp"
 
-    # DRM primary + render nodes and virtual evdev placeholders + by-path links.
+    # DRM primary + render nodes, virtual evdev, /dev/fuse, and /dev/rfkill placeholders + by-path links.
     touch "$out/dev/dri/card0" "$out/dev/dri/renderD128" \
-          "$out/dev/input/event0" "$out/dev/input/event1" "$out/dev/rfkill" \
+          "$out/dev/input/event0" "$out/dev/input/event1" \
+          "$out/dev/fuse" "$out/dev/rfkill" \
           "$out/var/log/wtmp"
     ln -s ../card0 "$out/dev/dri/by-path/pci-0000:00:02.0-card"
     ln -s ../renderD128 "$out/dev/dri/by-path/pci-0000:00:02.0-render"
@@ -778,6 +780,14 @@ let
     ln -s ../../../../../class/backlight "$bl/subsystem"
     ln -s ../../devices/platform/apple-panel-bl/backlight/apple-panel-bl "$out/sys/class/backlight/apple-panel-bl"
 
+    # Virtual /dev/fuse misc char device (10:229) sysfs for fusermount3 & xdg-document-portal.
+    fuse_misc="$out/sys/devices/virtual/misc/fuse"
+    printf '10:229\n' > "$fuse_misc/dev"
+    printf 'MAJOR=10\nMINOR=229\nDEVNAME=fuse\n' > "$fuse_misc/uevent"
+    ln -s ../../../../class/misc "$fuse_misc/subsystem"
+    ln -s ../../devices/virtual/misc/fuse "$out/sys/class/misc/fuse"
+    ln -s ../../devices/virtual/misc/fuse "$out/sys/dev/char/10:229"
+
     # Virtual /dev/rfkill misc char device (10:242) sysfs so gsd-rfkill's
     # libgudev query_by_subsystem_and_name("misc", "rfkill") discovers and opens
     # hl's virtual /dev/rfkill device, enabling Bluetooth & Airplane Mode toggles.
@@ -816,9 +826,10 @@ let
     ln -s ${guestApps.bashInteractive}/bin/sh "$out/bin/sh"
     ln -s ${guestApps.bashInteractive}/bin/bash "$out/bin/bash"
     ln -s /bin/bash "$out/run/current-system/sw/bin/bash"
-    # Standard NixOS wrapper path so unmodified upstream gnome-keyring D-Bus
-    # service files activate cleanly without overriding any service files.
+    # Standard NixOS wrapper paths so unmodified upstream gnome-keyring and
+    # xdg-document-portal / fusermount3 activate cleanly without overrides.
     ln -s ${guestApps.gnome-keyring}/bin/gnome-keyring-daemon "$out/run/wrappers/bin/gnome-keyring-daemon"
+    ln -s ${guestApps.fuse3}/bin/fusermount3 "$out/run/wrappers/bin/fusermount3"
     ln -s ${guestApps.fprintd}/bin/fprintd-list "$out/usr/bin/fprintd-list"
     ln -s ${guestApps.fprintd}/bin/fprintd-verify "$out/usr/bin/fprintd-verify"
     ln -s ${hlContainerTools}/bin/wc-touchid-keyring "$out/usr/bin/wc-touchid-keyring"
@@ -1417,9 +1428,6 @@ let
             this._displaySignals = [];
             this._wsSignals = [];
             this._overviewSignals = [];
-            this._stageSignals = [];
-            this._layoutSignals = [];
-            this._stageLayoutIdleId = 0;
             this._dbusSubId = 0;
             this._wmExport = null;
             this._wmNameId = 0;
@@ -1452,20 +1460,6 @@ let
                 Main.overview.connect('hiding', () => this._pushAllTracked()),
                 Main.overview.connect('hidden', () => this._pushAllTracked()),
             );
-
-            // Upstream GNOME Shell 50 marks layoutManager.uiGroup with
-            // set_no_layout(true) while UiActor overrides preferred size from
-            // global.stage.width/height, so dynamic KMS hotplug resizes leave
-            // uiGroup (and #overviewGroup's #222 background bound to it) stuck
-            // at the boot resolution unless relayout is queued on stage resize.
-            this._stageSignals.push(
-                global.stage.connect('notify::width', () => this._syncStageLayout()),
-                global.stage.connect('notify::height', () => this._syncStageLayout()),
-            );
-            this._layoutSignals.push(
-                Main.layoutManager.connect('monitors-changed', () => this._syncStageLayout()),
-            );
-            this._syncStageLayout();
 
             this._wmExport = Gio.DBusExportedObject.wrapJSObject(WM_DBUS_XML, {
                 ActivateWindow: appId => this._activateWindow(appId),
@@ -1531,22 +1525,6 @@ let
             for (const id of this._overviewSignals)
                 Main.overview.disconnect(id);
             this._overviewSignals = [];
-
-            for (const id of this._stageSignals)
-                global.stage.disconnect(id);
-            this._stageSignals = [];
-
-            for (const id of this._layoutSignals)
-                Main.layoutManager.disconnect(id);
-            this._layoutSignals = [];
-
-            if (this._stageLayoutIdleId) {
-                GLib.source_remove(this._stageLayoutIdleId);
-                this._stageLayoutIdleId = 0;
-                const uiGroup = Main.layoutManager?.uiGroup;
-                if (uiGroup && typeof uiGroup.set_no_layout === 'function')
-                    uiGroup.set_no_layout(true);
-            }
 
             if (this._dbusSubId) {
                 Gio.DBus.session.signal_unsubscribe(this._dbusSubId);
@@ -1707,43 +1685,6 @@ let
                 this._sendWindowState(win, entry.appId);
         }
 
-        _syncStageLayout() {
-            const stage = global.stage;
-            const uiGroup = Main.layoutManager?.uiGroup;
-            const w = stage?.width ?? 0;
-            const h = stage?.height ?? 0;
-            if (uiGroup && w > 0 && h > 0) {
-                // GNOME Shell 50 marks uiGroup with set_no_layout(true), which
-                // causes global.stage to skip reallocating uiGroup on dynamic
-                // KMS resizes even after queue_relayout(), leaving #overviewGroup
-                // stuck at the boot resolution (dark top-left box + un-cleared
-                // overview trails outside it). Temporarily allow layout and set
-                // explicit size so global.stage allocates uiGroup & its bound
-                // children to the new stage dimensions, then restore no_layout.
-                if (typeof uiGroup.set_no_layout === 'function')
-                    uiGroup.set_no_layout(false);
-                uiGroup.set_position(0, 0);
-                uiGroup.set_size(w, h);
-                uiGroup.queue_relayout();
-                if (this._stageLayoutIdleId)
-                    GLib.source_remove(this._stageLayoutIdleId);
-                this._stageLayoutIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                    this._stageLayoutIdleId = 0;
-                    const curUi = Main.layoutManager?.uiGroup;
-                    if (curUi && typeof curUi.set_no_layout === 'function')
-                        curUi.set_no_layout(true);
-                    return GLib.SOURCE_REMOVE;
-                });
-            } else if (uiGroup) {
-                uiGroup.queue_relayout();
-            }
-            Main.layoutManager?.overviewGroup?.queue_relayout();
-            Main.layoutManager?.screenShieldGroup?.queue_relayout();
-            Main.layoutManager?.screenTransition?.queue_relayout();
-            stage?.queue_relayout();
-            stage?.queue_redraw();
-        }
-
         _activateWindow(appId) {
             if (typeof appId !== 'string' || appId.length === 0)
                 return false;
@@ -1766,46 +1707,7 @@ let
     }
     EOF
 
-    # Hardware-WebRender Wayland Firefox wrapper with an isolated GNOME profile
-    # so Firefox inside GNOME, Firefox inside KDE, and standalone Linux Firefox
-    # can all run concurrently without profile lock conflicts.
-    mkdir -p "$out/usr/share/waycompose/applications"
-    cat > "$out/usr/bin/firefox" <<'EOF'
-    #!${guestApps.bashInteractive}/bin/bash
-    set -euo pipefail
-    export MOZ_ENABLE_WAYLAND=1
-    export EGL_PLATFORM=wayland
-    unset VK_ICD_FILENAMES VK_DRIVER_FILES MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
-      LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH LD_LIBRARY_PATH
-    has_profile_arg=0
-    has_no_remote=0
-    for arg in "$@"; do
-      case "$arg" in
-        -P|--profile|-profile|--profile=*|-profile=*|--ProfileManager|-ProfileManager)
-          has_profile_arg=1
-          ;;
-        --no-remote|-no-remote)
-          has_no_remote=1
-          ;;
-      esac
-    done
-    extra_args=()
-    if [[ "$has_no_remote" == "0" ]]; then
-      extra_args+=(--no-remote)
-    fi
-    if [[ "$has_profile_arg" == "0" ]]; then
-      profile_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox-gnome"
-      mkdir -p "$profile_dir"
-      exec ${guestApps.firefox}/bin/firefox "''${extra_args[@]}" --profile "$profile_dir" "$@"
-    fi
-    exec ${guestApps.firefox}/bin/firefox "''${extra_args[@]}" "$@"
-    EOF
-    chmod +x "$out/usr/bin/firefox"
-    if [ -f "${guestApps.firefox}/share/applications/firefox.desktop" ]; then
-      sed 's|^Exec=firefox|Exec=/usr/bin/firefox|g' \
-        "${guestApps.firefox}/share/applications/firefox.desktop" \
-        > "$out/usr/share/waycompose/applications/firefox.desktop"
-    fi
+    mkdir -p "$out/usr/share/waycompose/applications" "$out/usr/share/waycompose/dbus-1/services"
     mkdir -p "$out/usr/share/waycompose/apps-manager" "$out/usr/share/waycompose/locales"
     cp -r ${../../crates/wc-hl-container/assets/waycompose-macos-apps-manager}/* "$out/usr/share/waycompose/apps-manager/"
     cp -r ${../../locales}/* "$out/usr/share/waycompose/locales/"
@@ -1912,6 +1814,40 @@ let
     Categories=System;Utility;Security;
     Terminal=false
     EOF
+
+    # Zero-window click-to-launch latency probe + AT-SPI2 automated UI test suite.
+    cat > "$out/usr/bin/waycompose-launch-probe" <<'EOF'
+    #!${guestApps.python3}/bin/python3 -S
+    import json, os, sys, time
+    out = os.environ.get("WC_LAUNCH_PROBE_OUT") or "/tmp/wc-launch-probe.json"
+    payload = {
+        "clock_monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC),
+        "epoch_ms": int(time.time() * 1000),
+        "pid": os.getpid(),
+        "argv": sys.argv,
+    }
+    tmp = out + ".tmp." + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp, out)
+    EOF
+    chmod +x "$out/usr/bin/waycompose-launch-probe"
+    cat > "$out/usr/share/applications/waycompose-launch-probe.desktop" <<'EOF'
+    [Desktop Entry]
+    Type=Application
+    Name=Waycompose Launch Probe
+    Comment=Measure click-to-launch latency
+    Exec=/usr/bin/waycompose-launch-probe
+    Categories=Utility;
+    NoDisplay=false
+    Terminal=false
+    EOF
+    cp -r ${../../crates/wc-hl-container/assets/waycompose-ui-test}/* "$out/usr/share/waycompose/ui-test/"
+    cat > "$out/usr/bin/waycompose-ui-test" <<'EOF'
+    #!${guestApps.bashInteractive}/bin/bash
+    exec ${guestApps.python3}/bin/python3 /usr/share/waycompose/ui-test/suite.py "$@"
+    EOF
+    chmod +x "$out/usr/bin/waycompose-ui-test"
     cat > "$out/usr/share/waycompose/applications/waycompose-toggle-full-shell.desktop" <<'EOF'
     [Desktop Entry]
     Type=Application
@@ -2004,49 +1940,6 @@ let
     MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
     Terminal=false
     EOF
-
-    # gnome-extensions talks to the separate org.gnome.Shell.Extensions
-    # service. Starting Adwaita during bus activation requires a working GTK
-    # display even for GetExtensionInfo. Defer it to the preferences dialog.
-    overlay=/usr/share/waycompose/shell-extensions
-    services=/usr/share/waycompose/dbus-1/services
-    mkdir -p "$out$overlay" "$out$services"
-    helper=${guestApps.gnome-shell}/share/gnome-shell/org.gnome.Shell.Extensions
-    resource=/org/gnome/Shell/Extensions/js
-    for module in main.js extensionsService.js; do
-      ${pkgs.glib.dev}/bin/gresource extract "$helper.src.gresource" "$resource/$module" > "$out$overlay/$module"
-    done
-    substituteInPlace "$out$overlay/main.js" --replace-fail '    Adw.init();' ""
-    substituteInPlace "$out$overlay/extensionsService.js" \
-      --replace-fail "import Gio from 'gi://Gio';" "import Adw from 'gi://Adw?version=1';
-    import Gio from 'gi://Gio';" \
-      --replace-fail 'this._prefsDialog = new ExtensionPrefsDialog(extension);' 'Adw.init();
-                this._prefsDialog = new ExtensionPrefsDialog(extension);'
-    cat > "$out$services/org.gnome.Shell.Extensions.service" <<EOF
-    [D-BUS Service]
-    Name=org.gnome.Shell.Extensions
-    Exec=$helper
-    SystemdService=waycompose-extensions.service
-    EOF
-    # Direct dbus-daemon activation passes an unusable bus address to GJS.
-    # Have the user manager supply the actual guest session socket.
-    cat > "$out/usr/lib/systemd/user/waycompose-extensions.service" <<EOF
-    [Service]
-    Type=dbus
-    BusName=org.gnome.Shell.Extensions
-    Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
-    Environment=G_RESOURCE_OVERLAYS=$resource=$overlay
-    ExecStart=$helper
-    EOF
-    # Expose unmodified upstream xdg-desktop-portal Desktop and PermissionStore
-    # D-Bus activation files while omitting org.freedesktop.portal.Documents
-    # (which requires /dev/fuse). When Documents returns ServiceUnknown instead
-    # of timing out or failing activation, xdg-desktop-portal starts cleanly and
-    # registers all 29 portals without exiting 1.
-    ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.portal.Desktop.service" \
-      "$out$services/org.freedesktop.portal.Desktop.service"
-    ln -s "${guestApps.xdg-desktop-portal}/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service" \
-      "$out$services/org.freedesktop.impl.portal.PermissionStore.service"
 
     # Portal backend selection for GNOME (prefer gnome, fallback to gtk, Secret via gnome-keyring).
     if [ -f "${guestApps.gnome-session}/share/xdg-desktop-portal/gnome-portals.conf" ]; then
@@ -2408,7 +2301,7 @@ let
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_GNOME_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET WC_RFKILL_STATE_FILE; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
+    ExecStart=${guestApps.bashInteractive}/bin/bash -c 'vars=("DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus" "DICTATION_API_HOME=%t/dictation-api"); if [ -S "%t/pulse/native" ]; then vars+=("PULSE_SERVER=unix:%t/pulse/native" "PULSE_COOKIE=%t/pulse/cookie"); fi; if [ -S "%t/pipewire-0" ]; then vars+=("PIPEWIRE_RUNTIME_DIR=%t" "PIPEWIRE_REMOTE=pipewire-0"); fi; for k in HL_CONTAINER_SOCKET WC_SESSION_ID WC_HOST_GNOME_SOCKET WC_HOLES_SOCKET WC_CONTROL_SOCKET WC_BRIDGE_SOCKET WC_RFKILL_STATE_FILE; do if [ -n "''${!k:-}" ]; then vars+=("$k=''${!k}"); fi; done; ${guestApps.systemd}/bin/systemctl --user set-environment "''${vars[@]}" || true; ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${vars[@]}" || true'
     EOF
 
     cat > "$out/usr/lib/systemd/user/waycompose-pw-audio-meta-sync.service" <<'EOF'
@@ -2481,31 +2374,6 @@ let
     EOF
     done
 
-    # Standard upstream Linux gating: skip xdg-document-portal when /dev/fuse
-    # is absent so it does not stall/SIGKILL and trigger xdg-desktop-portal ABRT.
-    mkdir -p "$out/etc/systemd/user/xdg-document-portal.service.d" \
-             "$out/etc/systemd/user/xdg-desktop-portal.service.d"
-    cat > "$out/etc/systemd/user/xdg-document-portal.service.d/10-fuse-condition.conf" <<'EOF'
-    [Unit]
-    ConditionPathExists=/dev/fuse
-    EOF
-    # Wait for GNOME Shell's Wayland socket and org.gnome.Shell bus name before
-    # launching xdg-desktop-portal (prevents 3x early-boot SIGABRT races), auto-
-    # recover transient failures, treat clean SIGTERM as success, and inherit stderr.
-    cat > "$out/etc/systemd/user/xdg-desktop-portal.service.d/10-waycompose.conf" <<'EOF'
-    [Unit]
-    After=graphical-session.target org.gnome.Shell@wayland.service xdg-desktop-portal-gnome.service xdg-desktop-portal-gtk.service
-
-    [Service]
-    ExecStartPre=${guestApps.bashInteractive}/bin/bash -c 'i=0; while [ "$i" -lt 150 ]; do if [ -S "%t/wayland-0" ] && ${guestApps.dbus}/bin/dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.gnome.Shell 2>/dev/null | ${guestApps.gnugrep}/bin/grep -q "boolean true"; then exit 0; fi; ${guestApps.coreutils}/bin/sleep 0.1; i=$((i + 1)); done; exit 0'
-    Restart=on-failure
-    RestartSec=1s
-    StandardOutput=inherit
-    StandardError=inherit
-    TimeoutStopSec=3s
-    SuccessExitStatus=SIGTERM
-    EOF
-
     # Select the bridge mode for the user session only. The runtime drop-ins
     # below replace ExecStart for headless and devkit sessions.
     # Hardware Xwayland Glamor runs enabled by default (Wave 46 fixed directed
@@ -2561,6 +2429,7 @@ let
     import GLibUnix from 'gi://GLibUnix';
 
     const readyPath = ARGV[0] || "";
+    const login1ReadyPath = ARGV[1] || "/run/dbus/.login1-ready";
 
     const MANAGER_XML = `
     <node>
@@ -2859,6 +2728,45 @@ let
     }
 
     const loop = new GLib.MainLoop(null, false);
+    let login1Marked = false;
+    function markLogin1Ready() {
+      if (login1Marked || !login1ReadyPath) return;
+      login1Marked = true;
+      try {
+        GLib.file_set_contents(login1ReadyPath, "ready\n");
+      } catch (_e) {}
+    }
+    bus.signal_subscribe(
+      "org.freedesktop.DBus",
+      "org.freedesktop.DBus",
+      "NameOwnerChanged",
+      "/org/freedesktop/DBus",
+      "org.freedesktop.login1",
+      Gio.DBusSignalFlags.NONE,
+      (_conn, _sender, _path, _iface, _signal, params) => {
+        try {
+          const newOwner = params.get_child_value(2).get_string()[0];
+          if (newOwner) markLogin1Ready();
+        } catch (_e) {}
+      },
+    );
+    bus.call(
+      "org.freedesktop.DBus",
+      "/org/freedesktop/DBus",
+      "org.freedesktop.DBus",
+      "NameHasOwner",
+      new GLib.Variant("(s)", ["org.freedesktop.login1"]),
+      new GLib.VariantType("(b)"),
+      Gio.DBusCallFlags.NONE,
+      2000,
+      null,
+      (conn, res) => {
+        try {
+          const out = conn.call_finish(res);
+          if (out.get_child_value(0).get_boolean()) markLogin1Ready();
+        } catch (_e) {}
+      },
+    );
     Gio.bus_own_name_on_connection(
       bus,
       "org.freedesktop.systemd1",
@@ -3029,6 +2937,7 @@ let
             "$gnome_root/run/waycompose-systemd1-ready" \
             "$gnome_root/run/dbus/system_bus_socket" \
             "$gnome_root/run/dbus/.hw-dbus-ready" \
+            "$gnome_root/run/dbus/.login1-ready" \
             "$gnome_root/run/cups/cups.sock" \
             "$gnome_root/run/dictation-focus.sock" \
             "$gnome_root/tmp/.X11-unix/X0" "$gnome_root/tmp/.X0-lock" \
@@ -3116,7 +3025,7 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
-      for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; sleep 0.05; done
+      for _ in $(seq 1 250); do [[ -S "$mgr_sock" ]] && break; sleep 0.01; done
       [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager failed to open $mgr_sock" >&2; exit 1; }
 
       unset DISPLAY XAUTHORITY
@@ -3164,10 +3073,127 @@ let
         --nofork --nopidfile \
         >"$gnome_root/hl-gnome-system-dbus.log" 2>&1 &
       sysdbus_pid=$!
-      for _ in $(seq 1 100); do
+
+      # Launch wc-macos-hw-dbus in parallel with dbus-daemon/systemd-logind
+      # (with cached codesign verification via `.WaycomposeHardwareHelper.verified`).
+      hw_log="$gnome_root/hl-gnome-hw-dbus.log"
+      : > "$hw_log"
+      (
+        trap - EXIT INT TERM
+        hw_dbus_env=(
+          "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
+          "WC_RFKILL_STATE_FILE=$gnome_root/run/waycompose-rfkill.json"
+        )
+        hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
+        if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
+          hw_helper_dir="$HOME/Library/Application Support/Waycompose"
+          hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
+          hw_helper_bin="$hw_helper_app/Contents/MacOS/wc-macos-hw-helper"
+          hw_helper_plist="$hw_helper_app/Contents/Info.plist"
+          hw_helper_pem="$hw_helper_dir/signing.pem"
+          hw_helper_rev="hw-helper-v4"
+          hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
+          hw_helper_verified_file="$hw_helper_dir/.WaycomposeHardwareHelper.verified"
+          mkdir -p "$hw_helper_dir"
+          if [[ ! -s "$hw_helper_pem" ]]; then
+            hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
+            chmod 700 "$hw_helper_tmp_dir"
+            cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
+      [req]
+      distinguished_name = dn
+      x509_extensions = v3_codesign
+      prompt = no
+
+      [dn]
+      CN = Waycompose Local Code Signing
+
+      [v3_codesign]
+      basicConstraints = critical,CA:false
+      keyUsage = critical,digitalSignature
+      extendedKeyUsage = critical,codeSigning
+      OPENSSL_EOF
+            if /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -days 36500 \
+              -config "$hw_helper_tmp_dir/openssl.cnf" -extensions v3_codesign \
+              -keyout "$hw_helper_tmp_dir/key.pem" -out "$hw_helper_tmp_dir/cert.pem" >/dev/null 2>&1; then
+              (
+                umask 077
+                cat "$hw_helper_tmp_dir/key.pem" "$hw_helper_tmp_dir/cert.pem" > "$hw_helper_tmp_dir/signing.pem"
+                chmod 600 "$hw_helper_tmp_dir/signing.pem"
+                mv -f "$hw_helper_tmp_dir/signing.pem" "$hw_helper_pem"
+              )
+            else
+              echo "darwin-subsystem-linux-gnome: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
+            fi
+            rm -rf "$hw_helper_tmp_dir"
+          fi
+          hw_helper_needs_install=0
+          if [[ ! -x "$hw_helper_bin" ]]; then
+            hw_helper_needs_install=1
+          elif [[ "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
+            hw_helper_needs_install=1
+          else
+            hw_helper_mtime="$(stat -f '%m:%z' "$hw_helper_bin" "$hw_helper_plist" 2>/dev/null | tr '\n' ':' || echo 0)"
+            hw_helper_stamp="''${hw_helper_rev}:''${hw_helper_mtime}"
+            if [[ "$(cat "$hw_helper_verified_file" 2>/dev/null || true)" != "$hw_helper_stamp" ]]; then
+              if ! grep -q 'NSCameraUsageDescription' "$hw_helper_plist" 2>/dev/null; then
+                hw_helper_needs_install=1
+              else
+                hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+                if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+                  hw_helper_needs_install=1
+                else
+                  printf '%s\n' "$hw_helper_stamp" > "$hw_helper_verified_file"
+                fi
+              fi
+            fi
+          fi
+          if [[ "$hw_helper_needs_install" == "1" ]]; then
+            if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
+              chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+              find "$hw_helper_app" -depth -delete
+            fi
+            cp -R "$hw_helper_src" "$hw_helper_app"
+            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
+            if [[ -s "$hw_helper_pem" ]]; then
+              ${native.rcodesign}/bin/rcodesign sign --timestamp-url none --pem-file "$hw_helper_pem" "$hw_helper_app"
+              hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
+              if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
+                echo "darwin-subsystem-linux-gnome: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
+              else
+                printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+                hw_helper_mtime="$(stat -f '%m:%z' "$hw_helper_bin" "$hw_helper_plist" 2>/dev/null | tr '\n' ':' || echo 0)"
+                printf '%s\n' "''${hw_helper_rev}:''${hw_helper_mtime}" > "$hw_helper_verified_file"
+              fi
+            else
+              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
+            fi
+          fi
+          hw_dbus_env+=(
+            "WC_HW_HELPER_APP=$hw_helper_app"
+            "WC_HW_HELPER_SOCKET=$gnome_root/run/hw-sidecar.sock"
+          )
+        fi
+        for _ in $(seq 1 1000); do
+          [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] && break
+          kill -0 "$sysdbus_pid" 2>/dev/null || exit 1
+          sleep 0.005
+        done
+        [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] || exit 1
+        exec env "''${hw_dbus_env[@]}" \
+          ${hlContainerTools}/bin/wc-macos-hw-dbus \
+          --system-bus "$gnome_root/run/dbus/system_bus_socket" \
+          --cups-socket "$gnome_root/run/cups/cups.sock" \
+          --dictation-endpoint "$gnome_runtime/dictation-api" \
+          --dictation-session-bus "$gnome_runtime/bus" \
+          --dictation-focus-socket "$gnome_root/run/dictation-focus.sock" \
+          --no-login1
+      ) >"$hw_log" 2>&1 &
+      hw_dbus_pid=$!
+
+      for _ in $(seq 1 1000); do
         [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] && break
         kill -0 "$sysdbus_pid" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
       [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] || {
         echo "darwin-subsystem-linux-gnome: system dbus-daemon did not create /run/dbus/system_bus_socket" >&2
@@ -3178,34 +3204,28 @@ let
       #     unmodified systemd-logind's StartUnit / StartTransientUnit calls
       #     (user-runtime-dir@.service, user@.service, session-*.scope) and
       #     power/sleep target LoadState queries succeed cleanly without PID 1 systemd.
-      rm -f "$gnome_root/run/waycompose-systemd1-ready"
+      rm -f "$gnome_root/run/waycompose-systemd1-ready" "$gnome_root/run/dbus/.login1-ready"
       HL_VIRTUAL_ROOT=1 \
         WC_ALLOW_HOST_POWER="''${WC_ALLOW_HOST_POWER:-}" \
         WC_MAC_SOLE_WM="''${WC_MAC_SOLE_WM:-}" \
         ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
-        /run/waycompose-systemd1-ready \
+        /run/waycompose-systemd1-ready /run/dbus/.login1-ready \
         >"$gnome_root/hl-gnome-systemd1.log" 2>&1 &
       systemd1_pid=$!
-      for _ in $(seq 1 80); do
+      for _ in $(seq 1 800); do
         [[ -f "$gnome_root/run/waycompose-systemd1-ready" ]] && break
         kill -0 "$systemd1_pid" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
 
       # 3. Container root system daemons GNOME talks to on the system bus.
-      #    Start systemd-logind BEFORE wc-macos-hw-dbus --no-login1 so
-      #    Login1InhibitMirror attaches cleanly without waiting/retrying.
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.systemd}/lib/systemd/systemd-logind \
         >"$gnome_root/hl-gnome-logind.log" 2>&1 &
       logind_pid=$!
 
-      # Scope XDG_DATA_DIRS to /usr/share so accounts-daemon only watches
-      # /usr/share/accountsservice/interfaces via inotify instead of falling
-      # back to GPollFileMonitor across dozens of Nix store data dirs.
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-        ${guestApps.coreutils}/bin/env XDG_DATA_DIRS=/usr/share \
         ${guestApps.accountsservice}/libexec/accounts-daemon \
         >"$gnome_root/hl-gnome-accounts.log" 2>&1 &
       accounts_pid=$!
@@ -3220,121 +3240,13 @@ let
         >"$gnome_root/hl-gnome-polkit.log" 2>&1 &
       polkit_pid=$!
 
-      for _ in $(seq 1 80); do
-        if HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-            ${guestApps.systemd}/bin/busctl --system status org.freedesktop.login1 \
-            >/dev/null 2>&1; then
-          break
-        fi
+      # Pure-bash poll on /run/dbus/.login1-ready written by wc-systemd1-shim
+      # (zero hl VM / busctl forks).
+      for _ in $(seq 1 800); do
+        [[ -f "$gnome_root/run/dbus/.login1-ready" ]] && break
         kill -0 "$logind_pid" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
-
-      # Own bus names (NetworkManager, BlueZ, GeoClue2, locale1, timedate1, etc.)
-      # before Shell initializes its proxies.
-      # Sync the lightweight TCC sidecar .app into a stable Application Support
-      # path on macOS and sign it with a persistent per-user local certificate
-      # (`signing.pem`) so designated requirements use `certificate root`/`certificate leaf`
-      # instead of ad-hoc `cdhash`, preserving TCC grants permanently across updates.
-      hw_dbus_env=(
-        "WC_PRINT_BRIDGE_SOCKET=$bridge_sock"
-        "WC_RFKILL_STATE_FILE=$gnome_root/run/waycompose-rfkill.json"
-      )
-      hw_helper_src="${hlContainerTools}/Applications/WaycomposeHardwareHelper.app"
-      if [[ "$(uname -s)" == "Darwin" && -d "$hw_helper_src" ]]; then
-        hw_helper_dir="$HOME/Library/Application Support/Waycompose"
-        hw_helper_app="$hw_helper_dir/WaycomposeHardwareHelper.app"
-        hw_helper_pem="$hw_helper_dir/signing.pem"
-        hw_helper_rev="hw-helper-v4"
-        hw_helper_rev_file="$hw_helper_dir/.WaycomposeHardwareHelper.rev"
-        mkdir -p "$hw_helper_dir"
-        if [[ ! -s "$hw_helper_pem" ]]; then
-          hw_helper_tmp_dir=$(mktemp -d "$hw_helper_dir/.signing.XXXXXX")
-          chmod 700 "$hw_helper_tmp_dir"
-          cat > "$hw_helper_tmp_dir/openssl.cnf" <<'OPENSSL_EOF'
-      [req]
-      distinguished_name = dn
-      x509_extensions = v3_codesign
-      prompt = no
-
-      [dn]
-      CN = Waycompose Local Code Signing
-
-      [v3_codesign]
-      basicConstraints = critical,CA:false
-      keyUsage = critical,digitalSignature
-      extendedKeyUsage = critical,codeSigning
-      OPENSSL_EOF
-          if /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -days 36500 \
-            -config "$hw_helper_tmp_dir/openssl.cnf" -extensions v3_codesign \
-            -keyout "$hw_helper_tmp_dir/key.pem" -out "$hw_helper_tmp_dir/cert.pem" >/dev/null 2>&1; then
-            (
-              umask 077
-              cat "$hw_helper_tmp_dir/key.pem" "$hw_helper_tmp_dir/cert.pem" > "$hw_helper_tmp_dir/signing.pem"
-              chmod 600 "$hw_helper_tmp_dir/signing.pem"
-              mv -f "$hw_helper_tmp_dir/signing.pem" "$hw_helper_pem"
-            )
-          else
-            echo "darwin-subsystem-linux-gnome: warning: failed to generate persistent signing certificate at $hw_helper_pem" >&2
-          fi
-          rm -rf "$hw_helper_tmp_dir"
-        fi
-        hw_helper_needs_install=0
-        if [[ ! -x "$hw_helper_app/Contents/MacOS/wc-macos-hw-helper" ]]; then
-          hw_helper_needs_install=1
-        elif [[ "$(cat "$hw_helper_rev_file" 2>/dev/null || true)" != "$hw_helper_rev" ]]; then
-          hw_helper_needs_install=1
-        elif ! grep -q 'NSCameraUsageDescription' "$hw_helper_app/Contents/Info.plist" 2>/dev/null; then
-          hw_helper_needs_install=1
-        else
-          hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
-          if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
-            hw_helper_needs_install=1
-          fi
-        fi
-        if [[ "$hw_helper_needs_install" == "1" ]]; then
-          if [[ -e "$hw_helper_app" || -L "$hw_helper_app" ]]; then
-            chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-            find "$hw_helper_app" -depth -delete
-          fi
-          cp -R "$hw_helper_src" "$hw_helper_app"
-          chmod -R u+w "$hw_helper_app" 2>/dev/null || true
-          if [[ -s "$hw_helper_pem" ]]; then
-            ${native.rcodesign}/bin/rcodesign sign --timestamp-url none --pem-file "$hw_helper_pem" "$hw_helper_app"
-            hw_helper_dr="$(/usr/bin/codesign -dr - "$hw_helper_app" 2>&1 || true)"
-            if [[ "$hw_helper_dr" == *"cdhash"* || ( "$hw_helper_dr" != *"certificate leaf"* && "$hw_helper_dr" != *"certificate root"* ) ]]; then
-              echo "darwin-subsystem-linux-gnome: warning: unexpected designated requirement on $hw_helper_app: $hw_helper_dr" >&2
-            else
-              printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
-            fi
-          else
-            printf '%s\n' "$hw_helper_rev" > "$hw_helper_rev_file"
-          fi
-        fi
-        hw_dbus_env+=(
-          "WC_HW_HELPER_APP=$hw_helper_app"
-          "WC_HW_HELPER_SOCKET=$gnome_root/run/hw-sidecar.sock"
-        )
-      fi
-      hw_log="$gnome_root/hl-gnome-hw-dbus.log"
-      : > "$hw_log"
-      env "''${hw_dbus_env[@]}" \
-        ${hlContainerTools}/bin/wc-macos-hw-dbus \
-        --system-bus "$gnome_root/run/dbus/system_bus_socket" \
-        --cups-socket "$gnome_root/run/cups/cups.sock" \
-        --dictation-endpoint "$gnome_runtime/dictation-api" \
-        --dictation-session-bus "$gnome_runtime/bus" \
-        --dictation-focus-socket "$gnome_root/run/dictation-focus.sock" \
-        --no-login1 >"$hw_log" 2>&1 &
-      hw_dbus_pid=$!
-      for _ in $(seq 1 100); do
-        grep -qx ready "$hw_log" && break
-        kill -0 "$hw_dbus_pid" 2>/dev/null || break
-        sleep 0.05
-      done
-      if ! grep -qx ready "$hw_log"; then
-        echo "darwin-subsystem-linux-gnome: hardware bridge unavailable, see $hw_log" >&2
-      fi
 
       # 3b. Register an active login1.Session on seat0 (CanGraphical=yes, CanTTY=no)
       #     keeping logind's fifo_fd open so gnome-shell can call TakeControl/TakeDevice.
@@ -3344,10 +3256,10 @@ let
           "$uid" /run/waycompose-session-id \
           >"$gnome_root/hl-gnome-session-leader.log" 2>&1 &
         session_leader_pid=$!
-        for _ in $(seq 1 100); do
+        for _ in $(seq 1 800); do
           [[ -s "$gnome_root/run/waycompose-session-id" ]] && break
           kill -0 "$session_leader_pid" 2>/dev/null || break
-          sleep 0.05
+          sleep 0.005
         done
         if [[ -s "$gnome_root/run/waycompose-session-id" ]]; then
           export XDG_SESSION_ID="$(tr -d '\r\n' < "$gnome_root/run/waycompose-session-id")"
@@ -3404,10 +3316,10 @@ let
         >"$gnome_root/hl-gnome-systemd-user.log" 2>&1 &
       systemd_pid=$!
 
-      for _ in $(seq 1 150); do
+      for _ in $(seq 1 1500); do
         [[ -S "$gnome_runtime/bus" ]] && break
         kill -0 "$systemd_pid" 2>/dev/null || break
-        sleep 0.1
+        sleep 0.01
       done
       [[ -S "$gnome_runtime/bus" ]] || {
         echo "darwin-subsystem-linux-gnome: systemd --user did not open session D-Bus at $gnome_runtime/bus" >&2
@@ -3415,8 +3327,7 @@ let
       }
 
       # Propagate PulseAudio (macOS CoreAudio devices), desktop identity, and KMS seat
-      # variables into systemd --user and D-Bus activation environments so gnome-shell,
-      # xdg-desktop-portal, and gnome-control-center see consistent session state.
+      # variables into systemd --user and D-Bus activation environments in ONE hl call.
       set_env_args=(
         "''${systemd_env_args[@]}"
         "XDG_CURRENT_DESKTOP=GNOME"
@@ -3430,23 +3341,17 @@ let
           "XDG_VTNR=0"
         )
       fi
-      for _ in $(seq 1 40); do
-        if ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-            ${guestApps.systemd}/bin/systemctl --user set-environment \
-              "''${set_env_args[@]}" \
-            >/dev/null 2>&1; then
-          break
-        fi
-        kill -0 "$systemd_pid" 2>/dev/null || break
-        sleep 0.05
-      done
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-        ${guestApps.systemd}/bin/systemctl --user import-environment TZ \
-        >/dev/null 2>&1 || true
-      ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-        ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
-          "''${set_env_args[@]}" TZ \
-        >/dev/null 2>&1 || true
+        ${guestApps.bashInteractive}/bin/bash -c '
+          for _ in $(${guestApps.coreutils}/bin/seq 1 40); do
+            if ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1; then
+              break
+            fi
+            ${guestApps.coreutils}/bin/sleep 0.02
+          done
+          ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
+        ' -- "''${set_env_args[@]}" || true
 
       if [[ "$kms_mode" == "1" ]]; then
         echo "Starting GNOME 50.4 session (native Virtual KMS + systemd-logind seat0)..." >&2
@@ -3462,6 +3367,14 @@ let
           trap - EXIT INT TERM
           for _ in $(seq 1 200); do [[ -S "$gnome_runtime/wayland-0" ]] && break; sleep 0.1; done
           if [[ -S "$gnome_runtime/wayland-0" ]]; then
+            # Ensure WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS are imported
+            # into both systemd --user and dbus-daemon activation environments
+            # so stock org.gnome.Shell.Extensions activates cleanly.
+            ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
+              ${guestApps.bashInteractive}/bin/bash -c '
+                ${guestApps.systemd}/bin/systemctl --user import-environment WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS >/dev/null 2>&1 || true
+                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/'"$uid"'/bus" >/dev/null 2>&1 || true
+              ' || true
             bridge_extra_args=()
             if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
               bridge_extra_args+=(--dictation-focus-socket "$gnome_root/run/dictation-focus.sock")
@@ -3677,10 +3590,10 @@ let
 
       # Own org.freedesktop.systemd1 on the system bus before systemd-logind starts
       # and verify pre-exported power/sleep target LoadState objects exist.
-      rm -f "$gnome_root/run/waycompose-systemd1-ready"
+      rm -f "$gnome_root/run/waycompose-systemd1-ready" "$gnome_root/run/dbus/.login1-ready"
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.gjs}/bin/gjs -m /usr/bin/wc-systemd1-shim.mjs \
-        /run/waycompose-systemd1-ready >"$T/systemd1.log" 2>&1 & systemd1=$!
+        /run/waycompose-systemd1-ready /run/dbus/.login1-ready >"$T/systemd1.log" 2>&1 & systemd1=$!
       for _ in $(seq 1 80); do
         [[ -f "$gnome_root/run/waycompose-systemd1-ready" ]] && break
         kill -0 "$systemd1" 2>/dev/null || break
@@ -3703,20 +3616,16 @@ let
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.systemd}/lib/systemd/systemd-logind >"$T/logind.log" 2>&1 & logind=$!
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
-        ${guestApps.coreutils}/bin/env XDG_DATA_DIRS=/usr/share \
         ${guestApps.accountsservice}/libexec/accounts-daemon >"$T/accounts.log" 2>&1 & accounts=$!
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.upower}/libexec/upowerd >"$T/upower.log" 2>&1 & upower=$!
       HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.polkit.out}/lib/polkit-1/polkitd --no-debug >"$T/polkit.log" 2>&1 & polkit=$!
 
-      for _ in $(seq 1 80); do
-        if HL_TIMEOUT=10 HL_VIRTUAL_ROOT=1 ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
-            ${guestApps.systemd}/bin/busctl --system status org.freedesktop.login1 >/dev/null 2>&1; then
-          break
-        fi
+      for _ in $(seq 1 800); do
+        [[ -f "$gnome_root/run/dbus/.login1-ready" ]] && break
         kill -0 "$logind" 2>/dev/null || break
-        sleep 0.05
+        sleep 0.005
       done
 
       # Own NetworkManager / BlueZ / PowerProfiles / GeoClue2 / locale1 / timedate1 before Shell initializes proxies.
@@ -3767,6 +3676,11 @@ let
         >"$T/systemd-user.log" 2>&1 & systemd_u=$!
       for _ in $(seq 1 150); do [[ -S "$gnome_runtime/bus" ]] && break; kill -0 "$systemd_u" 2>/dev/null || break; sleep 0.1; done
       [[ -S "$gnome_runtime/bus" ]]
+      ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
+        ${guestApps.bashInteractive}/bin/bash -c '
+          ${guestApps.systemd}/bin/systemctl --user import-environment DBUS_SESSION_BUS_ADDRESS >/dev/null 2>&1 || true
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/'"$uid"'/bus" >/dev/null 2>&1 || true
+        ' || true
 
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$T/run" \
         ${guestApps.coreutils}/bin/env \

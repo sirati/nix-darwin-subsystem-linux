@@ -159,7 +159,7 @@ int64_t hl_seccomp_syscall(guest_t *g, uint64_t op, uint64_t flags, uint64_t arg
         if (!arg || guest_read(g, arg, &a, sizeof(a)) < 0) return -LINUX_EFAULT;
         switch (a) {
         case 0: case KILL_PROCESS: case 0x30000U: case 0x50000U:
-        case RET_LOG: case ALLOW: return 0;
+        case 0x7ff00000U: case RET_LOG: case ALLOW: return 0;
         default: return -LINUX_EOPNOTSUPP;
         }
     }

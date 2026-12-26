@@ -848,6 +848,82 @@ pub struct VirtualDisplayInfo {
     pub scale: f64,
 }
 
+/// Requested geometry for creating an ephemeral custom `CGVirtualDisplay`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VirtualDisplayConfig {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+}
+
+/// Request payload for `virtual_display_screenshot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualDisplayScreenshotRequest {
+    pub display_id: Option<u32>,
+    pub path: String,
+}
+
+/// Reply payload for `virtual_display_screenshot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualDisplayScreenshotResult {
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub path: String,
+}
+
+/// Action kind for `virtual_display_input` synthetic HID injection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtualDisplayInputKind {
+    MouseMove,
+    MouseDown,
+    MouseUp,
+    MouseClick,
+    KeyDown,
+    KeyUp,
+    KeyTap,
+}
+
+impl VirtualDisplayInputKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MouseMove => "mouse_move",
+            Self::MouseDown => "mouse_down",
+            Self::MouseUp => "mouse_up",
+            Self::MouseClick => "mouse_click",
+            Self::KeyDown => "key_down",
+            Self::KeyUp => "key_up",
+            Self::KeyTap => "key_tap",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mouse_move" | "move" => Some(Self::MouseMove),
+            "mouse_down" | "down" => Some(Self::MouseDown),
+            "mouse_up" | "up" => Some(Self::MouseUp),
+            "mouse_click" | "click" => Some(Self::MouseClick),
+            "key_down" => Some(Self::KeyDown),
+            "key_up" => Some(Self::KeyUp),
+            "key_tap" | "key" => Some(Self::KeyTap),
+            _ => None,
+        }
+    }
+}
+
+/// Request payload for `virtual_display_input`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VirtualDisplayInputRequest {
+    pub kind: VirtualDisplayInputKind,
+    pub display_id: Option<u32>,
+    pub local: bool,
+    pub x: f64,
+    pub y: f64,
+    pub button: u32,
+    pub keycode: u16,
+    pub flags: u64,
+}
+
 /// Axis-aligned rectangle in Quartz / ScreenCaptureKit logical points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaptureRect {
@@ -1176,6 +1252,227 @@ pub fn is_wm_handback_chord(keycode: i64, cg_flags: u64) -> bool {
         return true;
     }
     false
+}
+
+pub fn encode_virtual_display_ensure_custom_request_json(cfg: VirtualDisplayConfig) -> String {
+    format!(
+        "{{\"op\":\"virtual_display_ensure_custom\",\"width\":{},\"height\":{},\"scale\":{}}}",
+        cfg.width,
+        cfg.height,
+        json_f64(cfg.scale, 2.0),
+    )
+}
+
+pub fn decode_virtual_display_config_json(val: &JsonValue) -> Result<VirtualDisplayConfig, String> {
+    let width = val
+        .get("width")
+        .or_else(|| val.get("w"))
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "virtual_display_ensure_custom missing width".to_string())?;
+    let height = val
+        .get("height")
+        .or_else(|| val.get("h"))
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "virtual_display_ensure_custom missing height".to_string())?;
+    if !(320..=7680).contains(&width) || !(240..=4320).contains(&height) {
+        return Err(format!(
+            "virtual_display_ensure_custom dimensions out of range: {width}x{height}"
+        ));
+    }
+    let scale = val.get("scale").and_then(JsonValue::as_f64).unwrap_or(2.0);
+    if !scale.is_finite() || !(1.0..=4.0).contains(&scale) {
+        return Err(format!("virtual_display_ensure_custom invalid scale: {scale}"));
+    }
+    Ok(VirtualDisplayConfig {
+        width,
+        height,
+        scale,
+    })
+}
+
+pub fn encode_virtual_display_screenshot_request_json(
+    display_id: Option<u32>,
+    path: &str,
+) -> String {
+    match display_id.filter(|&id| id > 0) {
+        Some(id) => format!(
+            "{{\"op\":\"virtual_display_screenshot\",\"display_id\":{id},\"path\":{}}}",
+            json_escape(path),
+        ),
+        None => format!(
+            "{{\"op\":\"virtual_display_screenshot\",\"path\":{}}}",
+            json_escape(path),
+        ),
+    }
+}
+
+pub fn decode_virtual_display_screenshot_request_json(
+    val: &JsonValue,
+) -> Result<VirtualDisplayScreenshotRequest, String> {
+    let path = val
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "virtual_display_screenshot missing path".to_string())?;
+    if path.contains('\0') {
+        return Err("virtual_display_screenshot path contains NUL byte".to_string());
+    }
+    let display_id = match val.get("display_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let id = v
+                .as_i64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "virtual_display_screenshot invalid display_id".to_string())?;
+            Some(id)
+        }
+    };
+    Ok(VirtualDisplayScreenshotRequest {
+        display_id,
+        path: path.to_string(),
+    })
+}
+
+pub fn encode_virtual_display_screenshot_reply_json(res: &VirtualDisplayScreenshotResult) -> String {
+    format!(
+        "{{\"ok\":true,\"display_id\":{},\"width\":{},\"height\":{},\"path\":{}}}",
+        res.display_id,
+        res.width,
+        res.height,
+        json_escape(&res.path),
+    )
+}
+
+pub fn decode_virtual_display_screenshot_reply_json(
+    val: &JsonValue,
+) -> Option<VirtualDisplayScreenshotResult> {
+    if val.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+        return None;
+    }
+    let display_id = val
+        .get("display_id")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())?;
+    let width = val
+        .get("width")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())?;
+    let height = val
+        .get("height")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())?;
+    let path = val.get("path").and_then(JsonValue::as_str)?.to_string();
+    Some(VirtualDisplayScreenshotResult {
+        display_id,
+        width,
+        height,
+        path,
+    })
+}
+
+pub fn encode_virtual_display_input_request_json(req: &VirtualDisplayInputRequest) -> String {
+    let disp = match req.display_id.filter(|&id| id > 0) {
+        Some(id) => format!(",\"display_id\":{id}"),
+        None => String::new(),
+    };
+    format!(
+        "{{\"op\":\"virtual_display_input\",\"action\":{}{disp},\"local\":{},\"x\":{},\"y\":{},\"button\":{},\"keycode\":{},\"flags\":{}}}",
+        json_escape(req.kind.as_str()),
+        req.local,
+        json_f64(req.x, 0.0),
+        json_f64(req.y, 0.0),
+        req.button,
+        req.keycode,
+        req.flags,
+    )
+}
+
+pub fn decode_virtual_display_input_request_json(
+    val: &JsonValue,
+) -> Result<VirtualDisplayInputRequest, String> {
+    let raw_kind = val
+        .get("action")
+        .or_else(|| val.get("kind"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "virtual_display_input missing action".to_string())?;
+    let kind = VirtualDisplayInputKind::parse(raw_kind)
+        .ok_or_else(|| format!("virtual_display_input unknown action: {raw_kind}"))?;
+    let display_id = match val.get("display_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let id = v
+                .as_i64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "virtual_display_input invalid display_id".to_string())?;
+            Some(id)
+        }
+    };
+    let local = val.get("local").and_then(JsonValue::as_bool).unwrap_or(true);
+    let x = val.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    let y = val.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
+    if !x.is_finite() || !y.is_finite() {
+        return Err("virtual_display_input coordinates must be finite".to_string());
+    }
+    let button = val
+        .get("button")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let keycode = val
+        .get("keycode")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(0);
+    let flags = val
+        .get("flags")
+        .and_then(JsonValue::as_i64)
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0);
+    Ok(VirtualDisplayInputRequest {
+        kind,
+        display_id,
+        local,
+        x,
+        y,
+        button,
+        keycode,
+        flags,
+    })
+}
+
+/// Resolve and strictly clamp a display-local or global synthetic mouse point
+/// against `stage` when `local == true`.
+pub fn resolve_virtual_display_input_point(
+    req: &VirtualDisplayInputRequest,
+    stage: Option<VirtualDisplayInfo>,
+) -> Result<(f64, f64), String> {
+    if !req.x.is_finite() || !req.y.is_finite() {
+        return Err("virtual_display_input coordinates must be finite".to_string());
+    }
+    if !req.local {
+        return Ok((req.x, req.y));
+    }
+    let stage = stage.ok_or_else(|| "no active virtual display for local coordinates".to_string())?;
+    if !stage.x.is_finite()
+        || !stage.y.is_finite()
+        || !stage.w.is_finite()
+        || !stage.h.is_finite()
+        || stage.w <= 0.0
+        || stage.h <= 0.0
+    {
+        return Err("virtual display has invalid bounds".to_string());
+    }
+    let max_x = (stage.x + stage.w - 1.0).max(stage.x);
+    let max_y = (stage.y + stage.h - 1.0).max(stage.y);
+    Ok((
+        (stage.x + req.x).clamp(stage.x, max_x),
+        (stage.y + req.y).clamp(stage.y, max_y),
+    ))
 }
 
 pub fn encode_virtual_display_reply_json(info: Option<VirtualDisplayInfo>) -> String {
@@ -2213,7 +2510,23 @@ pub trait SidecarProvider: Send + Sync + 'static {
         None
     }
 
+    fn virtual_display_ensure_custom(&self, _cfg: VirtualDisplayConfig) -> Option<VirtualDisplayInfo> {
+        self.virtual_display_ensure()
+    }
+
     fn virtual_display_release(&self) {}
+
+    fn virtual_display_screenshot(
+        &self,
+        _display_id: Option<u32>,
+        _path: &Path,
+    ) -> Result<VirtualDisplayScreenshotResult, String> {
+        Err("virtual_display_screenshot unavailable on this sidecar".to_string())
+    }
+
+    fn virtual_display_input(&self, _req: &VirtualDisplayInputRequest) -> Result<(), String> {
+        Err("virtual_display_input unavailable on this sidecar".to_string())
+    }
 
     /// Update or show the Liquid Glass compositor backdrop window positioned
     /// immediately behind a staged macOS window on `"Waycompose Stage"`.
@@ -3057,8 +3370,31 @@ fn handle_sidecar_connection<P: SidecarProvider>(
                 }
             }
             "virtual_display_ensure" => {
-                let info = provider.virtual_display_ensure();
-                let resp = encode_virtual_display_reply_json(info);
+                let resp = if req.get("width").is_some()
+                    || req.get("w").is_some()
+                    || req.get("height").is_some()
+                    || req.get("h").is_some()
+                {
+                    match decode_virtual_display_config_json(&req) {
+                        Ok(cfg) => encode_virtual_display_reply_json(
+                            provider.virtual_display_ensure_custom(cfg),
+                        ),
+                        Err(e) => encode_err_json(&e),
+                    }
+                } else {
+                    encode_virtual_display_reply_json(provider.virtual_display_ensure())
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "virtual_display_ensure_custom" => {
+                let resp = match decode_virtual_display_config_json(&req) {
+                    Ok(cfg) => encode_virtual_display_reply_json(
+                        provider.virtual_display_ensure_custom(cfg),
+                    ),
+                    Err(e) => encode_err_json(&e),
+                };
                 if write_json_line(&writer, &resp).is_err() {
                     break;
                 }
@@ -3066,6 +3402,32 @@ fn handle_sidecar_connection<P: SidecarProvider>(
             "virtual_display_release" => {
                 provider.virtual_display_release();
                 if write_json_line(&writer, "{\"ok\":true}").is_err() {
+                    break;
+                }
+            }
+            "virtual_display_screenshot" => {
+                let resp = match decode_virtual_display_screenshot_request_json(&req) {
+                    Ok(shot_req) => match provider
+                        .virtual_display_screenshot(shot_req.display_id, Path::new(&shot_req.path))
+                    {
+                        Ok(res) => encode_virtual_display_screenshot_reply_json(&res),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
+                    break;
+                }
+            }
+            "virtual_display_input" => {
+                let resp = match decode_virtual_display_input_request_json(&req) {
+                    Ok(input_req) => match provider.virtual_display_input(&input_req) {
+                        Ok(()) => "{\"ok\":true}".to_string(),
+                        Err(e) => encode_err_json(&e),
+                    },
+                    Err(e) => encode_err_json(&e),
+                };
+                if write_json_line(&writer, &resp).is_err() {
                     break;
                 }
             }
@@ -4739,8 +5101,53 @@ impl HwSidecarClient {
         Ok(decode_virtual_display_reply_json(&val))
     }
 
+    pub fn virtual_display_ensure_custom(
+        &self,
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> io::Result<Option<VirtualDisplayInfo>> {
+        let req = format!(
+            "{}\n",
+            encode_virtual_display_ensure_custom_request_json(VirtualDisplayConfig {
+                width,
+                height,
+                scale,
+            })
+        );
+        let val = self.rpc_line(&req, RPC_TIMEOUT)?;
+        Ok(decode_virtual_display_reply_json(&val))
+    }
+
     pub fn virtual_display_release(&self) -> io::Result<()> {
         let _ = self.rpc("virtual_display_release", RPC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn virtual_display_screenshot(
+        &self,
+        display_id: Option<u32>,
+        path: &Path,
+    ) -> io::Result<VirtualDisplayScreenshotResult> {
+        let req = format!(
+            "{}\n",
+            encode_virtual_display_screenshot_request_json(
+                display_id,
+                &path.to_string_lossy(),
+            )
+        );
+        let val = self.rpc_line(&req, Duration::from_secs(10))?;
+        decode_virtual_display_screenshot_reply_json(&val).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid virtual_display_screenshot reply",
+            )
+        })
+    }
+
+    pub fn virtual_display_input(&self, req: &VirtualDisplayInputRequest) -> io::Result<()> {
+        let line = format!("{}\n", encode_virtual_display_input_request_json(req));
+        let _ = self.rpc_line(&line, RPC_TIMEOUT)?;
         Ok(())
     }
 
@@ -7145,6 +7552,189 @@ mod tests {
         shutdown.shutdown();
         join.join().unwrap().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn sidecar_virtual_display_custom_screenshot_and_input_roundtrip() {
+        struct CustomStageProvider {
+            inner: TestProvider,
+            active: Mutex<Option<VirtualDisplayInfo>>,
+            inputs: Mutex<Vec<VirtualDisplayInputRequest>>,
+        }
+        impl SidecarProvider for CustomStageProvider {
+            fn bundle_id(&self) -> String {
+                self.inner.bundle_id()
+            }
+            fn location_auth(&self) -> String {
+                self.inner.location_auth()
+            }
+            fn wifi_snapshot(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_snapshot()
+            }
+            fn wifi_scan(&self) -> Result<(CwInterfaceReading, Vec<AccessPointInfo>), String> {
+                self.inner.wifi_scan()
+            }
+            fn bt_snapshot(&self) -> Result<BtSnapshot, String> {
+                self.inner.bt_snapshot()
+            }
+            fn start_location(&self, tx: mpsc::Sender<LocationEvent>) -> Result<(), String> {
+                self.inner.start_location(tx)
+            }
+            fn stop_location(&self) {
+                self.inner.stop_location();
+            }
+            fn virtual_display_ensure(&self) -> Option<VirtualDisplayInfo> {
+                self.virtual_display_ensure_custom(VirtualDisplayConfig {
+                    width: 1920,
+                    height: 1200,
+                    scale: 2.0,
+                })
+            }
+            fn virtual_display_ensure_custom(
+                &self,
+                cfg: VirtualDisplayConfig,
+            ) -> Option<VirtualDisplayInfo> {
+                let info = VirtualDisplayInfo {
+                    display_id: 4242,
+                    x: 1728.0,
+                    y: 0.0,
+                    w: f64::from(cfg.width),
+                    h: f64::from(cfg.height),
+                    scale: cfg.scale,
+                };
+                *self.active.lock().unwrap() = Some(info);
+                Some(info)
+            }
+            fn virtual_display_release(&self) {
+                *self.active.lock().unwrap() = None;
+            }
+            fn virtual_display_screenshot(
+                &self,
+                display_id: Option<u32>,
+                path: &Path,
+            ) -> Result<VirtualDisplayScreenshotResult, String> {
+                let active = *self.active.lock().unwrap();
+                let resolved_id = display_id
+                    .or_else(|| active.map(|a| a.display_id))
+                    .ok_or_else(|| "no active display".to_string())?;
+                std::fs::write(path, b"\x89PNG\r\n\x1a\n").map_err(|e| e.to_string())?;
+                Ok(VirtualDisplayScreenshotResult {
+                    display_id: resolved_id,
+                    width: 3200,
+                    height: 2000,
+                    path: path.to_string_lossy().into_owned(),
+                })
+            }
+            fn virtual_display_input(
+                &self,
+                req: &VirtualDisplayInputRequest,
+            ) -> Result<(), String> {
+                let _ = resolve_virtual_display_input_point(req, *self.active.lock().unwrap())?;
+                self.inputs.lock().unwrap().push(*req);
+                Ok(())
+            }
+        }
+
+        // Pure encoding/decoding & validation checks.
+        let cfg = VirtualDisplayConfig {
+            width: 1600,
+            height: 1000,
+            scale: 2.0,
+        };
+        let cfg_json =
+            mini_json::parse(&encode_virtual_display_ensure_custom_request_json(cfg)).unwrap();
+        assert_eq!(decode_virtual_display_config_json(&cfg_json).unwrap(), cfg);
+        assert!(
+            decode_virtual_display_config_json(
+                &mini_json::parse(r#"{"width":100,"height":100}"#).unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            decode_virtual_display_config_json(
+                &mini_json::parse(r#"{"width":1600,"height":1000,"scale":9.0}"#).unwrap()
+            )
+            .is_err()
+        );
+
+        let shot_json = mini_json::parse(&encode_virtual_display_screenshot_request_json(
+            None,
+            "/tmp/vd.png",
+        ))
+        .unwrap();
+        assert_eq!(
+            decode_virtual_display_screenshot_request_json(&shot_json).unwrap(),
+            VirtualDisplayScreenshotRequest {
+                display_id: None,
+                path: "/tmp/vd.png".to_string(),
+            }
+        );
+        assert!(
+            decode_virtual_display_screenshot_request_json(
+                &mini_json::parse(r#"{"path":""}"#).unwrap()
+            )
+            .is_err()
+        );
+
+        let stage = VirtualDisplayInfo {
+            display_id: 4242,
+            x: 1728.0,
+            y: 0.0,
+            w: 1600.0,
+            h: 1000.0,
+            scale: 2.0,
+        };
+        let click_req = VirtualDisplayInputRequest {
+            kind: VirtualDisplayInputKind::MouseClick,
+            display_id: Some(4242),
+            local: true,
+            x: 5000.0,
+            y: -25.0,
+            button: 0,
+            keycode: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            resolve_virtual_display_input_point(&click_req, Some(stage)).unwrap(),
+            (1728.0 + 1599.0, 0.0)
+        );
+        assert!(resolve_virtual_display_input_point(&click_req, None).is_err());
+
+        let sock_path = temp_sock_path("vd-custom-shot");
+        let shot_path = sock_path.with_extension("png");
+        let loc_mock = Arc::new(MockLocationBackend::with_sample_fix());
+        let provider = Arc::new(CustomStageProvider {
+            inner: TestProvider { loc: loc_mock },
+            active: Mutex::new(None),
+            inputs: Mutex::new(Vec::new()),
+        });
+        let listener = bind_socket(&sock_path).unwrap();
+        let (shutdown, join) = serve_with_shutdown(listener, Arc::clone(&provider)).unwrap();
+
+        let client = HwSidecarClient::new(sock_path.clone());
+        let info = client
+            .virtual_display_ensure_custom(1600, 1000, 2.0)
+            .unwrap()
+            .expect("custom virtual display");
+        assert_eq!(info.display_id, 4242);
+        assert_eq!((info.w, info.h, info.scale), (1600.0, 1000.0, 2.0));
+
+        // Screenshot defaults to active virtual display when display_id is None.
+        let shot = client.virtual_display_screenshot(None, &shot_path).unwrap();
+        assert_eq!(shot.display_id, 4242);
+        assert_eq!((shot.width, shot.height), (3200, 2000));
+        assert_eq!(std::fs::read(&shot_path).unwrap(), b"\x89PNG\r\n\x1a\n");
+
+        client.virtual_display_input(&click_req).unwrap();
+        assert_eq!(provider.inputs.lock().unwrap().len(), 1);
+
+        client.virtual_display_release().unwrap();
+        assert!(provider.active.lock().unwrap().is_none());
+
+        shutdown.shutdown();
+        join.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&shot_path);
     }
 
     #[test]

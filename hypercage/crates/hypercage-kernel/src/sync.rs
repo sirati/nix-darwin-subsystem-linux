@@ -492,6 +492,24 @@ impl SignalState {
         })
     }
 
+    /// Bitmask of all currently pending signals for `tid` and the process (`rt_sigpending`).
+    pub fn pending_mask(&self, tid: u32) -> u64 {
+        let mut mask = 0u64;
+        {
+            let map = self.pending_by_tid.lock().unwrap();
+            if let Some(list) = map.get(&tid) {
+                for s in list {
+                    mask |= Self::sig_bit(s.signum);
+                }
+            }
+        }
+        let proc_q = self.pending_process.lock().unwrap();
+        for s in proc_q.iter() {
+            mask |= Self::sig_bit(s.signum);
+        }
+        mask
+    }
+
     /// True if any pending signal for `tid` or the process matches `watch_mask` (used by `signalfd`).
     pub fn has_matching_pending(&self, tid: u32, watch_mask: u64) -> bool {
         {
@@ -571,6 +589,7 @@ impl SignalState {
         interrupted_regs: &GuestRegs,
         default_restorer: u64,
         restartable_syscall_nr: Option<u64>,
+        altstack: (u64, u64, u32),
     ) -> Result<Option<SignalDelivery>, i32> {
         while let Some(sig) = self.pop_deliverable(tid, delivery_sigmask) {
             if sig.signum == SIGKILL {
@@ -613,16 +632,24 @@ impl SignalState {
             }
             saved.rflags = interrupted_regs.r11 | 0x202;
 
-            // Construct x86_64 rt_sigframe below the 128-byte ABI red zone:
+            // Construct x86_64 rt_sigframe (using SA_ONSTACK altstack when configured):
             //   [frame_base + 0]   : pretcode (8 bytes) -> RSP on handler entry
             //   [frame_base + 8]   : ucontext_t (304 bytes) -> RDX on handler entry
             //   [frame_base + 312] : siginfo_t (128 bytes) -> RSI on handler entry
             let total_frame: u64 =
                 8 + LinuxUcontextX86_64::SIZE as u64 + LinuxSigInfo::SIZE as u64;
-            let raw_sp = saved
-                .rsp
-                .checked_sub(128 + total_frame)
-                .ok_or(EFAULT)?;
+            let (ss_sp, ss_size, ss_flags) = altstack;
+            let use_alt = (act.sa_flags & SA_ONSTACK) != 0
+                && (ss_flags & SS_DISABLE) == 0
+                && ss_sp != 0
+                && ss_size >= total_frame + 64
+                && !(saved.rsp >= ss_sp && saved.rsp < ss_sp.saturating_add(ss_size));
+            let stack_top = if use_alt {
+                ss_sp.saturating_add(ss_size)
+            } else {
+                saved.rsp.checked_sub(128).ok_or(EFAULT)?
+            };
+            let raw_sp = stack_top.checked_sub(total_frame).ok_or(EFAULT)?;
             // x86_64 SysV ABI requires `(rsp + 8) % 16 == 0` on function entry (`rsp % 16 == 8`).
             let frame_base = (raw_sp & !0xFu64).checked_sub(8).ok_or(EFAULT)?;
             let ucontext_addr = frame_base + 8;
