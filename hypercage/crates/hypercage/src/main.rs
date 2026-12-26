@@ -27,6 +27,7 @@ Run options:
   --sandbox <dir>         Strict sandbox rooted at <dir> (default-deny host portals, --drop-caps, and initial host Landlock)
   --ro-root               Mount sandbox / read-only
   --ro-bind <host:guest>  Add a read-only bind mount (repeatable)
+  --env <KEY=VAL>         Pass an environment variable into the guest (repeatable)
   --no-net                Deny networking syscalls (enabled by default)
   --drop-caps             Drop PR_SET_NO_NEW_PRIVS + all capabilities on guest and outer host VMM before entry
   --allow-vulkan-unsafe   Opt-in non-security-boundary Vulkan forwarding (/dev/dri/renderD* + Vulkan sockets; NOT a security boundary)
@@ -131,6 +132,7 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     let mut root_dir: Option<PathBuf> = None;
     let mut root_writable = true;
     let mut ro_binds: Vec<MountSpec> = Vec::new();
+    let mut extra_env: Vec<String> = Vec::new();
     let mut no_net = true;
     let mut drop_caps = false;
     let mut allow_vulkan_unsafe = false;
@@ -196,6 +198,14 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                     guest_path: PathBuf::from(guest),
                 });
             }
+            "--env" => {
+                i += 1;
+                if i >= args.len() || !args[i].contains('=') {
+                    eprintln!("hypercage: --env requires <KEY=VAL>");
+                    return ExitCode::from(2);
+                }
+                extra_env.push(args[i].clone());
+            }
             "--no-net" => no_net = true,
             "--drop-caps" => drop_caps = true,
             "--allow-vulkan-unsafe" => allow_vulkan_unsafe = true,
@@ -252,11 +262,51 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
         PathBuf::from("/")
     };
     let envp: Vec<String> = if transparent_root {
-        std::env::vars()
+        let mut vars: Vec<String> = std::env::vars()
             .map(|(k, v)| format!("{k}={v}"))
-            .collect()
+            .collect();
+        vars.extend(extra_env);
+        vars
     } else {
-        vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/".to_string()]
+        let mut vars = vec!["PATH=/bin:/usr/bin".to_string(), "HOME=/".to_string()];
+        let mut forward_if_unset = |key: &str| {
+            if !extra_env
+                .iter()
+                .any(|e| e.split_once('=').is_some_and(|(k, _)| k == key))
+                && !vars
+                    .iter()
+                    .any(|e| e.split_once('=').is_some_and(|(k, _)| k == key))
+            {
+                if let Ok(val) = std::env::var(key) {
+                    vars.push(format!("{key}={val}"));
+                }
+            }
+        };
+        if allow_vulkan_unsafe {
+            for key in [
+                "SV_SOCKET",
+                "VK_ICD_FILENAMES",
+                "VK_DRIVER_FILES",
+                "LD_LIBRARY_PATH",
+            ] {
+                forward_if_unset(key);
+            }
+        }
+        if allow_wayland {
+            forward_if_unset("XDG_RUNTIME_DIR");
+            forward_if_unset("WAYLAND_DISPLAY");
+        }
+        if allow_audio {
+            forward_if_unset("XDG_RUNTIME_DIR");
+            forward_if_unset("PIPEWIRE_REMOTE");
+            forward_if_unset("PULSE_SERVER");
+        }
+        if allow_dbus {
+            forward_if_unset("XDG_RUNTIME_DIR");
+            forward_if_unset("DBUS_SESSION_BUS_ADDRESS");
+        }
+        vars.extend(extra_env);
+        vars
     };
 
     if allow_vulkan_unsafe {

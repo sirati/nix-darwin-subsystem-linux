@@ -40,6 +40,7 @@ pub trait VirtualDeviceFactory: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct ProcSnapshot {
     pub pid: u32,
+    pub tid: u32,
     pub ppid: u32,
     pub uid: u32,
     pub gid: u32,
@@ -59,15 +60,22 @@ pub struct ProcSnapshot {
     pub open_fds: Vec<(i32, String)>,
     pub maps_text: String,
     pub vm_size_kb: u64,
+    pub total_ram_kb: u64,
+    pub uptime_secs: u64,
     pub pgid: u32,
     pub sid: u32,
     pub known_child_pids: Vec<i32>,
+    pub known_child_host_pids: Vec<(i32, i32)>,
+    pub live_tids: Vec<u32>,
+    pub host_ppid: Option<u32>,
+    pub limits_text: String,
 }
 
 impl Default for ProcSnapshot {
     fn default() -> Self {
         Self {
             pid: 1000,
+            tid: 1000,
             ppid: 1,
             uid: 1000,
             gid: 1000,
@@ -91,9 +99,15 @@ impl Default for ProcSnapshot {
             ],
             maps_text: String::new(),
             vm_size_kb: 4096,
+            total_ram_kb: 65536,
+            uptime_secs: 1,
             pgid: 1000,
             sid: 1000,
             known_child_pids: Vec::new(),
+            known_child_host_pids: Vec::new(),
+            live_tids: vec![1000],
+            host_ppid: None,
+            limits_text: String::new(),
         }
     }
 }
@@ -179,6 +193,13 @@ pub enum VirtualTarget {
     Denied(i32),
 }
 
+fn read_host_proc_state(host_pid: Option<u32>) -> Option<char> {
+    let pid = host_pid?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    stat[rparen + 1..].trim_start().chars().next()
+}
+
 fn is_denied_proc_mem_path(path: &str) -> bool {
     if matches!(
         path,
@@ -224,9 +245,17 @@ pub fn lookup_virtual_path(
     }
     let pid_str = proc_snap.pid.to_string();
 
-    // Normalize `/proc/<own_pid>` and `/proc/<own_pid>/...` to `/proc/self...`
+    // Normalize `/proc/<own_pid>` and `/proc/thread-self/...` to `/proc/self...`
+    let is_thread_self_status = s == "/proc/thread-self/status";
     let normalized_proc: Option<String> = if s == format!("/proc/{pid_str}") {
         Some("/proc/self_dir".to_string())
+    } else if s == "/proc/thread-self" {
+        return Some(VirtualTarget::Symlink(format!(
+            "{}/task/{}",
+            proc_snap.pid, proc_snap.tid
+        )));
+    } else if let Some(rest) = s.strip_prefix("/proc/thread-self/") {
+        Some(format!("/proc/self/{rest}"))
     } else {
         s.strip_prefix(&format!("/proc/{pid_str}/"))
             .map(|rest| format!("/proc/self/{rest}"))
@@ -239,9 +268,15 @@ pub fn lookup_virtual_path(
                 (100, 4, ".".to_string()),
                 (1, 4, "..".to_string()),
                 (101, 10, "self".to_string()),
+                (106, 10, "thread-self".to_string()),
                 (102, 4, pid_str),
                 (103, 4, "sys".to_string()),
                 (104, 8, "cpuinfo".to_string()),
+                (107, 8, "meminfo".to_string()),
+                (108, 8, "uptime".to_string()),
+                (109, 8, "loadavg".to_string()),
+                (124, 8, "version".to_string()),
+                (125, 8, "stat".to_string()),
             ];
             if vstate.virt_net.is_some() {
                 entries.push((105, 4, "net".to_string()));
@@ -249,6 +284,31 @@ pub fn lookup_virtual_path(
             entries.sort_by(|a, b| a.2.cmp(&b.2));
             Some(VirtualTarget::Directory(entries))
         }
+        "/proc/meminfo" => Some(VirtualTarget::ReadOnlyFile(
+            render_meminfo(proc_snap).into_bytes(),
+        )),
+        "/proc/uptime" => {
+            let up = proc_snap.uptime_secs.max(1);
+            Some(VirtualTarget::ReadOnlyFile(
+                format!("{up}.00 {up}.00\n").into_bytes(),
+            ))
+        }
+        "/proc/loadavg" => Some(VirtualTarget::ReadOnlyFile(
+            format!(
+                "0.00 0.00 0.00 1/{} {}\n",
+                proc_snap.live_tids.len().max(1),
+                proc_snap.pid
+            )
+            .into_bytes(),
+        )),
+        "/proc/version" => Some(VirtualTarget::ReadOnlyFile(
+            b"Linux version 6.8.0-hypercage (hypercage@rust) (rustc) #1 SMP PREEMPT_DYNAMIC\n"
+                .to_vec(),
+        )),
+        "/proc/stat" => Some(VirtualTarget::ReadOnlyFile(
+            b"cpu  1 0 1 100 0 0 0 0 0 0\ncpu0 1 0 1 100 0 0 0 0 0 0\nintr 0\nctxt 1\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n"
+                .to_vec(),
+        )),
         "/proc/net" => {
             vstate.virt_net.as_ref()?;
             Some(VirtualTarget::Directory(vec![
@@ -286,12 +346,38 @@ pub fn lookup_virtual_path(
             (113, 8, "maps".to_string()),
             (114, 8, "oom_score_adj".to_string()),
             (115, 4, "fd".to_string()),
+            (126, 4, "fdinfo".to_string()),
             (116, 8, "comm".to_string()),
             (117, 8, "stat".to_string()),
             (118, 8, "statm".to_string()),
             (119, 10, "cwd".to_string()),
             (122, 10, "root".to_string()),
+            (123, 4, "task".to_string()),
+            (127, 8, "limits".to_string()),
         ])),
+        "/proc/self/fdinfo" => {
+            let mut entries = vec![
+                (126, 4, ".".to_string()),
+                (102, 4, "..".to_string()),
+            ];
+            for (fd, _) in &proc_snap.open_fds {
+                entries.push((15_000 + *fd as u64, 8, fd.to_string()));
+            }
+            Some(VirtualTarget::Directory(entries))
+        }
+        "/proc/self/limits" => Some(VirtualTarget::ReadOnlyFile(
+            proc_snap.limits_text.as_bytes().to_vec(),
+        )),
+        "/proc/self/task" => {
+            let mut entries = vec![
+                (123, 4, ".".to_string()),
+                (102, 4, "..".to_string()),
+            ];
+            for &t in &proc_snap.live_tids {
+                entries.push((20_000 + u64::from(t), 4, t.to_string()));
+            }
+            Some(VirtualTarget::Directory(entries))
+        }
         "/proc/self/fd" | "/dev/fd" => {
             let mut entries = vec![
                 (115, 4, ".".to_string()),
@@ -334,9 +420,16 @@ pub fn lookup_virtual_path(
             }
             Some(VirtualTarget::ReadOnlyFile(out))
         }
-        "/proc/self/status" => Some(VirtualTarget::ReadOnlyFile(
-            render_proc_status(proc_snap).into_bytes(),
-        )),
+        "/proc/self/status" => {
+            let tid_override = if is_thread_self_status {
+                Some(proc_snap.tid)
+            } else {
+                None
+            };
+            Some(VirtualTarget::ReadOnlyFile(
+                render_proc_status_for_tid(proc_snap, tid_override).into_bytes(),
+            ))
+        }
         "/proc/self/maps" => Some(VirtualTarget::ReadOnlyFile(
             proc_snap.maps_text.as_bytes().to_vec(),
         )),
@@ -443,43 +536,133 @@ pub fn lookup_virtual_path(
             target: "/proc/self/fd/2".to_string(),
         }),
         _ => {
-            if let Some(rest) = key.strip_prefix("/proc/") {
-                if let Some((pid_part, sub)) = rest.split_once('/') {
-                    if let Ok(cpid) = pid_part.parse::<i32>() {
-                        if proc_snap.known_child_pids.contains(&cpid) {
-                            match sub {
-                                "stat" => {
-                                    return Some(VirtualTarget::ReadOnlyFile(
-                                        render_proc_stat(
-                                            cpid as u32,
-                                            &proc_snap.comm,
-                                            'S',
-                                            proc_snap.pid,
-                                            proc_snap.pgid,
-                                            proc_snap.sid,
-                                            proc_snap.vm_size_kb,
-                                        )
-                                        .into_bytes(),
-                                    ));
-                                }
-                                "comm" => {
-                                    return Some(VirtualTarget::ReadOnlyFile(
-                                        format!("{}\n", proc_snap.comm).into_bytes(),
-                                    ));
-                                }
-                                "status" => {
-                                    let mut child_snap = proc_snap.clone();
-                                    child_snap.pid = cpid as u32;
-                                    child_snap.ppid = proc_snap.pid;
-                                    return Some(VirtualTarget::ReadOnlyFile(
-                                        render_proc_status(&child_snap).into_bytes(),
-                                    ));
-                                }
-                                _ => {}
+            if let Some(task_rest) = key.strip_prefix("/proc/self/task/") {
+                let (tid_part, sub_opt) = match task_rest.split_once('/') {
+                    Some((t, s)) => (t, Some(s)),
+                    None => (task_rest, None),
+                };
+                if let Ok(t) = tid_part.parse::<u32>() {
+                    if t == proc_snap.pid || proc_snap.live_tids.contains(&t) {
+                        match sub_opt {
+                            None => {
+                                return Some(VirtualTarget::Directory(vec![
+                                    (20_000 + u64::from(t), 4, ".".to_string()),
+                                    (123, 4, "..".to_string()),
+                                    (116, 8, "comm".to_string()),
+                                    (117, 8, "stat".to_string()),
+                                    (112, 8, "status".to_string()),
+                                ]));
                             }
+                            Some("comm") => {
+                                return Some(VirtualTarget::ReadOnlyFile(
+                                    format!("{}\n", proc_snap.comm).into_bytes(),
+                                ));
+                            }
+                            Some("stat") => {
+                                return Some(VirtualTarget::ReadOnlyFile(
+                                    render_proc_stat(
+                                        t,
+                                        &proc_snap.comm,
+                                        'R',
+                                        proc_snap.ppid,
+                                        proc_snap.pgid,
+                                        proc_snap.sid,
+                                        proc_snap.vm_size_kb,
+                                    )
+                                    .into_bytes(),
+                                ));
+                            }
+                            Some("status") => {
+                                return Some(VirtualTarget::ReadOnlyFile(
+                                    render_proc_status_for_tid(proc_snap, Some(t)).into_bytes(),
+                                ));
+                            }
+                            _ => {}
                         }
                     }
                 }
+            }
+            if let Some(rest) = key.strip_prefix("/proc/") {
+                let (pid_part, sub_opt) = match rest.split_once('/') {
+                    Some((p, s)) => (p, Some(s)),
+                    None => (rest, None),
+                };
+                if let Ok(cpid) = pid_part.parse::<i32>() {
+                    let is_child = proc_snap.known_child_pids.contains(&cpid);
+                    let is_parent = cpid > 0 && cpid as u32 == proc_snap.ppid;
+                    let is_init = cpid == 1;
+                    let is_live_tid = cpid > 0 && proc_snap.live_tids.contains(&(cpid as u32));
+                    if is_child || is_parent || is_init || is_live_tid {
+                        match sub_opt {
+                            None => {
+                                return Some(VirtualTarget::Directory(vec![
+                                    (30_000 + cpid as u64, 4, ".".to_string()),
+                                    (100, 4, "..".to_string()),
+                                    (116, 8, "comm".to_string()),
+                                    (117, 8, "stat".to_string()),
+                                    (112, 8, "status".to_string()),
+                                ]));
+                            }
+                            Some("stat") => {
+                                let state_ch = if is_parent {
+                                    read_host_proc_state(proc_snap.host_ppid).unwrap_or('S')
+                                } else if is_child {
+                                    let child_hpid = proc_snap
+                                        .known_child_host_pids
+                                        .iter()
+                                        .find(|&&(gp, _)| gp == cpid)
+                                        .map(|&(_, hp)| hp as u32);
+                                    read_host_proc_state(child_hpid).unwrap_or('S')
+                                } else {
+                                    'S'
+                                };
+                                let parent_of = if is_init {
+                                    0
+                                } else if is_child {
+                                    proc_snap.pid
+                                } else {
+                                    1
+                                };
+                                return Some(VirtualTarget::ReadOnlyFile(
+                                    render_proc_stat(
+                                        cpid as u32,
+                                        &proc_snap.comm,
+                                        state_ch,
+                                        parent_of,
+                                        proc_snap.pgid,
+                                        proc_snap.sid,
+                                        proc_snap.vm_size_kb,
+                                    )
+                                    .into_bytes(),
+                                ));
+                            }
+                            Some("comm") => {
+                                return Some(VirtualTarget::ReadOnlyFile(
+                                    format!("{}\n", proc_snap.comm).into_bytes(),
+                                ));
+                            }
+                            Some("status") => {
+                                let mut other_snap = proc_snap.clone();
+                                other_snap.pid = cpid as u32;
+                                other_snap.ppid = if is_child { proc_snap.pid } else { 1 };
+                                return Some(VirtualTarget::ReadOnlyFile(
+                                    render_proc_status(&other_snap).into_bytes(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(fd_str) = key.strip_prefix("/proc/self/fdinfo/") {
+                if let Ok(fd_num) = fd_str.parse::<i32>() {
+                    if proc_snap.open_fds.iter().any(|(f, _)| *f == fd_num) {
+                        return Some(VirtualTarget::ReadOnlyFile(
+                            b"pos:\t0\nflags:\t0100002\nmnt_id:\t1\n".to_vec(),
+                        ));
+                    }
+                }
+                return Some(VirtualTarget::Denied(hypercage_abi::errno::ENOENT));
             }
             if let Some(fd_str) = key
                 .strip_prefix("/proc/self/fd/")
@@ -627,11 +810,17 @@ fn render_proc_stat(
 }
 
 fn render_proc_status(p: &ProcSnapshot) -> String {
+    render_proc_status_for_tid(p, None)
+}
+
+fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> String {
+    let report_pid = tid_override.unwrap_or(p.pid);
+    let threads = p.live_tids.len().max(1);
     format!(
         "Name:\t{comm}\n\
          Umask:\t{umask:04o}\n\
          State:\tR (running)\n\
-         Tgid:\t{pid}\n\
+         Tgid:\t{tgid}\n\
          Ngid:\t0\n\
          Pid:\t{pid}\n\
          PPid:\t{ppid}\n\
@@ -642,7 +831,7 @@ fn render_proc_status(p: &ProcSnapshot) -> String {
          Groups:\t{gid}\n\
          VmSize:\t{vmsize} kB\n\
          VmRSS:\t{vmsize} kB\n\
-         Threads:\t1\n\
+         Threads:\t{threads}\n\
          CapInh:\t{cap_inh:016x}\n\
          CapPrm:\t{cap_prm:016x}\n\
          CapEff:\t{cap_eff:016x}\n\
@@ -653,12 +842,14 @@ fn render_proc_status(p: &ProcSnapshot) -> String {
          Seccomp_filters:\t{seccomp_filters}\n",
         comm = p.comm,
         umask = p.umask,
-        pid = p.pid,
+        tgid = p.pid,
+        pid = report_pid,
         ppid = p.ppid,
         uid = p.uid,
         gid = p.gid,
         fdsize = p.fd_count.max(64),
         vmsize = p.vm_size_kb,
+        threads = threads,
         cap_inh = p.cap_inheritable,
         cap_prm = p.cap_permitted,
         cap_eff = p.cap_effective,
@@ -666,6 +857,20 @@ fn render_proc_status(p: &ProcSnapshot) -> String {
         nnp = if p.no_new_privs { 1 } else { 0 },
         seccomp = p.seccomp_mode,
         seccomp_filters = p.seccomp_filters,
+    )
+}
+
+fn render_meminfo(p: &ProcSnapshot) -> String {
+    let total = p.total_ram_kb.max(p.vm_size_kb.saturating_add(4096));
+    let avail = total.saturating_sub(p.vm_size_kb);
+    format!(
+        "MemTotal:       {total:8} kB\n\
+         MemFree:        {avail:8} kB\n\
+         MemAvailable:   {avail:8} kB\n\
+         Buffers:               0 kB\n\
+         Cached:                0 kB\n\
+         SwapTotal:             0 kB\n\
+         SwapFree:              0 kB\n"
     )
 }
 

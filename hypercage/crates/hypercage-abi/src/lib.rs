@@ -27,7 +27,7 @@ pub use structs::{
     LinuxSigAction, LinuxSigInfo, LinuxSignalfdSiginfo, LinuxStat, LinuxStatfs, LinuxTimespec,
     LinuxUcontextX86_64, LinuxUtsname,
 };
-pub use vdso::{build_vdso_image, lookup_vdso_symbol, VdsoImage, VvarData};
+pub use vdso::{build_vdso_image, lookup_vdso_symbol, vdso_image, VdsoImage, VvarData};
 
 /// Safe host OS advisory file-locking hook allowing `#![forbid(unsafe_code)]`
 /// `hypercage-kernel` to delegate POSIX byte-range locks (`F_GETLK`/`F_SETLK`/
@@ -47,6 +47,56 @@ pub trait HostFileLockBackend: Send + Sync {
     /// readiness is dynamic (e.g. host named pipes / FIFOs created via `mkfifo`).
     fn poll_file(&self, _file: &std::fs::File, default_events: u32) -> u32 {
         default_events
+    }
+
+    /// Nonblocking `poll(2)` readiness probe on an arbitrary host raw FD (e.g. OS pipes,
+    /// connected host `AF_UNIX` portal sockets).
+    fn poll_raw_fd(&self, _raw_fd: i32, default_events: u32) -> u32 {
+        default_events
+    }
+
+    /// Record a `(host_pid, guest_pid)` mapping in the cross-fork shared PID table so
+    /// `F_GETLK` translates host PIDs back to guest PIDs across parent/child/sibling VMs.
+    fn register_pid_mapping(&self, _host_pid: i32, _guest_pid: i32) {}
+
+    /// Send data and optional host file descriptors (`SCM_RIGHTS`) over a connected host
+    /// `AF_UNIX` socket FD.
+    fn unix_sendmsg_fds(
+        &self,
+        _sock_fd: i32,
+        _data: &[u8],
+        _raw_fds: &[i32],
+        _flags: u32,
+    ) -> Result<usize, i32> {
+        Err(errno::ENOSYS)
+    }
+
+    /// Receive data and optional host file descriptors (`SCM_RIGHTS`) from a connected host
+    /// `AF_UNIX` socket FD. Returns `(bytes_read_or_trunc_len, truncated, received_files)`.
+    fn unix_recvmsg_fds(
+        &self,
+        _sock_fd: i32,
+        _buf: &mut [u8],
+        _flags: u32,
+    ) -> Result<(usize, bool, Vec<std::fs::File>), i32> {
+        Err(errno::ENOSYS)
+    }
+
+    /// Enable or disable `SO_PASSCRED` on a connected host `AF_UNIX` socket FD.
+    fn unix_set_passcred(&self, _sock_fd: i32, _enabled: bool) -> Result<(), i32> {
+        Ok(())
+    }
+
+    /// Receive data, optional `SCM_RIGHTS` FDs, and optional `SCM_CREDENTIALS`
+    /// `(pid, uid, gid)` from a connected host `AF_UNIX` socket FD.
+    fn unix_recvmsg_ancillary(
+        &self,
+        sock_fd: i32,
+        buf: &mut [u8],
+        flags: u32,
+    ) -> Result<(usize, bool, Vec<std::fs::File>, Option<(i32, u32, u32)>), i32> {
+        let (n, trunc, files) = self.unix_recvmsg_fds(sock_fd, buf, flags)?;
+        Ok((n, trunc, files, None))
     }
 }
 
@@ -110,6 +160,22 @@ mod tests {
         assert_eq!(
             lookup_vdso_symbol(&vdso.bytes, "getcpu"),
             Some(vdso.getcpu_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "__vdso_getpid"),
+            Some(vdso.getpid_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "getpid"),
+            Some(vdso.getpid_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "__vdso_gettid"),
+            Some(vdso.gettid_off)
+        );
+        assert_eq!(
+            lookup_vdso_symbol(&vdso.bytes, "gettid"),
+            Some(vdso.gettid_off)
         );
         assert_eq!(lookup_vdso_symbol(&vdso.bytes, "nonexistent"), None);
     }

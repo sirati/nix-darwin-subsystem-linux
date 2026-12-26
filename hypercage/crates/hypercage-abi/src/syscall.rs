@@ -31,6 +31,8 @@ pub const SYS_MADVISE: u64 = 28;
 pub const SYS_DUP: u64 = 32;
 pub const SYS_DUP2: u64 = 33;
 pub const SYS_NANOSLEEP: u64 = 35;
+pub const SYS_ALARM: u64 = 37;
+pub const SYS_SETITIMER: u64 = 38;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_SENDFILE: u64 = 40;
 pub const SYS_SOCKET: u64 = 41;
@@ -260,6 +262,8 @@ pub const PROT_WRITE: u32 = 2;
 pub const PROT_EXEC: u32 = 4;
 pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
+pub const MAP_SHARED_VALIDATE: u32 = 0x03;
+pub const MAP_TYPE: u32 = 0x0F;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;
 pub const MAP_DENYWRITE: u32 = 0x0800;
@@ -275,8 +279,15 @@ pub const MS_INVALIDATE: u32 = 2;
 pub const MS_SYNC: u32 = 4;
 pub const MADV_DONTNEED: i32 = 4;
 pub const MADV_FREE: i32 = 8;
+pub const MADV_WIPEONFORK: i32 = 18;
+pub const MADV_KEEPONFORK: i32 = 19;
 pub const MADV_GUARD_INSTALL: i32 = 102;
 pub const MADV_GUARD_REMOVE: i32 = 103;
+
+// setitimer constants
+pub const ITIMER_REAL: i32 = 0;
+pub const ITIMER_VIRTUAL: i32 = 1;
+pub const ITIMER_PROF: i32 = 2;
 
 // clock_nanosleep / getrandom flags
 pub const TIMER_ABSTIME: i32 = 1;
@@ -359,12 +370,19 @@ pub const FUTEX_WAKE: u32 = 1;
 pub const FUTEX_FD: u32 = 2;
 pub const FUTEX_REQUEUE: u32 = 3;
 pub const FUTEX_CMP_REQUEUE: u32 = 4;
+pub const FUTEX_LOCK_PI: u32 = 6;
+pub const FUTEX_UNLOCK_PI: u32 = 7;
+pub const FUTEX_TRYLOCK_PI: u32 = 8;
 pub const FUTEX_WAIT_BITSET: u32 = 9;
 pub const FUTEX_WAKE_BITSET: u32 = 10;
+pub const FUTEX_LOCK_PI2: u32 = 13;
 pub const FUTEX_PRIVATE_FLAG: u32 = 128;
 pub const FUTEX_CLOCK_REALTIME: u32 = 256;
 pub const FUTEX_CMD_MASK: u32 = !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
 pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFF;
+pub const FUTEX_WAITERS: u32 = 0x8000_0000;
+pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+pub const FUTEX_TID_MASK: u32 = 0x3FFF_FFFF;
 
 // POSIX signals & rt_sigaction flags
 pub const SIGHUP: u32 = 1;
@@ -402,6 +420,7 @@ pub const SA_NODEFER: u64 = 0x4000_0000;
 pub const SA_RESETHAND: u64 = 0x8000_0000;
 
 pub const SI_USER: i32 = 0;
+pub const SI_QUEUE: i32 = -1;
 pub const SI_TKILL: i32 = -6;
 pub const SEGV_MAPERR: i32 = 1;
 pub const SEGV_ACCERR: i32 = 2;
@@ -427,6 +446,7 @@ pub const EPOLLOUT: u32 = 0x0000_0004;
 pub const EPOLLERR: u32 = 0x0000_0008;
 pub const EPOLLHUP: u32 = 0x0000_0010;
 pub const EPOLLRDHUP: u32 = 0x0000_2000;
+pub const EPOLLEXCLUSIVE: u32 = 1 << 28;
 pub const EPOLLONESHOT: u32 = 1 << 30;
 pub const EPOLLET: u32 = 1 << 31;
 
@@ -456,7 +476,14 @@ pub const IN_CREATE: u32 = 0x0000_0100;
 pub const IN_DELETE: u32 = 0x0000_0200;
 pub const IN_DELETE_SELF: u32 = 0x0000_0400;
 pub const IN_MOVE_SELF: u32 = 0x0000_0800;
+pub const IN_IGNORED: u32 = 0x0000_8000;
+pub const IN_ONLYDIR: u32 = 0x0100_0000;
+pub const IN_DONT_FOLLOW: u32 = 0x0200_0000;
+pub const IN_EXCL_UNLINK: u32 = 0x0400_0000;
+pub const IN_MASK_CREATE: u32 = 0x1000_0000;
+pub const IN_MASK_ADD: u32 = 0x2000_0000;
 pub const IN_ISDIR: u32 = 0x4000_0000;
+pub const IN_ONESHOT: u32 = 0x8000_0000;
 pub const IN_ALL_EVENTS: u32 = 0x0000_0FFF;
 
 // fcntl commands
@@ -471,6 +498,9 @@ pub const F_SETLKW: u64 = 7;
 pub const F_OFD_GETLK: u64 = 36;
 pub const F_OFD_SETLK: u64 = 37;
 pub const F_OFD_SETLKW: u64 = 38;
+pub const F_SETLEASE: u64 = 1024;
+pub const F_GETLEASE: u64 = 1025;
+pub const F_CREATED_QUERY: u64 = 1028;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
 pub const FD_CLOEXEC: u32 = 1;
 
@@ -529,23 +559,53 @@ pub const PR_SET_PDEATHSIG: u64 = 1;
 pub const PR_GET_PDEATHSIG: u64 = 2;
 pub const PR_GET_DUMPABLE: u64 = 3;
 pub const PR_SET_DUMPABLE: u64 = 4;
+pub const PR_SET_TIMING: u64 = 14;
 pub const PR_SET_NAME: u64 = 15;
 pub const PR_GET_NAME: u64 = 16;
 pub const PR_CAPBSET_READ: u64 = 23;
 pub const PR_CAPBSET_DROP: u64 = 24;
+pub const PR_GET_SECUREBITS: u64 = 27;
+pub const PR_SET_SECUREBITS: u64 = 28;
 pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
 pub const PR_GET_NO_NEW_PRIVS: u64 = 39;
+pub const PR_SET_THP_DISABLE: u64 = 41;
+pub const PR_GET_THP_DISABLE: u64 = 42;
+pub const PR_CAP_AMBIENT: u64 = 47;
+pub const PR_GET_SPECULATION_CTRL: u64 = 52;
 pub const PR_SET_SECCOMP: u64 = 22;
 pub const PR_GET_SECCOMP: u64 = 21;
 
 // seccomp
 pub const SECCOMP_SET_MODE_STRICT: u64 = 0;
 pub const SECCOMP_SET_MODE_FILTER: u64 = 1;
+pub const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
+pub const SECCOMP_GET_NOTIF_SIZES: u64 = 3;
 pub const SECCOMP_MODE_STRICT: u64 = 1;
 pub const SECCOMP_MODE_FILTER: u64 = 2;
+pub const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1 << 0;
+pub const SECCOMP_FILTER_FLAG_LOG: u64 = 1 << 1;
+pub const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u64 = 1 << 2;
+pub const SECCOMP_FILTER_FLAG_TSYNC_ESRCH: u64 = 1 << 4;
+pub const SECCOMP_RET_ACTION_FULL: u32 = 0xFFFF_0000;
+pub const SECCOMP_RET_DATA: u32 = 0x0000_FFFF;
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+pub const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+pub const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+pub const SECCOMP_RET_TRACE: u32 = 0x7FF0_0000;
+pub const SECCOMP_RET_LOG: u32 = 0x7FFC_0000;
+pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+pub const SIGSYS: u32 = 31;
 
 // capabilities
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+pub const CAP_SETPCAP: u32 = 8;
+pub const CAP_NET_BIND_SERVICE: u32 = 10;
+pub const CAP_NET_RAW: u32 = 13;
+pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_LAST_CAP: u32 = 40;
 
 // ioctl
 pub const TCGETS: u64 = 0x5401;
@@ -563,6 +623,7 @@ pub const CLOCK_MONOTONIC: i32 = 1;
 pub const CLOCK_MONOTONIC_RAW: i32 = 4;
 pub const CLOCK_REALTIME_COARSE: i32 = 5;
 pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
+pub const CLOCK_BOOTTIME: i32 = 7;
 
 // Landlock constants (Linux UAPI)
 pub const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
@@ -619,8 +680,10 @@ pub const SOCK_SEQPACKET: i32 = 5;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOCK_CLOEXEC: i32 = 0o2000000;
 pub const SOL_SOCKET: i32 = 1;
+pub const SO_PASSCRED: i32 = 16;
 pub const SO_PEERCRED: i32 = 17;
 pub const SCM_RIGHTS: i32 = 1;
+pub const SCM_CREDENTIALS: i32 = 2;
 pub const MSG_PEEK: u32 = 0x02;
 pub const MSG_CTRUNC: u32 = 0x08;
 pub const MSG_TRUNC: u32 = 0x20;
@@ -691,6 +754,8 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_MADVISE => "madvise",
         SYS_DUP => "dup",
         SYS_DUP2 => "dup2",
+        SYS_ALARM => "alarm",
+        SYS_SETITIMER => "setitimer",
         SYS_GETPID => "getpid",
         SYS_SOCKET => "socket",
         SYS_CONNECT => "connect",

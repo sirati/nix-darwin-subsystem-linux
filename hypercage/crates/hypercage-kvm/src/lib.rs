@@ -21,19 +21,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use hypercage_abi::hypervisor::{Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu, VcpuRegs};
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms, SharedGuestMemory};
 use hypercage_abi::structs::GuestRegs;
-use hypercage_abi::vdso::{VvarData, VVAR_FLAG_TSC_VALID};
+use hypercage_abi::vdso::{VvarData, VVAR_FLAG_MULTITHREADED, VVAR_FLAG_TSC_VALID};
 
 use crate::kvm_sys::{
     close, fcntl, ioctl, last_errno, mmap, munmap, open, KvmCpuid2Fixed, KvmDtable, KvmMsrEntry,
-    KvmMsrsFixed, KvmRegs, KvmRun, KvmSegment, KvmSregs, KvmUserspaceMemoryRegion,
-    F_DUPFD_CLOEXEC, KVM_API_VERSION, KVM_CAP_SYNC_REGS, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU,
-    KVM_CREATE_VM, KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR,
-    KVM_EXIT_IO, KVM_EXIT_IO_OUT, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_API_VERSION,
-    KVM_GET_MSRS, KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ,
-    KVM_GET_VCPU_MMAP_SIZE, KVM_MEM_READONLY, KVM_RUN, KVM_SET_CPUID2, KVM_SET_MSRS, KVM_SET_REGS,
-    KVM_SET_SREGS, KVM_SET_USER_MEMORY_REGION, KVM_SYNC_X86_REGS, MAP_ANONYMOUS, MAP_FAILED,
-    MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC, MSR_LSTAR,
-    MSR_STAR, O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
+    KvmMsrsFixed, KvmRegs, KvmRun, KvmSegment, KvmSregs, KvmUserspaceMemoryRegion, F_DUPFD_CLOEXEC,
+    KVM_API_VERSION, KVM_CAP_SYNC_REGS, KVM_CHECK_EXTENSION, KVM_CREATE_VCPU, KVM_CREATE_VM,
+    KVM_EXIT_FAIL_ENTRY, KVM_EXIT_HLT, KVM_EXIT_INTERNAL_ERROR, KVM_EXIT_INTR, KVM_EXIT_IO,
+    KVM_EXIT_IO_OUT, KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_GET_API_VERSION, KVM_GET_MSRS,
+    KVM_GET_REGS, KVM_GET_SREGS, KVM_GET_SUPPORTED_CPUID, KVM_GET_TSC_KHZ, KVM_GET_VCPU_MMAP_SIZE,
+    KVM_MEM_READONLY, KVM_RUN, KVM_SET_CPUID2, KVM_SET_MSRS, KVM_SET_REGS, KVM_SET_SREGS,
+    KVM_SET_USER_MEMORY_REGION, KVM_SYNC_X86_REGS, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED,
+    MAP_PRIVATE, MAP_SHARED, MSR_CSTAR, MSR_EFER, MSR_FMASK, MSR_IA32_TSC, MSR_LSTAR, MSR_STAR,
+    O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE,
 };
 use crate::page_tables::{
     write_descriptor_tables, PageTableManager, GDT_GPA, IDT_GPA, PAGE_SIZE, PER_VCPU_TSS_BASE,
@@ -305,13 +305,75 @@ impl SharedKvmRam {
         if clamped_start >= clamped_end {
             return;
         }
-        if let Ok(slice) =
-            self.user_atomic_bytes(clamped_start, (clamped_end - clamped_start) as usize)
-        {
-            for b in slice {
-                b.store(0, Ordering::Relaxed);
-            }
+        let len = (clamped_end - clamped_start) as usize;
+        let base_ptr = unsafe { self.region.ptr.add(clamped_start as usize) };
+        let mut off = 0usize;
+        let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
+        while off < prefix {
+            // SAFETY: `off < len` lies strictly inside `[USER_MIN_ADDR, region.len)`.
+            unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).store(0, Ordering::Relaxed) };
+            off += 1;
         }
+        while off + 8 <= len {
+            // SAFETY: `base_ptr + off` is 8-byte aligned and `off + 8 <= len`.
+            unsafe { (&*(base_ptr.add(off) as *const AtomicU64)).store(0, Ordering::Relaxed) };
+            off += 8;
+        }
+        while off < len {
+            // SAFETY: `off < len` lies strictly inside `[USER_MIN_ADDR, region.len)`.
+            unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).store(0, Ordering::Relaxed) };
+            off += 1;
+        }
+    }
+
+    fn map_private_file_overlay(
+        &self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+    ) -> Result<bool, MemoryError> {
+        if addr < USER_MIN_ADDR
+            || (addr & 0xFFF) != 0
+            || (len & 0xFFF) != 0
+            || (file_offset & 0xFFF) != 0
+        {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let end = addr
+            .checked_add(len)
+            .ok_or(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })?;
+        if end > self.region.len as u64 {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            });
+        }
+        if len == 0 || raw_fd < 0 {
+            return Ok(false);
+        }
+        // SAFETY: `[addr, addr + len)` is strictly within `[USER_MIN_ADDR, region.len)` of
+        // the live slot-0 KVM RAM mapping. `MAP_PRIVATE | MAP_FIXED` shares clean host page-cache
+        // pages zero-copy (e.g. immutable `/nix/store/*` shared libraries) while transparently
+        // triggering hardware COW on any guest write, and Linux's `mmu_notifier` updates EPT.
+        let dst = unsafe { self.region.ptr.add(addr as usize) };
+        let res = unsafe {
+            mmap(
+                dst,
+                len as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_FIXED,
+                raw_fd,
+                file_offset as i64,
+            )
+        };
+        if res == MAP_FAILED {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn map_shared_file_overlay(
@@ -417,9 +479,24 @@ impl SharedGuestMemory for SharedKvmRam {
         if buf.is_empty() {
             return Ok(());
         }
-        let src = self.user_atomic_bytes(addr, buf.len())?;
-        for (dst, s) in buf.iter_mut().zip(src.iter()) {
-            *dst = s.load(Ordering::Relaxed);
+        let _ = self.user_atomic_bytes(addr, buf.len())?;
+        let base_ptr = unsafe { self.region.ptr.add(addr as usize) };
+        let len = buf.len();
+        let mut off = 0usize;
+        let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
+        while off < prefix {
+            buf[off] = unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
+            off += 1;
+        }
+        while off + 8 <= len {
+            let word =
+                unsafe { (&*(base_ptr.add(off) as *const AtomicU64)).load(Ordering::Relaxed) };
+            buf[off..off + 8].copy_from_slice(&word.to_ne_bytes());
+            off += 8;
+        }
+        while off < len {
+            buf[off] = unsafe { (&*(base_ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
+            off += 1;
         }
         Ok(())
     }
@@ -428,9 +505,27 @@ impl SharedGuestMemory for SharedKvmRam {
         if data.is_empty() {
             return Ok(());
         }
-        let dst = self.user_atomic_bytes(addr, data.len())?;
-        for (d, &src) in dst.iter().zip(data.iter()) {
-            d.store(src, Ordering::Relaxed);
+        let _ = self.user_atomic_bytes(addr, data.len())?;
+        let base_ptr = unsafe { self.region.ptr.add(addr as usize) };
+        let len = data.len();
+        let mut off = 0usize;
+        let prefix = ((8 - (base_ptr as usize & 7)) & 7).min(len);
+        while off < prefix {
+            unsafe {
+                (&*(base_ptr.add(off) as *const AtomicU8)).store(data[off], Ordering::Relaxed)
+            };
+            off += 1;
+        }
+        while off + 8 <= len {
+            let word = u64::from_ne_bytes(data[off..off + 8].try_into().unwrap());
+            unsafe { (&*(base_ptr.add(off) as *const AtomicU64)).store(word, Ordering::Relaxed) };
+            off += 8;
+        }
+        while off < len {
+            unsafe {
+                (&*(base_ptr.add(off) as *const AtomicU8)).store(data[off], Ordering::Relaxed)
+            };
+            off += 1;
         }
         Ok(())
     }
@@ -460,6 +555,122 @@ impl SharedGuestMemory for SharedKvmRam {
         order: Ordering,
     ) -> Result<u32, MemoryError> {
         Ok(self.user_atomic_u32(addr)?.fetch_and(val, order))
+    }
+
+    fn atomic_compare_exchange_u32(
+        &self,
+        addr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<Result<u32, u32>, MemoryError> {
+        Ok(self
+            .user_atomic_u32(addr)?
+            .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire))
+    }
+
+    fn host_shared_futex_wait(
+        &self,
+        addr: u64,
+        expected: u32,
+        bitset: u32,
+        timeout_ns: u64,
+    ) -> Option<Result<(), i32>> {
+        let ptr = match self.user_atomic_u32(addr) {
+            Ok(a) => a as *const AtomicU32 as *const u32,
+            Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
+        };
+        let (sec, nsec) = process::host_clock_monotonic();
+        let total_ns = (nsec.max(0) as u128).saturating_add(u128::from(timeout_ns));
+        let abs_ts = crate::kvm_sys::RawTimespec {
+            tv_sec: sec.saturating_add((total_ns / 1_000_000_000) as i64),
+            tv_nsec: (total_ns % 1_000_000_000) as i64,
+        };
+        // SAFETY: `ptr` points to a 4-byte-aligned live `MAP_SHARED` user RAM word,
+        // and `abs_ts` is a valid monotonic `timespec` for `FUTEX_WAIT_BITSET`.
+        let rc = unsafe {
+            crate::kvm_sys::syscall(
+                crate::kvm_sys::SYS_FUTEX,
+                ptr as usize,
+                crate::kvm_sys::FUTEX_WAIT_BITSET as usize,
+                expected as usize,
+                &abs_ts as *const crate::kvm_sys::RawTimespec as usize,
+                0usize,
+                bitset as usize,
+            )
+        };
+        if rc == 0 {
+            Some(Ok(()))
+        } else {
+            Some(Err(last_errno()))
+        }
+    }
+
+    fn host_shared_futex_wake(
+        &self,
+        addr: u64,
+        max_wake: u32,
+        bitset: u32,
+    ) -> Option<Result<u32, i32>> {
+        let ptr = match self.user_atomic_u32(addr) {
+            Ok(a) => a as *const AtomicU32 as *const u32,
+            Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
+        };
+        // SAFETY: `ptr` points to a 4-byte-aligned live user RAM word.
+        let rc = unsafe {
+            crate::kvm_sys::syscall(
+                crate::kvm_sys::SYS_FUTEX,
+                ptr as usize,
+                crate::kvm_sys::FUTEX_WAKE_BITSET as usize,
+                max_wake as usize,
+                0usize,
+                0usize,
+                bitset as usize,
+            )
+        };
+        if rc >= 0 {
+            Some(Ok(rc as u32))
+        } else {
+            Some(Err(last_errno()))
+        }
+    }
+
+    fn host_shared_futex_requeue(
+        &self,
+        addr: u64,
+        addr2: u64,
+        nr_wake: u32,
+        nr_requeue: u32,
+        cmp_expected: Option<u32>,
+    ) -> Option<Result<u32, i32>> {
+        let ptr1 = match self.user_atomic_u32(addr) {
+            Ok(a) => a as *const AtomicU32 as *const u32,
+            Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
+        };
+        let ptr2 = match self.user_atomic_u32(addr2) {
+            Ok(a) => a as *const AtomicU32 as *const u32,
+            Err(_) => return Some(Err(hypercage_abi::errno::EFAULT)),
+        };
+        let (op, val3) = match cmp_expected {
+            Some(v) => (crate::kvm_sys::FUTEX_CMP_REQUEUE, v as usize),
+            None => (crate::kvm_sys::FUTEX_REQUEUE, 0usize),
+        };
+        // SAFETY: `ptr1` and `ptr2` point to 4-byte-aligned live user RAM words.
+        let rc = unsafe {
+            crate::kvm_sys::syscall(
+                crate::kvm_sys::SYS_FUTEX,
+                ptr1 as usize,
+                op as usize,
+                nr_wake as usize,
+                nr_requeue as usize,
+                ptr2 as usize,
+                val3,
+            )
+        };
+        if rc >= 0 {
+            Some(Ok(rc as u32))
+        } else {
+            Some(Err(last_errno()))
+        }
     }
 }
 
@@ -578,6 +789,7 @@ struct KvmVmShared {
     lstar: u64,
     cpuid: Option<KvmCpuid2Fixed<128>>,
     next_vcpu_id: AtomicU32,
+    vvar: Mutex<Option<VvarData>>,
 }
 
 impl KvmVmShared {
@@ -843,10 +1055,15 @@ impl KvmVcpu {
     ) -> Result<VvarData, KvmError> {
         let tsc_khz = self.tsc_khz();
         let (tsc_mult, tsc_shift) = VvarData::mult_shift_from_khz(tsc_khz);
+        // Read host clocks BEFORE sampling guest TSC so vDSO `clock_gettime`
+        // (which computes `base + (rdtsc - base_tsc) * mult >> shift`) can never
+        // run ahead of host `SYS_clock_gettime` and travel backwards across
+        // mixed vDSO/syscall reads (`clock_gettime04`).
         let (mono_sec, mono_nsec) = process::host_clock_monotonic();
         let (real_sec, real_nsec) = process::host_clock_realtime();
-        let (flags, base_tsc) = match self.read_guest_tsc() {
-            Some(tsc) if tsc_mult > 0 => (VVAR_FLAG_TSC_VALID, tsc),
+        let tsc_after = self.read_guest_tsc();
+        let (flags, base_tsc) = match tsc_after {
+            Some(t1) if tsc_mult > 0 => (VVAR_FLAG_TSC_VALID, t1),
             _ => (0, 0),
         };
         let vvar = VvarData {
@@ -866,7 +1083,20 @@ impl KvmVcpu {
         };
         let page = vvar.to_page();
         self.shared.ram.write_bytes(vvar_addr, &page)?;
+        *self.shared.vvar.lock().unwrap() = Some(vvar);
         Ok(vvar)
+    }
+
+    /// Mark the shared `vvar` page as multi-threaded so Ring-3 `__vdso_gettid` falls
+    /// back to `SYS_gettid` and each guest thread observes its own TID.
+    pub fn mark_vvar_multithreaded(&self, vvar_addr: u64) {
+        let mut guard = self.shared.vvar.lock().unwrap();
+        if let Some(ref mut vvar) = *guard {
+            if (vvar.flags & VVAR_FLAG_MULTITHREADED) == 0 {
+                vvar.flags |= VVAR_FLAG_MULTITHREADED;
+                let _ = self.shared.ram.write_bytes(vvar_addr, &vvar.to_page());
+            }
+        }
     }
 
     /// Reset user virtual memory and vCPU execution state in place for warm VM reuse.
@@ -1393,6 +1623,7 @@ impl GuestMemory for KvmVcpu {
                 len: len as usize,
             });
         }
+        let mut needs_tlb_flush = false;
         {
             let mut st = self.shared.pt_state.lock().unwrap();
             // SAFETY: Holding `pt_state` mutex serializes all supervisor RAM writes.
@@ -1402,7 +1633,9 @@ impl GuestMemory for KvmVcpu {
                     .with_supervisor_mut(|sup| -> Result<(), MemoryError> {
                         let mut cur = addr;
                         while cur < end {
-                            st.pt.map_page(sup, cur, cur, perms)?;
+                            if st.pt.map_page_check_tlb(sup, cur, cur, perms)? {
+                                needs_tlb_flush = true;
+                            }
                             cur += PAGE_SIZE;
                         }
                         Ok(())
@@ -1410,9 +1643,11 @@ impl GuestMemory for KvmVcpu {
             }
             st.record_range(addr, end);
         }
-        let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
-        self.seen_pt_generation = next_gen;
-        self.sregs_dirty = true;
+        if needs_tlb_flush {
+            let next_gen = self.shared.pt_generation.fetch_add(1, Ordering::Release) + 1;
+            self.seen_pt_generation = next_gen;
+            self.sregs_dirty = true;
+        }
         Ok(())
     }
 
@@ -1479,6 +1714,24 @@ impl GuestMemory for KvmVcpu {
         Ok(ok)
     }
 
+    fn map_private_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+    ) -> Result<bool, MemoryError> {
+        let ok = self
+            .shared
+            .ram
+            .map_private_file_overlay(addr, len, raw_fd, file_offset)?;
+        if ok {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            st.record_shared_range(addr, addr.saturating_add(len));
+        }
+        Ok(ok)
+    }
+
     fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         let end = addr.saturating_add(len);
         let cuts = {
@@ -1499,6 +1752,26 @@ impl GuestMemory for KvmVcpu {
 
     fn fs_base(&self) -> u64 {
         self.sregs.fs.base
+    }
+
+    fn read_vvar_clock(&self, clk_id: i32) -> Option<(i64, i64)> {
+        let vvar = (*self.shared.vvar.lock().unwrap())?;
+        if (vvar.flags & VVAR_FLAG_TSC_VALID) == 0 {
+            return None;
+        }
+        let (base_sec, base_nsec) = match clk_id {
+            0 | 5 => (vvar.real_sec, vvar.real_nsec),
+            1 | 4 | 6 | 7 => (vvar.mono_sec, vvar.mono_nsec),
+            _ => return None,
+        };
+        let tsc = self.read_guest_tsc()?;
+        let delta_tsc = tsc.saturating_sub(vvar.base_tsc);
+        let delta_ns =
+            ((u128::from(delta_tsc) * u128::from(vvar.tsc_mult)) >> vvar.tsc_shift) as u64;
+        let total_ns = (base_nsec.max(0) as u64).saturating_add(delta_ns);
+        let sec = base_sec.saturating_add((total_ns / 1_000_000_000) as i64);
+        let nsec = (total_ns % 1_000_000_000) as i64;
+        Some((sec, nsec))
     }
 }
 
@@ -1666,25 +1939,28 @@ impl KvmVm {
             });
         }
 
-        let mut cpuid_buf = KvmCpuid2Fixed::<128> {
-            nent: 128,
-            padding: 0,
-            entries: [kvm_sys::KvmCpuidEntry2::default(); 128],
-        };
-        // SAFETY: `cpuid_buf` has space for 128 entries matching `cpuid_buf.nent`.
-        let cpuid = if unsafe {
-            ioctl(
-                kvm_fd.0,
-                KVM_GET_SUPPORTED_CPUID,
-                &mut cpuid_buf as *mut KvmCpuid2Fixed<128>,
-            )
-        } == 0
-        {
-            sanitize_cpuid(&mut cpuid_buf);
-            Some(cpuid_buf)
-        } else {
-            None
-        };
+        static CACHED_CPUID: OnceLock<Option<KvmCpuid2Fixed<128>>> = OnceLock::new();
+        let cpuid = *CACHED_CPUID.get_or_init(|| {
+            let mut cpuid_buf = KvmCpuid2Fixed::<128> {
+                nent: 128,
+                padding: 0,
+                entries: [kvm_sys::KvmCpuidEntry2::default(); 128],
+            };
+            // SAFETY: `cpuid_buf` has space for 128 entries matching `cpuid_buf.nent`.
+            if unsafe {
+                ioctl(
+                    kvm_fd.0,
+                    KVM_GET_SUPPORTED_CPUID,
+                    &mut cpuid_buf as *mut KvmCpuid2Fixed<128>,
+                )
+            } == 0
+            {
+                sanitize_cpuid(&mut cpuid_buf);
+                Some(cpuid_buf)
+            } else {
+                None
+            }
+        });
 
         // Write Ring-0 trampoline, GDT, TSS64, IDT, and supervisor page tables.
         let (tramp_bytes, tramp_layout) = trampoline_image();
@@ -1727,6 +2003,7 @@ impl KvmVm {
             lstar: TRAMPOLINE_GPA + tramp_layout.syscall_handler_off,
             cpuid,
             next_vcpu_id: AtomicU32::new(0),
+            vvar: Mutex::new(None),
         });
 
         let vcpu0 = shared.create_vcpu()?;
@@ -1777,6 +2054,10 @@ impl KvmVm {
         tid: u32,
     ) -> Result<VvarData, KvmError> {
         self.vcpu0.populate_vvar(vvar_addr, pid, tid)
+    }
+
+    pub fn mark_vvar_multithreaded(&self, vvar_addr: u64) {
+        self.vcpu0.mark_vvar_multithreaded(vvar_addr);
     }
 
     pub fn with_pt_locked<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -1849,6 +2130,17 @@ impl GuestMemory for KvmVm {
             .map_shared_file(addr, len, raw_fd, file_offset, writable)
     }
 
+    fn map_private_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+    ) -> Result<bool, MemoryError> {
+        self.vcpu0
+            .map_private_file(addr, len, raw_fd, file_offset)
+    }
+
     fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
         self.vcpu0.unmap_shared_file(addr, len)
     }
@@ -1859,6 +2151,10 @@ impl GuestMemory for KvmVm {
 
     fn fs_base(&self) -> u64 {
         self.vcpu0.fs_base()
+    }
+
+    fn read_vvar_clock(&self, clk_id: i32) -> Option<(i64, i64)> {
+        self.vcpu0.read_vvar_clock(clk_id)
     }
 }
 

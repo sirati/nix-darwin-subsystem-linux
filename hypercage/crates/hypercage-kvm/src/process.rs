@@ -6,15 +6,20 @@
 //! `synchronize_srcu()` completes asynchronously without stalling `wait4`).
 
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 
-use hypercage_abi::syscall::{F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLKW};
+use hypercage_abi::syscall::{
+    F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLKW, F_UNLCK,
+};
 use hypercage_abi::{HostFileLockBackend, LinuxFlock};
 
 use crate::kvm_sys::{
-    _exit, clock_gettime, close, fcntl, flock, fork, last_errno, pipe2, poll, read, waitpid, write,
-    PollFd, RawFlock, RawTimespec, CLOCK_MONOTONIC, CLOCK_REALTIME, O_CLOEXEC, O_NONBLOCK,
-    POLLERR, POLLHUP, POLLIN, WNOHANG,
+    _exit, clock_gettime, close, fcntl, flock, fork, last_errno, pipe2, poll, read, recvmsg,
+    sendmsg, setsockopt, syscall, waitpid, write, IoVec, MsgHdr, PollFd, RawFlock, RawTimespec,
+    CLOCK_MONOTONIC, CLOCK_REALTIME, MFD_CLOEXEC, MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL,
+    MSG_PEEK, MSG_TRUNC, O_CLOEXEC, O_NONBLOCK, POLLERR, POLLHUP, POLLIN, SCM_CREDENTIALS,
+    SCM_RIGHTS, SOL_SOCKET, SO_PASSCRED, SYS_MEMFD_CREATE, WNOHANG,
 };
 
 /// Read end of a parent-child exit-notification pipe, paired with a nonblocking
@@ -416,14 +421,84 @@ pub fn host_clock_realtime() -> (i64, i64) {
     (ts.tv_sec, ts.tv_nsec)
 }
 
-/// Real Linux host advisory file-locking backend delegating POSIX byte-range
-/// locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`/`F_OFD_*`) and `flock(2)` directly
-/// to the host kernel inode lock table so forked HyperCage processes synchronize
-/// cleanly (e.g. concurrent multi-process SQLite WAL).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LinuxHostFileLockBackend;
+/// Real Linux host advisory file-locking, poll, cross-fork PID-map, and host
+/// `AF_UNIX` `SCM_RIGHTS` backend delegating POSIX byte-range locks (`F_GETLK`/
+/// `F_SETLK`/`F_SETLKW`/`F_OFD_*`), `flock(2)`, `poll(2)`, and host portal
+/// socket FD-passing to the real host kernel.
+#[derive(Debug)]
+pub struct LinuxHostFileLockBackend {
+    /// Inherited `memfd` storing append-only 8-byte `(host_pid: i32, guest_pid: i32)`
+    /// records so `F_GETLK` translates host PIDs to guest PIDs across all forked VMs.
+    pid_map_file: Option<std::fs::File>,
+}
+
+impl Default for LinuxHostFileLockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxHostFileLockBackend {
+    pub fn new() -> Self {
+        let name = b"hypercage_pidmap\0";
+        // SAFETY: `name` is NUL-terminated and `MFD_CLOEXEC` is a valid flag.
+        let fd = unsafe {
+            syscall(
+                SYS_MEMFD_CREATE,
+                name.as_ptr() as usize,
+                MFD_CLOEXEC as usize,
+            )
+        };
+        let pid_map_file = if fd >= 0 {
+            // SAFETY: `fd` is a freshly created owned memfd descriptor.
+            Some(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+        } else {
+            None
+        };
+        Self { pid_map_file }
+    }
+
+    fn translate_host_pid(&self, host_pid: i32) -> i32 {
+        if host_pid <= 0 {
+            return host_pid;
+        }
+        let Some(ref file) = self.pid_map_file else {
+            return host_pid;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0).min(65536) as usize;
+        if len < 8 {
+            return host_pid;
+        }
+        let mut buf = vec![0u8; len];
+        let Ok(n) = file.read_at(&mut buf, 0) else {
+            return host_pid;
+        };
+        let mut mapped = host_pid;
+        for chunk in buf[..n].chunks_exact(8) {
+            let hp = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let gp = i32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            if hp == host_pid {
+                mapped = gp;
+            }
+        }
+        mapped
+    }
+}
 
 impl HostFileLockBackend for LinuxHostFileLockBackend {
+    fn register_pid_mapping(&self, host_pid: i32, guest_pid: i32) {
+        let Some(ref file) = self.pid_map_file else {
+            return;
+        };
+        let mut rec = [0u8; 8];
+        rec[0..4].copy_from_slice(&host_pid.to_le_bytes());
+        rec[4..8].copy_from_slice(&guest_pid.to_le_bytes());
+        let off = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if off < 65528 {
+            let _ = file.write_all_at(&rec, off);
+        }
+    }
+
     fn fcntl_lock(
         &self,
         file: &std::fs::File,
@@ -447,12 +522,17 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
             let rc = unsafe { fcntl(fd, cmd as i32, &mut raw as *mut RawFlock) };
             if rc == 0 {
                 return if is_get {
+                    let translated_pid = if !is_ofd && raw.l_type != F_UNLCK && raw.l_pid > 0 {
+                        self.translate_host_pid(raw.l_pid)
+                    } else {
+                        raw.l_pid
+                    };
                     Ok(Some(LinuxFlock {
                         l_type: raw.l_type,
                         l_whence: raw.l_whence,
                         l_start: raw.l_start,
                         l_len: raw.l_len,
-                        l_pid: raw.l_pid,
+                        l_pid: translated_pid,
                     }))
                 } else {
                     Ok(None)
@@ -483,17 +563,192 @@ impl HostFileLockBackend for LinuxHostFileLockBackend {
     }
 
     fn poll_file(&self, file: &std::fs::File, default_events: u32) -> u32 {
+        self.poll_raw_fd(file.as_raw_fd(), default_events)
+    }
+
+    fn poll_raw_fd(&self, raw_fd: i32, default_events: u32) -> u32 {
+        if raw_fd < 0 {
+            return 0;
+        }
         let mut pfd = PollFd {
-            fd: file.as_raw_fd(),
+            fd: raw_fd,
             events: (default_events & 0xFFFF) as i16,
             revents: 0,
         };
-        // SAFETY: `pfd` points to a single valid `PollFd` with a valid open `fd`.
+        // SAFETY: `pfd` points to a single valid `PollFd` with an open `raw_fd`.
         let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, 0) };
         if rc > 0 {
             u32::from(pfd.revents as u16)
         } else {
             0
         }
+    }
+
+    fn unix_sendmsg_fds(
+        &self,
+        sock_fd: i32,
+        data: &[u8],
+        raw_fds: &[i32],
+        flags: u32,
+    ) -> Result<usize, i32> {
+        let mut dummy = [0u8; 1];
+        let mut iov = if data.is_empty() {
+            IoVec {
+                iov_base: dummy.as_mut_ptr(),
+                iov_len: 0,
+            }
+        } else {
+            IoVec {
+                iov_base: data.as_ptr() as *mut u8,
+                iov_len: data.len(),
+            }
+        };
+        let mut cbuf = Vec::new();
+        let (ctl_ptr, ctl_len) = if raw_fds.is_empty() {
+            (std::ptr::null_mut(), 0usize)
+        } else {
+            let data_bytes = raw_fds.len() * 4;
+            let cmsg_len = 16 + data_bytes;
+            let cmsg_space = (cmsg_len + 7) & !7;
+            cbuf.resize(cmsg_space, 0u8);
+            cbuf[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+            cbuf[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+            cbuf[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+            for (i, &fd) in raw_fds.iter().enumerate() {
+                cbuf[16 + i * 4..20 + i * 4].copy_from_slice(&fd.to_le_bytes());
+            }
+            (cbuf.as_mut_ptr(), cmsg_space)
+        };
+        let msg = MsgHdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: &mut iov as *mut IoVec,
+            msg_iovlen: 1,
+            msg_control: ctl_ptr,
+            msg_controllen: ctl_len,
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        let mut host_flags = MSG_NOSIGNAL;
+        if (flags & (MSG_DONTWAIT as u32)) != 0 {
+            host_flags |= MSG_DONTWAIT;
+        }
+        // SAFETY: `msg`, `iov`, and `cbuf` remain valid for the duration of `sendmsg`.
+        let rc = unsafe { sendmsg(sock_fd, &msg as *const MsgHdr, host_flags) };
+        if rc >= 0 {
+            Ok(rc as usize)
+        } else {
+            Err(last_errno())
+        }
+    }
+
+    fn unix_recvmsg_fds(
+        &self,
+        sock_fd: i32,
+        buf: &mut [u8],
+        flags: u32,
+    ) -> Result<(usize, bool, Vec<std::fs::File>), i32> {
+        let (n, trunc, files, _cred) = self.unix_recvmsg_ancillary(sock_fd, buf, flags)?;
+        Ok((n, trunc, files))
+    }
+
+    fn unix_set_passcred(&self, sock_fd: i32, enabled: bool) -> Result<(), i32> {
+        let val: i32 = if enabled { 1 } else { 0 };
+        // SAFETY: `val` is a valid 4-byte `int` option value for `SO_PASSCRED`.
+        let rc = unsafe {
+            setsockopt(
+                sock_fd,
+                SOL_SOCKET,
+                SO_PASSCRED,
+                &val as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+
+    fn unix_recvmsg_ancillary(
+        &self,
+        sock_fd: i32,
+        buf: &mut [u8],
+        flags: u32,
+    ) -> Result<(usize, bool, Vec<std::fs::File>, Option<(i32, u32, u32)>), i32> {
+        let mut dummy = [0u8; 1];
+        let mut iov = if buf.is_empty() {
+            IoVec {
+                iov_base: dummy.as_mut_ptr(),
+                iov_len: 0,
+            }
+        } else {
+            IoVec {
+                iov_base: buf.as_mut_ptr(),
+                iov_len: buf.len(),
+            }
+        };
+        let mut cbuf = [0u8; 512];
+        let mut msg = MsgHdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: &mut iov as *mut IoVec,
+            msg_iovlen: 1,
+            msg_control: cbuf.as_mut_ptr(),
+            msg_controllen: cbuf.len(),
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        let mut host_flags = MSG_CMSG_CLOEXEC;
+        if (flags & (MSG_DONTWAIT as u32)) != 0 {
+            host_flags |= MSG_DONTWAIT;
+        }
+        if (flags & (MSG_PEEK as u32)) != 0 {
+            host_flags |= MSG_PEEK;
+        }
+        if (flags & (MSG_TRUNC as u32)) != 0 {
+            host_flags |= MSG_TRUNC;
+        }
+        // SAFETY: `msg`, `iov`, and `cbuf` are valid writable buffers for `recvmsg`.
+        let rc = unsafe { recvmsg(sock_fd, &mut msg as *mut MsgHdr, host_flags) };
+        if rc < 0 {
+            return Err(last_errno());
+        }
+        let mut files = Vec::new();
+        let mut cred: Option<(i32, u32, u32)> = None;
+        let ctl_len = msg.msg_controllen.min(cbuf.len());
+        let mut pos = 0usize;
+        while pos + 16 <= ctl_len {
+            let cmsg_len = u64::from_le_bytes(cbuf[pos..pos + 8].try_into().unwrap()) as usize;
+            let cmsg_level = i32::from_le_bytes(cbuf[pos + 8..pos + 12].try_into().unwrap());
+            let cmsg_type = i32::from_le_bytes(cbuf[pos + 12..pos + 16].try_into().unwrap());
+            if cmsg_len < 16 || pos + cmsg_len > ctl_len {
+                break;
+            }
+            if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
+                for chunk in cbuf[pos + 16..pos + cmsg_len].chunks_exact(4) {
+                    let fd = i32::from_le_bytes(chunk.try_into().unwrap());
+                    if fd >= 0 {
+                        // SAFETY: `fd` was newly allocated in this process by kernel `SCM_RIGHTS`.
+                        files.push(unsafe { std::fs::File::from_raw_fd(fd) });
+                    }
+                }
+            } else if cmsg_level == SOL_SOCKET && cmsg_type == SCM_CREDENTIALS && cmsg_len >= 28 {
+                let pid = i32::from_le_bytes(cbuf[pos + 16..pos + 20].try_into().unwrap());
+                let uid = u32::from_le_bytes(cbuf[pos + 20..pos + 24].try_into().unwrap());
+                let gid = u32::from_le_bytes(cbuf[pos + 24..pos + 28].try_into().unwrap());
+                cred = Some((pid, uid, gid));
+            }
+            let step = (cmsg_len + 7) & !7;
+            if step == 0 {
+                break;
+            }
+            pos = pos.saturating_add(step);
+        }
+        let truncated = (msg.msg_flags & MSG_TRUNC) != 0;
+        Ok((rc as usize, truncated, files, cred))
     }
 }

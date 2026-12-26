@@ -14,15 +14,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hypercage_abi::elf::ParsedElf;
-use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOSYS, ESRCH};
+use hypercage_abi::errno::{self, ECHILD, EFAULT, EINVAL, ENOENT, ENOEXEC, ENOSYS, EPERM, ESRCH};
 use hypercage_abi::memory::GuestMemory;
-use hypercage_abi::ratchet::{
-    NoopPrivilegeRatchet, OuterSeccompTightening, PrivilegeRatchet, RatchetSnapshot,
-};
+use hypercage_abi::ratchet::{OuterSeccompTightening, PrivilegeRatchet, RatchetSnapshot};
 use hypercage_abi::structs::LinuxSigInfo;
 use hypercage_abi::syscall::{
     AT_FDCWD, CLD_EXITED, CLD_KILLED, P_ALL, P_PGID, P_PID, P_PIDFD, SIGCHLD, SIGKILL, SI_USER,
-    WEXITED, WNOHANG,
+    WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
 pub use daemon::{
     default_daemon_socket_path, DaemonClient, DaemonConfig, DaemonRunRequest, DaemonRunResponse,
@@ -41,7 +39,7 @@ use hypercage_kernel::{
 pub use hypercage_net;
 pub use hypercage_uring;
 use hypercage_kvm::process::{
-    exit_child_process_now, fork_child_process, reap_host_pids_nonblocking, wait_any_child,
+    exit_child_process_now, fork_child_process, reap_host_pids_nonblocking,
     ChildSignalReceiver, ChildStatusReader, ChildStatusWriter, ForkOutcome,
     LinuxHostFileLockBackend,
 };
@@ -330,37 +328,131 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.custom_devices = config.custom_devices.clone();
     kcfg.fuse_broker = config.fuse_broker.clone();
     kcfg.virt_net = config.virt_net.clone();
-    kcfg.host_lock_backend = Some(Arc::new(LinuxHostFileLockBackend));
+    kcfg.host_lock_backend = Some(Arc::new(LinuxHostFileLockBackend::new()));
+    kcfg.ram_size = config.ram_size;
     kcfg
 }
 
+/// Synchronize initial guest capability sets with the live outer host process so
+/// guest `capget()`/`capset()`/`PR_CAPBSET_DROP` mirror real host capabilities 1:1.
+fn sync_initial_host_caps(kcfg: &mut KernelConfig) {
+    if let Ok(st) = hypercage_host_security::read_proc_status() {
+        let valid_mask = (1u64 << (hypercage_abi::syscall::CAP_LAST_CAP + 1)) - 1;
+        kcfg.initial_cap_effective = st.cap_eff & valid_mask;
+        kcfg.initial_cap_permitted = st.cap_prm & valid_mask;
+        kcfg.initial_cap_inheritable = st.cap_inh & valid_mask;
+        kcfg.initial_cap_bounding = st.cap_bnd & valid_mask;
+    }
+}
+
+/// Resolve `#!` shebang scripts on initial launch (up to 4 nested interpreters,
+/// matching Linux `BINPRM_MAX_RECURSION`) so NixOS wrapper scripts (`g++`, `gcc`,
+/// `pytest`, shell scripts) execute directly via `hypercage run`.
+fn resolve_initial_shebang(
+    elf_bytes: &[u8],
+    argv: &[String],
+    config: &SandboxConfig,
+) -> Result<(Option<Vec<u8>>, Vec<String>, Option<String>), LoadError> {
+    if parse_shebang(elf_bytes).is_none() {
+        return Ok((None, argv.to_vec(), config.exe_path.clone()));
+    }
+    let mut cur_bytes = elf_bytes.to_vec();
+    let mut cur_argv = argv.to_vec();
+    let mut cur_exe = config
+        .exe_path
+        .clone()
+        .or_else(|| argv.first().cloned())
+        .unwrap_or_else(|| "/bin/guest".to_string());
+    for depth in 0..=4 {
+        let Some((interp_path, opt_arg)) = parse_shebang(&cur_bytes) else {
+            return Ok((Some(cur_bytes), cur_argv, Some(cur_exe)));
+        };
+        if depth == 4 {
+            return Err(LoadError::InterpreterReadFailed {
+                path: interp_path,
+                detail: "too many nested shebang interpreters".to_string(),
+            });
+        }
+        let next_bytes = read_interp_for_config(config, &interp_path)?;
+        let mut next_argv = Vec::with_capacity(cur_argv.len() + 2);
+        next_argv.push(interp_path.clone());
+        if let Some(arg) = opt_arg {
+            next_argv.push(arg);
+        }
+        next_argv.push(cur_exe);
+        if cur_argv.len() > 1 {
+            next_argv.extend_from_slice(&cur_argv[1..]);
+        }
+        cur_argv = next_argv;
+        cur_exe = interp_path;
+        cur_bytes = next_bytes;
+    }
+    Ok((Some(cur_bytes), cur_argv, Some(cur_exe)))
+}
+
 fn read_interp_for_config(config: &SandboxConfig, interp_path: &str) -> Result<Vec<u8>, LoadError> {
-    let fs = JailedFs::new_with_cwd(
-        &config.root_dir,
-        config.root_writable,
-        &config.ro_binds,
-        config.initial_cwd.clone(),
-        StdioMode::InheritHost,
-    )
-    .map_err(|e| LoadError::InterpreterReadFailed {
-        path: interp_path.to_string(),
-        detail: e.to_string(),
-    })?;
-    let (_, host_path, _) =
-        fs.resolve(AT_FDCWD, interp_path)
-            .map_err(|e| LoadError::InterpreterReadFailed {
-                path: interp_path.to_string(),
-                detail: format!("resolve failed (errno {e})"),
-            })?;
+    let host_path = if config.transparent_root && interp_path.starts_with('/') {
+        PathBuf::from(interp_path)
+    } else {
+        let fs = JailedFs::new_with_cwd(
+            &config.root_dir,
+            config.root_writable,
+            &config.ro_binds,
+            config.initial_cwd.clone(),
+            StdioMode::InheritHost,
+        )
+        .map_err(|e| LoadError::InterpreterReadFailed {
+            path: interp_path.to_string(),
+            detail: e.to_string(),
+        })?;
+        let (_, hp, _) =
+            fs.resolve(AT_FDCWD, interp_path)
+                .map_err(|e| LoadError::InterpreterReadFailed {
+                    path: interp_path.to_string(),
+                    detail: format!("resolve failed (errno {e})"),
+                })?;
+        hp
+    };
+    if host_path.starts_with("/nix/store/") {
+        static INTERP_CACHE: std::sync::OnceLock<Mutex<BTreeMap<PathBuf, Vec<u8>>>> =
+            std::sync::OnceLock::new();
+        let cache = INTERP_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(cached) = cache.lock().unwrap().get(&host_path) {
+            return Ok(cached.clone());
+        }
+        let bytes = std::fs::read(&host_path).map_err(|e| LoadError::InterpreterReadFailed {
+            path: interp_path.to_string(),
+            detail: e.to_string(),
+        })?;
+        cache.lock().unwrap().insert(host_path, bytes.clone());
+        return Ok(bytes);
+    }
     std::fs::read(&host_path).map_err(|e| LoadError::InterpreterReadFailed {
         path: interp_path.to_string(),
         detail: e.to_string(),
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+enum WaitFilter {
+    Any,
+    Pid(i32),
+    Pgid(u32),
+}
+
+impl WaitFilter {
+    fn matches(self, gpid: i32, pgid: u32) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Pid(want) => gpid == want,
+            Self::Pgid(want) => pgid == want,
+        }
+    }
+}
+
 struct ChildrenInner {
-    running: Vec<ChildStatusReader>,
-    exited: Vec<(i32, i32, i32)>, // (guest_pid, host_pid, wstatus)
+    running: Vec<(ChildStatusReader, u32)>, // (reader, pgid)
+    exited: Vec<(i32, i32, i32, u32)>,      // (guest_pid, host_pid, wstatus, pgid)
     pending_reap_pids: Vec<i32>,
     watcher_started: bool,
     shutdown: bool,
@@ -373,6 +465,7 @@ struct SharedChildrenState {
     signals: Arc<SignalState>,
     event_bus: Arc<EventBus>,
     known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
+    known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
     uid: u32,
 }
 
@@ -381,6 +474,7 @@ impl SharedChildrenState {
         signals: Arc<SignalState>,
         event_bus: Arc<EventBus>,
         known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
+        known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
         uid: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -396,6 +490,7 @@ impl SharedChildrenState {
             signals,
             event_bus,
             known_children,
+            known_child_host_pids,
             uid,
         })
     }
@@ -407,14 +502,18 @@ impl SharedChildrenState {
         }
     }
 
-    fn push_child(self: &Arc<Self>, reader: ChildStatusReader) {
+    fn push_child(self: &Arc<Self>, reader: ChildStatusReader, pgid: u32) {
         self.known_children
             .lock()
             .unwrap()
             .insert(reader.guest_pid, Arc::new(AtomicBool::new(false)));
+        self.known_child_host_pids
+            .lock()
+            .unwrap()
+            .insert(reader.guest_pid, reader.host_pid);
         let should_spawn = {
             let mut g = self.inner.lock().unwrap();
-            g.running.push(reader);
+            g.running.push((reader, pgid));
             if !g.watcher_started {
                 g.watcher_started = true;
                 true
@@ -447,23 +546,23 @@ impl SharedChildrenState {
                 }
                 let mut i = 0usize;
                 while i < g.running.len() {
-                    match g.running[i].try_read_status() {
+                    match g.running[i].0.try_read_status() {
                         Ok(Some((gpid, wstatus))) => {
                             let actual_gpid = if gpid == 0 {
-                                g.running[i].guest_pid
+                                g.running[i].0.guest_pid
                             } else {
                                 gpid
                             };
-                            let removed = g.running.remove(i);
-                            g.exited.push((actual_gpid, removed.host_pid, wstatus));
+                            let (removed, pgid) = g.running.remove(i);
+                            g.exited.push((actual_gpid, removed.host_pid, wstatus, pgid));
                             newly_exited.push((actual_gpid, wstatus));
                         }
                         Ok(None) => {
                             i += 1;
                         }
                         Err(_) => {
-                            let removed = g.running.remove(i);
-                            g.exited.push((removed.guest_pid, removed.host_pid, 9));
+                            let (removed, pgid) = g.running.remove(i);
+                            g.exited.push((removed.guest_pid, removed.host_pid, 9, pgid));
                             newly_exited.push((removed.guest_pid, 9));
                         }
                     }
@@ -479,6 +578,7 @@ impl SharedChildrenState {
                         si_code,
                         si_pid: gpid,
                         si_uid: self.uid,
+                        si_value: None,
                     });
                 }
                 self.cvar.notify_all();
@@ -508,7 +608,7 @@ impl SharedChildrenState {
 
     fn send_signal_to_child(&self, target_pid: i32, signum: u32) -> i64 {
         let g = self.inner.lock().unwrap();
-        if let Some(child) = g.running.iter().find(|c| c.guest_pid == target_pid) {
+        if let Some((child, _)) = g.running.iter().find(|(c, _)| c.guest_pid == target_pid) {
             if signum == 0 {
                 return 0;
             }
@@ -518,7 +618,7 @@ impl SharedChildrenState {
             };
         }
         // An unreaped zombie child still exists in Linux (kill(zombie, 0/sig) returns 0).
-        if g.exited.iter().any(|&(gp, _, _)| gp == target_pid) {
+        if g.exited.iter().any(|&(gp, _, _, _)| gp == target_pid) {
             return 0;
         }
         errno::neg(ESRCH)
@@ -542,83 +642,97 @@ impl SharedChildrenState {
         reap_host_pids_nonblocking(&mut g.pending_reap_pids);
     }
 
-    /// Reap a child matching `target_pid` (`Some(pid)` for specific guest pid, `None` for any).
+    /// Reap (or peek when `nowait` is true, e.g. `waitid(..., WNOWAIT)`) a child matching `filter`.
     fn wait_for_child(
         &self,
-        target_pid: Option<i32>,
+        filter: WaitFilter,
         nonblocking: bool,
+        nowait: bool,
         should_abort: impl Fn() -> bool,
     ) -> Result<Option<(i32, i32)>, i32> {
         loop {
             let mut g = self.inner.lock().unwrap();
             reap_host_pids_nonblocking(&mut g.pending_reap_pids);
 
-            // 1. Check already-exited children first (populated immediately by SIGCHLD watcher).
-            if let Some(want_pid) = target_pid {
-                if let Some(pos) = g.exited.iter().position(|&(gp, _, _)| gp == want_pid) {
-                    let (gpid, host_pid, wstatus) = g.exited.remove(pos);
+            // 1. Check already-exited children matching `filter` first.
+            if let Some(pos) = g
+                .exited
+                .iter()
+                .position(|&(gp, _, _, pg)| filter.matches(gp, pg))
+            {
+                if nowait {
+                    let (gpid, _, wstatus, _) = g.exited[pos];
                     self.mark_child_exited(gpid);
-                    self.known_children.lock().unwrap().remove(&gpid);
-                    g.pending_reap_pids.push(host_pid);
-                    reap_host_pids_nonblocking(&mut g.pending_reap_pids);
                     return Ok(Some((gpid, wstatus)));
                 }
-            } else if !g.exited.is_empty() {
-                let (gpid, host_pid, wstatus) = g.exited.remove(0);
+                let (gpid, host_pid, wstatus, _) = g.exited.remove(pos);
                 self.mark_child_exited(gpid);
                 self.known_children.lock().unwrap().remove(&gpid);
+                self.known_child_host_pids.lock().unwrap().remove(&gpid);
                 g.pending_reap_pids.push(host_pid);
                 reap_host_pids_nonblocking(&mut g.pending_reap_pids);
                 return Ok(Some((gpid, wstatus)));
             }
 
-            if g.running.is_empty() {
+            let has_matching_running = g
+                .running
+                .iter()
+                .any(|(c, pg)| filter.matches(c.guest_pid, *pg));
+            if !has_matching_running {
                 return Err(ECHILD);
             }
 
-            // 2. Poll running children directly in case a child exited before the watcher ticked.
-            if let Some(want_pid) = target_pid {
-                let Some(idx) = g.running.iter().position(|c| c.guest_pid == want_pid) else {
-                    return Err(ECHILD);
-                };
-                match g.running[idx].try_read_status() {
+            // 2. Poll matching running children directly in case one exited before the watcher ticked.
+            let mut idx = 0usize;
+            while idx < g.running.len() {
+                if !filter.matches(g.running[idx].0.guest_pid, g.running[idx].1) {
+                    idx += 1;
+                    continue;
+                }
+                match g.running[idx].0.try_read_status() {
                     Ok(Some((gpid, wstatus))) => {
                         let actual_gpid = if gpid == 0 {
-                            g.running[idx].guest_pid
+                            g.running[idx].0.guest_pid
                         } else {
                             gpid
                         };
-                        let removed = g.running.remove(idx);
+                        let (removed, pgid) = g.running.remove(idx);
                         self.mark_child_exited(actual_gpid);
+                        if nowait {
+                            g.exited
+                                .push((actual_gpid, removed.host_pid, wstatus, pgid));
+                            return Ok(Some((actual_gpid, wstatus)));
+                        }
                         self.known_children.lock().unwrap().remove(&actual_gpid);
+                        self.known_child_host_pids
+                            .lock()
+                            .unwrap()
+                            .remove(&actual_gpid);
                         g.pending_reap_pids.push(removed.host_pid);
                         reap_host_pids_nonblocking(&mut g.pending_reap_pids);
                         return Ok(Some((actual_gpid, wstatus)));
                     }
                     Ok(None) => {
-                        if nonblocking {
-                            return Ok(None);
-                        }
+                        idx += 1;
                     }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                match wait_any_child(&mut g.running, true) {
-                    Ok(Some((idx, gpid, wstatus))) => {
-                        let removed = g.running.remove(idx);
+                    Err(_) => {
+                        let (removed, pgid) = g.running.remove(idx);
+                        let gpid = removed.guest_pid;
                         self.mark_child_exited(gpid);
+                        if nowait {
+                            g.exited.push((gpid, removed.host_pid, 9, pgid));
+                            return Ok(Some((gpid, 9)));
+                        }
                         self.known_children.lock().unwrap().remove(&gpid);
+                        self.known_child_host_pids.lock().unwrap().remove(&gpid);
                         g.pending_reap_pids.push(removed.host_pid);
                         reap_host_pids_nonblocking(&mut g.pending_reap_pids);
-                        return Ok(Some((gpid, wstatus)));
+                        return Ok(Some((gpid, 9)));
                     }
-                    Ok(None) => {
-                        if nonblocking {
-                            return Ok(None);
-                        }
-                    }
-                    Err(e) => return Err(e),
                 }
+            }
+            if nonblocking {
+                return Ok(None);
             }
 
             if should_abort() {
@@ -638,9 +752,24 @@ fn handle_wait4_outcome<M: GuestMemory, R: PrivilegeRatchet>(
     shared_children: &SharedChildrenState,
     req: Wait4Request,
 ) -> i64 {
+    let valid_opts = WNOHANG | WUNTRACED | WCONTINUED | 0x2000_0000 | 0x4000_0000 | (0x8000_0000u32 as i32);
+    if (req.options & !valid_opts) != 0 {
+        return errno::neg(EINVAL);
+    }
+    if req.pid == i32::MIN {
+        return errno::neg(ESRCH);
+    }
     let nonblocking = (req.options & WNOHANG) != 0;
-    let target = if req.pid > 0 { Some(req.pid) } else { None };
-    match shared_children.wait_for_child(target, nonblocking, || kernel.futex.is_exiting()) {
+    let filter = if req.pid > 0 {
+        WaitFilter::Pid(req.pid)
+    } else if req.pid == 0 {
+        WaitFilter::Pgid(kernel.config.pgid)
+    } else if req.pid == -1 {
+        WaitFilter::Any
+    } else {
+        WaitFilter::Pgid((-req.pid) as u32)
+    };
+    match shared_children.wait_for_child(filter, nonblocking, false, || kernel.futex.is_exiting()) {
         Ok(Some((gpid, wstatus))) => {
             if req.wstatus_ptr != 0 && mem.write_u32(req.wstatus_ptr, wstatus as u32).is_err() {
                 return errno::neg(EFAULT);
@@ -665,10 +794,11 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(EINVAL);
     }
     let nonblocking = (req.options & WNOHANG) != 0;
-    let target = match req.idtype {
-        P_PID => Some(req.id),
+    let nowait = (req.options & WNOWAIT) != 0;
+    let filter = match req.idtype {
+        P_PID => WaitFilter::Pid(req.id),
         P_PIDFD => match kernel.fs.pidfd_pid(req.id) {
-            Ok(p) => Some(p),
+            Ok(p) => WaitFilter::Pid(p),
             Err(e) => return errno::neg(e),
         },
         P_PGID => {
@@ -676,19 +806,16 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
                 return errno::neg(EINVAL);
             }
             let want_pgid = if req.id == 0 {
-                kernel.config.pgid as i32
+                kernel.config.pgid
             } else {
-                req.id
+                req.id as u32
             };
-            if want_pgid != kernel.config.pgid as i32 {
-                return errno::neg(ECHILD);
-            }
-            None
+            WaitFilter::Pgid(want_pgid)
         }
-        P_ALL => None,
+        P_ALL => WaitFilter::Any,
         _ => return errno::neg(EINVAL),
     };
-    match shared_children.wait_for_child(target, nonblocking, || kernel.futex.is_exiting()) {
+    match shared_children.wait_for_child(filter, nonblocking, nowait, || kernel.futex.is_exiting()) {
         Ok(Some((gpid, wstatus))) => {
             if req.infop != 0 {
                 let sig = wstatus & 0x7F;
@@ -696,7 +823,7 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
                     (CLD_EXITED, (wstatus >> 8) & 0xFF)
                 } else {
                     let is_core_sig = matches!(sig, 3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31);
-                    let rlim_core = kernel.rlimits[hypercage_abi::syscall::RLIMIT_CORE as usize].rlim_cur;
+                    let rlim_core = kernel.rlimits.lock().unwrap()[hypercage_abi::syscall::RLIMIT_CORE as usize].rlim_cur;
                     let code = if is_core_sig && rlim_core > 0 {
                         3 // CLD_DUMPED
                     } else {
@@ -712,6 +839,7 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
                     si_uid: kernel.config.uid,
                     si_status,
                     si_addr: None,
+                    si_value: None,
                 };
                 if mem.write_bytes(req.infop, &si.to_bytes()).is_err() {
                     return errno::neg(EFAULT);
@@ -733,6 +861,9 @@ fn handle_waitid_outcome<M: GuestMemory, R: PrivilegeRatchet>(
 }
 
 fn handle_kill_outcome(shared_children: &SharedChildrenState, req: KillRequest) -> i64 {
+    if req.pid == 1 {
+        return errno::neg(EPERM);
+    }
     if req.pid > 0 {
         shared_children.send_signal_to_child(req.pid, req.signum)
     } else {
@@ -795,7 +926,9 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
                         si_code: SI_USER,
                         si_pid: ppid,
                         si_uid: uid,
+                        si_value: None,
                     });
+                    futex.notify_signals();
                     bus.notify();
                 }
                 Ok(None) => {}
@@ -805,7 +938,7 @@ fn spawn_child_signal_receiver<R: PrivilegeRatchet>(
         .ok()
 }
 
-fn spawn_guest_thread<R: PrivilegeRatchet>(
+fn spawn_guest_thread<R: PrivilegeRatchet + Send + 'static>(
     parent_vcpu: &KvmVcpu,
     parent_kernel: &GuestKernel<R>,
     req: &CloneThreadRequest,
@@ -830,8 +963,8 @@ fn spawn_guest_thread<R: PrivilegeRatchet>(
     } else {
         0
     };
-    let child_kernel =
-        parent_kernel.clone_for_thread(req.child_tid, clear_ctid, NoopPrivilegeRatchet::default());
+    let child_ratchet = parent_kernel.ratchet.clone_for_thread();
+    let child_kernel = parent_kernel.clone_for_thread(req.child_tid, clear_ctid, child_ratchet);
     child_vcpu
         .enter_ring3_with_regs(&req.child_regs)
         .map_err(|_| hypercage_abi::errno::EINVAL)?;
@@ -848,9 +981,9 @@ fn spawn_guest_thread<R: PrivilegeRatchet>(
     Ok(())
 }
 
-fn run_worker_vcpu_loop(
+fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
     mut vcpu: KvmVcpu,
-    mut kernel: GuestKernel<NoopPrivilegeRatchet>,
+    mut kernel: GuestKernel<R>,
     worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     shared_children: Arc<SharedChildrenState>,
     vvar_addr: u64,
@@ -988,7 +1121,7 @@ fn run_worker_vcpu_loop(
                                     let _ = vcpu
                                         .write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
                                 }
-                                shared_children.push_child(reader);
+                                shared_children.push_child(reader, kernel.config.pgid);
                                 if vcpu.complete_syscall(i64::from(req.child_guest_pid)).is_err() {
                                     kernel.handle_thread_exit(&mut vcpu);
                                     return;
@@ -1024,15 +1157,19 @@ fn run_worker_vcpu_loop(
                                 if req.set_child_tid && req.child_tid_ptr != 0 {
                                     let _ = child_vm.write_u32(req.child_tid_ptr, kernel.config.pid);
                                 }
+                                let mono_anchor = Instant::now();
                                 if let Ok(vvar) = child_vm.populate_vvar(
                                     vvar_addr,
                                     kernel.config.pid,
                                     kernel.config.pid,
                                 ) {
-                                    kernel.set_monotonic_base(Duration::new(
-                                        vvar.mono_sec.max(0) as u64,
-                                        vvar.mono_nsec.max(0) as u32,
-                                    ));
+                                    kernel.set_monotonic_base_at(
+                                        Duration::new(
+                                            vvar.mono_sec.max(0) as u64,
+                                            vvar.mono_nsec.max(0) as u32,
+                                        ),
+                                        mono_anchor,
+                                    );
                                 }
                                 if child_vm.enter_ring3_with_regs(&req.child_regs).is_err() {
                                     writer.notify_exit_and_close(kernel.config.pid as i32, 9);
@@ -1152,7 +1289,7 @@ fn parse_shebang(bytes: &[u8]) -> Option<(String, Option<String>)> {
     Some((interp.to_string(), arg))
 }
 
-fn execute_vm_loop<R: PrivilegeRatchet>(
+fn execute_vm_loop<R: PrivilegeRatchet + Send + 'static>(
     vm: &mut KvmVm,
     kernel: &mut GuestKernel<R>,
     vvar_addr: u64,
@@ -1160,7 +1297,7 @@ fn execute_vm_loop<R: PrivilegeRatchet>(
     execute_vm_loop_inner(vm, kernel, vvar_addr, None, None)
 }
 
-fn execute_vm_loop_inner<R: PrivilegeRatchet>(
+fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
     vm: &mut KvmVm,
     kernel: &mut GuestKernel<R>,
     mut vvar_addr: u64,
@@ -1171,6 +1308,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
         Arc::clone(&kernel.signals),
         kernel.fs.event_bus(),
         Arc::clone(&kernel.known_children),
+        Arc::clone(&kernel.known_child_host_pids),
         kernel.config.uid,
     );
     let mut worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1322,6 +1460,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
                     ));
                 }
                 SyscallOutcome::CloneThread(req) => {
+                    vm.mark_vvar_multithreaded(vvar_addr);
                     match spawn_guest_thread(
                         vm.vcpu0(),
                         kernel,
@@ -1349,7 +1488,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
                         if req.parent_tid_ptr != 0 {
                             let _ = vm.write_u32(req.parent_tid_ptr, req.child_guest_pid as u32);
                         }
-                        shared_children.push_child(reader);
+                        shared_children.push_child(reader, kernel.config.pgid);
                         vm.complete_syscall(i64::from(req.child_guest_pid))?;
                     }
                     Ok(ForkOutcome::Child(writer, sig_rx)) => {
@@ -1392,6 +1531,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
                                 Arc::clone(&kernel.signals),
                                 kernel.fs.event_bus(),
                                 Arc::clone(&kernel.known_children),
+                                Arc::clone(&kernel.known_child_host_pids),
                                 kernel.config.uid,
                             ),
                         );
@@ -1399,13 +1539,17 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
                         if req.set_child_tid && req.child_tid_ptr != 0 {
                             let _ = vm.write_u32(req.child_tid_ptr, kernel.config.pid);
                         }
+                        let mono_anchor = Instant::now();
                         if let Ok(vvar) =
                             vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid)
                         {
-                            kernel.set_monotonic_base(Duration::new(
-                                vvar.mono_sec.max(0) as u64,
-                                vvar.mono_nsec.max(0) as u32,
-                            ));
+                            kernel.set_monotonic_base_at(
+                                Duration::new(
+                                    vvar.mono_sec.max(0) as u64,
+                                    vvar.mono_nsec.max(0) as u32,
+                                ),
+                                mono_anchor,
+                            );
                         }
                         if vm.enter_ring3_with_regs(&req.child_regs).is_err() {
                             writer.notify_exit_and_close(kernel.config.pid as i32, 9);
@@ -1521,11 +1665,15 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
                     )?;
                     vvar_addr = loaded.vvar_addr;
                     kernel.apply_execve_image(&loaded, cur_virtual_path, argv);
+                    let mono_anchor = Instant::now();
                     let vvar = vm.populate_vvar(vvar_addr, kernel.config.pid, kernel.config.pid)?;
-                    kernel.set_monotonic_base(Duration::new(
-                        vvar.mono_sec.max(0) as u64,
-                        vvar.mono_nsec.max(0) as u32,
-                    ));
+                    kernel.set_monotonic_base_at(
+                        Duration::new(
+                            vvar.mono_sec.max(0) as u64,
+                            vvar.mono_nsec.max(0) as u32,
+                        ),
+                        mono_anchor,
+                    );
                     vm.enter_ring3(loaded.entry_rip, loaded.initial_rsp)?;
                 }
                 SyscallOutcome::Wait4(req) => {
@@ -1595,7 +1743,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet>(
 
 /// Run an unmodified Linux x86_64 ELF64 binary inside `/dev/kvm` Ring 3 using a
 /// caller-supplied `PrivilegeRatchet`.
-pub fn run_elf_with_ratchet<R: PrivilegeRatchet>(
+pub fn run_elf_with_ratchet<R: PrivilegeRatchet + Send + 'static>(
     elf_bytes: &[u8],
     argv: &[String],
     envp: &[String],
@@ -1604,29 +1752,39 @@ pub fn run_elf_with_ratchet<R: PrivilegeRatchet>(
 ) -> Result<RunReport, SandboxError> {
     let t_setup = Instant::now();
 
+    let (resolved_bytes, resolved_argv, resolved_exe) =
+        resolve_initial_shebang(elf_bytes, argv, config)?;
+    let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+
     let mut vm = KvmVm::new(KvmConfig {
         ram_size: config.ram_size,
         ro_shared_region: config.ro_shared_region.clone(),
     })?;
 
-    let kcfg = build_kernel_config(config, argv);
+    let mut kcfg = build_kernel_config(config, &resolved_argv);
+    if let Some(exe) = resolved_exe {
+        kcfg.exe_path = exe;
+    }
     let loaded = load_elf64_with_interp(
         &mut vm,
-        elf_bytes,
-        argv,
+        actual_elf,
+        &resolved_argv,
         envp,
         kcfg.uid,
         kcfg.gid,
         |interp| read_interp_for_config(config, interp),
     )?;
-    let vvar = vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
-
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
     kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
-    kernel.set_monotonic_base(Duration::new(
-        vvar.mono_sec.max(0) as u64,
-        vvar.mono_nsec.max(0) as u32,
-    ));
+    let mono_anchor = Instant::now();
+    let vvar = vm.populate_vvar(loaded.vvar_addr, kernel.config.pid, kernel.config.pid)?;
+    kernel.set_monotonic_base_at(
+        Duration::new(
+            vvar.mono_sec.max(0) as u64,
+            vvar.mono_nsec.max(0) as u32,
+        ),
+        mono_anchor,
+    );
 
     if config.drop_caps {
         kernel
@@ -1681,29 +1839,40 @@ pub fn run_elf_live(
     let ratchet = HostPrivilegeRatchet::new();
     let t_setup = Instant::now();
 
+    let (resolved_bytes, resolved_argv, resolved_exe) =
+        resolve_initial_shebang(elf_bytes, argv, config)?;
+    let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+
     let mut vm = KvmVm::new(KvmConfig {
         ram_size: config.ram_size,
         ro_shared_region: config.ro_shared_region.clone(),
     })?;
 
-    let kcfg = build_kernel_config(config, argv);
+    let mut kcfg = build_kernel_config(config, &resolved_argv);
+    if let Some(exe) = resolved_exe {
+        kcfg.exe_path = exe;
+    }
+    sync_initial_host_caps(&mut kcfg);
     let loaded = load_elf64_with_interp(
         &mut vm,
-        elf_bytes,
-        argv,
+        actual_elf,
+        &resolved_argv,
         envp,
         kcfg.uid,
         kcfg.gid,
         |interp| read_interp_for_config(config, interp),
     )?;
-    let vvar = vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
-
     let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
     kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
-    kernel.set_monotonic_base(Duration::new(
-        vvar.mono_sec.max(0) as u64,
-        vvar.mono_nsec.max(0) as u32,
-    ));
+    let mono_anchor = Instant::now();
+    let vvar = vm.populate_vvar(loaded.vvar_addr, kernel.config.pid, kernel.config.pid)?;
+    kernel.set_monotonic_base_at(
+        Duration::new(
+            vvar.mono_sec.max(0) as u64,
+            vvar.mono_nsec.max(0) as u32,
+        ),
+        mono_anchor,
+    );
     if config.drop_caps {
         kernel
             .apply_initial_cap_drop()
@@ -1780,7 +1949,7 @@ impl WarmVm {
     }
 
     /// Reset user state in place, load `elf_bytes`, and execute natively in Ring 3.
-    pub fn run_elf<R: PrivilegeRatchet>(
+    pub fn run_elf<R: PrivilegeRatchet + Send + 'static>(
         &mut self,
         elf_bytes: &[u8],
         argv: &[String],
@@ -1794,24 +1963,36 @@ impl WarmVm {
         }
         self.needs_reset = true;
 
-        let kcfg = build_kernel_config(config, argv);
+        let (resolved_bytes, resolved_argv, resolved_exe) =
+            resolve_initial_shebang(elf_bytes, argv, config)?;
+        let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+
+        let mut kcfg = build_kernel_config(config, &resolved_argv);
+        if let Some(exe) = resolved_exe {
+            kcfg.exe_path = exe;
+        }
         let loaded = load_elf64_with_interp(
             &mut self.vm,
-            elf_bytes,
-            argv,
+            actual_elf,
+            &resolved_argv,
             envp,
             kcfg.uid,
             kcfg.gid,
             |interp| read_interp_for_config(config, interp),
         )?;
-        let vvar = self.vm.populate_vvar(loaded.vvar_addr, kcfg.pid, kcfg.pid)?;
-
         let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
         kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
-        kernel.set_monotonic_base(Duration::new(
-            vvar.mono_sec.max(0) as u64,
-            vvar.mono_nsec.max(0) as u32,
-        ));
+        let mono_anchor = Instant::now();
+        let vvar = self
+            .vm
+            .populate_vvar(loaded.vvar_addr, kernel.config.pid, kernel.config.pid)?;
+        kernel.set_monotonic_base_at(
+            Duration::new(
+                vvar.mono_sec.max(0) as u64,
+                vvar.mono_nsec.max(0) as u32,
+            ),
+            mono_anchor,
+        );
 
         if config.drop_caps {
             kernel

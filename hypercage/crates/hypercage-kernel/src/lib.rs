@@ -17,6 +17,7 @@ pub mod fuse_dev;
 pub mod ipc;
 pub mod loader;
 pub mod net;
+pub mod seccomp;
 pub mod sync;
 pub mod uring;
 pub mod vfs;
@@ -32,11 +33,12 @@ use std::time::{Duration, Instant};
 use hypercage_abi::ratchet::PrivilegeRatchet;
 use hypercage_abi::structs::{GuestRegs, LinuxRlimit};
 use hypercage_abi::syscall::{
-    FUTEX_BITSET_MATCH_ANY, LANDLOCK_ACCESS_FS_ALL_READ, LANDLOCK_ACCESS_FS_ALL_WRITE,
-    LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER, RLIMIT_AS, RLIMIT_DATA, RLIMIT_NOFILE,
-    RLIMIT_STACK, RLIM_NLIMITS, SYS_ACCEPT, SYS_ACCEPT4, SYS_FLOCK, SYS_FUTEX, SYS_READ, SYS_READV,
-    SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_WAIT4, SYS_WAITID, SYS_WRITE,
-    SYS_WRITEV,
+    CAP_LAST_CAP, CAP_SETPCAP, FUTEX_BITSET_MATCH_ANY, LANDLOCK_ACCESS_FS_ALL_READ,
+    LANDLOCK_ACCESS_FS_ALL_WRITE, LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_REFER, RLIMIT_AS,
+    RLIMIT_CORE, RLIMIT_CPU, RLIMIT_DATA, RLIMIT_FSIZE, RLIMIT_MEMLOCK, RLIMIT_NOFILE,
+    RLIMIT_NPROC, RLIMIT_RSS, RLIMIT_STACK, RLIM_NLIMITS, SYS_ACCEPT, SYS_ACCEPT4, SYS_FLOCK,
+    SYS_FUTEX, SYS_READ, SYS_READV, SYS_RECVFROM, SYS_RECVMSG, SYS_SENDMSG, SYS_SENDTO, SYS_WAIT4,
+    SYS_WAITID, SYS_WRITE, SYS_WRITEV,
 };
 use hypercage_abi::{GuestMemory, HostFileLockBackend};
 
@@ -51,7 +53,8 @@ pub use hypercage_net::{
 pub use hypercage_uring;
 pub use loader::{load_elf64, load_elf64_with_interp, InitialMapping, LoadError, LoadedImage};
 pub use net::{KernelHostGateway, VirtNetContext};
-pub use sync::{EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
+pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
+pub use sync::{AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
 pub use vfs::{JailedFs, MountSpec, StdioMode};
 pub use virtfs::{ProcSnapshot, VirtualCharDevice, VirtualDeviceFactory, VirtualFsState};
@@ -101,6 +104,14 @@ pub struct KernelConfig {
     pub virt_net: Option<VirtNetContext>,
     /// Optional host OS advisory file-lock backend (`fcntl`/`flock`) for cross-process locking.
     pub host_lock_backend: Option<Arc<dyn HostFileLockBackend>>,
+    /// Initial guest POSIX capability sets (synchronized from host `/proc/self/status` when
+    /// running live, defaulting to unprivileged `(0, 0, 0, full_bounding)`).
+    pub initial_cap_effective: u64,
+    pub initial_cap_permitted: u64,
+    pub initial_cap_inheritable: u64,
+    pub initial_cap_bounding: u64,
+    /// Configured guest RAM size in bytes (reported in `/proc/meminfo`).
+    pub ram_size: u64,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -129,6 +140,35 @@ impl std::fmt::Debug for KernelConfig {
     }
 }
 
+fn read_host_ppid() -> Option<u32> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PPid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn read_host_uid_gid() -> (u32, u32) {
+    let mut uid = 1000u32;
+    let mut gid = 1000u32;
+    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                    uid = v;
+                }
+            } else if let Some(rest) = line.strip_prefix("Gid:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                    gid = v;
+                }
+            }
+        }
+    }
+    (uid, gid)
+}
+
 impl KernelConfig {
     pub fn new(root_dir: PathBuf) -> Self {
         Self {
@@ -154,6 +194,11 @@ impl KernelConfig {
             fuse_broker: None,
             virt_net: None,
             host_lock_backend: None,
+            initial_cap_effective: 0,
+            initial_cap_permitted: 0,
+            initial_cap_inheritable: 0,
+            initial_cap_bounding: (1u64 << (CAP_LAST_CAP + 1)) - 1,
+            ram_size: 64 * 1024 * 1024,
         }
     }
 
@@ -161,6 +206,7 @@ impl KernelConfig {
     /// safe-Rust syscall interpretation with co-permission dropping ready on demand.
     pub fn transparent() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let (uid, gid) = read_host_uid_gid();
         Self {
             root_dir: PathBuf::from("/"),
             transparent_root: true,
@@ -176,14 +222,19 @@ impl KernelConfig {
             ppid: 1,
             pgid: 1000,
             sid: 1000,
-            uid: 1000,
-            gid: 1000,
+            uid,
+            gid,
             exe_path: "/bin/guest".to_string(),
             argv: vec!["guest".to_string()],
             custom_devices: Vec::new(),
             fuse_broker: None,
             virt_net: None,
             host_lock_backend: None,
+            initial_cap_effective: 0,
+            initial_cap_permitted: 0,
+            initial_cap_inheritable: 0,
+            initial_cap_bounding: (1u64 << (CAP_LAST_CAP + 1)) - 1,
+            ram_size: 64 * 1024 * 1024,
         }
     }
 }
@@ -324,6 +375,7 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub vma: SharedMemoryManager,
     pub futex: Arc<FutexTable>,
     pub signals: Arc<SignalState>,
+    pub alarm: Arc<AlarmTimer>,
     pub next_tid: Arc<AtomicU32>,
     pub exit_group_code: Arc<AtomicI32>,
     /// Non-zero when the process was terminated by a fatal signal (`WIFSIGNALED`).
@@ -334,6 +386,7 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub guest_no_new_privs: bool,
     pub guest_seccomp_mode: u32,
     pub guest_seccomp_filters: usize,
+    pub seccomp: Arc<SharedSeccompState>,
     pub cap_effective: u64,
     pub cap_permitted: u64,
     pub cap_inheritable: u64,
@@ -354,10 +407,13 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub(crate) temp_sigmask_override: Option<u64>,
     /// Per-thread alternate signal stack `(ss_sp, ss_size, ss_flags)`.
     pub sigaltstack: (u64, u64, u32),
-    pub rlimits: [LinuxRlimit; RLIM_NLIMITS],
+    /// Process-wide resource limits (`RLIMIT_*`, shared across `CLONE_THREAD` siblings).
+    pub rlimits: Arc<Mutex<[LinuxRlimit; RLIM_NLIMITS]>>,
     pub next_child_pid: Arc<AtomicI32>,
     /// Tracked forked child guest PIDs -> exited flag (used for `/proc/<pid>/stat` and `pidfd`).
     pub known_children: Arc<Mutex<BTreeMap<i32, Arc<AtomicBool>>>>,
+    /// Tracked forked child guest PIDs -> host PID (for authentic `/proc/<child>/stat` state).
+    pub known_child_host_pids: Arc<Mutex<BTreeMap<i32, i32>>>,
     pub start_instant: Instant,
     /// Host `CLOCK_MONOTONIC` duration captured at `start_instant` (synchronized with vDSO `vvar`).
     pub mono_base: Duration,
@@ -412,6 +468,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             fs.set_virt_net(net_ctx.clone());
         }
         if let Some(ref lock_backend) = config.host_lock_backend {
+            lock_backend.register_pid_mapping(std::process::id() as i32, config.pid as i32);
             fs.set_host_lock_backend(Arc::clone(lock_backend));
         }
         for (path, factory) in &config.custom_devices {
@@ -433,11 +490,17 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let event_bus = fs.event_bus();
         let signals = Arc::new(SignalState::new(tid, event_bus));
         let futex = Arc::new(FutexTable::new());
+        let alarm = AlarmTimer::new(Arc::clone(&signals), Arc::clone(&futex));
 
         let initial_comm = Path::new(&config.exe_path)
             .file_name()
             .map(|s| s.to_string_lossy().chars().take(15).collect::<String>())
             .unwrap_or_else(|| "guest".to_string());
+
+        let initial_cap_effective = config.initial_cap_effective;
+        let initial_cap_permitted = config.initial_cap_permitted;
+        let initial_cap_inheritable = config.initial_cap_inheritable;
+        let initial_cap_bounding = config.initial_cap_bounding;
 
         Ok(Self {
             config,
@@ -446,6 +509,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             vma,
             futex,
             signals,
+            alarm,
             next_tid,
             exit_group_code: Arc::new(AtomicI32::new(-1)),
             exit_group_signal: Arc::new(AtomicI32::new(0)),
@@ -455,10 +519,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             guest_no_new_privs: false,
             guest_seccomp_mode: 0,
             guest_seccomp_filters: 0,
-            cap_effective: 0,
-            cap_permitted: 0,
-            cap_inheritable: 0,
-            cap_bounding: (1u64 << 41) - 1,
+            seccomp: SharedSeccompState::new(tid),
+            cap_effective: initial_cap_effective,
+            cap_permitted: initial_cap_permitted,
+            cap_inheritable: initial_cap_inheritable,
+            cap_bounding: initial_cap_bounding,
             clear_child_tid: 0,
             robust_list_head: 0,
             umask: 0o022,
@@ -468,9 +533,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             sigmask: 0,
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
-            rlimits: default_rlimits(),
+            rlimits: Arc::new(Mutex::new(default_rlimits())),
             next_child_pid,
             known_children: Arc::new(Mutex::new(BTreeMap::new())),
+            known_child_host_pids: Arc::new(Mutex::new(BTreeMap::new())),
             start_instant: Instant::now(),
             mono_base: Duration::ZERO,
             execution_deadline: None,
@@ -488,6 +554,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         ratchet: R2,
     ) -> GuestKernel<R2> {
         self.signals.register_thread(child_tid);
+        self.seccomp.register_child_thread(self.tid, child_tid);
         GuestKernel {
             config: self.config.clone(),
             tid: child_tid,
@@ -495,6 +562,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             vma: self.vma.clone(),
             futex: Arc::clone(&self.futex),
             signals: Arc::clone(&self.signals),
+            alarm: Arc::clone(&self.alarm),
             next_tid: Arc::clone(&self.next_tid),
             exit_group_code: Arc::clone(&self.exit_group_code),
             exit_group_signal: Arc::clone(&self.exit_group_signal),
@@ -502,8 +570,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             ratchet,
             stats: AuditStats::default(),
             guest_no_new_privs: self.guest_no_new_privs,
-            guest_seccomp_mode: self.guest_seccomp_mode,
-            guest_seccomp_filters: self.guest_seccomp_filters,
+            guest_seccomp_mode: self.seccomp.mode_for(child_tid).max(self.guest_seccomp_mode),
+            guest_seccomp_filters: self
+                .seccomp
+                .filter_count_for(child_tid)
+                .max(self.guest_seccomp_filters),
+            seccomp: Arc::clone(&self.seccomp),
             cap_effective: self.cap_effective,
             cap_permitted: self.cap_permitted,
             cap_inheritable: self.cap_inheritable,
@@ -517,9 +589,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             sigmask: self.sigmask,
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
-            rlimits: self.rlimits,
+            rlimits: Arc::clone(&self.rlimits),
             next_child_pid: Arc::clone(&self.next_child_pid),
             known_children: Arc::clone(&self.known_children),
+            known_child_host_pids: Arc::clone(&self.known_child_host_pids),
             start_instant: self.start_instant,
             mono_base: self.mono_base,
             execution_deadline: self.execution_deadline,
@@ -546,6 +619,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             self.clear_child_tid = 0;
         }
         self.signals.unregister_thread(self.tid);
+        self.seccomp.unregister_thread(self.tid);
     }
 
     /// Signal all threads in this process group that `exit_group(code)` was called.
@@ -580,6 +654,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         syscall_regs: &GuestRegs,
         syscall_ret: i64,
     ) -> Result<Option<SignalDelivery>, i32> {
+        if !self.signals.has_any_pending_fast() {
+            self.temp_sigmask_override = None;
+            return Ok(None);
+        }
         let orig_nr = syscall_regs.rax;
         let restartable = match orig_nr {
             SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_WAIT4 | SYS_WAITID
@@ -644,10 +722,12 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         );
         self.vma.set_allow_jit_wx(self.config.allow_jit_wx);
         self.sigaltstack = (0, 0, hypercage_abi::syscall::SS_DISABLE);
-        self.vma
-            .set_rlimit_as(self.rlimits[RLIMIT_AS as usize].rlim_cur);
-        self.vma
-            .set_rlimit_data(self.rlimits[RLIMIT_DATA as usize].rlim_cur);
+        let (rlim_as, rlim_data) = {
+            let rl = self.rlimits.lock().unwrap();
+            (rl[RLIMIT_AS as usize].rlim_cur, rl[RLIMIT_DATA as usize].rlim_cur)
+        };
+        self.vma.set_rlimit_as(rlim_as);
+        self.vma.set_rlimit_data(rlim_data);
         self.vdso_rt_sigreturn_addr = loaded.vdso_rt_sigreturn_addr;
         self.fs.close_cloexec_fds();
         self.comm = Path::new(&exe_path)
@@ -664,18 +744,33 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
 
     /// Update kernel PID/PPID/TID state inside a newly forked child process.
     pub fn become_fork_child(&mut self, req: &ForkRequest) {
+        let parent_tid = self.tid;
         self.config.ppid = self.config.pid;
         self.config.pid = req.child_guest_pid as u32;
         self.tid = self.config.pid;
+        self.seccomp = self.seccomp.fork_for_child(parent_tid, self.tid);
+        self.guest_seccomp_mode = self.seccomp.mode_for(self.tid).max(self.guest_seccomp_mode);
+        self.guest_seccomp_filters = self
+            .seccomp
+            .filter_count_for(self.tid)
+            .max(self.guest_seccomp_filters);
         self.next_child_pid = Arc::new(AtomicI32::new(req.child_guest_pid.saturating_add(100)));
         self.next_tid = Arc::new(AtomicU32::new(self.config.pid.saturating_add(1)));
         self.futex = Arc::new(FutexTable::new());
         self.exit_group_code = Arc::new(AtomicI32::new(-1));
         self.exit_group_signal = Arc::new(AtomicI32::new(0));
+        let copied_rlimits = *self.rlimits.lock().unwrap();
+        self.rlimits = Arc::new(Mutex::new(copied_rlimits));
         self.known_children = Arc::new(Mutex::new(BTreeMap::new()));
-        self.fs.reset_after_fork();
+        self.known_child_host_pids = Arc::new(Mutex::new(BTreeMap::new()));
+        let new_bus = self.fs.reset_after_fork();
+        if let Some(ref lock_backend) = self.config.host_lock_backend {
+            lock_backend.register_pid_mapping(std::process::id() as i32, self.config.pid as i32);
+        }
         self.temp_sigmask_override = None;
-        self.signals = Arc::new(self.signals.fork_child(self.tid, self.fs.event_bus()));
+        self.signals = Arc::new(self.signals.fork_child(self.tid, new_bus));
+        self.fs.rebind_signalfds_after_fork(Arc::clone(&self.signals));
+        self.alarm = AlarmTimer::new(Arc::clone(&self.signals), Arc::clone(&self.futex));
         if req.clear_child_tid {
             self.clear_child_tid = req.child_tid_ptr;
         }
@@ -689,6 +784,14 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
     /// Synchronize syscall `CLOCK_MONOTONIC` epoch with the Ring-3 vDSO `vvar` page.
     pub fn set_monotonic_base(&mut self, host_mono_now: Duration) {
         self.start_instant = Instant::now();
+        self.mono_base = host_mono_now;
+    }
+
+    /// Synchronize syscall `CLOCK_MONOTONIC` epoch using an `Instant` sampled immediately
+    /// before `populate_vvar` so syscall `CLOCK_MONOTONIC`/`CLOCK_BOOTTIME` never lags
+    /// behind vDSO `clock_gettime`.
+    pub fn set_monotonic_base_at(&mut self, host_mono_now: Duration, anchor: Instant) {
+        self.start_instant = anchor;
         self.mono_base = host_mono_now;
     }
 
@@ -707,8 +810,23 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             .keys()
             .copied()
             .collect();
+        let known_child_host_pids: Vec<(i32, i32)> = self
+            .known_child_host_pids
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&gp, &hp)| (gp, hp))
+            .collect();
+        let seccomp_mode = self.seccomp.mode_for(self.tid).max(self.guest_seccomp_mode);
+        let seccomp_filters = self
+            .seccomp
+            .filter_count_for(self.tid)
+            .max(self.guest_seccomp_filters);
+        let rlims = *self.rlimits.lock().unwrap();
+        let limits_text = render_proc_limits(&rlims);
         ProcSnapshot {
             pid: self.config.pid,
+            tid: self.tid,
             ppid: self.config.ppid,
             uid: self.config.uid,
             gid: self.config.gid,
@@ -721,16 +839,22 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             cap_permitted: self.cap_permitted,
             cap_inheritable: self.cap_inheritable,
             cap_bounding: self.cap_bounding,
-            no_new_privs: self.guest_no_new_privs,
-            seccomp_mode: self.guest_seccomp_mode,
-            seccomp_filters: self.guest_seccomp_filters,
+            no_new_privs: self.guest_no_new_privs || seccomp_mode != 0,
+            seccomp_mode,
+            seccomp_filters,
             fd_count: open_fds.len(),
             open_fds,
             maps_text: self.vma.render_proc_maps(),
             vm_size_kb: self.vma.total_mapped_kb(),
+            total_ram_kb: (self.config.ram_size / 1024).max(65536),
+            uptime_secs: self.start_instant.elapsed().as_secs().max(1),
             pgid: self.config.pgid,
             sid: self.config.sid,
             known_child_pids,
+            known_child_host_pids,
+            live_tids: self.signals.live_tids(),
+            host_ppid: read_host_ppid(),
+            limits_text,
         }
     }
 
@@ -739,10 +863,20 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
     pub fn apply_initial_cap_drop(&mut self) -> Result<(), i32> {
         self.ratchet.set_no_new_privs()?;
         self.guest_no_new_privs = true;
+        let can_drop_bnd = (self.cap_effective & (1u64 << CAP_SETPCAP)) != 0;
+        let bnd_list: Vec<u32> = if can_drop_bnd {
+            (0..=CAP_LAST_CAP).collect()
+        } else {
+            Vec::new()
+        };
+        self.ratchet.drop_capabilities(0, 0, 0, &bnd_list)?;
         self.cap_effective = 0;
         self.cap_permitted = 0;
         self.cap_inheritable = 0;
-        self.ratchet.drop_capabilities(0, 0, 0, &[])
+        if can_drop_bnd {
+            self.cap_bounding = 0;
+        }
+        Ok(())
     }
 
     /// Apply initial host-side Landlock confinement matching the configured jail
@@ -797,6 +931,44 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
+}
+
+fn format_rlim(v: u64) -> String {
+    if v == u64::MAX {
+        "unlimited".to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+fn render_proc_limits(lims: &[LinuxRlimit; RLIM_NLIMITS]) -> String {
+    let rows: [(&str, usize, &str); 10] = [
+        ("Max cpu time", RLIMIT_CPU as usize, "seconds"),
+        ("Max file size", RLIMIT_FSIZE as usize, "bytes"),
+        ("Max data size", RLIMIT_DATA as usize, "bytes"),
+        ("Max stack size", RLIMIT_STACK as usize, "bytes"),
+        ("Max core file size", RLIMIT_CORE as usize, "bytes"),
+        ("Max resident set", RLIMIT_RSS as usize, "bytes"),
+        ("Max processes", RLIMIT_NPROC as usize, "processes"),
+        ("Max open files", RLIMIT_NOFILE as usize, "files"),
+        ("Max locked memory", RLIMIT_MEMLOCK as usize, "bytes"),
+        ("Max address space", RLIMIT_AS as usize, "bytes"),
+    ];
+    let mut out = format!(
+        "{:<25} {:<20} {:<20} {:<10}\n",
+        "Limit", "Soft Limit", "Hard Limit", "Units"
+    );
+    for (name, idx, units) in rows {
+        let rl = lims[idx];
+        out.push_str(&format!(
+            "{:<25} {:<20} {:<20} {:<10}\n",
+            name,
+            format_rlim(rl.rlim_cur),
+            format_rlim(rl.rlim_max),
+            units
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

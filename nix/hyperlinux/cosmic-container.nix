@@ -2030,6 +2030,9 @@ let
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/pipewire.service.wants/wireplumber.service"
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/default.target.wants/wireplumber.service"
     fi
+    if [ -e "$out/usr/lib/systemd/user/at-spi-dbus-bus.service" ]; then
+      ln -sf /usr/lib/systemd/user/at-spi-dbus-bus.service "$out/etc/systemd/user/default.target.wants/at-spi-dbus-bus.service"
+    fi
 
     # Skip container PipeWire/WirePlumber when host native macOS PipeWire
     # (WC_AUDIO_BACKEND=pipewire) is bind-mounted at %t/pipewire-0.
@@ -2465,6 +2468,10 @@ let
     DefaultEnvironment="GDK_BACKEND=wayland,x11"
     DefaultEnvironment="MOZ_ENABLE_WAYLAND=1"
     DefaultEnvironment="QT_QPA_PLATFORM=wayland;xcb"
+    DefaultEnvironment="ACCESSIBILITY_ENABLED=1"
+    DefaultEnvironment="GTK_A11Y=atspi"
+    DefaultEnvironment="QT_ACCESSIBILITY=1"
+    DefaultEnvironment="QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"
     DefaultEnvironment="_JAVA_AWT_WM_NONREPARENTING=1"
     DefaultEnvironment="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"
     DefaultEnvironment="CUPS_SERVER=/run/cups/cups.sock"
@@ -3063,6 +3070,10 @@ let
         "GDK_BACKEND=wayland,x11"
         "MOZ_ENABLE_WAYLAND=1"
         "QT_QPA_PLATFORM=wayland;xcb"
+        "ACCESSIBILITY_ENABLED=1"
+        "GTK_A11Y=atspi"
+        "QT_ACCESSIBILITY=1"
+        "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"
         "_JAVA_AWT_WM_NONREPARENTING=1"
       )
       if [[ -d "$session/pulse" ]]; then
@@ -3140,6 +3151,14 @@ let
           fi
           ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
+          # Activate AT-SPI2 bus and enable org.a11y.Status before cosmic-session
+          # starts so iced/AccessKit panels & applets register accessibility trees.
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
         ' -- "$kms_mode" "''${set_env_args[@]}" || true
 
       if [[ "$kms_mode" == "1" ]]; then
@@ -3158,36 +3177,41 @@ let
           trap - EXIT INT TERM
           wl_sock=""
           wl0_seen=0
-          for _ in $(seq 1 200); do
+          for _ in $(seq 1 500); do
             if [[ -S "$cosmic_runtime/wayland-1" ]]; then
               wl_sock="$cosmic_runtime/wayland-1"
               break
             elif [[ -S "$cosmic_runtime/wayland-0" ]]; then
               # cosmic-comp creates wayland-0 first and its public wayland-1
-              # socket right after; give wayland-1 up to 2s before falling back.
+              # socket right after; give wayland-1 up to 1s before falling back.
               wl0_seen=$((wl0_seen + 1))
-              if (( wl0_seen >= 20 )); then
+              if (( wl0_seen >= 50 )); then
                 wl_sock="$cosmic_runtime/wayland-0"
                 break
               fi
             fi
-            sleep 0.1
+            sleep 0.02
           done
           if [[ -z "$wl_sock" && -S "$cosmic_runtime/wayland-0" ]]; then
             wl_sock="$cosmic_runtime/wayland-0"
           fi
           if [[ -n "$wl_sock" && -S "$wl_sock" ]]; then
-            if [[ "$kms_mode" == "0" ]]; then
-              wl_name="$(basename "$wl_sock")"
-              sync_vars=("WAYLAND_DISPLAY=$wl_name")
-              [[ -S "$cosmic_root/tmp/.X11-unix/X0" ]] && sync_vars+=("DISPLAY=:0")
-              ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-                ${guestApps.bashInteractive}/bin/bash -c '
+            wl_name="$(basename "$wl_sock")"
+            sync_vars=(
+              "WAYLAND_DISPLAY=$wl_name"
+              "XDG_CURRENT_DESKTOP=COSMIC"
+              "XDG_SESSION_TYPE=wayland"
+            )
+            [[ -S "$cosmic_root/tmp/.X11-unix/X0" ]] && sync_vars+=("DISPLAY=:0")
+            ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+              ${guestApps.bashInteractive}/bin/bash -c '
+                kms_flag="$1"; shift
+                if [ "$kms_flag" = "0" ]; then
                   ${guestApps.systemd}/bin/systemctl --user unset-environment COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 || true
-                  ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1 || true
-                  ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" >/dev/null 2>&1 || true
-                ' -- "''${sync_vars[@]}" || true
-            fi
+                fi
+                ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1 || true
+                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" >/dev/null 2>&1 || true
+              ' -- "$kms_mode" "''${sync_vars[@]}" || true
             bridge_extra_args=()
             if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
               bridge_extra_args+=(--dictation-focus-socket "$cosmic_root/run/dictation-focus.sock")

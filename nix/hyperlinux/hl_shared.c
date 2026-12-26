@@ -883,7 +883,7 @@ static unsigned adm_neg_slot(dev_t dev, ino_t ino) {
 }
 
 static int adm_neg_lookup(const struct stat *st) {
-    if (st->st_nlink == 0) return 0;
+    if (st->st_nlink == 0 || (st->st_dev == 0 && st->st_ino == 0)) return 0;
     unsigned slot = adm_neg_slot(st->st_dev, st->st_ino);
     pthread_mutex_lock(&adm_neg_lock);
     const adm_neg_entry *e = &adm_neg_cache[slot];
@@ -897,7 +897,7 @@ static int adm_neg_lookup(const struct stat *st) {
 }
 
 static void adm_neg_record(const struct stat *st) {
-    if (st->st_nlink == 0) return;
+    if (st->st_nlink == 0 || (st->st_dev == 0 && st->st_ino == 0)) return;
     unsigned slot = adm_neg_slot(st->st_dev, st->st_ino);
     pthread_mutex_lock(&adm_neg_lock);
     adm_neg_cache[slot] = (adm_neg_entry){
@@ -1505,6 +1505,7 @@ static void map_error(const char *stage, int64_t code) {
  * (st_dev, st_ino). Avoids F_GETPATH + lstat + open + fstat on multi-segment
  * APK/ODEX/SO/DB maps. */
 static int reuse_active_backing_fd(const struct stat *identity) {
+    if (identity->st_dev == 0 && identity->st_ino == 0) return -1;
     int reused = -1;
     pthread_rwlock_rdlock(&lock);
     for (size_t i = 0; i < view_len; i++) {
@@ -1524,6 +1525,7 @@ static int reuse_active_backing_fd(const struct stat *identity) {
  * when path reopen failed or the inode is unlinked (st_nlink == 0). Skips
  * known non-O_RDWR descriptors without issuing fcntl() under fd_lock. */
 static int find_holder_fd(const struct stat *identity) {
+    if (identity->st_dev == 0 && identity->st_ino == 0) return -1;
     int holder = -1;
     struct stat st;
     pthread_mutex_lock(&fd_lock);
@@ -1788,6 +1790,7 @@ static void resolve_guest_path(int hfd, const char *override, char *out, size_t 
 static int cow_owner_covers_locked(const owner *o, const struct stat *identity,
                                    uint64_t offset, uint64_t len, int exec_view) {
     if (!o || !o->is_cow_owner || o->writable || o->retired) return 0;
+    if (identity->st_dev == 0 && identity->st_ino == 0) return 0;
     if (o->dev != identity->st_dev || o->ino != identity->st_ino) return 0;
     if (exec_view && !o->exec_stage2) return 0;
     if (o->map.file_offset > offset) return 0;
@@ -2846,6 +2849,7 @@ void hl_wc_vm_destroyed(void) {
 void hl_wc_prime_attach(int fd, const void *prime) {
     struct stat st;
     if (fstat(fd, &st) != 0) return;
+    if (st.st_dev == 0 && st.st_ino == 0) return;
     pthread_mutex_lock(&mmap_lock);
     pthread_rwlock_wrlock(&lock);
     for (view *v = views; v; v = v->next) {

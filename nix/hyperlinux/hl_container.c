@@ -23,6 +23,7 @@
 #include "syscall_proc.h"
 #include "syscall_signal.h"
 #include "proc_emulation.h"
+#include "hl_fuse_uring.h"
 #include "thread.h"
 #include "fd_object.h"
 #include "guest.h"
@@ -1277,17 +1278,31 @@ static int split_lowerdirs(const char *spec, char layers[HL_OVERLAY_MAX_LAYERS][
     return count;
 }
 
-static void overlay_umount_sync(const char *dst_key) {
+static void normalize_mount_key(const char *in, char *out, size_t out_sz) {
+    if (!in || !out || out_sz == 0) return;
+    size_t len = strlen(in);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, in, len);
+    out[len] = '\0';
+    while (len > 1 && out[len - 1] == '/')
+        out[--len] = '\0';
+}
+
+static int overlay_umount_sync(const char *dst_key) {
+    char norm_key[LINUX_PATH_MAX];
+    normalize_mount_key(dst_key, norm_key, sizeof(norm_key));
     char merged[HL_VFS_PATH_MAX] = "";
     char upper[HL_VFS_PATH_MAX] = "";
     int ro = 1;
+    int matched = 0;
     pthread_mutex_lock(&g_overlay_lock);
     for (int i = 0; i < HL_OVERLAY_MAX_MOUNTS; i++) {
-        if (g_overlays[i].active && strcmp(g_overlays[i].dst_key, dst_key) == 0) {
+        if (g_overlays[i].active && strcmp(g_overlays[i].dst_key, norm_key) == 0) {
             snprintf(merged, sizeof(merged), "%s", g_overlays[i].merged_dir);
             snprintf(upper, sizeof(upper), "%s", g_overlays[i].upper_host);
             ro = g_overlays[i].ro;
             g_overlays[i].active = 0;
+            matched = 1;
             break;
         }
     }
@@ -1296,6 +1311,29 @@ static void overlay_umount_sync(const char *dst_key) {
         (void)overlay_apply_layer(merged, upper, 0);
     }
     if (merged[0]) overlay_rm_tree(merged);
+    return matched;
+}
+
+void hl_container_register_fuse_mount(const char *src, const char *dst,
+                                      const char *fstype, const char *data) {
+    if (!g_active || !dst || dst[0] != '/') return;
+    char norm_dst[LINUX_PATH_MAX];
+    normalize_mount_key(dst, norm_dst, sizeof(norm_dst));
+    const char *s = (src && src[0]) ? src : "fuse";
+    const char *t = (fstype && fstype[0]) ? fstype : "fuse";
+    uint32_t uid = hl_container_vcred_active() ? hl_container_geteuid() : hl_ns_uid();
+    uint32_t gid = hl_container_vcred_active() ? hl_container_getegid() : hl_ns_gid();
+    char opts[256];
+    snprintf(opts, sizeof(opts), "rw,nosuid,nodev,relatime,user_id=%u,group_id=%u", uid, gid);
+    (void)data;
+    (void)wc_hl_container_mount(g_vpid, s, norm_dst, t, opts);
+}
+
+void hl_container_unregister_fuse_mount(const char *dst) {
+    if (!g_active || !dst || dst[0] != '/') return;
+    char norm_dst[LINUX_PATH_MAX];
+    normalize_mount_key(dst, norm_dst, sizeof(norm_dst));
+    (void)wc_hl_container_umount(g_vpid, norm_dst);
 }
 
 int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
@@ -1389,6 +1427,14 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
     }
 
     if (strcmp(fstype, "overlay") == 0) {
+        char mc_opt[32] = "";
+        if (parse_overlay_opt(data, "metacopy", mc_opt, sizeof(mc_opt)) &&
+            (strcmp(mc_opt, "on") == 0 || strcmp(mc_opt, "1") == 0)) {
+            /* Reject metacopy=on with -EINVAL (matching Linux kernels without
+             * CONFIG_OVERLAY_FS_METACOPY) so containers/storage disables
+             * metacopy cleanly instead of failing trusted.overlay.metacopy xattr probes. */
+            return -LINUX_EINVAL;
+        }
         char lower_spec[3072] = "";
         char upper_guest[LINUX_PATH_MAX] = "";
         char work_guest[LINUX_PATH_MAX] = "";
@@ -1435,6 +1481,8 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
         }
 
         if (rooted && dst_key[0] == '/') {
+            char norm_dst[LINUX_PATH_MAX];
+            normalize_mount_key(dst_key, norm_dst, sizeof(norm_dst));
             char backing_dir[HL_VFS_PATH_MAX];
             if (container_make_backing_dir("overlay", backing_dir, sizeof(backing_dir)) < 0)
                 return linux_errno();
@@ -1445,15 +1493,15 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
                 (void)overlay_apply_layer(upper_host, backing_dir, 0);
 
             uint32_t eff_ro = ro_flag | (upper_host[0] ? 0 : HL_MOUNT_RO);
-            if (hl_vfs_upsert_bind(dst_key, backing_dir, eff_ro) < 0) {
+            if (hl_vfs_upsert_bind(norm_dst, backing_dir, eff_ro) < 0) {
                 overlay_rm_tree(backing_dir);
                 return -LINUX_ENOSPC;
             }
             pthread_mutex_lock(&g_overlay_lock);
             for (int i = 0; i < HL_OVERLAY_MAX_MOUNTS; i++) {
-                if (!g_overlays[i].active || strcmp(g_overlays[i].dst_key, dst_key) == 0) {
+                if (!g_overlays[i].active || strcmp(g_overlays[i].dst_key, norm_dst) == 0) {
                     g_overlays[i].active = 1;
-                    snprintf(g_overlays[i].dst_key, sizeof(g_overlays[i].dst_key), "%s", dst_key);
+                    snprintf(g_overlays[i].dst_key, sizeof(g_overlays[i].dst_key), "%s", norm_dst);
                     snprintf(g_overlays[i].merged_dir, sizeof(g_overlays[i].merged_dir), "%s", backing_dir);
                     snprintf(g_overlays[i].upper_host, sizeof(g_overlays[i].upper_host), "%s", upper_host);
                     g_overlays[i].ro = (eff_ro & HL_MOUNT_RO) ? 1 : 0;
@@ -1467,10 +1515,14 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
 
     if (strcmp(fstype, "bpf") == 0) {
         if (rooted && dst_key[0] == '/') {
+            char norm_dst[LINUX_PATH_MAX];
+            normalize_mount_key(dst_key, norm_dst, sizeof(norm_dst));
             char backing_dir[HL_VFS_PATH_MAX];
             if (container_make_backing_dir("bpffs", backing_dir, sizeof(backing_dir)) < 0)
                 return linux_errno();
-            (void)hl_vfs_upsert_bind(dst_key, backing_dir, ro_flag);
+            (void)hl_vfs_upsert_bind(norm_dst, backing_dir, ro_flag);
+            if (g_active && !private_ns)
+                (void)wc_hl_container_mount(g_vpid, src[0] ? src : "bpffs", norm_dst, "bind", backing_dir);
         }
         return 0;
     }
@@ -1535,34 +1587,46 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
 }
 
 int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags) {
+    /* Linux MNT_FORCE(1) | MNT_DETACH(2) | MNT_EXPIRE(4) | UMOUNT_NOFOLLOW(8). */
+    if (flags & ~0x0f) return -LINUX_EINVAL;
     char dst[LINUX_PATH_MAX] = "";
     if (!dst_gva || guest_read_str(g, dst_gva, dst, sizeof(dst)) < 0) return -LINUX_EFAULT;
     int private_ns = hl_ns_in_private_mnt_ns();
 
+    char norm_key[LINUX_PATH_MAX] = "";
+    int vfs_removed = 0;
+    int was_overlay = 0;
     if (hl_vfs_mode() == HL_FS_ROOTED) {
         const char *dst_key = dst;
         hl_vfs_resolve_t rdst;
-        if (hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, 1, 0, &rdst) == 0 &&
+        int follow = (flags & 8 /* UMOUNT_NOFOLLOW */) ? 0 : 1;
+        if (hl_vfs_resolve_at(LINUX_AT_FDCWD, dst, follow, 0, &rdst) == 0 &&
             rdst.guest_abs[0] == '/') {
             dst_key = rdst.guest_abs;
         }
-        if (strcmp(dst_key, HL_VFS_OLDROOT_PREFIX) == 0 ||
+        normalize_mount_key(dst_key, norm_key, sizeof(norm_key));
+        if (strcmp(norm_key, HL_VFS_OLDROOT_PREFIX) == 0 ||
             ((flags & LINUX_MNT_DETACH) != 0 &&
-             (strcmp(dst, ".") == 0 || strcmp(dst_key, "/") == 0) &&
+             (strcmp(dst, ".") == 0 || strcmp(norm_key, "/") == 0) &&
              hl_vfs_has_oldroot())) {
             int removed = hl_vfs_detach_oldroot();
             if (private_ns) return removed > 0 ? 0 : -LINUX_EINVAL;
-        } else if (dst_key[0] == '/' && dst_key[1] != '\0') {
-            overlay_umount_sync(dst_key);
-            int rc = hl_vfs_remove_bind(dst_key, (flags & LINUX_MNT_DETACH) != 0);
-            if (private_ns) return rc;
+        } else if (norm_key[0] == '/' && norm_key[1] != '\0') {
+            was_overlay = overlay_umount_sync(norm_key);
+            int rc = hl_vfs_remove_bind(norm_key, (flags & LINUX_MNT_DETACH) != 0);
+            if (rc == 0) vfs_removed = 1;
+            if (private_ns) return (was_overlay || vfs_removed) ? 0 : rc;
+            if (was_overlay) return 0;
         }
     }
 
     /* crun retries MNT_DETACH on "." until the old root is gone. */
     if (private_ns) return -LINUX_EINVAL;
     if (!g_active) return 0;
-    int32_t rc = wc_hl_container_umount(g_vpid, dst);
+    const char *umount_target = norm_key[0] ? norm_key : dst;
+    int32_t rc = wc_hl_container_umount(g_vpid, umount_target);
+    if (rc < 0 && vfs_removed && rc == -EINVAL)
+        return 0;
     return (rc < 0) ? host_err_to_linux(rc) : 0;
 }
 
@@ -2740,12 +2804,19 @@ int hl_container_stat(const char *path, struct stat *st) {
         }
     }
     if (is_container_proc_path(norm)) {
-        uint8_t tmp[4096];
+        uint8_t tmp[8192];
         size_t out_len = 0;
         int32_t rc = wc_hl_proc_read(g_vpid, norm, tmp, sizeof(tmp), &out_len);
         if (rc < 0) {
             errno = -rc;
             return -1;
+        }
+        if (out_len > sizeof(tmp)) out_len = sizeof(tmp);
+        if (strcmp(norm, "/proc/mounts") == 0 ||
+            strcmp(norm, "/proc/self/mounts") == 0 ||
+            strcmp(norm, "/proc/self/mountinfo") == 0) {
+            int is_mi = (strcmp(norm, "/proc/self/mountinfo") == 0);
+            out_len = hl_fuse_append_mounts((char *)tmp, out_len, sizeof(tmp), is_mi);
         }
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFREG | 0444;
@@ -3327,7 +3398,36 @@ int hl_container_inotify_watch(const char *path, int *pipe_fd_out) {
     return 1;
 }
 
-/* Forward declaration for /dev/binderfs/ open alias and pidfd fdinfo. */
+static int proc_mounts_kind(const char *norm) {
+    if (!norm || strncmp(norm, "/proc/", 6) != 0) return 0;
+    const char *rest = norm + 6;
+    if (strcmp(rest, "mounts") == 0 ||
+        strcmp(rest, "self/mounts") == 0 ||
+        strcmp(rest, "thread-self/mounts") == 0)
+        return 1;
+    if (strcmp(rest, "self/mountinfo") == 0 ||
+        strcmp(rest, "thread-self/mountinfo") == 0)
+        return 2;
+    if (rest[0] >= '1' && rest[0] <= '9') {
+        const char *p = rest;
+        while (*p >= '0' && *p <= '9') p++;
+        if (strcmp(p, "/mounts") == 0) return 1;
+        if (strcmp(p, "/mountinfo") == 0) return 2;
+    }
+    return 0;
+}
+
+/* Forward declaration used by hl_container_stat below. */
+static int container_proc_read_with_fuse(const char *norm, uint8_t *buf, size_t cap, size_t *len_out) {
+    int32_t rc = wc_hl_proc_read(g_vpid, norm, buf, cap, len_out);
+    if (rc < 0) return rc;
+    if (*len_out > cap) *len_out = cap;
+    int mkind = proc_mounts_kind(norm);
+    if (mkind != 0 && *len_out < cap) {
+        *len_out = hl_fuse_append_mounts((char *)buf, *len_out, cap, mkind == 2);
+    }
+    return 0;
+}
 static int64_t binder_open_domain(uint8_t domain, int flags);
 static int64_t pidfd_try_open_fdinfo(const char *path, int linux_flags);
 
@@ -3597,7 +3697,7 @@ int64_t hl_container_open(const char *path, int linux_flags) {
     if (!wr_only && !is_opath) {
         int32_t rc = is_cg
             ? wc_hl_cgroup_read(rel, buf, sizeof(buf), &len)
-            : wc_hl_proc_read(g_vpid, norm, buf, sizeof(buf), &len);
+            : container_proc_read_with_fuse(norm, buf, sizeof(buf), &len);
         if (rc < 0) return host_err_to_linux(rc);
         if (len > sizeof(buf)) len = sizeof(buf);
     } else if (!is_cg && is_opath) {
@@ -6356,6 +6456,7 @@ static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
 #define HL_LINUX_IFF_LOOPBACK        0x0008U
 #define HL_LINUX_IFF_POINTOPOINT     0x0010U
 #define HL_LINUX_IFF_RUNNING         0x0040U
+#define HL_LINUX_IFF_NOARP           0x0080U
 #define HL_LINUX_IFF_MULTICAST       0x1000U
 
 #define HL_LINUX_ARPHRD_ETHER        1U
@@ -6401,6 +6502,8 @@ static void nl_register(hl_open_file_t *of, int protocol, int reply_fd) {
 #define HL_LINUX_IFLA_STATS64        23U
 #define HL_LINUX_IFLA_TXQLEN         13U
 #define HL_LINUX_IFLA_OPERSTATE      16U
+#define HL_LINUX_IFLA_LINKINFO       18U
+#define HL_LINUX_IFLA_INFO_KIND      1U
 #define HL_LINUX_IFLA_CARRIER        33U
 #define HL_LINUX_IF_OPER_UP          6U
 
@@ -6658,14 +6761,25 @@ out:
 }
 #endif
 
-/* Android's seeded EthernetConfigStore expects a single eth0. */
+/* Android's seeded EthernetConfigStore expects eth0, and Android netd's
+ * DummyNetwork expects dummy0 (CONFIG_DUMMY=y on Android kernels). */
 static void hl_net_android(hl_net_snapshot_t *net) {
     net->android = 1;
-    net->count = 2;
+    net->count = 3;
     hl_net_iface_t *lo = &net->ifaces[0];
     hl_net_iface_t *eth = &net->ifaces[1];
+    hl_net_iface_t *dummy = &net->ifaces[2];
     eth->stats.rx_bytes = eth->stats.tx_bytes = 4096;
     eth->stats.rx_packets = eth->stats.tx_packets = 16;
+
+    dummy->ifindex = 3;
+    snprintf(dummy->name, sizeof(dummy->name), "dummy0");
+    dummy->flags = HL_LINUX_IFF_UP | HL_LINUX_IFF_BROADCAST |
+                   HL_LINUX_IFF_NOARP | HL_LINUX_IFF_RUNNING;
+    dummy->mtu = 1500U;
+    dummy->arphrd = HL_LINUX_ARPHRD_ETHER;
+    dummy->mac[0] = 0x02U;
+    dummy->mac[5] = 0x03U;
 
     lo->ifindex = 1;
     snprintf(lo->name, sizeof(lo->name), "lo");
@@ -6950,6 +7064,65 @@ static void darwin_net_stats64(hl_net_snapshot_t *net) {
 }
 #endif
 
+#define HL_NET_MAX_DUMMIES 8
+static hl_net_iface_t g_dummy_ifaces[HL_NET_MAX_DUMMIES];
+static int g_dummy_active[HL_NET_MAX_DUMMIES];
+static int g_dummy_next_idx = 100;
+
+static void hl_net_upsert_dummy(const char *name, uint32_t flags, uint32_t mtu) {
+    if (!name || !name[0]) return;
+    pthread_mutex_lock(&g_net_lock);
+    int slot = -1;
+    for (int i = 0; i < HL_NET_MAX_DUMMIES; i++) {
+        if (g_dummy_active[i] && strcmp(g_dummy_ifaces[i].name, name) == 0) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !g_dummy_active[i]) slot = i;
+    }
+    if (slot >= 0) {
+        if (!g_dummy_active[slot]) {
+            memset(&g_dummy_ifaces[slot], 0, sizeof(g_dummy_ifaces[slot]));
+            g_dummy_active[slot] = 1;
+            g_dummy_ifaces[slot].ifindex = g_dummy_next_idx++;
+            snprintf(g_dummy_ifaces[slot].name, sizeof(g_dummy_ifaces[slot].name), "%s", name);
+            g_dummy_ifaces[slot].arphrd = HL_LINUX_ARPHRD_ETHER;
+            g_dummy_ifaces[slot].mtu = mtu ? mtu : 1500U;
+            g_dummy_ifaces[slot].flags = flags ? flags :
+                (HL_LINUX_IFF_UP | HL_LINUX_IFF_BROADCAST | HL_LINUX_IFF_NOARP | HL_LINUX_IFF_RUNNING);
+            g_dummy_ifaces[slot].mac[0] = 0x02U;
+            g_dummy_ifaces[slot].mac[5] = (uint8_t)(0x10U + (uint8_t)slot);
+        } else {
+            if (flags) g_dummy_ifaces[slot].flags = flags;
+            if (mtu) g_dummy_ifaces[slot].mtu = mtu;
+        }
+        g_net_cache_ms = 0;
+    }
+    pthread_mutex_unlock(&g_net_lock);
+}
+
+static void hl_net_remove_dummy(const char *name, int ifindex) {
+    pthread_mutex_lock(&g_net_lock);
+    for (int i = 0; i < HL_NET_MAX_DUMMIES; i++) {
+        if (!g_dummy_active[i]) continue;
+        if ((name && name[0] && strcmp(g_dummy_ifaces[i].name, name) == 0) ||
+            (ifindex > 0 && g_dummy_ifaces[i].ifindex == ifindex)) {
+            g_dummy_active[i] = 0;
+            g_net_cache_ms = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_net_lock);
+}
+
+static void hl_net_merge_dummies_locked(hl_net_snapshot_t *net) {
+    for (int i = 0; i < HL_NET_MAX_DUMMIES && net->count < HL_NET_MAX_IFACES; i++) {
+        if (!g_dummy_active[i]) continue;
+        if (hl_net_find_name(net, g_dummy_ifaces[i].name)) continue;
+        net->ifaces[net->count++] = g_dummy_ifaces[i];
+    }
+}
+
 static void hl_net_snapshot(hl_net_snapshot_t *out) {
     pthread_mutex_lock(&g_net_lock);
     int64_t now = net_now_ms();
@@ -6974,6 +7147,7 @@ static void hl_net_snapshot(hl_net_snapshot_t *out) {
                         g_net_cache.ifaces[i].gw4_be = gw;
 #endif
             }
+            hl_net_merge_dummies_locked(&g_net_cache);
             g_net_cache_ms = now;
         }
     }
@@ -7509,7 +7683,8 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
         if (!fam || fam == HL_LINUX_AF_INET) {
             for (size_t i = 0; i < net.count; i++) {
                 /* Android expects the default and connected routes before lo. */
-                const hl_net_iface_t *f = &net.ifaces[net.android && routes ? 1 - i : i];
+                size_t idx = (net.android && routes && i < 2) ? (1 - i) : i;
+                const hl_net_iface_t *f = &net.ifaces[idx];
                 if (routes && f->gw4_be)
                     nl_emit_newroute(&batch, req, dst_pid, f, HL_LINUX_AF_INET, 0, NULL, NULL);
                 for (unsigned j = 0; j < f->n4; j++) {
@@ -7558,6 +7733,58 @@ static void nl_respond_route(int reply_fd, uint32_t dst_pid,
         req->nlmsg_type == HL_LINUX_RTM_NEWADDR || req->nlmsg_type == HL_LINUX_RTM_DELADDR ||
         req->nlmsg_type == HL_LINUX_RTM_NEWROUTE || req->nlmsg_type == HL_LINUX_RTM_DELROUTE ||
         req->nlmsg_type == HL_LINUX_RTM_NEWRULE || req->nlmsg_type == HL_LINUX_RTM_DELRULE) {
+        if ((req->nlmsg_type == HL_LINUX_RTM_NEWLINK || req->nlmsg_type == HL_LINUX_RTM_DELLINK) &&
+            have >= sizeof(linux_nlmsghdr_t) + sizeof(linux_ifinfomsg_t)) {
+            linux_ifinfomsg_t ifi_req;
+            memcpy(&ifi_req, req_bytes + sizeof(linux_nlmsghdr_t), sizeof(ifi_req));
+            char ifname[16] = "";
+            char kind[16] = "";
+            uint32_t req_mtu = 0;
+            size_t off = sizeof(linux_nlmsghdr_t) + sizeof(linux_ifinfomsg_t);
+            while (off + sizeof(linux_nlattr_t) <= have) {
+                linux_nlattr_t a;
+                memcpy(&a, req_bytes + off, sizeof(a));
+                if (a.nla_len < sizeof(linux_nlattr_t) || off + a.nla_len > have) break;
+                uint16_t atype = (uint16_t)(a.nla_type & 0x3fffU);
+                const uint8_t *aval = req_bytes + off + sizeof(a);
+                size_t alen = a.nla_len - sizeof(a);
+                if (atype == HL_LINUX_IFLA_IFNAME && alen > 0) {
+                    size_t sl = alen < sizeof(ifname) ? alen : sizeof(ifname) - 1U;
+                    memcpy(ifname, aval, sl);
+                    ifname[sl] = '\0';
+                } else if (atype == HL_LINUX_IFLA_MTU && alen >= 4) {
+                    memcpy(&req_mtu, aval, 4);
+                } else if (atype == HL_LINUX_IFLA_LINKINFO) {
+                    size_t noff = 0;
+                    while (noff + sizeof(linux_nlattr_t) <= alen) {
+                        linux_nlattr_t na;
+                        memcpy(&na, aval + noff, sizeof(na));
+                        if (na.nla_len < sizeof(linux_nlattr_t) || noff + na.nla_len > alen) break;
+                        if ((na.nla_type & 0x3fffU) == HL_LINUX_IFLA_INFO_KIND && na.nla_len > sizeof(na)) {
+                            size_t kl = na.nla_len - sizeof(na);
+                            if (kl >= sizeof(kind)) kl = sizeof(kind) - 1U;
+                            memcpy(kind, aval + noff + sizeof(na), kl);
+                            kind[kl] = '\0';
+                        }
+                        size_t nstep = ((size_t)na.nla_len + 3U) & ~3U;
+                        if (nstep == 0U) break;
+                        noff += nstep;
+                    }
+                }
+                size_t step = ((size_t)a.nla_len + 3U) & ~3U;
+                if (step == 0U) break;
+                off += step;
+            }
+            if (req->nlmsg_type == HL_LINUX_RTM_NEWLINK &&
+                strcmp(kind, "dummy") == 0 && ifname[0] != '\0') {
+                uint32_t dflags = ifi_req.ifi_flags ?
+                    (ifi_req.ifi_flags | HL_LINUX_IFF_NOARP | HL_LINUX_IFF_BROADCAST) :
+                    (HL_LINUX_IFF_UP | HL_LINUX_IFF_BROADCAST | HL_LINUX_IFF_NOARP | HL_LINUX_IFF_RUNNING);
+                hl_net_upsert_dummy(ifname, dflags, req_mtu);
+            } else if (req->nlmsg_type == HL_LINUX_RTM_DELLINK) {
+                hl_net_remove_dummy(ifname, ifi_req.ifi_index);
+            }
+        }
         nl_route_build_mcast(&net, req, req_bytes, have, mcast_out);
         if ((req->nlmsg_flags & HL_LINUX_NLM_F_ACK) != 0) {
             nl_emit_error(&batch, req, dst_pid, 0);

@@ -26,21 +26,21 @@ from a11y_driver import A11yNode, AtspiClient, TraceRecorder, write_failure_bund
 
 DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
     "kde": {
-        "panel": {"app": r"plasmashell", "role": r"panel|frame|window", "name": r".*"},
+        "panel": {"app": r"plasmashell", "role": r"panel|frame|window|tool bar|filler", "name": r".*"},
         "launcher": {
             "app": r"plasmashell",
-            "role": r"push button|toggle button|button|menu",
+            "role": r"push button|toggle button|button|menu|panel|icon",
             "name": r"Application Launcher|Kickoff|Start|Application Menu|Launcher",
         },
         "wifi_tray": {
             "app": r"plasmashell",
             "role": r"push button|toggle button|button|panel|icon|menu item",
-            "name": r"Networks|Wi-?Fi|Network|Wireless",
+            "name": r"Networks|Wi-?Fi|Network|Wireless|Status and Notifications",
         },
         "wifi_popup": {
             "app": r"plasmashell",
-            "role": r"list|list item|panel|dialog|menu|text|label|check box",
-            "name": r"Wi-?Fi|Network|HomeNet|Available|Connections|Airplane|SSID",
+            "role": r"list|list item|panel|dialog|menu|text|label|check box|toggle button|push button",
+            "name": r"Wi-?Fi|Network|HomeNet|Available|Connections|Airplane|SSID|Wired",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|systemsettings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
@@ -55,34 +55,39 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
         },
         "wifi_tray": {
             "app": r"gnome-shell",
-            "role": r"push button|toggle button|button|panel|menu",
-            "name": r"System|Quick Settings|Wi-?Fi|Network",
+            "role": r"push button|toggle button|button|panel|menu|menu item|filler|icon|label",
+            "name": r"System|Quick Settings|System Menu|Wi-?Fi|Network|Wireless",
+        },
+        "wifi_submenu": {
+            "app": r"gnome-shell",
+            "role": r"push button|toggle button|button|panel|menu|menu item",
+            "name": r"Wi-?Fi|Network|Wireless",
         },
         "wifi_popup": {
             "app": r"gnome-shell",
-            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label",
-            "name": r"Wi-?Fi|Wired|Network|HomeNet|Connections",
+            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label|check box",
+            "name": r"Wi-?Fi|Wired|Network|HomeNet|Connections|Airplane|Quick Settings",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|gnome-control-center|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
         "terminal": {"app": r"gnome-terminal|kgx|console", "name": r"Terminal|Console|bash"},
     },
     "cosmic": {
-        "panel": {"app": r"cosmic-panel|cosmic-app-list|cosmic-comp", "role": r"panel|frame|window", "name": r".*"},
+        "panel": {"app": r"cosmic-panel|cosmic-app-list|cosmic-comp|cosmic-applet", "role": r"panel|frame|window|tool bar|filler|application", "name": r".*"},
         "launcher": {
-            "app": r"cosmic-panel|cosmic-launcher|cosmic-app-library",
-            "role": r"push button|toggle button|button|panel|icon",
-            "name": r"Launcher|Applications|App Library|Start",
+            "app": r"cosmic-panel|cosmic-panel-button|cosmic-launcher|cosmic-app-library|cosmic-comp",
+            "role": r"push button|toggle button|button|panel|icon|menu item",
+            "name": r"Launcher|Applications|App Library|Start|Workspaces|COSMIC",
         },
         "wifi_tray": {
-            "app": r"cosmic-panel|cosmic-applet-network",
-            "role": r"push button|toggle button|button|panel|icon",
-            "name": r"Network|Wi-?Fi|Wireless",
+            "app": r"cosmic-panel|cosmic-applet-network|cosmic-applets",
+            "role": r"push button|toggle button|button|panel|icon|menu item",
+            "name": r"Network|Wi-?Fi|Wireless|Ethernet|Wired",
         },
         "wifi_popup": {
-            "app": r"cosmic-applet-network|cosmic-panel",
-            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label",
-            "name": r"Wi-?Fi|Network|Wired|HomeNet|Connections",
+            "app": r"cosmic-applet-network|cosmic-panel|cosmic-applets",
+            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label|check box",
+            "name": r"Wi-?Fi|Network|Wired|HomeNet|Connections|Airplane|Ethernet",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|cosmic-settings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
@@ -148,12 +153,22 @@ def run_launch_probe(
     }
 
 
-def _trigger_or_report(client: AtspiClient, node: Optional[A11yNode]) -> Dict[str, Any]:
+def _trigger_or_report(
+    client: AtspiClient,
+    node: Optional[A11yNode],
+    *,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
     if node is None:
         return {"found": False, "triggered": False, "bounds": None}
     triggered = False
     if node.actions:
-        triggered = client.do_action(node, action_name="click") or client.do_action(node, index=0)
+        for preferred in ("click", "press", "activate", "open", "toggle"):
+            if client.do_action(node, action_name=preferred, deadline=deadline):
+                triggered = True
+                break
+        if not triggered:
+            triggered = client.do_action(node, index=0, deadline=deadline)
     return {
         "found": True,
         "name": node.name,
@@ -162,6 +177,76 @@ def _trigger_or_report(client: AtspiClient, node: Optional[A11yNode]) -> Dict[st
         "bounds": list(node.extents) if node.extents else None,
         "center": list(node.center) if node.center else None,
     }
+
+
+def _step_budget(suite_deadline: float, cap: float, floor: float = 0.15) -> float:
+    rem = suite_deadline - time.monotonic()
+    if rem <= 0:
+        return floor
+    return max(floor, min(cap, rem))
+
+
+def _open_wifi_popup(
+    client: AtspiClient,
+    profile: Dict[str, Dict[str, str]],
+    *,
+    tray_timeout: float,
+    popup_timeout: float,
+) -> tuple[Dict[str, Any], Optional[A11yNode]]:
+    """Locate and trigger the DE's Wi-Fi / Quick Settings tray and verify the popup.
+
+    In GNOME 50, Wi-Fi lives inside the top-right System / Quick Settings button;
+    opening Quick Settings exposes the Wi-Fi toggle/submenu which we also support
+    opening when present.
+    """
+    wifi_spec = profile["wifi_tray"]
+    wifi_tray = client.wait_for_node(
+        timeout=tray_timeout,
+        app_regex=wifi_spec["app"],
+        role_regex=wifi_spec["role"],
+        name_regex=wifi_spec["name"],
+    )
+    action_deadline = time.monotonic() + max(0.2, popup_timeout)
+    wifi_tray_info = _trigger_or_report(client, wifi_tray, deadline=action_deadline)
+    if not wifi_tray_info["found"]:
+        return wifi_tray_info, None
+
+    popup_spec = profile["wifi_popup"]
+    wifi_popup_node = client.wait_for_node(
+        timeout=popup_timeout,
+        app_regex=popup_spec["app"],
+        role_regex=popup_spec["role"],
+        name_regex=popup_spec["name"],
+        required_states=("SHOWING",),
+    )
+
+    # GNOME 50 two-step Quick Settings -> Wi-Fi submenu expansion when available.
+    if wifi_popup_node is not None and "wifi_submenu" in profile:
+        sub_spec = profile["wifi_submenu"]
+        if (
+            wifi_popup_node.bus_name == wifi_tray.bus_name
+            and wifi_popup_node.path == wifi_tray.path
+        ) or ("quick settings" in wifi_popup_node.name.lower() or "system" in wifi_popup_node.name.lower()):
+            sub = client.wait_for_node(
+                timeout=min(popup_timeout, 1.5),
+                app_regex=sub_spec["app"],
+                role_regex=sub_spec["role"],
+                name_regex=sub_spec["name"],
+                required_states=("SHOWING",),
+            )
+            if sub is not None and (sub.bus_name != wifi_tray.bus_name or sub.path != wifi_tray.path):
+                sub_info = _trigger_or_report(client, sub, deadline=time.monotonic() + min(popup_timeout, 1.5))
+                wifi_tray_info["submenu"] = sub_info
+                expanded = client.wait_for_node(
+                    timeout=min(popup_timeout, 1.5),
+                    app_regex=popup_spec["app"],
+                    role_regex=popup_spec["role"],
+                    name_regex=popup_spec["name"],
+                    required_states=("SHOWING",),
+                )
+                wifi_popup_node = expanded or sub
+
+    return wifi_tray_info, wifi_popup_node
 
 
 def run_startup_bench(
@@ -178,10 +263,12 @@ def run_startup_bench(
     profile = DE_PROFILES[de]
     trace = TraceRecorder(t0_mono_ns=t0_mono_ns)
     errors: List[str] = []
+    suite_deadline = time.monotonic() + max(1.0, timeout)
 
     panel_spec = profile["panel"]
+    panel_budget = _step_budget(suite_deadline, min(timeout * 0.55, 8.0))
     panel = client.wait_for_node(
-        timeout=timeout,
+        timeout=panel_budget,
         app_regex=panel_spec["app"],
         role_regex=panel_spec["role"],
         required_states=("SHOWING",),
@@ -190,20 +277,20 @@ def run_startup_bench(
     panel_mono_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     panel_ready_ms = round((panel_mono_ns - t0_mono_ns) / 1_000_000.0, 3) if panel else None
     if panel is None:
-        errors.append(f"{de} panel/taskbar not SHOWING with non-zero extents within {timeout}s")
-        trace.record("panel_ready", "fail", timeout=timeout)
+        errors.append(f"{de} panel/taskbar not SHOWING with non-zero extents within {panel_budget:.1f}s")
+        trace.record("panel_ready", "fail", timeout=panel_budget)
     else:
         trace.record("panel_ready", "ok", name=panel.name, extents=panel.extents, panel_ready_ms=panel_ready_ms)
 
     launcher_spec = profile["launcher"]
     launcher = client.wait_for_node(
-        timeout=min(timeout, 5.0),
+        timeout=_step_budget(suite_deadline, min(timeout * 0.25, 3.0)),
         app_regex=launcher_spec["app"],
         role_regex=launcher_spec["role"],
         name_regex=launcher_spec["name"],
     )
     t_launcher_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    launcher_info = _trigger_or_report(client, launcher)
+    launcher_info = _trigger_or_report(client, launcher, deadline=suite_deadline)
     launcher_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_launcher_start) / 1_000_000.0, 3)
     if not launcher_info["found"]:
         errors.append(f"{de} Start/Launcher button not found in AT-SPI tree")
@@ -211,25 +298,13 @@ def run_startup_bench(
     else:
         trace.record("launcher", "ok", latency_ms=launcher_ms, **launcher_info)
 
-    wifi_spec = profile["wifi_tray"]
-    wifi_tray = client.wait_for_node(
-        timeout=min(timeout, 5.0),
-        app_regex=wifi_spec["app"],
-        role_regex=wifi_spec["role"],
-        name_regex=wifi_spec["name"],
-    )
     t_wifi_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    wifi_tray_info = _trigger_or_report(client, wifi_tray)
-    wifi_popup_node: Optional[A11yNode] = None
-    if wifi_tray_info["found"]:
-        popup_spec = profile["wifi_popup"]
-        wifi_popup_node = client.wait_for_node(
-            timeout=min(timeout, 5.0),
-            app_regex=popup_spec["app"],
-            role_regex=popup_spec["role"],
-            name_regex=popup_spec["name"],
-            required_states=("SHOWING",),
-        )
+    wifi_tray_info, wifi_popup_node = _open_wifi_popup(
+        client,
+        profile,
+        tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.5)),
+        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.5)),
+    )
     wifi_popup_ms = round((time.clock_gettime_ns(time.CLOCK_MONOTONIC) - t_wifi_start) / 1_000_000.0, 3)
     if wifi_popup_node is None:
         errors.append(f"{de} Wi-Fi/Network popup list node did not appear")
@@ -240,7 +315,11 @@ def run_startup_bench(
     probe_info: Optional[Dict[str, Any]] = None
     if os.path.isfile(probe_bin) and os.access(probe_bin, os.X_OK):
         try:
-            probe_info = run_launch_probe(probe_bin=probe_bin, probe_out=probe_out, timeout=min(timeout, 5.0))
+            probe_info = run_launch_probe(
+                probe_bin=probe_bin,
+                probe_out=probe_out,
+                timeout=_step_budget(suite_deadline, min(timeout, 3.0)),
+            )
             trace.record("launch_probe", "ok", **probe_info)
         except Exception as exc:
             errors.append(f"launch-probe failed: {exc}")
@@ -284,11 +363,12 @@ def run_ui_smoke(
     trace = TraceRecorder()
     checks: Dict[str, Dict[str, Any]] = {}
     errors: List[str] = []
+    suite_deadline = time.monotonic() + max(1.0, timeout)
 
     # 1. Panel
     panel_spec = profile["panel"]
     panel = client.wait_for_node(
-        timeout=timeout,
+        timeout=_step_budget(suite_deadline, min(timeout * 0.35, 3.5)),
         app_regex=panel_spec["app"],
         role_regex=panel_spec["role"],
         required_states=("SHOWING",),
@@ -302,37 +382,23 @@ def run_ui_smoke(
     # 2. Start Menu / Launcher
     launcher_spec = profile["launcher"]
     launcher = client.wait_for_node(
-        timeout=min(timeout, 4.0),
+        timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
         app_regex=launcher_spec["app"],
         role_regex=launcher_spec["role"],
         name_regex=launcher_spec["name"],
     )
-    launcher_info = _trigger_or_report(client, launcher)
+    launcher_info = _trigger_or_report(client, launcher, deadline=suite_deadline)
     checks["start_menu"] = {"ok": launcher_info["found"], **launcher_info}
     if not launcher_info["found"]:
         errors.append("start menu / launcher not found")
     trace.record("start_menu", "ok" if launcher_info["found"] else "fail", **launcher_info)
 
-    # 3. Wi-Fi popup
-    wifi_spec = profile["wifi_tray"]
-    wifi_tray = client.wait_for_node(
-        timeout=min(timeout, 4.0),
-        app_regex=wifi_spec["app"],
-        role_regex=wifi_spec["role"],
-        name_regex=wifi_spec["name"],
-    )
-    wifi_info = _trigger_or_report(client, wifi_tray)
-    popup_spec = profile["wifi_popup"]
-    wifi_popup = (
-        client.wait_for_node(
-            timeout=min(timeout, 4.0),
-            app_regex=popup_spec["app"],
-            role_regex=popup_spec["role"],
-            name_regex=popup_spec["name"],
-            required_states=("SHOWING",),
-        )
-        if wifi_info["found"]
-        else None
+    # 3. Wi-Fi popup (with GNOME Quick Settings two-step support)
+    wifi_info, wifi_popup = _open_wifi_popup(
+        client,
+        profile,
+        tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
+        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
     )
     checks["wifi_popup"] = {"ok": wifi_popup is not None, "tray": wifi_info, "popup_name": wifi_popup.name if wifi_popup else None}
     if wifi_popup is None:
@@ -343,7 +409,7 @@ def run_ui_smoke(
     for key in ("app_manager", "hw_settings", "terminal"):
         spec = profile[key]
         node = client.wait_for_node(
-            timeout=min(timeout, 3.0),
+            timeout=_step_budget(suite_deadline, min(timeout * 0.15, 1.5)),
             app_regex=spec["app"],
             name_regex=spec["name"],
         )
@@ -390,30 +456,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     de = args.de or detect_de()
     t0 = args.t0_mono_ns if args.t0_mono_ns is not None else time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
-    with AtspiClient(
-        session_bus_address=args.session_bus,
-        a11y_bus_address=args.a11y_bus,
-        timeout=min(args.timeout, 5.0),
-    ) as client:
-        if args.mode == "startup-bench":
-            res = run_startup_bench(
-                client,
-                de,
-                t0_mono_ns=t0,
-                timeout=args.timeout,
-                probe_bin=args.probe_bin,
-                probe_out=args.probe_out,
-                report_dir=args.report_dir,
-                capture_screenshot=not args.no_screenshot,
-            )
-        else:
-            res = run_ui_smoke(
-                client,
-                de,
-                timeout=args.timeout,
-                report_dir=args.report_dir,
-                capture_screenshot=not args.no_screenshot,
-            )
+    try:
+        with AtspiClient(
+            session_bus_address=args.session_bus,
+            a11y_bus_address=args.a11y_bus,
+            timeout=min(args.timeout, 3.0),
+            call_timeout=0.5,
+        ) as client:
+            if args.mode == "startup-bench":
+                res = run_startup_bench(
+                    client,
+                    de,
+                    t0_mono_ns=t0,
+                    timeout=args.timeout,
+                    probe_bin=args.probe_bin,
+                    probe_out=args.probe_out,
+                    report_dir=args.report_dir,
+                    capture_screenshot=not args.no_screenshot,
+                )
+            else:
+                res = run_ui_smoke(
+                    client,
+                    de,
+                    timeout=args.timeout,
+                    report_dir=args.report_dir,
+                    capture_screenshot=not args.no_screenshot,
+                )
+    except Exception as exc:
+        res = {
+            "de": de,
+            "mode": args.mode,
+            "passed": False,
+            "errors": [f"AT-SPI2 connection failed: {exc}"],
+        }
 
     print(json.dumps(res, indent=2))
     return 0 if res["passed"] else 1

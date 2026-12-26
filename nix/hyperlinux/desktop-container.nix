@@ -1915,7 +1915,10 @@ let
     DefaultEnvironment="QT_WAYLAND_RECONNECT=1"
     DefaultEnvironment="QT_QPA_PLATFORMTHEME=kde"
     DefaultEnvironment="QT_ACCESSIBILITY=1"
+    DefaultEnvironment="QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"
+    DefaultEnvironment="ACCESSIBILITY_ENABLED=1"
     DefaultEnvironment="GTK_A11Y=atspi"
+    DefaultEnvironment="SV_DRM_NODE=/dev/dri/renderD128"
     DefaultEnvironment="QT_PLUGIN_PATH=$PLASMA_PLUGIN_PATHS"
     DefaultEnvironment="QML_IMPORT_PATH=$PLASMA_QML_PATHS"
     DefaultEnvironment="QML2_IMPORT_PATH=$PLASMA_QML_PATHS"
@@ -2052,6 +2055,9 @@ let
     fi
     if [ -e "$out/usr/lib/systemd/user/pipewire.service" ]; then
       ln -sf /usr/lib/systemd/user/pipewire.service "$out/etc/systemd/user/default.target.wants/pipewire.service"
+    fi
+    if [ -e "$out/usr/lib/systemd/user/at-spi-dbus-bus.service" ]; then
+      ln -sf /usr/lib/systemd/user/at-spi-dbus-bus.service "$out/etc/systemd/user/default.target.wants/at-spi-dbus-bus.service"
     fi
 
     # Skip container PipeWire when host native macOS PipeWire
@@ -3327,6 +3333,10 @@ let
         "KDE_FULL_SESSION=true"
         "KDE_SESSION_VERSION=6"
         "KDE_SESSION_UID=$uid"
+        "QT_ACCESSIBILITY=1"
+        "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"
+        "ACCESSIBILITY_ENABLED=1"
+        "GTK_A11Y=atspi"
       )
       if [[ -n "''${XDG_SESSION_ID:-}" ]]; then
         set_env_args+=(
@@ -3345,6 +3355,14 @@ let
           done
           ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
+          # Activate AT-SPI2 bus and enable org.a11y.Status before plasmashell
+          # starts so Qt6/Plasma exports its accessibility tree immediately.
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
         ' -- "''${set_env_args[@]}" || true
 
       # Background macOS window proxy bridge attaches once KWin exposes wayland-0,

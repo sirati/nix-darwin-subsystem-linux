@@ -10,16 +10,17 @@
 //! 4. Performing any `KvmVm` destruction asynchronously on a dedicated `VmReaper`
 //!    background thread, and draining all workers + reaper cleanly on shutdown.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hypercage_abi::ratchet::NoopPrivilegeRatchet;
+use hypercage_fuse::FuseBroker;
 use hypercage_kernel::{MountSpec, StdioMode};
 
 use crate::{SandboxConfig, SandboxError, WarmVm};
@@ -489,6 +490,7 @@ impl WorkerQueue {
 pub struct HyperCageDaemon {
     socket_path: PathBuf,
     pool: Arc<WarmVmPool>,
+    fuse_broker: Arc<FuseBroker>,
     shutdown: Arc<AtomicBool>,
     worker_queue: Arc<WorkerQueue>,
     workers: Vec<JoinHandle<()>>,
@@ -498,11 +500,12 @@ pub struct HyperCageDaemon {
 impl HyperCageDaemon {
     /// Start a background `hypercaged` daemon listening on `config.socket_path`
     /// with a pre-warmed `WarmVmPool`, pre-spawned concurrent worker threads
-    /// (zero per-request `pthread_create` latency), and async `VmReaper`.
+    /// (zero per-request `pthread_create` latency), shared `FuseBroker`, and async `VmReaper`.
     pub fn start(config: DaemonConfig) -> Result<Self, SandboxError> {
         let _ = std::fs::remove_file(&config.socket_path);
         let listener = UnixListener::bind(&config.socket_path)?;
         let pool = Arc::new(WarmVmPool::new(config.pool_size, config.default_ram_size)?);
+        let fuse_broker = Arc::new(FuseBroker::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_queue = Arc::new(WorkerQueue::new());
 
@@ -511,11 +514,12 @@ impl HyperCageDaemon {
         for idx in 0..worker_count {
             let q = Arc::clone(&worker_queue);
             let p = Arc::clone(&pool);
+            let fb = Arc::clone(&fuse_broker);
             let handle = thread::Builder::new()
                 .name(format!("hypercaged-w{idx}"))
                 .spawn(move || {
                     while let Some(stream) = q.pop() {
-                        handle_client_connection(stream, &p);
+                        handle_client_connection(stream, &p, &fb);
                     }
                 })?;
             workers.push(handle);
@@ -550,6 +554,7 @@ impl HyperCageDaemon {
         Ok(Self {
             socket_path: config.socket_path,
             pool,
+            fuse_broker,
             shutdown,
             worker_queue,
             workers,
@@ -562,16 +567,18 @@ impl HyperCageDaemon {
         let _ = std::fs::remove_file(&config.socket_path);
         let listener = UnixListener::bind(&config.socket_path)?;
         let pool = Arc::new(WarmVmPool::new(config.pool_size, config.default_ram_size)?);
+        let fuse_broker = Arc::new(FuseBroker::new());
         let worker_queue = Arc::new(WorkerQueue::new());
         let worker_count = (config.pool_size.max(1) * 2).clamp(4, 16);
         for idx in 0..worker_count {
             let q = Arc::clone(&worker_queue);
             let p = Arc::clone(&pool);
+            let fb = Arc::clone(&fuse_broker);
             let _ = thread::Builder::new()
                 .name(format!("hypercaged-w{idx}"))
                 .spawn(move || {
                     while let Some(stream) = q.pop() {
-                        handle_client_connection(stream, &p);
+                        handle_client_connection(stream, &p, &fb);
                     }
                 });
         }
@@ -602,6 +609,11 @@ impl HyperCageDaemon {
 
     pub fn pool_capacity(&self) -> usize {
         self.pool.capacity()
+    }
+
+    /// Shared cross-process FUSE 7.48 mount broker for guests dispatched by this daemon.
+    pub fn fuse_broker(&self) -> Arc<FuseBroker> {
+        Arc::clone(&self.fuse_broker)
     }
 }
 
@@ -642,7 +654,29 @@ impl DaemonClient {
     }
 }
 
-fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
+fn read_cached_elf(path: &Path) -> io::Result<Arc<[u8]>> {
+    if path.starts_with("/nix/store/") {
+        static ELF_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, Arc<[u8]>>>> = OnceLock::new();
+        let cache = ELF_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(hit) = cache.lock().unwrap().get(path) {
+            return Ok(Arc::clone(hit));
+        }
+        let bytes: Arc<[u8]> = std::fs::read(path)?.into();
+        let mut guard = cache.lock().unwrap();
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), Arc::clone(&bytes));
+        return Ok(bytes);
+    }
+    Ok(std::fs::read(path)?.into())
+}
+
+fn handle_client_connection(
+    mut stream: UnixStream,
+    pool: &Arc<WarmVmPool>,
+    fuse_broker: &Arc<FuseBroker>,
+) {
     let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
 
@@ -658,10 +692,10 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
     };
 
     let t_total = Instant::now();
-    let elf_bytes = if !req.elf_bytes.is_empty() {
-        req.elf_bytes
+    let elf_bytes: Arc<[u8]> = if !req.elf_bytes.is_empty() {
+        req.elf_bytes.into()
     } else if let Some(ref path) = req.elf_path {
-        match std::fs::read(path) {
+        match read_cached_elf(path) {
             Ok(b) => b,
             Err(e) => {
                 let _ = write_frame(
@@ -698,6 +732,7 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
     cfg.stdio = StdioMode::Capture;
     cfg.exe_path = Some(req.exe_path);
     cfg.timeout = req.timeout;
+    cfg.fuse_broker = Some(Arc::clone(fuse_broker));
 
     let mut leased_vm = match pool.acquire_lease(cfg.ram_size) {
         Ok(v) => v,
@@ -708,25 +743,26 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
     };
 
     // Execute directly on the warm VM. If outer host seccomp/Landlock was requested,
-    // run on an isolated worker thread so irrevocable Linux per-thread LSM/seccomp
-    // filters never confine the daemon's own accept/pool threads.
+    // run on an isolated thread-scoped worker so irrevocable Linux LSM/seccomp filters
+    // (without TSYNC) never confine the daemon's own accept/pool threads.
     let run_result = if cfg.seccomp_vmm || cfg.apply_initial_host_landlock {
         let argv = req.argv;
         let envp = req.envp;
         let cfg_clone = cfg.clone();
+        let elf_arc = Arc::clone(&elf_bytes);
         let mut moved_vm = leased_vm.take_vm();
         let (tx, rx) = mpsc::channel();
         let spawn_res = thread::Builder::new()
             .name("hypercaged-confined-exec".to_string())
             .spawn(move || {
-                let mut ratchet = hypercage_host_security::HostPrivilegeRatchet::new();
+                let mut ratchet = hypercage_host_security::HostPrivilegeRatchet::new_thread_scoped();
                 if cfg_clone.seccomp_vmm {
                     if let Err(e) = ratchet.harden_vmm_baseline() {
                         let _ = tx.send((moved_vm, Err(SandboxError::HostSecurity(e))));
                         return;
                     }
                 }
-                let r = moved_vm.run_elf(&elf_bytes, &argv, &envp, &cfg_clone, ratchet);
+                let r = moved_vm.run_elf(&elf_arc, &argv, &envp, &cfg_clone, ratchet);
                 let _ = tx.send((moved_vm, r));
             });
         match spawn_res {
@@ -790,11 +826,11 @@ fn handle_client_connection(mut stream: UnixStream, pool: &Arc<WarmVmPool>) {
 // ============================================================================
 
 fn write_frame(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
-    let mut hdr = [0u8; 8];
-    hdr[0..4].copy_from_slice(&FRAME_MAGIC);
-    hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    w.write_all(&hdr)?;
-    w.write_all(payload)
+    let mut buf = Vec::with_capacity(8 + payload.len());
+    buf.extend_from_slice(&FRAME_MAGIC);
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    w.write_all(&buf)
 }
 
 fn read_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {

@@ -10,7 +10,7 @@ use hypercage_abi::syscall::{
     AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP, AT_NULL,
     AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID,
 };
-use hypercage_abi::vdso::build_vdso_image;
+use hypercage_abi::vdso::vdso_image;
 
 const PAGE_SIZE: u64 = 4096;
 const DEFAULT_PIE_BASE: u64 = 0x0040_0000;
@@ -140,7 +140,7 @@ fn map_elf_segments<M: GuestMemory>(
             user: true,
         };
 
-        // Map pages individually when overlapping a boundary page so existing bytes are preserved.
+        // Map contiguous non-overlapping pages in bulk; handle shared boundary pages individually.
         let mut cur = map_start;
         while cur < map_end {
             if let Some(&prev) = page_perms.get(&cur) {
@@ -155,25 +155,38 @@ fn map_elf_segments<M: GuestMemory>(
                 }
                 mem.map_pages(cur, PAGE_SIZE, PagePerms::USER_RW)?;
                 page_perms.insert(cur, merged);
+                cur += PAGE_SIZE;
             } else {
-                mem.map_pages(cur, PAGE_SIZE, PagePerms::USER_RW)?;
-                mem.zero_bytes(cur, PAGE_SIZE as usize)?;
-                page_perms.insert(cur, seg_perms);
+                let batch_start = cur;
+                while cur < map_end && !page_perms.contains_key(&cur) {
+                    page_perms.insert(cur, seg_perms);
+                    cur += PAGE_SIZE;
+                }
+                let batch_len = cur - batch_start;
+                mem.map_pages(batch_start, batch_len, PagePerms::USER_RW)?;
+                mem.zero_bytes(batch_start, batch_len as usize)?;
             }
-            cur += PAGE_SIZE;
         }
 
         let file_start = seg.p_offset as usize;
         let file_end = file_start + seg.p_filesz as usize;
         mem.write_bytes(vaddr, &image[file_start..file_end])?;
 
-        // Lock down every page of this segment to its final W^X permissions.
+        // Lock down contiguous runs of pages with identical final W^X permissions in bulk.
         let mut p = map_start;
         while p < map_end {
             if let Some(&final_p) = page_perms.get(&p) {
-                mem.map_pages(p, PAGE_SIZE, final_p)?;
+                let run_start = p;
+                p += PAGE_SIZE;
+                while p < map_end && page_perms.get(&p) == Some(&final_p) {
+                    p += PAGE_SIZE;
+                }
+                if final_p != PagePerms::USER_RW {
+                    mem.map_pages(run_start, p - run_start, final_p)?;
+                }
+            } else {
+                p += PAGE_SIZE;
             }
-            p += PAGE_SIZE;
         }
 
         if phdr_vaddr == 0
@@ -337,7 +350,7 @@ where
         label: "[vvar]".to_string(),
     });
 
-    let vdso = build_vdso_image();
+    let vdso = vdso_image();
     let vdso_rt_sigreturn_addr = vdso_addr + vdso.rt_sigreturn_off;
     mem.map_pages(vdso_addr, PAGE_SIZE, PagePerms::USER_RW)?;
     mem.write_bytes(vdso_addr, &vdso.bytes)?;

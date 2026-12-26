@@ -177,7 +177,63 @@ impl PageTableManager {
             (pa & PTE_ADDR_MASK) | flags
         };
 
-        write_entry(ram, pt_gpa, pt_idx, pte)
+        let prev = read_entry(ram, pt_gpa, pt_idx)?;
+        write_entry(ram, pt_gpa, pt_idx, pte)?;
+        let _ = prev;
+        Ok(())
+    }
+
+    /// Map a single 4 KiB page and report whether a previously-present PTE changed
+    /// (requiring a hardware TLB shootdown). Newly mapped pages from non-present PTEs
+    /// never require TLB invalidation on x86_64.
+    pub fn map_page_check_tlb(
+        &mut self,
+        ram: &mut [u8],
+        va: u64,
+        pa: u64,
+        perms: PagePerms,
+    ) -> Result<bool, MemoryError> {
+        if (va & 0xFFF) != 0 || (pa & 0xFFF) != 0 {
+            return Err(MemoryError::Unaligned { addr: va });
+        }
+        if perms.write && perms.exec {
+            return Err(MemoryError::WxViolation);
+        }
+
+        let pml4_idx = ((va >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((va >> 30) & 0x1FF) as usize;
+        let pd_idx = ((va >> 21) & 0x1FF) as usize;
+        let pt_idx = ((va >> 12) & 0x1FF) as usize;
+
+        let pml4_user = if perms.user { PTE_USER } else { 0 };
+        let pdpt_user = if perms.user { PTE_USER } else { 0 };
+        let pd_user = if perms.user { PTE_USER } else { 0 };
+
+        let pdpt_gpa = self.ensure_next_table(ram, self.pml4_gpa, pml4_idx, pml4_user)?;
+        let pd_gpa = self.ensure_next_table(ram, pdpt_gpa, pdpt_idx, pdpt_user)?;
+        let pt_gpa = self.ensure_next_table(ram, pd_gpa, pd_idx, pd_user)?;
+
+        let pte = if !perms.read && !perms.write && !perms.exec {
+            0u64
+        } else {
+            let mut flags = PTE_PRESENT;
+            if perms.write {
+                flags |= PTE_WRITABLE;
+            }
+            if perms.user {
+                flags |= PTE_USER;
+            }
+            if !perms.exec {
+                flags |= PTE_NX;
+            }
+            (pa & PTE_ADDR_MASK) | flags
+        };
+
+        let prev = read_entry(ram, pt_gpa, pt_idx)?;
+        if prev != pte {
+            write_entry(ram, pt_gpa, pt_idx, pte)?;
+        }
+        Ok((prev & PTE_PRESENT) != 0 && prev != pte)
     }
 
     /// Unmap a single 4 KiB virtual page.

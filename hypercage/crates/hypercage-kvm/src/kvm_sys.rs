@@ -168,6 +168,7 @@ pub struct KvmCpuidEntry2 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct KvmCpuid2Fixed<const N: usize> {
     pub nent: u32,
     pub padding: u32,
@@ -276,12 +277,53 @@ const _: () = {
 };
 
 pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLERR: i16 = 0x0008;
 pub const WNOHANG: i32 = 1;
 pub const F_DUPFD_CLOEXEC: i32 = 1030;
 pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
+
+pub const SYS_FUTEX: i64 = 202;
+pub const SYS_MEMFD_CREATE: i64 = 319;
+pub const MFD_CLOEXEC: u32 = 0x0001;
+pub const FUTEX_WAKE_BITSET: i32 = 10;
+pub const FUTEX_WAIT_BITSET: i32 = 9;
+pub const FUTEX_REQUEUE: i32 = 3;
+pub const FUTEX_CMP_REQUEUE: i32 = 4;
+pub const FUTEX_CLOCK_REALTIME: i32 = 256;
+
+pub const SOL_SOCKET: i32 = 1;
+pub const SO_PASSCRED: i32 = 16;
+pub const SCM_RIGHTS: i32 = 1;
+pub const SCM_CREDENTIALS: i32 = 2;
+pub const MSG_PEEK: i32 = 0x02;
+pub const MSG_TRUNC: i32 = 0x20;
+pub const MSG_DONTWAIT: i32 = 0x40;
+pub const MSG_NOSIGNAL: i32 = 0x4000;
+pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IoVec {
+    pub iov_base: *mut u8,
+    pub iov_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MsgHdr {
+    pub msg_name: *mut u8,
+    pub msg_namelen: u32,
+    pub _pad0: u32,
+    pub msg_iov: *mut IoVec,
+    pub msg_iovlen: usize,
+    pub msg_control: *mut u8,
+    pub msg_controllen: usize,
+    pub msg_flags: i32,
+    pub _pad1: i32,
+}
 
 extern "C" {
     pub fn open(path: *const i8, flags: i32, ...) -> i32;
@@ -298,6 +340,13 @@ extern "C" {
         offset: i64,
     ) -> *mut u8;
     pub fn munmap(addr: *mut u8, length: usize) -> i32;
+    pub fn setsockopt(
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: *const u8,
+        optlen: u32,
+    ) -> i32;
     pub fn clock_gettime(clk_id: i32, tp: *mut RawTimespec) -> i32;
     pub fn pipe2(fds: *mut i32, flags: i32) -> i32;
     pub fn fork() -> i32;
@@ -305,6 +354,9 @@ extern "C" {
     pub fn write(fd: i32, buf: *const u8, count: usize) -> isize;
     pub fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
     pub fn waitpid(pid: i32, wstatus: *mut i32, options: i32) -> i32;
+    pub fn sendmsg(sockfd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+    pub fn recvmsg(sockfd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+    pub fn syscall(number: i64, ...) -> i64;
     pub fn _exit(status: i32) -> !;
     pub fn __errno_location() -> *mut i32;
 }

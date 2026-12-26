@@ -13,8 +13,8 @@ use hypercage_abi::errno::{self, EACCES, EEXIST, EFAULT, EINVAL, ENOMEM};
 use hypercage_abi::memory::{GuestMemory, PagePerms};
 use hypercage_abi::syscall::{
     F_SEAL_FUTURE_WRITE, F_SEAL_WRITE, MADV_DONTNEED, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE,
-    MAP_FIXED, MAP_FIXED_NOREPLACE, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, PROT_EXEC,
-    PROT_WRITE,
+    MADV_KEEPONFORK, MADV_WIPEONFORK, MAP_FIXED, MAP_FIXED_NOREPLACE, MREMAP_DONTUNMAP,
+    MREMAP_FIXED, MREMAP_MAYMOVE, PROT_EXEC, PROT_WRITE,
 };
 
 use crate::loader::InitialMapping;
@@ -155,6 +155,8 @@ struct VmaRegion {
     /// True for opt-in Hardware W^X Page-Flipping JIT VMAs (never mapped W+X simultaneously
     /// in hardware PTEs; flips lazily per 4 KiB page between `USER_RW` and `USER_RX` on `#PF`).
     wx_jit_dual: bool,
+    /// True when `MADV_WIPEONFORK` is set on this private VMA (zeroed in child on `fork()`).
+    wipe_on_fork: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +201,7 @@ impl MemoryManager {
                         shared_backing: None,
                         needs_zero: false,
                         wx_jit_dual: false,
+                        wipe_on_fork: false,
                     },
                 );
             }
@@ -284,6 +287,7 @@ impl MemoryManager {
                     shared_backing: None,
                     needs_zero: false,
                     wx_jit_dual: false,
+                    wipe_on_fork: false,
                 },
             );
         } else if new_mapped_end < self.brk_mapped_end {
@@ -300,6 +304,7 @@ impl MemoryManager {
                         shared_backing: None,
                         needs_zero: false,
                         wx_jit_dual: false,
+                        wipe_on_fork: false,
                     },
                 );
             } else {
@@ -347,6 +352,133 @@ impl MemoryManager {
         label: Option<&str>,
     ) -> i64 {
         self.mmap_with_backing(mem, addr_hint, len, prot, flags, initial_data, label, None)
+    }
+
+    /// Zero-copy `MAP_PRIVATE` file overlay for immutable read-only-mounted files (e.g.
+    /// `/nix/store/*` shared libraries): directly overlays whole file pages via
+    /// `mem.map_private_file` without reading them into a temporary heap buffer, and copies
+    /// only the <= 4 KiB partial trailing page + zero BSS tail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_private_readonly_file<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        addr_hint: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+        raw_fd: i32,
+        file_offset: u64,
+        file_len: u64,
+        tail_bytes: &[u8],
+        label: Option<&str>,
+    ) -> Option<i64> {
+        if len == 0 || (file_offset & 0xFFF) != 0 {
+            return None;
+        }
+        let aligned_len = page_up(len)?;
+        let avail = file_len.saturating_sub(file_offset);
+        let direct_pages = (avail & !0xFFF).min(aligned_len);
+        if direct_pages == 0 {
+            return None;
+        }
+        let wants_rwx = (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0;
+        let (perms, wx_jit_dual) = if wants_rwx && self.allow_jit_wx {
+            (PagePerms::USER_RW, true)
+        } else {
+            match PagePerms::from_linux_prot(prot) {
+                Ok(p) => (p, false),
+                Err(_) => return Some(errno::neg(EACCES)),
+            }
+        };
+        if !perms.read && !perms.write && !perms.exec {
+            return None;
+        }
+
+        let is_fixed = (flags & MAP_FIXED) != 0;
+        let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+        let target = if is_fixed || is_fixed_noreplace {
+            if (addr_hint & 0xFFF) != 0 {
+                return Some(errno::neg(EINVAL));
+            }
+            if is_fixed_noreplace && self.overlaps_any(addr_hint, aligned_len) {
+                return Some(errno::neg(EEXIST));
+            }
+            addr_hint
+        } else if addr_hint != 0
+            && (addr_hint & 0xFFF) == 0
+            && addr_hint >= self.brk_mapped_end.saturating_add(PAGE_SIZE)
+            && addr_hint.saturating_add(aligned_len) <= self.mmap_top_limit
+            && !self.overlaps_any(addr_hint, aligned_len)
+        {
+            addr_hint
+        } else {
+            match self.find_free_gap_top_down(aligned_len) {
+                Some(c) => c,
+                None => return Some(errno::neg(ENOMEM)),
+            }
+        };
+
+        if is_fixed {
+            let replaced = self.overlap_bytes(target, aligned_len);
+            let net_add = aligned_len.saturating_sub(replaced);
+            if self.total_mapped_bytes().saturating_add(net_add) > self.rlimit_as {
+                return Some(errno::neg(ENOMEM));
+            }
+            self.flush_shared_range(mem, target, aligned_len);
+        } else if self.total_mapped_bytes().saturating_add(aligned_len) > self.rlimit_as {
+            return Some(errno::neg(ENOMEM));
+        }
+
+        match mem.map_private_file(target, direct_pages, raw_fd, file_offset) {
+            Ok(true) => {}
+            _ => return None,
+        }
+        if direct_pages < aligned_len {
+            let tail_start = target.saturating_add(direct_pages);
+            let tail_len = aligned_len - direct_pages;
+            let _ = mem.unmap_shared_file(tail_start, tail_len);
+            if mem.map_pages(tail_start, tail_len, PagePerms::USER_RW).is_err() {
+                return Some(errno::neg(ENOMEM));
+            }
+            let copy_n = tail_bytes.len().min(tail_len as usize);
+            if copy_n > 0 && mem.write_bytes(tail_start, &tail_bytes[..copy_n]).is_err() {
+                return Some(errno::neg(ENOMEM));
+            }
+            let zero_rem = (tail_len as usize).saturating_sub(copy_n);
+            if zero_rem > 0
+                && mem
+                    .zero_bytes(tail_start.saturating_add(copy_n as u64), zero_rem)
+                    .is_err()
+            {
+                return Some(errno::neg(ENOMEM));
+            }
+        }
+        if mem.map_pages(target, aligned_len, perms).is_err() {
+            return Some(errno::neg(ENOMEM));
+        }
+
+        self.clear_vma_range(target, aligned_len);
+        if wx_jit_dual {
+            let mut cur = target;
+            let end = target.saturating_add(aligned_len);
+            while cur < end {
+                self.committed_wx_pages.insert(cur);
+                cur += PAGE_SIZE;
+            }
+        }
+        self.vmas.insert(
+            target,
+            VmaRegion {
+                len: aligned_len,
+                perms,
+                label: label.unwrap_or("").to_string(),
+                shared_backing: None,
+                needs_zero: false,
+                wx_jit_dual,
+                wipe_on_fork: false,
+            },
+        );
+        Some(target as i64)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -423,11 +555,20 @@ impl MemoryManager {
             }
         } else {
             let mut direct_len = 0u64;
+            let mut requires_direct_mmap = false;
             if let Some(ref mut sb) = shared_backing {
+                requires_direct_mmap =
+                    initial_data.is_none() && sb.host_path != Path::new("/dev/zero");
                 if (sb.file_offset & 0xFFF) == 0 {
                     let file_len = sb.file.metadata().map(|m| m.len()).unwrap_or(0);
-                    let avail = file_len.saturating_sub(sb.file_offset);
-                    let backed_pages = page_up(avail).unwrap_or(0).min(aligned_len);
+                    let backed_pages = if file_len > 0 {
+                        let avail = file_len.saturating_sub(sb.file_offset);
+                        page_up(avail).unwrap_or(0).min(aligned_len)
+                    } else if requires_direct_mmap {
+                        aligned_len
+                    } else {
+                        0
+                    };
                     if backed_pages > 0 {
                         if let Ok(true) = mem.map_shared_file(
                             target,
@@ -443,17 +584,32 @@ impl MemoryManager {
                 }
             }
             if direct_len == 0 {
-                if mem.map_pages(target, aligned_len, PagePerms::USER_RW).is_err() {
-                    return errno::neg(ENOMEM);
+                if requires_direct_mmap {
+                    return errno::neg(hypercage_abi::errno::ENODEV);
                 }
-                if mem.zero_bytes(target, aligned_len as usize).is_err() {
+                if is_fixed {
+                    // Detach any prior `MAP_SHARED`/`MAP_PRIVATE` file overlay on this VA range
+                    // before zeroing anonymous memory so we never corrupt the previously mapped file.
+                    let _ = mem.unmap_shared_file(target, aligned_len);
+                }
+                if mem.map_pages(target, aligned_len, PagePerms::USER_RW).is_err() {
                     return errno::neg(ENOMEM);
                 }
                 if let Some(bytes) = initial_data {
                     let copy_len = bytes.len().min(aligned_len as usize);
-                    if mem.write_bytes(target, &bytes[..copy_len]).is_err() {
+                    if copy_len > 0 && mem.write_bytes(target, &bytes[..copy_len]).is_err() {
                         return errno::neg(ENOMEM);
                     }
+                    let tail_len = (aligned_len as usize).saturating_sub(copy_len);
+                    if tail_len > 0
+                        && mem
+                            .zero_bytes(target.saturating_add(copy_len as u64), tail_len)
+                            .is_err()
+                    {
+                        return errno::neg(ENOMEM);
+                    }
+                } else if mem.zero_bytes(target, aligned_len as usize).is_err() {
+                    return errno::neg(ENOMEM);
                 }
                 if perms != PagePerms::USER_RW && mem.map_pages(target, aligned_len, perms).is_err()
                 {
@@ -494,6 +650,7 @@ impl MemoryManager {
                 shared_backing,
                 needs_zero: is_lazy_prot_none,
                 wx_jit_dual,
+                wipe_on_fork: false,
             },
         );
         target as i64
@@ -644,10 +801,30 @@ impl MemoryManager {
         let Some(new_aligned) = page_up(new_size) else {
             return errno::neg(ENOMEM);
         };
-        let Some(orig) = self.vmas.get(&old_addr).cloned() else {
+        let Some((&vma_start, containing)) = self.vmas.range(..=old_addr).next_back() else {
             return errno::neg(EFAULT);
         };
-        let old_len = if old_aligned == 0 { orig.len } else { old_aligned };
+        let vma_end = vma_start.saturating_add(containing.len);
+        if old_addr >= vma_end {
+            return errno::neg(EFAULT);
+        }
+        let delta_in_vma = old_addr - vma_start;
+        let max_old_in_vma = vma_end - old_addr;
+        let old_len = if old_aligned == 0 {
+            max_old_in_vma
+        } else {
+            old_aligned
+        };
+        if old_len > max_old_in_vma {
+            return errno::neg(EFAULT);
+        }
+        let mut orig = containing.clone();
+        orig.len = old_len;
+        orig.shared_backing = containing
+            .shared_backing
+            .as_ref()
+            .and_then(|sb| sb.subslice(delta_in_vma, old_len));
+        let is_subslice = vma_start != old_addr || old_len != containing.len;
         let copy_bytes = old_len.min(new_aligned) as usize;
 
         // Case 1: Shrink in place (unless MREMAP_FIXED forces relocation).
@@ -663,7 +840,7 @@ impl MemoryManager {
         }
 
         // Case 2: Grow in place if space immediately after `old_addr + old_len` is free.
-        if (flags & MREMAP_FIXED) == 0 {
+        if (flags & MREMAP_FIXED) == 0 && !is_subslice {
             let grow_start = old_addr.saturating_add(old_len);
             let grow_len = new_aligned - old_len;
             if self.total_mapped_bytes().saturating_add(grow_len) > self.rlimit_as {
@@ -768,6 +945,13 @@ impl MemoryManager {
                 sb.last_synced.resize(new_aligned as usize, 0);
             }
         }
+        let mut saved = vec![0u8; copy_bytes];
+        if !orig.needs_zero && copy_bytes > 0 && mem.read_bytes(old_addr, &mut saved).is_err() {
+            return errno::neg(EFAULT);
+        }
+        if (flags & MREMAP_FIXED) != 0 {
+            let _ = mem.unmap_shared_file(target, new_aligned);
+        }
         if orig.needs_zero {
             if mem.unmap_pages(target, new_aligned).is_err() {
                 return errno::neg(ENOMEM);
@@ -804,10 +988,6 @@ impl MemoryManager {
                 }
             }
             if !mapped_direct {
-                let mut saved = vec![0u8; copy_bytes];
-                if copy_bytes > 0 && mem.read_bytes(old_addr, &mut saved).is_err() {
-                    return errno::neg(EFAULT);
-                }
                 if mem.map_pages(target, new_aligned, PagePerms::USER_RW).is_err() {
                     return errno::neg(ENOMEM);
                 }
@@ -830,6 +1010,13 @@ impl MemoryManager {
         if (flags & MREMAP_DONTUNMAP) == 0 {
             let _ = mem.unmap_pages(old_addr, old_len);
             self.clear_vma_range(old_addr, old_len);
+        } else if !orig.needs_zero && orig.shared_backing.is_none() {
+            // Linux `MREMAP_DONTUNMAP` leaves the old anonymous private mapping populated with zeros.
+            let _ = mem.map_pages(old_addr, old_len, PagePerms::USER_RW);
+            let _ = mem.zero_bytes(old_addr, old_len as usize);
+            if orig.perms != PagePerms::USER_RW {
+                let _ = mem.map_pages(old_addr, old_len, orig.perms);
+            }
         }
         self.clear_vma_range(target, new_aligned);
         self.vmas.insert(
@@ -841,6 +1028,7 @@ impl MemoryManager {
                 shared_backing: new_backing,
                 needs_zero: orig.needs_zero,
                 wx_jit_dual: orig.wx_jit_dual,
+                wipe_on_fork: orig.wipe_on_fork,
             },
         );
         target as i64
@@ -1120,15 +1308,118 @@ impl MemoryManager {
                 }
                 0
             }
+            MADV_WIPEONFORK => {
+                // Linux rejects MADV_WIPEONFORK on shared mappings with -EINVAL.
+                for (&s, r) in &self.vmas {
+                    let e = s.saturating_add(r.len);
+                    if e > addr && s < end && r.shared_backing.is_some() {
+                        return errno::neg(EINVAL);
+                    }
+                }
+                self.set_wipe_on_fork(addr, aligned_len, true);
+                0
+            }
+            MADV_KEEPONFORK => {
+                self.set_wipe_on_fork(addr, aligned_len, false);
+                0
+            }
             _ => 0,
+        }
+    }
+
+    pub fn has_writable_shared_memfd(&self, seals: &Arc<Mutex<u32>>) -> bool {
+        self.vmas.values().any(|r| {
+            r.perms.write
+                && r.shared_backing.as_ref().is_some_and(|sb| {
+                    sb.writable
+                        && sb
+                            .memfd_seals
+                            .as_ref()
+                            .is_some_and(|s| Arc::ptr_eq(s, seals))
+                })
+        })
+    }
+
+    fn set_wipe_on_fork(&mut self, start: u64, len: u64, flag: bool) {
+        let end = start.saturating_add(len);
+        let keys: Vec<u64> = self.vmas.keys().copied().collect();
+        for s in keys {
+            let Some(r) = self.vmas.get(&s).cloned() else {
+                continue;
+            };
+            let e = s.saturating_add(r.len);
+            if e <= start || s >= end {
+                continue;
+            }
+            self.vmas.remove(&s);
+            if s < start {
+                let prefix_len = start - s;
+                let prefix_backing = r.shared_backing.as_ref().and_then(|sb| sb.subslice(0, prefix_len));
+                self.vmas.insert(
+                    s,
+                    VmaRegion {
+                        len: prefix_len,
+                        perms: r.perms,
+                        label: r.label.clone(),
+                        shared_backing: prefix_backing,
+                        needs_zero: r.needs_zero,
+                        wx_jit_dual: r.wx_jit_dual,
+                        wipe_on_fork: r.wipe_on_fork,
+                    },
+                );
+            }
+            let mid_start = s.max(start);
+            let mid_end = e.min(end);
+            let mid_delta = mid_start - s;
+            let mid_len = mid_end - mid_start;
+            let mid_backing = r
+                .shared_backing
+                .as_ref()
+                .and_then(|sb| sb.subslice(mid_delta, mid_len));
+            self.vmas.insert(
+                mid_start,
+                VmaRegion {
+                    len: mid_len,
+                    perms: r.perms,
+                    label: r.label.clone(),
+                    shared_backing: mid_backing,
+                    needs_zero: r.needs_zero,
+                    wx_jit_dual: r.wx_jit_dual,
+                    wipe_on_fork: flag,
+                },
+            );
+            if e > end {
+                let delta = end - s;
+                let suffix_backing = r
+                    .shared_backing
+                    .as_ref()
+                    .and_then(|sb| sb.subslice(delta, u64::MAX));
+                self.vmas.insert(
+                    end,
+                    VmaRegion {
+                        len: e - end,
+                        perms: r.perms,
+                        label: r.label,
+                        shared_backing: suffix_backing,
+                        needs_zero: r.needs_zero,
+                        wx_jit_dual: r.wx_jit_dual,
+                        wipe_on_fork: r.wipe_on_fork,
+                    },
+                );
+            }
         }
     }
 
     /// Re-overlay all `host_direct_mmap` `MAP_SHARED` file mappings into a freshly
     /// created child KVM VM after `fork()` + `restore_user_memory()` so parent and child
-    /// share the exact same hardware physical RAM pages.
+    /// share the exact same hardware physical RAM pages, and zero any `MADV_WIPEONFORK`
+    /// private VMAs in the child.
     pub fn rebind_shared_mappings<M: GuestMemory>(&mut self, mem: &mut M) {
+        let mut to_wipe: Vec<(u64, u64, PagePerms)> = Vec::new();
         for (&start, r) in &mut self.vmas {
+            if r.wipe_on_fork && r.shared_backing.is_none() && !r.needs_zero {
+                to_wipe.push((start, r.len, r.perms));
+            }
             let Some(ref mut sb) = r.shared_backing else {
                 continue;
             };
@@ -1146,6 +1437,15 @@ impl MemoryManager {
                     sb.file_offset,
                     sb.writable,
                 );
+            }
+        }
+        for (start, len, perms) in to_wipe {
+            if perms.read || perms.write || perms.exec {
+                let _ = mem.map_pages(start, len, PagePerms::USER_RW);
+                let _ = mem.zero_bytes(start, len as usize);
+                if perms != PagePerms::USER_RW {
+                    let _ = mem.map_pages(start, len, perms);
+                }
             }
         }
     }
@@ -1228,6 +1528,7 @@ impl MemoryManager {
                         shared_backing: prefix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wipe_on_fork: r.wipe_on_fork,
                     },
                 );
             }
@@ -1246,6 +1547,7 @@ impl MemoryManager {
                         shared_backing: suffix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wipe_on_fork: r.wipe_on_fork,
                     },
                 );
             }
@@ -1285,6 +1587,7 @@ impl MemoryManager {
                         shared_backing: prefix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wipe_on_fork: r.wipe_on_fork,
                     },
                 );
             }
@@ -1305,6 +1608,7 @@ impl MemoryManager {
                     shared_backing: mid_backing,
                     needs_zero: if clear_needs_zero { false } else { r.needs_zero },
                     wx_jit_dual,
+                    wipe_on_fork: r.wipe_on_fork,
                 },
             );
             if e > end {
@@ -1322,6 +1626,7 @@ impl MemoryManager {
                         shared_backing: suffix_backing,
                         needs_zero: r.needs_zero,
                         wx_jit_dual: r.wx_jit_dual,
+                        wipe_on_fork: r.wipe_on_fork,
                     },
                 );
             }
@@ -1336,6 +1641,7 @@ impl MemoryManager {
                     shared_backing: None,
                     needs_zero: false,
                     wx_jit_dual,
+                    wipe_on_fork: false,
                 },
             );
         }
@@ -1429,6 +1735,10 @@ impl SharedMemoryManager {
         self.inner.lock().unwrap().has_shared_mappings()
     }
 
+    pub fn has_writable_shared_memfd(&self, seals: &Arc<Mutex<u32>>) -> bool {
+        self.inner.lock().unwrap().has_writable_shared_memfd(seals)
+    }
+
     pub fn flush_shared_for_path<M: GuestMemory>(&self, mem: &M, host_path: &Path) {
         self.inner
             .lock()
@@ -1445,6 +1755,34 @@ impl SharedMemoryManager {
 
     pub fn rebind_shared_mappings<M: GuestMemory>(&self, mem: &mut M) {
         self.inner.lock().unwrap().rebind_shared_mappings(mem);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_private_readonly_file<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        addr_hint: u64,
+        len: u64,
+        prot: u32,
+        flags: u32,
+        raw_fd: i32,
+        file_offset: u64,
+        file_len: u64,
+        tail_bytes: &[u8],
+        label: Option<&str>,
+    ) -> Option<i64> {
+        self.inner.lock().unwrap().mmap_private_readonly_file(
+            mem,
+            addr_hint,
+            len,
+            prot,
+            flags,
+            raw_fd,
+            file_offset,
+            file_len,
+            tail_bytes,
+            label,
+        )
     }
 
     pub fn mremap<M: GuestMemory>(

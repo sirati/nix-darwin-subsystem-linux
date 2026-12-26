@@ -126,10 +126,12 @@ impl CapabilityPolicy {
     pub fn classify_portal_path(&self, vpath: &Path) -> Option<PortalClass> {
         let s = vpath.to_str()?;
 
-        // 1. Vulkan / DRI render nodes and Vulkan IPC sockets.
+        // 1. Vulkan / DRI render nodes, Vulkan IPC sockets, and shared-vulkan `/dev/shm/sv.*`/`sv-*`.
         if s == "/dev/dri"
             || s.starts_with("/dev/dri/")
             || s.starts_with("/dev/nvidia")
+            || s.starts_with("/dev/shm/sv-")
+            || s.starts_with("/dev/shm/sv.")
             || is_vulkan_socket_path(s)
         {
             return Some(PortalClass::Vulkan);
@@ -189,10 +191,16 @@ impl CapabilityPolicy {
                 }
             }
             if let Some(ref rt) = self.xdg_runtime_dir {
-                for name in ["vulkan.sock", "vulkan-0.sock", "vulkan-icd.sock"] {
+                for name in ["vulkan.sock", "vulkan-0.sock", "vulkan-icd.sock", "sv-gpu.sock"] {
                     push_existing(rt.join(name));
                 }
             }
+            if let Ok(sv_sock) = std::env::var("SV_SOCKET") {
+                if sv_sock.starts_with('/') {
+                    push_existing(PathBuf::from(sv_sock));
+                }
+            }
+            push_existing(PathBuf::from("/dev/shm"));
         }
 
         if self.allow_audio {
@@ -336,7 +344,15 @@ fn strip_run_user_prefix(s: &str) -> Option<&str> {
 
 fn is_vulkan_socket_path(s: &str) -> bool {
     if let Some(name) = Path::new(s).file_name().and_then(|n| n.to_str()) {
-        if (name.starts_with("vulkan") && name.ends_with(".sock")) || name == "vulkan-icd.sock" {
+        if ((name.starts_with("vulkan") || name.starts_with("sv-gpu")) && name.ends_with(".sock"))
+            || name == "vulkan-icd.sock"
+            || name.ends_with(".sv-gpu.sock")
+        {
+            return true;
+        }
+    }
+    if let Ok(sv_sock) = std::env::var("SV_SOCKET") {
+        if sv_sock.starts_with('/') && s == sv_sock {
             return true;
         }
     }

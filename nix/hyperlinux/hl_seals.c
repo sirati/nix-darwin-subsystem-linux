@@ -120,7 +120,7 @@ static int load(int fd, metadata *m) {
     if (fstat(fd, &st) < 0) return -1;
     if ((st.st_mode & S_IFMT) != S_IFREG) return 0;
     ssize_t n = native_getattr(fd, m, sizeof(*m));
-    if (n < 0 && (errno == ENOATTR || errno == ENOTSUP)) return 0;
+    if (n < 0 && (errno == ENOATTR || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EINVAL)) return 0;
     if (n < (ssize_t)sizeof(metadata_header)) {
         if (n >= 0) errno = EINVAL;
         return -1;

@@ -11,6 +11,7 @@ use hypercage_abi::structs::{GuestRegs, LinuxSigInfo};
 use hypercage_abi::syscall::{
     SEGV_ACCERR, SEGV_MAPERR, SIGBUS, SIGILL, SIGSEGV, SIGTRAP, SS_DISABLE,
 };
+use hypercage_abi::vdso::{aarch64_vdso_image_16k, aarch64_vdso_image_4k, VvarData};
 
 /// Exception Class (`ESR[31:26]`) values defined by the ARMv8-A Architecture Reference Manual.
 pub const EC_UNKNOWN: u8 = 0x00;
@@ -378,6 +379,7 @@ pub fn setup_aarch64_rt_sigframe<M: GuestMemory>(
         si_uid: 0,
         si_status: 0,
         si_addr,
+        si_value: None,
     };
     let (ss_sp, ss_size, ss_flags) = altstack.unwrap_or((0, 0, SS_DISABLE));
     let ucontext = Aarch64Ucontext {
@@ -473,6 +475,9 @@ pub struct LoadedAarch64Elf {
     pub brk_start: u64,
     pub stack_bottom: u64,
     pub stack_top: u64,
+    pub vvar_addr: u64,
+    pub vdso_addr: u64,
+    pub vdso_rt_sigreturn_addr: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,8 +519,14 @@ pub fn load_aarch64_elf64<M: GuestMemory>(
     };
 
     let ram_size = mem.ram_size();
-    let stack_top = ram_size
-        .checked_sub(2 * page_size)
+    let vdso_addr = ram_size
+        .checked_sub(page_size)
+        .ok_or(Aarch64LoadError::Overflow)?;
+    let vvar_addr = vdso_addr
+        .checked_sub(page_size)
+        .ok_or(Aarch64LoadError::Overflow)?;
+    let stack_top = vvar_addr
+        .checked_sub(page_size)
         .ok_or(Aarch64LoadError::Overflow)?;
     let stack_size = (256 * 1024u64).max(4 * page_size);
     let stack_bottom = stack_top
@@ -579,6 +590,20 @@ pub fn load_aarch64_elf64<M: GuestMemory>(
         highest_end = highest_end.max(map_end);
     }
 
+    // Map read-only `vvar` page immediately preceding `USER_RX` AArch64 `linux-vdso.so.1`.
+    let vdso = if page_size == 16384 {
+        aarch64_vdso_image_16k()
+    } else {
+        aarch64_vdso_image_4k()
+    };
+    mem.map_pages(vvar_addr, page_size, PagePerms::USER_RO)?;
+    mem.zero_bytes(vvar_addr, page_size as usize)?;
+    mem.write_bytes(vvar_addr, &VvarData::default().to_page())?;
+
+    mem.map_pages(vdso_addr, page_size, PagePerms::USER_RX)?;
+    mem.zero_bytes(vdso_addr, page_size as usize)?;
+    mem.write_bytes(vdso_addr, &vdso.bytes)?;
+
     mem.map_pages(stack_bottom, stack_size, PagePerms::USER_RW)?;
 
     let mut sp = stack_top;
@@ -591,16 +616,20 @@ pub fn load_aarch64_elf64<M: GuestMemory>(
         arg_ptrs.push(sp);
     }
     sp &= !0xF;
-    let qwords = 1 + arg_ptrs.len() + 1 + 1 + 2; // argc + argv + NULL + envp NULL + AT_NULL(0,0)
-    if qwords % 2 == 1 {
+    // auxv: AT_PAGESZ (6), AT_SYSINFO_EHDR (33), AT_NULL (0)
+    let auxv: [(u64, u64); 3] = [(6, page_size), (33, vdso_addr), (0, 0)];
+    let qwords = 1 + arg_ptrs.len() + 1 + 1 + auxv.len() * 2;
+    if !qwords.is_multiple_of(2) {
         sp -= 8;
     }
     let mut push = |val: u64| -> Result<(), MemoryError> {
         sp -= 8;
         mem.write_u64(sp, val)
     };
-    push(0)?;
-    push(0)?; // AT_NULL
+    for &(k, v) in auxv.iter().rev() {
+        push(v)?;
+        push(k)?;
+    }
     push(0)?; // envp NULL
     push(0)?; // argv NULL
     for &p in arg_ptrs.iter().rev() {
@@ -620,5 +649,8 @@ pub fn load_aarch64_elf64<M: GuestMemory>(
         brk_start: highest_end,
         stack_bottom,
         stack_top,
+        vvar_addr,
+        vdso_addr,
+        vdso_rt_sigreturn_addr: vdso_addr + vdso.rt_sigreturn_off,
     })
 }

@@ -157,7 +157,10 @@ class MockDbusServer:
                     conn.sendall(reply)
                     continue
                 try:
-                    sig, body = self.handler(msg)
+                    result = self.handler(msg)
+                    if result is None:
+                        continue
+                    sig, body = result
                     reply = encode_message(
                         MSG_TYPE_METHOD_RETURN,
                         serial,
@@ -497,6 +500,270 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
         info = run_launch_probe(probe_bin=probe_bin, probe_out=probe_out, timeout=3.0)
         self.assertGreaterEqual(info["click_to_exec_ms"], 0.0)
         self.assertIn("--from-ui-test", info["argv"])
+
+    def test_gnome_quick_settings_wifi_two_step_and_cosmic_and_stalled_peer_deadline(self) -> None:
+        showing_word = (1 << 25) | (1 << 30) | (1 << 8)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        # 1. GNOME 50: System/Quick Settings -> Wi-Fi toggle -> Wi-Fi list
+        gnome_sess = os.path.join(tmp.name, "gnome-sess.sock")
+        gnome_a11y = os.path.join(tmp.name, "gnome-a11y.sock")
+        qs_open = [False]
+        wifi_expanded = [False]
+        gnome_nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.gs", "/app"): {
+                "name": "gnome-shell",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 900),
+                "children": [(":1.gs", "/panel"), (":1.gs", "/overview")],
+            },
+            (":1.gs", "/panel"): {
+                "name": "Top Bar",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 32),
+                "children": [(":1.gs", "/system")],
+            },
+            (":1.gs", "/overview"): {
+                "name": "Overview",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 900),
+                "children": [],
+            },
+            (":1.gs", "/system"): {
+                "name": "System",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [showing_word, 0],
+                "extents": (1320, 0, 110, 32),
+                "actions": [("click", "Open Quick Settings", "")],
+                "children": [],
+            },
+            (":1.gs", "/qs"): {
+                "name": "Quick Settings",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (1080, 36, 350, 320),
+                "children": [(":1.gs", "/qs_wifi")],
+            },
+            (":1.gs", "/qs_wifi"): {
+                "name": "Wi-Fi",
+                "role_id": 62,
+                "role_name": "toggle button",
+                "states": [showing_word, 0],
+                "extents": (1096, 56, 150, 44),
+                "actions": [("click", "Expand Wi-Fi", "")],
+                "children": [],
+            },
+            (":1.gs", "/wifi_list"): {
+                "name": "HomeNet-5G",
+                "role_id": 31,
+                "role_name": "list item",
+                "states": [showing_word, 0],
+                "extents": (1096, 110, 310, 32),
+                "children": [],
+            },
+        }
+
+        def gnome_sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={gnome_a11y}",)
+            return "", ()
+
+        def gnome_a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.gs", "/app")],)
+            node = gnome_nodes.get((msg.destination or "", msg.path or ""))
+            if node is None:
+                raise KeyError(msg.path)
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    ch = list(node.get("children", []))
+                    if msg.path == "/app" and qs_open[0]:
+                        ch.append((":1.gs", "/qs"))
+                    if msg.path == "/qs" and wifi_expanded[0]:
+                        ch.append((":1.gs", "/wifi_list"))
+                    return "a(so)", (ch,)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    ifaces = [ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE]
+                    if node.get("actions"):
+                        ifaces.append(ATSPI_ACTION_IFACE)
+                    return "as", (ifaces,)
+            if msg.interface == ATSPI_COMPONENT_IFACE:
+                if msg.member == "GetExtents":
+                    return "(iiii)", (node["extents"],)
+                if msg.member == "GrabFocus":
+                    return "b", (True,)
+            if msg.interface == ATSPI_ACTION_IFACE:
+                if msg.member == "GetActions":
+                    return "a(sss)", (node.get("actions", []),)
+                if msg.member == "DoAction":
+                    if msg.path == "/system":
+                        qs_open[0] = True
+                    elif msg.path == "/qs_wifi":
+                        wifi_expanded[0] = True
+                    return "b", (True,)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        gs_s = MockDbusServer(gnome_sess, gnome_sess_h)
+        gs_a = MockDbusServer(gnome_a11y, gnome_a11y_h)
+        gs_s.start()
+        gs_a.start()
+        self.addCleanup(gs_s.stop)
+        self.addCleanup(gs_a.stop)
+
+        probe_bin = self._make_probe_script()
+        with AtspiClient(session_bus_address=f"unix:path={gnome_sess}", call_timeout=0.4) as client:
+            res_gnome = run_startup_bench(
+                client,
+                "gnome",
+                t0_mono_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC) - 50_000_000,
+                timeout=3.0,
+                probe_bin=probe_bin,
+                probe_out=os.path.join(tmp.name, "gnome-probe.json"),
+                report_dir=os.path.join(tmp.name, "gnome-fail"),
+                capture_screenshot=False,
+            )
+        self.assertTrue(res_gnome["passed"], res_gnome)
+        self.assertTrue(qs_open[0])
+        self.assertTrue(wifi_expanded[0])
+        self.assertTrue(res_gnome["wifi_popup_visible"])
+
+        # 2. COSMIC with one stalled peer + live cosmic-panel/network applet:
+        #    stalled peer must be skipped after one tight call_timeout and COSMIC must pass!
+        cosmic_sess = os.path.join(tmp.name, "cosmic-sess.sock")
+        cosmic_a11y = os.path.join(tmp.name, "cosmic-a11y.sock")
+        cosmic_net_open = [False]
+        cosmic_nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.cpanel", "/app"): {
+                "name": "cosmic-panel",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 32),
+                "children": [(":1.cpanel", "/bar")],
+            },
+            (":1.cpanel", "/bar"): {
+                "name": "COSMIC Panel",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 32),
+                "children": [(":1.cpanel", "/launcher"), (":1.cpanel", "/net")],
+            },
+            (":1.cpanel", "/launcher"): {
+                "name": "Applications",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [showing_word, 0],
+                "extents": (4, 2, 80, 28),
+                "actions": [("click", "Open Launcher", "")],
+                "children": [],
+            },
+            (":1.cpanel", "/net"): {
+                "name": "Network",
+                "role_id": 43,
+                "role_name": "push button",
+                "states": [showing_word, 0],
+                "extents": (1360, 2, 32, 28),
+                "actions": [("click", "Open Network Applet", "")],
+                "children": [],
+            },
+            (":1.cpanel", "/net_popup"): {
+                "name": "Wi-Fi Connections",
+                "role_id": 30,
+                "role_name": "list",
+                "states": [showing_word, 0],
+                "extents": (1100, 36, 320, 280),
+                "children": [],
+            },
+        }
+
+        def cosmic_sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={cosmic_a11y}",)
+            return "", ()
+
+        def cosmic_a11y_h(msg: DbusMessage) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.hung", "/app"), (":1.cpanel", "/app")],)
+            if msg.destination == ":1.hung":
+                # Simulate an unresponsive AT-SPI2 peer that never replies on the bus.
+                return None
+            node = cosmic_nodes.get((msg.destination or "", msg.path or ""))
+            if node is None:
+                raise KeyError(msg.path)
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    ch = list(node.get("children", []))
+                    if msg.path == "/app" and cosmic_net_open[0]:
+                        ch.append((":1.cpanel", "/net_popup"))
+                    return "a(so)", (ch,)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    ifaces = [ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE]
+                    if node.get("actions"):
+                        ifaces.append(ATSPI_ACTION_IFACE)
+                    return "as", (ifaces,)
+            if msg.interface == ATSPI_COMPONENT_IFACE:
+                if msg.member == "GetExtents":
+                    return "(iiii)", (node["extents"],)
+                if msg.member == "GrabFocus":
+                    return "b", (True,)
+            if msg.interface == ATSPI_ACTION_IFACE:
+                if msg.member == "GetActions":
+                    return "a(sss)", (node.get("actions", []),)
+                if msg.member == "DoAction":
+                    if msg.path == "/net":
+                        cosmic_net_open[0] = True
+                    return "b", (True,)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        cs_s = MockDbusServer(cosmic_sess, cosmic_sess_h)
+        cs_a = MockDbusServer(cosmic_a11y, cosmic_a11y_h)
+        cs_s.start()
+        cs_a.start()
+        self.addCleanup(cs_s.stop)
+        self.addCleanup(cs_a.stop)
+
+        t_start = time.monotonic()
+        with AtspiClient(session_bus_address=f"unix:path={cosmic_sess}", timeout=2.0, call_timeout=0.15) as client:
+            res_cosmic = run_startup_bench(
+                client,
+                "cosmic",
+                t0_mono_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC) - 40_000_000,
+                timeout=3.0,
+                probe_bin=probe_bin,
+                probe_out=os.path.join(tmp.name, "cosmic-probe.json"),
+                report_dir=os.path.join(tmp.name, "cosmic-fail"),
+                capture_screenshot=False,
+            )
+        elapsed = time.monotonic() - t_start
+        self.assertTrue(res_cosmic["passed"], res_cosmic)
+        self.assertTrue(cosmic_net_open[0])
+        self.assertLess(elapsed, 2.5, f"stalled peer caused unbounded delay: {elapsed:.2f}s")
 
 
 if __name__ == "__main__":

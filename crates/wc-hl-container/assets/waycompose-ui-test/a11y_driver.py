@@ -703,20 +703,42 @@ class DbusConnection:
             body_args=args,
         )
         self._sock.sendall(frame)
-        deadline = time.monotonic() + (timeout if timeout is not None else self.timeout)
+        eff_timeout = timeout if timeout is not None else self.timeout
+        deadline = time.monotonic() + max(0.001, eff_timeout)
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"D-Bus call timed out: {destination} {path} {interface}.{member}")
-            msg = self.recv_message(timeout=rem)
+            try:
+                msg = self.recv_message(timeout=rem)
+            except socket.timeout as exc:
+                raise TimeoutError(
+                    f"D-Bus call timed out: {destination} {path} {interface}.{member}"
+                ) from exc
             if msg.reply_serial == serial:
                 if msg.msg_type == MSG_TYPE_ERROR:
                     detail = str(msg.body[0]) if msg.body else ""
                     raise DbusError(msg.error_name or "org.freedesktop.DBus.Error.Failed", detail)
                 return msg.body
 
-    def get_property(self, destination: str, path: str, interface: str, prop: str) -> Any:
-        return self.call(destination, path, DBUS_PROPS_IFACE, "Get", "ss", (interface, prop))[0]
+    def get_property(
+        self,
+        destination: str,
+        path: str,
+        interface: str,
+        prop: str,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        return self.call(
+            destination,
+            path,
+            DBUS_PROPS_IFACE,
+            "Get",
+            "ss",
+            (interface, prop),
+            timeout=timeout,
+        )[0]
 
     def set_property(
         self,
@@ -726,6 +748,8 @@ class DbusConnection:
         prop: str,
         value_sig: str,
         value: Any,
+        *,
+        timeout: Optional[float] = None,
     ) -> None:
         self.call(
             destination,
@@ -734,10 +758,26 @@ class DbusConnection:
             "Set",
             "ssv",
             (interface, prop, DbusVariant(value_sig, value)),
+            timeout=timeout,
         )
 
-    def get_all_properties(self, destination: str, path: str, interface: str) -> Dict[str, Any]:
-        return self.call(destination, path, DBUS_PROPS_IFACE, "GetAll", "s", (interface,))[0]
+    def get_all_properties(
+        self,
+        destination: str,
+        path: str,
+        interface: str,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        return self.call(
+            destination,
+            path,
+            DBUS_PROPS_IFACE,
+            "GetAll",
+            "s",
+            (interface,),
+            timeout=timeout,
+        )[0]
 
 
 # ---- AT-SPI2 domain model & driver ----
@@ -845,26 +885,68 @@ class AtspiClient:
         a11y_bus_address: Optional[str] = None,
         enable_a11y: bool = True,
         timeout: float = 5.0,
+        call_timeout: float = 0.5,
     ) -> None:
         self.timeout = timeout
+        self.call_timeout = max(0.05, min(call_timeout, timeout))
         self.session_conn: Optional[DbusConnection] = None
         if a11y_bus_address is None:
             sess_addr = session_bus_address or default_session_bus_address()
             self.session_conn = DbusConnection(sess_addr, timeout=timeout)
             if enable_a11y:
-                self._enable_a11y_status(self.session_conn)
+                self._enable_a11y_status(self.session_conn, timeout=min(timeout, 2.0))
             a11y_bus_address = self.session_conn.call(
-                A11Y_BUS_NAME, A11Y_BUS_PATH, A11Y_BUS_IFACE, "GetAddress"
+                A11Y_BUS_NAME,
+                A11Y_BUS_PATH,
+                A11Y_BUS_IFACE,
+                "GetAddress",
+                timeout=min(timeout, 3.0),
             )[0]
         self.a11y_bus_address = a11y_bus_address
         self.conn = DbusConnection(a11y_bus_address, timeout=timeout)
+        self._dead_peers: Dict[str, float] = {}
+
+    def _is_peer_quarantined(self, bus_name: str, extra_dead: Optional[Set[str]] = None) -> bool:
+        if extra_dead is not None and bus_name in extra_dead:
+            return True
+        until = self._dead_peers.get(bus_name)
+        if until is None:
+            return False
+        if time.monotonic() < until:
+            return True
+        self._dead_peers.pop(bus_name, None)
+        return False
+
+    def _mark_peer_dead(self, bus_name: str, extra_dead: Optional[Set[str]] = None) -> None:
+        if bus_name == ATSPI_REGISTRY_BUS:
+            return
+        self._dead_peers[bus_name] = time.monotonic() + 10.0
+        if extra_dead is not None:
+            extra_dead.add(bus_name)
+
+    def _eff_timeout(self, deadline: Optional[float], cap: Optional[float] = None) -> Optional[float]:
+        limit = self.call_timeout if cap is None else min(cap, self.timeout)
+        if deadline is None:
+            return limit
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        return min(limit, rem)
 
     @staticmethod
-    def _enable_a11y_status(session_conn: DbusConnection) -> None:
+    def _enable_a11y_status(session_conn: DbusConnection, timeout: float = 2.0) -> None:
         for prop in ("IsEnabled", "ScreenReaderEnabled"):
             try:
-                session_conn.set_property(A11Y_BUS_NAME, A11Y_BUS_PATH, A11Y_STATUS_IFACE, prop, "b", True)
-            except DbusError:
+                session_conn.set_property(
+                    A11Y_BUS_NAME,
+                    A11Y_BUS_PATH,
+                    A11Y_STATUS_IFACE,
+                    prop,
+                    "b",
+                    True,
+                    timeout=timeout,
+                )
+            except (DbusError, TimeoutError, socket.timeout, OSError):
                 pass
 
     def close(self) -> None:
@@ -878,42 +960,85 @@ class AtspiClient:
     def __exit__(self, *_exc: Any) -> None:
         self.close()
 
-    def get_children_refs(self, bus_name: str, path: str) -> List[Tuple[str, str]]:
+    def get_children_refs(
+        self,
+        bus_name: str,
+        path: str,
+        *,
+        deadline: Optional[float] = None,
+        dead_peers: Optional[Set[str]] = None,
+    ) -> List[Tuple[str, str]]:
+        if self._is_peer_quarantined(bus_name, dead_peers):
+            return []
+        t = self._eff_timeout(deadline)
+        if t is None:
+            return []
         try:
-            res = self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetChildren", timeout=2.0)
+            res = self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetChildren", timeout=t)
             children = res[0] if res else []
             out: List[Tuple[str, str]] = []
             for item in children:
                 if isinstance(item, tuple) and len(item) == 2 and item[0] and item[1]:
                     out.append((str(item[0]), str(item[1])))
             return out
-        except (DbusError, TimeoutError):
+        except (TimeoutError, socket.timeout):
+            self._mark_peer_dead(bus_name, dead_peers)
+            return []
+        except (DbusError, OSError):
             return []
 
-    def get_desktop_app_refs(self) -> List[Tuple[str, str]]:
-        return self.get_children_refs(ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH)
+    def get_desktop_app_refs(self, *, deadline: Optional[float] = None) -> List[Tuple[str, str]]:
+        return self.get_children_refs(ATSPI_REGISTRY_BUS, ATSPI_ROOT_PATH, deadline=deadline)
 
-    def get_extents(self, bus_name: str, path: str, coord_type: int = COORD_TYPE_SCREEN) -> Optional[Tuple[int, int, int, int]]:
+    def get_extents(
+        self,
+        bus_name: str,
+        path: str,
+        coord_type: int = COORD_TYPE_SCREEN,
+        *,
+        deadline: Optional[float] = None,
+    ) -> Optional[Tuple[int, int, int, int]]:
+        t = self._eff_timeout(deadline)
+        if t is None:
+            return None
         try:
-            res = self.conn.call(bus_name, path, ATSPI_COMPONENT_IFACE, "GetExtents", "u", (coord_type,), timeout=2.0)
+            res = self.conn.call(bus_name, path, ATSPI_COMPONENT_IFACE, "GetExtents", "u", (coord_type,), timeout=t)
             if res and isinstance(res[0], tuple) and len(res[0]) == 4:
                 return tuple(int(v) for v in res[0])  # type: ignore[return-value]
-        except (DbusError, TimeoutError):
+        except (DbusError, TimeoutError, socket.timeout, OSError):
             pass
         return None
 
-    def get_states(self, bus_name: str, path: str) -> Set[str]:
+    def get_states(
+        self,
+        bus_name: str,
+        path: str,
+        *,
+        deadline: Optional[float] = None,
+    ) -> Set[str]:
+        t = self._eff_timeout(deadline)
+        if t is None:
+            return set()
         try:
-            res = self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetState", timeout=2.0)
+            res = self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetState", timeout=t)
             if res:
                 return decode_atspi_states(res[0])
-        except (DbusError, TimeoutError):
+        except (DbusError, TimeoutError, socket.timeout, OSError):
             pass
         return set()
 
-    def get_actions(self, bus_name: str, path: str) -> List[A11yAction]:
+    def get_actions(
+        self,
+        bus_name: str,
+        path: str,
+        *,
+        deadline: Optional[float] = None,
+    ) -> List[A11yAction]:
+        t = self._eff_timeout(deadline)
+        if t is None:
+            return []
         try:
-            res = self.conn.call(bus_name, path, ATSPI_ACTION_IFACE, "GetActions", timeout=2.0)
+            res = self.conn.call(bus_name, path, ATSPI_ACTION_IFACE, "GetActions", timeout=t)
             raw = res[0] if res else []
             actions: List[A11yAction] = []
             for idx, item in enumerate(raw):
@@ -927,23 +1052,35 @@ class AtspiClient:
                         )
                     )
             return actions
-        except (DbusError, TimeoutError):
+        except (DbusError, TimeoutError, socket.timeout, OSError):
             return []
 
-    def get_text(self, bus_name: str, path: str) -> Optional[str]:
+    def get_text(
+        self,
+        bus_name: str,
+        path: str,
+        *,
+        deadline: Optional[float] = None,
+    ) -> Optional[str]:
+        t = self._eff_timeout(deadline)
+        if t is None:
+            return None
         try:
-            res = self.conn.call(bus_name, path, ATSPI_TEXT_IFACE, "GetText", "ii", (0, -1), timeout=2.0)
+            res = self.conn.call(bus_name, path, ATSPI_TEXT_IFACE, "GetText", "ii", (0, -1), timeout=t)
             if res:
                 return str(res[0])
-        except (DbusError, TimeoutError):
+        except (DbusError, TimeoutError, socket.timeout, OSError):
             pass
         return None
 
-    def grab_focus(self, node: A11yNode) -> bool:
+    def grab_focus(self, node: A11yNode, *, deadline: Optional[float] = None) -> bool:
+        t = self._eff_timeout(deadline, cap=1.5)
+        if t is None:
+            return False
         try:
-            res = self.conn.call(node.bus_name, node.path, ATSPI_COMPONENT_IFACE, "GrabFocus", timeout=2.0)
+            res = self.conn.call(node.bus_name, node.path, ATSPI_COMPONENT_IFACE, "GrabFocus", timeout=t)
             return bool(res[0]) if res else False
-        except (DbusError, TimeoutError):
+        except (DbusError, TimeoutError, socket.timeout, OSError):
             return False
 
     def do_action(
@@ -953,61 +1090,117 @@ class AtspiClient:
         index: int = 0,
         *,
         focus_recovery: bool = True,
+        deadline: Optional[float] = None,
     ) -> bool:
         """Invoke an AT-SPI2 Action on a node, with automatic GrabFocus recovery."""
         chosen_idx = index
-        actions = node.actions or self.get_actions(node.bus_name, node.path)
+        actions = node.actions or self.get_actions(node.bus_name, node.path, deadline=deadline)
         if action_name is not None and actions:
             low = action_name.lower()
             for act in actions:
                 if act.name.lower() == low or low in act.name.lower():
                     chosen_idx = act.index
                     break
+        t = self._eff_timeout(deadline, cap=2.0)
+        if t is None:
+            return False
         try:
-            res = self.conn.call(node.bus_name, node.path, ATSPI_ACTION_IFACE, "DoAction", "i", (chosen_idx,), timeout=3.0)
+            res = self.conn.call(node.bus_name, node.path, ATSPI_ACTION_IFACE, "DoAction", "i", (chosen_idx,), timeout=t)
             ok = bool(res[0]) if res else False
             if ok:
                 return True
-        except (DbusError, TimeoutError):
+        except (DbusError, TimeoutError, socket.timeout, OSError):
             ok = False
 
         if focus_recovery:
-            self.grab_focus(node)
+            self.grab_focus(node, deadline=deadline)
+            t2 = self._eff_timeout(deadline, cap=2.0)
+            if t2 is None:
+                return False
             try:
                 res = self.conn.call(
-                    node.bus_name, node.path, ATSPI_ACTION_IFACE, "DoAction", "i", (chosen_idx,), timeout=3.0
+                    node.bus_name, node.path, ATSPI_ACTION_IFACE, "DoAction", "i", (chosen_idx,), timeout=t2
                 )
                 return bool(res[0]) if res else False
-            except (DbusError, TimeoutError):
+            except (DbusError, TimeoutError, socket.timeout, OSError):
                 return False
         return ok
 
-    def inspect_node(self, bus_name: str, path: str, app_name: str = "") -> Optional[A11yNode]:
-        try:
-            name = str(self.conn.get_property(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "Name"))
-        except (DbusError, TimeoutError):
+    def inspect_node(
+        self,
+        bus_name: str,
+        path: str,
+        app_name: str = "",
+        *,
+        deadline: Optional[float] = None,
+        dead_peers: Optional[Set[str]] = None,
+        app_pat: Optional[re.Pattern[str]] = None,
+    ) -> Optional[A11yNode]:
+        if self._is_peer_quarantined(bus_name, dead_peers):
+            return None
+        t = self._eff_timeout(deadline)
+        if t is None:
             return None
         try:
-            desc = str(self.conn.get_property(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "Description"))
-        except (DbusError, TimeoutError):
-            desc = ""
-        try:
-            role_id = int(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRole", timeout=2.0)[0])
-        except (DbusError, TimeoutError):
-            role_id = 0
-        try:
-            role_name = str(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRoleName", timeout=2.0)[0])
-        except (DbusError, TimeoutError):
-            role_name = ATSPI_ROLE_NAMES.get(role_id, str(role_id))
-        try:
-            ifaces = list(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetInterfaces", timeout=2.0)[0])
-        except (DbusError, TimeoutError):
-            ifaces = []
+            name = str(self.conn.get_property(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t))
+        except (TimeoutError, socket.timeout):
+            self._mark_peer_dead(bus_name, dead_peers)
+            return None
+        except (DbusError, OSError):
+            return None
 
-        states = self.get_states(bus_name, path)
-        extents = self.get_extents(bus_name, path) if (not ifaces or ATSPI_COMPONENT_IFACE in ifaces) else None
-        actions = self.get_actions(bus_name, path) if (not ifaces or ATSPI_ACTION_IFACE in ifaces) else []
-        text = self.get_text(bus_name, path) if ATSPI_TEXT_IFACE in ifaces else None
+        # Fast-reject unrelated application roots before issuing 7 additional
+        # D-Bus calls per app (major speedup on multi-applet desktops like COSMIC).
+        if app_pat is not None and not app_pat.search(name):
+            return None
+
+        desc = ""
+        t = self._eff_timeout(deadline)
+        if t is not None:
+            try:
+                desc = str(self.conn.get_property(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "Description", timeout=t))
+            except (TimeoutError, socket.timeout):
+                self._mark_peer_dead(bus_name, dead_peers)
+                return None
+            except (DbusError, OSError):
+                desc = ""
+
+        role_id = 0
+        t = self._eff_timeout(deadline)
+        if t is not None:
+            try:
+                role_id = int(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRole", timeout=t)[0])
+            except (DbusError, TimeoutError, socket.timeout, OSError):
+                role_id = 0
+
+        role_name = ATSPI_ROLE_NAMES.get(role_id, str(role_id))
+        t = self._eff_timeout(deadline)
+        if t is not None:
+            try:
+                role_name = str(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetRoleName", timeout=t)[0])
+            except (DbusError, TimeoutError, socket.timeout, OSError):
+                pass
+
+        ifaces: List[str] = []
+        t = self._eff_timeout(deadline)
+        if t is not None:
+            try:
+                ifaces = list(self.conn.call(bus_name, path, ATSPI_ACCESSIBLE_IFACE, "GetInterfaces", timeout=t)[0])
+            except (DbusError, TimeoutError, socket.timeout, OSError):
+                ifaces = []
+
+        states = self.get_states(bus_name, path, deadline=deadline)
+        extents = (
+            self.get_extents(bus_name, path, deadline=deadline)
+            if (not ifaces or ATSPI_COMPONENT_IFACE in ifaces)
+            else None
+        )
+        actions = (
+            self.get_actions(bus_name, path, deadline=deadline)
+            if (not ifaces or ATSPI_ACTION_IFACE in ifaces)
+            else []
+        )
+        text = self.get_text(bus_name, path, deadline=deadline) if ATSPI_TEXT_IFACE in ifaces else None
         return A11yNode(
             bus_name=bus_name,
             path=path,
@@ -1029,43 +1222,62 @@ class AtspiClient:
         max_depth: int = 6,
         max_nodes: int = 400,
         app_regex: Optional[str] = None,
+        deadline: Optional[float] = None,
     ) -> List[A11yNode]:
         """Walk the AT-SPI2 desktop tree starting from Registry root."""
         app_pat = re.compile(app_regex, re.IGNORECASE) if app_regex else None
         counter = [0]
+        dead_peers: Set[str] = set()
         roots: List[A11yNode] = []
 
+        def _expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
         def _walk(bus: str, path: str, depth: int, app_name: str) -> Optional[A11yNode]:
-            if counter[0] >= max_nodes or depth > max_depth:
+            if counter[0] >= max_nodes or depth > max_depth or _expired() or bus in dead_peers:
                 return None
-            node = self.inspect_node(bus, path, app_name=app_name)
+            node = self.inspect_node(
+                bus,
+                path,
+                app_name=app_name,
+                deadline=deadline,
+                dead_peers=dead_peers,
+            )
             if node is None:
                 return None
             counter[0] += 1
             eff_app = app_name or node.name
             node.app_name = eff_app
-            if depth < max_depth:
-                for c_bus, c_path in self.get_children_refs(bus, path):
-                    if counter[0] >= max_nodes:
+            if depth < max_depth and not _expired():
+                for c_bus, c_path in self.get_children_refs(bus, path, deadline=deadline, dead_peers=dead_peers):
+                    if counter[0] >= max_nodes or _expired():
                         break
                     child = _walk(c_bus, c_path, depth + 1, eff_app)
                     if child is not None:
                         node.children.append(child)
             return node
 
-        for app_bus, app_path in self.get_desktop_app_refs():
-            if counter[0] >= max_nodes:
+        for app_bus, app_path in self.get_desktop_app_refs(deadline=deadline):
+            if counter[0] >= max_nodes or _expired():
                 break
-            app_node = self.inspect_node(app_bus, app_path)
-            if app_node is None:
+            if app_bus in dead_peers:
                 continue
-            if app_pat is not None and not app_pat.search(app_node.name):
+            app_node = self.inspect_node(
+                app_bus,
+                app_path,
+                deadline=deadline,
+                dead_peers=dead_peers,
+                app_pat=app_pat,
+            )
+            if app_node is None:
                 continue
             counter[0] += 1
             app_node.app_name = app_node.name
-            if max_depth >= 1:
-                for c_bus, c_path in self.get_children_refs(app_bus, app_path):
-                    if counter[0] >= max_nodes:
+            if max_depth >= 1 and not _expired():
+                for c_bus, c_path in self.get_children_refs(
+                    app_bus, app_path, deadline=deadline, dead_peers=dead_peers
+                ):
+                    if counter[0] >= max_nodes or _expired():
                         break
                     child = _walk(c_bus, c_path, 1, app_node.name)
                     if child is not None:
@@ -1083,6 +1295,7 @@ class AtspiClient:
         nonzero_extents: bool = False,
         max_depth: int = 6,
         max_nodes: int = 400,
+        deadline: Optional[float] = None,
     ) -> List[A11yNode]:
         name_pat = re.compile(name_regex, re.IGNORECASE) if name_regex else None
         role_pat = re.compile(role_regex, re.IGNORECASE) if role_regex else None
@@ -1109,7 +1322,12 @@ class AtspiClient:
             for child in node.children:
                 _visit(child)
 
-        for root in self.walk_tree(max_depth=max_depth, max_nodes=max_nodes, app_regex=app_regex):
+        for root in self.walk_tree(
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            app_regex=app_regex,
+            deadline=deadline,
+        ):
             _visit(root)
         return matches
 
@@ -1124,8 +1342,9 @@ class AtspiClient:
         required_states: Optional[Iterable[str]] = None,
         nonzero_extents: bool = False,
         max_depth: int = 6,
+        max_nodes: int = 400,
     ) -> Optional[A11yNode]:
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + max(0.0, timeout)
         while True:
             found = self.find_nodes(
                 name_regex=name_regex,
@@ -1134,15 +1353,18 @@ class AtspiClient:
                 required_states=required_states,
                 nonzero_extents=nonzero_extents,
                 max_depth=max_depth,
+                max_nodes=max_nodes,
+                deadline=deadline,
             )
             if found:
                 return found[0]
-            if time.monotonic() >= deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 return None
-            time.sleep(min(poll_interval, max(0.005, deadline - time.monotonic())))
+            time.sleep(min(poll_interval, max(0.005, rem)))
 
 
-def capture_optional_screenshot(dest_path: str) -> Optional[str]:
+def capture_optional_screenshot(dest_path: str, timeout: float = 2.0) -> Optional[str]:
     """Attempt best-effort screenshot capture; returns path if captured, else None."""
     candidates = [
         (["spectacle", "-b", "-n", "-o", dest_path], "spectacle"),
@@ -1153,7 +1375,7 @@ def capture_optional_screenshot(dest_path: str) -> Optional[str]:
         if shutil.which(tool) is None:
             continue
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
             if proc.returncode == 0 and os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
                 return dest_path
         except Exception:
@@ -1168,6 +1390,7 @@ def write_failure_bundle(
     reason: str,
     *,
     capture_screenshot: bool = True,
+    dump_timeout: float = 2.5,
 ) -> Dict[str, Any]:
     """Write trace.json, a11y_tree.json, and optional screenshot.png ONLY on failure."""
     os.makedirs(out_dir, exist_ok=True)
@@ -1188,7 +1411,11 @@ def write_failure_bundle(
     tree_data: List[Dict[str, Any]] = []
     if client is not None:
         try:
-            tree_data = [n.to_dict() for n in client.walk_tree(max_depth=6, max_nodes=400)]
+            dump_deadline = time.monotonic() + max(0.2, dump_timeout)
+            tree_data = [
+                n.to_dict()
+                for n in client.walk_tree(max_depth=5, max_nodes=250, deadline=dump_deadline)
+            ]
         except Exception as exc:
             tree_data = [{"error": str(exc)}]
     with open(tree_path, "w", encoding="utf-8") as f:
@@ -1196,7 +1423,7 @@ def write_failure_bundle(
 
     screenshot_path: Optional[str] = None
     if capture_screenshot:
-        screenshot_path = capture_optional_screenshot(os.path.join(out_dir, "screenshot.png"))
+        screenshot_path = capture_optional_screenshot(os.path.join(out_dir, "screenshot.png"), timeout=2.0)
 
     return {
         "dir": out_dir,

@@ -50,6 +50,9 @@ int hl_container_prctl(guest_t *g, int option, uint64_t a2, int64_t *result);
 int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
                            uint64_t fstype_gva, uint64_t flags, uint64_t data_gva);
 int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags);
+void hl_container_register_fuse_mount(const char *src, const char *dst,
+                                      const char *fstype, const char *data);
+void hl_container_unregister_fuse_mount(const char *dst);
 
 /* Resolve a path relative to an open container directory fd (cgroup dir).
  * Returns 1 if resolved into out_path, 0 if dirfd is not a container dir. */

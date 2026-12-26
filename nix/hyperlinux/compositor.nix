@@ -12,6 +12,9 @@ let
       set -euo pipefail
       ulimit -n 8192 2>/dev/null || ulimit -n 4096 2>/dev/null || true
       runtime=$1 wayland=$2 gpu=$3
+      mkdir -p "$runtime/kosmickrisp-shader-cache"
+      chmod 700 "$runtime/kosmickrisp-shader-cache"
+      export MESA_SHADER_CACHE_DIR="$runtime/kosmickrisp-shader-cache"
       rm -f "$runtime/$wayland" "$runtime/$wayland.lock" "$runtime/$wayland.prime" \
             "$runtime/$gpu" "$runtime/$gpu.bell" "$runtime/$gpu.relay"
       exec ${nativeHostTools}/bin/sv-guest wayland --nested-compositor-globals \

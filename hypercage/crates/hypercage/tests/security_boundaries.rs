@@ -846,6 +846,10 @@ fn run_co_drop_isolated_child(root: &Path) {
     // Confirm guest state reflects NoNewPrivs == 1.
     a.mov_rax_imm64(SYS_PRCTL);
     a.mov_rdi_imm64(PR_GET_NO_NEW_PRIVS);
+    a.mov_rsi_imm64(0);
+    a.mov_rdx_imm64(0);
+    a.mov_r10_imm64(0);
+    a.mov_r8_imm64(0);
     a.syscall();
     a.assert_rax_eq(1, 51);
 

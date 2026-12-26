@@ -225,10 +225,11 @@ pub fn parse_kms_size(raw: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
-/// Nominal logical pixels-per-inch matching Apple Retina panels (~110 logical
-/// PPI -> ~220 physical PPI at 2x scale, above Mutter's 192 DPI HiDPI
-/// threshold and matching KDE Plasma's 200% auto-scaling).
-const LOGICAL_RETINA_PPI: f64 = 110.0;
+/// Nominal logical pixels-per-inch matching Apple MacBook Liquid Retina panels
+/// (~113.5 logical PPI -> ~227 physical PPI at 2x scale, above COSMIC's 220 DPI
+/// 200% auto-scale threshold, Mutter's 192 DPI HiDPI threshold, and matching
+/// KDE Plasma's 200% auto-scaling).
+const LOGICAL_RETINA_PPI: f64 = 113.5;
 
 /// Compute realistic physical display dimensions `(mm_width, mm_height)` for a
 /// connector whose logical window size is `(logical_width, logical_height)`.
@@ -682,6 +683,8 @@ struct PresenterState {
     current_mode: (u32, u32),
     pending_resize: Option<(u32, u32, Instant)>,
     resize_hotplug_fallback: Option<ResizeHotplugFallback>,
+    last_disconnect_pulse_mode: Option<(u32, u32)>,
+    last_clamped_log: Option<((u32, u32), (u32, u32))>,
     frame_cb_id: Option<u32>,
     in_flight_commit_seq: Option<u64>,
     frame_cb_sent_at: Option<Instant>,
@@ -778,6 +781,8 @@ impl PresenterState {
             current_mode: initial_size,
             pending_resize: None,
             resize_hotplug_fallback: None,
+            last_disconnect_pulse_mode: None,
+            last_clamped_log: None,
             frame_cb_id: None,
             in_flight_commit_seq: None,
             frame_cb_sent_at: None,
@@ -1170,9 +1175,13 @@ impl PresenterState {
                         && w > 0
                         && h > 0
                     {
-                        self.logical_size =
-                            self.clamp_windowed_logical_size((w as u32, h as u32));
-                        self.schedule_mode_update();
+                        let clamped = self.clamp_windowed_logical_size((w as u32, h as u32));
+                        if clamped != self.logical_size {
+                            self.logical_size = clamped;
+                            self.schedule_mode_update();
+                        } else if self.desired_physical_mode() != self.current_mode {
+                            self.schedule_mode_update();
+                        }
                     }
                 }
                 EVT_TOPLEVEL_CLOSE => {
@@ -1642,7 +1651,7 @@ impl PresenterState {
         Some((mw.div_ceil(scale).max(1), mh.div_ceil(scale).max(1)))
     }
 
-    fn clamp_windowed_logical_size(&self, size: (u32, u32)) -> (u32, u32) {
+    fn clamp_windowed_logical_size(&mut self, size: (u32, u32)) -> (u32, u32) {
         let (w, h) = (size.0.max(1), size.1.max(1));
         if self.config.full_shell_mode {
             return (w, h);
@@ -1651,9 +1660,15 @@ impl PresenterState {
             let cw = w.min(max_w);
             let ch = h.min(max_h);
             if (cw, ch) != (w, h) {
-                eprintln!(
-                    "wc-kms-presenter: clamped oversized windowed configure {w}x{h} -> {cw}x{ch} (wl_output logical bounds {max_w}x{max_h})"
-                );
+                let entry = ((w, h), (cw, ch));
+                if self.last_clamped_log != Some(entry) {
+                    self.last_clamped_log = Some(entry);
+                    eprintln!(
+                        "wc-kms-presenter: clamped oversized windowed configure {w}x{h} -> {cw}x{ch} (wl_output logical bounds {max_w}x{max_h})"
+                    );
+                }
+            } else {
+                self.last_clamped_log = None;
             }
             return (cw, ch);
         }
@@ -1719,6 +1734,9 @@ impl PresenterState {
         }
         let old_mode = self.current_mode;
         self.current_mode = new_mode;
+        if self.last_disconnect_pulse_mode.is_some_and(|m| m != new_mode) {
+            self.last_disconnect_pulse_mode = None;
+        }
         let (mm_w, mm_h) = physical_mm_for_logical_size(self.logical_size.0, self.logical_size.1);
         let modes = build_mode_list(new_mode.0, new_mode.1);
         {
@@ -1733,7 +1751,9 @@ impl PresenterState {
                 .unwrap_or_else(|e| e.into_inner())
                 .broadcast_drm_hotplug()
         };
-        let needs_modeset = self.logged_first_frame
+        let already_pulsed = self.last_disconnect_pulse_mode == Some(new_mode);
+        let needs_modeset = !already_pulsed
+            && self.logged_first_frame
             && self
                 .last_presented_commit
                 .as_ref()
@@ -1770,11 +1790,13 @@ impl PresenterState {
                 if now >= deadline =>
             {
                 let still_stale = target == self.current_mode
+                    && self.last_disconnect_pulse_mode != Some(target)
                     && self
                         .last_presented_commit
                         .as_ref()
                         .is_none_or(|c| !c.active || (c.width, c.height) != target);
                 if still_stale {
+                    self.last_disconnect_pulse_mode = Some(target);
                     {
                         let drm = self.drm.lock().unwrap_or_else(|e| e.into_inner());
                         drm.shared().set_connector_connected(0, false);
@@ -1989,13 +2011,16 @@ impl PresenterState {
             self.forward_modeset_requests();
         }
         if commit.crtc_id == CRTC_ID {
-            if commit.active
-                && commit.backing.is_some()
-                && let Some(ResizeHotplugFallback::AwaitingModeset { target, .. }) =
+            if commit.active && commit.backing.is_some() {
+                if let Some(ResizeHotplugFallback::AwaitingModeset { target, .. }) =
                     self.resize_hotplug_fallback
-                && (commit.width, commit.height) == target
-            {
-                self.resize_hotplug_fallback = None;
+                    && (commit.width, commit.height) == target
+                {
+                    self.resize_hotplug_fallback = None;
+                }
+                if self.last_disconnect_pulse_mode == Some((commit.width, commit.height)) {
+                    self.last_disconnect_pulse_mode = None;
+                }
             }
             let replaced = self.pending_commit.replace(commit);
             if let Some(prev) = replaced
@@ -5853,7 +5878,7 @@ mod tests {
         let n = unsafe { libc::recv(udev_fd.as_raw_fd(), ubuf.as_mut_ptr().cast(), ubuf.len(), 0) };
         assert!(n as usize > UDEV_MONITOR_HEADER_SIZE);
 
-        // Verify DRM mode is physical 3274x1924 with ~220 DPI physical mm (~378x222mm).
+        // Verify DRM mode is physical 3274x1924 with ~227 Retina DPI physical mm.
         let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 70).unwrap();
         let (mode, mm_w, mm_h) = query_connector_mode_and_mm(&drm, fh);
         assert_eq!((mode.hdisplay, mode.vdisplay), (3274, 1924));
@@ -5861,8 +5886,8 @@ mod tests {
         assert_eq!((mm_w, mm_h), physical_mm_for_logical_size(1637, 962));
         let dpi_x = f64::from(mode.hdisplay) / (f64::from(mm_w) / 25.4);
         assert!(
-            (215.0..=225.0).contains(&dpi_x),
-            "expected ~220 Retina DPI, got {dpi_x:.1}"
+            (220.0..=232.0).contains(&dpi_x),
+            "expected ~227 Retina DPI (>= 220 for COSMIC 200% scaling), got {dpi_x:.1}"
         );
 
         // Enable atomic KMS and commit a native 3274x1924 physical framebuffer + 64x64 2x cursor.
@@ -7266,6 +7291,154 @@ mod tests {
         );
         let (mode2, _, _) = query_connector_mode_and_mm(&drm, fh);
         assert_eq!((mode2.hdisplay, mode2.vdisplay), (1700, 950));
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn retina_2x_physical_mm_meets_cosmic_200_percent_dpi_threshold() {
+        for (lw, lh) in [(1280u32, 800u32), (1440, 870), (1440, 900), (1637, 962)] {
+            let (mm_w, mm_h) = physical_mm_for_logical_size(lw, lh);
+            let phys_w = lw * 2;
+            let phys_h = lh * 2;
+            let dpi_x = f64::from(phys_w) / (f64::from(mm_w) / 25.4);
+            let dpi_y = f64::from(phys_h) / (f64::from(mm_h) / 25.4);
+            assert!(
+                dpi_x >= 220.0 && dpi_y >= 220.0,
+                "expected >= 220 DPI for {phys_w}x{phys_h} ({mm_w}x{mm_h} mm), got {dpi_x:.2}x{dpi_y:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_clamped_windowed_configure_does_not_repeat_disconnect_pulse() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut srv = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                initial_width: 1280,
+                initial_height: 800,
+                resize_debounce: Duration::from_millis(10),
+                full_shell_mode: false,
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let _ = srv.advertise_globals_and_handshake_opts(
+            6,
+            true,
+            Some(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD),
+            Some(4),
+            None,
+        );
+        let output_id = srv.output_id.expect("wl_output should be bound");
+        let surface_id = srv.surface_id.expect("wl_surface created");
+        let toplevel_id = srv.toplevel_id.expect("xdg_toplevel created");
+        let xdg_surface_id = srv.xdg_surface_id.expect("xdg_surface created");
+
+        // Advertise 1440x870 logical output at scale 2 (2880x1740 physical) + initial configure.
+        let mut init_burst = Vec::new();
+        init_burst.extend_from_slice(&wl_msg(
+            output_id,
+            EVT_OUTPUT_MODE,
+            &[WL_OUTPUT_MODE_CURRENT, 2880, 1740, 60_000],
+        ));
+        init_burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_SCALE, &[2]));
+        init_burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_DONE, &[]));
+        init_burst.extend_from_slice(&wl_msg(surface_id, EVT_SURFACE_PREFERRED_BUFFER_SCALE, &[2]));
+        init_burst.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1280, 800, 0]));
+        init_burst.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[1]));
+        srv.send(&init_burst);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 1
+        });
+
+        // Commit first frame at 2560x1600 so logged_first_frame is true.
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 99).unwrap();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut cap_buf = [0u8; 16];
+            cap_buf[0..8].copy_from_slice(&cap.to_ne_bytes());
+            cap_buf[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let _ = drm
+                .lock()
+                .unwrap()
+                .ioctl(
+                    fh,
+                    1000,
+                    501,
+                    drm_ioc(1, DRM_SET_CLIENT_CAP, 16),
+                    0x1000,
+                    0,
+                    &cap_buf,
+                    &[],
+                    None,
+                )
+                .unwrap();
+        }
+        commit_dumb_frame_on_output(&drm, fh, 0, 2560, 1600, 60);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+
+        // Drain any initial hotplug uevents.
+        let mut ubuf = [0u8; 4096];
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        while wc_unix_ipc::poll_fds(&mut pfd, 30).unwrap_or(0) > 0 {
+            let _ = wc_unix_ipc::recv_with_fds(udev_fd.as_fd(), &mut ubuf, 0);
+        }
+
+        // First oversized configure 819x885 -> clamped to 819x870 (1638x1740):
+        // emits in-place + disconnect + reconnect (3 HOTPLUG=1 uevents).
+        let mut c1 = Vec::new();
+        c1.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[819, 885, 0]));
+        c1.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[2]));
+        srv.send(&c1);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 2
+        });
+        let mut events = 0usize;
+        let pulse_deadline = Instant::now() + Duration::from_secs(2);
+        while events < 3 && Instant::now() < pulse_deadline {
+            if wc_unix_ipc::poll_fds(&mut pfd, 50).unwrap() > 0 {
+                let (n, _) = wc_unix_ipc::recv_with_fds(udev_fd.as_fd(), &mut ubuf, 0).unwrap();
+                if n > UDEV_MONITOR_HEADER_SIZE {
+                    events += 1;
+                }
+            }
+        }
+        assert_eq!(events, 3, "expected initial in-place + disconnect + reconnect pulse");
+
+        // Repeat identical oversized configure 819x885 -> clamped size 819x870
+        // matches current mode, so ZERO additional hotplugs or disconnect pulses fire.
+        let mut c2 = Vec::new();
+        c2.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[819, 885, 0]));
+        c2.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[3]));
+        srv.send(&c2);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 3
+        });
+        assert_eq!(
+            wc_unix_ipc::poll_fds(&mut pfd, 400).unwrap(),
+            0,
+            "repeated clamped configure matching current mode must emit zero hotplugs/disconnect pulses"
+        );
 
         presenter.stop();
     }

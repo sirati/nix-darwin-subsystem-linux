@@ -2356,6 +2356,9 @@ let
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/pipewire.service.wants/wireplumber.service"
       ln -sf /usr/lib/systemd/user/wireplumber.service "$out/etc/systemd/user/default.target.wants/wireplumber.service"
     fi
+    if [ -e "$out/usr/lib/systemd/user/at-spi-dbus-bus.service" ]; then
+      ln -sf /usr/lib/systemd/user/at-spi-dbus-bus.service "$out/etc/systemd/user/default.target.wants/at-spi-dbus-bus.service"
+    fi
 
     # Skip container PipeWire/WirePlumber when host native macOS PipeWire
     # (WC_AUDIO_BACKEND=pipewire) is bind-mounted at %t/pipewire-0.
@@ -2797,6 +2800,8 @@ let
     DefaultEnvironment="XDG_SESSION_TYPE=wayland"
     DefaultEnvironment="XDG_SESSION_DESKTOP=gnome"
     DefaultEnvironment="XDG_CURRENT_DESKTOP=GNOME"
+    DefaultEnvironment="ACCESSIBILITY_ENABLED=1"
+    DefaultEnvironment="GTK_A11Y=atspi"
     DefaultEnvironment="DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket"
     DefaultEnvironment="CUPS_SERVER=/run/cups/cups.sock"
     DefaultEnvironment="XDG_DATA_DIRS=${gnomeDataDirs}"

@@ -124,7 +124,7 @@ public:
 
     QString providerName() const override
     {
-        return m_cards.isEmpty() ? QStringLiteral("drm_sysfs_gpu") : QStringLiteral("gpu");
+        return QStringLiteral("drm_sysfs_gpu");
     }
 
     void update() override

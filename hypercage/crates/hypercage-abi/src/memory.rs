@@ -116,6 +116,58 @@ pub trait SharedGuestMemory: Send + Sync {
         val: u32,
         order: Ordering,
     ) -> Result<u32, MemoryError>;
+
+    /// Atomic compare-exchange on a 4-byte aligned guest `u32` (used for PI futex ownership).
+    fn atomic_compare_exchange_u32(
+        &self,
+        addr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<Result<u32, u32>, MemoryError> {
+        let cur = self.atomic_load_u32(addr, Ordering::SeqCst)?;
+        if cur == current {
+            self.atomic_store_u32(addr, new, Ordering::SeqCst)?;
+            Ok(Ok(cur))
+        } else {
+            Ok(Err(cur))
+        }
+    }
+
+    /// Optional host-kernel shared `FUTEX_WAIT_BITSET` on a `MAP_SHARED` guest RAM word
+    /// (enables true cross-VM process-shared futexes such as LTP checkpoints & pthread_mutex).
+    /// Returns `Some(Ok(()))` on wake, `Some(Err(errno))` on `EAGAIN`/`ETIMEDOUT`/`EINTR`/etc.,
+    /// or `None` if host shared futexes are unavailable on this backend.
+    fn host_shared_futex_wait(
+        &self,
+        _addr: u64,
+        _expected: u32,
+        _bitset: u32,
+        _timeout_ns: u64,
+    ) -> Option<Result<(), i32>> {
+        None
+    }
+
+    /// Optional host-kernel shared `FUTEX_WAKE_BITSET` on a `MAP_SHARED` guest RAM word.
+    fn host_shared_futex_wake(
+        &self,
+        _addr: u64,
+        _max_wake: u32,
+        _bitset: u32,
+    ) -> Option<Result<u32, i32>> {
+        None
+    }
+
+    /// Optional host-kernel shared `FUTEX_CMP_REQUEUE` / `FUTEX_REQUEUE` on `MAP_SHARED` RAM words.
+    fn host_shared_futex_requeue(
+        &self,
+        _addr: u64,
+        _addr2: u64,
+        _nr_wake: u32,
+        _nr_requeue: u32,
+        _cmp_expected: Option<u32>,
+    ) -> Option<Result<u32, i32>> {
+        None
+    }
 }
 
 /// Safe interface through which `#![forbid(unsafe_code)]` `hypercage-kernel`
@@ -174,8 +226,21 @@ pub trait GuestMemory {
         Ok(false)
     }
 
+    /// Optionally overlay a host read-only file via `MAP_PRIVATE | MAP_FIXED` directly onto
+    /// guest RAM pages `[addr, addr + len)` for zero-copy dynamic library loading (e.g. `/nix/store/*`
+    /// `libc.so.6`, `ld-linux`, `libpython`) with automatic hardware COW on writes.
+    fn map_private_file(
+        &mut self,
+        _addr: u64,
+        _len: u64,
+        _raw_fd: i32,
+        _file_offset: u64,
+    ) -> Result<bool, MemoryError> {
+        Ok(false)
+    }
+
     /// Restore zeroed private anonymous RAM backing over `[addr, addr + len)` when
-    /// unmapping or replacing a direct host `MAP_SHARED` overlay.
+    /// unmapping or replacing a direct host `MAP_SHARED` or `MAP_PRIVATE` file overlay.
     fn unmap_shared_file(&mut self, _addr: u64, _len: u64) -> Result<(), MemoryError> {
         Ok(())
     }
@@ -185,6 +250,13 @@ pub trait GuestMemory {
 
     /// Read the guest vCPU `FS.base` (used by `arch_prctl(ARCH_GET_FS)`).
     fn fs_base(&self) -> u64;
+
+    /// Optionally read `(tv_sec, tv_nsec)` for `clk_id` using the exact same
+    /// guest-TSC + `vvar` timekeeper as the Ring-3 vDSO stub so mixed vDSO and
+    /// `SYS_clock_gettime` reads are guaranteed strictly non-decreasing.
+    fn read_vvar_clock(&self, _clk_id: i32) -> Option<(i64, i64)> {
+        None
+    }
 
     /// Read a little-endian `u32` from guest memory.
     fn read_u32(&self, addr: u64) -> Result<u32, MemoryError> {

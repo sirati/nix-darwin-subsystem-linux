@@ -242,6 +242,8 @@ pub struct LinuxSigInfo {
     pub si_status: i32,
     /// Faulting address (`_sifields._sigfault.si_addr`, bytes 16..24) for `SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`.
     pub si_addr: Option<u64>,
+    /// Optional RT/sigqueue `union sigval` (`_sifields._rt.si_sigval`, bytes 24..32).
+    pub si_value: Option<u64>,
 }
 
 impl LinuxSigInfo {
@@ -258,7 +260,11 @@ impl LinuxSigInfo {
         } else {
             out[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
             out[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
-            out[24..28].copy_from_slice(&self.si_status.to_le_bytes());
+            if let Some(val) = self.si_value {
+                out[24..32].copy_from_slice(&val.to_le_bytes());
+            } else {
+                out[24..28].copy_from_slice(&self.si_status.to_le_bytes());
+            }
         }
         out
     }

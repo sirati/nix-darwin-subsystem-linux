@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use hypercage_abi::errno::{self, EAGAIN, EFAULT, EINTR, EINVAL, ESRCH, ETIMEDOUT};
-use hypercage_abi::memory::GuestMemory;
+use hypercage_abi::errno::{self, EAGAIN, EDEADLK, EFAULT, EINTR, EINVAL, EPERM, ESRCH, ETIMEDOUT};
+use hypercage_abi::memory::{GuestMemory, SharedGuestMemory};
 use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo, LinuxUcontextX86_64};
 use hypercage_abi::syscall::{
-    SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR,
-    SIGCHLD, SIGFPE, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SIGWINCH, SIG_DFL,
-    SIG_IGN, SS_DISABLE,
+    FUTEX_BITSET_MATCH_ANY, FUTEX_TID_MASK, FUTEX_WAITERS, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
+    SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR, SIGALRM, SIGCHLD, SIGFPE, SIGILL, SIGKILL,
+    SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SIGWINCH, SIG_DFL, SIG_IGN, SS_DISABLE,
 };
 
 /// Lightweight generation-counted broadcast notification bus waking `poll`,
@@ -115,6 +115,17 @@ impl FutexTable {
 
     pub fn is_exiting(&self) -> bool {
         self.process_exiting.load(Ordering::Acquire)
+    }
+
+    /// Wake all blocked futex waiters so they re-check pending signals (`SIGALRM`, etc.)
+    /// without marking them as futex-woken.
+    pub fn notify_signals(&self) {
+        let qs = self.queues.lock().unwrap();
+        for list in qs.values() {
+            for w in list {
+                w.cvar.notify_one();
+            }
+        }
     }
 
     /// Mark the process as exiting (`exit_group`) and wake all blocked futex waiters.
@@ -321,6 +332,213 @@ impl FutexTable {
             woken
         }
     }
+
+    /// `FUTEX_TRYLOCK_PI`: non-blocking acquisition of a priority-inheritance futex word.
+    pub fn trylock_pi<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        shared: Option<&Arc<dyn SharedGuestMemory>>,
+        uaddr: u64,
+        tid: u32,
+    ) -> i64 {
+        if (uaddr & 3) != 0 {
+            return errno::neg(EINVAL);
+        }
+        let owner_tid = tid & FUTEX_TID_MASK;
+        if let Some(s) = shared {
+            let Ok(cur) = s.atomic_load_u32(uaddr, Ordering::Acquire) else {
+                return errno::neg(EFAULT);
+            };
+            if (cur & FUTEX_TID_MASK) == owner_tid {
+                return errno::neg(EDEADLK);
+            }
+            if cur == 0 {
+                return match s.atomic_compare_exchange_u32(uaddr, 0, owner_tid) {
+                    Ok(Ok(_)) => 0,
+                    Ok(Err(_)) => errno::neg(EAGAIN),
+                    Err(_) => errno::neg(EFAULT),
+                };
+            }
+            return errno::neg(EAGAIN);
+        }
+        let _g = self.queues.lock().unwrap();
+        let Ok(cur) = mem.read_u32(uaddr) else {
+            return errno::neg(EFAULT);
+        };
+        if (cur & FUTEX_TID_MASK) == owner_tid {
+            return errno::neg(EDEADLK);
+        }
+        if cur == 0 {
+            if mem.write_u32(uaddr, owner_tid).is_err() {
+                return errno::neg(EFAULT);
+            }
+            0
+        } else {
+            errno::neg(EAGAIN)
+        }
+    }
+
+    /// `FUTEX_UNLOCK_PI`: release ownership of a PI futex word and wake one waiter if queued.
+    /// Returns `-EPERM` if the calling thread does not own the futex (also used by glibc
+    /// `pthread_mutex_init(PTHREAD_PRIO_INHERIT)` to probe kernel PI-futex support).
+    pub fn unlock_pi<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        shared: Option<&Arc<dyn SharedGuestMemory>>,
+        uaddr: u64,
+        tid: u32,
+    ) -> i64 {
+        if (uaddr & 3) != 0 {
+            return errno::neg(EINVAL);
+        }
+        let owner_tid = tid & FUTEX_TID_MASK;
+        let to_wake = {
+            let mut qs = self.queues.lock().unwrap();
+            let cur = if let Some(s) = shared {
+                match s.atomic_load_u32(uaddr, Ordering::Acquire) {
+                    Ok(v) => v,
+                    Err(_) => return errno::neg(EFAULT),
+                }
+            } else {
+                match mem.read_u32(uaddr) {
+                    Ok(v) => v,
+                    Err(_) => return errno::neg(EFAULT),
+                }
+            };
+            if (cur & FUTEX_TID_MASK) != owner_tid {
+                return errno::neg(EPERM);
+            }
+            let waiter = if let Some(list) = qs.get_mut(&uaddr) {
+                let w = if !list.is_empty() {
+                    Some(list.remove(0))
+                } else {
+                    None
+                };
+                if list.is_empty() {
+                    qs.remove(&uaddr);
+                }
+                w
+            } else {
+                None
+            };
+            if let Some(s) = shared {
+                if s.atomic_store_u32(uaddr, 0, Ordering::Release).is_err() {
+                    return errno::neg(EFAULT);
+                }
+            } else if mem.write_u32(uaddr, 0).is_err() {
+                return errno::neg(EFAULT);
+            }
+            waiter
+        };
+        if let Some(w) = to_wake {
+            w.wake();
+        }
+        0
+    }
+
+    /// `FUTEX_LOCK_PI` / `FUTEX_LOCK_PI2`: acquire a PI futex word, blocking until owned,
+    /// timed out (`-ETIMEDOUT`), or interrupted by a signal (`-EINTR`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lock_pi<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        shared: Option<&Arc<dyn SharedGuestMemory>>,
+        uaddr: u64,
+        tid: u32,
+        timeout: Option<Duration>,
+        signals: &SignalState,
+        sigmask: u64,
+    ) -> i64 {
+        if (uaddr & 3) != 0 {
+            return errno::neg(EINVAL);
+        }
+        let owner_tid = tid & FUTEX_TID_MASK;
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        loop {
+            let waiter = {
+                let mut qs = self.queues.lock().unwrap();
+                let cur = if let Some(s) = shared {
+                    match s.atomic_load_u32(uaddr, Ordering::Acquire) {
+                        Ok(v) => v,
+                        Err(_) => return errno::neg(EFAULT),
+                    }
+                } else {
+                    match mem.read_u32(uaddr) {
+                        Ok(v) => v,
+                        Err(_) => return errno::neg(EFAULT),
+                    }
+                };
+                if (cur & FUTEX_TID_MASK) == owner_tid {
+                    return errno::neg(EDEADLK);
+                }
+                if (cur & FUTEX_TID_MASK) == 0 {
+                    let has_more = qs.get(&uaddr).is_some_and(|l| !l.is_empty());
+                    let new_val = owner_tid | if has_more { FUTEX_WAITERS } else { 0 };
+                    let acquired = if let Some(s) = shared {
+                        match s.atomic_compare_exchange_u32(uaddr, cur, new_val) {
+                            Ok(Ok(_)) => true,
+                            Ok(Err(_)) => false,
+                            Err(_) => return errno::neg(EFAULT),
+                        }
+                    } else {
+                        if mem.write_u32(uaddr, new_val).is_err() {
+                            return errno::neg(EFAULT);
+                        }
+                        true
+                    };
+                    if acquired {
+                        return 0;
+                    }
+                    continue;
+                }
+                if (cur & FUTEX_WAITERS) == 0 {
+                    let with_waiters = cur | FUTEX_WAITERS;
+                    if let Some(s) = shared {
+                        match s.atomic_compare_exchange_u32(uaddr, cur, with_waiters) {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) => continue,
+                            Err(_) => return errno::neg(EFAULT),
+                        }
+                    } else if mem.write_u32(uaddr, with_waiters).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+                let w = FutexWaiter::new(FUTEX_BITSET_MATCH_ANY);
+                qs.entry(uaddr).or_default().push(Arc::clone(&w));
+                w
+            };
+
+            let mut woken = waiter.woken.lock().unwrap();
+            while !*woken {
+                if self.is_exiting() || signals.has_unblocked_pending(tid, sigmask) {
+                    drop(woken);
+                    self.remove_waiter(uaddr, &waiter);
+                    return errno::neg(EINTR);
+                }
+                match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            drop(woken);
+                            self.remove_waiter(uaddr, &waiter);
+                            return errno::neg(ETIMEDOUT);
+                        }
+                        let slice = (dl - now).min(Duration::from_millis(10));
+                        let (g, _) = waiter.cvar.wait_timeout(woken, slice).unwrap();
+                        woken = g;
+                    }
+                    None => {
+                        let (g, _) = waiter
+                            .cvar
+                            .wait_timeout(woken, Duration::from_millis(25))
+                            .unwrap();
+                        woken = g;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Queued POSIX signal metadata.
@@ -330,6 +548,7 @@ pub struct PendingSignal {
     pub si_code: i32,
     pub si_pid: i32,
     pub si_uid: u32,
+    pub si_value: Option<u64>,
 }
 
 /// Disposition when delivering a pending signal at a Ring-3 return boundary.
@@ -350,6 +569,7 @@ pub struct SignalState {
     threads: Mutex<BTreeSet<u32>>,
     pending_by_tid: Mutex<BTreeMap<u32, Vec<PendingSignal>>>,
     pending_process: Mutex<Vec<PendingSignal>>,
+    has_any_pending: AtomicBool,
     event_bus: Arc<EventBus>,
 }
 
@@ -362,8 +582,26 @@ impl SignalState {
             threads: Mutex::new(threads),
             pending_by_tid: Mutex::new(BTreeMap::new()),
             pending_process: Mutex::new(Vec::new()),
+            has_any_pending: AtomicBool::new(false),
             event_bus,
         }
+    }
+
+    #[inline]
+    pub fn has_any_pending_fast(&self) -> bool {
+        self.has_any_pending.load(Ordering::Acquire)
+    }
+
+    fn refresh_pending_flag(&self) {
+        let has_tid = self
+            .pending_by_tid
+            .lock()
+            .unwrap()
+            .values()
+            .any(|v| !v.is_empty());
+        let has_proc = !self.pending_process.lock().unwrap().is_empty();
+        self.has_any_pending
+            .store(has_tid || has_proc, Ordering::Release);
     }
 
     pub fn register_thread(&self, tid: u32) {
@@ -373,10 +611,30 @@ impl SignalState {
     pub fn unregister_thread(&self, tid: u32) {
         self.threads.lock().unwrap().remove(&tid);
         self.pending_by_tid.lock().unwrap().remove(&tid);
+        self.refresh_pending_flag();
     }
 
     pub fn has_thread(&self, tid: u32) -> bool {
         self.threads.lock().unwrap().contains(&tid)
+    }
+
+    pub fn live_tids(&self) -> Vec<u32> {
+        self.threads.lock().unwrap().iter().copied().collect()
+    }
+
+    pub fn count_pending_rt(&self, tid: u32) -> u64 {
+        let mut cnt = 0u64;
+        if let Some(list) = self.pending_by_tid.lock().unwrap().get(&tid) {
+            cnt += list.iter().filter(|s| s.signum >= 32).count() as u64;
+        }
+        cnt += self
+            .pending_process
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.signum >= 32)
+            .count() as u64;
+        cnt
     }
 
     pub fn get_action(&self, signum: u32) -> LinuxSigAction {
@@ -419,6 +677,7 @@ impl SignalState {
             threads: Mutex::new(threads),
             pending_by_tid: Mutex::new(BTreeMap::new()),
             pending_process: Mutex::new(Vec::new()),
+            has_any_pending: AtomicBool::new(false),
             event_bus,
         }
     }
@@ -433,12 +692,14 @@ impl SignalState {
             .entry(tid)
             .or_default()
             .push(sig);
+        self.has_any_pending.store(true, Ordering::Release);
         self.event_bus.notify();
         Ok(())
     }
 
     pub fn queue_to_process(&self, sig: PendingSignal) {
         self.pending_process.lock().unwrap().push(sig);
+        self.has_any_pending.store(true, Ordering::Release);
         self.event_bus.notify();
     }
 
@@ -474,6 +735,9 @@ impl SignalState {
 
     /// True if `tid` has any actionable pending signal not blocked by `sigmask`.
     pub fn has_unblocked_pending(&self, tid: u32, sigmask: u64) -> bool {
+        if !self.has_any_pending_fast() {
+            return false;
+        }
         let effective_mask = Self::sanitize_mask(sigmask);
         {
             let map = self.pending_by_tid.lock().unwrap();
@@ -531,48 +795,58 @@ impl SignalState {
 
     /// Consume one pending signal matching `watch_mask` (for `signalfd` read).
     pub fn pop_matching_for_signalfd(&self, tid: u32, watch_mask: u64) -> Option<PendingSignal> {
-        {
+        if !self.has_any_pending_fast() {
+            return None;
+        }
+        let found = {
             let mut map = self.pending_by_tid.lock().unwrap();
             if let Some(list) = map.get_mut(&tid) {
-                if let Some(pos) = list
-                    .iter()
+                list.iter()
                     .position(|s| (watch_mask & Self::sig_bit(s.signum)) != 0)
-                {
-                    return Some(list.remove(pos));
-                }
+                    .map(|pos| list.remove(pos))
+            } else {
+                None
             }
         }
-        let mut proc_q = self.pending_process.lock().unwrap();
-        if let Some(pos) = proc_q
-            .iter()
-            .position(|s| (watch_mask & Self::sig_bit(s.signum)) != 0)
-        {
-            return Some(proc_q.remove(pos));
+        .or_else(|| {
+            let mut proc_q = self.pending_process.lock().unwrap();
+            proc_q
+                .iter()
+                .position(|s| (watch_mask & Self::sig_bit(s.signum)) != 0)
+                .map(|pos| proc_q.remove(pos))
+        });
+        if found.is_some() {
+            self.refresh_pending_flag();
         }
-        None
+        found
     }
 
     fn pop_deliverable(&self, tid: u32, sigmask: u64) -> Option<PendingSignal> {
+        if !self.has_any_pending_fast() {
+            return None;
+        }
         let effective_mask = Self::sanitize_mask(sigmask);
-        {
+        let found = {
             let mut map = self.pending_by_tid.lock().unwrap();
             if let Some(list) = map.get_mut(&tid) {
-                if let Some(pos) = list
-                    .iter()
+                list.iter()
                     .position(|s| (effective_mask & Self::sig_bit(s.signum)) == 0)
-                {
-                    return Some(list.remove(pos));
-                }
+                    .map(|pos| list.remove(pos))
+            } else {
+                None
             }
         }
-        let mut proc_q = self.pending_process.lock().unwrap();
-        if let Some(pos) = proc_q
-            .iter()
-            .position(|s| (effective_mask & Self::sig_bit(s.signum)) == 0)
-        {
-            return Some(proc_q.remove(pos));
+        .or_else(|| {
+            let mut proc_q = self.pending_process.lock().unwrap();
+            proc_q
+                .iter()
+                .position(|s| (effective_mask & Self::sig_bit(s.signum)) == 0)
+                .map(|pos| proc_q.remove(pos))
+        });
+        if found.is_some() {
+            self.refresh_pending_flag();
         }
-        None
+        found
     }
 
     /// Attempt to deliver a pending unblocked signal for `tid` onto the Ring-3 guest stack.
@@ -679,6 +953,7 @@ impl SignalState {
                 si_uid: sig.si_uid,
                 si_status: 0,
                 si_addr: None,
+                si_value: sig.si_value,
             };
 
             mem.write_u64(frame_base, pretcode).map_err(|_| EFAULT)?;
@@ -806,6 +1081,7 @@ impl SignalState {
             si_uid: 0,
             si_status: 0,
             si_addr: Some(cr2),
+            si_value: None,
         };
 
         mem.write_u64(frame_base, pretcode).map_err(|_| EFAULT)?;
@@ -849,5 +1125,121 @@ impl SignalState {
         mem.read_bytes(rsp, &mut raw).map_err(|_| EFAULT)?;
         let uc = LinuxUcontextX86_64::from_bytes(&raw);
         Ok((uc.regs, Self::sanitize_mask(uc.oldmask)))
+    }
+}
+
+struct AlarmState {
+    deadline: Option<Instant>,
+    interval: Duration,
+    shutdown: bool,
+    worker_started: bool,
+}
+
+/// Process-wide `alarm(2)` / `setitimer(ITIMER_REAL)` timer delivering `SIGALRM`
+/// into `SignalState` and waking blocked syscalls (`futex`/`poll`/`epoll`/`sigsuspend`).
+pub struct AlarmTimer {
+    inner: Arc<(Mutex<AlarmState>, Condvar)>,
+    signals: Arc<SignalState>,
+    futex: Arc<FutexTable>,
+}
+
+impl AlarmTimer {
+    pub fn new(signals: Arc<SignalState>, futex: Arc<FutexTable>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new((
+                Mutex::new(AlarmState {
+                    deadline: None,
+                    interval: Duration::ZERO,
+                    shutdown: false,
+                    worker_started: false,
+                }),
+                Condvar::new(),
+            )),
+            signals,
+            futex,
+        })
+    }
+
+    /// Schedule or cancel an `ITIMER_REAL` / `alarm()` timer, returning `(prev_remaining, prev_interval)`.
+    pub fn set_real(&self, delay: Option<Duration>, interval: Duration) -> (Duration, Duration) {
+        let now = Instant::now();
+        let (prev_rem, prev_int, spawn_worker) = {
+            let (lock, cvar) = &*self.inner;
+            let mut st = lock.lock().unwrap();
+            let rem = st
+                .deadline
+                .map(|dl| dl.saturating_duration_since(now))
+                .unwrap_or(Duration::ZERO);
+            let old_int = st.interval;
+            st.deadline = delay.filter(|d| !d.is_zero()).map(|d| now + d);
+            st.interval = if st.deadline.is_some() {
+                interval
+            } else {
+                Duration::ZERO
+            };
+            let need_spawn = st.deadline.is_some() && !st.worker_started && !st.shutdown;
+            if need_spawn {
+                st.worker_started = true;
+            }
+            cvar.notify_all();
+            (rem, old_int, need_spawn)
+        };
+        if spawn_worker {
+            let inner = Arc::clone(&self.inner);
+            let signals = Arc::clone(&self.signals);
+            let futex = Arc::clone(&self.futex);
+            let _ = std::thread::Builder::new()
+                .name("hypercage-alarm".to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &*inner;
+                    let mut st = lock.lock().unwrap();
+                    loop {
+                        if st.shutdown {
+                            break;
+                        }
+                        let Some(dl) = st.deadline else {
+                            st = cvar.wait(st).unwrap();
+                            continue;
+                        };
+                        let now = Instant::now();
+                        if now >= dl {
+                            if !st.interval.is_zero() {
+                                st.deadline = Some(now + st.interval);
+                            } else {
+                                st.deadline = None;
+                            }
+                            drop(st);
+                            signals.queue_to_process(PendingSignal {
+                                signum: SIGALRM,
+                                si_code: 0x80, // SI_KERNEL
+                                si_pid: 0,
+                                si_uid: 0,
+                                si_value: None,
+                            });
+                            futex.notify_signals();
+                            st = lock.lock().unwrap();
+                            continue;
+                        }
+                        let wait_dur = dl.saturating_duration_since(now);
+                        let (g, _) = cvar.wait_timeout(st, wait_dur).unwrap();
+                        st = g;
+                    }
+                });
+        }
+        (prev_rem, prev_int)
+    }
+
+    pub fn shutdown(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.shutdown = true;
+        st.deadline = None;
+        cvar.notify_all();
+    }
+}
+
+impl Drop for AlarmTimer {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
