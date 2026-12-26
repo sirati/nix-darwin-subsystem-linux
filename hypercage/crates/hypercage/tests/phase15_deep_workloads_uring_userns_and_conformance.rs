@@ -827,10 +827,18 @@ int main(void) {
     s = ring_get_sqe(&r);
     s->opcode = IORING_OP_SOCKET; s->fd = AF_INET; s->off = SOCK_STREAM; s->len = 0; s->user_data = 502;
     if (uring_enter(r.fd, 2, 2, IORING_ENTER_GETEVENTS) != 2) die("enter socket");
-    c = ring_pop_cqe(&r); if (c.user_data != 501 || c.res < 0) die("srv socket");
-    int lsock = c.res;
-    c = ring_pop_cqe(&r); if (c.user_data != 502 || c.res < 0) die("cli socket");
-    int csock = c.res;
+    c = ring_pop_cqe(&r);
+    struct io_uring_cqe c2 = ring_pop_cqe(&r);
+    int lsock = -1, csock = -1;
+    if (c.user_data == 501 && c2.user_data == 502) {
+        lsock = c.res; csock = c2.res;
+    } else if (c.user_data == 502 && c2.user_data == 501) {
+        lsock = c2.res; csock = c.res;
+    } else {
+        die("srv socket");
+    }
+    if (lsock < 0) die("srv socket");
+    if (csock < 0) die("cli socket");
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -1558,8 +1566,8 @@ fn test_live_kvm_phase15_concurrent_2vm_vulkan_amd_radv_vvl() {
         "bin/vk-probe",
     );
     let sv_icd_pkg = prefer_or_find(
-        "/nix/store/cp0yx037rx49y4az9lms5n7lhd03ybim-sv-icd-0.1.0",
-        "sv-icd-",
+        "/nix/store/yklh50bcb33lz6xsgldrs7j801fc90c6-sv-icd-0.1.0",
+        "-sv-icd-0.",
         "share/vulkan/icd.d/sv_icd.json",
     );
     let loader_pkg = prefer_or_find(

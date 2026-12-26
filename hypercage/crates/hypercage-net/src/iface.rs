@@ -167,6 +167,7 @@ pub enum IfaceKind {
     Veth,
     Bridge,
     HostNic,
+    Dummy,
 }
 
 /// Administrative and operational link state.
@@ -598,6 +599,25 @@ impl VirtNetNs {
         let mac = MacAddr::locally_administered(self.id, index);
         self.interfaces.push(VirtIface::new(index, name, kind, mac));
         Ok(self.interfaces.last_mut().expect("just pushed"))
+    }
+
+    /// Ensure Android/container `dummy0` interface exists (`10.0.2.15/24`, UP, MTU 1500).
+    pub fn ensure_dummy0(&mut self) -> Result<u32, i32> {
+        if let Some(existing) = self.iface_by_name("dummy0") {
+            return Ok(existing.index);
+        }
+        let idx = {
+            let iface = self.add_interface("dummy0", IfaceKind::Dummy)?;
+            iface.add_ipv4(Ipv4Addr::new(10, 0, 2, 15), 24)?;
+            iface.set_up();
+            iface.index
+        };
+        let _ = self.add_route(RouteEntry::connected(
+            IpCidr::v4(Ipv4Addr::new(10, 0, 2, 0), 24),
+            idx,
+            0,
+        ));
+        Ok(idx)
     }
 
     /// Look up an interface by index.
@@ -1056,7 +1076,7 @@ mod tests {
             inode: 42,
         };
         let tcp6 = ns
-            .read_proc_or_sys("/proc/net/tcp6", &[tcp6_row.clone()], &[])
+            .read_proc_or_sys("/proc/net/tcp6", &[tcp6_row], &[])
             .unwrap();
         assert!(tcp6.contains("00000000000000000000000001000000:20FB"));
         let udp6 = ns

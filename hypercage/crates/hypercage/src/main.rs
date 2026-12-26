@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use hypercage::{
-    default_daemon_socket_path, hl_usage, is_hl_argv0, parse_hl_args, run_elf_live,
-    run_macho_host_passthrough, DaemonClient, DaemonConfig, DaemonRunRequest, HlInvocation,
+    default_daemon_socket_path, hl_usage, parse_hl_args, run_elf_live, run_macho_host_passthrough,
+    should_auto_activate_hl_mode, DaemonClient, DaemonConfig, DaemonRunRequest, HlInvocation,
     HlRunOptions, HyperCageDaemon, SandboxConfig,
 };
 use hypercage_abi::syscall::syscall_name;
@@ -64,7 +64,7 @@ fn main() -> ExitCode {
         &[]
     };
 
-    if is_hl_argv0(argv0) {
+    if should_auto_activate_hl_mode(argv0, args, |k| std::env::var(k).ok()) {
         return run_hl_subcommand(args);
     }
 

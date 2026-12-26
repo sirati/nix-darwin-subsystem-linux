@@ -4,6 +4,7 @@
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0",
@@ -19,6 +20,7 @@
   "workspaceMembers": {
     "hypercage": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
     "hypercage-abi": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+    "hypercage-android": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
     "hypercage-container": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
     "hypercage-fuse": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
     "hypercage-host-security": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0",
@@ -31,23 +33,24 @@
     "hypercage-uring": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-uring#0.1.0",
     "hypercage-x86-pt": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0"
   },
-  "cargoLockHash": "2f657c4950a37bc433948fdfe9d039ebe836588199c6890fd91d7d47fd39c06d",
-  "inputsHash": "5ac712f670f00c804622a9a494bbf39820e6fc4a1ca9c33934c4d070693c1662",
+  "cargoLockHash": "88d9e2b5ee23f7a6961a26e963ff00c299a6b6aa4933618e62a2c28c56e44d51",
+  "inputsHash": "c9b1a526e2cdb6ae1ea7d4b8013687d3b917e61b3381c5505b77061177279c77",
   "manifestHashes": {
-    "Cargo.toml": "7844761a210919427af1be9a0f69646262e64642dd8463137359188704c9d6c1",
+    "Cargo.toml": "66304f6ef17f30342d5a11940f89809238fc6922f5b917eb475be6960ee7f750",
     "crates/hypercage-abi/Cargo.toml": "8d78dae9aafe2b13e0728ab3183e30d905e6adeebba5201e068838d6045126c7",
+    "crates/hypercage-android/Cargo.toml": "75763925de25046264ee14f573f81a57f2bb13962912453b8f7eb3c4c7ea6bab",
     "crates/hypercage-container/Cargo.toml": "999881beb4bf24a06f4af28e5e3f64b0bc62c1d7908cd49216d3db6cbfdd6f0f",
     "crates/hypercage-fuse/Cargo.toml": "3b5757fdba544da04e750d705db43e387fb0ca3c3f988cddf2174c162e1de25c",
     "crates/hypercage-host-security/Cargo.toml": "2660cf7ab15b0dc9e28fde8e7d64eeb8b024924baf5060a0a57b7adcffc7f67c",
     "crates/hypercage-hvf/Cargo.toml": "be840bd469e45504c9ed7a8706f76d13e1edf296310b4968a4b453852f62c6d1",
-    "crates/hypercage-kernel/Cargo.toml": "8f3e774b3d7e0d0e20e3bbd0d0b79a5adb6571f4c63c3d7d7a79597218f7964c",
+    "crates/hypercage-kernel/Cargo.toml": "bc5251b9531f45d16af403c5daa3987a9c7a67430b4e3611cf3ad58e0b570edd",
     "crates/hypercage-kvm/Cargo.toml": "86bc0e802b9ef17451c805a94186b6dfe630816e71f225378babde37976bf912",
     "crates/hypercage-net/Cargo.toml": "52cd9232d1ea82e16acebcbddc8fb485ee0f9b0f2ce469c574f4575fdb843f39",
     "crates/hypercage-safety/Cargo.toml": "82b86b982211769248068a4ecb709a3a360b09417171ff28404015f7e51dffb2",
     "crates/hypercage-sys/Cargo.toml": "28d1052021721f5f637c4631a05111a21cca364c64bf81a9ee6ef1182b70b462",
     "crates/hypercage-uring/Cargo.toml": "c0b9f8025dda725b0d1a93198760c1e0cd4c6e91a5463a48ec0a5f4f2cc68c22",
     "crates/hypercage-x86-pt/Cargo.toml": "39188479344508abeff9054100fee0ed42ae657162384895e198789f14771026",
-    "crates/hypercage/Cargo.toml": "1b1b5cd8d80e24cfc970272873dd7d7cc42e75a91f986e0cfdb8397ea7eb9ae4"
+    "crates/hypercage/Cargo.toml": "b71ef21f45fe62f1f1d6589934ed4441ea9a6cdcf0afa3b003c3b4d2da9a96c3"
   },
   "crates": {
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0": {
@@ -64,6 +67,10 @@
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
           "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
+          "externCrateName": "hypercage_android"
         },
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
@@ -150,6 +157,42 @@
       ],
       "links": null,
       "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0": {
+      "crateName": "hypercage-android",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-android"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "description": "Pure-safe (#![forbid(unsafe_code)]) Android Binder, /dev/ashmem, and DRM/KMS/PRIME device state machine for HyperCage and HyperLinux"
     },
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0": {
       "crateName": "hypercage-container",
@@ -304,6 +347,10 @@
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
           "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
+          "externCrateName": "hypercage_android"
         },
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",

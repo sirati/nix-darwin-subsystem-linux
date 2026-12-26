@@ -3383,9 +3383,8 @@ let
       fi
 
       # Propagate PulseAudio (macOS CoreAudio devices), desktop identity, and KMS
-      # seat into systemd --user and D-Bus activation environments synchronously,
-      # and activate org.a11y.Bus asynchronously in parallel with gnome-session
-      # so at-spi-bus-launcher never stalls compositor boot.
+      # seat into systemd --user and D-Bus activation environments AND exec
+      # gnome-session inside ONE container invocation (saves an extra hl boot).
       set_env_args=(
         "''${systemd_env_args[@]}"
         "XDG_CURRENT_DESKTOP=GNOME"
@@ -3394,33 +3393,6 @@ let
         "ACCESSIBILITY_ENABLED=1"
         "GTK_A11Y=atspi"
       )
-      if [[ "$kms_mode" == "1" && -n "''${XDG_SESSION_ID:-}" ]]; then
-        set_env_args+=(
-          "XDG_SESSION_ID=$XDG_SESSION_ID"
-          "XDG_SEAT=seat0"
-          "XDG_VTNR=0"
-        )
-      fi
-      ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-        ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
-        "''${set_env_args[@]}" TZ >/dev/null 2>&1 || true
-
-      (
-        trap - EXIT INT TERM
-        ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-          ${guestApps.bashInteractive}/bin/bash -c '
-            a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
-              /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
-            a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
-            a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
-            ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
-              /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-              string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
-            if [ -n "$a11y_addr" ]; then
-              ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
-            fi
-          ' >/dev/null 2>&1 || true
-      ) &
 
       if [[ "$kms_mode" == "1" ]]; then
         echo "Starting GNOME 50.4 session (native Virtual KMS + systemd-logind seat0)..." >&2
@@ -3436,13 +3408,24 @@ let
           trap - EXIT INT TERM
           for _ in $(seq 1 1000); do [[ -S "$gnome_runtime/wayland-0" ]] && break; sleep 0.02; done
           if [[ -S "$gnome_runtime/wayland-0" ]]; then
-            # Ensure WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS are imported
-            # into both systemd --user and dbus-daemon activation environments
-            # so stock org.gnome.Shell.Extensions activates cleanly.
+            # Ensure WAYLAND_DISPLAY, DBUS_SESSION_BUS_ADDRESS, and AT_SPI_BUS_ADDRESS
+            # are imported into systemd --user and dbus-daemon activation environments
+            # after GNOME Shell is already up (zero contention during compositor boot).
             ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
               ${guestApps.bashInteractive}/bin/bash -c '
                 ${guestApps.systemd}/bin/systemctl --user import-environment WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS >/dev/null 2>&1 || true
-                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/'"$uid"'/bus" >/dev/null 2>&1 || true
+                a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
+                  /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
+                a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
+                a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
+                ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
+                  /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+                  string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+                extra_a11y=()
+                if [ -n "$a11y_addr" ]; then
+                  extra_a11y=("AT_SPI_BUS_ADDRESS=$a11y_addr")
+                fi
+                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/'"$uid"'/bus" "''${extra_a11y[@]}" >/dev/null 2>&1 || true
               ' || true
             bridge_extra_args=()
             if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
@@ -3465,8 +3448,18 @@ let
 
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
         ${guestApps.coreutils}/bin/env \
-          "''${systemd_env_args[@]}" \
-        ${guestApps.gnome-session}/bin/gnome-session --session=gnome "$@" &
+          "''${set_env_args[@]}" \
+        ${guestApps.bashNonInteractive}/bin/bash -c '
+          env_count="$1"; shift
+          env_vars=()
+          while [ "$env_count" -gt 0 ]; do
+            env_vars+=("$1")
+            shift
+            env_count=$((env_count - 1))
+          done
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${env_vars[@]}" TZ >/dev/null 2>&1 || true
+          exec ${guestApps.gnome-session}/bin/gnome-session --session=gnome "$@"
+        ' -- "''${#set_env_args[@]}" "''${set_env_args[@]}" "$@" &
       session_pid=$!
       rc=0
       wait "$session_pid" || rc=$?

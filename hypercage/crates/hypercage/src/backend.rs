@@ -5,19 +5,27 @@
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::hypervisor::{Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu};
 use hypercage_abi::ratchet::{FsPathRule, OuterSeccompTightening, PrivilegeRatchet};
 use hypercage_abi::syscall::{
     LANDLOCK_ACCESS_FS_EXECUTE, LANDLOCK_ACCESS_FS_READ_FILE, LANDLOCK_ACCESS_FS_WRITE_FILE,
 };
+use hypercage_abi::vdso::VvarData;
 use hypercage_host_security::{SeatbeltPolicy, SeatbeltProfile};
 use hypercage_hvf::{HvfConfig, HvfVcpu, HvfVm, HvfX86Vcpu, HvfX86Vm, InMemoryVcpu, InMemoryVm};
-use hypercage_kernel::{GuestKernel, SyscallOutcome};
+use hypercage_kernel::{
+    load_elf64_for_arch_with_interp, GuestKernel, LoadError, SignalDelivery, SyscallOutcome,
+};
 use hypercage_kvm::{KvmConfig, KvmVcpu, KvmVm};
-use hypercage_sys::ChildStatusWriter;
+use hypercage_safety::{
+    PagePerms, ShareMode, Stage2MapRequest, Stage2Verdict, VmRegionInfo, VM_PROT_READ,
+    VM_PROT_WRITE,
+};
+use hypercage_sys::{validate_stage2_region, ChildStatusWriter};
 
-use crate::{SandboxConfig, SandboxError};
+use crate::{build_kernel_config, read_interp_for_config, resolve_initial_shebang, RunReport, SandboxConfig, SandboxError};
 
 /// Selector for the active hypervisor backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,10 +147,44 @@ where
     V: HypervisorVcpu,
     R: PrivilegeRatchet,
 {
+    run_vcpu_loop_with_config(vcpu, kernel, None)
+}
+
+/// Full multi-arch execution loop supporting `execve` (in-place Linux ELF reload
+/// and Mach-O `HostExecPolicy` Seatbelt passthrough), pending signal delivery,
+/// `rt_sigreturn`, `CreateFifo`, vDSO `vvar` refresh, and timeout enforcement.
+pub fn run_vcpu_loop_with_config<V, R>(
+    vcpu: &mut V,
+    kernel: &mut GuestKernel<R>,
+    config: Option<&SandboxConfig>,
+) -> Result<i32, SandboxError>
+where
+    V: HypervisorVcpu,
+    R: PrivilegeRatchet,
+{
+    let arch = kernel.config.guest_arch;
     loop {
+        if kernel.is_timed_out() {
+            return Ok(124);
+        }
         match vcpu.run_until_exit().map_err(SandboxError::Backend)? {
             HypervisorExit::Syscall(vregs) => match kernel.handle_vcpu_syscall(vcpu, &vregs) {
                 SyscallOutcome::Continue(ret) => {
+                    if let hypercage_abi::hypervisor::VcpuRegs::X86_64(ref xregs) = vregs {
+                        match kernel.try_deliver_pending_signal(vcpu, xregs, ret) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                vcpu.enter_user_with_regs(
+                                    &hypercage_abi::hypervisor::VcpuRegs::X86_64(handler_regs),
+                                )
+                                .map_err(SandboxError::Backend)?;
+                                continue;
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                return Ok(code);
+                            }
+                            _ => {}
+                        }
+                    }
                     vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
                 }
                 SyscallOutcome::Exit(code) | SyscallOutcome::ThreadExit(code) => {
@@ -150,6 +192,83 @@ where
                 }
                 SyscallOutcome::SigReturn(regs) => {
                     vcpu.enter_user_with_regs(&hypercage_abi::hypervisor::VcpuRegs::X86_64(regs))
+                        .map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::CreateFifo(req) => {
+                    let ret = match hypercage_sys::create_fifo(&req.host_path, req.mode) {
+                        Ok(()) => 0,
+                        Err(e) => hypercage_abi::errno::neg(e),
+                    };
+                    vcpu.complete_syscall(ret).map_err(SandboxError::Backend)?;
+                }
+                SyscallOutcome::Execve(req) => {
+                    if req.macho.is_some() {
+                        if let Some(cfg) = config {
+                            match run_macho_host_passthrough(
+                                cfg,
+                                &req.host_path,
+                                &req.argv,
+                                &req.envp,
+                                req.host_exec_sandboxed,
+                            ) {
+                                Ok(code) => return Ok(code),
+                                Err(e) => {
+                                    vcpu.complete_syscall(hypercage_abi::errno::neg(e))
+                                        .map_err(SandboxError::Backend)?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(
+                                hypercage_abi::errno::ENOEXEC,
+                            ))
+                            .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                    }
+                    let Ok(elf_bytes) = std::fs::read(&req.host_path) else {
+                        vcpu.complete_syscall(hypercage_abi::errno::neg(
+                            hypercage_abi::errno::ENOENT,
+                        ))
+                        .map_err(SandboxError::Backend)?;
+                        continue;
+                    };
+                    let loaded = match load_elf64_for_arch_with_interp(
+                        vcpu,
+                        arch,
+                        &elf_bytes,
+                        &req.argv,
+                        &req.envp,
+                        kernel.config.uid,
+                        kernel.config.gid,
+                        |interp| {
+                            if let Some(c) = config {
+                                read_interp_for_config(c, interp)
+                            } else {
+                                std::fs::read(interp).map_err(|e| LoadError::InterpreterReadFailed {
+                                    path: interp.to_string(),
+                                    detail: e.to_string(),
+                                })
+                            }
+                        },
+                    ) {
+                        Ok(img) => img,
+                        Err(_) => {
+                            vcpu.complete_syscall(hypercage_abi::errno::neg(
+                                hypercage_abi::errno::ENOEXEC,
+                            ))
+                            .map_err(SandboxError::Backend)?;
+                            continue;
+                        }
+                    };
+                    let _ = populate_vcpu_vvar(
+                        vcpu,
+                        loaded.vvar_addr,
+                        kernel.config.pid,
+                        kernel.config.pid,
+                    );
+                    kernel.apply_execve_image(&loaded, req.virtual_path, req.argv);
+                    vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
                         .map_err(SandboxError::Backend)?;
                 }
                 _ => {
@@ -172,6 +291,179 @@ where
             }
             HypervisorExit::Halted => return Ok(0),
         }
+    }
+}
+
+fn populate_vcpu_vvar<V: HypervisorVcpu>(
+    vcpu: &mut V,
+    vvar_addr: u64,
+    pid: u32,
+    tid: u32,
+) -> Result<VvarData, SandboxError> {
+    let real = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let vvar = VvarData {
+        seq: 2,
+        pid,
+        tid,
+        cpu_id: 0,
+        node_id: 0,
+        tsc_shift: 0,
+        tsc_mult: 0,
+        flags: 0,
+        base_tsc: 0,
+        mono_sec: 0,
+        mono_nsec: 0,
+        real_sec: real.as_secs() as i64,
+        real_nsec: i64::from(real.subsec_nanos()),
+    };
+    if vvar_addr != 0 {
+        vcpu.write_bytes(vvar_addr, &vvar.to_page())
+            .map_err(|e| SandboxError::Backend(format!("vvar write failed: {e}")))?;
+    }
+    Ok(vvar)
+}
+
+/// Validate guest RAM Stage-2 admission against `Stage2AdmissionPolicy::strict_sptm()`
+/// before launching an HVF or cross-platform backend VM.
+pub fn validate_guest_ram_stage2_admission(ram_size: u64) -> Result<(), SandboxError> {
+    let req = Stage2MapRequest {
+        ipa: 0x0040_0000,
+        len: ram_size,
+        granule: 16384,
+        perms: PagePerms::USER_RW,
+        is_private_file_cow: false,
+    };
+    let region = VmRegionInfo {
+        base: 0x0040_0000,
+        size: ram_size,
+        external_pager: false,
+        share_mode: ShareMode::Private,
+        shadow_depth: 0,
+        is_submap: false,
+        protection: VM_PROT_READ | VM_PROT_WRITE,
+        max_protection: VM_PROT_READ | VM_PROT_WRITE,
+    };
+    match validate_stage2_region(&req, &region) {
+        Stage2Verdict::Allow => Ok(()),
+        Stage2Verdict::Deny(reason) => Err(SandboxError::Backend(format!(
+            "Stage-2 SPTM admission denied guest RAM mapping: {reason:?}"
+        ))),
+    }
+}
+
+/// Drive an already-created [`HypervisorVcpu`] (`HvfVcpu`, `HvfX86Vcpu`, or
+/// `InMemoryVcpu`) through the full ELF loader, vDSO `vvar` setup, privilege
+/// ratchet drop, and syscall execution loop.
+pub fn run_elf_on_vcpu<V, R>(
+    vcpu: &mut V,
+    arch: Arch,
+    elf_bytes: &[u8],
+    argv: &[String],
+    envp: &[String],
+    config: &SandboxConfig,
+    ratchet: R,
+) -> Result<RunReport, SandboxError>
+where
+    V: HypervisorVcpu,
+    R: PrivilegeRatchet,
+{
+    let t_setup = Instant::now();
+    validate_guest_ram_stage2_admission(config.ram_size)?;
+    let (resolved_bytes, resolved_argv, resolved_exe) =
+        resolve_initial_shebang(elf_bytes, argv, config)?;
+    let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
+    let mut kcfg = build_kernel_config(config, &resolved_argv);
+    kcfg.guest_arch = arch;
+    if let Some(exe) = resolved_exe {
+        kcfg.exe_path = exe;
+    }
+    let loaded = load_elf64_for_arch_with_interp(
+        vcpu,
+        arch,
+        actual_elf,
+        &resolved_argv,
+        envp,
+        kcfg.uid,
+        kcfg.gid,
+        |interp| read_interp_for_config(config, interp),
+    )?;
+    let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
+    kernel.execution_deadline = config.timeout.map(|d| Instant::now() + d);
+    let mono_anchor = Instant::now();
+    if let Ok(vvar) = populate_vcpu_vvar(vcpu, loaded.vvar_addr, kernel.config.pid, kernel.config.pid) {
+        kernel.set_monotonic_base_at(
+            Duration::new(vvar.mono_sec.max(0) as u64, vvar.mono_nsec.max(0) as u32),
+            mono_anchor,
+        );
+    }
+    if config.drop_caps {
+        kernel
+            .apply_initial_cap_drop()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+    if config.apply_initial_host_landlock {
+        kernel
+            .apply_initial_host_jail()
+            .map_err(SandboxError::HostSecurity)?;
+    }
+    if config.no_net && config.seccomp_vmm {
+        kernel
+            .ratchet
+            .tighten_seccomp(OuterSeccompTightening::DenyNetwork)
+            .map_err(SandboxError::HostSecurity)?;
+    }
+    vcpu.enter_user(loaded.entry_rip, loaded.initial_rsp)
+        .map_err(SandboxError::Backend)?;
+    let setup_duration = t_setup.elapsed();
+    let t_exec = Instant::now();
+    let exit_code = run_vcpu_loop_with_config(vcpu, &mut kernel, Some(config))?;
+    let exec_duration = t_exec.elapsed();
+    Ok(RunReport {
+        exit_code,
+        setup_duration,
+        exec_duration,
+        stats: kernel.stats,
+        ratchet: kernel.ratchet.snapshot(),
+        captured_stdout: kernel.fs.take_captured_stdout(),
+        captured_stderr: kernel.fs.take_captured_stderr(),
+        vvar_addr: loaded.vvar_addr,
+        vdso_addr: loaded.vdso_addr,
+        transparent_root: config.transparent_root,
+        allow_vulkan_unsafe: config.allow_vulkan_unsafe,
+    })
+}
+
+/// Execute an ELF64 guest on the macOS `Hypervisor.framework` backend
+/// (`HvfAarch64` on Apple Silicon or `HvfX86Vmx` on Intel Mac), enforcing
+/// `Stage2AdmissionPolicy::strict_sptm()`, vDSO `vvar` setup, and the full
+/// `GuestKernel` syscall loop (`execve`, Mach-O Seatbelt passthrough, signals,
+/// FUSE, `io_uring`, container, Android/DRM, and virtual networking).
+pub fn run_guest_hvf<R: PrivilegeRatchet>(
+    elf_bytes: &[u8],
+    argv: &[String],
+    envp: &[String],
+    config: &SandboxConfig,
+    ratchet: R,
+) -> Result<RunReport, SandboxError> {
+    let backend_kind = VmBackendKind::host_default();
+    let backend = VmBackend::new(backend_kind, config.ram_size, None)?;
+    let arch = backend.arch();
+    let mut vcpu = backend.create_vcpu()?;
+    match &mut vcpu {
+        BackendVcpu::HvfAarch64(v) => {
+            run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)
+        }
+        BackendVcpu::HvfX86Vmx(v) => {
+            run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)
+        }
+        BackendVcpu::InMemory(v) => {
+            run_elf_on_vcpu(v, arch, elf_bytes, argv, envp, config, ratchet)
+        }
+        BackendVcpu::Kvm(_) => Err(SandboxError::Backend(
+            "run_guest_hvf requires an HVF or InMemory backend".to_string(),
+        )),
     }
 }
 

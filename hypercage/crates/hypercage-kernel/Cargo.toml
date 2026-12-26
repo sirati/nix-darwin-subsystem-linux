@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 hypercage-abi = { path = "../hypercage-abi" }
+hypercage-android = { path = "../hypercage-android" }
 hypercage-container = { path = "../hypercage-container" }
 hypercage-fuse = { path = "../hypercage-fuse" }
 hypercage-net = { path = "../hypercage-net" }

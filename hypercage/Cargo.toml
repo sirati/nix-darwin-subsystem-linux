@@ -12,6 +12,7 @@ members = [
     "crates/hypercage-net",
     "crates/hypercage-uring",
     "crates/hypercage-container",
+    "crates/hypercage-android",
     "crates/hypercage-kernel",
     "crates/hypercage",
 ]

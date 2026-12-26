@@ -1,0 +1,584 @@
+{
+  "version": 2,
+  "roots": [
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-hvf#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kernel#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kvm#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-net#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-uring#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0"
+  ],
+  "workspaceMembers": {
+    "hypercage": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
+    "hypercage-abi": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+    "hypercage-android": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
+    "hypercage-container": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
+    "hypercage-fuse": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
+    "hypercage-host-security": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0",
+    "hypercage-hvf": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-hvf#0.1.0",
+    "hypercage-kernel": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kernel#0.1.0",
+    "hypercage-kvm": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kvm#0.1.0",
+    "hypercage-net": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-net#0.1.0",
+    "hypercage-safety": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+    "hypercage-sys": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+    "hypercage-uring": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-uring#0.1.0",
+    "hypercage-x86-pt": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0"
+  },
+  "target": "aarch64-apple-darwin",
+  "cargoLockHash": "88d9e2b5ee23f7a6961a26e963ff00c299a6b6aa4933618e62a2c28c56e44d51",
+  "inputsHash": "60db30e1639f9c8f3975e0878a0be3713c5bf7ff3704f088dc0a42db9b459203",
+  "manifestHashes": {
+    "Cargo.toml": "66304f6ef17f30342d5a11940f89809238fc6922f5b917eb475be6960ee7f750",
+    "crates/hypercage-abi/Cargo.toml": "8d78dae9aafe2b13e0728ab3183e30d905e6adeebba5201e068838d6045126c7",
+    "crates/hypercage-android/Cargo.toml": "75763925de25046264ee14f573f81a57f2bb13962912453b8f7eb3c4c7ea6bab",
+    "crates/hypercage-container/Cargo.toml": "999881beb4bf24a06f4af28e5e3f64b0bc62c1d7908cd49216d3db6cbfdd6f0f",
+    "crates/hypercage-fuse/Cargo.toml": "3b5757fdba544da04e750d705db43e387fb0ca3c3f988cddf2174c162e1de25c",
+    "crates/hypercage-host-security/Cargo.toml": "2660cf7ab15b0dc9e28fde8e7d64eeb8b024924baf5060a0a57b7adcffc7f67c",
+    "crates/hypercage-hvf/Cargo.toml": "be840bd469e45504c9ed7a8706f76d13e1edf296310b4968a4b453852f62c6d1",
+    "crates/hypercage-kernel/Cargo.toml": "bc5251b9531f45d16af403c5daa3987a9c7a67430b4e3611cf3ad58e0b570edd",
+    "crates/hypercage-kvm/Cargo.toml": "86bc0e802b9ef17451c805a94186b6dfe630816e71f225378babde37976bf912",
+    "crates/hypercage-net/Cargo.toml": "52cd9232d1ea82e16acebcbddc8fb485ee0f9b0f2ce469c574f4575fdb843f39",
+    "crates/hypercage-safety/Cargo.toml": "82b86b982211769248068a4ecb709a3a360b09417171ff28404015f7e51dffb2",
+    "crates/hypercage-sys/Cargo.toml": "28d1052021721f5f637c4631a05111a21cca364c64bf81a9ee6ef1182b70b462",
+    "crates/hypercage-uring/Cargo.toml": "c0b9f8025dda725b0d1a93198760c1e0cd4c6e91a5463a48ec0a5f4f2cc68c22",
+    "crates/hypercage-x86-pt/Cargo.toml": "39188479344508abeff9054100fee0ed42ae657162384895e198789f14771026",
+    "crates/hypercage/Cargo.toml": "b71ef21f45fe62f1f1d6589934ed4441ea9a6cdcf0afa3b003c3b4d2da9a96c3"
+  },
+  "crates": {
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0": {
+      "crateName": "hypercage",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
+          "externCrateName": "hypercage_android"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
+          "externCrateName": "hypercage_container"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
+          "externCrateName": "hypercage_fuse"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0",
+          "externCrateName": "hypercage_host_security"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-hvf#0.1.0",
+          "externCrateName": "hypercage_hvf"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kernel#0.1.0",
+          "externCrateName": "hypercage_kernel"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kvm#0.1.0",
+          "externCrateName": "hypercage_kvm"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-net#0.1.0",
+          "externCrateName": "hypercage_net"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-uring#0.1.0",
+          "externCrateName": "hypercage_uring"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [
+        {
+          "name": "hypercage",
+          "path": "src/main.rs"
+        }
+      ],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0": {
+      "crateName": "hypercage-abi",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-abi"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0": {
+      "crateName": "hypercage-android",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-android"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "description": "Pure-safe (#![forbid(unsafe_code)]) Android Binder, /dev/ashmem, and DRM/KMS/PRIME device state machine for HyperCage and HyperLinux"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0": {
+      "crateName": "hypercage-container",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-container"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0": {
+      "crateName": "hypercage-fuse",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-fuse"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "HyperCage Contributors"
+      ],
+      "description": "Unified 100% pure Rust FUSE 7.45-7.48 VFS kernel/broker for HyperLinux and HyperCage",
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0": {
+      "crateName": "hypercage-host-security",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-host-security"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-hvf#0.1.0": {
+      "crateName": "hypercage-hvf",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-hvf"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0",
+          "externCrateName": "hypercage_x86_pt"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kernel#0.1.0": {
+      "crateName": "hypercage-kernel",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-kernel"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-android#0.1.0",
+          "externCrateName": "hypercage_android"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
+          "externCrateName": "hypercage_container"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
+          "externCrateName": "hypercage_fuse"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-net#0.1.0",
+          "externCrateName": "hypercage_net"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-uring#0.1.0",
+          "externCrateName": "hypercage_uring"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-kvm#0.1.0": {
+      "crateName": "hypercage-kvm",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-kvm"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0",
+          "externCrateName": "hypercage_x86_pt"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-net#0.1.0": {
+      "crateName": "hypercage-net",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-net"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "HyperCage Contributors"
+      ],
+      "description": "100% pure-Rust userspace virtual networking, bridge/veth switch, socket router, and monotonic firewall engine for HyperCage and HyperLinux",
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0": {
+      "crateName": "hypercage-safety",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-safety"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "HyperCage Contributors"
+      ],
+      "description": "Tier 2 #![forbid(unsafe_code)] untrusted-input, bounds, W^X, path-confinement, FileIdentity, and SPTM Stage-2 safety primitives for HyperCage and HyperLinux",
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0": {
+      "crateName": "hypercage-sys",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-sys"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "HyperCage Contributors"
+      ],
+      "description": "Tier 1 confined-unsafe host OS boundary for HyperCage and HyperLinux (epoll/kqueue reactor, mmap atomic regions, POSIX fork/pipes, fcntl/flock, SCM_RIGHTS/PEERCRED, memfd)",
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-uring#0.1.0": {
+      "crateName": "hypercage-uring",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-uring"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "HyperCage Contributors"
+      ],
+      "description": "General-purpose cross-platform pure-Rust io_uring engine (SQ/CQ, SQPOLL, LINK/DRAIN, epoll/kqueue reactor, async worker pool, FUSE_OVER_IO_URING)",
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0": {
+      "crateName": "hypercage-x86-pt",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-x86-pt"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "HyperCage Contributors"
+      ],
+      "description": "Tier 2 #![forbid(unsafe_code)] x86_64 4-level W^X page-table builder and Ring-0 trampoline shared by Linux KVM and macOS x86_64 HVF",
+      "license": "MIT OR Apache-2.0"
+    }
+  }
+}

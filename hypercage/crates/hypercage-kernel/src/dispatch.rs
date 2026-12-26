@@ -2276,6 +2276,9 @@ fn sys_execveat<M: GuestMemory, R: PrivilegeRatchet>(
     })
 }
 
+/// Stack scratch buffer threshold for zero-allocation hot-path I/O syscalls.
+const HOT_IO_STACK_BUF: usize = 4096;
+
 fn sys_read<M: GuestMemory, R: PrivilegeRatchet>(
     kernel: &mut GuestKernel<R>,
     mem: &mut M,
@@ -2284,12 +2287,19 @@ fn sys_read<M: GuestMemory, R: PrivilegeRatchet>(
     count: u64,
 ) -> i64 {
     let len = (count as usize).min(MAX_IO_CHUNK);
-    let mut tmp = vec![0u8; len];
+    let mut stack_buf = [0u8; HOT_IO_STACK_BUF];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let tmp: &mut [u8] = if len <= HOT_IO_STACK_BUF {
+        &mut stack_buf[..len]
+    } else {
+        heap_buf.resize(len, 0);
+        &mut heap_buf
+    };
     let tid = kernel.tid;
     let sigmask = kernel.sigmask;
     let futex = Arc::clone(&kernel.futex);
     let signals = Arc::clone(&kernel.signals);
-    match kernel.fs.read_interruptible(fd, tid, &mut tmp, || {
+    match kernel.fs.read_interruptible(fd, tid, tmp, || {
         futex.is_exiting() || signals.has_unblocked_pending(tid, sigmask)
     }) {
         Ok(n) => {
@@ -2311,13 +2321,21 @@ fn sys_write<M: GuestMemory, R: PrivilegeRatchet>(
     count: u64,
 ) -> i64 {
     let len = (count as usize).min(MAX_IO_CHUNK);
-    let mut tmp = vec![0u8; len];
-    if mem.read_bytes(buf_addr, &mut tmp).is_err() {
+    let mut stack_buf = [0u8; HOT_IO_STACK_BUF];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let mut write_len = len;
+    let buf: &mut [u8] = if len <= HOT_IO_STACK_BUF {
+        &mut stack_buf[..len]
+    } else {
+        heap_buf.resize(len, 0);
+        &mut heap_buf
+    };
+    if mem.read_bytes(buf_addr, buf).is_err() {
         return errno::neg(EFAULT);
     }
     // Enforce RLIMIT_FSIZE on regular/tmpfs files (`SIGXFSZ` + `-EFBIG`).
     let fsize_lim = kernel.rlimits.lock().unwrap()[RLIMIT_FSIZE as usize].rlim_cur;
-    if fsize_lim != u64::MAX && !tmp.is_empty() {
+    if fsize_lim != u64::MAX && write_len > 0 {
         if let Some(cur_off) = kernel.fs.current_regular_write_offset(fd) {
             if cur_off >= fsize_lim {
                 let _ = kernel.signals.queue_to_thread(
@@ -2332,10 +2350,7 @@ fn sys_write<M: GuestMemory, R: PrivilegeRatchet>(
                 );
                 return errno::neg(EFBIG);
             }
-            let allowed = (fsize_lim - cur_off).min(tmp.len() as u64) as usize;
-            if allowed < tmp.len() {
-                tmp.truncate(allowed);
-            }
+            write_len = (fsize_lim - cur_off).min(write_len as u64) as usize;
         }
     }
     let tid = kernel.tid;
@@ -2344,7 +2359,7 @@ fn sys_write<M: GuestMemory, R: PrivilegeRatchet>(
     let signals = Arc::clone(&kernel.signals);
     match kernel
         .fs
-        .write_interruptible(fd, &tmp, kernel.cap_effective, || {
+        .write_interruptible(fd, &buf[..write_len], kernel.cap_effective, || {
             futex.is_exiting() || signals.has_unblocked_pending(tid, sigmask)
         })
     {
@@ -2432,12 +2447,20 @@ fn sys_pread64<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(EINVAL);
     }
     let len = (count as usize).min(MAX_IO_CHUNK);
-    match kernel.fs.read_file_at(fd, offset, len) {
-        Ok(data) => {
-            if mem.write_bytes(buf_addr, &data).is_err() {
+    let mut stack_buf = [0u8; HOT_IO_STACK_BUF];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let dst: &mut [u8] = if len <= HOT_IO_STACK_BUF {
+        &mut stack_buf[..len]
+    } else {
+        heap_buf.resize(len, 0);
+        &mut heap_buf
+    };
+    match kernel.fs.read_file_at_into(fd, offset, dst) {
+        Ok(n) => {
+            if mem.write_bytes(buf_addr, &dst[..n]).is_err() {
                 errno::neg(EFAULT)
             } else {
-                data.len() as i64
+                n as i64
             }
         }
         Err(e) => errno::neg(e),
@@ -2456,13 +2479,21 @@ fn sys_pwrite64<M: GuestMemory, R: PrivilegeRatchet>(
         return errno::neg(EINVAL);
     }
     let len = (count as usize).min(MAX_IO_CHUNK);
-    let mut tmp = vec![0u8; len];
-    if mem.read_bytes(buf_addr, &mut tmp).is_err() {
+    let mut stack_buf = [0u8; HOT_IO_STACK_BUF];
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let mut write_len = len;
+    let buf: &mut [u8] = if len <= HOT_IO_STACK_BUF {
+        &mut stack_buf[..len]
+    } else {
+        heap_buf.resize(len, 0);
+        &mut heap_buf
+    };
+    if mem.read_bytes(buf_addr, buf).is_err() {
         return errno::neg(EFAULT);
     }
     // Enforce RLIMIT_FSIZE on regular/tmpfs files (`SIGXFSZ` + `-EFBIG`).
     let fsize_lim = kernel.rlimits.lock().unwrap()[RLIMIT_FSIZE as usize].rlim_cur;
-    if fsize_lim != u64::MAX && !tmp.is_empty() {
+    if fsize_lim != u64::MAX && write_len > 0 {
         if let Some(cur_off) = kernel.fs.current_regular_write_offset(fd) {
             if cur_off >= fsize_lim {
                 let _ = kernel.signals.queue_to_thread(
@@ -2477,13 +2508,10 @@ fn sys_pwrite64<M: GuestMemory, R: PrivilegeRatchet>(
                 );
                 return errno::neg(EFBIG);
             }
-            let allowed = (fsize_lim - cur_off).min(tmp.len() as u64) as usize;
-            if allowed < tmp.len() {
-                tmp.truncate(allowed);
-            }
+            write_len = (fsize_lim - cur_off).min(write_len as u64) as usize;
         }
     }
-    match kernel.fs.write_file_at(fd, offset, &tmp) {
+    match kernel.fs.write_file_at(fd, offset, &buf[..write_len]) {
         Ok(n) => n as i64,
         Err(e) => errno::neg(e),
     }
@@ -5228,18 +5256,35 @@ fn epoll_pwait_with_deadline<M: GuestMemory, R: PrivilegeRatchet>(
     };
 
     let bus = kernel.fs.event_bus();
+    let max_ev = maxevents as usize;
+    let mut stack_events = [(0u32, 0u64); 64];
     loop {
         let gen = bus.snapshot();
-        let (ready, earliest_timer) = ep.scan_ready(maxevents as usize, |fd| {
-            kernel
-                .fs
-                .poll_fd_readiness_with_seq(fd, kernel.tid)
-                .map(|(m, seq, dl)| (poll_to_epoll(m), seq, dl))
-        });
+        let (ready_len, heap_ready, earliest_timer) = if max_ev <= stack_events.len() {
+            let (n, et) = ep.scan_ready_into(&mut stack_events[..max_ev], |fd| {
+                kernel
+                    .fs
+                    .poll_fd_readiness_with_seq(fd, kernel.tid)
+                    .map(|(m, seq, dl)| (poll_to_epoll(m), seq, dl))
+            });
+            (n, None, et)
+        } else {
+            let (vec, et) = ep.scan_ready(max_ev, |fd| {
+                kernel
+                    .fs
+                    .poll_fd_readiness_with_seq(fd, kernel.tid)
+                    .map(|(m, seq, dl)| (poll_to_epoll(m), seq, dl))
+            });
+            (vec.len(), Some(vec), et)
+        };
 
-        if !ready.is_empty() {
+        if ready_len > 0 {
+            let ready_slice: &[(u32, u64)] = match &heap_ready {
+                Some(v) => v.as_slice(),
+                None => &stack_events[..ready_len],
+            };
             let ev_sz = LinuxEpollEvent::size_for_arch(kernel.config.guest_arch);
-            for (i, (ev_mask, data)) in ready.iter().enumerate() {
+            for (i, (ev_mask, data)) in ready_slice.iter().enumerate() {
                 let ev = LinuxEpollEvent {
                     events: *ev_mask,
                     data: *data,
@@ -5253,7 +5298,7 @@ fn epoll_pwait_with_deadline<M: GuestMemory, R: PrivilegeRatchet>(
                     return errno::neg(EFAULT);
                 }
             }
-            return ready.len() as i64;
+            return ready_len as i64;
         }
         if kernel.futex.is_exiting() {
             return errno::neg(EINTR);
@@ -7923,6 +7968,29 @@ fn sys_setsockopt<M: GuestMemory, R: PrivilegeRatchet>(
     if optlen < 0 {
         return errno::neg(EINVAL);
     }
+    if (level == hypercage_net::SOL_IP
+        && matches!(
+            optname,
+            hypercage_net::IPT_SO_SET_REPLACE | hypercage_net::IPT_SO_SET_ADD_COUNTERS
+        ))
+        || (level == hypercage_net::SOL_IPV6
+            && matches!(
+                optname,
+                hypercage_net::IP6T_SO_SET_REPLACE | hypercage_net::IP6T_SO_SET_ADD_COUNTERS
+            ))
+    {
+        if optlen == 0 || optval_ptr == 0 || optlen > 16 * 1024 * 1024 {
+            return errno::neg(EINVAL);
+        }
+        let mut blob = vec![0u8; optlen as usize];
+        if mem.read_bytes(optval_ptr, &mut blob).is_err() {
+            return errno::neg(EFAULT);
+        }
+        return match kernel.netfilter.lock().unwrap().setsockopt(level, optname, &blob) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        };
+    }
     if optlen > 0 {
         if optval_ptr == 0 {
             return errno::neg(EFAULT);
@@ -7981,6 +8049,47 @@ fn sys_getsockopt<M: GuestMemory, R: PrivilegeRatchet>(
         && (optval_ptr == 0 || !kernel.vma.is_range_writable(optval_ptr, (len_i as u64).min(256)))
     {
         return errno::neg(EFAULT);
+    }
+    if (level == hypercage_net::SOL_IP
+        && matches!(
+            optname,
+            hypercage_net::IPT_SO_GET_INFO
+                | hypercage_net::IPT_SO_GET_ENTRIES
+                | hypercage_net::IPT_SO_GET_REVISION_MATCH
+                | hypercage_net::IPT_SO_GET_REVISION_TARGET
+        ))
+        || (level == hypercage_net::SOL_IPV6
+            && matches!(
+                optname,
+                hypercage_net::IP6T_SO_GET_INFO
+                    | hypercage_net::IP6T_SO_GET_ENTRIES
+                    | hypercage_net::IP6T_SO_GET_REVISION_MATCH
+                    | hypercage_net::IP6T_SO_GET_REVISION_TARGET
+            ))
+    {
+        let req_len = (len_i as usize).min(16 * 1024 * 1024);
+        let mut req = vec![0u8; req_len];
+        if req_len > 0 && mem.read_bytes(optval_ptr, &mut req).is_err() {
+            return errno::neg(EFAULT);
+        }
+        return match kernel
+            .netfilter
+            .lock()
+            .unwrap()
+            .getsockopt(level, optname, &req)
+        {
+            Ok(resp) => {
+                let n = resp.len().min(req_len);
+                if n > 0 && mem.write_bytes(optval_ptr, &resp[..n]).is_err() {
+                    return errno::neg(EFAULT);
+                }
+                if mem.write_u32(optlen_ptr, n as u32).is_err() {
+                    return errno::neg(EFAULT);
+                }
+                0
+            }
+            Err(e) => errno::neg(e),
+        };
     }
     if let Err(e) = validate_sockopt_level_and_name(domain, sock_type, level, optname, false) {
         return errno::neg(e);

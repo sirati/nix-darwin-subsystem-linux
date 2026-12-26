@@ -4049,69 +4049,89 @@ impl JailedFsCore {
     }
 
     pub fn read_file_at(&mut self, fd: i32, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+        let mut buf = vec![0u8; len];
+        let n = self.read_file_at_into(fd, offset, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Zero-allocation positional read into a caller-supplied buffer (used by
+    /// hot-path `pread64` with a 4 KiB stack scratch buffer).
+    pub fn read_file_at_into(
+        &mut self,
+        fd: i32,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, i32> {
         let slot = self.fds.get_mut(&fd).ok_or(EBADF)?;
         if (slot.status_flags & O_PATH) != 0 || (slot.status_flags & O_ACCMODE) == O_WRONLY {
             return Err(EBADF);
         }
+        let len = dst.len();
         match &mut slot.entry {
             FdEntry::RegularFile { file, .. } => {
                 use std::os::unix::fs::FileExt;
                 let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
                 let avail = file_len.saturating_sub(offset) as usize;
                 let to_read = len.min(avail);
-                let mut buf = vec![0u8; to_read];
                 let mut total = 0usize;
                 while total < to_read {
-                    match file.read_at(&mut buf[total..], offset.saturating_add(total as u64)) {
+                    match file.read_at(&mut dst[total..to_read], offset.saturating_add(total as u64)) {
                         Ok(0) => break,
                         Ok(n) => total += n,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(errno::from_io_error(&e)),
                     }
                 }
-                buf.truncate(total);
-                Ok(buf)
+                Ok(total)
             }
             FdEntry::FuseFile { vfs, handle, .. } => {
                 let guard = handle.lock().unwrap();
                 let h = guard.as_ref().ok_or(EBADF)?;
                 let req_len = len.min(u32::MAX as usize) as u32;
-                vfs.read(h, offset, req_len).map_err(|e| e.to_errno())
+                let data = vfs.read(h, offset, req_len).map_err(|e| e.to_errno())?;
+                let n = data.len().min(len);
+                dst[..n].copy_from_slice(&data[..n]);
+                Ok(n)
             }
             FdEntry::VirtualReadOnly { content, .. } => {
                 let start = (offset as usize).min(content.len());
                 let end = start.saturating_add(len).min(content.len());
-                Ok(content[start..end].to_vec())
+                let n = end - start;
+                dst[..n].copy_from_slice(&content[start..end]);
+                Ok(n)
             }
             FdEntry::MemFd { file, data, .. } => {
                 if let Some(ref f) = file {
                     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
                     let avail = file_len.saturating_sub(offset) as usize;
                     let to_read = len.min(avail);
-                    let mut buf = vec![0u8; to_read];
                     let mut total = 0usize;
                     while total < to_read {
-                        match f.read_at(&mut buf[total..], offset.saturating_add(total as u64)) {
+                        match f.read_at(&mut dst[total..to_read], offset.saturating_add(total as u64)) {
                             Ok(0) => break,
                             Ok(n) => total += n,
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(e) => return Err(errno::from_io_error(&e)),
                         }
                     }
-                    buf.truncate(total);
-                    Ok(buf)
+                    Ok(total)
                 } else {
                     let g = data.lock().unwrap();
                     let start = (offset as usize).min(g.len());
                     let end = start.saturating_add(len).min(g.len());
-                    Ok(g[start..end].to_vec())
+                    let n = end - start;
+                    dst[..n].copy_from_slice(&g[start..end]);
+                    Ok(n)
                 }
             }
             FdEntry::TmpfsFile { data, .. } => {
                 let g = data.lock().unwrap();
                 let start = (offset as usize).min(g.len());
                 let end = start.saturating_add(len).min(g.len());
-                Ok(g[start..end].to_vec())
+                let n = end - start;
+                dst[..n].copy_from_slice(&g[start..end]);
+                Ok(n)
             }
             FdEntry::Directory { .. }
             | FdEntry::VirtualDirectory { .. }
@@ -8439,6 +8459,18 @@ impl JailedFs {
 
     pub fn read_file_at(&mut self, fd: i32, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
         self.inner.lock().unwrap().read_file_at(fd, offset, len)
+    }
+
+    pub fn read_file_at_into(
+        &mut self,
+        fd: i32,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, i32> {
+        self.inner
+            .lock()
+            .unwrap()
+            .read_file_at_into(fd, offset, dst)
     }
 
     pub fn write_file_at(&mut self, fd: i32, offset: u64, data: &[u8]) -> Result<usize, i32> {

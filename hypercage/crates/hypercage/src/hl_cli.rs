@@ -107,6 +107,48 @@ pub fn is_hl_argv0(argv0: &str) -> bool {
     matches!(base, "hl" | "hl-rust" | "hl-linux")
 }
 
+/// Return `true` when `argv[0]`, leading flags, or `HL_*` environment variables
+/// indicate that drop-in HyperLinux (`hl`) CLI mode should auto-activate.
+pub fn should_auto_activate_hl_mode(
+    argv0: &str,
+    args: &[String],
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if is_hl_argv0(argv0) {
+        return true;
+    }
+    let first = args.first().map(String::as_str).unwrap_or("");
+    if matches!(first, "" | "run" | "daemon" | "hl" | "-h" | "--help") {
+        return false;
+    }
+    if matches!(
+        first.split_once('=').map(|(k, _)| k).unwrap_or(first),
+        "--sysroot"
+            | "--fs-mode"
+            | "--fork-child"
+            | "--container-socket"
+            | "--no-host-exec"
+            | "--guest-home"
+            | "--guest-cwd"
+            | "--isolated"
+            | "--app-profile"
+            | "--audio-backend"
+    ) {
+        return true;
+    }
+    for key in [
+        "HL_ROOT",
+        "HL_CONTAINER_SOCKET",
+        "HL_VIRTUAL_ROOT",
+        "HL_VFS_MOUNTS",
+    ] {
+        if env_lookup(key).is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse a `--bind` argument supporting both `<host:guest[:ro|:rw]>` and C `hl`'s
 /// `<guest=host>` form.
 pub fn parse_bind_spec(raw: &str) -> Result<HlBindSpec, String> {
@@ -158,6 +200,22 @@ pub fn parse_hl_args(
     let mut fork_child_fd: Option<i32> = None;
 
     // Inherit standard C `hl` environment variables (CLI flags override).
+    if let Some(root) = env_lookup("HL_ROOT") {
+        if !root.is_empty() {
+            opts.root_dir = Some(PathBuf::from(root));
+            opts.fs_mode = HlFsMode::Rooted;
+        }
+    }
+    if let Some(mounts) = env_lookup("HL_VFS_MOUNTS") {
+        for spec in mounts.split([';', ',']) {
+            let trimmed = spec.trim();
+            if !trimmed.is_empty() {
+                if let Ok(b) = parse_bind_spec(trimmed) {
+                    opts.binds.push(b);
+                }
+            }
+        }
+    }
     if let Some(sock) = env_lookup("HL_CONTAINER_SOCKET") {
         if !sock.is_empty() {
             opts.container_socket = Some(PathBuf::from(sock));

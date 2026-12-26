@@ -25,17 +25,19 @@ use hypercage_abi::syscall::{
     WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
 pub use backend::{
-    build_seatbelt_policy_for_sandbox, notify_parent_then_teardown_parallel,
-    run_macho_host_passthrough, run_vcpu_loop, BackendVcpu, VmBackend, VmBackendKind,
+    build_seatbelt_policy_for_sandbox, notify_parent_then_teardown_parallel, run_elf_on_vcpu,
+    run_guest_hvf, run_macho_host_passthrough, run_vcpu_loop, run_vcpu_loop_with_config,
+    validate_guest_ram_stage2_admission, BackendVcpu, VmBackend, VmBackendKind,
 };
 pub use daemon::{
     default_daemon_socket_path, DaemonClient, DaemonConfig, DaemonRunRequest, DaemonRunResponse,
     HyperCageDaemon, VmReaper, WarmVmPool,
 };
 pub use hl_cli::{
-    hl_usage, is_hl_argv0, parse_bind_spec, parse_hl_args, HlBindSpec, HlFsMode, HlInvocation,
-    HlRunOptions,
+    hl_usage, is_hl_argv0, parse_bind_spec, parse_hl_args, should_auto_activate_hl_mode,
+    HlBindSpec, HlFsMode, HlInvocation, HlRunOptions,
 };
+pub use hypercage_android;
 pub use hypercage_container;
 pub use hypercage_fuse;
 pub use hypercage_fuse::FuseBroker;
@@ -122,6 +124,9 @@ pub struct SandboxConfig {
     /// Opt-in container `SYS_BPF` and Linux keyring (`add_key`/`request_key`/`keyctl`)
     /// support (default `false` so strict sandboxes return `-ENOSYS`).
     pub allow_container_bpf_keyring: bool,
+    /// Opt-in Android/DRM devices (`/dev/binder`, `/dev/ashmem`, `/dev/dri/card0`,
+    /// `/dev/dri/renderD128`; default `false` so strict sandboxes keep them absent).
+    pub allow_android_devices: bool,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -189,6 +194,7 @@ impl SandboxConfig {
             guest_gid: None,
             container_socket: None,
             allow_container_bpf_keyring: false,
+            allow_android_devices: false,
         }
     }
 
@@ -243,6 +249,7 @@ impl SandboxConfig {
             guest_gid: None,
             container_socket: None,
             allow_container_bpf_keyring: false,
+            allow_android_devices: false,
         }
     }
 }
@@ -375,6 +382,7 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.ram_size = config.ram_size;
     kcfg.host_exec_policy = config.host_exec_policy;
     kcfg.allow_container_bpf_keyring = config.allow_container_bpf_keyring;
+    kcfg.allow_android_devices = config.allow_android_devices;
     if let Some(uid) = config.guest_uid {
         kcfg.uid = uid;
     }
@@ -2090,79 +2098,7 @@ pub fn run_elf_live(
 ) -> Result<RunReport, SandboxError> {
     #[cfg(target_os = "macos")]
     {
-        use hypercage_abi::hypervisor::HypervisorVcpu;
-        let ratchet = HostPrivilegeRatchet::new();
-        let t_setup = Instant::now();
-        let (resolved_bytes, resolved_argv, resolved_exe) =
-            resolve_initial_shebang(elf_bytes, argv, config)?;
-        let actual_elf = resolved_bytes.as_deref().unwrap_or(elf_bytes);
-        let backend_kind = VmBackendKind::host_default();
-        let backend = VmBackend::new(backend_kind, config.ram_size, None)?;
-        let mut kcfg = build_kernel_config(config, &resolved_argv);
-        kcfg.guest_arch = backend.arch();
-        if let Some(exe) = resolved_exe {
-            kcfg.exe_path = exe;
-        }
-        let mut vcpu = backend.create_vcpu()?;
-        let (loaded, exit_code, mut kernel, setup_duration, exec_duration) = match &mut vcpu {
-            BackendVcpu::HvfAarch64(v) => {
-                let loaded = hypercage_kernel::load_elf64_for_arch_with_interp(
-                    v,
-                    backend.arch(),
-                    actual_elf,
-                    &resolved_argv,
-                    envp,
-                    kcfg.uid,
-                    kcfg.gid,
-                    |interp| read_interp_for_config(config, interp),
-                )?;
-                let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
-                let _ = v.populate_vvar(loaded.vvar_addr, kernel.config.pid, kernel.config.pid);
-                v.enter_user(loaded.entry_rip, loaded.initial_rsp)
-                    .map_err(SandboxError::Backend)?;
-                let setup_dur = t_setup.elapsed();
-                let t_exec = Instant::now();
-                let code = run_vcpu_loop(v, &mut kernel)?;
-                (loaded, code, kernel, setup_dur, t_exec.elapsed())
-            }
-            BackendVcpu::HvfX86Vmx(v) => {
-                let loaded = hypercage_kernel::load_elf64_for_arch_with_interp(
-                    v,
-                    backend.arch(),
-                    actual_elf,
-                    &resolved_argv,
-                    envp,
-                    kcfg.uid,
-                    kcfg.gid,
-                    |interp| read_interp_for_config(config, interp),
-                )?;
-                let mut kernel = GuestKernel::new(kcfg, &loaded, config.stdio, ratchet)?;
-                v.enter_user(loaded.entry_rip, loaded.initial_rsp)
-                    .map_err(SandboxError::Backend)?;
-                let setup_dur = t_setup.elapsed();
-                let t_exec = Instant::now();
-                let code = run_vcpu_loop(v, &mut kernel)?;
-                (loaded, code, kernel, setup_dur, t_exec.elapsed())
-            }
-            _ => {
-                return Err(SandboxError::Backend(
-                    "unexpected backend kind on macOS".to_string(),
-                ));
-            }
-        };
-        return Ok(RunReport {
-            exit_code,
-            setup_duration,
-            exec_duration,
-            stats: kernel.stats,
-            ratchet: kernel.ratchet.snapshot(),
-            captured_stdout: kernel.fs.take_captured_stdout(),
-            captured_stderr: kernel.fs.take_captured_stderr(),
-            vvar_addr: loaded.vvar_addr,
-            vdso_addr: loaded.vdso_addr,
-            transparent_root: config.transparent_root,
-            allow_vulkan_unsafe: config.allow_vulkan_unsafe,
-        });
+        return run_guest_hvf(elf_bytes, argv, envp, config, HostPrivilegeRatchet::new());
     }
 
     #[cfg(not(target_os = "macos"))]

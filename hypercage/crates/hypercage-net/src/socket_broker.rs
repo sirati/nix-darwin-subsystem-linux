@@ -71,7 +71,7 @@ impl SockType {
         match sock_type & 0xFF {
             1 => Ok(Self::Stream),
             2 => Ok(Self::Dgram),
-            3 | 4 | 5 => Err(EPROTONOSUPPORT),
+            3..=5 => Err(EPROTONOSUPPORT),
             _ => Err(EINVAL),
         }
     }

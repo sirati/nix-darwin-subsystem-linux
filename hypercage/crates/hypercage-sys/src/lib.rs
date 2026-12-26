@@ -15,9 +15,10 @@ pub mod process;
 pub mod reactor;
 
 pub use darwin::{
-    apfs_clone_file, posix_spawn_fork_child, query_vm_region, recv_fork_bootstrap,
-    send_fork_bootstrap, sysctl_hv_support, validate_stage2_region, ForkBootstrapHeader,
-    RoMirrorCache, RoMirrorEntry, FORK_BOOTSTRAP_MAGIC, FORK_BOOTSTRAP_VERSION,
+    apfs_clone_file, iosurface_id_for_fd, posix_spawn_fork_child, query_vm_region,
+    recv_fork_bootstrap, send_fork_bootstrap, sysctl_hv_support, validate_stage2_region,
+    ForkBootstrapHeader, RoMirrorCache, RoMirrorEntry, FORK_BOOTSTRAP_MAGIC,
+    FORK_BOOTSTRAP_VERSION,
 };
 
 #[cfg(unix)]

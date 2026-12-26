@@ -16,8 +16,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -161,7 +162,15 @@ def run_launch_probe(
     env = os.environ.copy()
     env["WC_LAUNCH_PROBE_OUT"] = probe_out
     t_click_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    proc = subprocess.Popen([probe_bin, "--from-ui-test"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(
+        [probe_bin, "--from-ui-test"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
     deadline = time.monotonic() + timeout
     payload: Optional[Dict[str, Any]] = None
     while time.monotonic() < deadline:
@@ -499,7 +508,72 @@ def _lswt_has_app_id(app_id: str, timeout: float = 1.0) -> bool:
         return False
 
 
-def _terminate_proc_group(proc: subprocess.Popen[bytes], grace: float = 0.8) -> None:
+def _snapshot_pids_matching(patterns: Sequence[str]) -> Set[int]:
+    """Return all live PIDs (excluding self) whose /proc/<pid>/{comm,cmdline} matches any pattern."""
+    if not patterns or not os.path.isdir("/proc"):
+        return set()
+    my_pid = os.getpid()
+    low_pats = [p.lower() for p in patterns if p]
+    found: Set[int] = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return set()
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        blob = ""
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fp:
+                raw = fp.read(4096)
+            blob = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+        except OSError:
+            pass
+        if not blob:
+            try:
+                with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as fp:
+                    blob = fp.read().strip().lower()
+            except OSError:
+                continue
+        if any(pat in blob for pat in low_pats):
+            found.add(pid)
+    return found
+
+
+def _reap_new_pids_matching(patterns: Sequence[str], pre_pids: Set[int], grace: float = 0.25) -> None:
+    """Terminate and SIGKILL any newly-spawned detached descendants (e.g. daemonized cosmic-term)."""
+    new_pids = sorted(_snapshot_pids_matching(patterns) - pre_pids)
+    if not new_pids:
+        return
+    for pid in new_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.05, grace)
+    while time.monotonic() < deadline:
+        alive = False
+        for pid in new_pids:
+            try:
+                os.kill(pid, 0)
+                alive = True
+                break
+            except OSError:
+                pass
+        if not alive:
+            return
+        time.sleep(0.025)
+    for pid in new_pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _terminate_proc_group(proc: subprocess.Popen[bytes], grace: float = 0.6) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
@@ -540,7 +614,8 @@ def _verify_smoke_apps(
     binary is installed is launched transiently (in parallel) with explicit
     AT-SPI2 environment propagation, verified via AT-SPI2 (or Wayland toplevel
     `lswt` for upstream cosmic-term which does not compile AccessKit), and
-    cleanly terminated before returning so zero stray apps affect idle CPU.
+    cleanly terminated (including daemonized descendants) before returning so
+    zero stray apps remain or hold stdout/stderr FDs open.
     """
     keys = ("app_manager", "hw_settings", "terminal")
     results: Dict[str, Dict[str, Any]] = {}
@@ -571,6 +646,18 @@ def _verify_smoke_apps(
         return results
 
     launched: Dict[str, subprocess.Popen[bytes]] = {}
+    stderr_files: Dict[str, Any] = {}
+    reap_patterns: List[str] = []
+    resolved_bins: Dict[str, str] = {}
+    for key in missing:
+        bin_path = _resolve_smoke_app_binary(de, key)
+        if bin_path:
+            resolved_bins[key] = bin_path
+            reap_patterns.append(os.path.basename(bin_path))
+            if "cosmic-term" in bin_path:
+                reap_patterns.append(".cosmic-term-wrapped")
+    pre_pids = _snapshot_pids_matching(reap_patterns)
+
     spawn_env = os.environ.copy()
     if client.a11y_bus_address:
         spawn_env["AT_SPI_BUS_ADDRESS"] = client.a11y_bus_address
@@ -584,16 +671,20 @@ def _verify_smoke_apps(
 
     try:
         for key in missing:
-            bin_path = _resolve_smoke_app_binary(de, key)
+            bin_path = resolved_bins.get(key)
             if not bin_path:
                 results[key] = {"ok": False, "name": None, "app": None, "extents": None}
                 continue
             try:
+                err_fp = tempfile.TemporaryFile(mode="w+b")
+                stderr_files[key] = err_fp
                 launched[key] = subprocess.Popen(
                     [bin_path],
                     env=spawn_env,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=err_fp,
+                    close_fds=True,
                     start_new_session=True,
                 )
             except OSError as exc:
@@ -606,15 +697,15 @@ def _verify_smoke_apps(
                 }
 
         pending = [k for k in missing if k in launched]
-        # Give freshly launched smoke apps enough budget to map & register on AT-SPI2
-        # without ever exceeding the caller's overall test timeout.
-        poll_deadline = max(suite_deadline, time.monotonic() + min(max(timeout * 0.45, 3.0), 7.0))
+        # Give freshly launched smoke apps enough budget (up to 9s) to build their
+        # Qt6/GTK4 UI and register on AT-SPI2 without exceeding caller timeout.
+        poll_deadline = max(suite_deadline, time.monotonic() + min(max(timeout * 0.6, 4.5), 9.0))
         while pending and time.monotonic() < poll_deadline:
             still_pending: List[str] = []
             for key in pending:
                 spec = profile[key]
                 node = client.wait_for_node(
-                    timeout=min(0.35, max(0.05, poll_deadline - time.monotonic())),
+                    timeout=min(0.4, max(0.05, poll_deadline - time.monotonic())),
                     app_regex=spec["app"],
                     name_regex=spec["name"],
                     max_depth=5,
@@ -644,10 +735,36 @@ def _verify_smoke_apps(
                 time.sleep(0.1)
 
         for key in pending:
-            results[key] = {"ok": False, "name": None, "app": None, "extents": None, "launched": True}
+            entry: Dict[str, Any] = {
+                "ok": False,
+                "name": None,
+                "app": None,
+                "extents": None,
+                "launched": True,
+            }
+            proc = launched.get(key)
+            if proc is not None and proc.poll() is not None:
+                entry["launch_rc"] = proc.returncode
+            err_fp = stderr_files.get(key)
+            if err_fp is not None:
+                try:
+                    err_fp.seek(0)
+                    err_txt = err_fp.read(2048).decode("utf-8", errors="replace").strip()
+                    if err_txt:
+                        entry["stderr_tail"] = err_txt[-400:]
+                except OSError:
+                    pass
+            results[key] = entry
     finally:
         for proc in launched.values():
             _terminate_proc_group(proc)
+        if reap_patterns:
+            _reap_new_pids_matching(reap_patterns, pre_pids)
+        for err_fp in stderr_files.values():
+            try:
+                err_fp.close()
+            except OSError:
+                pass
 
     return results
 
@@ -684,6 +801,7 @@ def _cosmic_settings_network_check(
         return {"found": False, "triggered": False, "bounds": None}, None
 
     proc: Optional[subprocess.Popen[bytes]] = None
+    pre_pids = _snapshot_pids_matching(("cosmic-settings", ".cosmic-settings-wrapped"))
     spawn_env = os.environ.copy()
     if client.a11y_bus_address:
         spawn_env["AT_SPI_BUS_ADDRESS"] = client.a11y_bus_address
@@ -692,8 +810,10 @@ def _cosmic_settings_network_check(
         proc = subprocess.Popen(
             [settings_bin, "network"],
             env=spawn_env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            close_fds=True,
             start_new_session=True,
         )
         node = _wait_for_best_node(
@@ -719,7 +839,8 @@ def _cosmic_settings_network_check(
         pass
     finally:
         if proc is not None:
-            _terminate_proc_group(proc, grace=1.2)
+            _terminate_proc_group(proc, grace=0.8)
+        _reap_new_pids_matching(("cosmic-settings", ".cosmic-settings-wrapped"), pre_pids)
     return {"found": False, "triggered": False, "bounds": None}, None
 
 
@@ -1088,7 +1209,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if injector is not None:
             injector.close()
 
-    print(json.dumps(res, indent=2))
+    print(json.dumps(res, indent=2), flush=True)
     return 0 if res["passed"] else 1
 
 

@@ -3167,10 +3167,10 @@ let
       fi
 
       # Propagate PulseAudio (macOS CoreAudio devices), COSMIC desktop identity,
-      # and KMS seat into systemd --user and D-Bus activation environments
-      # synchronously (avoiding post-boot drop-in edits that trigger daemon-reload
-      # warnings), and activate org.a11y.Bus asynchronously in parallel with
-      # cosmic-session so at-spi-bus-launcher never stalls compositor boot.
+      # and KMS seat into systemd --user and D-Bus activation environments AND
+      # start waycompose-cosmic-session.service inside ONE container invocation
+      # (eliminates an extra hl boot and avoids competing background hl spawns
+      # during cosmic-comp initialization).
       set_env_args=(
         "''${systemd_env_args[@]}"
       )
@@ -3181,40 +3181,6 @@ let
           "XDG_VTNR=0"
         )
       fi
-      ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.bashInteractive}/bin/bash -c '
-          kms_flag="$1"; shift
-          if [ "$kms_flag" = "0" ]; then
-            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 &
-          else
-            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL >/dev/null 2>&1 &
-          fi
-          unset_pid=$!
-          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 &
-          env_pid=$!
-          wait "$unset_pid" "$env_pid" 2>/dev/null || true
-        ' -- "$kms_mode" "''${set_env_args[@]}" || true
-
-      (
-        trap - EXIT INT TERM
-        ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-          ${guestApps.bashInteractive}/bin/bash -c '
-            a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
-              /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
-            a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
-            a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
-            ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
-              /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-              string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 &
-            ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
-              /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-              string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 &
-            if [ -n "$a11y_addr" ]; then
-              ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
-            fi
-            wait 2>/dev/null || true
-          ' >/dev/null 2>&1 || true
-      ) &
 
       if [[ "$kms_mode" == "1" ]]; then
         echo "Starting System76 COSMIC 1.9.0 session (native Virtual KMS + systemd-logind seat0)..." >&2
@@ -3224,9 +3190,9 @@ let
 
       # Background macOS window proxy bridge attaches once cosmic-comp exposes
       # $cosmic_runtime/wayland-1 (or wayland-0) and speaks org.waycompose.MacWindowBridge
-      # over COSMIC's container session D-Bus ($cosmic_runtime/bus). In winit mode,
-      # also ensure systemd --user and D-Bus activation environments point at
-      # cosmic-comp's nested Wayland socket (never /run/waycompose-host/wayland-0).
+      # over COSMIC's container session D-Bus ($cosmic_runtime/bus). Also exports
+      # WAYLAND_DISPLAY and AT_SPI_BUS_ADDRESS (IsEnabled=true without persisting
+      # ScreenReaderEnabled=true into shared dconf) once the compositor is up.
       if [[ "''${HL_COSMIC_HEADLESS:-0}" != "1" ]]; then
         (
           trap - EXIT INT TERM
@@ -3264,8 +3230,19 @@ let
                 if [ "$kms_flag" = "0" ]; then
                   ${guestApps.systemd}/bin/systemctl --user unset-environment COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 || true
                 fi
-                ${guestApps.systemd}/bin/systemctl --user set-environment "$@" >/dev/null 2>&1 || true
-                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" >/dev/null 2>&1 || true
+                a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
+                  /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
+                a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
+                a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
+                ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
+                  /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+                  string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+                extra_a11y=()
+                if [ -n "$a11y_addr" ]; then
+                  extra_a11y=("AT_SPI_BUS_ADDRESS=$a11y_addr")
+                fi
+                ${guestApps.systemd}/bin/systemctl --user set-environment "$@" "''${extra_a11y[@]}" >/dev/null 2>&1 || true
+                ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" "''${extra_a11y[@]}" >/dev/null 2>&1 || true
               ' -- "$kms_mode" "''${sync_vars[@]}" || true
             bridge_extra_args=()
             if ${hlContainerTools}/bin/wc-macos-window-bridge --help 2>&1 | grep -q -- '--dictation-focus-socket'; then
@@ -3287,7 +3264,19 @@ let
       fi
 
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
-        ${guestApps.systemd}/bin/systemctl --user start --wait waycompose-cosmic-session.service &
+        ${guestApps.bashNonInteractive}/bin/bash -c '
+          kms_flag="$1"; shift
+          if [ "$kms_flag" = "0" ]; then
+            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL WAYLAND_DISPLAY DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND >/dev/null 2>&1 &
+          else
+            ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL >/dev/null 2>&1 &
+          fi
+          unset_pid=$!
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 &
+          env_pid=$!
+          wait "$unset_pid" "$env_pid" 2>/dev/null || true
+          exec ${guestApps.systemd}/bin/systemctl --user start --wait waycompose-cosmic-session.service
+        ' -- "$kms_mode" "''${set_env_args[@]}" &
       session_pid=$!
       rc=0
       wait "$session_pid" || rc=$?

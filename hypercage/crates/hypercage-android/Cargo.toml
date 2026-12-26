@@ -1,0 +1,10 @@
+[package]
+name = "hypercage-android"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-safe (#![forbid(unsafe_code)]) Android Binder, /dev/ashmem, and DRM/KMS/PRIME device state machine for HyperCage and HyperLinux"
+
+[dependencies]
+hypercage-abi = { path = "../hypercage-abi" }
+hypercage-safety = { path = "../hypercage-safety" }
+hypercage-sys = { path = "../hypercage-sys" }

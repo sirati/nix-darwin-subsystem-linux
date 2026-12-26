@@ -1015,6 +1015,7 @@ class AtspiClient:
         self.timeout = timeout
         self.call_timeout = max(0.05, min(call_timeout, timeout))
         self.session_conn: Optional[DbusConnection] = None
+        self._restore_screen_reader_off = False
         if a11y_bus_address is None:
             sess_addr = session_bus_address or default_session_bus_address()
             self.session_conn = DbusConnection(sess_addr, timeout=timeout)
@@ -1024,6 +1025,7 @@ class AtspiClient:
                     timeout=min(timeout, 2.0),
                     enable_screen_reader=enable_screen_reader,
                 )
+                self._restore_screen_reader_off = enable_screen_reader
             a11y_bus_address = self.session_conn.call(
                 A11Y_BUS_NAME,
                 A11Y_BUS_PATH,
@@ -1034,6 +1036,8 @@ class AtspiClient:
         self.a11y_bus_address = a11y_bus_address
         self.conn = DbusConnection(a11y_bus_address, timeout=timeout)
         self._dead_peers: Dict[str, float] = {}
+        self._peer_timeouts: Dict[str, int] = {}
+        self._app_name_cache: Dict[str, str] = {}
 
     def _is_peer_quarantined(self, bus_name: str, extra_dead: Optional[Set[str]] = None) -> bool:
         if extra_dead is not None and bus_name in extra_dead:
@@ -1049,7 +1053,10 @@ class AtspiClient:
     def _mark_peer_dead(self, bus_name: str, extra_dead: Optional[Set[str]] = None) -> None:
         if bus_name == ATSPI_REGISTRY_BUS:
             return
-        self._dead_peers[bus_name] = time.monotonic() + 10.0
+        self._peer_timeouts[bus_name] = self._peer_timeouts.get(bus_name, 0) + 1
+        # Quarantine unresponsive peers long enough (25s) that they never re-stall
+        # subsequent ui-smoke app checks inside the same test run.
+        self._dead_peers[bus_name] = time.monotonic() + 25.0
         if extra_dead is not None:
             extra_dead.add(bus_name)
 
@@ -1112,8 +1119,15 @@ class AtspiClient:
         *,
         enable_screen_reader: bool = True,
     ) -> None:
-        props = ("IsEnabled", "ScreenReaderEnabled") if enable_screen_reader else ("IsEnabled",)
-        for prop in props:
+        # Always set IsEnabled=True. When enable_screen_reader=False (KDE/GNOME),
+        # explicitly clear ScreenReaderEnabled=False so a persisted dconf key from
+        # another DE session never triggers Plasma kaccess/QtQuick screen-reader storms.
+        updates: Tuple[Tuple[str, bool], ...] = (
+            (("IsEnabled", True), ("ScreenReaderEnabled", True))
+            if enable_screen_reader
+            else (("ScreenReaderEnabled", False), ("IsEnabled", True))
+        )
+        for prop, val in updates:
             try:
                 session_conn.set_property(
                     A11Y_BUS_NAME,
@@ -1121,13 +1135,27 @@ class AtspiClient:
                     A11Y_STATUS_IFACE,
                     prop,
                     "b",
-                    True,
+                    val,
                     timeout=timeout,
                 )
             except (DbusError, TimeoutError, socket.timeout, OSError):
                 pass
 
     def close(self) -> None:
+        if self._restore_screen_reader_off and self.session_conn is not None:
+            self._restore_screen_reader_off = False
+            try:
+                self.session_conn.set_property(
+                    A11Y_BUS_NAME,
+                    A11Y_BUS_PATH,
+                    A11Y_STATUS_IFACE,
+                    "ScreenReaderEnabled",
+                    "b",
+                    False,
+                    timeout=0.5,
+                )
+            except (DbusError, TimeoutError, socket.timeout, OSError):
+                pass
         self.conn.close()
         if self.session_conn is not None:
             self.session_conn.close()
@@ -1509,6 +1537,78 @@ class AtspiClient:
             roots.append(app_node)
         return roots
 
+    def _diagnose_unresponsive_peer(
+        self,
+        app_bus: str,
+        app_path: str,
+        peer_pid: Optional[int],
+        peer_comm: Optional[str],
+        *,
+        deadline: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Collect fast, read-only diagnostics on a timed-out AT-SPI2 peer."""
+        diag: Dict[str, Any] = {}
+        for label, call_fn in (
+            (
+                "a11y_peer_ping",
+                lambda t: self.conn.call(app_bus, "/", "org.freedesktop.DBus.Peer", "Ping", timeout=t),
+            ),
+            (
+                "a11y_get_role",
+                lambda t: self.conn.call(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "GetRole", timeout=t),
+            ),
+            (
+                "a11y_get_children",
+                lambda t: self.conn.call(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "GetChildren", timeout=t),
+            ),
+        ):
+            t = self._eff_timeout(deadline, cap=0.3)
+            if t is None:
+                break
+            try:
+                res = call_fn(t)
+                diag[label] = f"ok:{len(res[0]) if label == 'a11y_get_children' and res else (res[0] if res else '')}"
+            except Exception as exc:
+                diag[label] = f"{type(exc).__name__}({exc})"
+        if peer_pid is not None:
+            try:
+                with open(f"/proc/{peer_pid}/wchan", "r", encoding="utf-8") as fp:
+                    wchan = fp.read().strip()
+                    if wchan:
+                        diag["wchan"] = wchan
+            except OSError:
+                pass
+            try:
+                with open(f"/proc/{peer_pid}/status", "r", encoding="utf-8") as fp:
+                    for line in fp:
+                        if line.startswith(("State:", "Threads:")):
+                            k, v = line.split(":", 1)
+                            diag[k.lower()] = v.strip()
+            except OSError:
+                pass
+        if peer_comm and "plasmashell" in peer_comm and self.session_conn is not None:
+            for label, svc, path, iface, member, sig, args in (
+                ("session_plasmashell_ping", "org.kde.plasmashell", "/PlasmaShell", "org.freedesktop.DBus.Peer", "Ping", "", ()),
+                (
+                    "session_plasmashell_props",
+                    "org.kde.plasmashell",
+                    "/PlasmaShell",
+                    DBUS_PROPS_IFACE,
+                    "GetAll",
+                    "s",
+                    ("org.kde.PlasmaShell",),
+                ),
+            ):
+                t = self._eff_timeout(deadline, cap=0.35)
+                if t is None:
+                    break
+                try:
+                    self.session_conn.call(svc, path, iface, member, sig, args, timeout=t)
+                    diag[label] = "ok"
+                except Exception as exc:
+                    diag[label] = f"{type(exc).__name__}({exc})"
+        return diag
+
     def summarize_registered_apps(
         self,
         *,
@@ -1603,6 +1703,19 @@ class AtspiClient:
                 entry["comm"] = peer_comm
             if err_list:
                 entry["error"] = err_list[0]
+            if app_node is None and (deadline is None or time.monotonic() < deadline):
+                diag_deadline = time.monotonic() + 1.1
+                if deadline is not None:
+                    diag_deadline = min(deadline, diag_deadline)
+                diag = self._diagnose_unresponsive_peer(
+                    app_bus,
+                    app_path,
+                    peer_pid,
+                    peer_comm,
+                    deadline=diag_deadline,
+                )
+                if diag:
+                    entry["diagnostics"] = diag
             apps.append(entry)
         return apps
 
@@ -1646,19 +1759,25 @@ class AtspiClient:
                 break
             if self._is_peer_quarantined(app_bus, dead_peers):
                 continue
-            t, deadline_capped = self._eff_timeout_info(deadline)
-            if t is None:
-                break
-            try:
-                app_name = str(
-                    self.conn.get_property(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t)
-                )
-            except (TimeoutError, socket.timeout):
-                if not deadline_capped:
-                    self._mark_peer_dead(app_bus, dead_peers)
-                continue
-            except (DbusError, OSError):
-                continue
+            cached_name = self._app_name_cache.get(app_bus)
+            if cached_name is not None:
+                app_name = cached_name
+            else:
+                t, deadline_capped = self._eff_timeout_info(deadline)
+                if t is None:
+                    break
+                try:
+                    app_name = str(
+                        self.conn.get_property(app_bus, app_path, ATSPI_ACCESSIBLE_IFACE, "Name", timeout=t)
+                    )
+                    if app_name:
+                        self._app_name_cache[app_bus] = app_name
+                except (TimeoutError, socket.timeout):
+                    if not deadline_capped:
+                        self._mark_peer_dead(app_bus, dead_peers)
+                    continue
+                except (DbusError, OSError):
+                    continue
             if app_pat is not None and not app_pat.search(app_name):
                 continue
             queue.append((app_bus, app_path, 0, app_name))

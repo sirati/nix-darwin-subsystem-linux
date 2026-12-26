@@ -46,6 +46,7 @@ use hypercage_abi::{GuestMemory, HostFileLockBackend};
 
 pub use caps::{parse_dbus_unix_path, CapabilityPolicy, PortalClass};
 pub use fuse_dev::{FuseCharDevice, FuseDeviceFactory, IoUringInstance};
+pub use hypercage_android;
 pub use hypercage_container;
 pub use hypercage_fuse::{FuseBroker, FuseVfs};
 pub use hypercage_net::{
@@ -132,6 +133,10 @@ pub struct KernelConfig {
     /// Opt-in container `SYS_BPF` (`/sys/fs/bpf`) and Linux keyring (`add_key`/`request_key`/`keyctl`)
     /// emulation (default `false` so strict sandboxes return `-ENOSYS` on high-risk syscalls).
     pub allow_container_bpf_keyring: bool,
+    /// Opt-in Android/DRM virtual devices (`/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder`,
+    /// `/dev/ashmem`, `/dev/dri/card0`, `/dev/dri/renderD128`; default `false` so strict
+    /// sandboxes keep them absent/denied).
+    pub allow_android_devices: bool,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -223,6 +228,7 @@ impl KernelConfig {
             guest_arch: Arch::X86_64,
             host_exec_policy: HostExecPolicy::Denied,
             allow_container_bpf_keyring: false,
+            allow_android_devices: false,
         }
     }
 
@@ -263,6 +269,7 @@ impl KernelConfig {
             guest_arch: Arch::X86_64,
             host_exec_policy: HostExecPolicy::Sandboxed,
             allow_container_bpf_keyring: false,
+            allow_android_devices: false,
         }
     }
 }
@@ -506,6 +513,10 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub netns_registry: Arc<Mutex<hypercage_container::NetnsRegistry>>,
     /// Cross-PID `/proc/<numeric_pid>/{uid_map,gid_map,setgroups}` table.
     pub proc_pid_maps: Arc<Mutex<hypercage_container::ProcPidNamespaceMap>>,
+    /// Android Binder / Ashmem / DRM-KMS-PRIME device registry (gated by `config.allow_android_devices`).
+    pub android: Arc<Mutex<hypercage_android::AndroidDeviceRegistry>>,
+    /// Per-namespace Netfilter (`IPT_SO_*` / `IP6T_SO_*`) table state.
+    pub netfilter: Arc<Mutex<hypercage_net::NetfilterState>>,
     rng_state: u64,
 }
 
@@ -557,6 +568,29 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         if let Some(ref lock_backend) = config.host_lock_backend {
             lock_backend.register_pid_mapping(std::process::id() as i32, config.pid as i32);
             fs.set_host_lock_backend(Arc::clone(lock_backend));
+        }
+        let android = Arc::new(Mutex::new(
+            hypercage_android::AndroidDeviceRegistry::new(),
+        ));
+        if config.allow_android_devices {
+            for dev_path in [
+                hypercage_android::DEV_BINDER,
+                hypercage_android::DEV_HWBINDER,
+                hypercage_android::DEV_VNDBINDER,
+                hypercage_android::DEV_ASHMEM,
+                hypercage_android::DEV_DRI_CARD0,
+                hypercage_android::DEV_DRI_RENDERD128,
+            ] {
+                fs.register_char_device(
+                    PathBuf::from(dev_path),
+                    Arc::new(AndroidCharDeviceFactory {
+                        path: dev_path.to_string(),
+                        registry: Arc::clone(&android),
+                        pid: config.pid,
+                        euid: config.uid,
+                    }),
+                );
+            }
         }
         for (path, factory) in &config.custom_devices {
             fs.register_char_device(path.clone(), Arc::clone(factory));
@@ -655,6 +689,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             namespaces: Arc::new(Mutex::new(hypercage_container::NamespaceSet::initial())),
             netns_registry: Arc::new(Mutex::new(hypercage_container::NetnsRegistry::new())),
             proc_pid_maps: Arc::new(Mutex::new(hypercage_container::ProcPidNamespaceMap::new())),
+            android,
+            netfilter: Arc::new(Mutex::new(hypercage_net::NetfilterState::new())),
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
         })
     }
@@ -732,6 +768,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             namespaces: Arc::clone(&self.namespaces),
             netns_registry: Arc::clone(&self.netns_registry),
             proc_pid_maps: Arc::clone(&self.proc_pid_maps),
+            android: Arc::clone(&self.android),
+            netfilter: Arc::clone(&self.netfilter),
             rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
     }
@@ -1169,6 +1207,81 @@ fn render_proc_limits(lims: &[LinuxRlimit; RLIM_NLIMITS]) -> String {
         ));
     }
     out
+}
+
+struct AndroidCharDeviceFactory {
+    path: String,
+    registry: Arc<Mutex<hypercage_android::AndroidDeviceRegistry>>,
+    pid: u32,
+    euid: u32,
+}
+
+enum AndroidDeviceHandle {
+    Binder(hypercage_android::BinderClient),
+    Ashmem(hypercage_android::AshmemRegion),
+    Drm(hypercage_android::DrmNodeSession),
+}
+
+struct AndroidCharDevice {
+    name: String,
+    handle: AndroidDeviceHandle,
+}
+
+impl VirtualCharDevice for AndroidCharDevice {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn read(&mut self, _buf: &mut [u8]) -> Result<usize, i32> {
+        Ok(0)
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<usize, i32> {
+        Ok(data.len())
+    }
+
+    fn ioctl(&mut self, req: u64, arg: u64) -> Result<i64, i32> {
+        match &mut self.handle {
+            AndroidDeviceHandle::Binder(client) => client.ioctl_scalar(req, arg),
+            AndroidDeviceHandle::Ashmem(region) => match req {
+                hypercage_android::ASHMEM_SET_SIZE => {
+                    region.set_size(arg as usize)?;
+                    Ok(0)
+                }
+                hypercage_android::ASHMEM_GET_SIZE => Ok(region.size() as i64),
+                hypercage_android::ASHMEM_SET_PROT_MASK => {
+                    region.set_prot_mask(arg as u32)?;
+                    Ok(0)
+                }
+                hypercage_android::ASHMEM_GET_PROT_MASK => Ok(i64::from(region.prot_mask())),
+                hypercage_android::ASHMEM_PURGE_ALL_CACHES => Ok(region.purge_unpinned() as i64),
+                _ => Err(hypercage_abi::errno::ENOTTY),
+            },
+            AndroidDeviceHandle::Drm(session) => session.ioctl_scalar(req),
+        }
+    }
+}
+
+impl VirtualDeviceFactory for AndroidCharDeviceFactory {
+    fn open(&self, _flags: i32) -> Result<Box<dyn VirtualCharDevice>, i32> {
+        let reg = self.registry.lock().unwrap();
+        let handle = match self.path.as_str() {
+            hypercage_android::DEV_BINDER
+            | hypercage_android::DEV_HWBINDER
+            | hypercage_android::DEV_VNDBINDER => AndroidDeviceHandle::Binder(
+                reg.open_binder(&self.path, self.pid, self.euid)?,
+            ),
+            hypercage_android::DEV_ASHMEM => AndroidDeviceHandle::Ashmem(reg.open_ashmem()?),
+            hypercage_android::DEV_DRI_CARD0 | hypercage_android::DEV_DRI_RENDERD128 => {
+                AndroidDeviceHandle::Drm(reg.open_drm(&self.path, u64::from(self.pid))?)
+            }
+            _ => return Err(hypercage_abi::errno::ENOENT),
+        };
+        Ok(Box::new(AndroidCharDevice {
+            name: self.path.clone(),
+            handle,
+        }))
+    }
 }
 
 #[cfg(test)]

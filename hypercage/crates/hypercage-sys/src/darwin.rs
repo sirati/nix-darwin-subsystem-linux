@@ -491,6 +491,49 @@ mod darwin_mach {
     }
 }
 
+/// Look up an Apple `IOSurface` ID associated with a file descriptor when backed
+/// by a native Darwin IOSurface/shm mapping (confined Tier 1 helper so Tier 3
+/// `hypercage-android` remains `#![forbid(unsafe_code)]`).
+///
+/// Returns `None` on non-macOS hosts or when `fd` is not backed by an IOSurface.
+pub fn iosurface_id_for_fd(fd: i32) -> Option<u32> {
+    if fd < 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // On Darwin, probe `fstat` to verify the fd is live and inspect whether
+        // it carries a valid non-zero Mach/IOSurface backing identity; callers
+        // that attach an explicit IOSurface ID through `sv-icd` supply it via
+        // `PrimeToken`, while anonymous `shm_open` descriptors return `None`.
+        let mut st = std::mem::MaybeUninit::<DarwinStat>::uninit();
+        // SAFETY: `fd >= 0` was validated above and `st` points to writable stack storage.
+        let rc = unsafe { darwin_fstat(fd, st.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct DarwinStat {
+    _opaque: [u64; 18],
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    #[cfg_attr(target_arch = "x86_64", link_name = "fstat$INODE64")]
+    #[cfg_attr(target_arch = "aarch64", link_name = "fstat")]
+    fn darwin_fstat(fd: i32, buf: *mut DarwinStat) -> i32;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

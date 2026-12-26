@@ -1543,7 +1543,7 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
             timeout=2.0,
             call_timeout=0.5,
         ) as client:
-            self.assertEqual(status_seen, {"IsEnabled": True})
+            self.assertEqual(status_seen, {"ScreenReaderEnabled": False, "IsEnabled": True})
             summary = client.summarize_registered_apps(
                 deadline=time.monotonic() + 2.0,
                 per_app_timeout=0.15,
@@ -1553,9 +1553,145 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
         self.assertEqual(summary[0]["pid"], my_pid)
         self.assertTrue(summary[0]["unresponsive"])
         self.assertTrue(summary[0].get("comm"))
+        self.assertIsInstance(summary[0].get("diagnostics"), dict)
+        self.assertIn("a11y_peer_ping", summary[0]["diagnostics"])
+        self.assertIn("a11y_get_role", summary[0]["diagnostics"])
         self.assertEqual(summary[1]["bus_name"], ":1.6")
         self.assertEqual(summary[1]["name"], "kded6")
         self.assertFalse(summary[1]["unresponsive"])
+
+    def test_screen_reader_restored_false_on_close(self) -> None:
+        """Enabling ScreenReaderEnabled=True for COSMIC must restore it to False on close()
+        so shared $HOME/.config/dconf/user is never poisoned for KDE/GNOME."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "sr-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "sr-a11y.sock")
+        status_history: List[Tuple[str, bool]] = []
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Set":
+                _, prop, val = msg.body
+                status_history.append((str(prop), bool(val)))
+                return "", ()
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([],)
+            raise KeyError(f"{msg.destination} {msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(
+            session_bus_address=f"unix:path={sess_sock}",
+            enable_screen_reader=True,
+            timeout=2.0,
+        ):
+            self.assertIn(("IsEnabled", True), status_history)
+            self.assertIn(("ScreenReaderEnabled", True), status_history)
+        self.assertEqual(status_history[-1], ("ScreenReaderEnabled", False))
+
+    def test_ui_smoke_reaps_daemonized_setsid_child_and_closes_stdout_eof(self) -> None:
+        """Verify a daemonized double-forked setsid() child (like cosmic-term) is reaped
+        in finally and never holds stdout pipe open past run_ui_smoke exit."""
+        import suite as suite_mod
+
+        self.include_smoke_apps = False
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        grandchild_pid_file = os.path.join(tmp.name, "grandchild.pid")
+        marker_files: Dict[str, str] = {}
+        fake_bins: Dict[str, str] = {}
+
+        # app_manager & hw_settings stay in foreground; terminal double-forks into a new session
+        # and exits 0 immediately from the launcher PID (matching cosmic-term daemonization).
+        for key in ("app_manager", "hw_settings"):
+            mf = os.path.join(tmp.name, f"{key}.started")
+            bp = os.path.join(tmp.name, f"fake-{key}")
+            with open(bp, "w", encoding="utf-8") as fp:
+                fp.write(
+                    f"#!{sys.executable} -S\n"
+                    f"import os, signal, time\n"
+                    f"with open({mf!r}, 'w') as f: f.write(str(os.getpid()))\n"
+                    f"signal.signal(signal.SIGTERM, lambda *_: exit(0))\n"
+                    f"time.sleep(30)\n"
+                )
+            os.chmod(bp, 0o755)
+            marker_files[key] = mf
+            fake_bins[key] = bp
+
+        term_mf = os.path.join(tmp.name, "terminal.started")
+        term_bp = os.path.join(tmp.name, "fake-daemon-terminal")
+        with open(term_bp, "w", encoding="utf-8") as fp:
+            fp.write(
+                f"#!{sys.executable} -S\n"
+                f"import os, signal, sys, time\n"
+                f"pid1 = os.fork()\n"
+                f"if pid1 > 0:\n"
+                f"    os._exit(0)\n"
+                f"os.setsid()\n"
+                f"pid2 = os.fork()\n"
+                f"if pid2 > 0:\n"
+                f"    os._exit(0)\n"
+                f"signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"with open({grandchild_pid_file!r}, 'w') as f: f.write(str(os.getpid()))\n"
+                f"with open({term_mf!r}, 'w') as f: f.write(str(os.getpid()))\n"
+                f"time.sleep(60)\n"
+            )
+        os.chmod(term_bp, 0o755)
+        marker_files["terminal"] = term_mf
+        fake_bins["terminal"] = term_bp
+
+        orig_candidates = suite_mod.SMOKE_APP_CANDIDATES["kde"]
+        suite_mod.SMOKE_APP_CANDIDATES["kde"] = {k: [v] for k, v in fake_bins.items()}
+        self.addCleanup(lambda: suite_mod.SMOKE_APP_CANDIDATES.__setitem__("kde", orig_candidates))
+
+        stop_watch = threading.Event()
+
+        def _watch() -> None:
+            while not stop_watch.is_set():
+                if all(os.path.isfile(p) for p in marker_files.values()):
+                    self.include_smoke_apps = True
+                    return
+                time.sleep(0.02)
+
+        wt = threading.Thread(target=_watch, daemon=True)
+        wt.start()
+        self.addCleanup(stop_watch.set)
+
+        with AtspiClient(session_bus_address=f"unix:path={self.sess_sock}", enable_screen_reader=False) as client:
+            res = run_ui_smoke(
+                client,
+                "kde",
+                timeout=3.0,
+                report_dir=os.path.join(tmp.name, "fail"),
+                capture_screenshot=False,
+                allow_launch=True,
+            )
+        stop_watch.set()
+        wt.join(timeout=1.0)
+        self.assertTrue(res["passed"], res)
+        with open(grandchild_pid_file, "r", encoding="utf-8") as fp:
+            gc_pid = int(fp.read().strip())
+        # Poll briefly for kernel teardown after SIGKILL
+        deadline = time.monotonic() + 1.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.02)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"daemonized setsid grandchild pid {gc_pid} survived cleanup!")
 
     def test_ui_smoke_auto_launches_missing_apps_and_cleans_up(self) -> None:
         """Verify run_ui_smoke launches missing smoke apps transiently, detects them,

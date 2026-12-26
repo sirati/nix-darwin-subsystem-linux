@@ -9,6 +9,9 @@
 #include "syscall.h"
 #include "syscall_internal.h"
 #include "syscall_fs.h"
+#include "syscall_poll.h"
+#include "syscall_proc.h"
+#include "syscall_signal.h"
 #include "hl_seals.h"
 #include "thread.h"
 #include <sys/socket.h>
@@ -18,6 +21,7 @@
 #include <sys/xattr.h>
 #include <sys/ioctl.h>
 #include <dirent.h>
+#include <limits.h>
 #include <poll.h>
 #include <libproc.h>
 #include <pthread.h>
@@ -30,7 +34,8 @@
 #include <stddef.h>
 #include <time.h>
 #define ATTR HL_WC_XATTR_PREFIX "socket.v1"
-#define MAGIC UINT64_C(0x5743534f434b3032)
+#define MAGIC UINT64_C(0x5743534f434b3033)
+#define NAMED_SEQP_MAGIC UINT32_C(0x53455150)
 #define DGRAM_CRED_MAGIC UINT64_C(0x5743444743524532)
 #define DGRAM_CRED_CAP   1024u
 #define DGRAM_CRED_MASK  (DGRAM_CRED_CAP - 1u)
@@ -47,7 +52,7 @@ typedef struct {
     uint32_t reserved;
     dgram_cred_slot slots[DGRAM_CRED_CAP];
 } dgram_cred_ring;
-typedef struct { uint64_t magic; _Atomic uint32_t refs; _Atomic uint32_t passcred; _Atomic uint32_t seqpacket; uint64_t endpoints[2]; uint64_t dgram_peer[2]; uint64_t dgram_ring_ino; _Atomic uint32_t recv_gen[2]; _Atomic uint8_t read_shutdown[2]; _Atomic uint8_t seq_passcred[2]; _Atomic uint8_t seq_nonblock[2]; _Atomic uint8_t peer_same_runtime; } shared_option;
+typedef struct { uint64_t magic; _Atomic uint32_t refs; _Atomic uint32_t passcred; _Atomic uint32_t seqpacket; uint64_t endpoints[2]; uint64_t dgram_peer[2]; uint64_t dgram_ring_ino; _Atomic uint32_t recv_gen[2]; _Atomic uint8_t read_shutdown[2]; _Atomic uint8_t seq_passcred[2]; _Atomic uint8_t seq_nonblock[2]; _Atomic uint8_t peer_same_runtime; _Atomic uint8_t named_seqpacket; } shared_option;
 typedef struct {
     int fd;
     shared_option *option;
@@ -56,6 +61,8 @@ typedef struct {
     dgram_cred_ring *dgram_peer_ring;
     uint64_t dgram_peer_ring_dev;
     uint64_t dgram_peer_ring_ino;
+    pthread_mutex_t seq_tx_lock;
+    pthread_mutex_t seq_rx_lock;
 } socket_state;
 static pthread_mutex_t state_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 /* POSIX inode locks are process-owned and any close releases them. Every
@@ -154,6 +161,8 @@ static socket_state *adopt(int fd) {
     if (s->fd < 0) { free(s); return NULL; }
     s->option = mmap(NULL, sizeof(*s->option), PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0);
     if (s->option == MAP_FAILED) { close(s->fd); free(s); return NULL; }
+    pthread_mutex_init(&s->seq_tx_lock, NULL);
+    pthread_mutex_init(&s->seq_rx_lock, NULL);
     atomic_fetch_add_explicit(&s->option->refs, 1, memory_order_acq_rel);
     return s;
 }
@@ -271,6 +280,8 @@ static void free_state(socket_state *s) {
         if (stat(path, &st) == 0 && (uint64_t)st.st_ino == s->option->dgram_ring_ino)
             unlink(path);
     }
+    pthread_mutex_destroy(&s->seq_tx_lock);
+    pthread_mutex_destroy(&s->seq_rx_lock);
     munmap(s->option, sizeof(*s->option)); close(s->fd); free(s);
 }
 void hl_wc_socket_drop(hl_open_file_t *of) {
@@ -278,6 +289,7 @@ void hl_wc_socket_drop(hl_open_file_t *of) {
     socket_state *s = of->socket_state;
     of->socket_state = NULL;
     atomic_store_explicit(&of->is_seqpacket, 0, memory_order_release);
+    atomic_store_explicit(&of->is_named_seqpacket, 0, memory_order_release);
     pthread_mutex_unlock(&state_lock);
     free_state(s);
 }
@@ -563,6 +575,8 @@ int hl_wc_socket_import(int fd, int backing) {
             sf &= ~(uint32_t)LINUX_O_NONBLOCK;
         atomic_store(&ref.of->status_flags, sf);
     }
+    if (atomic_load_explicit(&s->option->named_seqpacket, memory_order_acquire))
+        atomic_store_explicit(&ref.of->is_named_seqpacket, 1, memory_order_release);
     pthread_mutex_unlock(&state_lock);
     hl_fd_put(&ref); return 0;
 }
@@ -1280,6 +1294,8 @@ static int alloc_socket(int native, int seqpacket, int backing, hl_descriptor_t 
                 sf |= LINUX_O_NONBLOCK;
             atomic_store(&of->status_flags, sf);
         }
+        if (atomic_load_explicit(&s->option->named_seqpacket, memory_order_acquire))
+            atomic_store_explicit(&of->is_named_seqpacket, 1, memory_order_release);
     } else if (!seqpacket && backing >= 0 && unix_cred_socket(native) == 0) {
         socket_state *s = adopt(backing);
         if (!s) { hl_open_file_release(of); close(native); return -1; }
@@ -1287,6 +1303,8 @@ static int alloc_socket(int native, int seqpacket, int backing, hl_descriptor_t 
         if (match_side(s, native) < 0) { hl_open_file_release(of); close(native); return -1; }
         if (atomic_load_explicit(&s->option->seqpacket, memory_order_acquire))
             atomic_store_explicit(&of->is_seqpacket, 1, memory_order_release);
+        if (atomic_load_explicit(&s->option->named_seqpacket, memory_order_acquire))
+            atomic_store_explicit(&of->is_named_seqpacket, 1, memory_order_release);
     } else if (seqpacket || backing >= 0) {
         hl_open_file_release(of); close(native); errno = EINVAL; return -1;
     }
@@ -1341,6 +1359,555 @@ int hl_wc_socket_seqpacket(int fd) {
     if (hl_fd_get(fd, &ref) < 0) return 0;
     int result = hl_wc_socket_seqpacket_of(ref.of);
     hl_fd_put(&ref); return result;
+}
+void hl_wc_socket_mark_named_seqpacket(hl_open_file_t *of) {
+    if (!of) return;
+    pthread_mutex_lock(&state_lock);
+    socket_state *s = ensure_state_locked(of);
+    if (s) atomic_store_explicit(&s->option->named_seqpacket, 1, memory_order_release);
+    atomic_store_explicit(&of->is_named_seqpacket, 1, memory_order_release);
+    pthread_mutex_unlock(&state_lock);
+}
+int hl_wc_socket_named_seqpacket_of(hl_open_file_t *of) {
+    return of && atomic_load_explicit(&of->is_named_seqpacket, memory_order_acquire);
+}
+typedef struct {
+    uint32_t magic;
+    uint32_t len;
+} named_seqp_hdr_t;
+
+static socket_state *named_seqp_state(hl_open_file_t *of) {
+    if (!of) return NULL;
+    pthread_mutex_lock(&state_lock);
+    socket_state *s = ensure_state_locked(of);
+    pthread_mutex_unlock(&state_lock);
+    return s;
+}
+
+static int named_seqp_may_block(int host_fd, int mac_flags) {
+    if (mac_flags & MSG_DONTWAIT) return 0;
+    int fl = fcntl(host_fd, F_GETFL);
+    return !(fl >= 0 && (fl & O_NONBLOCK));
+}
+
+static uint64_t named_seqp_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int named_seqp_poll_wait(int host_fd, short events, int timeo_opt) {
+    if (atomic_load(&exit_group_requested) || thread_seccomp_terminated() ||
+        signal_wait_interrupt_pending()) {
+        errno = EINTR;
+        return -1;
+    }
+    int has_deadline = 0;
+    uint64_t deadline_ms = 0;
+    if (timeo_opt != 0) {
+        struct timeval tv = { 0, 0 };
+        socklen_t tvlen = sizeof(tv);
+        if (getsockopt(host_fd, SOL_SOCKET, timeo_opt, &tv, &tvlen) == 0 &&
+            (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+            uint64_t dur = (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)((tv.tv_usec + 999) / 1000);
+            if (dur == 0) dur = 1;
+            has_deadline = 1;
+            deadline_ms = named_seqp_now_ms() + dur;
+        }
+    }
+    struct pollfd pfds[2] = {
+        { .fd = host_fd, .events = events, .revents = 0 },
+        { .fd = wakeup_pipe_rd, .events = POLLIN, .revents = 0 },
+    };
+    nfds_t npfds = (wakeup_pipe_rd >= 0) ? 2 : 1;
+    if (npfds == 2) wakeup_pipe_waiter_enter();
+    for (;;) {
+        int timeout_ms = -1;
+        if (has_deadline) {
+            uint64_t now = named_seqp_now_ms();
+            if (now >= deadline_ms) {
+                if (npfds == 2) wakeup_pipe_waiter_leave();
+                errno = EAGAIN;
+                return -1;
+            }
+            uint64_t rem = deadline_ms - now;
+            timeout_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        }
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        thread_guest_leave();
+        int prc = poll(pfds, npfds, timeout_ms);
+        int pe = errno;
+        thread_guest_enter();
+        if (prc < 0) {
+            if (npfds == 2) wakeup_pipe_waiter_leave();
+            errno = pe;
+            return -1;
+        }
+        if (prc == 0) {
+            if (npfds == 2) wakeup_pipe_waiter_leave();
+            errno = EAGAIN;
+            return -1;
+        }
+        if (npfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint8_t drain;
+            (void)read(wakeup_pipe_rd, &drain, 1);
+            if (pfds[0].revents != 0) break;
+            if (atomic_load(&exit_group_requested) || thread_seccomp_terminated() ||
+                signal_wait_interrupt_pending()) {
+                wakeup_pipe_waiter_leave();
+                errno = EINTR;
+                return -1;
+            }
+            continue;
+        }
+        break;
+    }
+    if (npfds == 2) wakeup_pipe_waiter_leave();
+    return 0;
+}
+
+static void named_seqp_copy_into_iov(const struct iovec *iov, int iovlen,
+                                     const uint8_t *src, size_t n) {
+    size_t off = 0;
+    for (int i = 0; i < iovlen && off < n; i++) {
+        size_t chunk = iov[i].iov_len;
+        if (chunk > n - off) chunk = n - off;
+        if (chunk > 0) {
+            memcpy(iov[i].iov_base, src + off, chunk);
+            off += chunk;
+        }
+    }
+}
+
+ssize_t hl_wc_named_seqpacket_send(hl_open_file_t *of, int host_fd,
+                                   const struct msghdr *msg, int mac_flags) {
+    if (!msg) { errno = EINVAL; return -1; }
+    socket_state *s = named_seqp_state(of);
+    if (!s) { errno = ENOMEM; return -1; }
+
+    size_t total_len = 0;
+    int non_empty = 0;
+    for (int i = 0; i < (int)msg->msg_iovlen; i++) {
+        size_t l = msg->msg_iov[i].iov_len;
+        if (l > (size_t)UINT32_MAX - total_len) { errno = EMSGSIZE; return -1; }
+        total_len += l;
+        if (l > 0) non_empty++;
+    }
+
+    named_seqp_hdr_t hdr = {
+        .magic = NAMED_SEQP_MAGIC,
+        .len = (uint32_t)total_len,
+    };
+
+    int all_cnt = 1 + non_empty;
+    struct iovec stack_iov[64];
+    struct iovec *all_iov = stack_iov;
+    if (all_cnt > 64) {
+        all_iov = malloc((size_t)all_cnt * sizeof(*all_iov));
+        if (!all_iov) { errno = ENOMEM; return -1; }
+    }
+    all_iov[0].iov_base = &hdr;
+    all_iov[0].iov_len = sizeof(hdr);
+    int k = 1;
+    for (int i = 0; i < (int)msg->msg_iovlen; i++) {
+        if (msg->msg_iov[i].iov_len > 0) {
+            all_iov[k++] = msg->msg_iov[i];
+        }
+    }
+
+    int may_block = named_seqp_may_block(host_fd, mac_flags);
+    int base_flags = (mac_flags & ~(MSG_EOR | MSG_DONTWAIT)) | MSG_DONTWAIT;
+    size_t wire_total = sizeof(hdr) + total_len;
+    size_t wire_sent = 0;
+    int idx = 0;
+    size_t off = 0;
+    int saved_err = 0;
+
+    pthread_mutex_lock(&s->seq_tx_lock);
+    while (wire_sent < wire_total) {
+        struct iovec chunk[64];
+        int ccnt = 0;
+        int ti = idx;
+        size_t toff = off;
+        while (ti < all_cnt && ccnt < 64) {
+            chunk[ccnt].iov_base = (uint8_t *)all_iov[ti].iov_base + toff;
+            chunk[ccnt].iov_len = all_iov[ti].iov_len - toff;
+            ccnt++;
+            ti++;
+            toff = 0;
+        }
+        struct msghdr cmsg = {
+            .msg_iov = chunk,
+            .msg_iovlen = ccnt,
+        };
+        if (wire_sent == 0 && msg->msg_control && msg->msg_controllen > 0) {
+            cmsg.msg_control = msg->msg_control;
+            cmsg.msg_controllen = msg->msg_controllen;
+        }
+        ssize_t n = sendmsg(host_fd, &cmsg, base_flags);
+        if (n > 0) {
+            size_t adv = (size_t)n;
+            wire_sent += adv;
+            while (adv > 0 && idx < all_cnt) {
+                size_t rem_cur = all_iov[idx].iov_len - off;
+                if (adv < rem_cur) {
+                    off += adv;
+                    adv = 0;
+                } else {
+                    adv -= rem_cur;
+                    idx++;
+                    off = 0;
+                }
+            }
+            continue;
+        }
+        if (n == 0) {
+            saved_err = EPIPE;
+            break;
+        }
+        int err = errno;
+        if (err == EINTR) {
+            if (wire_sent == 0) {
+                saved_err = EINTR;
+                break;
+            }
+            if (atomic_load(&exit_group_requested) || thread_seccomp_terminated()) {
+                saved_err = EINTR;
+                break;
+            }
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS) {
+            if (wire_sent == 0) {
+                if (!may_block) {
+                    saved_err = EAGAIN;
+                    break;
+                }
+                pthread_mutex_unlock(&s->seq_tx_lock);
+                int wr = named_seqp_poll_wait(host_fd, POLLOUT, SO_SNDTIMEO);
+                int werr = errno;
+                pthread_mutex_lock(&s->seq_tx_lock);
+                if (wr < 0) {
+                    saved_err = werr;
+                    break;
+                }
+                continue;
+            }
+            /* Header already committed on the stream: keep waiting for POLLOUT
+             * until the rest of this record flushes so framing never desyncs. */
+            if (named_seqp_poll_wait(host_fd, POLLOUT, 0) < 0) {
+                if (errno == EINTR && !atomic_load(&exit_group_requested) &&
+                    !thread_seccomp_terminated())
+                    continue;
+                saved_err = errno;
+                break;
+            }
+            continue;
+        }
+        saved_err = err;
+        break;
+    }
+    pthread_mutex_unlock(&s->seq_tx_lock);
+    if (all_iov != stack_iov) free(all_iov);
+    if (wire_sent < wire_total) {
+        errno = saved_err ? saved_err : EIO;
+        return -1;
+    }
+    return (ssize_t)total_len;
+}
+
+ssize_t hl_wc_named_seqpacket_recv(hl_open_file_t *of, int host_fd,
+                                   struct msghdr *msg, int mac_flags,
+                                   int full_length, int *got_record_out) {
+    if (got_record_out) *got_record_out = 0;
+    if (!msg) { errno = EINVAL; return -1; }
+    socket_state *s = named_seqp_state(of);
+    if (!s) { errno = ENOMEM; return -1; }
+
+    void *orig_ctrl = msg->msg_control;
+    socklen_t orig_ctrllen = msg->msg_controllen;
+    msg->msg_flags = 0;
+
+    size_t guest_cap = 0;
+    for (int i = 0; i < (int)msg->msg_iovlen; i++)
+        guest_cap += msg->msg_iov[i].iov_len;
+
+    int may_block = named_seqp_may_block(host_fd, mac_flags);
+
+    if (mac_flags & MSG_PEEK) {
+        named_seqp_hdr_t hdr;
+        pthread_mutex_lock(&s->seq_rx_lock);
+        for (;;) {
+            ssize_t r = recv(host_fd, &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0) {
+                pthread_mutex_unlock(&s->seq_rx_lock);
+                msg->msg_controllen = 0;
+                return 0;
+            }
+            if (r == (ssize_t)sizeof(hdr)) break;
+            if (r > 0) {
+                if (!may_block) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    errno = EAGAIN;
+                    return -1;
+                }
+            } else {
+                int err = errno;
+                if (err == EINTR) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    errno = EINTR;
+                    return -1;
+                }
+                if (err != EAGAIN && err != EWOULDBLOCK) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    errno = err;
+                    return -1;
+                }
+                if (!may_block) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    errno = EAGAIN;
+                    return -1;
+                }
+            }
+            pthread_mutex_unlock(&s->seq_rx_lock);
+            if (named_seqp_poll_wait(host_fd, POLLIN, SO_RCVTIMEO) < 0) return -1;
+            pthread_mutex_lock(&s->seq_rx_lock);
+        }
+        if (hdr.magic != NAMED_SEQP_MAGIC) {
+            pthread_mutex_unlock(&s->seq_rx_lock);
+            msg->msg_controllen = 0;
+            errno = EPROTO;
+            return -1;
+        }
+        if (got_record_out) *got_record_out = 1;
+        size_t copy_want = (size_t)hdr.len < guest_cap ? (size_t)hdr.len : guest_cap;
+        if (copy_want > 0) {
+            size_t total_peek = sizeof(hdr) + copy_want;
+            uint8_t stack_buf[4104];
+            uint8_t *pbuf = stack_buf;
+            if (total_peek > sizeof(stack_buf)) {
+                pbuf = malloc(total_peek);
+                if (!pbuf) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    errno = ENOMEM;
+                    return -1;
+                }
+            }
+            ssize_t pr = recv(host_fd, pbuf, total_peek, MSG_PEEK | MSG_DONTWAIT);
+            if (pr > (ssize_t)sizeof(hdr)) {
+                size_t avail = (size_t)pr - sizeof(hdr);
+                if (avail > copy_want) avail = copy_want;
+                named_seqp_copy_into_iov(msg->msg_iov, (int)msg->msg_iovlen,
+                                         pbuf + sizeof(hdr), avail);
+                copy_want = avail;
+            } else {
+                copy_want = 0;
+            }
+            if (pbuf != stack_buf) free(pbuf);
+        }
+        if ((size_t)hdr.len > guest_cap) msg->msg_flags |= MSG_TRUNC;
+        msg->msg_controllen = 0;
+        pthread_mutex_unlock(&s->seq_rx_lock);
+        return full_length ? (ssize_t)hdr.len : (ssize_t)copy_want;
+    }
+
+    named_seqp_hdr_t hdr;
+    size_t hdr_got = 0;
+    socklen_t out_ctrllen = 0;
+    int out_flags = 0;
+
+    pthread_mutex_lock(&s->seq_rx_lock);
+    while (hdr_got < sizeof(hdr)) {
+        struct iovec hiov = {
+            .iov_base = (uint8_t *)&hdr + hdr_got,
+            .iov_len = sizeof(hdr) - hdr_got,
+        };
+        struct msghdr hmsg = {
+            .msg_iov = &hiov,
+            .msg_iovlen = 1,
+        };
+        if (hdr_got == 0 && orig_ctrl && orig_ctrllen > 0) {
+            hmsg.msg_control = orig_ctrl;
+            hmsg.msg_controllen = orig_ctrllen;
+        }
+        ssize_t r = recvmsg(host_fd, &hmsg, MSG_DONTWAIT);
+        if (r > 0) {
+            if (hdr_got == 0 && orig_ctrl && orig_ctrllen > 0) {
+                out_ctrllen = hmsg.msg_controllen;
+                out_flags = hmsg.msg_flags;
+            }
+            hdr_got += (size_t)r;
+            continue;
+        }
+        if (r == 0) {
+            pthread_mutex_unlock(&s->seq_rx_lock);
+            msg->msg_controllen = 0;
+            if (hdr_got == 0) return 0;
+            errno = EPROTO;
+            return -1;
+        }
+        int err = errno;
+        if (err == EINTR) {
+            if (hdr_got == 0) {
+                pthread_mutex_unlock(&s->seq_rx_lock);
+                msg->msg_controllen = 0;
+                errno = EINTR;
+                return -1;
+            }
+            if (atomic_load(&exit_group_requested) || thread_seccomp_terminated()) {
+                pthread_mutex_unlock(&s->seq_rx_lock);
+                msg->msg_controllen = 0;
+                errno = EINTR;
+                return -1;
+            }
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (hdr_got == 0) {
+                if (!may_block) {
+                    pthread_mutex_unlock(&s->seq_rx_lock);
+                    msg->msg_controllen = 0;
+                    errno = EAGAIN;
+                    return -1;
+                }
+                pthread_mutex_unlock(&s->seq_rx_lock);
+                if (named_seqp_poll_wait(host_fd, POLLIN, SO_RCVTIMEO) < 0) {
+                    msg->msg_controllen = 0;
+                    return -1;
+                }
+                pthread_mutex_lock(&s->seq_rx_lock);
+                continue;
+            }
+            if (named_seqp_poll_wait(host_fd, POLLIN, 0) < 0) {
+                if (errno == EINTR && !atomic_load(&exit_group_requested) &&
+                    !thread_seccomp_terminated())
+                    continue;
+                int pe = errno;
+                pthread_mutex_unlock(&s->seq_rx_lock);
+                msg->msg_controllen = 0;
+                errno = pe;
+                return -1;
+            }
+            continue;
+        }
+        pthread_mutex_unlock(&s->seq_rx_lock);
+        msg->msg_controllen = 0;
+        errno = err;
+        return -1;
+    }
+
+    if (hdr.magic != NAMED_SEQP_MAGIC) {
+        if (orig_ctrl && out_ctrllen > 0) {
+            struct msghdr cleanup_msg = {
+                .msg_control = orig_ctrl,
+                .msg_controllen = out_ctrllen,
+            };
+            hl_wc_socket_native_guard guard = { &cleanup_msg };
+            hl_wc_socket_native_end(&guard);
+        }
+        pthread_mutex_unlock(&s->seq_rx_lock);
+        msg->msg_controllen = 0;
+        errno = EPROTO;
+        return -1;
+    }
+
+    if (got_record_out) *got_record_out = 1;
+    msg->msg_controllen = out_ctrllen;
+    msg->msg_flags = out_flags & MSG_CTRUNC;
+
+    size_t rem = (size_t)hdr.len;
+    size_t copied = 0;
+    int iov_idx = 0;
+    size_t iov_off = 0;
+
+    while (rem > 0) {
+        while (iov_idx < (int)msg->msg_iovlen && iov_off >= msg->msg_iov[iov_idx].iov_len) {
+            iov_idx++;
+            iov_off = 0;
+        }
+        ssize_t r;
+        if (iov_idx < (int)msg->msg_iovlen) {
+            struct iovec chunk[64];
+            int ccnt = 0;
+            size_t want = rem;
+            int ti = iov_idx;
+            size_t toff = iov_off;
+            while (ti < (int)msg->msg_iovlen && ccnt < 64 && want > 0) {
+                size_t avail = msg->msg_iov[ti].iov_len - toff;
+                if (avail > want) avail = want;
+                if (avail > 0) {
+                    chunk[ccnt].iov_base = (uint8_t *)msg->msg_iov[ti].iov_base + toff;
+                    chunk[ccnt].iov_len = avail;
+                    ccnt++;
+                    want -= avail;
+                }
+                ti++;
+                toff = 0;
+            }
+            struct msghdr pmsg = {
+                .msg_iov = chunk,
+                .msg_iovlen = ccnt,
+            };
+            r = recvmsg(host_fd, &pmsg, MSG_DONTWAIT);
+            if (r > 0) {
+                size_t adv = (size_t)r;
+                copied += adv;
+                rem -= adv;
+                while (adv > 0 && iov_idx < (int)msg->msg_iovlen) {
+                    size_t avail = msg->msg_iov[iov_idx].iov_len - iov_off;
+                    if (adv < avail) {
+                        iov_off += adv;
+                        adv = 0;
+                    } else {
+                        adv -= avail;
+                        iov_idx++;
+                        iov_off = 0;
+                    }
+                }
+                continue;
+            }
+        } else {
+            msg->msg_flags |= MSG_TRUNC;
+            uint8_t drain[4096];
+            size_t dlen = rem < sizeof(drain) ? rem : sizeof(drain);
+            r = recv(host_fd, drain, dlen, MSG_DONTWAIT);
+            if (r > 0) {
+                rem -= (size_t)r;
+                continue;
+            }
+        }
+        if (r == 0) break;
+        int err = errno;
+        if (err == EINTR) {
+            if (atomic_load(&exit_group_requested) || thread_seccomp_terminated()) break;
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            if (named_seqp_poll_wait(host_fd, POLLIN, 0) < 0) {
+                if (errno == EINTR && !atomic_load(&exit_group_requested) &&
+                    !thread_seccomp_terminated())
+                    continue;
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+
+    pthread_mutex_unlock(&s->seq_rx_lock);
+    return full_length ? (ssize_t)hdr.len : (ssize_t)copied;
+}
+
+ssize_t hl_wc_named_seqpacket_io(hl_open_file_t *of, int host_fd,
+                                 struct iovec *iov, int iovlen, int writing) {
+    struct msghdr msg = {
+        .msg_iov = iov,
+        .msg_iovlen = iovlen,
+    };
+    return writing
+        ? hl_wc_named_seqpacket_send(of, host_fd, &msg, 0)
+        : hl_wc_named_seqpacket_recv(of, host_fd, &msg, 0, 0, NULL);
 }
 int hl_wc_socket_seqpacket_nonblock_get(hl_open_file_t *of) {
     pthread_mutex_lock(&state_lock);

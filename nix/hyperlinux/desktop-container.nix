@@ -3269,18 +3269,14 @@ let
         )
       fi
 
-      # Launch systemd --user immediately in parallel with system-dbus / logind.
+      # Launch systemd --user directly in parallel with system-dbus / logind
+      # (no bash/cgroup wrapper fork).
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${systemd_env_args[@]}" \
-        ${guestApps.bashNonInteractive}/bin/bash -c '
-          uid="$(${guestApps.coreutils}/bin/id -u)"
-          cg_dir="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service"
-          ${guestApps.coreutils}/bin/mkdir -p "$cg_dir" 2>/dev/null || true
-          printf "%s\n" "$$" > "$cg_dir/cgroup.procs" 2>/dev/null || true
-          exec ${guestApps.systemd}/lib/systemd/systemd --user \
-            --log-level=info --log-target=console
-        ' >"$kde_root/hl-systemd-user.log" 2>&1 &
+        ${guestApps.systemd}/lib/systemd/systemd --user \
+          --log-level=info --log-target=console \
+        >"$kde_root/hl-systemd-user.log" 2>&1 &
       systemd_pid=$!
 
       if [[ "$kwin_backend" == "drm" ]]; then
@@ -3371,11 +3367,11 @@ let
       fi
 
       # Propagate session audio, container socket, desktop identity, and KMS seat
-      # into systemd --user and D-Bus activation environments in ONE fast call.
+      # into systemd --user and D-Bus activation environments AND exec
+      # startplasma-wayland inside ONE container invocation (saves an extra hl boot).
       # Do NOT force QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 or ScreenReaderEnabled=true
       # at boot: Qt6 QAtSpiDBusConnection watches org.a11y.Status.IsEnabled on the
-      # session bus dynamically and attaches cleanly on demand without triggering
-      # boot-time QtQuick a11y storms or kaccess screen-reader loops in plasmashell.
+      # session bus dynamically without boot-time QtQuick a11y storms.
       set_env_args=(
         "''${systemd_env_args[@]}"
         "XDG_CURRENT_DESKTOP=KDE"
@@ -3389,16 +3385,6 @@ let
         "ACCESSIBILITY_ENABLED=1"
         "GTK_A11Y=atspi"
       )
-      if [[ -n "''${XDG_SESSION_ID:-}" ]]; then
-        set_env_args+=(
-          "XDG_SESSION_ID=$XDG_SESSION_ID"
-          "XDG_SEAT=seat0"
-          "XDG_VTNR=''${XDG_VTNR:-0}"
-        )
-      fi
-      ${containerRunner}/bin/wc-hl-container-runner "$session" \
-        ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
-        "''${set_env_args[@]}" TZ >/dev/null 2>&1 || true
 
       # Background macOS window proxy bridge attaches once KWin exposes wayland-0,
       # and connects to KDE's isolated container session D-Bus for KWin's
@@ -3435,8 +3421,18 @@ let
       set -m
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
-          "''${systemd_env_args[@]}" \
-        ${guestApps.kdePackages.plasma-workspace}/bin/startplasma-wayland "$@" &
+          "''${set_env_args[@]}" \
+        ${guestApps.bashNonInteractive}/bin/bash -c '
+          env_count="$1"; shift
+          env_vars=()
+          while [ "$env_count" -gt 0 ]; do
+            env_vars+=("$1")
+            shift
+            env_count=$((env_count - 1))
+          done
+          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${env_vars[@]}" TZ >/dev/null 2>&1 || true
+          exec ${guestApps.kdePackages.plasma-workspace}/bin/startplasma-wayland "$@"
+        ' -- "''${#set_env_args[@]}" "''${set_env_args[@]}" "$@" &
       child_pid=$!
       set +m
       rc=0

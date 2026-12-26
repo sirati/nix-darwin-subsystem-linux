@@ -2908,6 +2908,103 @@ impl EpollInstance {
         }
         (out, earliest)
     }
+
+    /// Zero-allocation fast path for `epoll_wait` / `epoll_pwait` writing ready
+    /// `(events, data)` tuples directly into a caller-provided stack slice.
+    pub fn scan_ready_into<F>(
+        &self,
+        out: &mut [(u32, u64)],
+        mut probe: F,
+    ) -> (usize, Option<Instant>)
+    where
+        F: FnMut(i32) -> Option<(u32, u64, Option<Instant>)>,
+    {
+        let mut inner = self.inner.lock().unwrap();
+        let n_interests = inner.interests.len();
+        if n_interests == 0 {
+            return (0, None);
+        }
+        // Use stack storage for <= 64 watched FDs (eliminates heap allocation on hot loops).
+        let mut stack_fds = [0i32; 64];
+        let mut heap_fds: Vec<i32> = Vec::new();
+        let all_fds: &[i32] = if n_interests <= stack_fds.len() {
+            for (dst, &fd) in stack_fds.iter_mut().zip(inner.interests.keys()) {
+                *dst = fd;
+            }
+            &stack_fds[..n_interests]
+        } else {
+            heap_fds.extend(inner.interests.keys().copied());
+            &heap_fds
+        };
+
+        let start_idx = match inner.rr_cursor {
+            Some(last_fd) => all_fds.iter().position(|&f| f > last_fd).unwrap_or(0),
+            None => 0,
+        };
+        let mut out_len = 0usize;
+        let mut earliest: Option<Instant> = None;
+        let mut stack_stale = [0i32; 16];
+        let mut stack_stale_len = 0usize;
+        let mut heap_stale: Vec<i32> = Vec::new();
+        let mut last_delivered_fd: Option<i32> = None;
+
+        for idx in 0..all_fds.len() {
+            let fd = all_fds[(start_idx + idx) % all_fds.len()];
+            let Some(interest) = inner.interests.get_mut(&fd) else {
+                continue;
+            };
+            if !interest.armed {
+                continue;
+            }
+            let Some((raw_ready, seq, dl)) = probe(fd) else {
+                if stack_stale_len < stack_stale.len() {
+                    stack_stale[stack_stale_len] = fd;
+                    stack_stale_len += 1;
+                } else {
+                    heap_stale.push(fd);
+                }
+                continue;
+            };
+            if let Some(d) = dl {
+                earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+            }
+            let filter = interest.events | EPOLLERR | EPOLLHUP;
+            let matched = raw_ready & filter;
+            let should_fire = if interest.edge_triggered {
+                let rising = matched & !interest.last_ready;
+                rising != 0 || (matched != 0 && seq != interest.last_seq)
+            } else {
+                matched != 0
+            };
+
+            if should_fire {
+                if out_len < out.len() {
+                    interest.last_ready = matched;
+                    interest.last_seq = seq;
+                    out[out_len] = (matched, interest.data);
+                    out_len += 1;
+                    last_delivered_fd = Some(fd);
+                    if interest.oneshot {
+                        interest.armed = false;
+                    }
+                }
+            } else {
+                interest.last_ready = matched;
+                interest.last_seq = seq;
+            }
+        }
+
+        if let Some(fd) = last_delivered_fd {
+            inner.rr_cursor = Some(fd);
+        }
+        for &fd in &stack_stale[..stack_stale_len] {
+            inner.interests.remove(&fd);
+        }
+        for fd in heap_stale {
+            inner.interests.remove(&fd);
+        }
+        (out_len, earliest)
+    }
 }
 
 /// Convert `POLL*` bitmask to `EPOLL*` (identical low bits on Linux).

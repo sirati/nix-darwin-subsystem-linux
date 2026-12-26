@@ -276,10 +276,8 @@ extern "C" {
     ) -> *mut u8;
     pub fn munmap(addr: *mut u8, length: usize) -> i32;
     pub fn syscall(number: i64, ...) -> i64;
-    pub fn __errno_location() -> *mut i32;
 }
 
 pub fn last_errno() -> i32 {
-    // SAFETY: `__errno_location` returns a valid thread-local errno pointer.
-    unsafe { *__errno_location() }
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
