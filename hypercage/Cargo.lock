@@ -7,6 +7,7 @@ name = "hypercage"
 version = "0.1.0"
 dependencies = [
  "hypercage-abi",
+ "hypercage-container",
  "hypercage-fuse",
  "hypercage-host-security",
  "hypercage-hvf",
@@ -23,6 +24,15 @@ name = "hypercage-abi"
 version = "0.1.0"
 dependencies = [
  "hypercage-safety",
+]
+
+[[package]]
+name = "hypercage-container"
+version = "0.1.0"
+dependencies = [
+ "hypercage-abi",
+ "hypercage-safety",
+ "hypercage-sys",
 ]
 
 [[package]]
@@ -53,6 +63,7 @@ name = "hypercage-kernel"
 version = "0.1.0"
 dependencies = [
  "hypercage-abi",
+ "hypercage-container",
  "hypercage-fuse",
  "hypercage-net",
  "hypercage-safety",

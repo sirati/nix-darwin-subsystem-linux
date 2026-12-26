@@ -42,6 +42,7 @@ pub const EPROTO: i32 = 71;
 pub const EOVERFLOW: i32 = 75;
 pub const ENOTSOCK: i32 = 88;
 pub const EDESTADDRREQ: i32 = 89;
+pub const EMSGSIZE: i32 = 90;
 pub const ENOPROTOOPT: i32 = 92;
 pub const EPROTONOSUPPORT: i32 = 93;
 pub const EOPNOTSUPP: i32 = 95;
@@ -59,6 +60,7 @@ pub const ETIMEDOUT: i32 = 110;
 pub const ECONNREFUSED: i32 = 111;
 pub const ESTALE: i32 = 116;
 pub const ECANCELED: i32 = 125;
+pub const EKEYREVOKED: i32 = 128;
 
 /// Convert a positive Linux errno into a negative 64-bit syscall return value.
 #[inline]

@@ -11,6 +11,7 @@ members = [
     "crates/hypercage-fuse",
     "crates/hypercage-net",
     "crates/hypercage-uring",
+    "crates/hypercage-container",
     "crates/hypercage-kernel",
     "crates/hypercage",
 ]

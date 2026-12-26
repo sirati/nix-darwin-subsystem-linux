@@ -52,7 +52,8 @@ use hypercage_abi::syscall::{
     SIGSTOP, SIGSYS, SIGXFSZ, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SIOCGIFINDEX, SI_TKILL,
     SI_USER, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET,
     SO_PASSCRED, SO_PEERCRED, SS_DISABLE, SS_ONSTACK, SYS_ACCEPT, SYS_ACCEPT4, SYS_ACCESS,
-    SYS_ALARM, SYS_ARCH_PRCTL, SYS_BIND, SYS_BRK, SYS_CAPGET, SYS_CAPSET, SYS_CHDIR, SYS_CHMOD,
+    SYS_ADD_KEY, SYS_ALARM, SYS_ARCH_PRCTL, SYS_BIND, SYS_BPF, SYS_BRK, SYS_CAPGET, SYS_CAPSET,
+    SYS_CHDIR, SYS_CHMOD,
     SYS_CHOWN, SYS_CHROOT, SYS_CLOCK_GETRES, SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP, SYS_CLONE,
     SYS_CLONE3, SYS_CLOSE, SYS_CLOSE_RANGE, SYS_CONNECT, SYS_COPY_FILE_RANGE, SYS_CREAT, SYS_DUP,
     SYS_DUP2, SYS_DUP3, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EPOLL_PWAIT,
@@ -67,7 +68,8 @@ use hypercage_abi::syscall::{
     SYS_GETSID, SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETTIMEOFDAY, SYS_GETUID,
     SYS_GETXATTR, SYS_INOTIFY_ADD_WATCH, SYS_INOTIFY_INIT, SYS_INOTIFY_INIT1,
     SYS_INOTIFY_RM_WATCH, SYS_IOCTL, SYS_IO_URING_ENTER, SYS_IO_URING_REGISTER, SYS_IO_URING_SETUP,
-    SYS_KILL, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_RESTRICT_SELF,
+    SYS_KEYCTL, SYS_KILL, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET,
+    SYS_LANDLOCK_RESTRICT_SELF,
     SYS_LCHOWN, SYS_LGETXATTR, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_LISTXATTR, SYS_LLISTXATTR,
     SYS_LREMOVEXATTR, SYS_LSEEK, SYS_LSETXATTR, SYS_LSTAT, SYS_MADVISE, SYS_MEMFD_CREATE,
     SYS_MINCORE, SYS_MKDIR, SYS_MKDIRAT, SYS_MKNOD, SYS_MKNODAT, SYS_MLOCK, SYS_MLOCKALL,
@@ -77,7 +79,8 @@ use hypercage_abi::syscall::{
     SYS_PKEY_FREE, SYS_PKEY_MPROTECT, SYS_POLL, SYS_PPOLL, SYS_PRCTL, SYS_PREAD64, SYS_PREADV,
     SYS_PREADV2, SYS_PRLIMIT64, SYS_PSELECT6, SYS_PWRITE64, SYS_PWRITEV, SYS_PWRITEV2, SYS_READ,
     SYS_READLINK, SYS_READLINKAT, SYS_READV, SYS_RECVFROM, SYS_RECVMMSG, SYS_RECVMSG,
-    SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_RMDIR, SYS_RSEQ,
+    SYS_REMOVEXATTR, SYS_RENAME, SYS_RENAMEAT, SYS_RENAMEAT2, SYS_REQUEST_KEY, SYS_RMDIR,
+    SYS_RSEQ,
     SYS_RT_SIGACTION, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK, SYS_RT_SIGQUEUEINFO,
     SYS_RT_SIGRETURN, SYS_RT_SIGSUSPEND, SYS_RT_SIGTIMEDWAIT, SYS_SCHED_GETAFFINITY,
     SYS_SCHED_GETATTR, SYS_SCHED_GETPARAM, SYS_SCHED_GETSCHEDULER, SYS_SCHED_GET_PRIORITY_MAX,
@@ -1805,6 +1808,65 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
         }
         SYS_CHROOT => SyscallOutcome::Continue(sys_chroot(kernel, mem, args[0])),
 
+        // === Opt-in Container BPF & Linux Keyring (`hypercage-container`) ===
+        // Strictly denied with `-ENOSYS` unless `config.allow_container_bpf_keyring` is enabled.
+        SYS_BPF => {
+            if !kernel.config.allow_container_bpf_keyring {
+                kernel.stats.record_denied(SYS_BPF);
+                return SyscallOutcome::Continue(errno::neg(ENOSYS));
+            }
+            SyscallOutcome::Continue(sys_bpf_container(
+                kernel,
+                mem,
+                args[0] as u32,
+                args[1],
+                args[2] as u32,
+            ))
+        }
+        SYS_ADD_KEY => {
+            if !kernel.config.allow_container_bpf_keyring {
+                kernel.stats.record_denied(SYS_ADD_KEY);
+                return SyscallOutcome::Continue(errno::neg(ENOSYS));
+            }
+            SyscallOutcome::Continue(sys_add_key_container(
+                kernel,
+                mem,
+                args[0],
+                args[1],
+                args[2],
+                args[3] as usize,
+                args[4] as i32,
+            ))
+        }
+        SYS_REQUEST_KEY => {
+            if !kernel.config.allow_container_bpf_keyring {
+                kernel.stats.record_denied(SYS_REQUEST_KEY);
+                return SyscallOutcome::Continue(errno::neg(ENOSYS));
+            }
+            SyscallOutcome::Continue(sys_request_key_container(
+                kernel,
+                mem,
+                args[0],
+                args[1],
+                args[3] as i32,
+            ))
+        }
+        SYS_KEYCTL => {
+            if !kernel.config.allow_container_bpf_keyring {
+                kernel.stats.record_denied(SYS_KEYCTL);
+                return SyscallOutcome::Continue(errno::neg(ENOSYS));
+            }
+            SyscallOutcome::Continue(sys_keyctl_container(
+                kernel,
+                mem,
+                args[0] as u32,
+                args[1],
+                args[2],
+                args[3],
+                args[4],
+            ))
+        }
+
         // === Virtual Networking (`hypercage-net`) or deny-by-default (`--no-net`) ===
         SYS_SOCKET => SyscallOutcome::Continue(sys_socket(
             kernel,
@@ -2842,6 +2904,27 @@ fn sys_statfs<M: GuestMemory, R: PrivilegeRatchet>(
         Ok(p) => p,
         Err(e) => return errno::neg(e),
     };
+    let container_magic = kernel
+        .netns_registry
+        .lock()
+        .unwrap()
+        .statfs_magic(&path)
+        .or_else(|| {
+            if kernel.config.allow_container_bpf_keyring {
+                kernel.bpf.lock().unwrap().statfs_magic(&path)
+            } else {
+                None
+            }
+        });
+    if let Some(magic) = container_magic {
+        let mut sfs = hypercage_abi::LinuxStatfs::hypercage_default();
+        sfs.f_type = magic;
+        return if mem.write_bytes(buf_addr, &sfs.to_bytes()).is_err() {
+            errno::neg(EFAULT)
+        } else {
+            0
+        };
+    }
     let snap = kernel.proc_snapshot();
     let sfs = match kernel.fs.statfs_path(AT_FDCWD, &path, &snap) {
         Ok(s) => s.to_bytes(),
@@ -8038,4 +8121,233 @@ fn sys_recvmmsg<M: GuestMemory, R: PrivilegeRatchet>(
         recvd += 1;
     }
     recvd
+}
+
+fn sys_bpf_container<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &M,
+    cmd: u32,
+    attr_addr: u64,
+    size: u32,
+) -> i64 {
+    use hypercage_container::bpf_keyring::BpfObjHandle;
+    use hypercage_container::{BPF_MAP_CREATE, BPF_OBJ_GET, BPF_OBJ_PIN, BPF_PROG_LOAD};
+
+    if attr_addr == 0 || size < 16 || size > 4096 {
+        return errno::neg(EINVAL);
+    }
+    let mut attr = vec![0u8; size as usize];
+    if mem.read_bytes(attr_addr, &mut attr).is_err() {
+        return errno::neg(EFAULT);
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(attr[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(attr[o..o + 8].try_into().unwrap());
+
+    let mut bpf = kernel.bpf.lock().unwrap();
+    match cmd {
+        BPF_MAP_CREATE => {
+            let map_type = u32_at(0);
+            let key_size = u32_at(4);
+            let value_size = u32_at(8);
+            let max_entries = u32_at(12);
+            match bpf.map_create(map_type, key_size, value_size, max_entries, "") {
+                Ok(id) => i64::from(id),
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_PROG_LOAD => {
+            let prog_type = u32_at(0);
+            let insn_cnt = u32_at(4);
+            match bpf.prog_load(prog_type, insn_cnt, "") {
+                Ok(id) => i64::from(id),
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_OBJ_PIN => {
+            let path_ptr = u64_at(0);
+            let bpf_id = u32_at(8);
+            let Ok(path) = mem.read_cstr(path_ptr, MAX_PATH_LEN) else {
+                return errno::neg(EFAULT);
+            };
+            match bpf.obj_pin(&path, BpfObjHandle::Map(bpf_id)) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        BPF_OBJ_GET => {
+            let path_ptr = u64_at(0);
+            let Ok(path) = mem.read_cstr(path_ptr, MAX_PATH_LEN) else {
+                return errno::neg(EFAULT);
+            };
+            match bpf.obj_get(&path) {
+                Ok(BpfObjHandle::Map(id) | BpfObjHandle::Prog(id)) => i64::from(id),
+                Err(e) => errno::neg(e),
+            }
+        }
+        _ => errno::neg(ENOSYS),
+    }
+}
+
+fn sys_add_key_container<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &M,
+    type_addr: u64,
+    desc_addr: u64,
+    payload_addr: u64,
+    plen: usize,
+    dest_keyring: i32,
+) -> i64 {
+    let Ok(key_type) = mem.read_cstr(type_addr, 256) else {
+        return errno::neg(EFAULT);
+    };
+    let Ok(desc) = mem.read_cstr(desc_addr, 4096) else {
+        return errno::neg(EFAULT);
+    };
+    if plen > 1024 * 1024 {
+        return errno::neg(EINVAL);
+    }
+    let mut payload = vec![0u8; plen];
+    if plen > 0 && (payload_addr == 0 || mem.read_bytes(payload_addr, &mut payload).is_err()) {
+        return errno::neg(EFAULT);
+    }
+    match kernel
+        .keyring
+        .lock()
+        .unwrap()
+        .add_key(&key_type, &desc, &payload, dest_keyring)
+    {
+        Ok(serial) => i64::from(serial),
+        Err(e) => errno::neg(e),
+    }
+}
+
+fn sys_request_key_container<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &M,
+    type_addr: u64,
+    desc_addr: u64,
+    dest_keyring: i32,
+) -> i64 {
+    let Ok(key_type) = mem.read_cstr(type_addr, 256) else {
+        return errno::neg(EFAULT);
+    };
+    let Ok(desc) = mem.read_cstr(desc_addr, 4096) else {
+        return errno::neg(EFAULT);
+    };
+    match kernel
+        .keyring
+        .lock()
+        .unwrap()
+        .request_key(&key_type, &desc, dest_keyring)
+    {
+        Ok(serial) => i64::from(serial),
+        Err(e) => errno::neg(e),
+    }
+}
+
+fn sys_keyctl_container<M: GuestMemory, R: PrivilegeRatchet>(
+    kernel: &mut GuestKernel<R>,
+    mem: &mut M,
+    cmd: u32,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    _arg5: u64,
+) -> i64 {
+    use hypercage_container::{
+        KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_INVALIDATE,
+        KEYCTL_JOIN_SESSION_KEYRING, KEYCTL_LINK, KEYCTL_READ, KEYCTL_REVOKE, KEYCTL_SEARCH,
+        KEYCTL_UNLINK, KEYCTL_UPDATE,
+    };
+
+    let mut kr = kernel.keyring.lock().unwrap();
+    match cmd {
+        KEYCTL_GET_KEYRING_ID => match kr.resolve_keyring_id(arg2 as i32, arg3 != 0) {
+            Ok(id) => i64::from(id),
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_JOIN_SESSION_KEYRING => {
+            let name = if arg2 != 0 {
+                match mem.read_cstr(arg2, 256) {
+                    Ok(s) => Some(s),
+                    Err(_) => return errno::neg(EFAULT),
+                }
+            } else {
+                None
+            };
+            i64::from(kr.join_session_keyring(name.as_deref()))
+        }
+        KEYCTL_UPDATE => {
+            let plen = (arg4 as usize).min(1024 * 1024);
+            let mut payload = vec![0u8; plen];
+            if plen > 0 && (arg3 == 0 || mem.read_bytes(arg3, &mut payload).is_err()) {
+                return errno::neg(EFAULT);
+            }
+            match kr.update(arg2 as i32, &payload) {
+                Ok(()) => 0,
+                Err(e) => errno::neg(e),
+            }
+        }
+        KEYCTL_REVOKE => match kr.revoke(arg2 as i32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_INVALIDATE => match kr.invalidate(arg2 as i32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_CLEAR => match kr.clear(arg2 as i32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_LINK => match kr.link(arg2 as i32, arg3 as i32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_UNLINK => match kr.unlink(arg2 as i32, arg3 as i32) {
+            Ok(()) => 0,
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_READ => match kr.read(arg2 as i32) {
+            Ok(data) => {
+                let cap = arg4 as usize;
+                if arg3 != 0 && cap > 0 {
+                    let n = data.len().min(cap);
+                    if mem.write_bytes(arg3, &data[..n]).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+                data.len() as i64
+            }
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_DESCRIBE => match kr.describe(arg2 as i32) {
+            Ok(desc) => {
+                let mut bytes = desc.into_bytes();
+                bytes.push(0);
+                let cap = arg4 as usize;
+                if arg3 != 0 && cap > 0 {
+                    let n = bytes.len().min(cap);
+                    if mem.write_bytes(arg3, &bytes[..n]).is_err() {
+                        return errno::neg(EFAULT);
+                    }
+                }
+                bytes.len() as i64
+            }
+            Err(e) => errno::neg(e),
+        },
+        KEYCTL_SEARCH => {
+            let Ok(kt) = mem.read_cstr(arg3, 256) else {
+                return errno::neg(EFAULT);
+            };
+            let Ok(desc) = mem.read_cstr(arg4, 4096) else {
+                return errno::neg(EFAULT);
+            };
+            match kr.search(arg2 as i32, &kt, &desc) {
+                Ok(id) => i64::from(id),
+                Err(e) => errno::neg(e),
+            }
+        }
+        _ => errno::neg(ENOSYS),
+    }
 }

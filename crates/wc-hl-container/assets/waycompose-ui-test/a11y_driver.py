@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import time
@@ -1007,6 +1008,7 @@ class AtspiClient:
         session_bus_address: Optional[str] = None,
         a11y_bus_address: Optional[str] = None,
         enable_a11y: bool = True,
+        enable_screen_reader: bool = True,
         timeout: float = 5.0,
         call_timeout: float = 0.5,
     ) -> None:
@@ -1017,7 +1019,11 @@ class AtspiClient:
             sess_addr = session_bus_address or default_session_bus_address()
             self.session_conn = DbusConnection(sess_addr, timeout=timeout)
             if enable_a11y:
-                self._enable_a11y_status(self.session_conn, timeout=min(timeout, 2.0))
+                self._enable_a11y_status(
+                    self.session_conn,
+                    timeout=min(timeout, 2.0),
+                    enable_screen_reader=enable_screen_reader,
+                )
             a11y_bus_address = self.session_conn.call(
                 A11Y_BUS_NAME,
                 A11Y_BUS_PATH,
@@ -1100,8 +1106,14 @@ class AtspiClient:
             return False
 
     @staticmethod
-    def _enable_a11y_status(session_conn: DbusConnection, timeout: float = 2.0) -> None:
-        for prop in ("IsEnabled", "ScreenReaderEnabled"):
+    def _enable_a11y_status(
+        session_conn: DbusConnection,
+        timeout: float = 2.0,
+        *,
+        enable_screen_reader: bool = True,
+    ) -> None:
+        props = ("IsEnabled", "ScreenReaderEnabled") if enable_screen_reader else ("IsEnabled",)
+        for prop in props:
             try:
                 session_conn.set_property(
                     A11Y_BUS_NAME,
@@ -1502,60 +1514,81 @@ class AtspiClient:
         *,
         deadline: Optional[float] = None,
         max_children_per_app: int = 16,
+        per_app_timeout: float = 0.45,
     ) -> List[Dict[str, Any]]:
-        """Return a fast, bounded summary of all top-level AT-SPI2 apps and root children."""
+        """Return a fast, bounded summary of all top-level AT-SPI2 apps and root children.
+
+        Fetches each peer's Unix PID and /proc/<pid>/comm BEFORE inspecting its
+        root node and bounds each peer probe so one stalled peer never hides or
+        truncates the remaining registered apps.
+        """
         apps: List[Dict[str, Any]] = []
         for app_bus, app_path in self.get_desktop_app_refs(deadline=deadline):
-            if deadline is not None and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 break
+            app_deadline = now + max(0.05, per_app_timeout)
+            if deadline is not None:
+                app_deadline = min(deadline, app_deadline)
+
+            peer_pid = self.get_bus_peer_pid(app_bus, deadline=app_deadline)
+            peer_comm: Optional[str] = None
+            if peer_pid is not None:
+                try:
+                    with open(f"/proc/{peer_pid}/comm", "r", encoding="utf-8") as fp:
+                        peer_comm = fp.read().strip() or None
+                except OSError:
+                    peer_comm = None
+
             err_list: List[str] = []
             app_node = self.inspect_node(
                 app_bus,
                 app_path,
-                deadline=deadline,
+                deadline=app_deadline,
                 ignore_quarantine=True,
                 error_out=err_list,
             )
-            peer_pid = self.get_bus_peer_pid(app_bus, deadline=deadline)
-            child_refs = self.get_children_refs(
-                app_bus,
-                app_path,
-                deadline=deadline,
-                ignore_quarantine=True,
-            )
+            child_refs: List[Tuple[str, str]] = []
             root_children: List[Dict[str, Any]] = []
-            for c_bus, c_path in child_refs[:max_children_per_app]:
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                c_err: List[str] = []
-                c_node = self.inspect_node(
-                    c_bus,
-                    c_path,
-                    app_name=app_node.name if app_node else "",
-                    deadline=deadline,
+            if app_node is not None and time.monotonic() < app_deadline:
+                child_refs = self.get_children_refs(
+                    app_bus,
+                    app_path,
+                    deadline=app_deadline,
                     ignore_quarantine=True,
-                    error_out=c_err,
                 )
-                if c_node is not None:
-                    root_children.append(
-                        {
-                            "path": c_node.path,
-                            "name": c_node.name,
-                            "role_name": c_node.role_name,
-                            "states": sorted(c_node.states),
-                            "extents": list(c_node.extents) if c_node.extents is not None else None,
-                            "actions": [a.name for a in c_node.actions],
-                        }
+                for c_bus, c_path in child_refs[:max_children_per_app]:
+                    if time.monotonic() >= app_deadline:
+                        break
+                    c_err: List[str] = []
+                    c_node = self.inspect_node(
+                        c_bus,
+                        c_path,
+                        app_name=app_node.name,
+                        deadline=app_deadline,
+                        ignore_quarantine=True,
+                        error_out=c_err,
                     )
-                else:
-                    root_children.append(
-                        {
-                            "bus_name": c_bus,
-                            "path": c_path,
-                            "unresponsive": True,
-                            "error": c_err[0] if c_err else None,
-                        }
-                    )
+                    if c_node is not None:
+                        root_children.append(
+                            {
+                                "path": c_node.path,
+                                "name": c_node.name,
+                                "role_name": c_node.role_name,
+                                "states": sorted(c_node.states),
+                                "extents": list(c_node.extents) if c_node.extents is not None else None,
+                                "actions": [a.name for a in c_node.actions],
+                            }
+                        )
+                    else:
+                        root_children.append(
+                            {
+                                "bus_name": c_bus,
+                                "path": c_path,
+                                "unresponsive": True,
+                                "error": c_err[0] if c_err else None,
+                            }
+                        )
             entry: Dict[str, Any] = {
                 "bus_name": app_bus,
                 "path": app_path,
@@ -1566,6 +1599,8 @@ class AtspiClient:
                 "child_count": len(child_refs),
                 "root_children": root_children,
             }
+            if peer_comm is not None:
+                entry["comm"] = peer_comm
             if err_list:
                 entry["error"] = err_list[0]
             apps.append(entry)
@@ -1773,19 +1808,83 @@ class AtspiClient:
             time.sleep(min(poll_interval, max(0.005, rem)))
 
 
+def _is_unix_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def discover_manager_socket(
+    de: str = "",
+    *,
+    env: Optional[Dict[str, str]] = None,
+    uid: Optional[int] = None,
+    runtime_dir: Optional[str] = None,
+    host_dir: str = "/run/waycompose-host",
+) -> Optional[str]:
+    """Locate the live wc-hl-manager AF_UNIX socket inside the Linux guest.
+
+    Host runners (e.g. wc-hl-gnome-runner / wc-hl-cosmic-runner /
+    wc-hl-container-runner) keep the host-side path in HL_CONTAINER_SOCKET for
+    the host `hl` binary while bind-mounting the manager socket inside the
+    guest at `/run/waycompose-host/wc-hl-{gnome,cosmic}.mgr.sock` or
+    `/run/user/<uid>/wc-hl-desktop.mgr.sock`.
+    """
+    src_env = os.environ if env is None else env
+    eff_uid = os.getuid() if uid is None else uid
+    rt_dir = runtime_dir or src_env.get("XDG_RUNTIME_DIR", "").strip() or f"/run/user/{eff_uid}"
+
+    candidates: List[str] = []
+    for key in ("WC_GUEST_MGR_SOCKET", "HL_CONTAINER_SOCKET"):
+        val = src_env.get(key, "").strip()
+        if val and val not in candidates:
+            candidates.append(val)
+
+    de_low = de.lower().strip()
+    by_de: Dict[str, List[str]] = {
+        "gnome": [
+            os.path.join(host_dir, "wc-hl-gnome.mgr.sock"),
+            os.path.join(rt_dir, "wc-hl-gnome.mgr.sock"),
+        ],
+        "cosmic": [
+            os.path.join(host_dir, "wc-hl-cosmic.mgr.sock"),
+            os.path.join(rt_dir, "wc-hl-cosmic.mgr.sock"),
+        ],
+        "kde": [
+            os.path.join(rt_dir, "wc-hl-desktop.mgr.sock"),
+            os.path.join(host_dir, "wc-hl-desktop.mgr.sock"),
+        ],
+    }
+    ordered_des = [de_low] if de_low in by_de else []
+    for other in ("gnome", "cosmic", "kde"):
+        if other not in ordered_des:
+            ordered_des.append(other)
+    for d in ordered_des:
+        for p in by_de[d]:
+            if p not in candidates:
+                candidates.append(p)
+
+    for path in candidates:
+        if _is_unix_socket(path):
+            return path
+    return None
+
+
 class EvdevInjector:
     """Pure-Python client for wc-hl-manager OP_EVDEV_INJECT (opcode 98).
 
     Injects real Linux evdev keyboard and absolute pointer events into the
     container's virtual /dev/input/event0 and /dev/input/event1 devices over
-    HL_CONTAINER_SOCKET (same-UID peer-credential authenticated).
+    the guest-mounted wc-hl-manager socket (same-UID peer-credential
+    authenticated).
     """
 
-    def __init__(self, socket_path: Optional[str] = None, timeout: float = 2.0) -> None:
-        self.socket_path = socket_path or os.environ.get("HL_CONTAINER_SOCKET", "").strip()
+    def __init__(self, socket_path: Optional[str] = None, timeout: float = 2.0, *, de: str = "") -> None:
+        self.socket_path = (socket_path or "").strip() or (discover_manager_socket(de) or "")
         self.timeout = timeout
         if not self.socket_path:
-            raise ValueError("HL_CONTAINER_SOCKET is not set")
+            raise ValueError("wc-hl-manager socket not found")
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.settimeout(timeout)
         self._sock.connect(self.socket_path)
@@ -1953,7 +2052,7 @@ def write_failure_bundle(
     reason: str,
     *,
     capture_screenshot: bool = True,
-    dump_timeout: float = 2.5,
+    dump_timeout: float = 3.5,
 ) -> Dict[str, Any]:
     """Write trace.json, a11y_tree.json, and optional screenshot.png ONLY on failure."""
     os.makedirs(out_dir, exist_ok=True)
@@ -1977,7 +2076,7 @@ def write_failure_bundle(
     if client is not None:
         a11y_bus_address = client.a11y_bus_address
         dump_deadline = time.monotonic() + max(0.3, dump_timeout)
-        summary_deadline = min(dump_deadline, time.monotonic() + max(0.2, dump_timeout * 0.4))
+        summary_deadline = min(dump_deadline, time.monotonic() + max(0.25, dump_timeout * 0.55))
         try:
             registered_apps = client.summarize_registered_apps(deadline=summary_deadline)
         except Exception as exc:

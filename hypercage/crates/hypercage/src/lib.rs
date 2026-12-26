@@ -36,6 +36,7 @@ pub use hl_cli::{
     hl_usage, is_hl_argv0, parse_bind_spec, parse_hl_args, HlBindSpec, HlFsMode, HlInvocation,
     HlRunOptions,
 };
+pub use hypercage_container;
 pub use hypercage_fuse;
 pub use hypercage_fuse::FuseBroker;
 pub use hypercage_hvf;
@@ -118,6 +119,9 @@ pub struct SandboxConfig {
     pub guest_gid: Option<u32>,
     /// Optional container manager IPC socket (`--container-socket` / `HL_CONTAINER_SOCKET`).
     pub container_socket: Option<PathBuf>,
+    /// Opt-in container `SYS_BPF` and Linux keyring (`add_key`/`request_key`/`keyctl`)
+    /// support (default `false` so strict sandboxes return `-ENOSYS`).
+    pub allow_container_bpf_keyring: bool,
 }
 
 impl fmt::Debug for SandboxConfig {
@@ -184,6 +188,7 @@ impl SandboxConfig {
             guest_uid: None,
             guest_gid: None,
             container_socket: None,
+            allow_container_bpf_keyring: false,
         }
     }
 
@@ -237,6 +242,7 @@ impl SandboxConfig {
             guest_uid: None,
             guest_gid: None,
             container_socket: None,
+            allow_container_bpf_keyring: false,
         }
     }
 }
@@ -368,6 +374,7 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.host_lock_backend = Some(Arc::new(LinuxHostFileLockBackend::new()));
     kcfg.ram_size = config.ram_size;
     kcfg.host_exec_policy = config.host_exec_policy;
+    kcfg.allow_container_bpf_keyring = config.allow_container_bpf_keyring;
     if let Some(uid) = config.guest_uid {
         kcfg.uid = uid;
     }

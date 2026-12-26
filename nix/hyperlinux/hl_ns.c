@@ -359,7 +359,10 @@ static void store_init(void) {
         o->type = t;
         o->id = ns_init_ids[t];
         o->owner = ns_init_ids[NS_USER];
+        o->owner_slot = NS_USER;
     }
+    snprintf(store->objects[NS_UTS].u.uts.domainname,
+             sizeof(store->objects[NS_UTS].u.uts.domainname), "(none)");
 }
 
 /* ---------- identity (kernel/user_namespace.c map_id_up/down) ---------- */
@@ -590,13 +593,6 @@ static int cap_capable_in_slot_locked(int target_slot, int cap) {
             return 1;
         s = u->owner_slot;
     }
-    return 0;
-}
-
-/* cap_capable(): a capability in user namespace `owner` (one of ours). */
-static int capable_in_locked(uint32_t owner, int cap) {
-    if (owner == user_id()) return (int)((caps_for_current_locked(0)->eff >> cap) & 1);
-    /* An ancestor namespace: a member of a child namespace has nothing. */
     return 0;
 }
 
@@ -896,10 +892,12 @@ void hl_ns_exec_commit(int no_new_privs) {
 static void uts_snapshot_locked(char *nodename, char *domainname, size_t len) {
     if (!len) return;
     ns_obj_t *u = obj(&cur[NS_UTS]);
+    if (!u && store) u = &store->objects[NS_UTS];
     if (u) {
         slock(&u->lock);
         snprintf(nodename, len, "%s", u->u.uts.nodename);
-        snprintf(domainname, len, "%s", u->u.uts.domainname);
+        snprintf(domainname, len, "%s",
+                 u->u.uts.domainname[0] ? u->u.uts.domainname : "(none)");
         sunlock(&u->lock);
         if (nodename[0]) return;
     } else {
@@ -921,19 +919,22 @@ void hl_ns_uts(char *nodename, char *domainname, size_t len) {
 int64_t hl_ns_sethostname(guest_t *g, uint64_t name_gva, uint64_t len, int domain) {
     pthread_mutex_lock(&ns_mu);
     ns_obj_t *u = obj(&cur[NS_UTS]);
-    uint32_t owner = u ? u->owner : ns_init_ids[NS_USER];
-    int ok = capable_in_locked(owner, HL_CAP_SYS_ADMIN);
+    if (!u && store) u = &store->objects[NS_UTS];
+    int owner_slot = u ? u->owner_slot : NS_USER;
+    int ok = cap_capable_in_slot_locked(owner_slot, HL_CAP_SYS_ADMIN);
     pthread_mutex_unlock(&ns_mu);
     if (!ok) return -LINUX_EPERM;
     if ((int64_t)len < 0 || len > 64) return -LINUX_EINVAL;
     char tmp[65] = { 0 };
     if (len && guest_read(g, name_gva, tmp, len) < 0) return -LINUX_EFAULT;
+    tmp[len] = '\0';
     /* Re-acquire ns_mu and re-fetch cur[NS_UTS] so a concurrent unshare(CLONE_NEWUTS)
      * cannot munmap u before we lock and write into it. */
     pthread_mutex_lock(&ns_mu);
     u = obj(&cur[NS_UTS]);
-    owner = u ? u->owner : ns_init_ids[NS_USER];
-    ok = capable_in_locked(owner, HL_CAP_SYS_ADMIN);
+    if (!u && store) u = &store->objects[NS_UTS];
+    owner_slot = u ? u->owner_slot : NS_USER;
+    ok = cap_capable_in_slot_locked(owner_slot, HL_CAP_SYS_ADMIN);
     if (!ok || !u) {
         pthread_mutex_unlock(&ns_mu);
         return -LINUX_EPERM;

@@ -4,6 +4,7 @@
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0",
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-hvf#0.1.0",
@@ -18,6 +19,7 @@
   "workspaceMembers": {
     "hypercage": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0",
     "hypercage-abi": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+    "hypercage-container": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
     "hypercage-fuse": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
     "hypercage-host-security": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-host-security#0.1.0",
     "hypercage-hvf": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-hvf#0.1.0",
@@ -29,22 +31,23 @@
     "hypercage-uring": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-uring#0.1.0",
     "hypercage-x86-pt": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-x86-pt#0.1.0"
   },
-  "cargoLockHash": "fcfcc2a819f2c948fd8c352f923125d38c63f90b9641b8944d459ef24293c862",
-  "inputsHash": "c88e5b715bb5e38b36ff69311454c718fbfb29ecf2c54af746a2ef8d1f5a02c8",
+  "cargoLockHash": "2f657c4950a37bc433948fdfe9d039ebe836588199c6890fd91d7d47fd39c06d",
+  "inputsHash": "5ac712f670f00c804622a9a494bbf39820e6fc4a1ca9c33934c4d070693c1662",
   "manifestHashes": {
-    "Cargo.toml": "592b8e1301fb4e0b8b1e2eebbc86b6a56abfdb84fee3e75553dad209656bfe35",
+    "Cargo.toml": "7844761a210919427af1be9a0f69646262e64642dd8463137359188704c9d6c1",
     "crates/hypercage-abi/Cargo.toml": "8d78dae9aafe2b13e0728ab3183e30d905e6adeebba5201e068838d6045126c7",
+    "crates/hypercage-container/Cargo.toml": "999881beb4bf24a06f4af28e5e3f64b0bc62c1d7908cd49216d3db6cbfdd6f0f",
     "crates/hypercage-fuse/Cargo.toml": "3b5757fdba544da04e750d705db43e387fb0ca3c3f988cddf2174c162e1de25c",
     "crates/hypercage-host-security/Cargo.toml": "2660cf7ab15b0dc9e28fde8e7d64eeb8b024924baf5060a0a57b7adcffc7f67c",
     "crates/hypercage-hvf/Cargo.toml": "be840bd469e45504c9ed7a8706f76d13e1edf296310b4968a4b453852f62c6d1",
-    "crates/hypercage-kernel/Cargo.toml": "be817cad265b291dbe086b50438e68b078a1e867e43c7aed71013614f54384b3",
+    "crates/hypercage-kernel/Cargo.toml": "8f3e774b3d7e0d0e20e3bbd0d0b79a5adb6571f4c63c3d7d7a79597218f7964c",
     "crates/hypercage-kvm/Cargo.toml": "86bc0e802b9ef17451c805a94186b6dfe630816e71f225378babde37976bf912",
     "crates/hypercage-net/Cargo.toml": "52cd9232d1ea82e16acebcbddc8fb485ee0f9b0f2ce469c574f4575fdb843f39",
     "crates/hypercage-safety/Cargo.toml": "82b86b982211769248068a4ecb709a3a360b09417171ff28404015f7e51dffb2",
     "crates/hypercage-sys/Cargo.toml": "28d1052021721f5f637c4631a05111a21cca364c64bf81a9ee6ef1182b70b462",
     "crates/hypercage-uring/Cargo.toml": "c0b9f8025dda725b0d1a93198760c1e0cd4c6e91a5463a48ec0a5f4f2cc68c22",
     "crates/hypercage-x86-pt/Cargo.toml": "39188479344508abeff9054100fee0ed42ae657162384895e198789f14771026",
-    "crates/hypercage/Cargo.toml": "022e716df9669191f89d559d13a0cd900df376e8c3e335f95aeea824c58d0c12"
+    "crates/hypercage/Cargo.toml": "1b1b5cd8d80e24cfc970272873dd7d7cc42e75a91f986e0cfdb8397ea7eb9ae4"
   },
   "crates": {
     "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage#0.1.0": {
@@ -61,6 +64,10 @@
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
           "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
+          "externCrateName": "hypercage_container"
         },
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",
@@ -130,6 +137,42 @@
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
           "externCrateName": "hypercage_safety"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "license": "MIT OR Apache-2.0"
+    },
+    "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0": {
+      "crateName": "hypercage-container",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "crates/hypercage-container"
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
+          "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-safety#0.1.0",
+          "externCrateName": "hypercage_safety"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-sys#0.1.0",
+          "externCrateName": "hypercage_sys"
         }
       ],
       "buildDependencies": [],
@@ -261,6 +304,10 @@
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-abi#0.1.0",
           "externCrateName": "hypercage_abi"
+        },
+        {
+          "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-container#0.1.0",
+          "externCrateName": "hypercage_container"
         },
         {
           "packageId": "path+file:///mnt/datasets/builds/shared-vulkan-base/.claude/worktrees/hl-rust-container/hypercage/crates/hypercage-fuse#0.1.0",

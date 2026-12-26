@@ -46,6 +46,7 @@ use hypercage_abi::{GuestMemory, HostFileLockBackend};
 
 pub use caps::{parse_dbus_unix_path, CapabilityPolicy, PortalClass};
 pub use fuse_dev::{FuseCharDevice, FuseDeviceFactory, IoUringInstance};
+pub use hypercage_container;
 pub use hypercage_fuse::{FuseBroker, FuseVfs};
 pub use hypercage_net::{
     DenyHostGateway, FirewallPolicy, FirewallRule, HostForwardDecision, NetNsId,
@@ -128,6 +129,9 @@ pub struct KernelConfig {
     pub guest_arch: Arch,
     /// Policy governing host Mach-O binary execution on `execve` (Seatbelt passthrough).
     pub host_exec_policy: HostExecPolicy,
+    /// Opt-in container `SYS_BPF` (`/sys/fs/bpf`) and Linux keyring (`add_key`/`request_key`/`keyctl`)
+    /// emulation (default `false` so strict sandboxes return `-ENOSYS` on high-risk syscalls).
+    pub allow_container_bpf_keyring: bool,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -218,6 +222,7 @@ impl KernelConfig {
             ram_size: 64 * 1024 * 1024,
             guest_arch: Arch::X86_64,
             host_exec_policy: HostExecPolicy::Denied,
+            allow_container_bpf_keyring: false,
         }
     }
 
@@ -257,6 +262,7 @@ impl KernelConfig {
             ram_size: 64 * 1024 * 1024,
             guest_arch: Arch::X86_64,
             host_exec_policy: HostExecPolicy::Sandboxed,
+            allow_container_bpf_keyring: false,
         }
     }
 }
@@ -490,6 +496,16 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub mono_base: Duration,
     /// Optional wall-clock execution deadline for timeout enforcement.
     pub execution_deadline: Option<Instant>,
+    /// Container `bpffs` + `SYS_BPF` engine (gated by `config.allow_container_bpf_keyring`).
+    pub bpf: Arc<Mutex<hypercage_container::BpfSubsystem>>,
+    /// Container Linux keyring engine (`add_key` / `request_key` / `keyctl`).
+    pub keyring: Arc<Mutex<hypercage_container::KeyringSubsystem>>,
+    /// Per-process namespace inode set (`/proc/self/ns/*`).
+    pub namespaces: Arc<Mutex<hypercage_container::NamespaceSet>>,
+    /// `/run/netns/*` `NSFS_MAGIC` bind-mount registry.
+    pub netns_registry: Arc<Mutex<hypercage_container::NetnsRegistry>>,
+    /// Cross-PID `/proc/<numeric_pid>/{uid_map,gid_map,setgroups}` table.
+    pub proc_pid_maps: Arc<Mutex<hypercage_container::ProcPidNamespaceMap>>,
     rng_state: u64,
 }
 
@@ -634,6 +650,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             start_instant: Instant::now(),
             mono_base: Duration::ZERO,
             execution_deadline: None,
+            bpf: Arc::new(Mutex::new(hypercage_container::BpfSubsystem::new())),
+            keyring: Arc::new(Mutex::new(hypercage_container::KeyringSubsystem::new())),
+            namespaces: Arc::new(Mutex::new(hypercage_container::NamespaceSet::initial())),
+            netns_registry: Arc::new(Mutex::new(hypercage_container::NetnsRegistry::new())),
+            proc_pid_maps: Arc::new(Mutex::new(hypercage_container::ProcPidNamespaceMap::new())),
             rng_state: seed ^ 0xA076_1D64_78BD_642F,
         })
     }
@@ -706,6 +727,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             start_instant: self.start_instant,
             mono_base: self.mono_base,
             execution_deadline: self.execution_deadline,
+            bpf: Arc::clone(&self.bpf),
+            keyring: Arc::clone(&self.keyring),
+            namespaces: Arc::clone(&self.namespaces),
+            netns_registry: Arc::clone(&self.netns_registry),
+            proc_pid_maps: Arc::clone(&self.proc_pid_maps),
             rng_state: self.rng_state ^ u64::from(child_tid).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
     }

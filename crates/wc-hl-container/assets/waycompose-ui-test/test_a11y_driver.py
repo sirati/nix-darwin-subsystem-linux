@@ -53,6 +53,7 @@ from a11y_driver import (
     TraceRecorder,
     decode_atspi_states,
     decode_message,
+    discover_manager_socket,
     write_failure_bundle,
     encode_message,
     parse_unix_bus_address,
@@ -1449,6 +1450,181 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
         self.assertTrue(launcher_mapped[0])
         self.assertTrue(res["launcher"]["found"])
         self.assertTrue(res["wifi_popup_visible"])
+
+    def test_discover_manager_socket_falls_back_from_host_path_to_guest_bind_mount(self) -> None:
+        """Host runners pass host HL_CONTAINER_SOCKET (/Users/...) which does not exist
+        inside the guest chroot; verify discover_manager_socket locates the guest bind-mount."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        host_dir = os.path.join(tmp.name, "waycompose-host")
+        rt_dir = os.path.join(tmp.name, "run-user-501")
+        os.makedirs(host_dir)
+        os.makedirs(rt_dir)
+
+        gnome_sock = os.path.join(host_dir, "wc-hl-gnome.mgr.sock")
+        cosmic_sock = os.path.join(host_dir, "wc-hl-cosmic.mgr.sock")
+        kde_sock = os.path.join(rt_dir, "wc-hl-desktop.mgr.sock")
+        srvs = []
+        for path in (gnome_sock, cosmic_sock, kde_sock):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(path)
+            s.listen(1)
+            srvs.append(s)
+            self.addCleanup(s.close)
+
+        env = {"HL_CONTAINER_SOCKET": "/Users/nonexistent/Library/Caches/waycompose/gnome/wc-hl-gnome.mgr.sock"}
+        self.assertEqual(
+            discover_manager_socket("gnome", env=env, runtime_dir=rt_dir, host_dir=host_dir),
+            gnome_sock,
+        )
+        self.assertEqual(
+            discover_manager_socket("cosmic", env=env, runtime_dir=rt_dir, host_dir=host_dir),
+            cosmic_sock,
+        )
+        self.assertEqual(
+            discover_manager_socket("kde", env=env, runtime_dir=rt_dir, host_dir=host_dir),
+            kde_sock,
+        )
+
+    def test_summarize_registered_apps_captures_pid_comm_and_does_not_truncate_on_stalled_peer(self) -> None:
+        """Verify stalled peer (:1.5) reports pid+comm and does not truncate :1.6."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "sum-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "sum-a11y.sock")
+        my_pid = os.getpid()
+        status_seen: Dict[str, bool] = {}
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Set":
+                _, prop, val = msg.body
+                status_seen[prop] = bool(val)
+                return "", ()
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", (
+                    [
+                        (":1.5", "/org/a11y/atspi/accessible/root"),
+                        (":1.6", "/org/a11y/atspi/accessible/root"),
+                    ],
+                )
+            if msg.interface == DBUS_BUS_IFACE and msg.member == "GetConnectionUnixProcessID":
+                return "u", (my_pid,)
+            if msg.destination == ":1.5":
+                return None  # simulate unresponsive peer
+            if msg.destination == ":1.6":
+                if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                    return "v", (DbusVariant("s", "kded6" if msg.body[1] == "Name" else ""),)
+                if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                    if msg.member == "GetChildren":
+                        return "a(so)", ([],)
+                    if msg.member == "GetRole":
+                        return "u", (75,)
+                    if msg.member == "GetState":
+                        return "au", ([0, 0],)
+                    if msg.member == "GetInterfaces":
+                        return "as", ([ATSPI_ACCESSIBLE_IFACE],)
+            raise KeyError(f"{msg.destination} {msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(
+            session_bus_address=f"unix:path={sess_sock}",
+            enable_screen_reader=False,
+            timeout=2.0,
+            call_timeout=0.5,
+        ) as client:
+            self.assertEqual(status_seen, {"IsEnabled": True})
+            summary = client.summarize_registered_apps(
+                deadline=time.monotonic() + 2.0,
+                per_app_timeout=0.15,
+            )
+        self.assertEqual(len(summary), 2, summary)
+        self.assertEqual(summary[0]["bus_name"], ":1.5")
+        self.assertEqual(summary[0]["pid"], my_pid)
+        self.assertTrue(summary[0]["unresponsive"])
+        self.assertTrue(summary[0].get("comm"))
+        self.assertEqual(summary[1]["bus_name"], ":1.6")
+        self.assertEqual(summary[1]["name"], "kded6")
+        self.assertFalse(summary[1]["unresponsive"])
+
+    def test_ui_smoke_auto_launches_missing_apps_and_cleans_up(self) -> None:
+        """Verify run_ui_smoke launches missing smoke apps transiently, detects them,
+        and terminates every launched process before returning."""
+        import suite as suite_mod
+
+        self.include_smoke_apps = False
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        marker_files: Dict[str, str] = {}
+        fake_bins: Dict[str, str] = {}
+        for key in ("app_manager", "hw_settings", "terminal"):
+            mf = os.path.join(tmp.name, f"{key}.started")
+            bp = os.path.join(tmp.name, f"fake-{key}")
+            with open(bp, "w", encoding="utf-8") as fp:
+                fp.write(
+                    f"#!{sys.executable} -S\n"
+                    f"import os, signal, time\n"
+                    f"with open({mf!r}, 'w') as f: f.write(str(os.getpid()))\n"
+                    f"signal.signal(signal.SIGTERM, lambda *_: exit(0))\n"
+                    f"time.sleep(30)\n"
+                )
+            os.chmod(bp, 0o755)
+            marker_files[key] = mf
+            fake_bins[key] = bp
+
+        orig_candidates = suite_mod.SMOKE_APP_CANDIDATES["kde"]
+        suite_mod.SMOKE_APP_CANDIDATES["kde"] = {k: [v] for k, v in fake_bins.items()}
+        self.addCleanup(lambda: suite_mod.SMOKE_APP_CANDIDATES.__setitem__("kde", orig_candidates))
+
+        # Flip include_smoke_apps once all 3 markers exist (simulating apps registering on AT-SPI2).
+        stop_watch = threading.Event()
+
+        def _watch() -> None:
+            while not stop_watch.is_set():
+                if all(os.path.isfile(p) for p in marker_files.values()):
+                    self.include_smoke_apps = True
+                    return
+                time.sleep(0.02)
+
+        wt = threading.Thread(target=_watch, daemon=True)
+        wt.start()
+        self.addCleanup(stop_watch.set)
+
+        with AtspiClient(session_bus_address=f"unix:path={self.sess_sock}", enable_screen_reader=False) as client:
+            res = run_ui_smoke(
+                client,
+                "kde",
+                timeout=3.0,
+                report_dir=os.path.join(tmp.name, "fail"),
+                capture_screenshot=False,
+                allow_launch=True,
+            )
+        stop_watch.set()
+        wt.join(timeout=1.0)
+        self.assertTrue(res["passed"], res)
+        for key in ("app_manager", "hw_settings", "terminal"):
+            self.assertTrue(res["checks"][key]["ok"])
+            self.assertTrue(res["checks"][key].get("launched"))
+            with open(marker_files[key], "r", encoding="utf-8") as fp:
+                pid = int(fp.read().strip())
+            # Launched helper must have been terminated cleanly before return.
+            time.sleep(0.05)
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            self.assertFalse(alive, f"smoke helper {key} (pid {pid}) was not terminated")
 
 
 if __name__ == "__main__":

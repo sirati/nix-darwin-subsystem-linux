@@ -85,6 +85,7 @@
           test-hypercage-fuse = ws.test.check."hypercage-fuse";
           test-hypercage-net = ws.test.check."hypercage-net";
           test-hypercage-uring = ws.test.check."hypercage-uring";
+          test-hypercage-container = ws.test.check."hypercage-container";
           test-hypercage-hvf = ws.test.check."hypercage-hvf";
           test-hypercage-kernel = ws.test.check."hypercage-kernel";
         }

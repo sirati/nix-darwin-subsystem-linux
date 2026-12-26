@@ -2297,6 +2297,7 @@ let
     Requires=dbus.socket
     After=dbus.socket dbus.service
     Before=pipewire.service wireplumber.service gnome-session-pre.target graphical-session-pre.target
+    ConditionEnvironment=!WC_LAUNCHER_ENV_SYNCED=1
 
     [Service]
     Type=oneshot
@@ -3067,7 +3068,7 @@ let
       trap 'exit 130' INT
       trap 'exit 143' TERM
 
-      for _ in $(seq 1 250); do [[ -S "$mgr_sock" ]] && break; sleep 0.01; done
+      for _ in $(seq 1 500); do [[ -S "$mgr_sock" ]] && break; sleep 0.005; done
       [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager failed to open $mgr_sock" >&2; exit 1; }
 
       unset DISPLAY XAUTHORITY
@@ -3233,29 +3234,9 @@ let
       ) >"$hw_log" 2>&1 &
       hw_dbus_pid=$!
 
-      # Ensure host session services are ready before capturing PulseAudio /
-      # PipeWire paths and starting systemd --user IN PARALLEL with system daemons.
-      if [[ -n "$session_svc_pid" ]]; then
-        wait "$session_svc_pid" || true
-        session_svc_pid=
-        if [[ "''${HL_GNOME_HEADLESS:-0}" != "1" ]]; then
-          [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
-            echo 'Hyper Linux native session services are not ready' >&2; exit 1;
-          }
-        fi
-        if [[ -d "$session/pulse" ]]; then
-          export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
-          export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
-        fi
-        if [[ -S "$session/pipewire-0" ]]; then
-          printf '1\n' > "$gnome_runtime/.wc-host-pipewire"
-          export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
-          export PIPEWIRE_REMOTE="pipewire-0"
-        fi
-      fi
-
       guest_mgr_sock="/run/waycompose-host/wc-hl-gnome.mgr.sock"
       systemd_env_args=(
+        "WC_LAUNCHER_ENV_SYNCED=1"
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
         "WC_SESSION_ID=$wc_session_id"
         "WC_RFKILL_STATE_FILE=/run/waycompose-rfkill.json"
@@ -3286,7 +3267,7 @@ let
 
       # Wait for system dbus-daemon socket (so system daemons can attach and
       # vpid 1 is already claimed), then start systemd --user AND all system
-      # daemons in parallel!
+      # daemons in parallel while host session services also initialize!
       for _ in $(seq 1 1000); do
         [[ -S "$gnome_root/run/dbus/system_bus_socket" ]] && break
         kill -0 "$sysdbus_pid" 2>/dev/null || break
@@ -3365,24 +3346,46 @@ let
         echo "darwin-subsystem-linux-gnome: systemd --user did not open session D-Bus at $gnome_runtime/bus" >&2
         exit 1
       }
+      if [[ -n "$session_svc_pid" ]]; then
+        wait "$session_svc_pid" || true
+        session_svc_pid=
+        if [[ "''${HL_GNOME_HEADLESS:-0}" != "1" ]]; then
+          [[ -d "$session" && -O "$session" && -f "$session/ready" ]] || {
+            echo 'Hyper Linux native session services are not ready' >&2; exit 1;
+          }
+        fi
+        if [[ -d "$session/pulse" ]]; then
+          export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+          export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+          systemd_env_args+=(
+            "PULSE_SERVER=unix:/run/user/$uid/pulse/native"
+            "PULSE_COOKIE=/run/user/$uid/pulse/cookie"
+          )
+        fi
+        if [[ -S "$session/pipewire-0" ]]; then
+          printf '1\n' > "$gnome_runtime/.wc-host-pipewire"
+          export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
+          export PIPEWIRE_REMOTE="pipewire-0"
+          systemd_env_args+=(
+            "PIPEWIRE_RUNTIME_DIR=/run/user/$uid"
+            "PIPEWIRE_REMOTE=pipewire-0"
+          )
+        fi
+      fi
       if [[ "$kms_mode" == "1" && -s "$gnome_root/run/waycompose-session-id" ]]; then
         export XDG_SESSION_ID="$(tr -d '\r\n' < "$gnome_root/run/waycompose-session-id")"
         export XDG_VTNR=0
-        for d in \
-          "$gnome_runtime/systemd/user/org.gnome.Shell@.service.d" \
-          "$gnome_runtime/systemd/user/org.gnome.Shell@wayland.service.d"; do
-          cat > "$d/05-waycompose-session.conf" <<EOF
-      [Service]
-      Environment=XDG_SESSION_ID=$XDG_SESSION_ID
-      Environment=XDG_SEAT=seat0
-      Environment=XDG_VTNR=0
-      EOF
-        done
+        systemd_env_args+=(
+          "XDG_SESSION_ID=$XDG_SESSION_ID"
+          "XDG_SEAT=seat0"
+          "XDG_VTNR=0"
+        )
       fi
 
-      # Propagate PulseAudio (macOS CoreAudio devices), desktop identity, KMS seat,
-      # and AT-SPI2 bus into systemd --user and D-Bus activation environments in
-      # ONE compact hl invocation.
+      # Propagate PulseAudio (macOS CoreAudio devices), desktop identity, and KMS
+      # seat into systemd --user and D-Bus activation environments synchronously,
+      # and activate org.a11y.Bus asynchronously in parallel with gnome-session
+      # so at-spi-bus-launcher never stalls compositor boot.
       set_env_args=(
         "''${systemd_env_args[@]}"
         "XDG_CURRENT_DESKTOP=GNOME"
@@ -3399,25 +3402,25 @@ let
         )
       fi
       ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
-        ${guestApps.bashInteractive}/bin/bash -c '
-          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 &
-          env_pid=$!
-          a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
-            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
-          a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
-          a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 &
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 &
-          wait "$env_pid" 2>/dev/null || true
-          if [ -n "$a11y_addr" ]; then
-            ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
-          fi
-          wait 2>/dev/null || true
-        ' -- "''${set_env_args[@]}" || true
+        ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
+        "''${set_env_args[@]}" TZ >/dev/null 2>&1 || true
+
+      (
+        trap - EXIT INT TERM
+        ${gnomeRunner}/bin/wc-hl-gnome-runner "$session" \
+          ${guestApps.bashInteractive}/bin/bash -c '
+            a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
+              /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
+            a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
+            a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
+            ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
+              /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+              string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+            if [ -n "$a11y_addr" ]; then
+              ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
+            fi
+          ' >/dev/null 2>&1 || true
+      ) &
 
       if [[ "$kms_mode" == "1" ]]; then
         echo "Starting GNOME 50.4 session (native Virtual KMS + systemd-logind seat0)..." >&2
@@ -3431,7 +3434,7 @@ let
       if [[ "''${HL_GNOME_HEADLESS:-0}" != "1" ]]; then
         (
           trap - EXIT INT TERM
-          for _ in $(seq 1 200); do [[ -S "$gnome_runtime/wayland-0" ]] && break; sleep 0.1; done
+          for _ in $(seq 1 1000); do [[ -S "$gnome_runtime/wayland-0" ]] && break; sleep 0.02; done
           if [[ -S "$gnome_runtime/wayland-0" ]]; then
             # Ensure WAYLAND_DISPLAY and DBUS_SESSION_BUS_ADDRESS are imported
             # into both systemd --user and dbus-daemon activation environments

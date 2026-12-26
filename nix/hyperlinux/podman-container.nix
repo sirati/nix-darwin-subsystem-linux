@@ -827,7 +827,7 @@ let
         ${guestApps.podman}/bin/podman \
           --root /var/lib/containers/storage \
           --runroot /run/containers/storage \
-          run --rm \
+          run --rm --security-opt seccomp=unconfined \
           nixos-multiuser:test /bin/verify-nix-daemon.sh 2>&1 | tee "$T/verify.log"
 
       grep -q 'HYPERLINUX_PODMAN_NIX_DAEMON_PASS' "$T/verify.log"

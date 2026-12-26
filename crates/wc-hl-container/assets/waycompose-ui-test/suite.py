@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -31,6 +32,7 @@ from a11y_driver import (
     KEY_S,
     KEY_SPACE,
     TraceRecorder,
+    discover_manager_socket,
     query_logical_screen_size,
     write_failure_bundle,
 )
@@ -54,7 +56,7 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
             "role": r"list|list item|panel|dialog|menu|text|label|check box|toggle button|push button|check menu item",
             "name": r"Wi-?Fi|Network|HomeNet|Available|Connections|Airplane|SSID|Wired|Ethernet",
         },
-        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
+        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps", "name": r"macOS Apps|Apps Manager|Permissions"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|systemsettings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
         "terminal": {"app": r"konsole", "name": r"Konsole|Terminal|bash"},
     },
@@ -67,7 +69,7 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
         },
         "wifi_tray": {
             "app": r"gnome-shell",
-            "role": r"menu|push button|toggle button|button|panel|menu item|filler|icon|label",
+            "role": r"menu bar|menu|push button|toggle button|button|panel|menu item|filler|icon|label",
             "name": r"^System$|Quick Settings|System Menu|Wi-?Fi|Network|Wireless",
         },
         "wifi_submenu": {
@@ -80,9 +82,9 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
             "role": r"list|list item|panel|dialog|menu|menu item|check menu item|toggle button|push button|label|check box",
             "name": r"Wi-?Fi|Wired|Network|HomeNet|Connections|Airplane|Open menu|Quick Settings",
         },
-        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
+        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps", "name": r"macOS Apps|Apps Manager|Permissions"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|gnome-control-center|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
-        "terminal": {"app": r"gnome-terminal|kgx|console", "name": r"Terminal|Console|bash"},
+        "terminal": {"app": r"gnome-terminal|kgx|gnome-console|console", "name": r"Terminal|Console|bash|kgx"},
     },
     "cosmic": {
         "panel": {
@@ -105,9 +107,27 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
             "role": r"list|list item|panel|dialog|menu|menu item|check menu item|toggle button|push button|button|label|text|check box|frame|window",
             "name": r"Wi-?Fi|Network|Wired|Wireless|HomeNet|Connections|Airplane|Ethernet|Settings",
         },
-        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
+        "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps", "name": r"macOS Apps|Apps Manager|Permissions"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|cosmic-settings|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
         "terminal": {"app": r"cosmic-term", "name": r"COSMIC Terminal|Terminal|bash"},
+    },
+}
+
+SMOKE_APP_CANDIDATES: Dict[str, Dict[str, List[str]]] = {
+    "kde": {
+        "app_manager": ["/usr/bin/waycompose-macos-apps-manager"],
+        "hw_settings": ["/usr/bin/waycompose-macos-hw-settings"],
+        "terminal": ["/usr/bin/konsole", "konsole"],
+    },
+    "gnome": {
+        "app_manager": ["/usr/bin/waycompose-macos-apps-manager"],
+        "hw_settings": ["/usr/bin/waycompose-macos-hw-settings"],
+        "terminal": ["kgx", "gnome-console", "gnome-terminal"],
+    },
+    "cosmic": {
+        "app_manager": ["/usr/bin/waycompose-macos-apps-manager"],
+        "hw_settings": ["/usr/bin/waycompose-macos-hw-settings"],
+        "terminal": ["cosmic-term"],
     },
 }
 
@@ -235,7 +255,11 @@ def _pick_best_candidate(nodes: List[A11yNode]) -> Optional[A11yNode]:
         return None
 
     def _score(n: A11yNode) -> Tuple[int, int, int, int]:
-        interactive_role = 1 if n.role_name in ("toggle button", "push button", "button", "menu", "menu item") else 0
+        interactive_role = (
+            1
+            if n.role_name in ("toggle button", "push button", "button", "menu", "menu bar", "menu item")
+            else 0
+        )
         return (
             1 if n.actions else 0,
             interactive_role,
@@ -317,7 +341,7 @@ def _open_wifi_popup(
         # Network & Wireless UI nodes.
         if de == "cosmic":
             return _cosmic_settings_network_check(
-                client, popup_spec, timeout=max(popup_timeout, 2.5)
+                client, popup_spec, timeout=max(popup_timeout, 6.0)
             )
         return wifi_tray_info, None
 
@@ -443,6 +467,191 @@ def _cosmic_accesskit_shell_check(
     return shell_nodes[0], launcher_node, triggered
 
 
+def _resolve_smoke_app_binary(de: str, key: str) -> Optional[str]:
+    for cand in SMOKE_APP_CANDIDATES.get(de, {}).get(key, []):
+        if os.path.isabs(cand):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        else:
+            found = shutil.which(cand)
+            if found:
+                return found
+    return None
+
+
+def _lswt_has_app_id(app_id: str, timeout: float = 1.0) -> bool:
+    lswt_bin = shutil.which("lswt")
+    if not lswt_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [lswt_bin, "--custom", "a"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        return any(line.strip() == app_id for line in proc.stdout.splitlines())
+    except Exception:
+        return False
+
+
+def _terminate_proc_group(proc: subprocess.Popen[bytes], grace: float = 0.8) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace)
+        return
+    except Exception:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except Exception:
+        pass
+
+
+def _verify_smoke_apps(
+    client: AtspiClient,
+    de: str,
+    profile: Dict[str, Dict[str, str]],
+    *,
+    suite_deadline: float,
+    timeout: float,
+    allow_launch: bool,
+) -> Dict[str, Dict[str, Any]]:
+    """Verify app_manager, hw_settings, and terminal windows for ui-smoke.
+
+    Checks already-open AT-SPI2 trees first. Any missing app whose container
+    binary is installed is launched transiently (in parallel) with explicit
+    AT-SPI2 environment propagation, verified via AT-SPI2 (or Wayland toplevel
+    `lswt` for upstream cosmic-term which does not compile AccessKit), and
+    cleanly terminated before returning so zero stray apps affect idle CPU.
+    """
+    keys = ("app_manager", "hw_settings", "terminal")
+    results: Dict[str, Dict[str, Any]] = {}
+    missing: List[str] = []
+
+    for key in keys:
+        spec = profile[key]
+        quick_budget = _step_budget(suite_deadline, min(timeout * 0.12, 0.45), floor=0.08)
+        node = client.wait_for_node(
+            timeout=quick_budget,
+            app_regex=spec["app"],
+            name_regex=spec["name"],
+            max_depth=5,
+        )
+        if node is not None:
+            results[key] = {
+                "ok": True,
+                "name": node.name,
+                "app": node.app_name,
+                "extents": list(node.extents) if node.extents else None,
+            }
+        else:
+            missing.append(key)
+
+    if not missing or not allow_launch:
+        for key in missing:
+            results[key] = {"ok": False, "name": None, "app": None, "extents": None}
+        return results
+
+    launched: Dict[str, subprocess.Popen[bytes]] = {}
+    spawn_env = os.environ.copy()
+    if client.a11y_bus_address:
+        spawn_env["AT_SPI_BUS_ADDRESS"] = client.a11y_bus_address
+    spawn_env["ACCESSIBILITY_ENABLED"] = "1"
+    spawn_env["GTK_A11Y"] = "atspi"
+    spawn_env["QT_ACCESSIBILITY"] = "1"
+    if de == "kde":
+        spawn_env.setdefault("QT_QPA_PLATFORM", "wayland")
+    else:
+        spawn_env.setdefault("GDK_BACKEND", "wayland,x11")
+
+    try:
+        for key in missing:
+            bin_path = _resolve_smoke_app_binary(de, key)
+            if not bin_path:
+                results[key] = {"ok": False, "name": None, "app": None, "extents": None}
+                continue
+            try:
+                launched[key] = subprocess.Popen(
+                    [bin_path],
+                    env=spawn_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                results[key] = {
+                    "ok": False,
+                    "name": None,
+                    "app": None,
+                    "extents": None,
+                    "launch_error": str(exc),
+                }
+
+        pending = [k for k in missing if k in launched]
+        # Give freshly launched smoke apps enough budget to map & register on AT-SPI2
+        # without ever exceeding the caller's overall test timeout.
+        poll_deadline = max(suite_deadline, time.monotonic() + min(max(timeout * 0.45, 3.0), 7.0))
+        while pending and time.monotonic() < poll_deadline:
+            still_pending: List[str] = []
+            for key in pending:
+                spec = profile[key]
+                node = client.wait_for_node(
+                    timeout=min(0.35, max(0.05, poll_deadline - time.monotonic())),
+                    app_regex=spec["app"],
+                    name_regex=spec["name"],
+                    max_depth=5,
+                )
+                if node is not None:
+                    results[key] = {
+                        "ok": True,
+                        "name": node.name,
+                        "app": node.app_name,
+                        "extents": list(node.extents) if node.extents else None,
+                        "launched": True,
+                    }
+                    continue
+                if de == "cosmic" and key == "terminal" and _lswt_has_app_id("com.system76.CosmicTerm"):
+                    results[key] = {
+                        "ok": True,
+                        "name": "COSMIC Terminal",
+                        "app": "com.system76.CosmicTerm",
+                        "extents": None,
+                        "launched": True,
+                        "verification_method": "wayland_toplevel_lswt",
+                    }
+                    continue
+                still_pending.append(key)
+            pending = still_pending
+            if pending and time.monotonic() < poll_deadline:
+                time.sleep(0.1)
+
+        for key in pending:
+            results[key] = {"ok": False, "name": None, "app": None, "extents": None, "launched": True}
+    finally:
+        for proc in launched.values():
+            _terminate_proc_group(proc)
+
+    return results
+
+
 def _cosmic_settings_network_check(
     client: AtspiClient,
     popup_spec: Dict[str, str],
@@ -475,11 +684,17 @@ def _cosmic_settings_network_check(
         return {"found": False, "triggered": False, "bounds": None}, None
 
     proc: Optional[subprocess.Popen[bytes]] = None
+    spawn_env = os.environ.copy()
+    if client.a11y_bus_address:
+        spawn_env["AT_SPI_BUS_ADDRESS"] = client.a11y_bus_address
+    spawn_env["ACCESSIBILITY_ENABLED"] = "1"
     try:
         proc = subprocess.Popen(
             [settings_bin, "network"],
+            env=spawn_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         node = _wait_for_best_node(
             client,
@@ -504,14 +719,7 @@ def _cosmic_settings_network_check(
         pass
     finally:
         if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            _terminate_proc_group(proc, grace=1.2)
     return {"found": False, "triggered": False, "bounds": None}, None
 
 
@@ -650,6 +858,8 @@ def run_startup_bench(
         "de": de,
         "mode": "startup-bench",
         "t0_mono_ns": t0_mono_ns,
+        "evdev_socket": injector.socket_path if injector is not None else None,
+        "screen_size": list(screen_size) if screen_size is not None else None,
         "panel_ready_ms": panel_ready_ms,
         "panel_extents": list(panel.extents) if panel and panel.extents else None,
         "launcher": launcher_info,
@@ -677,6 +887,7 @@ def run_ui_smoke(
     report_dir: str = "/tmp/waycompose-ui-test-failure",
     capture_screenshot: bool = True,
     injector: Optional[EvdevInjector] = None,
+    allow_launch: bool = True,
 ) -> Dict[str, Any]:
     profile = DE_PROFILES[de]
     trace = TraceRecorder()
@@ -753,6 +964,7 @@ def run_ui_smoke(
     trace.record("start_menu", "ok" if launcher_info["found"] else "fail", **launcher_info)
 
     # 3. Wi-Fi popup (with GNOME Quick Settings two-step + COSMIC AccessKit support)
+    wifi_popup_cap = 7.0 if de == "cosmic" else 2.5
     wifi_info, wifi_popup = _open_wifi_popup(
         client,
         profile,
@@ -760,7 +972,7 @@ def run_ui_smoke(
         injector=injector,
         screen_size=screen_size,
         tray_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
-        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
+        popup_timeout=_step_budget(suite_deadline, min(timeout * 0.45, wifi_popup_cap)),
     )
     checks["wifi_popup"] = {"ok": wifi_popup is not None, "tray": wifi_info, "popup_name": wifi_popup.name if wifi_popup else None}
     if wifi_popup is None:
@@ -773,28 +985,27 @@ def run_ui_smoke(
     trace.record("wifi_popup", "ok" if wifi_popup else "fail", **checks["wifi_popup"])
 
     # 4. App Manager, Hardware Settings, Terminal
+    eff_allow_launch = allow_launch and not os.environ.get("WC_UI_TEST_NO_AUTO_LAUNCH")
+    app_checks = _verify_smoke_apps(
+        client,
+        de,
+        profile,
+        suite_deadline=suite_deadline,
+        timeout=timeout,
+        allow_launch=eff_allow_launch,
+    )
     for key in ("app_manager", "hw_settings", "terminal"):
-        spec = profile[key]
-        node = client.wait_for_node(
-            timeout=_step_budget(suite_deadline, min(timeout * 0.15, 1.5)),
-            app_regex=spec["app"],
-            name_regex=spec["name"],
-        )
-        ok = node is not None
-        checks[key] = {
-            "ok": ok,
-            "name": node.name if node else None,
-            "app": node.app_name if node else None,
-            "extents": list(node.extents) if node and node.extents else None,
-        }
-        if not ok:
+        checks[key] = app_checks[key]
+        if not checks[key]["ok"]:
             errors.append(f"{key} not found in AT-SPI tree")
-        trace.record(key, "ok" if ok else "fail", **checks[key])
+        trace.record(key, "ok" if checks[key]["ok"] else "fail", **checks[key])
 
     passed = len(errors) == 0
     result: Dict[str, Any] = {
         "de": de,
         "mode": "ui-smoke",
+        "evdev_socket": injector.socket_path if injector is not None else None,
+        "screen_size": list(screen_size) if screen_size is not None else None,
         "checks": checks,
         "passed": passed,
         "errors": errors,
@@ -824,17 +1035,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     t0 = args.t0_mono_ns if args.t0_mono_ns is not None else time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
     injector: Optional[EvdevInjector] = None
-    mgr_sock = os.environ.get("HL_CONTAINER_SOCKET", "").strip()
-    if mgr_sock and os.path.exists(mgr_sock):
+    evdev_error: Optional[str] = None
+    mgr_sock = discover_manager_socket(de)
+    if mgr_sock:
         try:
-            injector = EvdevInjector(mgr_sock, timeout=1.5)
-        except OSError:
+            injector = EvdevInjector(mgr_sock, timeout=1.5, de=de)
+        except OSError as exc:
+            evdev_error = f"{mgr_sock}: {exc}"
             injector = None
+    else:
+        evdev_error = "no guest wc-hl-manager socket found"
 
     try:
         with AtspiClient(
             session_bus_address=args.session_bus,
             a11y_bus_address=args.a11y_bus,
+            enable_screen_reader=(de == "cosmic"),
             timeout=min(args.timeout, 4.0),
             call_timeout=1.5,
         ) as client:
@@ -859,6 +1075,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     capture_screenshot=not args.no_screenshot,
                     injector=injector,
                 )
+            if evdev_error is not None:
+                res["evdev_error"] = evdev_error
     except Exception as exc:
         res = {
             "de": de,

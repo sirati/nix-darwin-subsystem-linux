@@ -1950,7 +1950,6 @@ let
     DefaultEnvironment="QT_WAYLAND_RECONNECT=1"
     DefaultEnvironment="QT_QPA_PLATFORMTHEME=kde"
     DefaultEnvironment="QT_ACCESSIBILITY=1"
-    DefaultEnvironment="QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"
     DefaultEnvironment="ACCESSIBILITY_ENABLED=1"
     DefaultEnvironment="GTK_A11Y=atspi"
     DefaultEnvironment="SV_DRM_NODE=/dev/dri/renderD128"
@@ -2030,6 +2029,7 @@ let
     Requires=dbus.socket
     After=dbus.socket dbus.service
     Before=pipewire.service graphical-session-pre.target plasma-kwin_wayland.service
+    ConditionEnvironment=!WC_LAUNCHER_ENV_SYNCED=1
 
     [Service]
     Type=oneshot
@@ -2906,6 +2906,8 @@ let
       # Enable the unmodified-KWin waycompose-window-bridge JS script in kwinrc.
       if [[ ! -f "$HOME/.config/kwinrc" ]]; then
         printf '[Plugins]\nwaycompose-window-bridgeEnabled=true\n' > "$HOME/.config/kwinrc"
+      elif grep -qx 'waycompose-window-bridgeEnabled=true' "$HOME/.config/kwinrc" 2>/dev/null; then
+        :
       elif grep -q '^waycompose-window-bridgeEnabled=' "$HOME/.config/kwinrc" 2>/dev/null; then
         kwinrc_tmp="$HOME/.config/.kwinrc.$$"
         sed 's/^waycompose-window-bridgeEnabled=.*/waycompose-window-bridgeEnabled=true/' \
@@ -3041,10 +3043,10 @@ let
       trap cleanup EXIT
       trap 'exit 130' INT
       trap 'exit 143' TERM
-      for _ in $(seq 1 250); do
+      for _ in $(seq 1 500); do
         [[ -S "$mgr_sock" ]] && break
         kill -0 "$mgr_pid" 2>/dev/null || break
-        sleep 0.01
+        sleep 0.005
       done
       [[ -S "$mgr_sock" ]] || {
         echo "darwin-subsystem-linux-desktop: manager socket unavailable, see $kde_root/hl-manager.log" >&2
@@ -3231,28 +3233,15 @@ let
 
       # In native DRM/KMS mode, bring up the lightweight org.freedesktop.systemd1
       # responder (with integrated async login1 CreateSession), real systemd-logind,
-      # AND unmodified systemd --user IN PARALLEL so systemd --user's ~570ms boot
-      # overlaps with system-dbus / logind / seat0 session registration.
-      if [[ -n "$session_svc_pid" ]]; then
-        wait "$session_svc_pid" || true
-        session_svc_pid=
-        if [[ -d "$session/pulse" ]]; then
-          export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
-          export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
-        fi
-        if [[ -S "$session/pipewire-0" ]]; then
-          printf '1\n' > "$kde_runtime/.wc-host-pipewire"
-          export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
-          export PIPEWIRE_REMOTE="pipewire-0"
-        fi
-      fi
-
+      # AND unmodified systemd --user IN PARALLEL so systemd --user, system-dbus,
+      # logind seat0 registration, AND host session services all overlap.
       # Host `hl` and its forked host children read HL_CONTAINER_SOCKET from the
       # host environment to connect to wc-hl-manager, so keep `$mgr_sock` on the
       # host side and pass the bind-mounted guest path inside the container via
       # guest `env` when launching systemd --user and startplasma-wayland.
       guest_mgr_sock="/run/user/$uid/wc-hl-desktop.mgr.sock"
       systemd_env_args=(
+        "WC_LAUNCHER_ENV_SYNCED=1"
         "HL_CONTAINER_SOCKET=$guest_mgr_sock"
         "WC_SESSION_ID=$wc_session_id"
         "WC_RFKILL_STATE_FILE=/run/waycompose-rfkill.json"
@@ -3345,25 +3334,48 @@ let
         echo "darwin-subsystem-linux-desktop: systemd --user did not open session D-Bus at $kde_runtime/bus" >&2
         exit 1
       }
+      if [[ -n "$session_svc_pid" ]]; then
+        wait "$session_svc_pid" || true
+        session_svc_pid=
+        if [[ -d "$session/pulse" ]]; then
+          export PULSE_SERVER="unix:/run/user/$uid/pulse/native"
+          export PULSE_COOKIE="/run/user/$uid/pulse/cookie"
+          systemd_env_args+=(
+            "PULSE_SERVER=unix:/run/user/$uid/pulse/native"
+            "PULSE_COOKIE=/run/user/$uid/pulse/cookie"
+          )
+        fi
+        if [[ -S "$session/pipewire-0" ]]; then
+          printf '1\n' > "$kde_runtime/.wc-host-pipewire"
+          export PIPEWIRE_RUNTIME_DIR="/run/user/$uid"
+          export PIPEWIRE_REMOTE="pipewire-0"
+          systemd_env_args+=(
+            "PIPEWIRE_RUNTIME_DIR=/run/user/$uid"
+            "PIPEWIRE_REMOTE=pipewire-0"
+          )
+        fi
+      fi
       if [[ "$kwin_backend" == "drm" ]]; then
         if [[ -s "$kde_root/run/waycompose-session-id" ]]; then
           export XDG_SESSION_ID="$(tr -d '\r\n' < "$kde_root/run/waycompose-session-id")"
           export XDG_SEAT=seat0
           export XDG_VTNR=0
-          cat > "$kde_runtime/systemd/user/plasma-kwin_wayland.service.d/05-waycompose-session.conf" <<EOF
-      [Service]
-      Environment=XDG_SESSION_ID=$XDG_SESSION_ID
-      Environment=XDG_SEAT=seat0
-      Environment=XDG_VTNR=0
-      EOF
+          systemd_env_args+=(
+            "XDG_SESSION_ID=$XDG_SESSION_ID"
+            "XDG_SEAT=seat0"
+            "XDG_VTNR=0"
+          )
         else
           echo "darwin-subsystem-linux-desktop: warning: logind session registration failed, see $kde_root/hl-systemd1.log and $kde_root/hl-logind.log" >&2
         fi
       fi
 
-      # Propagate session audio, container socket, desktop identity, KMS seat,
-      # and AT-SPI2 bus into systemd --user and D-Bus activation environments
-      # with minimal sequential forks.
+      # Propagate session audio, container socket, desktop identity, and KMS seat
+      # into systemd --user and D-Bus activation environments in ONE fast call.
+      # Do NOT force QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 or ScreenReaderEnabled=true
+      # at boot: Qt6 QAtSpiDBusConnection watches org.a11y.Status.IsEnabled on the
+      # session bus dynamically and attaches cleanly on demand without triggering
+      # boot-time QtQuick a11y storms or kaccess screen-reader loops in plasmashell.
       set_env_args=(
         "''${systemd_env_args[@]}"
         "XDG_CURRENT_DESKTOP=KDE"
@@ -3374,7 +3386,6 @@ let
         "KDE_SESSION_VERSION=6"
         "KDE_SESSION_UID=$uid"
         "QT_ACCESSIBILITY=1"
-        "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"
         "ACCESSIBILITY_ENABLED=1"
         "GTK_A11Y=atspi"
       )
@@ -3386,25 +3397,8 @@ let
         )
       fi
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
-        ${guestApps.bashInteractive}/bin/bash -c '
-          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 &
-          env_pid=$!
-          a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
-            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null || true)"
-          a11y_addr="''${a11y_addr#"''${a11y_addr%%[![:space:]]*}"}"
-          a11y_addr="''${a11y_addr%"''${a11y_addr##*[![:space:]]}"}"
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 &
-          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --type=method_call \
-            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
-            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 &
-          wait "$env_pid" 2>/dev/null || true
-          if [ -n "$a11y_addr" ]; then
-            ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
-          fi
-          wait 2>/dev/null || true
-        ' -- "''${set_env_args[@]}" || true
+        ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd \
+        "''${set_env_args[@]}" TZ >/dev/null 2>&1 || true
 
       # Background macOS window proxy bridge attaches once KWin exposes wayland-0,
       # and connects to KDE's isolated container session D-Bus for KWin's
