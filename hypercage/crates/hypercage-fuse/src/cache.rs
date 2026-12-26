@@ -364,12 +364,12 @@ impl FuseCache {
         }
         let mut inner = self.inner.write().unwrap();
         let epoch = inner.epoch;
-        let gen = inner.attrs.get(&ino).map(|c| c.generation).unwrap_or(0);
+        let generation = inner.attrs.get(&ino).map(|c| c.generation).unwrap_or(0);
         inner.attrs.insert(
             ino,
             CachedAttr {
                 attr,
-                generation: gen,
+                generation,
                 expires_at: Instant::now() + ttl,
                 epoch,
             },
