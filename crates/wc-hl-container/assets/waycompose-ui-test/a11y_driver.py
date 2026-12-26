@@ -1586,6 +1586,21 @@ class AtspiClient:
                             diag[k.lower()] = v.strip()
             except OSError:
                 pass
+            try:
+                with open(f"/proc/{peer_pid}/stat", "r", encoding="utf-8") as fp:
+                    raw_stat = fp.read().strip()
+                rparen = raw_stat.rfind(")")
+                if rparen != -1:
+                    fields = raw_stat[rparen + 2 :].split()
+                    if len(fields) >= 15:
+                        diag["stat_ticks"] = {
+                            "utime": int(fields[11]),
+                            "stime": int(fields[12]),
+                            "cutime": int(fields[13]),
+                            "cstime": int(fields[14]),
+                        }
+            except (OSError, ValueError):
+                pass
         if peer_comm and "plasmashell" in peer_comm and self.session_conn is not None:
             for label, svc, path, iface, member, sig, args in (
                 ("session_plasmashell_ping", "org.kde.plasmashell", "/PlasmaShell", "org.freedesktop.DBus.Peer", "Ping", "", ()),
@@ -1598,15 +1613,48 @@ class AtspiClient:
                     "s",
                     ("org.kde.PlasmaShell",),
                 ),
+                (
+                    "ksplash_owned",
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "NameHasOwner",
+                    "s",
+                    ("org.kde.KSplash",),
+                ),
+                (
+                    "notifications_owned",
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "NameHasOwner",
+                    "s",
+                    ("org.freedesktop.Notifications",),
+                ),
             ):
                 t = self._eff_timeout(deadline, cap=0.35)
                 if t is None:
                     break
                 try:
-                    self.session_conn.call(svc, path, iface, member, sig, args, timeout=t)
-                    diag[label] = "ok"
+                    res = self.session_conn.call(svc, path, iface, member, sig, args, timeout=t)
+                    if label.endswith("_owned"):
+                        diag[label] = bool(res[0]) if res else False
+                    else:
+                        diag[label] = "ok"
                 except Exception as exc:
                     diag[label] = f"{type(exc).__name__}({exc})"
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+            if runtime_dir:
+                log_path = os.path.join(runtime_dir, "hl-plasmashell.log")
+                try:
+                    if os.path.isfile(log_path):
+                        with open(log_path, "r", encoding="utf-8", errors="replace") as fp:
+                            lines = [ln.rstrip("\n") for ln in fp if ln.strip()]
+                        if lines:
+                            tail = "\n".join(lines[-12:])
+                            diag["plasmashell_log_tail"] = tail[-2048:]
+                except OSError:
+                    pass
         return diag
 
     def summarize_registered_apps(

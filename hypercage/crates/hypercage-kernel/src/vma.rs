@@ -2142,6 +2142,23 @@ impl SharedMemoryManager {
             .handle_wx_page_fault(mem, cr2, error_code)
     }
 
+    /// Snapshot `(brk_start, brk_current, mmap_top, Vec<(start, len, perms, wipe_on_fork)>)`
+    /// for cross-process Darwin `posix_spawn("--fork-child")` RAM reconstruction.
+    pub fn snapshot_vmas(&self) -> (u64, u64, u64, Vec<(u64, u64, PagePerms, bool)>) {
+        let g = self.inner.lock().unwrap();
+        let vmas = g
+            .vmas
+            .iter()
+            .map(|(&s, r)| (s, r.len, r.perms, r.wipe_on_fork))
+            .collect();
+        (g.brk_start, g.brk_current, g.mmap_top_limit, vmas)
+    }
+
+    /// Restore `brk_current` inside a freshly bootstrapped fork child.
+    pub fn set_brk_current(&self, brk_current: u64) {
+        self.inner.lock().unwrap().brk_current = brk_current;
+    }
+
     /// Hold the VMA table lock across host `fork()` so no peer vCPU thread leaves it locked in the child.
     pub fn with_locked<R>(&self, f: impl FnOnce() -> R) -> R {
         let _guard = self.inner.lock().unwrap();

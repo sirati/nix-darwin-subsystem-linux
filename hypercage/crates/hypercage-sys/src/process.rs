@@ -185,6 +185,7 @@ extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
     fn clock_gettime(clk_id: i32, tp: *mut RawTimespec) -> i32;
     fn fork() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     fn write(fd: i32, buf: *const u8, count: usize) -> isize;
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
@@ -223,6 +224,49 @@ extern "C" {
     fn __error() -> *mut i32;
 }
 
+#[cfg(target_os = "macos")]
+fn darwin_errno_to_linux(e: i32) -> i32 {
+    match e {
+        11 => 35,  // Darwin EDEADLK -> Linux EDEADLK
+        35 => 11,  // Darwin EAGAIN/EWOULDBLOCK -> Linux EAGAIN
+        36 => 115, // EINPROGRESS
+        37 => 114, // EALREADY
+        38 => 88,  // ENOTSOCK
+        39 => 89,  // EDESTADDRREQ
+        40 => 90,  // EMSGSIZE
+        41 => 91,  // EPROTOTYPE
+        42 => 92,  // ENOPROTOOPT
+        43 => 93,  // EPROTONOSUPPORT
+        44 => 94,  // ESOCKTNOSUPPORT
+        45 | 102 => 95, // ENOTSUP / EOPNOTSUPP
+        46 => 96,  // EPFNOSUPPORT
+        47 => 97,  // EAFNOSUPPORT
+        48 => 98,  // EADDRINUSE
+        49 => 99,  // EADDRNOTAVAIL
+        50 => 100, // ENETDOWN
+        51 => 101, // ENETUNREACH
+        52 => 102, // ENETRESET
+        53 => 103, // ECONNABORTED
+        54 => 104, // ECONNRESET
+        55 => 105, // ENOBUFS
+        56 => 106, // EISCONN
+        57 => 107, // ENOTCONN
+        58 => 108, // ESHUTDOWN
+        60 => 110, // ETIMEDOUT
+        61 => 111, // ECONNREFUSED
+        62 => 40,  // ELOOP
+        63 => 36,  // ENAMETOOLONG
+        64 => 112, // EHOSTDOWN
+        65 => 113, // EHOSTUNREACH
+        66 => 39,  // ENOTEMPTY
+        78 => 38,  // ENOSYS
+        84 => 75,  // EOVERFLOW
+        89 => 125, // ECANCELED
+        93 => 61,  // ENOATTR -> ENODATA
+        other => other,
+    }
+}
+
 fn last_errno() -> i32 {
     #[cfg(target_os = "linux")]
     {
@@ -232,8 +276,85 @@ fn last_errno() -> i32 {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: `__error` returns a valid thread-local errno pointer on macOS.
-        unsafe { *__error() }
+        let raw = unsafe { *__error() };
+        darwin_errno_to_linux(raw)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn linux_sig_to_native(sig: i32) -> i32 {
+    match sig {
+        7 => 10,  // SIGBUS
+        10 => 30, // SIGUSR1
+        12 => 31, // SIGUSR2
+        17 => 20, // SIGCHLD
+        18 => 19, // SIGCONT
+        19 => 17, // SIGSTOP
+        20 => 18, // SIGTSTP
+        23 => 16, // SIGURG
+        29 => 23, // SIGIO
+        31 => 12, // SIGSYS
+        other => other,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_sig_to_linux(sig: i32) -> i32 {
+    match sig {
+        10 => 7,  // SIGBUS
+        12 => 31, // SIGSYS
+        16 => 23, // SIGURG
+        17 => 19, // SIGSTOP
+        18 => 20, // SIGTSTP
+        19 => 18, // SIGCONT
+        20 => 17, // SIGCHLD
+        23 => 29, // SIGIO
+        30 => 10, // SIGUSR1
+        31 => 12, // SIGUSR2
+        other => other,
+    }
+}
+
+/// Deliver a Linux signal number to a host child process (`kill(2)`), translating
+/// Linux signal numbers to native macOS signal numbers on Darwin.
+pub fn kill_host_process(host_pid: i32, linux_sig: i32) -> Result<(), i32> {
+    if host_pid <= 0 || linux_sig < 0 || linux_sig > 64 {
+        return Err(EINVAL);
+    }
+    #[cfg(target_os = "linux")]
+    let native_sig = linux_sig;
+    #[cfg(target_os = "macos")]
+    let native_sig = linux_sig_to_native(linux_sig);
+    // SAFETY: `host_pid > 0` and `native_sig` is a valid POSIX signal number (or 0 probe).
+    let rc = unsafe { kill(host_pid, native_sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(last_errno())
+    }
+}
+
+/// Non-blocking `waitpid(host_pid, &status, WNOHANG)` returning a Linux-normalized
+/// `wstatus` if the child exited or was terminated by a signal.
+pub fn waitpid_status_nonblocking(host_pid: i32) -> Option<i32> {
+    if host_pid <= 0 {
+        return None;
+    }
+    let mut wstatus = 0i32;
+    // SAFETY: `wstatus` is a valid writable `i32` passed to `waitpid` with `WNOHANG`.
+    let rc = unsafe { waitpid(host_pid, &mut wstatus as *mut i32, WNOHANG) };
+    if rc <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let sig = wstatus & 0x7F;
+        if sig != 0 && sig != 0x7F {
+            let lsig = native_sig_to_linux(sig);
+            return Some((wstatus & !0x7F) | (lsig & 0x7F));
+        }
+    }
+    Some(wstatus)
 }
 
 fn create_pipe_owned(nonblocking: bool) -> Result<(OwnedFd, OwnedFd), i32> {
@@ -705,7 +826,29 @@ pub fn create_memfd(name: &str) -> Option<std::fs::File> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = name;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let clean: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        let tag = if clean.is_empty() { "memfd" } else { &clean };
+        let dir = std::env::temp_dir();
+        for _ in 0..32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".hc_{tag}_{pid}_{seq}"));
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                let _ = std::fs::remove_file(&path);
+                return Some(file);
+            }
+        }
         None
     }
 }
@@ -756,16 +899,25 @@ pub fn fcntl_lock_raw(
 ) -> Result<Option<RawPosixFlock>, i32> {
     let fd = file.as_raw_fd();
     #[cfg(target_os = "linux")]
-    let native_cmd = cmd as i32;
+    let (native_cmd, native_ltype) = (cmd as i32, req.l_type);
     #[cfg(target_os = "macos")]
-    let native_cmd = match cmd {
-        5 => 7,  // Linux F_GETLK (5) -> macOS F_GETLK (7)
-        6 => 8,  // Linux F_SETLK (6) -> macOS F_SETLK (8)
-        7 => 9,  // Linux F_SETLKW (7) -> macOS F_SETLKW (9)
-        _ => return Err(EINVAL),
+    let (native_cmd, native_ltype) = {
+        let nc = match cmd {
+            5 | 36 => 7, // Linux F_GETLK (5) / F_OFD_GETLK (36) -> macOS F_GETLK (7)
+            6 | 37 => 8, // Linux F_SETLK (6) / F_OFD_SETLK (37) -> macOS F_SETLK (8)
+            7 | 38 => 9, // Linux F_SETLKW (7) / F_OFD_SETLKW (38) -> macOS F_SETLKW (9)
+            _ => return Err(EINVAL),
+        };
+        let nl = match req.l_type {
+            0 => 1, // Linux F_RDLCK (0) -> macOS F_RDLCK (1)
+            1 => 3, // Linux F_WRLCK (1) -> macOS F_WRLCK (3)
+            2 => 2, // Linux F_UNLCK (2) -> macOS F_UNLCK (2)
+            _ => return Err(EINVAL),
+        };
+        (nc, nl)
     };
     let mut raw = NativeFlock {
-        l_type: req.l_type,
+        l_type: native_ltype,
         l_whence: req.l_whence,
         l_start: req.l_start,
         l_len: req.l_len,
@@ -776,8 +928,24 @@ pub fn fcntl_lock_raw(
         let rc = unsafe { fcntl(fd, native_cmd, &mut raw as *mut NativeFlock) };
         if rc == 0 {
             return if is_get {
+                #[cfg(target_os = "linux")]
+                let out_ltype = raw.l_type;
+                #[cfg(target_os = "macos")]
+                let out_ltype = match raw.l_type {
+                    1 => 0, // macOS F_RDLCK (1) -> Linux F_RDLCK (0)
+                    3 => 1, // macOS F_WRLCK (3) -> Linux F_WRLCK (1)
+                    2 => 2, // macOS F_UNLCK (2) -> Linux F_UNLCK (2)
+                    other => other,
+                };
+                if out_ltype == 2 {
+                    // POSIX/Linux F_GETLK: when unlocked, leave all fields unchanged except l_type = F_UNLCK.
+                    return Ok(Some(RawPosixFlock {
+                        l_type: 2,
+                        ..req
+                    }));
+                }
                 Ok(Some(RawPosixFlock {
-                    l_type: raw.l_type,
+                    l_type: out_ltype,
                     l_whence: raw.l_whence,
                     l_start: raw.l_start,
                     l_len: raw.l_len,

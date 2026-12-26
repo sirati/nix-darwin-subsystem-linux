@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use hypercage_abi::errno::{self, EAGAIN, EDEADLK, EFAULT, EINTR, EINVAL, EPERM, ESRCH, ETIMEDOUT};
+use hypercage_abi::hypervisor::Aarch64Regs;
 use hypercage_abi::memory::{GuestMemory, SharedGuestMemory};
 use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo, LinuxUcontextX86_64};
 use hypercage_abi::syscall::{
@@ -554,9 +555,14 @@ pub struct PendingSignal {
 /// Disposition when delivering a pending signal at a Ring-3 return boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalDelivery {
-    /// Deliver to a Ring-3 user handler with updated `GuestRegs` and updated `sigmask`.
+    /// Deliver to a Ring-3 x86_64 user handler with updated `GuestRegs` and `sigmask`.
     InvokeHandler {
         handler_regs: GuestRegs,
+        new_sigmask: u64,
+    },
+    /// Deliver to an EL0 AArch64 user handler with updated `Aarch64Regs` and `sigmask`.
+    InvokeAarch64Handler {
+        handler_regs: Aarch64Regs,
         new_sigmask: u64,
     },
     /// Default fatal signal action: terminate process with `128 + signum`.
@@ -612,6 +618,23 @@ impl SignalState {
         self.threads.lock().unwrap().remove(&tid);
         self.pending_by_tid.lock().unwrap().remove(&tid);
         self.refresh_pending_flag();
+    }
+
+    pub fn snapshot_actions(&self) -> Vec<(u32, LinuxSigAction)> {
+        self.actions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&sig, &act)| (sig, act))
+            .collect()
+    }
+
+    pub fn restore_actions(&self, saved: &[(u32, LinuxSigAction)]) {
+        let mut g = self.actions.lock().unwrap();
+        g.clear();
+        for &(sig, act) in saved {
+            g.insert(sig, act);
+        }
     }
 
     pub fn has_thread(&self, tid: u32) -> bool {
@@ -1131,6 +1154,296 @@ impl SignalState {
         mem.read_bytes(rsp, &mut raw).map_err(|_| EFAULT)?;
         let uc = LinuxUcontextX86_64::from_bytes(&raw);
         Ok((uc.regs, Self::sanitize_mask(uc.oldmask)))
+    }
+
+    /// Deliver a pending POSIX signal to an AArch64 EL0 user handler using Linux
+    /// arm64 `rt_sigframe` (`[0..128) = siginfo_t`, `[128..608) = ucontext_t`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_deliver_aarch64<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        tid: u32,
+        delivery_sigmask: u64,
+        restore_sigmask: u64,
+        interrupted_regs: &Aarch64Regs,
+        default_restorer: u64,
+        restartable_aarch64_nr: Option<u64>,
+        altstack: (u64, u64, u32),
+    ) -> Result<Option<SignalDelivery>, i32> {
+        const AARCH64_MCONTEXT_OFF: usize = 176;
+        const AARCH64_UCONTEXT_SIZE: usize = AARCH64_MCONTEXT_OFF + 304; // 480 bytes
+        const TOTAL_FRAME: u64 = (LinuxSigInfo::SIZE + AARCH64_UCONTEXT_SIZE) as u64; // 608 bytes
+
+        while let Some(sig) = self.pop_deliverable(tid, delivery_sigmask) {
+            if sig.signum == SIGKILL {
+                return Ok(Some(SignalDelivery::Terminate(128 + SIGKILL as i32)));
+            }
+            let act = self.get_action(sig.signum);
+            if act.sa_handler == SIG_IGN {
+                continue;
+            }
+            if act.sa_handler == SIG_DFL {
+                if matches!(sig.signum, SIGCHLD | SIGURG | SIGWINCH) {
+                    continue;
+                }
+                return Ok(Some(SignalDelivery::Terminate(128 + sig.signum as i32)));
+            }
+            if (act.sa_flags & SA_RESETHAND) != 0 {
+                let mut reset_act = act;
+                reset_act.sa_handler = SIG_DFL;
+                self.set_action(sig.signum, reset_act);
+            }
+
+            let mut saved = *interrupted_regs;
+            if let Some(orig_nr) = restartable_aarch64_nr {
+                if (act.sa_flags & SA_RESTART) != 0
+                    && interrupted_regs.x[0] == (errno::neg(EINTR) as u64)
+                    && interrupted_regs.pc >= 4
+                {
+                    saved.pc = interrupted_regs.pc - 4;
+                    saved.x[8] = orig_nr;
+                }
+            }
+
+            let (ss_sp, ss_size, ss_flags) = altstack;
+            let use_alt = (act.sa_flags & SA_ONSTACK) != 0
+                && (ss_flags & SS_DISABLE) == 0
+                && ss_sp != 0
+                && ss_size >= TOTAL_FRAME + 64
+                && !(saved.sp >= ss_sp && saved.sp < ss_sp.saturating_add(ss_size));
+            let stack_top = if use_alt {
+                ss_sp.saturating_add(ss_size)
+            } else {
+                saved.sp
+            };
+            let frame_sp = stack_top.checked_sub(TOTAL_FRAME).ok_or(EFAULT)? & !0xFu64;
+            let siginfo_addr = frame_sp;
+            let ucontext_addr = frame_sp + LinuxSigInfo::SIZE as u64;
+
+            let restorer_pc = if (act.sa_flags & SA_RESTORER) != 0 && act.sa_restorer != 0 {
+                act.sa_restorer
+            } else {
+                default_restorer
+            };
+            if restorer_pc == 0 {
+                return Err(EFAULT);
+            }
+
+            let si = LinuxSigInfo {
+                si_signo: sig.signum as i32,
+                si_errno: 0,
+                si_code: sig.si_code,
+                si_pid: sig.si_pid,
+                si_uid: sig.si_uid,
+                si_status: 0,
+                si_addr: None,
+                si_value: sig.si_value,
+            };
+
+            let mut uc = [0u8; AARCH64_UCONTEXT_SIZE];
+            uc[16..24].copy_from_slice(&ss_sp.to_le_bytes());
+            uc[24..28].copy_from_slice(&ss_flags.to_le_bytes());
+            uc[32..40].copy_from_slice(&ss_size.to_le_bytes());
+            uc[40..48].copy_from_slice(&restore_sigmask.to_le_bytes());
+            // uc_mcontext (`struct sigcontext` at offset 176):
+            // 0..8 fault_address=0, 8..256 x[0..31], 256..264 sp, 264..272 pc, 272..280 pstate
+            let mc = &mut uc[AARCH64_MCONTEXT_OFF..];
+            for (i, &val) in saved.x.iter().enumerate() {
+                mc[8 + i * 8..16 + i * 8].copy_from_slice(&val.to_le_bytes());
+            }
+            mc[256..264].copy_from_slice(&saved.sp.to_le_bytes());
+            mc[264..272].copy_from_slice(&saved.pc.to_le_bytes());
+            mc[272..280].copy_from_slice(&saved.pstate.to_le_bytes());
+
+            mem.write_bytes(siginfo_addr, &si.to_bytes())
+                .map_err(|_| EFAULT)?;
+            mem.write_bytes(ucontext_addr, &uc).map_err(|_| EFAULT)?;
+
+            let mut new_mask = restore_sigmask | act.sa_mask;
+            if (act.sa_flags & SA_NODEFER) == 0 {
+                new_mask |= Self::sig_bit(sig.signum);
+            }
+            new_mask = Self::sanitize_mask(new_mask);
+
+            let mut handler_regs = saved;
+            handler_regs.x[0] = u64::from(sig.signum);
+            handler_regs.x[1] = siginfo_addr;
+            handler_regs.x[2] = ucontext_addr;
+            handler_regs.x[30] = restorer_pc; // LR -> `__kernel_rt_sigreturn`
+            handler_regs.sp = frame_sp;
+            handler_regs.pc = act.sa_handler;
+            handler_regs.pstate &= !0x1F; // EL0t
+
+            return Ok(Some(SignalDelivery::InvokeAarch64Handler {
+                handler_regs,
+                new_sigmask: new_mask,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Attempt to deliver a synchronous AArch64 hardware fault (Data Abort / Instruction Abort ->
+    /// `SIGSEGV`, alignment fault -> `SIGBUS`, illegal instruction -> `SIGILL`, BRK -> `SIGTRAP`)
+    /// to a registered EL0 signal handler using the 608-byte Linux arm64 `rt_sigframe`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_deliver_fault_aarch64<M: GuestMemory>(
+        &self,
+        mem: &mut M,
+        vector: u8,
+        fault_addr: u64,
+        error_code: u64,
+        current_sigmask: u64,
+        fault_regs: &Aarch64Regs,
+        default_restorer: u64,
+        altstack: (u64, u64, u32),
+    ) -> Result<Option<SignalDelivery>, i32> {
+        const AARCH64_MCONTEXT_OFF: usize = 176;
+        const AARCH64_UCONTEXT_SIZE: usize = AARCH64_MCONTEXT_OFF + 304;
+        const TOTAL_FRAME: u64 = (LinuxSigInfo::SIZE + AARCH64_UCONTEXT_SIZE) as u64;
+
+        let Some((signum, si_code)) = (match vector {
+            // EC_IABT_LOW (0x20=32), EC_IABT_CUR (0x21=33), EC_DABT_LOW (0x24=36), EC_DABT_CUR (0x25=37)
+            32 | 33 | 36 | 37 => {
+                // DFSC/IFSC bits [5:0]: 0x04..=0x07 are translation faults (unmapped),
+                // 0x0C..=0x0F are permission faults (PROT_NONE / RO write).
+                let fsc = error_code & 0x3F;
+                let code = if (0x0C..=0x0F).contains(&fsc) {
+                    SEGV_ACCERR
+                } else {
+                    SEGV_MAPERR
+                };
+                Some((SIGSEGV, code))
+            }
+            // EC_PC_ALIGN (0x22=34), EC_SP_ALIGN (0x26=38)
+            34 | 38 => Some((SIGBUS, 1)),
+            // EC_UNKNOWN (0x00=0)
+            0 => Some((SIGILL, 1)),
+            // EC_BRK64 (0x3C=60)
+            60 => Some((SIGTRAP, 1)),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+
+        let act = self.get_action(signum);
+        if act.sa_handler == SIG_DFL || act.sa_handler == SIG_IGN {
+            return Ok(Some(SignalDelivery::Terminate(128 + signum as i32)));
+        }
+        if (current_sigmask & Self::sig_bit(signum)) != 0 {
+            return Ok(Some(SignalDelivery::Terminate(128 + signum as i32)));
+        }
+
+        if (act.sa_flags & SA_RESETHAND) != 0 {
+            let mut reset_act = act;
+            reset_act.sa_handler = SIG_DFL;
+            self.set_action(signum, reset_act);
+        }
+
+        let saved = *fault_regs;
+        let (ss_sp, ss_size, ss_flags) = altstack;
+        let use_alt = (act.sa_flags & SA_ONSTACK) != 0
+            && (ss_flags & SS_DISABLE) == 0
+            && ss_sp != 0
+            && ss_size >= TOTAL_FRAME + 64
+            && !(saved.sp >= ss_sp && saved.sp < ss_sp.saturating_add(ss_size));
+        let stack_top = if use_alt {
+            ss_sp.saturating_add(ss_size)
+        } else {
+            saved.sp
+        };
+        let frame_sp = stack_top.checked_sub(TOTAL_FRAME).ok_or(EFAULT)? & !0xFu64;
+        let siginfo_addr = frame_sp;
+        let ucontext_addr = frame_sp + LinuxSigInfo::SIZE as u64;
+
+        let restorer_pc = if (act.sa_flags & SA_RESTORER) != 0 && act.sa_restorer != 0 {
+            act.sa_restorer
+        } else {
+            default_restorer
+        };
+        if restorer_pc == 0 {
+            return Err(EFAULT);
+        }
+
+        let si = LinuxSigInfo {
+            si_signo: signum as i32,
+            si_errno: 0,
+            si_code,
+            si_pid: 0,
+            si_uid: 0,
+            si_status: 0,
+            si_addr: Some(fault_addr),
+            si_value: None,
+        };
+
+        let mut uc = [0u8; AARCH64_UCONTEXT_SIZE];
+        uc[16..24].copy_from_slice(&ss_sp.to_le_bytes());
+        uc[24..28].copy_from_slice(&ss_flags.to_le_bytes());
+        uc[32..40].copy_from_slice(&ss_size.to_le_bytes());
+        uc[40..48].copy_from_slice(&current_sigmask.to_le_bytes());
+        let mc = &mut uc[AARCH64_MCONTEXT_OFF..];
+        mc[0..8].copy_from_slice(&fault_addr.to_le_bytes());
+        for (i, &val) in saved.x.iter().enumerate() {
+            mc[8 + i * 8..16 + i * 8].copy_from_slice(&val.to_le_bytes());
+        }
+        mc[256..264].copy_from_slice(&saved.sp.to_le_bytes());
+        mc[264..272].copy_from_slice(&saved.pc.to_le_bytes());
+        mc[272..280].copy_from_slice(&saved.pstate.to_le_bytes());
+
+        mem.write_bytes(siginfo_addr, &si.to_bytes())
+            .map_err(|_| EFAULT)?;
+        mem.write_bytes(ucontext_addr, &uc).map_err(|_| EFAULT)?;
+
+        let mut new_mask = current_sigmask | act.sa_mask;
+        if (act.sa_flags & SA_NODEFER) == 0 {
+            new_mask |= Self::sig_bit(signum);
+        }
+        new_mask = Self::sanitize_mask(new_mask);
+
+        let mut handler_regs = saved;
+        handler_regs.x[0] = u64::from(signum);
+        handler_regs.x[1] = siginfo_addr;
+        handler_regs.x[2] = ucontext_addr;
+        handler_regs.x[30] = restorer_pc;
+        handler_regs.sp = frame_sp;
+        handler_regs.pc = act.sa_handler;
+        handler_regs.pstate &= !0x1F;
+
+        Ok(Some(SignalDelivery::InvokeAarch64Handler {
+            handler_regs,
+            new_sigmask: new_mask,
+        }))
+    }
+
+    /// Restore saved AArch64 EL0 `Aarch64Regs` and `sigmask` on `SYS_RT_SIGRETURN` (`X8 = 139`).
+    pub fn restore_from_aarch64_sigreturn<M: GuestMemory>(
+        mem: &M,
+        frame_sp: u64,
+        current_tpidr_el0: u64,
+    ) -> Result<(Aarch64Regs, u64), i32> {
+        const AARCH64_MCONTEXT_OFF: usize = 176;
+        const AARCH64_UCONTEXT_SIZE: usize = AARCH64_MCONTEXT_OFF + 304;
+        let ucontext_addr = frame_sp.checked_add(LinuxSigInfo::SIZE as u64).ok_or(EFAULT)?;
+        let mut uc = [0u8; AARCH64_UCONTEXT_SIZE];
+        mem.read_bytes(ucontext_addr, &mut uc).map_err(|_| EFAULT)?;
+        let oldmask = u64::from_le_bytes(uc[40..48].try_into().unwrap());
+        let mc = &uc[AARCH64_MCONTEXT_OFF..];
+        let mut x = [0u64; 31];
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = u64::from_le_bytes(mc[8 + i * 8..16 + i * 8].try_into().unwrap());
+        }
+        let sp = u64::from_le_bytes(mc[256..264].try_into().unwrap());
+        let pc = u64::from_le_bytes(mc[264..272].try_into().unwrap());
+        let pstate = u64::from_le_bytes(mc[272..280].try_into().unwrap()) & !0x1F;
+        Ok((
+            Aarch64Regs {
+                x,
+                sp,
+                pc,
+                pstate,
+                tpidr_el0: current_tpidr_el0,
+            },
+            Self::sanitize_mask(oldmask),
+        ))
     }
 }
 

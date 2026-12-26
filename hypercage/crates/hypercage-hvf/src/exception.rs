@@ -433,16 +433,29 @@ pub fn restore_aarch64_rt_sigframe<M: GuestMemory>(
     Ok((restored, uc.uc_sigmask))
 }
 
+/// Offset inside the 2 KiB `VBAR_EL1` vector table for the EL1 I-cache + TLB
+/// invalidation trampoline (`ic iallu; tlbi vmalle1; dsb ish; isb; eret`).
+pub const VBAR_TLB_FLUSH_OFFSET: u64 = 0x408;
+
 /// Build the minimal 2 KiB AArch64 `VBAR_EL1` exception vector table (ZERO guest kernel!).
 ///
 /// Offset `0x400` (`Lower EL using AArch64 - Synchronous`):
-///   `hvc #0x10` (`0xD400_0202`) -> exits to host HVF VMM with `ESR_EL1`, `ELR_EL1`, `FAR_EL1`, `X0..X8` intact
-///   `eret`      (`0xD69F_03E0`) -> resumes EL0 directly on the next `hv_vcpu_run`!
+///   `0x400`: `hvc #0x10`    (`0xD400_0202`) -> exits to host HVF VMM with `ESR_EL1`, `ELR_EL1`, `FAR_EL1`, `X0..X8` intact
+///   `0x404`: `eret`         (`0xD69F_03E0`) -> fast-path return to EL0 (0 overhead when page tables didn't change)
+///   `0x408`: `ic iallu`     (`0xD508_751F`) -> invalidate I-cache (when host updated mappings/protections)
+///   `0x40C`: `tlbi vmalle1` (`0xD508_871F`) -> invalidate all Stage-1 EL0/EL1 TLB entries
+///   `0x410`: `dsb ish`      (`0xD503_3B9F`) -> wait for IC + TLBI completion
+///   `0x414`: `isb`          (`0xD503_3FDF`) -> synchronize instruction stream
+///   `0x418`: `eret`         (`0xD69F_03E0`) -> return cleanly to EL0
 /// All other vector slots execute `hvc #0x2F` (`0xD400_05E2`) to report unexpected faults cleanly.
 pub fn build_el1_vector_table() -> [u8; 2048] {
     let mut table = [0u8; 2048];
     let hvc_other: u32 = 0xD400_0002 | (u32::from(HVC_IMM_FAULT_OTHER) << 5);
     let hvc_syscall: u32 = 0xD400_0002 | (u32::from(HVC_IMM_SYSCALL) << 5);
+    let ic_iallu: u32 = 0xD508_751F;
+    let tlbi_vmalle1: u32 = 0xD508_871F;
+    let dsb_ish: u32 = 0xD503_3B9F;
+    let isb: u32 = 0xD503_3FDF;
     let eret: u32 = 0xD69F_03E0;
 
     // 16 vector entries spaced 0x80 bytes apart.
@@ -450,9 +463,14 @@ pub fn build_el1_vector_table() -> [u8; 2048] {
         let off = slot * 0x80;
         if off == 0x400 {
             // Lower EL (EL0) AArch64 Synchronous exception:
-            // Immediately trap to HVF host via `hvc #0x10`, then `eret` back to EL0!
             table[off..off + 4].copy_from_slice(&hvc_syscall.to_le_bytes());
             table[off + 4..off + 8].copy_from_slice(&eret.to_le_bytes());
+            // TLB + I-cache flush return trampoline at 0x408 (used when pt_gen advances):
+            table[off + 8..off + 12].copy_from_slice(&ic_iallu.to_le_bytes());
+            table[off + 12..off + 16].copy_from_slice(&tlbi_vmalle1.to_le_bytes());
+            table[off + 16..off + 20].copy_from_slice(&dsb_ish.to_le_bytes());
+            table[off + 20..off + 24].copy_from_slice(&isb.to_le_bytes());
+            table[off + 24..off + 28].copy_from_slice(&eret.to_le_bytes());
         } else {
             table[off..off + 4].copy_from_slice(&hvc_other.to_le_bytes());
             table[off + 4..off + 8].copy_from_slice(&eret.to_le_bytes());

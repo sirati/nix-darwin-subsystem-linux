@@ -607,6 +607,7 @@ let
       "$out/etc/systemd/user/pipewire-pulse.socket.d" \
       "$out/etc/systemd/user/pipewire-pulse.service.d" \
       "$out/etc/systemd/user/plasma-kwin_wayland.service.d" \
+      "$out/etc/systemd/user/plasma-plasmashell.service.d" \
       "$out/etc/profiles" "$out/etc/static" "$out/etc/pam.d" "$out/etc/xdg/xdg-desktop-portal" \
       "$out/run/opengl-driver/share/glvnd/egl_vendor.d" \
       "$out/run/opengl-driver/share/vulkan/icd.d" \
@@ -1954,10 +1955,8 @@ let
     DefaultEnvironment="GTK_A11Y=atspi"
     DefaultEnvironment="SV_DRM_NODE=/dev/dri/renderD128"
     DefaultEnvironment="QT_PLUGIN_PATH=$PLASMA_PLUGIN_PATHS"
-    DefaultEnvironment="QML_IMPORT_PATH=$PLASMA_QML_PATHS"
-    DefaultEnvironment="QML2_IMPORT_PATH=$PLASMA_QML_PATHS"
-    DefaultEnvironment="QT_QML_IMPORT_PATH=$PLASMA_QML_PATHS"
     DefaultEnvironment="NIXPKGS_QT6_QML_IMPORT_PATH=$PLASMA_QML_PATHS"
+    DefaultEnvironment="QML_FORCE_DISK_CACHE=1"
     DefaultEnvironment="XDG_DATA_DIRS=/usr/share/waycompose:$PLASMA_DATA_DIRS:/usr/share"
     DefaultEnvironment="XDG_CONFIG_DIRS=$PLASMA_CONFIG_DIRS:/etc/xdg"
     DefaultEnvironment="SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
@@ -2116,6 +2115,19 @@ let
     cat > "$out/etc/systemd/user/plasma-kwin_wayland.service.d/01-waycompose-logout.conf" <<'EOF'
     [Service]
     ExecStopPost=-/usr/bin/waycompose-kde-logout --post-exit
+    EOF
+
+    # Capture KWin and PlasmaShell stderr into %t/hl-{kwin,plasmashell}.log when
+    # systemd-journald is absent so diagnostics remain visible without wrapping binaries.
+    cat > "$out/etc/systemd/user/plasma-kwin_wayland.service.d/02-waycompose-log.conf" <<'EOF'
+    [Service]
+    StandardOutput=append:%t/hl-kwin.log
+    StandardError=append:%t/hl-kwin.log
+    EOF
+    cat > "$out/etc/systemd/user/plasma-plasmashell.service.d/02-waycompose-log.conf" <<'EOF'
+    [Service]
+    StandardOutput=append:%t/hl-plasmashell.log
+    StandardError=append:%t/hl-plasmashell.log
     EOF
   '';
 
@@ -2938,7 +2950,15 @@ let
           --launcher-bin /usr/bin/wc-macos-app-launch
         )
       fi
-      if [[ "$kwin_backend" == "drm" && "''${HL_KWIN_HEADLESS:-0}" != "1" && -S "$session/wayland-0" ]]; then
+      if [[ "$kwin_backend" == "drm" && "''${HL_KWIN_HEADLESS:-0}" != "1" ]]; then
+        for _ in $(seq 1 500); do
+          [[ -S "$session/wayland-0" ]] && break
+          sleep 0.01
+        done
+        [[ -S "$session/wayland-0" ]] || {
+          echo "darwin-subsystem-linux-desktop: KMS Wayland socket missing at $session/wayland-0" >&2
+          exit 1
+        }
         mgr_args+=(
           --kms-wayland-socket "$session/wayland-0"
           --kms-size "$kde_res"
@@ -3422,17 +3442,7 @@ let
       ${containerRunner}/bin/wc-hl-container-runner "$session" \
         ${guestApps.coreutils}/bin/env \
           "''${set_env_args[@]}" \
-        ${guestApps.bashNonInteractive}/bin/bash -c '
-          env_count="$1"; shift
-          env_vars=()
-          while [ "$env_count" -gt 0 ]; do
-            env_vars+=("$1")
-            shift
-            env_count=$((env_count - 1))
-          done
-          ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "''${env_vars[@]}" TZ >/dev/null 2>&1 || true
-          exec ${guestApps.kdePackages.plasma-workspace}/bin/startplasma-wayland "$@"
-        ' -- "''${#set_env_args[@]}" "''${set_env_args[@]}" "$@" &
+        ${guestApps.kdePackages.plasma-workspace}/bin/startplasma-wayland "$@" &
       child_pid=$!
       set +m
       rc=0

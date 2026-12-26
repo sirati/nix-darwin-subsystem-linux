@@ -246,6 +246,30 @@ impl PipeReader {
         }
     }
 
+    pub fn raw_fd(&self) -> Option<i32> {
+        match &self.kind {
+            PipeReaderKind::Os(r) => Some(r.stream.as_raw_fd()),
+            PipeReaderKind::InMem(_) => None,
+        }
+    }
+
+    pub fn from_os_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        let _ = stream.set_nonblocking(true);
+        Self {
+            kind: PipeReaderKind::Os(Arc::new(OsPipeReader {
+                ino: alloc_ipc_ino(),
+                pipe_size: Arc::new(AtomicU64::new(PIPE_CAPACITY as u64)),
+                cross_process: Arc::new(AtomicBool::new(true)),
+                queued: Arc::new(AtomicU64::new(0)),
+                stream,
+                peek_buf: Mutex::new(VecDeque::new()),
+                eof: AtomicBool::new(false),
+                seq: AtomicU64::new(0),
+                bus,
+            })),
+        }
+    }
+
     pub fn try_clone(&self) -> Self {
         match &self.kind {
             PipeReaderKind::Os(r) => Self {
@@ -569,6 +593,20 @@ impl PipeWriter {
         match &self.kind {
             PipeWriterKind::Os(w) => Some(w.stream.as_raw_fd()),
             PipeWriterKind::InMem(_) => None,
+        }
+    }
+
+    pub fn from_os_stream(stream: UnixStream, bus: Arc<EventBus>) -> Self {
+        let _ = stream.set_nonblocking(true);
+        Self {
+            kind: PipeWriterKind::Os(Arc::new(OsPipeWriter {
+                ino: alloc_ipc_ino(),
+                pipe_size: Arc::new(AtomicU64::new(PIPE_CAPACITY as u64)),
+                cross_process: Arc::new(AtomicBool::new(true)),
+                queued: Arc::new(AtomicU64::new(0)),
+                stream,
+                bus,
+            })),
         }
     }
 

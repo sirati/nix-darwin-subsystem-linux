@@ -3082,6 +3082,32 @@ impl PresenterState {
     }
 }
 
+/// Connect to the host Wayland compositor socket, retrying transient
+/// `NotFound` / `ConnectionRefused` / `Interrupted` errors while a freshly
+/// restarted compositor finishes unlinking and re-binding `wayland-0`.
+fn connect_wayland_socket_with_retry(
+    wayland_socket: &Path,
+    timeout: Duration,
+) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(wayland_socket) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::Interrupted
+                ) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Handle to the running `wc-kms-presenter` background thread inside
 /// `wc-hl-manager`.
 pub struct KmsPresenter {
@@ -3122,7 +3148,7 @@ impl KmsPresenter {
         if config.prime_socket.is_none() {
             config.prime_socket = Some(default_prime_socket_for(wayland_socket));
         }
-        let stream = UnixStream::connect(wayland_socket)?;
+        let stream = connect_wayland_socket_with_retry(wayland_socket, Duration::from_secs(3))?;
         Self::spawn_on_stream_with_display_backend(
             stream,
             config,
@@ -7317,7 +7343,14 @@ mod tests {
 
     #[test]
     fn retina_2x_physical_mm_meets_cosmic_200_percent_dpi_threshold() {
-        for (lw, lh) in [(1280u32, 800u32), (1344, 840), (1440, 870), (1440, 900), (1637, 962)] {
+        for (lw, lh) in [
+            (1280u32, 800u32),
+            (1312, 820),
+            (1344, 840),
+            (1440, 870),
+            (1440, 900),
+            (1637, 962),
+        ] {
             let (mm_w, mm_h) = physical_mm_for_logical_size(lw, lh);
             let phys_w = lw * 2;
             let phys_h = lh * 2;
@@ -7330,16 +7363,50 @@ mod tests {
         }
         // COSMIC's `scale_from_dpi(height_px, dpi)` clamps max_scale to 1.5 when
         // height_px <= 1600 and unlocks 2.0 at height_px >= 1601. Verify our
-        // 1344x840 Retina default (2688x1680) clears both height and DPI thresholds
-        // while staying inside a 1440x870 virtual display work area.
-        let (lw, lh) = (1344u32, 840u32);
+        // 1312x820 Retina default (2624x1640) clears both height and DPI thresholds
+        // while staying strictly inside a 1440x900 macOS titled window content area
+        // (<= 838pt after menu bar + 28pt title bar) so wc-compositor never sends a
+        // post-map clamp configure / DisconnectPulse during cosmic-comp startup.
+        let (lw, lh) = (1312u32, 820u32);
         let (phys_w, phys_h) = (lw * 2, lh * 2);
         let (mm_w, mm_h) = physical_mm_for_logical_size(lw, lh);
         let diag_dpi = ((f64::from(phys_w).powi(2) + f64::from(phys_h).powi(2)).sqrt())
             / ((f64::from(mm_w).powi(2) + f64::from(mm_h).powi(2)).sqrt() / 25.4);
         assert!(phys_h >= 1601, "expected physical height >= 1601 for COSMIC 200%, got {phys_h}");
         assert!(diag_dpi >= 220.0, "expected >= 220 diag DPI, got {diag_dpi:.2}");
-        assert!(lw <= 1440 && lh <= 870, "default 1344x840 must fit 1440x900 work area");
+        assert!(
+            lw <= 1440 && lh <= 838,
+            "default 1312x820 must fit 1440x900 macOS titled content area (<= 838pt) without clamping"
+        );
+    }
+
+    #[test]
+    fn kms_presenter_retries_wayland_socket_bind_race() {
+        let unique = format!(
+            "wc-kms-retry-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("wayland-0");
+        let bind_path = sock_path.clone();
+
+        let binder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            let listener = std::os::unix::net::UnixListener::bind(&bind_path).unwrap();
+            let (_conn, _) = listener.accept().unwrap();
+        });
+
+        let stream = connect_wayland_socket_with_retry(&sock_path, Duration::from_secs(2))
+            .expect("retry helper must connect once compositor binds wayland-0");
+        drop(stream);
+        binder.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

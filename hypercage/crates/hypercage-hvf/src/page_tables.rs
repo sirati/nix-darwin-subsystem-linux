@@ -99,12 +99,15 @@ impl Granule {
         0x0000_0000_0000_00FF
     }
 
-    /// Architectural `SCTLR_EL1` enabling MMU (`M`), caches (`C`, `I`), and WXN safety (`SPAN`).
+    /// Architectural `SCTLR_EL1` enabling MMU (`M`), caches (`C`, `I`), EL0 cache ops (`DZE`, `UCT`, `UCI`), and `SPAN`.
     pub const fn sctlr_el1() -> u64 {
         (1 << 0) // M: MMU enable
             | (1 << 2) // C: Data cache enable
             | (1 << 12) // I: Instruction cache enable
+            | (1 << 14) // DZE: Allow EL0 `DC ZVA` (glibc memset) without VM exit
+            | (1 << 15) // UCT: Allow EL0 `MRS CTR_EL0` without VM exit
             | (1 << 23) // SPAN: Do not change PSTATE.PAN on exception
+            | (1 << 26) // UCI: Allow EL0 `DC CVAU`/`IC IVAU`/`DC CIVAC` without VM exit
             | (1 << 28) // nTLSMD
             | (1 << 29) // LSMAOE
     }

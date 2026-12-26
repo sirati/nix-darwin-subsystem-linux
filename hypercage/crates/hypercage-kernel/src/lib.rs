@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hypercage_abi::hypervisor::{Arch, VcpuRegs};
+use hypercage_abi::hypervisor::{Aarch64Regs, Arch, VcpuRegs};
 use hypercage_abi::ratchet::PrivilegeRatchet;
 use hypercage_abi::structs::{GuestRegs, LinuxRlimit};
 use hypercage_abi::syscall::{
@@ -65,7 +65,7 @@ pub use net::{KernelHostGateway, VirtNetContext};
 pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
 pub use sync::{AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
-pub use vfs::{JailedFs, MountSpec, StdioMode};
+pub use vfs::{ForkFdKind, ForkFdSpec, JailedFs, MountSpec, StdioMode};
 pub use virtfs::{
     IdMapExtent, ProcSnapshot, ProcWritableKind, SetgroupsState, UserNsState, VirtualCharDevice,
     VirtualDeviceFactory, VirtualFsState,
@@ -279,6 +279,7 @@ impl KernelConfig {
 pub struct ForkRequest {
     pub child_guest_pid: i32,
     pub child_regs: GuestRegs,
+    pub child_aarch64_regs: Option<Aarch64Regs>,
     pub parent_tid_ptr: u64,
     pub child_tid_ptr: u64,
     pub set_child_tid: bool,
@@ -348,6 +349,7 @@ pub struct CreateFifoRequest {
 pub struct CloneThreadRequest {
     pub child_tid: u32,
     pub child_regs: GuestRegs,
+    pub child_aarch64_regs: Option<Aarch64Regs>,
     pub child_tls: Option<u64>,
     pub parent_tid_ptr: u64,
     pub child_tid_ptr: u64,
@@ -380,8 +382,10 @@ pub enum SyscallOutcome {
     PidFdOpen(PidFdOpenRequest),
     /// Create a host FIFO (`mknod`/`mknodat` with `S_IFIFO`).
     CreateFifo(CreateFifoRequest),
-    /// Restore full Ring-3 register state after `rt_sigreturn`.
+    /// Restore full Ring-3 x86_64 register state after `rt_sigreturn`.
     SigReturn(GuestRegs),
+    /// Restore full EL0 AArch64 register state after `rt_sigreturn` (`X8 = 139`).
+    SigReturnAarch64(Aarch64Regs),
 }
 
 /// Security and performance telemetry collected by the host-side translator.
@@ -861,6 +865,49 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         Ok(delivery)
     }
 
+    /// Check if any unblocked signal is pending for this AArch64 EL0 thread and
+    /// prepare an arm64 `rt_sigframe` delivery or default termination.
+    pub fn try_deliver_pending_signal_aarch64<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        syscall_regs: &Aarch64Regs,
+        syscall_ret: i64,
+    ) -> Result<Option<SignalDelivery>, i32> {
+        if !self.signals.has_any_pending_fast() {
+            self.temp_sigmask_override = None;
+            return Ok(None);
+        }
+        let raw_nr = syscall_regs.x[8];
+        let canon = hypercage_abi::syscall::aarch64_to_x86_64(raw_nr);
+        let restartable = match canon {
+            Some(
+                SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_WAIT4 | SYS_WAITID
+                | SYS_ACCEPT | SYS_ACCEPT4 | SYS_RECVFROM | SYS_RECVMSG | SYS_SENDTO
+                | SYS_SENDMSG | SYS_FLOCK,
+            ) => Some(raw_nr),
+            Some(SYS_FUTEX) if syscall_regs.x[3] == 0 => Some(raw_nr),
+            _ => None,
+        };
+        let mut interrupted = *syscall_regs;
+        interrupted.x[0] = syscall_ret as u64;
+        let saved_sigmask = self.sigmask;
+        let delivery_sigmask = self.temp_sigmask_override.take().unwrap_or(saved_sigmask);
+        let delivery = self.signals.try_deliver_aarch64(
+            mem,
+            self.tid,
+            delivery_sigmask,
+            saved_sigmask,
+            &interrupted,
+            self.vdso_rt_sigreturn_addr,
+            restartable,
+            self.sigaltstack,
+        )?;
+        if let Some(SignalDelivery::InvokeAarch64Handler { new_sigmask, .. }) = delivery {
+            self.sigmask = new_sigmask;
+        }
+        Ok(delivery)
+    }
+
     /// Attempt to deliver a synchronous hardware CPU fault (`#PF`/`#GP`/`#UD`/`#DE`/`#BP`)
     /// to a registered guest signal handler with full `ucontext_t` (`cr2`/`err`/`trapno`).
     pub fn try_deliver_fault_signal<M: GuestMemory>(
@@ -882,6 +929,32 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             self.sigaltstack,
         )?;
         if let Some(SignalDelivery::InvokeHandler { new_sigmask, .. }) = delivery {
+            self.sigmask = new_sigmask;
+        }
+        Ok(delivery)
+    }
+
+    /// Attempt to deliver a synchronous AArch64 hardware fault (Data/Instruction Abort,
+    /// alignment fault, illegal instruction, BRK) to a registered EL0 signal handler.
+    pub fn try_deliver_fault_signal_aarch64<M: GuestMemory>(
+        &mut self,
+        mem: &mut M,
+        vector: u8,
+        fault_addr: u64,
+        error_code: u64,
+        fault_regs: &hypercage_abi::hypervisor::Aarch64Regs,
+    ) -> Result<Option<SignalDelivery>, i32> {
+        let delivery = self.signals.try_deliver_fault_aarch64(
+            mem,
+            vector,
+            fault_addr,
+            error_code,
+            self.sigmask,
+            fault_regs,
+            self.vdso_rt_sigreturn_addr,
+            self.sigaltstack,
+        )?;
+        if let Some(SignalDelivery::InvokeAarch64Handler { new_sigmask, .. }) = delivery {
             self.sigmask = new_sigmask;
         }
         Ok(delivery)
@@ -1158,7 +1231,33 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
                 hypercage_abi::errno::ENOSYS,
             ));
         };
-        dispatch::dispatch_syscall(self, mem, &canonical)
+        let mut outcome = dispatch::dispatch_syscall(self, mem, &canonical);
+        // Preserve full 31-register AArch64 EL0 state for `clone` / `fork` children!
+        if let VcpuRegs::Aarch64(aregs) = *regs {
+            match &mut outcome {
+                SyscallOutcome::CloneThread(req) => {
+                    let mut child = aregs;
+                    child.x[0] = 0;
+                    if aregs.x[1] != 0 {
+                        child.sp = aregs.x[1];
+                    }
+                    if let Some(tls) = req.child_tls {
+                        child.tpidr_el0 = tls;
+                    }
+                    req.child_aarch64_regs = Some(child);
+                }
+                SyscallOutcome::Fork(req) => {
+                    let mut child = aregs;
+                    child.x[0] = 0;
+                    if aregs.x[1] != 0 {
+                        child.sp = aregs.x[1];
+                    }
+                    req.child_aarch64_regs = Some(child);
+                }
+                _ => {}
+            }
+        }
+        outcome
     }
 
     pub(crate) fn next_random_u64(&mut self) -> u64 {

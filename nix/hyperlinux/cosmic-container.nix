@@ -2618,11 +2618,13 @@ let
       bridge_sock="$cosmic_runtime/cosmic-window-bridge.sock"
       wc_session_id="waycompose-cosmic-$$"
       export WC_SESSION_ID="$wc_session_id"
-      # Default to 1344x840 logical (2688x1680 @ 2x Retina): fits inside a
-      # 1440x900 display work area without clamping while exceeding cosmic-comp's
-      # height_px >= 1601 threshold in scale_from_dpi() so 200% HiDPI scaling is
-      # selected natively without overrides.
-      cosmic_res="''${HL_COSMIC_RES:-1344x840}"
+      # Default to 1312x820 logical (2624x1640 @ 2x Retina): stays strictly inside
+      # a 1440x900 macOS titled window content area (<= 838pt height after menu
+      # bar + 28pt title bar) so wc-compositor never emits a post-map clamp
+      # configure / DisconnectPulse mid-startup, while clearing cosmic-comp's
+      # height_px >= 1601 and >= 220 DPI thresholds in scale_from_dpi() so 200%
+      # HiDPI scaling is selected natively without overrides.
+      cosmic_res="''${HL_COSMIC_RES:-1312x820}"
       # Tear down any stale COSMIC-scoped processes left by an interrupted prior run
       # before starting a fresh session (strictly scoped to $cosmic_root).
       if [[ -d "$cosmic_root" && ( -s "$cosmic_root/wc-hl-cosmic.mgr.pid" || -S "$mgr_sock" || -S "$bridge_sock" || -S "$cosmic_root/run/dbus/system_bus_socket" ) ]]; then
@@ -2723,7 +2725,15 @@ let
           --launcher-bin /usr/bin/wc-macos-app-launch
         )
       fi
-      if [[ "$kms_mode" == "1" && -S "$session/wayland-0" ]]; then
+      if [[ "$kms_mode" == "1" ]]; then
+        for _ in $(seq 1 500); do
+          [[ -S "$session/wayland-0" ]] && break
+          sleep 0.01
+        done
+        [[ -S "$session/wayland-0" ]] || {
+          echo "darwin-subsystem-linux-cosmic: KMS Wayland socket missing at $session/wayland-0" >&2
+          exit 1
+        }
         mgr_args+=(
           --kms-wayland-socket "$session/wayland-0"
           --kms-size "$cosmic_res"
@@ -3508,7 +3518,7 @@ let
         --socket "$mgr_sock" \
         --name cosmic-test \
         --kms-wayland-socket "$T/run/wayland-0" \
-        --kms-size 1344x840 \
+        --kms-size 1312x820 \
         --kms-title "Waycompose COSMIC Test" \
         --kms-app-id "org.waycompose.cosmic" \
         >"$T/mgr.log" 2>&1 & mgr=$!

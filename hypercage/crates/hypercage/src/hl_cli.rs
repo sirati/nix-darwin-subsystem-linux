@@ -434,17 +434,20 @@ impl HlRunOptions {
         };
 
         for bind in &self.binds {
+            let spec = MountSpec {
+                host_path: bind.host_path.clone(),
+                guest_path: bind.guest_path.clone(),
+            };
             if bind.read_only {
-                cfg.ro_binds.push(MountSpec {
-                    host_path: bind.host_path.clone(),
-                    guest_path: bind.guest_path.clone(),
-                });
+                cfg.ro_binds.push(spec);
             } else {
-                cfg.ro_binds.push(MountSpec {
-                    host_path: bind.host_path.clone(),
-                    guest_path: bind.guest_path.clone(),
-                });
+                cfg.rw_binds.push(spec);
             }
+        }
+        if !self.isolated {
+            cfg.allow_io_uring = true;
+            cfg.allow_container_bpf_keyring = true;
+            cfg.no_net = false;
         }
         if let Some(ref cwd) = self.guest_cwd {
             cfg.initial_cwd = cwd.clone();

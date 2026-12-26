@@ -25,9 +25,9 @@ pub use darwin::{
 pub use mmap::MmapRegion;
 pub use process::{
     create_fifo, create_memfd, exit_child_process_now, fcntl_lock_raw, flock_file,
-    fork_child_process, host_clock_monotonic, host_clock_realtime, poll_raw_fd,
+    fork_child_process, host_clock_monotonic, host_clock_realtime, kill_host_process, poll_raw_fd,
     reap_host_pids_nonblocking, unix_get_peercred, unix_recvmsg_ancillary, unix_sendmsg_fds,
-    unix_set_passcred, wait_any_child, ChildSignalReceiver, ChildStatusReader, ChildStatusWriter,
-    ForkOutcome, ParentSignalSender, RawPosixFlock,
+    unix_set_passcred, wait_any_child, waitpid_status_nonblocking, ChildSignalReceiver,
+    ChildStatusReader, ChildStatusWriter, ForkOutcome, ParentSignalSender, RawPosixFlock,
 };
 pub use reactor::{OsReactor, ReactorEvent, POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI};

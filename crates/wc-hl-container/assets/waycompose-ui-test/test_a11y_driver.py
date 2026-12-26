@@ -1556,9 +1556,76 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
         self.assertIsInstance(summary[0].get("diagnostics"), dict)
         self.assertIn("a11y_peer_ping", summary[0]["diagnostics"])
         self.assertIn("a11y_get_role", summary[0]["diagnostics"])
+        self.assertIn("stat_ticks", summary[0]["diagnostics"])
+        self.assertIsInstance(summary[0]["diagnostics"]["stat_ticks"].get("utime"), int)
         self.assertEqual(summary[1]["bus_name"], ":1.6")
         self.assertEqual(summary[1]["name"], "kded6")
         self.assertFalse(summary[1]["unresponsive"])
+
+    def test_diagnose_unresponsive_plasmashell_collects_ownership_and_log_tail(self) -> None:
+        """Verify _diagnose_unresponsive_peer collects KSplash/Notifications ownership and hl-plasmashell.log tail."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "ps-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "ps-a11y.sock")
+        log_path = os.path.join(tmp.name, "hl-plasmashell.log")
+        with open(log_path, "w", encoding="utf-8") as fp:
+            fp.write("line1\nqt.qml: compiling DesktopView\n[icd] SLOW CALL: vkCreateGraphicsPipelines\n")
+
+        def sess_h(msg: DbusMessage) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            if msg.destination == "org.kde.plasmashell" and msg.member == "Ping":
+                return "", ()
+            if msg.destination == "org.kde.plasmashell" and msg.member == "GetAll":
+                return None
+            if msg.interface == "org.freedesktop.DBus" and msg.member == "NameHasOwner":
+                name = str(msg.body[0])
+                return "b", (name == "org.kde.KSplash",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Optional[Tuple[str, Tuple[Any, ...]]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([],)
+            if msg.member == "Ping":
+                return "", ()
+            return None
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        old_xdg = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = tmp.name
+        try:
+            with AtspiClient(
+                session_bus_address=f"unix:path={sess_sock}",
+                enable_screen_reader=False,
+                timeout=2.0,
+                call_timeout=0.1,
+            ) as client:
+                diag = client._diagnose_unresponsive_peer(
+                    ":1.5",
+                    "/org/a11y/atspi/accessible/root",
+                    os.getpid(),
+                    ".plasmashell-wr",
+                    deadline=time.monotonic() + 2.0,
+                )
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old_xdg
+
+        self.assertEqual(diag.get("a11y_peer_ping"), "ok:")
+        self.assertEqual(diag.get("session_plasmashell_ping"), "ok")
+        self.assertIs(diag.get("ksplash_owned"), True)
+        self.assertIs(diag.get("notifications_owned"), False)
+        self.assertIn("SLOW CALL", diag.get("plasmashell_log_tail", ""))
+        self.assertIn("stat_ticks", diag)
 
     def test_screen_reader_restored_false_on_close(self) -> None:
         """Enabling ScreenReaderEnabled=True for COSMIC must restore it to False on close()

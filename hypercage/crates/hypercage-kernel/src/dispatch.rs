@@ -189,7 +189,15 @@ pub fn dispatch_syscall<M: GuestMemory, R: PrivilegeRatchet>(
 
         // === Process & thread lifecycle: fork / vfork / clone / execve / wait4 / waitid ===
         SYS_FORK | SYS_VFORK => sys_clone_or_fork(kernel, regs, 0, 0, 0, 0, 0),
-        SYS_CLONE => sys_clone_or_fork(kernel, regs, args[0], args[1], args[2], args[3], args[4]),
+        SYS_CLONE => {
+            if kernel.config.guest_arch == hypercage_abi::hypervisor::Arch::Aarch64 {
+                // Linux AArch64 `CONFIG_CLONE_BACKWARDS`: clone(flags, stack, ptid, tls, ctid)
+                sys_clone_or_fork(kernel, regs, args[0], args[1], args[2], args[4], args[3])
+            } else {
+                // Linux x86_64: clone(flags, stack, ptid, ctid, tls)
+                sys_clone_or_fork(kernel, regs, args[0], args[1], args[2], args[3], args[4])
+            }
+        }
         SYS_CLONE3 => SyscallOutcome::Continue(errno::neg(ENOSYS)),
         SYS_EXECVE => sys_execve(kernel, mem, args[0], args[1], args[2]),
         SYS_EXECVEAT => sys_execveat(
@@ -2031,6 +2039,7 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
         return SyscallOutcome::CloneThread(CloneThreadRequest {
             child_tid,
             child_regs,
+            child_aarch64_regs: None,
             child_tls: if (clone_flags & CLONE_SETTLS) != 0 {
                 Some(newtls)
             } else {
@@ -2057,6 +2066,7 @@ fn sys_clone_or_fork<R: PrivilegeRatchet>(
     SyscallOutcome::Fork(ForkRequest {
         child_guest_pid: child_pid,
         child_regs,
+        child_aarch64_regs: None,
         parent_tid_ptr: if (clone_flags & CLONE_PARENT_SETTID) != 0 {
             ptid_ptr
         } else {
@@ -2847,6 +2857,8 @@ fn sys_openat2<M: GuestMemory, R: PrivilegeRatchet>(
     let flags_u64 = u64::from_le_bytes(raw[0..8].try_into().unwrap());
     let mode_u64 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
     let resolve = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let norm_flags = normalize_open_flags_for_arch(kernel.config.guest_arch, flags_u64 as i32);
+    let flags_u64 = (flags_u64 & !0xFFFF_FFFFu64) | (norm_flags as u32 as u64);
     let flags = flags_u64 as i32;
     let has_creat = (flags & O_CREAT) != 0 || (flags & 0o20200000) == 0o20200000;
     if !has_creat && mode_u64 != 0 {
@@ -3019,6 +3031,37 @@ fn sys_fchownat<M: GuestMemory, R: PrivilegeRatchet>(
     }
 }
 
+/// Translate Linux AArch64 `asm-generic/fcntl.h` `O_*` bit positions
+/// (`O_DIRECTORY=0o40000`, `O_NOFOLLOW=0o100000`, `O_DIRECT=0o200000`,
+/// `O_LARGEFILE=0o400000`) to canonical x86_64 `O_*` constants expected by `JailedFs`.
+fn normalize_open_flags_for_arch(arch: hypercage_abi::hypervisor::Arch, flags: i32) -> i32 {
+    if arch != hypercage_abi::hypervisor::Arch::Aarch64 {
+        return flags;
+    }
+    const AARCH64_O_DIRECTORY: i32 = 0o0040000;
+    const AARCH64_O_NOFOLLOW: i32 = 0o0100000;
+    const AARCH64_O_DIRECT: i32 = 0o0200000;
+    const AARCH64_O_LARGEFILE: i32 = 0o0400000;
+    const X86_O_DIRECT: i32 = 0o0040000;
+    const X86_O_LARGEFILE: i32 = 0o0100000;
+    const MASK: i32 = AARCH64_O_DIRECTORY | AARCH64_O_NOFOLLOW | AARCH64_O_DIRECT | AARCH64_O_LARGEFILE;
+
+    let mut out = flags & !MASK;
+    if (flags & AARCH64_O_DIRECTORY) != 0 {
+        out |= hypercage_abi::syscall::O_DIRECTORY;
+    }
+    if (flags & AARCH64_O_NOFOLLOW) != 0 {
+        out |= hypercage_abi::syscall::O_NOFOLLOW;
+    }
+    if (flags & AARCH64_O_DIRECT) != 0 {
+        out |= X86_O_DIRECT;
+    }
+    if (flags & AARCH64_O_LARGEFILE) != 0 {
+        out |= X86_O_LARGEFILE;
+    }
+    out
+}
+
 fn sys_openat<M: GuestMemory, R: PrivilegeRatchet>(
     kernel: &mut GuestKernel<R>,
     mem: &mut M,
@@ -3030,11 +3073,12 @@ fn sys_openat<M: GuestMemory, R: PrivilegeRatchet>(
     let Ok(path) = mem.read_cstr(path_addr, MAX_PATH_LEN) else {
         return errno::neg(EFAULT);
     };
+    let norm_flags = normalize_open_flags_for_arch(kernel.config.guest_arch, flags);
     let snap = kernel.proc_snapshot();
     let umask = kernel.umask.load(Ordering::Acquire);
     match kernel
         .fs
-        .openat_with_mode(dirfd, &path, flags, mode, umask, &snap)
+        .openat_with_mode(dirfd, &path, norm_flags, mode, umask, &snap)
     {
         Ok(fd) => i64::from(fd),
         Err(e) => errno::neg(e),
@@ -4209,6 +4253,15 @@ fn sys_rt_sigreturn<M: GuestMemory, R: PrivilegeRatchet>(
     mem: &M,
     regs: &GuestRegs,
 ) -> SyscallOutcome {
+    if kernel.config.guest_arch == hypercage_abi::hypervisor::Arch::Aarch64 {
+        match SignalState::restore_from_aarch64_sigreturn(mem, regs.rsp, mem.fs_base()) {
+            Ok((restored_regs, restored_mask)) => {
+                kernel.sigmask = restored_mask;
+                return SyscallOutcome::SigReturnAarch64(restored_regs);
+            }
+            Err(e) => return SyscallOutcome::Continue(errno::neg(e)),
+        }
+    }
     match SignalState::restore_from_sigreturn(mem, regs.rsp) {
         Ok((restored_regs, restored_mask)) => {
             kernel.sigmask = restored_mask;

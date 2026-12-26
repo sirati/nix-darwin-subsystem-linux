@@ -6,6 +6,7 @@
 pub mod backend;
 pub mod daemon;
 pub mod hl_cli;
+pub mod hvf_fork;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,6 +38,7 @@ pub use hl_cli::{
     hl_usage, is_hl_argv0, parse_bind_spec, parse_hl_args, should_auto_activate_hl_mode,
     HlBindSpec, HlFsMode, HlInvocation, HlRunOptions,
 };
+pub use hvf_fork::{run_hvf_fork_child, HvfChildrenState, HvfForkSnapshot};
 pub use hypercage_android;
 pub use hypercage_container;
 pub use hypercage_fuse;
@@ -71,6 +73,8 @@ pub struct SandboxConfig {
     pub initial_cwd: PathBuf,
     pub root_writable: bool,
     pub ro_binds: Vec<MountSpec>,
+    /// Writable host directory bind mounts (`--bind host:guest` / `HL_VFS_MOUNTS`).
+    pub rw_binds: Vec<MountSpec>,
     /// Pre-mounted in-memory `tmpfs` directories inside the guest (e.g. `"/tmp"`).
     pub tmpfs_mounts: Vec<PathBuf>,
     pub no_net: bool,
@@ -167,6 +171,7 @@ impl SandboxConfig {
             initial_cwd: PathBuf::from("/"),
             root_writable: true,
             ro_binds: Vec::new(),
+            rw_binds: Vec::new(),
             tmpfs_mounts: Vec::new(),
             no_net: true,
             enforce_portals: true,
@@ -222,6 +227,7 @@ impl SandboxConfig {
             initial_cwd: cwd,
             root_writable: true,
             ro_binds: Vec::new(),
+            rw_binds: Vec::new(),
             tmpfs_mounts: Vec::new(),
             no_net: true,
             enforce_portals: false,
@@ -385,6 +391,11 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.allow_android_devices = config.allow_android_devices;
     if let Some(uid) = config.guest_uid {
         kcfg.uid = uid;
+        if uid == 0 && !config.drop_caps {
+            let valid_mask = (1u64 << (hypercage_abi::syscall::CAP_LAST_CAP + 1)) - 1;
+            kcfg.initial_cap_effective = valid_mask;
+            kcfg.initial_cap_permitted = valid_mask;
+        }
     }
     if let Some(gid) = config.guest_gid {
         kcfg.gid = gid;
@@ -1373,7 +1384,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                             }
                         }
                     }
-                    SyscallOutcome::Execve(_) => {
+                    SyscallOutcome::Execve(_) | SyscallOutcome::SigReturnAarch64(_) => {
                         if vcpu.complete_syscall(errno::neg(ENOSYS)).is_err() {
                             kernel.handle_thread_exit(&mut vcpu);
                             return;
@@ -1955,6 +1966,9 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                         Err(e) => hypercage_abi::errno::neg(e),
                     };
                     vm.complete_syscall(ret)?;
+                }
+                SyscallOutcome::SigReturnAarch64(_) => {
+                    vm.complete_syscall(errno::neg(ENOSYS))?;
                 }
             },
             VmExit::GuestFault {

@@ -27,7 +27,7 @@ pub use vmx::{HvfX86Vcpu, HvfX86Vm};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +43,7 @@ use hypercage_abi::vdso::{VvarData, VVAR_FLAG_MULTITHREADED, VVAR_FLAG_TSC_VALID
 
 use crate::exception::{
     build_el1_vector_table, DecodedEsr, EC_DABT_CUR, EC_DABT_LOW, EC_IABT_CUR, EC_IABT_LOW,
-    HVC_IMM_SYSCALL,
+    HVC_IMM_SYSCALL, VBAR_TLB_FLUSH_OFFSET,
 };
 use crate::hvf_sys::HvReturn;
 use crate::page_tables::{Aarch64PageTableManager, Granule, USER_MIN_ADDR, VBAR_GPA};
@@ -635,6 +635,7 @@ struct HvfVmShared {
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     ram: Arc<SharedHvfRam>,
     pt_state: Mutex<HvfPtState>,
+    pt_gen: AtomicU64,
     vvar: Mutex<Option<HvfVvarState>>,
     next_vcpu_id: AtomicU32,
 }
@@ -715,6 +716,8 @@ pub struct HvfVcpu {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     exit_ptr: *mut hvf_sys::HvVcpuExit,
     tpidr_el0: u64,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    last_pt_gen: u64,
     shared: Arc<HvfVmShared>,
 }
 
@@ -844,6 +847,7 @@ impl HvfVm {
                         mapped_user_ranges: BTreeMap::new(),
                         shared_file_ranges: Vec::new(),
                     }),
+                    pt_gen: AtomicU64::new(0),
                     vvar: Mutex::new(None),
                     next_vcpu_id: AtomicU32::new(0),
                 }),
@@ -852,7 +856,13 @@ impl HvfVm {
 
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
-            let _ = (build_el1_vector_table, VBAR_GPA, HVC_IMM_SYSCALL, DecodedEsr::decode);
+            let _ = (
+                build_el1_vector_table,
+                VBAR_GPA,
+                VBAR_TLB_FLUSH_OFFSET,
+                HVC_IMM_SYSCALL,
+                DecodedEsr::decode,
+            );
             Err(HvfError::UnsupportedPlatform)
         }
     }
@@ -878,29 +888,30 @@ impl HvfVm {
                 granule: config.granule,
                 ram_size: config.ram_size,
                 ram: Arc::new(SharedHvfRam::new(config.ram_size as usize)),
-                pt_state: Mutex::new(HvfPtState {
-                    pt,
-                    mapped_user_ranges: BTreeMap::new(),
-                    shared_file_ranges: Vec::new(),
-                    supervisor_ram,
+                    pt_state: Mutex::new(HvfPtState {
+                        pt,
+                        mapped_user_ranges: BTreeMap::new(),
+                        shared_file_ranges: Vec::new(),
+                        supervisor_ram,
+                    }),
+                    pt_gen: AtomicU64::new(0),
+                    vvar: Mutex::new(None),
+                    next_vcpu_id: AtomicU32::new(0),
                 }),
-                vvar: Mutex::new(None),
-                next_vcpu_id: AtomicU32::new(0),
-            }),
-        })
-    }
-
-    /// Spawn an in-memory AArch64 `HvfVcpu` sharing this VM's RAM and Stage-1 page tables
-    /// (for non-Apple-Silicon parity testing of `clone(CLONE_THREAD)` / multi-vCPU workflows).
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    pub fn spawn_in_memory_vcpu(&self) -> HvfVcpu {
-        let vcpu_id = self.shared.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
-        HvfVcpu {
-            vcpu_id,
-            tpidr_el0: 0,
-            shared: Arc::clone(&self.shared),
+            })
         }
-    }
+
+        /// Spawn an in-memory AArch64 `HvfVcpu` sharing this VM's RAM and Stage-1 page tables
+        /// (for non-Apple-Silicon parity testing of `clone(CLONE_THREAD)` / multi-vCPU workflows).
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        pub fn spawn_in_memory_vcpu(&self) -> HvfVcpu {
+            let vcpu_id = self.shared.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
+            HvfVcpu {
+                vcpu_id,
+                tpidr_el0: 0,
+                shared: Arc::clone(&self.shared),
+            }
+        }
 
     /// Spawn a new AArch64 vCPU inside this HVF VM.
     pub fn spawn_vcpu(&self) -> Result<HvfVcpu, HvfError> {
@@ -934,6 +945,7 @@ impl HvfVm {
                 (HvSysReg::Ttbr1El1, 0),
                 (HvSysReg::VbarEl1, VBAR_GPA),
                 (HvSysReg::SpEl1, crate::page_tables::EL1_STACK_TOP),
+                (HvSysReg::CntkctlEl1, 0x3), // EL0VCTEN | EL0PCTEN: allow zero-exit EL0 CNTVCT_EL0/CNTFRQ_EL0 vDSO reads!
                 (HvSysReg::CpacrEl1, 3 << 20), // Enable FP/SIMD (NEON) in EL0 + EL1
                 (HvSysReg::SctlrEl1, Granule::sctlr_el1()),
             ];
@@ -957,6 +969,7 @@ impl HvfVm {
                 raw_vcpu,
                 exit_ptr,
                 tpidr_el0: 0,
+                last_pt_gen: 0,
                 shared: Arc::clone(&self.shared),
             })
         }
@@ -982,6 +995,43 @@ impl HypervisorBackend for HvfVm {
 }
 
 impl HvfVcpu {
+    /// Read live EL0 `Aarch64Regs` after a synchronous hardware fault so the
+    /// VMM can deliver `SIGSEGV`/`SIGILL`/`SIGBUS`/`SIGTRAP` to a guest handler.
+    pub fn read_fault_regs(&self, fallback_pc: u64) -> Option<hypercage_abi::hypervisor::Aarch64Regs> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use crate::hvf_sys::{hv_vcpu_get_reg, hv_vcpu_get_sys_reg, HvReg, HvSysReg};
+            let mut sp_el0 = 0u64;
+            let mut spsr_el1 = 0u64;
+            let mut tpidr = self.tpidr_el0;
+            // SAFETY: Reading saved EL0 system registers on paused HVF vCPU.
+            unsafe {
+                let _ = hv_vcpu_get_sys_reg(self.raw_vcpu, HvSysReg::SpEl0, &mut sp_el0);
+                let _ = hv_vcpu_get_sys_reg(self.raw_vcpu, HvSysReg::SpsrEl1, &mut spsr_el1);
+                let _ = hv_vcpu_get_sys_reg(self.raw_vcpu, HvSysReg::TpidrEl0, &mut tpidr);
+            }
+            let mut regs = hypercage_abi::hypervisor::Aarch64Regs {
+                x: [0u64; 31],
+                sp: sp_el0,
+                pc: fallback_pc,
+                pstate: spsr_el1 & !0x1F,
+                tpidr_el0: tpidr,
+            };
+            for i in 0..31 {
+                // SAFETY: Reading GPR X0..X30 on paused HVF vCPU.
+                unsafe {
+                    let _ = hv_vcpu_get_reg(self.raw_vcpu, HvReg::gpr(i).unwrap(), &mut regs.x[i]);
+                }
+            }
+            Some(regs)
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = fallback_pc;
+            None
+        }
+    }
+
     /// Populate the read-only `vvar` page with live monotonic/realtime anchors and
     /// `pid`/`tid`, enabling zero-exit EL0 `__kernel_clock_gettime`/`__kernel_getpid`/`__kernel_gettid`
     /// and synchronized `read_vvar_clock()` reads.
@@ -1096,6 +1146,27 @@ impl HvfVcpu {
         *self.shared.vvar.lock().unwrap() = None;
         self.tpidr_el0 = 0;
         Ok(())
+    }
+
+    /// Clone a lightweight VM handle sharing guest RAM and Stage-1 page tables
+    /// so a `clone(CLONE_VM | CLONE_THREAD)` worker thread can call `spawn_vcpu()`
+    /// ON the new host OS thread (required by Apple Silicon `Hypervisor.framework`).
+    pub fn clone_vm_handle(&self) -> HvfVm {
+        HvfVm {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Return the currently mapped user virtual address ranges `(start, end)`.
+    pub fn mapped_ranges(&self) -> Vec<(u64, u64)> {
+        self.shared
+            .pt_state
+            .lock()
+            .unwrap()
+            .mapped_user_ranges
+            .iter()
+            .map(|(&s, &e)| (s, e))
+            .collect()
     }
 
     /// Read NEON/FP-SIMD register bank (`Q0..=Q31`, `FPSR`, `FPCR`) on Apple Silicon HVF.
@@ -1233,6 +1304,7 @@ impl GuestMemory for HvfVcpu {
             }
         }
         st.record_mapped(addr, end);
+        self.shared.pt_gen.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1282,6 +1354,7 @@ impl GuestMemory for HvfVcpu {
             }
             let _ = st.take_overlapping_shared(addr, end);
         }
+        self.shared.pt_gen.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -1475,12 +1548,28 @@ impl HypervisorVcpu for HvfVcpu {
                     .to_string());
                 }
             }
-            // SAFETY: Set PC, CPSR (EL0t), SP_EL0, and TPIDR_EL0.
+            // SAFETY: Set PC, CPSR (EL0t), SP_EL0, and TPIDR_EL0; if Stage-1 page tables
+            // changed since this vCPU last flushed its TLB, bounce through the EL1 flush
+            // trampoline (`ic iallu; tlbi vmalle1; dsb ish; isb; eret`) first!
+            let cur_gen = self.shared.pt_gen.load(Ordering::Acquire);
             unsafe {
-                let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Pc, r.pc);
-                let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Cpsr, r.pstate & !0x1F);
                 let _ = hv_vcpu_set_sys_reg(self.raw_vcpu, HvSysReg::SpEl0, r.sp);
                 let _ = hv_vcpu_set_sys_reg(self.raw_vcpu, HvSysReg::TpidrEl0, r.tpidr_el0);
+                if cur_gen != self.last_pt_gen {
+                    self.last_pt_gen = cur_gen;
+                    let _ = hv_vcpu_set_sys_reg(self.raw_vcpu, HvSysReg::ElrEl1, r.pc);
+                    let _ = hv_vcpu_set_sys_reg(self.raw_vcpu, HvSysReg::SpsrEl1, r.pstate & !0x1F);
+                    let _ = hv_vcpu_set_reg(
+                        self.raw_vcpu,
+                        HvReg::Pc,
+                        VBAR_GPA + VBAR_TLB_FLUSH_OFFSET,
+                    );
+                    // EL1h (M[3:0] = 0b0101) with DAIF masked (0x3C0) -> executes flush + eret!
+                    let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Cpsr, 0x3C5);
+                } else {
+                    let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Pc, r.pc);
+                    let _ = hv_vcpu_set_reg(self.raw_vcpu, HvReg::Cpsr, r.pstate & !0x1F);
+                }
             }
             Ok(())
         }
@@ -1626,7 +1715,19 @@ impl HypervisorVcpu for HvfVcpu {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             // SAFETY: Writes Linux AArch64 return register `X0` before `eret` resumes EL0.
+            // If Stage-1 PTEs changed during this syscall (e.g. `mmap`/`mprotect`/`munmap`),
+            // redirect EL1 `PC` to `VBAR_GPA + 0x408` (`ic iallu; tlbi vmalle1; dsb ish; isb; eret`)
+            // so stale A18 Pro hardware TLB/I-cache entries never cause spurious permission faults!
+            let cur_gen = self.shared.pt_gen.load(Ordering::Acquire);
             let rc = unsafe {
+                if cur_gen != self.last_pt_gen {
+                    self.last_pt_gen = cur_gen;
+                    let _ = hvf_sys::hv_vcpu_set_reg(
+                        self.raw_vcpu,
+                        hvf_sys::HvReg::Pc,
+                        VBAR_GPA + VBAR_TLB_FLUSH_OFFSET,
+                    );
+                }
                 hvf_sys::hv_vcpu_set_reg(self.raw_vcpu, hvf_sys::HvReg::X0, ret as u64)
             };
             if rc != hvf_sys::HV_SUCCESS {

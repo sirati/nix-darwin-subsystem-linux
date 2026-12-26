@@ -121,6 +121,7 @@ pub enum HvSysReg {
     FarEl1 = 0xC300,
     MairEl1 = 0xC510,
     VbarEl1 = 0xC600,
+    CntkctlEl1 = 0xC708,
     TpidrEl0 = 0xDE82,
     TpidrRoEl0 = 0xDE83,
     TpidrEl1 = 0xC684,

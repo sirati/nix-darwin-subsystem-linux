@@ -101,16 +101,10 @@ fn run_hl_subcommand(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         HlInvocation::ForkChild { bootstrap_fd, .. } => {
-            match hypercage_sys::recv_fork_bootstrap(bootstrap_fd) {
-                Ok((hdr, _payload, _files)) => {
-                    eprintln!(
-                        "[hl-fork-child] received bootstrap for guest pid={} ram={}B",
-                        hdr.child_guest_pid, hdr.ram_size
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(errno) => {
-                    eprintln!("hl --fork-child {bootstrap_fd}: bootstrap recv failed (errno {errno})");
+            match hypercage::run_hvf_fork_child(bootstrap_fd) {
+                Ok(code) => ExitCode::from((code & 0xFF) as u8),
+                Err(e) => {
+                    eprintln!("hl --fork-child {bootstrap_fd}: {e}");
                     ExitCode::from(1)
                 }
             }

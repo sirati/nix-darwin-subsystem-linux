@@ -799,6 +799,7 @@ pub fn lookup_virtual_path(
                 (109, 8, "loadavg".to_string()),
                 (124, 8, "version".to_string()),
                 (125, 8, "stat".to_string()),
+                (126, 8, "mounts".to_string()),
             ];
             if vstate.virt_net.is_some() {
                 entries.push((105, 4, "net".to_string()));
@@ -829,6 +830,14 @@ pub fn lookup_virtual_path(
         )),
         "/proc/stat" => Some(VirtualTarget::ReadOnlyFile(
             b"cpu  1 0 1 100 0 0 0 0 0 0\ncpu0 1 0 1 100 0 0 0 0 0 0\nintr 0\nctxt 1\nbtime 1700000000\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n"
+                .to_vec(),
+        )),
+        "/proc/mounts" | "/proc/self/mounts" => Some(VirtualTarget::ReadOnlyFile(
+            b"rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+                .to_vec(),
+        )),
+        "/proc/self/mountinfo" => Some(VirtualTarget::ReadOnlyFile(
+            b"1 1 0:1 / / rw - rootfs rootfs rw\n2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n3 1 0:3 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n4 1 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n"
                 .to_vec(),
         )),
         "/proc/net" => {

@@ -3000,7 +3000,15 @@ let
           --launcher-bin /usr/bin/wc-macos-app-launch
         )
       fi
-      if [[ "$kms_mode" == "1" && -S "$session/wayland-0" ]]; then
+      if [[ "$kms_mode" == "1" ]]; then
+        for _ in $(seq 1 500); do
+          [[ -S "$session/wayland-0" ]] && break
+          sleep 0.01
+        done
+        [[ -S "$session/wayland-0" ]] || {
+          echo "darwin-subsystem-linux-gnome: KMS Wayland socket missing at $session/wayland-0" >&2
+          exit 1
+        }
         mgr_args+=(
           --kms-wayland-socket "$session/wayland-0"
           --kms-size "$gnome_res"

@@ -8,7 +8,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{
     DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -927,6 +928,7 @@ pub(crate) struct JailedFsCore {
     ro_binds: Vec<MountSpec>,
     bind_mounts: Vec<BindMount>,
     tmpfs_mounts: BTreeMap<PathBuf, Arc<Mutex<TmpfsMount>>>,
+    overlay_mounts: BTreeMap<PathBuf, Arc<Mutex<hypercage_container::OverlayFs>>>,
     shared_tmpfs_paths: Vec<PathBuf>,
     ephemeral_dirs: Vec<EphemeralTmpfsDir>,
     virtual_mounts: BTreeMap<PathBuf, String>,
@@ -1052,6 +1054,26 @@ impl JailedFsCore {
             });
         }
 
+        // On macOS hosts `/dev/shm` does not exist natively. In transparent mode, auto-back
+        // `/dev/shm` with a shared host directory under `/tmp/.hypercage-shm` so POSIX
+        // `sem_open` / `shm_open` (e.g. Python `multiprocessing.Queue`) work across forks.
+        #[cfg(target_os = "macos")]
+        if canonical_root == Path::new("/")
+            && !Path::new("/dev/shm").is_dir()
+            && !bind_mounts.iter().any(|b| b.guest_path == Path::new("/dev/shm"))
+        {
+            let host_shm = PathBuf::from("/tmp/.hypercage-shm");
+            let _ = DirBuilder::new().mode(0o700).recursive(true).create(&host_shm);
+            if let Ok(canon_shm) = std::fs::canonicalize(&host_shm) {
+                bind_mounts.push(BindMount {
+                    host_path: canon_shm,
+                    guest_path: PathBuf::from("/dev/shm"),
+                    writable: true,
+                    is_old_root: false,
+                });
+            }
+        }
+
         let mut fds = BTreeMap::new();
         fds.insert(0, FdSlot::new(FdEntry::Stdin, false, O_RDONLY));
         fds.insert(1, FdSlot::new(FdEntry::Stdout, false, O_WRONLY));
@@ -1069,6 +1091,7 @@ impl JailedFsCore {
             ro_binds: canonical_binds,
             bind_mounts,
             tmpfs_mounts: BTreeMap::new(),
+            overlay_mounts: BTreeMap::new(),
             shared_tmpfs_paths: Vec::new(),
             ephemeral_dirs: Vec::new(),
             virtual_mounts: BTreeMap::new(),
@@ -1244,6 +1267,30 @@ impl JailedFsCore {
             Ok(r) if r.as_os_str().is_empty() => PathBuf::from("/"),
             Ok(r) => Path::new("/").join(r),
             Err(_) => PathBuf::from("/"),
+        };
+        Some((mp.clone(), Arc::clone(m), rel))
+    }
+
+    fn resolve_overlay_mount(
+        &self,
+        vpath: &Path,
+    ) -> Option<(PathBuf, Arc<Mutex<hypercage_container::OverlayFs>>, String)> {
+        let mut best: Option<(&PathBuf, &Arc<Mutex<hypercage_container::OverlayFs>>)> = None;
+        for (mp, m) in &self.overlay_mounts {
+            if vpath == mp.as_path() || vpath.starts_with(mp) {
+                let replace = best
+                    .map(|(b, _)| mp.as_os_str().len() > b.as_os_str().len())
+                    .unwrap_or(true);
+                if replace {
+                    best = Some((mp, m));
+                }
+            }
+        }
+        let (mp, m) = best?;
+        let rel = match vpath.strip_prefix(mp) {
+            Ok(r) if r.as_os_str().is_empty() => String::new(),
+            Ok(r) => r.to_string_lossy().into_owned(),
+            Err(_) => String::new(),
         };
         Some((mp.clone(), Arc::clone(m), rel))
     }
@@ -2080,8 +2127,38 @@ impl JailedFsCore {
             return self.open_fuse_target(vpath, vfs, &rel, flags, mode, umask);
         }
 
+        // Check mounted userspace `overlayfs` layers BEFORE hitting host FS!
+        let overlay_resolved = if let Some((_mp, ovl_arc, rel)) = self.resolve_overlay_mount(&vpath)
+        {
+            let mut ovl = ovl_arc.lock().unwrap();
+            let wants_mut = wants_write || (flags & O_CREAT) != 0 || (flags & O_TRUNC) != 0;
+            let resolved_path = if rel.is_empty() {
+                ovl.upperdir.clone()
+            } else if wants_mut {
+                match ovl.copy_up(&rel) {
+                    Ok(p) => p,
+                    Err(ENOENT) if (flags & O_CREAT) != 0 => {
+                        let p = ovl.upperdir.join(&rel);
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        p
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                ovl.resolve_read(&rel)?.0
+            };
+            Some((vpath.clone(), resolved_path, true))
+        } else {
+            None
+        };
+
         let nofollow = (flags & O_NOFOLLOW) != 0;
-        let (vpath, host_path, mount_writable) = self.resolve_vpath(&vpath, nofollow)?;
+        let (vpath, host_path, mount_writable) = match overlay_resolved {
+            Some(triple) => triple,
+            None => self.resolve_vpath(&vpath, nofollow)?,
+        };
 
         if (flags & O_PATH) != 0 {
             let exists = if nofollow {
@@ -6366,6 +6443,31 @@ impl JailedFsCore {
                 .insert(target_vpath, Arc::new(Mutex::new(TmpfsMount::new(writable))));
             return Ok(());
         }
+        if fstype == "overlay" {
+            let (resolved_target_vp, _, _) = self.resolve(AT_FDCWD, target_raw)?;
+            let mut parsed = hypercage_container::OverlayMountOptions::parse(data)?;
+            // Resolve lowerdir/upperdir/workdir through VFS so both jailed and transparent paths work.
+            let mut host_lowers = Vec::with_capacity(parsed.lowerdirs.len());
+            for ld in &parsed.lowerdirs {
+                let (_vp, hp, _) = self.resolve(AT_FDCWD, &ld.to_string_lossy())?;
+                host_lowers.push(hp);
+            }
+            let (_uvp, host_upper, upper_w) =
+                self.resolve(AT_FDCWD, &parsed.upperdir.to_string_lossy())?;
+            if !upper_w {
+                return Err(EROFS);
+            }
+            parsed.lowerdirs = host_lowers;
+            parsed.upperdir = host_upper;
+            if let Some(ref wd) = parsed.workdir {
+                let (_wvp, host_wd, _) = self.resolve(AT_FDCWD, &wd.to_string_lossy())?;
+                parsed.workdir = Some(host_wd);
+            }
+            let ovl = hypercage_container::OverlayFs::mount(resolved_target_vp.clone(), parsed)?;
+            self.overlay_mounts
+                .insert(resolved_target_vp, Arc::new(Mutex::new(ovl)));
+            return Ok(());
+        }
         if matches!(fstype, "proc" | "sysfs" | "devtmpfs") {
             let st = self.stat_path_ex(AT_FDCWD, target_raw, false, proc_snap)?;
             if (st.st_mode & 0o170000) != 0o040000 {
@@ -6384,6 +6486,14 @@ impl JailedFsCore {
         let target_vpath = self.normalize_at(AT_FDCWD, target_raw)?;
         if self.tmpfs_mounts.remove(&target_vpath).is_some() {
             return Ok(None);
+        }
+        if self.overlay_mounts.remove(&target_vpath).is_some() {
+            return Ok(None);
+        }
+        if let Ok((rvp, _, _)) = self.resolve(AT_FDCWD, target_raw) {
+            if self.overlay_mounts.remove(&rvp).is_some() {
+                return Ok(None);
+            }
         }
         if let Some(pos) = self
             .bind_mounts
@@ -7389,6 +7499,20 @@ impl JailedFs {
         g.ephemeral_dirs.push(EphemeralTmpfsDir {
             path: canonical,
             creator_pid: pid,
+        });
+        Ok(())
+    }
+
+    /// Mount a writable host directory bind at `guest_path`.
+    pub fn mount_rw_bind(&self, host_path: &Path, guest_path: &Path) -> Result<(), i32> {
+        let canonical = std::fs::canonicalize(host_path).map_err(|e| errno::from_io_error(&e))?;
+        let mut g = self.inner.lock().unwrap();
+        let norm = g.normalize_at(AT_FDCWD, &guest_path.to_string_lossy())?;
+        g.bind_mounts.push(BindMount {
+            host_path: canonical,
+            guest_path: norm,
+            writable: true,
+            is_old_root: false,
         });
         Ok(())
     }
@@ -8560,6 +8684,168 @@ impl JailedFs {
             .fchmodat(dirfd, raw_path, mode, flags)
     }
 
+    /// Export inheritable guest FDs for cross-process Darwin `posix_spawn("--fork-child")`
+    /// (`SCM_RIGHTS` transfer of real OS pipes and open host files).
+    pub fn export_fork_fd_specs(&self) -> (Vec<ForkFdSpec>, Vec<i32>) {
+        let g = self.inner.lock().unwrap();
+        let mut specs = Vec::new();
+        let mut raw_fds = Vec::new();
+        for (&guest_fd, slot) in &g.fds {
+            match &slot.entry {
+                FdEntry::Stdin => specs.push(ForkFdSpec {
+                    guest_fd,
+                    kind: ForkFdKind::Stdin,
+                    cloexec: slot.cloexec,
+                    status_flags: slot.status_flags,
+                    writable: false,
+                    vpath: String::new(),
+                    hpath: String::new(),
+                    scm_index: None,
+                }),
+                FdEntry::Stdout => specs.push(ForkFdSpec {
+                    guest_fd,
+                    kind: ForkFdKind::Stdout,
+                    cloexec: slot.cloexec,
+                    status_flags: slot.status_flags,
+                    writable: true,
+                    vpath: String::new(),
+                    hpath: String::new(),
+                    scm_index: None,
+                }),
+                FdEntry::Stderr => specs.push(ForkFdSpec {
+                    guest_fd,
+                    kind: ForkFdKind::Stderr,
+                    cloexec: slot.cloexec,
+                    status_flags: slot.status_flags,
+                    writable: true,
+                    vpath: String::new(),
+                    hpath: String::new(),
+                    scm_index: None,
+                }),
+                FdEntry::VirtualDevNull => specs.push(ForkFdSpec {
+                    guest_fd,
+                    kind: ForkFdKind::DevNull,
+                    cloexec: slot.cloexec,
+                    status_flags: slot.status_flags,
+                    writable: true,
+                    vpath: "/dev/null".to_string(),
+                    hpath: String::new(),
+                    scm_index: None,
+                }),
+                FdEntry::PipeRead(r) => {
+                    r.mark_cross_process();
+                    if let Some(raw) = r.raw_fd() {
+                        let idx = raw_fds.len() as u32;
+                        raw_fds.push(raw);
+                        specs.push(ForkFdSpec {
+                            guest_fd,
+                            kind: ForkFdKind::PipeRead,
+                            cloexec: slot.cloexec,
+                            status_flags: slot.status_flags,
+                            writable: false,
+                            vpath: String::new(),
+                            hpath: String::new(),
+                            scm_index: Some(idx),
+                        });
+                    }
+                }
+                FdEntry::PipeWrite(w) => {
+                    w.mark_cross_process();
+                    if let Some(raw) = w.raw_fd() {
+                        let idx = raw_fds.len() as u32;
+                        raw_fds.push(raw);
+                        specs.push(ForkFdSpec {
+                            guest_fd,
+                            kind: ForkFdKind::PipeWrite,
+                            cloexec: slot.cloexec,
+                            status_flags: slot.status_flags,
+                            writable: true,
+                            vpath: String::new(),
+                            hpath: String::new(),
+                            scm_index: Some(idx),
+                        });
+                    }
+                }
+                FdEntry::RegularFile {
+                    file,
+                    virtual_path,
+                    host_path,
+                    writable,
+                } => {
+                    let idx = raw_fds.len() as u32;
+                    raw_fds.push(file.as_raw_fd());
+                    specs.push(ForkFdSpec {
+                        guest_fd,
+                        kind: ForkFdKind::RegularFile,
+                        cloexec: slot.cloexec,
+                        status_flags: slot.status_flags,
+                        writable: *writable,
+                        vpath: virtual_path.to_string_lossy().into_owned(),
+                        hpath: host_path.to_string_lossy().into_owned(),
+                        scm_index: Some(idx),
+                    });
+                }
+                _ => {}
+            }
+        }
+        (specs, raw_fds)
+    }
+
+    /// Replace the guest FD table in a freshly spawned fork child from `ForkFdSpec`
+    /// descriptors and `SCM_RIGHTS`-received host `File` handles.
+    pub fn import_fork_fd_specs(&mut self, specs: &[ForkFdSpec], files: Vec<File>) {
+        let mut file_slots: Vec<Option<File>> = files.into_iter().map(Some).collect();
+        let mut g = self.inner.lock().unwrap();
+        let bus = Arc::clone(&g.event_bus);
+        g.fds.clear();
+        for spec in specs {
+            let entry = match spec.kind {
+                ForkFdKind::Stdin => FdEntry::Stdin,
+                ForkFdKind::Stdout => FdEntry::Stdout,
+                ForkFdKind::Stderr => FdEntry::Stderr,
+                ForkFdKind::DevNull => FdEntry::VirtualDevNull,
+                ForkFdKind::PipeRead => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let stream = UnixStream::from(OwnedFd::from(f));
+                    FdEntry::PipeRead(PipeReader::from_os_stream(stream, Arc::clone(&bus)))
+                }
+                ForkFdKind::PipeWrite => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    let stream = UnixStream::from(OwnedFd::from(f));
+                    FdEntry::PipeWrite(PipeWriter::from_os_stream(stream, Arc::clone(&bus)))
+                }
+                ForkFdKind::RegularFile => {
+                    let Some(idx) = spec.scm_index.map(|i| i as usize) else {
+                        continue;
+                    };
+                    let Some(f) = file_slots.get_mut(idx).and_then(Option::take) else {
+                        continue;
+                    };
+                    FdEntry::RegularFile {
+                        file: Arc::new(f),
+                        virtual_path: PathBuf::from(&spec.vpath),
+                        host_path: PathBuf::from(&spec.hpath),
+                        writable: spec.writable,
+                    }
+                }
+            };
+            g.fds.insert(
+                spec.guest_fd,
+                FdSlot::new(entry, spec.cloexec, spec.status_flags),
+            );
+        }
+    }
+
     pub fn truncate_path(&mut self, dirfd: i32, raw_path: &str, length: u64) -> Result<(), i32> {
         self.inner
             .lock()
@@ -9218,6 +9504,47 @@ fn encode_dirents(
         *cursor += 1;
     }
     Ok(out)
+}
+
+/// Kind tag for a guest FD transferred across `posix_spawn("--fork-child")`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ForkFdKind {
+    Stdin = 0,
+    Stdout = 1,
+    Stderr = 2,
+    DevNull = 3,
+    PipeRead = 4,
+    PipeWrite = 5,
+    RegularFile = 6,
+}
+
+impl ForkFdKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Stdin),
+            1 => Some(Self::Stdout),
+            2 => Some(Self::Stderr),
+            3 => Some(Self::DevNull),
+            4 => Some(Self::PipeRead),
+            5 => Some(Self::PipeWrite),
+            6 => Some(Self::RegularFile),
+            _ => None,
+        }
+    }
+}
+
+/// Serializable descriptor for one open guest FD sent across `posix_spawn("--fork-child")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkFdSpec {
+    pub guest_fd: i32,
+    pub kind: ForkFdKind,
+    pub cloexec: bool,
+    pub status_flags: i32,
+    pub writable: bool,
+    pub vpath: String,
+    pub hpath: String,
+    pub scm_index: Option<u32>,
 }
 
 /// Normalize a virtual path lexically, clamping `..` strictly at `/`.
