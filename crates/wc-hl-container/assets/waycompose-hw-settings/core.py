@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
-APP_ID = "org.waycompose.MacHardwareSettings"
+APP_ID = "waycompose-macos-hw-settings"
 DEFAULT_WIDTH = 620
 DEFAULT_HEIGHT = 560
 DEFAULT_POLL_INTERVAL_MS = 5000

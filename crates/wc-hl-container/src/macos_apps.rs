@@ -1707,7 +1707,9 @@ fn atomic_write_if_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
 }
 
 /// Synchronize XDG `.desktop` entries and extracted PNG icons for `apps` into
-/// `xdg_data_dir`:
+/// `xdg_data_dir`, plus non-destructive default `mimeapps.list` seeding in both
+/// `<xdg_data_dir>/applications/mimeapps.list` and the paired XDG config dir
+/// (`$XDG_CONFIG_HOME/mimeapps.list`, defaulting to `$HOME/.config/mimeapps.list`).
 /// - `<xdg_data_dir>/applications/macos-<sanitized_bundle_id>.desktop`
 /// - `<xdg_data_dir>/icons/hicolor/256x256/apps/macos-<sanitized_bundle_id>.png`
 ///
@@ -1716,6 +1718,19 @@ fn atomic_write_if_changed(path: &Path, content: &[u8]) -> io::Result<bool> {
 pub fn sync_desktop_entries(
     apps: &[MacAppInfo],
     xdg_data_dir: &Path,
+    launcher_bin: &str,
+) -> io::Result<SyncStats> {
+    let config_dir = resolve_xdg_config_dir(xdg_data_dir);
+    sync_desktop_entries_with_config(apps, xdg_data_dir, config_dir.as_deref(), launcher_bin)
+}
+
+/// Like [`sync_desktop_entries`], with an explicit optional `xdg_config_dir`
+/// for writing non-destructive default scheme handlers into
+/// `<xdg_config_dir>/mimeapps.list` alongside `<xdg_data_dir>/applications/mimeapps.list`.
+pub fn sync_desktop_entries_with_config(
+    apps: &[MacAppInfo],
+    xdg_data_dir: &Path,
+    xdg_config_dir: Option<&Path>,
     launcher_bin: &str,
 ) -> io::Result<SyncStats> {
     let apps_dir = xdg_data_dir.join("applications");
@@ -1797,7 +1812,7 @@ pub fn sync_desktop_entries(
         }
     }
 
-    sync_mime_caches(&apps_dir, &filtered_apps, &keep_desktops)?;
+    sync_mime_caches(&apps_dir, xdg_config_dir, &filtered_apps, &keep_desktops)?;
 
     Ok(stats)
 }
@@ -1818,9 +1833,10 @@ const SAFARI_SYNTHETIC_MIMES: &[&str] = &[
     "x-scheme-handler/https",
 ];
 
-/// URL schemes seeded non-destructively in `<xdg_data_dir>/applications/mimeapps.list`
+/// URL schemes seeded non-destructively in both `$XDG_CONFIG_HOME/mimeapps.list`
+/// (default `$HOME/.config/mimeapps.list`) and `<xdg_data_dir>/applications/mimeapps.list`
 /// so links like `mailto:`, `tel:`, `sms:`, `webcal:`, and `geo:` dispatch to the
-/// user's macOS handler out of the box while respecting `~/.config/mimeapps.list`.
+/// user's macOS handler out of the box without clobbering user overrides.
 const DEFAULT_SEEDED_SCHEMES: &[&str] = &[
     "mailto",
     "tel",
@@ -2060,17 +2076,16 @@ fn is_single_macos_desktop_value(val: &str) -> bool {
         && entries[0].ends_with(".desktop")
 }
 
-/// Non-destructively seed `<apps_dir>/mimeapps.list` with default macOS URL
+/// Non-destructively seed `<target_dir>/mimeapps.list` with default macOS URL
 /// scheme handlers using `resolve_bundle` (which queries LaunchServices on
 /// macOS and can be mocked in unit tests).
 ///
-/// - Never touches `~/.config/mimeapps.list` (user selections in KDE, GNOME,
-///   and COSMIC Settings always take precedence per the XDG MIME Apps spec).
-/// - If `<apps_dir>/mimeapps.list` already exists without Waycompose's header,
+/// - If `<target_dir>/mimeapps.list` already exists without Waycompose's header,
 ///   all existing keys and sections are preserved untouched and only missing
 ///   scheme keys are added.
 /// - Even in a Waycompose-generated `mimeapps.list`, any non-`macos-*.desktop`
-///   entry or extra section is preserved untouched.
+///   entry or extra section is preserved untouched so user choices in KDE,
+///   GNOME, COSMIC Settings, or `xdg-mime default` are never clobbered.
 pub fn sync_default_mimeapps_with_resolver<F>(
     apps_dir: &Path,
     apps: &[&MacAppInfo],
@@ -2219,8 +2234,46 @@ where
     atomic_write_if_changed(&mimeapps_path, out.as_bytes())
 }
 
+fn resolve_xdg_config_dir(xdg_data_dir: &Path) -> Option<PathBuf> {
+    let ends_with_local_share =
+        xdg_data_dir.file_name().and_then(|n| n.to_str()) == Some("share")
+            && xdg_data_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some(".local");
+
+    if ends_with_local_share
+        && let Some(home) = xdg_data_dir.parent().and_then(Path::parent)
+    {
+        if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg_cfg.is_empty()
+            && std::env::var_os("HOME").map(PathBuf::from).as_deref() == Some(home)
+        {
+            return Some(PathBuf::from(xdg_cfg));
+        }
+        return Some(home.join(".config"));
+    }
+
+    if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg_cfg.is_empty()
+    {
+        return Some(PathBuf::from(xdg_cfg));
+    }
+
+    #[cfg(not(test))]
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join(".config"));
+    }
+
+    None
+}
+
 fn sync_mime_caches(
     apps_dir: &Path,
+    xdg_config_dir: Option<&Path>,
     apps: &[&MacAppInfo],
     keep_desktops: &BTreeSet<String>,
 ) -> io::Result<()> {
@@ -2232,6 +2285,15 @@ fn sync_mime_caches(
         keep_desktops,
         macos_default_url_scheme_handler,
     )?;
+    if let Some(cfg_dir) = xdg_config_dir {
+        fs::create_dir_all(cfg_dir)?;
+        sync_default_mimeapps_with_resolver(
+            cfg_dir,
+            apps,
+            keep_desktops,
+            macos_default_url_scheme_handler,
+        )?;
+    }
     Ok(())
 }
 
@@ -2342,6 +2404,7 @@ struct CachedIcon {
 pub struct MacAppSyncer {
     app_dirs: Vec<PathBuf>,
     xdg_data_dir: PathBuf,
+    xdg_config_dir: Option<PathBuf>,
     launcher_bin: String,
     last_dir_snapshot: Option<Vec<(PathBuf, Option<FileStamp>)>>,
     bundle_cache: BTreeMap<PathBuf, CachedBundle>,
@@ -2350,9 +2413,11 @@ pub struct MacAppSyncer {
 
 impl MacAppSyncer {
     pub fn new(app_dirs: Vec<PathBuf>, xdg_data_dir: PathBuf, launcher_bin: String) -> Self {
+        let xdg_config_dir = resolve_xdg_config_dir(&xdg_data_dir);
         Self {
             app_dirs,
             xdg_data_dir,
+            xdg_config_dir,
             launcher_bin,
             last_dir_snapshot: None,
             bundle_cache: BTreeMap::new(),
@@ -2551,7 +2616,12 @@ impl MacAppSyncer {
         }
 
         let app_refs: Vec<&MacAppInfo> = apps.iter().collect();
-        sync_mime_caches(&apps_dir, &app_refs, &keep_desktops)?;
+        sync_mime_caches(
+            &apps_dir,
+            self.xdg_config_dir.as_deref(),
+            &app_refs,
+            &keep_desktops,
+        )?;
 
         self.last_dir_snapshot = Some(dir_snap);
 
@@ -4085,6 +4155,92 @@ mod tests {
         assert!(preserved.contains("x-scheme-handler/webcal=macos-com.apple.iCal.desktop;\n"));
         assert!(preserved.contains("x-scheme-handler/geo=macos-com.apple.Maps.desktop;\n"));
         assert!(preserved.contains("[Added Associations]\napplication/pdf=okular.desktop;\n"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_desktop_entries_writes_both_config_and_data_mimeapps_without_clobbering_user_overrides()
+    {
+        let root = tmp_dir("mime-both-locations");
+        let fake_home = root.join("home");
+        let xdg_data = fake_home.join(".local").join("share");
+        let xdg_config = fake_home.join(".config");
+
+        let make_app = |bundle_id: &str, name: &str| MacAppInfo {
+            bundle_id: bundle_id.to_string(),
+            name: name.to_string(),
+            display_name: None,
+            app_path: PathBuf::from(format!("/System/Applications/{name}.app")),
+            executable: Some(name.to_string()),
+            icon_file: None,
+            categories: Vec::new(),
+            mime_types: Vec::new(),
+            no_display: false,
+        };
+
+        let apps = vec![
+            make_app("com.apple.mail", "Mail"),
+            make_app("com.apple.FaceTime", "FaceTime"),
+            make_app("com.apple.MobileSMS", "Messages"),
+        ];
+
+        // 1. Fresh home (~/.local/share): writes BOTH ~/.config/mimeapps.list and
+        //    ~/.local/share/applications/mimeapps.list.
+        sync_desktop_entries(&apps, &xdg_data, "/usr/bin/wc-macos-app-launch").unwrap();
+
+        let data_mimeapps =
+            fs::read_to_string(xdg_data.join("applications").join("mimeapps.list")).unwrap();
+        let cfg_mimeapps = fs::read_to_string(xdg_config.join("mimeapps.list")).unwrap();
+        for (label, content) in [("data", &data_mimeapps), ("config", &cfg_mimeapps)] {
+            assert!(
+                content.contains("x-scheme-handler/mailto=macos-com.apple.mail.desktop;\n"),
+                "{label} missing mailto: {content}"
+            );
+            assert!(
+                content.contains("x-scheme-handler/tel=macos-com.apple.FaceTime.desktop;\n"),
+                "{label} missing tel: {content}"
+            );
+            assert!(
+                content.contains("x-scheme-handler/sms=macos-com.apple.MobileSMS.desktop;\n"),
+                "{label} missing sms: {content}"
+            );
+        }
+
+        // 2. Explicit custom XDG_CONFIG_HOME with an existing user override for mailto:
+        //    preserves user's Thunderbird override while seeding missing tel/sms handlers.
+        let custom_cfg = root.join("custom-xdg-config");
+        fs::create_dir_all(&custom_cfg).unwrap();
+        fs::write(
+            custom_cfg.join("mimeapps.list"),
+            "[Default Applications]\n\
+             x-scheme-handler/mailto=org.mozilla.Thunderbird.desktop;\n",
+        )
+        .unwrap();
+        sync_desktop_entries_with_config(
+            &apps,
+            &xdg_data,
+            Some(&custom_cfg),
+            "/usr/bin/wc-macos-app-launch",
+        )
+        .unwrap();
+        let updated_cfg = fs::read_to_string(custom_cfg.join("mimeapps.list")).unwrap();
+        assert!(
+            updated_cfg.contains("x-scheme-handler/mailto=org.mozilla.Thunderbird.desktop;\n"),
+            "user override must not be clobbered: {updated_cfg}"
+        );
+        assert!(
+            !updated_cfg.contains("x-scheme-handler/mailto=macos-com.apple.mail.desktop;"),
+            "must not overwrite user mailto: {updated_cfg}"
+        );
+        assert!(
+            updated_cfg.contains("x-scheme-handler/tel=macos-com.apple.FaceTime.desktop;\n"),
+            "missing tel should be seeded: {updated_cfg}"
+        );
+        assert!(
+            updated_cfg.contains("x-scheme-handler/sms=macos-com.apple.MobileSMS.desktop;\n"),
+            "missing sms should be seeded: {updated_cfg}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

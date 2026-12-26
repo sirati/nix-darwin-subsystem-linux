@@ -7,7 +7,6 @@
         ],
         "Description": "Configure Apple True Tone, Night Shift, Auto-Brightness, Keyboard Backlight, and macOS window integration",
         "Icon": "preferences-desktop-display",
-        "Id": "kcm_waycompose_hardware",
         "Name": "macOS Hardware (Waycompose)",
         "Name[ar]": "عتاد macOS (Waycompose)",
         "Name[cs]": "Hardware macOS (Waycompose)",

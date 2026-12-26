@@ -100,10 +100,13 @@ def run_gtk_app(
     client = HardwareClient(transport)
     base_app_cls = Adw.Application if use_adw else Gtk.Application
 
+    GLib.set_prgname(APP_ID)
+    gtk_app_id = APP_ID if Gio.Application.id_is_valid(APP_ID) else None
+
     class HardwareSettingsApp(base_app_cls):  # type: ignore[misc,valid-type]
         def __init__(self) -> None:
             super().__init__(
-                application_id=APP_ID,
+                application_id=gtk_app_id,
                 flags=Gio.ApplicationFlags.NON_UNIQUE,
             )
             self._win: Any = None

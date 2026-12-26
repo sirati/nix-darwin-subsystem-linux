@@ -123,6 +123,74 @@ pub fn restartable_service_id(bundle_id: &str, name: &str) -> Option<&'static st
     None
 }
 
+/// Classify an executable name or path belonging to Waycompose's host session
+/// infrastructure into `(canonical_name, canonical_bundle_id)`.
+///
+/// Used when augmenting `NSWorkspace.shared.runningApplications` so non-bundle
+/// daemons (`wc-macos-window-bridge`, `sv-guest`, `wc-compositor`,
+/// `wc-macos-hw-dbus`) and `WaycomposeHardwareHelper` appear in
+/// `ListRunningApps` with accurate protection and restart flags.
+pub fn classify_waycompose_infra_binary(exe_or_name: &str) -> Option<(&'static str, &'static str)> {
+    let trimmed = exe_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".app").unwrap_or(&lower);
+    match stem {
+        "wc-macos-window-bridge" => Some((
+            "wc-macos-window-bridge",
+            "org.waycompose.macos-window-bridge",
+        )),
+        "sv-guest" => Some(("sv-guest", "org.waycompose.sv-guest")),
+        "wc-compositor" => Some(("wc-compositor", "org.waycompose.compositor")),
+        "wc-macos-hw-dbus" => Some(("wc-macos-hw-dbus", "org.waycompose.macos-hw-dbus")),
+        "wc-macos-hw-helper" | "waycomposehardwarehelper" => Some((
+            "WaycomposeHardwareHelper",
+            "org.waycompose.hardware-helper",
+        )),
+        _ => None,
+    }
+}
+
+/// Merge live Waycompose session infrastructure daemons into the running-apps
+/// list returned by `NSWorkspace.shared.runningApplications`, deduplicating by
+/// PID and avoiding duplicate entries for services already represented.
+pub fn merge_session_infra_processes(
+    mut base: Vec<RunningAppInfo>,
+    infra: Vec<RunningAppInfo>,
+) -> Vec<RunningAppInfo> {
+    let mut seen_pids: HashSet<i32> = base.iter().map(|a| a.pid).collect();
+    let mut seen_infra_names: HashSet<&'static str> = base
+        .iter()
+        .filter_map(|a| {
+            classify_waycompose_infra_binary(&a.name)
+                .or_else(|| {
+                    restartable_service_id(&a.bundle_id, &a.name)
+                        .and_then(classify_waycompose_infra_binary)
+                })
+                .map(|(canon, _)| canon)
+        })
+        .collect();
+
+    for app in infra {
+        if app.pid <= 0 || !seen_pids.insert(app.pid) {
+            continue;
+        }
+        if let Some((canon, _)) = classify_waycompose_infra_binary(&app.name)
+            && !seen_infra_names.insert(canon)
+        {
+            continue;
+        }
+        base.push(app);
+    }
+    base
+}
+
 /// Normalize an incoming `RestartService(service_id)` argument to one of the
 /// three canonical restartable session infrastructure service IDs.
 pub fn normalize_restart_service_id(service_id: &str) -> Option<&'static str> {
@@ -1770,5 +1838,37 @@ mod tests {
         assert!(is_macos_tcc_or_auth_agent("com.apple.UserNotificationCenter", ""));
         assert!(is_macos_tcc_or_auth_agent("", "SecurityAgent"));
         assert!(!is_macos_tcc_or_auth_agent("com.apple.systempreferences", "System Settings"));
+    }
+
+    #[test]
+    fn merge_session_infra_processes_adds_missing_daemons_and_deduplicates() {
+        let base = vec![
+            sample_bg_app(100, "com.apple.Safari", "Safari", 1),
+            sample_bg_app(200, "org.waycompose.hardware-helper", "WaycomposeHardwareHelper", 0),
+        ];
+        let infra = vec![
+            // Duplicate PID of existing WaycomposeHardwareHelper -> skipped.
+            sample_bg_app(200, "org.waycompose.hardware-helper", "WaycomposeHardwareHelper", 0),
+            // Different PID but same canonical WaycomposeHardwareHelper -> skipped.
+            sample_bg_app(201, "org.waycompose.hardware-helper", "WaycomposeHardwareHelper", 0),
+            // New infrastructure daemons -> appended.
+            sample_bg_app(300, "org.waycompose.macos-window-bridge", "wc-macos-window-bridge", 0),
+            sample_bg_app(301, "org.waycompose.sv-guest", "sv-guest", 0),
+            sample_bg_app(302, "org.waycompose.compositor", "wc-compositor", 0),
+            sample_bg_app(303, "org.waycompose.macos-hw-dbus", "wc-macos-hw-dbus", 0),
+        ];
+        let merged = merge_session_infra_processes(base, infra);
+        let names: Vec<&str> = merged.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Safari",
+                "WaycomposeHardwareHelper",
+                "wc-macos-window-bridge",
+                "sv-guest",
+                "wc-compositor",
+                "wc-macos-hw-dbus",
+            ]
+        );
     }
 }

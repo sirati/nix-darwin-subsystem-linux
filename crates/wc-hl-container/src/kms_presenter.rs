@@ -85,6 +85,7 @@ pub const EVT_OUTPUT_GEOMETRY: u16 = 0;
 pub const EVT_OUTPUT_MODE: u16 = 1;
 pub const EVT_OUTPUT_DONE: u16 = 2;
 pub const EVT_OUTPUT_SCALE: u16 = 3;
+pub const WL_OUTPUT_MODE_CURRENT: u32 = 1;
 
 pub const REQ_WM_BASE_GET_XDG_SURFACE: u16 = 2;
 pub const REQ_WM_BASE_PONG: u16 = 3;
@@ -673,6 +674,8 @@ struct PresenterState {
     configured: bool,
 
     output_scale: u32,
+    wl_output_scale: u32,
+    wl_output_mode: Option<(u32, u32)>,
     has_preferred_buffer_scale: bool,
     logical_size: (u32, u32),
     presented_logical_size: Option<(u32, u32)>,
@@ -767,6 +770,8 @@ impl PresenterState {
             seat_version: 0,
             configured: false,
             output_scale: 1,
+            wl_output_scale: 1,
+            wl_output_mode: None,
             has_preferred_buffer_scale: false,
             logical_size: initial_size,
             presented_logical_size: None,
@@ -1112,15 +1117,34 @@ impl PresenterState {
             }
         } else if Some(obj) == self.output_id {
             match opcode {
+                EVT_OUTPUT_MODE => {
+                    if let (Some(flags), Some(w), Some(h), Some(_refresh)) =
+                        (r.u32(), r.i32(), r.i32(), r.i32())
+                        && w > 0
+                        && h > 0
+                        && ((flags & WL_OUTPUT_MODE_CURRENT) != 0 || self.wl_output_mode.is_none())
+                    {
+                        self.wl_output_mode = Some((w as u32, h as u32));
+                    }
+                }
                 EVT_OUTPUT_SCALE => {
                     if let Some(scale) = r.i32()
                         && scale >= 1
-                        && !self.has_preferred_buffer_scale
                     {
-                        self.set_output_scale(scale as u32);
+                        self.wl_output_scale = (scale as u32).clamp(1, 8);
+                        if !self.has_preferred_buffer_scale {
+                            self.set_output_scale(scale as u32);
+                        }
                     }
                 }
-                EVT_OUTPUT_GEOMETRY | EVT_OUTPUT_MODE | EVT_OUTPUT_DONE => {}
+                EVT_OUTPUT_DONE => {
+                    let clamped = self.clamp_windowed_logical_size(self.logical_size);
+                    if clamped != self.logical_size {
+                        self.logical_size = clamped;
+                        self.schedule_mode_update();
+                    }
+                }
+                EVT_OUTPUT_GEOMETRY => {}
                 _ => {}
             }
         } else if Some(obj) == self.surface_id {
@@ -1146,7 +1170,8 @@ impl PresenterState {
                         && w > 0
                         && h > 0
                     {
-                        self.logical_size = (w as u32, h as u32);
+                        self.logical_size =
+                            self.clamp_windowed_logical_size((w as u32, h as u32));
                         self.schedule_mode_update();
                     }
                 }
@@ -1609,6 +1634,30 @@ impl PresenterState {
                 .unwrap_or_else(|e| e.into_inner())
                 .inject_multitouch_frame(&[]);
         }
+    }
+
+    fn output_logical_bounds(&self) -> Option<(u32, u32)> {
+        let (mw, mh) = self.wl_output_mode?;
+        let scale = self.wl_output_scale.max(1);
+        Some((mw.div_ceil(scale).max(1), mh.div_ceil(scale).max(1)))
+    }
+
+    fn clamp_windowed_logical_size(&self, size: (u32, u32)) -> (u32, u32) {
+        let (w, h) = (size.0.max(1), size.1.max(1));
+        if self.config.full_shell_mode {
+            return (w, h);
+        }
+        if let Some((max_w, max_h)) = self.output_logical_bounds() {
+            let cw = w.min(max_w);
+            let ch = h.min(max_h);
+            if (cw, ch) != (w, h) {
+                eprintln!(
+                    "wc-kms-presenter: clamped oversized windowed configure {w}x{h} -> {cw}x{ch} (wl_output logical bounds {max_w}x{max_h})"
+                );
+            }
+            return (cw, ch);
+        }
+        (w, h)
     }
 
     fn set_output_scale(&mut self, scale: u32) {
@@ -5383,9 +5432,17 @@ mod tests {
             None,
         );
 
-        let msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+        let mut msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
             obj == cursor_surface_id && op == REQ_SURFACE_COMMIT
         });
+        if !msgs
+            .iter()
+            .any(|(obj, op, _, _)| *obj == pointer_id && *op == REQ_POINTER_SET_CURSOR)
+        {
+            msgs.extend(server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+                obj == pointer_id && op == REQ_POINTER_SET_CURSOR
+            }));
+        }
         let pool_id = msgs
             .iter()
             .find_map(|(obj, op, body, _)| {
@@ -5900,9 +5957,17 @@ mod tests {
             None,
         );
 
-        let msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+        let mut msgs = server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
             obj == surface_id && op == REQ_SURFACE_COMMIT
         });
+        if !msgs
+            .iter()
+            .any(|(obj, op, _, _)| *obj == pointer_id && *op == REQ_POINTER_SET_CURSOR)
+        {
+            msgs.extend(server.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+                obj == pointer_id && op == REQ_POINTER_SET_CURSOR
+            }));
+        }
 
         // Verify primary surface sets buffer_scale=2 before commit.
         let scale_idx = msgs
@@ -6993,6 +7058,94 @@ mod tests {
         assert!(final_snaps[0].connected);
         assert_eq!(final_snaps[0].modes[0].hdisplay, 1600);
         assert_eq!(final_snaps[0].modes[0].vdisplay, 1000);
+
+        presenter.stop();
+    }
+
+    #[test]
+    fn windowed_configure_clamps_oversized_dimensions_to_wl_output_bounds() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut server = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                initial_width: 1280,
+                initial_height: 800,
+                resize_debounce: Duration::ZERO,
+                full_shell_mode: false,
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let _ = server.advertise_globals_and_handshake_opts(
+            6,
+            true,
+            Some(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD),
+            Some(4),
+            None,
+        );
+        let output_id = server.output_id.expect("wl_output should be bound");
+        let toplevel_id = server.toplevel_id.unwrap();
+        let xdg_surface_id = server.xdg_surface_id.unwrap();
+
+        // Host monitor is 1637x962 logical (3274x1924 physical at 2x Retina).
+        // Simulate a macOS lock/wake/tiling quirk sending an oversized 2561x962
+        // logical configure (which would stretch KWin DRM to 5122x1924 unclamped!).
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&wl_msg(
+            output_id,
+            EVT_OUTPUT_MODE,
+            &[WL_OUTPUT_MODE_CURRENT, 3274, 1924, 60_000],
+        ));
+        burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_SCALE, &[2]));
+        burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_DONE, &[]));
+        burst.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[2561, 962, 0]));
+        burst.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[55]));
+        server.send(&burst);
+
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 55
+        });
+
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
+        let mut ubuf = [0u8; 2048];
+        // SAFETY: Valid writable buffer.
+        let _ = unsafe { libc::recv(udev_fd.as_raw_fd(), ubuf.as_mut_ptr().cast(), ubuf.len(), 0) };
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 71).unwrap();
+        let (mode, mm_w, mm_h) = query_connector_mode_and_mm(&drm, fh);
+        assert_eq!(
+            (mode.hdisplay, mode.vdisplay),
+            (3274, 1924),
+            "windowed DRM mode must clamp oversized 2561x962 configure to wl_output logical bounds (1637x962 -> 3274x1924)"
+        );
+        assert_eq!((mm_w, mm_h), physical_mm_for_logical_size(1637, 962));
+
+        // Normal smaller windowed resize within monitor bounds is still honored.
+        let mut resize = Vec::new();
+        resize.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1440, 900, 0]));
+        resize.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[56]));
+        server.send(&resize);
+        let _ = server.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 56
+        });
+        let (mode2, _, _) = query_connector_mode_and_mm(&drm, fh);
+        assert_eq!((mode2.hdisplay, mode2.vdisplay), (2880, 1800));
 
         presenter.stop();
     }

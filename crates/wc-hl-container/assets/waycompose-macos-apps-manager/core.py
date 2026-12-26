@@ -27,7 +27,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 # ------------------------------------------------------------------ Constants
 
-APP_ID = "org.waycompose.MacAppsManager"
+APP_ID = "waycompose-macos-apps-manager"
 DEFAULT_WIDTH = 920
 DEFAULT_HEIGHT = 600
 DEFAULT_POLL_INTERVAL_MS = 2000

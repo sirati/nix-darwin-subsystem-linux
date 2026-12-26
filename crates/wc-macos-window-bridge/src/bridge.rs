@@ -15,7 +15,7 @@ use crate::app_lifecycle::{
     PRINT_FALLBACK_NOTIFY_SENTINEL, PROTECTED_SYSTEM_APP_ERR, SessionLogoutCleanup,
     SessionLogoutOutcome, decode_action_invoked_signal, decode_notification_closed_signal,
     is_macos_permission_or_settings_app, is_macos_tcc_or_auth_agent, is_protected_system_app,
-    normalize_restart_service_id, restartable_service_id,
+    merge_session_infra_processes, normalize_restart_service_id, restartable_service_id,
 };
 use crate::appmenu::{
     MenuActionRequest, MenuDbusReply, MenuTreeCache, STATUS_NOTIFIER_MENU_PATH,
@@ -273,6 +273,8 @@ pub struct WindowBridge<M: MacWindowBackend, C: WindowCaptureBackend> {
     native_apps_manager_bin_override: Option<PathBuf>,
     #[cfg(test)]
     restarted_services: Vec<String>,
+    #[cfg(test)]
+    extra_infra_apps: Vec<crate::macos_ax::RunningAppInfo>,
 }
 
 fn env_flag_enabled(key: &str) -> bool {
@@ -389,6 +391,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             native_apps_manager_bin_override: None,
             #[cfg(test)]
             restarted_services: Vec::new(),
+            #[cfg(test)]
+            extra_infra_apps: Vec::new(),
         }
     }
 
@@ -1809,9 +1813,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         if let Ok(status) = self.mac_backend.tcc_permissions_status() {
             self.apps_manager.update_permissions(status);
         }
-        if let Ok(apps) = self.mac_backend.list_running_apps() {
-            self.apps_manager.update_apps(apps, now);
-        }
+        let apps = self.list_running_apps_with_infra();
+        self.apps_manager.update_apps(apps, now);
         if let Some(proxy) = self.proxy.as_mut() {
             let _ = proxy.open_manager_window(
                 self.apps_manager.width(),
@@ -1830,9 +1833,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         if let Ok(status) = self.mac_backend.tcc_permissions_status() {
             self.apps_manager.update_permissions(status);
         }
-        if let Ok(apps) = self.mac_backend.list_running_apps() {
-            self.apps_manager.update_apps(apps, now);
-        }
+        let apps = self.list_running_apps_with_infra();
+        self.apps_manager.update_apps(apps, now);
         if let Some(proxy) = self.proxy.as_mut() {
             let _ = proxy.open_manager_window(
                 self.apps_manager.width(),
@@ -2038,9 +2040,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         if let Ok(status) = self.mac_backend.tcc_permissions_status() {
             self.apps_manager.update_permissions(status);
         }
-        if self.apps_manager.is_open()
-            && let Ok(apps) = self.mac_backend.list_running_apps()
-        {
+        if self.apps_manager.is_open() {
+            let apps = self.list_running_apps_with_infra();
             self.apps_manager.update_apps(apps, now);
         }
 
@@ -2164,8 +2165,34 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
         }
     }
 
+    /// Return running macOS apps merged with live Waycompose session
+    /// infrastructure processes (`wc-macos-window-bridge`, `sv-guest`,
+    /// `wc-compositor`, `wc-macos-hw-dbus`, `WaycomposeHardwareHelper`).
+    pub fn list_running_apps_with_infra(&self) -> Vec<crate::macos_ax::RunningAppInfo> {
+        let base = self.mac_backend.list_running_apps().unwrap_or_default();
+        let mut infra = Vec::new();
+        infra.push(collect_self_bridge_app_info());
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            let sidecar_sock = std::env::var("WC_HW_SIDECAR_SOCKET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            infra.extend(collect_macos_infra_processes(
+                std::process::id() as i32,
+                self.session_id.as_deref(),
+                sidecar_sock.as_deref(),
+            ));
+        }
+        #[cfg(test)]
+        {
+            infra.extend(self.extra_infra_apps.iter().cloned());
+        }
+        merge_session_infra_processes(base, infra)
+    }
+
     fn refresh_tray_menu(&mut self) {
-        let apps = self.mac_backend.list_running_apps().unwrap_or_default();
+        let apps = self.list_running_apps_with_infra();
         let perms = self.mac_backend.tcc_permissions_status().ok();
         if let Some(ref st) = perms {
             self.apps_manager.update_permissions(st.clone());
@@ -2501,7 +2528,7 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
                     };
                 }
                 "ListRunningApps" => {
-                    let apps = self.mac_backend.list_running_apps().unwrap_or_default();
+                    let apps = self.list_running_apps_with_infra();
                     let policies = self.lifecycle.policies();
                     let mut json = String::from("{\"apps\":[");
                     for (idx, app) in apps.iter().enumerate() {
@@ -4498,9 +4525,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             }
             ManagerUiAction::QuitApp { pid, force } => {
                 self.quit_app(pid, force)?;
-                if let Ok(apps) = self.mac_backend.list_running_apps() {
-                    self.apps_manager.update_apps(apps, now);
-                }
+                let apps = self.list_running_apps_with_infra();
+                self.apps_manager.update_apps(apps, now);
                 Ok(())
             }
             ManagerUiAction::CloseWindow => {
@@ -4723,9 +4749,8 @@ impl<M: MacWindowBackend, C: WindowCaptureBackend> WindowBridge<M, C> {
             if let Ok(status) = self.mac_backend.tcc_permissions_status() {
                 self.apps_manager.update_permissions(status);
             }
-            if let Ok(apps) = self.mac_backend.list_running_apps() {
-                self.apps_manager.update_apps(apps, now);
-            }
+            let apps = self.list_running_apps_with_infra();
+            self.apps_manager.update_apps(apps, now);
         }
         self.repaint_manager_if_dirty();
 
@@ -5511,6 +5536,274 @@ fn parse_kern_procargs2(buf: &[u8]) -> Option<(String, Vec<String>, Vec<(String,
         pos = (pos + rel + 1).min(buf.len());
     }
     Some((exe, argv, envs))
+}
+
+/// Build a [`crate::macos_ax::RunningAppInfo`] entry for this running
+/// `wc-macos-window-bridge` process itself (`std::process::id()`).
+fn collect_self_bridge_app_info() -> crate::macos_ax::RunningAppInfo {
+    let pid = std::process::id() as i32;
+    let bundle_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let (phys_footprint_bytes, resident_bytes, compressed_swap_bytes, cpu_time_ns) =
+        query_process_resource_stats(pid);
+    crate::macos_ax::RunningAppInfo {
+        pid,
+        bundle_id: "org.waycompose.macos-window-bridge".to_string(),
+        name: "wc-macos-window-bridge".to_string(),
+        bundle_path,
+        active: false,
+        hidden: false,
+        window_count: 0,
+        phys_footprint_bytes,
+        resident_bytes,
+        compressed_swap_bytes,
+        cpu_time_ns,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_process_resource_stats(pid: i32) -> (u64, u64, u64, u64) {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        fn proc_pid_rusage(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            buffer: *mut libc::rusage_info_v4,
+        ) -> libc::c_int;
+        fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+    }
+
+    const RUSAGE_INFO_V4: libc::c_int = 4;
+    const PROC_PIDTASKINFO: libc::c_int = 4;
+
+    let mach_ticks_to_ns = |ticks: u64| -> u64 {
+        let mut info = MachTimebaseInfo::default();
+        // SAFETY: `info` is a valid writable MachTimebaseInfo struct.
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc != 0 || info.denom == 0 {
+            return ticks;
+        }
+        ((u128::from(ticks) * u128::from(info.numer)) / u128::from(info.denom)) as u64
+    };
+
+    // SAFETY: `rusage_info_v4` is a plain C struct safe to zero-initialize.
+    let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid pid and buffer matching RUSAGE_INFO_V4.
+    if unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V4, &mut ri) } == 0 {
+        let cpu_ticks = ri.ri_user_time.saturating_add(ri.ri_system_time);
+        return (
+            ri.ri_phys_footprint,
+            ri.ri_resident_size,
+            ri.ri_wired_size,
+            mach_ticks_to_ns(cpu_ticks),
+        );
+    }
+
+    // Fallback to PROC_PIDTASKINFO when proc_pid_rusage is unavailable.
+    // SAFETY: `proc_taskinfo` is a plain C struct safe to zero-initialize.
+    let mut ti: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: Valid pid and properly sized proc_taskinfo buffer.
+    let got = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDTASKINFO,
+            0,
+            (&mut ti as *mut libc::proc_taskinfo).cast(),
+            expected,
+        )
+    };
+    if got >= expected {
+        let cpu_ticks = ti.pti_total_user.saturating_add(ti.pti_total_system);
+        return (
+            ti.pti_resident_size,
+            ti.pti_resident_size,
+            0,
+            mach_ticks_to_ns(cpu_ticks),
+        );
+    }
+    (0, 0, 0, 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_process_resource_stats(pid: i32) -> (u64, u64, u64, u64) {
+    let mut rss_bytes = 0u64;
+    if let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+        && let Some(pages_str) = statm.split_whitespace().nth(1)
+        && let Ok(pages) = pages_str.parse::<u64>()
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_bytes = u64::try_from(page_size).unwrap_or(4096).max(4096);
+        rss_bytes = pages.saturating_mul(page_bytes);
+    }
+    (rss_bytes, rss_bytes, 0, 0)
+}
+
+/// Discover live Waycompose session infrastructure processes (`sv-guest`,
+/// `wc-compositor`, `wc-macos-hw-dbus`, `WaycomposeHardwareHelper`) belonging
+/// to the current macOS UID/session via Darwin `libproc` (`proc_listallpids`,
+/// `proc_pidinfo`, `proc_pidpath`, `proc_pid_rusage`).
+#[cfg(all(target_os = "macos", not(test)))]
+fn collect_macos_infra_processes(
+    self_pid: i32,
+    my_session: Option<&str>,
+    my_sidecar_sock: Option<&str>,
+) -> Vec<crate::macos_ax::RunningAppInfo> {
+    use crate::app_lifecycle::classify_waycompose_infra_binary;
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: libc::c_int) -> libc::c_int;
+        fn proc_pidinfo(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut std::ffi::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+
+    const PROC_PIDTBSDINFO: libc::c_int = 3;
+    const PROC_PIDPATHINFO_MAXSIZE: u32 = 4096;
+
+    // SAFETY: `getuid()` has no preconditions.
+    let my_uid = unsafe { libc::getuid() };
+    // SAFETY: NULL/0 queries the current process count.
+    let estimated = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if estimated <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0i32; (estimated as usize).saturating_add(64)];
+    let cap =
+        i32::try_from(pids.len().saturating_mul(std::mem::size_of::<i32>())).unwrap_or(i32::MAX);
+    // SAFETY: `pids` is writable storage of `cap` bytes.
+    let filled = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), cap) };
+    if filled <= 0 {
+        return Vec::new();
+    }
+    let count = (filled as usize).min(pids.len());
+    let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
+    let mut procargs_buf = vec![0u8; 262_144];
+    let mut out = Vec::new();
+
+    for &pid in &pids[..count] {
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        // Verify process belongs to the current UID before inspecting path/stats.
+        // SAFETY: `proc_bsdinfo` is a plain C struct safe to zero-initialize.
+        let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let bsd_sz = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: Valid pid and writable proc_bsdinfo buffer.
+        let bsd_got = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                (&mut bsd as *mut libc::proc_bsdinfo).cast(),
+                bsd_sz,
+            )
+        };
+        if bsd_got < bsd_sz || bsd.pbi_uid != my_uid {
+            continue;
+        }
+
+        // SAFETY: `path_buf` is writable for `PROC_PIDPATHINFO_MAXSIZE` bytes.
+        let path_len = unsafe {
+            proc_pidpath(pid, path_buf.as_mut_ptr().cast(), PROC_PIDPATHINFO_MAXSIZE)
+        };
+        if path_len <= 0 {
+            continue;
+        }
+        let exe_path =
+            String::from_utf8_lossy(&path_buf[..(path_len as usize).min(path_buf.len())])
+                .into_owned();
+        let Some((canon_name, canon_bundle_id)) = classify_waycompose_infra_binary(&exe_path) else {
+            continue;
+        };
+        // Avoid listing unrelated wc-macos-window-bridge instances from other desktop sessions.
+        if canon_name == "wc-macos-window-bridge" {
+            continue;
+        }
+
+        // Scope per-session daemons (wc-macos-hw-dbus, WaycomposeHardwareHelper)
+        // to the active session when session metadata is available.
+        if matches!(canon_name, "wc-macos-hw-dbus" | "WaycomposeHardwareHelper") {
+            let mut size = procargs_buf.len();
+            let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+            // SAFETY: Valid MIB and writable buffer.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    procargs_buf.as_mut_ptr().cast(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0
+                && size > 4
+                && let Some((_exe, argv, envs)) = parse_kern_procargs2(&procargs_buf[..size])
+            {
+                if canon_name == "wc-macos-hw-dbus"
+                    && let Some(sid) = my_session
+                    && let Some((_, other_sid)) = envs.iter().find(|(k, _)| k == "WC_SESSION_ID")
+                    && !other_sid.is_empty()
+                    && other_sid != sid
+                {
+                    continue;
+                }
+                if canon_name == "WaycomposeHardwareHelper"
+                    && let Some(my_sock) = my_sidecar_sock
+                    && let Some(idx) = argv.iter().position(|a| a == "--socket")
+                    && let Some(other_sock) = argv.get(idx + 1)
+                    && !other_sock.is_empty()
+                    && other_sock != my_sock
+                {
+                    continue;
+                }
+            }
+        }
+
+        let (phys_footprint_bytes, resident_bytes, compressed_swap_bytes, cpu_time_ns) =
+            query_process_resource_stats(pid);
+        out.push(crate::macos_ax::RunningAppInfo {
+            pid,
+            bundle_id: canon_bundle_id.to_string(),
+            name: canon_name.to_string(),
+            bundle_path: Some(exe_path),
+            active: false,
+            hidden: false,
+            window_count: 0,
+            phys_footprint_bytes,
+            resident_bytes,
+            compressed_swap_bytes,
+            cpu_time_ns,
+        });
+    }
+    out
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -9239,7 +9532,7 @@ mod policy_tests {
             },
             other => panic!("expected root JSON object, got {other:?}"),
         };
-        assert_eq!(apps.len(), 2);
+        assert_eq!(apps.len(), 3);
 
         let JsonValue::Object(app0) = &apps[0] else {
             panic!("expected first app object");
@@ -9265,6 +9558,19 @@ mod policy_tests {
         assert_eq!(
             app1.get("bundle_id"),
             Some(&JsonValue::String("com.apple.calculator".to_string()))
+        );
+        let JsonValue::Object(app2) = &apps[2] else {
+            panic!("expected self wc-macos-window-bridge app object");
+        };
+        assert_eq!(
+            app2.get("name"),
+            Some(&JsonValue::String("wc-macos-window-bridge".to_string()))
+        );
+        assert_eq!(app2.get("is_protected"), Some(&JsonValue::Bool(true)));
+        assert_eq!(app2.get("can_restart"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            app2.get("restart_service_id"),
+            Some(&JsonValue::String("wc-macos-window-bridge".to_string()))
         );
         assert_eq!(
             app1.get("name"),
@@ -10237,6 +10543,168 @@ mod policy_tests {
             bridge.handle_dbus_ext_call(&bad_call, Instant::now()),
             Some(MenuDbusReply::Error { .. })
         ));
+    }
+
+    #[test]
+    fn dbus_list_running_apps_includes_self_bridge_and_session_infra_daemons() {
+        use crate::dbus_bridge::{DBUS_SERVICE_NAME, Endian};
+        use crate::macos_ax::RunningAppInfo;
+
+        let mut mac = MockMacWindowBackend::new();
+        // NSWorkspace only returns GUI .app bundles (e.g. Safari), omitting
+        // wc-macos-window-bridge, sv-guest, wc-compositor, wc-macos-hw-dbus,
+        // and WaycomposeHardwareHelper.
+        mac.running_apps.push(RunningAppInfo {
+            pid: 4001,
+            bundle_id: "com.apple.Safari".into(),
+            name: "Safari".into(),
+            bundle_path: Some("/Applications/Safari.app".into()),
+            active: true,
+            hidden: false,
+            window_count: 1,
+            phys_footprint_bytes: 128 * 1024 * 1024,
+            resident_bytes: 128 * 1024 * 1024,
+            compressed_swap_bytes: 0,
+            cpu_time_ns: 1000,
+        });
+
+        let mut bridge = WindowBridge::new(
+            DisplayGeometry::default(),
+            WindowReconciler::default(),
+            None,
+            mac,
+            MockCaptureBackend::new(),
+        );
+        bridge.extra_infra_apps = vec![
+            RunningAppInfo {
+                pid: 4002,
+                bundle_id: "org.waycompose.sv-guest".into(),
+                name: "sv-guest".into(),
+                bundle_path: Some("/usr/local/bin/sv-guest".into()),
+                active: false,
+                hidden: false,
+                window_count: 0,
+                phys_footprint_bytes: 64 * 1024 * 1024,
+                resident_bytes: 64 * 1024 * 1024,
+                compressed_swap_bytes: 0,
+                cpu_time_ns: 500,
+            },
+            RunningAppInfo {
+                pid: 4003,
+                bundle_id: "org.waycompose.compositor".into(),
+                name: "wc-compositor".into(),
+                bundle_path: Some("/usr/local/bin/wc-compositor".into()),
+                active: false,
+                hidden: false,
+                window_count: 0,
+                phys_footprint_bytes: 48 * 1024 * 1024,
+                resident_bytes: 48 * 1024 * 1024,
+                compressed_swap_bytes: 0,
+                cpu_time_ns: 400,
+            },
+            RunningAppInfo {
+                pid: 4004,
+                bundle_id: "org.waycompose.macos-hw-dbus".into(),
+                name: "wc-macos-hw-dbus".into(),
+                bundle_path: Some("/usr/local/bin/wc-macos-hw-dbus".into()),
+                active: false,
+                hidden: false,
+                window_count: 0,
+                phys_footprint_bytes: 16 * 1024 * 1024,
+                resident_bytes: 16 * 1024 * 1024,
+                compressed_swap_bytes: 0,
+                cpu_time_ns: 200,
+            },
+            RunningAppInfo {
+                pid: 4005,
+                bundle_id: "org.waycompose.hardware-helper".into(),
+                name: "WaycomposeHardwareHelper".into(),
+                bundle_path: Some("/Applications/WaycomposeHardwareHelper.app".into()),
+                active: false,
+                hidden: false,
+                window_count: 0,
+                phys_footprint_bytes: 24 * 1024 * 1024,
+                resident_bytes: 24 * 1024 * 1024,
+                compressed_swap_bytes: 0,
+                cpu_time_ns: 300,
+            },
+        ];
+
+        let msg = DbusMessage::method_call(
+            1,
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_INTERFACE,
+            "ListRunningApps",
+            None,
+            Vec::new(),
+        );
+        let reply_body = match bridge.handle_dbus_ext_call(&msg, Instant::now()) {
+            Some(MenuDbusReply::Return {
+                signature: Some("s"),
+                body,
+            }) => body,
+            other => panic!("expected ListRunningApps reply, got {other:?}"),
+        };
+        let mut reader = DbusReader::new(&reply_body, Endian::Little);
+        let raw_json = reader.get_string().unwrap();
+        let JsonValue::Object(mut root) = parse_json(&raw_json).unwrap() else {
+            panic!("expected root JSON object");
+        };
+        let Some(JsonValue::Array(apps)) = root.remove("apps") else {
+            panic!("expected apps array");
+        };
+
+        let find_by_name = |name: &str| {
+            apps.iter()
+                .find_map(|v| match v {
+                    JsonValue::Object(map)
+                        if map.get("name") == Some(&JsonValue::String(name.to_string())) =>
+                    {
+                        Some(map)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {name} in ListRunningApps JSON: {raw_json}"))
+        };
+
+        let self_bridge = find_by_name("wc-macos-window-bridge");
+        assert_eq!(
+            self_bridge.get("pid").and_then(JsonValue::as_i32),
+            Some(std::process::id() as i32)
+        );
+        assert_eq!(self_bridge.get("is_protected"), Some(&JsonValue::Bool(true)));
+        assert_eq!(self_bridge.get("can_restart"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            self_bridge.get("restart_service_id"),
+            Some(&JsonValue::String("wc-macos-window-bridge".to_string()))
+        );
+
+        let sv = find_by_name("sv-guest");
+        assert_eq!(sv.get("is_protected"), Some(&JsonValue::Bool(true)));
+        assert_eq!(sv.get("can_restart"), Some(&JsonValue::Bool(false)));
+        assert_eq!(sv.get("restart_service_id"), Some(&JsonValue::Null));
+
+        let comp = find_by_name("wc-compositor");
+        assert_eq!(comp.get("is_protected"), Some(&JsonValue::Bool(true)));
+        assert_eq!(comp.get("can_restart"), Some(&JsonValue::Bool(false)));
+        assert_eq!(comp.get("restart_service_id"), Some(&JsonValue::Null));
+
+        let hw_dbus = find_by_name("wc-macos-hw-dbus");
+        assert_eq!(hw_dbus.get("is_protected"), Some(&JsonValue::Bool(true)));
+        assert_eq!(hw_dbus.get("can_restart"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            hw_dbus.get("restart_service_id"),
+            Some(&JsonValue::String("wc-macos-hw-dbus".to_string()))
+        );
+
+        let helper = find_by_name("WaycomposeHardwareHelper");
+        assert_eq!(helper.get("is_protected"), Some(&JsonValue::Bool(true)));
+        assert_eq!(helper.get("can_restart"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            helper.get("restart_service_id"),
+            Some(&JsonValue::String("WaycomposeHardwareHelper".to_string()))
+        );
     }
 
     #[test]

@@ -129,6 +129,7 @@ let
     guestApps.brightnessctl
     guestApps.socat
     guestApps.inetutils
+    guestApps.xdg-utils
   ];
 
   upstreamPackages = gnomePackages ++ gnomeCliPackages;

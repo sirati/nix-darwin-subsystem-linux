@@ -2393,6 +2393,14 @@ impl ContainerState {
         }
         if let Some(rel) = norm.strip_prefix("/proc/") {
             if let Some(pid_str) = rel.strip_suffix("/task") {
+                if pid_str == "self" || pid_str == "thread-self" {
+                    let first_vpid = self.procs.keys().next().copied().unwrap_or(1);
+                    return Ok(vec![VfsDirEntry {
+                        name: first_vpid.to_string(),
+                        ino: 0x2800_0000 + (first_vpid as u64),
+                        kind: VfsEntryKind::Dir,
+                    }]);
+                }
                 let tid = pid_str.parse::<i32>().map_err(|_| -libc::ENOENT)?;
                 if tid >= MACOS_PROC_VPID_BASE {
                     if !self.is_active_macos_vpid(tid) {
@@ -2418,14 +2426,19 @@ impl ContainerState {
                     .collect());
             }
             if !rel.contains('/') {
-                let vpid = rel.parse::<i32>().map_err(|_| -libc::ENOENT)?;
-                if vpid >= MACOS_PROC_VPID_BASE {
-                    if !self.is_active_macos_vpid(vpid) {
-                        return Err(-libc::ENOENT);
-                    }
+                let base_ino = if rel == "self" || rel == "thread-self" {
+                    0x2400_0000u64
                 } else {
-                    self.proc_tgid(vpid)?;
-                }
+                    let vpid = rel.parse::<i32>().map_err(|_| -libc::ENOENT)?;
+                    if vpid >= MACOS_PROC_VPID_BASE {
+                        if !self.is_active_macos_vpid(vpid) {
+                            return Err(-libc::ENOENT);
+                        }
+                    } else {
+                        self.proc_tgid(vpid)?;
+                    }
+                    0x2400_0000 + ((vpid as u64) << 8)
+                };
                 let pid_entries = [
                     ("stat", VfsEntryKind::File),
                     ("status", VfsEntryKind::File),
@@ -2441,7 +2454,6 @@ impl ContainerState {
                     ("fd", VfsEntryKind::Dir),
                     ("task", VfsEntryKind::Dir),
                 ];
-                let base_ino = 0x2400_0000 + ((vpid as u64) << 8);
                 return Ok(pid_entries
                     .iter()
                     .enumerate()
@@ -2499,6 +2511,75 @@ impl ContainerState {
                 size: 0,
                 nlink: 2 + self.procs.len() as u64,
             });
+        }
+        if let Some(rel) = norm.strip_prefix("/proc/") {
+            let mut parts = rel.split('/');
+            let first = parts.next().unwrap_or("");
+            let second = parts.next();
+            let third = parts.next();
+            let fourth = parts.next();
+            let resolved_vpid = if first == "self" || first == "thread-self" {
+                Some(caller_vpid.max(1))
+            } else if let Ok(vpid) = first.parse::<i32>() {
+                let exists = if vpid >= MACOS_PROC_VPID_BASE {
+                    self.is_active_macos_vpid(vpid)
+                } else {
+                    self.proc_tgid(vpid).is_ok()
+                };
+                exists.then_some(vpid)
+            } else {
+                None
+            };
+            if let Some(vpid) = resolved_vpid {
+                match (second, third, fourth) {
+                    (None, None, None) => {
+                        return Ok(VfsStat {
+                            ino: 0x2000_0000 + (vpid as u64),
+                            kind: VfsEntryKind::Dir,
+                            mode: 0o040_555,
+                            size: 0,
+                            nlink: 4,
+                        });
+                    }
+                    (Some("task"), None, None) => {
+                        return Ok(VfsStat {
+                            ino: 0x2800_0000 + (vpid as u64),
+                            kind: VfsEntryKind::Dir,
+                            mode: 0o040_555,
+                            size: 0,
+                            nlink: 3,
+                        });
+                    }
+                    (Some("task"), Some(tid_str), None) => {
+                        if let Ok(tid) = tid_str.parse::<i32>() {
+                            let valid = if tid >= MACOS_PROC_VPID_BASE {
+                                self.is_active_macos_vpid(tid)
+                            } else {
+                                self.proc_tgid(tid).is_ok()
+                            };
+                            if valid {
+                                return Ok(VfsStat {
+                                    ino: 0x2800_0000 + (tid as u64),
+                                    kind: VfsEntryKind::Dir,
+                                    mode: 0o040_555,
+                                    size: 0,
+                                    nlink: 2,
+                                });
+                            }
+                        }
+                    }
+                    (Some("fd"), None, None) | (Some("fdinfo"), None, None) => {
+                        return Ok(VfsStat {
+                            ino: 0x2900_0000 + (vpid as u64),
+                            kind: VfsEntryKind::Dir,
+                            mode: 0o040_500,
+                            size: 0,
+                            nlink: 2,
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Ok(bytes) = self.proc_read(caller_vpid, &norm) {
             return Ok(VfsStat {
@@ -3110,5 +3191,38 @@ mod tests {
         unsafe {
             std::env::remove_var("WC_RFKILL_STATE_FILE");
         }
+    }
+
+    #[test]
+    fn proc_self_readdir_and_task_stat_succeed_for_procps() {
+        let mut st = ContainerState::new("procps-test".into(), 501, 20);
+        let (p1, _) = st
+            .register_process(7001, None, "init".into(), "/sbin/init".into(), vec![], 0)
+            .unwrap();
+        let (p2, _) = st
+            .register_process(7002, Some(p1), "ps".into(), "/bin/ps".into(), vec!["ps".into()], 0)
+            .unwrap();
+
+        let self_entries = st.proc_readdir("/proc/self").unwrap();
+        assert!(self_entries.iter().any(|e| e.name == "stat"));
+        assert!(self_entries.iter().any(|e| e.name == "task" && e.kind == VfsEntryKind::Dir));
+
+        let thread_self_entries = st.proc_readdir("/proc/thread-self").unwrap();
+        assert!(thread_self_entries.iter().any(|e| e.name == "status"));
+
+        let self_stat = st.vfs_stat(p2, "/proc/self").unwrap();
+        assert_eq!(self_stat.kind, VfsEntryKind::Dir);
+        assert_eq!(self_stat.mode, 0o040_555);
+
+        let self_task_stat = st.vfs_stat(p2, "/proc/self/task").unwrap();
+        assert_eq!(self_task_stat.kind, VfsEntryKind::Dir);
+        assert_eq!(self_task_stat.mode, 0o040_555);
+
+        let pid_stat = st.vfs_stat(p2, &format!("/proc/{p2}")).unwrap();
+        assert_eq!(pid_stat.kind, VfsEntryKind::Dir);
+        let pid_task_stat = st.vfs_stat(p2, &format!("/proc/{p2}/task")).unwrap();
+        assert_eq!(pid_task_stat.kind, VfsEntryKind::Dir);
+        let tid_stat = st.vfs_stat(p2, &format!("/proc/{p2}/task/{p2}")).unwrap();
+        assert_eq!(tid_stat.kind, VfsEntryKind::Dir);
     }
 }

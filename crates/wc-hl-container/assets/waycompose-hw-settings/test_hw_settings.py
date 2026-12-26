@@ -325,6 +325,16 @@ class TestLocalizationAndPackagingMetadata(unittest.TestCase):
         qt_src = (_THIS_DIR / "ui_qt.py").read_text(encoding="utf-8")
         self.assertIn('escape_qt_mnemonic(i18n.tr("hw.section.session"))', qt_src)
 
+    def test_portal_app_id_matches_desktop_filename(self) -> None:
+        from core import APP_ID
+
+        self.assertEqual(APP_ID, "waycompose-macos-hw-settings")
+        gtk_src = (_THIS_DIR / "ui_gtk.py").read_text(encoding="utf-8")
+        self.assertIn("GLib.set_prgname(APP_ID)", gtk_src)
+        self.assertIn("Gio.Application.id_is_valid(APP_ID)", gtk_src)
+        qt_src = (_THIS_DIR / "ui_qt.py").read_text(encoding="utf-8")
+        self.assertIn("app.setDesktopFileName(APP_ID)", qt_src)
+
 
 if __name__ == "__main__":
     unittest.main()

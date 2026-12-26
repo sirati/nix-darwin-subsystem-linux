@@ -357,6 +357,7 @@ let
     guestApps.cups
     guestApps.brightnessctl
     guestApps.socat
+    guestApps.xdg-utils
   ];
   guestCliBinPath = lib.makeBinPath guestCliPackages;
   guestPath = "${plasmaBinPath}:${guestCliBinPath}:${guestApps.systemd}/bin:${guestApps.dbus}/bin:${guestApps.pipewire}/bin:${guestApps.xwayland-satellite}/bin:${guestApps.xwayland}/bin:${guestApps.xkbcomp}/bin:${guestApps.xdpyinfo}/bin:${guestApps.xhost}/bin:/bin:/usr/bin";

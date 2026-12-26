@@ -106,6 +106,7 @@ let
 
   cosmicCliPackages = [
     guestApps.glibc
+    guestApps.glibcLocales
     guestApps.ncurses
     guestApps.tzdata
     guestApps.coreutils
@@ -132,6 +133,7 @@ let
     guestApps.linux-pam
     guestApps.cups
     guestApps.brightnessctl
+    guestApps.xdg-utils
   ];
 
   upstreamPackages = cosmicPackages ++ cosmicCliPackages;
@@ -2449,6 +2451,9 @@ let
     DefaultTimeoutStopSec=2s
     DefaultEnvironment="PATH=${cosmicPath}"
     DefaultEnvironment="SHELL=/bin/bash"
+    DefaultEnvironment="LANG=en_US.UTF-8"
+    DefaultEnvironment="LOCALE_ARCHIVE=${guestApps.glibcLocales}/lib/locale/locale-archive"
+    DefaultEnvironment="GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1"
     DefaultEnvironment="XDG_SEAT=seat0"
     DefaultEnvironment="XDG_VTNR=0"
     DefaultEnvironment="XDG_SESSION_CLASS=user"
@@ -2790,7 +2795,14 @@ let
       for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; sleep 0.05; done
       [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager failed to open $mgr_sock" >&2; exit 1; }
 
-      unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND
+      unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND WINIT_UNIX_BACKEND LC_ALL
+      cosmic_lang="''${LANG:-}"
+      case "$cosmic_lang" in
+        ""|C|C.*|POSIX|POSIX.*) cosmic_lang="en_US.UTF-8" ;;
+      esac
+      export LANG="$cosmic_lang"
+      export LOCALE_ARCHIVE="${guestApps.glibcLocales}/lib/locale/locale-archive"
+      export GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1
       export HL_CONTAINER_SOCKET="$mgr_sock"
       export WC_RFKILL_STATE_FILE="$cosmic_root/run/waycompose-rfkill.json"
       if [[ "$kms_mode" == "1" ]]; then
@@ -3048,6 +3060,9 @@ let
         "SHELL=/bin/bash"
         "USER=$user"
         "LOGNAME=$user"
+        "LANG=$cosmic_lang"
+        "LOCALE_ARCHIVE=${guestApps.glibcLocales}/lib/locale/locale-archive"
+        "GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1"
         "GST_PLUGIN_SYSTEM_PATH_1_0=${cosmicGstPluginPath}"
         "XDG_CURRENT_DESKTOP=COSMIC"
         "XDG_SESSION_DESKTOP=COSMIC"
@@ -3080,14 +3095,14 @@ let
           "COSMIC_DISABLE_OVERLAY_SCANOUT=1"
         )
       fi
-      systemd_unset_args=()
+      systemd_unset_args=(-u LC_ALL)
       if [[ "$kms_mode" == "0" ]]; then
         # Prevent wc-hl-cosmic-runner's host winit WAYLAND_DISPLAY / COSMIC_BACKEND
         # from leaking into systemd --user's manager environment (portals, D-Bus
         # services, and applets must connect to cosmic-comp's nested Wayland socket,
         # never /run/waycompose-host/wayland-0). Only waycompose-cosmic-session.service
         # receives them via 10-waycompose-winit.conf.
-        systemd_unset_args=(
+        systemd_unset_args+=(
           -u WAYLAND_DISPLAY
           -u DISPLAY
           -u COSMIC_BACKEND
@@ -3137,6 +3152,9 @@ let
         kill -0 "$systemd_pid" 2>/dev/null || break
         sleep 0.05
       done
+      ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
+        ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL \
+        >/dev/null 2>&1 || true
       if [[ "$kms_mode" == "0" ]]; then
         ${cosmicRunner}/bin/wc-hl-cosmic-runner "$session" \
           ${guestApps.systemd}/bin/systemctl --user unset-environment \
@@ -3249,8 +3267,21 @@ let
     chmod +x "$out/bin/darwin-subsystem-linux-cosmic"
     cat > "$out/bin/darwin-subsystem-linux-cosmic-wayland" <<EOF
     #!${native.bashNonInteractive}/bin/bash
-    export HL_COSMIC_KMS=0
-    export COSMIC_BACKEND=winit
+    # Upstream cosmic-comp 1.9.0 has no native Wayland backend—only KMS, X11,
+    # and Smithay's debug winit backend (which hardcodes title "Smithay" ->
+    # owner "Waycompose", Transform::Flipped180, Scale 100% on Retina, and an
+    # unconditional PingSource render loop burning 4-13% idle CPU).
+    # Present COSMIC on the host Wayland compositor (wayland-0) via Virtual KMS
+    # (KmsPresenter: app_id="org.waycompose.cosmic" -> COSMIC.app, Transform
+    # normal, 200% HiDPI scale, ~0% idle CPU). Set HL_COSMIC_WINIT=1 to force
+    # upstream cosmic-comp's raw winit debug backend.
+    if [[ "''${HL_COSMIC_WINIT:-0}" == "1" ]]; then
+      export HL_COSMIC_KMS=0
+      export COSMIC_BACKEND=winit
+    else
+      export HL_COSMIC_KMS="''${HL_COSMIC_KMS:-1}"
+      unset COSMIC_BACKEND
+    fi
     exec "$out/bin/darwin-subsystem-linux-cosmic" "\$@"
     EOF
     chmod +x "$out/bin/darwin-subsystem-linux-cosmic-wayland"
@@ -3460,9 +3491,12 @@ let
       for _ in $(seq 1 50); do [[ -S "$mgr_sock" ]] && break; kill -0 "$mgr" 2>/dev/null || break; sleep 0.05; done
       [[ -S "$mgr_sock" ]] || { echo "wc-hl-manager did not create $mgr_sock" >&2; exit 1; }
 
-      unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND
+      unset DISPLAY XAUTHORITY WAYLAND_DISPLAY COSMIC_BACKEND LC_ALL
       real_home="$HOME"
       export HOME="$T/home" HL_CONTAINER_SOCKET="$mgr_sock" HL_COSMIC_KMS=1 HL_TIMEOUT=230
+      export LANG="en_US.UTF-8"
+      export LOCALE_ARCHIVE="${guestApps.glibcLocales}/lib/locale/locale-archive"
+      export GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1
       export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
       export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket"
       export CUPS_SERVER="/run/cups/cups.sock"
@@ -3590,6 +3624,10 @@ let
       set -m
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.coreutils}/bin/env \
+          -u LC_ALL \
+          LANG="en_US.UTF-8" \
+          LOCALE_ARCHIVE="${guestApps.glibcLocales}/lib/locale/locale-archive" \
+          GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1 \
           HL_CONTAINER_SOCKET="$guest_mgr_sock" \
           XDG_SESSION_ID="$XDG_SESSION_ID" \
           XDG_SEAT=seat0 \
@@ -3605,6 +3643,9 @@ let
       for _ in $(seq 1 40); do
         if HL_TIMEOUT=10 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
             ${guestApps.systemd}/bin/systemctl --user set-environment \
+              "LANG=en_US.UTF-8" \
+              "LOCALE_ARCHIVE=${guestApps.glibcLocales}/lib/locale/locale-archive" \
+              "GVFS_REMOTE_VOLUME_MONITOR_IGNORE=1" \
               "HL_CONTAINER_SOCKET=$guest_mgr_sock" \
               "XDG_SESSION_ID=$XDG_SESSION_ID" \
               "XDG_SEAT=seat0" \
@@ -3617,6 +3658,8 @@ let
         kill -0 "$systemd_u" 2>/dev/null || break
         sleep 0.05
       done
+      HL_TIMEOUT=10 ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
+        ${guestApps.systemd}/bin/systemctl --user unset-environment LC_ALL >/dev/null 2>&1 || true
 
       ${cosmicRunner}/bin/wc-hl-cosmic-runner "$T/run" \
         ${guestApps.systemd}/bin/systemctl --user start --wait waycompose-cosmic-session.service \
