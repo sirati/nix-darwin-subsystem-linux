@@ -15,7 +15,7 @@ import os
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -26,7 +26,7 @@ from a11y_driver import A11yNode, AtspiClient, TraceRecorder, write_failure_bund
 
 DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
     "kde": {
-        "panel": {"app": r"plasmashell", "role": r"panel|frame|window|tool bar|filler", "name": r".*"},
+        "panel": {"app": r"plasmashell", "role": r"panel|frame|window|tool bar|grouping|filler", "name": r".*"},
         "launcher": {
             "app": r"plasmashell",
             "role": r"push button|toggle button|button|menu|panel|icon",
@@ -34,12 +34,12 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
         },
         "wifi_tray": {
             "app": r"plasmashell",
-            "role": r"push button|toggle button|button|panel|icon|menu item",
+            "role": r"push button|toggle button|button|panel|icon|menu item|menu",
             "name": r"Networks|Wi-?Fi|Network|Wireless|Status and Notifications",
         },
         "wifi_popup": {
             "app": r"plasmashell",
-            "role": r"list|list item|panel|dialog|menu|text|label|check box|toggle button|push button",
+            "role": r"list|list item|panel|dialog|menu|text|label|check box|toggle button|push button|check menu item",
             "name": r"Wi-?Fi|Network|HomeNet|Available|Connections|Airplane|SSID|Wired",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
@@ -50,43 +50,47 @@ DE_PROFILES: Dict[str, Dict[str, Dict[str, str]]] = {
         "panel": {"app": r"gnome-shell", "role": r"panel|frame|window|menu bar", "name": r".*"},
         "launcher": {
             "app": r"gnome-shell",
-            "role": r"push button|toggle button|button|panel|label",
+            "role": r"toggle button|push button|button|panel|label",
             "name": r"Activities|Show Apps|Applications|Overview",
         },
         "wifi_tray": {
             "app": r"gnome-shell",
-            "role": r"push button|toggle button|button|panel|menu|menu item|filler|icon|label",
-            "name": r"System|Quick Settings|System Menu|Wi-?Fi|Network|Wireless",
+            "role": r"menu|push button|toggle button|button|panel|menu item|filler|icon|label",
+            "name": r"^System$|Quick Settings|System Menu|Wi-?Fi|Network|Wireless",
         },
         "wifi_submenu": {
             "app": r"gnome-shell",
-            "role": r"push button|toggle button|button|panel|menu|menu item",
-            "name": r"Wi-?Fi|Network|Wireless",
+            "role": r"toggle button|push button|button|menu|menu item|panel",
+            "name": r"Wi-?Fi|Wired|Open menu|Open wired connections menu|Network|Wireless",
         },
         "wifi_popup": {
             "app": r"gnome-shell",
-            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label|check box",
-            "name": r"Wi-?Fi|Wired|Network|HomeNet|Connections|Airplane|Quick Settings",
+            "role": r"list|list item|panel|dialog|menu|menu item|check menu item|toggle button|push button|label|check box",
+            "name": r"Wi-?Fi|Wired|Network|HomeNet|Connections|Airplane|Open menu|Quick Settings",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
         "hw_settings": {"app": r"waycompose-macos-hw-settings|gnome-control-center|python|Hardware", "name": r"macOS Hardware Settings|Hardware Settings|True Tone"},
         "terminal": {"app": r"gnome-terminal|kgx|console", "name": r"Terminal|Console|bash"},
     },
     "cosmic": {
-        "panel": {"app": r"cosmic-panel|cosmic-app-list|cosmic-comp|cosmic-applet", "role": r"panel|frame|window|tool bar|filler|application", "name": r".*"},
+        "panel": {
+            "app": r"cosmic-panel|cosmic-app-list|cosmic-comp|cosmic-applet|cosmic-notifications|cosmic-launcher|cosmic-app-library",
+            "role": r"panel|frame|window|tool bar|grouping|filler|application",
+            "name": r".*",
+        },
         "launcher": {
             "app": r"cosmic-panel|cosmic-panel-button|cosmic-launcher|cosmic-app-library|cosmic-comp",
-            "role": r"push button|toggle button|button|panel|icon|menu item",
-            "name": r"Launcher|Applications|App Library|Start|Workspaces|COSMIC",
+            "role": r"push button|toggle button|button|panel|icon|menu item|window|frame|text",
+            "name": r"Launcher|Applications|App Library|Start|Workspaces|COSMIC|Search",
         },
         "wifi_tray": {
-            "app": r"cosmic-panel|cosmic-applet-network|cosmic-applets",
-            "role": r"push button|toggle button|button|panel|icon|menu item",
+            "app": r"cosmic-panel|cosmic-applet-network|cosmic-applets|cosmic-settings",
+            "role": r"push button|toggle button|button|panel|icon|menu item|menu",
             "name": r"Network|Wi-?Fi|Wireless|Ethernet|Wired",
         },
         "wifi_popup": {
-            "app": r"cosmic-applet-network|cosmic-panel|cosmic-applets",
-            "role": r"list|list item|panel|dialog|menu|toggle button|push button|label|check box",
+            "app": r"cosmic-applet-network|cosmic-panel|cosmic-applets|cosmic-settings",
+            "role": r"list|list item|panel|dialog|menu|menu item|check menu item|toggle button|push button|label|check box",
             "name": r"Wi-?Fi|Network|Wired|HomeNet|Connections|Airplane|Ethernet",
         },
         "app_manager": {"app": r"waycompose-macos-apps-manager|python|macOS Apps Manager", "name": r"macOS Apps Manager|Apps Manager"},
@@ -186,6 +190,52 @@ def _step_budget(suite_deadline: float, cap: float, floor: float = 0.15) -> floa
     return max(floor, min(cap, rem))
 
 
+def _pick_best_candidate(nodes: List[A11yNode]) -> Optional[A11yNode]:
+    """Prefer interactive, showing, non-zero-extent nodes over static containers."""
+    if not nodes:
+        return None
+
+    def _score(n: A11yNode) -> Tuple[int, int, int, int]:
+        interactive_role = 1 if n.role_name in ("toggle button", "push button", "button", "menu", "menu item") else 0
+        return (
+            1 if n.actions else 0,
+            interactive_role,
+            1 if n.is_showing else 0,
+            1 if n.has_nonzero_extents else 0,
+        )
+
+    return max(nodes, key=_score)
+
+
+def _wait_for_best_node(
+    client: AtspiClient,
+    *,
+    timeout: float,
+    app_regex: str,
+    role_regex: Optional[str] = None,
+    name_regex: Optional[str] = None,
+    required_states: Optional[Sequence[str]] = None,
+    nonzero_extents: bool = False,
+) -> Optional[A11yNode]:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        found = client.find_nodes(
+            app_regex=app_regex,
+            role_regex=role_regex,
+            name_regex=name_regex,
+            required_states=required_states,
+            nonzero_extents=nonzero_extents,
+            deadline=deadline,
+        )
+        best = _pick_best_candidate(found)
+        if best is not None:
+            return best
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        time.sleep(min(0.05, max(0.005, rem)))
+
+
 def _open_wifi_popup(
     client: AtspiClient,
     profile: Dict[str, Dict[str, str]],
@@ -195,12 +245,13 @@ def _open_wifi_popup(
 ) -> tuple[Dict[str, Any], Optional[A11yNode]]:
     """Locate and trigger the DE's Wi-Fi / Quick Settings tray and verify the popup.
 
-    In GNOME 50, Wi-Fi lives inside the top-right System / Quick Settings button;
-    opening Quick Settings exposes the Wi-Fi toggle/submenu which we also support
-    opening when present.
+    In GNOME 50, Wi-Fi lives inside the top-right System / Quick Settings menu
+    button (accessible_name='System', accessible_role='menu' at depth 7);
+    opening Quick Settings exposes the Wi-Fi/Wired QuickMenuToggle at depth 8+.
     """
     wifi_spec = profile["wifi_tray"]
-    wifi_tray = client.wait_for_node(
+    wifi_tray = _wait_for_best_node(
+        client,
         timeout=tray_timeout,
         app_regex=wifi_spec["app"],
         role_regex=wifi_spec["role"],
@@ -212,7 +263,8 @@ def _open_wifi_popup(
         return wifi_tray_info, None
 
     popup_spec = profile["wifi_popup"]
-    wifi_popup_node = client.wait_for_node(
+    wifi_popup_node = _wait_for_best_node(
+        client,
         timeout=popup_timeout,
         app_regex=popup_spec["app"],
         role_regex=popup_spec["role"],
@@ -223,11 +275,17 @@ def _open_wifi_popup(
     # GNOME 50 two-step Quick Settings -> Wi-Fi submenu expansion when available.
     if wifi_popup_node is not None and "wifi_submenu" in profile:
         sub_spec = profile["wifi_submenu"]
-        if (
-            wifi_popup_node.bus_name == wifi_tray.bus_name
-            and wifi_popup_node.path == wifi_tray.path
-        ) or ("quick settings" in wifi_popup_node.name.lower() or "system" in wifi_popup_node.name.lower()):
-            sub = client.wait_for_node(
+        needs_submenu = (
+            (wifi_popup_node.bus_name == wifi_tray.bus_name and wifi_popup_node.path == wifi_tray.path)
+            or ("quick settings" in wifi_popup_node.name.lower() or "system" in wifi_popup_node.name.lower())
+            or (
+                bool(wifi_popup_node.actions)
+                and wifi_popup_node.role_name in ("toggle button", "push button", "button", "menu")
+            )
+        )
+        if needs_submenu:
+            sub = _wait_for_best_node(
+                client,
                 timeout=min(popup_timeout, 1.5),
                 app_regex=sub_spec["app"],
                 role_regex=sub_spec["role"],
@@ -237,14 +295,18 @@ def _open_wifi_popup(
             if sub is not None and (sub.bus_name != wifi_tray.bus_name or sub.path != wifi_tray.path):
                 sub_info = _trigger_or_report(client, sub, deadline=time.monotonic() + min(popup_timeout, 1.5))
                 wifi_tray_info["submenu"] = sub_info
-                expanded = client.wait_for_node(
-                    timeout=min(popup_timeout, 1.5),
+                expanded_nodes = client.find_nodes(
                     app_regex=popup_spec["app"],
                     role_regex=popup_spec["role"],
                     name_regex=popup_spec["name"],
                     required_states=("SHOWING",),
+                    deadline=time.monotonic() + min(popup_timeout, 1.5),
                 )
-                wifi_popup_node = expanded or sub
+                non_trigger = [
+                    n for n in expanded_nodes
+                    if (n.bus_name, n.path) not in ((wifi_tray.bus_name, wifi_tray.path), (sub.bus_name, sub.path))
+                ]
+                wifi_popup_node = _pick_best_candidate(non_trigger) or sub
 
     return wifi_tray_info, wifi_popup_node
 
@@ -283,7 +345,8 @@ def run_startup_bench(
         trace.record("panel_ready", "ok", name=panel.name, extents=panel.extents, panel_ready_ms=panel_ready_ms)
 
     launcher_spec = profile["launcher"]
-    launcher = client.wait_for_node(
+    launcher = _wait_for_best_node(
+        client,
         timeout=_step_budget(suite_deadline, min(timeout * 0.25, 3.0)),
         app_regex=launcher_spec["app"],
         role_regex=launcher_spec["role"],
@@ -381,7 +444,8 @@ def run_ui_smoke(
 
     # 2. Start Menu / Launcher
     launcher_spec = profile["launcher"]
-    launcher = client.wait_for_node(
+    launcher = _wait_for_best_node(
+        client,
         timeout=_step_budget(suite_deadline, min(timeout * 0.2, 2.0)),
         app_regex=launcher_spec["app"],
         role_regex=launcher_spec["role"],

@@ -63,6 +63,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/sysctl.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -87,6 +88,7 @@
 #define LINUX_SYSFS_MAGIC          0x62656572ULL
 #define LINUX_TMPFS_MAGIC          0x01021994ULL
 #define LINUX_BINDERFS_SUPER_MAGIC 0x6c6f6f70ULL
+#define LINUX_BPF_FS_MAGIC         0xcafe4a11ULL
 
 #define LINUX_AF_NETLINK           16
 #define LINUX_NETLINK_ROUTE        0
@@ -1124,6 +1126,66 @@ typedef struct {
 
 static pthread_mutex_t g_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
 static hl_overlay_mount_t g_overlays[HL_OVERLAY_MAX_MOUNTS];
+static _Atomic int g_overlay_active_count = 0;
+
+int hl_container_overlay_has_active(void) {
+    return atomic_load_explicit(&g_overlay_active_count, memory_order_relaxed) > 0;
+}
+
+static void overlay_mkdir_p(const char *dir) {
+    if (!dir || dir[0] != '/') return;
+    char tmp[HL_VFS_PATH_MAX];
+    size_t len = strlen(dir);
+    if (len >= sizeof(tmp)) return;
+    memcpy(tmp, dir, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            (void)mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static void overlay_copy_xattrs(const char *src, const char *dst) {
+    ssize_t lsz = listxattr(src, NULL, 0, XATTR_NOFOLLOW);
+    if (lsz <= 0 || lsz > 65536) return;
+    char *list = malloc((size_t)lsz);
+    if (!list) return;
+    lsz = listxattr(src, list, (size_t)lsz, XATTR_NOFOLLOW);
+    if (lsz > 0) {
+        size_t off = 0;
+        while (off < (size_t)lsz) {
+            const char *name = list + off;
+            size_t nlen = strnlen(name, (size_t)lsz - off);
+            off += nlen + 1;
+            if (nlen == 0) continue;
+            if (strncmp(name, "com.waycompose.hl.", 18) == 0) continue;
+            if (strcmp(name, "trusted.overlay.metacopy") == 0 ||
+                strcmp(name, "user.overlay.metacopy") == 0) continue;
+            ssize_t vsz = getxattr(src, name, NULL, 0, 0, XATTR_NOFOLLOW);
+            if (vsz < 0 || vsz > 65536) continue;
+            void *val = (vsz > 0) ? malloc((size_t)vsz) : NULL;
+            if (vsz > 0 && !val) continue;
+            ssize_t got = getxattr(src, name, val, (size_t)vsz, 0, XATTR_NOFOLLOW);
+            if (got >= 0) {
+                (void)setxattr(dst, name, val ? val : "", (size_t)got, 0, XATTR_NOFOLLOW);
+            }
+            free(val);
+        }
+    }
+    free(list);
+}
+
+static int overlay_dir_is_opaque(const char *path) {
+    char obuf[8];
+    ssize_t n = getxattr(path, "trusted.overlay.opaque", obuf, sizeof(obuf), 0, XATTR_NOFOLLOW);
+    if (n > 0 && obuf[0] == 'y') return 1;
+    n = getxattr(path, "user.overlay.opaque", obuf, sizeof(obuf), 0, XATTR_NOFOLLOW);
+    if (n > 0 && obuf[0] == 'y') return 1;
+    return 0;
+}
 
 static void overlay_rm_tree(const char *path) {
     struct stat st;
@@ -1218,7 +1280,22 @@ static int overlay_apply_layer(const char *src_dir, const char *dst_dir, int dep
             struct stat dst_st;
             if (lstat(dpath, &dst_st) == 0 && !S_ISDIR(dst_st.st_mode))
                 (void)unlink(dpath);
+            if (overlay_dir_is_opaque(spath)) {
+                DIR *dd = opendir(dpath);
+                if (dd) {
+                    struct dirent *dde;
+                    while ((dde = readdir(dd)) != NULL) {
+                        if (strcmp(dde->d_name, ".") == 0 || strcmp(dde->d_name, "..") == 0)
+                            continue;
+                        char cpath[HL_VFS_PATH_MAX];
+                        if (snprintf(cpath, sizeof(cpath), "%s/%s", dpath, dde->d_name) < (int)sizeof(cpath))
+                            overlay_rm_tree(cpath);
+                    }
+                    closedir(dd);
+                }
+            }
             (void)mkdir(dpath, (st.st_mode & 07777) | 0700);
+            overlay_copy_xattrs(spath, dpath);
             (void)overlay_apply_layer(spath, dpath, depth + 1);
         } else if (S_ISLNK(st.st_mode)) {
             char linkbuf[HL_VFS_PATH_MAX];
@@ -1233,6 +1310,7 @@ static int overlay_apply_layer(const char *src_dir, const char *dst_dir, int dep
             if (lstat(dpath, &dst_st) == 0 && S_ISDIR(dst_st.st_mode))
                 overlay_rm_tree(dpath);
             (void)overlay_copy_regular(spath, dpath, st.st_mode);
+            overlay_copy_xattrs(spath, dpath);
         }
     }
     closedir(d);
@@ -1302,6 +1380,7 @@ static int overlay_umount_sync(const char *dst_key) {
             snprintf(upper, sizeof(upper), "%s", g_overlays[i].upper_host);
             ro = g_overlays[i].ro;
             g_overlays[i].active = 0;
+            atomic_fetch_sub_explicit(&g_overlay_active_count, 1, memory_order_relaxed);
             matched = 1;
             break;
         }
@@ -1312,6 +1391,127 @@ static int overlay_umount_sync(const char *dst_key) {
     }
     if (merged[0]) overlay_rm_tree(merged);
     return matched;
+}
+
+static int overlay_find_rw_for_host_path(const char *host_path,
+                                         char *merged_out, size_t merged_sz,
+                                         char *upper_out, size_t upper_sz,
+                                         char *rel_out, size_t rel_sz) {
+    if (!host_path || host_path[0] != '/') return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_overlay_lock);
+    for (int i = 0; i < HL_OVERLAY_MAX_MOUNTS; i++) {
+        if (!g_overlays[i].active || g_overlays[i].ro || !g_overlays[i].upper_host[0])
+            continue;
+        size_t mlen = strlen(g_overlays[i].merged_dir);
+        if (mlen == 0) continue;
+        if (strncmp(host_path, g_overlays[i].merged_dir, mlen) == 0 &&
+            (host_path[mlen] == '/' || host_path[mlen] == '\0')) {
+            snprintf(merged_out, merged_sz, "%s", g_overlays[i].merged_dir);
+            snprintf(upper_out, upper_sz, "%s", g_overlays[i].upper_host);
+            snprintf(rel_out, rel_sz, "%s", host_path + mlen);
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_overlay_lock);
+    return found;
+}
+
+/* Copy-up a single path modified in a mounted overlay's merged_dir into its
+ * upperdir immediately (matching Linux overlayfs copy-up on chmod/chown/write/
+ * create/rename, required by containers/storage doesMetacopy & doesSupportNativeDiff). */
+void hl_container_overlay_on_mutate_host(const char *host_path) {
+    if (!hl_container_overlay_has_active() || !host_path || host_path[0] != '/')
+        return;
+    char merged[HL_VFS_PATH_MAX], upper[HL_VFS_PATH_MAX], rel[HL_VFS_PATH_MAX];
+    if (!overlay_find_rw_for_host_path(host_path, merged, sizeof(merged),
+                                       upper, sizeof(upper), rel, sizeof(rel)))
+        return;
+    if (rel[0] != '/' || rel[1] == '\0') return;
+
+    char upper_target[HL_VFS_PATH_MAX];
+    if (snprintf(upper_target, sizeof(upper_target), "%s%s", upper, rel) >= (int)sizeof(upper_target))
+        return;
+
+    /* Ensure parent directories exist in upperdir and preserve any opaque xattr
+     * from the corresponding merged parent directory. */
+    char *slash = strrchr(rel, '/');
+    if (slash && slash > rel) {
+        size_t plen = (size_t)(slash - rel);
+        char uparent[HL_VFS_PATH_MAX], mparent[HL_VFS_PATH_MAX];
+        if (snprintf(uparent, sizeof(uparent), "%s%.*s", upper, (int)plen, rel) < (int)sizeof(uparent) &&
+            snprintf(mparent, sizeof(mparent), "%s%.*s", merged, (int)plen, rel) < (int)sizeof(mparent)) {
+            overlay_mkdir_p(uparent);
+            overlay_copy_xattrs(mparent, uparent);
+        }
+    }
+
+    struct stat st;
+    if (lstat(host_path, &st) < 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        struct stat ust;
+        if (lstat(upper_target, &ust) == 0 && !S_ISDIR(ust.st_mode))
+            (void)unlink(upper_target);
+        (void)mkdir(upper_target, (st.st_mode & 07777) | 0700);
+        (void)chmod(upper_target, st.st_mode & 07777);
+        overlay_copy_xattrs(host_path, upper_target);
+    } else if (S_ISLNK(st.st_mode)) {
+        char linkbuf[HL_VFS_PATH_MAX];
+        ssize_t lr = readlink(host_path, linkbuf, sizeof(linkbuf) - 1);
+        if (lr >= 0) {
+            linkbuf[lr] = '\0';
+            overlay_rm_tree(upper_target);
+            (void)symlink(linkbuf, upper_target);
+        }
+    } else if (S_ISREG(st.st_mode)) {
+        struct stat ust;
+        if (lstat(upper_target, &ust) == 0 && S_ISDIR(ust.st_mode))
+            overlay_rm_tree(upper_target);
+        if (overlay_copy_regular(host_path, upper_target, st.st_mode) == 0) {
+            (void)chmod(upper_target, st.st_mode & 07777);
+            overlay_copy_xattrs(host_path, upper_target);
+        }
+    }
+}
+
+void hl_container_overlay_on_mutate_fd(int host_fd) {
+    if (!hl_container_overlay_has_active() || host_fd < 0) return;
+    char hpath[HL_VFS_PATH_MAX];
+    if (fcntl(host_fd, F_GETPATH, hpath) == 0 && hpath[0] == '/')
+        hl_container_overlay_on_mutate_host(hpath);
+}
+
+void hl_container_overlay_on_unlink_host(const char *host_path) {
+    if (!hl_container_overlay_has_active() || !host_path || host_path[0] != '/')
+        return;
+    char merged[HL_VFS_PATH_MAX], upper[HL_VFS_PATH_MAX], rel[HL_VFS_PATH_MAX];
+    if (!overlay_find_rw_for_host_path(host_path, merged, sizeof(merged),
+                                       upper, sizeof(upper), rel, sizeof(rel)))
+        return;
+    if (rel[0] != '/' || rel[1] == '\0') return;
+    char upper_target[HL_VFS_PATH_MAX];
+    if (snprintf(upper_target, sizeof(upper_target), "%s%s", upper, rel) < (int)sizeof(upper_target))
+        overlay_rm_tree(upper_target);
+}
+
+void hl_container_overlay_on_rename_host(const char *old_host, const char *new_host) {
+    if (!hl_container_overlay_has_active()) return;
+    if (old_host) hl_container_overlay_on_unlink_host(old_host);
+    if (new_host) {
+        hl_container_overlay_on_mutate_host(new_host);
+        struct stat st;
+        if (lstat(new_host, &st) == 0 && S_ISDIR(st.st_mode)) {
+            char merged[HL_VFS_PATH_MAX], upper[HL_VFS_PATH_MAX], rel[HL_VFS_PATH_MAX];
+            if (overlay_find_rw_for_host_path(new_host, merged, sizeof(merged),
+                                              upper, sizeof(upper), rel, sizeof(rel)) &&
+                rel[0] == '/' && rel[1] != '\0') {
+                char upper_target[HL_VFS_PATH_MAX];
+                if (snprintf(upper_target, sizeof(upper_target), "%s%s", upper, rel) < (int)sizeof(upper_target))
+                    (void)overlay_apply_layer(new_host, upper_target, 0);
+            }
+        }
+    }
 }
 
 void hl_container_register_fuse_mount(const char *src, const char *dst,
@@ -1500,11 +1700,14 @@ int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
             pthread_mutex_lock(&g_overlay_lock);
             for (int i = 0; i < HL_OVERLAY_MAX_MOUNTS; i++) {
                 if (!g_overlays[i].active || strcmp(g_overlays[i].dst_key, norm_dst) == 0) {
+                    int was_active = g_overlays[i].active;
                     g_overlays[i].active = 1;
                     snprintf(g_overlays[i].dst_key, sizeof(g_overlays[i].dst_key), "%s", norm_dst);
                     snprintf(g_overlays[i].merged_dir, sizeof(g_overlays[i].merged_dir), "%s", backing_dir);
                     snprintf(g_overlays[i].upper_host, sizeof(g_overlays[i].upper_host), "%s", upper_host);
                     g_overlays[i].ro = (eff_ro & HL_MOUNT_RO) ? 1 : 0;
+                    if (!was_active)
+                        atomic_fetch_add_explicit(&g_overlay_active_count, 1, memory_order_relaxed);
                     break;
                 }
             }
@@ -2891,6 +3094,7 @@ static uint8_t mount_id_for_abs_path(const char *path) {
     if (strcmp(path, "/") == 0) return 1;
     if (strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6) == 0) return 2;
     if (cgroup_rel(path) != NULL) return 4;
+    if (strcmp(path, "/sys/fs/bpf") == 0 || strncmp(path, "/sys/fs/bpf/", 12) == 0) return 11;
     if (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0) return 3;
     if (strcmp(path, "/run") == 0 || strncmp(path, "/run/", 5) == 0) return 5;
     if (strcmp(path, "/dev/shm") == 0 || strncmp(path, "/dev/shm/", 9) == 0) return 7;
@@ -2902,9 +3106,10 @@ static uint8_t mount_id_for_abs_path(const char *path) {
 
 static uint8_t parent_mount_id(uint8_t mnt) {
     switch (mnt) {
-    case 4: return 3; /* /sys/fs/cgroup -> /sys */
-    case 7: return 6; /* /dev/shm -> /dev */
-    case 9: return 6; /* /dev/binderfs -> /dev */
+    case 4: return 3;  /* /sys/fs/cgroup -> /sys */
+    case 11: return 3; /* /sys/fs/bpf -> /sys */
+    case 7: return 6;  /* /dev/shm -> /dev */
+    case 9: return 6;  /* /dev/binderfs -> /dev */
     default: return 1;
     }
 }
@@ -3081,6 +3286,7 @@ static int is_mount_root_abs_path(const char *path) {
            strcmp(norm, "/proc") == 0 ||
            strcmp(norm, "/sys") == 0 ||
            strcmp(norm, "/sys/fs/cgroup") == 0 ||
+           strcmp(norm, "/sys/fs/bpf") == 0 ||
            strcmp(norm, "/run") == 0 ||
            strcmp(norm, "/dev") == 0 ||
            strcmp(norm, "/dev/shm") == 0 ||
@@ -3188,6 +3394,10 @@ int hl_container_statfs(const char *path, uint64_t *fs_type_out) {
         *fs_type_out = LINUX_PROC_SUPER_MAGIC;
         return 1;
     }
+    if (strcmp(path, "/sys/fs/bpf") == 0 || strncmp(path, "/sys/fs/bpf/", 12) == 0) {
+        *fs_type_out = LINUX_BPF_FS_MAGIC;
+        return 1;
+    }
     if (strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5) == 0) {
         *fs_type_out = LINUX_SYSFS_MAGIC;
         return 1;
@@ -3236,6 +3446,7 @@ int hl_container_fstatfs(int guest_fd, uint64_t *fs_type_out) {
     case 7:
     case 8: *fs_type_out = LINUX_TMPFS_MAGIC; return 1;
     case 9: *fs_type_out = LINUX_BINDERFS_SUPER_MAGIC; return 1;
+    case 11: *fs_type_out = LINUX_BPF_FS_MAGIC; return 1;
     default: return 0;
     }
 }
@@ -7947,9 +8158,12 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
         uint64_t ns = net_space();
         int n = net_prepare(ns);
         if (!n) n = net_rpc(ns, NET_IOCTL, data, sizeof(data), &ifr, sizeof(ifr), NULL);
-        if (n <= 0) return n;
-        if (n != (int)sizeof(ifr)) return -LINUX_EIO;
-        return guest_write(g, arg, &ifr, sizeof(ifr)) < 0 ? -LINUX_EFAULT : 0;
+        if (n > 0) {
+            if (n != (int)sizeof(ifr)) return -LINUX_EIO;
+            return guest_write(g, arg, &ifr, sizeof(ifr)) < 0 ? -LINUX_EFAULT : 0;
+        }
+        if (n != -LINUX_ENODEV) return n;
+        /* Fall through to local snapshot/dummy interfaces when broker lacks dummy0. */
     }
     hl_net_snapshot_t net;
     hl_net_snapshot(&net);
@@ -7971,9 +8185,15 @@ int hl_container_net_ioctl(guest_t *g, uint64_t cmd, uint64_t arg) {
 
     switch (cmd) {
     case HL_LINUX_SIOCSIFFLAGS:
+        if (strncmp(name, "dummy", 5) == 0)
+            hl_net_upsert_dummy(name, (uint32_t)(uint16_t)ifr.u.flags, 0);
+        return 0;
+    case HL_LINUX_SIOCSIFMTU:
+        if (strncmp(name, "dummy", 5) == 0 && ifr.u.ival > 0)
+            hl_net_upsert_dummy(name, 0, (uint32_t)ifr.u.ival);
+        return 0;
     case HL_LINUX_SIOCSIFADDR:
     case HL_LINUX_SIOCSIFNETMASK:
-    case HL_LINUX_SIOCSIFMTU:
         return 0;
     case HL_LINUX_SIOCGIFFLAGS:
         memset(&ifr.u, 0, sizeof(ifr.u));
@@ -8073,6 +8293,10 @@ static size_t net_proc_capacity(void) {
 }
 
 static int net_format_proc_file(const char *leaf, char *buf, size_t cap) {
+    if (!strcmp(leaf, "psched")) {
+        int n = snprintf(buf, cap, "000003e8 00000040 000f4240 3b9aca00\n");
+        return (n < 0 || (size_t)n >= cap) ? -LINUX_EMSGSIZE : n;
+    }
     if (net_endpoint() && (!strcmp(leaf, "dev") || !strcmp(leaf, "route") ||
                            !strcmp(leaf, "if_inet6") || !strcmp(leaf, "ipv6_route"))) {
         char path[40];
@@ -8227,7 +8451,7 @@ static int net_vfs_fill_dir_entries(const char *norm, wc_hl_dir_entry **out_ents
         "ifindex", "flags", "operstate", "carrier", "type", "address",
         "mtu", "tx_queue_len", "addr_assign_type", "dormant", "link_mode", "speed", "statistics"
     };
-    static const char *const k_proc_net[] = { "dev", "route", "if_inet6", "ipv6_route" };
+    static const char *const k_proc_net[] = { "dev", "route", "if_inet6", "ipv6_route", "psched" };
     static const char *const k_sys_net_root[] = { "core", "ipv4", "ipv6" };
     static const char *const k_sys_ip[] = { "conf", "neigh" };
     static const char *const k_sys_conf[] = { "all", "default", "lo", "eth0" };

@@ -24,6 +24,7 @@ Run options:
   --daemon                Execute via running `hypercage daemon` warm-VM pool (<1 ms one-shot)
   --socket <path>         Unix socket path for `--daemon` (default: $XDG_RUNTIME_DIR/hypercaged.sock)
   --root <dir>            Jail sandbox / to host directory (default: transparent host / with safe-Rust syscall interpretation)
+  --rootfs <dir>          Alias for --root <dir> (OCI/container rootfs isolation)
   --sandbox <dir>         Strict sandbox rooted at <dir> (default-deny host portals, --drop-caps, and initial host Landlock)
   --ro-root               Mount sandbox / read-only
   --ro-bind <host:guest>  Add a read-only bind mount (repeatable)
@@ -164,10 +165,10 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                 }
                 socket_path = Some(PathBuf::from(&args[i]));
             }
-            "--root" => {
+            "--root" | "--rootfs" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("hypercage: --root requires a path");
+                    eprintln!("hypercage: --root/--rootfs requires a path");
                     return ExitCode::from(2);
                 }
                 root_dir = Some(PathBuf::from(&args[i]));

@@ -3338,6 +3338,8 @@ let
         "XDG_CURRENT_DESKTOP=GNOME"
         "XDG_SESSION_DESKTOP=gnome"
         "XDG_SESSION_TYPE=wayland"
+        "ACCESSIBILITY_ENABLED=1"
+        "GTK_A11Y=atspi"
       )
       if [[ "$kms_mode" == "1" && -n "''${XDG_SESSION_ID:-}" ]]; then
         set_env_args+=(
@@ -3356,6 +3358,21 @@ let
           done
           ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
+          # Activate AT-SPI2 bus, enable org.a11y.Status, and export
+          # AT_SPI_BUS_ADDRESS before gnome-session starts so GNOME Shell and
+          # GTK apps export their accessibility trees immediately.
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
+          ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
+            /org/a11y/bus org.freedesktop.DBus.Properties.Set \
+            string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
+          a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
+            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null | ${guestApps.coreutils}/bin/tr -d '\r\n' | ${guestApps.gnused}/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -n "$a11y_addr" ]; then
+            ${guestApps.systemd}/bin/systemctl --user set-environment "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
+            ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
+          fi
         ' -- "''${set_env_args[@]}" || true
 
       if [[ "$kms_mode" == "1" ]]; then

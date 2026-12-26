@@ -3,10 +3,10 @@
 //! directly into `hypercage-kernel`'s syscall dispatcher and `/proc/net` + `/sys/class/net`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use hypercage_abi::errno::{EAFNOSUPPORT, EAGAIN, EFAULT, EINVAL};
+use hypercage_abi::errno::{EAFNOSUPPORT, EAGAIN, EFAULT, EINTR, EINVAL};
 use hypercage_abi::memory::GuestMemory;
 use hypercage_abi::syscall::{AF_INET, AF_INET6};
 use hypercage_net::{
@@ -14,6 +14,8 @@ use hypercage_net::{
     RecordingHostGateway, ShutdownHow, StdHostNetGateway, VirtNetNs, VirtSockId, VirtSocketRouter,
     VirtSwitch, INITIAL_NET_NS_ID,
 };
+
+use crate::sync::EventBus;
 
 /// Concrete `Send`-safe host gateway enum for `VirtSocketRouter` inside `hypercage-kernel`.
 pub enum KernelHostGateway {
@@ -126,6 +128,7 @@ pub struct VirtNetContext {
     pub ns_id: NetNsId,
     pub router: Arc<Mutex<VirtSocketRouter<KernelHostGateway>>>,
     pub notify: Arc<Condvar>,
+    event_buses: Arc<Mutex<Vec<Weak<EventBus>>>>,
 }
 
 impl std::fmt::Debug for VirtNetContext {
@@ -167,6 +170,7 @@ impl VirtNetContext {
             ns_id,
             router: Arc::new(Mutex::new(router)),
             notify: Arc::new(Condvar::new()),
+            event_buses: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -180,6 +184,28 @@ impl VirtNetContext {
             ns_id,
             router,
             notify,
+            event_buses: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Create a peer `VirtNetContext` for another namespace (`peer_ns_id`) sharing
+    /// the exact same underlying `VirtSocketRouter`, `Condvar`, and `EventBus` wake list
+    /// so cross-VM `epoll_wait`/`poll`/`select` wake up instantaneously.
+    pub fn peer_namespace(&self, peer_ns_id: NetNsId) -> Self {
+        Self {
+            ns_id: peer_ns_id,
+            router: Arc::clone(&self.router),
+            notify: Arc::clone(&self.notify),
+            event_buses: Arc::clone(&self.event_buses),
+        }
+    }
+
+    /// Register a VM's `EventBus` so virtual socket arrivals wake `poll`/`epoll`/`select` immediately.
+    pub fn register_event_bus(&self, bus: &Arc<EventBus>) {
+        let mut buses = self.event_buses.lock().unwrap();
+        buses.retain(|w| w.strong_count() > 0);
+        if !buses.iter().any(|w| w.upgrade().is_some_and(|b| Arc::ptr_eq(&b, bus))) {
+            buses.push(Arc::downgrade(bus));
         }
     }
 
@@ -229,9 +255,25 @@ impl VirtNetContext {
             .unwrap_or_default()
     }
 
-    /// Wake any blocking `accept` / `recvfrom` waiters sharing this router.
+    /// Wake any blocking `accept` / `recvfrom` / `poll` / `epoll` waiters sharing this router.
     pub fn wake_all(&self) {
         self.notify.notify_all();
+        let live: Vec<Arc<EventBus>> = {
+            let mut buses = self.event_buses.lock().unwrap();
+            let mut out = Vec::new();
+            buses.retain(|w| {
+                if let Some(b) = w.upgrade() {
+                    out.push(b);
+                    true
+                } else {
+                    false
+                }
+            });
+            out
+        };
+        for bus in live {
+            bus.notify();
+        }
     }
 
     /// Accept on a virtual socket, waiting briefly on `notify` if blocking and queue is empty.
@@ -241,17 +283,33 @@ impl VirtNetContext {
         nonblocking: bool,
     ) -> Result<(VirtSockId, SocketAddr), i32> {
         let deadline = Instant::now() + Duration::from_secs(5);
+        self.accept_wait_interruptible(sock_id, nonblocking, || Instant::now() >= deadline)
+            .map_err(|e| if e == EINTR { EAGAIN } else { e })
+    }
+
+    /// Accept on a virtual socket without a spurious fixed timeout, waking immediately
+    /// on peer connect or when `should_interrupt()` becomes true (`EINTR`).
+    pub fn accept_wait_interruptible<F>(
+        &self,
+        sock_id: VirtSockId,
+        nonblocking: bool,
+        should_interrupt: F,
+    ) -> Result<(VirtSockId, SocketAddr), i32>
+    where
+        F: Fn() -> bool,
+    {
         let mut guard = self.router.lock().unwrap();
         loop {
             match guard.accept(sock_id) {
                 Ok(res) => return Ok(res),
                 Err(e) if e == EAGAIN && !nonblocking => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(EAGAIN);
+                    if should_interrupt() {
+                        return Err(EINTR);
                     }
-                    let wait = (deadline - now).min(Duration::from_millis(20));
-                    let (g, _) = self.notify.wait_timeout(guard, wait).unwrap();
+                    let (g, _) = self
+                        .notify
+                        .wait_timeout(guard, Duration::from_millis(10))
+                        .unwrap();
                     guard = g;
                 }
                 Err(e) => return Err(e),
@@ -267,17 +325,37 @@ impl VirtNetContext {
         nonblocking: bool,
     ) -> Result<(Vec<u8>, Option<SocketAddr>), i32> {
         let deadline = Instant::now() + Duration::from_secs(5);
+        self.recvfrom_wait_interruptible(sock_id, max_len, nonblocking, false, || {
+            Instant::now() >= deadline
+        })
+        .map_err(|e| if e == EINTR { EAGAIN } else { e })
+    }
+
+    /// Receive from a virtual socket supporting `MSG_PEEK` and clean `EINTR` interruption
+    /// without a spurious 5-second timeout on blocking sockets.
+    pub fn recvfrom_wait_interruptible<F>(
+        &self,
+        sock_id: VirtSockId,
+        max_len: usize,
+        nonblocking: bool,
+        peek: bool,
+        should_interrupt: F,
+    ) -> Result<(Vec<u8>, Option<SocketAddr>), i32>
+    where
+        F: Fn() -> bool,
+    {
         let mut guard = self.router.lock().unwrap();
         loop {
-            match guard.recvfrom(sock_id, max_len) {
+            match guard.recvfrom_ex(sock_id, max_len, peek) {
                 Ok(res) => return Ok(res),
                 Err(e) if e == EAGAIN && !nonblocking => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(EAGAIN);
+                    if should_interrupt() {
+                        return Err(EINTR);
                     }
-                    let wait = (deadline - now).min(Duration::from_millis(20));
-                    let (g, _) = self.notify.wait_timeout(guard, wait).unwrap();
+                    let (g, _) = self
+                        .notify
+                        .wait_timeout(guard, Duration::from_millis(10))
+                        .unwrap();
                     guard = g;
                 }
                 Err(e) => return Err(e),

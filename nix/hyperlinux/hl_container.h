@@ -50,6 +50,11 @@ int hl_container_prctl(guest_t *g, int option, uint64_t a2, int64_t *result);
 int64_t hl_container_mount(guest_t *g, uint64_t src_gva, uint64_t dst_gva,
                            uint64_t fstype_gva, uint64_t flags, uint64_t data_gva);
 int64_t hl_container_umount2(guest_t *g, uint64_t dst_gva, int flags);
+int hl_container_overlay_has_active(void);
+void hl_container_overlay_on_mutate_host(const char *host_path);
+void hl_container_overlay_on_mutate_fd(int host_fd);
+void hl_container_overlay_on_unlink_host(const char *host_path);
+void hl_container_overlay_on_rename_host(const char *old_host, const char *new_host);
 void hl_container_register_fuse_mount(const char *src, const char *dst,
                                       const char *fstype, const char *data);
 void hl_container_unregister_fuse_mount(const char *dst);

@@ -41,8 +41,10 @@ from a11y_driver import (
     MSG_TYPE_ERROR,
     MSG_TYPE_METHOD_CALL,
     MSG_TYPE_METHOD_RETURN,
+    TraceRecorder,
     decode_atspi_states,
     decode_message,
+    write_failure_bundle,
     encode_message,
     parse_unix_bus_address,
     split_signature,
@@ -764,6 +766,239 @@ class TestAtspiDriverAndSuite(unittest.TestCase):
         self.assertTrue(res_cosmic["passed"], res_cosmic)
         self.assertTrue(cosmic_net_open[0])
         self.assertLess(elapsed, 2.5, f"stalled peer caused unbounded delay: {elapsed:.2f}s")
+
+    def test_gnome50_depth7_quick_settings_and_failure_diagnostics(self) -> None:
+        """Verify depth-7 GNOME 50.4 System menu + depth-9 Wi-Fi toggle and failure bundle app diagnostics."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess_sock = os.path.join(tmp.name, "g50-sess.sock")
+        a11y_sock = os.path.join(tmp.name, "g50-a11y.sock")
+        probe_bin = os.path.join(tmp.name, "launch-probe")
+        with open(probe_bin, "w", encoding="utf-8") as f:
+            f.write(
+                f"#!{sys.executable}\n"
+                "import json, os, sys, time\n"
+                "out = os.environ['WC_LAUNCH_PROBE_OUT']\n"
+                "with open(out, 'w') as fp:\n"
+                "  json.dump({'clock_monotonic_ns': time.clock_gettime_ns(time.CLOCK_MONOTONIC), 'epoch_ms': 1, 'argv': sys.argv}, fp)\n"
+            )
+        os.chmod(probe_bin, 0o755)
+
+        showing_word = (1 << 25) | (1 << 30)
+        qs_open = [False]
+        wifi_open = [False]
+        # Mirror real GNOME 50.4 actor depth:
+        # 0: gnome-shell -> 1: stage -> 2: uiGroup -> 3: panelBox -> 4: panel ->
+        # 5: _rightBox -> 6: container -> 7: System (menu) -> 8: QuickSettings -> 9: Wi-Fi (toggle button)
+        nodes: Dict[Tuple[str, str], Dict[str, Any]] = {
+            (":1.gs", "/app"): {
+                "name": "gnome-shell",
+                "role_id": 75,
+                "role_name": "application",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 900),
+                "children": [(":1.gs", "/stage")],
+            },
+            (":1.gs", "/stage"): {
+                "name": "stage",
+                "role_id": 23,
+                "role_name": "frame",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 900),
+                "children": [(":1.gs", "/uigroup")],
+            },
+            (":1.gs", "/uigroup"): {
+                "name": "uiGroup",
+                "role_id": 21,
+                "role_name": "filler",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 900),
+                "children": [(":1.gs", "/overview"), (":1.gs", "/panelBox")],
+            },
+            (":1.gs", "/overview"): {
+                "name": "Overview",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 900),
+                "children": [],
+            },
+            (":1.gs", "/panelBox"): {
+                "name": "panelBox",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 32),
+                "children": [(":1.gs", "/panel")],
+            },
+            (":1.gs", "/panel"): {
+                "name": "Top Bar",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 1440, 32),
+                "children": [(":1.gs", "/leftBox"), (":1.gs", "/rightBox")],
+            },
+            (":1.gs", "/leftBox"): {
+                "name": "_leftBox",
+                "role_id": 21,
+                "role_name": "filler",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 120, 32),
+                "children": [(":1.gs", "/activities")],
+            },
+            (":1.gs", "/activities"): {
+                "name": "Activities",
+                "role_id": 62,
+                "role_name": "toggle button",
+                "states": [showing_word, 0],
+                "extents": (0, 0, 88, 32),
+                "actions": [("click", "Toggle Overview", "")],
+                "children": [],
+            },
+            (":1.gs", "/rightBox"): {
+                "name": "_rightBox",
+                "role_id": 21,
+                "role_name": "filler",
+                "states": [showing_word, 0],
+                "extents": (1280, 0, 160, 32),
+                "children": [(":1.gs", "/qsContainer")],
+            },
+            (":1.gs", "/qsContainer"): {
+                "name": "container",
+                "role_id": 21,
+                "role_name": "filler",
+                "states": [showing_word, 0],
+                "extents": (1320, 0, 120, 32),
+                "children": [(":1.gs", "/system")],
+            },
+            (":1.gs", "/system"): {
+                "name": "System",
+                "role_id": 32,
+                "role_name": "menu",
+                "states": [showing_word, 0],
+                "extents": (1320, 0, 120, 32),
+                "actions": [("click", "Open Quick Settings", "")],
+                "children": [],
+            },
+            (":1.gs", "/qsMenu"): {
+                "name": "Quick Settings",
+                "role_id": 38,
+                "role_name": "panel",
+                "states": [showing_word, 0],
+                "extents": (1080, 36, 340, 360),
+                "children": [(":1.gs", "/wifiToggle")],
+            },
+            (":1.gs", "/wifiToggle"): {
+                "name": "Wi-Fi",
+                "role_id": 62,
+                "role_name": "toggle button",
+                "states": [showing_word, 0],
+                "extents": (1096, 56, 148, 44),
+                "actions": [("click", "Open Wi-Fi menu", "")],
+                "children": [],
+            },
+            (":1.gs", "/wifiList"): {
+                "name": "HomeNet-5G",
+                "role_id": 34,
+                "role_name": "menu item",
+                "states": [showing_word, 0],
+                "extents": (1096, 112, 300, 32),
+                "children": [],
+            },
+        }
+
+        def sess_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.interface == A11Y_BUS_IFACE and msg.member == "GetAddress":
+                return "s", (f"unix:path={a11y_sock}",)
+            return "", ()
+
+        def a11y_h(msg: DbusMessage) -> Tuple[str, Tuple[Any, ...]]:
+            if msg.destination == ATSPI_REGISTRY_BUS and msg.path == ATSPI_ROOT_PATH:
+                return "a(so)", ([(":1.gs", "/app")],)
+            node = nodes[(msg.destination or "", msg.path or "")]
+            if msg.interface == DBUS_PROPS_IFACE and msg.member == "Get":
+                return "v", (DbusVariant("s", node.get(msg.body[1].lower(), "")),)
+            if msg.interface == ATSPI_ACCESSIBLE_IFACE:
+                if msg.member == "GetChildren":
+                    ch = list(node.get("children", []))
+                    if msg.path == "/system" and qs_open[0]:
+                        ch.append((":1.gs", "/qsMenu"))
+                    if msg.path == "/wifiToggle" and wifi_open[0]:
+                        ch.append((":1.gs", "/wifiList"))
+                    return "a(so)", (ch,)
+                if msg.member == "GetRole":
+                    return "u", (node["role_id"],)
+                if msg.member == "GetRoleName":
+                    return "s", (node["role_name"],)
+                if msg.member == "GetState":
+                    return "au", (node["states"],)
+                if msg.member == "GetInterfaces":
+                    ifaces = [ATSPI_ACCESSIBLE_IFACE, ATSPI_COMPONENT_IFACE]
+                    if node.get("actions"):
+                        ifaces.append(ATSPI_ACTION_IFACE)
+                    return "as", (ifaces,)
+            if msg.interface == ATSPI_COMPONENT_IFACE:
+                if msg.member == "GetExtents":
+                    return "(iiii)", (node["extents"],)
+                if msg.member == "GrabFocus":
+                    return "b", (True,)
+            if msg.interface == ATSPI_ACTION_IFACE:
+                if msg.member == "GetActions":
+                    return "a(sss)", (node.get("actions", []),)
+                if msg.member == "DoAction":
+                    if msg.path == "/system":
+                        qs_open[0] = True
+                    elif msg.path == "/wifiToggle":
+                        wifi_open[0] = True
+                    return "b", (True,)
+            raise KeyError(f"{msg.interface}.{msg.member}")
+
+        s1 = MockDbusServer(sess_sock, sess_h)
+        s2 = MockDbusServer(a11y_sock, a11y_h)
+        s1.start()
+        s2.start()
+        self.addCleanup(s1.stop)
+        self.addCleanup(s2.stop)
+
+        with AtspiClient(session_bus_address=f"unix:path={sess_sock}", timeout=2.0) as client:
+            res = run_startup_bench(
+                client,
+                "gnome",
+                t0_mono_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC) - 25_000_000,
+                timeout=3.0,
+                probe_bin=probe_bin,
+                probe_out=os.path.join(tmp.name, "g50-probe.json"),
+                report_dir=os.path.join(tmp.name, "g50-fail"),
+                capture_screenshot=False,
+            )
+            self.assertTrue(res["passed"], res)
+            self.assertEqual(res["launcher"]["name"], "Activities")
+            self.assertTrue(res["launcher"]["triggered"])
+            self.assertEqual(res["wifi_tray"]["name"], "System")
+            self.assertTrue(res["wifi_tray"]["triggered"])
+            self.assertTrue(res["wifi_popup_visible"])
+            self.assertTrue(wifi_open[0])
+
+            # Verify failure bundle always captures registered_apps + root_children + bus address.
+            fail_dir = os.path.join(tmp.name, "diag-fail")
+            bundle = write_failure_bundle(
+                fail_dir,
+                TraceRecorder(),
+                client,
+                "intentional diagnostic check",
+                capture_screenshot=False,
+            )
+            self.assertEqual(bundle["a11y_bus_address"], f"unix:path={a11y_sock}")
+            self.assertEqual(len(bundle["registered_apps"]), 1)
+            self.assertEqual(bundle["registered_apps"][0]["name"], "gnome-shell")
+            self.assertEqual(bundle["registered_apps"][0]["child_count"], 1)
+            self.assertEqual(bundle["registered_apps"][0]["root_children"][0]["name"], "stage")
+            with open(bundle["a11y_tree_json"], "r", encoding="utf-8") as fp:
+                dumped = json.load(fp)
+            self.assertEqual(dumped["a11y_bus_address"], f"unix:path={a11y_sock}")
+            self.assertEqual(dumped["registered_apps"][0]["name"], "gnome-shell")
+            self.assertTrue(len(dumped["tree"]) >= 1)
 
 
 if __name__ == "__main__":

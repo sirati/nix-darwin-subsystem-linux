@@ -2317,3 +2317,8 @@ fn host_rdtsc() -> u64 {
     // SAFETY: `rdtsc` is an unprivileged x86_64 instruction that reads the timestamp counter.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
+
+#[cfg(not(target_arch = "x86_64"))]
+fn host_rdtsc() -> u64 {
+    0
+}

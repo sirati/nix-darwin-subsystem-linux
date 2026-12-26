@@ -1219,8 +1219,8 @@ class AtspiClient:
     def walk_tree(
         self,
         *,
-        max_depth: int = 6,
-        max_nodes: int = 400,
+        max_depth: int = 16,
+        max_nodes: int = 2500,
         app_regex: Optional[str] = None,
         deadline: Optional[float] = None,
     ) -> List[A11yNode]:
@@ -1285,6 +1285,67 @@ class AtspiClient:
             roots.append(app_node)
         return roots
 
+    def summarize_registered_apps(
+        self,
+        *,
+        deadline: Optional[float] = None,
+        max_children_per_app: int = 16,
+    ) -> List[Dict[str, Any]]:
+        """Return a fast, bounded summary of all top-level AT-SPI2 apps and root children."""
+        dead_peers: Set[str] = set()
+        apps: List[Dict[str, Any]] = []
+        for app_bus, app_path in self.get_desktop_app_refs(deadline=deadline):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            app_node = self.inspect_node(
+                app_bus,
+                app_path,
+                deadline=deadline,
+                dead_peers=dead_peers,
+            )
+            child_refs = self.get_children_refs(
+                app_bus,
+                app_path,
+                deadline=deadline,
+                dead_peers=dead_peers,
+            )
+            root_children: List[Dict[str, Any]] = []
+            for c_bus, c_path in child_refs[:max_children_per_app]:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                c_node = self.inspect_node(
+                    c_bus,
+                    c_path,
+                    app_name=app_node.name if app_node else "",
+                    deadline=deadline,
+                    dead_peers=dead_peers,
+                )
+                if c_node is not None:
+                    root_children.append(
+                        {
+                            "path": c_node.path,
+                            "name": c_node.name,
+                            "role_name": c_node.role_name,
+                            "states": sorted(c_node.states),
+                            "extents": list(c_node.extents) if c_node.extents is not None else None,
+                            "actions": [a.name for a in c_node.actions],
+                        }
+                    )
+                else:
+                    root_children.append({"bus_name": c_bus, "path": c_path, "unresponsive": True})
+            apps.append(
+                {
+                    "bus_name": app_bus,
+                    "path": app_path,
+                    "name": app_node.name if app_node is not None else "",
+                    "role_name": app_node.role_name if app_node is not None else "",
+                    "unresponsive": app_node is None,
+                    "child_count": len(child_refs),
+                    "root_children": root_children,
+                }
+            )
+        return apps
+
     def find_nodes(
         self,
         *,
@@ -1293,8 +1354,8 @@ class AtspiClient:
         app_regex: Optional[str] = None,
         required_states: Optional[Iterable[str]] = None,
         nonzero_extents: bool = False,
-        max_depth: int = 6,
-        max_nodes: int = 400,
+        max_depth: int = 16,
+        max_nodes: int = 2500,
         deadline: Optional[float] = None,
     ) -> List[A11yNode]:
         name_pat = re.compile(name_regex, re.IGNORECASE) if name_regex else None
@@ -1341,8 +1402,8 @@ class AtspiClient:
         app_regex: Optional[str] = None,
         required_states: Optional[Iterable[str]] = None,
         nonzero_extents: bool = False,
-        max_depth: int = 6,
-        max_nodes: int = 400,
+        max_depth: int = 16,
+        max_nodes: int = 2500,
     ) -> Optional[A11yNode]:
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
@@ -1409,17 +1470,33 @@ def write_failure_bundle(
         )
 
     tree_data: List[Dict[str, Any]] = []
+    registered_apps: List[Dict[str, Any]] = []
+    a11y_bus_address: Optional[str] = None
     if client is not None:
+        a11y_bus_address = client.a11y_bus_address
+        dump_deadline = time.monotonic() + max(0.3, dump_timeout)
+        summary_deadline = min(dump_deadline, time.monotonic() + max(0.2, dump_timeout * 0.4))
         try:
-            dump_deadline = time.monotonic() + max(0.2, dump_timeout)
+            registered_apps = client.summarize_registered_apps(deadline=summary_deadline)
+        except Exception as exc:
+            registered_apps = [{"error": str(exc)}]
+        try:
             tree_data = [
                 n.to_dict()
-                for n in client.walk_tree(max_depth=5, max_nodes=250, deadline=dump_deadline)
+                for n in client.walk_tree(max_depth=10, max_nodes=800, deadline=dump_deadline)
             ]
         except Exception as exc:
             tree_data = [{"error": str(exc)}]
     with open(tree_path, "w", encoding="utf-8") as f:
-        json.dump(tree_data, f, indent=2)
+        json.dump(
+            {
+                "a11y_bus_address": a11y_bus_address,
+                "registered_apps": registered_apps,
+                "tree": tree_data,
+            },
+            f,
+            indent=2,
+        )
 
     screenshot_path: Optional[str] = None
     if capture_screenshot:
@@ -1430,4 +1507,6 @@ def write_failure_bundle(
         "trace_json": trace_path,
         "a11y_tree_json": tree_path,
         "screenshot_png": screenshot_path,
+        "a11y_bus_address": a11y_bus_address,
+        "registered_apps": registered_apps,
     }

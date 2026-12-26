@@ -11,8 +11,8 @@ use hypercage_abi::memory::{GuestMemory, SharedGuestMemory};
 use hypercage_abi::structs::{GuestRegs, LinuxSigAction, LinuxSigInfo, LinuxUcontextX86_64};
 use hypercage_abi::syscall::{
     FUTEX_BITSET_MATCH_ANY, FUTEX_TID_MASK, FUTEX_WAITERS, SA_NODEFER, SA_ONSTACK, SA_RESETHAND,
-    SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR, SIGALRM, SIGCHLD, SIGFPE, SIGILL, SIGKILL,
-    SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SIGWINCH, SIG_DFL, SIG_IGN, SS_DISABLE,
+    SA_RESTART, SA_RESTORER, SEGV_ACCERR, SEGV_MAPERR, SIGALRM, SIGBUS, SIGCHLD, SIGFPE, SIGILL,
+    SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, SIGURG, SIGWINCH, SIG_DFL, SIG_IGN, SS_DISABLE,
 };
 
 /// Lightweight generation-counted broadcast notification bus waking `poll`,
@@ -1017,6 +1017,7 @@ impl SignalState {
                 },
             )),
             13 => Some((SIGSEGV, 128)), // SI_KERNEL
+            17 => Some((SIGBUS, 1)),    // BUS_ADRALN (#AC)
             6 => Some((SIGILL, 1)),     // ILL_ILLOPC
             0 => Some((SIGFPE, 1)),     // FPE_INTDIV
             3 => Some((SIGTRAP, 1)),    // TRAP_BRKPT

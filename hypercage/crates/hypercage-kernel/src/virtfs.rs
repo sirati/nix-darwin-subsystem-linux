@@ -69,6 +69,8 @@ pub struct ProcSnapshot {
     pub live_tids: Vec<u32>,
     pub host_ppid: Option<u32>,
     pub limits_text: String,
+    pub uts_nodename: String,
+    pub uts_domainname: String,
 }
 
 impl Default for ProcSnapshot {
@@ -108,6 +110,8 @@ impl Default for ProcSnapshot {
             live_tids: vec![1000],
             host_ppid: None,
             limits_text: String::new(),
+            uts_nodename: "hypercage".to_string(),
+            uts_domainname: "(none)".to_string(),
         }
     }
 }
@@ -443,8 +447,16 @@ pub fn lookup_virtual_path(
             (120, 4, ".".to_string()),
             (103, 4, "..".to_string()),
             (121, 8, "tainted".to_string()),
+            (128, 8, "hostname".to_string()),
+            (129, 8, "domainname".to_string()),
         ])),
         "/proc/sys/kernel/tainted" => Some(VirtualTarget::ReadOnlyFile(b"0\n".to_vec())),
+        "/proc/sys/kernel/hostname" => Some(VirtualTarget::ReadOnlyFile(
+            format!("{}\n", proc_snap.uts_nodename).into_bytes(),
+        )),
+        "/proc/sys/kernel/domainname" => Some(VirtualTarget::ReadOnlyFile(
+            format!("{}\n", proc_snap.uts_domainname).into_bytes(),
+        )),
         "/proc/cpuinfo" => Some(VirtualTarget::ReadOnlyFile(
             render_cpuinfo().into_bytes(),
         )),

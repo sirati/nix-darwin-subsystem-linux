@@ -792,7 +792,7 @@ impl MemoryManager {
         if unknown != 0 {
             return errno::neg(EINVAL);
         }
-        if (flags & MREMAP_FIXED) != 0 && (flags & MREMAP_MAYMOVE) == 0 {
+        if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) != 0 && (flags & MREMAP_MAYMOVE) == 0 {
             return errno::neg(EINVAL);
         }
         let Some(old_aligned) = page_up(old_size) else {
@@ -818,6 +818,9 @@ impl MemoryManager {
         if old_len > max_old_in_vma {
             return errno::neg(EFAULT);
         }
+        if (flags & MREMAP_DONTUNMAP) != 0 && new_aligned != old_len {
+            return errno::neg(EINVAL);
+        }
         let mut orig = containing.clone();
         orig.len = old_len;
         orig.shared_backing = containing
@@ -827,8 +830,8 @@ impl MemoryManager {
         let is_subslice = vma_start != old_addr || old_len != containing.len;
         let copy_bytes = old_len.min(new_aligned) as usize;
 
-        // Case 1: Shrink in place (unless MREMAP_FIXED forces relocation).
-        if (flags & MREMAP_FIXED) == 0 && new_aligned <= old_len {
+        // Case 1: Shrink in place (unless MREMAP_FIXED or MREMAP_DONTUNMAP forces relocation).
+        if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) == 0 && new_aligned <= old_len {
             let shrink = old_len - new_aligned;
             if shrink > 0 {
                 let tail_addr = old_addr + new_aligned;
@@ -840,7 +843,10 @@ impl MemoryManager {
         }
 
         // Case 2: Grow in place if space immediately after `old_addr + old_len` is free.
-        if (flags & MREMAP_FIXED) == 0 && !is_subslice {
+        if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) == 0
+            && new_aligned > old_len
+            && !is_subslice
+        {
             let grow_start = old_addr.saturating_add(old_len);
             let grow_len = new_aligned - old_len;
             if self.total_mapped_bytes().saturating_add(grow_len) > self.rlimit_as {

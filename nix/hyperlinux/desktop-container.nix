@@ -3355,14 +3355,21 @@ let
           done
           ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
-          # Activate AT-SPI2 bus and enable org.a11y.Status before plasmashell
-          # starts so Qt6/Plasma exports its accessibility tree immediately.
+          # Activate AT-SPI2 bus, enable org.a11y.Status, and export
+          # AT_SPI_BUS_ADDRESS before plasmashell starts so Qt6's
+          # QAtSpiDBusConnection attaches immediately without startup races.
           ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
             /org/a11y/bus org.freedesktop.DBus.Properties.Set \
             string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
             /org/a11y/bus org.freedesktop.DBus.Properties.Set \
             string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
+          a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
+            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null | ${guestApps.coreutils}/bin/tr -d '\r\n' | ${guestApps.gnused}/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -n "$a11y_addr" ]; then
+            ${guestApps.systemd}/bin/systemctl --user set-environment "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
+            ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
+          fi
         ' -- "''${set_env_args[@]}" || true
 
       # Background macOS window proxy bridge attaches once KWin exposes wayland-0,

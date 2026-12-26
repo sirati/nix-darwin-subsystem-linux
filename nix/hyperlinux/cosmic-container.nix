@@ -2581,7 +2581,11 @@ let
       bridge_sock="$cosmic_runtime/cosmic-window-bridge.sock"
       wc_session_id="waycompose-cosmic-$$"
       export WC_SESSION_ID="$wc_session_id"
-      cosmic_res="''${HL_COSMIC_RES:-1280x800}"
+      # Default to 1344x840 logical (2688x1680 @ 2x Retina): fits inside a
+      # 1440x900 display work area without clamping while exceeding cosmic-comp's
+      # height_px >= 1601 threshold in scale_from_dpi() so 200% HiDPI scaling is
+      # selected natively without overrides.
+      cosmic_res="''${HL_COSMIC_RES:-1344x840}"
       # Tear down any stale COSMIC-scoped processes left by an interrupted prior run
       # before starting a fresh session (strictly scoped to $cosmic_root).
       if [[ -d "$cosmic_root" ]]; then
@@ -3151,14 +3155,21 @@ let
           fi
           ${guestApps.systemd}/bin/systemctl --user import-environment TZ >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "$@" TZ >/dev/null 2>&1 || true
-          # Activate AT-SPI2 bus and enable org.a11y.Status before cosmic-session
-          # starts so iced/AccessKit panels & applets register accessibility trees.
+          # Activate AT-SPI2 bus, enable org.a11y.Status, and export
+          # AT_SPI_BUS_ADDRESS before cosmic-session starts so iced/AccessKit
+          # and GTK apps connect to the accessibility bus immediately.
           ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
             /org/a11y/bus org.freedesktop.DBus.Properties.Set \
             string:org.a11y.Status string:IsEnabled variant:boolean:true >/dev/null 2>&1 || true
           ${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply \
             /org/a11y/bus org.freedesktop.DBus.Properties.Set \
             string:org.a11y.Status string:ScreenReaderEnabled variant:boolean:true >/dev/null 2>&1 || true
+          a11y_addr="$(${guestApps.dbus}/bin/dbus-send --session --dest=org.a11y.Bus --reply-timeout=2000 --print-reply=literal \
+            /org/a11y/bus org.a11y.Bus.GetAddress 2>/dev/null | ${guestApps.coreutils}/bin/tr -d '\r\n' | ${guestApps.gnused}/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -n "$a11y_addr" ]; then
+            ${guestApps.systemd}/bin/systemctl --user set-environment "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
+            ${guestApps.dbus}/bin/dbus-update-activation-environment --systemd "AT_SPI_BUS_ADDRESS=$a11y_addr" >/dev/null 2>&1 || true
+          fi
         ' -- "$kms_mode" "''${set_env_args[@]}" || true
 
       if [[ "$kms_mode" == "1" ]]; then
@@ -3464,7 +3475,7 @@ let
         --socket "$mgr_sock" \
         --name cosmic-test \
         --kms-wayland-socket "$T/run/wayland-0" \
-        --kms-size 1280x800 \
+        --kms-size 1344x840 \
         --kms-title "Waycompose COSMIC Test" \
         --kms-app-id "org.waycompose.cosmic" \
         >"$T/mgr.log" 2>&1 & mgr=$!

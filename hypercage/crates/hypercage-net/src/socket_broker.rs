@@ -116,6 +116,10 @@ pub struct VirtStream {
     pub b_write_closed: bool,
     pub a_closed: bool,
     pub b_closed: bool,
+    /// Monotonic activity counter incremented on writes/EOF from A -> B (for `EPOLLET`).
+    pub a_to_b_seq: u64,
+    /// Monotonic activity counter incremented on writes/EOF from B -> A (for `EPOLLET`).
+    pub b_to_a_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +611,7 @@ struct VirtSocket {
     local_addr: Option<SocketAddr>,
     read_shutdown: bool,
     write_shutdown: bool,
+    activity_seq: u64,
     state: SocketState,
 }
 
@@ -720,6 +725,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 local_addr: None,
                 read_shutdown: false,
                 write_shutdown: false,
+                activity_seq: 0,
                 state,
             },
         );
@@ -883,6 +889,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                             local_addr: Some(server_local),
                             read_shutdown: false,
                             write_shutdown: false,
+                            activity_seq: 0,
                             state: SocketState::ConnectedVirtual {
                                 stream_id,
                                 side: StreamSide::B,
@@ -893,6 +900,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     );
 
                     if let Some(listener) = self.sockets.get_mut(&listener_id) {
+                        listener.activity_seq = listener.activity_seq.wrapping_add(1);
                         if let SocketState::Listening { pending, .. } = &mut listener.state {
                             pending.push_back(server_sock_id);
                         }
@@ -1040,8 +1048,14 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                             return Err(EPIPE);
                         }
                         match side {
-                            StreamSide::A => stream.a_to_b.extend(data.iter().copied()),
-                            StreamSide::B => stream.b_to_a.extend(data.iter().copied()),
+                            StreamSide::A => {
+                                stream.a_to_b.extend(data.iter().copied());
+                                stream.a_to_b_seq = stream.a_to_b_seq.wrapping_add(1);
+                            }
+                            StreamSide::B => {
+                                stream.b_to_a.extend(data.iter().copied());
+                                stream.b_to_a_seq = stream.b_to_a_seq.wrapping_add(1);
+                            }
                         }
                         Ok(data.len())
                     }
@@ -1110,6 +1124,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     if let Some(dst_sock_id) = self.find_dgram_target(route.dst_ns, target_addr) {
                         if let Some(dst_sock) = self.sockets.get_mut(&dst_sock_id) {
                             if !dst_sock.read_shutdown {
+                                dst_sock.activity_seq = dst_sock.activity_seq.wrapping_add(1);
                                 if let SocketState::Dgram { inbox, .. } = &mut dst_sock.state {
                                     inbox.push_back(VirtDatagram {
                                         src: src_addr,
@@ -1186,6 +1201,17 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         sock_id: VirtSockId,
         max_len: usize,
     ) -> Result<(Vec<u8>, Option<SocketAddr>), i32> {
+        self.recvfrom_ex(sock_id, max_len, false)
+    }
+
+    /// Receive up to `max_len` bytes and optional peer address from a socket,
+    /// supporting `MSG_PEEK` when `peek` is true.
+    pub fn recvfrom_ex(
+        &mut self,
+        sock_id: VirtSockId,
+        max_len: usize,
+        peek: bool,
+    ) -> Result<(Vec<u8>, Option<SocketAddr>), i32> {
         let (read_shutdown, state_kind) = {
             let sock = self.sockets.get(&sock_id).ok_or(EBADF)?;
             (sock.read_shutdown, sock.state.clone())
@@ -1213,7 +1239,11 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                     return Err(EAGAIN);
                 }
                 let take = max_len.min(queue.len());
-                let out: Vec<u8> = queue.drain(..take).collect();
+                let out: Vec<u8> = if peek {
+                    queue.iter().take(take).copied().collect()
+                } else {
+                    queue.drain(..take).collect()
+                };
                 Ok((out, Some(peer_addr)))
             }
             SocketState::ConnectedHost { handle, peer_addr } => {
@@ -1223,7 +1253,12 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
             SocketState::Dgram { host_handle, .. } => {
                 if let Some(sock) = self.sockets.get_mut(&sock_id) {
                     if let SocketState::Dgram { inbox, .. } = &mut sock.state {
-                        if let Some(mut dgram) = inbox.pop_front() {
+                        if peek {
+                            if let Some(dgram) = inbox.front() {
+                                let take = max_len.min(dgram.payload.len());
+                                return Ok((dgram.payload[..take].to_vec(), Some(dgram.src)));
+                            }
+                        } else if let Some(mut dgram) = inbox.pop_front() {
                             dgram.payload.truncate(max_len);
                             return Ok((dgram.payload, Some(dgram.src)));
                         }
@@ -1239,15 +1274,50 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
         }
     }
 
-    /// Check non-blocking Linux `poll(2)` readiness bitmask (`POLLIN`/`POLLOUT`/`POLLHUP`)
+    /// Return queued readable bytes on a virtual socket (for `ioctl(FIONREAD)`).
+    pub fn readable_bytes(&self, sock_id: VirtSockId) -> Result<usize, i32> {
+        let sock = self.sockets.get(&sock_id).ok_or(EBADF)?;
+        match &sock.state {
+            SocketState::ConnectedVirtual {
+                stream_id, side, ..
+            } => Ok(self
+                .streams
+                .get(stream_id)
+                .map_or(0, |st| match side {
+                    StreamSide::A => st.b_to_a.len(),
+                    StreamSide::B => st.a_to_b.len(),
+                })),
+            SocketState::Dgram { inbox, .. } => {
+                Ok(inbox.front().map_or(0, |d| d.payload.len()))
+            }
+            _ => Ok(0),
+        }
+    }
+
+    /// True if `sock_id` is currently in `LISTEN` state (for `getsockopt(SO_ACCEPTCONN)`).
+    pub fn is_listening(&self, sock_id: VirtSockId) -> bool {
+        self.sockets
+            .get(&sock_id)
+            .is_some_and(|s| matches!(s.state, SocketState::Listening { .. }))
+    }
+
+    /// Check non-blocking Linux `poll(2)` readiness bitmask (`POLLIN`/`POLLOUT`/`POLLHUP`/`POLLRDHUP`)
     /// for a virtual socket without consuming any queued data.
     pub fn poll_readiness(&self, sock_id: VirtSockId) -> Result<u32, i32> {
+        self.poll_readiness_with_seq(sock_id).map(|(m, _)| m)
+    }
+
+    /// Check non-blocking Linux `poll(2)` readiness bitmask together with a monotonic
+    /// edge-trigger activity sequence number (for `EPOLLET`).
+    pub fn poll_readiness_with_seq(&self, sock_id: VirtSockId) -> Result<(u32, u64), i32> {
         const POLLIN: u32 = 0x0001;
         const POLLOUT: u32 = 0x0004;
         const POLLHUP: u32 = 0x0010;
+        const POLLRDHUP: u32 = 0x2000;
 
         let sock = self.sockets.get(&sock_id).ok_or(EBADF)?;
         let mut mask = 0u32;
+        let mut seq = sock.activity_seq;
         match &sock.state {
             SocketState::Listening { pending, .. } => {
                 if !pending.is_empty() {
@@ -1258,20 +1328,26 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 stream_id, side, ..
             } => {
                 if let Some(stream) = self.streams.get(stream_id) {
-                    let (queue, peer_eof, peer_closed) = match side {
+                    let (queue, peer_eof, peer_closed, rx_seq) = match side {
                         StreamSide::A => (
                             &stream.b_to_a,
                             stream.b_write_closed || stream.b_closed,
                             stream.b_closed,
+                            stream.b_to_a_seq,
                         ),
                         StreamSide::B => (
                             &stream.a_to_b,
                             stream.a_write_closed || stream.a_closed,
                             stream.a_closed,
+                            stream.a_to_b_seq,
                         ),
                     };
+                    seq = rx_seq;
                     if !queue.is_empty() || peer_eof || sock.read_shutdown {
                         mask |= POLLIN;
+                    }
+                    if peer_eof {
+                        mask |= POLLRDHUP;
                     }
                     if peer_closed {
                         mask |= POLLHUP;
@@ -1280,7 +1356,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         mask |= POLLOUT;
                     }
                 } else {
-                    mask |= POLLHUP | POLLIN;
+                    mask |= POLLHUP | POLLRDHUP | POLLIN;
                 }
             }
             SocketState::Dgram { inbox, .. } => {
@@ -1300,7 +1376,7 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 }
             }
         }
-        Ok(mask)
+        Ok((mask, seq))
     }
 
     /// Return the domain and socket type (`SO_DOMAIN` / `SO_TYPE`).
@@ -1347,8 +1423,14 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                 if let Some(stream) = self.streams.get_mut(stream_id) {
                     if matches!(how, ShutdownHow::Write | ShutdownHow::Both) {
                         match side {
-                            StreamSide::A => stream.a_write_closed = true,
-                            StreamSide::B => stream.b_write_closed = true,
+                            StreamSide::A => {
+                                stream.a_write_closed = true;
+                                stream.a_to_b_seq = stream.a_to_b_seq.wrapping_add(1);
+                            }
+                            StreamSide::B => {
+                                stream.b_write_closed = true;
+                                stream.b_to_a_seq = stream.b_to_a_seq.wrapping_add(1);
+                            }
                         }
                     }
                 }
@@ -1400,10 +1482,12 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
                         StreamSide::A => {
                             stream.a_write_closed = true;
                             stream.a_closed = true;
+                            stream.a_to_b_seq = stream.a_to_b_seq.wrapping_add(1);
                         }
                         StreamSide::B => {
                             stream.b_write_closed = true;
                             stream.b_closed = true;
+                            stream.b_to_a_seq = stream.b_to_a_seq.wrapping_add(1);
                         }
                     }
                     stream.a_closed && stream.b_closed

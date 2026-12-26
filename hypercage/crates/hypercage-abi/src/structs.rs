@@ -389,13 +389,17 @@ impl LinuxUtsname {
     pub const SIZE: usize = 390;
 
     pub fn hypercage_default() -> Self {
+        Self::with_uts("hypercage", "(none)")
+    }
+
+    pub fn with_uts(nodename: &str, domainname: &str) -> Self {
         Self {
             sysname: copy_cstr65("Linux"),
-            nodename: copy_cstr65("hypercage"),
+            nodename: copy_cstr65(nodename),
             release: copy_cstr65("6.18.0-hypercage"),
             version: copy_cstr65("#1 HyperCage KVM Rust Sandbox"),
             machine: copy_cstr65("x86_64"),
-            domainname: copy_cstr65("(none)"),
+            domainname: copy_cstr65(domainname),
         }
     }
 

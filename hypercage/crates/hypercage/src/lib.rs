@@ -1027,9 +1027,29 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                         }
                     }
                     SyscallOutcome::SigReturn(restored) => {
-                        if vcpu.resume_from_sigreturn(&restored).is_err() {
-                            kernel.handle_thread_exit(&mut vcpu);
-                            return;
+                        match kernel.try_deliver_pending_signal(&mut vcpu, &restored, restored.rax as i64) {
+                            Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                                if vcpu.enter_ring3_with_regs(&handler_regs).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
+                            Ok(Some(SignalDelivery::Terminate(code))) => {
+                                let sig = code - 128;
+                                if sig > 0 && sig <= 64 {
+                                    kernel.signal_process_exit_signal(sig);
+                                } else {
+                                    kernel.signal_process_exit(code);
+                                }
+                                kernel.handle_thread_exit(&mut vcpu);
+                                return;
+                            }
+                            _ => {
+                                if vcpu.resume_from_sigreturn(&restored).is_err() {
+                                    kernel.handle_thread_exit(&mut vcpu);
+                                    return;
+                                }
+                            }
                         }
                     }
                     SyscallOutcome::ThreadExit(_) => {
@@ -1172,7 +1192,7 @@ fn run_worker_vcpu_loop<R: PrivilegeRatchet + Send + 'static>(
                                     );
                                 }
                                 if child_vm.enter_ring3_with_regs(&req.child_regs).is_err() {
-                                    writer.notify_exit_and_close(kernel.config.pid as i32, 9);
+                                    writer.notify_exit_and_close(kernel.parent_ns_pid, 9);
                                     exit_child_process_now(1);
                                 }
                                 let _ = execute_vm_loop_inner(
@@ -1355,7 +1375,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
             } else {
                 (code & 0xFF) << 8
             };
-            writer.notify_exit_and_close(kernel.config.pid as i32, wstatus);
+            writer.notify_exit_and_close(kernel.parent_ns_pid, wstatus);
             exit_child_process_now(0);
         }
         shared_children.reap_pending();
@@ -1428,7 +1448,25 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     }
                 }
                 SyscallOutcome::SigReturn(restored) => {
-                    vm.resume_from_sigreturn(&restored)?;
+                    match kernel.try_deliver_pending_signal(vm, &restored, restored.rax as i64) {
+                        Ok(Some(SignalDelivery::InvokeHandler { handler_regs, .. })) => {
+                            vm.enter_ring3_with_regs(&handler_regs)?;
+                        }
+                        Ok(Some(SignalDelivery::Terminate(code))) => {
+                            let sig = code - 128;
+                            return Ok(finish_exit(
+                                code,
+                                (sig > 0 && sig <= 64).then_some(sig),
+                                vm,
+                                kernel,
+                                &mut parent_status_writer,
+                                &mut sig_rx_handle,
+                                &shared_children,
+                                &worker_handles,
+                            ));
+                        }
+                        _ => vm.resume_from_sigreturn(&restored)?,
+                    }
                 }
                 SyscallOutcome::ThreadExit(code) => {
                     kernel.handle_thread_exit(vm);
@@ -1552,7 +1590,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                             );
                         }
                         if vm.enter_ring3_with_regs(&req.child_regs).is_err() {
-                            writer.notify_exit_and_close(kernel.config.pid as i32, 9);
+                            writer.notify_exit_and_close(kernel.parent_ns_pid, 9);
                             exit_child_process_now(1);
                         }
                         sig_rx_handle = spawn_child_signal_receiver(sig_rx, kernel);
@@ -1719,7 +1757,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
                     continue;
                 }
                 if let Some(writer) = parent_status_writer.take() {
-                    writer.notify_exit_and_close(kernel.config.pid as i32, 11); // SIGSEGV
+                    writer.notify_exit_and_close(kernel.parent_ns_pid, 11); // SIGSEGV
                     exit_child_process_now(1);
                 }
                 return Err(SandboxError::GuestFault {
@@ -1732,7 +1770,7 @@ fn execute_vm_loop_inner<R: PrivilegeRatchet + Send + 'static>(
             }
             VmExit::Halted => {
                 if let Some(writer) = parent_status_writer.take() {
-                    writer.notify_exit_and_close(kernel.config.pid as i32, 9);
+                    writer.notify_exit_and_close(kernel.parent_ns_pid, 9);
                     exit_child_process_now(1);
                 }
                 return Err(SandboxError::UnexpectedHalt);
@@ -1971,6 +2009,7 @@ impl WarmVm {
         if let Some(exe) = resolved_exe {
             kcfg.exe_path = exe;
         }
+        sync_initial_host_caps(&mut kcfg);
         let loaded = load_elf64_with_interp(
             &mut self.vm,
             actual_elf,

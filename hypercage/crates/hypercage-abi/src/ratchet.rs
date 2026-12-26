@@ -7,6 +7,7 @@
 //! and seccomp-bpf.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// A host path rule paired with Linux Landlock `LANDLOCK_ACCESS_FS_*` bits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,19 +78,27 @@ pub trait PrivilegeRatchet {
 
     /// Inspect recorded privilege-drop events.
     fn snapshot(&self) -> RatchetSnapshot;
+
+    /// Clone this ratchet handle for a peer guest vCPU thread (`clone(CLONE_THREAD)`)
+    /// so every guest thread enforces live co-permission drops on the outer host VMM
+    /// and records audit events into the same shared `RatchetSnapshot`.
+    fn clone_for_thread(&self) -> Self
+    where
+        Self: Sized;
 }
 
 /// Recording-only implementation for unit tests that should not lock down the
 /// test runner process itself.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct NoopPrivilegeRatchet {
-    state: RatchetSnapshot,
+    state: Arc<Mutex<RatchetSnapshot>>,
 }
 
 impl PrivilegeRatchet for NoopPrivilegeRatchet {
     fn set_no_new_privs(&mut self) -> Result<(), i32> {
-        self.state.no_new_privs = true;
-        self.state.events.push(RatchetEvent::NoNewPrivs);
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.events.push(RatchetEvent::NoNewPrivs);
         Ok(())
     }
 
@@ -100,8 +109,9 @@ impl PrivilegeRatchet for NoopPrivilegeRatchet {
         _inheritable: u64,
         drop_bounding: &[u32],
     ) -> Result<(), i32> {
-        self.state.cap_drops_applied += 1;
-        self.state.events.push(RatchetEvent::CapabilitiesDropped {
+        let mut st = self.state.lock().unwrap();
+        st.cap_drops_applied += 1;
+        st.events.push(RatchetEvent::CapabilitiesDropped {
             effective,
             permitted,
             bounding_dropped: drop_bounding.to_vec(),
@@ -110,9 +120,10 @@ impl PrivilegeRatchet for NoopPrivilegeRatchet {
     }
 
     fn restrict_filesystem(&mut self, rules: &[FsPathRule], handled_access: u64) -> Result<(), i32> {
-        self.state.no_new_privs = true;
-        self.state.landlock_domains_applied += 1;
-        self.state.events.push(RatchetEvent::FilesystemRestricted {
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.landlock_domains_applied += 1;
+        st.events.push(RatchetEvent::FilesystemRestricted {
             handled_access,
             rule_count: rules.len(),
         });
@@ -120,15 +131,18 @@ impl PrivilegeRatchet for NoopPrivilegeRatchet {
     }
 
     fn tighten_seccomp(&mut self, policy: OuterSeccompTightening) -> Result<(), i32> {
-        self.state.no_new_privs = true;
-        self.state.seccomp_filters_applied += 1;
-        self.state
-            .events
-            .push(RatchetEvent::SeccompTightened(policy));
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.seccomp_filters_applied += 1;
+        st.events.push(RatchetEvent::SeccompTightened(policy));
         Ok(())
     }
 
     fn snapshot(&self) -> RatchetSnapshot {
-        self.state.clone()
+        self.state.lock().unwrap().clone()
+    }
+
+    fn clone_for_thread(&self) -> Self {
+        self.clone()
     }
 }

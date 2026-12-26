@@ -393,13 +393,27 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     pub cap_bounding: u64,
     pub clear_child_tid: u64,
     pub robust_list_head: u64,
-    pub umask: u32,
+    pub umask: Arc<AtomicU32>,
     /// Thread/process name (`PR_SET_NAME` / `PR_GET_NAME` / `/proc/self/comm`, max 15 bytes).
     pub comm: String,
     /// Process dumpable flag (`PR_SET_DUMPABLE` / `PR_GET_DUMPABLE`, default 1).
     pub dumpable: u8,
     /// Parent-death signal (`PR_SET_PDEATHSIG` / `PR_GET_PDEATHSIG`).
     pub pdeathsig: u32,
+    /// UTS namespace hostname (`sethostname` / `uname` / `/proc/sys/kernel/hostname`).
+    pub uts_nodename: Arc<Mutex<String>>,
+    /// UTS namespace domainname (`setdomainname` / `uname` / `/proc/sys/kernel/domainname`).
+    pub uts_domainname: Arc<Mutex<String>>,
+    /// True once guest invoked `unshare(CLONE_NEWUSER)` (grants virtual namespace ops
+    /// inside the sandbox without ever escalating host privileges).
+    pub in_user_ns: Arc<AtomicBool>,
+    /// True once guest invoked `unshare(CLONE_NEWPID)` so the next forked child becomes PID 1.
+    pub pid_ns_for_children: Arc<AtomicBool>,
+    /// Supplementary group IDs (`getgroups` / `setgroups`).
+    pub supplementary_groups: Arc<Mutex<Vec<u32>>>,
+    /// PID of this process as seen by its parent's PID namespace (differs from
+    /// `config.pid == 1` when forked after `unshare(CLONE_NEWPID)`).
+    pub parent_ns_pid: i32,
     pub sigmask: u64,
     /// Temporary delivery sigmask active for one return-to-userspace signal check
     /// (used by `pselect6`/`ppoll`/`epoll_pwait` when interrupted by a signal that
@@ -502,6 +516,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let initial_cap_inheritable = config.initial_cap_inheritable;
         let initial_cap_bounding = config.initial_cap_bounding;
 
+        let initial_pid = config.pid as i32;
+        let initial_gid = config.gid;
         Ok(Self {
             config,
             tid,
@@ -526,10 +542,16 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             cap_bounding: initial_cap_bounding,
             clear_child_tid: 0,
             robust_list_head: 0,
-            umask: 0o022,
+            umask: Arc::new(AtomicU32::new(0o022)),
             comm: initial_comm,
             dumpable: 1,
             pdeathsig: 0,
+            uts_nodename: Arc::new(Mutex::new("hypercage".to_string())),
+            uts_domainname: Arc::new(Mutex::new("(none)".to_string())),
+            in_user_ns: Arc::new(AtomicBool::new(false)),
+            pid_ns_for_children: Arc::new(AtomicBool::new(false)),
+            supplementary_groups: Arc::new(Mutex::new(vec![initial_gid])),
+            parent_ns_pid: initial_pid,
             sigmask: 0,
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
@@ -582,10 +604,16 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             cap_bounding: self.cap_bounding,
             clear_child_tid,
             robust_list_head: 0,
-            umask: self.umask,
+            umask: Arc::clone(&self.umask),
             comm: self.comm.clone(),
             dumpable: self.dumpable,
             pdeathsig: self.pdeathsig,
+            uts_nodename: Arc::clone(&self.uts_nodename),
+            uts_domainname: Arc::clone(&self.uts_domainname),
+            in_user_ns: Arc::clone(&self.in_user_ns),
+            pid_ns_for_children: Arc::clone(&self.pid_ns_for_children),
+            supplementary_groups: Arc::clone(&self.supplementary_groups),
+            parent_ns_pid: self.parent_ns_pid,
             sigmask: self.sigmask,
             temp_sigmask_override: None,
             sigaltstack: (0, 0, hypercage_abi::syscall::SS_DISABLE),
@@ -745,9 +773,27 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
     /// Update kernel PID/PPID/TID state inside a newly forked child process.
     pub fn become_fork_child(&mut self, req: &ForkRequest) {
         let parent_tid = self.tid;
-        self.config.ppid = self.config.pid;
-        self.config.pid = req.child_guest_pid as u32;
+        self.parent_ns_pid = req.child_guest_pid;
+        let new_pid_ns = self.pid_ns_for_children.load(Ordering::Acquire);
+        if new_pid_ns {
+            self.config.ppid = 0;
+            self.config.pid = 1;
+            self.config.pgid = 1;
+            self.config.sid = 1;
+            self.pid_ns_for_children = Arc::new(AtomicBool::new(false));
+        } else {
+            self.config.ppid = self.config.pid;
+            self.config.pid = req.child_guest_pid as u32;
+        }
         self.tid = self.config.pid;
+        self.umask = Arc::new(AtomicU32::new(self.umask.load(Ordering::Acquire)));
+        let nodename_copy = self.uts_nodename.lock().unwrap().clone();
+        let domainname_copy = self.uts_domainname.lock().unwrap().clone();
+        let groups_copy = self.supplementary_groups.lock().unwrap().clone();
+        self.uts_nodename = Arc::new(Mutex::new(nodename_copy));
+        self.uts_domainname = Arc::new(Mutex::new(domainname_copy));
+        self.in_user_ns = Arc::new(AtomicBool::new(self.in_user_ns.load(Ordering::Acquire)));
+        self.supplementary_groups = Arc::new(Mutex::new(groups_copy));
         self.seccomp = self.seccomp.fork_for_child(parent_tid, self.tid);
         self.guest_seccomp_mode = self.seccomp.mode_for(self.tid).max(self.guest_seccomp_mode);
         self.guest_seccomp_filters = self
@@ -830,7 +876,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             ppid: self.config.ppid,
             uid: self.config.uid,
             gid: self.config.gid,
-            umask: self.umask,
+            umask: self.umask.load(Ordering::Acquire),
             exe_path: self.config.exe_path.clone(),
             cwd: self.fs.cwd_string(),
             comm: self.comm.clone(),
@@ -855,6 +901,8 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             live_tids: self.signals.live_tids(),
             host_ppid: read_host_ppid(),
             limits_text,
+            uts_nodename: self.uts_nodename.lock().unwrap().clone(),
+            uts_domainname: self.uts_domainname.lock().unwrap().clone(),
         }
     }
 

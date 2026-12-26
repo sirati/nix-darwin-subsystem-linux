@@ -421,36 +421,50 @@ impl LandlockRuleset {
     /// host process (using `LANDLOCK_RESTRICT_SELF_TSYNC` when supported, falling
     /// back to current-thread restriction on older kernels).
     pub fn restrict_self(self) -> Result<(), i32> {
+        self.restrict_self_inner(true)
+    }
+
+    /// Irrevocably enforce this Landlock ruleset on the calling host thread ONLY
+    /// (without `LANDLOCK_RESTRICT_SELF_TSYNC`), used by `hypercaged` confined
+    /// request worker threads so the daemon's own accept/pool threads stay unconfined.
+    pub fn restrict_self_thread_only(self) -> Result<(), i32> {
+        self.restrict_self_inner(false)
+    }
+
+    fn restrict_self_inner(self, tsync: bool) -> Result<(), i32> {
         apply_no_new_privs()?;
-        const LANDLOCK_RESTRICT_SELF_TSYNC: u64 = 1 << 3;
-        // SAFETY: `self.fd` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS`
-        // was just confirmed active.
-        let rc = unsafe {
-            syscall(
-                SYS_LANDLOCK_RESTRICT_SELF as i64,
-                i64::from(self.fd),
-                LANDLOCK_RESTRICT_SELF_TSYNC,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = last_errno();
-        if err == EINVAL {
-            // SAFETY: Fallback without TSYNC on kernels prior to Landlock TSYNC support.
-            let rc2 = unsafe {
+        if tsync {
+            const LANDLOCK_RESTRICT_SELF_TSYNC: u64 = 1 << 3;
+            // SAFETY: `self.fd` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS`
+            // was just confirmed active.
+            let rc = unsafe {
                 syscall(
                     SYS_LANDLOCK_RESTRICT_SELF as i64,
                     i64::from(self.fd),
-                    0u64,
+                    LANDLOCK_RESTRICT_SELF_TSYNC,
                 )
             };
-            if rc2 == 0 {
+            if rc == 0 {
                 return Ok(());
             }
-            return Err(last_errno());
+            let err = last_errno();
+            if err != EINVAL {
+                return Err(err);
+            }
         }
-        Err(err)
+        // SAFETY: `self.fd` is a valid Landlock ruleset fd and `PR_SET_NO_NEW_PRIVS` is active.
+        let rc2 = unsafe {
+            syscall(
+                SYS_LANDLOCK_RESTRICT_SELF as i64,
+                i64::from(self.fd),
+                0u64,
+            )
+        };
+        if rc2 == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
     }
 }
 
@@ -987,6 +1001,17 @@ impl SeccompFilter {
     /// Irrevocably install this BPF filter across all threads of the current host
     /// process via `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC)`.
     pub fn install(&self) -> Result<(), i32> {
+        self.install_inner(true)
+    }
+
+    /// Irrevocably install this BPF filter on the calling host thread ONLY (flags = 0),
+    /// used by `hypercaged` confined request worker threads so the daemon's own
+    /// accept/pool threads stay unconfined.
+    pub fn install_thread_only(&self) -> Result<(), i32> {
+        self.install_inner(false)
+    }
+
+    fn install_inner(&self, tsync: bool) -> Result<(), i32> {
         if self.insns.is_empty() || self.insns.len() > usize::from(u16::MAX) {
             return Err(EINVAL);
         }
@@ -996,13 +1021,14 @@ impl SeccompFilter {
             filter: self.insns.as_ptr(),
         };
         const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1 << 0;
+        let flags = if tsync { SECCOMP_FILTER_FLAG_TSYNC } else { 0 };
         // SAFETY: `prog` points to `self.insns` which stays alive for the syscall duration,
         // and `PR_SET_NO_NEW_PRIVS` was enabled immediately before installation.
         let rc = unsafe {
             syscall(
                 SYS_SECCOMP as i64,
                 SECCOMP_SET_MODE_FILTER,
-                SECCOMP_FILTER_FLAG_TSYNC,
+                flags,
                 &prog as *const SockFprog,
             )
         };
@@ -1016,21 +1042,47 @@ impl SeccompFilter {
 
 /// Live host implementation of `PrivilegeRatchet` enforcing every guest privilege drop
 /// irrevocably on the outer HyperCage VMM process via Linux kernel LSMs and seccomp.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
 pub struct HostPrivilegeRatchet {
-    state: RatchetSnapshot,
+    state: std::sync::Arc<std::sync::Mutex<RatchetSnapshot>>,
+    thread_scoped: bool,
+}
+
+impl Default for HostPrivilegeRatchet {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HostPrivilegeRatchet {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
+            thread_scoped: false,
+        }
+    }
+
+    /// Create a thread-scoped ratchet (disabling `TSYNC`) for `hypercaged` isolated
+    /// worker threads so per-request Landlock/seccomp filters never confine the
+    /// daemon's accept or pool threads.
+    pub fn new_thread_scoped() -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(RatchetSnapshot::default())),
+            thread_scoped: true,
+        }
     }
 
     /// Install the outer VMM baseline seccomp-bpf allowlist (`--seccomp-vmm`).
     pub fn harden_vmm_baseline(&mut self) -> Result<(), i32> {
-        SeccompFilter::vmm_baseline_allowlist().install()?;
-        self.state.no_new_privs = true;
-        self.state.seccomp_filters_applied += 1;
+        let filter = SeccompFilter::vmm_baseline_allowlist();
+        if self.thread_scoped {
+            filter.install_thread_only()?;
+        } else {
+            filter.install()?;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.seccomp_filters_applied += 1;
         Ok(())
     }
 }
@@ -1038,8 +1090,9 @@ impl HostPrivilegeRatchet {
 impl PrivilegeRatchet for HostPrivilegeRatchet {
     fn set_no_new_privs(&mut self) -> Result<(), i32> {
         apply_no_new_privs()?;
-        self.state.no_new_privs = true;
-        self.state.events.push(RatchetEvent::NoNewPrivs);
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.events.push(RatchetEvent::NoNewPrivs);
         Ok(())
     }
 
@@ -1051,8 +1104,9 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
         drop_bounding: &[u32],
     ) -> Result<(), i32> {
         drop_capabilities(effective, permitted, inheritable, drop_bounding)?;
-        self.state.cap_drops_applied += 1;
-        self.state.events.push(RatchetEvent::CapabilitiesDropped {
+        let mut st = self.state.lock().unwrap();
+        st.cap_drops_applied += 1;
+        st.events.push(RatchetEvent::CapabilitiesDropped {
             effective,
             permitted,
             bounding_dropped: drop_bounding.to_vec(),
@@ -1065,10 +1119,15 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
         for rule in rules {
             ruleset.add_path_beneath(&rule.host_path, rule.allowed_access)?;
         }
-        ruleset.restrict_self()?;
-        self.state.no_new_privs = true;
-        self.state.landlock_domains_applied += 1;
-        self.state.events.push(RatchetEvent::FilesystemRestricted {
+        if self.thread_scoped {
+            ruleset.restrict_self_thread_only()?;
+        } else {
+            ruleset.restrict_self()?;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.landlock_domains_applied += 1;
+        st.events.push(RatchetEvent::FilesystemRestricted {
             handled_access,
             rule_count: rules.len(),
         });
@@ -1098,17 +1157,24 @@ impl PrivilegeRatchet for HostPrivilegeRatchet {
             OuterSeccompTightening::DenyFsWrites => SeccompFilter::deny_fs_writes(EACCES as u16),
             OuterSeccompTightening::StrictComputeOnly => SeccompFilter::strict_compute_allowlist(),
         };
-        filter.install()?;
-        self.state.no_new_privs = true;
-        self.state.seccomp_filters_applied += 1;
-        self.state
-            .events
-            .push(RatchetEvent::SeccompTightened(policy));
+        if self.thread_scoped {
+            filter.install_thread_only()?;
+        } else {
+            filter.install()?;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.no_new_privs = true;
+        st.seccomp_filters_applied += 1;
+        st.events.push(RatchetEvent::SeccompTightened(policy));
         Ok(())
     }
 
     fn snapshot(&self) -> RatchetSnapshot {
-        self.state.clone()
+        self.state.lock().unwrap().clone()
+    }
+
+    fn clone_for_thread(&self) -> Self {
+        self.clone()
     }
 }
 

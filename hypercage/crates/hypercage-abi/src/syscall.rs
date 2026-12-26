@@ -85,6 +85,7 @@ pub const SYS_GETTIMEOFDAY: u64 = 96;
 pub const SYS_GETRLIMIT: u64 = 97;
 pub const SYS_GETRUSAGE: u64 = 98;
 pub const SYS_SYSINFO: u64 = 99;
+pub const SYS_TIMES: u64 = 100;
 pub const SYS_PTRACE: u64 = 101;
 pub const SYS_GETUID: u64 = 102;
 pub const SYS_GETGID: u64 = 104;
@@ -99,6 +100,7 @@ pub const SYS_SETSID: u64 = 112;
 pub const SYS_SETREUID: u64 = 113;
 pub const SYS_SETREGID: u64 = 114;
 pub const SYS_GETGROUPS: u64 = 115;
+pub const SYS_SETGROUPS: u64 = 116;
 pub const SYS_SETRESUID: u64 = 117;
 pub const SYS_GETRESUID: u64 = 118;
 pub const SYS_SETRESGID: u64 = 119;
@@ -118,6 +120,7 @@ pub const SYS_SCHED_GETPARAM: u64 = 143;
 pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
 pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
 pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
+pub const SYS_PIVOT_ROOT: u64 = 155;
 pub const SYS_PRCTL: u64 = 157;
 pub const SYS_ARCH_PRCTL: u64 = 158;
 pub const SYS_ADJTIMEX: u64 = 159;
@@ -125,6 +128,8 @@ pub const SYS_SETRLIMIT: u64 = 160;
 pub const SYS_CHROOT: u64 = 161;
 pub const SYS_MOUNT: u64 = 165;
 pub const SYS_UMOUNT2: u64 = 166;
+pub const SYS_SETHOSTNAME: u64 = 170;
+pub const SYS_SETDOMAINNAME: u64 = 171;
 pub const SYS_INIT_MODULE: u64 = 175;
 pub const SYS_GETTID: u64 = 186;
 pub const SYS_TKILL: u64 = 200;
@@ -165,6 +170,7 @@ pub const SYS_FCHMODAT: u64 = 268;
 pub const SYS_FACCESSAT: u64 = 269;
 pub const SYS_PSELECT6: u64 = 270;
 pub const SYS_PPOLL: u64 = 271;
+pub const SYS_UNSHARE: u64 = 272;
 pub const SYS_SET_ROBUST_LIST: u64 = 273;
 pub const SYS_SPLICE: u64 = 275;
 pub const SYS_TEE: u64 = 276;
@@ -235,7 +241,45 @@ pub const S_IFSOCK: u32 = 0o140000;
 pub const AT_FDCWD: i32 = -100;
 pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 pub const AT_REMOVEDIR: i32 = 0x200;
+pub const AT_SYMLINK_FOLLOW: i32 = 0x400;
 pub const AT_EMPTY_PATH: i32 = 0x1000;
+
+// preadv2 / pwritev2 RWF_* flags
+pub const RWF_HIPRI: u32 = 0x0000_0001;
+pub const RWF_DSYNC: u32 = 0x0000_0002;
+pub const RWF_SYNC: u32 = 0x0000_0004;
+pub const RWF_NOWAIT: u32 = 0x0000_0008;
+pub const RWF_APPEND: u32 = 0x0000_0010;
+pub const RWF_NOAPPEND: u32 = 0x0000_0020;
+
+// getrusage who constants
+pub const RUSAGE_SELF: i32 = 0;
+pub const RUSAGE_CHILDREN: i32 = -1;
+pub const RUSAGE_THREAD: i32 = 1;
+
+// statfs magic numbers & flags
+pub const TMPFS_MAGIC: i64 = 0x0102_1994;
+pub const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+pub const SYSFS_MAGIC: i64 = 0x6265_6572;
+pub const ST_RDONLY: i64 = 0x0001;
+
+// mount(2) / umount2(2) flags
+pub const MS_RDONLY: u64 = 1;
+pub const MS_NOSUID: u64 = 2;
+pub const MS_NODEV: u64 = 4;
+pub const MS_NOEXEC: u64 = 8;
+pub const MS_REMOUNT: u64 = 32;
+pub const MS_BIND: u64 = 4096;
+pub const MS_MOVE: u64 = 8192;
+pub const MS_REC: u64 = 16384;
+pub const MS_UNBINDABLE: u64 = 1 << 17;
+pub const MS_PRIVATE: u64 = 1 << 18;
+pub const MS_SLAVE: u64 = 1 << 19;
+pub const MS_SHARED: u64 = 1 << 20;
+pub const MNT_FORCE: i32 = 1;
+pub const MNT_DETACH: i32 = 2;
+pub const MNT_EXPIRE: i32 = 4;
+pub const UMOUNT_NOFOLLOW: i32 = 8;
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
 pub const O_RDWR: i32 = 2;
@@ -295,17 +339,26 @@ pub const GRND_NONBLOCK: u32 = 0x0001;
 pub const GRND_RANDOM: u32 = 0x0002;
 pub const GRND_INSECURE: u32 = 0x0004;
 
-// clone / wait4 flags
+// clone / unshare / wait4 flags
+pub const CLONE_NEWTIME: u64 = 0x0000_0080;
 pub const CLONE_VM: u64 = 0x0000_0100;
 pub const CLONE_FS: u64 = 0x0000_0200;
 pub const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
 pub const CLONE_VFORK: u64 = 0x0000_4000;
 pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_NEWNS: u64 = 0x0002_0000;
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
 pub const CLONE_SETTLS: u64 = 0x0008_0000;
 pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+pub const CLONE_NEWUTS: u64 = 0x0400_0000;
+pub const CLONE_NEWIPC: u64 = 0x0800_0000;
+pub const CLONE_NEWUSER: u64 = 0x1000_0000;
+pub const CLONE_NEWPID: u64 = 0x2000_0000;
+pub const CLONE_NEWNET: u64 = 0x4000_0000;
 pub const WNOHANG: i32 = 1;
 pub const WUNTRACED: i32 = 2;
 pub const WSTOPPED: i32 = 2;
@@ -601,9 +654,12 @@ pub const SIGSYS: u32 = 31;
 
 // capabilities
 pub const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+pub const CAP_SETGID: u32 = 6;
+pub const CAP_SETUID: u32 = 7;
 pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_NET_BIND_SERVICE: u32 = 10;
 pub const CAP_NET_RAW: u32 = 13;
+pub const CAP_SYS_CHROOT: u32 = 18;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_LAST_CAP: u32 = 40;
 
@@ -826,8 +882,14 @@ pub fn syscall_name(nr: u64) -> &'static str {
         SYS_ARCH_PRCTL => "arch_prctl",
         SYS_ADJTIMEX => "adjtimex",
         SYS_CHROOT => "chroot",
+        SYS_PIVOT_ROOT => "pivot_root",
         SYS_MOUNT => "mount",
         SYS_UMOUNT2 => "umount2",
+        SYS_SETHOSTNAME => "sethostname",
+        SYS_SETDOMAINNAME => "setdomainname",
+        SYS_UNSHARE => "unshare",
+        SYS_TIMES => "times",
+        SYS_SETGROUPS => "setgroups",
         SYS_INIT_MODULE => "init_module",
         SYS_GETTID => "gettid",
         SYS_TKILL => "tkill",
@@ -980,6 +1042,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         37 => Some(SYS_LINKAT),
         39 => Some(SYS_UMOUNT2),
         40 => Some(SYS_MOUNT),
+        41 => Some(SYS_PIVOT_ROOT),
         43 => Some(SYS_STATFS),
         44 => Some(SYS_FSTATFS),
         45 => Some(SYS_TRUNCATE),
@@ -1028,6 +1091,7 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         94 => Some(SYS_EXIT_GROUP),
         95 => Some(SYS_WAITID),
         96 => Some(SYS_SET_TID_ADDRESS),
+        97 => Some(SYS_UNSHARE),
         98 => Some(SYS_FUTEX),
         99 => Some(SYS_SET_ROBUST_LIST),
         101 => Some(SYS_NANOSLEEP),
@@ -1061,12 +1125,16 @@ pub const fn aarch64_to_x86_64(nr: u64) -> Option<u64> {
         148 => Some(SYS_GETRESUID),
         149 => Some(SYS_SETRESGID),
         150 => Some(SYS_GETRESGID),
+        153 => Some(SYS_TIMES),
         154 => Some(SYS_SETPGID),
         155 => Some(SYS_GETPGID),
         156 => Some(SYS_GETSID),
         157 => Some(SYS_SETSID),
         158 => Some(SYS_GETGROUPS),
+        159 => Some(SYS_SETGROUPS),
         160 => Some(SYS_UNAME),
+        161 => Some(SYS_SETHOSTNAME),
+        162 => Some(SYS_SETDOMAINNAME),
         163 => Some(SYS_GETRLIMIT),
         164 => Some(SYS_SETRLIMIT),
         165 => Some(SYS_GETRUSAGE),

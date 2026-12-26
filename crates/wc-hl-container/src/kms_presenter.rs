@@ -156,8 +156,10 @@ const FRAME_CB_FLIP_TIMEOUT: Duration = Duration::from_millis(50);
 /// Wait window after an in-place `Connected -> Connected` resize hotplug before
 /// falling back to a disconnect/reconnect pulse for compositors whose connector
 /// scanner ignores in-place mode updates (such as Smithay's `DrmScanner` in
-/// `cosmic-comp`).
-const RESIZE_HOTPLUG_FALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
+/// `cosmic-comp`). Set to 800 ms so KWin/Mutter have ample time to reallocate
+/// GBM/EGL swapchains and commit the resized mode in place during startup
+/// without triggering a spurious connector disconnect/reconnect storm.
+const RESIZE_HOTPLUG_FALLBACK_TIMEOUT: Duration = Duration::from_millis(800);
 /// Brief disconnected interval during the adaptive hotplug pulse so the guest
 /// compositor observes `DRM_MODE_DISCONNECTED` before `DRM_MODE_CONNECTED`.
 const RESIZE_HOTPLUG_DISCONNECT_PULSE: Duration = Duration::from_millis(50);
@@ -1789,12 +1791,21 @@ impl PresenterState {
             Some(ResizeHotplugFallback::AwaitingModeset { target, deadline })
                 if now >= deadline =>
             {
+                let modeset_applied_in_kms =
+                    self.shared_drm.output_by_crtc(CRTC_ID).is_some_and(|out| {
+                        out.active
+                            && out.active_mode.as_ref().is_some_and(|m| {
+                                (u32::from(m.hdisplay), u32::from(m.vdisplay)) == target
+                            })
+                    });
+                let frame_presented_at_target = self
+                    .last_presented_commit
+                    .as_ref()
+                    .is_some_and(|c| c.active && (c.width, c.height) == target);
                 let still_stale = target == self.current_mode
                     && self.last_disconnect_pulse_mode != Some(target)
-                    && self
-                        .last_presented_commit
-                        .as_ref()
-                        .is_none_or(|c| !c.active || (c.width, c.height) != target);
+                    && !modeset_applied_in_kms
+                    && !frame_presented_at_target;
                 if still_stale {
                     self.last_disconnect_pulse_mode = Some(target);
                     {
@@ -7297,7 +7308,7 @@ mod tests {
 
     #[test]
     fn retina_2x_physical_mm_meets_cosmic_200_percent_dpi_threshold() {
-        for (lw, lh) in [(1280u32, 800u32), (1440, 870), (1440, 900), (1637, 962)] {
+        for (lw, lh) in [(1280u32, 800u32), (1344, 840), (1440, 870), (1440, 900), (1637, 962)] {
             let (mm_w, mm_h) = physical_mm_for_logical_size(lw, lh);
             let phys_w = lw * 2;
             let phys_h = lh * 2;
@@ -7308,6 +7319,139 @@ mod tests {
                 "expected >= 220 DPI for {phys_w}x{phys_h} ({mm_w}x{mm_h} mm), got {dpi_x:.2}x{dpi_y:.2}"
             );
         }
+        // COSMIC's `scale_from_dpi(height_px, dpi)` clamps max_scale to 1.5 when
+        // height_px <= 1600 and unlocks 2.0 at height_px >= 1601. Verify our
+        // 1344x840 Retina default (2688x1680) clears both height and DPI thresholds
+        // while staying inside a 1440x870 virtual display work area.
+        let (lw, lh) = (1344u32, 840u32);
+        let (phys_w, phys_h) = (lw * 2, lh * 2);
+        let (mm_w, mm_h) = physical_mm_for_logical_size(lw, lh);
+        let diag_dpi = ((f64::from(phys_w).powi(2) + f64::from(phys_h).powi(2)).sqrt())
+            / ((f64::from(mm_w).powi(2) + f64::from(mm_h).powi(2)).sqrt() / 25.4);
+        assert!(phys_h >= 1601, "expected physical height >= 1601 for COSMIC 200%, got {phys_h}");
+        assert!(diag_dpi >= 220.0, "expected >= 220 diag DPI, got {diag_dpi:.2}");
+        assert!(lw <= 1440 && lh <= 870, "default 1344x840 must fit 1440x900 work area");
+    }
+
+    #[test]
+    fn in_place_kms_modeset_cancels_connector_disconnect_pulse() {
+        let drm = Arc::new(Mutex::new(DrmBroker::new()));
+        let evdev = Arc::new(Mutex::new(EvdevBroker::new()));
+        let uevent = Arc::new(Mutex::new(UeventBroker::new()));
+        let udev_fd = uevent.lock().unwrap().subscribe(UEVENT_GROUP_UDEV).unwrap();
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let mut srv = MockWlServer::new(server_stream);
+
+        let presenter = KmsPresenter::spawn_on_stream(
+            client_stream,
+            KmsPresenterConfig {
+                initial_width: 1280,
+                initial_height: 800,
+                resize_debounce: Duration::from_millis(10),
+                full_shell_mode: false,
+                ..KmsPresenterConfig::default()
+            },
+            Arc::clone(&drm),
+            Arc::clone(&evdev),
+            Arc::clone(&uevent),
+        )
+        .unwrap();
+
+        let _ = srv.advertise_globals_and_handshake_opts(
+            6,
+            true,
+            Some(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD),
+            Some(4),
+            None,
+        );
+        let output_id = srv.output_id.expect("wl_output should be bound");
+        let surface_id = srv.surface_id.expect("wl_surface created");
+        let toplevel_id = srv.toplevel_id.expect("xdg_toplevel created");
+        let xdg_surface_id = srv.xdg_surface_id.expect("xdg_surface created");
+
+        let mut init_burst = Vec::new();
+        init_burst.extend_from_slice(&wl_msg(
+            output_id,
+            EVT_OUTPUT_MODE,
+            &[WL_OUTPUT_MODE_CURRENT, 2880, 1800, 60_000],
+        ));
+        init_burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_SCALE, &[2]));
+        init_burst.extend_from_slice(&wl_msg(output_id, EVT_OUTPUT_DONE, &[]));
+        init_burst.extend_from_slice(&wl_msg(surface_id, EVT_SURFACE_PREFERRED_BUFFER_SCALE, &[2]));
+        init_burst.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1280, 800, 0]));
+        init_burst.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[1]));
+        srv.send(&init_burst);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 1
+        });
+
+        let (fh, _, _) = drm.lock().unwrap().open(DrmNodeKind::Primary, 0, 101).unwrap();
+        for cap in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC] {
+            let mut cap_buf = [0u8; 16];
+            cap_buf[0..8].copy_from_slice(&cap.to_ne_bytes());
+            cap_buf[8..16].copy_from_slice(&1u64.to_ne_bytes());
+            let _ = drm
+                .lock()
+                .unwrap()
+                .ioctl(
+                    fh,
+                    1000,
+                    501,
+                    drm_ioc(1, DRM_SET_CLIENT_CAP, 16),
+                    0x1000,
+                    0,
+                    &cap_buf,
+                    &[],
+                    None,
+                )
+                .unwrap();
+        }
+        commit_dumb_frame_on_output(&drm, fh, 0, 2560, 1600, 60);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+
+        // Drain initial uevents.
+        let mut ubuf = [0u8; 4096];
+        let mut pfd = [wc_unix_ipc::PollEntry::new(udev_fd.as_fd(), libc::POLLIN)];
+        while wc_unix_ipc::poll_fds(&mut pfd, 30).unwrap_or(0) > 0 {
+            let _ = wc_unix_ipc::recv_with_fds(udev_fd.as_fd(), &mut ubuf, 0);
+        }
+
+        // Send resize configure 1440x838 -> 2880x1676 (like KWin on 1440x900).
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&wl_msg(toplevel_id, EVT_TOPLEVEL_CONFIGURE, &[1440, 838, 0]));
+        cfg.extend_from_slice(&wl_msg(xdg_surface_id, EVT_XDG_SURFACE_CONFIGURE, &[2]));
+        srv.send(&cfg);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, body, _| {
+            obj == xdg_surface_id
+                && op == REQ_XDG_SURFACE_ACK_CONFIGURE
+                && u32::from_ne_bytes(body[0..4].try_into().unwrap()) == 2
+        });
+
+        // Receive the single in-place HOTPLUG=1 uevent.
+        assert_eq!(wc_unix_ipc::poll_fds(&mut pfd, 500).unwrap(), 1);
+        let (n, _) = wc_unix_ipc::recv_with_fds(udev_fd.as_fd(), &mut ubuf, 0).unwrap();
+        assert!(n > UDEV_MONITOR_HEADER_SIZE);
+
+        // Guest compositor applies 2880x1676 in-place after 350ms (> old 250ms
+        // timeout, < new 800ms timeout).
+        std::thread::sleep(Duration::from_millis(350));
+        commit_dumb_frame_on_output(&drm, fh, 0, 2880, 1676, 60);
+        let _ = srv.recv_until(Duration::from_secs(2), |obj, op, _, _| {
+            obj == surface_id && op == REQ_SURFACE_COMMIT
+        });
+
+        // Wait past the 800ms fallback deadline: ZERO disconnect/reconnect pulses.
+        assert_eq!(
+            wc_unix_ipc::poll_fds(&mut pfd, 700).unwrap(),
+            0,
+            "in-place KMS modeset at 350ms must cancel connector disconnect pulse"
+        );
+        presenter.stop();
     }
 
     #[test]

@@ -29,6 +29,10 @@ pub use structs::{
 };
 pub use vdso::{build_vdso_image, lookup_vdso_symbol, vdso_image, VdsoImage, VvarData};
 
+/// Return payload of `HostFileLockBackend::unix_recvmsg_ancillary`:
+/// `(bytes_read_or_trunc_len, truncated, received_files, optional_scm_credentials)`.
+pub type UnixRecvAncillary = (usize, bool, Vec<std::fs::File>, Option<(i32, u32, u32)>);
+
 /// Safe host OS advisory file-locking hook allowing `#![forbid(unsafe_code)]`
 /// `hypercage-kernel` to delegate POSIX byte-range locks (`F_GETLK`/`F_SETLK`/
 /// `F_SETLKW`/`F_OFD_*`) and `flock(2)` to the real host kernel inode lock table
@@ -94,7 +98,7 @@ pub trait HostFileLockBackend: Send + Sync {
         sock_fd: i32,
         buf: &mut [u8],
         flags: u32,
-    ) -> Result<(usize, bool, Vec<std::fs::File>, Option<(i32, u32, u32)>), i32> {
+    ) -> Result<UnixRecvAncillary, i32> {
         let (n, trunc, files) = self.unix_recvmsg_fds(sock_fd, buf, flags)?;
         Ok((n, trunc, files, None))
     }

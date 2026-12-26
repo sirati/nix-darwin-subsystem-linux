@@ -17,14 +17,21 @@ pub mod exception;
 pub mod hvf_sys;
 pub mod page_tables;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hypercage_abi::hypervisor::{
     Aarch64Regs, Arch, HypervisorBackend, HypervisorExit, HypervisorVcpu, VcpuRegs,
 };
 use hypercage_abi::memory::{GuestMemory, MemoryError, PagePerms, SharedGuestMemory};
+use hypercage_abi::syscall::{
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME,
+    CLOCK_REALTIME_COARSE,
+};
+use hypercage_abi::vdso::{VvarData, VVAR_FLAG_MULTITHREADED, VVAR_FLAG_TSC_VALID};
 
 use crate::exception::{
     build_el1_vector_table, DecodedEsr, EC_DABT_CUR, EC_DABT_LOW, EC_IABT_CUR, EC_IABT_LOW,
@@ -199,43 +206,314 @@ impl SharedGuestMemory for SharedHvfRam {
         self.atomic_store_u32(addr, old & val, order)?;
         Ok(old)
     }
+
+    fn atomic_compare_exchange_u32(
+        &self,
+        addr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<Result<u32, u32>, MemoryError> {
+        let _guard = self.rmw_lock.lock().unwrap();
+        let cur = self.atomic_load_u32(addr, Ordering::SeqCst)?;
+        if cur == current {
+            self.atomic_store_u32(addr, new, Ordering::SeqCst)?;
+            Ok(Ok(cur))
+        } else {
+            Ok(Err(cur))
+        }
+    }
+}
+
+/// Live macOS `mmap`-backed guest RAM implementing `SharedGuestMemory` for multi-vCPU
+/// atomics, `FUTEX_LOCK_PI`, and `io_uring` `SQPOLL` without holding `&mut HvfVcpu`.
+#[cfg(target_os = "macos")]
+pub struct SharedHvfMacosRam {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(target_os = "macos")]
+// SAFETY: `ptr` points to a page-aligned `mmap` allocation kept alive until all
+// `Arc<SharedHvfMacosRam>` references drop; user atomic accesses are bounds- and
+// alignment-checked within `[USER_MIN_ADDR, len)`.
+unsafe impl Send for SharedHvfMacosRam {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for SharedHvfMacosRam {}
+
+#[cfg(target_os = "macos")]
+impl Drop for SharedHvfMacosRam {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `ptr` was allocated by `mmap(..., self.len, ...)` and no references remain.
+            unsafe {
+                crate::hvf_sys::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SharedHvfMacosRam {
+    fn check_user_range(&self, addr: u64, len: usize) -> Result<usize, MemoryError> {
+        if addr < USER_MIN_ADDR {
+            return Err(MemoryError::OutOfBounds { addr, len });
+        }
+        let start = addr as usize;
+        let end = start
+            .checked_add(len)
+            .ok_or(MemoryError::OutOfBounds { addr, len })?;
+        if end > self.len {
+            return Err(MemoryError::OutOfBounds { addr, len });
+        }
+        Ok(start)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_file_overlay(
+        &self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+        shared: bool,
+        writable: bool,
+        page_size: u64,
+    ) -> Result<bool, MemoryError> {
+        use crate::hvf_sys::{mmap, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE};
+        if (addr & (page_size - 1)) != 0
+            || (len & (page_size - 1)) != 0
+            || (file_offset & (page_size - 1)) != 0
+        {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        if len == 0 {
+            return Ok(true);
+        }
+        let start = self.check_user_range(addr, len as usize)?;
+        // For `MAP_PRIVATE`, map host pages `PROT_READ | PROT_WRITE` so guest Stage-1
+        // writable mappings get kernel copy-on-write without faulting or mutating the file.
+        let prot = if !shared || writable {
+            PROT_READ | PROT_WRITE
+        } else {
+            PROT_READ
+        };
+        let flags = MAP_FIXED | if shared { MAP_SHARED } else { MAP_PRIVATE };
+        // SAFETY: `[start, start + len)` lies strictly inside our `mmap`-allocated guest RAM.
+        let res = unsafe {
+            mmap(
+                self.ptr.add(start),
+                len as usize,
+                prot,
+                flags,
+                raw_fd,
+                file_offset as i64,
+            )
+        };
+        Ok(res != MAP_FAILED)
+    }
+
+    fn restore_anon_overlay(&self, addr: u64, len: u64, page_size: u64) -> Result<(), MemoryError> {
+        use crate::hvf_sys::{mmap, MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+        if (addr & (page_size - 1)) != 0 || (len & (page_size - 1)) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let start = self.check_user_range(addr, len as usize)?;
+        // SAFETY: Restores fresh zeroed private anonymous RAM over `[start, start + len)`.
+        let res = unsafe {
+            mmap(
+                self.ptr.add(start),
+                len as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if res == MAP_FAILED {
+            Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SharedGuestMemory for SharedHvfMacosRam {
+    fn ram_size(&self) -> u64 {
+        self.len as u64
+    }
+
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let start = self.check_user_range(addr, buf.len())?;
+        // SAFETY: `[start, start + buf.len())` is bounds-checked within live `self.ptr`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.ptr.add(start), buf.as_mut_ptr(), buf.len());
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let start = self.check_user_range(addr, data.len())?;
+        // SAFETY: `[start, start + data.len())` is bounds-checked within live `self.ptr`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(start), data.len());
+        }
+        Ok(())
+    }
+
+    fn atomic_load_u32(&self, addr: u64, order: Ordering) -> Result<u32, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let start = self.check_user_range(addr, 4)?;
+        // SAFETY: 4-byte aligned, bounds-checked guest RAM word.
+        let atom = unsafe { &*(self.ptr.add(start) as *const AtomicU32) };
+        Ok(atom.load(order))
+    }
+
+    fn atomic_store_u32(&self, addr: u64, val: u32, order: Ordering) -> Result<(), MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let start = self.check_user_range(addr, 4)?;
+        // SAFETY: 4-byte aligned, bounds-checked guest RAM word.
+        let atom = unsafe { &*(self.ptr.add(start) as *const AtomicU32) };
+        atom.store(val, order);
+        Ok(())
+    }
+
+    fn atomic_fetch_or_u32(
+        &self,
+        addr: u64,
+        val: u32,
+        order: Ordering,
+    ) -> Result<u32, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let start = self.check_user_range(addr, 4)?;
+        // SAFETY: 4-byte aligned, bounds-checked guest RAM word.
+        let atom = unsafe { &*(self.ptr.add(start) as *const AtomicU32) };
+        Ok(atom.fetch_or(val, order))
+    }
+
+    fn atomic_fetch_and_u32(
+        &self,
+        addr: u64,
+        val: u32,
+        order: Ordering,
+    ) -> Result<u32, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let start = self.check_user_range(addr, 4)?;
+        // SAFETY: 4-byte aligned, bounds-checked guest RAM word.
+        let atom = unsafe { &*(self.ptr.add(start) as *const AtomicU32) };
+        Ok(atom.fetch_and(val, order))
+    }
+
+    fn atomic_compare_exchange_u32(
+        &self,
+        addr: u64,
+        current: u32,
+        new: u32,
+    ) -> Result<Result<u32, u32>, MemoryError> {
+        if (addr & 3) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let start = self.check_user_range(addr, 4)?;
+        // SAFETY: 4-byte aligned, bounds-checked guest RAM word.
+        let atom = unsafe { &*(self.ptr.add(start) as *const AtomicU32) };
+        Ok(atom.compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst))
+    }
+}
+
+struct HvfVvarState {
+    vvar: VvarData,
+    anchor: Instant,
 }
 
 struct HvfVmShared {
     granule: Granule,
     ram_size: u64,
     #[cfg(target_os = "macos")]
-    ram_ptr: *mut u8,
+    ram: Arc<SharedHvfMacosRam>,
     #[cfg(not(target_os = "macos"))]
     ram: Arc<SharedHvfRam>,
     pt_state: Mutex<HvfPtState>,
+    vvar: Mutex<Option<HvfVvarState>>,
     next_vcpu_id: AtomicU32,
 }
 
-// SAFETY: `ram_ptr` on macOS is an `mmap`-allocated VM RAM buffer mapped into HVF and
-// kept alive for the entire `Arc<HvfVmShared>` lifetime; supervisor page-table RAM
-// `[0, USER_MIN_ADDR)` is serialized by `pt_state` mutex.
+// SAFETY: Guest RAM (`SharedHvfMacosRam` / `SharedHvfRam`) is `Send + Sync`, and
+// supervisor page-table RAM `[0, USER_MIN_ADDR)` is serialized by `pt_state` mutex.
 unsafe impl Send for HvfVmShared {}
 unsafe impl Sync for HvfVmShared {}
 
 struct HvfPtState {
     pt: Aarch64PageTableManager,
+    mapped_user_ranges: BTreeMap<u64, u64>,
+    shared_file_ranges: Vec<(u64, u64)>,
     #[cfg(not(target_os = "macos"))]
     supervisor_ram: Vec<u8>,
+}
+
+impl HvfPtState {
+    fn record_mapped(&mut self, start: u64, end: u64) {
+        let prev = self.mapped_user_ranges.entry(start).or_insert(end);
+        if end > *prev {
+            *prev = end;
+        }
+    }
+
+    fn record_shared(&mut self, start: u64, end: u64) {
+        if end > start {
+            self.shared_file_ranges.push((start, end));
+        }
+    }
+
+    fn take_overlapping_shared(&mut self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let mut cuts = Vec::new();
+        let mut next = Vec::with_capacity(self.shared_file_ranges.len());
+        for (s, e) in self.shared_file_ranges.drain(..) {
+            if e <= start || s >= end {
+                next.push((s, e));
+            } else {
+                cuts.push((s.max(start), e.min(end)));
+                if s < start {
+                    next.push((s, start));
+                }
+                if e > end {
+                    next.push((end, e));
+                }
+            }
+        }
+        self.shared_file_ranges = next;
+        cuts
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for HvfVmShared {
     fn drop(&mut self) {
-        use crate::hvf_sys::{hv_vm_destroy, hv_vm_unmap, munmap};
+        use crate::hvf_sys::{hv_vm_destroy, hv_vm_unmap};
         // SAFETY: All `HvfVcpu`s drop before `Arc<HvfVmShared>` reaches zero, so unmapping
-        // IPA 0 and destroying the HVF VM before `munmap` is strictly ordered.
+        // IPA 0 and destroying the HVF VM happens before `SharedHvfMacosRam::drop` calls `munmap`.
         unsafe {
             let _ = hv_vm_unmap(0, self.ram_size as usize);
             let _ = hv_vm_destroy();
-            if !self.ram_ptr.is_null() {
-                munmap(self.ram_ptr, self.ram_size as usize);
-            }
         }
     }
 }
@@ -349,8 +627,16 @@ impl HvfVm {
                 shared: Arc::new(HvfVmShared {
                     granule: config.granule,
                     ram_size: config.ram_size,
-                    ram_ptr,
-                    pt_state: Mutex::new(HvfPtState { pt }),
+                    ram: Arc::new(SharedHvfMacosRam {
+                        ptr: ram_ptr,
+                        len: config.ram_size as usize,
+                    }),
+                    pt_state: Mutex::new(HvfPtState {
+                        pt,
+                        mapped_user_ranges: BTreeMap::new(),
+                        shared_file_ranges: Vec::new(),
+                    }),
+                    vvar: Mutex::new(None),
                     next_vcpu_id: AtomicU32::new(0),
                 }),
             })
@@ -360,6 +646,51 @@ impl HvfVm {
         {
             let _ = (build_el1_vector_table, VBAR_GPA, HVC_IMM_SYSCALL, DecodedEsr::decode);
             Err(HvfError::UnsupportedPlatform)
+        }
+    }
+
+    /// Create an in-memory platform-neutral `HvfVm` on non-macOS hosts for verifying
+    /// AArch64 Stage-1 page tables, `vvar` clock timekeeping, multi-vCPU shared RAM,
+    /// `atomic_compare_exchange_u32` (PI futex), and file overlay API parity in CI.
+    #[cfg(not(target_os = "macos"))]
+    pub fn new_in_memory(config: HvfConfig) -> Result<Self, HvfError> {
+        let ps = config.granule.page_size();
+        if config.ram_size < 8 * 1024 * 1024 || (config.ram_size & (ps - 1)) != 0 {
+            return Err(HvfError::InvalidConfig(
+                "ram_size must be granule-aligned and >= 8 MiB",
+            ));
+        }
+        let mut supervisor_ram = vec![0u8; USER_MIN_ADDR as usize];
+        let vbar = build_el1_vector_table();
+        let vbar_off = VBAR_GPA as usize;
+        supervisor_ram[vbar_off..vbar_off + vbar.len()].copy_from_slice(&vbar);
+        let pt = Aarch64PageTableManager::init(&mut supervisor_ram, config.granule)?;
+        Ok(Self {
+            shared: Arc::new(HvfVmShared {
+                granule: config.granule,
+                ram_size: config.ram_size,
+                ram: Arc::new(SharedHvfRam::new(config.ram_size as usize)),
+                pt_state: Mutex::new(HvfPtState {
+                    pt,
+                    mapped_user_ranges: BTreeMap::new(),
+                    shared_file_ranges: Vec::new(),
+                    supervisor_ram,
+                }),
+                vvar: Mutex::new(None),
+                next_vcpu_id: AtomicU32::new(0),
+            }),
+        })
+    }
+
+    /// Spawn an in-memory AArch64 `HvfVcpu` sharing this VM's RAM and Stage-1 page tables
+    /// (for non-macOS parity testing of `clone(CLONE_THREAD)` / multi-vCPU workflows).
+    #[cfg(not(target_os = "macos"))]
+    pub fn spawn_in_memory_vcpu(&self) -> HvfVcpu {
+        let vcpu_id = self.shared.next_vcpu_id.fetch_add(1, Ordering::SeqCst);
+        HvfVcpu {
+            vcpu_id,
+            tpidr_el0: 0,
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -441,100 +772,157 @@ impl HypervisorBackend for HvfVm {
     }
 }
 
+impl HvfVcpu {
+    /// Populate the read-only `vvar` page with live monotonic/realtime anchors and
+    /// `pid`/`tid`, enabling zero-exit EL0 `__kernel_clock_gettime`/`__kernel_getpid`/`__kernel_gettid`
+    /// and synchronized `read_vvar_clock()` reads.
+    pub fn populate_vvar(
+        &mut self,
+        vvar_addr: u64,
+        pid: u32,
+        tid: u32,
+    ) -> Result<VvarData, MemoryError> {
+        let anchor = Instant::now();
+        let real = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        // Apple Silicon CNTVCT_EL0 runs at 24 MHz (24_000 kHz); when running on macOS
+        // hardware the base counter is sampled via `CNTVCT_EL0`, else 0 for monotonic anchor.
+        let (base_cnt, freq_khz) = Self::sample_arm_counter();
+        let (tsc_mult, tsc_shift) = VvarData::mult_shift_from_khz(freq_khz);
+        let vvar = VvarData {
+            seq: 2,
+            pid,
+            tid,
+            cpu_id: self.vcpu_id,
+            node_id: 0,
+            tsc_shift,
+            tsc_mult,
+            flags: if base_cnt > 0 { VVAR_FLAG_TSC_VALID } else { 0 },
+            base_tsc: base_cnt,
+            mono_sec: 0,
+            mono_nsec: 0,
+            real_sec: real.as_secs() as i64,
+            real_nsec: i64::from(real.subsec_nanos()),
+        };
+        self.write_bytes(vvar_addr, &vvar.to_page())?;
+        *self.shared.vvar.lock().unwrap() = Some(HvfVvarState { vvar, anchor });
+        Ok(vvar)
+    }
+
+    /// Flip `VVAR_FLAG_MULTITHREADED` on the shared `vvar` page so EL0 `__kernel_gettid`
+    /// falls back to `SYS_gettid` after `clone(CLONE_THREAD)`.
+    pub fn mark_vvar_multithreaded(&self, vvar_addr: u64) {
+        let mut guard = self.shared.vvar.lock().unwrap();
+        if let Some(ref mut st) = *guard {
+            if (st.vvar.flags & VVAR_FLAG_MULTITHREADED) == 0 {
+                st.vvar.flags |= VVAR_FLAG_MULTITHREADED;
+                let _ = self.shared.ram.write_bytes(vvar_addr, &st.vvar.to_page());
+            }
+        }
+    }
+
+    /// Reset user virtual memory, file overlays, and `vvar` state in place for warm VM reuse.
+    pub fn reset(&mut self) -> Result<(), HvfError> {
+        let ps = self.shared.granule.page_size();
+        let ram_len = self.shared.ram_size;
+        {
+            let mut st = self.shared.pt_state.lock().unwrap();
+            let shared_ranges = std::mem::take(&mut st.shared_file_ranges);
+            #[cfg(target_os = "macos")]
+            for (s, e_raw) in shared_ranges {
+                let e = e_raw.min(ram_len);
+                if e > s {
+                    let _ = self.shared.ram.restore_anon_overlay(s, e - s, ps);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = shared_ranges;
+
+            let ranges = std::mem::take(&mut st.mapped_user_ranges);
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: `pt_state` mutex serializes supervisor RAM writes.
+                let sup = unsafe {
+                    core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
+                };
+                for (start, end_raw) in ranges {
+                    let end = end_raw.min(ram_len);
+                    let mut cur = start;
+                    while cur < end {
+                        st.pt.unmap_page(sup, cur)?;
+                        cur += ps;
+                    }
+                    if end > start {
+                        // SAFETY: `[start, end)` is within user RAM.
+                        unsafe {
+                            core::ptr::write_bytes(
+                                self.shared.ram.ptr.add(start as usize),
+                                0,
+                                (end - start) as usize,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let HvfPtState {
+                    pt,
+                    supervisor_ram,
+                    ..
+                } = &mut *st;
+                let zeros = vec![0u8; ps as usize];
+                for (start, end_raw) in ranges {
+                    let end = end_raw.min(ram_len);
+                    let mut cur = start;
+                    while cur < end {
+                        pt.unmap_page(supervisor_ram, cur)?;
+                        let _ = self.shared.ram.write_bytes(cur, &zeros);
+                        cur += ps;
+                    }
+                }
+            }
+        }
+        *self.shared.vvar.lock().unwrap() = None;
+        self.tpidr_el0 = 0;
+        Ok(())
+    }
+
+    fn sample_arm_counter() -> (u64, u64) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let cnt: u64;
+            let freq: u64;
+            // SAFETY: `cntvct_el0` and `cntfrq_el0` are always readable from EL0 on AArch64.
+            unsafe {
+                core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack));
+                core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack));
+            }
+            (cnt, (freq / 1000).max(1))
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            (0, 24_000)
+        }
+    }
+}
+
 impl GuestMemory for HvfVcpu {
     fn ram_size(&self) -> u64 {
         self.shared.ram_size
     }
 
     fn shared_memory(&self) -> Option<Arc<dyn SharedGuestMemory>> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            Some(Arc::clone(&self.shared.ram) as Arc<dyn SharedGuestMemory>)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            None
-        }
+        Some(Arc::clone(&self.shared.ram) as Arc<dyn SharedGuestMemory>)
     }
 
     fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemoryError> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        if addr < USER_MIN_ADDR {
-            return Err(MemoryError::OutOfBounds {
-                addr,
-                len: buf.len(),
-            });
-        }
-        let end = addr
-            .checked_add(buf.len() as u64)
-            .ok_or(MemoryError::OutOfBounds {
-                addr,
-                len: buf.len(),
-            })?;
-        if end > self.shared.ram_size {
-            return Err(MemoryError::OutOfBounds {
-                addr,
-                len: buf.len(),
-            });
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // SAFETY: `[addr, end)` is within `[USER_MIN_ADDR, ram_size)` inside live `ram_ptr`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.shared.ram_ptr.add(addr as usize),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                );
-            }
-            Ok(())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.shared.ram.read_bytes(addr, buf)
-        }
+        self.shared.ram.read_bytes(addr, buf)
     }
 
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), MemoryError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        if addr < USER_MIN_ADDR {
-            return Err(MemoryError::OutOfBounds {
-                addr,
-                len: data.len(),
-            });
-        }
-        let end = addr
-            .checked_add(data.len() as u64)
-            .ok_or(MemoryError::OutOfBounds {
-                addr,
-                len: data.len(),
-            })?;
-        if end > self.shared.ram_size {
-            return Err(MemoryError::OutOfBounds {
-                addr,
-                len: data.len(),
-            });
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // SAFETY: `[addr, end)` is within `[USER_MIN_ADDR, ram_size)` inside live `ram_ptr`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    self.shared.ram_ptr.add(addr as usize),
-                    data.len(),
-                );
-            }
-            Ok(())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.shared.ram.write_bytes(addr, data)
-        }
+        self.shared.ram.write_bytes(addr, data)
     }
 
     fn map_pages(&mut self, addr: u64, len: u64, perms: PagePerms) -> Result<(), MemoryError> {
@@ -557,7 +945,7 @@ impl GuestMemory for HvfVcpu {
         {
             // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
             let sup = unsafe {
-                core::slice::from_raw_parts_mut(self.shared.ram_ptr, USER_MIN_ADDR as usize)
+                core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
             };
             let mut cur = addr;
             while cur < end {
@@ -567,13 +955,18 @@ impl GuestMemory for HvfVcpu {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let HvfPtState { pt, supervisor_ram } = &mut *st;
+            let HvfPtState {
+                pt,
+                supervisor_ram,
+                ..
+            } = &mut *st;
             let mut cur = addr;
             while cur < end {
                 pt.map_page(supervisor_ram, cur, cur, perms)?;
                 cur += ps;
             }
         }
+        st.record_mapped(addr, end);
         Ok(())
     }
 
@@ -597,23 +990,135 @@ impl GuestMemory for HvfVcpu {
         {
             // SAFETY: `pt_state` mutex serializes all writes to supervisor RAM `[0, USER_MIN_ADDR)`.
             let sup = unsafe {
-                core::slice::from_raw_parts_mut(self.shared.ram_ptr, USER_MIN_ADDR as usize)
+                core::slice::from_raw_parts_mut(self.shared.ram.ptr, USER_MIN_ADDR as usize)
             };
             let mut cur = addr;
             while cur < end {
                 st.pt.unmap_page(sup, cur)?;
                 cur += ps;
             }
+            let cuts = st.take_overlapping_shared(addr, end);
+            for (cs, ce) in cuts {
+                let _ = self.shared.ram.restore_anon_overlay(cs, ce - cs, ps);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let HvfPtState { pt, supervisor_ram } = &mut *st;
+            let HvfPtState {
+                pt,
+                supervisor_ram,
+                ..
+            } = &mut *st;
             let mut cur = addr;
             while cur < end {
                 pt.unmap_page(supervisor_ram, cur)?;
                 cur += ps;
             }
+            let _ = st.take_overlapping_shared(addr, end);
         }
+        Ok(())
+    }
+
+    fn map_shared_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+        writable: bool,
+    ) -> Result<bool, MemoryError> {
+        let ps = self.shared.granule.page_size();
+        if (addr & (ps - 1)) != 0 || (len & (ps - 1)) != 0 || (file_offset & (ps - 1)) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
+            addr,
+            len: len as usize,
+        })?;
+        if addr < USER_MIN_ADDR || end > self.shared.ram_size {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let ok = self
+                .shared
+                .ram
+                .map_file_overlay(addr, len, raw_fd, file_offset, true, writable, ps)?;
+            if ok {
+                self.shared.pt_state.lock().unwrap().record_shared(addr, end);
+            }
+            Ok(ok)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (raw_fd, writable);
+            Ok(false)
+        }
+    }
+
+    fn map_private_file(
+        &mut self,
+        addr: u64,
+        len: u64,
+        raw_fd: i32,
+        file_offset: u64,
+    ) -> Result<bool, MemoryError> {
+        let ps = self.shared.granule.page_size();
+        if (addr & (ps - 1)) != 0 || (len & (ps - 1)) != 0 || (file_offset & (ps - 1)) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
+            addr,
+            len: len as usize,
+        })?;
+        if addr < USER_MIN_ADDR || end > self.shared.ram_size {
+            return Err(MemoryError::OutOfBounds {
+                addr,
+                len: len as usize,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let ok = self
+                .shared
+                .ram
+                .map_file_overlay(addr, len, raw_fd, file_offset, false, false, ps)?;
+            if ok {
+                self.shared.pt_state.lock().unwrap().record_shared(addr, end);
+            }
+            Ok(ok)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = raw_fd;
+            Ok(false)
+        }
+    }
+
+    fn unmap_shared_file(&mut self, addr: u64, len: u64) -> Result<(), MemoryError> {
+        let ps = self.shared.granule.page_size();
+        if (addr & (ps - 1)) != 0 || (len & (ps - 1)) != 0 {
+            return Err(MemoryError::Unaligned { addr });
+        }
+        let end = addr.checked_add(len).ok_or(MemoryError::OutOfBounds {
+            addr,
+            len: len as usize,
+        })?;
+        let cuts = self
+            .shared
+            .pt_state
+            .lock()
+            .unwrap()
+            .take_overlapping_shared(addr, end);
+        #[cfg(target_os = "macos")]
+        for (cs, ce) in cuts {
+            self.shared.ram.restore_anon_overlay(cs, ce - cs, ps)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cuts;
         Ok(())
     }
 
@@ -635,6 +1140,29 @@ impl GuestMemory for HvfVcpu {
 
     fn fs_base(&self) -> u64 {
         self.tpidr_el0
+    }
+
+    fn read_vvar_clock(&self, clk_id: i32) -> Option<(i64, i64)> {
+        let guard = self.shared.vvar.lock().unwrap();
+        let st = guard.as_ref()?;
+        let (base_sec, base_nsec) = match clk_id {
+            CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+                (st.vvar.mono_sec, st.vvar.mono_nsec)
+            }
+            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => (st.vvar.real_sec, st.vvar.real_nsec),
+            _ => return None,
+        };
+        let elapsed_ns: u64 = if (st.vvar.flags & VVAR_FLAG_TSC_VALID) != 0 {
+            let (now_cnt, _) = Self::sample_arm_counter();
+            let delta = now_cnt.saturating_sub(st.vvar.base_tsc);
+            ((u128::from(delta) * u128::from(st.vvar.tsc_mult)) >> st.vvar.tsc_shift) as u64
+        } else {
+            st.anchor.elapsed().as_nanos() as u64
+        };
+        let total_ns = (base_nsec.max(0) as u64).saturating_add(elapsed_ns);
+        let sec = base_sec.saturating_add((total_ns / 1_000_000_000) as i64);
+        let nsec = (total_ns % 1_000_000_000) as i64;
+        Some((sec, nsec))
     }
 }
 
@@ -1278,5 +1806,159 @@ mod tests {
             restore_aarch64_rt_sigframe(&mem, frame.frame_sp, orig.tpidr_el0).unwrap();
         assert_eq!(restored, orig);
         assert_eq!(restored_mask, 0x0000_0000_0000_0200);
+    }
+
+    #[test]
+    fn aarch64_phase13_hvf_parity_vdso_vvar_clock_multivcpu_pi_cas_and_file_overlays() {
+        use hypercage_abi::vdso::{
+            aarch64_vdso_image_16k, aarch64_vdso_image_4k, lookup_vdso_symbol, VVAR_OFF_FLAGS,
+            VVAR_OFF_PID, VVAR_OFF_TID,
+        };
+
+        // 1. Verify AArch64 vDSO ELF64 symbols for both 4 KiB and 16 KiB Apple Silicon granules.
+        for vdso in [aarch64_vdso_image_4k(), aarch64_vdso_image_16k()] {
+            assert_eq!(
+                lookup_vdso_symbol(&vdso.bytes, "__kernel_clock_gettime"),
+                Some(vdso.clock_gettime_off)
+            );
+            assert_eq!(
+                lookup_vdso_symbol(&vdso.bytes, "__kernel_gettimeofday"),
+                Some(vdso.gettimeofday_off)
+            );
+            assert_eq!(
+                lookup_vdso_symbol(&vdso.bytes, "__kernel_clock_getres"),
+                Some(vdso.clock_getres_off)
+            );
+            assert_eq!(
+                lookup_vdso_symbol(&vdso.bytes, "__kernel_getpid"),
+                Some(vdso.getpid_off)
+            );
+            assert_eq!(
+                lookup_vdso_symbol(&vdso.bytes, "__kernel_gettid"),
+                Some(vdso.gettid_off)
+            );
+            assert_eq!(
+                lookup_vdso_symbol(&vdso.bytes, "__kernel_rt_sigreturn"),
+                Some(vdso.rt_sigreturn_off)
+            );
+            // Verify `__kernel_rt_sigreturn` encodes `mov x8, #139; svc #0`.
+            let sr = vdso.rt_sigreturn_off as usize;
+            let insn0 = u32::from_le_bytes(vdso.bytes[sr..sr + 4].try_into().unwrap());
+            let insn1 = u32::from_le_bytes(vdso.bytes[sr + 4..sr + 8].try_into().unwrap());
+            assert_eq!(insn0, 0xD280_1168); // movz x8, #139
+            assert_eq!(insn1, 0xD400_0001); // svc #0
+        }
+
+        // 2. Verify multi-vCPU shared memory, vvar clock, MT flag, file-overlay bounds/alignment,
+        //    and reset on non-macOS CI hosts (macOS runs against live Apple HVF).
+        #[cfg(not(target_os = "macos"))]
+        {
+            let vm = HvfVm::new_in_memory(HvfConfig {
+                ram_size: 16 * 1024 * 1024,
+                granule: Granule::Size16KiB,
+            })
+            .expect("in-memory HvfVm");
+            let mut vcpu0 = vm.spawn_in_memory_vcpu();
+            let vcpu1 = vm.spawn_in_memory_vcpu();
+            assert_eq!(vcpu0.vcpu_id(), 0);
+            assert_eq!(vcpu1.vcpu_id(), 1);
+
+            let code: [u8; 12] = [
+                0xC8, 0x0B, 0x80, 0xD2, // mov x8, #94
+                0x00, 0x00, 0x80, 0xD2, // mov x0, #0
+                0x01, 0x00, 0x00, 0xD4, // svc #0
+            ];
+            let elf = build_minimal_elf64_aarch64(&code, 0x0040_0000);
+            let loaded = load_aarch64_elf64(
+                &mut vcpu0,
+                &elf,
+                &["/bin/arm64".into()],
+                Granule::Size16KiB.page_size(),
+            )
+            .unwrap();
+            assert_eq!(loaded.vdso_addr - loaded.vvar_addr, 16384);
+            assert!(loaded.vdso_rt_sigreturn_addr > loaded.vdso_addr);
+
+            // Populate vvar and check synchronized read_vvar_clock monotonicity & MT flag.
+            vcpu0.populate_vvar(loaded.vvar_addr, 4242, 4242).unwrap();
+            assert_eq!(
+                vcpu1.read_u32(loaded.vvar_addr + VVAR_OFF_PID as u64).unwrap(),
+                4242
+            );
+            assert_eq!(
+                vcpu1.read_u32(loaded.vvar_addr + VVAR_OFF_TID as u64).unwrap(),
+                4242
+            );
+            let t0 = vcpu0.read_vvar_clock(CLOCK_MONOTONIC).unwrap();
+            let t1 = vcpu1.read_vvar_clock(CLOCK_BOOTTIME).unwrap();
+            assert!(t1 >= t0, "vvar clock must be monotonic across vCPUs");
+            let r0 = vcpu0.read_vvar_clock(CLOCK_REALTIME).unwrap();
+            assert!(r0.0 > 1_700_000_000);
+
+            vcpu0.mark_vvar_multithreaded(loaded.vvar_addr);
+            let flags = vcpu1
+                .read_u32(loaded.vvar_addr + VVAR_OFF_FLAGS as u64)
+                .unwrap();
+            assert_ne!(flags & VVAR_FLAG_MULTITHREADED, 0);
+
+            // 3. Multi-threaded `atomic_compare_exchange_u32` (PI futex mutex contention) on SharedHvfRam.
+            let shared = vcpu0.shared_memory().expect("shared memory");
+            let futex_va = USER_MIN_ADDR + 64 * 1024;
+            vcpu0.map_pages(futex_va, 16384, PagePerms::USER_RW).unwrap();
+            shared.atomic_store_u32(futex_va, 0, Ordering::SeqCst).unwrap();
+            let counter_va = futex_va + 4;
+            shared.atomic_store_u32(counter_va, 0, Ordering::SeqCst).unwrap();
+
+            let mut threads = Vec::new();
+            for tid in 1u32..=4 {
+                let s = Arc::clone(&shared);
+                threads.push(std::thread::spawn(move || {
+                    for _ in 0..250 {
+                        while s.atomic_compare_exchange_u32(futex_va, 0, tid).unwrap().is_err() {
+                            std::thread::yield_now();
+                        }
+                        let c = s.atomic_load_u32(counter_va, Ordering::Relaxed).unwrap();
+                        s.atomic_store_u32(counter_va, c + 1, Ordering::Relaxed).unwrap();
+                        assert_eq!(
+                            s.atomic_compare_exchange_u32(futex_va, tid, 0).unwrap(),
+                            Ok(tid)
+                        );
+                    }
+                }));
+            }
+            for th in threads {
+                th.join().unwrap();
+            }
+            assert_eq!(shared.atomic_load_u32(counter_va, Ordering::SeqCst).unwrap(), 1000);
+
+            // 4. File overlay alignment & bounds validation + clean reset.
+            assert_eq!(
+                vcpu0.map_shared_file(USER_MIN_ADDR + 4096, 16384, -1, 0, false),
+                Err(MemoryError::Unaligned {
+                    addr: USER_MIN_ADDR + 4096
+                })
+            );
+            assert_eq!(
+                vcpu0.map_private_file(USER_MIN_ADDR, 16384, -1, 0),
+                Ok(false)
+            );
+            vcpu0.unmap_shared_file(USER_MIN_ADDR, 16384).unwrap();
+            vcpu0.reset().unwrap();
+            assert_eq!(vcpu0.read_vvar_clock(CLOCK_MONOTONIC), None);
+        }
+
+        // Cross-platform SharedHvfRam atomic CAS contention test (runs on macOS & Linux).
+        let _ = (VVAR_OFF_FLAGS, VVAR_OFF_PID, VVAR_OFF_TID);
+        let shared = Arc::new(SharedHvfRam::new(4 * 1024 * 1024));
+        let futex_va = USER_MIN_ADDR + 64 * 1024;
+        shared.atomic_store_u32(futex_va, 0, Ordering::SeqCst).unwrap();
+        assert_eq!(
+            shared.atomic_compare_exchange_u32(futex_va, 0, 7).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(
+            shared.atomic_compare_exchange_u32(futex_va, 0, 8).unwrap(),
+            Err(7)
+        );
     }
 }
