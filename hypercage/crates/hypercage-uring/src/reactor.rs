@@ -374,6 +374,68 @@ impl UringReactor {
         Ok(())
     }
 
+    /// Cancel pending polls and/or timeouts matching `IORING_OP_ASYNC_CANCEL` criteria.
+    /// Returns the number of canceled requests (`>= 1`), or `Err(ENOENT)` if none matched.
+    pub fn async_cancel(
+        &self,
+        target_user_data: Option<u64>,
+        target_fd: Option<i32>,
+        cancel_all: bool,
+    ) -> Result<usize, i32> {
+        let mut canceled_polls = Vec::new();
+        let mut canceled_timeouts = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap();
+            let poll_tokens: Vec<u64> = st
+                .polls
+                .values()
+                .filter(|p| {
+                    let ud_ok = target_user_data.is_none_or(|u| p.user_data == u);
+                    let fd_ok = target_fd.is_none_or(|f| p.fd == f);
+                    ud_ok && fd_ok
+                })
+                .map(|p| p.token)
+                .collect();
+            for tok in poll_tokens {
+                if let Some(p) = st.polls.remove(&tok) {
+                    canceled_polls.push(p);
+                    if !cancel_all {
+                        break;
+                    }
+                }
+            }
+            if target_fd.is_none() && (cancel_all || canceled_polls.is_empty()) {
+                let mut i = 0;
+                while i < st.timeouts.len() {
+                    let ud_ok = target_user_data.is_none_or(|u| st.timeouts[i].user_data == u);
+                    if ud_ok {
+                        canceled_timeouts.push(st.timeouts.swap_remove(i));
+                        if !cancel_all {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let total = canceled_polls.len() + canceled_timeouts.len();
+        if total == 0 {
+            return Err(ENOENT);
+        }
+        for poll in canceled_polls {
+            if let Some(os_fd) = poll.os_fd {
+                let _ = self.os.deregister_fd(os_fd);
+            }
+            (self.sink)(IoUringCqe::new(poll.user_data, -ECANCELED, 0), true);
+        }
+        for t in canceled_timeouts {
+            (self.sink)(IoUringCqe::new(t.user_data, -ECANCELED, 0), true);
+        }
+        self.os.wake();
+        Ok(total)
+    }
+
     /// Called whenever a non-timeout CQE completes so count-based `IORING_OP_TIMEOUT`s
     /// fire immediately with `res = 0` once their count threshold is satisfied.
     pub fn on_cqe_completed(&self) {

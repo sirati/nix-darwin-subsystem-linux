@@ -1106,6 +1106,10 @@ static int container_make_backing_dir(const char *tag, char *out, size_t out_sz)
         }
     }
     (void)chmod(out, 01777);
+    char canon[HL_VFS_PATH_MAX];
+    if (realpath(out, canon) && strlen(canon) < out_sz) {
+        memcpy(out, canon, strlen(canon) + 1);
+    }
     return 0;
 }
 
@@ -1393,11 +1397,18 @@ static int overlay_umount_sync(const char *dst_key) {
     return matched;
 }
 
+static const char *overlay_strip_private(const char *p) {
+    if (p && strncmp(p, "/private/", 9) == 0)
+        return p + 8;
+    return p;
+}
+
 static int overlay_find_rw_for_host_path(const char *host_path,
                                          char *merged_out, size_t merged_sz,
                                          char *upper_out, size_t upper_sz,
                                          char *rel_out, size_t rel_sz) {
     if (!host_path || host_path[0] != '/') return 0;
+    const char *hp_alt = overlay_strip_private(host_path);
     int found = 0;
     pthread_mutex_lock(&g_overlay_lock);
     for (int i = 0; i < HL_OVERLAY_MAX_MOUNTS; i++) {
@@ -1405,11 +1416,22 @@ static int overlay_find_rw_for_host_path(const char *host_path,
             continue;
         size_t mlen = strlen(g_overlays[i].merged_dir);
         if (mlen == 0) continue;
+        const char *rel = NULL;
         if (strncmp(host_path, g_overlays[i].merged_dir, mlen) == 0 &&
             (host_path[mlen] == '/' || host_path[mlen] == '\0')) {
+            rel = host_path + mlen;
+        } else {
+            const char *md_alt = overlay_strip_private(g_overlays[i].merged_dir);
+            size_t alen = strlen(md_alt);
+            if (alen > 0 && strncmp(hp_alt, md_alt, alen) == 0 &&
+                (hp_alt[alen] == '/' || hp_alt[alen] == '\0')) {
+                rel = hp_alt + alen;
+            }
+        }
+        if (rel) {
             snprintf(merged_out, merged_sz, "%s", g_overlays[i].merged_dir);
             snprintf(upper_out, upper_sz, "%s", g_overlays[i].upper_host);
-            snprintf(rel_out, rel_sz, "%s", host_path + mlen);
+            snprintf(rel_out, rel_sz, "%s", rel);
             found = 1;
             break;
         }

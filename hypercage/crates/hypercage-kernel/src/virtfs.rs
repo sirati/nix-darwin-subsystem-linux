@@ -4,13 +4,484 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use hypercage_abi::errno::{EACCES, EINVAL, ENOTTY};
+use hypercage_abi::errno::{EACCES, EINVAL, ENOTTY, EPERM};
 use hypercage_abi::structs::LinuxStat;
-use hypercage_abi::syscall::CAP_SYS_RESOURCE;
+use hypercage_abi::syscall::{CAP_SETGID, CAP_SETUID, CAP_SYS_RESOURCE};
 
 use crate::net::VirtNetContext;
+
+/// Overflow UID/GID (`nobody`) returned before `/proc/self/{uid,gid}_map` is populated
+/// inside a newly unshared user namespace (`user_namespaces(7)`).
+pub const OVERFLOW_UID_GID: u32 = 65534;
+
+/// A single `<inside_id> <outside_id> <length>` extent in `/proc/self/{uid,gid}_map`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdMapExtent {
+    pub inside_id: u32,
+    pub outside_id: u32,
+    pub length: u32,
+}
+
+/// `/proc/self/setgroups` policy inside a user namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetgroupsState {
+    #[default]
+    Allow,
+    Deny,
+}
+
+/// Per-process virtual user-namespace credential and ID-mapping state.
+///
+/// Always stays strictly virtual inside the guest kernel; outer host VMM credentials
+/// and co-permission drops are never escalated.
+#[derive(Debug, Clone)]
+pub struct UserNsState {
+    pub active: bool,
+    pub outer_uid: u32,
+    pub outer_gid: u32,
+    pub ruid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub fsuid: u32,
+    pub rgid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub fsgid: u32,
+    pub uid_map: Option<Vec<IdMapExtent>>,
+    pub gid_map: Option<Vec<IdMapExtent>>,
+    pub setgroups: SetgroupsState,
+}
+
+impl Default for UserNsState {
+    fn default() -> Self {
+        Self::new(1000, 1000)
+    }
+}
+
+impl UserNsState {
+    pub fn new(uid: u32, gid: u32) -> Self {
+        Self {
+            active: false,
+            outer_uid: uid,
+            outer_gid: gid,
+            ruid: uid,
+            euid: uid,
+            suid: uid,
+            fsuid: uid,
+            rgid: gid,
+            egid: gid,
+            sgid: gid,
+            fsgid: gid,
+            uid_map: None,
+            gid_map: None,
+            setgroups: SetgroupsState::Allow,
+        }
+    }
+
+    /// Transition into a fresh child user namespace (`unshare(CLONE_NEWUSER)`).
+    pub fn enter_user_ns(&mut self) {
+        self.outer_uid = self.euid;
+        self.outer_gid = self.egid;
+        self.active = true;
+        self.uid_map = None;
+        self.gid_map = None;
+        self.setgroups = SetgroupsState::Allow;
+        self.ruid = OVERFLOW_UID_GID;
+        self.euid = OVERFLOW_UID_GID;
+        self.suid = OVERFLOW_UID_GID;
+        self.fsuid = OVERFLOW_UID_GID;
+        self.rgid = OVERFLOW_UID_GID;
+        self.egid = OVERFLOW_UID_GID;
+        self.sgid = OVERFLOW_UID_GID;
+        self.fsgid = OVERFLOW_UID_GID;
+    }
+
+    fn format_map(active: bool, map: &Option<Vec<IdMapExtent>>) -> Vec<u8> {
+        if !active {
+            return format!("{:10} {:10} {:10}\n", 0u32, 0u32, u32::MAX).into_bytes();
+        }
+        let Some(extents) = map else {
+            return Vec::new();
+        };
+        let mut out = String::new();
+        for e in extents {
+            out.push_str(&format!("{:10} {:10} {:10}\n", e.inside_id, e.outside_id, e.length));
+        }
+        out.into_bytes()
+    }
+
+    fn parse_id_map(data: &[u8]) -> Result<Vec<IdMapExtent>, i32> {
+        let text = std::str::from_utf8(data).map_err(|_| EINVAL)?;
+        let mut extents: Vec<IdMapExtent> = Vec::new();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if extents.len() >= 340 {
+                return Err(EINVAL);
+            }
+            let mut parts = line.split_whitespace();
+            let inside_id: u32 = parts.next().ok_or(EINVAL)?.parse().map_err(|_| EINVAL)?;
+            let outside_id: u32 = parts.next().ok_or(EINVAL)?.parse().map_err(|_| EINVAL)?;
+            let length: u32 = parts.next().ok_or(EINVAL)?.parse().map_err(|_| EINVAL)?;
+            if parts.next().is_some() || length == 0 {
+                return Err(EINVAL);
+            }
+            let in_end = u64::from(inside_id) + u64::from(length);
+            let out_end = u64::from(outside_id) + u64::from(length);
+            if in_end > u64::from(u32::MAX) || out_end > u64::from(u32::MAX) {
+                return Err(EINVAL);
+            }
+            for prev in &extents {
+                let prev_in_end = u64::from(prev.inside_id) + u64::from(prev.length);
+                let prev_out_end = u64::from(prev.outside_id) + u64::from(prev.length);
+                if u64::from(inside_id) < prev_in_end && u64::from(prev.inside_id) < in_end {
+                    return Err(EINVAL);
+                }
+                if u64::from(outside_id) < prev_out_end && u64::from(prev.outside_id) < out_end {
+                    return Err(EINVAL);
+                }
+            }
+            extents.push(IdMapExtent {
+                inside_id,
+                outside_id,
+                length,
+            });
+        }
+        if extents.is_empty() {
+            return Err(EINVAL);
+        }
+        Ok(extents)
+    }
+
+    fn map_outside_to_inside(extents: &[IdMapExtent], outside_id: u32) -> Option<u32> {
+        for e in extents {
+            if outside_id >= e.outside_id && (outside_id - e.outside_id) < e.length {
+                return Some(e.inside_id + (outside_id - e.outside_id));
+            }
+        }
+        None
+    }
+
+    pub fn read_uid_map_bytes(&self) -> Vec<u8> {
+        Self::format_map(self.active, &self.uid_map)
+    }
+
+    pub fn read_gid_map_bytes(&self) -> Vec<u8> {
+        Self::format_map(self.active, &self.gid_map)
+    }
+
+    pub fn read_setgroups_bytes(&self) -> Vec<u8> {
+        match self.setgroups {
+            SetgroupsState::Allow => b"allow\n".to_vec(),
+            SetgroupsState::Deny => b"deny\n".to_vec(),
+        }
+    }
+
+    pub fn write_setgroups(&mut self, data: &[u8]) -> Result<usize, i32> {
+        if !self.active || self.gid_map.is_some() {
+            return Err(EPERM);
+        }
+        let text = std::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
+        match text {
+            "deny" => {
+                self.setgroups = SetgroupsState::Deny;
+                Ok(data.len())
+            }
+            "allow" => {
+                if self.setgroups == SetgroupsState::Deny {
+                    Err(EPERM)
+                } else {
+                    Ok(data.len())
+                }
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn write_uid_map(&mut self, data: &[u8], cap_effective: u64) -> Result<usize, i32> {
+        if !self.active || self.uid_map.is_some() {
+            return Err(EPERM);
+        }
+        let extents = Self::parse_id_map(data)?;
+        let has_cap_setuid = (cap_effective & (1u64 << CAP_SETUID)) != 0;
+        if !has_cap_setuid {
+            if extents.len() != 1 || extents[0].length != 1 || extents[0].outside_id != self.outer_uid {
+                return Err(EPERM);
+            }
+        }
+        let mapped = Self::map_outside_to_inside(&extents, self.outer_uid).unwrap_or(OVERFLOW_UID_GID);
+        self.uid_map = Some(extents);
+        self.ruid = mapped;
+        self.euid = mapped;
+        self.suid = mapped;
+        self.fsuid = mapped;
+        Ok(data.len())
+    }
+
+    pub fn write_gid_map(&mut self, data: &[u8], cap_effective: u64) -> Result<usize, i32> {
+        if !self.active || self.gid_map.is_some() {
+            return Err(EPERM);
+        }
+        let has_cap_setgid = (cap_effective & (1u64 << CAP_SETGID)) != 0;
+        if !has_cap_setgid && self.setgroups != SetgroupsState::Deny {
+            return Err(EPERM);
+        }
+        let extents = Self::parse_id_map(data)?;
+        if !has_cap_setgid {
+            if extents.len() != 1 || extents[0].length != 1 || extents[0].outside_id != self.outer_gid {
+                return Err(EPERM);
+            }
+        }
+        let mapped = Self::map_outside_to_inside(&extents, self.outer_gid).unwrap_or(OVERFLOW_UID_GID);
+        self.gid_map = Some(extents);
+        self.rgid = mapped;
+        self.egid = mapped;
+        self.sgid = mapped;
+        self.fsgid = mapped;
+        Ok(data.len())
+    }
+
+    pub fn is_uid_mapped(&self, id: u32) -> bool {
+        if !self.active {
+            return true;
+        }
+        self.uid_map
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|e| id >= e.inside_id && (id - e.inside_id) < e.length))
+    }
+
+    pub fn is_gid_mapped(&self, id: u32) -> bool {
+        if !self.active {
+            return true;
+        }
+        self.gid_map
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|e| id >= e.inside_id && (id - e.inside_id) < e.length))
+    }
+
+    fn has_virtual_cap(&self) -> bool {
+        self.active && self.euid == 0
+    }
+
+    pub fn setuid(&mut self, uid: u32) -> Result<(), i32> {
+        if !self.active {
+            return if uid == self.ruid { Ok(()) } else { Err(EPERM) };
+        }
+        if !self.is_uid_mapped(uid) {
+            return Err(EINVAL);
+        }
+        if self.has_virtual_cap() {
+            self.ruid = uid;
+            self.euid = uid;
+            self.suid = uid;
+            self.fsuid = uid;
+            Ok(())
+        } else if uid == self.ruid || uid == self.euid || uid == self.suid {
+            self.euid = uid;
+            self.fsuid = uid;
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    }
+
+    pub fn setgid(&mut self, gid: u32) -> Result<(), i32> {
+        if !self.active {
+            return if gid == self.rgid { Ok(()) } else { Err(EPERM) };
+        }
+        if !self.is_gid_mapped(gid) {
+            return Err(EINVAL);
+        }
+        if self.has_virtual_cap() {
+            self.rgid = gid;
+            self.egid = gid;
+            self.sgid = gid;
+            self.fsgid = gid;
+            Ok(())
+        } else if gid == self.rgid || gid == self.egid || gid == self.sgid {
+            self.egid = gid;
+            self.fsgid = gid;
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    }
+
+    pub fn setreuid(&mut self, ruid: u32, euid: u32) -> Result<(), i32> {
+        if !self.active {
+            let r_ok = ruid == u32::MAX || ruid == self.ruid;
+            let e_ok = euid == u32::MAX || euid == self.euid;
+            return if r_ok && e_ok { Ok(()) } else { Err(EPERM) };
+        }
+        if (ruid != u32::MAX && !self.is_uid_mapped(ruid))
+            || (euid != u32::MAX && !self.is_uid_mapped(euid))
+        {
+            return Err(EINVAL);
+        }
+        let priv_ns = self.has_virtual_cap();
+        if !priv_ns {
+            if ruid != u32::MAX && ruid != self.ruid && ruid != self.euid {
+                return Err(EPERM);
+            }
+            if euid != u32::MAX && euid != self.ruid && euid != self.euid && euid != self.suid {
+                return Err(EPERM);
+            }
+        }
+        let old_ruid = self.ruid;
+        if ruid != u32::MAX {
+            self.ruid = ruid;
+        }
+        if euid != u32::MAX {
+            self.euid = euid;
+            self.fsuid = euid;
+        }
+        if ruid != u32::MAX || (euid != u32::MAX && euid != old_ruid) {
+            self.suid = self.euid;
+        }
+        Ok(())
+    }
+
+    pub fn setregid(&mut self, rgid: u32, egid: u32) -> Result<(), i32> {
+        if !self.active {
+            let r_ok = rgid == u32::MAX || rgid == self.rgid;
+            let e_ok = egid == u32::MAX || egid == self.egid;
+            return if r_ok && e_ok { Ok(()) } else { Err(EPERM) };
+        }
+        if (rgid != u32::MAX && !self.is_gid_mapped(rgid))
+            || (egid != u32::MAX && !self.is_gid_mapped(egid))
+        {
+            return Err(EINVAL);
+        }
+        let priv_ns = self.has_virtual_cap();
+        if !priv_ns {
+            if rgid != u32::MAX && rgid != self.rgid && rgid != self.egid {
+                return Err(EPERM);
+            }
+            if egid != u32::MAX && egid != self.rgid && egid != self.egid && egid != self.sgid {
+                return Err(EPERM);
+            }
+        }
+        let old_rgid = self.rgid;
+        if rgid != u32::MAX {
+            self.rgid = rgid;
+        }
+        if egid != u32::MAX {
+            self.egid = egid;
+            self.fsgid = egid;
+        }
+        if rgid != u32::MAX || (egid != u32::MAX && egid != old_rgid) {
+            self.sgid = self.egid;
+        }
+        Ok(())
+    }
+
+    pub fn setresuid(&mut self, ruid: u32, euid: u32, suid: u32) -> Result<(), i32> {
+        if !self.active {
+            let ok = (ruid == u32::MAX || ruid == self.ruid)
+                && (euid == u32::MAX || euid == self.euid)
+                && (suid == u32::MAX || suid == self.suid);
+            return if ok { Ok(()) } else { Err(EPERM) };
+        }
+        for &id in &[ruid, euid, suid] {
+            if id != u32::MAX && !self.is_uid_mapped(id) {
+                return Err(EINVAL);
+            }
+        }
+        if !self.has_virtual_cap() {
+            for &id in &[ruid, euid, suid] {
+                if id != u32::MAX && id != self.ruid && id != self.euid && id != self.suid {
+                    return Err(EPERM);
+                }
+            }
+        }
+        if ruid != u32::MAX {
+            self.ruid = ruid;
+        }
+        if euid != u32::MAX {
+            self.euid = euid;
+            self.fsuid = euid;
+        }
+        if suid != u32::MAX {
+            self.suid = suid;
+        }
+        Ok(())
+    }
+
+    pub fn setresgid(&mut self, rgid: u32, egid: u32, sgid: u32) -> Result<(), i32> {
+        if !self.active {
+            let ok = (rgid == u32::MAX || rgid == self.rgid)
+                && (egid == u32::MAX || egid == self.egid)
+                && (sgid == u32::MAX || sgid == self.sgid);
+            return if ok { Ok(()) } else { Err(EPERM) };
+        }
+        for &id in &[rgid, egid, sgid] {
+            if id != u32::MAX && !self.is_gid_mapped(id) {
+                return Err(EINVAL);
+            }
+        }
+        if !self.has_virtual_cap() {
+            for &id in &[rgid, egid, sgid] {
+                if id != u32::MAX && id != self.rgid && id != self.egid && id != self.sgid {
+                    return Err(EPERM);
+                }
+            }
+        }
+        if rgid != u32::MAX {
+            self.rgid = rgid;
+        }
+        if egid != u32::MAX {
+            self.egid = egid;
+            self.fsgid = egid;
+        }
+        if sgid != u32::MAX {
+            self.sgid = sgid;
+        }
+        Ok(())
+    }
+
+    pub fn setfsuid(&mut self, fsuid: u32) -> u32 {
+        let old = self.fsuid;
+        if fsuid != u32::MAX
+            && self.is_uid_mapped(fsuid)
+            && (self.has_virtual_cap()
+                || fsuid == self.ruid
+                || fsuid == self.euid
+                || fsuid == self.suid
+                || fsuid == self.fsuid)
+        {
+            self.fsuid = fsuid;
+        }
+        old
+    }
+
+    pub fn setfsgid(&mut self, fsgid: u32) -> u32 {
+        let old = self.fsgid;
+        if fsgid != u32::MAX
+            && self.is_gid_mapped(fsgid)
+            && (self.has_virtual_cap()
+                || fsgid == self.rgid
+                || fsgid == self.egid
+                || fsgid == self.sgid
+                || fsgid == self.fsgid)
+        {
+            self.fsgid = fsgid;
+        }
+        old
+    }
+}
+
+/// Writable `/proc/self/*` virtual file kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcWritableKind {
+    OomScoreAdj,
+    UidMap,
+    GidMap,
+    Setgroups,
+}
 
 /// Pluggable virtual character device instance (e.g. `/dev/fuse`).
 pub trait VirtualCharDevice: Send {
@@ -43,7 +514,14 @@ pub struct ProcSnapshot {
     pub tid: u32,
     pub ppid: u32,
     pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub fsuid: u32,
     pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub fsgid: u32,
+    pub groups: Vec<u32>,
     pub umask: u32,
     pub exe_path: String,
     pub cwd: String,
@@ -80,7 +558,14 @@ impl Default for ProcSnapshot {
             tid: 1000,
             ppid: 1,
             uid: 1000,
+            euid: 1000,
+            suid: 1000,
+            fsuid: 1000,
             gid: 1000,
+            egid: 1000,
+            sgid: 1000,
+            fsgid: 1000,
+            groups: vec![1000],
             umask: 0o022,
             exe_path: "/bin/guest".to_string(),
             cwd: "/".to_string(),
@@ -122,6 +607,7 @@ impl Default for ProcSnapshot {
 pub struct VirtualFsState {
     pub oom_score_adj: i32,
     pub oom_score_adj_min: i32,
+    pub user_ns: Arc<Mutex<UserNsState>>,
     pub custom_devices: BTreeMap<PathBuf, Arc<dyn VirtualDeviceFactory>>,
     pub virt_net: Option<VirtNetContext>,
 }
@@ -131,6 +617,7 @@ impl Clone for VirtualFsState {
         Self {
             oom_score_adj: self.oom_score_adj,
             oom_score_adj_min: self.oom_score_adj_min,
+            user_ns: Arc::clone(&self.user_ns),
             custom_devices: self.custom_devices.clone(),
             virt_net: self.virt_net.clone(),
         }
@@ -171,14 +658,37 @@ impl VirtualFsState {
     pub fn read_oom_score_adj_bytes(&self) -> Vec<u8> {
         format!("{}\n", self.oom_score_adj).into_bytes()
     }
+
+    pub fn read_writable_proc_bytes(&self, kind: ProcWritableKind) -> Vec<u8> {
+        match kind {
+            ProcWritableKind::OomScoreAdj => self.read_oom_score_adj_bytes(),
+            ProcWritableKind::UidMap => self.user_ns.lock().unwrap().read_uid_map_bytes(),
+            ProcWritableKind::GidMap => self.user_ns.lock().unwrap().read_gid_map_bytes(),
+            ProcWritableKind::Setgroups => self.user_ns.lock().unwrap().read_setgroups_bytes(),
+        }
+    }
+
+    pub fn write_writable_proc(
+        &mut self,
+        kind: ProcWritableKind,
+        data: &[u8],
+        cap_effective: u64,
+    ) -> Result<usize, i32> {
+        match kind {
+            ProcWritableKind::OomScoreAdj => self.write_oom_score_adj(data, cap_effective),
+            ProcWritableKind::UidMap => self.user_ns.lock().unwrap().write_uid_map(data, cap_effective),
+            ProcWritableKind::GidMap => self.user_ns.lock().unwrap().write_gid_map(data, cap_effective),
+            ProcWritableKind::Setgroups => self.user_ns.lock().unwrap().write_setgroups(data),
+        }
+    }
 }
 
 /// Classification of a virtual `/proc`, `/sys`, or `/dev` path.
 pub enum VirtualTarget {
     /// Static or dynamically synthesized read-only file content.
     ReadOnlyFile(Vec<u8>),
-    /// Writable `/proc/self/oom_score_adj`.
-    OomScoreAdj,
+    /// Writable `/proc/self/{oom_score_adj,uid_map,gid_map,setgroups}`.
+    WritableProc(ProcWritableKind),
     /// Symlink with target string (e.g. `/proc/self` -> `<pid>`, `/proc/self/exe` -> exe).
     Symlink(String),
     /// Symlink referencing an open file descriptor (`/proc/self/fd/<n>`, `/dev/stdin`, etc.).
@@ -358,6 +868,9 @@ pub fn lookup_virtual_path(
             (122, 10, "root".to_string()),
             (123, 4, "task".to_string()),
             (127, 8, "limits".to_string()),
+            (130, 8, "uid_map".to_string()),
+            (131, 8, "gid_map".to_string()),
+            (132, 8, "setgroups".to_string()),
         ])),
         "/proc/self/fdinfo" => {
             let mut entries = vec![
@@ -437,7 +950,10 @@ pub fn lookup_virtual_path(
         "/proc/self/maps" => Some(VirtualTarget::ReadOnlyFile(
             proc_snap.maps_text.as_bytes().to_vec(),
         )),
-        "/proc/self/oom_score_adj" => Some(VirtualTarget::OomScoreAdj),
+        "/proc/self/oom_score_adj" => Some(VirtualTarget::WritableProc(ProcWritableKind::OomScoreAdj)),
+        "/proc/self/uid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::UidMap)),
+        "/proc/self/gid_map" => Some(VirtualTarget::WritableProc(ProcWritableKind::GidMap)),
+        "/proc/self/setgroups" => Some(VirtualTarget::WritableProc(ProcWritableKind::Setgroups)),
         "/proc/sys" => Some(VirtualTarget::Directory(vec![
             (103, 4, ".".to_string()),
             (100, 4, "..".to_string()),
@@ -752,11 +1268,17 @@ pub fn stat_for_virtual_target(target: &VirtualTarget, vstate: &VirtualFsState) 
             st_blksize: 4096,
             ..Default::default()
         },
-        VirtualTarget::OomScoreAdj => {
-            let len = vstate.read_oom_score_adj_bytes().len() as i64;
+        VirtualTarget::WritableProc(kind) => {
+            let len = vstate.read_writable_proc_bytes(*kind).len() as i64;
+            let ino = match kind {
+                ProcWritableKind::OomScoreAdj => 114,
+                ProcWritableKind::UidMap => 130,
+                ProcWritableKind::GidMap => 131,
+                ProcWritableKind::Setgroups => 132,
+            };
             LinuxStat {
                 st_dev: 4,
-                st_ino: 114,
+                st_ino: ino,
                 st_nlink: 1,
                 st_mode: 0o100644, // S_IFREG | 0644
                 st_size: len,
@@ -828,6 +1350,15 @@ fn render_proc_status(p: &ProcSnapshot) -> String {
 fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> String {
     let report_pid = tid_override.unwrap_or(p.pid);
     let threads = p.live_tids.len().max(1);
+    let groups_str = if p.groups.is_empty() {
+        String::new()
+    } else {
+        p.groups
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     format!(
         "Name:\t{comm}\n\
          Umask:\t{umask:04o}\n\
@@ -837,10 +1368,10 @@ fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> St
          Pid:\t{pid}\n\
          PPid:\t{ppid}\n\
          TracerPid:\t0\n\
-         Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
-         Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n\
+         Uid:\t{ruid}\t{euid}\t{suid}\t{fsuid}\n\
+         Gid:\t{rgid}\t{egid}\t{sgid}\t{fsgid}\n\
          FDSize:\t{fdsize}\n\
-         Groups:\t{gid}\n\
+         Groups:\t{groups}\n\
          VmSize:\t{vmsize} kB\n\
          VmRSS:\t{vmsize} kB\n\
          Threads:\t{threads}\n\
@@ -857,9 +1388,16 @@ fn render_proc_status_for_tid(p: &ProcSnapshot, tid_override: Option<u32>) -> St
         tgid = p.pid,
         pid = report_pid,
         ppid = p.ppid,
-        uid = p.uid,
-        gid = p.gid,
+        ruid = p.uid,
+        euid = p.euid,
+        suid = p.suid,
+        fsuid = p.fsuid,
+        rgid = p.gid,
+        egid = p.egid,
+        sgid = p.sgid,
+        fsgid = p.fsgid,
         fdsize = p.fd_count.max(64),
+        groups = groups_str,
         vmsize = p.vm_size_kb,
         threads = threads,
         cap_inh = p.cap_inheritable,

@@ -104,6 +104,20 @@ pub trait UringBackend: Send + Sync {
         Err(ENOSYS)
     }
 
+    /// Transfer up to `len` bytes directly between `fd_in` and `fd_out` (`IORING_OP_SPLICE`).
+    fn splice(
+        &self,
+        fd_in: i32,
+        off_in: Option<u64>,
+        fd_out: i32,
+        off_out: Option<u64>,
+        len: usize,
+        flags: u32,
+    ) -> Result<usize, i32> {
+        let _ = (fd_in, off_in, fd_out, off_out, len, flags);
+        Err(ENOSYS)
+    }
+
     /// Determine how `IORING_OP_POLL_ADD` should monitor `fd` for `poll_mask`.
     fn poll_source(&self, fd: i32, poll_mask: u32) -> Result<PollSource, i32> {
         let _ = (fd, poll_mask);

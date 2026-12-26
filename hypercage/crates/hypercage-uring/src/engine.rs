@@ -30,22 +30,24 @@ use crate::uapi::{
     IoCqringOffsets, IoSqringOffsets, IoUringCqe, IoUringFilesUpdate, IoUringParams, IoUringSqe,
     IoVec, KernelTimespec, CQ_RING_CQES_OFF, CQ_RING_ENTRIES_OFF, CQ_RING_FLAGS_OFF,
     CQ_RING_HEAD_OFF, CQ_RING_MASK_OFF, CQ_RING_OVERFLOW_OFF, CQ_RING_TAIL_OFF,
-    HYPERCAGE_URING_FEATURES, IORING_ENTER_GETEVENTS, IORING_ENTER_SQ_WAKEUP,
-    IORING_FILE_INDEX_ALLOC, IORING_FSYNC_DATASYNC, IORING_MSG_RING_CQE_SKIP,
-    IORING_MSG_RING_FLAGS_PASS, IORING_OFF_CQ_RING, IORING_OFF_SQES, IORING_OFF_SQ_RING,
-    IORING_OP_ACCEPT, IORING_OP_CLOSE, IORING_OP_CONNECT, IORING_OP_FSYNC, IORING_OP_LAST,
-    IORING_OP_MSG_RING, IORING_OP_NOP, IORING_OP_OPENAT, IORING_OP_POLL_ADD,
-    IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_READV, IORING_OP_READ_FIXED, IORING_OP_RECV,
-    IORING_OP_SEND, IORING_OP_SOCKET, IORING_OP_STATX, IORING_OP_TIMEOUT,
-    IORING_OP_TIMEOUT_REMOVE, IORING_OP_URING_CMD, IORING_OP_WRITE, IORING_OP_WRITEV,
-    IORING_OP_WRITE_FIXED, IORING_POLL_ADD_MULTI, IORING_REGISTER_BUFFERS, IORING_REGISTER_FILES,
-    IORING_REGISTER_FILES_UPDATE, IORING_REGISTER_PROBE, IORING_REGISTER_RING_FDS,
-    IORING_SETUP_CLAMP, IORING_SETUP_CQE32, IORING_SETUP_CQSIZE, IORING_SETUP_SQE128,
-    IORING_SETUP_SQPOLL, IORING_SQ_CQ_OVERFLOW, IORING_SQ_NEED_WAKEUP, IORING_TIMEOUT_ABS,
-    IORING_TIMEOUT_ETIME_SUCCESS, IORING_TIMEOUT_REALTIME, IORING_TIMEOUT_UPDATE,
-    IORING_UNREGISTER_BUFFERS, IORING_UNREGISTER_FILES, IORING_UNREGISTER_RING_FDS,
-    IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE, IOSQE_IO_DRAIN, IOSQE_IO_HARDLINK, IOSQE_IO_LINK,
-    IO_URING_OP_SUPPORTED, MAX_CQ_ENTRIES, MAX_SQ_ENTRIES, SQ_RING_ARRAY_OFF, SQ_RING_DROPPED_OFF,
+    HYPERCAGE_URING_FEATURES, IORING_ASYNC_CANCEL_ALL, IORING_ASYNC_CANCEL_ANY,
+    IORING_ASYNC_CANCEL_FD, IORING_ASYNC_CANCEL_FD_FIXED, IORING_ENTER_GETEVENTS,
+    IORING_ENTER_SQ_WAKEUP, IORING_FILE_INDEX_ALLOC, IORING_FSYNC_DATASYNC,
+    IORING_MSG_RING_CQE_SKIP, IORING_MSG_RING_FLAGS_PASS, IORING_OFF_CQ_RING, IORING_OFF_SQES,
+    IORING_OFF_SQ_RING, IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_CLOSE,
+    IORING_OP_CONNECT, IORING_OP_FSYNC, IORING_OP_LAST, IORING_OP_MSG_RING, IORING_OP_NOP,
+    IORING_OP_OPENAT, IORING_OP_POLL_ADD, IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_READV,
+    IORING_OP_READ_FIXED, IORING_OP_RECV, IORING_OP_SEND, IORING_OP_SOCKET, IORING_OP_SPLICE,
+    IORING_OP_STATX, IORING_OP_TIMEOUT, IORING_OP_TIMEOUT_REMOVE, IORING_OP_URING_CMD,
+    IORING_OP_WRITE, IORING_OP_WRITEV, IORING_OP_WRITE_FIXED, IORING_POLL_ADD_MULTI,
+    IORING_REGISTER_BUFFERS, IORING_REGISTER_FILES, IORING_REGISTER_FILES_UPDATE,
+    IORING_REGISTER_PROBE, IORING_REGISTER_RING_FDS, IORING_SETUP_CLAMP, IORING_SETUP_CQE32,
+    IORING_SETUP_CQSIZE, IORING_SETUP_SQE128, IORING_SETUP_SQPOLL, IORING_SQ_CQ_OVERFLOW,
+    IORING_SQ_NEED_WAKEUP, IORING_TIMEOUT_ABS, IORING_TIMEOUT_ETIME_SUCCESS,
+    IORING_TIMEOUT_REALTIME, IORING_TIMEOUT_UPDATE, IORING_UNREGISTER_BUFFERS,
+    IORING_UNREGISTER_FILES, IORING_UNREGISTER_RING_FDS, IOSQE_CQE_SKIP_SUCCESS, IOSQE_FIXED_FILE,
+    IOSQE_IO_DRAIN, IOSQE_IO_HARDLINK, IOSQE_IO_LINK, IO_URING_OP_SUPPORTED, MAX_CQ_ENTRIES,
+    MAX_SQ_ENTRIES, SPLICE_F_FD_IN_FIXED, SQ_RING_ARRAY_OFF, SQ_RING_DROPPED_OFF,
     SQ_RING_ENTRIES_OFF, SQ_RING_FLAGS_OFF, SQ_RING_HEAD_OFF, SQ_RING_MASK_OFF, SQ_RING_TAIL_OFF,
     SUPPORTED_OPCODES,
 };
@@ -847,6 +849,12 @@ impl EngineCore {
                     let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, res, 0), false);
                 }
             }
+            IORING_OP_ASYNC_CANCEL => {
+                let res = self.exec_async_cancel(&sqe);
+                if !(skip_success && res >= 0) {
+                    let _ = self.post_cqe(IoUringCqe::new(sqe.user_data, res, 0), false);
+                }
+            }
             // Non-blocking reactor ops (`epoll` / `kqueue` + timers).
             IORING_OP_POLL_ADD => {
                 self.dispatch_poll_add(sqe);
@@ -890,6 +898,7 @@ impl EngineCore {
                 IORING_OP_TIMEOUT => (self.exec_timeout_sync(&sqe, mem), true),
                 IORING_OP_TIMEOUT_REMOVE => (self.exec_timeout_remove(&sqe, mem), false),
                 IORING_OP_POLL_REMOVE => (self.exec_poll_remove(&sqe), false),
+                IORING_OP_ASYNC_CANCEL => (self.exec_async_cancel(&sqe), false),
                 IORING_OP_MSG_RING => {
                     let (r, skip_src) = self.exec_msg_ring(&sqe);
                     if skip_src && r >= 0 {
@@ -1027,6 +1036,56 @@ impl EngineCore {
         match reactor {
             Some(r) => match r.remove_poll(sqe.addr) {
                 Ok(()) => 0,
+                Err(e) => -e,
+            },
+            None => -ENOENT,
+        }
+    }
+
+    fn exec_async_cancel(&self, sqe: &IoUringSqe) -> i32 {
+        let flags = sqe.op_flags;
+        let known = IORING_ASYNC_CANCEL_ALL
+            | IORING_ASYNC_CANCEL_FD
+            | IORING_ASYNC_CANCEL_ANY
+            | IORING_ASYNC_CANCEL_FD_FIXED;
+        if (flags & !known) != 0 {
+            return -EINVAL;
+        }
+        let cancel_all = (flags & IORING_ASYNC_CANCEL_ALL) != 0;
+        let cancel_any = (flags & IORING_ASYNC_CANCEL_ANY) != 0;
+        let by_fd = (flags & (IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_FD_FIXED)) != 0;
+        let target_fd = if by_fd {
+            let resolved = if (flags & IORING_ASYNC_CANCEL_FD_FIXED) != 0 {
+                if sqe.fd < 0 {
+                    return -EBADF;
+                }
+                let res = self.resources.read().unwrap();
+                res.fixed_files.get(sqe.fd as usize).copied().unwrap_or(-1)
+            } else {
+                sqe.fd
+            };
+            if resolved < 0 {
+                return -EBADF;
+            }
+            Some(resolved)
+        } else {
+            None
+        };
+        let target_ud = if cancel_any || by_fd {
+            None
+        } else {
+            Some(sqe.addr)
+        };
+        let reactor = self.reactor.lock().unwrap().clone();
+        match reactor {
+            Some(r) => match r.async_cancel(target_ud, target_fd, cancel_all) {
+                Ok(n) => {
+                    if cancel_all {
+                        n as i32
+                    } else {
+                        0
+                    }
+                }
                 Err(e) => -e,
             },
             None => -ENOENT,
@@ -1365,7 +1424,7 @@ impl EngineCore {
                 };
                 match self
                     .backend
-                    .openat(sqe.fd, &path, sqe.op_flags as i32, sqe.len)
+                    .openat(fd, &path, sqe.op_flags as i32, sqe.len)
                 {
                     Ok(new_fd) => match self.install_fixed_file_if_requested(sqe.file_index, new_fd)
                     {
@@ -1416,7 +1475,7 @@ impl EngineCore {
                 }
                 match self
                     .backend
-                    .statx(sqe.fd, &path, sqe.op_flags as i32, sqe.len)
+                    .statx(fd, &path, sqe.op_flags as i32, sqe.len)
                 {
                     Ok(stx) => {
                         if mem.write_bytes(sqe.off, &stx).is_err() {
@@ -1524,6 +1583,45 @@ impl EngineCore {
                             n as i32
                         }
                     }
+                    Err(e) => -e,
+                }
+            }
+            IORING_OP_SPLICE => {
+                if fd < 0 {
+                    return -EBADF;
+                }
+                let fd_in = if (sqe.op_flags & SPLICE_F_FD_IN_FIXED) != 0 {
+                    if sqe.file_index < 0 {
+                        return -EBADF;
+                    }
+                    let res = self.resources.read().unwrap();
+                    res.fixed_files
+                        .get(sqe.file_index as usize)
+                        .copied()
+                        .unwrap_or(-1)
+                } else {
+                    sqe.file_index
+                };
+                if fd_in < 0 {
+                    return -EBADF;
+                }
+                let off_in = if sqe.addr == u64::MAX {
+                    None
+                } else {
+                    Some(sqe.addr)
+                };
+                let off_out = if sqe.off == u64::MAX {
+                    None
+                } else {
+                    Some(sqe.off)
+                };
+                let len = (sqe.len as usize).min(MAX_IO_BYTES);
+                let splice_flags = sqe.op_flags & !SPLICE_F_FD_IN_FIXED;
+                match self
+                    .backend
+                    .splice(fd_in, off_in, fd, off_out, len, splice_flags)
+                {
+                    Ok(n) => n as i32,
                     Err(e) => -e,
                 }
             }
@@ -1672,6 +1770,7 @@ impl EngineCore {
             let m = self.mappings.read().unwrap();
             m.all_ready().ok_or(EINVAL)?
         };
+        let target = min_complete.min(self.cq_entries);
         let mut st = self.cq_state.lock().unwrap();
         loop {
             let cq_head =
@@ -1681,7 +1780,7 @@ impl EngineCore {
                     self.drain_overflow_locked(&mut st, sq_ring, cq_ring, cq_head, mem.as_ref());
             }
             let avail = st.cq_tail.wrapping_sub(cq_head);
-            if avail >= min_complete {
+            if avail >= target {
                 return Ok(());
             }
             if self.shutting_down.load(Ordering::Acquire) {

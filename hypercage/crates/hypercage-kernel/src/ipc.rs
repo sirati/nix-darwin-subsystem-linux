@@ -386,13 +386,76 @@ impl PipeReader {
         }
     }
 
+    /// Non-destructively copy up to `max_len` bytes currently available in this pipe (`tee(2)`).
+    pub fn peek_bytes(&self, max_len: usize, nonblocking: bool) -> Result<Vec<u8>, i32> {
+        if max_len == 0 {
+            return Ok(Vec::new());
+        }
+        match &self.kind {
+            PipeReaderKind::Os(r) => loop {
+                let (avail, eof, _) = r.probe_into_peek();
+                if avail > 0 {
+                    let q = r.peek_buf.lock().unwrap();
+                    let n = q.len().min(max_len);
+                    return Ok(q.iter().take(n).copied().collect());
+                }
+                if eof {
+                    return Ok(Vec::new());
+                }
+                if nonblocking {
+                    return Err(EAGAIN);
+                }
+                let gen = r.bus.snapshot();
+                r.bus
+                    .wait_until(gen, Some(Instant::now() + Duration::from_millis(2)));
+            },
+            PipeReaderKind::InMem(core) => {
+                let mut st = core.state.lock().unwrap();
+                while st.buf.is_empty() {
+                    if st.writers == 0 {
+                        return Ok(Vec::new());
+                    }
+                    if nonblocking {
+                        return Err(EAGAIN);
+                    }
+                    let (g, _) = core
+                        .cvar
+                        .wait_timeout(st, Duration::from_millis(5))
+                        .unwrap();
+                    st = g;
+                }
+                let n = st.buf.len().min(max_len);
+                Ok(st.buf.iter().take(n).copied().collect())
+            }
+        }
+    }
+
     pub fn poll_readiness(&self) -> u32 {
         self.poll_readiness_with_seq().0
     }
 
     pub fn poll_readiness_with_seq(&self) -> (u32, u64) {
+        self.poll_readiness_with_seq_and_backend(None)
+    }
+
+    pub fn poll_readiness_with_seq_and_backend(
+        &self,
+        backend: Option<&Arc<dyn HostFileLockBackend>>,
+    ) -> (u32, u64) {
         match &self.kind {
             PipeReaderKind::Os(r) => {
+                if let Some(bk) = backend {
+                    let q_len = r.peek_buf.lock().unwrap().len();
+                    let mut mask = if q_len > 0 { POLLIN } else { 0 };
+                    if r.eof.load(Ordering::Acquire) {
+                        mask |= POLLHUP;
+                    } else {
+                        let raw_ev = bk.poll_raw_fd(r.stream.as_raw_fd(), POLLIN);
+                        mask |= raw_ev & (POLLIN | POLLHUP | POLLERR);
+                    }
+                    let seq = r.seq.load(Ordering::Acquire);
+                    return (mask, seq);
+                }
                 let (len, eof, seq) = r.probe_into_peek();
                 let mut mask = 0u32;
                 if len > 0 {

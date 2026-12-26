@@ -738,96 +738,112 @@ impl SeccompFilter {
     /// `io_uring_setup`, `userfaultfd`, `mount`, `chroot`, and privilege-changing
     /// syscalls with `EPERM`.
     pub fn vmm_baseline_allowlist() -> Self {
-        let mut filter = Self::allowlist(
-            &[
-                syscall::SYS_READ as u32,
-                syscall::SYS_WRITE as u32,
-                syscall::SYS_OPEN as u32,
-                syscall::SYS_CLOSE as u32,
-                syscall::SYS_STAT as u32,
-                syscall::SYS_FSTAT as u32,
-                syscall::SYS_LSTAT as u32,
-                syscall::SYS_POLL as u32,
-                syscall::SYS_LSEEK as u32,
-                syscall::SYS_MMAP as u32,
-                syscall::SYS_MPROTECT as u32,
-                syscall::SYS_MUNMAP as u32,
-                syscall::SYS_BRK as u32,
-                syscall::SYS_RT_SIGACTION as u32,
-                syscall::SYS_RT_SIGPROCMASK as u32,
-                syscall::SYS_RT_SIGRETURN as u32,
-                syscall::SYS_IOCTL as u32,
-                syscall::SYS_PREAD64 as u32,
-                syscall::SYS_PWRITE64 as u32,
-                syscall::SYS_READV as u32,
-                syscall::SYS_WRITEV as u32,
-                syscall::SYS_SCHED_YIELD as u32,
-                syscall::SYS_MREMAP as u32,
-                syscall::SYS_MADVISE as u32,
-                syscall::SYS_DUP as u32,
-                syscall::SYS_DUP2 as u32,
-                syscall::SYS_NANOSLEEP as u32,
-                syscall::SYS_GETPID as u32,
-                syscall::SYS_CLONE as u32,
-                syscall::SYS_EXIT as u32,
-                syscall::SYS_WAIT4 as u32,
-                syscall::SYS_FCNTL as u32,
-                syscall::SYS_FLOCK as u32,
-                syscall::SYS_FSYNC as u32,
-                syscall::SYS_FDATASYNC as u32,
-                syscall::SYS_TRUNCATE as u32,
-                syscall::SYS_FTRUNCATE as u32,
-                syscall::SYS_GETCWD as u32,
-                syscall::SYS_RENAME as u32,
-                syscall::SYS_MKDIR as u32,
-                syscall::SYS_RMDIR as u32,
-                syscall::SYS_LINK as u32,
-                syscall::SYS_UNLINK as u32,
-                syscall::SYS_SYMLINK as u32,
-                syscall::SYS_READLINK as u32,
-                syscall::SYS_CHMOD as u32,
-                syscall::SYS_FCHMOD as u32,
-                syscall::SYS_CAPGET as u32,
-                syscall::SYS_CAPSET as u32,
-                syscall::SYS_SIGALTSTACK as u32,
-                syscall::SYS_STATFS as u32,
-                syscall::SYS_FSTATFS as u32,
-                syscall::SYS_PRCTL as u32,
-                syscall::SYS_GETTID as u32,
-                syscall::SYS_FUTEX as u32,
-                syscall::SYS_SCHED_GETAFFINITY as u32,
-                syscall::SYS_GETDENTS64 as u32,
-                syscall::SYS_CLOCK_GETTIME as u32,
-                syscall::SYS_CLOCK_NANOSLEEP as u32,
-                syscall::SYS_EXIT_GROUP as u32,
-                syscall::SYS_TGKILL as u32,
-                syscall::SYS_OPENAT as u32,
-                syscall::SYS_MKDIRAT as u32,
-                syscall::SYS_NEWFSTATAT as u32,
-                syscall::SYS_UNLINKAT as u32,
-                syscall::SYS_RENAMEAT as u32,
-                syscall::SYS_LINKAT as u32,
-                syscall::SYS_SYMLINKAT as u32,
-                syscall::SYS_READLINKAT as u32,
-                syscall::SYS_FCHMODAT as u32,
-                syscall::SYS_PPOLL as u32,
-                syscall::SYS_SET_ROBUST_LIST as u32,
-                syscall::SYS_UTIMENSAT as u32,
-                syscall::SYS_DUP3 as u32,
-                syscall::SYS_PIPE2 as u32,
-                syscall::SYS_PRLIMIT64 as u32,
-                syscall::SYS_RENAMEAT2 as u32,
-                syscall::SYS_SECCOMP as u32,
-                syscall::SYS_GETRANDOM as u32,
-                syscall::SYS_STATX as u32,
-                syscall::SYS_RSEQ as u32,
-                syscall::SYS_CLONE3 as u32,
-                syscall::SYS_LANDLOCK_CREATE_RULESET as u32,
-                syscall::SYS_LANDLOCK_ADD_RULE as u32,
-                syscall::SYS_LANDLOCK_RESTRICT_SELF as u32,
-            ],
-            EPERM as u16,
-        );
+        Self::vmm_baseline_allowlist_with_portals(false)
+    }
+
+    /// Outer host VMM seccomp-bpf allowlist with optional `AF_UNIX`-only host portal
+    /// support (enabled ONLY when `--allow-vulkan-unsafe`, `--allow-wayland`, `--allow-audio`,
+    /// or `--allow-dbus` is explicitly granted; `AF_INET`/`AF_INET6`/`execve`/`ptrace` stay denied).
+    pub fn vmm_baseline_allowlist_with_portals(allow_unix_portals: bool) -> Self {
+        let mut allowed = vec![
+            syscall::SYS_READ as u32,
+            syscall::SYS_WRITE as u32,
+            syscall::SYS_OPEN as u32,
+            syscall::SYS_CLOSE as u32,
+            syscall::SYS_STAT as u32,
+            syscall::SYS_FSTAT as u32,
+            syscall::SYS_LSTAT as u32,
+            syscall::SYS_POLL as u32,
+            syscall::SYS_LSEEK as u32,
+            syscall::SYS_MMAP as u32,
+            syscall::SYS_MPROTECT as u32,
+            syscall::SYS_MUNMAP as u32,
+            syscall::SYS_BRK as u32,
+            syscall::SYS_RT_SIGACTION as u32,
+            syscall::SYS_RT_SIGPROCMASK as u32,
+            syscall::SYS_RT_SIGRETURN as u32,
+            syscall::SYS_IOCTL as u32,
+            syscall::SYS_PREAD64 as u32,
+            syscall::SYS_PWRITE64 as u32,
+            syscall::SYS_READV as u32,
+            syscall::SYS_WRITEV as u32,
+            syscall::SYS_SCHED_YIELD as u32,
+            syscall::SYS_MREMAP as u32,
+            syscall::SYS_MADVISE as u32,
+            syscall::SYS_DUP as u32,
+            syscall::SYS_DUP2 as u32,
+            syscall::SYS_NANOSLEEP as u32,
+            syscall::SYS_GETPID as u32,
+            syscall::SYS_CLONE as u32,
+            syscall::SYS_EXIT as u32,
+            syscall::SYS_WAIT4 as u32,
+            syscall::SYS_FCNTL as u32,
+            syscall::SYS_FLOCK as u32,
+            syscall::SYS_FSYNC as u32,
+            syscall::SYS_FDATASYNC as u32,
+            syscall::SYS_TRUNCATE as u32,
+            syscall::SYS_FTRUNCATE as u32,
+            syscall::SYS_GETCWD as u32,
+            syscall::SYS_RENAME as u32,
+            syscall::SYS_MKDIR as u32,
+            syscall::SYS_RMDIR as u32,
+            syscall::SYS_LINK as u32,
+            syscall::SYS_UNLINK as u32,
+            syscall::SYS_SYMLINK as u32,
+            syscall::SYS_READLINK as u32,
+            syscall::SYS_CHMOD as u32,
+            syscall::SYS_FCHMOD as u32,
+            syscall::SYS_CAPGET as u32,
+            syscall::SYS_CAPSET as u32,
+            syscall::SYS_SIGALTSTACK as u32,
+            syscall::SYS_STATFS as u32,
+            syscall::SYS_FSTATFS as u32,
+            syscall::SYS_PRCTL as u32,
+            syscall::SYS_GETTID as u32,
+            syscall::SYS_FUTEX as u32,
+            syscall::SYS_SCHED_GETAFFINITY as u32,
+            syscall::SYS_GETDENTS64 as u32,
+            syscall::SYS_CLOCK_GETTIME as u32,
+            syscall::SYS_CLOCK_NANOSLEEP as u32,
+            syscall::SYS_EXIT_GROUP as u32,
+            syscall::SYS_TGKILL as u32,
+            syscall::SYS_OPENAT as u32,
+            syscall::SYS_MKDIRAT as u32,
+            syscall::SYS_NEWFSTATAT as u32,
+            syscall::SYS_UNLINKAT as u32,
+            syscall::SYS_RENAMEAT as u32,
+            syscall::SYS_LINKAT as u32,
+            syscall::SYS_SYMLINKAT as u32,
+            syscall::SYS_READLINKAT as u32,
+            syscall::SYS_FCHMODAT as u32,
+            syscall::SYS_PPOLL as u32,
+            syscall::SYS_SET_ROBUST_LIST as u32,
+            syscall::SYS_UTIMENSAT as u32,
+            syscall::SYS_DUP3 as u32,
+            syscall::SYS_PIPE2 as u32,
+            syscall::SYS_PRLIMIT64 as u32,
+            syscall::SYS_RENAMEAT2 as u32,
+            syscall::SYS_SECCOMP as u32,
+            syscall::SYS_GETRANDOM as u32,
+            syscall::SYS_STATX as u32,
+            syscall::SYS_RSEQ as u32,
+            syscall::SYS_CLONE3 as u32,
+            syscall::SYS_LANDLOCK_CREATE_RULESET as u32,
+            syscall::SYS_LANDLOCK_ADD_RULE as u32,
+            syscall::SYS_LANDLOCK_RESTRICT_SELF as u32,
+        ];
+        if allow_unix_portals {
+            allowed.extend_from_slice(&[
+                syscall::SYS_CONNECT as u32,
+                syscall::SYS_SENDMSG as u32,
+                syscall::SYS_RECVMSG as u32,
+                syscall::SYS_SETSOCKOPT as u32,
+                syscall::SYS_GETSOCKOPT as u32,
+                syscall::SYS_SHUTDOWN as u32,
+                syscall::SYS_MEMFD_CREATE as u32,
+            ]);
+        }
+        let mut filter = Self::allowlist(&allowed, EPERM as u16);
         // Replace the trailing default-deny RET with strict checks for:
         // 1. Anonymous `socketpair(AF_UNIX, ...)` (for cross-fork guest pipes),
         // 2. Connected-only `sendto`/`recvfrom` with `addr == NULL` (used by Rust's
@@ -836,6 +852,49 @@ impl SeccompFilter {
         // 3. `mknodat` restricted strictly to named pipes (`(mode & S_IFMT) == S_IFIFO`,
         //    blocking all character/block device node creation with `EPERM`).
         let deny_ret = filter.insns.pop().unwrap();
+        if allow_unix_portals {
+            // If nr == SYS_SOCKET: allow strictly AF_UNIX (1) for host portal IPC,
+            // returning EPERM immediately for AF_INET/AF_INET6/AF_NETLINK/etc.
+            filter.insns.extend_from_slice(&[
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 6,
+                    k: syscall::SYS_SOCKET as u32,
+                },
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: OFFSET_ARG0_LO,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 3,
+                    k: u32::from(syscall::AF_UNIX),
+                },
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: OFFSET_ARG0_HI,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 1,
+                    k: 0,
+                },
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_ALLOW,
+                },
+                deny_ret,
+            ]);
+        }
         filter.insns.extend_from_slice(&[
             // [0] if nr != SYS_SOCKETPAIR -> [6]
             SockFilter {
@@ -1074,7 +1133,13 @@ impl HostPrivilegeRatchet {
 
     /// Install the outer VMM baseline seccomp-bpf allowlist (`--seccomp-vmm`).
     pub fn harden_vmm_baseline(&mut self) -> Result<(), i32> {
-        let filter = SeccompFilter::vmm_baseline_allowlist();
+        self.harden_vmm_baseline_with_portals(false)
+    }
+
+    /// Install the outer VMM seccomp-bpf allowlist, optionally permitting `AF_UNIX`-only
+    /// host portal sockets when explicitly requested (`--allow-vulkan-unsafe`, etc.).
+    pub fn harden_vmm_baseline_with_portals(&mut self, allow_unix_portals: bool) -> Result<(), i32> {
+        let filter = SeccompFilter::vmm_baseline_allowlist_with_portals(allow_unix_portals);
         if self.thread_scoped {
             filter.install_thread_only()?;
         } else {

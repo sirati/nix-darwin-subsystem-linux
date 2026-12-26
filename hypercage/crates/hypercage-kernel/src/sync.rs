@@ -880,9 +880,12 @@ impl SignalState {
                 return Ok(Some(SignalDelivery::Terminate(128 + sig.signum as i32)));
             }
 
-            // Reset handler to SIG_DFL if SA_RESETHAND was requested.
+            // Reset handler to SIG_DFL if SA_RESETHAND was requested (preserving sa_flags
+            // such as SA_SIGINFO, matching Linux kernel `SA_RESETHAND` / `sigaction01`).
             if (act.sa_flags & SA_RESETHAND) != 0 {
-                self.set_action(sig.signum, LinuxSigAction::default());
+                let mut reset_act = act;
+                reset_act.sa_handler = SIG_DFL;
+                self.set_action(sig.signum, reset_act);
             }
 
             let mut saved = *interrupted_regs;
@@ -1035,7 +1038,9 @@ impl SignalState {
         }
 
         if (act.sa_flags & SA_RESETHAND) != 0 {
-            self.set_action(signum, LinuxSigAction::default());
+            let mut reset_act = act;
+            reset_act.sa_handler = SIG_DFL;
+            self.set_action(signum, reset_act);
         }
 
         let mut saved = *fault_regs;
@@ -1132,6 +1137,8 @@ impl SignalState {
 struct AlarmState {
     deadline: Option<Instant>,
     interval: Duration,
+    virt_timer: (Duration, Duration),
+    prof_timer: (Duration, Duration),
     shutdown: bool,
     worker_started: bool,
 }
@@ -1151,6 +1158,8 @@ impl AlarmTimer {
                 Mutex::new(AlarmState {
                     deadline: None,
                     interval: Duration::ZERO,
+                    virt_timer: (Duration::ZERO, Duration::ZERO),
+                    prof_timer: (Duration::ZERO, Duration::ZERO),
                     shutdown: false,
                     worker_started: false,
                 }),
@@ -1159,6 +1168,51 @@ impl AlarmTimer {
             signals,
             futex,
         })
+    }
+
+    /// Query current `ITIMER_REAL` `(remaining, interval)`.
+    pub fn get_real(&self) -> (Duration, Duration) {
+        let now = Instant::now();
+        let (lock, _) = &*self.inner;
+        let st = lock.lock().unwrap();
+        let rem = st
+            .deadline
+            .map(|dl| dl.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+        (rem, st.interval)
+    }
+
+    /// Query or update `ITIMER_VIRTUAL` / `ITIMER_PROF` `(value, interval)`.
+    pub fn get_soft_timer(&self, is_prof: bool) -> (Duration, Duration) {
+        let (lock, _) = &*self.inner;
+        let st = lock.lock().unwrap();
+        if is_prof {
+            st.prof_timer
+        } else {
+            st.virt_timer
+        }
+    }
+
+    pub fn set_soft_timer(
+        &self,
+        is_prof: bool,
+        value: Duration,
+        interval: Duration,
+    ) -> (Duration, Duration) {
+        let (lock, _) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        let slot = if is_prof {
+            &mut st.prof_timer
+        } else {
+            &mut st.virt_timer
+        };
+        let prev = *slot;
+        *slot = if value.is_zero() {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (value, interval)
+        };
+        prev
     }
 
     /// Schedule or cancel an `ITIMER_REAL` / `alarm()` timer, returning `(prev_remaining, prev_interval)`.

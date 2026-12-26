@@ -57,7 +57,10 @@ pub use seccomp::{GuestSeccompProgram, SeccompData, SharedSeccompState};
 pub use sync::{AlarmTimer, EventBus, FutexTable, PendingSignal, SignalDelivery, SignalState};
 pub use uring::{KernelUringBackend, SharedGuestRingMemory};
 pub use vfs::{JailedFs, MountSpec, StdioMode};
-pub use virtfs::{ProcSnapshot, VirtualCharDevice, VirtualDeviceFactory, VirtualFsState};
+pub use virtfs::{
+    IdMapExtent, ProcSnapshot, ProcWritableKind, SetgroupsState, UserNsState, VirtualCharDevice,
+    VirtualDeviceFactory, VirtualFsState,
+};
 pub use vma::{MemoryManager, SharedMemoryManager};
 
 /// Configuration for the host-side `GuestKernel` syscall translator.
@@ -73,6 +76,8 @@ pub struct KernelConfig {
     pub root_writable: bool,
     /// Additional read-only bind mounts (`(host_path, guest_path)`).
     pub ro_binds: Vec<MountSpec>,
+    /// Pre-mounted in-memory `tmpfs` directories (e.g. `"/tmp"` inside `--ro-root`).
+    pub tmpfs_mounts: Vec<PathBuf>,
     /// Deny all networking syscalls with `-EPERM` (default: true).
     pub no_net: bool,
     /// Opt-in non-security-boundary Vulkan forwarding capability (`--allow-vulkan-unsafe`).
@@ -177,6 +182,7 @@ impl KernelConfig {
             initial_cwd: PathBuf::from("/"),
             root_writable: true,
             ro_binds: Vec::new(),
+            tmpfs_mounts: Vec::new(),
             no_net: true,
             allow_vulkan_unsafe: false,
             capability_policy: CapabilityPolicy::sandbox_default(),
@@ -213,6 +219,7 @@ impl KernelConfig {
             initial_cwd: cwd,
             root_writable: true,
             ro_binds: Vec::new(),
+            tmpfs_mounts: Vec::new(),
             no_net: true,
             allow_vulkan_unsafe: false,
             capability_policy: CapabilityPolicy::transparent_default(),
@@ -407,6 +414,8 @@ pub struct GuestKernel<R: PrivilegeRatchet> {
     /// True once guest invoked `unshare(CLONE_NEWUSER)` (grants virtual namespace ops
     /// inside the sandbox without ever escalating host privileges).
     pub in_user_ns: Arc<AtomicBool>,
+    /// Virtual user-namespace credentials & `/proc/self/{uid_map,gid_map,setgroups}` state.
+    pub user_ns: Arc<Mutex<UserNsState>>,
     /// True once guest invoked `unshare(CLONE_NEWPID)` so the next forked child becomes PID 1.
     pub pid_ns_for_children: Arc<AtomicBool>,
     /// Supplementary group IDs (`getgroups` / `setgroups`).
@@ -488,6 +497,11 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         for (path, factory) in &config.custom_devices {
             fs.register_char_device(path.clone(), Arc::clone(factory));
         }
+        for tmpfs_path in &config.tmpfs_mounts {
+            let _ = fs.mount_shared_tmpfs(tmpfs_path);
+        }
+        let user_ns = Arc::new(Mutex::new(UserNsState::new(config.uid, config.gid)));
+        fs.set_user_ns(Arc::clone(&user_ns));
         let vma = SharedMemoryManager::with_initial_mappings(
             loaded.brk_start,
             loaded.mmap_top,
@@ -549,6 +563,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             uts_nodename: Arc::new(Mutex::new("hypercage".to_string())),
             uts_domainname: Arc::new(Mutex::new("(none)".to_string())),
             in_user_ns: Arc::new(AtomicBool::new(false)),
+            user_ns,
             pid_ns_for_children: Arc::new(AtomicBool::new(false)),
             supplementary_groups: Arc::new(Mutex::new(vec![initial_gid])),
             parent_ns_pid: initial_pid,
@@ -611,6 +626,7 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             uts_nodename: Arc::clone(&self.uts_nodename),
             uts_domainname: Arc::clone(&self.uts_domainname),
             in_user_ns: Arc::clone(&self.in_user_ns),
+            user_ns: Arc::clone(&self.user_ns),
             pid_ns_for_children: Arc::clone(&self.pid_ns_for_children),
             supplementary_groups: Arc::clone(&self.supplementary_groups),
             parent_ns_pid: self.parent_ns_pid,
@@ -792,7 +808,10 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
         let groups_copy = self.supplementary_groups.lock().unwrap().clone();
         self.uts_nodename = Arc::new(Mutex::new(nodename_copy));
         self.uts_domainname = Arc::new(Mutex::new(domainname_copy));
+        let user_ns_copy = self.user_ns.lock().unwrap().clone();
         self.in_user_ns = Arc::new(AtomicBool::new(self.in_user_ns.load(Ordering::Acquire)));
+        self.user_ns = Arc::new(Mutex::new(user_ns_copy));
+        self.fs.set_user_ns(Arc::clone(&self.user_ns));
         self.supplementary_groups = Arc::new(Mutex::new(groups_copy));
         self.seccomp = self.seccomp.fork_for_child(parent_tid, self.tid);
         self.guest_seccomp_mode = self.seccomp.mode_for(self.tid).max(self.guest_seccomp_mode);
@@ -870,12 +889,21 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             .max(self.guest_seccomp_filters);
         let rlims = *self.rlimits.lock().unwrap();
         let limits_text = render_proc_limits(&rlims);
+        let uns = self.user_ns.lock().unwrap().clone();
+        let groups = self.supplementary_groups.lock().unwrap().clone();
         ProcSnapshot {
             pid: self.config.pid,
             tid: self.tid,
             ppid: self.config.ppid,
-            uid: self.config.uid,
-            gid: self.config.gid,
+            uid: uns.ruid,
+            euid: uns.euid,
+            suid: uns.suid,
+            fsuid: uns.fsuid,
+            gid: uns.rgid,
+            egid: uns.egid,
+            sgid: uns.sgid,
+            fsgid: uns.fsgid,
+            groups,
             umask: self.umask.load(Ordering::Acquire),
             exe_path: self.config.exe_path.clone(),
             cwd: self.fs.cwd_string(),
@@ -951,6 +979,15 @@ impl<R: PrivilegeRatchet> GuestKernel<R> {
             rules.push(hypercage_abi::FsPathRule {
                 host_path: m.host_path.clone(),
                 allowed_access: LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_EXECUTE,
+            });
+        }
+        for rw_path in self.fs.rw_bind_host_paths() {
+            rules.push(hypercage_abi::FsPathRule {
+                host_path: rw_path,
+                allowed_access: LANDLOCK_ACCESS_FS_ALL_READ
+                    | LANDLOCK_ACCESS_FS_ALL_WRITE
+                    | LANDLOCK_ACCESS_FS_EXECUTE
+                    | LANDLOCK_ACCESS_FS_REFER,
             });
         }
         for portal_path in self.fs.capability_policy().granted_host_portal_paths() {

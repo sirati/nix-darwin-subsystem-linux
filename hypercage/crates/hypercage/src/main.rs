@@ -13,7 +13,7 @@ use hypercage::{
     HyperCageDaemon, SandboxConfig,
 };
 use hypercage_abi::syscall::syscall_name;
-use hypercage_kernel::MountSpec;
+use hypercage_kernel::{MountSpec, VirtNetContext};
 
 fn usage() -> &'static str {
     "Usage:
@@ -28,9 +28,12 @@ Run options:
   --sandbox <dir>         Strict sandbox rooted at <dir> (default-deny host portals, --drop-caps, and initial host Landlock)
   --ro-root               Mount sandbox / read-only
   --ro-bind <host:guest>  Add a read-only bind mount (repeatable)
+  --tmpfs <guest-path>    Mount an in-memory writable tmpfs at <guest-path> (repeatable)
   --env <KEY=VAL>         Pass an environment variable into the guest (repeatable)
   --no-net                Deny networking syscalls (enabled by default)
+  --virt-net              Enable isolated pure-Rust virtual loopback network namespace
   --drop-caps             Drop PR_SET_NO_NEW_PRIVS + all capabilities on guest and outer host VMM before entry
+  --allow-io-uring        Enable pure-Rust guest io_uring engine (io_uring_setup/enter/register)
   --allow-vulkan-unsafe   Opt-in non-security-boundary Vulkan forwarding (/dev/dri/renderD* + Vulkan sockets; NOT a security boundary)
   --allow-audio           Grant PipeWire (pipewire-0) and PulseAudio (pulse/native) runtime socket paths
   --allow-wayland         Grant $WAYLAND_DISPLAY runtime socket path
@@ -133,9 +136,12 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     let mut root_dir: Option<PathBuf> = None;
     let mut root_writable = true;
     let mut ro_binds: Vec<MountSpec> = Vec::new();
+    let mut tmpfs_mounts: Vec<PathBuf> = Vec::new();
     let mut extra_env: Vec<String> = Vec::new();
     let mut no_net = true;
+    let mut virt_net = false;
     let mut drop_caps = false;
+    let mut allow_io_uring = false;
     let mut allow_vulkan_unsafe = false;
     let mut allow_audio = false;
     let mut allow_wayland = false;
@@ -174,16 +180,29 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                 root_dir = Some(PathBuf::from(&args[i]));
             }
             "--sandbox" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("hypercage: --sandbox requires a path");
+                // Support both `--sandbox <dir>` and `--rootfs <dir> --sandbox`.
+                if root_dir.is_none()
+                    && i + 1 < args.len()
+                    && !args[i + 1].starts_with('-')
+                {
+                    i += 1;
+                    root_dir = Some(PathBuf::from(&args[i]));
+                } else if root_dir.is_none() {
+                    eprintln!("hypercage: --sandbox requires a path (or combine with --rootfs <dir>)");
                     return ExitCode::from(2);
                 }
-                root_dir = Some(PathBuf::from(&args[i]));
                 landlock_root = true;
                 drop_caps = true;
             }
             "--ro-root" => root_writable = false,
+            "--tmpfs" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("hypercage: --tmpfs requires a guest path");
+                    return ExitCode::from(2);
+                }
+                tmpfs_mounts.push(PathBuf::from(&args[i]));
+            }
             "--ro-bind" => {
                 i += 1;
                 if i >= args.len() {
@@ -207,8 +226,16 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
                 }
                 extra_env.push(args[i].clone());
             }
-            "--no-net" => no_net = true,
+            "--no-net" => {
+                no_net = true;
+                virt_net = false;
+            }
+            "--virt-net" => {
+                no_net = false;
+                virt_net = true;
+            }
             "--drop-caps" => drop_caps = true,
+            "--allow-io-uring" => allow_io_uring = true,
             "--allow-vulkan-unsafe" => allow_vulkan_unsafe = true,
             "--allow-audio" => allow_audio = true,
             "--allow-wayland" => allow_wayland = true,
@@ -383,8 +410,13 @@ fn run_exec_subcommand(args: &[String]) -> ExitCode {
     cfg.initial_cwd = initial_cwd;
     cfg.root_writable = root_writable;
     cfg.ro_binds = ro_binds;
+    cfg.tmpfs_mounts = tmpfs_mounts;
     cfg.no_net = no_net;
+    if virt_net {
+        cfg.virt_net = Some(VirtNetContext::default_isolated());
+    }
     cfg.drop_caps = drop_caps;
+    cfg.allow_io_uring = allow_io_uring;
     cfg.allow_vulkan_unsafe = allow_vulkan_unsafe;
     cfg.allow_audio = allow_audio;
     cfg.allow_wayland = allow_wayland;

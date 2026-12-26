@@ -2826,7 +2826,7 @@ void _start(void) {
     if (ring_fd < 0) sys6(231, 15, 0, 0, 0, 0, 0);
 
     u8 *sq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0);
-    u8 *cq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x80000000ULL);
+    u8 *cq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x08000000ULL);
     u8 *sqes = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x10000000ULL);
     if ((long)sq_ring < 0 || (long)cq_ring < 0 || (long)sqes < 0) sys6(231, 16, 0, 0, 0, 0, 0);
 
@@ -3517,7 +3517,7 @@ void _start(void) {
     if (ring_fd < 0) sys6(231, 10, 0, 0, 0, 0, 0);
 
     u8 *sq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0);
-    u8 *cq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x80000000ULL);
+    u8 *cq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x08000000ULL);
     struct io_uring_sqe *sqes = (struct io_uring_sqe *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x10000000ULL);
     if ((long)sq_ring < 0 || (long)cq_ring < 0 || (long)sqes < 0) sys6(231, 11, 0, 0, 0, 0, 0);
 
@@ -3808,7 +3808,7 @@ void _start(void) {
 
     /* 3) Mmap SQ_RING, CQ_RING, SQES (3 syscalls) -> SQPOLL background thread starts! */
     u8 *sq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0);
-    u8 *cq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x80000000ULL);
+    u8 *cq_ring = (u8 *)sys6(9, 0, 4096, 3, 1, ring_fd, 0x08000000ULL);
     struct io_uring_sqe *sqes = (struct io_uring_sqe *)sys6(9, 0, 8192, 3, 1, ring_fd, 0x10000000ULL);
     if ((long)sq_ring < 0 || (long)cq_ring < 0 || (long)sqes < 0) sys6(231, 12, 0, 0, 0, 0, 0);
 

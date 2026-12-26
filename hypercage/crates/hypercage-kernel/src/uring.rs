@@ -8,9 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
-use hypercage_abi::errno::{
-    EAFNOSUPPORT, EBADF, EFAULT, EINVAL, ENOSYS, EPERM,
-};
+use hypercage_abi::errno::{EAFNOSUPPORT, EBADF, EFAULT, EINVAL, ENOSYS, EPERM, ESPIPE};
 use hypercage_abi::memory::{MemoryError, SharedGuestMemory};
 use hypercage_abi::syscall::{
     AF_INET, AF_INET6, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, MSG_DONTWAIT, SOCK_CLOEXEC,
@@ -162,7 +160,17 @@ impl UringBackend for KernelUringBackend {
                 buf[..n].copy_from_slice(&data[..n]);
                 Ok(n)
             }
-            UringFdHandle::Other => {
+            UringFdHandle::PipeRead {
+                reader,
+                nonblocking,
+            } => {
+                if offset.is_some() {
+                    return Err(ESPIPE);
+                }
+                reader.read(buf, nonblocking)
+            }
+            UringFdHandle::PipeWrite { .. } => Err(EBADF),
+            UringFdHandle::VirtualPollable | UringFdHandle::Other => {
                 let mut guard = fs_arc.lock().unwrap();
                 match offset {
                     Some(off) => {
@@ -230,7 +238,17 @@ impl UringBackend for KernelUringBackend {
                 net.wake_all();
                 Ok(n)
             }
-            UringFdHandle::Other => {
+            UringFdHandle::PipeWrite {
+                writer,
+                nonblocking,
+            } => {
+                if offset.is_some() {
+                    return Err(ESPIPE);
+                }
+                writer.write(data, nonblocking)
+            }
+            UringFdHandle::PipeRead { .. } => Err(EBADF),
+            UringFdHandle::VirtualPollable | UringFdHandle::Other => {
                 let mut guard = fs_arc.lock().unwrap();
                 match offset {
                     Some(off) => guard.write_file_at(fd, off, data),
@@ -393,12 +411,76 @@ impl UringBackend for KernelUringBackend {
         Ok(data)
     }
 
+    fn splice(
+        &self,
+        fd_in: i32,
+        off_in: Option<u64>,
+        fd_out: i32,
+        off_out: Option<u64>,
+        len: usize,
+        _flags: u32,
+    ) -> Result<usize, i32> {
+        let fs_arc = self.upgrade_fs()?;
+        let (in_is_pipe, out_is_pipe) = {
+            let guard = fs_arc.lock().unwrap();
+            let h_in = guard.extract_uring_fd_handle(fd_in)?;
+            let h_out = guard.extract_uring_fd_handle(fd_out)?;
+            if matches!(h_in, UringFdHandle::PipeWrite { .. })
+                || matches!(h_out, UringFdHandle::PipeRead { .. })
+            {
+                return Err(EBADF);
+            }
+            (
+                matches!(h_in, UringFdHandle::PipeRead { .. }),
+                matches!(h_out, UringFdHandle::PipeWrite { .. }),
+            )
+        };
+        if !in_is_pipe && !out_is_pipe {
+            return Err(EINVAL);
+        }
+        if (in_is_pipe && off_in.is_some()) || (out_is_pipe && off_out.is_some()) {
+            return Err(ESPIPE);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let chunk = len.min(64 * 1024);
+        let mut buf = vec![0u8; chunk];
+        let n_read = self.read(fd_in, off_in, &mut buf)?;
+        if n_read == 0 {
+            return Ok(0);
+        }
+        let mut written = 0usize;
+        let mut cur_out_off = off_out;
+        while written < n_read {
+            match self.write(fd_out, cur_out_off, &buf[written..n_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written += n;
+                    if let Some(ref mut o) = cur_out_off {
+                        *o = o.saturating_add(n as u64);
+                    }
+                }
+                Err(e) => {
+                    if written > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(written)
+    }
+
     fn poll_source(&self, fd: i32, poll_mask: u32) -> Result<PollSource, i32> {
         let fs_arc = self.upgrade_fs()?;
         let guard = fs_arc.lock().unwrap();
         let handle = guard.extract_uring_fd_handle(fd)?;
         match handle {
-            UringFdHandle::VirtSocket { .. } => Ok(PollSource::Virtual),
+            UringFdHandle::VirtSocket { .. }
+            | UringFdHandle::PipeRead { .. }
+            | UringFdHandle::PipeWrite { .. }
+            | UringFdHandle::VirtualPollable => Ok(PollSource::Virtual),
             UringFdHandle::RegularFile { .. }
             | UringFdHandle::FuseFile { .. }
             | UringFdHandle::Other => Ok(PollSource::Immediate(poll_mask & (POLLIN | POLLOUT))),
@@ -407,13 +489,16 @@ impl UringBackend for KernelUringBackend {
 
     fn check_virtual_poll(&self, fd: i32, poll_mask: u32) -> Result<u32, i32> {
         let fs_arc = self.upgrade_fs()?;
-        let (net, sock_id) = {
-            let guard = fs_arc.lock().unwrap();
+        let guard = fs_arc.lock().unwrap();
+        if let Some((sid, _)) = guard.virt_socket_info(fd) {
             let net = guard.virt_net().cloned().ok_or(EBADF)?;
-            let (sid, _) = guard.virt_socket_info(fd).ok_or(EBADF)?;
-            (net, sid)
-        };
-        let ready = net.router.lock().unwrap().poll_readiness(sock_id)?;
+            drop(guard);
+            let ready = net.router.lock().unwrap().poll_readiness(sid)?;
+            return Ok(ready & (poll_mask | 0x0018));
+        }
+        let (ready, _) = guard
+            .poll_fd_readiness(fd, self.proc_snap.tid)
+            .ok_or(EBADF)?;
         // Always include POLLERR / POLLHUP bits alongside requested mask.
         Ok(ready & (poll_mask | 0x0018))
     }

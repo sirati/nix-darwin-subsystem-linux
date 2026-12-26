@@ -55,6 +55,8 @@ pub struct SandboxConfig {
     pub initial_cwd: PathBuf,
     pub root_writable: bool,
     pub ro_binds: Vec<MountSpec>,
+    /// Pre-mounted in-memory `tmpfs` directories inside the guest (e.g. `"/tmp"`).
+    pub tmpfs_mounts: Vec<PathBuf>,
     pub no_net: bool,
     /// Enforce capability-gated host portal forwarding (true in jailed/`--sandbox` mode).
     pub enforce_portals: bool,
@@ -135,6 +137,7 @@ impl SandboxConfig {
             initial_cwd: PathBuf::from("/"),
             root_writable: true,
             ro_binds: Vec::new(),
+            tmpfs_mounts: Vec::new(),
             no_net: true,
             enforce_portals: true,
             allow_vulkan_unsafe: false,
@@ -182,6 +185,7 @@ impl SandboxConfig {
             initial_cwd: cwd,
             root_writable: true,
             ro_binds: Vec::new(),
+            tmpfs_mounts: Vec::new(),
             no_net: true,
             enforce_portals: false,
             allow_vulkan_unsafe: false,
@@ -294,6 +298,7 @@ fn build_kernel_config(config: &SandboxConfig, argv: &[String]) -> KernelConfig 
     kcfg.initial_cwd = config.initial_cwd.clone();
     kcfg.root_writable = config.root_writable;
     kcfg.ro_binds = config.ro_binds.clone();
+    kcfg.tmpfs_mounts = config.tmpfs_mounts.clone();
     kcfg.no_net = config.no_net;
     kcfg.allow_vulkan_unsafe = config.allow_vulkan_unsafe;
     let mut cap_policy = config.capability_policy_override.clone().unwrap_or_else(|| {
@@ -1922,9 +1927,13 @@ pub fn run_elf_live(
             .map_err(SandboxError::HostSecurity)?;
     }
     if config.seccomp_vmm {
+        let allow_unix_portals = config.allow_vulkan_unsafe
+            || config.allow_audio
+            || config.allow_wayland
+            || config.allow_dbus;
         kernel
             .ratchet
-            .harden_vmm_baseline()
+            .harden_vmm_baseline_with_portals(allow_unix_portals)
             .map_err(SandboxError::HostSecurity)?;
     }
 

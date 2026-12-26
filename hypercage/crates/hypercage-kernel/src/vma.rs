@@ -671,8 +671,17 @@ impl MemoryManager {
         0
     }
 
-    pub fn msync<M: GuestMemory>(&mut self, mem: &M, addr: u64, len: u64) -> i64 {
+    pub fn msync<M: GuestMemory>(&mut self, mem: &M, addr: u64, len: u64, flags: u32) -> i64 {
+        const MS_ASYNC: u32 = 1;
+        const MS_INVALIDATE: u32 = 2;
+        const MS_SYNC: u32 = 4;
         if (addr & 0xFFF) != 0 {
+            return errno::neg(EINVAL);
+        }
+        if (flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) != 0 {
+            return errno::neg(EINVAL);
+        }
+        if (flags & MS_ASYNC) != 0 && (flags & MS_SYNC) != 0 {
             return errno::neg(EINVAL);
         }
         if len == 0 {
@@ -681,8 +690,58 @@ impl MemoryManager {
         let Some(aligned_len) = page_up(len) else {
             return errno::neg(ENOMEM);
         };
+        let Some(end) = addr.checked_add(aligned_len) else {
+            return errno::neg(ENOMEM);
+        };
+        // Verify every page in `[addr, end)` is covered by mapped VMAs (`ENOMEM` on gaps).
+        let mut cursor = addr;
+        for (&vstart, vma) in &self.vmas {
+            let vend = vstart.saturating_add(vma.len);
+            if vend <= cursor {
+                continue;
+            }
+            if vstart > cursor {
+                return errno::neg(ENOMEM);
+            }
+            cursor = vend.min(end);
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            return errno::neg(ENOMEM);
+        }
         self.flush_shared_range(mem, addr, aligned_len);
         0
+    }
+
+    /// Returns `true` if every byte in `[addr, addr + len)` lies inside mapped writable VMAs
+    /// (or if `len == 0`). Used to reject kernel write-back into `PROT_READ`/`PROT_NONE` pages.
+    pub fn is_range_writable(&self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let mut cursor = addr;
+        for (&vstart, vma) in &self.vmas {
+            let vend = vstart.saturating_add(vma.len);
+            if vend <= cursor {
+                continue;
+            }
+            if vstart > cursor {
+                return false;
+            }
+            if !vma.perms.write {
+                return false;
+            }
+            cursor = vend.min(end);
+            if cursor >= end {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn has_shared_mappings(&self) -> bool {
@@ -1729,8 +1788,12 @@ impl SharedMemoryManager {
         self.inner.lock().unwrap().munmap(mem, addr, len)
     }
 
-    pub fn msync<M: GuestMemory>(&self, mem: &M, addr: u64, len: u64) -> i64 {
-        self.inner.lock().unwrap().msync(mem, addr, len)
+    pub fn msync<M: GuestMemory>(&self, mem: &M, addr: u64, len: u64, flags: u32) -> i64 {
+        self.inner.lock().unwrap().msync(mem, addr, len, flags)
+    }
+
+    pub fn is_range_writable(&self, addr: u64, len: u64) -> bool {
+        self.inner.lock().unwrap().is_range_writable(addr, len)
     }
 
     pub fn flush_all_shared<M: GuestMemory>(&self, mem: &M) {

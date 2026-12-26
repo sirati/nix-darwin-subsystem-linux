@@ -421,7 +421,11 @@ pub fn write_guest_sockaddr<M: GuestMemory>(
     if addr_ptr == 0 || addrlen_ptr == 0 {
         return Ok(());
     }
-    let avail = mem.read_u32(addrlen_ptr).map_err(|_| EFAULT)? as usize;
+    let raw_len = mem.read_u32(addrlen_ptr).map_err(|_| EFAULT)? as i32;
+    if raw_len < 0 {
+        return Err(EINVAL);
+    }
+    let avail = raw_len as usize;
     let encoded: Vec<u8> = match addr {
         SocketAddr::V4(v4) => {
             let mut b = [0u8; 16];

@@ -493,7 +493,7 @@ impl FuseVfs {
         let reply = self.submit_raw(FuseOpcode::Getattr, ino, req.to_bytes())?;
         let out = FuseAttrOut::decode(&reply)?;
         self.cache
-            .insert_attr(ino, 0, out.attr, out.attr_valid, out.attr_valid_nsec);
+            .insert_attr_preserving_gen(ino, out.attr, out.attr_valid, out.attr_valid_nsec);
         Ok(out.attr)
     }
 
@@ -505,8 +505,11 @@ impl FuseVfs {
         }
         let reply = self.submit_raw(FuseOpcode::Setattr, ino, req.to_bytes())?;
         let out = FuseAttrOut::decode(&reply)?;
+        if (req.valid & FATTR_SIZE) != 0 {
+            self.cache.invalidate_inode(ino, req.size as i64, 0);
+        }
         self.cache
-            .insert_attr(ino, 0, out.attr, out.attr_valid, out.attr_valid_nsec);
+            .insert_attr_preserving_gen(ino, out.attr, out.attr_valid, out.attr_valid_nsec);
         Ok(out.attr)
     }
 
@@ -783,6 +786,7 @@ impl FuseVfs {
         // Fast path 1: FUSE_PASSTHROUGH direct backing write (0 daemon round-trips).
         if let Some((_, ref backing)) = handle.passthrough {
             let n = backing.write_at(offset, data)?;
+            self.cache.invalidate_inode(handle.ino, -1, 0);
             self.transport
                 .metrics()
                 .passthrough_ops
@@ -1033,19 +1037,29 @@ impl FuseVfs {
         };
 
         if session.do_readdirplus || session.readdirplus_auto {
-            let reply = self.submit_raw(FuseOpcode::Readdirplus, dir.ino, req.to_bytes())?;
-            let records = decode_direntplus_records(&reply)?;
-            self.cache.populate_from_readdirplus(dir.ino, &records);
-            return Ok(records
-                .into_iter()
-                .map(|(dp, name)| DirEntry {
-                    ino: dp.dirent.ino,
-                    off: dp.dirent.off,
-                    entry_type: dp.dirent.entry_type,
-                    name,
-                    attr: Some(dp.entry_out.attr),
-                })
-                .collect());
+            match self.submit_raw(FuseOpcode::Readdirplus, dir.ino, req.to_bytes()) {
+                Ok(reply) => {
+                    let records = decode_direntplus_records(&reply)?;
+                    self.cache.populate_from_readdirplus(dir.ino, &records);
+                    return Ok(records
+                        .into_iter()
+                        .map(|(dp, name)| DirEntry {
+                            ino: dp.dirent.ino,
+                            off: dp.dirent.off,
+                            entry_type: dp.dirent.entry_type,
+                            name,
+                            attr: Some(dp.entry_out.attr),
+                        })
+                        .collect());
+                }
+                Err(FuseError::Errno(errno::ENOSYS)) => {
+                    if let Some(ref mut s) = *self.session.write().unwrap() {
+                        s.do_readdirplus = false;
+                        s.readdirplus_auto = false;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         let reply = self.submit_raw(FuseOpcode::Readdir, dir.ino, req.to_bytes())?;
@@ -1142,28 +1156,55 @@ impl FuseVfs {
         flags: u32,
     ) -> FuseResult<()> {
         let session = self.require_session()?;
-        let mut payload = Vec::new();
-        let opcode = if flags != 0 || session.minor >= 23 {
+        let replaced_ino = match self.cache.lookup_dentry(new_parent, new_name) {
+            DentryLookup::Positive { nodeid, .. } => nodeid,
+            _ => 0,
+        };
+        let moved_ino = match self.cache.lookup_dentry(old_parent, old_name) {
+            DentryLookup::Positive { nodeid, .. } => nodeid,
+            _ => 0,
+        };
+
+        let send_rename_v1 = || -> FuseResult<()> {
+            let mut payload = Vec::new();
+            let req = FuseRenameIn { newdir: new_parent };
+            req.encode_into(&mut payload);
+            payload.extend_from_slice(old_name.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(new_name.as_bytes());
+            payload.push(0);
+            self.submit_raw(FuseOpcode::Rename, old_parent, payload)?;
+            Ok(())
+        };
+
+        if flags != 0 || session.minor >= 23 {
+            let mut payload = Vec::new();
             let req = FuseRename2In {
                 newdir: new_parent,
                 flags,
                 padding: 0,
             };
             req.encode_into(&mut payload);
-            FuseOpcode::Rename2
+            payload.extend_from_slice(old_name.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(new_name.as_bytes());
+            payload.push(0);
+            match self.submit_raw(FuseOpcode::Rename2, old_parent, payload) {
+                Ok(_) => {}
+                Err(FuseError::Errno(errno::ENOSYS)) if flags == 0 => {
+                    send_rename_v1()?;
+                }
+                Err(e) => return Err(e),
+            }
         } else {
-            let req = FuseRenameIn { newdir: new_parent };
-            req.encode_into(&mut payload);
-            FuseOpcode::Rename
-        };
-        payload.extend_from_slice(old_name.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(new_name.as_bytes());
-        payload.push(0);
+            send_rename_v1()?;
+        }
 
-        self.submit_raw(opcode, old_parent, payload)?;
         self.cache.invalidate_entry(old_parent, old_name, false);
-        self.cache.invalidate_entry(new_parent, new_name, false);
+        self.cache.delete_entry(new_parent, replaced_ino, new_name);
+        if moved_ino != 0 {
+            self.cache.invalidate_inode(moved_ino, -1, 0);
+        }
         self.cache.invalidate_inode(old_parent, -1, 0);
         self.cache.invalidate_inode(new_parent, -1, 0);
         Ok(())

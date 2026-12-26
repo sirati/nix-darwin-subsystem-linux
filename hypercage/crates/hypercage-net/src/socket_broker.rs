@@ -9,7 +9,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener,
+    TcpStream, UdpSocket,
+};
 use std::time::{Duration, Instant};
 
 use crate::errno::{
@@ -68,7 +71,8 @@ impl SockType {
         match sock_type & 0xFF {
             1 => Ok(Self::Stream),
             2 => Ok(Self::Dgram),
-            _ => Err(EPROTONOSUPPORT),
+            3 | 4 | 5 => Err(EPROTONOSUPPORT),
+            _ => Err(EINVAL),
         }
     }
 
@@ -796,6 +800,9 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
     pub fn accept(&mut self, sock_id: VirtSockId) -> Result<(VirtSockId, SocketAddr), i32> {
         let child_id = {
             let sock = self.sockets.get_mut(&sock_id).ok_or(EBADF)?;
+            if sock.sock_type != SockType::Stream {
+                return Err(EOPNOTSUPP);
+            }
             match &mut sock.state {
                 SocketState::Listening { pending, .. } => pending.pop_front().ok_or(EAGAIN)?,
                 _ => return Err(EINVAL),
@@ -811,6 +818,19 @@ impl<G: HostNetGateway> VirtSocketRouter<G> {
     /// zero `HostNetGateway` calls. External destinations consult `FirewallPolicy`
     /// and only call `HostNetGateway` on `HostForwardDecision::Forward`.
     pub fn connect(&mut self, sock_id: VirtSockId, remote: SocketAddr) -> Result<(), i32> {
+        // Linux routes connect() to unspecified 0.0.0.0 / :: to local loopback 127.0.0.1 / ::1.
+        let remote = match remote {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, v4.port()))
+            }
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::LOCALHOST,
+                v6.port(),
+                v6.flowinfo(),
+                v6.scope_id(),
+            )),
+            other => other,
+        };
         let (ns_id, domain, sock_type, existing_local) = {
             let sock = self.sockets.get(&sock_id).ok_or(EBADF)?;
             if !sock.domain.matches_ip(remote.ip()) {

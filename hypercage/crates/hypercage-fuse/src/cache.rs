@@ -349,6 +349,33 @@ impl FuseCache {
     // Inode attribute cache
     // -----------------------------------------------------------------------
 
+    /// Insert or refresh inode attributes with TTL (`attr_valid`, `attr_valid_nsec`),
+    /// preserving any previously cached generation when `preserve_existing_gen` is true.
+    pub fn insert_attr_preserving_gen(
+        &self,
+        ino: u64,
+        attr: FuseAttr,
+        attr_valid: u64,
+        attr_valid_nsec: u32,
+    ) {
+        let ttl = Self::ttl_to_duration(attr_valid, attr_valid_nsec);
+        if ttl.is_zero() {
+            return;
+        }
+        let mut inner = self.inner.write().unwrap();
+        let epoch = inner.epoch;
+        let gen = inner.attrs.get(&ino).map(|c| c.generation).unwrap_or(0);
+        inner.attrs.insert(
+            ino,
+            CachedAttr {
+                attr,
+                generation: gen,
+                expires_at: Instant::now() + ttl,
+                epoch,
+            },
+        );
+    }
+
     /// Insert or refresh inode attributes with TTL (`attr_valid`, `attr_valid_nsec`).
     pub fn insert_attr(
         &self,

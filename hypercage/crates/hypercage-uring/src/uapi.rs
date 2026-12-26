@@ -57,7 +57,7 @@ pub const HYPERCAGE_URING_FEATURES: u32 = IORING_FEAT_NODROP
 // `mmap` ring offsets
 // ---------------------------------------------------------------------------
 pub const IORING_OFF_SQ_RING: u64 = 0;
-pub const IORING_OFF_CQ_RING: u64 = 0x8000_0000;
+pub const IORING_OFF_CQ_RING: u64 = 0x0800_0000;
 pub const IORING_OFF_SQES: u64 = 0x1000_0000;
 
 // ---------------------------------------------------------------------------
@@ -119,6 +119,7 @@ pub const IORING_OP_POLL_REMOVE: u8 = 7;
 pub const IORING_OP_TIMEOUT: u8 = 11;
 pub const IORING_OP_TIMEOUT_REMOVE: u8 = 12;
 pub const IORING_OP_ACCEPT: u8 = 13;
+pub const IORING_OP_ASYNC_CANCEL: u8 = 14;
 pub const IORING_OP_CONNECT: u8 = 16;
 pub const IORING_OP_OPENAT: u8 = 18;
 pub const IORING_OP_CLOSE: u8 = 19;
@@ -127,6 +128,7 @@ pub const IORING_OP_READ: u8 = 22;
 pub const IORING_OP_WRITE: u8 = 23;
 pub const IORING_OP_SEND: u8 = 26;
 pub const IORING_OP_RECV: u8 = 27;
+pub const IORING_OP_SPLICE: u8 = 30;
 pub const IORING_OP_MSG_RING: u8 = 40;
 pub const IORING_OP_SOCKET: u8 = 45;
 pub const IORING_OP_URING_CMD: u8 = 46;
@@ -145,6 +147,7 @@ pub const SUPPORTED_OPCODES: &[u8] = &[
     IORING_OP_TIMEOUT,
     IORING_OP_TIMEOUT_REMOVE,
     IORING_OP_ACCEPT,
+    IORING_OP_ASYNC_CANCEL,
     IORING_OP_CONNECT,
     IORING_OP_OPENAT,
     IORING_OP_CLOSE,
@@ -153,6 +156,7 @@ pub const SUPPORTED_OPCODES: &[u8] = &[
     IORING_OP_WRITE,
     IORING_OP_SEND,
     IORING_OP_RECV,
+    IORING_OP_SPLICE,
     IORING_OP_MSG_RING,
     IORING_OP_SOCKET,
     IORING_OP_URING_CMD,
@@ -173,6 +177,13 @@ pub const IORING_TIMEOUT_MULTISHOT: u32 = 1 << 6;
 pub const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 pub const IORING_POLL_UPDATE_EVENTS: u32 = 1 << 1;
 pub const IORING_POLL_UPDATE_USER_DATA: u32 = 1 << 2;
+
+pub const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+pub const IORING_ASYNC_CANCEL_FD: u32 = 1 << 1;
+pub const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
+pub const IORING_ASYNC_CANCEL_FD_FIXED: u32 = 1 << 3;
+
+pub const SPLICE_F_FD_IN_FIXED: u32 = 1 << 31;
 
 pub const IORING_MSG_DATA: u64 = 0;
 pub const IORING_MSG_SEND_FD: u64 = 1;
